@@ -2928,6 +2928,7 @@ def workgroup_start(
     from taskq.worker.workgroup import (
         WorkgroupStartupError,
         load_workgroup_config,
+        resolve_workgroup_runtime,
         run_forever,
     )
 
@@ -2955,13 +2956,14 @@ def workgroup_start(
         raise typer.Exit(code=1) from None
 
     try:
+        resolve_workgroup_runtime(loaded_config)
+    except (ValueError, WorkgroupStartupError, DotEnvModelError) as e:
+        typer.echo(f"workgroup failed to start: {e}", err=True)
+        raise typer.Exit(code=1) from None
+
+    try:
         asyncio.run(run_forever(loaded_config))
-    except (
-        ValueError,
-        WorkgroupStartupError,
-        HealthTcpBindError,
-        DotEnvModelError,
-    ) as e:
+    except (WorkgroupStartupError, HealthTcpBindError) as e:
         typer.echo(f"workgroup failed to start: {e}", err=True)
         raise typer.Exit(code=1) from None
 
@@ -2988,17 +2990,29 @@ def workgroup_validate(
 
     try:
         cfg = load_workgroup_config(config)
-        resolve_workgroup_runtime(cfg)
-    except (ValueError, WorkgroupStartupError, DotEnvModelError) as e:
+    except ValueError as e:
         typer.echo(f"invalid config: {e}", err=True)
         raise typer.Exit(code=1) from None
     except OSError as e:
         typer.echo(f"failed to read config: {e}", err=True)
         raise typer.Exit(code=1) from None
 
-    # Unknown keys are load-time warnings, not failures: the same entries
-    # `workgroup start` logs reach the validating operator here, and stderr
-    # stays empty when the config names nothing unknown.
+    try:
+        runtime = resolve_workgroup_runtime(cfg)
+    except (ValueError, WorkgroupStartupError, DotEnvModelError) as e:
+        typer.echo(f"invalid config: {e}", err=True)
+        raise typer.Exit(code=1) from None
+
+    # Non-inheritable [defaults] keys and unknown keys are load-time warnings,
+    # not failures: the same entries `workgroup start` logs reach the validating
+    # operator here, and stderr stays empty when the config names none.
+    if cfg.non_inheritable_defaults_keys:
+        typer.echo(
+            "warning: non-inheritable worker-only key(s) in defaults: "
+            f"{', '.join(cfg.non_inheritable_defaults_keys)}"
+            " (ignored under [defaults]; configure on each [[workers]] entry instead)",
+            err=True,
+        )
     for section, keys in cfg.unknown_config_keys:
         typer.echo(
             f"warning: unknown config key(s) in {section}: {', '.join(keys)}"
@@ -3006,6 +3020,21 @@ def workgroup_validate(
             err=True,
         )
     typer.echo(f"config OK, {len(cfg.workers)} worker(s), actors={cfg.actors!r}")
+    hc = runtime.health_config
+    if not hc.enabled:
+        if hc.suppressed_port is not None:
+            typer.echo(
+                "  supervisor health: disabled "
+                f"(TASKQ_HEALTH_ENABLED=false; configured port {hc.suppressed_port} ignored)"
+            )
+        else:
+            typer.echo("  supervisor health: disabled (TASKQ_HEALTH_ENABLED=false)")
+    elif hc.port is not None:
+        host_display = f"[{hc.host}]" if ":" in hc.host and not hc.host.startswith("[") else hc.host
+        port_display = "0 (ephemeral)" if hc.port == 0 else str(hc.port)
+        typer.echo(f"  supervisor health: http://{host_display}:{port_display}")
+    else:
+        typer.echo("  supervisor health: off (no port configured)")
     for w in cfg.workers:
         health = "health=on" if w.health.enabled else "health=off"
         metrics = f" metrics_port={w.metrics_port}" if w.metrics_port is not None else ""

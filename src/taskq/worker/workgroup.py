@@ -316,10 +316,12 @@ _WORKER_TABLE_KEYS: frozenset[str] = frozenset(f.name for f in dataclass_fields(
 _WORKER_HEALTH_TABLE_KEYS: frozenset[str] = frozenset(
     f.name for f in dataclass_fields(WorkerHealthConfig)
 )
-#: ``[defaults]`` holds the inheritable ``WorkerSpec`` fields; the worker's
-#: own identity (``name``), its nested table (``health``), and per-worker
-#: scrape ports (``metrics_port``) are never inheritable.
-_DEFAULTS_TABLE_KEYS: frozenset[str] = _WORKER_TABLE_KEYS - {"name", "health", "metrics_port"}
+#: Worker-only keys that cannot be inherited via ``[defaults]``: the worker's
+#: unique identity (``name``), its nested table (``health``), and unique
+#: per-worker scrape ports (``metrics_port``).
+_NON_INHERITABLE_DEFAULTS_KEYS: frozenset[str] = frozenset({"name", "health", "metrics_port"})
+#: ``[defaults]`` holds the inheritable ``WorkerSpec`` fields.
+_DEFAULTS_TABLE_KEYS: frozenset[str] = _WORKER_TABLE_KEYS - _NON_INHERITABLE_DEFAULTS_KEYS
 _TOP_LEVEL_TABLE_KEYS: frozenset[str] = frozenset({"actors", "defaults", "supervisor", "workers"})
 
 
@@ -357,6 +359,7 @@ class WorkgroupConfig:
     workers: list[WorkerSpec] = field(default_factory=list[WorkerSpec])
     defaults: dict[str, Any] = field(default_factory=dict[str, Any])
     unknown_config_keys: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    non_inheritable_defaults_keys: tuple[str, ...] = ()
 
     @classmethod
     def from_toml(cls, path: Path) -> WorkgroupConfig:
@@ -367,7 +370,10 @@ class WorkgroupConfig:
         must not vanish silently when it reads as configured. The warning
         names the table and its unknown key(s) so the operator can find the
         typo, and :attr:`unknown_config_keys` carries the same entries for
-        ``workgroup validate`` to print.
+        ``workgroup validate`` to print. Known worker-only keys placed under
+        ``[defaults]`` (``name``, ``health``, ``metrics_port``) emit a
+        dedicated non-inheritable warning and populate
+        :attr:`non_inheritable_defaults_keys`.
         """
         raw: dict[str, Any] = tomllib.loads(path.read_text())
         unknown_keys: list[tuple[str, tuple[str, ...]]] = []
@@ -380,7 +386,15 @@ class WorkgroupConfig:
         _collect_unknown_keys(unknown_keys, raw, _TOP_LEVEL_TABLE_KEYS, "top-level")
 
         defaults: dict[str, Any] = dict(raw.get("defaults", {}))
-        _collect_unknown_keys(unknown_keys, defaults, _DEFAULTS_TABLE_KEYS, "defaults")
+        non_inheritable_defaults = tuple(
+            sorted(key for key in defaults if key in _NON_INHERITABLE_DEFAULTS_KEYS)
+        )
+        _collect_unknown_keys(
+            unknown_keys,
+            defaults,
+            _DEFAULTS_TABLE_KEYS | _NON_INHERITABLE_DEFAULTS_KEYS,
+            "defaults",
+        )
         default_reserved = _optional_queue_int_map(
             defaults,
             "queue_concurrency_reserved",
@@ -503,7 +517,18 @@ class WorkgroupConfig:
             workers=workers,
             defaults=defaults,
             unknown_config_keys=tuple(unknown_keys),
+            non_inheritable_defaults_keys=non_inheritable_defaults,
         )
+        if non_inheritable_defaults:
+            logger.warning(
+                "workgroup.non_inheritable_defaults_keys",
+                section="defaults",
+                keys=list(non_inheritable_defaults),
+                note=(
+                    "worker-only keys under [defaults] are ignored because they cannot be "
+                    "shared across workers; configure them on each [[workers]] entry instead"
+                ),
+            )
         for section, keys in unknown_keys:
             logger.warning(
                 "workgroup.unknown_config_keys",
@@ -823,6 +848,12 @@ def _validate_config(cfg: WorkgroupConfig) -> None:
         raise ValueError(
             f"supervisor.health_host must be a non-empty string, got {scfg.health_host!r}"
         )
+
+    seen_worker_names: set[str] = set()
+    for w in cfg.workers:
+        if w.name in seen_worker_names:
+            raise ValueError(f"duplicate worker name: {w.name!r}")
+        seen_worker_names.add(w.name)
 
     validate_worker_metrics_ports(
         {w.name: w.metrics_port for w in cfg.workers},
@@ -1546,11 +1577,11 @@ async def run_forever(config_path: Path | WorkgroupConfig) -> None:
     Returns normally after shutdown, the CLI caller handles the exit code.
     """
     # Step 1: Resolve workgroup config and WorkerSettings snapshot once.
-    config = (
-        config_path
-        if isinstance(config_path, WorkgroupConfig)
-        else load_workgroup_config(config_path)
-    )
+    if isinstance(config_path, WorkgroupConfig):
+        config = config_path
+        _validate_config(config)
+    else:
+        config = load_workgroup_config(config_path)
     runtime = resolve_workgroup_runtime(config)
     scfg = config.supervisor
     health_config = runtime.health_config
@@ -1611,9 +1642,20 @@ async def run_forever(config_path: Path | WorkgroupConfig) -> None:
     # or _supervise fails/cancels).
     health_workers = [w for w in config.workers if w.health.enabled]
     async with contextlib.AsyncExitStack() as stack:
-        # Steps 3-5: Skip both auth enforcement and binding when health_enabled=False;
+        # Steps 3-5: Skip both auth enforcement and binding when health_enabled=False
+        # (emitting a classified anomaly if a supervisor port was configured);
         # otherwise bind the TCP listener when resolved health_port is set.
-        if health_config.enabled and health_config.port is not None:
+        if not health_config.enabled and health_config.suppressed_port is not None:
+            logger.warning(
+                "workgroup-health-http-disabled-with-port",
+                host=health_config.host,
+                configured_port=health_config.suppressed_port,
+                note=(
+                    "workgroup TCP health listener is disabled because "
+                    "TASKQ_HEALTH_ENABLED=false; configured supervisor health_port is ignored."
+                ),
+            )
+        elif health_config.enabled and health_config.port is not None:
             if health_config.token is None:
                 logger.warning(
                     "workgroup-health-no-token",
@@ -1678,8 +1720,8 @@ async def _supervise(
     *,
     wg_instance: UUID,
     health_pool: SupervisorHealthPool | None,
-    children: dict[str, _ChildState] | None = None,
-    shutting_down: asyncio.Event | None = None,
+    children: dict[str, _ChildState],
+    shutting_down: asyncio.Event,
 ) -> None:
     """Run the children, then stop and reap them on every exit.
 
@@ -1690,16 +1732,6 @@ async def _supervise(
     that release is done.
     """
     scfg = config.supervisor
-    # ── Build child state machines if not pre-constructed by run_forever ──
-    if children is None:
-        children = {}
-        for spec in config.workers:
-            state = _ChildState(spec=spec)
-            state.backoff = scfg.backoff_initial
-            children[spec.name] = state
-
-    if shutting_down is None:
-        shutting_down = asyncio.Event()
     # Strong refs to the in-flight SIGHUP forward tasks (asyncio only holds
     # weak refs): a dropped task can be garbage-collected mid-flight.
     _sighup_tasks: set[asyncio.Task[None]] = set()

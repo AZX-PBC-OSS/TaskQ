@@ -267,6 +267,28 @@ def test_validate_config_accepts_safe_worker_name_segments(good_name: str) -> No
     _validate_config(cfg)
 
 
+async def test_run_forever_programmatic_config_validates_before_spawning_children() -> None:
+    """Programmatic run_forever(WorkgroupConfig) enforces _validate_config before spawning children."""
+    config = WorkgroupConfig(
+        actors=SMOKE_REGISTRY_REF,
+        workers=[WorkerSpec(name="api/v2", queues=["default"])],
+    )
+    spawn_calls = 0
+
+    async def fake_exec(*args: object, **kwargs: object) -> FakeChildProcess:
+        nonlocal spawn_calls
+        spawn_calls += 1
+        return FakeChildProcess()
+
+    with (
+        patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+        pytest.raises(ValueError, match="safe single path segment"),
+    ):
+        await run_forever(config)
+
+    assert spawn_calls == 0
+
+
 # ── Supervisor startup, teardown ordering, and cancellation ────────────
 
 
@@ -628,7 +650,7 @@ async def test_run_forever_unauthenticated_mode_emits_single_no_token_warning(
 async def test_run_forever_health_enabled_false_skips_auth_and_binding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """TASKQ_HEALTH_ENABLED=false skips both token-policy enforcement and listener binding."""
+    """TASKQ_HEALTH_ENABLED=false skips auth and binding, emitting a warning when a port is suppressed."""
     monkeypatch.delenv("TASKQ_HEALTH_TOKEN", raising=False)
     monkeypatch.delenv("TASKQ_ENVIRONMENT", raising=False)
     monkeypatch.setenv("TASKQ_HEALTH_REQUIRE_TOKEN", "true")
@@ -648,6 +670,29 @@ async def test_run_forever_health_enabled_false_skips_auth_and_binding(
             await sup.wait_ready()
             sup.send_sigterm()
             await asyncio.wait_for(sup.task, timeout=3.0)
+            logs_with_port = list(sup.logs)
+
+    suppressed_warnings = [
+        e for e in logs_with_port if e.get("event") == "workgroup-health-http-disabled-with-port"
+    ]
+    assert len(suppressed_warnings) == 1
+    assert suppressed_warnings[0]["log_level"] == "warning"
+    assert suppressed_warnings[0]["configured_port"] == 18600
+
+    # Without a configured supervisor port, TASKQ_HEALTH_ENABLED=false stays silent.
+    monkeypatch.delenv("TASKQ_HEALTH_PORT", raising=False)
+    with patch("asyncio.start_server", side_effect=fail_if_tcp_bound):
+        async with _running_supervisor(
+            config, config_name="fake-health-disabled-noport.toml"
+        ) as sup:
+            await sup.wait_ready()
+            sup.send_sigterm()
+            await asyncio.wait_for(sup.task, timeout=3.0)
+            logs_no_port = list(sup.logs)
+
+    assert not any(
+        e.get("event") == "workgroup-health-http-disabled-with-port" for e in logs_no_port
+    )
 
 
 # ── Child spawn port isolation and environment neutralization ──────────
@@ -1085,6 +1130,10 @@ async def test_cli_workgroup_start_subprocess_logs_ephemeral_bound_port_and_exit
             "TASKQ_HEALTH_TOKEN": token,
             "TASKQ_LOG_FORMAT": "json",
             "TASKQ_LOG_LEVEL": "INFO",
+            # Pin unanswerable loopback DSNs so the spawned child worker never
+            # falls back to a developer's local PostgreSQL instance on port 5432.
+            "TASKQ_PG_DSN": "postgresql://invalid:invalid@127.0.0.1:1/invalid",
+            "TASKQ_PG_DSN_DIRECT": "postgresql://invalid:invalid@127.0.0.1:1/invalid",
             "PYTHONPATH": os.pathsep.join(
                 part
                 for part in (
@@ -1108,12 +1157,14 @@ async def test_cli_workgroup_start_subprocess_logs_ephemeral_bound_port_and_exit
         env=env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
     )
     assert proc.stdout is not None
     assert proc.stderr is not None
 
     stderr_lines: list[str] = []
     stdout_task = asyncio.create_task(proc.stdout.read())
+    bound_host: str | None = None
     bound_port: int | None = None
     try:
         async with asyncio.timeout(15.0):
@@ -1132,17 +1183,20 @@ async def test_cli_workgroup_start_subprocess_logs_ephemeral_bound_port_and_exit
                     and record.get("event") == "workgroup-health-http-server-started"
                 ):
                     port_val = record.get("bound_port")
-                    if isinstance(port_val, int) and port_val > 0:
+                    host_val = record.get("bound_host")
+                    if isinstance(port_val, int) and port_val > 0 and isinstance(host_val, str):
+                        bound_host = host_val
                         bound_port = port_val
                         break
 
+        assert bound_host == "127.0.0.1"
         assert bound_port is not None, (
             "did not observe workgroup-health-http-server-started with bound_port "
             f"(rc={proc.returncode}); stderr:\n" + "\n".join(stderr_lines)
         )
 
         live_status, _, live_body = await http_request(
-            "127.0.0.1",
+            bound_host,
             bound_port,
             "/live",
             headers=(("Authorization", f"Bearer {token}"),),
@@ -1158,6 +1212,10 @@ async def test_cli_workgroup_start_subprocess_logs_ephemeral_bound_port_and_exit
         stdout_bytes = await asyncio.wait_for(stdout_task, timeout=5.0)
     finally:
         if proc.returncode is None:
+            # Kill the entire process group before reaping proc so child workers
+            # are never orphaned if the test aborts before clean SIGTERM exit.
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
             with contextlib.suppress(ProcessLookupError):
                 proc.kill()
             with contextlib.suppress(OSError, TimeoutError):

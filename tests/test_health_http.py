@@ -599,7 +599,6 @@ async def test_unix_and_tcp_both_collide_refuses_startup_and_leaves_the_peer_alo
         pytest.param(b"GARBAGE\r\n\r\n", id="no-spaces"),
         pytest.param(b"\x00\x01\x02\xff\r\n\r\n", id="binary"),
         pytest.param(b"GET\r\n\r\n", id="truncated-request-line"),
-        pytest.param(b"GET /live\r\n\r\n", id="missing-version"),
     ],
 )
 async def test_malformed_request_does_not_kill_listener(raw: bytes) -> None:
@@ -609,6 +608,66 @@ async def test_malformed_request_does_not_kill_listener(raw: bytes) -> None:
         # The listener must still answer a well-formed probe afterwards.
         resp = await _tcp_get(_port(server), "/live")
     assert resp.startswith(b"HTTP/1.0 200 OK\r\n"), resp
+
+
+async def test_minimal_two_token_request_line_is_accepted() -> None:
+    """Minimal raw-socket probes omitting the HTTP version token are accepted."""
+    async with _running() as (server, _settings):
+        resp = await _tcp_request(_port(server), b"GET /live\r\n\r\n")
+    assert resp.startswith(b"HTTP/1.0 200 OK\r\n"), resp
+
+
+async def test_health_http_rejects_log_typed_low_cardinality_reasons() -> None:
+    """Bare-LF framing, oversized head, and read timeout emit WARNING with low-cardinality reason;
+    clean TCP close emits DEBUG only (never WARNING)."""
+    settings = _make_settings(_next_sock_path(), health_port=0)
+    settings.health_request_timeout = 0.1
+    settings.health_max_header_bytes = 128
+    server = HealthServer()
+    with structlog.testing.capture_logs() as logs:
+        await server.start(_make_deps(settings))
+        try:
+            port = _port(server)
+
+            # 1. Clean TCP open-and-close (TCP liveness check) -> client_closed at DEBUG only.
+            _, close_writer = await asyncio.open_connection("127.0.0.1", port)
+            close_writer.close()
+            await close_writer.wait_closed()
+
+            # 2. Bare-LF framing -> malformed_framing at WARNING.
+            with contextlib.suppress(OSError):
+                await _tcp_request(port, b"GET /live HTTP/1.1\nHost: localhost\r\n\r\n")
+
+            # 3. Oversized head -> oversized_head at WARNING.
+            with contextlib.suppress(OSError):
+                await _tcp_request(
+                    port, b"GET /live HTTP/1.1\r\nX-Big: " + b"a" * 256 + b"\r\n\r\n"
+                )
+
+            # 4. Stalled client -> read_timeout at WARNING.
+            t_reader, t_writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                t_writer.write(b"GET /live HTTP/1.1\r\n")
+                await t_writer.drain()
+                with contextlib.suppress(OSError):
+                    await asyncio.wait_for(t_reader.read(-1), timeout=2.0)
+            finally:
+                t_writer.close()
+                with contextlib.suppress(OSError):
+                    await t_writer.wait_closed()
+
+            # Follow-up valid probe ensures all prior connection handlers settled cleanly.
+            resp = await _tcp_get(port, "/live")
+            assert resp.startswith(b"HTTP/1.0 200 OK\r\n"), resp
+        finally:
+            await server.stop()
+
+    rejects = [e for e in logs if e.get("event") == "health-request-rejected"]
+    warning_reasons = {e["reason"] for e in rejects if e.get("log_level") == "warning"}
+    debug_reasons = {e["reason"] for e in rejects if e.get("log_level") == "debug"}
+    assert warning_reasons == {"malformed_framing", "oversized_head", "read_timeout"}
+    assert "client_closed" not in warning_reasons
+    assert "client_closed" in debug_reasons
 
 
 async def test_oversized_header_is_dropped_and_listener_survives() -> None:

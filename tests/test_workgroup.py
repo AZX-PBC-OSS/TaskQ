@@ -3246,7 +3246,15 @@ async def test_supervise_emits_shutdown_grace_warning_despite_ambient_worker_cap
     monkeypatch.setattr(loop, "remove_signal_handler", lambda _sig: True)
 
     with structlog.testing.capture_logs() as logs:
-        task = asyncio.create_task(_supervise(cfg, wg_instance=new_uuid(), health_pool=None))
+        task = asyncio.create_task(
+            _supervise(
+                cfg,
+                wg_instance=new_uuid(),
+                health_pool=None,
+                children={},
+                shutting_down=asyncio.Event(),
+            )
+        )
         await asyncio.wait_for(sigterm_installed.wait(), timeout=5.0)
         installed_handlers[int(signal.SIGTERM)]()
         await asyncio.wait_for(task, timeout=5.0)

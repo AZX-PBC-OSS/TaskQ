@@ -103,11 +103,13 @@ async def test_supervisor_http_get_head_contract_ephemeral_port_and_404_routes()
     try:
         port = server.bound_port
         assert port is not None and port > 0
+        assert server.bound_host == "127.0.0.1"
         started_events = [
             e for e in logs if e.get("event") == "workgroup-health-http-server-started"
         ]
         assert len(started_events) == 1
         assert started_events[0]["host"] == "127.0.0.1"
+        assert started_events[0]["bound_host"] == "127.0.0.1"
         assert started_events[0]["bound_port"] == port
 
         for endpoint in ("/live", "/ready"):
@@ -155,7 +157,48 @@ async def test_supervisor_http_listener_supports_ipv6_loopback() -> None:
     try:
         port = server.bound_port
         assert port is not None and port > 0
+        assert server.bound_host == "::1"
         status, _, body = await http_request("::1", port, "/live")
+        assert status == 200
+        assert json.loads(body) == {"status": "ok"}
+    finally:
+        await server.stop()
+
+
+async def test_ephemeral_localhost_binds_single_socket_reachable_via_bound_host_and_port() -> None:
+    """Ephemeral port 0 on a multi-address hostname like 'localhost' binds one unambiguous socket."""
+    child = _make_child("api", process=FakeChildProcess(pid=109))
+    cfg = ResolvedSupervisorHealthConfig(
+        enabled=True,
+        host="localhost",
+        port=0,
+        token=None,
+        require_token=False,
+    )
+    server = WorkgroupHealthServer(
+        cfg,
+        children={"api": child},
+        shutting_down=asyncio.Event(),
+        socket_path_for=_health_socket_path,
+        probe_fn=AsyncMock(return_value=UnixHealthProbeResult(outcome="ready", status_code=200)),
+    )
+    with structlog.testing.capture_logs() as logs:
+        await server.start()
+    try:
+        assert server._server is not None  # pyright: ignore[reportPrivateUsage]
+        assert len(server._server.sockets) == 1  # pyright: ignore[reportPrivateUsage]
+        bound_host = server.bound_host
+        bound_port = server.bound_port
+        assert bound_host is not None
+        assert bound_port is not None and bound_port > 0
+
+        started = [e for e in logs if e.get("event") == "workgroup-health-http-server-started"]
+        assert len(started) == 1
+        assert started[0]["host"] == "localhost"
+        assert started[0]["bound_host"] == bound_host
+        assert started[0]["bound_port"] == bound_port
+
+        status, _, body = await http_request(bound_host, bound_port, "/live")
         assert status == 200
         assert json.loads(body) == {"status": "ok"}
     finally:
@@ -765,17 +808,16 @@ async def test_composed_slow_but_passing_child_readiness_returns_200() -> None:
         pytest.param(16, 5.0, 8.1, id="16-workers-one-wave-boundary"),
         pytest.param(17, 5.0, 15.2, id="17-workers-two-waves"),
         pytest.param(49, 5.0, 29.4, id="49-workers-four-waves"),
-        pytest.param(150, 5.0, 60.0, id="150-workers-capped-at-60s"),
-        pytest.param(32, 65.0, 68.1, id="single-wave-above-60s-not-truncated"),
+        pytest.param(150, 5.0, 72.0, id="150-workers-ten-waves"),
+        pytest.param(32, 65.0, 135.2, id="32-workers-two-waves-large-per-child-budget"),
     ],
 )
-def test_derived_aggregate_probe_deadline_scales_by_waves_and_caps_at_60s(
+def test_derived_aggregate_probe_deadline_scales_by_waves(
     worker_count: int,
     readiness_check_timeout: float,
     expected_deadline: float,
 ) -> None:
-    """Derived aggregate sweep deadline scales with ceil(workers / 16) waves and caps at 60s
-    (or one wave when a single per-child probe + overhead already exceeds 60s)."""
+    """Derived aggregate sweep deadline scales as waves * per_child + 1.0s without starving later waves."""
     children = {
         f"w{i}": _make_child(f"w{i}", process=FakeChildProcess(pid=600 + i))
         for i in range(worker_count)
@@ -863,6 +905,167 @@ async def test_multi_wave_fanout_succeeds_across_waves_under_default_concurrency
         await server.stop()
 
 
+async def test_multi_wave_large_per_child_budget_gives_later_waves_full_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A multi-wave workgroup with a large per-child budget (e.g. readiness_check_timeout=65s,
+    32 workers / 2 waves) gives wave 2 its full per-child budget after wave 1 consumes ~66s."""
+    from taskq.worker import _workgroup_health
+    from tests._ns_patch import patch_ns
+
+    children = {
+        f"w{i}": _make_child(f"w{i}", process=FakeChildProcess(pid=660 + i))
+        for i in range(32)  # 2 waves of 16
+    }
+    now = 1000.0
+    patch_ns(monkeypatch, _workgroup_health, "time", monotonic=lambda: now)
+
+    wave_one_completed = 0
+    observed_wave_two_timeouts: list[float] = []
+
+    async def slow_but_passing_probe(
+        socket_path: str, *, path: str = "/ready", request_timeout: float = 2.0
+    ) -> UnixHealthProbeResult:
+        nonlocal now, wave_one_completed
+        _ = socket_path, path
+        if wave_one_completed < 16:
+            wave_one_completed += 1
+            if wave_one_completed == 16:
+                # Wave 1 took 66.0s — comfortably inside its 67.1s per-child budget.
+                now += 66.0
+        else:
+            observed_wave_two_timeouts.append(request_timeout)
+        if request_timeout < 66.0:
+            # A truncated sweep deadline starves a healthy child taking 66.0s.
+            return UnixHealthProbeResult(outcome="probe_timeout")
+        return UnixHealthProbeResult(outcome="ready", status_code=200)
+
+    cfg = ResolvedSupervisorHealthConfig(
+        enabled=True,
+        host="127.0.0.1",
+        port=0,
+        token=None,
+        require_token=False,
+        readiness_check_timeout=65.0,
+        pg_ping_timeout=0.2,
+    )
+    server = WorkgroupHealthServer(
+        cfg,
+        children=children,
+        shutting_down=asyncio.Event(),
+        socket_path_for=_health_socket_path,
+        probe_fn=slow_but_passing_probe,
+    )
+    await server.start()
+    try:
+        port = server.bound_port
+        assert port is not None
+        for _ in range(2):
+            wave_one_completed = 0
+            status, _, body = await http_request("127.0.0.1", port, "/ready")
+            assert status == 200, body
+            payload = json.loads(body)
+            assert payload["ready"] is True
+            assert all(entry == {"ready": True} for entry in payload["workers"].values())
+        assert len(observed_wave_two_timeouts) == 32
+        assert all(t == pytest.approx(67.1, abs=1e-9) for t in observed_wave_two_timeouts)
+    finally:
+        await server.stop()
+
+
+async def test_probe_one_child_exits_early_when_child_already_gave_up() -> None:
+    """When child.gave_up is latched before a sweep, /ready returns permanently_failed without probing."""
+    child = _make_child("api", process=FakeChildProcess(pid=570), gave_up=True)
+    probe_calls = 0
+
+    async def fail_if_probed(
+        socket_path: str, *, path: str = "/ready", request_timeout: float = 2.0
+    ) -> UnixHealthProbeResult:
+        nonlocal probe_calls
+        _ = socket_path, path, request_timeout
+        probe_calls += 1
+        return UnixHealthProbeResult(outcome="ready", status_code=200)
+
+    cfg = ResolvedSupervisorHealthConfig(
+        enabled=True, host="127.0.0.1", port=0, token=None, require_token=False
+    )
+    server = WorkgroupHealthServer(
+        cfg,
+        children={"api": child},
+        shutting_down=asyncio.Event(),
+        socket_path_for=_health_socket_path,
+        probe_fn=fail_if_probed,
+    )
+    await server.start()
+    try:
+        port = server.bound_port
+        assert port is not None
+        status, _, body = await http_request("127.0.0.1", port, "/ready")
+        assert status == 503
+        assert json.loads(body)["workers"]["api"] == {
+            "ready": False,
+            "reason": "permanently_failed",
+        }
+        assert probe_calls == 0
+    finally:
+        await server.stop()
+
+
+async def test_evaluate_ready_waiter_timeout_returns_sweep_deadline_exceeded_without_cancelling_probe() -> (
+    None
+):
+    """Exceeding waiter_timeout_secs returns sweep_deadline_exceeded while keeping the shared probe alive."""
+    child = _make_child("api", process=FakeChildProcess(pid=571))
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+    probe_cancelled = False
+
+    async def slow_probe(
+        socket_path: str, *, path: str = "/ready", request_timeout: float = 2.0
+    ) -> UnixHealthProbeResult:
+        nonlocal probe_cancelled
+        _ = socket_path, path, request_timeout
+        probe_started.set()
+        try:
+            await release_probe.wait()
+        except asyncio.CancelledError:
+            probe_cancelled = True
+            raise
+        return UnixHealthProbeResult(outcome="ready", status_code=200)
+
+    cfg = ResolvedSupervisorHealthConfig(
+        enabled=True, host="127.0.0.1", port=0, token=None, require_token=False
+    )
+    server = WorkgroupHealthServer(
+        cfg,
+        children={"api": child},
+        shutting_down=asyncio.Event(),
+        socket_path_for=_health_socket_path,
+        probe_fn=slow_probe,
+        probe_deadline_secs=5.0,
+        per_child_timeout_secs=5.0,
+        waiter_timeout_secs=0.05,
+    )
+    await server.start()
+    try:
+        port = server.bound_port
+        assert port is not None
+        status, _, body = await http_request("127.0.0.1", port, "/ready")
+        assert probe_started.is_set()
+        assert status == 503
+        assert json.loads(body) == {
+            "ready": False,
+            "status": "not_ready",
+            "workers": {"api": {"ready": False, "reason": "sweep_deadline_exceeded"}},
+        }
+        assert probe_cancelled is False
+        release_probe.set()
+        if server._inflight_ready_task is not None:  # pyright: ignore[reportPrivateUsage]
+            await asyncio.wait_for(server._inflight_ready_task, timeout=2.0)  # pyright: ignore[reportPrivateUsage]
+    finally:
+        await server.stop()
+
+
 async def test_sweep_deadline_exceeded_distinguished_from_probe_timeout() -> None:
     """A child that exhausts its own per-child budget reports probe_timeout, whereas children
     starved or cut short by the aggregate sweep deadline report sweep_deadline_exceeded."""
@@ -929,10 +1132,16 @@ async def test_failure_diagnostics_preserve_child_reasons_loop_reason_and_bounde
     """Child 503 reasons and supervisor loop failure reasons are preserved in responses and
     logged once per state/reason transition at WARNING, with recovery logged at INFO."""
     child = _make_child("api", process=FakeChildProcess(pid=540))
+    dsn_secret = "s3cr3tpass99"
+    bearer_secret = "tok_9876543210abcdef"
     current_result = UnixHealthProbeResult(
         outcome="not_ready",
         status_code=503,
-        reasons=("pg_ping_timeout", "stale_loops=heartbeat"),
+        reasons=(
+            "pg_ping_timeout",
+            f"db: postgresql://svc:{dsn_secret}@db.internal:5432/app",
+            f"upstream: Authorization: Bearer {bearer_secret}",
+        ),
     )
 
     async def stub_probe(
@@ -965,7 +1174,11 @@ async def test_failure_diagnostics_preserve_child_reasons_loop_reason_and_bounde
             assert payload1["workers"]["api"] == {
                 "ready": False,
                 "reason": "not_ready",
-                "details": ["pg_ping_timeout", "stale_loops=heartbeat"],
+                "details": [
+                    "pg_ping_timeout",
+                    f"db: postgresql://svc:{dsn_secret}@db.internal:5432/app",
+                    f"upstream: Authorization: Bearer {bearer_secret}",
+                ],
             }
             for lag in range(1, 6):
                 current_result = UnixHealthProbeResult(
@@ -1008,10 +1221,11 @@ async def test_failure_diagnostics_preserve_child_reasons_loop_reason_and_bounde
 
     unhealthy_ready = [e for e in logs if e.get("event") == "workgroup-health-ready-unhealthy"]
     assert len(unhealthy_ready) == 2
-    assert unhealthy_ready[0]["unready_workers"]["api"]["details"] == [
-        "pg_ping_timeout",
-        "stale_loops=heartbeat",
-    ]
+    logged_details = unhealthy_ready[0]["unready_workers"]["api"]["details"]
+    assert logged_details[0] == "pg_ping_timeout"
+    assert "db.internal:5432/app" in logged_details[1]
+    assert dsn_secret not in repr(unhealthy_ready[0])
+    assert bearer_secret not in repr(unhealthy_ready[0])
     assert unhealthy_ready[1]["loop_reason"] == "event loop unresponsive (timeout after 1.0s)"
     recovered_ready = [e for e in logs if e.get("event") == "workgroup-health-ready-recovered"]
     assert len(recovered_ready) == 1
@@ -1561,3 +1775,86 @@ async def test_supervisor_drip_fed_slowloris_headers_are_dropped_within_request_
         assert json.loads(body) == {"status": "ok"}
     finally:
         await server.stop()
+
+
+async def test_supervisor_http_rejects_log_typed_low_cardinality_reasons() -> None:
+    """Bare-LF framing, oversized head, and read timeout emit WARNING with low-cardinality reason;
+    clean TCP close emits DEBUG only (never WARNING)."""
+    child = _make_child("api", process=FakeChildProcess(pid=613))
+    cfg = ResolvedSupervisorHealthConfig(
+        enabled=True,
+        host="127.0.0.1",
+        port=0,
+        token="reject-log-secret",
+        require_token=True,
+        request_timeout=0.1,
+        max_header_bytes=128,
+    )
+    server = WorkgroupHealthServer(
+        cfg,
+        children={"api": child},
+        shutting_down=asyncio.Event(),
+        socket_path_for=_health_socket_path,
+        probe_fn=AsyncMock(return_value=UnixHealthProbeResult(outcome="ready", status_code=200)),
+    )
+    with structlog.testing.capture_logs() as logs:
+        await server.start()
+        try:
+            port = server.bound_port
+            assert port is not None
+
+            # 1. Clean TCP liveness open-and-close -> client_closed at DEBUG only.
+            _, close_writer = await asyncio.open_connection("127.0.0.1", port)
+            close_writer.close()
+            await close_writer.wait_closed()
+
+            # 2. Bare-LF framing -> malformed_framing at WARNING.
+            with contextlib.suppress(OSError):
+                await raw_tcp_exchange(
+                    "127.0.0.1",
+                    port,
+                    b"GET /live HTTP/1.1\nHost: localhost\r\n\r\n",
+                    read_timeout=2.0,
+                )
+
+            # 3. Oversized head -> oversized_head at WARNING.
+            with contextlib.suppress(OSError):
+                await raw_tcp_exchange(
+                    "127.0.0.1",
+                    port,
+                    b"GET /live HTTP/1.1\r\nX-Big: " + b"a" * 256 + b"\r\n\r\n",
+                    read_timeout=2.0,
+                )
+
+            # 4. Stalled client -> read_timeout at WARNING.
+            t_reader, t_writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                t_writer.write(b"GET /live HTTP/1.1\r\n")
+                await t_writer.drain()
+                with contextlib.suppress(OSError):
+                    await asyncio.wait_for(t_reader.read(-1), timeout=2.0)
+            finally:
+                t_writer.close()
+                with contextlib.suppress(OSError):
+                    await t_writer.wait_closed()
+
+            # Follow-up valid probe ensures all prior connection handlers settled cleanly.
+            status, _, body = await http_request(
+                "127.0.0.1",
+                port,
+                "/live",
+                headers=(("Authorization", "Bearer reject-log-secret"),),
+            )
+            assert status == 200
+            assert json.loads(body) == {"status": "ok"}
+        finally:
+            await server.stop()
+
+    rejects = [e for e in logs if e.get("event") == "workgroup-health-request-rejected"]
+    warning_reasons = {e["reason"] for e in rejects if e.get("log_level") == "warning"}
+    debug_reasons = {e["reason"] for e in rejects if e.get("log_level") == "debug"}
+    assert warning_reasons == {"malformed_framing", "oversized_head", "read_timeout"}
+    assert "client_closed" not in warning_reasons
+    assert "client_closed" in debug_reasons
+    for event in logs:
+        assert "reject-log-secret" not in repr(event)

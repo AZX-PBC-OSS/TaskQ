@@ -25,6 +25,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
+import os
+import socket
+import sys
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -81,9 +84,6 @@ _PER_CHILD_PROBE_TRANSPORT_MARGIN_SECS: Final[float] = 0.5
 
 _AGGREGATE_PROBE_OVERHEAD_SECS: Final[float] = 1.0
 """Sweep scheduling overhead added on top of the wave-sized aggregate probe budget."""
-
-_MAX_DERIVED_PROBE_DEADLINE_SECS: Final[float] = 60.0
-"""Upper bound on the derived multi-wave aggregate readiness sweep deadline."""
 
 _WAITER_TIMEOUT_MARGIN_SECS: Final[float] = 0.5
 """Safety margin above the aggregate sweep deadline for single-flight waiters."""
@@ -230,6 +230,7 @@ class ResolvedSupervisorHealthConfig:
     enabled: bool
     host: str
     port: int | None
+    suppressed_port: int | None = None
     token: str | None = field(default=None, repr=False)
     require_token: bool = True
     environment: str | None = None
@@ -254,7 +255,9 @@ def resolve_supervisor_health_config(
     snapshot.
 
     When ``settings.health_enabled`` is ``False``, both token-policy enforcement
-    and TCP listener binding are skipped.
+    and TCP listener binding are skipped; any configured supervisor port is
+    recorded on :attr:`ResolvedSupervisorHealthConfig.suppressed_port` so
+    startup and validation can surface the override clearly.
     """
     validate_optional_port(
         supervisor_health_port,
@@ -267,12 +270,16 @@ def resolve_supervisor_health_config(
     resolved_host = (
         supervisor_health_host if supervisor_health_host is not None else settings.health_host
     )
+    resolved_port = (
+        supervisor_health_port if supervisor_health_port is not None else settings.health_port
+    )
 
     if not settings.health_enabled:
         return ResolvedSupervisorHealthConfig(
             enabled=False,
             host=resolved_host,
             port=None,
+            suppressed_port=resolved_port,
             token=None,
             require_token=settings.health_require_token,
             environment=settings.environment,
@@ -281,10 +288,6 @@ def resolve_supervisor_health_config(
             readiness_check_timeout=settings.health_readiness_check_timeout,
             pg_ping_timeout=settings.health_pg_ping_timeout,
         )
-
-    resolved_port = (
-        supervisor_health_port if supervisor_health_port is not None else settings.health_port
-    )
 
     if resolved_port is None:
         return ResolvedSupervisorHealthConfig(
@@ -399,6 +402,43 @@ type _ReadyFailureSignature = tuple[
 ]
 
 
+async def _bind_ephemeral_tcp_socket(host: str) -> socket.socket:
+    """Resolve *host* and bind a single ephemeral (port 0) TCP listening socket.
+
+    Prefers IPv4 when *host* resolves to multiple address families (such as
+    ``localhost`` -> ``127.0.0.1`` and ``::1``) so ephemeral port discovery
+    never binds two sockets on mismatched OS-assigned ports.
+    """
+    loop = asyncio.get_running_loop()
+    infos = await loop.getaddrinfo(
+        host,
+        0,
+        type=socket.SOCK_STREAM,
+        flags=socket.AI_PASSIVE,
+    )
+    if not infos:
+        raise OSError(f"getaddrinfo({host!r}, 0) returned no bindable addresses")
+
+    ordered = sorted(infos, key=lambda info: 0 if info[0] == socket.AF_INET else 1)
+    last_exc: OSError | None = None
+    for family, socktype, proto, _canonname, sockaddr in ordered:
+        sock = socket.socket(family, socktype, proto)
+        try:
+            if os.name != "nt" and sys.platform != "cygwin":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(sockaddr)
+            sock.setblocking(False)
+            return sock
+        except OSError as exc:
+            sock.close()
+            last_exc = exc
+        except BaseException:
+            sock.close()
+            raise
+    assert last_exc is not None
+    raise last_exc
+
+
 class WorkgroupHealthServer:
     """Supervisor TCP HTTP health server exposing aggregate ``/live`` and ``/ready``."""
 
@@ -451,12 +491,7 @@ class WorkgroupHealthServer:
         self._per_child_timeout_secs = (
             per_child_timeout_secs if per_child_timeout_secs is not None else derived_per_child
         )
-        raw_deadline = waves * self._per_child_timeout_secs + _AGGREGATE_PROBE_OVERHEAD_SECS
-        deadline_cap = max(
-            _MAX_DERIVED_PROBE_DEADLINE_SECS,
-            self._per_child_timeout_secs + _AGGREGATE_PROBE_OVERHEAD_SECS,
-        )
-        derived_deadline = min(raw_deadline, deadline_cap)
+        derived_deadline = waves * self._per_child_timeout_secs + _AGGREGATE_PROBE_OVERHEAD_SECS
         self._probe_deadline_secs = (
             probe_deadline_secs if probe_deadline_secs is not None else derived_deadline
         )
@@ -474,6 +509,13 @@ class WorkgroupHealthServer:
         self._suppressed_auth_failures: int = 0
 
     @property
+    def bound_host(self) -> str | None:
+        """The TCP host address currently listening, or ``None`` if not started/stopped."""
+        if self._server is None or not self._server.sockets:
+            return None
+        return str(self._server.sockets[0].getsockname()[0])
+
+    @property
     def bound_port(self) -> int | None:
         """The TCP port currently listening, or ``None`` if not started/stopped."""
         if self._server is None or not self._server.sockets:
@@ -488,7 +530,15 @@ class WorkgroupHealthServer:
 
         host = self._config.host
         try:
-            self._server = await asyncio.start_server(self._handle_tcp, host=host, port=port)
+            if port == 0:
+                sock = await _bind_ephemeral_tcp_socket(host)
+                try:
+                    self._server = await asyncio.start_server(self._handle_tcp, sock=sock)
+                except BaseException:
+                    sock.close()
+                    raise
+            else:
+                self._server = await asyncio.start_server(self._handle_tcp, host=host, port=port)
         except OSError as exc:
             logger.error("workgroup-health-http-bind-failed", host=host, port=port, error=str(exc))
             raise HealthTcpBindError(host, port, exc) from exc
@@ -496,6 +546,7 @@ class WorkgroupHealthServer:
         logger.info(
             "workgroup-health-http-server-started",
             host=host,
+            bound_host=self.bound_host,
             bound_port=self.bound_port,
         )
 
@@ -705,7 +756,10 @@ class WorkgroupHealthServer:
             loop_reason=snapshot.loop_reason,
             unready_workers={
                 name: (
-                    {"reason": entry.reason, "details": list(entry.details)}
+                    {
+                        "reason": entry.reason,
+                        "details": [mask_credentials(detail) for detail in entry.details],
+                    }
                     if entry.details
                     else {"reason": entry.reason}
                 )
@@ -841,6 +895,7 @@ class WorkgroupHealthServer:
             event_logger=logger,
             access_event="workgroup-health-request",
             error_event="workgroup-health-request-error",
+            reject_event="workgroup-health-request-rejected",
         )
 
     async def _handle_live(

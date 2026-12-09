@@ -93,9 +93,16 @@ async def write_http_response(
 ) -> None:
     """Write one minimal, close-delimited HTTP/1.0 response.
 
-    Deliberately hand-rolled rather than served by FastAPI/uvicorn: the ``web`` extra is optional
-    and a worker must never need it to answer a probe. A probe client needs only the status line,
-    ``Content-Length`` and a clean close.
+    Deliberately hand-rolled rather than served by FastAPI/uvicorn or ``h11``:
+
+    1. Keeps core ``taskq-py`` dependencies minimal (no new base HTTP dependency
+       outside the optional ``[fastapi]``/``[oidc]`` extras for a single-request,
+       body-free, ``Connection: close`` probe surface).
+    2. Preserves compatibility with minimal raw-socket probes and exact
+       auth-boundary semantics shared with :func:`read_http_request`.
+    3. The owned wire surface stays intentionally small with bounded total bytes,
+       bounded total deadline, strict CRLF framing, and zero request-body,
+       chunked-transfer, or keep-alive state.
 
     ``include_body=False`` serves HEAD: the headers a GET would produce, including the
     ``Content-Length`` of the body that was *not* sent, per RFC 9110 §9.3.2.
@@ -451,6 +458,14 @@ def _is_valid_http_header_name(raw_name: bytes) -> bool:
     return bool(raw_name) and all(byte in _HTTP_TOKEN_BYTES for byte in raw_name)
 
 
+type HttpRejectReason = Literal[
+    "client_closed",
+    "malformed_framing",
+    "oversized_head",
+    "read_timeout",
+]
+
+
 @dataclass(frozen=True, slots=True)
 class ParsedHttpRequest:
     """Minimal bounded HTTP request head parsed for health listeners."""
@@ -461,19 +476,34 @@ class ParsedHttpRequest:
     has_malformed_header: bool = False
 
 
-async def read_http_request(
+async def read_http_request_outcome(
     reader: asyncio.StreamReader,
     *,
     total_timeout: float,
     max_bytes: int,
-) -> ParsedHttpRequest | None:
-    """Read and parse the request line and headers, bounded in *time* and *bytes*.
+) -> tuple[ParsedHttpRequest | None, HttpRejectReason | None]:
+    """Read and parse the request line and headers, returning ``(request, reject_reason)``.
 
     Shared by both :class:`HealthServer` and :class:`WorkgroupHealthServer`.
     Why both bounds (and not a per-line timeout alone): a peer sending one valid
     header line just under a per-line timeout never trips it while holding a
     connection and server task open indefinitely; ``max_bytes`` covers the mirror
     case of many tiny lines sent quickly inside the deadline.
+
+    Why this parser is intentionally owned instead of adopting ``h11``:
+
+    1. Keeps core ``taskq-py`` dependencies minimal (no new base HTTP dependency
+       outside ``[fastapi]``/``[oidc]`` for a single-request, body-free,
+       ``Connection: close`` probe surface).
+    2. Preserves compatibility with minimal raw-socket probes (``GET /live\\r\\n\\r\\n``,
+       HTTP/1.0 and HTTP/1.1 without ``Host``) and exact auth-boundary semantics
+       (flagging malformed headers for ``401`` on authenticated listeners and
+       passing non-ASCII ``Authorization`` values through to
+       :func:`~taskq._token_auth.verify_bearer_authorization`), whereas ``h11``
+       rejects missing version or ``Host`` as generic ``RemoteProtocolError``.
+    3. The owned surface is ~50 lines with bounded total bytes, bounded total
+       deadline, strict CRLF framing, and zero request-body, chunked-transfer,
+       or keep-alive state.
 
     Enforces strict CRLF (``\\r\\n``) framing on both listeners: the request line
     and every header line must end with ``\\r\\n``, and only ``\\r\\n`` or EOF
@@ -482,22 +512,25 @@ async def read_http_request(
     coalescing duplicates (so authenticated listeners can reject duplicate or
     malformed authorization headers) and flags any malformed header line
     (missing colon, obs-fold continuation, or invalid header name such as
-    trailing whitespace before the colon). Returns ``None`` on timeout,
-    disconnect, oversized head, non-CRLF framing, or unparseable request line.
+    trailing whitespace before the colon). Returns ``(None, reject_reason)`` with
+    a low-cardinality reason (``client_closed``, ``malformed_framing``,
+    ``oversized_head``, or ``read_timeout``) when no valid request is parsed.
     """
     auth_values: list[str] = []
     has_malformed_header = False
     try:
         async with asyncio.timeout(total_timeout):
             request_line = await reader.readline()
-            if not request_line or not request_line.endswith(b"\r\n"):
-                return None
+            if not request_line:
+                return None, "client_closed"
             seen = len(request_line)
             if seen > max_bytes:
-                return None
+                return None, "oversized_head"
+            if not request_line.endswith(b"\r\n"):
+                return None, "malformed_framing"
             parts = request_line[:-2].decode("ascii", errors="replace").split()
             if len(parts) < 2:
-                return None
+                return None, "malformed_framing"
             method = parts[0]
             # Probe configs may append a query string; route on the path alone.
             path = parts[1].split("?", 1)[0]
@@ -506,11 +539,11 @@ async def read_http_request(
                 line = await reader.readline()
                 seen += len(line)
                 if seen > max_bytes:
-                    return None
+                    return None, "oversized_head"
                 if line in (b"\r\n", b""):
                     break
                 if not line.endswith(b"\r\n"):
-                    return None
+                    return None, "malformed_framing"
                 raw_header = line[:-2]
                 if raw_header.startswith((b" ", b"\t")):
                     has_malformed_header = True
@@ -524,16 +557,45 @@ async def read_http_request(
                     # verify_bearer_authorization where isascii() rejects them
                     # cleanly with 401 without logging or raising.
                     auth_values.append(raw_value.decode("latin-1"))
-    except (TimeoutError, ValueError, ConnectionError, OSError):
-        # ValueError: StreamReader.readline() raises it when a single line exceeds
+    except TimeoutError:
+        return None, "read_timeout"
+    except ValueError:
+        # StreamReader.readline() raises ValueError when a single line exceeds
         # the stream limit — an oversized header by another name.
-        return None
-    return ParsedHttpRequest(
-        method=method,
-        path=path,
-        authorization_headers=tuple(auth_values),
-        has_malformed_header=has_malformed_header,
+        return None, "oversized_head"
+    except (ConnectionError, OSError):
+        return None, "client_closed"
+    return (
+        ParsedHttpRequest(
+            method=method,
+            path=path,
+            authorization_headers=tuple(auth_values),
+            has_malformed_header=has_malformed_header,
+        ),
+        None,
     )
+
+
+async def read_http_request(
+    reader: asyncio.StreamReader,
+    *,
+    total_timeout: float,
+    max_bytes: int,
+) -> ParsedHttpRequest | None:
+    """Read and parse the request line and headers, bounded in *time* and *bytes*.
+
+    Convenience wrapper around :func:`read_http_request_outcome` that returns the
+    parsed :class:`ParsedHttpRequest` or ``None`` on timeout, disconnect,
+    oversized head, non-CRLF framing, or unparseable request line. See
+    :func:`read_http_request_outcome` for the full framing contract and why
+    ``h11`` was evaluated and declined for this minimal probe surface.
+    """
+    parsed, _reason = await read_http_request_outcome(
+        reader,
+        total_timeout=total_timeout,
+        max_bytes=max_bytes,
+    )
+    return parsed
 
 
 type UnixProbeOutcome = Literal[
@@ -568,6 +630,13 @@ async def probe_unix_health_socket(
     the HTTP status line, header syntax, and full body framing, and closes the
     transport safely even on cancellation. A truncated or malformed ``200``
     response is always classified as ``invalid_response``, never ``ready``.
+
+    Owned directly instead of adopting ``h11`` for the same architectural reasons
+    as :func:`read_http_request_outcome` and :func:`write_http_response`: keeps
+    core ``taskq-py`` free of an extra base HTTP dependency outside
+    ``[fastapi]``/``[oidc]`` for a single close-delimited ``GET`` probe over
+    AF_UNIX with strict CRLF framing, bounded total bytes + deadline, and zero
+    chunked-transfer or keep-alive state.
     """
     writer: asyncio.StreamWriter | None = None
     try:
@@ -806,26 +875,31 @@ async def serve_http_health_connection(
     event_logger: structlog.stdlib.BoundLogger,
     access_event: str,
     error_event: str,
+    reject_event: str,
 ) -> None:
     """Shared HTTP/1.0 health-listener connection framing, error handling, and teardown.
 
     Used by both :class:`HealthServer` and
     :class:`taskq.worker._workgroup_health.WorkgroupHealthServer` so request
-    parsing (strict CRLF framing), bounded low-cardinality access/error logs,
-    redacted exception + traceback reporting, best-effort ``500`` replies, and
-    deterministic writer teardown stay identical across both listeners.
+    parsing (strict CRLF framing), bounded low-cardinality access/reject/error
+    logs, redacted exception + traceback reporting, best-effort ``500`` replies,
+    and deterministic writer teardown stay identical across both listeners.
     """
     t0 = time.perf_counter()
     endpoint_label = "other"
     status_code = 0
     body_wanted = True
     try:
-        parsed = await read_http_request(
+        parsed, reject_reason = await read_http_request_outcome(
             reader,
             total_timeout=request_timeout,
             max_bytes=max_header_bytes,
         )
         if parsed is None:
+            if reject_reason == "client_closed":
+                event_logger.debug(reject_event, reason=reject_reason)
+            elif reject_reason is not None:
+                event_logger.warning(reject_event, reason=reject_reason)
             return
 
         endpoint_label = parsed.path if parsed.path in known_endpoints else "other"
@@ -1082,6 +1156,7 @@ class HealthServer:
             event_logger=logger,
             access_event="health-request",
             error_event="health-request-error",
+            reject_event="health-request-rejected",
         )
 
     async def _handle_live(self, writer: asyncio.StreamWriter, *, include_body: bool = True) -> int:

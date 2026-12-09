@@ -107,8 +107,13 @@ def test_workgroup_start_happy_path(monkeypatch: Any, tmp_path: Path) -> None:
 # ── workgroup validate ─────────────────────────────────────────────────────
 
 
-def test_workgroup_validate_happy_path(tmp_path: Path) -> None:
-    """workgroup validate reports 'config OK' and a summary line per worker."""
+def test_workgroup_validate_happy_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """workgroup validate reports 'config OK', supervisor health topology, and a summary line per worker."""
+    monkeypatch.delenv("TASKQ_HEALTH_PORT", raising=False)
+    monkeypatch.delenv("TASKQ_HEALTH_ENABLED", raising=False)
     config_path = tmp_path / "workgroup.toml"
     config_path.write_text(_MINIMAL_VALID_TOML)
 
@@ -118,6 +123,7 @@ def test_workgroup_validate_happy_path(tmp_path: Path) -> None:
     assert "config OK" in plain
     assert "1 worker(s)" in plain
     assert "actors='myapp.actors:registry'" in plain
+    assert "supervisor health: off (no port configured)" in plain
     assert "api:" in plain
     assert "health=off" in plain
 
@@ -528,6 +534,7 @@ def test_workgroup_validate_accepts_ephemeral_supervisor_health_port_zero(
     assert bind_called is False
     output = plain_cli_output(result.output)
     assert "config OK" in output
+    assert "supervisor health: http://127.0.0.1:0 (ephemeral)" in output
     assert "metrics_port=19464" in output
 
 
@@ -654,11 +661,54 @@ def test_workgroup_start_does_not_mislabel_mid_run_os_error_as_config_read(
     assert "failed to read config" not in plain_cli_output(result.stderr)
 
 
+def test_workgroup_start_propagates_unexpected_mid_run_value_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unexpected ValueError raised during post-startup supervision propagates instead of
+    being masked as a startup config error."""
+    monkeypatch.delenv("TASKQ_HEALTH_PORT", raising=False)
+    monkeypatch.setenv("TASKQ_HEALTH_ENABLED", "false")
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(_MINIMAL_VALID_TOML)
+
+    async def crashing_supervise(*_args: Any, **_kwargs: Any) -> None:
+        raise ValueError("unexpected mid-run supervisor value error")
+
+    monkeypatch.setattr("taskq.worker.workgroup._supervise", crashing_supervise)
+
+    result = runner.invoke(app, ["workgroup", "start", str(config_path)])
+    assert result.exit_code != 0
+    assert isinstance(result.exception, ValueError)
+    assert "unexpected mid-run supervisor value error" in str(result.exception)
+    assert "workgroup failed to start" not in plain_cli_output(result.stderr)
+
+
+def test_workgroup_validate_does_not_mislabel_settings_cascade_os_error_as_toml_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An OSError raised during resolve_workgroup_runtime is not mislabeled as a TOML read error."""
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(_MINIMAL_VALID_TOML)
+
+    def failing_resolve(_cfg: Any) -> Any:
+        raise OSError("dotenv permission denied")
+
+    monkeypatch.setattr("taskq.worker.workgroup.resolve_workgroup_runtime", failing_resolve)
+
+    result = runner.invoke(app, ["workgroup", "validate", str(config_path)])
+    assert result.exit_code != 0
+    assert isinstance(result.exception, OSError)
+    assert "dotenv permission denied" in str(result.exception)
+    assert "failed to read config" not in plain_cli_output(result.stderr)
+
+
 def test_workgroup_validate_skips_token_policy_when_health_disabled(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """TASKQ_HEALTH_ENABLED=false skips token-policy enforcement even in non-dev with health_port set."""
+    """TASKQ_HEALTH_ENABLED=false skips token-policy enforcement and reports the suppressed port."""
     monkeypatch.delenv("TASKQ_HEALTH_TOKEN", raising=False)
     monkeypatch.delenv("TASKQ_ENVIRONMENT", raising=False)
     monkeypatch.setenv("TASKQ_HEALTH_REQUIRE_TOKEN", "true")
@@ -669,7 +719,12 @@ def test_workgroup_validate_skips_token_policy_when_health_disabled(
 
     result = runner.invoke(app, ["workgroup", "validate", str(config_path)])
     assert result.exit_code == 0, f"stderr: {result.stderr}"
-    assert "config OK" in plain_cli_output(result.output)
+    output = plain_cli_output(result.output)
+    assert "config OK" in output
+    assert (
+        "supervisor health: disabled (TASKQ_HEALTH_ENABLED=false; configured port 18600 ignored)"
+        in output
+    )
 
 
 def test_workgroup_validate_catches_dotenv_model_error_cleanly(
@@ -692,7 +747,8 @@ def test_workgroup_validate_catches_dotenv_model_error_cleanly(
 def test_defaults_table_excludes_metrics_port_and_warns(
     tmp_path: Path,
 ) -> None:
-    """[defaults].metrics_port is never inheritable and triggers an unknown-key warning."""
+    """Known worker-only keys under [defaults] emit a dedicated non-inheritable warning
+    (never 'check for typos'), while misspelled keys still emit the typo warning."""
     config_path = tmp_path / "workgroup.toml"
     config_path.write_text(
         'actors = "myapp.actors:registry"\n'
@@ -706,9 +762,28 @@ def test_defaults_table_excludes_metrics_port_and_warns(
     result = runner.invoke(app, ["workgroup", "validate", str(config_path)])
     assert result.exit_code == 0, f"stderr: {result.stderr}"
     stderr = plain_cli_output(result.stderr)
+    assert "non-inheritable" in stderr
     assert "metrics_port" in stderr
     assert "defaults" in stderr
+    assert "[[workers]]" in stderr
+    assert "check for typos" not in stderr
     assert "metrics_port=9464" not in plain_cli_output(result.output)
+
+    typo_path = tmp_path / "workgroup-typo.toml"
+    typo_path.write_text(
+        'actors = "myapp.actors:registry"\n'
+        "[defaults]\n"
+        "metrcs_port = 9464\n"
+        "[[workers]]\n"
+        'name = "api"\n'
+        'queues = ["default"]\n'
+    )
+    typo_result = runner.invoke(app, ["workgroup", "validate", str(typo_path)])
+    assert typo_result.exit_code == 0, f"stderr: {typo_result.stderr}"
+    typo_stderr = plain_cli_output(typo_result.stderr)
+    assert "metrcs_port" in typo_stderr
+    assert "check for typos" in typo_stderr
+    assert "non-inheritable" not in typo_stderr
 
 
 @pytest.mark.parametrize(

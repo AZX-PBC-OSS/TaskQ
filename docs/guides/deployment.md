@@ -811,7 +811,7 @@ probe derives its per-child timeout as
 `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT + 3 * TASKQ_HEALTH_PG_PING_TIMEOUT + 1.0s + 0.5s`
 (dispatcher acquire/query, slot-pool ping, event-loop liveness check, readiness-check budget, and
 transport margin; `7.1s` at defaults) and sizes the overall deadline across waves of 16 children
-(`min(waves * per_child + 1.0s, max(60.0s, per_child + 1.0s))`). Because multiple registered checks
+(`waves * per_child + 1.0s`). Because multiple registered checks
 run sequentially with `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT` applied per check, keep their combined
 duration within `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT` (or raise that setting) under a workgroup.
 
