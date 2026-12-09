@@ -990,6 +990,13 @@ def _compose_expiry_sql(schema: str, floor: datetime | None) -> str:
     and decompresses, every policy-owned chunk still on disk, colliding
     with the retention worker's chunk drops. Both arms carry the same
     predicate, so the deleted set is unchanged.
+
+    Chunk exclusion for the parameterized ``$2`` floor only holds under a
+    custom plan: after five prepared executions under ``plan_cache_mode =
+    auto``, PostgreSQL can choose a generic plan that re-expands the DELETE
+    across all chunks. Callers running the floor-composed statement must
+    therefore pin ``SET LOCAL plan_cache_mode = 'force_custom_plan'`` for
+    the batch (``force_custom_plan=True`` on :func:`_run_prune_batch`).
     """
     sql = _EXPIRY_CTE_SQL.format(schema=schema)
     if floor is None:
@@ -1024,6 +1031,7 @@ async def _run_prune_batch(
     statement_timeout_ms: int,
     sweep_name: str,
     sizer: SweepBatchSizer | None,
+    force_custom_plan: bool = False,
 ) -> Sequence[asyncpg.Record]:
     """Run one prune-family batch statement under the shared batch machinery.
 
@@ -1059,6 +1067,7 @@ async def _run_prune_batch(
         statement_count=1,
         sweep_name=sweep_name,
         sizer=sizer,
+        force_custom_plan=force_custom_plan,
     )
 
 
@@ -1467,6 +1476,7 @@ async def archive_expiry_sweep(
             statement_timeout_ms=statement_timeout_ms,
             sweep_name="archive_expiry",
             sizer=sizer,
+            force_custom_plan=floor is not None,
         )
         if not rows:
             break

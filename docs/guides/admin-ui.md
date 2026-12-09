@@ -197,7 +197,9 @@ admin.example.com {
 
 ### Framing headers and Content-Security-Policy
 
-Every admin response carries two framing-refusal headers:
+Every admin HTML/UI route response carries two framing-refusal headers (JSON and
+SSE progress endpoints on the separate readiness sub-router omit framing
+directives, which are inert on non-document responses):
 `Content-Security-Policy: frame-ancestors '<value>'` and the legacy
 `X-Frame-Options` (`DENY` or `SAMEORIGIN`). Who may frame admin pages is
 configured with `TASKQ_ADMIN_UI_FRAME_ANCESTORS`: `none` (the default,
@@ -1010,6 +1012,8 @@ and streams over Redis pub/sub, capped independently by
 | Real-time push | SSE (`EventSource`) | State-change events pushed from server |
 | Icons | Lucide | Feather-compatible SVG icons |
 | Styling | Tailwind CSS (utility classes inlined) | Dark-mode-aware responsive layout |
+
+Tailwind CSS builds with explicit source scoping in `src/taskq/web/static/tailwind.css` (`source(none)` plus `@source` entries); any new Admin JS or Python file that emits Tailwind utility classes must be added as an `@source` entry there before rebuilding `admin.css`.
 
 ### Alpine.js components
 

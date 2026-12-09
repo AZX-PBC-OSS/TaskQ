@@ -531,11 +531,13 @@ for tests and simulators.
 reuses the handler-derived identity (`fn`, `payload_type`, `result_adapter`, `is_sync`, `wants_ctx`,
 `dependencies`) and `isolate` without re-running signature introspection, so a deployment- or
 test-specific variant costs one object construction rather than a re-decoration. The clone is not
-registered anywhere; pass it to `JobsClient.enqueue` directly. Put the clone in the worker's
-`actor_registry` when changing dispatch-side options such as `max_concurrent`, `rate_limits`,
-`reservations` or lifecycle hooks; enqueue-only use cannot change how the worker executes its
-registered actor. A clone that overrides `name` is a distinct actor identity: register it under that
-name, otherwise its jobs enqueue but no worker dispatches them.
+registered anywhere; pass it to `JobsClient.enqueue` directly. When changing dispatch-side options
+such as `max_concurrent`, `rate_limits`, `reservations` or lifecycle hooks, replace the parent
+entry in the worker's `actor_registry` with the same-name clone (registry keys must equal each
+`ActorRef`'s `name`, so a same-name clone cannot accompany the parent under a second key);
+enqueue-only use cannot change how the worker executes its registered actor. A clone that overrides
+`name` is a distinct actor identity: register it under its new name (alongside or instead of the
+parent), otherwise its jobs enqueue but no worker dispatches them.
 
 ```python
 from pydantic import BaseModel
@@ -556,7 +558,7 @@ async def build_report(payload: ReportPayload) -> ReportResult:
     return ReportResult(url=f"https://reports.example.com/{payload.account_id}")
 
 
-# A code-owned dispatch variant: register this in the worker's actor_registry.
+# A code-owned dispatch variant: replace build_report with this in the worker's actor_registry.
 draining = build_report.with_options(max_concurrent=0, capacity_owner="code")
 
 # A test variant with its own queue and a cheaper retry curve.
@@ -588,9 +590,10 @@ own those too.
 
 An isolated actor (`isolate=True`) is resolved in the child process by the handler's module and
 qualname and verified against `actor_declaration_fingerprint` at boot, so `with_options` refuses to
-change the fingerprinted fields `name`, `retry_classifier` or `non_retryable_exceptions` (even
-indirectly via `name=None`) and raises `ValueError`. Every parent-owned option (`queue`, `retry`,
-`priority`, `max_concurrent`, hooks, and so on) stays overridable.
+change the fingerprinted fields `name`, `retry_classifier` or `non_retryable_exceptions` (including
+via `name=None` when that re-derives a different `fn.__qualname__`) and raises `ValueError`. Every
+parent-owned option (`queue`, `retry`, `priority`, `max_concurrent`, hooks, and so on) stays
+overridable.
 
 The effective configuration goes through the same validation and retry warnings as `@actor(...)`.
 

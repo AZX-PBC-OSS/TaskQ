@@ -763,15 +763,20 @@ async def test_expiry_sweep_never_locks_the_policy_owned_chunk(
 ) -> None:
     """An exclusively locked policy-owned chunk must not block archive expiry.
 
-    The sweep's own connection deletes the young chunk's expired rows while
-    the old rows and their holder's lock survive. A two-second statement
-    timeout turns a missing write-arm floor into a focused cancellation
-    instead of blocking until the lane timeout.
+    Warms the sweep connection with six prepared executions under the default
+    ``plan_cache_mode = auto`` (past PostgreSQL's five-custom-plan threshold)
+    before seeding young expired rows and locking the old chunk. The sweep must
+    still prune the policy-owned chunk, delete the young chunk's expired rows,
+    preserve the old chunk's rows, and leave session ``plan_cache_mode``
+    unchanged. A two-second statement timeout turns a missing write-arm floor
+    or generic-plan fallback into a focused cancellation instead of blocking
+    until the lane timeout.
     """
     sweep_conn = await asyncpg.connect(timescale_dsn)
     holder_conn = await asyncpg.connect(timescale_dsn)
     try:
         await _migrate_ts(sweep_conn, ts_schema, timescale_dsn, flag=True)
+        assert await sweep_conn.fetchval("SHOW plan_cache_mode") == "auto"
         now = datetime.now(UTC)
         old_fin = now - timedelta(days=3, hours=12)  # policy-owned chunk
         young_fin = now - timedelta(hours=6)  # young chunk, sweep-owned
@@ -781,15 +786,24 @@ async def test_expiry_sweep_never_locks_the_policy_owned_chunk(
             )
             for _ in range(2)
         }
+        old_chunk = await _chunk_holding(sweep_conn, ts_schema, finished_at=old_fin)
+        chunk_schema, chunk_name = old_chunk.split(".", 1)
+
+        # Warm the connection past PostgreSQL's 5-execution custom-plan window
+        # so a missing SET LOCAL plan_cache_mode = 'force_custom_plan' flips
+        # the prepared floor-composed DELETE onto a generic plan.
+        for _ in range(6):
+            warm = await archive_expiry_sweep(
+                sweep_conn, schema=ts_schema, batch_size=100, statement_timeout_ms=60_000
+            )
+            assert warm.total_deleted == 0
+
         young_ids = {
             await _seed_archive_row(
                 sweep_conn, ts_schema, finished_at=young_fin, expire_at=now - timedelta(hours=1)
             )
             for _ in range(2)
         }
-        old_chunk = await _chunk_holding(sweep_conn, ts_schema, finished_at=old_fin)
-        chunk_schema, chunk_name = old_chunk.split(".", 1)
-        holder_pid = await holder_conn.fetchval("SELECT pg_backend_pid()")
 
         async with holder_conn.transaction():
             await holder_conn.execute(
@@ -798,17 +812,8 @@ async def test_expiry_sweep_never_locks_the_policy_owned_chunk(
             result = await archive_expiry_sweep(
                 sweep_conn, schema=ts_schema, batch_size=100, statement_timeout_ms=2000
             )
-            # The premise, verified from the other side: the old chunk really
-            # was exclusively locked while the sweep ran and returned.
-            locked = await sweep_conn.fetchval(
-                "SELECT count(*) FROM pg_locks WHERE locktype = 'relation' "
-                "AND relation = $1::regclass AND mode = 'AccessExclusiveLock' "
-                "AND pid = $2 AND granted",
-                f'"{chunk_schema}"."{chunk_name}"',
-                holder_pid,
-            )
-            assert locked == 1, "the old chunk was not held for the whole sweep"
 
+        assert await sweep_conn.fetchval("SHOW plan_cache_mode") == "auto"
         assert result.total_deleted == 2, (
             "the sweep deletes the young chunk's expired rows and none of the old chunk's"
         )

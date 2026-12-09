@@ -54,7 +54,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from typing import Any
 
 import structlog
@@ -78,6 +78,7 @@ __all__ = [
     "LoopLiveness",
     "ShutdownWatchdog",
     "await_tracked_actor_reap",
+    "build_actor_code_names",
     "dump_task_stacks",
     "kill_all_isolated_pgids",
     "live_tracked_actor_handles",
@@ -238,31 +239,84 @@ def _innermost_non_taskq_frame(sample: _StackSample) -> str | None:
     return None
 
 
+def build_actor_code_names(
+    actor_registry: Mapping[str, Any] | None,
+) -> dict[int, tuple[str, ...]]:
+    """Map each registered actor handler code object id to its unique actor names.
+
+    A parent actor and a renamed ``ActorRef.with_options(name=...)`` clone share
+    one underlying ``fn.__code__`` object. Keeping every registered name per
+    code object lets :func:`attribute_stall` disambiguate using active jobs
+    rather than letting the last registered actor overwrite its sibling.
+    """
+    if not actor_registry:
+        return {}
+    grouped: dict[int, list[str]] = {}
+    for ref in actor_registry.values():
+        code_id = id(ref.fn.__code__)
+        names = grouped.setdefault(code_id, [])
+        if ref.name not in names:
+            names.append(ref.name)
+    return {code_id: tuple(names) for code_id, names in grouped.items()}
+
+
+def _normalize_actor_code_names(
+    actor_code_names: Mapping[int, str | tuple[str, ...]] | None,
+) -> dict[int, tuple[str, ...]]:
+    if not actor_code_names:
+        return {}
+    normalized: dict[int, tuple[str, ...]] = {}
+    for code_id, entry in actor_code_names.items():
+        if isinstance(entry, str):
+            normalized[code_id] = (entry,)
+        else:
+            normalized[code_id] = tuple(dict.fromkeys(entry))
+    return normalized
+
+
 def attribute_stall(
     samples: list[_StackSample],
-    actor_code_names: dict[int, str],
+    actor_code_names: Mapping[int, str | tuple[str, ...]],
+    *,
+    active_actors: Collection[str] | None = None,
 ) -> tuple[str | None, str | None, list[str]]:
     """Name the actor and the frame behind a stall from its sampled stacks.
 
     Walks the newest sample outward to the actor boundary: the first frame
-    whose code object is a registered actor function names the actor. The
-    innermost non-taskq frame of that same sample is the cited
-    ``file:line:function``. When no sample names an actor the newest
-    sample's deepest non-taskq frame is still cited and the actor is
-    ``None`` (the block sits under taskq's own code or a non-actor
-    coroutine). Returns ``(actor, frame, stack)`` with the stack the
-    newest sample's frames, innermost first.
+    whose code object is a registered actor function names the actor. When
+    multiple registered actors share one code object (for instance, a parent
+    and a renamed ``ActorRef.with_options`` clone), *active_actors*
+    disambiguates to the sole currently running candidate; if zero or multiple
+    candidates are active (or no active-job snapshot is available), the actor
+    is reported as ``None`` rather than blaming an idle sibling. The innermost
+    non-taskq frame of that same sample is the cited ``file:line:function``.
+    When no sample names an actor the newest sample's deepest non-taskq frame
+    is still cited and the actor is ``None`` (the block sits under taskq's own
+    code or a non-actor coroutine). Returns ``(actor, frame, stack)`` with the
+    stack the newest sample's frames, innermost first.
     """
     if not samples:
         return None, None, []
     stack = [f"{fn}:{lineno}:{funcname}" for fn, lineno, funcname, _ in samples[-1]]
     for sample in reversed(samples):
+        matched = False
         actor: str | None = None
         for _filename, _lineno, _funcname, code_id in sample:
-            if code_id in actor_code_names:
-                actor = actor_code_names[code_id]
-                break
-        if actor is not None:
+            entry = actor_code_names.get(code_id)
+            if entry is None:
+                continue
+            candidates = (entry,) if isinstance(entry, str) else entry
+            if not candidates:
+                continue
+            matched = True
+            if len(candidates) == 1:
+                actor = candidates[0]
+            elif active_actors is not None:
+                running_matches = [name for name in candidates if name in active_actors]
+                if len(running_matches) == 1:
+                    actor = running_matches[0]
+            break
+        if matched:
             return actor, _innermost_non_taskq_frame(sample), stack
     return None, _innermost_non_taskq_frame(samples[-1]), stack
 
@@ -954,7 +1008,7 @@ class LoopLagWatchdog:
         poll_interval: float = 0.5,
         enabled: bool = True,
         clock: Callable[[], float] = time.monotonic,
-        actor_code_names: dict[int, str] | None = None,
+        actor_code_names: Mapping[int, str | tuple[str, ...]] | None = None,
         stall_tally: StallAttributionTally | None = None,
         idle_window: LoopIdleWindow | None = None,
         list_running_jobs: Callable[[], list[tuple[str, str]]] | None = None,
@@ -967,7 +1021,9 @@ class LoopLagWatchdog:
         self._poll_interval = poll_interval
         self._enabled = enabled
         self._clock = clock
-        self._actor_code_names: dict[int, str] = dict(actor_code_names or {})
+        self._actor_code_names: dict[int, tuple[str, ...]] = _normalize_actor_code_names(
+            actor_code_names
+        )
         self._stall_tally = stall_tally
         self._idle_window = idle_window
         self._list_running_jobs = list_running_jobs
@@ -1102,23 +1158,32 @@ class LoopLagWatchdog:
         sample, run_once_timeout = _sample_park_frames(frame)
         return _classify_loop_parked(sample, run_once_timeout=run_once_timeout)
 
-    def _unique_job_id(self, actor: str | None) -> str | None:
-        """The running job id when exactly one matches the attributed actor.
+    def _snapshot_running_jobs(self) -> list[tuple[str, str]] | None:
+        """Read ``(actor, job_id)`` pairs from the loop-owned active registry.
 
-        The registry is quiescent while the loop is blocked (the loop
-        thread is its only mutator), but a resize racing the read raises
-        RuntimeError, and that must never kill the watchdog thread: a
-        stalled attribution with no job id is still useful, so the guard
-        degrades to None.
+        The registry is quiescent while the loop is blocked (the loop thread is
+        its only mutator), but a resize racing the read raises RuntimeError,
+        and that must never kill the watchdog thread: degrade to ``None``.
         """
-        if actor is None or self._list_running_jobs is None:
+        if self._list_running_jobs is None:
             return None
         try:
-            matches = [
-                job_id for job_actor, job_id in self._list_running_jobs() if job_actor == actor
-            ]
+            return list(self._list_running_jobs())
         except RuntimeError:
             return None
+
+    def _unique_job_id(
+        self,
+        actor: str | None,
+        running_jobs: Sequence[tuple[str, str]] | None = None,
+    ) -> str | None:
+        """The running job id when exactly one matches the attributed actor."""
+        if actor is None:
+            return None
+        jobs = self._snapshot_running_jobs() if running_jobs is None else running_jobs
+        if jobs is None:
+            return None
+        matches = [job_id for job_actor, job_id in jobs if job_actor == actor]
         if len(matches) == 1:
             return matches[0]
         return None
@@ -1136,14 +1201,20 @@ class LoopLagWatchdog:
         with self._stall_lock:
             samples = list(self._stall_samples)
         kind = self._stall_kind()
-        actor, frame, stack = attribute_stall(samples, self._actor_code_names)
+        running_jobs = self._snapshot_running_jobs()
+        active_actors = (
+            {job_actor for job_actor, _job_id in running_jobs} if running_jobs is not None else None
+        )
+        actor, frame, stack = attribute_stall(
+            samples, self._actor_code_names, active_actors=active_actors
+        )
         record_loop_stall_attribution(actor, kind=kind)
         if self._stall_tally is not None:
             self._stall_tally.record(actor, kind=kind)
         _log.warning(
             "event-loop-stall-attributed",
             actor=actor,
-            job_id=self._unique_job_id(actor),
+            job_id=self._unique_job_id(actor, running_jobs),
             frame=frame,
             kind=kind,
             lag_seconds=round(lag, 3),

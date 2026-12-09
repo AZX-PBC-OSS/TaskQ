@@ -267,55 +267,59 @@ async def test_flow_progress_stream_degrades_to_polling_loudly(
 async def test_flow_progress_stream_does_not_offload_its_state_lookups(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The route resolves its stream pool, schema, and settings on the event
-    loop rather than dispatching those O(1) lookups through sync dependencies.
-    """
-    import functools
-    import threading
+    """Entering ``flow_progress_stream`` adds no threadpool dependency offloads
+    beyond what the shared admin router itself runs.
 
-    import taskq.web.admin.jobs as jobs_mod
+    Observed at the ``anyio.to_thread.run_sync`` boundary against a minimal
+    async route on the same router so both direct lookups and async ``Depends``
+    aliases pass while any synchronous ``Depends`` on the flow route fails.
+    """
+    import anyio.to_thread
+    import httpx
+    from fastapi import FastAPI
+
     from taskq._ids import new_uuid
-    from tests.web_admin._fixtures import admin_app
+    from taskq.web.admin import create_router, setup_admin_state
 
     served = _flow_progress_frames_double(monkeypatch)
-    state_lookup_names = {"get_stream_pool", "get_schema", "get_settings"}
-    resolved_on_event_loop: set[str] = set()
-    offloaded_state_lookups: set[str] = set()
-    event_loop_thread = threading.get_ident()
-
-    def _record_event_loop_resolution(
-        name: str, lookup: Callable[[Any], Any]
-    ) -> Callable[[Any], Any]:
-        @functools.wraps(lookup)
-        def _resolve(request: Any) -> Any:
-            if threading.get_ident() == event_loop_thread:
-                resolved_on_event_loop.add(name)
-            else:
-                offloaded_state_lookups.add(name)
-            return lookup(request)
-
-        return _resolve
-
-    for name in state_lookup_names:
-        monkeypatch.setattr(
-            jobs_mod,
-            name,
-            _record_event_loop_resolution(name, getattr(jobs_mod, name)),
-        )
     monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "10")
     monkeypatch.setattr(_sse_limit_mod, "_SEMAPHORES", {})
-    app = admin_app(_SizedPool(max_size=4, size=4, idle=0), schema="taskq")
+
+    bundle = create_router(_SizedPool(max_size=4, size=4, idle=0), schema="taskq")
+
+    @bundle.router.get("/_baseline-async-route")
+    async def _baseline_async_route() -> dict[str, bool]:  # pyright: ignore[reportUnusedFunction, reportUntypedFunctionDecorator]  # Why: registered via FastAPI route decorator on the test bundle.
+        return {"ok": True}
+
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router, prefix=bundle.base_path)
+
+    offloaded: list[object] = []
+    real_run_sync = anyio.to_thread.run_sync
+
+    async def _recording_run_sync(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        offloaded.append(func)
+        return await real_run_sync(func, *args, **kwargs)
+
+    monkeypatch.setattr(anyio.to_thread, "run_sync", _recording_run_sync)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        baseline_resp = await client.get("/_baseline-async-route")
+    assert baseline_resp.status_code == 200
+    baseline_offloads = list(offloaded)
+    offloaded.clear()
 
     status = await _open_stream_status(app, f"/api/flow/{new_uuid()}/progress/stream")
 
     assert status == 200
     assert served() == 1
-    assert offloaded_state_lookups == set(), (
-        "the flow route offloaded one of its own state lookups to FastAPI's sync-dependency pool"
-    )
-    assert resolved_on_event_loop == state_lookup_names, (
-        "a flow route state lookup never resolved on the event loop: "
-        f"missing {sorted(state_lookup_names - resolved_on_event_loop)}"
+    assert len(offloaded) <= len(baseline_offloads), (
+        "flow_progress_stream offloaded route-level dependency lookups to the threadpool: "
+        f"stream={offloaded!r} vs router_baseline={baseline_offloads!r}"
     )
 
 

@@ -21,7 +21,8 @@ from typing import assert_type
 from pydantic import BaseModel
 
 from taskq import JobHandle, JobsClient, actor
-from taskq.actor import ActorRef
+from taskq.actor import KEEP, ActorRef, KeepOption
+from taskq.actor_config import UNSET, Unset
 from taskq.retry import RetryPolicy
 
 
@@ -97,6 +98,19 @@ def clone_accepts_typed_options_and_clearing_values() -> ActorRef[Payload, Resul
     )
 
 
+def forward_with_keep_sentinel(
+    ref: ActorRef[Payload, Result],
+    *,
+    queue: str | KeepOption = KEEP,
+    max_pending: int | Unset | KeepOption | None = KEEP,
+) -> ActorRef[Payload, Result]:
+    """Green face: public ``KEEP`` / ``KeepOption`` allow typed forwarding wrappers."""
+    clone = ref.with_options(queue=queue, max_pending=max_pending)
+    assert_type(clone, ActorRef[Payload, Result])
+    _ = ref.with_options(max_pending=UNSET)
+    return clone
+
+
 async def clone_enqueues_a_handle_of_the_result_model(client: JobsClient) -> Result:
     """Green face: ``enqueue(clone, payload)`` returns ``JobHandle[Result]``."""
     clone: ActorRef[Payload, Result] = produce.with_options(queue="other")
@@ -119,7 +133,7 @@ def clone_rejects_a_wrongly_typed_option() -> None:
     """Red face: an option's declared type is a real door."""
     produce.with_options(
         max_concurrent="many"
-    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): max_concurrent is int | None | _KeepType, not str
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): max_concurrent is int | KeepOption | None, not str
 
 
 def clone_rejects_wrong_payload_specialization() -> None:

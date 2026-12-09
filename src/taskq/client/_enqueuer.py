@@ -1050,27 +1050,10 @@ class SubJobEnqueuer:
         stamps the resolved caps onto the already-built member and finalizer
         args.
         """
-        effective_mp: dict[str, int | None] = {}
-        # Memoized by actor name (verdict per new name only): the
-        # name -> queue function assumption — enforced at the registry
-        # boundary (worker/_bootstrap refuses keys that disagree with
-        # ref.name; sync_actor_config CardinalityViolations on
-        # duplicates) — so per-name memoization cannot hide a second
-        # queue behind one actor.
-        for item in items:
-            ref = item.actor_ref
-            if ref.name not in effective_mp:
-                effective_mp[ref.name] = await self._capacity_cache.effective_max_pending(
-                    ref.name, ref.max_pending
-                )
-                self._capacity_cache.maybe_warn_unserved_queue(ref.queue, actor=ref.name)
+        cap_refs = [item.actor_ref for item in items]
         if finalizer is not None:
-            fin_ref = finalizer.actor_ref
-            if fin_ref.name not in effective_mp:
-                effective_mp[fin_ref.name] = await self._capacity_cache.effective_max_pending(
-                    fin_ref.name, fin_ref.max_pending
-                )
-                self._capacity_cache.maybe_warn_unserved_queue(fin_ref.queue, actor=fin_ref.name)
+            cap_refs.append(finalizer.actor_ref)
+        effective_mp = await self._capacity_cache.resolve_batch_max_pending(cap_refs)
         resolved_args = apply_max_pending_overrides(args_list, effective_mp)
         resolved_finalizer = (
             apply_max_pending_overrides([finalizer_args], effective_mp)[0]

@@ -40,11 +40,17 @@ from taskq.actor import actor
 from taskq.backend._protocol import EnqueueArgs, JobFilter, JobRow, JobSortField, ScheduleRecord
 from taskq.batch import EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
-from taskq.client import CancelResult, JobHandle, JobsClient
+from taskq.client import CancelResult, JobHandle, JobsClient, SubJobEnqueuer
 from taskq.client._args import build_enqueue_args
 from taskq.constants import MAX_IDEMPOTENCY_KEY_BYTES
 from taskq.cron import ScheduleHandle
-from taskq.exceptions import PayloadValidationError, SingletonCollisionError
+from taskq.exceptions import (
+    BatchMaxPendingExceededError,
+    MaxPendingExceededError,
+    PartialBatchError,
+    PayloadValidationError,
+    SingletonCollisionError,
+)
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.jobs import make_enqueue_args, make_job_row
@@ -2296,3 +2302,194 @@ class TestStreamingPayloadValidation:
         assert len(calls) == 4, (
             f"expected one validation per item plus one for finalizer (4), got {len(calls)}"
         )
+
+
+@actor(name="same_name_batch_cap", max_pending=10)
+async def _same_name_batch_cap_actor(payload: _StreamingValPayload) -> None:
+    pass
+
+
+class TestSameNameBatchCapResolution:
+    """Same-name ``ActorRef.with_options`` variants sharing one batch must
+    enforce the strictest effective ``max_pending`` deterministically
+    regardless of item order, while preserving stored operator override
+    precedence across every batch enqueue arm."""
+
+    @pytest.mark.parametrize(
+        ("first_cap", "second_cap"),
+        [
+            (100, 1),
+            (1, 100),
+            (None, 1),
+            (1, None),
+        ],
+        ids=["loose-first", "tight-first", "uncapped-first", "capped-first"],
+    )
+    async def test_enqueue_batch_enforces_strictest_cap_regardless_of_order(
+        self,
+        first_cap: int | None,
+        second_cap: int | None,
+    ) -> None:
+        backend, client = _make_client()
+        first_ref = _same_name_batch_cap_actor.with_options(max_pending=first_cap)
+        second_ref = _same_name_batch_cap_actor.with_options(max_pending=second_cap)
+        items = [
+            EnqueueItem(actor_ref=first_ref, payload=_StreamingValPayload(value=0)),
+            EnqueueItem(actor_ref=second_ref, payload=_StreamingValPayload(value=1)),
+            EnqueueItem(actor_ref=second_ref, payload=_StreamingValPayload(value=2)),
+        ]
+
+        with pytest.raises(BatchMaxPendingExceededError) as exc_info:
+            await client.enqueue_batch(items)
+
+        assert exc_info.value.refused_indices == {_same_name_batch_cap_actor.name: [0, 1, 2]}
+        assert exc_info.value.refusals[0].max_pending == 1
+        page = await client.list(JobFilter(actor=_same_name_batch_cap_actor.name))
+        assert page.jobs == []
+        assert len(backend._jobs) == 0  # type: ignore[reportPrivateUsage]  # Why: test-only check that refused batch wrote nothing
+
+    @pytest.mark.parametrize(
+        ("first_cap", "second_cap"),
+        [(100, 1), (1, 100)],
+        ids=["loose-first", "tight-first"],
+    )
+    async def test_enqueue_batch_fast_enforces_strictest_cap_regardless_of_order(
+        self,
+        first_cap: int,
+        second_cap: int,
+    ) -> None:
+        _backend, client = _make_client()
+        first_ref = _same_name_batch_cap_actor.with_options(max_pending=first_cap)
+        second_ref = _same_name_batch_cap_actor.with_options(max_pending=second_cap)
+        items = [
+            EnqueueItem(actor_ref=first_ref, payload=_StreamingValPayload(value=0)),
+            EnqueueItem(actor_ref=second_ref, payload=_StreamingValPayload(value=1)),
+        ]
+
+        with pytest.raises(BatchMaxPendingExceededError) as exc_info:
+            await client.enqueue_batch_fast(items)
+
+        assert exc_info.value.refusals[0].max_pending == 1
+        page = await client.list(JobFilter(actor=_same_name_batch_cap_actor.name))
+        assert page.jobs == []
+
+    @pytest.mark.parametrize(
+        ("first_cap", "second_cap"),
+        [(100, 1), (1, 100), (None, 1), (1, None)],
+        ids=["loose-first", "tight-first", "uncapped-first", "capped-first"],
+    )
+    async def test_enqueue_batch_streaming_plain_enforces_strictest_cap_regardless_of_order(
+        self,
+        first_cap: int | None,
+        second_cap: int | None,
+    ) -> None:
+        _backend, client = _make_client()
+        first_ref = _same_name_batch_cap_actor.with_options(max_pending=first_cap)
+        second_ref = _same_name_batch_cap_actor.with_options(max_pending=second_cap)
+        items = [
+            EnqueueItem(actor_ref=first_ref, payload=_StreamingValPayload(value=0)),
+            EnqueueItem(actor_ref=second_ref, payload=_StreamingValPayload(value=1)),
+        ]
+
+        with pytest.raises(BatchMaxPendingExceededError) as exc_info:
+            await client.enqueue_batch_streaming(iter(items), chunk_size=10)
+
+        assert exc_info.value.refusals[0].max_pending == 1
+        page = await client.list(JobFilter(actor=_same_name_batch_cap_actor.name))
+        assert page.jobs == []
+
+    @pytest.mark.parametrize(
+        ("first_cap", "second_cap"),
+        [(100, 1), (1, 100), (None, 1), (1, None)],
+        ids=["loose-first", "tight-first", "uncapped-first", "capped-first"],
+    )
+    async def test_enqueue_batch_streaming_atomic_enforces_strictest_cap_regardless_of_order(
+        self,
+        first_cap: int | None,
+        second_cap: int | None,
+    ) -> None:
+        _backend, client = _make_client()
+        first_ref = _same_name_batch_cap_actor.with_options(max_pending=first_cap)
+        second_ref = _same_name_batch_cap_actor.with_options(max_pending=second_cap)
+        items = [
+            EnqueueItem(actor_ref=first_ref, payload=_StreamingValPayload(value=0)),
+            EnqueueItem(actor_ref=second_ref, payload=_StreamingValPayload(value=1)),
+        ]
+
+        with pytest.raises(MaxPendingExceededError) as exc_info:
+            await client.enqueue_batch_streaming(
+                iter(items),
+                chunk_size=10,
+                failure_policy=AbortBatchAfter(2),
+            )
+
+        assert exc_info.value.max_pending == 1
+        page = await client.list(JobFilter(actor=_same_name_batch_cap_actor.name))
+        assert page.jobs == []
+
+    @pytest.mark.parametrize(
+        ("first_cap", "second_cap"),
+        [(100, 1), (1, 100)],
+        ids=["loose-first", "tight-first"],
+    )
+    async def test_sub_job_enqueuer_batch_enforces_strictest_cap_regardless_of_order(
+        self,
+        first_cap: int,
+        second_cap: int,
+    ) -> None:
+        backend, client = _make_client()
+        enqueuer = SubJobEnqueuer(
+            loop_scope_resolved=None,
+            worker_pool=cast(
+                "Any", object()
+            ),  # Why: autonomous in-memory path never touches worker_pool.
+            backend=backend,
+        )
+        first_ref = _same_name_batch_cap_actor.with_options(max_pending=first_cap)
+        second_ref = _same_name_batch_cap_actor.with_options(max_pending=second_cap)
+        items = [
+            EnqueueItem(actor_ref=first_ref, payload=_StreamingValPayload(value=0)),
+            EnqueueItem(actor_ref=second_ref, payload=_StreamingValPayload(value=1)),
+        ]
+
+        with pytest.raises(PartialBatchError) as exc_info:
+            await enqueuer.enqueue_batch(items)
+
+        cap_errors = [
+            exc
+            for _, exc in exc_info.value.failed_items
+            if isinstance(exc, MaxPendingExceededError)
+        ]
+        assert len(cap_errors) == 1
+        assert cap_errors[0].max_pending == 1
+        page = await client.list(JobFilter(actor=_same_name_batch_cap_actor.name))
+        assert len(page.jobs) == 1
+
+    @pytest.mark.parametrize(
+        ("first_cap", "second_cap"),
+        [(100, 1), (1, 100)],
+        ids=["loose-first", "tight-first"],
+    )
+    async def test_stored_operator_override_precedence_survives_mixed_same_name_variants(
+        self,
+        first_cap: int,
+        second_cap: int,
+    ) -> None:
+        """An operator-stored ``max_pending`` override governs all same-name
+        variants in the batch, both when raising above a tight literal and when
+        tightening below a loose literal."""
+        backend, client = _make_client()
+        backend.register_actor_config(actor=_same_name_batch_cap_actor.name, max_pending=3)
+        first_ref = _same_name_batch_cap_actor.with_options(max_pending=first_cap)
+        second_ref = _same_name_batch_cap_actor.with_options(max_pending=second_cap)
+        items = [
+            EnqueueItem(actor_ref=first_ref, payload=_StreamingValPayload(value=0)),
+            EnqueueItem(actor_ref=second_ref, payload=_StreamingValPayload(value=1)),
+            EnqueueItem(actor_ref=second_ref, payload=_StreamingValPayload(value=2)),
+        ]
+
+        handle = await client.enqueue_batch(items)
+
+        assert handle.size == 3
+        page = await client.list(JobFilter(actor=_same_name_batch_cap_actor.name))
+        assert len(page.jobs) == 3

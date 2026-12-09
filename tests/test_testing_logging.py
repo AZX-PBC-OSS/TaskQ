@@ -439,6 +439,29 @@ def test_unpin_cached_loggers_scans_a_reloaded_module(
         sys.modules.pop(companion_name, None)
 
 
+def test_entry_unpins_a_host_pinned_proxy_so_capture_logs_works_inside_the_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A module-level proxy pinned under host ``setup_logging()`` before entry
+    must be unpinned when entering ``isolated_logging_state()`` so
+    ``structlog.testing.capture_logs()`` inside the sandbox observes its events."""
+    module = types.ModuleType("_taskq_host_pinned_logger_module")
+    pinned_log = structlog.get_logger("taskq.test.host-pinned-logger")
+    vars(module)["pinned_log"] = pinned_log
+    monkeypatch.setitem(sys.modules, "_taskq_host_pinned_logger_module", module)
+
+    obs_mod.setup_logging(level="INFO")
+    pinned_log.bind()
+    assert "bind" in vars(pinned_log), "host setup_logging() must pin the proxy before entry"
+
+    with isolated_logging_state():
+        assert "bind" not in vars(pinned_log)
+        with structlog.testing.capture_logs() as captured:
+            pinned_log.info("sandbox-captured-event")
+
+    assert [entry["event"] for entry in captured] == ["sandbox-captured-event"]
+
+
 def test_exit_unpins_a_proxy_pinned_inside_the_block(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

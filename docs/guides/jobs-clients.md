@@ -315,11 +315,13 @@ async def main() -> None:
         if not tq.redis_configured:
             print("redis not configured; skipping broker probe")
             return
+        from redis.exceptions import RedisError
+
         try:
             healthy = await tq.ping_redis(timeout=2.0)
             print(f"redis reachable: {healthy}")
-        except TimeoutError:
-            print("redis did not answer within 2s")
+        except (TimeoutError, OSError, RedisError) as exc:
+            print(f"redis unavailable: {exc}")
 
 
 asyncio.run(main())

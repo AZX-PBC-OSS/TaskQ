@@ -93,16 +93,17 @@ if TYPE_CHECKING:
 
 logger: structlog.stdlib.BoundLogger = structlog.get_logger(__name__)
 
-__all__ = ["ActorFn", "ActorFnWithCtx", "ActorHandler", "ActorRef", "actor"]
+__all__ = ["KEEP", "ActorFn", "ActorFnWithCtx", "ActorHandler", "ActorRef", "KeepOption", "actor"]
 
 
-class _KeepType:
-    """Sentinel for an option :meth:`ActorRef.with_options` leaves unchanged.
+class KeepOption:
+    """Sentinel marking an option :meth:`ActorRef.with_options` leaves unchanged.
 
     Distinct from :data:`~taskq.actor_config.UNSET` (which declares
     ``max_pending`` omitted) and from ``None`` (which clears a nullable
     option), so omitted, ``UNSET``, ``None`` and an explicit value all stay
-    unambiguous.
+    unambiguous. Typed wrappers forwarding to :meth:`ActorRef.with_options`
+    can use :data:`KEEP` (typed as :class:`KeepOption`) as their default.
     """
 
     __slots__ = ()
@@ -111,7 +112,7 @@ class _KeepType:
         return "KEEP"
 
 
-_KEEP: Final[_KeepType] = _KeepType()
+KEEP: Final[KeepOption] = KeepOption()
 
 
 type ActorFn[P_: BaseModel, R_: (BaseModel | None)] = Callable[[P_], Awaitable[R_]]
@@ -340,33 +341,33 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
     def with_options(
         self,
         *,
-        name: str | _KeepType | None = _KEEP,
-        queue: str | _KeepType = _KEEP,
-        retry: RetryPolicy | _KeepType | None = _KEEP,
-        result_ttl: timedelta | _KeepType | None = _KEEP,
-        singleton: bool | _KeepType = _KEEP,
-        max_concurrent: int | _KeepType | None = _KEEP,
-        max_pending: int | Unset | _KeepType | None = _KEEP,
-        metadata: dict[str, object] | _KeepType | None = _KEEP,
-        capacity_owner: CapacityOwner | _KeepType = _KEEP,
-        unique_for: timedelta | _KeepType | None = _KEEP,
-        unique_states: tuple[JobStatus, ...] | _KeepType = _KEEP,
-        start_to_close: timedelta | _KeepType | None = _KEEP,
+        name: str | KeepOption | None = KEEP,
+        queue: str | KeepOption = KEEP,
+        retry: RetryPolicy | KeepOption | None = KEEP,
+        result_ttl: timedelta | KeepOption | None = KEEP,
+        singleton: bool | KeepOption = KEEP,
+        max_concurrent: int | KeepOption | None = KEEP,
+        max_pending: int | Unset | KeepOption | None = KEEP,
+        metadata: dict[str, object] | KeepOption | None = KEEP,
+        capacity_owner: CapacityOwner | KeepOption = KEEP,
+        unique_for: timedelta | KeepOption | None = KEEP,
+        unique_states: tuple[JobStatus, ...] | KeepOption = KEEP,
+        start_to_close: timedelta | KeepOption | None = KEEP,
         rate_limits: list[str | KeyedRateLimitRef | TokenBucket | SlidingWindow]
-        | _KeepType
-        | None = _KEEP,
+        | KeepOption
+        | None = KEEP,
         reservations: list[str | KeyedReservationRef | ConcurrencyReservation]
-        | _KeepType
-        | None = _KEEP,
-        non_retryable_exceptions: tuple[type[BaseException], ...] | _KeepType = _KEEP,
-        retry_classifier: RetryClassifierHook | _KeepType | None = _KEEP,
-        on_retry_exhausted: OnRetryExhausted | _KeepType | None = _KEEP,
-        on_retry_exhausted_timeout: float | _KeepType = _KEEP,
-        on_success: OnSuccess | _KeepType | None = _KEEP,
-        on_success_timeout: float | _KeepType = _KEEP,
-        on_cancel: OnCancel | _KeepType | None = _KEEP,
-        on_cancel_timeout: float | _KeepType = _KEEP,
-        priority: int | _KeepType = _KEEP,
+        | KeepOption
+        | None = KEEP,
+        non_retryable_exceptions: tuple[type[BaseException], ...] | KeepOption = KEEP,
+        retry_classifier: RetryClassifierHook | KeepOption | None = KEEP,
+        on_retry_exhausted: OnRetryExhausted | KeepOption | None = KEEP,
+        on_retry_exhausted_timeout: float | KeepOption = KEEP,
+        on_success: OnSuccess | KeepOption | None = KEEP,
+        on_success_timeout: float | KeepOption = KEEP,
+        on_cancel: OnCancel | KeepOption | None = KEEP,
+        on_cancel_timeout: float | KeepOption = KEEP,
+        priority: int | KeepOption = KEEP,
     ) -> "ActorRef[P, R]":
         """Return a new :class:`ActorRef` with the given options overridden.
 
@@ -381,15 +382,15 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         lifecycle hooks, and register a renamed clone under its new ``name``
         so its jobs dispatch.
 
-        Omitted options keep the parent's value. ``None`` clears a nullable
-        option: ``retry`` resets to a fresh :class:`RetryPolicy`, ``name``
-        re-derives ``fn.__qualname__``, ``metadata`` becomes ``{}``,
-        ``rate_limits``/``reservations`` become ``[]``, and the TTLs, hooks,
-        ``retry_classifier``, ``unique_for`` and ``start_to_close`` clear.
-        ``max_pending`` is tri-state: omitted preserves
-        :attr:`declared_max_pending` (including ``UNSET``), ``UNSET``
-        declares it omitted, and ``None`` records an explicit clear
-        (SQL ``NULL`` when the declaration is converged).
+        Omitted options (defaulting to :data:`KEEP`) keep the parent's value.
+        ``None`` clears a nullable option: ``retry`` resets to a fresh
+        :class:`RetryPolicy`, ``name`` re-derives ``fn.__qualname__``,
+        ``metadata`` becomes ``{}``, ``rate_limits``/``reservations`` become
+        ``[]``, and the TTLs, hooks, ``retry_classifier``, ``unique_for`` and
+        ``start_to_close`` clear. ``max_pending`` is tri-state: omitted
+        (:data:`KEEP`) preserves :attr:`declared_max_pending` (including
+        ``UNSET``), ``UNSET`` declares it omitted, and ``None`` records an
+        explicit clear (SQL ``NULL`` when the declaration is converged).
 
         Mutable containers are copied at the top level only: a caller-owned
         ``metadata`` dict or rate-limit list cannot be mutated through the
@@ -403,44 +404,44 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         ``non_retryable_exceptions`` would fail there. Those three are refused
         here instead; every parent-owned option stays overridable.
         """
-        if isinstance(name, _KeepType):
+        if isinstance(name, KeepOption):
             effective_name = self.name
         elif name is None:
             effective_name = self._fn.__qualname__
         else:
             effective_name = name
 
-        if isinstance(retry, _KeepType):
+        if isinstance(retry, KeepOption):
             effective_retry = self.retry
         elif retry is None:
             effective_retry = RetryPolicy()
         else:
             effective_retry = retry
 
-        if isinstance(metadata, _KeepType):
+        if isinstance(metadata, KeepOption):
             raw_metadata: dict[str, object] | None = self.metadata
         else:
             raw_metadata = metadata
 
-        if isinstance(rate_limits, _KeepType):
+        if isinstance(rate_limits, KeepOption):
             effective_rate_limits = list(self.rate_limits)
         else:
             effective_rate_limits = [] if rate_limits is None else list(rate_limits)
 
-        if isinstance(reservations, _KeepType):
+        if isinstance(reservations, KeepOption):
             effective_reservations = list(self.reservations)
         else:
             effective_reservations = [] if reservations is None else list(reservations)
 
         effective_max_pending = (
-            self.declared_max_pending if isinstance(max_pending, _KeepType) else max_pending
+            self.declared_max_pending if isinstance(max_pending, KeepOption) else max_pending
         )
         effective_queue = _keep_or(queue, self.queue)
         effective_result_ttl = _keep_or(result_ttl, self.result_ttl)
         effective_singleton = _keep_or(singleton, self.singleton)
         effective_max_concurrent = _keep_or(max_concurrent, self.max_concurrent)
         effective_capacity_owner: CapacityOwner = (
-            self.capacity_owner if isinstance(capacity_owner, _KeepType) else capacity_owner
+            self.capacity_owner if isinstance(capacity_owner, KeepOption) else capacity_owner
         )
         effective_unique_for = _keep_or(unique_for, self.unique_for)
         effective_unique_states = _keep_or(unique_states, self.unique_states)
@@ -855,9 +856,9 @@ def _resolve_hints(fn: Callable[..., object]) -> dict[str, object]:
         return dict(getattr(fn, "__annotations__", {}))
 
 
-def _keep_or[T](override: T | _KeepType, current: T) -> T:
+def _keep_or[T](override: T | KeepOption, current: T) -> T:
     """Return ``current`` when the option is omitted, else the override."""
-    return current if isinstance(override, _KeepType) else override
+    return current if isinstance(override, KeepOption) else override
 
 
 def _validate_actor_options(

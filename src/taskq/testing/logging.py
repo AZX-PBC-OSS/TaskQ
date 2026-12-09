@@ -96,6 +96,9 @@ def isolated_logging_state() -> Generator[None, None, None]:
 # equal-length swap; comparing weak module identities also catches removal and
 # re-import under the same name without retaining removed modules. Only modules
 # that hold a proxy are retained strongly, and removed proxies are dropped.
+# Note: this registry discovers proxies created on import, module replacement,
+# or reload; a proxy attached dynamically at runtime to an already-scanned,
+# unchanged module is outside that scope.
 _known_lazy_proxies: dict[str, list[BoundLoggerLazyProxy]] = {}
 _scanned_module_names: set[str] = set()
 _scanned_module_refs: dict[str, weakref.ReferenceType[ModuleType]] = {}

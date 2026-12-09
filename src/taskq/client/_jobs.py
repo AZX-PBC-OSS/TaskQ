@@ -984,34 +984,14 @@ class JobsClient:
         # raised here for the whole call, one capped actor aborted
         # everyone's items, and its count was strictly less informed than
         # the backend's, so it was removed rather than duplicated.
-        effective_mp: dict[str, int | None] = {}
-        # Why memoized by actor name and verdict-check per new name only:
-        # this assumes name -> queue is a function (two refs sharing a
-        # name always share a queue). That invariant is enforced at the
-        # registry boundary (worker/_bootstrap refuses registry keys that
-        # disagree with ref.name, and sync_actor_config would
-        # CardinalityViolation on a duplicate name), so per-name
-        # memoization cannot hide a second queue behind one actor.
-        for item in items:
-            ref = item.actor_ref
-            if ref.name not in effective_mp:
-                effective_mp[ref.name] = await self._capacity_cache.effective_max_pending(
-                    ref.name, ref.max_pending
-                )
-                # Same snapshot verdict as the single arm, warn-once per
-                # queue per TTL; batch items carry no per-item queue, the
-                # ref's own assignment is what the row is written to.
-                self._capacity_cache.maybe_warn_unserved_queue(ref.queue, actor=ref.name)
+        # Resolve one deterministic strictest effective cap per actor name
+        # (including the finalizer when present) so same-name variants with
+        # different declared caps cannot depend on item order, while a stored
+        # operator override keeps precedence over every literal.
+        cap_refs = [item.actor_ref for item in items]
         if finalizer is not None:
-            # Resolve the finalizer actor's effective cap and unserved-queue
-            # verdict alongside the members so an operator-stored max_pending
-            # override and strict queue checks apply to the finalizer too.
-            fin_ref = finalizer.actor_ref
-            if fin_ref.name not in effective_mp:
-                effective_mp[fin_ref.name] = await self._capacity_cache.effective_max_pending(
-                    fin_ref.name, fin_ref.max_pending
-                )
-                self._capacity_cache.maybe_warn_unserved_queue(fin_ref.queue, actor=fin_ref.name)
+            cap_refs.append(finalizer.actor_ref)
+        effective_mp = await self._capacity_cache.resolve_batch_max_pending(cap_refs)
 
         # Stamp the resolved caps onto the already-built args: build-before-
         # resolve keeps invalid input from paying a backend read, and the one
@@ -1229,54 +1209,54 @@ class JobsClient:
         effective_mp: dict[str, int | None] = {}
 
         def _lazy_args(stream: Iterable[EnqueueItem[R]]) -> Iterable[EnqueueArgs]:
-            # Why memoized by actor name (verdict per new name only): the
-            # name -> queue function assumption — enforced at the registry
-            # boundary (worker/_bootstrap refuses keys that disagree with
-            # ref.name; sync_actor_config CardinalityViolations on
-            # duplicates) — so per-name memoization cannot hide a second
-            # queue behind one actor.
-            for idx, item in enumerate(stream):
-                ref = item.actor_ref
-                if ref.name not in effective_mp:
-                    effective_mp[ref.name] = self._capacity_cache.peek_max_pending(
-                        ref.name, ref.max_pending
-                    )
-                    # Same snapshot verdict as the async arms, warn-once
-                    # per queue per TTL. Sync by design: the atomic arm's
-                    # generator runs mid-transaction where no await is
-                    # possible, and the verdict is a snapshot lookup.
-                    self._capacity_cache.maybe_warn_unserved_queue(ref.queue, actor=ref.name)
-                args = build_enqueue_args(
-                    ref,
-                    item.payload,
-                    scheduled_at=item.scheduled_at,
-                    priority=item.priority,
-                    fairness_key=item.fairness_key,
-                    identity_key=item.identity_key,
-                    idempotency_key=item.idempotency_key,
-                    idempotency_scope=item.idempotency_scope,
-                    metadata=dict(item.metadata),
-                    start_to_close=item.start_to_close,
-                    tags=item.tags,
-                    idempotency_max_bytes=self._idempotency_max_bytes,
-                    # The strip-then-stamp boundary runs inside
-                    # build_enqueue_args: any batch_id on item.metadata
-                    # is stripped before the library's own is stamped.
-                    stamp_batch_id=str(resolved_batch_id),
-                    # Stored operator overrides win over the @actor
-                    # literal (same resolution as enqueue /
-                    # enqueue_batch); peek is synchronous because the
-                    # backend consumes this generator mid-transaction
-                    # where no await is possible.
-                    max_pending=effective_mp[ref.name],
-                    parent_id=ambient_parent_id,
-                    # The item's stream-global position: the atomic arm's
-                    # generator enumerates the whole stream, so the raised
-                    # PayloadValidationError names the caller's item directly.
-                    item_index=idx,
+            # Resolve caps chunk-by-chunk (matching chunk_size, never
+            # materializing the full stream) so same-name variants with
+            # different declared caps enforce the strictest cap regardless of
+            # item order within a chunk and across chunks.
+            stream_iter = iter(stream)
+            idx = 0
+            while True:
+                chunk_items = list(islice(stream_iter, chunk_size))
+                if not chunk_items:
+                    break
+                self._capacity_cache.resolve_batch_max_pending_sync(
+                    (ci.actor_ref for ci in chunk_items),
+                    effective=effective_mp,
                 )
-                item_meta.append((ref, args.id))
-                yield args
+                for item in chunk_items:
+                    ref = item.actor_ref
+                    args = build_enqueue_args(
+                        ref,
+                        item.payload,
+                        scheduled_at=item.scheduled_at,
+                        priority=item.priority,
+                        fairness_key=item.fairness_key,
+                        identity_key=item.identity_key,
+                        idempotency_key=item.idempotency_key,
+                        idempotency_scope=item.idempotency_scope,
+                        metadata=dict(item.metadata),
+                        start_to_close=item.start_to_close,
+                        tags=item.tags,
+                        idempotency_max_bytes=self._idempotency_max_bytes,
+                        # The strip-then-stamp boundary runs inside
+                        # build_enqueue_args: any batch_id on item.metadata
+                        # is stripped before the library's own is stamped.
+                        stamp_batch_id=str(resolved_batch_id),
+                        # Stored operator overrides win over the @actor
+                        # literal (same resolution as enqueue /
+                        # enqueue_batch); peek is synchronous because the
+                        # backend consumes this generator mid-transaction
+                        # where no await is possible.
+                        max_pending=effective_mp[ref.name],
+                        parent_id=ambient_parent_id,
+                        # The item's stream-global position: the atomic arm's
+                        # generator enumerates the whole stream, so the raised
+                        # PayloadValidationError names the caller's item directly.
+                        item_index=idx,
+                    )
+                    idx += 1
+                    item_meta.append((ref, args.id))
+                    yield args
 
         # Determine queue from the first item.
         queue = first_item.actor_ref.queue
@@ -1321,25 +1301,12 @@ class JobsClient:
             # actor the stream later introduces resolves from that snapshot
             # via peek_max_pending. A failed refresh fails open to literals,
             # exactly like every other arm.
-            first_ref = first_item.actor_ref
-            effective_mp[first_ref.name] = await self._capacity_cache.effective_max_pending(
-                first_ref.name, first_ref.max_pending
-            )
-            self._capacity_cache.maybe_warn_unserved_queue(first_ref.queue, actor=first_ref.name)
+            pre_refs = [first_item.actor_ref]
             if finalizer is not None:
-                # Resolve the finalizer actor's effective cap and unserved-queue
-                # verdict before the atomic transaction starts (the sync
-                # generator never sees the finalizer).
-                fin_ref = finalizer.actor_ref
-                if fin_ref.name not in effective_mp:
-                    effective_mp[fin_ref.name] = await self._capacity_cache.effective_max_pending(
-                        fin_ref.name, fin_ref.max_pending
-                    )
-                    self._capacity_cache.maybe_warn_unserved_queue(
-                        fin_ref.queue, actor=fin_ref.name
-                    )
-                if finalizer_args is not None:
-                    finalizer_args = apply_max_pending_overrides([finalizer_args], effective_mp)[0]
+                pre_refs.append(finalizer.actor_ref)
+            await self._capacity_cache.resolve_batch_max_pending(pre_refs, effective=effective_mp)
+            if finalizer is not None and finalizer_args is not None:
+                finalizer_args = apply_max_pending_overrides([finalizer_args], effective_mp)[0]
             # The guard spans the whole atomic unit: its internal writes share
             # one connection and must not collide. With no connection the
             # guard is a no-op; with a caller's, the backend joins its
@@ -1394,26 +1361,14 @@ class JobsClient:
                     chunk_items = list(islice(stream, chunk_size))
                     if not chunk_items:
                         break
-                    # Resolve effective caps for actors new to this chunk
-                    # (memoized in effective_mp across chunks, the TTL'd
-                    # cache makes this a lookup after the first) before the
-                    # args are built, so a stored override on a literal-less
-                    # actor is enforced exactly as enqueue_batch enforces it.
-                    # Memoizing by actor name assumes name -> queue is a
-                    # function — enforced at the registry boundary
-                    # (worker/_bootstrap refuses keys that disagree with
-                    # ref.name; sync_actor_config CardinalityViolations on
-                    # duplicates).
-                    for ci in chunk_items:
-                        if ci.actor_ref.name not in effective_mp:
-                            effective_mp[
-                                ci.actor_ref.name
-                            ] = await self._capacity_cache.effective_max_pending(
-                                ci.actor_ref.name, ci.actor_ref.max_pending
-                            )
-                            self._capacity_cache.maybe_warn_unserved_queue(
-                                ci.actor_ref.queue, actor=ci.actor_ref.name
-                            )
+                    # Resolve strictest effective caps for every actor in this
+                    # chunk (tightening effective_mp across chunks) before args
+                    # are built, so stored overrides and stricter same-name
+                    # variants govern the chunk regardless of item order.
+                    await self._capacity_cache.resolve_batch_max_pending(
+                        (ci.actor_ref for ci in chunk_items),
+                        effective=effective_mp,
+                    )
                     # The stream-global base for every per-item error this
                     # chunk can raise, captured before anything is built or
                     # inserted: total_count is exactly the committed prefix
@@ -1621,18 +1576,13 @@ class JobsClient:
             item_index_base=0,
         )
 
-        # Resolve the effective cap per actor, the same resolution and
-        # rationale as enqueue_batch (see the comment there): a stored
-        # operator override on a literal-less actor must be visible to the
-        # backend's cap groups, which skip actors carrying no cap.
-        effective_mp: dict[str, int | None] = {}
-        for item in items:
-            ref = item.actor_ref
-            if ref.name not in effective_mp:
-                effective_mp[ref.name] = await self._capacity_cache.effective_max_pending(
-                    ref.name, ref.max_pending
-                )
-                self._capacity_cache.maybe_warn_unserved_queue(ref.queue, actor=ref.name)
+        # Resolve the strictest effective cap per actor, the same resolution and
+        # rationale as enqueue_batch (see the comment there): stored operator
+        # overrides and stricter same-name variants must be visible to the
+        # backend's cap groups regardless of item order.
+        effective_mp = await self._capacity_cache.resolve_batch_max_pending(
+            item.actor_ref for item in items
+        )
         args_list = apply_max_pending_overrides(args_list, effective_mp)
 
         # COPY FROM via backend

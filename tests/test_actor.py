@@ -567,41 +567,84 @@ def _clone_isolated_actor(payload: ClonePayload) -> None:
 
 
 def test_with_options_zero_args_returns_an_equal_clone() -> None:
-    """A no-op clone is a new ref carrying every parent option unchanged."""
-    clone = _clone_source_actor.with_options()
+    """A no-op clone is a new ref carrying every slot from its parent unchanged.
 
-    assert clone is not _clone_source_actor
+    Uses a source actor where every overridable option differs from its default
+    so dropping any option from ``with_options``'s constructor call fails on
+    ``ActorRef.__slots__`` equality rather than matching a silent default.
+    """
+
+    @actor(
+        name="clone_all_non_default",
+        queue="clone-non-default",
+        retry=RetryPolicy(max_attempts=9),
+        result_ttl=timedelta(hours=1),
+        singleton=True,
+        max_concurrent=3,
+        max_pending=7,
+        metadata={"owner": "team-a"},
+        capacity_owner="code",
+        unique_for=timedelta(minutes=5),
+        unique_states=("pending", "running"),
+        start_to_close=timedelta(seconds=30),
+        rate_limits=["api"],
+        reservations=["gpu"],
+        non_retryable_exceptions=(KeyError,),
+        retry_classifier=_clone_retry_classifier,
+        on_retry_exhausted=_clone_on_retry_exhausted,
+        on_retry_exhausted_timeout=7.5,
+        on_success=_clone_on_success,
+        on_success_timeout=6.5,
+        on_cancel=_clone_on_cancel,
+        on_cancel_timeout=5.5,
+        priority=2,
+    )
+    async def non_default_actor(payload: ClonePayload) -> CloneResult:
+        return CloneResult(doubled=payload.value * 2)
+
+    clone = non_default_actor.with_options()
+
+    assert clone is not non_default_actor
     assert isinstance(clone, ActorRef)
-    for field in (
-        "name",
-        "queue",
-        "retry",
-        "result_ttl",
-        "singleton",
-        "max_concurrent",
-        "max_pending",
-        "declared_max_pending",
-        "capacity_owner",
-        "metadata",
-        "unique_for",
-        "unique_states",
-        "start_to_close",
-        "rate_limits",
-        "reservations",
-        "non_retryable_exceptions",
-        "retry_classifier",
-        "on_retry_exhausted",
-        "on_retry_exhausted_timeout",
-        "on_success",
-        "on_success_timeout",
-        "on_cancel",
-        "on_cancel_timeout",
-        "priority",
+    for slot in ActorRef.__slots__:
+        assert getattr(clone, slot) == getattr(non_default_actor, slot), slot
+
+
+def test_with_options_signature_matches_actor_ref_init_parameters() -> None:
+    """Every operational ``ActorRef.__init__`` option is exposed on
+    ``with_options()`` as a keyword-only parameter defaulting to ``KEEP``."""
+    import inspect
+
+    from taskq.actor import KEEP
+
+    # Handler-derived identity and non-overridable process-isolation mode.
+    non_overridable = {
+        "self",
+        "fn",
+        "is_sync",
         "isolate",
         "wants_ctx",
-        "is_sync",
-    ):
-        assert getattr(clone, field) == getattr(_clone_source_actor, field), field
+        "dependencies",
+        "payload_type",
+        "result_adapter",
+    }
+    init_params = set(inspect.signature(ActorRef.__init__).parameters) - non_overridable
+    with_options_sig = inspect.signature(ActorRef.with_options)
+    with_options_params = {
+        name: param for name, param in with_options_sig.parameters.items() if name != "self"
+    }
+
+    assert set(with_options_params) == init_params
+    for name, param in with_options_params.items():
+        assert param.kind is inspect.Parameter.KEYWORD_ONLY, name
+        assert param.default is KEEP, name
+
+    decorator_kw_params = {
+        name
+        for name, param in inspect.signature(actor).parameters.items()
+        if param.kind is inspect.Parameter.KEYWORD_ONLY
+    }
+    assert set(with_options_params) == decorator_kw_params - {"isolate"}
 
 
 def test_with_options_preserves_handler_derived_fields_without_reintrospection(

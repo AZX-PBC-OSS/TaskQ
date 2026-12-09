@@ -31,10 +31,15 @@ import taskq.obs._otel as otel_mod  # noqa: E402
 from taskq.actor import actor  # noqa: E402
 from taskq.testing.otel import counter_data_points  # noqa: E402
 from taskq.worker._stall_tally import (  # noqa: E402
+    STALL_TALLY_UNATTRIBUTED,
     LoopIdleWindow,
     StallAttributionTally,
 )
-from taskq.worker._watchdog import LoopLagWatchdog, LoopLiveness  # noqa: E402
+from taskq.worker._watchdog import (  # noqa: E402
+    LoopLagWatchdog,
+    LoopLiveness,
+    build_actor_code_names,
+)
 
 
 class _Payload(BaseModel):
@@ -243,3 +248,65 @@ async def test_idle_window_is_absent_before_arming() -> None:
         watchdog.stop()
 
     assert idle_window.drain() is None
+
+
+@pytest.mark.parametrize(
+    ("running_jobs", "expected_actor", "expected_job_id"),
+    [
+        ([("stall_blocking_probe", "job-parent-1")], "stall_blocking_probe", "job-parent-1"),
+        (
+            [("stall_blocking_probe_variant", "job-clone-1")],
+            "stall_blocking_probe_variant",
+            "job-clone-1",
+        ),
+        (
+            [
+                ("stall_blocking_probe", "job-parent-1"),
+                ("stall_blocking_probe_variant", "job-clone-1"),
+            ],
+            None,
+            None,
+        ),
+    ],
+    ids=["parent-active", "clone-active", "both-active-ambiguous"],
+)
+async def test_shared_code_object_parent_and_clone_disambiguate_by_active_job(
+    running_jobs: list[tuple[str, str]],
+    expected_actor: str | None,
+    expected_job_id: str | None,
+) -> None:
+    """When both a parent actor and a renamed ``with_options`` clone share
+    ``fn.__code__`` in the worker registry, the real watchdog attributes a
+    stall to the running variant and never misattributes to the idle sibling."""
+    parent = _PROBES["stall_blocking_probe"]
+    clone = parent.with_options(name="stall_blocking_probe_variant")
+    code_map = build_actor_code_names({parent.name: parent, clone.name: clone})
+    tally = StallAttributionTally()
+    watchdog = LoopLagWatchdog(
+        asyncio.get_running_loop(),
+        LoopLiveness(),
+        budget=100.0,
+        warn_budget=0.05,
+        startup_grace=0.0,
+        poll_interval=0.02,
+        actor_code_names=code_map,
+        stall_tally=tally,
+        list_running_jobs=lambda: running_jobs,
+    )
+    watchdog.start()
+    try:
+        with structlog.testing.capture_logs() as logs:
+            await parent(_Payload())
+    finally:
+        watchdog.stop()
+
+    events = [dict(e) for e in logs if e["event"] == "event-loop-stall-attributed"]
+    assert events, "the warn tier must emit an attributed stall warning"
+    event = events[0]
+    assert event["actor"] == expected_actor
+    assert event["job_id"] == expected_job_id
+    assert event["frame"] is not None and ":_blocking_probe" in event["frame"]
+    expected_tally_actor = (
+        expected_actor if expected_actor is not None else STALL_TALLY_UNATTRIBUTED
+    )
+    assert tally.snapshot() == {expected_tally_actor: {"blocking_call": 1}}

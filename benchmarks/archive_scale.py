@@ -557,6 +557,7 @@ async def drain_expired(dsn: str, floor: datetime | None) -> dict[str, Any]:
                 statement_timeout_ms=SWEEP_TIMEOUT_MS,
                 sweep_name="archscale_drain",
                 sizer=None,
+                force_custom_plan=floor is not None,
             )
             batches.append((time.perf_counter() - t0) * 1000)
             cnt = sum(int(r["cnt"]) for r in rows)
