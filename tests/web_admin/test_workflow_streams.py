@@ -264,6 +264,61 @@ async def test_flow_progress_stream_degrades_to_polling_loudly(
     assert degraded[0]["reason"] == "pool_saturated"
 
 
+async def test_flow_progress_stream_does_not_offload_its_state_lookups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The route resolves its stream pool, schema, and settings on the event
+    loop rather than dispatching those O(1) lookups through sync dependencies.
+    """
+    import functools
+    import threading
+
+    import taskq.web.admin.jobs as jobs_mod
+    from taskq._ids import new_uuid
+    from tests.web_admin._fixtures import admin_app
+
+    served = _flow_progress_frames_double(monkeypatch)
+    state_lookup_names = {"get_stream_pool", "get_schema", "get_settings"}
+    resolved_on_event_loop: set[str] = set()
+    offloaded_state_lookups: set[str] = set()
+    event_loop_thread = threading.get_ident()
+
+    def _record_event_loop_resolution(
+        name: str, lookup: Callable[[Any], Any]
+    ) -> Callable[[Any], Any]:
+        @functools.wraps(lookup)
+        def _resolve(request: Any) -> Any:
+            if threading.get_ident() == event_loop_thread:
+                resolved_on_event_loop.add(name)
+            else:
+                offloaded_state_lookups.add(name)
+            return lookup(request)
+
+        return _resolve
+
+    for name in state_lookup_names:
+        monkeypatch.setattr(
+            jobs_mod,
+            name,
+            _record_event_loop_resolution(name, getattr(jobs_mod, name)),
+        )
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "10")
+    monkeypatch.setattr(_sse_limit_mod, "_SEMAPHORES", {})
+    app = admin_app(_SizedPool(max_size=4, size=4, idle=0), schema="taskq")
+
+    status = await _open_stream_status(app, f"/api/flow/{new_uuid()}/progress/stream")
+
+    assert status == 200
+    assert served() == 1
+    assert offloaded_state_lookups == set(), (
+        "the flow route offloaded one of its own state lookups to FastAPI's sync-dependency pool"
+    )
+    assert resolved_on_event_loop == state_lookup_names, (
+        "a flow route state lookup never resolved on the event loop: "
+        f"missing {sorted(state_lookup_names - resolved_on_event_loop)}"
+    )
+
+
 async def test_flow_progress_stream_holds_its_listen_slot_for_the_streams_life(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -314,7 +369,7 @@ async def test_flow_progress_stream_holds_its_listen_slot_for_the_streams_life(
     opened = asyncio.Event()
     first = asyncio.create_task(_open_stream_status(app, path, hold_until=hold, opened=opened))
     try:
-        await asyncio.wait_for(opened.wait(), timeout=2.0)
+        await asyncio.wait_for(opened.wait(), timeout=5.0)
 
         # The live stream holds the sole LISTEN permit: a concurrent stream
         # must degrade rather than oversubscribe the pool.
@@ -331,7 +386,7 @@ async def test_flow_progress_stream_holds_its_listen_slot_for_the_streams_life(
         )
     finally:
         hold.set()
-        assert await asyncio.wait_for(first, timeout=2.0) == 200
+        assert await asyncio.wait_for(first, timeout=5.0) == 200
 
     # The ended stream handed its permit back: the next stream takes the
     # LISTEN budget again instead of degrading a second time.

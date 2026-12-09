@@ -17,6 +17,8 @@ pytest.importorskip("jinja2")
 import structlog.types
 from fastapi.testclient import TestClient
 
+from . import StubPool
+
 
 def _set_cookie(client: TestClient, path: str, name: str) -> str:
     """Return the raw ``Set-Cookie`` line for *name* from a GET of *path*."""
@@ -43,7 +45,7 @@ def test_html_response_forbids_being_framed(make_app: Callable[..., TestClient])
 
     assert response.status_code == 200
     assert response.headers["x-frame-options"] == "DENY"
-    assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
+    assert response.headers.get_list("content-security-policy") == ["frame-ancestors 'none'"]
 
 
 def test_framing_defence_is_configurable_to_same_origin(
@@ -71,6 +73,48 @@ def test_invalid_frame_ancestors_value_is_rejected(
     monkeypatch.setenv("TASKQ_ADMIN_UI_FRAME_ANCESTORS", "everyone")
     with pytest.raises(ConstraintViolationError, match=r"admin_ui_frame_ancestors"):
         make_app()
+
+
+def test_host_content_security_policy_survives_alongside_frame_ancestors(
+    stub_pool: StubPool,
+) -> None:
+    """A host page mounted on the admin router that carries its own
+    ``Content-Security-Policy`` keeps it: TaskQ appends its
+    ``frame-ancestors`` policy as a second header rather than overwriting,
+    so under CSP3 a browser enforces both — the host's ``script-src``/
+    ``style-src`` and TaskQ's framing refusal — without weakening either.
+    """
+    from fastapi import FastAPI
+    from fastapi.responses import Response
+
+    from taskq.web.admin import create_router, setup_admin_state
+
+    host_csp = "script-src 'self'; style-src 'self'"
+    bundle = create_router(stub_pool)
+
+    @bundle.router.get("/host-dashboard")
+    def host_dashboard() -> Response:
+        # The documented host extension point (custom routes on
+        # bundle.router are served through the admin's CSRF route class).
+        return Response(
+            content="<html>host dashboard</html>",
+            media_type="text/html",
+            headers={"Content-Security-Policy": host_csp},
+        )
+
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router)
+    client = TestClient(app)
+
+    response = client.get("/host-dashboard")
+
+    assert response.status_code == 200
+    assert response.headers.get_list("content-security-policy") == [
+        host_csp,
+        "frame-ancestors 'none'",
+    ]
+    assert response.headers["x-frame-options"] == "DENY"
 
 
 # ── Gap 2: CSRF cookie Secure behind TLS termination ──────────────────────

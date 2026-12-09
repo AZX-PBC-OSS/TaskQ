@@ -1177,9 +1177,6 @@ def register(router: APIRouter) -> None:
     async def flow_progress_stream(  # pyright: ignore[reportUnusedFunction, reportUntypedFunctionDecorator]  # Why: registered via FastAPI decorator; pyright cannot see the route registration, and the router's `.get` is the untyped decorator shape the file's other registrations already carry their ignores for.
         flow_id: uuid.UUID,
         request: Request,
-        stream_pool: asyncpg.Pool = Depends(get_stream_pool),
-        schema: str = Depends(get_schema),
-        settings: TaskQSettings = Depends(get_settings),
         last_event_id: int | None = Query(default=None),
     ) -> Any:
         """The run's progress stream: the seq-cursor replay over the one
@@ -1204,6 +1201,15 @@ def register(router: APIRouter) -> None:
         The workflows imports are lazy — this module
         never imports ``taskq.workflows`` at module scope.
         """
+        # Resolved here on the event loop, not via sync ``Depends``: each is
+        # an O(1) ``app.state`` lookup, and a sync ``Depends`` costs a
+        # ``run_in_threadpool`` hop per connection — two more on top of the
+        # router-level cache dependency's own, spent under exactly the
+        # SSE-connect bursts the budget exists to bound.
+        stream_pool = get_stream_pool(request)
+        schema = get_schema(request)
+        settings = get_settings(request)
+
         from sse_starlette.event import ServerSentEvent
 
         from taskq.workflows._progress_read import progress_stream_generator

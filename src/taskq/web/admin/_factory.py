@@ -747,12 +747,27 @@ class _CsrfRoute(AdminErrorBoundaryRoute):
         (``'unsafe-inline'``) would buy nothing. Tightening that is a
         template change, not a header change.
 
+        When a host application already put a ``Content-Security-Policy`` on
+        the response (a custom route on ``bundle.router`` returning its own
+        ``Response``, or a dependency's header on a route FastAPI serializes
+        — a host *middleware* stamps the response outside the route, after
+        this runs, so it never reaches this seam), the header is appended
+        rather than overwritten: under CSP3 a browser enforcing multiple
+        headers applies every policy, so the host's ``script-src``/
+        ``style-src`` and TaskQ's ``frame-ancestors`` hold together, each
+        without weakening the other. Assigning instead would silently strip
+        the host's directives from every admin response.
+
         Applied to every response, not only ``text/html``: a content-type
         test is one refactor away from a page that quietly loses the header,
         and the directive is inert on a JSON or static response.
         """
         ancestors = self.frame_ancestors
-        response.headers["Content-Security-Policy"] = f"frame-ancestors '{ancestors}'"
+        csp = f"frame-ancestors '{ancestors}'"
+        if "content-security-policy" in response.headers:
+            response.headers.append("Content-Security-Policy", csp)
+        else:
+            response.headers["Content-Security-Policy"] = csp
         response.headers["X-Frame-Options"] = "DENY" if ancestors == "none" else "SAMEORIGIN"
 
     def _warn_on_scheme_mismatch(self, request: Request) -> None:
