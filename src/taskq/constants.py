@@ -1343,9 +1343,10 @@ ROOT_JOB_ID_METADATA_KEY: Final[str] = "root_job_id"
 The enqueue boundary strips any caller-supplied value
 (:func:`taskq.client._args.build_enqueue_args`) and stamps its own from the
 enqueuing job's ambient root context, so the value is the library's word
-and not the caller's. A row carrying ``parent_id`` without a valid marker
-predates the stamp; :func:`taskq.client._enqueuer.resolve_job_lineage`
-refuses to guess its root from ``parent_id`` rather than fabricate one.
+and not the caller's. A row carrying ``parent_id`` without a canonically
+rendered UUID marker predates the stamp;
+:func:`taskq.client._enqueuer.resolve_job_lineage` refuses to guess its root
+from ``parent_id`` rather than fabricate one.
 """
 
 QUEUE_CONCURRENCY_PREFIX: Final[str] = "taskq:global:queue:"

@@ -394,6 +394,12 @@ _LINEAGE_ROOT_ID = new_job_id()
             id="root-job-garbage-marker",
         ),
         pytest.param(
+            None,
+            {ROOT_JOB_ID_METADATA_KEY: str(_LINEAGE_ROOT_ID).upper()},
+            JobLineage(None, _LINEAGE_JOB_ID),
+            id="root-job-non-canonical-marker",
+        ),
+        pytest.param(
             _LINEAGE_PARENT_ID,
             {ROOT_JOB_ID_METADATA_KEY: str(_LINEAGE_ROOT_ID)},
             JobLineage(_LINEAGE_ROOT_ID, _LINEAGE_ROOT_ID),
@@ -412,6 +418,18 @@ _LINEAGE_ROOT_ID = new_job_id()
             JobLineage(None, None),
             id="legacy-child-numeric-marker",
         ),
+        pytest.param(
+            _LINEAGE_PARENT_ID,
+            {ROOT_JOB_ID_METADATA_KEY: str(_LINEAGE_ROOT_ID).upper()},
+            JobLineage(None, None),
+            id="legacy-child-uppercase-marker",
+        ),
+        pytest.param(
+            _LINEAGE_PARENT_ID,
+            {ROOT_JOB_ID_METADATA_KEY: _LINEAGE_ROOT_ID.hex},
+            JobLineage(None, None),
+            id="legacy-child-hyphenless-marker",
+        ),
     ],
 )
 def test_resolve_job_lineage_never_guesses_a_root(
@@ -423,7 +441,10 @@ def test_resolve_job_lineage_never_guesses_a_root(
 
     A root's children descend from the root itself; a ``parent_id`` alone
     never yields a root, because the immediate parent is not the tree's
-    root and no legacy ancestor records one.
+    root and no legacy ancestor records one. Only the canonical lowercase
+    UUID text the library stamps is a root marker: any other rendering a
+    pre-lineage row may hold under the reserved key is unknown lineage, the
+    same answer the root-lineage liveness read gives for it.
     """
     row = replace(
         make_job_row(payload={}),

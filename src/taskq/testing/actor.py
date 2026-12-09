@@ -410,6 +410,15 @@ class FakeBackend:
     async def get_actor_max_pending(self) -> dict[str, int | None]:
         return {}
 
+    async def has_active_descendants(
+        self,
+        root_job_id: UUID,
+        *,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: mirrors the protocol signature; the fake has no statement to bound.
+    ) -> bool:
+        """No descendants: the fake holds no jobs."""
+        return False
+
     async def queue_summary(
         self,
         *,

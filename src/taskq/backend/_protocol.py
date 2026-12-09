@@ -139,6 +139,7 @@ __all__ = [
     "validate_dst_strategy",
     "validate_event_poll_bounds",
     "validate_event_visibility_delay",
+    "validate_has_active_descendants_bounds",
     "validate_list_workers_bounds",
     "validate_queue_summary_bounds",
     "validate_schedule_definition_fields",
@@ -300,6 +301,10 @@ __all__ = [
 #     unconditionally re-phases on same-value updates silently misbehaves, so
 #     this existing-member contract change folds into the unreleased v3
 #     contract as well.
+#     has_active_descendants added (required), the authoritative root-tree
+#     liveness read. A pre-v3 implementation lacks the method, so a caller
+#     raises AttributeError (loud, not silent) instead of reading a fabricated
+#     "tree at rest" and closing a stream while descendants are still live.
 BACKEND_PROTOCOL_VERSION: Final[int] = 3
 
 # ── Type aliases (PEP 695) ─────────────────────────────────────────────
@@ -1512,6 +1517,15 @@ def validate_list_workers_bounds(*, liveness_seconds: int, limit: int, timeout: 
     _validate_page_bounds(limit=limit, timeout=timeout)
 
 
+def validate_has_active_descendants_bounds(*, timeout: float) -> None:
+    """Validate one ``has_active_descendants`` request before either backend reads.
+
+    Shared by both backends so a deadline that would disable the server-side
+    statement bound is refused identically, with no connection acquired.
+    """
+    _validate_statement_timeout(timeout)
+
+
 def validate_dead_letter_summary_bounds(*, sample_cap: int, timeout: float) -> None:
     """Validate one ``dead_letter_summary`` request before either backend reads.
 
@@ -2469,15 +2483,15 @@ class BackendDeps(Protocol):
 class Backend(Protocol):
     """Contract that both PostgresBackend and InMemoryBackend satisfy.
 
-    63 async methods plus five sync methods (``subscribe_wake``,
+    64 async methods plus five sync methods (``subscribe_wake``,
     ``subscribe_cancel_wake``, ``subscribe_leader_wake``,
     ``subscribe_wf_emit_capacity``, and ``subscribe_queue_control_wake``) and
-    two class-level capability flags (70 public members) covering enqueue,
+    two class-level capability flags (71 public members) covering enqueue,
     dispatch, budgeted dispatch, queue pause/resume, heartbeat, terminal writes,
     attempt history, cancel signals, scheduling / sweeps, read, NOTIFY hooks,
     schedule CRUD, batch operations, the event cursor, the dead-letter queue,
-    and the three bounded operational reads (live-queue backlog, worker fleet,
-    dead-letter depth).
+    root-tree descendant liveness, and the three bounded operational reads
+    (live-queue backlog, worker fleet, dead-letter depth).
     Method order grouped for review-grep ergonomics.
 
     Why monomorphic (no ``Generic[P, R]``): the backend is the DB
@@ -3519,6 +3533,37 @@ class Backend(Protocol):
         Returns the total count across all specified queues. Used by the
         drain monitor to detect when queues are empty. An empty queues
         list returns 0.
+        """
+        ...
+
+    async def has_active_descendants(
+        self,
+        root_job_id: JobId,
+        *,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is the parameter; it becomes the server-side statement timeout.
+    ) -> bool:
+        """Report whether any non-terminal job belongs to *root_job_id*'s tree.
+
+        A descendant is a hot ``jobs`` row whose ``metadata["root_job_id"]``
+        names *root_job_id* and whose status is still non-terminal (pending,
+        scheduled, or running). The root row does not carry the marker itself,
+        and terminal descendants and archived rows never count, so ``False``
+        means the tree has come to rest.
+
+        One existence read, stopped at its first match and index-served on
+        Postgres by the root-lineage partial index (``jobs_active_root_descendants_idx``),
+        so its cost is bounded by the live tree rather than by terminal
+        history, never reading ``jobs_archive``. The index-and-query predicate
+        also bounds the marker's byte length to a rendered job id, so an
+        oversized legacy string under the reserved key can neither block the
+        online index build nor match this read. *timeout* seconds bounds both checkout and the
+        server-side statement on ``PostgresBackend``; pool adapters own their
+        own checkout budget.
+        :class:`ValueError` is raised eagerly for a non-positive or non-finite
+        *timeout* before a connection is acquired.
+
+        Root-tree progress streaming reads this to decide whether a stream
+        whose root has already terminated may close.
         """
         ...
 

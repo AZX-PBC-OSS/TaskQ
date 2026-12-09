@@ -366,6 +366,11 @@ _PINNED_JOBS_INDEXES: frozenset[str] = frozenset(
         # created_at, id) over the rows that carry an error class, the
         # walk's own ordering with the class leading.
         "jobs_error_class_seam_idx",
+        # 01.00.54_01 (pre): the root-tree liveness read's partial index —
+        # (metadata->>'root_job_id') over hot rows that carry a root marker
+        # and have not finished, so an existence check is bounded by the
+        # live tree instead of terminal history or the estate's live backlog.
+        "jobs_active_root_descendants_idx",
     }
 )
 _PINNED_JOBS_ARCHIVE_INDEXES: frozenset[str] = frozenset(

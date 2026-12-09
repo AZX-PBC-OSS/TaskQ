@@ -41,7 +41,7 @@ from uuid import UUID
 import structlog
 from pydantic import BaseModel, TypeAdapter
 
-from taskq._ids import new_job_id
+from taskq._ids import canonical_job_id, new_job_id
 from taskq.backend._protocol import (
     Backend,
     BatchRow,
@@ -142,7 +142,7 @@ class JobLineage:
 
     ``root_job_id`` is the job's root ancestor as recorded on its own row,
     ``None`` for a root job (it has no ancestor) and for a row that carries
-    no valid marker. ``children_root_job_id`` is what the job's own children
+    no canonical marker. ``children_root_job_id`` is what the job's own children
     must carry so descendants stay reachable at any depth; it is ``None``
     exactly when the job's root is unknown.
     """
@@ -156,9 +156,19 @@ def resolve_job_lineage(job: JobRow) -> JobLineage:
 
     The row's ``metadata[ROOT_JOB_ID_METADATA_KEY]`` is the only trusted
     root marker: the enqueue boundary strips caller-supplied values and
-    stamps only its own, so a present, UUID-shaped value is library truth.
+    stamps only its own rendering, so a present canonical UUID is library
+    truth.
 
-    A row with a ``parent_id`` but no valid marker predates the stamp, and
+    Only the canonical lowercase text form counts
+    (:func:`taskq._ids.canonical_job_id`). A pre-lineage row can hold any
+    other JSON value under the reserved key, including a UUID-parseable one
+    such as an uppercase or hyphenless rendering; those do not match the
+    text equality of the root-lineage liveness read
+    (``Backend.has_active_descendants``), so counting them as lineage here
+    would let a tree report a live descendant on one side and close as at
+    rest on the other.
+
+    A row with a ``parent_id`` but no canonical marker predates the stamp, and
     its root is unknowable: ``parent_id`` is only the immediate parent, and
     every legacy ancestor up the chain carries the same ambiguity, so the
     lineage is reported unknown. Reporting it as unknown is what keeps a
@@ -166,16 +176,7 @@ def resolve_job_lineage(job: JobRow) -> JobLineage:
     (and, in turn, what keeps a descendant progress stream from publishing
     into a stranger's tree).
     """
-    marker = job.metadata.get(ROOT_JOB_ID_METADATA_KEY)
-    root_job_id: JobId | None = None
-    if isinstance(marker, str | UUID):
-        try:
-            # The durable shape is jsonb text; an in-memory row may carry the
-            # UUID object instead. Do not coerce other JSON scalars: a 32-digit
-            # number is malformed metadata, not a lineage proof.
-            root_job_id = JobId(UUID(str(marker)))
-        except ValueError:
-            root_job_id = None
+    root_job_id = canonical_job_id(job.metadata.get(ROOT_JOB_ID_METADATA_KEY))
     if root_job_id is not None:
         return JobLineage(root_job_id=root_job_id, children_root_job_id=root_job_id)
     if job.parent_id is None:

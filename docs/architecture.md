@@ -266,6 +266,12 @@ class Backend(Protocol):
     # Count
     async def count_active_jobs(self, queues: list[str]) -> int: ...
 
+    # Root-tree liveness: one index-bounded existence read over the hot table.
+    # See "Descendant liveness" below.
+    async def has_active_descendants(
+        self, root_job_id: JobId, *, timeout: float = 5.0
+    ) -> bool: ...
+
     # NOTIFY hook
     def subscribe_wake(self) -> AsyncContextManager[asyncio.Event]: ...
     def subscribe_cancel_wake(self) -> AsyncContextManager[asyncio.Event]: ...
@@ -467,6 +473,13 @@ backlog", "no workers registered" and "nothing to triage" while all three
 populations were non-empty, so the dashboard would look healthy exactly when it
 is not.
 
+`has_active_descendants` was added as a required member for the root-tree
+liveness read (see [Descendant liveness](#descendant-liveness)). A pre-v3
+implementation lacks it, so a caller raises `AttributeError`; the silent
+failure mode it avoids is a fabricated "tree at rest", which would let a
+progress stream close while descendants were still pending, scheduled, or
+running.
+
 Third-party backends should declare the version they implement as
 `BACKEND_PROTOCOL_VERSION: ClassVar[int]` and assert it against the canonical
 constant at import time, the same pattern `PostgresBackend` and
@@ -587,6 +600,52 @@ records the initial migration and not the one that creates
 post-`01.00.48` schema whose table has gone missing, re-raise the driver error so
 `JobsClient` keeps translating it to `SchemaNotMigratedError` with the cause
 attached: a broken schema must not masquerade as a healthy empty queue.
+
+---
+
+## Descendant liveness
+
+`has_active_descendants(root_job_id)` answers one question for root-tree progress
+streaming: does any job in that root's tree still owe work? A descendant is a
+hot `jobs` row whose library-stamped `metadata["root_job_id"]` names the root and
+whose status is non-terminal (pending, scheduled, or running). The root row
+never carries the marker itself, so a live root alone is not a live descendant;
+terminal descendants and archived rows never count, so `False` means the tree
+has come to rest and a stream whose root has terminated may close.
+
+On Postgres the check is a single existence read —
+`(metadata->>'root_job_id') = $1`, the marker existence check, a byte-length
+bound on the extracted text, and the state machine's non-terminal status set,
+`LIMIT 1` — inside a `READ ONLY` transaction with the caller's *timeout* armed
+as a transaction-local `statement_timeout`; the same timeout bounds raw-pool
+acquisition. The query repeats exactly the partial predicate of
+`jobs_active_root_descendants_idx` (migration `01.00.54_01`), which keys the
+metadata expression over hot rows that carry a root marker, have not finished,
+and hold a rendered job id's 36 bytes, so the equality is an index condition
+and the cost is bounded by the live tree: neither terminal history nor
+`jobs_archive` is ever read. The byte-length bound is redundant for the
+result (a value equal to a 36-byte job id is itself 36 bytes) and keeps an
+oversized pre-lineage string under the reserved key from blocking the online
+index build or ever entering the index. The rendered statement lives in
+`SqlTemplates.has_active_descendants` and
+the helper that executes it (`taskq.backend._reads._has_active_descendants`)
+accepts any `CheckoutPool`, so the FastAPI progress bridge runs the identical
+statement and timeout guard from its bounded pool rather than restating the SQL.
+
+`InMemoryBackend` applies the same data conjuncts to its job store, reading the
+same `ACTIVE_STATUSES` set the SQL renders, and archived rows are never
+candidates because the mirror keeps them in a separate tier. Both backends
+validate the deadline identically before touching a connection.
+
+The marker participates in lineage only as canonical lowercase UUID text — the
+one rendering every TaskQ stamp stores, and the one the read's text equality
+matches. `taskq._ids.canonical_job_id` parses that form once for both
+`resolve_job_lineage` and the in-memory read, so a pre-lineage row holding
+another UUID-parseable rendering (uppercase, hyphenless, braced) is
+consistently non-lineage on both: a parentless pre-lineage row starts its own
+tree, a legacy child with `parent_id` leaves its root unknown, and the read
+reports no descendant, instead of the parser and the stream disagreeing about
+the same row.
 
 ---
 

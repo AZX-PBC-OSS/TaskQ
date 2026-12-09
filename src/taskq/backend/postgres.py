@@ -146,6 +146,7 @@ from taskq.backend._protocol import (
     WorkerFleetSummary,
     parse_cancel_phase,
     validate_dead_letter_summary_bounds,
+    validate_has_active_descendants_bounds,
     validate_list_workers_bounds,
     validate_queue_summary_bounds,
 )
@@ -160,6 +161,7 @@ from taskq.backend._reads import (
     _get_actor_queues,
     _get_attempts,
     _get_events,
+    _has_active_descendants,
     _latest_event_id,
     _list_jobs,
     _list_workers,
@@ -2051,6 +2053,27 @@ class PostgresBackend:
 
     async def get_actor_queues(self) -> dict[str, str]:
         return await _get_actor_queues(self._worker_pool, self._sql)
+
+    async def has_active_descendants(
+        self,
+        root_job_id: JobId,
+        *,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is the parameter; it becomes the server-side statement timeout.
+    ) -> bool:
+        """Report whether any descendant of ``root_job_id`` is still live (see
+        ``Backend.has_active_descendants``).
+
+        The deadline is validated before the pool is touched, so a bad
+        ``timeout`` raises :class:`ValueError` without acquiring a connection.
+        """
+        validate_has_active_descendants_bounds(timeout=timeout)
+        return await _has_active_descendants(
+            self._worker_pool,
+            self._sql,
+            root_job_id,
+            timeout=timeout,
+            acquire_timeout=timeout,
+        )
 
     async def queue_summary(
         self,
