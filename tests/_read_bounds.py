@@ -154,14 +154,23 @@ def plan_index_usage(plan: dict[str, Any]) -> list[tuple[str, str | None, str | 
 
 
 async def seed_terminal_jobs(conn: asyncpg.Connection, schema: str, count: int) -> None:
-    """Seed unattached terminal history in one statement (no round trips)."""
+    """Seed unattached terminal history in one statement (no round trips).
+
+    Distributes rows across all three terminal statuses so ``VACUUM (ANALYZE)``
+    never collapses ``status`` to ``n_distinct = 1.0`` when only a handful of
+    live rows exist; under ``RowVisitCounter``'s non-owner RLS policy PostgreSQL
+    withholds ``most_common_vals`` and falls back to ``1 / n_distinct``, which
+    at ``1.0`` estimates a full-table match and flips an index scan to a seq
+    scan only under the test RLS role.
+    """
     require_schema(schema)
     await conn.execute(
         f'INSERT INTO "{schema}".jobs ('  # noqa: S608  # Why: the fixture-owned schema identifier is validated above; every value is a $N bind.
         "id, actor, queue, payload, status, max_attempts, retry_kind, scheduled_at, finished_at) "
         "SELECT uuidv7(), 'terminal_actor', 'terminal_queue', '{}'::jsonb, "
-        f"'succeeded'::\"{schema}\".job_status, 3, 'transient', "
+        "(CASE g % 3 WHEN 0 THEN 'succeeded' WHEN 1 THEN 'failed' ELSE 'cancelled' END)"
+        f"::\"{schema}\".job_status, 3, 'transient', "
         "clock_timestamp() - interval '2 days', clock_timestamp() - interval '1 day' "
-        "FROM generate_series(1, $1)",
+        "FROM generate_series(1, $1) AS g",
         count,
     )
