@@ -37,7 +37,12 @@ from taskq.client._handle import JobHandle
 from taskq.constants import progress_channel, progress_root_channel
 from taskq.exceptions import ProgressTreeTooLargeError, StreamUnavailable
 from taskq.progress._events import ProgressEvent
-from taskq.progress._tree import MAX_TRACKED_TREE_JOBS, RootTreeTracker, TreeEnvelopeVerdict
+from taskq.progress._tree import (
+    MAX_DRAINED_TREE_FRAMES,
+    MAX_TRACKED_TREE_JOBS,
+    RootTreeTracker,
+    TreeEnvelopeVerdict,
+)
 from taskq.settings import TaskQSettings
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
@@ -1581,6 +1586,254 @@ async def test_tree_stream_closes_at_connect_when_a_terminal_root_has_no_live_de
     assert pubsub.aclose.await_count == 1  # type: ignore[union-attr] # Why: the transport always closes the pubsub it opened.
 
 
+async def test_tree_stream_delivers_a_queued_descendant_terminal_before_closing() -> None:
+    """A terminal root must not close ahead of a descendant's queued terminal.
+
+    The descendant has already committed, so the authoritative liveness read
+    answers False even though its published frame is still behind the root's.
+    """
+    backend = _tree_backend(root_rows=[_row_for()], active_descendants=[False])
+    pubsub = _make_pubsub_mock(
+        [
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=2,
+                    kind="state_change",
+                    status="succeeded",
+                    terminal=True,
+                    job_id=_ROOT_ID,
+                ),
+            },
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=3,
+                    kind="state_change",
+                    status="succeeded",
+                    terminal=True,
+                    job_id=_CHILD_ID,
+                    root_job_id=_ROOT_ID,
+                ),
+            },
+        ]
+    )
+    handle = _tree_handle(backend, pubsub=pubsub)
+
+    async with asyncio.timeout(10):
+        events = [event async for event in handle.progress_stream(include_children=True)]
+
+    assert [(event.job_id, event.terminal) for event in events] == [
+        (_ROOT_ID, True),
+        (_CHILD_ID, True),
+    ]
+
+
+async def test_tree_stream_delivers_a_queued_descendant_frame_when_drained_at_connect() -> None:
+    """An already-terminal tree drains frames queued during subscribe-then-read.
+
+    Subscribe confirmations ahead of the queued publish are stepped past, a
+    repeat of the root's snapshot is deduplicated, and the descendant's terminal
+    frame is delivered non-blockingly before closing.
+    """
+    backend = _tree_backend(
+        root_rows=[_row_for(status="succeeded", progress_seq=2)],
+        active_descendants=[False],
+    )
+    timeouts: list[float] = []
+    queued: list[dict[str, object]] = [
+        {"type": "subscribe", "channel": progress_channel(_SCHEMA_LABEL, _ROOT_ID), "data": 1},
+        {
+            "type": "subscribe",
+            "channel": progress_root_channel(_SCHEMA_LABEL, _ROOT_ID),
+            "data": 2,
+        },
+        {
+            "type": "message",
+            "data": _progress_event_bytes(
+                seq=2,
+                kind="state_change",
+                status="succeeded",
+                terminal=True,
+                job_id=_ROOT_ID,
+            ),
+        },
+        {
+            "type": "message",
+            "data": _progress_event_bytes(
+                seq=3,
+                kind="state_change",
+                status="succeeded",
+                terminal=True,
+                job_id=_CHILD_ID,
+                root_job_id=_ROOT_ID,
+            ),
+        },
+    ]
+    pubsub = _make_pubsub_mock([])
+
+    async def _recording_get_message(
+        *,
+        ignore_subscribe_messages: bool = True,
+        timeout: float = 0,  # noqa: ASYNC109
+    ) -> dict[str, object] | None:
+        timeouts.append(timeout)
+        if queued:
+            return queued.pop(0)
+        return None
+
+    pubsub.get_message = _recording_get_message
+    handle = _tree_handle(
+        backend,
+        pubsub=pubsub,
+        root_row=_row_for(status="succeeded", progress_seq=2),
+    )
+
+    async with asyncio.timeout(10):
+        events = [event async for event in handle.progress_stream(include_children=True)]
+
+    assert [(event.job_id, event.terminal) for event in events] == [
+        (_ROOT_ID, True),
+        (_CHILD_ID, True),
+    ]
+    assert timeouts and all(t == 0.0 for t in timeouts)
+    assert pubsub.aclose.await_count == 1  # type: ignore[union-attr] # Why: the transport always closes the pubsub it opened.
+
+
+async def test_tree_stream_delivers_a_queued_descendant_frame_when_reconciliation_drains() -> None:
+    """A reconciliation that proves rest still drains already-queued descendant frames."""
+    backend = _tree_backend(
+        root_rows=[_row_for(progress_seq=0), _row_for(status="succeeded", progress_seq=2)],
+        active_descendants=[True, False],
+    )
+    pubsub = _make_pubsub_mock(
+        [
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=2,
+                    kind="state_change",
+                    status="succeeded",
+                    terminal=True,
+                    job_id=_ROOT_ID,
+                ),
+            },
+            None,
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=3,
+                    kind="state_change",
+                    status="succeeded",
+                    terminal=True,
+                    job_id=_CHILD_ID,
+                    root_job_id=_ROOT_ID,
+                ),
+            },
+        ]
+    )
+    handle = _tree_handle(backend, pubsub=pubsub)
+
+    async with asyncio.timeout(10):
+        events = [event async for event in handle.progress_stream(include_children=True)]
+
+    assert [(event.job_id, event.terminal) for event in events] == [
+        (_ROOT_ID, True),
+        (_CHILD_ID, True),
+    ]
+    assert backend.has_active_descendants.await_count == 2  # type: ignore[union-attr] # Why: the check is an AsyncMock on the stub backend.
+    assert pubsub.aclose.await_count == 1  # type: ignore[union-attr] # Why: the transport always closes the pubsub it opened.
+
+
+async def test_tree_stream_bounds_close_drain_against_a_continuously_speaking_channel() -> None:
+    """A channel that never goes quiet cannot starve closure of a drained tree."""
+    backend = _tree_backend(root_rows=[_row_for()], active_descendants=[False])
+    pubsub = _make_pubsub_mock([])
+    reads = 0
+
+    async def _always_speaking(
+        *,
+        ignore_subscribe_messages: bool = True,
+        timeout: float = 0,  # noqa: ASYNC109
+    ) -> dict[str, object]:
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            return {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=2,
+                    kind="state_change",
+                    status="succeeded",
+                    terminal=True,
+                    job_id=_ROOT_ID,
+                ),
+            }
+        return {
+            "type": "message",
+            "data": _progress_event_bytes(
+                seq=reads,
+                kind="progress",
+                status="running",
+                job_id=_CHILD_ID,
+                root_job_id=_ROOT_ID,
+            ),
+        }
+
+    pubsub.get_message = _always_speaking
+    handle = _tree_handle(backend, pubsub=pubsub)
+
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(10):
+            events = [event async for event in handle.progress_stream(include_children=True)]
+
+    assert len(events) == 1 + MAX_DRAINED_TREE_FRAMES
+    assert events[0].job_id == _ROOT_ID
+    assert reads == 1 + MAX_DRAINED_TREE_FRAMES
+    warnings = [entry for entry in logs if entry["event"] == "stream-close-drain-limit-reached"]
+    assert len(warnings) == 1
+    assert warnings[0]["drain_limit"] == MAX_DRAINED_TREE_FRAMES
+    assert pubsub.aclose.await_count == 1  # type: ignore[union-attr] # Why: the transport always closes the pubsub it opened.
+
+
+async def test_tree_stream_fails_closed_when_close_drain_exceeds_tracked_job_bound() -> None:
+    """Close-time drain enforces the same 4096-job fail-closed cap as the live loop."""
+    backend = _tree_backend(
+        root_rows=[_row_for(status="succeeded", progress_seq=2)],
+        active_descendants=[False],
+    )
+    flood = [
+        {
+            "type": "message",
+            "data": _progress_event_bytes(
+                seq=1,
+                kind="progress",
+                job_id=UUID(int=index + 1),
+                root_job_id=_ROOT_ID,
+            ),
+        }
+        for index in range(MAX_TRACKED_TREE_JOBS)
+    ]
+    pubsub = _make_pubsub_mock(flood)
+    handle = _tree_handle(
+        backend,
+        pubsub=pubsub,
+        root_row=_row_for(status="succeeded", progress_seq=2),
+    )
+
+    delivered = 0
+    with pytest.raises(ProgressTreeTooLargeError) as info:
+        async with asyncio.timeout(30):
+            async for _ in handle.progress_stream(include_children=True):
+                delivered += 1
+
+    # Root opening snapshot + (MAX_TRACKED_TREE_JOBS - 1) distinct descendants.
+    assert delivered == MAX_TRACKED_TREE_JOBS
+    assert info.value.root_job_id == _ROOT_ID
+    assert info.value.limit == MAX_TRACKED_TREE_JOBS
+    assert pubsub.aclose.await_count == 1  # type: ignore[union-attr] # Why: the transport always closes the pubsub it opened.
+
+
 async def test_tree_stream_reconciliation_closes_a_tree_whose_terminal_message_was_dropped() -> (
     None
 ):
@@ -2098,6 +2351,66 @@ async def test_taskq_progress_stream_requires_an_open_client() -> None:
     with pytest.raises(RuntimeError, match=r"tq\.open"):
         async for _ in taskq.progress_stream(cast(JobId, _ROOT_ID)):
             pytest.fail("a closed client cannot stream")
+
+
+async def test_taskq_progress_stream_raises_when_a_pg_row_disappears(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The facade keeps TaskQ.stream's vanished-row contract on PG polling."""
+    from taskq.client import _transport
+    from taskq.client._taskq import TaskQ
+
+    monkeypatch.setattr(_transport, "PROGRESS_STREAM_PG_POLL_INTERVAL_SECS", 0)
+    # The facade's existence check, one live polling snapshot, then removal.
+    backend = _stub_backend(rows=[_row_for(), _row_for()])
+    taskq = cast(TaskQ, _taskq_for(backend, redis_client=None))
+    events: list[ProgressEvent] = []
+
+    with pytest.raises(KeyError) as info:
+        async with asyncio.timeout(2):
+            async for event in taskq.progress_stream(cast(JobId, _ROOT_ID)):
+                events.append(event)
+
+    assert info.value.args == (_ROOT_ID,)
+    assert len(events) == 1
+
+
+@pytest.mark.parametrize(
+    "reads_before_removal",
+    [1, 2],
+    ids=["before-transport-snapshot", "after-opening-snapshot"],
+)
+async def test_taskq_progress_stream_raises_when_a_redis_row_disappears(
+    monkeypatch: pytest.MonkeyPatch,
+    reads_before_removal: int,
+) -> None:
+    """Removal cannot strand the facade's Redis stream or hide an opening race."""
+    from taskq.client import _transport
+    from taskq.client._taskq import TaskQ
+
+    monkeypatch.setattr(_transport, "PROGRESS_STREAM_POLL_TIMEOUT_SECS", 0)
+    backend = _stub_backend(rows=[_row_for() for _ in range(reads_before_removal)])
+    pubsub = _make_pubsub_mock([])
+    read_message = pubsub.get_message
+
+    async def _read_after_yielding(**kwargs: object) -> dict[str, object] | None:
+        # A silent real broker yields to the event loop; an immediately-returning
+        # double would starve the test's outer failure timeout instead.
+        await asyncio.sleep(0)
+        return await read_message(**kwargs)
+
+    pubsub.get_message = _read_after_yielding
+    taskq = cast(TaskQ, _taskq_for(backend, redis_client=_tree_redis_client(pubsub)))
+    events: list[ProgressEvent] = []
+
+    with pytest.raises(KeyError) as info:
+        async with asyncio.timeout(2):
+            async for event in taskq.progress_stream(cast(JobId, _ROOT_ID)):
+                events.append(event)
+
+    assert info.value.args == (_ROOT_ID,)
+    assert len(events) == reads_before_removal - 1
+    assert pubsub.aclose.await_count == (0 if reads_before_removal == 1 else 1)  # type: ignore[union-attr] # Why: the pubsub close is the observable resource release.
 
 
 async def test_taskq_progress_stream_streams_the_root_tree() -> None:

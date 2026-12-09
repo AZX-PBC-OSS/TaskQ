@@ -28,7 +28,12 @@ from uuid import UUID
 
 from taskq.exceptions import ProgressTreeTooLargeError
 
-__all__ = ["MAX_TRACKED_TREE_JOBS", "RootTreeTracker", "TreeEnvelopeVerdict"]
+__all__ = [
+    "MAX_DRAINED_TREE_FRAMES",
+    "MAX_TRACKED_TREE_JOBS",
+    "RootTreeTracker",
+    "TreeEnvelopeVerdict",
+]
 
 MAX_TRACKED_TREE_JOBS: Final[int] = 4096
 """Distinct jobs one root-tree stream tracks before it fails closed.
@@ -39,6 +44,16 @@ fan-out - a root that enqueues a couple of thousand sub-jobs - and small
 enough that a runaway tree cannot grow a single stream's memory without bound.
 It is a cap on tracked *jobs*, not on events: one job's events cost nothing
 more however many arrive.
+"""
+
+MAX_DRAINED_TREE_FRAMES: Final[int] = MAX_TRACKED_TREE_JOBS
+"""Maximum buffered pub/sub frames drained non-blockingly before tree closure.
+
+When PostgreSQL proves a root tree at rest, descendant frames committed right
+before that check (or between subscribe and the opening read) can still sit in
+the pub/sub buffer behind the root's frame. Both pumps drain ready frames
+without waiting for a future publish, capped here so a continuously speaking
+channel can never starve stream closure.
 """
 
 

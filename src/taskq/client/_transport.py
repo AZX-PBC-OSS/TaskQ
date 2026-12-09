@@ -26,7 +26,7 @@ from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import ROOT_JOB_ID_METADATA_KEY, progress_channel, progress_root_channel
 from taskq.exceptions import StreamUnavailable
 from taskq.progress._events import ProgressEvent
-from taskq.progress._tree import RootTreeTracker, TreeEnvelopeVerdict
+from taskq.progress._tree import MAX_DRAINED_TREE_FRAMES, RootTreeTracker, TreeEnvelopeVerdict
 
 logger = structlog.get_logger("taskq.client._transport")
 
@@ -136,6 +136,7 @@ async def redis_event_stream[EventT](
     clock: Callable[[], float] = time.monotonic,
     ends_after: Callable[[EventT | None], Awaitable[bool]] | None = None,
     on_subscribed: Callable[[], Awaitable[EventT | None]] | None = None,
+    drain_limit: int = 0,
 ) -> AsyncGenerator[EventT, None]:
     """Subscribe to one or more Redis channels and yield decoded events.
 
@@ -162,6 +163,12 @@ async def redis_event_stream[EventT](
     stream can end on state the safety net proved without emitting a
     duplicate). ``None`` (the default) ends the stream on a terminal event -
     the single-job contract both progress streams share.
+
+    When *drain_limit* is positive and the stream decides to end (after
+    *on_subscribed*, after *on_timeout*, or after a live message), already-
+    buffered pub/sub frames are drained non-blockingly through *decode_message*
+    before returning, up to *drain_limit* reads so a continuously speaking
+    channel can never prevent closure.
 
     An infrastructure error out of *on_timeout*, *decode_message*, or
     *ends_after* (a Postgres pool or connection failure, an OSError, a
@@ -280,19 +287,56 @@ async def redis_event_stream[EventT](
             )
             raise
 
+    async def _decode_raw_message(raw_msg: Any) -> tuple[EventT | None, bool]:
+        """Decode one pub/sub message dict through *decode_message*.
+
+        Returns ``(event, True)`` when decoding succeeded (``event`` may be
+        ``None`` for a skipped/deduped message) and ``(None, False)`` when the
+        frame carried no payload, failed UTF-8 decoding, or hit a retriable
+        infra error. Non-infra errors propagate untouched.
+        """
+        raw_data: Any = raw_msg.get("data")  # type: ignore[reportUnknownArgumentType,reportUnknownVariableType]  # Why: redis-py stubs model get_message return with Unknown.
+        if raw_data is None:
+            return None, False
+
+        try:
+            raw_str = (
+                raw_data.decode("utf-8")
+                if isinstance(raw_data, (bytes, bytearray))
+                else str(raw_data)  # type: ignore[reportUnknownArgumentType]  # Why: raw_data is Any from redis-py stubs.
+            )
+        except Exception as exc:
+            logger.warning(
+                "stream-event-decode-error",
+                **channel_log_fields,
+                error=repr(exc),
+            )
+            return None, False
+
+        try:
+            event = await decode_message(raw_str)
+        except Exception as exc:
+            if not _is_infra_error(exc):
+                raise
+            _budget_failure(exc)
+            return None, False
+        return event, True
+
     try:
         await _bounded_broker_call(
             pubsub.subscribe(*channel_names),
             operation="subscribe",
             timeout_secs=CLOSE_TIMEOUT_SECS,
         )
+        stream_ended = False
         if on_subscribed is not None:
             opening = await on_subscribed()
             if opening is not None:
                 yield opening
             if await _ends(opening):
-                return
-        while True:
+                stream_ended = True
+
+        while not stream_ended:
             raw_msg = await _bounded_broker_call(  # type: ignore[reportUnknownVariableType]  # Why: redis-py async stubs type get_message return as partially unknown.
                 pubsub.get_message(ignore_subscribe_messages=True, timeout=poll_timeout),
                 operation="read",
@@ -319,33 +363,12 @@ async def redis_event_stream[EventT](
                     # root read must not hide a failed descendant-liveness read.
                     _budget_reset()
                     if ended:
-                        return
+                        stream_ended = True
+                        break
                 continue
 
-            raw_data: Any = raw_msg.get("data")  # type: ignore[reportUnknownArgumentType,reportUnknownVariableType]  # Why: redis-py stubs model get_message return with Unknown.
-            if raw_data is None:
-                continue
-
-            try:
-                raw_str = (
-                    raw_data.decode("utf-8")
-                    if isinstance(raw_data, (bytes, bytearray))
-                    else str(raw_data)  # type: ignore[reportUnknownArgumentType]  # Why: raw_data is Any from redis-py stubs.
-                )
-            except Exception as exc:
-                logger.warning(
-                    "stream-event-decode-error",
-                    **channel_log_fields,
-                    error=repr(exc),
-                )
-                continue
-
-            try:
-                event = await decode_message(raw_str)
-            except Exception as exc:
-                if not _is_infra_error(exc):
-                    raise
-                _budget_failure(exc)
+            event, decoded_ok = await _decode_raw_message(raw_msg)
+            if not decoded_ok:
                 continue
             if event is None:
                 # A message that is not one of ours is still a healthy read of
@@ -358,7 +381,37 @@ async def redis_event_stream[EventT](
                 continue
             _budget_reset()
             if ended:
-                return
+                stream_ended = True
+                break
+
+        if drain_limit > 0:
+            # Non-blocking bounded drain of already-queued frames before
+            # closing. Reading with ignore_subscribe_messages=False lets the
+            # drain step past subscribe acks sitting ahead of queued publishes
+            # (e.g. immediately after on_subscribed) instead of stopping on
+            # redis-py's None return for an ignored subscribe confirmation.
+            for _ in range(drain_limit):
+                raw_msg = await _bounded_broker_call(  # type: ignore[reportUnknownVariableType]  # Why: redis-py async stubs type get_message return as partially unknown.
+                    pubsub.get_message(ignore_subscribe_messages=False, timeout=0.0),
+                    operation="drain",
+                    timeout_secs=CLOSE_TIMEOUT_SECS,
+                )
+                if raw_msg is None:
+                    break
+                msg_type: object = raw_msg.get("type")  # type: ignore[reportUnknownArgumentType,reportUnknownVariableType]  # Why: redis-py stubs model get_message return with Unknown.
+                if msg_type is not None and msg_type not in ("message", "pmessage", "smessage"):
+                    continue
+                event, decoded_ok = await _decode_raw_message(raw_msg)
+                if not decoded_ok or event is None:
+                    continue
+                yield event
+            else:
+                logger.warning(
+                    "stream-close-drain-limit-reached",
+                    job_id=str(job_id),
+                    drain_limit=drain_limit,
+                    **channel_log_fields,
+                )
     finally:
         with contextlib.suppress(Exception):
             # unsubscribe awaits connect/send too, so it needs the same bound
@@ -513,6 +566,7 @@ async def progress_event_stream(
     redis_client: Any | None = None,
     schema_name: str | None = None,
     include_children: bool = False,
+    missing_is_error: bool = False,
 ) -> AsyncGenerator[ProgressEvent, None]:
     """Stream :class:`ProgressEvent` objects for one job, or for its root tree.
 
@@ -523,6 +577,8 @@ async def progress_event_stream(
     from a bare job id): the opening read is then always the first event, the
     same "the row as it stands when the stream opens" contract
     :meth:`TaskQ.stream` documents and the Postgres fallback already keeps.
+    *missing_is_error* selects the facade's ``KeyError`` contract when a row
+    vanishes; the handle's default keeps its documented quiet-end behaviour.
 
     ``include_children=False`` is the single-job transport: Redis pub/sub when
     *redis_client* and *schema_name* are both given, otherwise the jittered
@@ -541,8 +597,8 @@ async def progress_event_stream(
         NotImplementedError: the backend cannot publish progress events, or
             ``include_children=True`` was asked for without Redis.
         KeyError: ``include_children=True`` and the root row exists in neither
-            ``jobs`` nor ``jobs_archive`` - the tree can never be proven at
-            rest, so the stream says so instead of waiting forever.
+            ``jobs`` nor ``jobs_archive``, or *missing_is_error* and a
+            single-job row is absent on the opening read or a later poll.
         ValueError: ``include_children=True`` was given a job that is itself a
             descendant: its tree's events are published to the ROOT's channel.
         ProgressTreeTooLargeError: ``include_children=True`` and the tree
@@ -583,9 +639,11 @@ async def progress_event_stream(
     if redis_client is not None and schema_name is not None:
         # The opening read: a job already terminal when this call was made
         # has nothing left to publish, so without it the generator would wait
-        # on a silent channel forever. A missing row falls through to the
-        # subscription unchanged.
+        # on a silent channel forever. A handle's missing row falls through to
+        # the subscription unchanged; the facade's missing_is_error raises.
         current = await backend.get(job_id)
+        if current is None and missing_is_error:
+            raise KeyError(job_id)
         if current is not None and current.status in TERMINAL_STATUSES:
             yield row_to_progress_event(current, status_changed=True)
             return
@@ -629,6 +687,7 @@ async def progress_event_stream(
                 job_id,
                 last_seq=current.progress_seq if current is not None else -1,
                 last_status=current.status if current is not None else None,
+                missing_is_error=missing_is_error,
             )
         ) as feed:
             async for event in feed:
@@ -636,7 +695,9 @@ async def progress_event_stream(
         return
 
     # aclosing: same upstream-close contract as the Redis path above.
-    async with contextlib.aclosing(_pg_progress_event_stream(backend, job_id)) as feed:
+    async with contextlib.aclosing(
+        _pg_progress_event_stream(backend, job_id, missing_is_error=missing_is_error)
+    ) as feed:
         async for event in feed:
             yield event
 
@@ -649,6 +710,7 @@ async def _redis_progress_event_stream(
     *,
     last_seq: int = -1,
     last_status: JobStatus | None = None,
+    missing_is_error: bool = False,
 ) -> AsyncGenerator[ProgressEvent, None]:
     """Single-job Redis pub/sub arm of :func:`progress_event_stream`."""
 
@@ -661,6 +723,8 @@ async def _redis_progress_event_stream(
         nonlocal last_seq, last_status
         row = await backend.get(job_id)
         if row is None:
+            if missing_is_error:
+                raise KeyError(job_id)
             return None
         if row.progress_seq == last_seq and row.status == last_status:
             return None
@@ -705,7 +769,7 @@ async def _redis_progress_event_stream(
 
 
 async def _pg_progress_event_stream(
-    backend: Backend, job_id: JobId
+    backend: Backend, job_id: JobId, *, missing_is_error: bool = False
 ) -> AsyncGenerator[ProgressEvent, None]:
     """Postgres polling fallback of :func:`progress_event_stream`.
 
@@ -716,6 +780,12 @@ async def _pg_progress_event_stream(
     def _row_to_event(row: JobRow, status_changed: bool) -> ProgressEvent:
         return row_to_progress_event(row, status_changed=status_changed)
 
+    async def _fetch_row() -> JobRow | None:
+        row = await backend.get(job_id)
+        if row is None and missing_is_error:
+            raise KeyError(job_id)
+        return row
+
     # aclosing: closed FROM upstream on every exit that is not the
     # transport's own exhaustion; a bare ``async for`` would abandon
     # pg_poll_event_stream suspended mid-iteration for the GC's asyncgen
@@ -723,7 +793,7 @@ async def _pg_progress_event_stream(
     # loop-leak guard names.
     async with contextlib.aclosing(
         pg_poll_event_stream(
-            lambda: backend.get(job_id),
+            _fetch_row,
             _row_to_event,
             job_id=job_id,
             poll_interval=PROGRESS_STREAM_PG_POLL_INTERVAL_SECS,
@@ -889,6 +959,7 @@ async def _tree_progress_event_stream(
             # published between the row and the live tail is queued on the
             # connection rather than lost in a read-then-subscribe window.
             on_subscribed=open_stream,
+            drain_limit=MAX_DRAINED_TREE_FRAMES,
         )
     ) as feed:
         # The transport owns termination (``ends_after`` above); a consumer's

@@ -2107,6 +2107,7 @@ class TaskQ:
                 redis_client=client.redis_client,
                 schema_name=self._schema,
                 include_children=include_children,
+                missing_is_error=True,
             )
         ) as feed:
             async for event in feed:

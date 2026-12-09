@@ -30,7 +30,7 @@ from starlette.requests import Request
 import taskq.web.progress as progress_mod
 from taskq.constants import progress_channel, progress_root_channel
 from taskq.progress._events import ProgressEvent
-from taskq.progress._tree import MAX_TRACKED_TREE_JOBS
+from taskq.progress._tree import MAX_DRAINED_TREE_FRAMES, MAX_TRACKED_TREE_JOBS
 from taskq.web._sse_limit import ManagedEventSourceResponse
 from taskq.web.progress import create_router
 from tests._sse_asgi import settled_sse_shutdown_watcher
@@ -148,7 +148,8 @@ class _ScriptedPubSub:
         self.subscribed: list[str] = []
         self.unsubscribed: list[str] = []
         self.closed = False
-        self.reads = 0
+        self.blocking_reads = 0
+        self.drain_reads = 0
 
     async def subscribe(self, *channels: str) -> None:
         if self._log is not None:
@@ -161,7 +162,10 @@ class _ScriptedPubSub:
         ignore_subscribe_messages: bool = True,
         timeout: float = 0,  # noqa: ASYNC109  # Why: mirrors redis-py PubSub.get_message's signature.
     ) -> Any:
-        self.reads += 1
+        if timeout > 0:
+            self.blocking_reads += 1
+        else:
+            self.drain_reads += 1
         if self._pos >= len(self._messages):
             return None
         item = self._messages[self._pos]
@@ -494,7 +498,7 @@ async def test_tree_stream_fails_closed_past_the_tracked_job_bound() -> None:
 
 @pytest.mark.asyncio
 async def test_tree_stream_root_terminal_transition_checks_for_rest_immediately() -> None:
-    """A root terminal event closes an already-drained tree without another broker read."""
+    """A root terminal event closes an already-drained tree without another blocking wait."""
     pool = _TreePool({_ROOT: _row(status="running", seq=1)})
     pool.active_descendants = [False]
     finished = _published(job_id=_ROOT, seq=1, status="succeeded", terminal=True)
@@ -505,7 +509,190 @@ async def test_tree_stream_root_terminal_transition_checks_for_rest_immediately(
     assert [frame.event for frame in frames] == ["progress", "terminal", "done"]
     assert frames[1].data == finished["data"].decode()
     assert pool.liveness_reads == 1
-    assert pubsub.reads == 1
+    assert pubsub.blocking_reads == 1
+    assert pubsub.drain_reads == 1
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_delivers_a_queued_descendant_terminal_before_done() -> None:
+    """A terminal root must not close ahead of a descendant's queued terminal.
+
+    The descendant has already committed, so the authoritative liveness read
+    answers False even though its published frame is still behind the root's.
+    """
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    pool.active_descendants = [False]
+    finished_root = _published(job_id=_ROOT, seq=1, status="succeeded", terminal=True)
+    finished_child = _published(
+        job_id=_CHILD, seq=2, status="succeeded", terminal=True, root_job_id=_ROOT
+    )
+    pubsub = _ScriptedPubSub([finished_root, finished_child])
+
+    frames = await _frames(await _open_tree(_endpoint(pool, pubsub)), limit=10)
+
+    assert [frame.event for frame in frames] == ["progress", "terminal", "terminal", "done"]
+    assert json.loads(frames[2].data)["job_id"] == str(_CHILD)
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_delivers_a_queued_descendant_frame_when_drained_at_connect() -> None:
+    """An already-drained tree drains frames queued between subscribe and the snapshot.
+
+    Subscribe confirmations ahead of the queued publish are stepped past, a
+    repeat of the root's snapshot is deduplicated, and the descendant's terminal
+    frame arrives before ``done`` with zero blocking broker reads.
+    """
+    pool = _TreePool({_ROOT: _row(status="succeeded", seq=2)})
+    pool.active_descendants = [False]
+    duplicate_root = _published(job_id=_ROOT, seq=2, status="succeeded", terminal=True)
+    finished_child = _published(
+        job_id=_CHILD, seq=3, status="succeeded", terminal=True, root_job_id=_ROOT
+    )
+    pubsub = _ScriptedPubSub(
+        [
+            {"type": "subscribe", "channel": _root_topic(), "data": 1},
+            {"type": "subscribe", "channel": _tree_topic(), "data": 2},
+            duplicate_root,
+            finished_child,
+        ]
+    )
+
+    frames = await _frames(await _open_tree(_endpoint(pool, pubsub)), limit=10)
+
+    assert [frame.event for frame in frames] == ["terminal", "terminal", "done"]
+    assert json.loads(frames[1].data)["job_id"] == str(_CHILD)
+    _assert_no_resume_ids(frames)
+    assert pubsub.blocking_reads == 0
+    assert pubsub.unsubscribed == [_root_topic(), _tree_topic()]
+    assert pubsub.closed is True
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_delivers_a_queued_descendant_frame_when_reconciliation_drains() -> None:
+    """Reconciliation proving rest still drains already-queued descendant frames."""
+    pool = _TreePool({_ROOT: _row(status="succeeded", seq=3)})
+    pool.active_descendants = [True, False]
+    finished_child = _published(
+        job_id=_CHILD, seq=2, status="succeeded", terminal=True, root_job_id=_ROOT
+    )
+    pubsub = _ScriptedPubSub([None, finished_child])
+
+    frames = await _frames(await _open_tree(_endpoint(pool, pubsub)), limit=10)
+
+    assert [frame.event for frame in frames] == ["terminal", "terminal", "done"]
+    assert json.loads(frames[1].data)["job_id"] == str(_CHILD)
+    assert pool.liveness_reads == 2
+    assert pubsub.blocking_reads == 1
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_bounds_close_drain_against_a_continuously_speaking_channel() -> None:
+    """A channel that never goes quiet cannot prevent ``done`` on a drained tree."""
+
+    class _AlwaysSpeakingPubSub(_ScriptedPubSub):
+        def __init__(self) -> None:
+            super().__init__([])
+            self._seq = 0
+
+        async def get_message(
+            self,
+            *,
+            ignore_subscribe_messages: bool = True,
+            timeout: float = 0,  # noqa: ASYNC109
+        ) -> Any:
+            if timeout > 0:
+                self.blocking_reads += 1
+            else:
+                self.drain_reads += 1
+            self._seq += 1
+            return _published(job_id=_CHILD, seq=self._seq, root_job_id=_ROOT)
+
+    pool = _TreePool({_ROOT: _row(status="succeeded", seq=2)})
+    pool.active_descendants = [False]
+    pubsub = _AlwaysSpeakingPubSub()
+
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(10):
+            frames = await _frames(
+                await _open_tree(_endpoint(pool, pubsub)),
+                limit=MAX_DRAINED_TREE_FRAMES + 5,
+            )
+
+    assert len(frames) == 1 + MAX_DRAINED_TREE_FRAMES + 1
+    assert frames[0].event == "terminal"
+    assert frames[-1].event == "done"
+    assert pubsub.blocking_reads == 0
+    assert pubsub.drain_reads == MAX_DRAINED_TREE_FRAMES
+    warnings = [
+        entry for entry in logs if entry.get("event") == "sse-tree-close-drain-limit-reached"
+    ]
+    assert len(warnings) == 1
+    assert warnings[0]["drain_limit"] == MAX_DRAINED_TREE_FRAMES
+    assert pubsub.unsubscribed == [_root_topic(), _tree_topic()]
+    assert pubsub.closed is True
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_ends_without_done_when_authorizer_revokes_during_close_drain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Authorization revocation during close drain fails closed without frame or ``done``."""
+    clock = _ManualClock(1000.0)
+    monkeypatch.setattr(progress_mod, "_monotonic_clock", clock)
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    pool.active_descendants = [False]
+    authorizations: list[UUID] = []
+
+    async def _authorize(request: Any, job_id: UUID) -> bool:
+        authorizations.append(job_id)
+        return len(authorizations) == 1
+
+    finished_root = _published(job_id=_ROOT, seq=1, status="succeeded", terminal=True)
+
+    def _revoke_before_queued_child() -> dict[str, Any]:
+        clock.advance(10.0)
+        return _published(
+            job_id=_CHILD, seq=2, status="succeeded", terminal=True, root_job_id=_ROOT
+        )
+
+    pubsub = _ScriptedPubSub([finished_root, _revoke_before_queued_child])
+
+    frames = await _frames(
+        await _open_tree(_endpoint(pool, pubsub, authorize_job=_authorize)), limit=10
+    )
+
+    assert [frame.event for frame in frames] == ["progress", "terminal"]
+    assert len(authorizations) == 2
+    assert pubsub.unsubscribed == [_root_topic(), _tree_topic()]
+    assert pubsub.closed is True
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_fails_closed_when_close_drain_exceeds_tracked_job_bound() -> None:
+    """Close-time drain enforces the 4096-job fail-closed cap and omits ``done``."""
+    pool = _TreePool({_ROOT: _row(status="succeeded", seq=2)})
+    pool.active_descendants = [False]
+    flood = [
+        _published(job_id=UUID(int=index + 1), seq=1, root_job_id=_ROOT)
+        for index in range(MAX_TRACKED_TREE_JOBS)
+    ]
+    pubsub = _ScriptedPubSub(flood)
+
+    frames = await _frames(
+        await _open_tree(_endpoint(pool, pubsub)),
+        limit=MAX_TRACKED_TREE_JOBS + 5,
+    )
+
+    assert len(frames) == MAX_TRACKED_TREE_JOBS + 1
+    assert frames[-1].event == "error"
+    assert frames[-1].id is None
+    assert json.loads(frames[-1].data) == {
+        "error": "tree_too_large",
+        "limit": MAX_TRACKED_TREE_JOBS,
+    }
+    assert all(frame.event != "done" for frame in frames)
+    assert pubsub.unsubscribed == [_root_topic(), _tree_topic()]
+    assert pubsub.closed is True
 
 
 @pytest.mark.asyncio
@@ -522,13 +709,14 @@ async def test_tree_stream_terminal_root_waits_for_live_descendants() -> None:
     _assert_no_resume_ids(frames)
     assert pool.liveness_reads == 2
     # The close follows the descendant terminal transition itself, not a later
-    # reconciliation tick: no second broker read happened before ``done``.
-    assert pubsub.reads == 1
+    # reconciliation tick: no second blocking wait happened before ``done``.
+    assert pubsub.blocking_reads == 1
+    assert pubsub.drain_reads == 1
 
 
 @pytest.mark.asyncio
 async def test_tree_stream_already_at_rest_closes_with_done_after_the_snapshot() -> None:
-    """A root terminal with no live descendant at connect ends without reading Redis."""
+    """A root terminal with no live descendant at connect closes without a blocking wait."""
     pool = _TreePool({_ROOT: _row(status="failed", seq=4)})
     pool.active_descendants = [False]
     pubsub = _ScriptedPubSub([])
@@ -537,7 +725,8 @@ async def test_tree_stream_already_at_rest_closes_with_done_after_the_snapshot()
 
     assert [frame.event for frame in frames] == ["terminal", "done"]
     assert pool.liveness_reads == 1
-    assert pubsub.reads == 0
+    assert pubsub.blocking_reads == 0
+    assert pubsub.drain_reads == 1
 
 
 @pytest.mark.asyncio
@@ -551,7 +740,8 @@ async def test_tree_stream_closes_on_a_tick_when_the_last_descendant_message_is_
 
     assert [frame.event for frame in frames] == ["terminal", "done"]
     assert pool.liveness_reads == 2
-    assert pubsub.reads == 1
+    assert pubsub.blocking_reads == 1
+    assert pubsub.drain_reads == 1
 
 
 @pytest.mark.asyncio

@@ -103,7 +103,12 @@ from taskq.constants import (
 )
 from taskq.exceptions import ProgressTreeTooLargeError
 from taskq.obs import get_logger, get_meter, record_sse_connection_closed
-from taskq.progress._tree import MAX_TRACKED_TREE_JOBS, RootTreeTracker, TreeEnvelopeVerdict
+from taskq.progress._tree import (
+    MAX_DRAINED_TREE_FRAMES,
+    MAX_TRACKED_TREE_JOBS,
+    RootTreeTracker,
+    TreeEnvelopeVerdict,
+)
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
 from taskq.web._readiness import AdminPoolUnavailableError
@@ -692,6 +697,7 @@ async def _read_broker_message(
     heartbeat_secs: float,
     *,
     log_fields: Mapping[str, object],
+    ignore_subscribe_messages: bool = True,
 ) -> Any:
     """One bounded broker read; a read outliving its deadline logs and raises.
 
@@ -704,7 +710,10 @@ async def _read_broker_message(
     """
     try:
         return await asyncio.wait_for(
-            pubsub.get_message(ignore_subscribe_messages=True, timeout=heartbeat_secs),
+            pubsub.get_message(
+                ignore_subscribe_messages=ignore_subscribe_messages,
+                timeout=heartbeat_secs,
+            ),
             timeout=heartbeat_secs + _BROKER_READ_GRACE_SECS,
         )
     except TimeoutError:
@@ -714,6 +723,12 @@ async def _read_broker_message(
             read_bound_secs=heartbeat_secs + _BROKER_READ_GRACE_SECS,
         )
         raise
+
+
+def _is_publish_message(raw_msg: Any) -> bool:
+    """Whether a pub/sub dict carries a published payload rather than a control ack."""
+    msg_type: object = raw_msg.get("type")
+    return msg_type is None or msg_type in ("message", "pmessage", "smessage")
 
 
 async def _admit_streaming_phase(
@@ -1092,6 +1107,15 @@ def _admit_tree_envelope(tracker: RootTreeTracker, raw_str: str) -> _TreeEnvelop
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _TreeFrameAction:
+    """Result of admitting one raw pub/sub message on a root-tree stream."""
+
+    kind: Literal["deliver", "error"]
+    frame: ServerSentEvent
+    terminal: bool = False
+
+
 async def _tree_event_generator(
     pubsub: Any,
     channels: tuple[str, str],
@@ -1216,6 +1240,72 @@ async def _tree_event_generator(
             return _TreeTick(outcome="unavailable", frame=frame)
         return _TreeTick(outcome="drained" if drained else "live", frame=frame)
 
+    def _process_tree_message(raw_msg: Any) -> _TreeFrameAction | None:
+        """Admit one pub/sub message through the shared tree rules.
+
+        Shared by the live loop and the close-time drain so every frame passes
+        the identical envelope validation, cross-root drop, dedup, and
+        fail-closed tree-size check.
+        """
+        nonlocal root_status
+        raw_data: Any = raw_msg.get("data")
+        if raw_data is None:
+            return None
+
+        try:
+            raw_str = _message_text(raw_data)
+            admitted = _admit_tree_envelope(tracker, raw_str)
+        except ProgressTreeTooLargeError as exc:
+            # Fail closed, never evict: forgetting an earlier job id would
+            # re-deliver that job's later events as new. No ``id:`` here
+            # either - a tree stream has no resume cursor.
+            logger.warning(
+                "sse-tree-too-large",
+                **log_fields,
+                limit=exc.limit,
+                tracked=exc.tracked,
+            )
+            return _TreeFrameAction(
+                kind="error",
+                frame=_make_sse_event(event="error", seq=None, data=_TREE_TOO_LARGE_DATA),
+            )
+        except Exception:  # Why: a malformed envelope on the shared tree channel must be dropped with its counter and never crash the stream; the channel is not exclusively owned by this library.
+            _sse_malformed_counter.add(1)
+            logger.debug("sse-redis-malformed-message", **log_fields)
+            return None
+
+        match admitted.verdict:
+            case TreeEnvelopeVerdict.NOT_IN_TREE:
+                # A forged or stale lineage marker names another tree: never
+                # forwarded, never tracked, but never silent either - the
+                # counter is what makes a mis-stamping publisher visible.
+                _sse_malformed_counter.add(1)
+                logger.debug(
+                    "sse-tree-foreign-envelope",
+                    **log_fields,
+                    envelope_job_id=admitted.job_id,
+                    envelope_root_id=admitted.root_id,
+                )
+                return None
+            case TreeEnvelopeVerdict.DUPLICATE:
+                return None
+            case TreeEnvelopeVerdict.DELIVER:
+                pass
+            case _:
+                assert_never(admitted.verdict)
+
+        if admitted.job_id == root_text:
+            root_status = admitted.status
+        return _TreeFrameAction(
+            kind="deliver",
+            frame=_make_sse_event(
+                event="terminal" if admitted.terminal else "progress",
+                seq=None,
+                data=raw_str,
+            ),
+            terminal=admitted.terminal,
+        )
+
     try:
         if not await _session_still_valid():
             logger.warning("sse-session-revoked", **log_fields, stream_phase="initial")
@@ -1232,11 +1322,10 @@ async def _tree_event_generator(
             status=root_status,
         )
         yield _progress_frame(status=root_status, data=progress_data)
-        if initial_drained:
-            yield _make_done_event()
-            return
 
-        while True:
+        tree_at_rest = initial_drained
+
+        while not tree_at_rest:
             if not _pool_still_ready():
                 return
             raw_msg = await _read_broker_message(pubsub, heartbeat_secs, log_fields=log_fields)
@@ -1256,74 +1345,73 @@ async def _tree_event_generator(
                 if tick.frame is not None:
                     yield tick.frame
                 if tick.outcome == "drained":
-                    yield _make_done_event()
-                    return
+                    tree_at_rest = True
+                    break
                 if tick.outcome == "unavailable":
                     return
                 if tick.frame is None:
                     yield _make_keepalive()
                 continue
 
-            raw_data: Any = raw_msg.get("data")
-            if raw_data is None:
+            action = _process_tree_message(raw_msg)
+            if action is None:
                 continue
-
-            try:
-                raw_str = _message_text(raw_data)
-                admitted = _admit_tree_envelope(tracker, raw_str)
-            except ProgressTreeTooLargeError as exc:
-                # Fail closed, never evict: forgetting an earlier job id would
-                # re-deliver that job's later events as new. No ``id:`` here
-                # either - a tree stream has no resume cursor.
-                logger.warning(
-                    "sse-tree-too-large",
-                    **log_fields,
-                    limit=exc.limit,
-                    tracked=exc.tracked,
-                )
-                yield _make_sse_event(event="error", seq=None, data=_TREE_TOO_LARGE_DATA)
+            if action.kind == "error":
+                yield action.frame
                 return
-            except Exception:  # Why: a malformed envelope on the shared tree channel must be dropped with its counter and never crash the stream; the channel is not exclusively owned by this library.
-                _sse_malformed_counter.add(1)
-                logger.debug("sse-redis-malformed-message", **log_fields)
-                continue
-
-            match admitted.verdict:
-                case TreeEnvelopeVerdict.NOT_IN_TREE:
-                    # A forged or stale lineage marker names another tree: never
-                    # forwarded, never tracked, but never silent either - the
-                    # counter is what makes a mis-stamping publisher visible.
-                    _sse_malformed_counter.add(1)
-                    logger.debug(
-                        "sse-tree-foreign-envelope",
-                        **log_fields,
-                        envelope_job_id=admitted.job_id,
-                        envelope_root_id=admitted.root_id,
-                    )
-                    continue
-                case TreeEnvelopeVerdict.DUPLICATE:
-                    continue
-                case TreeEnvelopeVerdict.DELIVER:
-                    pass
-                case _:
-                    assert_never(admitted.verdict)
-
-            if admitted.job_id == root_text:
-                root_status = admitted.status
-            yield _make_sse_event(
-                event="terminal" if admitted.terminal else "progress",
-                seq=None,
-                data=raw_str,
-            )
-            if admitted.terminal and root_status in TERMINAL_STATUSES:
+            yield action.frame
+            if action.terminal and root_status in TERMINAL_STATUSES:
                 # A root or descendant terminal transition while the root is
                 # terminal may be the last thing the tree does.
                 drained = await _tree_drained(pg_pool, sql, root_job_id, log_fields=log_fields)
                 if drained is None:
                     return
                 if drained:
-                    yield _make_done_event()
-                    return
+                    tree_at_rest = True
+                    break
+
+        # Non-blocking bounded drain of already-queued frames before emitting
+        # ``done`` (for example, a descendant terminal published before its
+        # commit made ``has_active_descendants`` return False, or a frame queued
+        # between subscribe and the opening snapshot). Reading with
+        # ignore_subscribe_messages=False steps past subscribe acks sitting
+        # ahead of queued publish frames without stopping early.
+        for _ in range(MAX_DRAINED_TREE_FRAMES):
+            if not _pool_still_ready():
+                return
+            raw_msg = await _read_broker_message(
+                pubsub,
+                0.0,
+                log_fields=log_fields,
+                ignore_subscribe_messages=False,
+            )
+            if raw_msg is None:
+                break
+            if not _is_publish_message(raw_msg):
+                continue
+            if not _pool_still_ready():
+                return
+            if not await _admit_streaming_phase(
+                session_valid=_session_still_valid,
+                job_authorized=_job_still_authorized,
+                log_fields=log_fields,
+            ):
+                return
+            action = _process_tree_message(raw_msg)
+            if action is None:
+                continue
+            if action.kind == "error":
+                yield action.frame
+                return
+            yield action.frame
+        else:
+            logger.warning(
+                "sse-tree-close-drain-limit-reached",
+                **log_fields,
+                drain_limit=MAX_DRAINED_TREE_FRAMES,
+            )
+
+        yield _make_done_event()
     finally:
         await _release_broker(pubsub, channels, sse_slot_semaphore, log_fields=log_fields)
 
