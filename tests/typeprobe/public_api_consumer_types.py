@@ -180,6 +180,8 @@ async def read_operational_summaries_through_the_client(
     fleet: WorkerFleetSummary = await client.list_workers(
         liveness_seconds=45, limit=100, timeout=2.0
     )
+    fleet_default: WorkerFleetSummary = await client.list_workers(liveness_seconds=None)
+    del fleet_default
     dead: DeadLetterSummary = await client.dead_letter_summary(sample_cap=500, timeout=2.0)
     return queues, fleet, dead
 

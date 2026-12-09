@@ -18,6 +18,7 @@ from taskq._ids import new_uuid
 from taskq.backend._protocol import WorkerFleetSummary, WorkerInfo
 from taskq.client import JobsClient, TaskQ
 from taskq.exceptions import ClientNotOpenError, SchemaNotMigratedError
+from taskq.settings import TaskQSettings
 from taskq.testing import FakeBackend, FakeClock, InMemoryBackend
 
 from ._read_bounds import (
@@ -142,8 +143,11 @@ def test_worker_fleet_dtos_are_frozen_with_immutable_sequences() -> None:
 
 async def test_jobs_client_list_workers_wires_the_backend_read() -> None:
     """``JobsClient`` reaches the backend and returns its snapshot, echoing the
-    caller's liveness window."""
+    caller's liveness window and defaulting to ``30`` on a bare client."""
     client = JobsClient(FakeBackend())
+
+    default_summary = await client.list_workers()
+    assert default_summary.liveness_window_seconds == 30
 
     summary = await client.list_workers(liveness_seconds=15, limit=10, timeout=2.0)
 
@@ -153,6 +157,44 @@ async def test_jobs_client_list_workers_wires_the_backend_read() -> None:
     assert summary.has_live_leader is False
     assert summary.liveness_window_seconds == 15
     assert summary.truncated is False
+
+
+async def test_jobs_client_list_workers_uses_configured_liveness_window_by_default() -> None:
+    """Omitting ``liveness_seconds`` resolves from
+    ``settings.admin_worker_liveness_seconds`` so the client agrees with the
+    admin UI and leader gauges; an explicit argument still overrides it."""
+    settings = TaskQSettings.load_from_dict({"TASKQ_ADMIN_WORKER_LIVENESS_SECONDS": "90"})
+    client = JobsClient(FakeBackend(), settings=settings)
+
+    configured = await client.list_workers()
+    assert configured.liveness_window_seconds == 90
+
+    explicit_none = await client.list_workers(liveness_seconds=None)
+    assert explicit_none.liveness_window_seconds == 90
+
+    override = await client.list_workers(liveness_seconds=45)
+    assert override.liveness_window_seconds == 45
+
+
+async def test_taskq_list_workers_folds_configured_liveness_window_from_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``TaskQ`` forwards omitted ``liveness_seconds`` through its settings
+    overlay so ``TASKQ_ADMIN_WORKER_LIVENESS_SECONDS`` reaches the backend."""
+    monkeypatch.setenv("TASKQ_ADMIN_WORKER_LIVENESS_SECONDS", "90")
+    from taskq.client._taskq import _settings_env_overlay
+
+    overlay = _settings_env_overlay()
+    settings = TaskQSettings.load_from_dict(overlay)
+    assert settings.admin_worker_liveness_seconds == 90
+
+    client = JobsClient(FakeBackend(), settings=settings)
+    taskq = TaskQ(dsn="postgresql://localhost/taskq")
+    taskq._client = client  # pyright: ignore[reportPrivateUsage]  # Why: exercises TaskQ.list_workers delegation without opening a live Postgres pool.
+
+    summary = await taskq.list_workers()
+    assert summary.liveness_window_seconds == 90
+    assert (await taskq.list_workers(liveness_seconds=20)).liveness_window_seconds == 20
 
 
 async def test_jobs_client_list_workers_translates_a_missing_schema(

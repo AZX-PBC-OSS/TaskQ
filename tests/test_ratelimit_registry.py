@@ -124,6 +124,37 @@ async def test_duplicate_reservation_identical_is_noop() -> None:
     assert reg.get_reservation("dup") is original
 
 
+@pytest.mark.parametrize(
+    ("first_schema", "second_schema"),
+    [("taskq", "custom_schema"), ("custom_schema", "taskq")],
+    ids=["default_then_custom", "custom_then_default"],
+)
+async def test_duplicate_reservation_schema_rebind_last_registration_wins(
+    first_schema: str,
+    second_schema: str,
+) -> None:
+    """A same-config ``ConcurrencyReservation`` with a differing ``schema``
+    rebinds the stored entry to the incoming copy in both registration orders
+    (last registration wins), while a differing config still fails closed."""
+    clock = FakeClock(_START)
+    reg = RateLimitRegistry()
+    first = _reservation("gpu", clock=clock).rebind_schema(first_schema)
+    second = _reservation("gpu", clock=clock).rebind_schema(second_schema)
+
+    reg.register(first)
+    assert reg.get_reservation("gpu") is first
+    assert reg.get_reservation("gpu").schema == first_schema
+
+    reg.register(second)
+    assert reg.get_reservation("gpu") is second
+    assert reg.get_reservation("gpu").schema == second_schema
+
+    # Config conflict with a differing schema still raises and preserves the stored entry.
+    with pytest.raises(ValueError, match="slots"):
+        reg.register(_reservation("gpu", slots=99, clock=clock).rebind_schema(first_schema))
+    assert reg.get_reservation("gpu") is second
+
+
 async def test_duplicate_sliding_window_identical_is_noop() -> None:
     """Identical re-registration preserves the original window; conflict does too."""
     reg = RateLimitRegistry()

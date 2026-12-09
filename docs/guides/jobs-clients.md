@@ -1712,7 +1712,7 @@ async def queue_summary(self, *, limit: int = 200, timeout: float = 5.0) -> Queu
 
 
 async def list_workers(
-    self, *, liveness_seconds: int = 30, limit: int = 200, timeout: float = 5.0
+    self, *, liveness_seconds: int | None = None, limit: int = 200, timeout: float = 5.0
 ) -> WorkerFleetSummary: ...
 
 
@@ -1754,12 +1754,12 @@ from taskq import QueueDepthSummary, QueueSummary
 
 | `QueueSummary` field | Type | Description |
 |---|---|---|
-| `captured_at` | `datetime` | The server-clock instant every value below describes. |
+| `captured_at` | `datetime` | The server-clock instant established at snapshot start that every value below describes. |
 | `pending_jobs` | `int` | Fleet-wide count of `pending` jobs. |
 | `scheduled_jobs` | `int` | Fleet-wide count of `scheduled` jobs, due or not. |
 | `running_jobs` | `int` | Fleet-wide count of `running` jobs. |
 | `oldest_due_age_seconds` | `float \| None` | Age of the oldest scheduled job that is already due — the promotion sweep's lag. `None` when nothing is due. |
-| `expired_lease_jobs` | `int` | `running` jobs whose claim lease has already elapsed. |
+| `expired_lease_jobs` | `int` | Every `running` job whose `lock_expires_at` has elapsed, including cancel-in-flight jobs — distinct from the `taskq.jobs.running.lease_expired` actionable-zombie gauge, which excludes in-flight cancellations within the cancel grace ladder. |
 | `queues` | `tuple[QueueDepthSummary, ...]` | At most `limit` per-queue rows, paused queues first and then by name. |
 | `truncated` | `bool` | More queues exist than `queues` returned. |
 
@@ -1781,7 +1781,7 @@ from taskq import WorkerFleetSummary, WorkerInfo
 | `workers` | `tuple[WorkerInfo, ...]` | At most `limit` workers, freshest `last_seen_at` first. |
 | `active_count` / `stale_count` | `int` | The whole fleet split by `liveness_seconds`, not just the returned page. |
 | `has_live_leader` | `bool` | A leader holds the maintenance lease *and* is inside it (its recorded expiry when it leases, otherwise its last ping within `liveness_seconds`). |
-| `liveness_window_seconds` | `int` | The window that classified the fleet, echoed back. |
+| `liveness_window_seconds` | `int` | The window that classified the fleet, echoed back. When `liveness_seconds` is omitted or `None`, `JobsClient` and `TaskQ` resolve it from `settings.admin_worker_liveness_seconds` (`TASKQ_ADMIN_WORKER_LIVENESS_SECONDS`, default `30`; a bare `JobsClient` without settings falls back to `30`). |
 | `truncated` | `bool` | More workers are registered than `workers` returned. |
 
 Each `WorkerInfo` carries `worker_id`, `hostname`, `pid`, the worker's configured

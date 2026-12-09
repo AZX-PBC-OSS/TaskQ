@@ -213,9 +213,7 @@ CHECK_LIVE_TIMEOUT_SECS: Final[float] = 1.0
 """Default maximum time :func:`check_live` waits for its event-loop callback to fire."""
 
 
-async def check_live(
-    *, timeout: float = CHECK_LIVE_TIMEOUT_SECS
-) -> tuple[bool, str]:  # noqa: ASYNC109  # Why: timeout is the public per-call deadline, validated and consumed by asyncio.wait_for inside.
+async def check_live(*, timeout: float = CHECK_LIVE_TIMEOUT_SECS) -> tuple[bool, str]:  # noqa: ASYNC109  # Why: timeout is the public per-call deadline and also the fire-time comparison bound checked after asyncio.wait_for returns.
     """Probe event-loop responsiveness via a scheduled callback.
 
     Schedules a timer callback on the running loop and requires it to run

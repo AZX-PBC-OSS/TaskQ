@@ -966,16 +966,22 @@ class RateLimitRegistry:
 
         Registration is **idempotent on identical config**: re-registering a
         name whose stored primitive matches the incoming one on every config
-        field is a logged no-op (``registry-register-idempotent-noop``), so
-        the worker bootstrap's collection pass and an embedder's explicit
-        ``register()`` can both run without order mattering.
+        field (and on ``schema`` for a ``ConcurrencyReservation``) is a
+        debug-logged no-op (``registry-register-idempotent-noop``), preserving
+        the existing instance.
+
+        When an incoming ``ConcurrencyReservation`` matches on every config
+        field but differs in ``schema``, ``register()`` **rebinds** the stored
+        entry to the incoming copy (last registration wins, logged at INFO)
+        rather than being order-independent. Embedders sharing a registry with
+        worker bootstrap should therefore register a settings-bound copy
+        (``reservation.rebind_schema(settings.schema_name)``) or register
+        before bootstrap runs; see :meth:`_register_reservation_unchecked`.
 
         Registration **fails closed on conflict**: re-registering a name with
         a different config raises ``ValueError``, naming the differing fields.
         One config per name — a silent re-bind would let two components
-        disagree about a bucket's limits. (The one sanctioned re-bind is a
-        ``ConcurrencyReservation`` differing only in its settings-bound
-        ``schema``; see :meth:`_register_reservation_unchecked`.)
+        disagree about a bucket's limits.
 
         Names beginning with the internal queue-cap prefix
         (``QUEUE_CONCURRENCY_PREFIX``) are rejected; internal queue-cap

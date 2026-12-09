@@ -273,9 +273,11 @@ async def _queue_summary(
     """Bounded live-queue snapshot (see ``Backend.queue_summary``).
 
     One ``REPEATABLE READ READ ONLY`` transaction gives every value the same
-    snapshot: the paused-first queue page is capped at ``limit + 1`` so the
-    caller learns truncation without materialising an unbounded queue list,
-    and the totals/due-age/expired-lease statement shares that snapshot. The
+    snapshot: the clock/due-age/expired-lease statement runs first to establish
+    both the snapshot and ``captured_at``, and a single per-queue aggregation
+    then returns both the fleet totals row and the paused-first queue page
+    capped at ``limit + 1`` so the caller learns truncation without
+    materialising an unbounded queue list or scanning live jobs twice. The
     server-side ``statement_timeout`` bounds each statement, and the same
     budget bounds pool acquisition. No statement reads terminal ``jobs``
     rows or ``job_attempts``.
@@ -287,30 +289,29 @@ async def _queue_summary(
         pool, "queue_summary", acquire_timeout=timeout
     ) as conn:
         async with conn.transaction(isolation="repeatable_read", readonly=True):
-            # set_config binds; SET LOCAL cannot. This read's contract is a
-            # bounded walk of the live indexes, so pin the planner to it:
-            # force_custom_plan replans against the table's CURRENT shape (a
-            # generic plan cached while the table was small can keep a history
-            # scan after terminal history grows), and enable_seqscan=off stops
-            # a stats skew from turning the read into a full `jobs` scan. Both
-            # are transaction-local and reset with the transaction.
+            # set_config binds; SET LOCAL cannot. force_custom_plan replans
+            # against the table's CURRENT shape so a generic plan cached while
+            # the table was small cannot keep a history scan after terminal
+            # history grows. Both settings are transaction-local.
             await conn.execute(
                 "SELECT set_config('statement_timeout', $1, true), "
-                "set_config('plan_cache_mode', 'force_custom_plan', true), "
-                "set_config('enable_seqscan', 'off', true)",
+                "set_config('plan_cache_mode', 'force_custom_plan', true)",
                 f"{statement_timeout_ms}ms",
             )
+            scalars = await conn.fetchrow(sql.queue_summary_scalars)
+            assert scalars is not None  # the clock CTE always contributes one row
             queue_records = await conn.fetch(sql.queue_summary_queues, page_fetch_limit)
-            totals = await conn.fetchrow(sql.queue_summary_totals)
-    assert totals is not None  # the clock CTE always contributes one row
-    oldest_due_age = totals["oldest_due_age_seconds"]
+    assert queue_records and bool(queue_records[0]["is_total"])
+    totals = queue_records[0]
+    page_records = queue_records[1:]
+    oldest_due_age = scalars["oldest_due_age_seconds"]
     return QueueSummary(
-        captured_at=totals["captured_at"],
-        pending_jobs=int(totals["pending_jobs"]),
-        scheduled_jobs=int(totals["scheduled_jobs"]),
-        running_jobs=int(totals["running_jobs"]),
+        captured_at=scalars["captured_at"],
+        pending_jobs=int(totals["pending"]),
+        scheduled_jobs=int(totals["scheduled"]),
+        running_jobs=int(totals["running"]),
         oldest_due_age_seconds=(None if oldest_due_age is None else float(oldest_due_age)),
-        expired_lease_jobs=int(totals["expired_lease_jobs"]),
+        expired_lease_jobs=int(scalars["expired_lease_jobs"]),
         queues=tuple(
             QueueDepthSummary(
                 queue=str(rec["queue"]),
@@ -322,9 +323,9 @@ async def _queue_summary(
                     None if rec["max_concurrent"] is None else int(rec["max_concurrent"])
                 ),
             )
-            for rec in queue_records[:limit]
+            for rec in page_records[:limit]
         ),
-        truncated=len(queue_records) > limit,
+        truncated=len(page_records) > limit,
     )
 
 
@@ -357,18 +358,13 @@ async def _list_workers(
         pool, "list_workers", acquire_timeout=timeout
     ) as conn:
         async with conn.transaction(isolation="repeatable_read", readonly=True):
-            # set_config binds; SET LOCAL cannot. The page's contract is a
-            # bounded walk of the worker and live-running indexes, so pin the
-            # planner to it: force_custom_plan replans against the tables'
-            # CURRENT shape (a generic plan formed while the fleet or the
-            # running population was smaller can outlive that shape), and
-            # enable_seqscan=off stops a stats skew from turning the per-worker
-            # running count into a full `jobs` scan. Both are
-            # transaction-local and reset with the transaction.
+            # set_config binds; SET LOCAL cannot. force_custom_plan replans
+            # against the tables' CURRENT shape so a generic plan formed while
+            # the fleet or running population was smaller cannot outlive that
+            # shape. Both settings are transaction-local.
             await conn.execute(
                 "SELECT set_config('statement_timeout', $1, true), "
-                "set_config('plan_cache_mode', 'force_custom_plan', true), "
-                "set_config('enable_seqscan', 'off', true)",
+                "set_config('plan_cache_mode', 'force_custom_plan', true)",
                 f"{statement_timeout_ms}ms",
             )
             fleet = await conn.fetchrow(sql.list_workers_fleet, sql_liveness_seconds)

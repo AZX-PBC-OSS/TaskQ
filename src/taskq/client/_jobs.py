@@ -1780,7 +1780,7 @@ class JobsClient:
     async def list_workers(
         self,
         *,
-        liveness_seconds: int = 30,
+        liveness_seconds: int | None = None,
         limit: int = 200,
         timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is forwarded to the backend's server-side statement bound.
     ) -> WorkerFleetSummary:
@@ -1802,15 +1802,25 @@ class JobsClient:
         answers from one ``REPEATABLE READ READ ONLY`` transaction and reads no
         terminal ``jobs`` row and no ``job_attempts`` row. ``liveness_seconds``
         is the window separating a live worker from a stale registration;
-        ``timeout`` seconds bounds each server-side statement. An invalid
-        ``liveness_seconds``, ``limit`` or ``timeout`` raises
-        :class:`ValueError` before a connection is acquired. A backend with no
-        worker registry (the in-memory test backend) raises
-        :class:`NotImplementedError` rather than fabricating an empty fleet.
+        when omitted or ``None``, it resolves from
+        ``settings.admin_worker_liveness_seconds`` (falling back to ``30`` on a
+        bare client constructed without settings). ``timeout`` seconds bounds
+        each server-side statement. An invalid ``liveness_seconds``, ``limit``
+        or ``timeout`` raises :class:`ValueError` before a connection is
+        acquired. A backend with no worker registry (the in-memory test
+        backend) raises :class:`NotImplementedError` rather than fabricating an
+        empty fleet.
         """
+        resolved_liveness = (
+            liveness_seconds
+            if liveness_seconds is not None
+            else (
+                self._settings.admin_worker_liveness_seconds if self._settings is not None else 30
+            )
+        )
         with self._translate_schema_errors():
             return await self._backend.list_workers(
-                liveness_seconds=liveness_seconds, limit=limit, timeout=timeout
+                liveness_seconds=resolved_liveness, limit=limit, timeout=timeout
             )
 
     async def list(self, filter: JobFilter) -> JobPage:

@@ -545,16 +545,6 @@ def ensure_sslmode_require(dsn: str) -> str:
     return urlunparse(parsed._replace(query=urlencode(query, doseq=True)))
 
 
-def _userinfo_user(netloc: str) -> str:
-    """The user named in a URL authority's userinfo, or ``""`` when it names none.
-
-    Partitioned at the **last** ``@``: an unencoded userinfo password may
-    itself contain one, and the hostspec never does (the same discipline
-    ``taskq.aws`` applies when it reads a DSN).
-    """
-    return netloc.rpartition("@")[0].partition(":")[0]
-
-
 def _dsn_has_username(dsn: str) -> bool:
     """Whether *dsn* already names a Postgres user of its own.
 
@@ -564,7 +554,7 @@ def _dsn_has_username(dsn: str) -> bool:
     as blank too, so a credential may fill the slot.
     """
     parsed = urlparse(str(dsn))
-    if unquote(_userinfo_user(parsed.netloc)).strip():
+    if unquote(parsed.username or "").strip():
         return True
     query_users = parse_qs(parsed.query, keep_blank_values=True).get("user", ())
     return any(user.strip() for user in query_users)
@@ -593,7 +583,7 @@ def _resolve_effective_pg_username(dsn: str, credential: PgCredential, *, role: 
         return credential.username
 
     parsed = urlparse(str(dsn))
-    userinfo_user = _userinfo_user(parsed.netloc)
+    userinfo_user = parsed.username or ""
     query_user = None
     if userinfo_user and not unquote(userinfo_user).strip():
         # Asyncpg gives non-empty raw userinfo precedence over ?user=. Return the
@@ -654,11 +644,7 @@ def enrich_pg_dsn(dsn: str, credential: PgCredential) -> str:
     # A credential-supplied username (or a query role promoted past blank
     # userinfo) is percent-encoded; an existing userinfo role is kept exactly
     # as written so its already-encoded principal remains byte-identical.
-    user = (
-        quote(effective_user, safe="")
-        if effective_user is not None
-        else _userinfo_user(parsed.netloc)
-    )
+    user = quote(effective_user, safe="") if effective_user is not None else (parsed.username or "")
     if user:
         # The userinfo will carry a user, which shadows any query user= in
         # asyncpg's resolver - drop the stale query copy. When the userinfo

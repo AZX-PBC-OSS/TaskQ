@@ -3967,8 +3967,10 @@ JWT `oid` claim unless `redis_username=` pins it; see
 [managed-identities.md](managed-identities.md#postgres-role-precedence) for
 the full role-precedence table and the token-to-username derivation). When a
 derived name yields, the factory logs `pg-credential-dsn-username-preserved` at
-INFO with the pool role and the fallback principal — never the token or the
-DSN — so the effective role is visible in the worker's startup logs.
+INFO with the connection-door label (`role`) and the fallback principal that
+yielded (`credential_username`) — never the token, the DSN, or the winning
+PostgreSQL role — so operators can see the yield in startup logs and read the
+winning PostgreSQL role from the DSN.
 
 ---
 
@@ -4257,13 +4259,18 @@ nothing was lost, the move is documented here).
   behaviour is unchanged — the allowed set has always been `{2, 3, None}`, and
   an out-of-set value is still rejected at settings load — so no configuration
   change is required.
-- **`taskq.worker.health.check_live` is public**: a bounded event-loop
-  liveness probe used by the health endpoint and the `taskq health` CLI.
+- **`taskq.worker.health.check_live` is public (and now fails `/live` and
+  `/ready` on stalls past 1 s)**: a bounded event-loop liveness probe used by
+  the health endpoint and the worker health socket behind `taskq health`.
   `async def check_live(*, timeout: float = 1.0) -> tuple[bool, str]` returns
   `(True, "ok")` when a loop-scheduled callback fires inside *timeout*, and
   `(False, <reason naming the timeout>)` otherwise; a non-finite, non-positive
   or `bool` timeout raises `ValueError`. The timer handle is cancelled on every
-  exit path, so a probe leaves no stale callback behind.
+  exit path, so a probe leaves no stale callback behind. Because the verdict
+  now checks the callback's actual fire time against the deadline rather than
+  only whether the wait resolved once the loop unblocked, synchronous
+  event-loop stalls exceeding the built-in 1-second budget now fail `/live` and
+  `/ready` with HTTP 503 and can trigger orchestrator restarts.
 - **`taskq.worker.run_worker_to_exit` is re-exported**: importable beside
   `worker_main` / `worker_main_async` without pulling `asyncpg` into the import
   path (the same lazy re-export discipline the rest of `taskq.worker`

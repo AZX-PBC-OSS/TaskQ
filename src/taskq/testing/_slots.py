@@ -162,6 +162,14 @@ class _SlotTable:
                 if i < desired_slots and (slot.draining or slot.keyed != keyed):
                     bucket[i] = replace(slot, draining=False, keyed=slot.keyed and keyed)
 
+    def active_slot_count(self, bucket_name: str) -> int:
+        """Count non-draining slots in *bucket_name* (0 when absent or cleared)."""
+        with self._lock:
+            bucket = self._buckets.get(bucket_name)
+            if not bucket:
+                return 0
+            return sum(1 for slot in bucket.values() if not slot.draining)
+
     def extend_leases_for_job(
         self,
         job_id: UUID,

@@ -35,7 +35,7 @@ from taskq.backend._protocol import (
 )
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.batch import BatchCompletionStatus, apply_batch_terminal_outcome, decide_batch_status
-from taskq.constants import MAX_QUEUE_MAX_CONCURRENT
+from taskq.constants import MAX_QUEUE_MAX_CONCURRENT, QUEUE_CONCURRENCY_PREFIX
 from taskq.context import (
     ItemOutcomes,
     JobContext,
@@ -634,9 +634,10 @@ def set_queue_max_concurrent(
 ) -> None:
     """Set (or clear, with ``None``) a queue's concurrency cap (test-only).
 
-    The twin of ``queues.max_concurrent``: same name rule and same stored
-    domain as the PostgreSQL operator seam, so a test cannot configure a
-    queue production could never have configured.
+    The twin of ``taskq.backend._dispatch.set_queue_max_concurrent``: enforces
+    the same queue-name and domain rules, records the configured queue, and
+    reconciles the queue's ``_SlotTable`` bucket so admission and
+    ``queue_summary`` share one source of truth.
     """
     _validate_queue_name(queue_name)
     if isinstance(max_concurrent, bool) or (
@@ -646,10 +647,12 @@ def set_queue_max_concurrent(
             f"max_concurrent must be between 1 and {MAX_QUEUE_MAX_CONCURRENT} or None, "
             f"got {max_concurrent!r}"
         )
-    if max_concurrent is None:
-        backend._queue_max_concurrent.pop(queue_name, None)  # pyright: ignore[reportPrivateUsage]  # Why: co-located access pattern; this module owns the twin's queue state.
-    else:
-        backend._queue_max_concurrent[queue_name] = max_concurrent  # pyright: ignore[reportPrivateUsage]  # Why: co-located access pattern; this module owns the twin's queue state.
+    desired_slots = 0 if max_concurrent is None else max_concurrent
+    backend.slot_table.sync_slots(
+        f"{QUEUE_CONCURRENCY_PREFIX}{queue_name}",
+        desired_slots,
+        backend._clock.now(),  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; reconciles held leases against the twin's injected clock.
+    )
     backend._configured_queues.add(queue_name)  # pyright: ignore[reportPrivateUsage]  # Why: a cap write upserts the `queues` row, and clearing it leaves the row in place.
 
 

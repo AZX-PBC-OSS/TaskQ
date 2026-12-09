@@ -2193,9 +2193,12 @@ class QueueSummary:
     paused queues first and then by queue name, with ``truncated`` true
     when more queues exist than were returned. ``oldest_due_age_seconds``
     is the age of the oldest scheduled job that is already due, ``None``
-    when no scheduled job is due. ``expired_lease_jobs`` counts running
-    jobs whose lease has elapsed. All five values are captured from one
-    consistent snapshot.
+    when no scheduled job is due. ``expired_lease_jobs`` counts every
+    ``running`` row past ``lock_expires_at``, including cancel-in-flight
+    rows — distinct from the ``taskq.jobs.running.lease_expired``
+    actionable-zombie gauge, which excludes in-flight cancellations within
+    the cancel grace ladder. All values are captured from one consistent
+    snapshot stamped at ``captured_at``.
     """
 
     captured_at: datetime

@@ -43,7 +43,11 @@ from taskq.backend._protocol import (
     validate_queue_summary_bounds,
 )
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
-from taskq.constants import DEFAULT_EVENT_POLL_LIMIT, DEFAULT_RECLAIM_POLL_LIMIT
+from taskq.constants import (
+    DEFAULT_EVENT_POLL_LIMIT,
+    DEFAULT_RECLAIM_POLL_LIMIT,
+    QUEUE_CONCURRENCY_PREFIX,
+)
 
 if TYPE_CHECKING:
     from taskq.testing.in_memory import InMemoryBackend
@@ -321,11 +325,17 @@ async def _queue_summary(
                 expired_lease_jobs += 1
 
     paused_queues = self._paused_queues  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; the pause set is this backend's own state.
+    slot_table = self._slot_table  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; queue caps live in _slot_table as a single source of truth.
     queues = set(per_queue) | set(self._configured_queues)  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; the configured-queue set mirrors the `queues` table rows.
     ordered = sorted(queues, key=lambda queue: (queue not in paused_queues, queue))
     rows: list[QueueDepthSummary] = []
     for queue in ordered[:limit]:
         pending, scheduled, running = per_queue.get(queue, (0, 0, 0))
+        active_cap = (
+            slot_table.active_slot_count(f"{QUEUE_CONCURRENCY_PREFIX}{queue}")
+            if slot_table is not None
+            else 0
+        )
         rows.append(
             QueueDepthSummary(
                 queue=queue,
@@ -333,7 +343,7 @@ async def _queue_summary(
                 scheduled=scheduled,
                 running=running,
                 paused=queue in paused_queues,
-                max_concurrent=self._queue_max_concurrent.get(queue),  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; configured caps.
+                max_concurrent=(active_cap or None),
             )
         )
     return QueueSummary(

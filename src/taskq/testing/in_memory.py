@@ -466,15 +466,13 @@ class InMemoryBackend:
         self._archive_attempts: dict[JobId, list[AttemptRow]] = {}
         self._schedules: dict[UUID, ScheduleRecord] = {}
         self._queues: dict[str, QueueMode] = {}
-        # The per-queue concurrency caps: the mirror of `queues.max_concurrent`.
-        # A queue absent from the map is uncapped (NULL), the same reading the
-        # PostgreSQL column gives.
-        self._queue_max_concurrent: dict[str, int] = {}
         # Every queue name that has a `queues` row in the twin: a mode, pause,
         # or cap write creates one and a resume or cleared cap leaves it in
         # place, exactly as the table row survives. ``queue_summary`` reads
         # this set as the queue universe, so a configured-but-idle queue
-        # stays visible after a resume.
+        # stays visible after a resume. Per-queue concurrency caps live in
+        # ``_slot_table`` as a single source of truth shared by admission
+        # headroom and ``queue_summary``.
         self._configured_queues: set[str] = set()
         # The paused queue set: the mirror of `queues.paused_at IS NOT NULL`.
         # A set, not a timestamp map: the twin simulates claim selection and
@@ -819,10 +817,12 @@ class InMemoryBackend:
     def set_queue_max_concurrent(self, queue_name: str, max_concurrent: int | None) -> None:
         """Set or clear a queue's concurrency cap (test-only).
 
-        The mirror of ``queues.max_concurrent`` for tests that need a
-        configured cap the summary can report. Validates the name and range
-        through the same rules the PostgreSQL operator seam applies, so the
-        twin cannot hold a state production could not reach.
+        The mirror of ``set_queue_max_concurrent``: validates the queue name
+        and cap domain through the same rules the PostgreSQL operator seam
+        applies, records the configured queue, and reconciles its
+        ``_SlotTable`` bucket (creating slots on set, marking held surplus
+        slots ``draining`` on shrink, and deleting free slots on clear) so
+        admission headroom and ``queue_summary`` read one source of truth.
         """
         _set_queue_max_concurrent(self, queue_name, max_concurrent)
 

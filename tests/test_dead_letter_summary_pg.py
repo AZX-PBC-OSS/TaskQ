@@ -16,7 +16,7 @@ independent of closed-episode history).
 
 from __future__ import annotations
 
-import re
+import json
 import sys
 from collections.abc import AsyncIterator
 from datetime import timedelta
@@ -53,6 +53,7 @@ from ._dlq_memory import (
 from ._dlq_memory import (
     make_backend as _make_memory_backend,
 )
+from ._read_bounds import plan_index_usage as _plan_index_usage
 
 if TYPE_CHECKING:
     from taskq.testing.fixtures import ModulePgSchema
@@ -433,7 +434,7 @@ class _RecordingPool:
     def __init__(self, pool: asyncpg.Pool) -> None:
         self._pool = pool
         self.statements: list[tuple[str, tuple[object, ...]]] = []
-        self.plans: list[str] = []
+        self.plans: list[dict[str, Any]] = []
 
     def acquire(self, **kwargs: object) -> Any:
         outer = self
@@ -456,8 +457,9 @@ class _RecordingConnection:
 
     async def fetchrow(self, sql: str, *args: object, **kwargs: object) -> Any:
         self._owner.statements.append((sql, args))
-        plan_rows = await self._inner.fetch(f"EXPLAIN (ANALYZE, BUFFERS) {sql}", *args)
-        self._owner.plans.append("\n".join(str(row["QUERY PLAN"]) for row in plan_rows))
+        plan_raw = await self._inner.fetchval(f"EXPLAIN (FORMAT JSON) {sql}", *args)
+        parsed: Any = json.loads(plan_raw) if isinstance(plan_raw, str) else plan_raw
+        self._owner.plans.append(parsed[0]["Plan"])
         return await self._inner.fetchrow(sql, *args, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
@@ -500,13 +502,24 @@ async def test_dead_letter_summary_executes_the_shared_statement_with_an_index_s
     assert args == (fetch_limit,)
 
     assert len(pool.plans) == 1
-    plan = pool.plans[0]
-    assert "dead_letter_entries_open_entered_idx" in plan, plan
-    assert not re.search(r"Seq Scan on dead_letter_entries\b", plan), plan
-    assert plan.count("Index Only Scan") >= 2, (
-        "both the capped depth arm and the oldest-age arm must be index reads: " + plan
+    usage = _plan_index_usage(pool.plans[0])
+    assert not any(
+        node == "Seq Scan" and relation == "dead_letter_entries" for node, relation, _, _ in usage
+    ), f"dead_letter_summary sequential-scans dead_letter_entries: {usage}"
+    index_scans = [
+        entry
+        for entry in usage
+        if entry[0] in {"Index Scan", "Index Only Scan"}
+        and entry[1] == "dead_letter_entries"
+        and entry[2] == "dead_letter_entries_open_entered_idx"
+    ]
+    assert len(index_scans) >= 2, (
+        f"both the capped depth arm and the oldest-age arm must ride "
+        f"dead_letter_entries_open_entered_idx: {usage}"
     )
-    assert "Limit" in plan, "the depth arm's LIMIT is what bounds the read: " + plan
+    assert any(node == "Limit" for node, _, _, _ in usage), (
+        f"the depth arm's LIMIT is what bounds the read: {usage}"
+    )
 
 
 async def _count_summary_row_visits(pool: asyncpg.Pool, schema: str) -> int:

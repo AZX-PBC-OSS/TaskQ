@@ -436,9 +436,11 @@ class _ConcurrentInsertPool:
     """Pool that commits one extra pending job after the first statement.
 
     The read's two statements must share one ``REPEATABLE READ`` snapshot: the
-    insert commits between them (on its own connection), and the totals must
-    still describe the pre-insert state. A ``READ COMMITTED`` regression sees
-    the new row in the totals and fails the assertion.
+    insert commits between the scalar snapshot-start statement and the
+    per-queue/totals statement (on its own connection), and the second
+    statement must still describe the pre-insert state. A ``READ COMMITTED``
+    regression sees the new row in both the fleet totals and the queue page
+    and fails the assertion.
     """
 
     def __init__(self, pool: asyncpg.Pool, *, insert_conn: asyncpg.Connection, schema: str) -> None:
@@ -461,7 +463,7 @@ class _ConcurrentInsertPool:
 
         class _Acquire:
             async def __aenter__(self) -> Any:
-                return _InsertAfterFirstFetch(await inner_acquire.__aenter__(), outer)
+                return _InsertAfterFirstStatement(await inner_acquire.__aenter__(), outer)
 
             async def __aexit__(self, *exc: object) -> Any:
                 return await inner_acquire.__aexit__(*exc)
@@ -469,17 +471,17 @@ class _ConcurrentInsertPool:
         return _Acquire()
 
 
-class _InsertAfterFirstFetch:
+class _InsertAfterFirstStatement:
     def __init__(self, inner: Any, owner: _ConcurrentInsertPool) -> None:
         self._inner = inner
         self._owner = owner
 
-    async def fetch(self, sql: str, *args: object, **kwargs: object) -> Any:
-        rows = await self._inner.fetch(sql, *args, **kwargs)
+    async def fetchrow(self, sql: str, *args: object, **kwargs: object) -> Any:
+        row = await self._inner.fetchrow(sql, *args, **kwargs)
         if not self._owner.inserted:
             self._owner.inserted = True
             await self._owner.insert_pending()
-        return rows
+        return row
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -489,8 +491,9 @@ async def test_queue_summary_reads_one_snapshot_across_both_statements(
     clean_jobs_app: JobsApp,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """A job committed between the queue page and the totals stays invisible:
-    both statements share the transaction's ``REPEATABLE READ`` snapshot."""
+    """A job committed between the scalar snapshot-start statement and the
+    queue/totals statement stays invisible: both statements share the
+    transaction's ``REPEATABLE READ`` snapshot."""
     schema = module_pg_schema.schema_name
     bundle = render(schema)
     await clean_jobs_app.backend.enqueue(
@@ -552,26 +555,30 @@ async def test_queue_summary_plans_are_index_served_without_scanning_jobs(
         queue_page_plan = await conn.fetchval(
             f"EXPLAIN (FORMAT JSON) {bundle.queue_summary_queues}", 201
         )
-        totals_plan = await conn.fetchval(f"EXPLAIN (FORMAT JSON) {bundle.queue_summary_totals}")
+        scalars_plan = await conn.fetchval(f"EXPLAIN (FORMAT JSON) {bundle.queue_summary_scalars}")
 
     def _document(raw: object) -> dict[str, Any]:
         parsed: Any = json.loads(raw) if isinstance(raw, str) else raw
         return parsed[0]["Plan"]  # type: ignore[no-any-return]  # Why: EXPLAIN FORMAT JSON is a list with one plan document.
 
-    for raw, label in ((queue_page_plan, "queue page"), (totals_plan, "totals")):
+    for raw, label in ((queue_page_plan, "queue page"), (scalars_plan, "scalars")):
         usage = _plan_index_usage(_document(raw))
         assert not any(
             node == "Seq Scan" and relation == "jobs" for node, relation, _, _ in usage
         ), f"{label} sequential-scans jobs: {usage}"
 
-    queue_indexes = {name for _, _, name, _ in _plan_index_usage(_document(queue_page_plan))}
+    queue_usage = _plan_index_usage(_document(queue_page_plan))
+    queue_indexes = {name for _, _, name, _ in queue_usage}
     assert "jobs_dispatch_idx" in queue_indexes
 
-    totals_usage = _plan_index_usage(_document(totals_plan))
-    scheduled = [entry for entry in totals_usage if entry[2] == "jobs_scheduled_wake_idx"]
-    expired = [entry for entry in totals_usage if entry[2] == "jobs_running_lock_expires_idx"]
-    assert scheduled, totals_usage
-    assert expired, totals_usage
+    scalars_usage = _plan_index_usage(_document(scalars_plan))
+    # Scalars must not re-scan the pending backlog: fleet pending/scheduled/running
+    # totals come from queue_summary_queues' single per-queue aggregation pass.
+    assert not any(name == "jobs_dispatch_idx" for _, _, name, _ in scalars_usage), scalars_usage
+    scheduled = [entry for entry in scalars_usage if entry[2] == "jobs_scheduled_wake_idx"]
+    expired = [entry for entry in scalars_usage if entry[2] == "jobs_running_lock_expires_idx"]
+    assert scheduled, scalars_usage
+    assert expired, scalars_usage
     assert any("scheduled_at" in entry[3] for entry in scheduled), scheduled
     assert any("lock_expires_at" in entry[3] for entry in expired), expired
 
@@ -646,6 +653,10 @@ async def test_queue_summary_row_visits_are_independent_of_terminal_history(
     finally:
         await conn.close()
 
+    # Positive non-vacuous floors: both statements must actually visit the
+    # live rows, so a drifted driver method or disabled counter cannot pass at 0.
+    assert small[0] > 0, small
+    assert small[1] > 0, small
     for measurement in (small, large):
         assert measurement[0] <= _HISTORY_TERMINAL_ROWS // 10, measurement
         assert measurement[1] <= _HISTORY_TERMINAL_ROWS // 10, measurement

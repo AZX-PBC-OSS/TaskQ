@@ -19,6 +19,7 @@ import pytest
 from taskq._ids import new_uuid
 from taskq.backend._protocol import QueueSummary
 from taskq.client import JobsClient, TaskQ
+from taskq.constants import MAX_QUEUE_MAX_CONCURRENT, QUEUE_CONCURRENCY_PREFIX
 from taskq.exceptions import ClientNotOpenError, SchemaNotMigratedError
 from taskq.testing import FakeClock, InMemoryBackend, make_enqueue_args
 
@@ -222,15 +223,22 @@ class _EmptyQueueSummaryPool:
     async def execute(self, _: str, statement_timeout: str) -> None:
         self.statement_timeout = statement_timeout
 
-    async def fetch(self, _: str, __: int) -> list[object]:
-        return []
+    async def fetch(self, _: str, __: int) -> list[dict[str, object]]:
+        return [
+            {
+                "is_total": True,
+                "queue": None,
+                "pending": 0,
+                "scheduled": 0,
+                "running": 0,
+                "paused": False,
+                "max_concurrent": None,
+            }
+        ]
 
     async def fetchrow(self, _: str) -> dict[str, object]:
         return {
             "captured_at": _NOW,
-            "pending_jobs": 0,
-            "scheduled_jobs": 0,
-            "running_jobs": 0,
             "oldest_due_age_seconds": None,
             "expired_lease_jobs": 0,
         }
@@ -296,3 +304,101 @@ async def test_taskq_queue_summary_requires_an_open_client() -> None:
 
     with pytest.raises(ClientNotOpenError):
         await taskq.queue_summary()
+
+
+async def test_in_memory_queue_cap_setter_reconciles_slot_table_for_set_shrink_and_clear() -> None:
+    """``set_queue_max_concurrent`` materialises ``_SlotTable`` rows on set,
+    marks held surplus rows ``draining`` on shrink, and deletes free rows while
+    leaving held rows draining on clear — sharing one source of truth with
+    ``queue_summary`` and admission."""
+    backend = _memory_backend()
+    bucket = f"{QUEUE_CONCURRENCY_PREFIX}capped"
+    worker_id = new_uuid()
+    lease = timedelta(seconds=60)
+
+    # Set cap to 5: 5 active slots materialised and reported by queue_summary.
+    backend.set_queue_max_concurrent("capped", 5)
+    assert backend.slot_table.active_slot_count(bucket) == 5
+    summary = await backend.queue_summary()
+    assert [(row.queue, row.max_concurrent) for row in summary.queues] == [("capped", 5)]
+
+    # Acquire all 5 slots (held by live jobs).
+    job_ids = [new_uuid() for _ in range(5)]
+    acquired = [backend.slot_table.acquire(bucket, jid, worker_id, lease, _NOW) for jid in job_ids]
+    assert acquired == [0, 1, 2, 3, 4]
+    assert backend.slot_table.acquire(bucket, new_uuid(), worker_id, lease, _NOW) == -1
+
+    # Shrink to 3: active cap drops to 3, held surplus slots 3 and 4 become
+    # draining, and releasing a draining slot removes it rather than freeing it.
+    backend.set_queue_max_concurrent("capped", 3)
+    assert backend.slot_table.active_slot_count(bucket) == 3
+    shrunk = await backend.queue_summary()
+    assert [(row.queue, row.max_concurrent) for row in shrunk.queues] == [("capped", 3)]
+    assert backend.slot_table.release(bucket, acquired[3], worker_id) is True
+    assert backend.slot_table.acquire(bucket, new_uuid(), worker_id, lease, _NOW) == -1
+    assert backend.slot_table.release(bucket, acquired[0], worker_id) is True
+    assert backend.slot_table.acquire(bucket, new_uuid(), worker_id, lease, _NOW) == 0
+
+    # Clear with None: free slots deleted, held slots marked draining, summary
+    # reports uncapped (None) while keeping the configured queue visible.
+    assert backend.slot_table.release(bucket, acquired[1], worker_id) is True
+    backend.set_queue_max_concurrent("capped", None)
+    assert backend.slot_table.active_slot_count(bucket) == 0
+    cleared = await backend.queue_summary()
+    assert [(row.queue, row.max_concurrent) for row in cleared.queues] == [("capped", None)]
+    assert backend.slot_table.acquire(bucket, new_uuid(), worker_id, lease, _NOW) == -1
+
+
+async def test_in_memory_queue_cap_setter_and_dispatch_admission_share_one_bucket() -> None:
+    """Setting a cap through ``set_queue_max_concurrent`` governs dispatch
+    headroom through the same slot bucket, and direct slot-table mutations
+    surface in ``queue_summary`` without a second cap map."""
+    backend = _memory_backend()
+    worker_id = new_uuid()
+    lease = timedelta(seconds=60)
+    bucket = f"{QUEUE_CONCURRENCY_PREFIX}admit"
+
+    backend.set_queue_max_concurrent("admit", 2)
+    for _ in range(4):
+        await _enqueue(backend, "admit", _NOW)
+
+    # First claim takes two jobs and holds both queue-cap slots; while both
+    # slots are held, dispatch_batch admits no further work from that queue.
+    first_two = await backend.dispatch_batch(worker_id, ["admit"], 2, lease)
+    assert len(first_two) == 2
+    for row in first_two:
+        assert backend.slot_table.acquire(bucket, row.id, worker_id, lease, _NOW) >= 0
+
+    blocked = await backend.dispatch_batch(worker_id, ["admit"], 2, lease)
+    assert blocked == []
+
+    # Clearing the cap unblocks dispatch even while the prior holders still
+    # hold their draining rows, matching Postgres's active_by_bucket gate.
+    backend.set_queue_max_concurrent("admit", None)
+    after_clear = await backend.dispatch_batch(worker_id, ["admit"], 2, lease)
+    assert len(after_clear) == 2
+
+    # Direct slot-table updates on a queue are reflected directly by queue_summary.
+    backend.slot_table.sync_slots(bucket, 4, _NOW)
+    summary = await backend.queue_summary()
+    row = next(entry for entry in summary.queues if entry.queue == "admit")
+    assert row.max_concurrent == 4
+
+
+@pytest.mark.parametrize(
+    "bad_cap",
+    [0, -1, True, False, MAX_QUEUE_MAX_CONCURRENT + 1],
+    ids=["zero", "negative", "bool_true", "bool_false", "above_ceiling"],
+)
+async def test_in_memory_set_queue_max_concurrent_rejects_invalid_domain(
+    bad_cap: int,
+) -> None:
+    """The in-memory cap setter enforces the same domain as the production
+    operator seam and mutates nothing on refusal."""
+    backend = _memory_backend()
+
+    with pytest.raises(ValueError):
+        backend.set_queue_max_concurrent("valid_q", bad_cap)
+
+    summary = await backend.queue_summary()
+    assert summary.queues == ()

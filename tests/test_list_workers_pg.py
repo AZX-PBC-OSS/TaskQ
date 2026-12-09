@@ -541,16 +541,25 @@ async def test_list_workers_plans_are_index_served_without_scanning_jobs(
 
     async with _pool(clean_jobs_app).acquire() as conn:
         worker_id = await _seed_worker(conn, schema, last_seen_age_seconds=_LIVE_AGE_SECONDS)
+        # Seed enough worker rows so PostgreSQL's default cost model chooses
+        # the ordered workers_last_seen_idx scan for LIMIT 201 rather than a
+        # single-page seq scan on a 1-row table.
+        await conn.execute(
+            f'INSERT INTO "{schema}".workers '
+            "(id, hostname, pid, queues, started_at, last_seen_at) "
+            "SELECT uuidv7(), 'worker-bg', 1000 + g, ARRAY['default']::text[], "
+            "clock_timestamp() - interval '2 hours', "
+            "clock_timestamp() - make_interval(secs => 60 + g) "
+            "FROM generate_series(1, 2000) AS g"
+        )
         await _seed_jobs(conn, schema, status="running", worker_id=worker_id, count=50)
         await seed_terminal_jobs(conn, schema, 50_000)
+        await conn.execute(f'VACUUM (ANALYZE) "{schema}".workers')
         await conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
-        # EXPLAIN inside the read's own transaction-local planner pin, so the
-        # measured plan is the one production gets, not the planner's default.
+        # EXPLAIN inside the read's own transaction-local plan_cache_mode, so
+        # the measured plan is the one production gets.
         async with conn.transaction():
-            await conn.execute(
-                "SELECT set_config('plan_cache_mode', 'force_custom_plan', true), "
-                "set_config('enable_seqscan', 'off', true)"
-            )
+            await conn.execute("SELECT set_config('plan_cache_mode', 'force_custom_plan', true)")
             fleet_plan = await conn.fetchval(
                 f"EXPLAIN (FORMAT JSON) {bundle.list_workers_fleet}", _LIVENESS_SECONDS
             )
