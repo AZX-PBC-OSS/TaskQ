@@ -458,6 +458,32 @@ def test_cancel_where_dry_run_applies_the_workflow_ownership_partition(
     )
 
 
+def test_cancel_where_tag_with_interior_colon_passes_through_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--tag values are opaque filter terms: a namespaced tag like
+    ``tenant:acme`` reaches JobFilter intact, never split on the colon."""
+    fake = _FakeTaskQ(
+        bulk_result=BulkCancelResult(
+            cancelled_directly=1,
+            cancel_requested=0,
+            cancelled_ids=(new_uuid(),),
+            cancel_requested_ids=(),
+        ),
+    )
+    _patch_ops_client(monkeypatch, fake)
+
+    result = runner.invoke(
+        app,
+        ["job", "cancel-where", "--tag", "tenant:acme", "--tag", "env:us-east:1"],
+    )
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    ((job_filter, _),) = fake.cancel_where_calls
+    assert job_filter.tags == ("tenant:acme", "env:us-east:1")
+    assert job_filter.has_predicates()
+
+
 def test_cancel_where_bulk_cancels_and_prints_the_split(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -114,16 +114,22 @@ class UniqueForNoIdentityWarner:
         )
 
 
-_TAG_RE: re.Pattern[str] = re.compile(r"\A\w(?:[\w\-]*\w)?\Z")
-"""Tag validation regex: word chars and interior hyphens, one char or longer.
+_TAG_RE: re.Pattern[str] = re.compile(r"\A\w(?:[\w\-:]*\w)?\Z")
+"""Tag validation regex: word chars and interior hyphens/colons, one char or longer.
 
 A tag starts and ends with a word character (``[A-Za-z0-9_]`` plus
-Unicode letters/digits) and may carry hyphens between them; whitespace,
-punctuation and a leading/trailing hyphen are rejected. The optional
-``(?:...)?`` group is what admits a single-character tag: the previous
-``[\\w][\\w\\-]+[\\w]`` imposed a three-character minimum that rejected
-``ci``, ``qa``, ``v1`` and ``p0`` for no storage reason, the column is an
-unbounded ``text[]`` and ``_MAX_TAG_LENGTH`` is the only real bound.
+Unicode letters/digits) and may carry hyphens and colons between them;
+whitespace, other punctuation and a leading/trailing hyphen or colon are
+rejected. Interior colons admit the standard namespace-delimited
+convention (``tenant:acme``, ``env:us-east:1``): the tag column is an
+unbounded ``text[]`` bound with exact-match overlap filtering on every
+backend, so a colon is stored and compared as an opaque character — no
+downstream surface splits on it (the Admin UI's tag filter is
+comma-delimited, the CLI's ``--tag`` is a repeatable option). The
+optional ``(?:...)?`` group is what admits a single-character tag: the
+previous ``[\\w][\\w\\-]+[\\w]`` imposed a three-character minimum that
+rejected ``ci``, ``qa``, ``v1`` and ``p0`` for no storage reason;
+``_MAX_TAG_LENGTH`` is the only real bound.
 
 ``\\A``/``\\Z``, not ``^``/``$``: Python's ``$`` also matches immediately
 before a trailing newline, so ``"tag\\n"`` satisfied ``^...$`` (see
@@ -149,7 +155,8 @@ def _validate_and_dedup_tags(tags: list[str] | None) -> tuple[str, ...]:
         if not _TAG_RE.match(tag):
             raise ValueError(
                 f"invalid tag {tag!r}: must match pattern {_TAG_RE.pattern} "
-                f"(word chars and hyphens only, no leading/trailing hyphens)"
+                "(word chars plus interior hyphens/colons only, no "
+                "leading/trailing hyphen or colon)"
             )
         if tag not in seen:
             seen.add(tag)

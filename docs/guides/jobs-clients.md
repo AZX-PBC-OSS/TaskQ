@@ -376,7 +376,7 @@ Serialises the payload through `ref.payload_type`, enqueues the job, and returns
 | `trace_id` | `str \| None` | extracted from OTel span | Trace ID for distributed tracing. Automatically extracted from the active OTel span when one is valid; pass explicitly to override. |
 | `span_id` | `str \| None` | extracted from OTel span | Span ID for distributed tracing. See `trace_id`. |
 | `metadata` | `dict[str, object] \| None` | `{}` | Per-job metadata stored in the `jobs.metadata` JSONB column. Merged with the library-injected `singleton` key when applicable. The caller's dict is never mutated. **Reserved keys are stripped, not rejected**: a `batch_id` or `cron_schedule_id` in a caller-supplied metadata dict is silently removed on the way to the row (a single-job enqueue cannot self-assert batch membership or cron provenance) — every other key lands as written. |
-| `tags` | `list[str] \| None` | `[]` | Per-job tags stored in `jobs.tags text[]`. Must match `\A\w(?:[\w\-]*\w)?\Z` (1-255 chars). Used for filtering and categorization in queries and the admin UI. See [Tags](#tags). |
+| `tags` | `list[str] \| None` | `[]` | Per-job tags stored in `jobs.tags text[]`. Must match `\A\w(?:[\w\-:]*\w)?\Z` (1-255 chars; interior colons allowed for namespaced tags like `tenant:acme`). Used for filtering and categorization in queries and the admin UI. See [Tags](#tags). |
 | `connection` | `asyncpg.Connection \| PoolConnectionProxy \| None` | `None` | Caller-owned PostgreSQL connection (raw or pool-acquired) to run the job INSERT on instead of checking out from the pool. Inside `async with conn.transaction():`, the job commits or rolls back atomically with surrounding domain writes; a second concurrent write on the same in-flight connection is refused with `ConcurrentConnectionError`. See [Transactional enqueue (`connection=`)](#transactional-enqueue-connection). |
 
 ### Queue overrides: first placement only
@@ -2679,10 +2679,11 @@ await client.enqueue_batch(items)
 
 ### Tag validation
 
-Tags must match `\A\w(?:[\w\-]*\w)?\Z`:
+Tags must match `\A\w(?:[\w\-:]*\w)?\Z`:
 - At least 1 character
 - Starts and ends with a word character (`[a-zA-Z0-9_]`)
-- Middle can contain word characters or hyphens
+- Middle can contain word characters, hyphens, or colons (so namespaced tags like `tenant:acme` and `env:us-east:1` work)
+- No leading or trailing hyphen or colon
 - Maximum 255 characters per tag
 - Duplicates are silently removed (first-occurrence order preserved)
 - Empty or invalid tags raise `ValueError` at enqueue time

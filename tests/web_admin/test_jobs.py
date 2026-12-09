@@ -635,6 +635,9 @@ def test_parse_job_tags_length_cap_and_dedupes() -> None:
     assert parse_job_tags(None) is None
     # Valid requests unchanged.
     assert parse_job_tags("urgent,batch") == ["urgent", "batch"]
+    # Interior colons in namespaced tags survive: the filter is
+    # comma-delimited, so a colon is an opaque character within an item.
+    assert parse_job_tags("tenant:acme, env:us-east:1") == ["tenant:acme", "env:us-east:1"]
 
     # No item-count cap: a long overlap filter is a valid query, and the
     # text[] bind and the O(n) parse cost nothing the URL length does not
@@ -677,6 +680,36 @@ def test_jobs_route_accepts_duplicate_tags(
     client = make_app()
     response = client.get("/jobs?tags=urgent,batch,urgent")
     assert response.status_code == 200
+
+
+async def test_jobs_route_filters_by_an_interior_colon_tag(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A namespaced tag survives the HTTP parse and exact text[] overlap query."""
+    schema = module_pg_schema.schema_name
+    matching_id = new_uuid()
+    now = datetime.now(UTC)
+    await clean_pg_conn.executemany(
+        f"""INSERT INTO "{schema}".jobs (
+                id, actor, queue, payload, max_attempts, retry_kind, status,
+                attempt, tags, created_at, scheduled_at)
+            VALUES ($1, 'send_email', 'default', '{{}}'::jsonb, 3, 'transient',
+                'pending', 0, $2, $3, $3)""",
+        [
+            (matching_id, ["tenant:acme", "env:us-east:1"], now),
+            (new_uuid(), ["tenant:other"], now),
+            (new_uuid(), ["tenant"], now),
+        ],
+    )
+
+    page = _read_jobs_page(
+        await _get_page(admin_app(module_pg_pool, schema), "/jobs?tags=tenant:acme")
+    )
+
+    assert list(page.rows) == [str(matching_id)]
+    assert page.filter_values["tags"] == "tenant:acme"
 
 
 def test_jobs_route_rejects_nul_in_text_filters(
