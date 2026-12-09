@@ -1146,34 +1146,34 @@ async def test_cancel_fences_a_claim_whose_ledger_commits_after_its_snapshot(
     )
 
     dispatch = await asyncpg.connect(module_pg_schema.pg_dsn)
-    deferrer = await asyncpg.connect(module_pg_schema.pg_dsn)
     cancel_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
-    ledger_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
     cancel_task: asyncio.Task[list[Any]] | None = None
     try:
+        # Hold the jobs row lock and stage the epoch-2 ledger claim inside the
+        # same uncommitted transaction so cancel_run_nodes takes its statement
+        # snapshot BEFORE either write is visible and queues as the sole waiter
+        # on dispatch_tx (eliminating any two-waiter TM_Updated wakeup race).
+        # When dispatch_tx commits, EPQ refreshes the jobs row to epoch 2 while
+        # the cancel statement's snapshot still predates the epoch-2 ledger
+        # insert; the follow-up post-win fence statement must see and fence it.
         dispatch_tx = dispatch.transaction()
         await dispatch_tx.start()
         await dispatch.execute(
             f'UPDATE "{schema}".jobs '  # noqa: S608  # Why: schema is a fixture-validated identifier; values are $-bound.
-            "SET status = 'running', attempt = 2, claim_epoch = 2 WHERE id = $1",
+            "SET status = 'pending', attempt = 2, claim_epoch = 2, "
+            "scheduled_at = clock_timestamp() WHERE id = $1",
             node_id,
         )
-        dispatch_xid = await _xid_text(dispatch)
-
-        # The leader's lock-expiry reclaim queues first, so it (not the
-        # cancel) gets the row when dispatch commits. The stalled worker's
-        # late ledger claim commits while the leader holds the re-pended row,
-        # before the cancel's EPQ re-check runs.
-        deferral_tx = deferrer.transaction()
-        await deferral_tx.start()
-        deferral_update = asyncio.create_task(
-            deferrer.execute(
-                f'UPDATE "{schema}".jobs '  # noqa: S608  # Why: schema is a fixture-validated identifier; values are $-bound.
-                "SET status = 'pending', scheduled_at = clock_timestamp() WHERE id = $1",
-                node_id,
-            )
+        await claim_step_ledger(
+            dispatch,
+            render_workflow_sql(schema),
+            flow_id=JobId(flow_id),
+            job_id=JobId(node_id),
+            step_key="step",
+            map_index=None,
+            attempt=2,
+            claim_epoch=2,
         )
-        await _wait_for_xid_waiter(clean_pg_conn, dispatch_xid)
 
         cancel_pid = int(await cancel_conn.fetchval("SELECT pg_backend_pid()"))
         cancel_task = asyncio.create_task(
@@ -1189,30 +1189,13 @@ async def test_cancel_fences_a_claim_whose_ledger_commits_after_its_snapshot(
                 if cancel_task.done():
                     await cancel_task
                     pytest.fail("the cancel completed instead of queueing behind dispatch")
-                if deferral_update.done():
-                    await deferral_update
-                    pytest.fail("the deferral completed before dispatch committed")
                 await asyncio.sleep(0.02)
 
         await dispatch_tx.commit()
-        await asyncio.wait_for(deferral_update, timeout=30)
-        await claim_step_ledger(
-            ledger_conn,
-            render_workflow_sql(schema),
-            flow_id=JobId(flow_id),
-            job_id=JobId(node_id),
-            step_key="step",
-            map_index=None,
-            attempt=2,
-            claim_epoch=2,
-        )
-        await deferral_tx.commit()
         await asyncio.wait_for(cancel_task, timeout=30)
     finally:
         await dispatch.close()
-        await deferrer.close()
         await cancel_conn.close()
-        await ledger_conn.close()
 
     ledger = _ledger_status(
         await clean_pg_conn.fetch(
@@ -1313,17 +1296,34 @@ async def test_fail_closed_cascade_settles_the_post_epq_peer_claim(
     wsql = render_workflow_sql(schema)
     cascade_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
     peer_writer = await asyncpg.connect(module_pg_schema.pg_dsn)
-    deferrer = await asyncpg.connect(module_pg_schema.pg_dsn)
-    ledger_conn = await asyncpg.connect(module_pg_schema.pg_dsn)
     cascade_task: asyncio.Task[list[dict[str, Any]]] | None = None
     try:
+        # Hold the peer row lock and stage the epoch-2 ledger claim inside the
+        # same uncommitted transaction so the cascade takes its statement
+        # snapshot BEFORE either write is visible and queues as the sole waiter
+        # on peer_tx (eliminating any two-waiter TM_Updated wakeup race). When
+        # peer_tx commits, EPQ refreshes the peer row to epoch 2 while the
+        # cascade's own statement snapshot still predates the epoch-2 ledger
+        # row; the post-win fence statement must settle epoch 2 accordingly.
         peer_tx = peer_writer.transaction()
         await peer_tx.start()
         if peer_after == "running":
+            from taskq.workflows.ledger import claim_step_ledger
+
             await peer_writer.execute(
                 f'UPDATE "{schema}".jobs '  # noqa: S608  # Why: schema is a fixture-validated identifier; every value is $-bound.
                 "SET status = 'running', attempt = 2, claim_epoch = 2 WHERE id = $1",
                 peer,
+            )
+            await claim_step_ledger(
+                peer_writer,
+                wsql,
+                flow_id=JobId(flow_id),
+                job_id=JobId(peer),
+                step_key="peer",
+                map_index=None,
+                attempt=2,
+                claim_epoch=2,
             )
         else:
             # The resting direction: the claim generation moves, the row stays
@@ -1333,25 +1333,14 @@ async def test_fail_closed_cascade_settles_the_post_epq_peer_claim(
                 "SET attempt = 2, claim_epoch = 2 WHERE id = $1",
                 peer,
             )
-        peer_xid = await _xid_text(peer_writer)
-
-        # Queue an independent heartbeat renewal before the cascade. Once
-        # dispatch commits, that renewal owns the peer row while the worker's
-        # epoch-2 ledger claim commits; the cascade's snapshot predates that
-        # insert, but its EPQ re-check sees the running row after the renewal
-        # commits. Heartbeat and ledger claiming run on separate tasks, so
-        # this ordering needs no artificial deferral before the ledger claim.
-        deferral_tx = deferrer.transaction()
-        await deferral_tx.start()
-        deferral_update = asyncio.create_task(
-            deferrer.execute(
-                f'UPDATE "{schema}".jobs '  # noqa: S608  # Why: schema is a fixture-validated identifier; values are $-bound.
-                "SET lock_expires_at = clock_timestamp() + interval '90 seconds' "
-                "WHERE id = $1",
+            await peer_writer.execute(
+                f'INSERT INTO "{schema}".wf_step_ledger '  # noqa: S608  # Why: schema is a fixture-validated identifier; every value is $-bound.
+                "(id, flow_id, job_id, step_key, attempt, claim_epoch, status) "
+                "VALUES ($1, $2, $3, 'peer', 2, 2, 'awaited')",
+                new_uuid(),
+                flow_id,
                 peer,
             )
-        )
-        await _wait_for_xid_waiter(clean_pg_conn, peer_xid)
 
         cascade_pid = int(await cascade_conn.fetchval("SELECT pg_backend_pid()"))
         cascade_task = asyncio.create_task(
@@ -1380,35 +1369,8 @@ async def test_fail_closed_cascade_settles_the_post_epq_peer_claim(
                 await asyncio.sleep(0.02)
 
         await peer_tx.commit()
-        await asyncio.wait_for(deferral_update, timeout=30)
-        if peer_after == "running":
-            from taskq.workflows.ledger import claim_step_ledger
-
-            await claim_step_ledger(
-                ledger_conn,
-                wsql,
-                flow_id=JobId(flow_id),
-                job_id=JobId(peer),
-                step_key="peer",
-                map_index=None,
-                attempt=2,
-                claim_epoch=2,
-            )
-        else:
-            # A resting peer's claim is the awaited row the park/defer wrote.
-            await ledger_conn.execute(
-                f'INSERT INTO "{schema}".wf_step_ledger '  # noqa: S608  # Why: schema is a fixture-validated identifier; every value is $-bound.
-                "(id, flow_id, job_id, step_key, attempt, claim_epoch, status) "
-                "VALUES ($1, $2, $3, 'peer', 2, 2, 'awaited')",
-                new_uuid(),
-                flow_id,
-                peer,
-            )
-        await deferral_tx.commit()
     finally:
         await peer_writer.close()
-        await deferrer.close()
-        await ledger_conn.close()
 
     assert cascade_task is not None
     await asyncio.wait_for(cascade_task, timeout=30)

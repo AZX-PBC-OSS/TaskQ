@@ -368,35 +368,58 @@ async def test_pin_5_dispatch_claim_band(jobs_app: Any) -> None:
 
     async def measure(rounds_n: int, per_round: int, **plan_gucs: str) -> list[int]:
         latencies: list[int] = []
-        for _ in range(rounds_n):
-            # Re-pend the round's rows: each dispatch claims (marks
-            # running), so the backlog is reset between rounds — the
-            # measured statement's cost stays the claim's, not the drain's.
-            await pool.execute(
-                f"UPDATE \"{schema}\".jobs SET status = 'pending', "
-                "locked_by_worker = NULL, lock_expires_at = NULL "
-                "WHERE locked_by_worker = $1",
-                worker_id,
-            )
-            batch: list[int] = []
-            for _ in range(per_round):
-                start = time.perf_counter_ns()
-                async with pool.acquire() as conn, conn.transaction():
-                    if plan_gucs:
-                        await conn.execute(
-                            " ".join(f"SET {k} = {v};" for k, v in plan_gucs.items())
-                        )
-                    await dispatch_batch(
-                        conn,
-                        sql=DISPATCH_STRICT_FIFO_SQL.format(schema=schema),
-                        queues=queues,
-                        limit_n=50,
-                        worker_id=worker_id,
-                        lock_lease=lock_lease,
-                        oversample=2,
-                    )
-                batch.append((time.perf_counter_ns() - start) // 1_000)
-            latencies.extend(batch)
+        # When forcing a deliberately crippled Seq-Scan plan for the red drill,
+        # use a dedicated connection with a wider command_timeout (30s vs the
+        # dispatcher pool's 5s default) and transaction-scoped SET LOCAL so
+        # slow Seq-Scan runs under CI load never spuriously hit TimeoutError
+        # and planner GUCs never leak onto pooled connections.
+        red_conn = (
+            await asyncpg.connect(deps.settings.pg_dsn, command_timeout=30.0) if plan_gucs else None
+        )
+        try:
+            for _ in range(rounds_n):
+                # Re-pend the round's rows: each dispatch claims (marks
+                # running), so the backlog is reset between rounds — the
+                # measured statement's cost stays the claim's, not the drain's.
+                await pool.execute(
+                    f"UPDATE \"{schema}\".jobs SET status = 'pending', "
+                    "locked_by_worker = NULL, lock_expires_at = NULL "
+                    "WHERE locked_by_worker = $1",
+                    worker_id,
+                )
+                batch: list[int] = []
+                for _ in range(per_round):
+                    start = time.perf_counter_ns()
+                    if red_conn is not None:
+                        async with red_conn.transaction():
+                            await red_conn.execute(
+                                " ".join(f"SET LOCAL {k} = {v};" for k, v in plan_gucs.items())
+                            )
+                            await dispatch_batch(
+                                red_conn,
+                                sql=DISPATCH_STRICT_FIFO_SQL.format(schema=schema),
+                                queues=queues,
+                                limit_n=50,
+                                worker_id=worker_id,
+                                lock_lease=lock_lease,
+                                oversample=2,
+                            )
+                    else:
+                        async with pool.acquire() as conn, conn.transaction():
+                            await dispatch_batch(
+                                conn,
+                                sql=DISPATCH_STRICT_FIFO_SQL.format(schema=schema),
+                                queues=queues,
+                                limit_n=50,
+                                worker_id=worker_id,
+                                lock_lease=lock_lease,
+                                oversample=2,
+                            )
+                    batch.append((time.perf_counter_ns() - start) // 1_000)
+                latencies.extend(batch)
+        finally:
+            if red_conn is not None:
+                await red_conn.close()
         return latencies
 
     warm = await measure(1, 5)
