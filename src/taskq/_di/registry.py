@@ -1,7 +1,7 @@
 """Concrete ProviderRegistry, registration API and seal mechanics.
 
 The public surface (register_value / register_factory / register_class,
-has_provider, get[T], providers, validate, check_valid) matches the
+has_provider, get[T], is_sealed, providers, validate, check_valid) matches the
 published block. The validate() method delegates the five-phase startup
 validation algorithm to ``_di._validate.run_validation``; check_valid() runs
 the same walk without sealing the registry.
@@ -335,11 +335,14 @@ class ProviderRegistry:
         name check as :meth:`validate`. Actor-declared primitive instances count
         as provided because worker bootstrap registers them before validation.
 
-        Raises the same ``MissingProvider`` / ``DependencyCycle`` /
-        ``ScopeViolation`` a worker's startup validation would.
+        Raises ``DIError`` if this registry is already sealed by
+        :meth:`validate` (rather than silently trusting prior validation
+        against a potentially different actor or provider set), and raises the
+        same ``MissingProvider`` / ``DependencyCycle`` / ``ScopeViolation`` a
+        worker's startup validation would.
         """
-        if self._validated:
-            return
+        if self._sealed:
+            raise DIError("registry is already sealed by validate()")
         providers: dict[type, ProviderEntry[object]] = self._providers
         if extra_provided:
             providers = dict(self._providers)

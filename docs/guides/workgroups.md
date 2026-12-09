@@ -143,7 +143,10 @@ plain and DI-backed actors into separate workgroups for that deployment shape.
 A ref that is not a `module:attr` reference is refused at load time;
 `taskq workgroup validate` additionally resolves each effective ref and runs
 the child's DI graph check without sealing or mutating the resolved registry (see the
-[CLI reference](cli.md#taskq-workgroup-validate)).
+[CLI reference](cli.md#taskq-workgroup-validate)). Workers with no effective
+`di_registry` reference (neither a TOML key nor an ambient `TASKQ_DI_REGISTRY`)
+are skipped during DI graph validation so env-less CI checks of configs whose
+registry is supplied at deploy time do not false-fail.
 
 The supervisor itself only syntax-checks the key — it never imports the ref
 or invokes a factory, so `workgroup start` stays a thin orchestrator. A child

@@ -78,7 +78,12 @@ from taskq._humantime import humanize_age
 from taskq._json import loads as json_loads
 from taskq._reaper import reap_cancelled_child
 from taskq._refs import RefResolutionError, resolve_ref, validate_ref_syntax
-from taskq._text import PG_CREDENTIAL_PROVIDER_FLAG, append_shell_option, bounded_line
+from taskq._text import (
+    DI_REGISTRY_EXAMPLE,
+    PG_CREDENTIAL_PROVIDER_FLAG,
+    append_shell_option,
+    bounded_line,
+)
 from taskq.actor import ActorRef
 from taskq.actor_config import CAPACITY_FIELDS
 from taskq.actor_config_ops import (
@@ -472,7 +477,6 @@ def _redacted_dsn(settings: WorkerSettings) -> str:
 
 
 _PROVIDER_EXAMPLE: Final[str] = "myapp.auth:make_provider"
-_DI_REGISTRY_EXAMPLE: Final[str] = "myapp.di:build_registry"
 
 
 def _close_resolved_providers(*providers: object | None) -> None:
@@ -715,7 +719,7 @@ def worker(
         None,
         "--di-registry",
         help="Module:attr reference to this worker's ProviderRegistry (e.g. "
-        f"{_DI_REGISTRY_EXAMPLE}): an instance, or a synchronous zero-arg factory "
+        f"{DI_REGISTRY_EXAMPLE}): an instance, or a synchronous zero-arg factory "
         "returning one, that the application has not validated yet. The worker "
         "registers its own providers and validates the result, so the "
         "application's Clock, asyncpg pools, ErrorReporter, and RateLimitRegistry "
@@ -786,8 +790,9 @@ def worker(
     # Resolved outside dotenvmodel on purpose: an empty optional value coerces
     # to None on the way through the cascade, which would silently drop a
     # `--di-registry ""` (e.g. an unset shell variable) instead of refusing it.
-    # The explicit flag is then written back so the settings the worker receives
-    # describe the configuration actually in force, as every other override does.
+    # The explicit flag is written back so WorkerSettings injected into
+    # application code reflects the winning ref; _worker_main receives the
+    # resolved ProviderRegistry via di_registry=.
     effective_di_ref = resolve_provider_ref(di_registry, settings.di_registry)
     if di_registry is not None:
         settings.di_registry = di_registry
@@ -903,7 +908,7 @@ def dev_watch(
         typer.Option(
             "--di-registry",
             help="Module:attr reference to the worker's ProviderRegistry (e.g. "
-            f"{_DI_REGISTRY_EXAMPLE}) forwarded to every spawned child worker. "
+            f"{DI_REGISTRY_EXAMPLE}) forwarded to every spawned child worker. "
             "Syntax-checked here without importing it; the child resolves it. "
             f"Use {NO_DI_REGISTRY_REF} to declare that no application providers "
             "exist. Overrides the child's TASKQ_DI_REGISTRY.",
@@ -924,7 +929,7 @@ def dev_watch(
     # interpreter; importing it here would defeat dev-mode reload semantics.
     if di_registry is not None:
         try:
-            validate_ref_syntax(di_registry, example=_DI_REGISTRY_EXAMPLE)
+            validate_ref_syntax(di_registry, example=DI_REGISTRY_EXAMPLE)
         except RefResolutionError as exc:
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=1) from None

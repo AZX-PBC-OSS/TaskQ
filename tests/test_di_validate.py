@@ -298,12 +298,29 @@ def test_check_valid_leaves_the_registry_unsealed_and_unmutated() -> None:
 
     assert registry.is_sealed is False
     assert registry.providers == providers_before
-    assert registry._plan_cache == {}
+    # Re-running without extra_provided still runs fresh validation rather than
+    # trusting the earlier pass.
+    with pytest.raises(MissingProvider):
+        registry.check_valid(actors=[actor])
 
     # The registry is still usable by the worker that comes after the check.
     registry.register_value(_AsyncGraphClient, Scope.LOOP, _AsyncGraphClient())
     registry.validate(actors=[actor])
     assert registry.is_sealed is True
+
+
+def test_check_valid_refuses_an_already_sealed_registry() -> None:
+    """A sealed registry is rejected rather than silently trusted against new inputs."""
+    registry = ProviderRegistry()
+    registry.register_value(_Settings, Scope.PROCESS, _Settings())
+    registry.validate()
+
+    async def needs_missing(payload: _Payload, dep: _AsyncGraphClient) -> _Result:
+        return _Result(y=1)
+
+    actor = _make_actor_ref("needs_missing", needs_missing)
+    with pytest.raises(DIError, match="already sealed"):
+        registry.check_valid(actors=[actor])
 
 
 def test_check_valid_catches_missing_provider() -> None:

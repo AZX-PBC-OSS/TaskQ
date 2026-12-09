@@ -669,7 +669,6 @@ def test_dev_help_shows_positional_and_options() -> None:
     plain = plain_cli_output(result.output)
     assert "--watch" in plain
     assert "--grace-period" in plain
-    assert "--di-registry" in plain
 
 
 def test_dev_no_colon_exits_nonzero() -> None:

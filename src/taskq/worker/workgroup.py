@@ -80,6 +80,7 @@ from taskq._json import dumps_str
 from taskq._reaper import cancel_and_reap_tasks, reap_cancelled_child
 from taskq._refs import RefResolutionError, validate_ref_syntax
 from taskq._shield import shield_until_complete
+from taskq._text import DI_REGISTRY_EXAMPLE
 from taskq.constants import (
     _IDENT_RE as _SCHEMA_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining; same pattern as run.py.
 )
@@ -103,7 +104,6 @@ from taskq.worker._workgroup_health import (
 )
 
 if TYPE_CHECKING:
-    from taskq._di.scope import Scope
     from taskq.actor import ActorRef
     from taskq.settings import WorkerSettings
 
@@ -631,7 +631,6 @@ def _optional_queue_int_map(
 
 
 _CREDENTIAL_PROVIDER_EXAMPLE: Final[str] = "infra.identity:pg_credentials"
-_DI_REGISTRY_EXAMPLE: Final[str] = "myapp.di:build_registry"
 
 
 def _reject_unusable_ref(value: str | None, *, where: str, example: str) -> None:
@@ -911,7 +910,7 @@ def _validate_config(cfg: WorkgroupConfig) -> None:
     _reject_unusable_ref(
         _optional_str(cfg.defaults, "di_registry", None),
         where="defaults.di_registry",
-        example=_DI_REGISTRY_EXAMPLE,
+        example=DI_REGISTRY_EXAMPLE,
     )
     validate_optional_port(
         scfg.health_port,
@@ -967,7 +966,7 @@ def _validate_config(cfg: WorkgroupConfig) -> None:
         _reject_unusable_ref(
             w.di_registry,
             where=f"worker[{w.name!r}].di_registry",
-            example=_DI_REGISTRY_EXAMPLE,
+            example=DI_REGISTRY_EXAMPLE,
         )
         if w.poll_interval <= 0:
             raise ValueError(f"worker[{w.name!r}].poll_interval must be > 0, got {w.poll_interval}")
@@ -1019,11 +1018,12 @@ def validate_worker_di_registries(cfg: WorkgroupConfig) -> dict[str, str]:
 
     A child resolves its own registry at startup, registers the providers it
     owns, then validates the graph. ``taskq workgroup validate`` owns the
-    one-shot pre-flight, so this runs the same graph check without performing
-    any registration: the resolved registry is left unsealed and its caches
-    untouched, because this process may also hold the application's
-    module-level registry and sealing it would make a later in-process worker
-    unable to register the providers it owns.
+    one-shot pre-flight, so this runs the same ordered guard pipeline
+    (:func:`taskq.worker._di_guards.validate_worker_di_graph`) in non-mutating
+    mode: the resolved registry is left unsealed and its caches untouched,
+    because this process may also hold the application's module-level registry
+    and sealing it would make a later in-process worker unable to register the
+    providers it owns.
 
     The effective reference per worker is its own ``[[workers]].di_registry``
     (the TOML loader has already folded ``[defaults]`` in) or, when unset, the
@@ -1041,15 +1041,7 @@ def validate_worker_di_registries(cfg: WorkgroupConfig) -> dict[str, str]:
     from taskq._di.registry import ProviderRegistry
     from taskq.exceptions import DependencyCycle, DIError, MissingProvider, ScopeViolation
     from taskq.settings import WorkerSettings
-    from taskq.worker._bootstrap import (  # pyright: ignore[reportPrivateUsage]  # Why: the child's own bootstrap helpers are the single source of truth for what it injects and refuses; a copy here could drift from the worker this check is predicting.
-        _redis_extra_installed,
-        _resolve_rl_registry,
-        _served_redis_rate_limits,
-        _validate_clock_scope,
-        _validate_error_reporter_scope,
-        _validate_redis_rate_limit_scope,
-        _validate_transaction_connection_scope,
-    )
+    from taskq.worker._di_guards import validate_worker_di_graph
 
     cascade = WorkerSettings.resolve_cascade_values(("TASKQ_DI_REGISTRY", "TASKQ_REDIS_URL"))
     ambient_ref = cascade.get("TASKQ_DI_REGISTRY") or None
@@ -1062,10 +1054,6 @@ def validate_worker_di_registries(cfg: WorkgroupConfig) -> dict[str, str]:
     if not any(refs.values()):
         return {}
 
-    redis_extra_installed = _redis_extra_installed()
-    extra_provided = _worker_injected_providers(
-        redis_available=redis_configured and redis_extra_installed
-    )
     resolved: dict[str, ProviderRegistry | None] = {}
     actors: list[ActorRef[Any, Any]] | None = None
     for worker in cfg.workers:
@@ -1076,80 +1064,35 @@ def validate_worker_di_registries(cfg: WorkgroupConfig) -> dict[str, str]:
             if ref not in resolved:
                 resolved[ref] = resolve_di_registry(ref)
             registry = resolved[ref]
-            if actors is None:
-                actors = _resolve_actor_refs(cfg.actors)
-            if registry is None:
-                # The opt-out selects an empty application registry; the child
-                # still validates its actors against the worker-injected providers.
-                registry = ProviderRegistry()
-            # Apply the child's custom rate-limit registry kind/scope guard
-            # without registering or mutating the resolved instance.
-            try:
-                rate_limit_registry = _resolve_rl_registry(None, registry)
-            except TypeError as exc:
-                raise DIError(str(exc)) from exc
-            application_redis = False
-            if redis_extra_installed:
-                import redis.asyncio as redis_async
+        except DIRegistryResolutionError as exc:
+            raise ValueError(f"worker[{worker.name!r}].di_registry ({ref}): {exc}") from exc
 
-                application_redis = registry.has_provider(redis_async.Redis)
-            redis_backed = _served_redis_rate_limits(
-                {actor.name: actor for actor in actors}, rate_limit_registry
-            )
-            if redis_backed:
-                _validate_redis_rate_limit_scope(registry)
-            if not redis_configured and not application_redis and redis_backed:
-                raise DIError(
-                    "Redis-backed rate limit(s) declared by served actors but no "
-                    f"Redis is configured: {', '.join(redis_backed)}. Set "
-                    "TASKQ_REDIS_URL or register a redis.asyncio.Redis DI provider."
-                )
-            _validate_clock_scope(registry)
-            _validate_transaction_connection_scope(registry, max_concurrency=worker.max_concurrency)
-            registry.check_valid(
+        if actors is None:
+            actors = _resolve_actor_refs(cfg.actors)
+
+        if registry is None:
+            # The opt-out selects an empty application registry; the child
+            # still validates its actors against the worker-injected providers.
+            registry = ProviderRegistry()
+        try:
+            validate_worker_di_graph(
+                registry,
                 actors=actors,
-                extra_provided=extra_provided,
-                rate_limit_registry=rate_limit_registry,
+                max_concurrency=worker.max_concurrency,
+                redis_configured=redis_configured,
+                seal=False,
             )
-            _validate_error_reporter_scope(registry)
         except (
-            DIRegistryResolutionError,
             MissingProvider,
             DependencyCycle,
             ScopeViolation,
             DIError,
+            TypeError,
+            ValueError,
         ) as exc:
             raise ValueError(f"worker[{worker.name!r}].di_registry ({ref}): {exc}") from exc
 
     return {name: ref for name, ref in refs.items() if ref is not None}
-
-
-def _worker_injected_providers(*, redis_available: bool) -> dict[type, Scope]:
-    """The providers a child worker registers before validating its graph.
-
-    Mirrors ``worker._bootstrap``'s auto-registration: ``WorkerSettings`` and
-    ``Clock`` at PROCESS scope, ``asyncpg.Pool`` and ``RateLimitRegistry`` at
-    LOOP scope, and ``redis.asyncio.Redis`` at LOOP scope only when the
-    ``[redis]`` extra is installed and ``TASKQ_REDIS_URL`` gives the child a
-    client to register. A type the application registered itself is not
-    overridden: ``check_valid`` keeps the caller's entry.
-    """
-    from taskq._di.scope import Scope
-    from taskq.backend.clock import Clock
-    from taskq.ratelimit.registry import RateLimitRegistry
-    from taskq.settings import WorkerSettings
-
-    provided: dict[type, Scope] = {
-        WorkerSettings: Scope.PROCESS,
-        Clock: Scope.PROCESS,
-        asyncpg.Pool: Scope.LOOP,
-        RateLimitRegistry: Scope.LOOP,
-    }
-    if redis_available:
-        import redis.asyncio as redis_async
-
-        provided[redis_async.Redis] = Scope.LOOP
-    return provided
 
 
 def _resolve_actor_refs(ref: str) -> list[ActorRef[Any, Any]]:

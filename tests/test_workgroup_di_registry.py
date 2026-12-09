@@ -58,6 +58,7 @@ from taskq.constants import NO_DI_REGISTRY_REF
 from taskq.obs import ErrorReporter
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.token_bucket import TokenBucket
+from taskq.settings import WorkerSettings
 from taskq.testing.assertions import plain_cli_output, wait_for_condition
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.worker.workgroup import (
@@ -95,7 +96,13 @@ async def _di_actor(payload: _Payload, cache: _Cache) -> None: ...
 
 
 @actor(name="workgroup_di_auto_injected_actor", queue="default")
-async def _auto_injected_actor(payload: _Payload, clock: Clock, pool: asyncpg.Pool) -> None:
+async def _auto_injected_actor(
+    payload: _Payload,
+    settings: WorkerSettings,
+    clock: Clock,
+    pool: asyncpg.Pool,
+    rate_limits: RateLimitRegistry,
+) -> None:
     """Depends only on providers every child worker registers itself."""
 
 
@@ -897,7 +904,9 @@ di_registry = "{_ref("make_loop_clock_registry")}"
     assert result.exit_code == 1
     stderr = plain_cli_output(result.stderr)
     assert "Clock" in stderr
+    assert "LOOP" in stderr
     assert "PROCESS" in stderr
+    assert "no provider registered" not in stderr
 
 
 def test_workgroup_validate_rejects_a_shared_connection_for_a_multi_slot_worker(
@@ -919,7 +928,10 @@ di_registry = "{_ref("make_process_connection_registry")}"
     assert result.exit_code == 1
     stderr = plain_cli_output(result.stderr)
     assert "asyncpg.Connection" in stderr
+    assert "PROCESS" in stderr
     assert "LOOP" in stderr
+    assert "teardown-bearing" in stderr
+    assert "no provider registered" not in stderr
 
 
 def test_workgroup_validate_allows_a_shared_connection_for_a_single_slot_worker(
@@ -1253,6 +1265,8 @@ di_registry = "{_ref("make_process_redis_registry")}"
     stderr = plain_cli_output(result.stderr)
     assert "redis.asyncio.Redis" in stderr
     assert "Scope.LOOP" in stderr
+    assert "PROCESS" in stderr
+    assert "Scope.PROCESS" not in stderr
 
 
 def test_workgroup_validate_does_not_fail_when_the_redis_extra_is_absent(

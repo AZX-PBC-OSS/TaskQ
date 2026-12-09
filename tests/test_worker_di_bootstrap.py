@@ -434,19 +434,19 @@ def test_validate_error_reporter_scope_accepts_hook_lifetimes() -> None:
     so bootstrap accepts them. (That the per-dispatch resolution then
     serves the hook is the DI scope containers' own contract - the
     resolver's scope walk - not this validator's.)"""
-    from taskq.worker._bootstrap import _validate_error_reporter_scope
+    from taskq.worker._di_guards import validate_error_reporter_scope
 
     for scope in (Scope.PROCESS, Scope.THREAD, Scope.LOOP):
         registry = ProviderRegistry()
         registry.register_factory(ErrorReporter, scope, lambda: object())
-        _validate_error_reporter_scope(registry)
+        validate_error_reporter_scope(registry)
 
 
 def test_validate_error_reporter_scope_refuses_transient() -> None:
     """A TRANSIENT registration can never resolve (the hook runs after the
     actor's scope closed), so worker startup refuses it loudly instead of
     the per-dispatch guard quietly skipping the hook for the fleet's life."""
-    from taskq.worker._bootstrap import _validate_error_reporter_scope
+    from taskq.worker._di_guards import validate_error_reporter_scope
 
     registry = ProviderRegistry()
     registry.register_factory(
@@ -455,14 +455,14 @@ def test_validate_error_reporter_scope_refuses_transient() -> None:
         lambda: object(),  # type: ignore[arg-type,return-value]
     )
     with pytest.raises(DIError, match="TRANSIENT"):
-        _validate_error_reporter_scope(registry)
+        validate_error_reporter_scope(registry)
 
 
 def test_validate_error_reporter_scope_noop_without_registration() -> None:
     """No reporter registered: nothing to validate, no error."""
-    from taskq.worker._bootstrap import _validate_error_reporter_scope
+    from taskq.worker._di_guards import validate_error_reporter_scope
 
-    _validate_error_reporter_scope(ProviderRegistry())
+    validate_error_reporter_scope(ProviderRegistry())
 
 
 # ── Validate-time DependencyCycle raises before TaskGroup starts ──
@@ -595,11 +595,13 @@ async def test_bootstrap_refuses_a_non_process_clock_before_any_loop_starts() ->
     registry.register_value(Clock, Scope.LOOP, SystemClock())
     loops_started: list[str] = []
 
-    with pytest.raises(MissingProvider, match="Clock must be PROCESS scoped"):
+    with pytest.raises(DIError, match=r"Clock.*LOOP.*PROCESS") as exc_info:
         await _run_main_with_mocked_deps(
             _settings(), _registry=registry, loops_started=loops_started
         )
 
+    assert not isinstance(exc_info.value, MissingProvider)
+    assert "no provider registered" not in str(exc_info.value)
     assert loops_started == []
 
 
@@ -612,20 +614,29 @@ async def test_bootstrap_refuses_a_shared_connection_value_outside_loop_scope(
     registry.register_value(asyncpg.Connection, scope, cast(Any, object()))
     loops_started: list[str] = []
 
-    with pytest.raises(MissingProvider, match=r"asyncpg\.Connection must be LOOP scoped"):
+    with pytest.raises(
+        DIError, match=rf"asyncpg\.Connection.*{scope.name}.*LOOP.*teardown-bearing"
+    ) as exc_info:
         await _run_main_with_mocked_deps(
             _settings(), _registry=registry, loops_started=loops_started
         )
 
+    assert not isinstance(exc_info.value, MissingProvider)
+    assert "no provider registered" not in str(exc_info.value)
     assert loops_started == []
 
 
 async def test_bootstrap_allows_a_transient_connection_factory_for_actor_injection() -> None:
-    """A per-invocation factory is safe on the autonomous commit path."""
+    """A teardown-bearing per-invocation factory is safe on the autonomous commit path."""
     registry = ProviderRegistry()
+    released: list[object] = []
 
-    async def open_connection() -> asyncpg.Connection:
-        return cast(Any, object())
+    async def open_connection() -> AsyncIterator[asyncpg.Connection]:
+        conn = cast(Any, object())
+        try:
+            yield conn
+        finally:
+            released.append(conn)
 
     registry.register_factory(asyncpg.Connection, Scope.TRANSIENT, open_connection)
 
@@ -937,31 +948,31 @@ async def test_redis_extra_probe_false_when_redis_package_absent(
     """
     import sys
 
-    from taskq.worker._bootstrap import _redis_extra_installed
+    from taskq.worker._di_guards import redis_extra_installed
 
     monkeypatch.setitem(sys.modules, "redis", None)
 
-    assert _redis_extra_installed() is False
+    assert redis_extra_installed() is False
 
 
 async def test_redis_extra_probe_true_when_redis_installed() -> None:
     """The dev suite installs the extra (sibling tests import redis.asyncio
     unconditionally), so the probe must answer True - a probe hardwired to
     False would silently disable every Redis-backed limiter."""
-    from taskq.worker._bootstrap import _redis_extra_installed
+    from taskq.worker._di_guards import redis_extra_installed
 
-    assert _redis_extra_installed() is True
+    assert redis_extra_installed() is True
 
 
-# ── _served_redis_rate_limits uses the injected registry, not the singleton ──
+# ── served_redis_rate_limits uses the injected registry, not the singleton ──
 
 
 async def test_served_redis_rate_limits_uses_injected_registry() -> None:
-    """_served_redis_rate_limits scans the injected registry, not the module singleton.
+    """served_redis_rate_limits scans the injected registry, not the module singleton.
 
-    Regression: ``_served_redis_rate_limits`` read the
+    Regression: ``served_redis_rate_limits`` read the
     module-level ``rl_registry`` singleton instead of the resolved
-    registry from ``_resolve_rl_registry``. With a custom
+    registry from ``resolve_rate_limit_registry``. With a custom
     ``RateLimitRegistry``:
 
     - **False negative:** custom registry has Redis-backed limits,
@@ -980,7 +991,7 @@ async def test_served_redis_rate_limits_uses_injected_registry() -> None:
         registry as singleton_registry,
     )
     from taskq.ratelimit.token_bucket import TokenBucket
-    from taskq.worker._bootstrap import _served_redis_rate_limits
+    from taskq.worker._di_guards import served_redis_rate_limits
 
     # ── False negative: custom registry has a Redis-backed limit ──
     custom = RateLimitRegistry()
@@ -998,13 +1009,13 @@ async def test_served_redis_rate_limits_uses_injected_registry() -> None:
         pass
 
     # The custom registry has the limit → detected
-    result = _served_redis_rate_limits({served_by_custom.name: served_by_custom}, custom)
+    result = served_redis_rate_limits({served_by_custom.name: served_by_custom}, custom)
     assert result == ["di_custom_redis_bucket_26"]
 
     # The singleton does not have this limit → not detected when scanning
     # the singleton (this was the bug: the old code always used the singleton)
     assert "di_custom_redis_bucket_26" not in singleton_registry.rate_limits
-    result_singleton = _served_redis_rate_limits(
+    result_singleton = served_redis_rate_limits(
         {served_by_custom.name: served_by_custom}, singleton_registry
     )
     assert result_singleton == []
@@ -1024,7 +1035,7 @@ async def test_served_redis_rate_limits_uses_injected_registry() -> None:
         pass
 
     # Scanning the custom registry must not see the singleton's limit
-    result_custom = _served_redis_rate_limits(
+    result_custom = served_redis_rate_limits(
         {served_by_singleton.name: served_by_singleton}, custom
     )
     assert result_custom == []

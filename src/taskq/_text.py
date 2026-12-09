@@ -33,11 +33,15 @@ import shlex
 from typing import Final
 
 __all__ = [
+    "DI_REGISTRY_EXAMPLE",
     "PG_CREDENTIAL_PROVIDER_FLAG",
     "append_shell_option",
     "bounded_line",
     "truncate_with_dropped_count",
 ]
+
+#: Example ``module:attr`` reference shown in DI-registry help text and refusals.
+DI_REGISTRY_EXAMPLE: Final[str] = "myapp.di:build_registry"
 
 #: The credential-provider option every Postgres-backed command shares.
 PG_CREDENTIAL_PROVIDER_FLAG: Final[str] = "--pg-credential-provider"

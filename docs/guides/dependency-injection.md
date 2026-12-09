@@ -256,11 +256,12 @@ call (including the worker's) is a no-op.
 
 ## Wiring a registry through the CLI, environment, or workgroup
 
-Passing `di_registry=` to `worker_main` is the in-process path. A deployed
-`taskq worker` names its registry with `--di-registry`; the ref is the same
-`module:attr` syntax as `--actors` and may resolve to either an unsealed
-`ProviderRegistry` **instance** or a **synchronous zero-arg factory**
-returning one:
+Passing `di_registry=` to `worker_main` is the in-process path (`worker_main`
+does not auto-resolve `TASKQ_DI_REGISTRY`; pass the `ProviderRegistry` object
+directly). A deployed `taskq worker` names its registry with `--di-registry`
+(or `TASKQ_DI_REGISTRY`); the ref is the same `module:attr` syntax as
+`--actors` and may resolve to either an unsealed `ProviderRegistry`
+**instance** or a **synchronous zero-arg factory** returning one:
 
 ```python
 import os
@@ -316,11 +317,22 @@ losing source silently loses to a registry named in the winning one; a
 workgroup worker's own key over its `[defaults]`). A bad ref —
 unimportable module, wrong target shape, already-sealed registry — exits `1`
 before any credential provider or OTel exporter is touched. A registry that
-resolves but fails the worker's graph validation
-(`MissingProvider`, `ScopeViolation`, `DependencyCycle`) also refuses the
-boot with exit `1`; that check runs after the worker's own pools are open,
-so their teardown runs too, and the CLI prints the DI error plus, when no
-registry was configured, the `--di-registry` / `TASKQ_DI_REGISTRY` hint.
+resolves must also satisfy the worker's built-in scope rules and graph
+validation, or boot exits `1`:
+
+- **Pre-pool scope guards** (fail before worker pools open): `Clock` must be
+  `Scope.PROCESS`; on multi-slot workers (`max_concurrency > 1`),
+  `asyncpg.Connection` must be `Scope.LOOP` or a teardown-bearing
+  `Scope.TRANSIENT` provider (an async-generator factory or closeable class
+  that releases each connection on scope close); and a custom
+  `RateLimitRegistry` must be a `Scope.LOOP` value provider.
+- **Post-pool graph and scope validation** (runs after worker pools open,
+  tearing them down cleanly on refusal): `MissingProvider`, `ScopeViolation`,
+  and `DependencyCycle` across all providers and actors, `redis.asyncio.Redis`
+  at `Scope.LOOP` when served actors declare Redis-backed rate limits, and
+  `ErrorReporter` at `Scope.PROCESS`, `Scope.THREAD`, or `Scope.LOOP`. When no
+  registry was configured and `MissingProvider` fires, the CLI appends a
+  `--di-registry` / `TASKQ_DI_REGISTRY` hint.
 
 ### Workgroups and `taskq dev`
 

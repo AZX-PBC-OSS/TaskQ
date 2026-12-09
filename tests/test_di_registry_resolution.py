@@ -260,7 +260,9 @@ def test_resolve_ref_returns_a_well_formed_attribute() -> None:
 def test_the_opt_out_sentinel_is_an_identity_only_marker() -> None:
     """``NO_DI_REGISTRY`` is compared with ``is``, never equality or truthiness."""
     assert repr(NO_DI_REGISTRY) == "NO_DI_REGISTRY"
-    assert type(NO_DI_REGISTRY).__slots__ == ()
+    attr = "x"
+    with pytest.raises(AttributeError):
+        setattr(NO_DI_REGISTRY, attr, 1)
     # A second instance has the same shape but is not the sentinel's identity.
     assert _SECOND_SENTINEL_INSTANCE is not NO_DI_REGISTRY
 

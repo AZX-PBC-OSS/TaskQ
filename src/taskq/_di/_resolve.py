@@ -24,11 +24,10 @@ from typing import Final, cast
 
 from taskq._di.registry import ProviderRegistry
 from taskq._refs import RefResolutionError, resolve_ref
+from taskq._text import DI_REGISTRY_EXAMPLE
 from taskq.constants import NO_DI_REGISTRY_REF
 
 __all__ = ["NO_DI_REGISTRY", "DIRegistryResolutionError", "resolve_di_registry"]
-
-_REF_EXAMPLE: Final[str] = "myapp.di:build_registry"
 
 _LIFECYCLE_GUIDANCE: Final[str] = (
     "a DI registry reference resolves during synchronous startup, where an "
@@ -86,7 +85,7 @@ def resolve_di_registry(ref: str) -> ProviderRegistry | None:
     providers, so opting out is an explicit sentinel and never an accident.
     """
     try:
-        obj: object = resolve_ref(ref, example=_REF_EXAMPLE)
+        obj: object = resolve_ref(ref, example=DI_REGISTRY_EXAMPLE)
     except RefResolutionError as exc:
         raise DIRegistryResolutionError(str(exc)) from exc
 
@@ -116,7 +115,7 @@ def resolve_di_registry(ref: str) -> ProviderRegistry | None:
         raise DIRegistryResolutionError(
             f"{ref} resolved to {type(obj).__name__}, which is neither a "
             f"ProviderRegistry instance nor a zero-arg factory returning one; "
-            f"provide one of those (e.g. {_REF_EXAMPLE})."
+            f"provide one of those (e.g. {DI_REGISTRY_EXAMPLE})."
         )
 
     factory = cast("Callable[[], object]", obj)
@@ -160,7 +159,7 @@ def resolve_di_registry(ref: str) -> ProviderRegistry | None:
     if not isinstance(built, ProviderRegistry):
         raise DIRegistryResolutionError(
             f"{ref} returned {type(built).__name__}, expected a ProviderRegistry "
-            f"instance (e.g. {_REF_EXAMPLE})."
+            f"instance (e.g. {DI_REGISTRY_EXAMPLE})."
         )
     return _accept_unsealed(built, ref)
 

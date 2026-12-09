@@ -332,11 +332,15 @@ def load_redis_credential_provider(ref: str, *, option: str) -> RedisCredentialP
 
 
 def _resolve_cli_provider[ProviderT](
-    ref: str, *, option: str, resolve: Callable[[str], ProviderT | None]
+    ref: str,
+    *,
+    option: str,
+    resolve: Callable[[str], ProviderT | None],
+    error_types: type[Exception] | tuple[type[Exception], ...] = CredentialProviderResolutionError,
 ) -> ProviderT | None:
     try:
         return resolve(ref)
-    except CredentialProviderResolutionError as exc:
+    except error_types as exc:
         typer.echo(f"{option}: {exc}", err=True)
         raise typer.Exit(code=1) from None
 
@@ -353,11 +357,12 @@ def load_di_registry(ref: str, *, option: str) -> ProviderRegistry | None:
     against a ``Clock``/pool/``ErrorReporter`` the application never chose and
     look healthy doing it.
     """
-    try:
-        return resolve_di_registry(ref)
-    except DIRegistryResolutionError as exc:
-        typer.echo(f"{option}: {exc}", err=True)
-        raise typer.Exit(code=1) from None
+    return _resolve_cli_provider(
+        ref,
+        option=option,
+        resolve=resolve_di_registry,
+        error_types=DIRegistryResolutionError,
+    )
 
 
 def duration_flag(text: str, *, flag: str) -> timedelta:
