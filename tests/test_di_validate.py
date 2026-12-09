@@ -713,6 +713,77 @@ def test_missing_provider_on_unknown_rate_limit_name() -> None:
     assert "missing" in exc_info.value.required_by
 
 
+@pytest.mark.parametrize(
+    ("rate_limits", "reservations"),
+    [(["missing"], None), (None, ["missing"])],
+    ids=["rate-limit", "reservation"],
+)
+def test_check_valid_rejects_an_unknown_actor_primitive_name_without_sealing(
+    rate_limits: list[str] | None, reservations: list[str] | None
+) -> None:
+    """The non-mutating pre-flight retains both worker name checks."""
+    rl_registry = RateLimitRegistry()
+
+    async def my_actor(payload: _Payload) -> _Result:
+        return _Result(y=1)
+
+    actor = _make_actor_ref_with_rl(
+        "my_actor", my_actor, rate_limits=rate_limits, reservations=reservations
+    )
+    di_registry = ProviderRegistry()
+
+    with pytest.raises(MissingProvider, match="missing"):
+        di_registry.check_valid(actors=[actor], rate_limit_registry=rl_registry)
+
+    assert di_registry.is_sealed is False
+
+
+def test_check_valid_treats_actor_primitives_as_bootstrap_registered() -> None:
+    """Primitives declared on an actor need no separate pre-registration."""
+    limit = TokenBucket(name="api", capacity=10, refill_per_second=1, backend="memory")
+    reservation = ConcurrencyReservation(name="database", slots=2, lease=30)
+
+    @actor(rate_limits=[limit], reservations=[reservation])
+    async def my_actor(payload: _Payload) -> None:
+        pass
+
+    @actor(rate_limits=["api"], reservations=["database"])
+    async def named_reference_actor(payload: _Payload) -> None:
+        pass
+
+    di_registry = ProviderRegistry()
+    rl_registry = RateLimitRegistry()
+
+    di_registry.check_valid(
+        actors=[my_actor, named_reference_actor], rate_limit_registry=rl_registry
+    )
+
+    assert di_registry.is_sealed is False
+    assert rl_registry.rate_limits == {}
+    assert rl_registry.reservations == {}
+
+
+def test_check_valid_rejects_conflicting_actor_primitive_configs() -> None:
+    """Pre-flight applies bootstrap's duplicate-name configuration guard."""
+
+    @actor(
+        rate_limits=[TokenBucket(name="shared", capacity=1, refill_per_second=1, backend="memory")]
+    )
+    async def first_actor(payload: _Payload) -> None:
+        pass
+
+    @actor(
+        rate_limits=[TokenBucket(name="shared", capacity=2, refill_per_second=1, backend="memory")]
+    )
+    async def second_actor(payload: _Payload) -> None:
+        pass
+
+    with pytest.raises(ValueError, match="different config"):
+        ProviderRegistry().check_valid(
+            actors=[first_actor, second_actor], rate_limit_registry=RateLimitRegistry()
+        )
+
+
 # ── MissingProvider on unknown reservations name ─────────────────────────
 
 

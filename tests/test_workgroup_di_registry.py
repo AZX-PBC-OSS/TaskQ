@@ -17,12 +17,22 @@ The contract these tests pin, layer by layer:
   module-level registry used by the same process stays usable.
 * A worker with no registry configured anywhere is skipped: env-less CI must
   not false-fail a config whose registry is supplied at deploy time.
+* End to end through real subprocesses against live PostgreSQL: a plain
+  ``python -m taskq worker --di-registry ...`` run and supervisor-spawned
+  workgroup children resolve their registry in their own process, dispatch an
+  actor against the real database, persist its result, release providers in
+  reverse open order, and a worker that names ``taskq.di:NO_DI_REGISTRY``
+  never loads the ambient registry its environment names.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
+import json
+import os
+import subprocess
 import sys
 from collections.abc import Iterator, Mapping
 from pathlib import Path
@@ -34,22 +44,28 @@ from uuid import UUID
 import asyncpg
 import pytest
 import redis.asyncio as redis_async
+import structlog.testing
 from pydantic import BaseModel
 from typer.testing import CliRunner, Result
 
 from taskq._di import ProviderRegistry
 from taskq._di.scope import Scope
+from taskq._ids import new_uuid
 from taskq.actor import ActorRef, actor
 from taskq.backend.clock import Clock
 from taskq.cli import app
 from taskq.constants import NO_DI_REGISTRY_REF
 from taskq.obs import ErrorReporter
 from taskq.ratelimit.registry import RateLimitRegistry
-from taskq.testing.assertions import plain_cli_output
+from taskq.ratelimit.token_bucket import TokenBucket
+from taskq.testing.assertions import plain_cli_output, wait_for_condition
+from taskq.testing.fixtures import ModulePgSchema
 from taskq.worker.workgroup import (
     WorkerHealthConfig,
     WorkerSpec,
     WorkgroupConfig,
+    _ChildState,
+    _spawn_child,
     load_workgroup_config,
 )
 
@@ -87,6 +103,14 @@ async def _auto_injected_actor(payload: _Payload, clock: Clock, pool: asyncpg.Po
 async def _plain_actor(payload: _Payload) -> None: ...
 
 
+@actor(
+    name="workgroup_di_unknown_rate_limit_actor",
+    queue="default",
+    rate_limits=["workgroup-di-absent-limit"],
+)
+async def _unknown_rate_limit_actor(payload: _Payload) -> None: ...
+
+
 DI_ACTORS: Mapping[str, ActorRef[Any, Any]] = MappingProxyType(
     {
         _di_actor.name: _di_actor,
@@ -97,13 +121,34 @@ NO_DI_ACTORS: Mapping[str, ActorRef[Any, Any]] = MappingProxyType({_plain_actor.
 AUTO_DI_ACTORS: Mapping[str, ActorRef[Any, Any]] = MappingProxyType(
     {_auto_injected_actor.name: _auto_injected_actor}
 )
+UNKNOWN_RATE_LIMIT_ACTORS: Mapping[str, ActorRef[Any, Any]] = MappingProxyType(
+    {_unknown_rate_limit_actor.name: _unknown_rate_limit_actor}
+)
 
 
 @actor(name="workgroup_di_redis_actor", queue="default")
 async def _redis_actor(payload: _Payload, client: redis_async.Redis) -> None: ...
 
 
+@actor(
+    name="workgroup_di_redis_rate_limit_actor",
+    queue="default",
+    rate_limits=[
+        TokenBucket(
+            name="workgroup-di-redis-limit",
+            capacity=1,
+            refill_per_second=1,
+            backend="redis",
+        )
+    ],
+)
+async def _redis_rate_limit_actor(payload: _Payload) -> None: ...
+
+
 REDIS_ACTORS: Mapping[str, ActorRef[Any, Any]] = MappingProxyType({_redis_actor.name: _redis_actor})
+REDIS_RATE_LIMIT_ACTORS: Mapping[str, ActorRef[Any, Any]] = MappingProxyType(
+    {_redis_rate_limit_actor.name: _redis_rate_limit_actor}
+)
 
 
 # ── Module-level registries a TOML can name by ``module:attr`` ─────────────
@@ -817,6 +862,29 @@ di_registry = "{_ref("make_process_rate_limit_registry")}"
     assert "Scope.LOOP" in stderr
 
 
+def test_workgroup_validate_rejects_an_unregistered_actor_rate_limit(
+    tmp_path: Path,
+) -> None:
+    """The pre-flight includes the child's rate-limit name validation."""
+    path = _write_config(
+        tmp_path,
+        f"""
+[[workers]]
+name = "api"
+queues = ["default"]
+di_registry = "{_ref("make_empty_registry")}"
+""",
+        actors="UNKNOWN_RATE_LIMIT_ACTORS",
+    )
+
+    result = _invoke_validate(path)
+
+    assert result.exit_code == 1
+    stderr = plain_cli_output(result.stderr)
+    assert "invalid config" in stderr
+    assert "workgroup-di-absent-limit" in stderr
+
+
 def test_workgroup_validate_rejects_a_transient_error_reporter(
     tmp_path: Path,
 ) -> None:
@@ -958,6 +1026,47 @@ di_registry = "{_ref("make_tracked_registry")}"
 # ── Redis auto-injection mirrors the child worker's own condition ─────────
 
 
+def test_workgroup_validate_requires_redis_for_a_redis_backed_rate_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The child refuses a Redis-backed limit without Redis; validate agrees."""
+    path = _write_config(
+        tmp_path,
+        f"""
+[[workers]]
+name = "api"
+queues = ["default"]
+di_registry = "{_ref("make_empty_registry")}"
+""",
+        actors="REDIS_RATE_LIMIT_ACTORS",
+    )
+
+    result = _invoke_validate(path)
+
+    assert result.exit_code == 1
+    stderr = plain_cli_output(result.stderr)
+    assert "Redis-backed rate limit" in stderr
+    assert "workgroup-di-redis-limit" in stderr
+
+    monkeypatch.setenv("TASKQ_REDIS_URL", "redis://cache.example:6379/0")
+    configured = _invoke_validate(path)
+    assert configured.exit_code == 0, f"stderr: {configured.stderr}"
+
+    monkeypatch.delenv("TASKQ_REDIS_URL")
+    provider_path = _write_config(
+        tmp_path,
+        f"""
+[[workers]]
+name = "api"
+queues = ["default"]
+di_registry = "{_ref("make_redis_registry")}"
+""",
+        actors="REDIS_RATE_LIMIT_ACTORS",
+    )
+    provided = _invoke_validate(provider_path)
+    assert provided.exit_code == 0, f"stderr: {provided.stderr}"
+
+
 def test_workgroup_validate_requires_redis_for_a_redis_dependent_actor(
     tmp_path: Path,
 ) -> None:
@@ -1044,3 +1153,700 @@ di_registry = "{_ref("make_valid_registry")}"
     result = _invoke_validate(path)
 
     assert result.exit_code == 0, f"stderr: {result.stderr}"
+
+
+# ── End to end: real subprocesses against live PostgreSQL ─────────────────
+#
+# Everything above proves one layer at a time. These tests run the assembled
+# system: a real ``python -m taskq worker`` process and real supervisor-spawned
+# workgroup children resolve ``--di-registry`` in their own interpreter, dispatch
+# an actor against the live database, and release the application's providers on
+# their way out.
+#
+# The child modules below are written into ``tmp_path`` and imported by the CHILD
+# only (the test process never imports them, and their module paths are on the
+# child's PYTHONPATH). Every provider records its open and close, tagged with the
+# writing pid, into one file next to the module - so the child's DI lifecycle
+# crosses the process boundary as ordered state, and each assertion is on what
+# the child actually did rather than on a log line or a wall-clock sleep.
+
+_APPLICATION_REGISTRY_MODULE = "application_di_registry"
+_APPLICATION_ACTORS_MODULE = "application_actors"
+_PLAIN_ACTORS_MODULE = "plain_actors"
+_AMBIENT_REGISTRY_MODULE = "ambient_di_registry"
+_LIFECYCLE_EVENTS_FILE = "provider_lifecycle.txt"
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+_APPLICATION_REGISTRY_SOURCE = '''\
+"""An application DI registry whose every lifetime stage is observable.
+
+Each provider records its own open and close, tagged with the writing process
+id, so a test observes a child worker's DI lifecycle across the process boundary
+as ordered state rather than inferring it from logs.
+"""
+
+import os
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+from taskq.di import ProviderRegistry, Scope
+from taskq.exceptions import DIError
+
+_EVENTS = Path(__file__).with_name("provider_lifecycle.txt")
+
+
+def _record(event: str) -> None:
+    with _EVENTS.open("a") as handle:
+        handle.write(f"{os.getpid()} {event}\\n")
+
+
+class ProcessResource:
+    """A PROCESS-scoped resource, opened once per worker process."""
+
+
+class LoopResourceOne:
+    """The LOOP-scoped resource the test actors consume."""
+
+    def note(self, event: str) -> None:
+        _record(event)
+
+
+class LoopResourceTwo:
+    """A second LOOP-scoped resource, opened after ``LoopResourceOne``."""
+
+
+class BrokenLoopResource:
+    """A LOOP-scoped resource whose factory fails, to refuse a worker boot."""
+
+
+async def _open_process_resource() -> AsyncIterator[ProcessResource]:
+    _record("opened process")
+    try:
+        yield ProcessResource()
+    finally:
+        _record("closed process")
+
+
+async def _open_loop_resource_one() -> AsyncIterator[LoopResourceOne]:
+    _record("opened loop-one")
+    try:
+        yield LoopResourceOne()
+    finally:
+        _record("closed loop-one")
+
+
+async def _open_loop_resource_two() -> AsyncIterator[LoopResourceTwo]:
+    _record("opened loop-two")
+    try:
+        yield LoopResourceTwo()
+    finally:
+        _record("closed loop-two")
+
+
+async def _open_broken_loop_resource() -> BrokenLoopResource:
+    _record("opened broken loop")
+    raise DIError("the application's loop resource could not be opened")
+
+
+def _base_registry() -> ProviderRegistry:
+    registry = ProviderRegistry()
+    registry.register_factory(ProcessResource, Scope.PROCESS, _open_process_resource)
+    registry.register_factory(LoopResourceOne, Scope.LOOP, _open_loop_resource_one)
+    registry.register_factory(LoopResourceTwo, Scope.LOOP, _open_loop_resource_two)
+    return registry
+
+
+def build_registry() -> ProviderRegistry:
+    _record("registry opened")
+    return _base_registry()
+
+
+def build_override_registry() -> ProviderRegistry:
+    _record("override registry opened")
+    return _base_registry()
+
+
+def build_failing_registry() -> ProviderRegistry:
+    _record("failing registry opened")
+    registry = _base_registry()
+    registry.register_factory(BrokenLoopResource, Scope.LOOP, _open_broken_loop_resource)
+    return registry
+'''
+
+_APPLICATION_ACTORS_SOURCE = '''\
+"""Actors for the DI lifecycle tests: one per workgroup worker queue."""
+
+from datetime import timedelta
+
+from pydantic import BaseModel
+
+from taskq.actor import actor
+
+from application_di_registry import LoopResourceOne
+
+
+class TaskPayload(BaseModel):
+    value: int
+
+
+class TaskResult(BaseModel):
+    value: int
+    resource: str
+
+
+@actor(name="default_resource_actor", queue="default", result_ttl=timedelta(hours=1))
+async def default_resource_actor(
+    payload: TaskPayload, *, resource: LoopResourceOne
+) -> TaskResult:
+    resource.note("default_resource_actor used loop-one")
+    return TaskResult(value=payload.value, resource="loop-one")
+
+
+@actor(name="override_resource_actor", queue="override", result_ttl=timedelta(hours=1))
+async def override_resource_actor(
+    payload: TaskPayload, *, resource: LoopResourceOne
+) -> TaskResult:
+    resource.note("override_resource_actor used loop-one")
+    return TaskResult(value=payload.value, resource="loop-one")
+
+
+ACTORS = {
+    default_resource_actor.name: default_resource_actor,
+    override_resource_actor.name: override_resource_actor,
+}
+'''
+
+_PLAIN_ACTORS_SOURCE = '''\
+"""An actor with no application DI dependency, for the opt-out test."""
+
+from datetime import timedelta
+
+from pydantic import BaseModel
+
+from taskq.actor import actor
+
+
+class PlainPayload(BaseModel):
+    value: int
+
+
+class PlainResult(BaseModel):
+    value: int
+
+
+@actor(name="plain_actor", queue="default", result_ttl=timedelta(hours=1))
+async def plain_actor(payload: PlainPayload) -> PlainResult:
+    return PlainResult(value=payload.value)
+
+
+ACTORS = {plain_actor.name: plain_actor}
+'''
+
+_AMBIENT_REGISTRY_SOURCE = '''\
+"""An application DI registry a worker that opted out must never load.
+
+Import and factory invocation each leave a marker file behind, so a leaked
+ambient resolution is visible even though it would not fail the worker.
+"""
+
+from pathlib import Path
+
+from taskq.di import ProviderRegistry
+
+_HERE = Path(__file__)
+
+
+def build_registry() -> ProviderRegistry:
+    _HERE.with_name("ambient_registry_called.txt").write_text("called")
+    return ProviderRegistry()
+
+
+_HERE.with_name("ambient_registry_imported.txt").write_text("imported")
+'''
+
+_CHILD_MODULES = {
+    _APPLICATION_REGISTRY_MODULE: _APPLICATION_REGISTRY_SOURCE,
+    _APPLICATION_ACTORS_MODULE: _APPLICATION_ACTORS_SOURCE,
+    _PLAIN_ACTORS_MODULE: _PLAIN_ACTORS_SOURCE,
+    _AMBIENT_REGISTRY_MODULE: _AMBIENT_REGISTRY_SOURCE,
+}
+
+#: The order the registry's providers open in both scopes, and the reverse
+#: order every one of them must close in: the LIFO contract, stated once.
+_PROVIDERS_OPENING_IN_ORDER = ["opened process", "opened loop-one", "opened loop-two"]
+_PROVIDERS_CLOSING_IN_REVERSE_ORDER = ["closed loop-two", "closed loop-one", "closed process"]
+
+#: Bounds for the cross-process waits. Generous enough for a cold worker boot
+#: under a loaded runner, short enough that a wedged child fails the test.
+_JOB_WAIT_TIMEOUT = 90.0
+_JOB_POLL_INTERVAL = 0.25
+_CHILD_EXIT_TIMEOUT = 30.0
+_CHILD_KILL_TIMEOUT = 5.0
+_STREAM_DRAIN_TIMEOUT = 5.0
+
+
+def _write_child_modules(tmp_path: Path, *names: str) -> None:
+    """Write the named child-importable modules into *tmp_path*."""
+    for name in names:
+        (tmp_path / f"{name}.py").write_text(_CHILD_MODULES[name])
+
+
+def _prepare_child_environment(
+    monkeypatch: pytest.MonkeyPatch, schema: ModulePgSchema, tmp_path: Path
+) -> None:
+    """Point every spawned process at this test's database and child modules.
+
+    The supervisor hands its own environment to each child, so every inherited
+    ``TASKQ_*``/``DOTENV_*`` variable is removed first: a developer shell or a
+    sibling test's leftover would otherwise decide what the child boots. Dotfiles
+    are switched off by default; the tests that exercise the dotenv cascade turn
+    them back on explicitly.
+    """
+    for name in list(os.environ):
+        if name.startswith(("TASKQ_", "DOTENV_")):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN", schema.pg_dsn)
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", schema.schema_name)
+    monkeypatch.setenv("DOTENV_READ_DOTFILES", "false")
+    monkeypatch.setenv(
+        "PYTHONPATH",
+        os.pathsep.join([os.fspath(tmp_path), os.fspath(_REPO_ROOT / "src")]),
+    )
+
+
+def _lifecycle_events(path: Path, *, pid: int | None = None) -> list[str]:
+    """The provider lifecycle events recorded, optionally for one child pid only.
+
+    A child that never opened a provider leaves no file, which reads as no
+    events: the comparison against the expected sequence is the assertion.
+    """
+    if not path.exists():
+        return []
+    events: list[str] = []
+    for line in path.read_text().splitlines():
+        line_pid, _, event = line.partition(" ")
+        if pid is None or line_pid == str(pid):
+            events.append(event)
+    return events
+
+
+def _child_output(logs: list[dict[str, Any]], worker: str, *, limit: int = 60) -> str:
+    """The tail of the output the supervisor forwarded from one child."""
+    lines = [
+        str(entry.get("line", ""))
+        for entry in logs
+        if entry.get("event") == "workgroup.child_output" and entry.get("worker") == worker
+    ]
+    return "\n".join(lines[-limit:])
+
+
+def _run_worker_cli(args: list[str]) -> subprocess.CompletedProcess[str]:
+    """Run one real ``python -m taskq`` invocation in its own process."""
+    return subprocess.run(  # noqa: S603  # Why: fixed argv built from module constants; no shell, no caller input.
+        [sys.executable, "-m", "taskq", *args],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+
+async def _insert_pending_job(
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    actor: str,
+    queue: str,
+    payload: dict[str, object],
+) -> UUID:
+    """Seed one due pending job row the way a producer's INSERT would.
+
+    ``scheduled_at`` sits one second in the past so the row is unambiguously
+    claimable however the database clock compares with the claim statement's own
+    timestamp when the worker reaches it.
+    """
+    job_id = new_uuid()
+    await conn.execute(
+        f"""INSERT INTO "{schema}".jobs (
+            id, actor, queue, payload, max_attempts, retry_kind,
+            status, priority, scheduled_at
+        ) VALUES ($1, $2, $3, $4::jsonb, 3, 'transient', 'pending', 0,
+                  statement_timestamp() - interval '1 second')""",  # noqa: S608  # Why: schema is the fixture's hashed identifier; every value is $-bound.
+        job_id,
+        actor,
+        queue,
+        json.dumps(payload),
+    )
+    return job_id
+
+
+async def _await_job_succeeded(
+    conn: asyncpg.Connection,
+    schema: str,
+    job_id: UUID,
+    *,
+    child: _ChildState,
+    logs: list[dict[str, Any]],
+) -> object:
+    """Wait for *child* to persist a succeeded, result-bearing row for *job_id*.
+
+    Bounded by ``_JOB_WAIT_TIMEOUT`` and by the child's own life: a child that
+    dies first fails here with its exit code and forwarded output, instead of
+    burning the whole budget on a worker that can never make progress.
+    """
+    sql = f'SELECT status, result FROM "{schema}".jobs WHERE id = $1'  # noqa: S608  # Why: schema is the fixture's hashed identifier; the job id is $-bound.
+
+    async def _succeeded() -> bool:
+        proc = child.process
+        if proc is not None and proc.returncode is not None:
+            pytest.fail(
+                f"child {child.spec.name!r} exited rc={proc.returncode} before job "
+                f"{job_id} succeeded. Child output:\n{_child_output(logs, child.spec.name)}"
+            )
+        row = await conn.fetchrow(sql, job_id)
+        return row is not None and row["status"] == "succeeded"
+
+    try:
+        await wait_for_condition(
+            _succeeded,
+            description=f"job {job_id} reaching a persisted succeeded result",
+            timeout=_JOB_WAIT_TIMEOUT,
+            poll_interval=_JOB_POLL_INTERVAL,
+        )
+    except AssertionError as exc:
+        # The wait names what never happened; only the harness holds the child's
+        # own output, which is the rest of the story an operator needs.
+        raise AssertionError(
+            f"{exc}\nChild output:\n{_child_output(logs, child.spec.name)}"
+        ) from None
+    row = await conn.fetchrow(sql, job_id)
+    assert row is not None and row["result"] is not None, (
+        f"job {job_id} succeeded without persisting its result"
+    )
+    return json.loads(str(row["result"]))
+
+
+async def _stop_child(child: _ChildState) -> int | None:
+    """SIGTERM *child* and wait for its own clean exit, then reap its pumps.
+
+    Idempotent and bounded on every path: a child that was never spawned returns
+    ``None`` so teardown cannot mask the spawn failure, one that ignores SIGTERM
+    is killed inside the bound, and the output pumps are awaited to EOF so
+    nothing is left un-awaited when a test fails mid-flight.
+    """
+    proc = child.process
+    if proc is None:
+        return None
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            proc.terminate()
+    try:
+        returncode = await asyncio.wait_for(proc.wait(), timeout=_CHILD_EXIT_TIMEOUT)
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        returncode = await asyncio.wait_for(proc.wait(), timeout=_CHILD_KILL_TIMEOUT)
+    for task in (child.stdout_task, child.stderr_task):
+        if task is not None:
+            # wait_for cancels and reaps the pump if the stream never reaches EOF.
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=_STREAM_DRAIN_TIMEOUT)
+    return returncode
+
+
+@pytest.mark.integration
+async def test_until_idle_worker_runs_a_di_injected_actor_and_tears_down_in_lifo_order(
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``python -m taskq worker --di-registry ... --until-idle``, end to end.
+
+    The child resolves the registry into the object its bootstrap consumes,
+    dispatches an actor whose dependency only the application registered,
+    persists that actor's result in the real database, drains, exits 0, and
+    releases its providers in reverse open order - across both scopes and
+    within a scope.
+    """
+    _write_child_modules(tmp_path, _APPLICATION_REGISTRY_MODULE, _APPLICATION_ACTORS_MODULE)
+    _prepare_child_environment(monkeypatch, module_pg_schema, tmp_path)
+    schema = module_pg_schema.schema_name
+    job_id = await _insert_pending_job(
+        clean_pg_conn,
+        schema,
+        actor="default_resource_actor",
+        queue="default",
+        payload={"value": 7},
+    )
+
+    completed = await asyncio.to_thread(
+        _run_worker_cli,
+        [
+            "worker",
+            "--actors",
+            f"{_APPLICATION_ACTORS_MODULE}:ACTORS",
+            "--queues",
+            "default",
+            "--di-registry",
+            f"{_APPLICATION_REGISTRY_MODULE}:build_registry",
+            "--until-idle",
+            "--idle-settle-window",
+            "0.5",
+            "--idle-poll-interval",
+            "0.25",
+            "--idle-max-runtime",
+            "60",
+        ],
+    )
+
+    assert completed.returncode == 0, (
+        "the DI-backed --until-idle worker did not drain cleanly:\n"
+        f"{completed.stderr}\n{completed.stdout}"
+    )
+    row = await clean_pg_conn.fetchrow(
+        f'SELECT status, result FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: schema is the fixture's hashed identifier; the job id is $-bound.
+        job_id,
+    )
+    assert row is not None and row["status"] == "succeeded", (
+        f"the DI-injected actor did not run against the real database: {row}"
+    )
+    assert json.loads(str(row["result"])) == {"value": 7, "resource": "loop-one"}, (
+        "the actor's result did not persist through the DI-injected provider path"
+    )
+    events_file = tmp_path / _LIFECYCLE_EVENTS_FILE
+    assert events_file.exists(), (
+        "the worker never opened its application providers, so it dispatched "
+        f"without the registry it was given:\n{completed.stderr}"
+    )
+    assert _lifecycle_events(events_file) == [
+        "registry opened",
+        *_PROVIDERS_OPENING_IN_ORDER,
+        "default_resource_actor used loop-one",
+        *_PROVIDERS_CLOSING_IN_REVERSE_ORDER,
+    ]
+
+
+@pytest.mark.integration
+async def test_workgroup_children_resolve_their_own_registries_and_tear_down_in_lifo_order(
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Supervisor children spawned from validated TOML each resolve their registry.
+
+    One worker inherits ``[defaults].di_registry`` and one overrides it. Each
+    child runs the actor bound to its own queue, records the registry it built
+    inside its own process, persists the actor's result, and - on SIGTERM -
+    closes its providers in reverse open order. The two children share one
+    database, so the per-pid split of the events file is what proves which
+    registry each child actually resolved.
+    """
+    _write_child_modules(tmp_path, _APPLICATION_REGISTRY_MODULE, _APPLICATION_ACTORS_MODULE)
+    _prepare_child_environment(monkeypatch, module_pg_schema, tmp_path)
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(
+        f"""
+actors = "{_APPLICATION_ACTORS_MODULE}:ACTORS"
+
+[defaults]
+di_registry = "{_APPLICATION_REGISTRY_MODULE}:build_registry"
+
+[[workers]]
+name = "inheriting"
+queues = ["default"]
+
+[[workers]]
+name = "overriding"
+queues = ["override"]
+di_registry = "{_APPLICATION_REGISTRY_MODULE}:build_override_registry"
+"""
+    )
+    config = WorkgroupConfig.from_toml(config_path)
+    by_name = {worker.name: worker for worker in config.workers}
+    schema = module_pg_schema.schema_name
+    jobs = {
+        "inheriting": await _insert_pending_job(
+            clean_pg_conn,
+            schema,
+            actor="default_resource_actor",
+            queue="default",
+            payload={"value": 1},
+        ),
+        "overriding": await _insert_pending_job(
+            clean_pg_conn,
+            schema,
+            actor="override_resource_actor",
+            queue="override",
+            payload={"value": 2},
+        ),
+    }
+    wg_instance = new_uuid()
+    children = {name: _ChildState(spec=spec) for name, spec in by_name.items()}
+
+    with structlog.testing.capture_logs() as logs:
+        try:
+            for child in children.values():
+                await _spawn_child(child, config.actors, wg_instance)
+            results = {
+                name: await _await_job_succeeded(
+                    clean_pg_conn, schema, job_id, child=children[name], logs=logs
+                )
+                for name, job_id in jobs.items()
+            }
+            exits = {name: await _stop_child(child) for name, child in children.items()}
+        finally:
+            for child in children.values():
+                await _stop_child(child)
+
+    assert results == {
+        "inheriting": {"value": 1, "resource": "loop-one"},
+        "overriding": {"value": 2, "resource": "loop-one"},
+    }, "a supervised child did not run its actor through the DI-injected provider"
+    assert exits == {"inheriting": 0, "overriding": 0}, (
+        f"a supervised child did not shut down cleanly: {exits}\n"
+        f"{_child_output(logs, 'inheriting')}\n{_child_output(logs, 'overriding')}"
+    )
+
+    events_file = tmp_path / _LIFECYCLE_EVENTS_FILE
+    records = {}
+    for name, child in children.items():
+        proc = child.process
+        assert proc is not None
+        records[name] = _lifecycle_events(events_file, pid=proc.pid)
+
+    assert records["inheriting"] == [
+        "registry opened",
+        *_PROVIDERS_OPENING_IN_ORDER,
+        "default_resource_actor used loop-one",
+        *_PROVIDERS_CLOSING_IN_REVERSE_ORDER,
+    ]
+    assert records["overriding"] == [
+        "override registry opened",
+        *_PROVIDERS_OPENING_IN_ORDER,
+        "override_resource_actor used loop-one",
+        *_PROVIDERS_CLOSING_IN_REVERSE_ORDER,
+    ]
+
+
+@pytest.mark.integration
+async def test_an_opted_out_worker_never_loads_the_ambient_registry(
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``taskq.di:NO_DI_REGISTRY`` in the workgroup beats the ambient reference.
+
+    The child inherits ``TASKQ_DI_REGISTRY`` in its environment and in a
+    ``.env`` that wins under ``DOTENV_OVERRIDE=true``. The positive outcome is
+    asserted first - a DI-free actor runs against the real database, persists
+    its result, and the child exits cleanly - and only then is the absence of
+    any load or factory event from the ambient registry asserted, so a child
+    that merely died early cannot make the opt-out look effective.
+    """
+    _write_child_modules(tmp_path, _PLAIN_ACTORS_MODULE, _AMBIENT_REGISTRY_MODULE)
+    _prepare_child_environment(monkeypatch, module_pg_schema, tmp_path)
+    ambient_ref = f"{_AMBIENT_REGISTRY_MODULE}:build_registry"
+    monkeypatch.delenv("DOTENV_READ_DOTFILES")
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+    monkeypatch.setenv("DOTENV_OVERRIDE", "true")
+    monkeypatch.setenv("TASKQ_DI_REGISTRY", ambient_ref)
+    (tmp_path / ".env").write_text(f"TASKQ_DI_REGISTRY={ambient_ref}\n")
+
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(
+        f"""
+actors = "{_PLAIN_ACTORS_MODULE}:ACTORS"
+
+[[workers]]
+name = "opted-out"
+queues = ["default"]
+di_registry = "{NO_DI_REGISTRY_REF}"
+"""
+    )
+    config = WorkgroupConfig.from_toml(config_path)
+    spec = config.workers[0]
+    assert spec.di_registry == NO_DI_REGISTRY_REF
+    schema = module_pg_schema.schema_name
+    job_id = await _insert_pending_job(
+        clean_pg_conn, schema, actor="plain_actor", queue="default", payload={"value": 11}
+    )
+    child = _ChildState(spec=spec)
+
+    with structlog.testing.capture_logs() as logs:
+        try:
+            await _spawn_child(child, config.actors, new_uuid())
+            result = await _await_job_succeeded(
+                clean_pg_conn, schema, job_id, child=child, logs=logs
+            )
+            returncode = await _stop_child(child)
+        finally:
+            await _stop_child(child)
+
+    assert result == {"value": 11}, (
+        "the DI-free actor did not run and persist its result against the real "
+        f"database:\n{_child_output(logs, spec.name)}"
+    )
+    assert returncode == 0, (
+        f"the opted-out child did not shut down cleanly (rc={returncode}):\n"
+        f"{_child_output(logs, spec.name)}"
+    )
+    assert not (tmp_path / "ambient_registry_imported.txt").exists(), (
+        f"the child imported the ambient DI registry despite naming {NO_DI_REGISTRY_REF}"
+    )
+    assert not (tmp_path / "ambient_registry_called.txt").exists(), (
+        f"the child invoked the ambient DI registry factory despite naming {NO_DI_REGISTRY_REF}"
+    )
+
+
+@pytest.mark.integration
+async def test_a_failing_loop_provider_refuses_boot_after_tearing_down_opened_providers(
+    module_pg_schema: ModulePgSchema,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Early-startup failure still releases every provider already opened.
+
+    The registry's LOOP scope opens two resources and then fails on the third.
+    The worker must refuse to boot - a clean stderr line and exit 1, never a
+    traceback - after releasing the two it opened and the PROCESS provider
+    opened before them, in reverse order.
+    """
+    _write_child_modules(tmp_path, _APPLICATION_REGISTRY_MODULE, _APPLICATION_ACTORS_MODULE)
+    _prepare_child_environment(monkeypatch, module_pg_schema, tmp_path)
+
+    completed = await asyncio.to_thread(
+        _run_worker_cli,
+        [
+            "worker",
+            "--actors",
+            f"{_APPLICATION_ACTORS_MODULE}:ACTORS",
+            "--queues",
+            "default",
+            "--di-registry",
+            f"{_APPLICATION_REGISTRY_MODULE}:build_failing_registry",
+        ],
+    )
+
+    assert completed.returncode == 1, (
+        "a worker whose provider cannot open must exit 1, not "
+        f"{completed.returncode}:\n{completed.stderr}\n{completed.stdout}"
+    )
+    assert "the application's loop resource could not be opened" in completed.stderr, (
+        f"the failure's own cause did not reach the operator:\n{completed.stderr}"
+    )
+    assert "Traceback (most recent call last)" not in completed.stderr, (
+        f"the refusal escaped as an unhandled exception:\n{completed.stderr}"
+    )
+    events_file = tmp_path / _LIFECYCLE_EVENTS_FILE
+    assert events_file.exists(), (
+        f"the worker opened no provider before failing:\n{completed.stderr}"
+    )
+    assert _lifecycle_events(events_file) == [
+        "failing registry opened",
+        *_PROVIDERS_OPENING_IN_ORDER,
+        "opened broken loop",
+        *_PROVIDERS_CLOSING_IN_REVERSE_ORDER,
+    ]

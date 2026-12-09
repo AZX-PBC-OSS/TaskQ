@@ -312,6 +312,7 @@ class ProviderRegistry:
         actors: list["ActorRef[Any, Any]"] | None = None,
         *,
         extra_provided: Mapping[type, Scope] | None = None,
+        rate_limit_registry: "RateLimitRegistry | None" = None,
     ) -> None:
         """Run :meth:`validate`'s graph walk without sealing or mutating this registry.
 
@@ -330,6 +331,10 @@ class ProviderRegistry:
         registered is never overridden by an entry here, matching the worker's
         own "user registration wins" rule.
 
+        *rate_limit_registry* enables the same actor rate-limit and reservation
+        name check as :meth:`validate`. Actor-declared primitive instances count
+        as provided because worker bootstrap registers them before validation.
+
         Raises the same ``MissingProvider`` / ``DependencyCycle`` /
         ``ScopeViolation`` a worker's startup validation would.
         """
@@ -347,7 +352,13 @@ class ProviderRegistry:
                         impl=None,
                         factory_shape=FactoryShape.VALUE,
                     )
-        run_validation(providers, self._dep_edges, actors)
+        run_validation(
+            providers,
+            self._dep_edges,
+            actors,
+            rate_limit_registry,
+            actor_primitives_provided=True,
+        )
 
 
 def _collect_dep_edges(

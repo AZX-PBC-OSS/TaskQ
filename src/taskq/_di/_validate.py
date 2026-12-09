@@ -366,6 +366,8 @@ def run_validation(
     dep_edges: list[tuple[type, type, Scope | None]],
     actors: list["ActorRef[Any, Any]"] | None,
     rate_limit_registry: "RateLimitRegistry | None" = None,
+    *,
+    actor_primitives_provided: bool = False,
 ) -> dict[tuple[str, Scope], list[type]]:
     """Run the five-phase algorithm. Return the plan cache.
 
@@ -379,6 +381,9 @@ def run_validation(
     after the DI-edge walk checks each actor's ``rate_limits`` and
     ``reservations`` string lists against the registry's dicts.
     Unknown names raise ``MissingProvider`` at startup.
+    ``actor_primitives_provided`` is true for the non-mutating pre-bootstrap
+    check: worker bootstrap registers actor-declared primitive instances before
+    calling ``validate()``, so that check must not mistake them for missing.
 
     Phase 2b name-checks plain ``str`` entries and primitive INSTANCES
     (``TokenBucket`` / ``SlidingWindow`` / ``ConcurrencyReservation`` ,
@@ -422,6 +427,29 @@ def run_validation(
     if rate_limit_registry is not None and actors is not None:
         rl_names = rate_limit_registry.rate_limits
         res_names = rate_limit_registry.reservations
+        if actor_primitives_provided:
+            # Reuse bootstrap registration's duplicate/conflict semantics on a
+            # temporary registry, including declarations shared by string name.
+            from taskq.constants import QUEUE_CONCURRENCY_PREFIX
+            from taskq.ratelimit.registry import RateLimitRegistry
+
+            provided = RateLimitRegistry()
+            for entry in rate_limit_registry.rate_limits.values():
+                provided.register(entry)
+            for entry in rate_limit_registry.reservations.values():
+                if entry.name.startswith(QUEUE_CONCURRENCY_PREFIX):
+                    provided.register_queue_cap_reservation(entry)
+                else:
+                    provided.register(entry)
+            for actor in actors:
+                for entry in actor.rate_limits:
+                    if isinstance(entry, TokenBucket | SlidingWindow):
+                        provided.register(entry)
+                for entry in actor.reservations:
+                    if isinstance(entry, ConcurrencyReservation):
+                        provided.register(entry)
+            rl_names = provided.rate_limits
+            res_names = provided.reservations
         for actor in actors:
             for rl_entry in actor.rate_limits:
                 rl_name: str | None = None

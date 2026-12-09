@@ -1044,6 +1044,7 @@ def validate_worker_di_registries(cfg: WorkgroupConfig) -> dict[str, str]:
     from taskq.worker._bootstrap import (  # pyright: ignore[reportPrivateUsage]  # Why: the child's own bootstrap helpers are the single source of truth for what it injects and refuses; a copy here could drift from the worker this check is predicting.
         _redis_extra_installed,
         _resolve_rl_registry,
+        _served_redis_rate_limits,
         _validate_error_reporter_scope,
     )
 
@@ -1058,8 +1059,9 @@ def validate_worker_di_registries(cfg: WorkgroupConfig) -> dict[str, str]:
     if not any(refs.values()):
         return {}
 
+    redis_extra_installed = _redis_extra_installed()
     extra_provided = _worker_injected_providers(
-        redis_available=redis_configured and _redis_extra_installed()
+        redis_available=redis_configured and redis_extra_installed
     )
     resolved: dict[str, ProviderRegistry | None] = {}
     actors: list[ActorRef[Any, Any]] | None = None
@@ -1080,10 +1082,29 @@ def validate_worker_di_registries(cfg: WorkgroupConfig) -> dict[str, str]:
             # Apply the child's custom rate-limit registry kind/scope guard
             # without registering or mutating the resolved instance.
             try:
-                _resolve_rl_registry(None, registry)
+                rate_limit_registry = _resolve_rl_registry(None, registry)
             except TypeError as exc:
                 raise DIError(str(exc)) from exc
-            registry.check_valid(actors=actors, extra_provided=extra_provided)
+            application_redis = False
+            if redis_extra_installed:
+                import redis.asyncio as redis_async
+
+                application_redis = registry.has_provider(redis_async.Redis)
+            if not redis_configured and not application_redis:
+                redis_backed = _served_redis_rate_limits(
+                    {actor.name: actor for actor in actors}, rate_limit_registry
+                )
+                if redis_backed:
+                    raise DIError(
+                        "Redis-backed rate limit(s) declared by served actors but no "
+                        f"Redis is configured: {', '.join(redis_backed)}. Set "
+                        "TASKQ_REDIS_URL or register a redis.asyncio.Redis DI provider."
+                    )
+            registry.check_valid(
+                actors=actors,
+                extra_provided=extra_provided,
+                rate_limit_registry=rate_limit_registry,
+            )
             _validate_error_reporter_scope(registry)
         except (
             DIRegistryResolutionError,
