@@ -1074,8 +1074,11 @@ above. Because OTel spans and the `job_events` ledger do not track in-flight
 schema migrations, `migration-starting` and
 `migration-concurrent-index-started` are intentionally left unclassified
 (fail-open) so every migration that begins, and every long-running concurrent
-index build, still emits a start record at `warning` and `off` — the last line
-before a crash names the file that was running. The `trace_id`/`span_id`
+index build, still emits a start record at `TASKQ_LOG_EVENTS_LEVEL=warning` and
+`off` (the independent root log-level gate still applies:
+`TASKQ_LOG_LEVEL=WARNING` drops INFO events including `migration-starting`).
+With INFO enabled, the last line before a crash names the migration that was
+running. The `trace_id`/`span_id`
 fields the processor chain injects (see the chain below) remain the
 correlation key from a surviving log line back to its span.
 

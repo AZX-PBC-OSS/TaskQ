@@ -2495,8 +2495,10 @@ async def apply_pending_locked(
     remedy. A raising ``on_migration_start`` keeps its typed form for the
     same reason: :class:`MigrationStartCallbackError` reports that no SQL ran
     for that migration, which the diagnosis below would misreport as a
-    failed migration. Both still run the ``finally`` below: an owned
-    connection is closed and the advisory lock is released.
+    failed migration. Cleanup still runs on both paths:
+    ``_migration_advisory_lock_with_capabilities``'s ``finally`` releases any
+    held advisory lock, and ``apply_pending_locked``'s outer ``finally``
+    closes any owned connection.
 
     ``phase`` defaults to ``"pre"`` because this entry point fires on
     process lifecycle events nobody sequences, a pod restart, a rollout,

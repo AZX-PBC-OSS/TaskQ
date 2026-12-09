@@ -862,9 +862,10 @@ async def test_migration_starting_reports_identity_and_declared_mode_before_its_
     monkeypatch: Any,
 ) -> None:
     """Every migration entering execution logs ``migration-starting`` with its
-    own identity and its DECLARED transaction mode (what the ledger records,
-    not the effective mode), and the line lands before that migration's first
-    statement so a crash mid-migration attributes to the file that was running."""
+    own identity, schema, phase, and DECLARED transaction mode (what the ledger
+    records, not the effective mode), and the line lands before that
+    migration's first statement so a crash mid-migration attributes to the
+    migration that was running."""
     transactional = _start_signal_migration("01.00.00_01", marker="tx_start_marker")
     non_transactional = Migration(
         version="01.00.01_01",
@@ -874,24 +875,36 @@ async def test_migration_starting_reports_identity_and_declared_mode_before_its_
         sql_template="-- taskq:no-transaction\nSELECT 'no_tx_start_marker';\n",
         use_transaction=False,
     )
-    _patch_discover(monkeypatch, [transactional, non_transactional])
+    post_migration = Migration(
+        version="01.00.01_01",
+        phase="post",
+        description="start_signal_post",
+        filename="01.00.01_01_post_start_signal_post.sql",
+        sql_template="SELECT 'post_start_marker';\n",
+    )
+    _patch_discover(monkeypatch, [transactional, non_transactional, post_migration])
 
     timeline: list[tuple[str, Any]] = []
     conn = _TimelineConn(applied=set(), timeline=timeline)
     with structlog.testing.capture_logs(processors=[_record_event_on(timeline)]) as captured:
         applied = await migrate_mod.apply_pending(
             conn,  # type: ignore[arg-type]
-            schema="taskq",
+            schema="custom_schema",
+            phase=None,
             on_migration_start=lambda m: timeline.append(("callback", m.key)),
         )
 
-    assert [m.key for m in applied] == [transactional.key, non_transactional.key]
+    assert [m.key for m in applied] == [
+        transactional.key,
+        non_transactional.key,
+        post_migration.key,
+    ]
     assert _start_events(captured) == [
         {
             "event": "migration-starting",
             "key": transactional.key,
             "filename": transactional.filename,
-            "schema": "taskq",
+            "schema": "custom_schema",
             "phase": "pre",
             "transactional": True,
             "log_level": "info",
@@ -900,9 +913,18 @@ async def test_migration_starting_reports_identity_and_declared_mode_before_its_
             "event": "migration-starting",
             "key": non_transactional.key,
             "filename": non_transactional.filename,
-            "schema": "taskq",
+            "schema": "custom_schema",
             "phase": "pre",
             "transactional": False,
+            "log_level": "info",
+        },
+        {
+            "event": "migration-starting",
+            "key": post_migration.key,
+            "filename": post_migration.filename,
+            "schema": "custom_schema",
+            "phase": "post",
+            "transactional": True,
             "log_level": "info",
         },
     ]
@@ -910,6 +932,7 @@ async def test_migration_starting_reports_identity_and_declared_mode_before_its_
     for migration, marker in (
         (transactional, "tx_start_marker"),
         (non_transactional, "no_tx_start_marker"),
+        (post_migration, "post_start_marker"),
     ):
         start_index = next(
             i

@@ -279,23 +279,30 @@ every migration it actually executes, it emits a structured INFO event on the
 | `filename` | the migration file now running |
 | `schema` | schema being migrated |
 | `phase` | `pre` or `post` |
-| `transactional` | the file's **declared** mode (`Migration.use_transaction`), the same value the ledger records |
+| `transactional` | the file's **declared** mode (`Migration.use_transaction`), the same value the ledger records (for effective runtime mode on hypertable/partitioned fallbacks, see `migration-concurrently-downgraded` and `ApplyFailureDiagnosis.ran_in_transaction` under [Non-transactional migrations](#non-transactional-migrations)) |
 
-```console
-$ taskq migrate up --phase pre
-2026-12-09T09:14:02Z [info] migration-starting key=01.00.53_01:pre \
-    filename=01.00.53_01_pre_dead_letter_isolated_poison_classes.sql \
-    schema=taskq phase=pre transactional=True
+Illustrative stderr output with `TASKQ_LOG_FORMAT=console` (one unwrapped line
+per event):
+
+```text
+2026-12-09T09:14:02.123456Z [info     ] migration-starting             [taskq.migrate] filename=01.00.53_01_pre_dead_letter_isolated_poison_classes.sql key=01.00.53_01:pre phase=pre schema=taskq transactional=True
 ```
 
 The event fires for every migration that enters execution — transactional,
 non-transactional, and the private scratch/template seams alike — and never for
 migrations that are already applied or excluded by `--phase`, `--target`, or
-`--max-steps`, nor for a file refused by a pre-execution guard. It is
-intentionally left **unclassified** for `TASKQ_LOG_EVENTS_LEVEL` (like
-`migration-concurrent-index-started`), so it survives `warning` and `off`: when
-a deploy dies mid-migration, the last line in the stream names the file that
-was running.
+`--max-steps`, nor for a file refused by a pre-execution guard (for example,
+checksum drift, an open caller transaction, or a malformed no-transaction
+header). Because `migration-starting` emits before `on_migration_start` is
+invoked, a raising callback still leaves the start line in the stream even
+though that migration's SQL never runs — distinct from pre-execution guard
+refusals. It is intentionally left **unclassified** for
+`TASKQ_LOG_EVENTS_LEVEL` (like `migration-concurrent-index-started`), so
+`TASKQ_LOG_EVENTS_LEVEL=warning` and `off` preserve it (the independent root
+log-level gate still applies: `TASKQ_LOG_LEVEL=WARNING` drops INFO events
+including `migration-starting`). With INFO enabled, when a deploy dies
+mid-migration, the last line in the stream names the migration that was
+running.
 
 Programmatic callers can hook the same point synchronously by passing
 `on_migration_start=` to `apply_pending` or `apply_pending_locked`. The hook is
