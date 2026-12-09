@@ -470,3 +470,104 @@ async def test_maintenance_leader_cron_loop_fences_disabled_gauges_on_elected_at
     assert [
         p.value for p in _points(reader, "taskq.cron.failure_disabled_schedules")
     ] == expected_failure_disabled
+
+
+@pytest.mark.asyncio
+async def test_queue_depth_loop_cron_disabled_sampler_failure_clears_gauges_and_records_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When only the isolated ``cron_disabled`` read fails inside
+    ``_queue_depth_loop``, both disabled-schedule gauges are cleared to absent
+    (never left frozen on a stale non-zero sample), the failure is logged under
+    ``cron-disabled-sampling-failed``, and the ``cron_disabled`` sweep timeout
+    counter increments."""
+    import contextlib
+    from datetime import UTC, datetime
+
+    import asyncpg
+    import structlog.testing
+
+    from taskq.settings import WorkerSettings
+    from taskq.testing.clock import FakeClock
+    from taskq.worker import _leader_sweeps
+    from taskq.worker._leader_sweeps import SweepContext, _queue_depth_loop
+    from taskq.worker.deps import WorkerDeps
+
+    reader = _isolated_leader_gauges(monkeypatch)
+    obs_mod.update_disabled_schedules_count(4)
+    obs_mod.update_failure_disabled_schedules_count(2)
+    assert [p.value for p in _points(reader, "taskq.cron.disabled_schedules")] == [4]
+    assert [p.value for p in _points(reader, "taskq.cron.failure_disabled_schedules")] == [2]
+
+    shutdown = asyncio.Event()
+    recorded_timeouts: list[str] = []
+
+    def _record_timeout(sweep: str) -> None:
+        recorded_timeouts.append(sweep)
+
+    async def _fail_cron_disabled(_conn: object, _schema: str) -> object:
+        shutdown.set()
+        raise TimeoutError("cron_schedules read timed out")
+
+    monkeypatch.setattr(_leader_sweeps, "record_sweep_timeout", _record_timeout)
+    monkeypatch.setattr(_leader_sweeps, "fetch_cron_disabled_counts", _fail_cron_disabled)
+
+    class _SamplerConn:
+        async def fetch(self, sql: str, *_args: object) -> list[dict[str, object]]:
+            if "dead_letter_entries" in sql:
+                return [{"depth": 0, "oldest_age_seconds": None, "ready": 0, "unverified": 0}]
+            return []
+
+        async def fetchval(self, _sql: str, *_args: object) -> object:
+            return None
+
+        async def fetchrow(self, _sql: str, *_args: object) -> dict[str, object]:
+            return {"count": 0, "oldest_age": None}
+
+        async def execute(self, _sql: str, *_args: object) -> str:
+            return "SET"
+
+        @contextlib.asynccontextmanager
+        async def transaction(self) -> AsyncGenerator[None]:
+            yield None
+
+    class _SamplerPool:
+        @contextlib.asynccontextmanager
+        async def acquire(
+            self,
+            *,
+            timeout: float | None = None,  # noqa: ASYNC109  # Why: matches asyncpg.Pool.acquire signature.
+        ) -> AsyncGenerator[_SamplerConn]:
+            yield _SamplerConn()
+
+    is_leader = LeaderFlag()
+    is_leader.set()
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://user:pass@localhost:5432/taskq",  # pragma: allowlist secret
+            "TASKQ_QUEUE_DEPTH_INTERVAL": "1.0",
+        }
+    )
+    deps = WorkerDeps(
+        settings=settings,
+        dispatcher_pool=cast("asyncpg.Pool", _SamplerPool()),
+        heartbeat_pool=cast("asyncpg.Pool", _SamplerPool()),
+        worker_pool=cast("asyncpg.Pool", _SamplerPool()),
+        notify_conn=None,
+        leader_conn=None,
+        is_leader=is_leader,
+    )
+    ctx = SweepContext(
+        deps=deps,
+        backend=cast("Backend", object()),
+        clock=FakeClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC)),
+        worker_id=new_uuid(),
+    )
+
+    with structlog.testing.capture_logs() as captured:
+        await asyncio.wait_for(_queue_depth_loop(ctx, shutdown), timeout=5.0)
+
+    assert _points(reader, "taskq.cron.disabled_schedules") == []
+    assert _points(reader, "taskq.cron.failure_disabled_schedules") == []
+    assert recorded_timeouts == ["cron_disabled"]
+    assert any(e.get("event") == "cron-disabled-sampling-failed" for e in captured)

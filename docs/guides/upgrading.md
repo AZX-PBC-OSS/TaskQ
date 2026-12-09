@@ -4173,7 +4173,9 @@ nothing was lost, the move is documented here).
     `TASKQ_DISPATCHER_COMMAND_TIMEOUT` on workers), and mutating
     `update_schedule` calls arm `SET LOCAL lock_timeout` (`round(timeout ×
     1000)` ms, `5000` ms at default) and `SET LOCAL statement_timeout`
-    (`max(lock_ms + 500, lock_ms × 2)` ms, `10000` ms at default) so row-lock
+    (`max(lock_ms + 500, (lock_ms × 3) // 2)` ms, `7500` ms at default,
+    leaving a 2.5 s margin below `TaskQ`'s `10.0 s` client pool
+    `command_timeout`) so row-lock
     contention surfaces deterministically as PostgreSQL SQLSTATE `55P03`
     (`asyncpg.LockNotAvailableError`). Remediation for `55P03`: inspect or
     clear any long-held lock on `cron_schedules` (`pg_blocking_pids()`) and

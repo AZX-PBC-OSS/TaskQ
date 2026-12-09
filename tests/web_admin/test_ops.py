@@ -1082,6 +1082,7 @@ async def test_schedule_skip_serializes_with_concurrent_timing_update(
                     await wait_for_lock_waiter(
                         holder,
                         query_fragment=("FOR UPDATE", "cron_schedules"),
+                        schema=schema,
                     )
                 except BaseException:
                     skip_task.cancel()

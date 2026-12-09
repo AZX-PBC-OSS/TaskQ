@@ -817,7 +817,11 @@ class TestBulkDrainPostgres:
                         backend.disable_schedules_for_actors(["cancel_drain_actor"], batch_size=2)
                     )
                     spawned.append(drain_task)
-                    await wait_for_lock_waiter(holder, query_fragment="disabled_by = 'auto'")
+                    await wait_for_lock_waiter(
+                        holder,
+                        query_fragment="disabled_by = 'auto'",
+                        schema=schema,
+                    )
                     drain_task.cancel()
                     with pytest.raises(asyncio.CancelledError):
                         await drain_task
@@ -900,7 +904,11 @@ class TestBulkDrainPostgres:
                 )
                 spawned.append(disable_task)
                 try:
-                    await wait_for_lock_waiter(holder, query_fragment="disabled_by = 'auto'")
+                    await wait_for_lock_waiter(
+                        holder,
+                        query_fragment="disabled_by = 'auto'",
+                        schema=schema,
+                    )
                 except BaseException:
                     disable_task.cancel()
                     raise
@@ -924,7 +932,11 @@ class TestBulkDrainPostgres:
                 )
                 spawned.append(recover_task)
                 try:
-                    await wait_for_lock_waiter(holder, query_fragment="disabled_by = NULL")
+                    await wait_for_lock_waiter(
+                        holder,
+                        query_fragment="disabled_by = NULL",
+                        schema=schema,
+                    )
                 except BaseException:
                     recover_task.cancel()
                     raise
@@ -1010,7 +1022,11 @@ class TestBulkDrainPostgres:
                 )
                 spawned.append(disable_task)
                 try:
-                    await wait_for_lock_waiter(holder, query_fragment="disabled_by = 'auto'")
+                    await wait_for_lock_waiter(
+                        holder,
+                        query_fragment="disabled_by = 'auto'",
+                        schema=schema,
+                    )
                 except BaseException:
                     disable_task.cancel()
                     raise
@@ -1030,7 +1046,11 @@ class TestBulkDrainPostgres:
                 )
                 spawned.append(recover_task)
                 try:
-                    await wait_for_lock_waiter(holder, query_fragment="disabled_by = NULL")
+                    await wait_for_lock_waiter(
+                        holder,
+                        query_fragment="disabled_by = NULL",
+                        schema=schema,
+                    )
                 except BaseException:
                     recover_task.cancel()
                     raise
@@ -1084,7 +1104,11 @@ class TestBulkDrainPostgres:
                         )
                     )
                     spawned.append(drain)
-                    await wait_for_lock_waiter(holder, query_fragment="disabled_by = 'auto'")
+                    await wait_for_lock_waiter(
+                        holder,
+                        query_fragment="disabled_by = 'auto'",
+                        schema=schema,
+                    )
                     # Locking low_id while holding high_id inverts the drain's id-order
                     # lock acquisition; PG aborts the drain's attempt with 40P01 and lets
                     # holder commit, after which the drain's retry disables both rows.
@@ -1244,6 +1268,7 @@ class TestBulkDrainPostgres:
         into its ``PostgresBackend`` and enforces that tighter ``SET LOCAL
         statement_timeout`` against PostgreSQL; widening past 8 000 ms scales
         the TaskQ-built client pool's ``command_timeout`` above it."""
+        from taskq.backend._schedules import _update_timeout_bounds_ms
         from taskq.client._taskq import _client_pool_command_timeout_secs
 
         schema = module_pg_schema.schema_name
@@ -1252,7 +1277,12 @@ class TestBulkDrainPostgres:
         )
         assert _client_pool_command_timeout_secs(widened) == pytest.approx(15.0)
         default_settings = TaskQSettings.load_from_dict({})
-        assert _client_pool_command_timeout_secs(default_settings) == pytest.approx(10.0)
+        default_pool_timeout = _client_pool_command_timeout_secs(default_settings)
+        assert default_pool_timeout == pytest.approx(10.0)
+        update_lock_ms, update_stmt_ms = _update_timeout_bounds_ms(5.0)
+        assert update_lock_ms == 5000
+        assert update_stmt_ms == 7500
+        assert update_stmt_ms / 1000.0 < default_pool_timeout
 
         monkeypatch.setenv("TASKQ_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS", "250")
         async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:

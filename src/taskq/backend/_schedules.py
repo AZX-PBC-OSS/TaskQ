@@ -87,13 +87,15 @@ def _update_timeout_bounds_ms(acquire_timeout: float) -> tuple[int, int]:
 
     ``lock_timeout_ms`` mirrors *acquire_timeout* in milliseconds (5 000 ms on
     ``TaskQ`` clients and at the default worker ``TASKQ_DISPATCHER_COMMAND_TIMEOUT``);
-    ``statement_timeout_ms`` is strictly higher (``max(lock_ms + 500, lock_ms * 2)``,
-    10 000 ms at the 5 s default) so row-lock contention surfaces
+    ``statement_timeout_ms`` is strictly higher (``max(lock_ms + 500, (lock_ms * 3) // 2)``,
+    7 500 ms at the 5 s default) so row-lock contention surfaces
     deterministically as SQLSTATE ``55P03`` (``LockNotAvailableError``) rather
-    than racing with ``57014``.
+    than racing with ``57014``, while remaining strictly below ``TaskQ``'s
+    10.0 s client-pool ``command_timeout`` floor so server-side cancellation
+    always beats asyncpg's bare client ``TimeoutError``.
     """
     lock_ms = min(max(1, round(acquire_timeout * 1000)), _INT4_MAX_MS)
-    stmt_ms = min(max(lock_ms + 500, lock_ms * 2), _INT4_MAX_MS)
+    stmt_ms = min(max(lock_ms + 500, (lock_ms * 3) // 2), _INT4_MAX_MS)
     return lock_ms, stmt_ms
 
 
@@ -571,9 +573,16 @@ async def update_schedule(
     return schedule_record_from_record(row)
 
 
-async def delete_schedule(pool: "asyncpg.Pool", sql: ScheduleSql, schedule_id: UUID) -> None:
+async def delete_schedule(
+    pool: "asyncpg.Pool",
+    sql: ScheduleSql,
+    schedule_id: UUID,
+    *,
+    acquire_timeout: float = DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
+) -> None:
     """Delete a cron schedule.  Idempotent, no error if row missing."""
-    async with _bounded_checkout(pool, "delete_schedule") as conn:
+    _validate_acquire_timeout(acquire_timeout)
+    async with _bounded_checkout(pool, "delete_schedule", acquire_timeout=acquire_timeout) as conn:
         await conn.execute(sql.delete, schedule_id)
 
 

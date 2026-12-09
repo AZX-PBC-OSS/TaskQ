@@ -2142,7 +2142,12 @@ class PostgresBackend:
         )
 
     async def delete_schedule(self, schedule_id: UUID) -> None:
-        await _delete_schedule(self._worker_pool, self._schedule_sql, schedule_id)
+        await _delete_schedule(
+            self._worker_pool,
+            self._schedule_sql,
+            schedule_id,
+            acquire_timeout=self._deps.settings.dispatcher_command_timeout,
+        )
 
     def _schedule_drain_statement_timeout_ms(self) -> int:
         return int(self._deps.settings.schedule_drain_statement_timeout_ms)

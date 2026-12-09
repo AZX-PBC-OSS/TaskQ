@@ -17,21 +17,26 @@ async def wait_for_lock_waiter(
     conn: asyncpg.Connection,
     *,
     query_fragment: str | Sequence[str],
+    schema: str | None = None,
     timeout_s: float = 5.0,
     poll_interval_s: float = 0.01,
 ) -> None:
     """Wait until another session executing *query_fragment* is blocked on a lock.
 
     *query_fragment* may be a single substring or a sequence of substrings that
-    must all appear in ``pg_stat_activity.query``. Clears the session's stats
-    snapshot on every poll so updates inside an open transaction remain visible.
-    Raises :class:`TimeoutError` with active-session diagnostics if no matching
-    waiter appears before *timeout_s* expires.
+    must all appear in ``pg_stat_activity.query``. Pass *schema* whenever the
+    awaited SQL targets a test-scoped schema so concurrent xdist workers
+    sharing the same database cannot satisfy each other's lock barrier. Clears
+    the session's stats snapshot on every poll so updates inside an open
+    transaction remain visible. Raises :class:`TimeoutError` with active-session
+    diagnostics if no matching waiter appears before *timeout_s* expires.
     """
     fragments = (query_fragment,) if isinstance(query_fragment, str) else tuple(query_fragment)
     if not fragments or any(not frag for frag in fragments):
         raise ValueError("query_fragment must be a non-empty string or sequence of strings")
     patterns = [f"%{frag}%" for frag in fragments]
+    if schema is not None:
+        patterns.append(f'%"{schema}".%')
 
     deadline = asyncio.get_running_loop().time() + timeout_s
     while asyncio.get_running_loop().time() < deadline:

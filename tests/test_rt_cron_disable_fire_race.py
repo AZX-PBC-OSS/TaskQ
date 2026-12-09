@@ -883,6 +883,7 @@ class TestMidTickTimingUpdate:
                         await wait_for_lock_waiter(
                             holder,
                             query_fragment=("cron_schedules", "SET next_fire_at = CASE"),
+                            schema=schema,
                         )
                     # Leaving the transaction commits target_next_fire_at and
                     # unblocks tick_cron's suppression UPDATE.

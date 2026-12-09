@@ -694,6 +694,7 @@ class TestScheduleUpdateAndConvergencePostgres:
                     await wait_for_lock_waiter(
                         holder,
                         query_fragment="cron_schedules",
+                        schema=schema,
                     )
                 except BaseException:
                     update_task.cancel()

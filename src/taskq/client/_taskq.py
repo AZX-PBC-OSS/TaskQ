@@ -398,7 +398,8 @@ class _ClientSettings:
     # watchdog-coupled setting; client-side schedule writes (create_schedule,
     # converge_schedule, update_schedule, and schedule bulk drains) use this
     # 5.0 s bound for worker_pool checkout, and update_schedule derives its
-    # 5 000 ms lock_timeout / 10 000 ms statement_timeout from it.
+    # 5 000 ms lock_timeout / 7 500 ms statement_timeout from it (strictly
+    # below _CLIENT_POOL_COMMAND_TIMEOUT_SECS = 10.0 s).
     dispatch_oversample: int = 2
     # The claim cursor's knob, declared on BackendSettings and mirrored
     # at the opt-in default (0 = disabled): a client-built backend never
