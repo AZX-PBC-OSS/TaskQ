@@ -263,8 +263,29 @@ async def redis_event_stream[EventT](
             elapsed_secs=round(elapsed, 3),
         )
 
+    async def _bounded_broker_call(
+        call: Awaitable[Any], *, operation: str, timeout_secs: float
+    ) -> Any:
+        """Bound one broker call, including redis-py's internal reconnect work."""
+        try:
+            async with asyncio.timeout(timeout_secs):
+                return await call
+        except TimeoutError:
+            logger.warning(
+                "stream-pubsub-timeout",
+                job_id=str(job_id),
+                operation=operation,
+                timeout_secs=timeout_secs,
+                **channel_log_fields,
+            )
+            raise
+
     try:
-        await pubsub.subscribe(*channel_names)
+        await _bounded_broker_call(
+            pubsub.subscribe(*channel_names),
+            operation="subscribe",
+            timeout_secs=CLOSE_TIMEOUT_SECS,
+        )
         if on_subscribed is not None:
             opening = await on_subscribed()
             if opening is not None:
@@ -272,9 +293,12 @@ async def redis_event_stream[EventT](
             if await _ends(opening):
                 return
         while True:
-            raw_msg = await pubsub.get_message(  # type: ignore[reportUnknownVariableType]  # Why: redis-py async stubs type get_message return as partially unknown.
-                ignore_subscribe_messages=True,
-                timeout=poll_timeout,
+            raw_msg = await _bounded_broker_call(  # type: ignore[reportUnknownVariableType]  # Why: redis-py async stubs type get_message return as partially unknown.
+                pubsub.get_message(ignore_subscribe_messages=True, timeout=poll_timeout),
+                operation="read",
+                # The delegated timeout bounds only the read, not a reconnect
+                # inside redis-py's response parser; the grace covers that work.
+                timeout_secs=poll_timeout + CLOSE_TIMEOUT_SECS,
             )
             if raw_msg is None:
                 if on_timeout is not None:
@@ -337,7 +361,13 @@ async def redis_event_stream[EventT](
                 return
     finally:
         with contextlib.suppress(Exception):
-            await pubsub.unsubscribe(*channel_names)
+            # unsubscribe awaits connect/send too, so it needs the same bound
+            # as subscribe rather than relying on the bounded close below.
+            await _bounded_broker_call(
+                pubsub.unsubscribe(*channel_names),
+                operation="unsubscribe",
+                timeout_secs=CLOSE_TIMEOUT_SECS,
+            )
         # Why bounded: keeps "every TaskQ-initiated close is bounded" true ,
         # the helper never raises, so the redundant suppress is dropped and a
         # hung broker cannot wedge the stream finalizer. Module-global read

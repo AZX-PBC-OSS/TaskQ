@@ -53,7 +53,7 @@ from taskq.progress._events import ProgressEvent
 from taskq.testing.assertions import wait_for
 from taskq.testing.fixtures import TEST_REDIS_CONNECT_TIMEOUT_SECS
 from taskq.web.progress import create_router
-from tests._sse_asgi import settle_sse_library_watcher
+from tests._sse_asgi import parse_sse_frames, settle_sse_library_watcher
 
 pytestmark = [pytest.mark.fastapi]
 pytestmark = [pytest.mark.integration, pytest.mark.redis]
@@ -370,26 +370,6 @@ async def _collect_sse_lines(
     return lines
 
 
-def _parse_sse_frames(lines: list[str]) -> list[dict[str, str]]:
-    frames: list[dict[str, str]] = []
-    current: dict[str, str] = {}
-    for line in lines:
-        if line == "":
-            if current:
-                frames.append(current)
-                current = {}
-        elif line.startswith(": "):
-            current["comment"] = line[2:]
-        elif ":" in line:
-            key, _, value = line.partition(":")
-            current[key.strip()] = value.strip()
-        else:
-            pass
-    if current:
-        frames.append(current)
-    return frames
-
-
 async def _get_json(app: FastAPI, path: str) -> httpx.Response:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
@@ -438,7 +418,7 @@ async def test_full_round_trip(pool: asyncpg.Pool, redis_client: aioredis.Redis)
             overall_timeout=15.0,
         )
 
-    frames = _parse_sse_frames(lines)
+    frames = parse_sse_frames(lines)
 
     catch_up = [f for f in frames if f.get("id") == "5" and f.get("event") == "progress"]
     assert len(catch_up) == 1, (
@@ -490,7 +470,7 @@ async def test_reconnect_replay_via_header(
         headers={"Last-Event-ID": "5"},
         overall_timeout=10.0,
     )
-    frames = _parse_sse_frames(lines)
+    frames = parse_sse_frames(lines)
 
     catch_up = [f for f in frames if f.get("id") == "6"]
     assert len(catch_up) == 1, (
@@ -567,7 +547,7 @@ async def test_terminal_stream_closes(pool: asyncpg.Pool, redis_client: aioredis
             overall_timeout=15.0,
         )
 
-    frames = _parse_sse_frames(lines)
+    frames = parse_sse_frames(lines)
 
     event_types = [f.get("event") for f in frames]
     assert "terminal" in event_types, f"Expected terminal event, got: {event_types}"
@@ -685,7 +665,7 @@ async def test_tree_stream_stays_open_until_real_descendants_finish(
     body = b"".join(
         message.get("body", b"") for message in messages if message["type"] == "http.response.body"
     )
-    frames = _parse_sse_frames(body.decode().splitlines())
+    frames = parse_sse_frames(body.decode().splitlines())
     data_frames = [frame for frame in frames if "event" in frame]
     assert [frame.get("id") for frame in data_frames] == [None] * len(data_frames)
     event_types = [frame["event"] for frame in data_frames]
@@ -836,7 +816,7 @@ async def test_in_domain_last_event_id_query_param_catches_up(
         f"/jobs/api/job/{job_id}/progress/stream?last_event_id=1",
         overall_timeout=10.0,
     )
-    frames = _parse_sse_frames(lines)
+    frames = parse_sse_frames(lines)
 
     catch_up = [f for f in frames if f.get("id") == "3"]
     assert len(catch_up) == 1, (

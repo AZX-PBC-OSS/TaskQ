@@ -268,9 +268,7 @@ class Backend(Protocol):
 
     # Root-tree liveness: one index-bounded existence read over the hot table.
     # See "Descendant liveness" below.
-    async def has_active_descendants(
-        self, root_job_id: JobId, *, timeout: float = 5.0
-    ) -> bool: ...
+    async def has_active_descendants(self, root_job_id: JobId, *, timeout: float = 5.0) -> bool: ...
 
     # NOTIFY hook
     def subscribe_wake(self) -> AsyncContextManager[asyncio.Event]: ...

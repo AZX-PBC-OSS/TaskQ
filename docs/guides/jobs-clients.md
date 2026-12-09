@@ -1418,7 +1418,9 @@ client call does.
 #### `progress_stream()`
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
-async def progress_stream(self, *, include_children: bool = False) -> AsyncIterator[ProgressEvent]: ...
+async def progress_stream(
+    self, *, include_children: bool = False
+) -> AsyncIterator[ProgressEvent]: ...
 ```
 
 Streams live progress events for this job. When Redis is configured, subscribes to the per-job
@@ -1435,8 +1437,9 @@ channel plus the tree channel every descendant publishes to, on one subscription
 depth. The stream then ends only when Postgres reports both that the root is terminal and that
 no descendant is still live, so a root that finishes before its children keeps streaming. That
 mode requires Redis (a descendant set has no bounded poll fallback) and fails closed with
-`ProgressTreeTooLargeError` past 4096 distinct jobs. `TaskQ.progress_stream(job_id,
-include_children=...)` is the same transport from the client facade. See
+`ProgressTreeTooLargeError` past 4096 distinct jobs.
+`TaskQ.progress_stream(job_id, *, include_children=False)` is the same transport from the
+client facade. See
 [Progress & Streaming: Streaming a fan-out tree](progress.md#streaming-a-fan-out-tree).
 
 `progress_stream()` does not advance the handle's `row` property; its transport reads are not

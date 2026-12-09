@@ -52,12 +52,12 @@ server-to-client via:
 2. The per-job in-memory buffer is updated synchronously (last-writer-wins per field) and `seq` is
    incremented.
 3. A `kind="progress"` event is scheduled as a background task to publish to the Redis channel
-   `{schema}:progress:{job_id}` (the schema tag is `schema_channel_tag(schema)`). `ctx.progress()`
-   returns as soon as the buffer is updated; does not wait for the publish to complete or even start.
-   A job that belongs to a fan-out tree also publishes to its tree's channel,
-   `{schema}:tree:{root_job_id}`, in the same round trip, and the event carries the job's
-   `parent_id` and `root_job_id`; a standalone job adds no tree publish and its event carries
-   neither field, so its wire format is unchanged.
+   `taskq:{schema_tag}:progress:{job_id}` (`schema_tag = schema_channel_tag(schema)`).
+   `ctx.progress()` returns as soon as the buffer is updated; does not wait for the publish to
+   complete or even start. A job that belongs to a fan-out tree also publishes to its tree's
+   channel, `taskq:{schema_tag}:tree:{root_job_id}`, in the same round trip, and the event carries
+   the job's `parent_id` and `root_job_id`; a standalone job adds no tree publish, and its event
+   carries neither field, so its wire format is unchanged.
 4. A flush loop writes the latest coalesced state to the `jobs.progress_state` JSONB
    column and `jobs.progress_seq` counter. It parks while no buffer holds unflushed
    progress and is woken by the first `ctx.progress()` write, so an idle worker neither
@@ -281,8 +281,8 @@ GET /api/job/{job_id}/progress/stream
 
 | `event` | `id` present | Description |
 |---|---|---|
-| `progress` | single job: yes (`seq`); tree: no | Incremental progress update. `data` is a JSON-serialised `ProgressEvent`. |
-| `terminal` | single job: yes (`seq`); tree: no | A job reached a terminal state. `data` is a JSON-serialised `ProgressEvent`. In single-job mode, close the connection after receiving this. In tree mode this frame marks one job finished; the tree closes on `done`. |
+| `progress` | single job: yes (`seq`); tree: no | Incremental progress update. `data` is the job row's `progress_state` when the frame comes from Postgres (the opening frame, the single-job catch-up frame, or a tree reconciliation tick) and a JSON-serialised `ProgressEvent` on every live Redis frame (see [Frame payloads](#sse-stream)). |
+| `terminal` | single job: yes (`seq`); tree: no | A job reached a terminal state. `data` follows the same row-snapshot-versus-live rule as `progress`. In single-job mode, close the connection after receiving this. In tree mode this frame marks one job finished; the tree closes on `done`. |
 | `error` | no | Tree mode only: the stream is failing closed. `data` is `{"error": "tree_too_large", "limit": 4096}` when the tree exceeded the tracked-job bound. Close the connection. |
 | `done` | no | Stream is closing (single job: terminal; tree: the tree is at rest). Close the connection. |
 | `: keepalive` | n/a | SSE comment emitted every 15 s (configurable). No `event` field. |
@@ -298,6 +298,21 @@ GET /api/job/{job_id}/progress/stream
 | `429` | Concurrent SSE connection limit (`max_sse_connections`) reached. |
 | `500` | Per-job authorization failed with an unexpected exception (including a host-raised `TimeoutError`). |
 | `503` | PostgreSQL pool is unavailable (`{"detail": "postgres_unavailable"}` — for example, a deferred `resolve_pg_pool` returned `None` before handler entry, or pool acquisition timed out), per-job authorization timed out (after 5 s), or Redis is not configured/unavailable. `Retry-After: 2` header is set. |
+
+**Frame payloads: row snapshots are `progress_state`, live frames are `ProgressEvent`.**
+Every frame built directly from the job row carries the `jobs.progress_state` object itself
+(`step`, `percent`, `detail`, `data`), with the row's `status` deciding `progress` versus
+`terminal`. That covers the opening frame, the single-job `Last-Event-ID` catch-up frame, and
+the tree stream's keepalive reconciliation frame (which may surface the root's terminal state
+after a dropped pub/sub message). A row snapshot is not a `ProgressEvent`: it has no `kind`,
+`job_id`, or `seq`, and its shape is the same as the `progress_state` field of
+`GET /api/job/{job_id}/state`. Every live Redis frame is a JSON-serialised `ProgressEvent`
+(`kind`, `job_id`, `seq`, `status`, `terminal`, ...); `done` and `error` are server-generated
+control frames, not event payloads. In tree mode the opening frame is the root's snapshot, and
+a `progress` / `terminal` frame without a `job_id` is always the root's row snapshot rather
+than a descendant event. The Python `progress_stream()` transports synthesise a
+`ProgressEvent` from that same row snapshot instead, so their first event and their live
+events share one model.
 
 **Reconnect semantics.** The browser's native `EventSource` sends `Last-Event-ID` on
 reconnect automatically. The endpoint subscribes to Redis **before** querying Postgres so there
@@ -346,7 +361,9 @@ stream then emits root and descendant `progress` and `terminal` frames and close
 its children keeps streaming. When the root is already terminal at connect the stream either
 closes immediately (nothing live) or waits for the descendants. Every keepalive tick re-reads
 the root row and, once the root is terminal, checks the liveness answer, so a terminal message
-Redis dropped still ends the stream within one keepalive interval.
+Redis dropped still ends the stream within one keepalive interval. A tick that finds state the
+channel did not deliver emits the root's row snapshot (the `progress_state` payload with no
+`job_id`; see [Frame payloads](#sse-stream)).
 - **No resume cursor.** Tree frames carry no `id:`, and a request presenting `Last-Event-ID` or
 `?last_event_id=` is answered `400` before a slot or subscription is taken. A browser
 `EventSource` therefore reconnects on a clean latest-state snapshot rather than looping on a

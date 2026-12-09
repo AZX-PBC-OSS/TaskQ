@@ -102,9 +102,9 @@ async def _seed_hot_descendants(
     root_job_id: JobId,
     status: str,
     count: int = 1,
-) -> list[UUID]:
+) -> None:
     """Seed *count* hot rows in *status*, each stamped into one root's tree."""
-    rows = await conn.fetch(
+    await conn.execute(
         f'INSERT INTO "{schema}".jobs ('
         "id, actor, queue, payload, status, max_attempts, retry_kind, "
         "scheduled_at, started_at, metadata) "
@@ -119,7 +119,6 @@ async def _seed_hot_descendants(
         str(root_job_id),
         count,
     )
-    return [row["id"] for row in rows]
 
 
 async def _seed_archived_descendant(

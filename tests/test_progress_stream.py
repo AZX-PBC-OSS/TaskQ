@@ -744,6 +744,95 @@ async def test_transport_bounds_hung_pubsub_close(monkeypatch: pytest.MonkeyPatc
     )
 
 
+class _WedgedPubSub:
+    """A broker double that stops answering on one selected operation."""
+
+    def __init__(self, wedged_operation: str) -> None:
+        self.wedged_operation = wedged_operation
+        self.aclose_calls = 0
+
+    async def subscribe(self, *channels: str) -> None:
+        if self.wedged_operation == "subscribe":
+            await asyncio.Event().wait()
+
+    async def get_message(
+        self,
+        *,
+        ignore_subscribe_messages: bool = True,
+        timeout: float = 0,  # noqa: ASYNC109  # Why: mirrors redis-py's signature.
+    ) -> None:
+        if self.wedged_operation == "read":
+            await asyncio.Event().wait()
+        return None
+
+    async def unsubscribe(self, *channels: str) -> None:
+        if self.wedged_operation == "unsubscribe":
+            await asyncio.Event().wait()
+
+    async def aclose(self) -> None:
+        self.aclose_calls += 1
+
+
+@pytest.mark.parametrize(
+    "wedged_operation", ["subscribe", "read", "unsubscribe"], ids=lambda operation: operation
+)
+async def test_transport_bounds_a_wedged_pubsub_operation(
+    monkeypatch: pytest.MonkeyPatch, wedged_operation: str
+) -> None:
+    """Subscribe, read, and unsubscribe all fail or finish within their bound.
+
+    redis-py can re-enter connection establishment inside each operation. A
+    broker that accepts no further replies must not pin a stream before
+    admission, during a read, or inside its final cleanup.
+    """
+    import taskq.client._transport as transport_mod
+    from taskq.client._transport import redis_event_stream
+
+    monkeypatch.setattr(transport_mod, "CLOSE_TIMEOUT_SECS", 0.02)
+    pubsub = _WedgedPubSub(wedged_operation)
+    redis_client = MagicMock(spec=["pubsub"])
+    redis_client.pubsub.return_value = pubsub
+
+    async def _decode(raw: str) -> ProgressEvent | None:
+        return None
+
+    async def _on_timeout() -> ProgressEvent | None:
+        return _terminal_event()
+
+    with structlog.testing.capture_logs() as captured:
+        async with asyncio.timeout(0.5):
+            if wedged_operation in ("subscribe", "read"):
+                with pytest.raises(TimeoutError):
+                    async for _ in redis_event_stream(
+                        redis_client,
+                        "chan",
+                        0.01,
+                        _decode,
+                        _on_timeout,
+                        job_id=cast(JobId, _JOB_ID),
+                    ):
+                        pass
+            else:
+                async for _ in redis_event_stream(
+                    redis_client,
+                    "chan",
+                    0.01,
+                    _decode,
+                    _on_timeout,
+                    job_id=cast(JobId, _JOB_ID),
+                ):
+                    pass
+
+    assert pubsub.aclose_calls == 1
+    timeout = next(
+        (entry for entry in captured if entry.get("event") == "stream-pubsub-timeout"),
+        None,
+    )
+    assert timeout is not None, captured
+    assert timeout["operation"] == wedged_operation
+    assert timeout["log_level"] == "warning"
+
+
 # ── The on_timeout failure budget in redis_event_stream ───────────────
 
 

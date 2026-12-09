@@ -38,7 +38,7 @@ from tests.web_progress.conftest import asgi_client
 
 pytestmark = [pytest.mark.fastapi]
 
-_SCHEMA = "taskq"
+_STREAM_SCHEMA = "taskq"
 _HEARTBEAT = timedelta(milliseconds=10)
 _ROOT = UUID("11111111-1111-1111-1111-111111111111")
 _CHILD = UUID("22222222-2222-2222-2222-222222222222")
@@ -239,11 +239,11 @@ def _published(
 
 
 def _root_topic() -> str:
-    return progress_channel(_SCHEMA, _ROOT)
+    return progress_channel(_STREAM_SCHEMA, _ROOT)
 
 
 def _tree_topic() -> str:
-    return progress_root_channel(_SCHEMA, _ROOT)
+    return progress_root_channel(_STREAM_SCHEMA, _ROOT)
 
 
 def _request(*, headers: dict[str, str] | None = None) -> Request:
@@ -269,7 +269,7 @@ def _router(
     return create_router(
         pool,  # pyright: ignore[reportArgumentType]  # Why: duck-typed stub satisfies the asyncpg.Pool surface the route reads.
         redis_client,
-        schema=_SCHEMA,
+        schema=_STREAM_SCHEMA,
         authorize_job=authorize_job,
         session_verifier=session_verifier,
         sse_heartbeat_interval=heartbeat,
@@ -290,7 +290,7 @@ def _endpoint(
     for route in router.routes:
         if isinstance(route, APIRoute) and route.path.endswith("/progress/stream"):
             return functools.partial(
-                route.endpoint, pg_pool=pool, redis_client=redis, schema=_SCHEMA
+                route.endpoint, pg_pool=pool, redis_client=redis, schema=_STREAM_SCHEMA
             )
     raise AssertionError("progress stream route not found")
 
@@ -774,8 +774,8 @@ async def test_tree_stream_refuses_a_descendant_job_and_gives_back_its_subscript
 
     assert len(redis.created) == 1
     assert redis.created[0].unsubscribed == [
-        progress_channel(_SCHEMA, _CHILD),
-        progress_root_channel(_SCHEMA, _CHILD),
+        progress_channel(_STREAM_SCHEMA, _CHILD),
+        progress_root_channel(_STREAM_SCHEMA, _CHILD),
     ]
     assert redis.created[0].closed is True
 
