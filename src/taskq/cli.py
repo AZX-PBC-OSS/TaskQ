@@ -877,6 +877,7 @@ def migrate_status(
 ) -> None:
     """Show applied and pending migrations."""
     settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    _configure_migrate_logging()
     asyncio.run(_status(settings, pg_provider_ref=pg_credential_provider))
 
 
@@ -981,6 +982,8 @@ async def _status(settings: TaskQSettings, *, pg_provider_ref: str | None = None
             "applied, pending, and checksum status above are unaffected.",
             err=True,
         )
+    if drifts or invalid_indexes:
+        raise typer.Exit(code=1)
 
 
 def _configure_migrate_logging() -> None:
@@ -990,8 +993,9 @@ def _configure_migrate_logging() -> None:
     ``TASKQ_LOG_EVENTS_LEVEL`` so migration progress events
     (``migration-concurrent-index-started``,
     ``migration-concurrent-index-completed``,
-    ``migration-concurrent-index-failed``, ``migration-advisory-lock-waiting``)
-    are visible on stderr during deploy runs without loading unrelated
+    ``migration-concurrent-index-failed``, ``migration-advisory-lock-waiting``,
+    ``migrate-status-invalid-index-check-failed``)
+    are visible on stderr during deploy and status runs without loading unrelated
     worker-only settings or replacing a host/test logging configuration.
     """
     log_settings = load_cli_settings(

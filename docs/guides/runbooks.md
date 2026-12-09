@@ -1365,7 +1365,8 @@ What refuses, and what to do instead:
   refuses the table because it cannot capture and apply concurrent changes safely.
 - **Invalid indexes.** Any `INVALID` index on the table aborts the repack. Drop it or
   `REINDEX` it first — run `taskq migrate status` (which inspects and lists any `INVALID`
-  indexes in the schema up front) or check `pg_index.indisvalid` for the table before you
+  indexes or checksum drift in the schema up front, exiting non-zero (`1`) when any
+  blocking condition is present) or check `pg_index.indisvalid` for the table before you
   start (`taskq migrate up` also inspects and clears `INVALID` debris automatically before
   rebuilding a concurrent index target, and its failure report lists any remaining
   `INVALID` indexes after a failed no-transaction migration).

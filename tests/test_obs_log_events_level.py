@@ -62,7 +62,6 @@ _HAPPY_REPRESENTATIVES = (
     "cron-schedule-registered",
     "cron-schedule-converged",
     "stale-batches-completed",
-    "migration-concurrent-index-started",
     "migration-concurrent-index-completed",
 )
 _ANOMALY_REPRESENTATIVES = (
@@ -252,9 +251,9 @@ def test_filter_at_warning_keeps_anomalies(events_level: object) -> None:
 def test_filter_at_warning_suppresses_concurrent_index_happy_path_and_keeps_failure(
     events_level: object,
 ) -> None:
-    """At ``TASKQ_LOG_EVENTS_LEVEL=warning``, happy-path concurrent-index
-    lifecycle events (``started``, ``completed``) are suppressed while
-    ``migration-concurrent-index-failed`` (WARNING) survives."""
+    """At ``TASKQ_LOG_EVENTS_LEVEL=warning``, ``migration-concurrent-index-completed``
+    is suppressed while ``migration-concurrent-index-started`` (unclassified,
+    fail-open) and ``migration-concurrent-index-failed`` (WARNING) survive."""
     obs_mod.set_events_level("warning")
     structlog.configure(
         logger_factory=structlog.stdlib.LoggerFactory(),
@@ -266,7 +265,8 @@ def test_filter_at_warning_suppresses_concurrent_index_happy_path_and_keeps_fail
         log.info("migration-concurrent-index-completed", outcome="ok")
         log.warning("migration-concurrent-index-failed", outcome="failed")
     assert [(e.get("event"), e.get("log_level")) for e in cap] == [
-        ("migration-concurrent-index-failed", "warning")
+        ("migration-concurrent-index-started", "info"),
+        ("migration-concurrent-index-failed", "warning"),
     ]
 
 
@@ -296,15 +296,17 @@ def test_filter_at_off_drops_the_event_stream(events_level: object) -> None:
         log = obs_mod.get_logger("taskq.test")
         log.warning("isolate-self-complete")
     assert len(cap) == 1
-    # Concurrent-index lifecycle events: happy-path INFO lines drop at off,
-    # while WARNING failure survives so failures stay visible.
+    # Concurrent-index lifecycle events: completed drops at off, while started
+    # (unclassified fail-open) and WARNING failure survive so long builds and
+    # failures stay visible.
     with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
         log = obs_mod.get_logger("taskq.migrate")
         log.info("migration-concurrent-index-started", mode="concurrent")
         log.info("migration-concurrent-index-completed", outcome="ok")
         log.warning("migration-concurrent-index-failed", outcome="failed")
     assert [(e.get("event"), e.get("log_level")) for e in cap] == [
-        ("migration-concurrent-index-failed", "warning")
+        ("migration-concurrent-index-started", "info"),
+        ("migration-concurrent-index-failed", "warning"),
     ]
     # Real unclassified info events in the codebase today fail open at
     # off (they pass): the contract is per-event-name, not just per the
@@ -401,10 +403,11 @@ def test_classification_table_pins() -> None:
         "workgroup-health-http-server-started",
         "workgroup-health-ready-recovered",
         "workgroup-health-live-recovered",
-        "migration-concurrent-index-started",
         "migration-concurrent-index-completed",
     ):
         assert name in obs_structlog._HAPPY_PATH_EVENTS
+    assert "migration-concurrent-index-started" not in obs_structlog._HAPPY_PATH_EVENTS
+    assert "migration-concurrent-index-started" not in obs_structlog._ANOMALY_EVENTS
     assert "migration-concurrent-index-completed" not in obs_structlog._ANOMALY_EVENTS
     for name in (
         "job-failed",

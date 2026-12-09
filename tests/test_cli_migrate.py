@@ -257,7 +257,8 @@ def test_migrate_status_marks_no_transaction_migrations(monkeypatch: Any) -> Non
 
 
 def test_migrate_status_surfaces_invalid_indexes(monkeypatch: Any) -> None:
-    """migrate status surfaces any INVALID indexes left behind in the schema."""
+    """migrate status surfaces any INVALID indexes left behind in the schema
+    and exits non-zero (1) after printing the full diagnostic summary."""
     _patch_connect(monkeypatch)
     monkeypatch.setattr(cli_mod.migrate_mod, "list_applied", AsyncMock(return_value=set()))
     monkeypatch.setattr(cli_mod.migrate_mod, "discover", lambda: [])
@@ -268,10 +269,43 @@ def test_migrate_status_surfaces_invalid_indexes(monkeypatch: Any) -> None:
     )
 
     result = runner.invoke(app, ["migrate", "status"])
-    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert result.exit_code == 1, f"stderr: {result.stderr}"
     plain = plain_cli_output(result.output)
     assert 'INVALID index(es) in schema "taskq": jobs_queue_idx, jobs_status_idx' in plain
     assert "taskq migrate up" in plain
+
+
+def test_migrate_status_exits_nonzero_on_checksum_drift(monkeypatch: Any) -> None:
+    """migrate status prints the full drift summary and exits non-zero (1)
+    when applied migrations have drifted from the bundled files."""
+    from taskq.migrate import ChecksumDrift
+
+    _patch_connect(monkeypatch)
+    drifted_migration = _make_migration("01.00.00_01", "pre", "01.00.00_01_drifted.sql")
+    drift = ChecksumDrift(
+        key=drifted_migration.key,
+        stored="a" * 64,
+        current="b" * 64,
+    )
+    monkeypatch.setattr(
+        cli_mod.migrate_mod,
+        "list_applied",
+        AsyncMock(return_value={drifted_migration.key}),
+    )
+    monkeypatch.setattr(
+        cli_mod.migrate_mod,
+        "checksum_drifts",
+        AsyncMock(return_value={drifted_migration.key: drift}),
+    )
+    monkeypatch.setattr(cli_mod.migrate_mod, "discover", lambda: [drifted_migration])
+    monkeypatch.setattr(cli_mod.migrate_mod, "list_invalid_indexes", AsyncMock(return_value=[]))
+
+    result = runner.invoke(app, ["migrate", "status"])
+    assert result.exit_code == 1, f"stderr: {result.stderr}"
+    plain = plain_cli_output(result.output)
+    assert "01.00.00_01_drifted.sql" in plain
+    assert "CHECKSUM DRIFT: 1 applied migration(s)" in plain
+    assert f"{drifted_migration.key}: ledger {'a' * 12} != file {'b' * 12}" in plain
 
 
 def test_migrate_status_preserves_status_output_when_invalid_index_check_fails(
@@ -1403,10 +1437,61 @@ app(["migrate", "disable-hypertables"], standalone_mode=False)
     assert events_by_name["migration-advisory-lock-waiting"]["level"] == "info"
 
 
+def test_migrate_status_emits_invalid_index_warning_to_stderr_when_unconfigured() -> None:
+    """In a fresh unconfigured CLI process, ``taskq migrate status`` configures
+    structured stderr logging so ``migrate-status-invalid-index-check-failed``
+    is formatted and emitted through TaskQ's logging chain while stdout keeps
+    the status report clean."""
+    import json
+    import subprocess
+    import sys
+
+    src_dir = str(_REPO_ROOT / "src")
+    env = clean_cli_subprocess_env(_REPO_ROOT)
+    script = """
+import logging
+import sys
+from pathlib import Path
+from unittest.mock import AsyncMock
+import taskq
+import taskq.cli as cli_mod
+from taskq.cli import app
+from tests._migrate_cli_fakes import StatusInvalidIndexFailConn
+
+assert Path(taskq.__file__).resolve().is_relative_to(Path(sys.argv[1]).resolve()), taskq.__file__
+assert logging.root.handlers == [], logging.root.handlers
+
+cli_mod.asyncpg.connect = AsyncMock(return_value=StatusInvalidIndexFailConn())
+cli_mod.migrate_mod.discover = lambda: []
+app(["migrate", "status"], standalone_mode=False)
+"""
+    proc = subprocess.run(  # noqa: S603  # Why: fixed literal script run under current interpreter, never user input.
+        [sys.executable, "-c", script, src_dir],
+        cwd=_REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"stderr: {proc.stderr}"
+    assert "schema: taskq" in plain_cli_output(proc.stdout)
+    assert "migrate-status-invalid-index-check-failed" not in proc.stdout
+
+    stderr_records = [
+        json.loads(line) for line in proc.stderr.splitlines() if line.strip().startswith("{")
+    ]
+    events_by_name = {r.get("event"): r for r in stderr_records}
+    assert "migrate-status-invalid-index-check-failed" in events_by_name, stderr_records
+    record = events_by_name["migrate-status-invalid-index-check-failed"]
+    assert record["level"] == "warning"
+    assert record["schema"] == "taskq"
+    assert record["error_type"] == "RuntimeError"
+
+
 @pytest.mark.parametrize(
     "argv",
-    [("migrate", "up"), ("migrate", "disable-hypertables")],
-    ids=["migrate-up", "migrate-disable-hypertables"],
+    [("migrate", "status"), ("migrate", "up"), ("migrate", "disable-hypertables")],
+    ids=["migrate-status", "migrate-up", "migrate-disable-hypertables"],
 )
 def test_migrate_cli_preserves_host_structlog_processor_chain(
     monkeypatch: Any,
@@ -1419,6 +1504,10 @@ def test_migrate_cli_preserves_host_structlog_processor_chain(
     from taskq.timescale import HypertableReport
 
     _patch_connect(monkeypatch)
+    monkeypatch.setattr(cli_mod.migrate_mod, "list_applied", AsyncMock(return_value=set()))
+    monkeypatch.setattr(cli_mod.migrate_mod, "checksum_drifts", AsyncMock(return_value={}))
+    monkeypatch.setattr(cli_mod.migrate_mod, "list_invalid_indexes", AsyncMock(return_value=[]))
+    monkeypatch.setattr(cli_mod.migrate_mod, "discover", lambda: [])
     monkeypatch.setattr(cli_mod.migrate_mod, "apply_pending", AsyncMock(return_value=[]))
     monkeypatch.setattr(cli_mod, "disable_hypertables", AsyncMock(return_value=HypertableReport()))
 

@@ -214,6 +214,9 @@ class TestTheGuardKeepsItsTeeth:
             UNKNOWN_CHECKSUM,
         )
         result = _migrate_status(settings)
+        assert result.returncode == 1, (
+            f"migrate status must exit non-zero on checksum drift: {result.stdout}"
+        )
         assert "drift" in plain_cli_output(result.stdout).lower(), (
             f"migrate status must surface the unknown checksum as drift: {result.stdout}"
         )

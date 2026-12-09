@@ -92,6 +92,7 @@ class MigrationFailureContext:
     ran_in_transaction: bool | None = None
     preflight_drop_committed: bool = False
     is_guard_error: bool = False
+    pre_execution_refusal: bool = False
     guard_action: str | None = None
 
 
@@ -108,6 +109,7 @@ def attach_failure_context(
     ran_in_transaction: bool | None = None,
     preflight_drop_committed: bool | None = None,
     is_guard_error: bool | None = None,
+    pre_execution_refusal: bool | None = None,
     guard_action: str | None = None,
 ) -> None:
     """Attach or merge typed failure metadata onto *exc* without wrapping its class."""
@@ -132,6 +134,11 @@ def attach_failure_context(
             is_guard_error
             if is_guard_error is not None
             else (existing.is_guard_error if existing is not None else False)
+        ),
+        pre_execution_refusal=(
+            pre_execution_refusal
+            if pre_execution_refusal is not None
+            else (existing.pre_execution_refusal if existing is not None else False)
         ),
         guard_action=(
             guard_action
@@ -499,7 +506,12 @@ def _skip_sql_trivia(sql: str, i: int) -> int:
 
 
 def _quote_ident(ident: str) -> str:
-    """Double-quote a PostgreSQL identifier, escaping embedded double quotes."""
+    """Double-quote a PostgreSQL identifier, escaping embedded double quotes.
+
+    Distinct from ``taskq.constants.quote_ident`` (which restricts to
+    ``_IDENT_RE``): parsed quoted SQL identifiers may legally contain uppercase
+    characters, punctuation, or embedded double quotes.
+    """
     return '"' + ident.replace('"', '""') + '"'
 
 
@@ -613,12 +625,22 @@ class ConcurrentIndexDrop:
 
 
 @dataclass(frozen=True, slots=True)
+class PlannedNoTransactionStatement:
+    """One statement in a validated ``-- taskq:no-transaction`` file paired with
+    its parsed concurrent-index descriptor (or ``None`` for non-index SQL)."""
+
+    sql: str
+    parsed: ConcurrentIndexCreate | ConcurrentIndexDrop | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class NoTransactionIndexPlan:
     """Validated concurrent-index execution plan for one no-transaction migration."""
 
     create: ConcurrentIndexCreate | None
     drops: tuple[ConcurrentIndexDrop, ...]
     has_concurrently: bool
+    planned_statements: tuple[PlannedNoTransactionStatement, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -815,9 +837,11 @@ def validate_no_transaction_index_statements(
     creates: list[tuple[int, ConcurrentIndexCreate]] = []
     drops: list[tuple[int, ConcurrentIndexDrop]] = []
     other_indices: list[int] = []
+    planned_statements: list[PlannedNoTransactionStatement] = []
 
     for idx, statement in enumerate(statements):
         parsed = parse_concurrent_index_statement(migration, statement, schema=schema)
+        planned_statements.append(PlannedNoTransactionStatement(sql=statement, parsed=parsed))
         if isinstance(parsed, ConcurrentIndexCreate):
             creates.append((idx, parsed))
         elif isinstance(parsed, ConcurrentIndexDrop):
@@ -867,12 +891,14 @@ def validate_no_transaction_index_statements(
             create=create,
             drops=tuple(drop for _, drop in drops),
             has_concurrently=True,
+            planned_statements=tuple(planned_statements),
         )
 
     return NoTransactionIndexPlan(
         create=None,
         drops=tuple(drop for _, drop in drops),
         has_concurrently=bool(drops),
+        planned_statements=tuple(planned_statements),
     )
 
 

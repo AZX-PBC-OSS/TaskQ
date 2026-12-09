@@ -137,3 +137,29 @@ class ContendedDisableConn:
 
     async def close(self) -> None:
         self.closed = True
+
+
+class StatusInvalidIndexFailConn:
+    """Typed asyncpg connection double for ``migrate status`` clean-process
+    CLI logging tests whose ``list_invalid_indexes`` catalog read fails."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    async def fetchval(self, sql: str, *args: object) -> object:
+        del args
+        if "information_schema.tables" in sql:
+            return False
+        raise AssertionError(f"unexpected SQL in fetchval: {sql!r}")
+
+    async def fetch(self, sql: str, *args: object) -> list[dict[str, str]]:
+        del args
+        if "pg_stat_progress_create_index" in sql:
+            raise RuntimeError("permission denied on pg_stat_progress_create_index")
+        return []
+
+    async def close(self) -> None:
+        self.closed = True

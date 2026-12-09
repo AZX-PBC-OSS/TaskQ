@@ -1282,7 +1282,7 @@ def test_migrate_status_cli_reports_staged_invalid_index(
     monkeypatch.setenv("TASKQ_SCHEMA_NAME", schema)
     try:
         result = CliRunner().invoke(app, ["migrate", "status"])
-        assert result.exit_code == 0, result.output
+        assert result.exit_code == 1, result.output
         plain = plain_cli_output(result.output)
         assert f'INVALID index(es) in schema "{schema}": status_stage_idx' in plain
     finally:
@@ -1974,7 +1974,7 @@ def test_list_invalid_indexes_and_status_exclude_staged_partitioned_parent_index
     monkeypatch.setenv("TASKQ_SCHEMA_NAME", schema)
     try:
         result = CliRunner().invoke(app, ["migrate", "status"])
-        assert result.exit_code == 0, result.output
+        assert result.exit_code == 1, result.output
         plain = plain_cli_output(result.output)
         assert f'INVALID index(es) in schema "{schema}": real_debris_idx' in plain
         assert "staged_parent_only_idx" not in plain

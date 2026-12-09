@@ -49,6 +49,7 @@ import os
 import sys
 import uuid
 from collections.abc import Iterator
+from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import asyncpg
@@ -69,9 +70,13 @@ from taskq.testing._shared_containers import (
     with_ephemeral_data,
 )
 from taskq.testing.pg import create_pending_job
+from tests._migrate_cli_fakes import clean_cli_subprocess_env
 from tests.test_timescaledb_hypertables import _TIMESCALE_IMAGE_DEFAULT
 
 pytestmark = pytest.mark.integration
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_REPO_SRC = _REPO_ROOT / "src"
 
 _TIMESCALE_IMAGE = os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE") or _TIMESCALE_IMAGE_DEFAULT
 
@@ -137,6 +142,25 @@ def _dsn_with_app_name(dsn: str, app_name: str) -> str:
     return urlunsplit(parts._replace(query=urlencode(params)))
 
 
+def _migrate_subprocess_env(
+    dsn: str,
+    schema: str,
+    *,
+    flag: bool,
+    app_name: str | None = None,
+) -> dict[str, str]:
+    """Build a hermetic subprocess environment pinned to this checkout's ``src``."""
+    effective_dsn = _dsn_with_app_name(dsn, app_name) if app_name is not None else dsn
+    env = {
+        **clean_cli_subprocess_env(_REPO_ROOT),
+        "TASKQ_PG_DSN": effective_dsn,
+        "TASKQ_SCHEMA_NAME": schema,
+        "TASKQ_TIMESCALEDB_HYPERTABLES": "true" if flag else "false",
+    }
+    assert env["PYTHONPATH"].split(os.pathsep)[0] == str(_REPO_SRC)
+    return env
+
+
 async def _spawn_migrate(
     dsn: str,
     schema: str,
@@ -147,21 +171,41 @@ async def _spawn_migrate(
 ) -> asyncio.subprocess.Process:
     """One REAL ``taskq migrate`` subprocess — the deploy E2E's env
     cascade, asyncio-flavored so pods can be launched simultaneously."""
-    effective_dsn = _dsn_with_app_name(dsn, app_name) if app_name is not None else dsn
-    env = {
-        **os.environ,
-        "TASKQ_PG_DSN": effective_dsn,
-        "TASKQ_SCHEMA_NAME": schema,
-        "TASKQ_TIMESCALEDB_HYPERTABLES": "true" if flag else "false",
-    }
+    env = _migrate_subprocess_env(dsn, schema, flag=flag, app_name=app_name)
     return await asyncio.create_subprocess_exec(
         sys.executable,
         "-m",
         "taskq",
         *argv,
+        cwd=_REPO_ROOT,
         env=env,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+    )
+
+
+async def test_migrate_race_subprocess_imports_active_checkout() -> None:
+    """Child pods spawned by ``_spawn_migrate`` must import ``taskq`` from this
+    checkout's ``src`` tree rather than a base worktree's editable install."""
+    env = _migrate_subprocess_env(
+        "postgresql://taskq:taskq@localhost:5432/taskq",
+        "taskq",
+        flag=False,
+    )
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "from pathlib import Path; import taskq; print(Path(taskq.__file__).resolve())",
+        cwd=_REPO_ROOT,
+        env=env,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    outcome = await _collect(proc, 30.0)
+    assert outcome.returncode == 0, f"stderr: {outcome.stderr!r}"
+    imported_path = Path(outcome.stdout.strip())
+    assert imported_path.is_relative_to(_REPO_SRC), (
+        f"subprocess imported taskq from {imported_path}, expected under {_REPO_SRC}"
     )
 
 

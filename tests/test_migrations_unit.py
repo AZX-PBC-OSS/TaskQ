@@ -668,26 +668,26 @@ def _nt_migration() -> Migration:
     )
 
 
-def testreject_transaction_control_accepts_plain_statements() -> None:
+def test_reject_transaction_control_accepts_plain_statements() -> None:
     reject_transaction_control(_nt_migration(), ["SELECT 1", "CREATE TABLE t (id int)"])
 
 
 @pytest.mark.parametrize(
     "keyword", ["BEGIN", "begin", "COMMIT", "ROLLBACK", "END", "ABORT", "START"]
 )
-def testreject_transaction_control_rejects_keywords(keyword: str) -> None:
+def test_reject_transaction_control_rejects_keywords(keyword: str) -> None:
     with pytest.raises(ValueError, match="transaction-control"):
         reject_transaction_control(_nt_migration(), [f"{keyword} WORK"])
 
 
-def testreject_transaction_control_rejects_after_leading_comments() -> None:
+def test_reject_transaction_control_rejects_after_leading_comments() -> None:
     """split_statements keeps leading comments attached; the guard must see
     past them or a ``-- comment\\nBEGIN`` would slip through."""
     with pytest.raises(ValueError, match="transaction-control"):
         reject_transaction_control(_nt_migration(), ["-- explain\n/* plus */\nBEGIN"])
 
 
-def testreject_transaction_control_message_names_migration_and_keyword() -> None:
+def test_reject_transaction_control_message_names_migration_and_keyword() -> None:
     with pytest.raises(ValueError, match=r"f\.sql.*'COMMIT'"):
         reject_transaction_control(_nt_migration(), ["COMMIT"])
 
@@ -702,7 +702,7 @@ def testreject_transaction_control_message_names_migration_and_keyword() -> None
         "set local statement_timeout = 0",  # lowercase variant
     ],
 )
-def testreject_transaction_control_rejects_transaction_scoped_statements(
+def test_reject_transaction_control_rejects_transaction_scoped_statements(
     statement: str,
 ) -> None:
     """``SAVEPOINT``/``RELEASE`` would fail loudly at execution outside a
@@ -714,19 +714,19 @@ def testreject_transaction_control_rejects_transaction_scoped_statements(
         reject_transaction_control(_nt_migration(), [statement])
 
 
-def testreject_transaction_control_rejects_set_local_after_leading_comments() -> None:
+def test_reject_transaction_control_rejects_set_local_after_leading_comments() -> None:
     with pytest.raises(ValueError, match="transaction-control"):
         reject_transaction_control(
             _nt_migration(), ["-- tune for the long build\nSET LOCAL statement_timeout = 0"]
         )
 
 
-def testreject_transaction_control_message_names_set_local_keyword() -> None:
+def test_reject_transaction_control_message_names_set_local_keyword() -> None:
     with pytest.raises(ValueError, match=r"f\.sql.*'SET LOCAL'"):
         reject_transaction_control(_nt_migration(), ["SET LOCAL statement_timeout = 0"])
 
 
-def testreject_transaction_control_accepts_session_set_and_checkpoint() -> None:
+def test_reject_transaction_control_accepts_session_set_and_checkpoint() -> None:
     # Deliberate allowlist: plain set / set session is session-scoped, it
     # behaves identically inside and outside a transaction, so opting out
     # changes nothing about it and it is not deceptive. checkpoint is a
@@ -748,7 +748,7 @@ def testreject_transaction_control_accepts_session_set_and_checkpoint() -> None:
         "/* a /* b */ c */ SET LOCAL statement_timeout = 0",
     ],
 )
-def testreject_transaction_control_rejects_comment_trivia_bypasses(statement: str) -> None:
+def test_reject_transaction_control_rejects_comment_trivia_bypasses(statement: str) -> None:
     """Comments are valid trivia here because Postgres treats them as
     whitespace between keywords, ``SET /* x */ LOCAL`` is the same statement
     to the server as ``SET LOCAL`` (and /* */ comments NEST), so the guard
@@ -757,20 +757,20 @@ def testreject_transaction_control_rejects_comment_trivia_bypasses(statement: st
         reject_transaction_control(_nt_migration(), [statement])
 
 
-def testreject_transaction_control_rejects_begin_after_nested_comment() -> None:
+def test_reject_transaction_control_rejects_begin_after_nested_comment() -> None:
     """A nested /* ... /* ... */ ... */ block comment before BEGIN must not
     hide it, Postgres sees straight through to the keyword."""
     with pytest.raises(ValueError, match="transaction-control"):
         reject_transaction_control(_nt_migration(), ["/* a /* b */ c */ BEGIN"])
 
 
-def testreject_transaction_control_message_names_set_local_through_comments() -> None:
+def test_reject_transaction_control_message_names_set_local_through_comments() -> None:
     """The rejection message names the keyword even when comments intervene."""
     with pytest.raises(ValueError, match=r"f\.sql.*'SET LOCAL'"):
         reject_transaction_control(_nt_migration(), ["SET /* tune */ LOCAL statement_timeout = 0"])
 
 
-def testreject_transaction_control_allows_session_set_through_comments() -> None:
+def test_reject_transaction_control_allows_session_set_through_comments() -> None:
     """Comments between SET and a session-scoped keyword keep it ALLOWED:
     the keyword is what decides, not the trivia around it."""
     reject_transaction_control(

@@ -136,6 +136,13 @@ applied: 1
 
 A `✔` marker indicates the migration has been applied. An empty marker indicates it is pending. Migrations are discovered from the built-in migration directory in the package.
 
+**Exit codes:**
+
+| Code | Meaning |
+|---|---|
+| `0` | Healthy schema (all migrations applied, or clean pending migrations with no checksum drift and no `INVALID` indexes) |
+| `1` | Blocking schema condition reported (`CHECKSUM DRIFT` on applied migrations or `INVALID` index(es) in the schema — exits non-zero after printing the full diagnostic summary), or connection/configuration error |
+
 Without the flag the command uses `TASKQ_PG_DSN` and `TASKQ_SCHEMA_NAME` from the environment.
 
 ---

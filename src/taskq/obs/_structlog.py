@@ -119,8 +119,12 @@ lifecycle INFO lines                   HAPPY       Once per process, not per
 ``workgroup-health-http-server-started``,
 ``workgroup-health-ready-recovered``,
 ``workgroup-health-live-recovered``,
-``migration-concurrent-index-started``,
 ``migration-concurrent-index-completed``)
+                                                   (``migration-concurrent-index-started``
+                                                   is deliberately left unclassified so it
+                                                   fails open at every level: OTel spans
+                                                   and ``job_events`` do not record in-flight
+                                                   schema index builds.)
 ``isolate-self-*``                     ANOMALY     A worker removed itself
                                                    from the fleet — an
                                                    operator event even at
@@ -406,8 +410,9 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         "cron-schedule-registered",
         "cron-schedule-converged",
         "cron-schedule-already-registered",
-        # Migration lifecycle info lines.
-        "migration-concurrent-index-started",
+        # Migration lifecycle completion line. ``migration-concurrent-index-started``
+        # is intentionally left unclassified (fail-open) so multi-hour builds
+        # still leave a start record under ``warning`` and ``off``.
         "migration-concurrent-index-completed",
     }
 )
