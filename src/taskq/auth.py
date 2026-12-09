@@ -27,7 +27,11 @@ Design
   :class:`~taskq.connections.WorkerConnections` consumes. Credentials
   are passed to asyncpg as ``user=`` / ``password=`` keyword arguments
   (which take precedence over both DSN userinfo and query parameters),
-  so the token never appears in the DSN string.
+  so the token never appears in the DSN string. Whether the credential's
+  username is applied at all is decided once, by
+  :func:`_resolve_effective_pg_username`: a configured principal replaces
+  the DSN's user, a token-derived one only fills a DSN that names none
+  (see :attr:`PgCredential.override_dsn_username`).
 * :func:`enrich_pg_dsn` - shared DSN helper for callers that need a
   self-contained DSN string: the credential is written into the DSN
   userinfo (the only slot asyncpg's resolver never shadows) and
@@ -74,7 +78,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from types import CoroutineType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, runtime_checkable
-from urllib.parse import parse_qs, quote, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse, urlunparse
 
 from taskq._forkguard import (
     guarded_or_own_connection_class,
@@ -181,11 +185,13 @@ class PgCredential:
     """A Postgres credential issued by a rotating-credential provider.
 
     ``password`` is always required (a token or dynamic password).
-    ``username``, when set, overrides the DSN's userinfo user - needed by
-    providers that issue a fresh username alongside the password (e.g.
-    Vault dynamic DB creds) or derive a stable principal name from a token
-    (e.g. Entra ID user-assigned managed identities). When ``None``, the
-    DSN's existing user is preserved.
+    ``username``, when set, is applied to the connection's ``user=`` slot by
+    :func:`_resolve_effective_pg_username`, which decides **precedence** from
+    ``override_dsn_username``: a provider-issued username replaces whatever
+    user the DSN names (Vault dynamic DB creds, an explicitly configured
+    principal), while a **fallback** username only fills in for a DSN that
+    names no user at all. When ``None``, the DSN's existing user is
+    preserved.
 
     ``lease_duration`` is how long, in seconds, the issuer will honour this
     credential - the Vault lease TTL. It is the bound a rebuild schedule
@@ -196,8 +202,18 @@ class PgCredential:
     ``static_username`` distinguishes a **stable principal** supplied with a
     rotating token (``True``) from a **dynamic lease pair** where username
     and password rotate together (``False``, the default). When ``True``,
-    ``user=`` is passed to asyncpg, ``password=`` still refreshes on every
+    the resolved ``user=`` stays fixed, ``password=`` still refreshes on every
     physical connection, and no pinned-pair reload schedule is required.
+
+    ``override_dsn_username`` says whether ``username`` replaces the DSN's
+    user (``True``, the default and the only sensible meaning for a dynamic
+    lease pair) or merely covers for a DSN that names none (``False``, used by
+    a username *derived* from a token, such as the Entra ID ``xms_mirid``
+    identity name). A fallback username must come with a rotating token, so
+    ``False`` requires ``static_username=True``: the pair case issues a
+    username and password that only authenticate together, and silently
+    discarding the issued username would connect as a role the pair's
+    password cannot authenticate.
     """
 
     # Why repr=False: the default dataclass repr embeds the token a provider
@@ -209,11 +225,14 @@ class PgCredential:
     username: str | None = None
     lease_duration: float | None = None
     static_username: bool = False
+    override_dsn_username: bool = True
 
     def __post_init__(self) -> None:
         _validate_lease_duration(self.lease_duration)
         if self.static_username and self.username is None:
             raise ValueError("static_username=True requires a non-None username")
+        if not self.override_dsn_username and not self.static_username:
+            raise ValueError("override_dsn_username=False requires static_username=True")
 
 
 def _pins_username_pair(credential: PgCredential) -> bool:
@@ -475,6 +494,16 @@ def _warn_static_credentials(service: CredentialService, ref: str) -> None:
 # --- DSN enrichment ---
 
 
+def _encode_userinfo_at_signs(dsn: str) -> str:
+    """Percent-encode raw ``@`` inside userinfo for asyncpg's first-``@`` split."""
+    parsed = urlparse(str(dsn))
+    userinfo, separator, hostspec = parsed.netloc.rpartition("@")
+    if not separator or "@" not in userinfo:
+        return str(dsn)
+    netloc = f"{userinfo.replace('@', '%40')}@{hostspec}"
+    return urlunparse(parsed._replace(netloc=netloc))
+
+
 def ensure_sslmode_require(dsn: str) -> str:
     """Add ``sslmode=require`` to *dsn* unless an sslmode is already set.
 
@@ -491,7 +520,9 @@ def ensure_sslmode_require(dsn: str) -> str:
     connection, a DSN handed to another library).
 
     ``sslmode=disable`` is an explicit choice and is preserved - that is how
-    a test container or a Unix-socket deployment opts out.
+    a test container or a Unix-socket deployment opts out. Raw ``@`` characters
+    inside userinfo are percent-encoded so a hand-written password cannot move
+    the authority boundary asyncpg reads.
 
     Because an explicit ``verify-ca``/``verify-full`` is passed through
     untouched, it reaches asyncpg needing a CA bundle that this helper does
@@ -505,6 +536,7 @@ def ensure_sslmode_require(dsn: str) -> str:
     picking a trust root is a security decision and the correct bundle is
     environment-specific.
     """
+    dsn = _encode_userinfo_at_signs(dsn)
     parsed = urlparse(str(dsn))
     query = parse_qs(parsed.query, keep_blank_values=True)
     if "sslmode" in query:
@@ -513,14 +545,79 @@ def ensure_sslmode_require(dsn: str) -> str:
     return urlunparse(parsed._replace(query=urlencode(query, doseq=True)))
 
 
+def _dsn_has_username(dsn: str) -> bool:
+    """Whether *dsn* already names a Postgres user of its own.
+
+    Both slots asyncpg resolves count: the userinfo user (which wins when
+    both are set) and a ``?user=`` query parameter. Empty values name nobody
+    (asyncpg falls back to the OS user); whitespace-only values are treated
+    as blank too, so a credential may fill the slot.
+    """
+    parsed = urlparse(str(dsn))
+    if unquote(parsed.username or "").strip():
+        return True
+    query_users = parse_qs(parsed.query, keep_blank_values=True).get("user", ())
+    return any(user.strip() for user in query_users)
+
+
+def _resolve_effective_pg_username(dsn: str, credential: PgCredential, *, role: str) -> str | None:
+    """The username that must win the connection's ``user=`` slot, if any.
+
+    The one place that decides DSN-versus-credential precedence, shared by
+    :func:`enrich_pg_dsn`, :func:`make_pg_pool_factory` and
+    :func:`make_dedicated_conn_factory` so the three cannot disagree about
+    who the connection authenticates as. ``None`` means "leave the DSN's own
+    user alone".
+
+    * an explicit override (``override_dsn_username=True``, the default) wins
+      over both userinfo and ``?user=``: the provider was configured with a
+      principal that is the one fact about who to authenticate as;
+    * a fallback username (``False``, a name derived from the token) only
+      fills a DSN that names nobody. When the DSN does name a role, that role
+      is preserved - a deployment authenticating with a managed-identity
+      token while connecting as a distinct PostgreSQL group role - and the
+      yield is reported (``pg-credential-dsn-username-preserved``) so the
+      operator can see that the DSN role won over the fallback principal.
+    """
+    if credential.username is not None and getattr(credential, "override_dsn_username", True):
+        return credential.username
+
+    parsed = urlparse(str(dsn))
+    userinfo_user = parsed.username or ""
+    query_user = None
+    if userinfo_user and not unquote(userinfo_user).strip():
+        # Asyncpg gives non-empty raw userinfo precedence over ?user=. Return the
+        # query role explicitly so decoded-blank userinfo cannot shadow it.
+        query_users = parse_qs(parsed.query, keep_blank_values=True).get("user", ())
+        query_user = next((user for user in reversed(query_users) if user.strip()), None)
+
+    if credential.username is None:
+        return query_user
+    if query_user is None and not _dsn_has_username(dsn):
+        return credential.username
+    logger.info(
+        "pg-credential-dsn-username-preserved",
+        role=role,
+        credential_username=credential.username,
+        reason=(
+            "the credential's username is a fallback: it only fills a DSN that names "
+            "no user, and this DSN names its own, which wins"
+        ),
+    )
+    return query_user
+
+
 def enrich_pg_dsn(dsn: str, credential: PgCredential) -> str:
     """Apply *credential* to *dsn* and return a self-contained DSN string.
 
     The credential is written into the DSN **userinfo** (percent-encoded),
     replacing any existing userinfo password - and replacing the userinfo
-    user when ``credential.username`` is set (Vault dynamic DB creds).
-    This is the only slot that is guaranteed to take effect: asyncpg's
-    resolver applies userinfo *before* query parameters (both behind
+    user when :func:`_resolve_effective_pg_username` says the credential's
+    username wins (an explicit principal, a Vault dynamic pair). A username
+    that only fills a user-less DSN leaves an existing userinfo or
+    ``?user=`` principal intact. This is the only slot that is guaranteed to
+    take effect: asyncpg's resolver applies userinfo *before* query
+    parameters (both behind
     ``if user is None`` / ``if password is None`` guards), so a
     query-string ``user=`` / ``password=`` is silently ignored whenever
     the DSN already carries userinfo. A stale ``password=`` query
@@ -537,17 +634,17 @@ def enrich_pg_dsn(dsn: str, credential: PgCredential) -> str:
     credential as keyword arguments instead, keeping the token out of
     the DSN string entirely.
     """
+    dsn = _encode_userinfo_at_signs(dsn)
     parsed = urlparse(str(dsn))
     query = parse_qs(parsed.query, keep_blank_values=True)
     query.pop("password", None)
 
-    if "@" in parsed.netloc:
-        auth, _, hostspec = parsed.netloc.partition("@")
-    else:
-        auth, hostspec = "", parsed.netloc
-    user, _, _old_password = auth.partition(":")
-    if credential.username is not None:
-        user = quote(credential.username, safe="")
+    hostspec = parsed.netloc.rpartition("@")[2]
+    effective_user = _resolve_effective_pg_username(dsn, credential, role="dsn")
+    # A credential-supplied username (or a query role promoted past blank
+    # userinfo) is percent-encoded; an existing userinfo role is kept exactly
+    # as written so its already-encoded principal remains byte-identical.
+    user = quote(effective_user, safe="") if effective_user is not None else (parsed.username or "")
     if user:
         # The userinfo will carry a user, which shadows any query user= in
         # asyncpg's resolver - drop the stale query copy. When the userinfo
@@ -591,12 +688,15 @@ def _make_pg_password_callable(
     its shapes it has decides what the callable does per connection:
 
     * ``username is None`` or ``static_username=True`` (Entra ID, AWS IAM RDS):
-      the principal is stable (either the DSN user or the static ``user=``
-      supplied at pool build) and only the token rotates, so every physical
+      the principal is stable - the user the DSN names, or a static ``user=``
+      supplied at pool build (a derived username only fills a DSN that names
+      none) - and only the token rotates, so every physical
       connection re-fetches and authenticates with the current token. A later
       credential that changes whether a username is present, or changes its
       value, fails closed rather than sending one principal's token under the
-      principal pinned at pool build.
+      principal pinned at pool build. The comparison is on the credential's
+      own username, so it holds even when the DSN's user, not the credential's,
+      won the ``user=`` slot.
     * ``username`` set with ``static_username=False`` (Vault dynamic database
       credentials): the username and password were **issued together as one
       lease** and are only valid as a pair. asyncpg's ``user=`` is not
@@ -671,7 +771,7 @@ _PROVIDER_ATTR: Final[str] = "taskq_credential_provider"
 class ReloadSchedule:
     """How often pools built through a credential provider are rebuilt.
 
-    A username-bearing credential pins its pool to one issued pair (see
+    A dynamic username+password lease pair pins its pool to that pair (see
     :func:`_make_pg_password_callable`), so the only rotation is a pool
     rebuild, and the rebuild has to happen before the issuer revokes the
     pair. This object is the single source of that cadence:
@@ -687,8 +787,8 @@ class ReloadSchedule:
       TTL - a lease that came back shorter than the last is the bound that
       now has to be beaten.
     * ``None`` when nothing is configured and no issued credential carried
-      a lease - there is nothing to schedule, and a username-bearing
-      credential built against such a schedule warns at build time
+      a lease - there is nothing to schedule, and a dynamic lease pair
+      built against such a schedule warns at build time
       (``pg-lease-pair-pinned-without-reload``).
 
     ``sources`` composes schedules: a consumer that rebuilds several
@@ -737,9 +837,8 @@ class ReloadSchedule:
 
     @property
     def pins_pair(self) -> bool:
-        """Whether a username-bearing credential was issued through this
-        schedule or any source - i.e. whether anything actually needs the
-        rebuild."""
+        """Whether a dynamic username+password lease pair was issued through
+        this schedule or any source - i.e. whether anything needs the rebuild."""
         return self._pins_pair or any(source.pins_pair for source in self.sources)
 
     @property
@@ -815,8 +914,8 @@ def _record_issued_credential(
 ) -> None:
     """Record *credential* on *schedule* and report what that means for rotation.
 
-    A credential that carries a ``username`` is one issued lease pair, and
-    asyncpg resolves ``user=`` once per pool, so the pool is pinned to that
+    A dynamic credential that carries a ``username`` is one issued lease pair,
+    and asyncpg resolves ``user=`` once per pool, so the pool is pinned to that
     pair for its life (see :func:`_make_pg_password_callable`): unlike a
     token credential it cannot refresh per connection, and every reconnect
     authenticates with the pair's password. If nothing rebuilds the pool
@@ -948,9 +1047,11 @@ def make_pg_pool_factory(
 
     Each invocation fetches a fresh :class:`PgCredential` from *provider*
     and calls ``asyncpg.create_pool`` with the credential as keyword
-    arguments - ``password=`` always, ``user=`` when the credential
-    carries a username. Keyword arguments take precedence over both DSN
-    userinfo and query parameters in asyncpg's resolver, so a stale
+    arguments - ``password=`` always, ``user=`` when the shared resolver
+    must pin the effective role under the precedence described on
+    :attr:`PgCredential.override_dsn_username`. Keyword arguments take
+    precedence over both DSN userinfo and query parameters in asyncpg's
+    resolver, so a stale
     credential baked into *dsn* can never shadow the fresh one, and the
     token never appears in the DSN string. The pool is owned by the
     worker (entered on its ``AsyncExitStack``).
@@ -963,8 +1064,9 @@ def make_pg_pool_factory(
     default the pool is built with ``min_size=0`` so recycling covers every
     idle connection (asyncpg 0.32 would otherwise maintain ``min_size``
     connections that never expire). ``pool_min_size`` is a static-credential
-    option; provider-backed pools reject a nonzero floor. For a token credential (``username``
-    unset: Entra ID, AWS IAM RDS) every new connection therefore
+    option; provider-backed pools reject a nonzero floor. For a token credential
+    (Entra ID or AWS IAM RDS, with or without a stable derived username), every new
+    connection therefore
     authenticates with a freshly fetched token, and no external rotation is
     required. This matters because Postgres
     authenticates at connect time only: a credential resolved once and
@@ -972,7 +1074,7 @@ def make_pg_pool_factory(
     while every new connection fails, roughly one token-lifetime after
     deploy.
 
-    A **username-bearing** credential (Vault dynamic database credentials)
+    A **dynamic username-bearing** credential (Vault dynamic database credentials)
     is one issued pair: asyncpg resolves ``user=`` once per pool, so the
     pool is pinned to that username and every physical connection
     authenticates with the pair's password - re-fetching would burn a
@@ -1094,7 +1196,7 @@ def make_pg_pool_factory(
     granted TTL. Pass one schedule to every factory a consumer rebuilds
     together (:func:`build_worker_connections` does) so they share the
     shortest lease; omitted, the factory declares a schedule of its own,
-    readable with :func:`reload_schedule_of`. A username-bearing
+    readable with :func:`reload_schedule_of`. A dynamic lease-pair
     credential built against a schedule that can derive nothing (no
     configured interval, no reported lease) logs
     ``pg-lease-pair-pinned-without-reload`` naming
@@ -1129,6 +1231,9 @@ def make_pg_pool_factory(
         # for a token credential, the pair's own for a username-bearing one.
         credential = await provider.get_pg_credential()
         _record_issued_credential(schedule, credential, role="pool", warn_without_schedule=True)
+        # Decides who the pool authenticates as, once per build: asyncpg takes
+        # `user=` as a plain value, so it cannot refresh per connection.
+        effective_user = _resolve_effective_pg_username(dsn, credential, role="pool")
         resolved_lifecycle = lifecycle_kwargs() if lifecycle_kwargs is not None else None
         resolved_init = init_factory() if init_factory is not None else init
         kwargs: dict[str, Any] = {
@@ -1151,8 +1256,8 @@ def make_pg_pool_factory(
             **pool_size_kwargs(init_size, max_size, min_size=pool_min_size),
             **tls_kwargs,
         }
-        if credential.username is not None:
-            kwargs["user"] = credential.username
+        if effective_user is not None:
+            kwargs["user"] = effective_user
         if command_timeout is not None:
             kwargs["command_timeout"] = command_timeout
         if resolved_init is not None:
@@ -1198,7 +1303,8 @@ def make_dedicated_conn_factory(
     :class:`taskq.TaskQ`'s ``pg_conn_factory``. Like
     :func:`make_pg_pool_factory`, the credential is passed as keyword
     arguments (precedence over userinfo and query params; the token
-    never appears in the DSN string), and ``password=`` is an async
+    never appears in the DSN string), the credential's username is applied
+    by the same DSN-versus-credential rule, and ``password=`` is an async
     callable that asyncpg awaits per physical connection - a fresh token
     for a token credential, the issued pair's password for a
     username-bearing one.
@@ -1281,6 +1387,7 @@ def make_dedicated_conn_factory(
         _record_issued_credential(
             schedule, credential, role="dedicated_conn", warn_without_schedule=long_lived
         )
+        effective_user = _resolve_effective_pg_username(dsn, credential, role="dedicated_conn")
         kwargs: dict[str, Any] = {
             "dsn": ensure_sslmode_require(dsn),
             "password": _make_pg_password_callable(
@@ -1289,8 +1396,8 @@ def make_dedicated_conn_factory(
             "timeout": connect_timeout,
             **tls_kwargs,
         }
-        if credential.username is not None:
-            kwargs["user"] = credential.username
+        if effective_user is not None:
+            kwargs["user"] = effective_user
         if command_timeout is not None:
             kwargs["command_timeout"] = command_timeout
         if statement_cache_size is not None:
@@ -1693,9 +1800,7 @@ def build_worker_connections(
         conns.redis_client_factory = make_redis_client_factory(
             resolved_redis,
             redis_provider,
-            # settings.redis_protocol stays int | None for dotenvmodel env
-            # coercion; the public door takes the validated closed set.
-            protocol=validate_redis_protocol(settings.redis_protocol),
+            protocol=settings.redis_protocol,
         )
 
     return conns

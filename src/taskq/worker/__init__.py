@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from taskq.worker.cancel import ActiveJobRegistry, CancelController, make_cancel_controller
     from taskq.worker.deps import WorkerDeps, open_worker_deps, reload_credentials
     from taskq.worker.heartbeat import heartbeat_loop, isolate_self
+    from taskq.worker.run import run_worker_to_exit
     from taskq.worker.shutdown import ShutdownPhase, drain_local_queue_to_pending
     from taskq.worker.startup import sync_actor_config
 
@@ -44,6 +45,7 @@ def __getattr__(name: str) -> object:
         "make_cancel_controller": lambda: _imp("taskq.worker.cancel", "make_cancel_controller"),
         "open_worker_deps": lambda: _imp("taskq.worker.deps", "open_worker_deps"),
         "reload_credentials": lambda: _imp("taskq.worker.deps", "reload_credentials"),
+        "run_worker_to_exit": lambda: _imp("taskq.worker.run", "run_worker_to_exit"),
         "sync_actor_config": lambda: _imp("taskq.worker.startup", "sync_actor_config"),
         "worker_main": lambda: _imp("taskq.worker._bootstrap", "worker_main"),
         "worker_main_async": lambda: _imp("taskq.worker._bootstrap", "worker_main_async"),
@@ -73,6 +75,7 @@ __all__ = [  # pyright: ignore[reportUnsupportedDunderAll]  # Why: __getattr__ l
     "make_cancel_controller",
     "open_worker_deps",
     "reload_credentials",
+    "run_worker_to_exit",
     "sync_actor_config",
     "worker_main",
     "worker_main_async",

@@ -23,11 +23,14 @@ from taskq.backend._protocol import (
     EventRow,
     JobFilter,
     JobRow,
+    QueueSummary,
     ScheduleCreateArgs,
     ScheduleUpdateArgs,
     SnoozeOutcome,
+    WorkerFleetSummary,
 )
-from taskq.constants import DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE
+from taskq.constants import DEAD_LETTER_DEPTH_SAMPLE_CAP, DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE
+from taskq.dlq import DeadLetterSummary
 from taskq.retry import OnCancel, OnRetryExhausted, OnSuccess, RetryClassifierHook, RetryPolicy
 
 __all__ = [
@@ -406,6 +409,58 @@ class FakeBackend:
 
     async def get_actor_max_pending(self) -> dict[str, int | None]:
         return {}
+
+    async def queue_summary(
+        self,
+        *,
+        limit: int = 200,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: mirrors the protocol signature; the fake has no statement to bound.
+    ) -> QueueSummary:
+        """The empty-fleet snapshot: the fake holds no jobs."""
+        return QueueSummary(
+            captured_at=datetime.now(UTC),
+            pending_jobs=0,
+            scheduled_jobs=0,
+            running_jobs=0,
+            oldest_due_age_seconds=None,
+            expired_lease_jobs=0,
+            queues=(),
+            truncated=False,
+        )
+
+    async def list_workers(
+        self,
+        *,
+        liveness_seconds: int = 30,
+        limit: int = 200,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: mirrors the protocol signature; the fake has no statement to bound.
+    ) -> WorkerFleetSummary:
+        """The empty-fleet snapshot: the fake registers no workers."""
+        return WorkerFleetSummary(
+            captured_at=datetime.now(UTC),
+            workers=(),
+            active_count=0,
+            stale_count=0,
+            has_live_leader=False,
+            liveness_window_seconds=liveness_seconds,
+            truncated=False,
+        )
+
+    async def dead_letter_summary(
+        self,
+        *,
+        sample_cap: int = DEAD_LETTER_DEPTH_SAMPLE_CAP,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: mirrors the protocol signature; the fake has no statement to bound.
+    ) -> DeadLetterSummary:
+        """The empty-queue snapshot: the fake models a migrated backend holding
+        no dead letters."""
+        return DeadLetterSummary(
+            installed=True,
+            open_count=0,
+            truncated=False,
+            sample_cap=sample_cap,
+            oldest_open_age_seconds=None,
+        )
 
     async def enqueue_batch(
         self,

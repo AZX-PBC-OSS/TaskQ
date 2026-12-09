@@ -412,10 +412,15 @@ class EntraIdPgProvider(_EntraIdProviderBase, PgCredentialProvider):
 
     Returns the AAD token as the Postgres password. Principal resolution order:
 
-    1. Explicit ``username`` -> ``PgCredential(password=token, username=username, static_username=True)``
+    1. Explicit ``username`` -> ``PgCredential(password=token, username=username,
+       static_username=True)``: a configured principal **overrides** whatever
+       user the DSN names (``override_dsn_username=True``).
     2. When ``derive_username=True`` (the default) and the token's ``xms_mirid``
        claim identifies a user-assigned managed identity -> that identity name
-       with ``static_username=True``
+       with ``static_username=True, override_dsn_username=False``: it fills a
+       DSN that names no user and yields to one that does, so a deployment
+       authenticating with a managed identity while connecting as a distinct
+       PostgreSQL group role keeps its role.
     3. Otherwise -> ``PgCredential(password=token)`` (preserves the DSN user).
 
     ``credential`` defaults to a lazily-created, provider-reused async
@@ -442,12 +447,14 @@ class EntraIdPgProvider(_EntraIdProviderBase, PgCredentialProvider):
                 password=token,
                 username=self._pg_username,
                 static_username=True,
+                override_dsn_username=True,
             )
         if self._derive_pg_username and (derived := _decode_jwt_identity_name(token)):
             return PgCredential(
                 password=token,
                 username=derived,
                 static_username=True,
+                override_dsn_username=False,
             )
         return PgCredential(password=token)
 

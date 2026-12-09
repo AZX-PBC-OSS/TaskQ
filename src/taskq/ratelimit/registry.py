@@ -962,6 +962,35 @@ class RateLimitRegistry:
         self,
         primitive: TokenBucket | SlidingWindow | ConcurrencyReservation,
     ) -> None:
+        """Register a rate-limit or reservation primitive under its own name.
+
+        Registration is **idempotent on identical config**: re-registering a
+        name whose stored primitive matches the incoming one on every config
+        field (and on ``schema`` for a ``ConcurrencyReservation``) is a
+        debug-logged no-op (``registry-register-idempotent-noop``), preserving
+        the existing instance.
+
+        When an incoming ``ConcurrencyReservation`` matches on every config
+        field but differs in ``schema``, ``register()`` **rebinds** the stored
+        entry to the incoming copy (last registration wins, logged at INFO)
+        rather than being order-independent. Embedders sharing a registry with
+        worker bootstrap should therefore register a settings-bound copy
+        (``reservation.rebind_schema(settings.schema_name)``) or register
+        before bootstrap runs; see :meth:`_register_reservation_unchecked`.
+
+        Registration **fails closed on conflict**: re-registering a name with
+        a different config raises ``ValueError``, naming the differing fields.
+        One config per name — a silent re-bind would let two components
+        disagree about a bucket's limits.
+
+        Names beginning with the internal queue-cap prefix
+        (``QUEUE_CONCURRENCY_PREFIX``) are rejected; internal queue-cap
+        reservations register via :meth:`register_queue_cap_reservation`.
+
+        Rate limits and reservations live in separate namespaces: a
+        ``TokenBucket``/``SlidingWindow`` and a ``ConcurrencyReservation``
+        may share a name.
+        """
         if primitive.name.startswith(QUEUE_CONCURRENCY_PREFIX):
             raise ValueError(
                 f"name {primitive.name!r} starts with the reserved prefix "

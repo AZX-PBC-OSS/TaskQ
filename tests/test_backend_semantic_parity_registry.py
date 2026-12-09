@@ -84,6 +84,8 @@ _SEMANTIC_SEAMS: dict[str, str] = {
     "converge_schedule": "tests/test_cron_convergence.py",
     "disable_schedules_for_actors": "tests/test_cron_bulk_drain.py",
     "recover_auto_disabled_schedules": "tests/test_cron_bulk_drain.py",
+    "queue_summary": "tests/test_queue_summary_pg.py",
+    "dead_letter_summary": "tests/test_dead_letter_summary_pg.py",
 }
 
 #: Seams that SELECT or ORDER rows and are not yet pinned by a parity test.
@@ -184,6 +186,12 @@ _NO_SEMANTIC_SURFACE: dict[str, str] = {
         "notification plumbing; returns no rows (the queue-configuration "
         "NOTIFY seam's subscription: a hinted event whose table read remains "
         "the authority, with the worker's fallback poll as the loss bound)"
+    ),
+    "list_workers": (
+        "InMemoryBackend.list_workers raises NotImplementedError instead of "
+        "answering: this backend keeps no worker registry, so there is no "
+        "selection or ordering decision it could make differently. The "
+        "fail-clear is pinned in tests/test_list_workers.py"
     ),
 }
 

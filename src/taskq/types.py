@@ -19,15 +19,29 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
 
-from taskq.backend._protocol import BulkCancelResult, JobId, JobStatus
+from taskq.backend._protocol import (
+    BulkCancelResult,
+    JobId,
+    JobStatus,
+    QueueDepthSummary,
+    QueueSummary,
+    WorkerFleetSummary,
+    WorkerInfo,
+)
+from taskq.dlq import DeadLetterSummary
 
 __all__ = [
     "BackpressureSnapshot",
     "BackpressureState",
     "BulkCancelResult",
     "CancelResult",
+    "DeadLetterSummary",
     "QueueBackpressure",
+    "QueueDepthSummary",
+    "QueueSummary",
     "StateChangeEvent",
+    "WorkerFleetSummary",
+    "WorkerInfo",
 ]
 
 BackpressureState = Literal["ok", "over", "unknown"]

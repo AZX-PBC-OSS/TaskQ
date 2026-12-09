@@ -25,6 +25,9 @@ What to do when the completeness check fails on a method you added:
 * If no stored state can escape (scalar/derived return, no caller-held
   mutable argument), register it in ``_NO_STORED_STATE_ESCAPES`` with the
   reason. The annotation tripwire will check the return half of that claim.
+* If it deliberately cannot answer at all (a seam whose store this backend
+  does not keep, so it raises instead of answering), register it in
+  ``_FAIL_CLEAR_NO_STORED_STATE`` with the message it raises.
 * If it is test wiring whose sharing is the point, register it in
   ``_WIRING_SHARED_BY_DESIGN``. That sentence is the review.
 """
@@ -54,6 +57,10 @@ _ROW_TYPE_NAMES = (
     "_ArchivedJobRow",
     "DeadLetterEntry",
     "DeadLetterPage",
+    "DeadLetterSummary",
+    "QueueSummary",
+    "WorkerFleetSummary",
+    "WorkerInfo",
 )
 
 #: Seams pinned by a named behavioural test. Each entry: method name ->
@@ -162,6 +169,16 @@ _PINNED_BY_TEST: dict[str, tuple[str, str, bool]] = {
         "test_mark_succeeded_does_not_store_caller_result_by_reference",
         True,
     ),
+    "queue_summary": (
+        "tests.test_in_memory_read_isolation",
+        "test_queue_summary_result_is_immutable_and_isolated",
+        True,
+    ),
+    "dead_letter_summary": (
+        "tests.test_in_memory_read_isolation",
+        "test_dead_letter_summary_result_is_immutable_and_isolated",
+        True,
+    ),
     "mark_snoozed": (
         "tests.test_json_non_str_keys",
         "test_in_memory_snooze_metadata_update_stores_pg_jsonb_round_trip_values",
@@ -259,6 +276,7 @@ _NO_STORED_STATE_ESCAPES: dict[str, str] = {
     "retry_job": "returns bool",
     "scheduled_to_pending": "returns a count",
     "set_queue_mode": "returns None; scalar arguments",
+    "set_queue_max_concurrent": "returns None; scalar arguments",
     "set_queue_paused": "returns None; scalar arguments",
     "paused_queues": (
         "returns a fresh set of queue names derived from the pause set - "
@@ -266,6 +284,17 @@ _NO_STORED_STATE_ESCAPES: dict[str, str] = {
     ),
     "write_cancel_escalation": "returns bool; scalar arguments",
     "write_cancel_request": "returns bool; builds its own event detail",
+}
+
+#: Seams that deliberately cannot answer: the store the seam reads does not
+#: exist on this backend, so the method raises rather than fabricating a
+#: plausible empty result. Nothing can escape because nothing is returned.
+_FAIL_CLEAR_NO_STORED_STATE: dict[str, str] = {
+    "list_workers": (
+        "raises NotImplementedError('list_workers requires a Postgres-backed "
+        "worker registry'): this backend keeps no worker registry, so it has "
+        "no fleet to hand out"
+    ),
 }
 
 #: Caller-held data stored by reference, but unreachable from any read seam.
@@ -309,6 +338,7 @@ def _classified() -> dict[str, object]:
     for bucket in (
         _PINNED_BY_TEST,
         _NO_STORED_STATE_ESCAPES,
+        _FAIL_CLEAR_NO_STORED_STATE,
         _STORED_CALLER_DATA_NO_READ_SEAM,
         _WIRING_SHARED_BY_DESIGN,
     ):

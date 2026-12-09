@@ -39,7 +39,16 @@ from taskq.auth import (
 # done" checks and JobStatus annotations (e.g. EnqueueArgs.unique_states)
 # without copying the five statuses into their own constants, which drift
 # silently when a status is added upstream.
-from taskq.backend import TERMINAL_STATUSES, JobRow, JobStatus, retention_policy_floor
+from taskq.backend import (
+    TERMINAL_STATUSES,
+    JobRow,
+    JobStatus,
+    QueueDepthSummary,
+    QueueSummary,
+    WorkerFleetSummary,
+    WorkerInfo,
+    retention_policy_floor,
+)
 from taskq.backend._protocol import (
     Backend,
     BatchCounts,
@@ -101,6 +110,7 @@ from taskq.dlq import (
     DeadLetterReason,
     DeadLetterSourceStatus,
     DeadLetterState,
+    DeadLetterSummary,
     DiscardBatchResult,
     RedriveBatchResult,
     RedriveOutcome,
@@ -227,6 +237,7 @@ __all__ = [
     "DeadLetterReason",
     "DeadLetterSourceStatus",
     "DeadLetterState",
+    "DeadLetterSummary",
     "DependencyCycle",
     "DeregisterResult",
     "DiscardBatchResult",
@@ -278,8 +289,10 @@ __all__ = [
     "ProgressEvent",
     "ProgressTooLarge",
     "QueueBackpressure",
+    "QueueDepthSummary",
     "QueueMode",
     "QueueName",
+    "QueueSummary",
     "RateLimitBackend",
     "RateLimitCostError",
     "RateLimitCostExceededError",
@@ -320,6 +333,8 @@ __all__ = [
     "UnknownQueueError",
     "UnsupportedPostgresVersionError",
     "WorkerConnections",
+    "WorkerFleetSummary",
+    "WorkerInfo",
     "WorkerOwnershipMismatch",
     "WorkerSettings",
     "WorkflowCancellationRequiredError",

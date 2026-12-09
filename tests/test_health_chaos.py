@@ -119,54 +119,41 @@ def _make_deps(**overrides: object) -> WorkerDeps:  # pyright: ignore[reportRetu
 
 
 @pytest.mark.slow  # subprocess-timed chaos test; wall-clock bound under parallel load
-def test_tc1_wedged_loop_unresponsive() -> None:
-    """Wedged event loop causes ``_check_live`` to hang.
+def test_wedged_loop_reports_unresponsive() -> None:
+    """A loop wedged by a synchronous callback reports unresponsive past its timeout.
 
     Spawns a subprocess whose event loop is wedged by a synchronous
-    ``time.sleep(2)`` callback scheduled via ``call_later``.
-    The subprocess calls ``_check_live()`` while the loop is wedged;
-    both the probe callback and the 1 s timeout callback are queued
-    behind the wedge, so ``_check_live`` cannot return until the
-    wedge releases. The test verifies the subprocess wall-clock
-    elapsed time exceeds 1.5 s - the signal that the loop was
-    unresponsive.
-
-    The return value of ``_check_live`` is not gated because
-    ``call_later(0.01,...)`` fires before the 1 s timeout callback
-    when the loop unblocks (earlier heapq deadline), producing a
-    false positive. Only wall-clock timing is reliable from within
-    the same process.
+    ``time.sleep(2)`` callback scheduled via ``call_later``. The subprocess
+    calls the production ``check_live()`` while the loop is wedged; both the
+    probe callback and the 1 s timeout callback are queued behind the wedge,
+    so ``check_live`` cannot return until the wedge releases. The probe
+    callback fires ~2 s past its deadline, so ``check_live`` reports the
+    loop unresponsive; the test also verifies the subprocess wall-clock
+    elapsed time exceeds 1.5 s - the signal that the loop was unresponsive.
     """
     code = """\
 import asyncio, time
 
-async def _check_live():
-    loop = asyncio.get_running_loop()
-    responded = asyncio.Event()
-    def _on_fired():
-        responded.set()
-    loop.call_later(0.01, _on_fired)
-    try:
-        await asyncio.wait_for(responded.wait(), timeout=1.0)
-        return True, "ok"
-    except TimeoutError:
-        return False, "event loop unresponsive (timeout after 1.0s)"
+from taskq.worker.health import check_live
 
 async def main():
     loop = asyncio.get_running_loop()
     loop.call_later(0.01, lambda: time.sleep(2))
-    await _check_live()
+    ok, msg = await check_live()
+    assert ok is False, f"wedged loop reported live: {ok!r} ({msg!r})"
+    assert "timeout after 1.0s" in msg, msg
 
 asyncio.run(main())
 """
     t0 = time.perf_counter()
-    subprocess.run(  # noqa: S603 # Why: test harness passes a fixed in-memory code string to the project's own Python; no untrusted input.
+    result = subprocess.run(  # noqa: S603 # Why: test harness runs the project's own interpreter on a fixed in-memory probe; no untrusted input.
         [sys.executable, "-c", code],
         capture_output=True,
         text=True,
         timeout=10,
     )
     elapsed = time.perf_counter() - t0
+    assert result.returncode == 0, f"wedged-loop probe failed:\n{result.stderr}"
     assert elapsed > 1.5, (
         f"subprocess completed in {elapsed:.3f}s; expected >1.5 s blocking delay from wedged loop."
     )

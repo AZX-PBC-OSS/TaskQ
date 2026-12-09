@@ -7,7 +7,8 @@ import json
 import os
 import stat
 import sys
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from types import SimpleNamespace
 
 import asyncpg
@@ -228,15 +229,143 @@ async def test_compute_health_redis_configured_via_url() -> None:
     assert report.ready is True
 
 
-# ── check_live() returns (True, "ok") ────────────────────────
+# ── check_live() ──────────────────────────────────────────────
 
 
-async def test_check_live_responsive() -> None:
-    """check_live() returns (True, 'ok') when the loop is responsive."""
+def _capture_probe_timers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[float, asyncio.TimerHandle]]:
+    """Capture the timers a liveness check schedules, as (delay, handle) pairs.
+
+    ``check_live`` schedules its probe timer before starting its bounded wait,
+    so the probe is the first pair captured.
+    """
+    loop = asyncio.get_running_loop()
+    original_call_later = loop.call_later
+    timers: list[tuple[float, asyncio.TimerHandle]] = []
+
+    def capture_call_later(
+        delay: float, callback: Callable[..., object], *args: object
+    ) -> asyncio.TimerHandle:
+        handle = original_call_later(delay, callback, *args)
+        timers.append((delay, handle))
+        return handle
+
+    monkeypatch.setattr(loop, "call_later", capture_call_later)
+    return timers
+
+
+async def test_check_live_responsive(monkeypatch: pytest.MonkeyPatch) -> None:
+    """check_live() returns (True, 'ok') and cancels its timer on success."""
+    timers = _capture_probe_timers(monkeypatch)
+
     live, msg = await check_live()
 
     assert live is True
     assert msg == "ok"
+    _delay, timer = timers[0]
+    assert timer.cancelled()
+
+
+async def test_health_module_declares_public_api() -> None:
+    """The health module declares its complete public surface."""
+    from taskq.worker import health
+
+    assert set(health.__all__) == {
+        "CHECK_LIVE_TIMEOUT_SECS",
+        "HealthReport",
+        "HealthServer",
+        "HealthTcpBindError",
+        "HealthUnixBindCollisionError",
+        "MaintenanceHealth",
+        "ParsedHttpRequest",
+        "ReadinessCheck",
+        "UnixHealthProbeResult",
+        "build_ready_body",
+        "check_live",
+        "compute_health",
+        "default_worker_health_socket_path",
+        "maintenance_health",
+        "probe_unix_health_socket",
+        "read_http_request",
+        "read_http_request_outcome",
+        "register_readiness_check",
+        "serve_http_health_connection",
+        "unregister_readiness_check",
+        "write_http_response",
+    }
+
+
+@pytest.mark.parametrize(
+    "bad_timeout",
+    [0, 0.0, -1.0, float("nan"), float("inf"), float("-inf"), True, False],
+)
+async def test_check_live_rejects_invalid_timeout(bad_timeout: float) -> None:
+    """check_live raises ValueError for non-positive, non-finite, and bool timeouts."""
+    with pytest.raises(ValueError, match="timeout"):
+        await check_live(timeout=bad_timeout)
+
+
+async def test_check_live_probe_comes_due_inside_a_small_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A timeout below the probe's natural 10 ms delay still gets an earlier deadline.
+
+    ``timeout`` is any finite positive number, so a caller may ask for a
+    millisecond-scale probe; the scheduled delay must then scale below it. A
+    fixed 10 ms delay puts the probe's deadline past the wait's, so every
+    timeout under 20 ms answers ``(False, ...)`` on a perfectly healthy loop.
+    Gated on the delay handed to the loop rather than on the answer, because a
+    millisecond-scale wall-clock budget cannot be asserted reliably under
+    parallel test load.
+    """
+    timers = _capture_probe_timers(monkeypatch)
+
+    await check_live(timeout=0.005)
+
+    delay, _timer = timers[0]
+    assert delay < 0.005
+
+
+async def test_check_live_reports_unresponsive_when_loop_is_wedged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wedged loop reports its timeout and releases the expired probe timer.
+
+    The wedge is a synchronous callback (the real failure mode: an actor or
+    callback hogging the loop) with an earlier deadline than the probe's, so it
+    fires first and holds the loop through the probe's 0.1 s timeout.
+    """
+    loop = asyncio.get_running_loop()
+
+    def wedge() -> None:
+        time.sleep(0.25)
+
+    loop.call_later(0.005, wedge)
+    timers = _capture_probe_timers(monkeypatch)
+
+    ok, msg = await check_live(timeout=0.1)
+
+    assert ok is False
+    assert "timeout after 0.1s" in msg
+    _delay, timer = timers[0]
+    assert timer.cancelled()
+
+
+async def test_check_live_propagates_external_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation propagates and releases the pending probe timer."""
+    timers = _capture_probe_timers(monkeypatch)
+    probe = asyncio.create_task(check_live())
+    await asyncio.sleep(0)  # let the probe schedule its timer and start waiting
+
+    probe.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await probe
+    _delay, timer = timers[0]
+    assert timer.cancelled()
 
 
 # ── pg connection error path (PostgresConnectionError) ──────────

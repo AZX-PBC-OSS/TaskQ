@@ -125,8 +125,12 @@ class RedisCredentialProvider(Protocol):
 `PgCredential` carries a `password` (always required) and an optional
 `username`: token providers may preserve the DSN user, while Entra UAMI uses
 `static_username=True` when it supplies a stable principal with a rotating
-token. Dynamic username providers (Vault) set both with
-`static_username=False`, pinning each issued pair until the pool rebuilds.
+token. `override_dsn_username` (default `True`) says whether that username
+replaces the DSN's user or only fills a DSN that names none - see
+[Postgres role precedence](#postgres-role-precedence). Dynamic username
+providers (Vault) leave `static_username=False`, pinning each issued pair
+until the pool rebuilds; the issued username always overrides the DSN's
+user.
 `enrich_pg_dsn` handles either case.
 
 ### Factory builders
@@ -225,8 +229,9 @@ same plan protection; `build_worker_connections` is the role-aware alternative.
 > `progress-publish-failure` warning noise on the worker.
 
 **How the credential reaches asyncpg**: the PG factories pass it as
-`password=` (always) and `user=` (when the credential carries one)
-**keyword arguments**. Keyword arguments take precedence over both DSN
+`password=` (always) and `user=` (when the [role precedence](#postgres-role-precedence)
+resolver must pin the effective role) **keyword arguments**.
+Keyword arguments take precedence over both DSN
 userinfo and DSN query parameters in asyncpg's resolver, so a stale
 credential baked into the DSN can never shadow the fresh one, and the
 token never appears in the DSN string.
@@ -235,11 +240,13 @@ token never appears in the DSN string.
 is the string-helper variant for callers that need a self-contained DSN:
 the credential is written into the DSN **userinfo** (percent-encoded),
 replacing any existing userinfo password, and replacing the user only
-when `credential.username` is set (Vault dynamic creds). Never put the
+when the credential's username wins that same precedence rule - a username
+that only fills a user-less DSN leaves an existing userinfo or `?user=`
+principal intact. Never put the
 credential in the query string instead: asyncpg applies userinfo *before*
 query parameters, so a `password=` query param is silently ignored
 whenever the DSN already carries userinfo (`enrich_pg_dsn` drops stale
-`user=` / `password=` query params for the same reason).
+`password=` values and any `user=` query value shadowed by userinfo).
 
 **sslmode**: both the factories and `enrich_pg_dsn` add
 `sslmode=require` **only when the DSN has no explicit sslmode; an
@@ -473,12 +480,12 @@ every consumer that rebuilds pools: the worker, `taskq ui serve`,
   `reload-interval-derived-from-lease`). Shortest, not latest: Vault caps a
   lease at the issuing token's remaining TTL, so a lease can come back
   shorter than the last.
-* Unset, and the provider reports no lease: no timer. A username-bearing
-  pool built this way warns once at build (`pg-lease-pair-pinned-without-reload`,
+* Unset, and the provider reports no lease: no timer. A dynamic
+  username+password lease-pair pool built this way warns once at build (`pg-lease-pair-pinned-without-reload`,
   naming `TASKQ_RELOAD_INTERVAL`) because reconnects will fail
   authentication once the lease expires; SIGHUP / `deps.request_reload()`
-  / `tq.reload_credentials()` still rotate it. Token providers (username
-  unset) never warn and never need a timer.
+  / `tq.reload_credentials()` still rotate it. Token providers never warn
+  and never need a timer for ordinary per-connection refresh.
 
 All four triggers run the same `reload_credentials` path:
 
@@ -655,16 +662,65 @@ managed identity (UAMI) tokens carry the ARM resource ID in the JWT
 `xms_mirid` claim (`.../userAssignedIdentities/<name>`). By default
 (`derive_username=True` on `EntraIdPgProvider`, `derive_pg_username=True`
 on `EntraIdProvider`), the provider extracts that identity name and
-returns `PgCredential(password=token, username=name, static_username=True)`.
-Because `static_username=True` identifies a stable principal paired with
-a rotating token, asyncpg receives `user=` while `password=` still
-refreshes on every physical connection without triggering pinned-pair
-reload warnings. Pass `username=` / `pg_username=` to set the Postgres
-principal explicitly (overrides derivation), or set
-`derive_username=False` / `derive_pg_username=False` to always preserve
-the DSN's user. System-assigned identities and non-UAMI tokens have no
+returns it as a **fallback** username
+(`PgCredential(password=token, username=name, static_username=True,
+override_dsn_username=False)`). Because `static_username=True` identifies
+a stable principal paired with a rotating token, the resolved `user=` stays
+fixed while `password=` refreshes on every physical connection without
+triggering pinned-pair reload warnings. Pass `username=` / `pg_username=`
+to set the Postgres principal explicitly (a configured principal
+*overrides* both the DSN's user and derivation), or set `derive_username=False` /
+`derive_pg_username=False` to always preserve the DSN's user.
+System-assigned identities and non-UAMI tokens have no
 `/userAssignedIdentities/<name>` claim and automatically fall back to the
 DSN user.
+
+#### Postgres role precedence
+
+A deployment may authenticate with a managed-identity token while
+connecting as a **distinct PostgreSQL role** - a group role that carries
+the grants, a login role mapped to the identity, or a pooler-managed
+user. The credential therefore declares whether its username *replaces*
+the DSN's user or only *covers for* a DSN that names none, through
+`PgCredential.override_dsn_username`:
+
+| Credential | Effective `user=` |
+|---|---|
+| `username` set, `override_dsn_username=True` (the default: an explicit `username=` / `pg_username=`, a Vault dynamic pair) | the credential's username; the DSN's role is replaced |
+| `username` set, `override_dsn_username=False` (a name derived from the token, e.g. the `xms_mirid` identity name) | the DSN's role when the DSN names one (userinfo or `?user=`), otherwise the derived name |
+| `username` unset | the DSN's role |
+
+The rule is applied by one resolver, so the three ways a credential reaches
+a connection - `make_pg_pool_factory`, `make_dedicated_conn_factory`, and
+`enrich_pg_dsn` - cannot disagree, and `build_worker_connections` applies
+it per role (a split direct/pooled deployment can keep a role on the
+direct DSN while the user-less pooled DSN gets the derived name).
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+# Authenticate with the managed identity's token, connect as the group role
+# that holds the grants: the DSN's role wins.
+dsn = "postgresql://app_role@taskq-pg.postgres.database.azure.com/taskq"
+WorkerConnections(
+    dispatcher_pool_factory=make_pg_pool_factory(dsn, EntraIdProvider(cred)),
+)
+```
+
+When a derived name yields to the DSN's role, the factory or DSN enrichment
+logs `pg-credential-dsn-username-preserved` at INFO with `role` (`pool`,
+`dedicated_conn`, or `dsn`) and `credential_username` (the fallback
+principal), never the token or the DSN. Nothing failed, so the line is a happy-path lifecycle
+record (suppressed by `TASKQ_LOG_EVENTS_LEVEL=warning`).
+
+Only a stable principal with a rotating token may *yield* the `user=` slot:
+`override_dsn_username=False` requires `static_username=True`, because a
+dynamic Vault lease issues a username and password that authenticate only
+together, and discarding the issued username would connect as a role that
+password cannot authenticate. A dynamic pair therefore always overrides.
+Refresh-time identity drift stays fail-closed in every case: if a refreshed
+credential names a different principal than the one the pool was built for -
+including when the DSN's role, not that name, won the `user=` slot - the
+connection attempt raises `RuntimeError` rather than using the refreshed
+token under the role pinned at build time.
 
 **Acquisition deadline (`timeout=`)**: every Entra helper and provider
 (`fetch_pg_access_token`, `fetch_redis_credentials`, `EntraIdPgProvider`,

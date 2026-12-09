@@ -20,10 +20,13 @@ factories are built, so the fix belongs here.
 from __future__ import annotations
 
 from typing import Any
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from taskq import auth as auth_mod
+from taskq.auth import PgCredential
+from taskq.connections import WorkerConnections
 from taskq.testing.settings import make_integration_settings
 
 _SETTINGS_DSN = "postgresql://taskq:taskq@settings-host:5432/taskq"
@@ -288,3 +291,94 @@ def test_settings_dsn_is_still_the_default(
     )
 
     assert {dsn for dsn, _ in captured} == {str(settings.resolved_pg_dsn_direct)}
+
+
+# ---- DSN-versus-credential username precedence across every role ----
+
+_DIRECT_WITH_ROLE = "postgresql://app_role@explicit-direct:5432/appdb"
+_POOLED_WITHOUT_ROLE = "postgresql://explicit-pooled:6432/appdb"
+
+
+class _DerivedUsernameProvider:
+    """A token-derived principal: fills a user-less DSN, yields to a named role."""
+
+    async def get_pg_credential(self) -> PgCredential:
+        return PgCredential(
+            password="tok",
+            username="app-uami",
+            static_username=True,
+            override_dsn_username=False,
+        )
+
+
+class _ExplicitUsernameProvider:
+    """A configured principal: overrides whatever role a DSN declares."""
+
+    async def get_pg_credential(self) -> PgCredential:
+        return PgCredential(password="tok", username="app_user", static_username=True)
+
+
+async def _open_every_role(connections: WorkerConnections) -> list[dict[str, Any]]:
+    """Open all five Postgres roles and record the kwargs each reached asyncpg with."""
+    opened: list[dict[str, Any]] = []
+
+    async def _record(**kwargs: Any) -> Any:
+        opened.append(kwargs)
+        return MagicMock()
+
+    factories = (
+        connections.dispatcher_pool_factory,
+        connections.heartbeat_pool_factory,
+        connections.worker_pool_factory,
+        connections.notify_conn_factory,
+        connections.leader_conn_factory,
+    )
+    with (
+        patch("asyncpg.create_pool", new=AsyncMock(side_effect=_record)),
+        patch("asyncpg.connect", new=AsyncMock(side_effect=_record)),
+    ):
+        for factory in factories:
+            assert factory is not None, "build_worker_connections must cover every PG role"
+            await factory()
+    return opened
+
+
+async def test_a_derived_username_keeps_the_direct_role_and_fills_the_pooled_dsn() -> None:
+    """A split deployment keeps the PostgreSQL role its direct DSN declares
+    while the user-less pooled DSN gets the token-derived principal - one
+    precedence rule, applied to every role build_worker_connections builds."""
+    settings = make_integration_settings(_SETTINGS_DSN)
+
+    connections = auth_mod.build_worker_connections(
+        settings,
+        pg_provider=_DerivedUsernameProvider(),  # type: ignore[arg-type]  # Why: structural Protocol.
+        pg_dsn_direct=_DIRECT_WITH_ROLE,
+        pg_dsn_pooled=_POOLED_WITHOUT_ROLE,
+    )
+
+    opened = await _open_every_role(connections)
+
+    assert len(opened) == 5
+    direct = [kwargs for kwargs in opened if "explicit-direct" in kwargs["dsn"]]
+    pooled = [kwargs for kwargs in opened if "explicit-pooled" in kwargs["dsn"]]
+    assert len(direct) == 4, "dispatcher, heartbeat, notify and leader all use the direct DSN"
+    assert all("user" not in kwargs for kwargs in direct)
+    assert len(pooled) == 1
+    assert pooled[0]["user"] == "app-uami"
+
+
+async def test_an_explicit_username_overrides_both_split_dsns() -> None:
+    """A configured principal wins over every DSN's role, in every role."""
+    settings = make_integration_settings(_SETTINGS_DSN)
+    provider = _ExplicitUsernameProvider()
+
+    connections = auth_mod.build_worker_connections(
+        settings,
+        pg_provider=provider,  # type: ignore[arg-type]  # Why: structural Protocol.
+        pg_dsn_direct=_DIRECT_WITH_ROLE,
+        pg_dsn_pooled=_POOLED_WITHOUT_ROLE,
+    )
+
+    opened = await _open_every_role(connections)
+
+    assert [kwargs["user"] for kwargs in opened] == ["app_user"] * 5

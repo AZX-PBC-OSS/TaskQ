@@ -79,6 +79,7 @@ from taskq.client._enqueuer import current_parent_id
 from taskq.client._handle import JobHandle
 from taskq.connections import _guard_caller_conn  # pyright: ignore[reportPrivateUsage]  # Why: the one in-flight caller-connection registry, shared with the workflow emit surfaces so cross-surface overlap is refused too.
 from taskq.constants import (
+    DEAD_LETTER_DEPTH_SAMPLE_CAP,
     DEFAULT_CHUNK_SIZE,
     DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     MAX_IDEMPOTENCY_KEY_BYTES,
@@ -87,6 +88,7 @@ from taskq.dlq import (
     DeadLetterEntry,
     DeadLetterFilter,
     DeadLetterPage,
+    DeadLetterSummary,
     DiscardBatchResult,
     RedriveBatchResult,
     RedriveOutcome,
@@ -98,7 +100,13 @@ from taskq.exceptions import (
     PayloadValidationError,
     SchemaNotMigratedError,
 )
-from taskq.types import BackpressureSnapshot, BulkCancelResult, CancelResult
+from taskq.types import (
+    BackpressureSnapshot,
+    BulkCancelResult,
+    CancelResult,
+    QueueSummary,
+    WorkerFleetSummary,
+)
 
 if TYPE_CHECKING:
     import asyncpg
@@ -1742,6 +1750,79 @@ class JobsClient:
                 read_timeout=DEFAULT_CAPACITY_READ_TIMEOUT,
             )
 
+    async def queue_summary(
+        self,
+        *,
+        limit: int = 200,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is forwarded to the backend's server-side statement bound.
+    ) -> QueueSummary:
+        """Read a bounded snapshot of the live queue backlog.
+
+        A read-only typed read (the reader-method precedent of
+        :meth:`get_row` / :meth:`list`): per-status fleet totals, the age of
+        the oldest due scheduled job, expired running leases, and up to
+        *limit* per-queue depth rows ordered paused-first then by queue
+        name. ``truncated`` reports whether more queues exist than were
+        returned.
+
+        Cost is bounded by the live backlog, never by terminal history: the
+        Postgres backend's counts and predicates are index-served over the
+        pending/scheduled/running statuses inside one ``REPEATABLE READ READ
+        ONLY`` transaction, and the in-memory backend uses the same
+        live-status set. ``timeout``
+        seconds bounds each server-side statement; an invalid ``limit`` or
+        ``timeout`` raises :class:`ValueError` before a connection is
+        acquired.
+        """
+        with self._translate_schema_errors():
+            return await self._backend.queue_summary(limit=limit, timeout=timeout)
+
+    async def list_workers(
+        self,
+        *,
+        liveness_seconds: int | None = None,
+        limit: int = 200,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is forwarded to the backend's server-side statement bound.
+    ) -> WorkerFleetSummary:
+        """Read a bounded snapshot of the registered worker fleet.
+
+        A read-only typed read (the reader-method precedent of
+        :meth:`get_row` / :meth:`queue_summary`): each returned worker's
+        registration facts, its liveness and last-seen age against the
+        snapshot instant, whether it holds the ``maintenance_leader`` row, and
+        how many jobs it is running now; plus the fleet-wide live/stale counts
+        and whether a live leader holds the lease. ``workers`` is ordered
+        freshest first and carries at most *limit* rows, with ``truncated``
+        reporting whether more workers are registered than were returned. The
+        fleet counts and leader verdict describe the whole fleet, not just the
+        returned page.
+
+        Cost is bounded by the registered fleet and the live running work,
+        never by terminal job history or attempt history: the Postgres read
+        answers from one ``REPEATABLE READ READ ONLY`` transaction and reads no
+        terminal ``jobs`` row and no ``job_attempts`` row. ``liveness_seconds``
+        is the window separating a live worker from a stale registration;
+        when omitted or ``None``, it resolves from
+        ``settings.admin_worker_liveness_seconds`` (falling back to ``30`` on a
+        bare client constructed without settings). ``timeout`` seconds bounds
+        each server-side statement. An invalid ``liveness_seconds``, ``limit``
+        or ``timeout`` raises :class:`ValueError` before a connection is
+        acquired. A backend with no worker registry (the in-memory test
+        backend) raises :class:`NotImplementedError` rather than fabricating an
+        empty fleet.
+        """
+        resolved_liveness = (
+            liveness_seconds
+            if liveness_seconds is not None
+            else (
+                self._settings.admin_worker_liveness_seconds if self._settings is not None else 30
+            )
+        )
+        with self._translate_schema_errors():
+            return await self._backend.list_workers(
+                liveness_seconds=resolved_liveness, limit=limit, timeout=timeout
+            )
+
     async def list(self, filter: JobFilter) -> JobPage:
         """List jobs matching *filter*, returning a :class:`JobPage`.
 
@@ -1931,6 +2012,33 @@ class JobsClient:
         """
         with self._translate_schema_errors():
             return await self._backend.get_dead_letter(dead_letter_id)
+
+    async def dead_letter_summary(
+        self,
+        *,
+        sample_cap: int = DEAD_LETTER_DEPTH_SAMPLE_CAP,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is forwarded to the backend's server-side statement bound.
+    ) -> DeadLetterSummary:
+        """Read a bounded summary of the open dead-letter queue.
+
+        The cheap triage read beside :meth:`list_dead_letters`: the queue's
+        open depth and the age of its oldest open episode, without paging a
+        single row. ``open_count`` is exact up to *sample_cap*; past it the
+        true depth is only known to be greater, so ``open_count`` reports the
+        sampled floor with ``truncated`` true. Only open episodes count, and
+        ``oldest_open_age_seconds`` is ``None`` when nothing is open. Cost is
+        bounded by *sample_cap* through the open-episode partial index, never
+        by the closed-episode history; *timeout* seconds bounds the server-side
+        statement.
+
+        An invalid ``sample_cap`` or ``timeout`` raises :class:`ValueError`
+        before a connection is acquired. A schema that predates the
+        dead-letter table answers ``installed=False`` (an empty summary); an
+        unmigrated schema raises :class:`~taskq.exceptions.SchemaNotMigratedError`
+        with the driver's error preserved as the cause.
+        """
+        with self._translate_schema_errors():
+            return await self._backend.dead_letter_summary(sample_cap=sample_cap, timeout=timeout)
 
     async def redrive_dead_letter(
         self,

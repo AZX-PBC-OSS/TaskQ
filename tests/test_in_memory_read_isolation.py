@@ -124,6 +124,24 @@ async def test_unique_for_dedup_returned_row_does_not_alias_storage() -> None:
     assert "injected" not in await _stored_payload(backend, first.id)
 
 
+async def test_queue_summary_result_is_immutable_and_isolated() -> None:
+    backend = _make_backend()
+    await backend.enqueue(_args(queue="alpha"))
+
+    summary = await backend.queue_summary()
+    assert isinstance(summary.queues, tuple)
+    assert summary.queues[0].queue == "alpha"
+    assert summary.queues[0].pending == 1
+
+    with pytest.raises(FrozenInstanceError):
+        summary.pending_jobs = 99  # type: ignore[misc]  # Why: deliberately mutating a frozen dataclass to test immutability.
+    with pytest.raises(FrozenInstanceError):
+        summary.queues[0].pending = 99  # type: ignore[misc]  # Why: deliberately mutating a frozen dataclass to test immutability.
+    again = await backend.queue_summary()
+    assert again is not summary
+    assert again.queues[0].pending == 1
+
+
 async def test_list_jobs_rows_do_not_alias_storage() -> None:
     backend = _make_backend()
     row = await backend.enqueue(_args())
@@ -664,6 +682,29 @@ async def test_list_dead_letters_rows_do_not_alias_storage() -> None:
 
     reread = await backend.list_dead_letters(DeadLetterFilter(), limit=10)
     assert len(reread.entries) == 1
+
+
+async def test_dead_letter_summary_result_is_immutable_and_isolated() -> None:
+    """``dead_letter_summary`` hands out a frozen, scalar-only snapshot that is
+    freshly built per read: no caller can reach or mutate stored episodes."""
+    backend = _make_backend()
+    await _failed_job_dead_letter(backend)
+
+    summary = await backend.dead_letter_summary()
+    assert (summary.open_count, summary.truncated) == (1, False)
+
+    with pytest.raises(FrozenInstanceError):
+        summary.open_count = 99  # type: ignore[misc]  # Why: deliberately mutating a frozen dataclass to test immutability.
+    again = await backend.dead_letter_summary()
+    assert again is not summary
+    assert again.open_count == 1
+
+    page = await backend.list_dead_letters(DeadLetterFilter())
+    await backend.discard_dead_letters(
+        [entry.dead_letter_id for entry in page.entries], reason="done"
+    )
+    assert (await backend.dead_letter_summary()).open_count == 0
+    assert summary.open_count == 1
 
 
 async def test_job_row_nested_json_fields_do_not_alias_storage() -> None:

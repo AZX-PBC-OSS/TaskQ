@@ -794,7 +794,7 @@ class RateLimitRegistry:
     async def reset(self, name: str, **options: Any) -> None: ...
 ```
 
-- `register()` raises `ValueError` if a primitive with the same name is already registered in the same namespace. `TokenBucket`/`SlidingWindow` and `ConcurrencyReservation` live in separate namespaces, so the same name can be used in both.
+- `register()` is a debug-logged no-op when a primitive with the same name and identical config (and matching `schema` for `ConcurrencyReservation`) is already registered in the same namespace, and raises `ValueError` naming the differing fields when the config differs. A `ConcurrencyReservation` with identical config but a different `schema` rebinds the stored entry to the incoming copy (last registration wins — embedders should register a settings-bound copy or register before worker bootstrap). `TokenBucket`/`SlidingWindow` and `ConcurrencyReservation` live in separate namespaces, so the same name can be used in both.
 - `get_rate_limit()` and `get_reservation()` raise `KeyError` if the name is not found.
 
 ### Ownership: where the registry lives
@@ -818,8 +818,12 @@ class RateLimitRegistry:
 
   At bootstrap the worker collects every instance declared across its actor
   registry and registers them into its resolved registry before validation
-  runs. Same name + identical config re-registered = no-op; same name +
-  different config = `ValueError` at startup (fail fast).
+  runs. Same name + identical config (and matching `schema` for
+  `ConcurrencyReservation`) re-registered = debug-logged no-op; same name +
+  identical config with a differing `ConcurrencyReservation.schema` rebinds the
+  stored entry to the incoming copy (last registration wins — register a
+  settings-bound copy or register before bootstrap); same name + different
+  config = `ValueError` at startup naming the differing fields (fail fast).
 
 - **Own an instance (shared / non-job use).** Construct a
   `RateLimitRegistry()`, `.register()` primitives on it, and pass it to

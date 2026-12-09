@@ -8,6 +8,8 @@ same object as a direct submodule import, and that unknown names raise
 """
 
 import importlib
+import subprocess
+import sys
 
 import pytest
 
@@ -26,6 +28,7 @@ _EXPORTS: list[tuple[str, str, str]] = [
     ("isolate_self", "taskq.worker.heartbeat", "isolate_self"),
     ("make_cancel_controller", "taskq.worker.cancel", "make_cancel_controller"),
     ("open_worker_deps", "taskq.worker.deps", "open_worker_deps"),
+    ("run_worker_to_exit", "taskq.worker.run", "run_worker_to_exit"),
     ("sync_actor_config", "taskq.worker.startup", "sync_actor_config"),
 ]
 
@@ -65,3 +68,35 @@ def test_imp_helper_returns_attribute() -> None:
     from taskq.worker.cancel import ActiveJobRegistry
 
     assert result is ActiveJobRegistry
+
+
+def test_worker_imports_remain_asyncpg_free() -> None:
+    """Importing the package or a non-DB submodule must not load ``asyncpg``.
+
+    The lazy re-export invariant keeps ``import taskq.testing`` lean. The
+    subprocess then resolves ``run_worker_to_exit`` to prove its identity;
+    that resolution legitimately loads the database-backed run module.
+    """
+    probe = """\
+import sys
+
+import taskq.worker
+import taskq.worker.budget
+
+# The lazy resolution under test must follow this check: resolving
+# run_worker_to_exit legitimately imports taskq.worker.run (which imports
+# asyncpg); package and non-DB submodule imports must not.
+assert "asyncpg" not in sys.modules, "worker imports pulled in asyncpg"
+
+from taskq.worker import run_worker_to_exit
+from taskq.worker.run import run_worker_to_exit as direct
+
+assert run_worker_to_exit is direct
+"""
+    result = subprocess.run(  # noqa: S603 # Why: test harness runs the project's own interpreter on a fixed in-memory probe; no untrusted input.
+        [sys.executable, "-c", probe],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, f"asyncpg-free probe failed:\n{result.stderr}"

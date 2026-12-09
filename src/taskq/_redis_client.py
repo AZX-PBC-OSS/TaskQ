@@ -169,12 +169,13 @@ def _redis_import_error(exc: ImportError) -> ImportError:
 def build_redis_resilience_kwargs(
     url: str,
     *,
-    protocol: int | None = None,
+    protocol: RedisProtocol | None = None,
 ) -> dict[str, Any]:
     """Build fresh per-call resilience kwargs shared by TaskQ Redis builders.
 
     Validates *protocol* eagerly before importing ``redis`` so malformed
-    configuration fails fast. Each call constructs a fresh ``Retry`` and
+    configuration fails fast, even from untyped callers passing values outside
+    the closed ``{2, 3, None}`` set. Each call constructs a fresh ``Retry`` and
     ``retry_on_error`` list because retry/backoff instances carry per-attempt
     state and must never be shared across clients.
 
@@ -221,7 +222,7 @@ def build_redis_client(
     url: str,
     *,
     decode_responses: bool = False,
-    protocol: int | None = None,
+    protocol: RedisProtocol | None = None,
 ) -> Any:
     """Build the one redis client shape every TaskQ-internal surface uses.
 

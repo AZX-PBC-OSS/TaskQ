@@ -35,6 +35,7 @@ from taskq.backend._protocol import (
 )
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.batch import BatchCompletionStatus, apply_batch_terminal_outcome, decide_batch_status
+from taskq.constants import MAX_QUEUE_MAX_CONCURRENT, QUEUE_CONCURRENCY_PREFIX
 from taskq.context import (
     ItemOutcomes,
     JobContext,
@@ -598,6 +599,7 @@ def set_queue_mode(backend: "InMemoryBackend", queue_name: str, mode: QueueMode)
     per actor within the dispatch window.
     """
     backend._queues[queue_name] = mode  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
+    backend._configured_queues.add(queue_name)  # pyright: ignore[reportPrivateUsage]  # Why: a mode write creates the `queues` row the summary reports.
 
 
 def set_queue_paused(backend: "InMemoryBackend", queue_name: str, paused: bool) -> None:
@@ -613,6 +615,7 @@ def set_queue_paused(backend: "InMemoryBackend", queue_name: str, paused: bool) 
     its next scheduled poll.
     """
     _validate_queue_name(queue_name)
+    backend._configured_queues.add(queue_name)  # pyright: ignore[reportPrivateUsage]  # Why: a pause write upserts the `queues` row, and a resume leaves it in place.
     if paused:
         backend._paused_queues.add(queue_name)  # pyright: ignore[reportPrivateUsage]  # Why: same co-located access pattern as set_queue_mode above.
     else:
@@ -624,6 +627,33 @@ def set_queue_paused(backend: "InMemoryBackend", queue_name: str, paused: bool) 
                     notify_queue(queue_name)
                 else:
                     event.set()
+
+
+def set_queue_max_concurrent(
+    backend: "InMemoryBackend", queue_name: str, max_concurrent: int | None
+) -> None:
+    """Set (or clear, with ``None``) a queue's concurrency cap (test-only).
+
+    The twin of ``taskq.backend._dispatch.set_queue_max_concurrent``: enforces
+    the same queue-name and domain rules, records the configured queue, and
+    reconciles the queue's ``_SlotTable`` bucket so admission and
+    ``queue_summary`` share one source of truth.
+    """
+    _validate_queue_name(queue_name)
+    if isinstance(max_concurrent, bool) or (
+        max_concurrent is not None and not 1 <= max_concurrent <= MAX_QUEUE_MAX_CONCURRENT
+    ):
+        raise ValueError(
+            f"max_concurrent must be between 1 and {MAX_QUEUE_MAX_CONCURRENT} or None, "
+            f"got {max_concurrent!r}"
+        )
+    desired_slots = 0 if max_concurrent is None else max_concurrent
+    backend.slot_table.sync_slots(
+        f"{QUEUE_CONCURRENCY_PREFIX}{queue_name}",
+        desired_slots,
+        backend._clock.now(),  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; reconciles held leases against the twin's injected clock.
+    )
+    backend._configured_queues.add(queue_name)  # pyright: ignore[reportPrivateUsage]  # Why: a cap write upserts the `queues` row, and clearing it leaves the row in place.
 
 
 # ── Event and archive accessors ────────────────────────────────────────

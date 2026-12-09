@@ -118,6 +118,7 @@ from taskq.connections import (
     statement_cache_kwargs,
 )
 from taskq.constants import (
+    DEAD_LETTER_DEPTH_SAMPLE_CAP,
     DEFAULT_CHUNK_SIZE,
     DEFAULT_CLAIM_LEASE,
     DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
@@ -137,12 +138,19 @@ from taskq.dlq import (
     DeadLetterEntry,
     DeadLetterFilter,
     DeadLetterPage,
+    DeadLetterSummary,
     DiscardBatchResult,
     RedriveBatchResult,
     RedriveOutcome,
 )
 from taskq.exceptions import ClientNotOpenError
-from taskq.types import BackpressureSnapshot, BulkCancelResult, CancelResult
+from taskq.types import (
+    BackpressureSnapshot,
+    BulkCancelResult,
+    CancelResult,
+    QueueSummary,
+    WorkerFleetSummary,
+)
 
 __all__ = ["ActorsClient", "EventRow", "JobEvent", "TaskQ", "orjson_response_class"]
 
@@ -229,14 +237,15 @@ _CLIENT_BEHAVIOUR_FIELDS: Final[tuple[str, ...]] = (
     "idempotency_key_max_bytes",
     "queues_strict",
     "schedule_drain_statement_timeout_ms",
+    "admin_worker_liveness_seconds",
 )
 """The ``TaskQSettings`` field names the client's own behaviour reads.
 
 ``JobsClient`` and ``PostgresBackend`` take these off the settings object they
 are handed, so a client built from ``TaskQ(...)`` honours only the values this
-overlay folds in: its key-length cap, the strict-queue gate, and the foreground
-schedule bulk-drain statement timeout are the same operator knobs the worker
-fleet reads."""
+overlay folds in: its key-length cap, the strict-queue gate, the foreground
+schedule bulk-drain statement timeout, and the default worker-liveness window
+are the same operator knobs the worker fleet and admin surfaces read."""
 
 _REDIS_SETTINGS_FIELDS: Final[tuple[str, ...]] = ("redis_protocol",)
 """The ``TaskQSettings`` Redis client fields folded into the client overlay."""
@@ -1516,6 +1525,44 @@ class TaskQ:
         """
         return await self._require_open().backpressure(queues, parent_id=parent_id)
 
+    async def queue_summary(
+        self,
+        *,
+        limit: int = 200,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is forwarded to the backend's server-side statement bound.
+    ) -> QueueSummary:
+        """Read a bounded snapshot of the live queue backlog.
+
+        Delegates to :meth:`JobsClient.queue_summary`; see it for the full
+        contract (the per-status totals, due age, expired leases, the
+        paused-first per-queue page and its ``truncated`` flag, and the
+        live-backlog-only cost bound). Returns a
+        :class:`~taskq.types.QueueSummary`.
+        """
+        return await self._require_open().queue_summary(limit=limit, timeout=timeout)
+
+    async def list_workers(
+        self,
+        *,
+        liveness_seconds: int | None = None,
+        limit: int = 200,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is forwarded to the backend's server-side statement bound.
+    ) -> WorkerFleetSummary:
+        """Read a bounded snapshot of the registered worker fleet.
+
+        Delegates to :meth:`JobsClient.list_workers`; see it for the full
+        contract (per-worker liveness against the snapshot instant, default
+        resolution from ``admin_worker_liveness_seconds`` when
+        ``liveness_seconds`` is ``None``, leader membership, running-job
+        counts, the freshest-first page and its ``truncated`` flag, the
+        fleet-wide live/stale totals and live-leader verdict, and the
+        fleet-and-live-work cost bound). Returns a
+        :class:`~taskq.types.WorkerFleetSummary`.
+        """
+        return await self._require_open().list_workers(
+            liveness_seconds=liveness_seconds, limit=limit, timeout=timeout
+        )
+
     async def cancel(
         self,
         job_id: JobId,
@@ -1598,6 +1645,23 @@ class TaskQ:
         episode has that id (unknown, or pruned after closure).
         """
         return await self._require_open().get_dead_letter(dead_letter_id)
+
+    async def dead_letter_summary(
+        self,
+        *,
+        sample_cap: int = DEAD_LETTER_DEPTH_SAMPLE_CAP,
+        timeout: float = 5.0,  # noqa: ASYNC109  # Why: the deadline is forwarded to the backend's server-side statement bound.
+    ) -> DeadLetterSummary:
+        """Read a bounded summary of the open dead-letter queue.
+
+        Delegates to :meth:`JobsClient.dead_letter_summary`; see it for the
+        full contract (the sampled open depth and its ``truncated`` flag, the
+        oldest open episode's age or ``None``, the ``sample_cap`` cost bound,
+        and the pre-``01.00.48`` ``installed=False`` degradation).
+        """
+        return await self._require_open().dead_letter_summary(
+            sample_cap=sample_cap, timeout=timeout
+        )
 
     async def redrive_dead_letter(
         self,

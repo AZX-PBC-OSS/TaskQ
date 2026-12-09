@@ -290,6 +290,21 @@ class SqlTemplates:
     count_pending_children_by_queue: str
     list_actor_max_pending: str
     list_actor_queues: str
+    # The bounded live-queue operational read (Backend.queue_summary).
+    # Two statements inside one REPEATABLE READ READ ONLY transaction: the
+    # snapshot-start clock and due-age/expired-lease scalars first, followed by
+    # a single per-queue live-status aggregation that returns both the fleet
+    # totals row and the paused-first bounded queue page. No statement can
+    # reach a terminal jobs row.
+    queue_summary_scalars: str
+    queue_summary_queues: str
+    # The bounded worker-fleet operational read (Backend.list_workers). Two
+    # statements inside one REPEATABLE READ READ ONLY transaction: the fleet
+    # scalars at one statement_timestamp(), and the freshest-first worker page
+    # classified against that same instant ($1). No statement can reach a
+    # terminal jobs row or a job_attempts row.
+    list_workers_fleet: str
+    list_workers_page: str
 
     # ── Admin operations ───────────────────────────────────────────
     retry_job: str
@@ -2386,6 +2401,204 @@ SELECT pruned_through_id FROM "{s}".job_events_prune_state WHERE singleton = tru
             # whole table at most once per TTL window per process.
             list_actor_max_pending=f'SELECT actor, max_pending FROM "{s}".actor_config',
             list_actor_queues=f'SELECT actor, queue FROM "{s}".actor_config',
+            # ── the queue-summary operational read ─────────────────────
+            # Per-queue live depth, merged with every configured queue row
+            # (a paused or capped queue with no backlog must still appear)
+            # Snapshot-start clock plus the two clock-sensitive scalars for
+            # queue_summary, executed first inside the REPEATABLE READ READ
+            # ONLY transaction so captured_at marks the instant the snapshot is
+            # established (matching list_workers_fleet). The due age is an
+            # index range over jobs_scheduled_wake_idx (scheduled_at <= now)
+            # and the expired count is an index range over
+            # jobs_running_lock_expires_idx (lock_expires_at < now), so neither
+            # is a post-scan FILTER over the live statuses, and no terminal row
+            # is touched. A missing scheduled row leaves the age NULL, which
+            # the caller maps to None. expired_lease_jobs intentionally counts
+            # every running row past lock_expires_at, including cancel-in-flight
+            # rows — distinct from the taskq.jobs.running.lease_expired
+            # actionable-zombie gauge, which excludes in-flight cancellations
+            # within the cancel grace ladder.
+            queue_summary_scalars=f"""\
+WITH clock AS (
+    SELECT statement_timestamp() AS ts
+),
+due AS (
+    SELECT (SELECT ts FROM clock) - min(scheduled_at) AS oldest_due
+    FROM "{s}".jobs
+    WHERE status = 'scheduled'
+      AND scheduled_at <= (SELECT ts FROM clock)
+),
+expired AS (
+    SELECT count(*)::int AS expired_lease_jobs
+    FROM "{s}".jobs
+    WHERE status = 'running'
+      AND lock_expires_at < (SELECT ts FROM clock)
+)
+SELECT (SELECT ts FROM clock) AS captured_at,
+       extract(epoch FROM d.oldest_due)::float8 AS oldest_due_age_seconds,
+       e.expired_lease_jobs
+FROM due d
+CROSS JOIN expired e""",
+            # Fleet totals plus paused-first bounded per-queue page from one
+            # materialized live-status aggregation pass, avoiding a duplicate
+            # walk of the live backlog. Each UNION ALL leg repeats one live
+            # status's predicate so it walks only that status's index range
+            # (jobs_dispatch_idx serves the pending leg; the scheduled and
+            # running legs take the cheapest index over their status range).
+            # Terminal rows are never read. Row 0 (is_total = true) carries
+            # fleet-wide pending/scheduled/running sums across every live
+            # queue; the remaining rows (capped at $1 = limit + 1) carry the
+            # paused-first page ordered with C collation so ties match Python's
+            # codepoint ordering on every database, including numeric ICU
+            # locales.
+            queue_summary_queues=f"""\
+WITH per_queue AS MATERIALIZED (
+    SELECT queue,
+           sum(pending)::int AS pending,
+           sum(scheduled)::int AS scheduled,
+           sum(running)::int AS running
+    FROM (
+        SELECT queue, count(*)::int AS pending, 0::int AS scheduled, 0::int AS running
+        FROM "{s}".jobs WHERE status = 'pending' GROUP BY queue
+        UNION ALL
+        SELECT queue, 0::int, count(*)::int, 0::int
+        FROM "{s}".jobs WHERE status = 'scheduled' GROUP BY queue
+        UNION ALL
+        SELECT queue, 0::int, 0::int, count(*)::int
+        FROM "{s}".jobs WHERE status = 'running' GROUP BY queue
+    ) legs
+    GROUP BY queue
+),
+totals AS (
+    SELECT coalesce(sum(pending), 0)::int AS pending,
+           coalesce(sum(scheduled), 0)::int AS scheduled,
+           coalesce(sum(running), 0)::int AS running
+    FROM per_queue
+),
+configured AS (
+    SELECT name AS queue, (paused_at IS NOT NULL) AS paused, max_concurrent
+    FROM "{s}".queues
+),
+paged AS (
+    SELECT coalesce(p.queue, c.queue) AS queue,
+           coalesce(p.pending, 0)::int AS pending,
+           coalesce(p.scheduled, 0)::int AS scheduled,
+           coalesce(p.running, 0)::int AS running,
+           coalesce(c.paused, false) AS paused,
+           c.max_concurrent
+    FROM per_queue p
+    FULL OUTER JOIN configured c ON c.queue = p.queue
+    ORDER BY coalesce(c.paused, false) DESC, coalesce(p.queue, c.queue) COLLATE "C" ASC
+    LIMIT $1
+)
+SELECT is_total, queue, pending, scheduled, running, paused, max_concurrent
+FROM (
+    SELECT true AS is_total,
+           NULL::text AS queue,
+           pending,
+           scheduled,
+           running,
+           false AS paused,
+           NULL::int AS max_concurrent
+    FROM totals
+    UNION ALL
+    SELECT false AS is_total,
+           queue,
+           pending,
+           scheduled,
+           running,
+           paused,
+           max_concurrent
+    FROM paged
+) combined
+ORDER BY is_total DESC, paused DESC, queue COLLATE "C" ASC""",
+            # The fleet half of the worker-fleet read, and the one place the
+            # snapshot's clock is read: statement_timestamp() is STABLE, so the
+            # liveness comparison is constant-folded once per statement and the
+            # page can be classified against this same instant instead of
+            # drifting by its own statement start. count(*) FILTER reads the
+            # whole workers table by design: the registered fleet is a small,
+            # bounded population (one row per live process plus the stale
+            # registrations a wedge leaves behind), never a backlog. The leader
+            # verdict applies the admin worker pages' own rule, through the
+            # singleton primary key: the holder's expiry when it wrote one (the
+            # instant its peers act on), otherwise its ping inside the window
+            # (the only signal a pre-lease pod leaves). Liveness compares the
+            # timestamp age as numeric seconds rather than subtracting a
+            # caller-sized interval, so large valid windows cannot overflow
+            # PostgreSQL's interval representation.
+            list_workers_fleet=f"""\
+WITH clock AS (
+    SELECT statement_timestamp() AS ts
+),
+leader AS (
+    SELECT CASE
+               WHEN ml.expires_at IS NOT NULL THEN ml.expires_at >= (SELECT ts FROM clock)
+               ELSE extract(epoch FROM ((SELECT ts FROM clock) - ml.last_seen_at)) < $1
+           END AS has_live_leader
+    FROM "{s}".maintenance_leader ml
+    WHERE ml.singleton = true
+)
+SELECT (SELECT ts FROM clock) AS captured_at,
+       count(*) FILTER (
+           WHERE extract(epoch FROM ((SELECT ts FROM clock) - w.last_seen_at)) < $1
+       )::int AS active_count,
+       count(*) FILTER (
+           WHERE extract(epoch FROM ((SELECT ts FROM clock) - w.last_seen_at)) >= $1
+       )::int AS stale_count,
+       coalesce((SELECT has_live_leader FROM leader), false) AS has_live_leader
+FROM "{s}".workers w""",
+            # The page half: $1 is the instant the fleet statement captured,
+            # so a worker sitting exactly on the window boundary classifies the
+            # same way in the page and in the counts; $2 is the window; $3 is
+            # limit + 1 so truncation is exact without materialising an
+            # unbounded worker list. Freshest first is the cap's meaning: the
+            # page keeps the live fleet and truncates the stale corpses a wedge
+            # leaves behind. id breaks last_seen_at ties so truncation is
+            # deterministic. The per-worker running count is one seek per
+            # returned worker over jobs_locked_by_worker_running_idx (the
+            # status predicate repeated so the partial index matches verbatim),
+            # never a walk of terminal jobs. The leader join is a one-row
+            # primary-key lookup: maintenance_leader has no index on worker_id,
+            # so joining the table directly per worker would be a scan.
+            list_workers_page=f"""\
+WITH leader AS (
+    SELECT worker_id FROM "{s}".maintenance_leader WHERE singleton = true
+),
+paged AS (
+    SELECT w.id AS worker_id,
+           w.hostname,
+           w.pid,
+           w.queues,
+           w.started_at,
+           w.last_seen_at,
+           w.worker_label,
+           extract(epoch FROM ($1::timestamptz - w.last_seen_at)) < $2 AS is_alive,
+           extract(epoch FROM ($1::timestamptz - w.last_seen_at))::float8
+               AS last_seen_age_seconds
+    FROM "{s}".workers w
+    ORDER BY w.last_seen_at DESC, w.id DESC
+    LIMIT $3
+)
+SELECT p.worker_id,
+       p.hostname,
+       p.pid,
+       p.queues,
+       p.started_at,
+       p.last_seen_at,
+       p.worker_label,
+       p.is_alive,
+       (leader.worker_id IS NOT NULL) AS is_leader,
+       p.last_seen_age_seconds,
+       coalesce(r.running_jobs, 0) AS running_jobs
+FROM paged p
+LEFT JOIN leader ON leader.worker_id = p.worker_id
+LEFT JOIN LATERAL (
+    SELECT count(*)::int AS running_jobs
+    FROM "{s}".jobs j
+    WHERE j.locked_by_worker = p.worker_id AND j.status = 'running'
+) r ON true
+ORDER BY p.last_seen_at DESC, p.worker_id DESC""",
             # ── Admin operations ───────────────────────────────────────
             # Monotonic attempt: admin-retry must leave the attempt counter at
             # its spent value and raise the ceiling instead. Resetting to 0

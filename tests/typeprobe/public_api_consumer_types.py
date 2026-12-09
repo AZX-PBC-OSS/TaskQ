@@ -1,21 +1,53 @@
-"""Positive consumer type check for promoted backend, TimescaleDB, observability,
-and worker logging public exports.
+"""Consumer type checks for promoted backend, TimescaleDB, observability,
+worker logging, Redis-protocol, and operational-read public exports.
 
 Executed under both pinned ``pyright`` (strict mode) and ``ty`` by
-``tests/typeprobe/_gate.py``: every documented consumer import path and call
-shape below must produce zero diagnostics on both checkers.
+``tests/typeprobe/_gate.py``: documented consumer import paths and call shapes
+must produce zero diagnostics, and the marked invalid Redis-protocol assignment
+must fail on both checkers.
 """
 
 from __future__ import annotations
 
+from collections.abc import Coroutine
 from datetime import datetime
+from typing import Any
+from uuid import UUID
 
 import asyncpg
 import structlog
 
-from taskq import JobRow, WorkerSettings, retention_policy_floor
+from taskq import (
+    DeadLetterSummary,
+    JobRow,
+    JobsClient,
+    PgCredential,
+    QueueDepthSummary,
+    QueueSummary,
+    TaskQ,
+    WorkerFleetSummary,
+    WorkerInfo,
+    WorkerSettings,
+    retention_policy_floor,
+)
+from taskq.auth import RedisCredentialProvider, make_redis_client_factory
+from taskq.backend import (
+    DeadLetterSummary as BackendDeadLetterSummary,
+)
 from taskq.backend import (
     JobRow as BackendJobRow,
+)
+from taskq.backend import (
+    QueueDepthSummary as BackendQueueDepthSummary,
+)
+from taskq.backend import (
+    QueueSummary as BackendQueueSummary,
+)
+from taskq.backend import (
+    WorkerFleetSummary as BackendWorkerFleetSummary,
+)
+from taskq.backend import (
+    WorkerInfo as BackendWorkerInfo,
 )
 from taskq.backend import (
     clear_timescaledb_availability_cache as backend_clear_cache,
@@ -23,6 +55,7 @@ from taskq.backend import (
 from taskq.backend import (
     retention_policy_floor as backend_retention_policy_floor,
 )
+from taskq.connections import RedisFactory
 from taskq.obs import (
     ExcInfoSafeBoundLogger,
     events_level_filter,
@@ -32,13 +65,19 @@ from taskq.obs import (
     safe_exception_parts,
     set_events_level,
 )
+from taskq.settings import TaskQSettings
 from taskq.timescale import (
     clear_timescaledb_availability_cache as timescale_clear_cache,
 )
 from taskq.timescale import (
     retention_policy_floor as timescale_retention_policy_floor,
 )
-from taskq.worker import worker_main, worker_main_async
+from taskq.worker import (
+    run_worker_to_exit,
+    worker_main,
+    worker_main_async,
+)
+from taskq.worker.health import check_live
 from taskq.worker.run import (
     worker_main as run_worker_main,
 )
@@ -114,3 +153,162 @@ async def run_worker_async_without_clobbering_logging(
     rc_pkg: int = await worker_main_async(settings, configure_logging=False)
     rc_run: int = await run_worker_main_async(settings, configure_logging=True)
     return rc_pkg, rc_run
+
+
+def operational_read_dtos_resolve_to_one_class_on_every_import_path(
+    queues: QueueSummary,
+    depth: QueueDepthSummary,
+    fleet: WorkerFleetSummary,
+    worker: WorkerInfo,
+    dead: DeadLetterSummary,
+) -> tuple[
+    BackendQueueSummary,
+    BackendQueueDepthSummary,
+    BackendWorkerFleetSummary,
+    BackendWorkerInfo,
+    BackendDeadLetterSummary,
+]:
+    """``taskq`` and ``taskq.backend`` name the same operational-read DTO types."""
+    return queues, depth, fleet, worker, dead
+
+
+async def read_operational_summaries_through_the_client(
+    client: JobsClient,
+) -> tuple[QueueSummary, WorkerFleetSummary, DeadLetterSummary]:
+    """``JobsClient`` exposes all three bounded reads with their keyword bounds."""
+    queues: QueueSummary = await client.queue_summary(limit=50, timeout=2.0)
+    fleet: WorkerFleetSummary = await client.list_workers(
+        liveness_seconds=45, limit=100, timeout=2.0
+    )
+    fleet_default: WorkerFleetSummary = await client.list_workers(liveness_seconds=None)
+    del fleet_default
+    dead: DeadLetterSummary = await client.dead_letter_summary(sample_cap=500, timeout=2.0)
+    return queues, fleet, dead
+
+
+async def read_operational_summaries_through_the_facade(
+    taskq: TaskQ,
+) -> tuple[QueueSummary, WorkerFleetSummary, DeadLetterSummary]:
+    """The open ``TaskQ`` facade forwards the same three reads to its client."""
+    return (
+        await taskq.queue_summary(limit=25),
+        await taskq.list_workers(limit=25),
+        await taskq.dead_letter_summary(),
+    )
+
+
+def operational_read_fields_hold_the_documented_types(
+    queues: QueueSummary,
+    depth: QueueDepthSummary,
+    worker: WorkerInfo,
+    fleet: WorkerFleetSummary,
+    dead: DeadLetterSummary,
+) -> tuple[object, ...]:
+    """Every operational-read field reads as the type the guide documents."""
+    queue_page: tuple[QueueDepthSummary, ...] = queues.queues
+    queue_fields: tuple[str, int, int, int, bool, int | None] = (
+        depth.queue,
+        depth.pending,
+        depth.scheduled,
+        depth.running,
+        depth.paused,
+        depth.max_concurrent,
+    )
+    worker_fields: tuple[
+        UUID, str, int, tuple[str, ...], datetime, datetime, float, bool, bool, int, str | None
+    ] = (
+        worker.worker_id,
+        worker.hostname,
+        worker.pid,
+        worker.queues,
+        worker.started_at,
+        worker.last_seen_at,
+        worker.last_seen_age_seconds,
+        worker.is_alive,
+        worker.is_leader,
+        worker.running_jobs,
+        worker.worker_label,
+    )
+    queue_summary_fields: tuple[datetime, int, int, int, float | None, int, bool] = (
+        queues.captured_at,
+        queues.pending_jobs,
+        queues.scheduled_jobs,
+        queues.running_jobs,
+        queues.oldest_due_age_seconds,
+        queues.expired_lease_jobs,
+        queues.truncated,
+    )
+    fleet_fields: tuple[datetime, tuple[WorkerInfo, ...], int, int, bool, int, bool] = (
+        fleet.captured_at,
+        fleet.workers,
+        fleet.active_count,
+        fleet.stale_count,
+        fleet.has_live_leader,
+        fleet.liveness_window_seconds,
+        fleet.truncated,
+    )
+    dead_letter_fields: tuple[bool, int, bool, int, float | None] = (
+        dead.installed,
+        dead.open_count,
+        dead.truncated,
+        dead.sample_cap,
+        dead.oldest_open_age_seconds,
+    )
+    return (
+        queue_page,
+        queue_fields,
+        worker_fields,
+        queue_summary_fields,
+        fleet_fields,
+        dead_letter_fields,
+    )
+
+
+def token_derived_pg_credential() -> PgCredential:
+    """A token-derived principal is a fallback: it fills a user-less DSN only."""
+    return PgCredential(
+        password="token",
+        username="taskq-worker",
+        static_username=True,
+        override_dsn_username=False,
+    )
+
+
+async def probe_event_loop_liveness() -> tuple[bool, str]:
+    """The promoted ``check_live`` accepts its validated keyword-only timeout."""
+    ok, reason = await check_live(timeout=5.0)
+    return ok, reason
+
+
+def exit_via_lazy_worker_reexport(coro: Coroutine[Any, Any, int]) -> int:
+    """The lazy ``taskq.worker.run_worker_to_exit`` re-export has the run-module callable's shape."""
+    return run_worker_to_exit(coro)
+
+
+def redis_protocol_assigns_into_typed_redis_doors(
+    settings: TaskQSettings,
+    provider: RedisCredentialProvider,
+) -> tuple[RedisFactory, TaskQ]:
+    """``settings.redis_protocol`` assigns directly into both typed Redis doors.
+
+    The settings field narrows to ``Literal[2, 3] | None`` statically (its
+    validator enforces that closed set at runtime), so consumers pass it into
+    ``make_redis_client_factory`` and ``TaskQ`` without re-validating or
+    casting.
+    """
+    factory: RedisFactory = make_redis_client_factory(
+        "redis://localhost:6379",
+        provider,
+        protocol=settings.redis_protocol,
+    )
+    client = TaskQ(
+        dsn="postgresql://taskq@localhost/taskq",
+        redis_url="redis://localhost:6379",
+        redis_protocol=settings.redis_protocol,
+    )
+    return factory, client
+
+
+def redis_protocol_field_rejects_unvalidated_integers(settings: TaskQSettings) -> None:
+    """The settings field exposes only the validated RESP versions statically."""
+    settings.redis_protocol = 4  # MUST_ERROR(reportAttributeAccessIssue, invalid-assignment): an arbitrary integer is outside Literal[2, 3] | None

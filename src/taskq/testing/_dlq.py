@@ -26,7 +26,12 @@ from uuid import UUID
 
 from taskq._ids import new_job_id, new_uuid
 from taskq._json import sanitize_nul_str, sanitize_surrogates
-from taskq.backend._protocol import CancelPhase, JobId, JobRow
+from taskq.backend._protocol import (
+    CancelPhase,
+    JobId,
+    JobRow,
+    validate_dead_letter_summary_bounds,
+)
 from taskq.backend.statemachine import ACTIVE_STATUSES
 from taskq.constants import validate_positive
 from taskq.dlq import (
@@ -34,6 +39,7 @@ from taskq.dlq import (
     DeadLetterEntry,
     DeadLetterFilter,
     DeadLetterPage,
+    DeadLetterSummary,
     DiscardBatchResult,
     RedriveBatchResult,
     RedriveOutcome,
@@ -49,6 +55,7 @@ if TYPE_CHECKING:
     from taskq.testing.in_memory import InMemoryBackend
 
 __all__ = [
+    "_dead_letter_summary",
     "_discard_dead_letters",
     "_get_dead_letter",
     "_list_dead_letters",
@@ -198,6 +205,43 @@ async def _list_dead_letters(
 
 async def _get_dead_letter(self: InMemoryBackend, dead_letter_id: UUID) -> DeadLetterEntry | None:
     return self._dead_letters.get(dead_letter_id)
+
+
+async def _dead_letter_summary(
+    self: InMemoryBackend,
+    *,
+    sample_cap: int,
+    timeout: float,  # noqa: ASYNC109  # Why: mirrors the protocol signature, whose deadline the Postgres read turns into a server-side statement bound; the mirror has no round trip to bound.
+) -> DeadLetterSummary:
+    """Bounded open-queue snapshot, exact parity with the Postgres read.
+
+    The mirror keeps every episode (open and closed) in one dict, so the
+    summary counts the open members exactly and takes the oldest open
+    ``entered_at`` from the same population. The age is measured against the
+    injected clock, the instant the episodes' ``entered_at`` was stamped
+    from; an empty open set answers ``None``, never a fabricated ``0.0``.
+    """
+    validate_dead_letter_summary_bounds(sample_cap=sample_cap, timeout=timeout)
+    depth = 0
+    oldest_entered_at: datetime | None = None
+    for entry in self._dead_letters.values():  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; this is the backend's own episode store.
+        if entry.state != "open":
+            continue
+        depth += 1
+        if oldest_entered_at is None or entry.entered_at < oldest_entered_at:
+            oldest_entered_at = entry.entered_at
+    truncated = depth > sample_cap
+    return DeadLetterSummary(
+        installed=True,
+        open_count=sample_cap if truncated else depth,
+        truncated=truncated,
+        sample_cap=sample_cap,
+        oldest_open_age_seconds=(
+            None
+            if oldest_entered_at is None
+            else (self._clock.now() - oldest_entered_at).total_seconds()
+        ),
+    )
 
 
 def _source_row(self: InMemoryBackend, source_job_id: JobId) -> JobRow | None:

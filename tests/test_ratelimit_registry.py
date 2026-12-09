@@ -96,34 +96,77 @@ async def test_properties_are_read_only() -> None:
 
 
 async def test_duplicate_rate_limit_identical_is_noop() -> None:
-    """Re-registering an identical rate-limit config is a no-op;
-    a conflicting config for the same name raises ValueError."""
+    """Identical re-registration preserves the original bucket; conflict does too."""
     reg = RateLimitRegistry()
+    original = _token_bucket("dup")
+    reg.register(original)
+
     reg.register(_token_bucket("dup"))
-    reg.register(_token_bucket("dup"))  # identical - no-op
+
+    assert reg.get_rate_limit("dup") is original
     with pytest.raises(ValueError, match="rate-limit name already registered"):
         reg.register(_token_bucket("dup", capacity=99.0))
+    assert reg.get_rate_limit("dup") is original
 
 
 async def test_duplicate_reservation_identical_is_noop() -> None:
-    """Re-registering an identical reservation config is a no-op;
-    a conflicting config for the same name raises ValueError."""
+    """Identical re-registration preserves the original reservation; conflict does too."""
     clock = FakeClock(_START)
     reg = RateLimitRegistry()
+    original = _reservation("dup", clock=clock)
+    reg.register(original)
+
     reg.register(_reservation("dup", clock=clock))
-    reg.register(_reservation("dup", clock=clock))  # identical - no-op
+
+    assert reg.get_reservation("dup") is original
     with pytest.raises(ValueError, match="reservation name already registered"):
         reg.register(_reservation("dup", slots=99, clock=clock))
+    assert reg.get_reservation("dup") is original
+
+
+@pytest.mark.parametrize(
+    ("first_schema", "second_schema"),
+    [("taskq", "custom_schema"), ("custom_schema", "taskq")],
+    ids=["default_then_custom", "custom_then_default"],
+)
+async def test_duplicate_reservation_schema_rebind_last_registration_wins(
+    first_schema: str,
+    second_schema: str,
+) -> None:
+    """A same-config ``ConcurrencyReservation`` with a differing ``schema``
+    rebinds the stored entry to the incoming copy in both registration orders
+    (last registration wins), while a differing config still fails closed."""
+    clock = FakeClock(_START)
+    reg = RateLimitRegistry()
+    first = _reservation("gpu", clock=clock).rebind_schema(first_schema)
+    second = _reservation("gpu", clock=clock).rebind_schema(second_schema)
+
+    reg.register(first)
+    assert reg.get_reservation("gpu") is first
+    assert reg.get_reservation("gpu").schema == first_schema
+
+    reg.register(second)
+    assert reg.get_reservation("gpu") is second
+    assert reg.get_reservation("gpu").schema == second_schema
+
+    # Config conflict with a differing schema still raises and preserves the stored entry.
+    with pytest.raises(ValueError, match="slots"):
+        reg.register(_reservation("gpu", slots=99, clock=clock).rebind_schema(first_schema))
+    assert reg.get_reservation("gpu") is second
 
 
 async def test_duplicate_sliding_window_identical_is_noop() -> None:
-    """Re-registering an identical SlidingWindow config is a no-op;
-    a conflicting config for the same name raises ValueError."""
+    """Identical re-registration preserves the original window; conflict does too."""
     reg = RateLimitRegistry()
+    original = _sliding_window("dup")
+    reg.register(original)
+
     reg.register(_sliding_window("dup"))
-    reg.register(_sliding_window("dup"))  # identical - no-op
+
+    assert reg.get_rate_limit("dup") is original
     with pytest.raises(ValueError, match="rate-limit name already registered"):
         reg.register(_sliding_window("dup", limit=99))
+    assert reg.get_rate_limit("dup") is original
 
 
 # ── Cross-dict name collision is allowed ────────────────────────

@@ -24,7 +24,13 @@ from taskq.testing._reads import _read_copy
 if TYPE_CHECKING:
     from taskq.testing.in_memory import InMemoryBackend
 
-__all__ = ["_dispatch_batch", "_dispatch_budgeted", "_set_queue_mode", "_set_queue_paused"]
+__all__ = [
+    "_dispatch_batch",
+    "_dispatch_budgeted",
+    "_set_queue_max_concurrent",
+    "_set_queue_mode",
+    "_set_queue_paused",
+]
 
 # Mirrors WorkerSettings.dispatch_oversample's default (settings.py): each
 # per-(actor, queue) candidate read is bounded by residual * oversample ,
@@ -635,3 +641,13 @@ def _set_queue_paused(self: "InMemoryBackend", queue_name: str, paused: bool) ->
     from taskq.testing._runner import set_queue_paused as _set_queue_paused_impl
 
     _set_queue_paused_impl(self, queue_name, paused)
+
+
+def _set_queue_max_concurrent(
+    self: "InMemoryBackend", queue_name: str, max_concurrent: int | None
+) -> None:
+    from taskq.testing._runner import (
+        set_queue_max_concurrent as _set_queue_max_concurrent_impl,
+    )
+
+    _set_queue_max_concurrent_impl(self, queue_name, max_concurrent)
