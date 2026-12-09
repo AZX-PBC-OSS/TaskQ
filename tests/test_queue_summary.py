@@ -25,9 +25,11 @@ from taskq.testing import FakeClock, InMemoryBackend, make_enqueue_args
 from ._read_bounds import (
     INVALID_TIMEOUT_BOUND_IDS,
     INVALID_TIMEOUT_BOUNDS,
+    AcquireTimeoutPool,
     RefusingPool,
     postgres_backend,
 )
+from ._read_bounds import queue_summary_projection as _projection
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -45,21 +47,6 @@ async def _enqueue(
 ) -> None:
     await backend.enqueue(
         make_enqueue_args(actor="test_actor", queue=queue, scheduled_at=scheduled_at)
-    )
-
-
-def _projection(summary: QueueSummary) -> tuple[object, ...]:
-    """Every field except the two clock-derived ones, for exact comparison."""
-    return (
-        summary.pending_jobs,
-        summary.scheduled_jobs,
-        summary.running_jobs,
-        summary.expired_lease_jobs,
-        summary.truncated,
-        tuple(
-            (row.queue, row.pending, row.scheduled, row.running, row.paused, row.max_concurrent)
-            for row in summary.queues
-        ),
     )
 
 
@@ -220,7 +207,12 @@ class _EmptyQueueSummaryPool:
         self.statement_timeout: str | None = None
 
     @asynccontextmanager
-    async def acquire(self) -> AsyncGenerator[_EmptyQueueSummaryPool, None]:
+    async def acquire(
+        self,
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg's pool-acquisition boundary.
+    ) -> AsyncGenerator[_EmptyQueueSummaryPool, None]:
+        del timeout
         yield self
 
     @asynccontextmanager
@@ -242,6 +234,17 @@ class _EmptyQueueSummaryPool:
             "oldest_due_age_seconds": None,
             "expired_lease_jobs": 0,
         }
+
+
+async def test_queue_summary_timeout_bounds_pool_acquisition() -> None:
+    """A saturated pool must not park the read before its statement starts."""
+    pool = AcquireTimeoutPool()
+    backend = postgres_backend(pool)
+
+    with pytest.raises(TimeoutError):
+        await backend.queue_summary(timeout=0.25)
+
+    assert pool.seen_timeout == 0.25
 
 
 async def test_queue_summary_timeout_clamps_large_finite_values_without_overflow() -> None:

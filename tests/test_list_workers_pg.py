@@ -28,8 +28,11 @@ from taskq.backend._sql_templates import render
 from taskq.client import JobsClient, TaskQ
 from taskq.testing.pg import RowVisitCounter, install_row_visit_counter
 
+from ._read_bounds import plan_index_usage as _plan_index_usage
+from ._read_bounds import seed_terminal_jobs
+from ._read_bounds import worker_fleet_projection as _worker_projection
+
 if TYPE_CHECKING:
-    from taskq.backend._protocol import WorkerFleetSummary
     from taskq.backend._sql_templates import SqlTemplates
     from taskq.testing.fixtures import JobsApp, ModulePgSchema
 
@@ -101,7 +104,7 @@ async def _seed_jobs(
         f'INSERT INTO "{schema}".jobs ('
         "id, actor, queue, payload, status, max_attempts, retry_kind, scheduled_at, "
         "locked_by_worker, lock_expires_at, started_at, finished_at, attempt, claim_epoch) "
-        "SELECT gen_random_uuid(), 'test_actor', 'default', '{}'::jsonb, "
+        "SELECT uuidv7(), 'test_actor', 'default', '{}'::jsonb, "
         f"$1::\"{schema}\".job_status, 3, 'transient', "
         "clock_timestamp() - interval '1 minute', $2, "
         "CASE WHEN $4 THEN clock_timestamp() + interval '1 minute' END, "
@@ -114,19 +117,6 @@ async def _seed_jobs(
         worker_id,
         count,
         running,
-    )
-
-
-async def _seed_terminal_jobs(conn: asyncpg.Connection, schema: str, count: int) -> None:
-    """Seed unattached terminal history in one statement (no round trips)."""
-    await conn.execute(
-        f'INSERT INTO "{schema}".jobs ('
-        "id, actor, queue, payload, status, max_attempts, retry_kind, scheduled_at, finished_at) "
-        "SELECT gen_random_uuid(), 'terminal_actor', 'terminal_queue', '{}'::jsonb, "
-        f"'succeeded'::\"{schema}\".job_status, 3, 'transient', "
-        "clock_timestamp() - interval '2 days', clock_timestamp() - interval '1 day' "
-        "FROM generate_series(1, $1)",
-        count,
     )
 
 
@@ -184,25 +174,6 @@ async def _remove_row_visit_policy(conn: asyncpg.Connection, schema: str, table:
     for policy in ("taskq_count_row_visits", "list_workers_read_only_visibility"):
         await conn.execute(f'DROP POLICY IF EXISTS {policy} ON "{schema}".{table}')
     await conn.execute(f'ALTER TABLE "{schema}".{table} DISABLE ROW LEVEL SECURITY')
-
-
-def _worker_projection(summary: WorkerFleetSummary) -> tuple[object, ...]:
-    """Every observable worker field except the two clock-derived ones."""
-    return tuple(
-        (
-            worker.worker_id,
-            worker.hostname,
-            worker.pid,
-            worker.queues,
-            worker.started_at,
-            worker.last_seen_at,
-            worker.is_alive,
-            worker.is_leader,
-            worker.running_jobs,
-            worker.worker_label,
-        )
-        for worker in summary.workers
-    )
 
 
 async def test_list_workers_reports_live_and_stale_workers_freshest_first(
@@ -554,24 +525,6 @@ async def test_list_workers_is_wired_through_jobs_client_and_taskq(
         await JobsClient(clean_jobs_app.backend).list_workers(timeout=0)
 
 
-def _plan_index_usage(plan: dict[str, Any]) -> list[tuple[str, str | None, str | None, str]]:
-    """(node type, relation, index name, index condition) per node."""
-    out: list[tuple[str, str | None, str | None, str]] = []
-    stack: list[dict[str, Any]] = [plan]
-    while stack:
-        node = stack.pop()
-        out.append(
-            (
-                str(node.get("Node Type")),
-                node.get("Relation Name"),
-                node.get("Index Name"),
-                str(node.get("Index Cond") or ""),
-            )
-        )
-        stack.extend(node.get("Plans") or [])
-    return out
-
-
 def _plan_document(raw: object) -> dict[str, Any]:
     parsed: Any = json.loads(raw) if isinstance(raw, str) else raw
     return parsed[0]["Plan"]  # type: ignore[no-any-return]  # Why: EXPLAIN FORMAT JSON is a list with one plan document.
@@ -589,7 +542,7 @@ async def test_list_workers_plans_are_index_served_without_scanning_jobs(
     async with _pool(clean_jobs_app).acquire() as conn:
         worker_id = await _seed_worker(conn, schema, last_seen_age_seconds=_LIVE_AGE_SECONDS)
         await _seed_jobs(conn, schema, status="running", worker_id=worker_id, count=50)
-        await _seed_terminal_jobs(conn, schema, 50_000)
+        await seed_terminal_jobs(conn, schema, 50_000)
         await conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
         # EXPLAIN inside the read's own transaction-local planner pin, so the
         # measured plan is the one production gets, not the planner's default.
@@ -721,7 +674,7 @@ async def test_list_workers_row_visits_are_independent_of_terminal_history(
                     seed_conn, schema, last_seen_age_seconds=_LIVE_AGE_SECONDS
                 )
                 await _seed_jobs(seed_conn, schema, status="running", worker_id=worker_id, count=2)
-        await _seed_terminal_jobs(conn, schema, _HISTORY_TERMINAL_ROWS)
+        await seed_terminal_jobs(conn, schema, _HISTORY_TERMINAL_ROWS)
         await conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
         # Warm the visit sequence: a freshly created sequence reads last_value
         # 1 before its first nextval, so the first measurement would miss a
@@ -729,7 +682,7 @@ async def test_list_workers_row_visits_are_independent_of_terminal_history(
         await _count_list_workers_row_visits(pool, schema, bundle)
         small = await _count_list_workers_row_visits(pool, schema, bundle)
 
-        await _seed_terminal_jobs(conn, schema, _HISTORY_GROWTH_ROWS)
+        await seed_terminal_jobs(conn, schema, _HISTORY_GROWTH_ROWS)
         await conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
         large = await _count_list_workers_row_visits(pool, schema, bundle)
     finally:

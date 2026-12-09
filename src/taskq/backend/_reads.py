@@ -264,7 +264,7 @@ def _statement_timeout_ms(timeout: float) -> int:
 
 
 async def _queue_summary(
-    pool: CheckoutPool,
+    pool: "asyncpg.Pool",
     sql: SqlTemplates,
     *,
     limit: int,
@@ -276,13 +276,16 @@ async def _queue_summary(
     snapshot: the paused-first queue page is capped at ``limit + 1`` so the
     caller learns truncation without materialising an unbounded queue list,
     and the totals/due-age/expired-lease statement shares that snapshot. The
-    server-side ``statement_timeout`` bounds each statement. No statement
-    reads terminal ``jobs`` rows or ``job_attempts``.
+    server-side ``statement_timeout`` bounds each statement, and the same
+    budget bounds pool acquisition. No statement reads terminal ``jobs``
+    rows or ``job_attempts``.
     """
     validate_queue_summary_bounds(limit=limit, timeout=timeout)
     page_fetch_limit = min(limit + 1, _POSTGRES_MAX_LIMIT)
     statement_timeout_ms = _statement_timeout_ms(timeout)
-    async with _bounded_checkout(pool, "queue_summary") as conn:  # noqa: SIM117  # Why: the transaction context needs the connection this checkout binds; the two cannot be flattened.
+    async with _bounded_checkout(  # noqa: SIM117  # Why: the transaction context needs the connection this checkout binds; the two cannot be flattened.
+        pool, "queue_summary", acquire_timeout=timeout
+    ) as conn:
         async with conn.transaction(isolation="repeatable_read", readonly=True):
             # set_config binds; SET LOCAL cannot. This read's contract is a
             # bounded walk of the live indexes, so pin the planner to it:
@@ -326,7 +329,7 @@ async def _queue_summary(
 
 
 async def _list_workers(
-    pool: CheckoutPool,
+    pool: "asyncpg.Pool",
     sql: SqlTemplates,
     *,
     liveness_seconds: int,
@@ -341,15 +344,18 @@ async def _list_workers(
     instant classifies liveness for both halves and a worker sitting exactly
     on the window boundary cannot be alive in one and stale in the other. The
     page is capped at ``limit + 1`` so the caller learns truncation without
-    materialising an unbounded worker list, and the server-side
-    ``statement_timeout`` bounds each statement. No statement reads a terminal
-    ``jobs`` row or a ``job_attempts`` row.
+    materialising an unbounded worker list. The server-side
+    ``statement_timeout`` bounds each statement, and the same budget bounds
+    pool acquisition. No statement reads a terminal ``jobs`` row or a
+    ``job_attempts`` row.
     """
     validate_list_workers_bounds(liveness_seconds=liveness_seconds, limit=limit, timeout=timeout)
     page_fetch_limit = min(limit + 1, _POSTGRES_MAX_LIMIT)
     statement_timeout_ms = _statement_timeout_ms(timeout)
     sql_liveness_seconds = Decimal(liveness_seconds)
-    async with _bounded_checkout(pool, "list_workers") as conn:  # noqa: SIM117  # Why: the transaction context needs the connection this checkout binds; the two cannot be flattened.
+    async with _bounded_checkout(  # noqa: SIM117  # Why: the transaction context needs the connection this checkout binds; the two cannot be flattened.
+        pool, "list_workers", acquire_timeout=timeout
+    ) as conn:
         async with conn.transaction(isolation="repeatable_read", readonly=True):
             # set_config binds; SET LOCAL cannot. The page's contract is a
             # bounded walk of the worker and live-running indexes, so pin the

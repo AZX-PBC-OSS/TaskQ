@@ -77,14 +77,15 @@ crash-vs-shutdown accounting.
 16. [`cancel()`](#cancel)
 17. [`cancel_where()`](#cancel_where)
 18. [`list()`](#list)
-19. [Dead letters](#dead-letters)
-20. [`backpressure()`](#backpressure)
-21. [`SubJobEnqueuer`](#subjobenqueuer)
-22. [Error handling](#error-handling)
-23. [Full enqueue-and-wait example](#full-enqueue-and-wait-example)
-24. [Idempotency example](#idempotency-example)
-25. [Batch enqueue example](#batch-enqueue-example)
-26. [Tags](#tags)
+19. [Operational reads](#operational-reads)
+20. [Dead letters](#dead-letters)
+21. [`backpressure()`](#backpressure)
+22. [`SubJobEnqueuer`](#subjobenqueuer)
+23. [Error handling](#error-handling)
+24. [Full enqueue-and-wait example](#full-enqueue-and-wait-example)
+25. [Idempotency example](#idempotency-example)
+26. [Batch enqueue example](#batch-enqueue-example)
+27. [Tags](#tags)
 
 ---
 
@@ -1698,6 +1699,151 @@ if page.next_cursor:
 
 ---
 
+## Operational reads
+
+Three reads answer "what is happening right now" for an operator dashboard or a
+health check: the live queue backlog, the registered worker fleet, and the open
+dead-letter queue. Each is one bounded, consistent snapshot — use them instead
+of paging `list()` / `list_dead_letters()` and aggregating in the caller, which
+costs unbounded work and mixes instants.
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+async def queue_summary(self, *, limit: int = 200, timeout: float = 5.0) -> QueueSummary: ...
+
+
+async def list_workers(
+    self, *, liveness_seconds: int = 30, limit: int = 200, timeout: float = 5.0
+) -> WorkerFleetSummary: ...
+
+
+async def dead_letter_summary(
+    self, *, sample_cap: int = 1000, timeout: float = 5.0
+) -> DeadLetterSummary: ...
+```
+
+All three are available on `JobsClient` and forwarded unchanged by an open
+`TaskQ` facade; the DTOs (`QueueSummary`, `QueueDepthSummary`, `WorkerInfo`,
+`WorkerFleetSummary`, `DeadLetterSummary`) are importable from `taskq`.
+
+**Boundedness.** Every count and predicate is served by the live-status partial
+indexes, so cost follows the live backlog and the registered fleet, never the
+terminal job or attempt history: a year of archived jobs costs no more than an
+empty one. `limit` (and `sample_cap`) is the row budget each read fetches,
+plus one look-ahead row so `truncated` can tell "exactly at the cap" from "more
+than the cap" without materialising the rest.
+
+**One consistent instant.** `queue_summary` and `list_workers` execute inside a
+single `REPEATABLE READ READ ONLY` transaction, so the fleet-wide totals, the
+returned page and the liveness classification all describe one server-clock
+instant. `dead_letter_summary` answers depth and age in one statement, for the
+same reason.
+
+**Failure and absence.** A non-positive `limit`, `liveness_seconds` or
+`sample_cap`, or a non-finite/non-positive `timeout`, raises `ValueError` before
+a connection is acquired. `timeout` bounds both pool acquisition and each
+server-side statement, so a saturated pool or a read blocked behind a lock fails
+rather than hanging the dashboard. An age
+field is `None` when there is nothing aged to report — never a fabricated `0.0`
+that would read as "one just arrived".
+
+### `queue_summary()`
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+from taskq import QueueDepthSummary, QueueSummary
+```
+
+| `QueueSummary` field | Type | Description |
+|---|---|---|
+| `captured_at` | `datetime` | The server-clock instant every value below describes. |
+| `pending_jobs` | `int` | Fleet-wide count of `pending` jobs. |
+| `scheduled_jobs` | `int` | Fleet-wide count of `scheduled` jobs, due or not. |
+| `running_jobs` | `int` | Fleet-wide count of `running` jobs. |
+| `oldest_due_age_seconds` | `float \| None` | Age of the oldest scheduled job that is already due — the promotion sweep's lag. `None` when nothing is due. |
+| `expired_lease_jobs` | `int` | `running` jobs whose claim lease has already elapsed. |
+| `queues` | `tuple[QueueDepthSummary, ...]` | At most `limit` per-queue rows, paused queues first and then by name. |
+| `truncated` | `bool` | More queues exist than `queues` returned. |
+
+Each `QueueDepthSummary` carries the `queue` name, its live `pending`,
+`scheduled` and `running` counts, and the queue's stored configuration: `paused`
+and `max_concurrent` (`None` when the queue is uncapped or has no `queues` row).
+Terminal statuses never contribute to any count or row, and the fleet totals
+above cover the whole deployment even when `truncated` is true.
+
+### `list_workers()`
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+from taskq import WorkerFleetSummary, WorkerInfo
+```
+
+| `WorkerFleetSummary` field | Type | Description |
+|---|---|---|
+| `captured_at` | `datetime` | The server-clock instant the liveness ages are measured against. |
+| `workers` | `tuple[WorkerInfo, ...]` | At most `limit` workers, freshest `last_seen_at` first. |
+| `active_count` / `stale_count` | `int` | The whole fleet split by `liveness_seconds`, not just the returned page. |
+| `has_live_leader` | `bool` | A leader holds the maintenance lease *and* is inside it (its recorded expiry when it leases, otherwise its last ping within `liveness_seconds`). |
+| `liveness_window_seconds` | `int` | The window that classified the fleet, echoed back. |
+| `truncated` | `bool` | More workers are registered than `workers` returned. |
+
+Each `WorkerInfo` carries `worker_id`, `hostname`, `pid`, the worker's configured
+`queues`, `started_at`, `last_seen_at`, `last_seen_age_seconds`, `is_alive`,
+`is_leader` (row membership — see `has_live_leader` for whether that leadership
+is live), `running_jobs` (the live `running` jobs it holds now, not its attempt
+history), and the operator-assigned `worker_label` (`None` when unset).
+
+`InMemoryBackend` has no worker registry, and a fabricated empty fleet would
+read as "no workers registered" for a healthy deployment, so `list_workers()`
+against it raises
+`NotImplementedError("list_workers requires a Postgres-backed worker registry")`.
+
+### `dead_letter_summary()`
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+from taskq import DeadLetterSummary
+```
+
+| `DeadLetterSummary` field | Type | Description |
+|---|---|---|
+| `installed` | `bool` | `False` only for a positively identified pre-`01.00.48` schema; see below. |
+| `open_count` | `int` | Open episodes, exact up to `sample_cap`; past it, the sampled floor with `truncated` true. |
+| `truncated` | `bool` | More episodes are open than `sample_cap`. |
+| `sample_cap` | `int` | The row budget this read stopped at. The default is `DEAD_LETTER_DEPTH_SAMPLE_CAP` (`taskq.constants`, 1000) — the same cap the maintenance leader's depth gauge samples at. |
+| `oldest_open_age_seconds` | `float \| None` | Age of the oldest open episode, exact even when the depth is truncated. `None` when nothing is open. |
+
+Only open episodes count: redriven, discarded and source-reopened episodes are
+history. The depth saturates rather than walking an episode storm, so read
+`truncated` as "at least this many" — paging `list_dead_letters()` remains the
+way to enumerate them.
+
+**Pre-`01.00.48` degradation.** `installed=False` is returned only for a schema
+that is positively a pre-`01.00.48` installation: its migration ledger records
+TaskQ's initial migration and not the one that creates `dead_letter_entries`.
+Every other reason the table cannot be read is an error — an unmigrated or
+unrelated schema raises `SchemaNotMigratedError`, and a post-`01.00.48` schema
+whose table has gone missing surfaces the underlying error — so a broken schema
+never masquerades as a healthy empty queue.
+
+`InMemoryBackend` implements the same semantics as the Postgres backend (open
+episodes only, the same saturation at `sample_cap`, the same age against its
+injected clock), so both backends answer identically for the same state.
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+queues = await client.queue_summary()
+print(queues.pending_jobs, queues.oldest_due_age_seconds)
+for depth in queues.queues:
+    if depth.paused or depth.pending > 100:
+        print(depth.queue, depth.pending, depth.paused)
+
+fleet = await client.list_workers(liveness_seconds=30)
+if not fleet.has_live_leader:
+    print(f"no live leader: {fleet.stale_count} stale of {len(fleet.workers)} shown")
+
+dead = await client.dead_letter_summary()
+if dead.installed and dead.open_count:
+    print(f"{dead.open_count} open, oldest {dead.oldest_open_age_seconds:.0f}s")
+```
+
+---
+
 ## Dead letters
 
 Every transition of a job into terminal `failed` or `crashed` opens a dead-letter episode (a
@@ -1706,8 +1852,9 @@ workflow run's `__flow__` root is excluded; its failure is the run's own). The e
 structural `dlq_reason` — so the payload stays in exactly one place, the job row. Work the queue
 through `JobsClient`'s dead-letter methods, the [`taskq dlq`](cli.md#taskq-dlq) commands, or the
 Admin UI's [`/dead-letters`](admin-ui.md#dead-letter-routes) pages; all three delegate to the same
-`Backend` verbs. An open `TaskQ` facade mirrors the five methods (`tq.list_dead_letters(...)`,
-`tq.redrive_dead_letter(...)`, and so on) and forwards them to its `JobsClient`, with the same
+`Backend` verbs. An open `TaskQ` facade mirrors the six methods — the five below
+plus [`dead_letter_summary()`](#dead_letter_summary), the cheap triage read — and
+forwards them to its `JobsClient`, with the same
 signatures and outcomes shown here.
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence

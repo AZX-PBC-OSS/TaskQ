@@ -3919,49 +3919,56 @@ tables in [configuration.md](configuration.md#validation-constraints) and
 
 ---
 
-## Azure UAMI Postgres: the effective `user=` is derived from the token
+## Azure UAMI Postgres: a token-derived `user=` yields to the DSN's role
 
-> **Unreleased.** Awareness note for existing deployments upgrading past
-> this point — no migration and no setting change is required, but a
-> deployment whose PostgreSQL role name differs from its UAMI ARM identity
-> resource name must know which username actually authenticates.
+> **Unreleased.** A behaviour change for existing Entra ID deployments — no
+> migration and no setting change is required. A deployment whose DSN names
+> one PostgreSQL role while the identity's ARM resource name is another now
+> authenticates as the **DSN's** role instead of the derived one.
 
-`EntraIdPgProvider` (and the PG half of `EntraIdProvider`) derives the
-PostgreSQL `user=` from the acquired token by default: the JWT's
-`xms_mirid` claim names the managed identity's ARM resource (for a
-user-assigned managed identity, the resource **name you gave it in
-Azure**), and that name — not the DSN's username component — is what
-every pool connection authenticates as. The DSN username is ignored on
-this path, and the derived user must exist as a PostgreSQL role with the
-grants the worker needs (`GRANT`-shaped deployments on Azure Database
-for PostgreSQL typically provision exactly that role when the identity
-is configured on the server).
+`EntraIdPgProvider` (and the PG half of `EntraIdProvider`) still derives a
+PostgreSQL `user=` from the acquired token by default: the JWT's `xms_mirid`
+claim names the managed identity's ARM resource (for a user-assigned managed
+identity, the resource **name you gave it in Azure**). What changed is which
+slot that name may fill. A derived name is a **fallback**: it fills a DSN that
+names no user, and yields to a DSN that names one — in either place asyncpg
+reads it, the userinfo (`postgresql://role@host/db`) or a `?user=` query
+parameter. An explicit `username=` / `pg_username=` still replaces the DSN's
+role, and a Vault dynamic pair still overrides it, so those deployments see no
+change at all.
 
-**Who is affected.** A deployment whose PostgreSQL role differs from the
-UAMI's ARM identity resource name — for example a DSN that still names
-an administrative or migration role (`taskq_admin@server`), while the
-identity's resource name is `taskq-worker` — will see the worker
-authenticate as `taskq-worker` after the upgrade, and connect-time
-failures if that role does not exist server-side.
+**Who is affected.** A deployment whose DSN names a role and whose identity's
+resource name differs — for example
+`postgresql://taskq_admin@server/...` with an identity named `taskq-worker`.
+Before this change the worker authenticated as `taskq-worker` (the derived
+name ignored the DSN); now it authenticates as `taskq_admin`. Either role can
+be correct; the DSN is simply the one that now wins.
 
-**The remedies**, in the shape the providers already accept:
+**What to check**, in the shape the providers already accept:
 
 ```python no-exec — not executed: fragment, `credential` is the deployment's own asyncpg-relevant Entra credential
 from taskq.aad import EntraIdPgProvider
 
-# 1. Pin the role explicitly (recommended: the name is then a deployment
-#    fact, not a JWT-shape assumption):
-provider = EntraIdPgProvider(credential, username="taskq-worker")
+# 1. Keep the DSN's role (recommended, and now the default): make sure that
+#    role carries the worker's grants. Nothing else to do.
 
-# 2. Or stop deriving and fall back to the DSN's username component:
-provider = EntraIdPgProvider(credential, derive_username=False)
+# 2. Or authenticate as the managed identity's ARM resource name: name no
+#    user in the DSN, so the derived name fills the empty slot.
+#    dsn = "postgresql://taskq-pg.postgres.database.azure.com/taskq"
+
+# 3. Or pin the principal explicitly (a deployment fact, not a JWT-shape
+#    assumption) — an explicit username replaces the DSN's role:
+provider = EntraIdPgProvider(credential, username="taskq-worker")
 ```
 
 The combined `EntraIdProvider` spells the same knobs `pg_username=` /
 `derive_pg_username=` (its Redis half derives the ACL username from the
 JWT `oid` claim unless `redis_username=` pins it; see
-[managed-identities.md](managed-identities.md) for the full token-to-
-username derivation table).
+[managed-identities.md](managed-identities.md#postgres-role-precedence) for
+the full role-precedence table and the token-to-username derivation). When a
+derived name yields, the factory logs `pg-credential-dsn-username-preserved` at
+INFO with the pool role and the fallback principal — never the token or the
+DSN — so the effective role is visible in the worker's startup logs.
 
 ---
 
@@ -4132,6 +4139,31 @@ nothing was lost, the move is documented here).
   columns for status tracking, failure counters, finalizer linkage, and
   batch-level metadata.
 
+### Operational reads
+
+- **`queue_summary()`, `list_workers()`, `dead_letter_summary()`**: three
+  narrow, composable reads for an operator dashboard or health check, each one
+  bounded and internally consistent snapshot. Their frozen DTOs
+  (`QueueSummary`, `QueueDepthSummary`, `WorkerInfo`, `WorkerFleetSummary`,
+  `DeadLetterSummary`) are exported from `taskq`. `queue_summary()` reports the
+  fleet's pending/scheduled/running totals, the promotion sweep's lag
+  (`oldest_due_age_seconds`), expired claim leases, and at most `limit`
+  paused-first per-queue rows. `list_workers()` reports each registered
+  worker's liveness age, leader membership and currently-running count, plus
+  whole-fleet live/stale counts and whether a live leader holds the lease.
+  `dead_letter_summary()` reports the open dead-letter depth (saturating at
+  `sample_cap`, default `DEAD_LETTER_DEPTH_SAMPLE_CAP` = 1000) and the oldest
+  open episode's age without paging a single row. Cost is bounded by the live
+  backlog, the registered fleet and the open episodes — never by terminal job
+  or attempt history. No migration is required: `BACKEND_PROTOCOL_VERSION`
+  stays `3`, and a third-party backend written against v2 fails loudly with
+  `AttributeError` on the first call rather than answering a fabricated empty
+  snapshot. `list_workers()` has no in-memory implementation (the test backend
+  has no worker registry) and raises `NotImplementedError`;
+  `dead_letter_summary()` answers `installed=False` on a pre-`01.00.48` schema
+  and raises on a broken one. See
+  [jobs-clients.md](jobs-clients.md#operational-reads).
+
 ### Sub-job enqueueing
 
 - **`SubJobEnqueuer.enqueue()` now accepts `tags`, `inherit_tags`,
@@ -4215,6 +4247,27 @@ nothing was lost, the move is documented here).
   dedicated connections (DSN- or factory-built) get TCP keepalive.
 - `taskq.worker` re-exports `WorkerConnections` and `reload_credentials`
   (lazy, alongside the existing `WorkerDeps` / `open_worker_deps`).
+
+### Typed Redis protocol and promoted health surfaces
+
+- **`TaskQSettings.redis_protocol` narrows statically to `Literal[2, 3] |
+  None`**: consumers pass `settings.redis_protocol` straight into
+  `make_redis_client_factory(..., protocol=...)` and
+  `TaskQ(..., redis_protocol=...)` without re-validating or casting. Runtime
+  behaviour is unchanged — the allowed set has always been `{2, 3, None}`, and
+  an out-of-set value is still rejected at settings load — so no configuration
+  change is required.
+- **`taskq.worker.health.check_live` is public**: a bounded event-loop
+  liveness probe used by the health endpoint and the `taskq health` CLI.
+  `async def check_live(*, timeout: float = 1.0) -> tuple[bool, str]` returns
+  `(True, "ok")` when a loop-scheduled callback fires inside *timeout*, and
+  `(False, <reason naming the timeout>)` otherwise; a non-finite, non-positive
+  or `bool` timeout raises `ValueError`. The timer handle is cancelled on every
+  exit path, so a probe leaves no stale callback behind.
+- **`taskq.worker.run_worker_to_exit` is re-exported**: importable beside
+  `worker_main` / `worker_main_async` without pulling `asyncpg` into the import
+  path (the same lazy re-export discipline the rest of `taskq.worker`
+  follows).
 
 ### Actor and retry hooks
 

@@ -1,11 +1,13 @@
-"""Shared doubles for the bounded operational reads' validation tests.
+"""Shared doubles and helpers for the bounded operational reads' tests.
 
 Every bounded operational read (``queue_summary``, ``list_workers``,
 ``dead_letter_summary``) owes the same boundary contract: an invalid bound is
 refused with :class:`ValueError` before a connection is acquired, identically
 on both backends. These doubles keep that contract's tests from re-growing a
 pool stub and a deps namespace per read, so a change to what
-``PostgresBackend`` needs at construction lands in one place.
+``PostgresBackend`` needs at construction lands in one place. The plan, seed,
+and projection helpers below are likewise shared rather than copied between
+their owning behavioural modules.
 """
 
 from __future__ import annotations
@@ -13,15 +15,27 @@ from __future__ import annotations
 import math
 from datetime import timedelta
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
 
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
+from taskq.constants import require_schema
+
+if TYPE_CHECKING:
+    import asyncpg
+
+    from taskq.backend._protocol import QueueSummary, WorkerFleetSummary
 
 __all__ = [
     "INVALID_TIMEOUT_BOUNDS",
     "INVALID_TIMEOUT_BOUND_IDS",
+    "AcquireTimeoutPool",
     "RefusingPool",
+    "plan_index_usage",
     "postgres_backend",
+    "queue_summary_projection",
+    "seed_terminal_jobs",
+    "worker_fleet_projection",
 ]
 
 #: The statement-deadline rules every bounded read shares: a non-finite, zero,
@@ -41,6 +55,17 @@ INVALID_TIMEOUT_BOUND_IDS = [
     "timeout_nan",
     "timeout_bool",
 ]
+
+
+class AcquireTimeoutPool:
+    """Pool double that records its acquisition budget before refusing checkout."""
+
+    def __init__(self) -> None:
+        self.seen_timeout: float | None = None
+
+    async def acquire(self, *, timeout: float | None = None) -> None:  # noqa: ASYNC109  # Why: mirrors asyncpg's pool-acquisition boundary.
+        self.seen_timeout = timeout
+        raise TimeoutError
 
 
 class RefusingPool:
@@ -73,4 +98,70 @@ def postgres_backend(pool: object) -> PostgresBackend:
         clock=SystemClock(),
         cancellation_grace_period=timedelta(seconds=5),
         cleanup_grace_period=timedelta(seconds=5),
+    )
+
+
+def queue_summary_projection(summary: QueueSummary) -> tuple[object, ...]:
+    """Every queue-summary field except the two clock-derived ones."""
+    return (
+        summary.pending_jobs,
+        summary.scheduled_jobs,
+        summary.running_jobs,
+        summary.expired_lease_jobs,
+        summary.truncated,
+        tuple(
+            (row.queue, row.pending, row.scheduled, row.running, row.paused, row.max_concurrent)
+            for row in summary.queues
+        ),
+    )
+
+
+def worker_fleet_projection(summary: WorkerFleetSummary) -> tuple[tuple[object, ...], ...]:
+    """Every worker field except the read's own clock arithmetic."""
+    return tuple(
+        (
+            worker.worker_id,
+            worker.hostname,
+            worker.pid,
+            worker.queues,
+            worker.started_at,
+            worker.last_seen_at,
+            worker.is_alive,
+            worker.is_leader,
+            worker.running_jobs,
+            worker.worker_label,
+        )
+        for worker in summary.workers
+    )
+
+
+def plan_index_usage(plan: dict[str, Any]) -> list[tuple[str, str | None, str | None, str]]:
+    """(node type, relation, index name, index condition) per plan node."""
+    out: list[tuple[str, str | None, str | None, str]] = []
+    stack: list[dict[str, Any]] = [plan]
+    while stack:
+        node = stack.pop()
+        out.append(
+            (
+                str(node.get("Node Type")),
+                node.get("Relation Name"),
+                node.get("Index Name"),
+                str(node.get("Index Cond") or ""),
+            )
+        )
+        stack.extend(node.get("Plans") or [])
+    return out
+
+
+async def seed_terminal_jobs(conn: asyncpg.Connection, schema: str, count: int) -> None:
+    """Seed unattached terminal history in one statement (no round trips)."""
+    require_schema(schema)
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs ('  # noqa: S608  # Why: the fixture-owned schema identifier is validated above; every value is a $N bind.
+        "id, actor, queue, payload, status, max_attempts, retry_kind, scheduled_at, finished_at) "
+        "SELECT uuidv7(), 'terminal_actor', 'terminal_queue', '{}'::jsonb, "
+        f"'succeeded'::\"{schema}\".job_status, 3, 'transient', "
+        "clock_timestamp() - interval '2 days', clock_timestamp() - interval '1 day' "
+        "FROM generate_series(1, $1)",
+        count,
     )

@@ -236,7 +236,7 @@ async def _list_dead_letters(
 
 
 async def _dead_letter_summary(
-    pool: CheckoutPool,
+    pool: asyncpg.Pool,
     schema: str,
     *,
     sample_cap: int,
@@ -248,7 +248,8 @@ async def _dead_letter_summary(
     wraps a single sample statement: the capped depth stops one row past the
     caller's ``sample_cap`` (so truncation is distinguishable from an
     exactly-at-cap population) and the oldest-open age is a separate bounded
-    index read, so the age stays exact even when the depth is truncated.
+    index read, so the age stays exact even when the depth is truncated. The
+    same *timeout* budget bounds pool acquisition and the server-side statement.
 
     A missing ``dead_letter_entries`` table is classified against the
     migration ledger before it is tolerated: only a TaskQ schema that recorded
@@ -265,18 +266,23 @@ async def _dead_letter_summary(
     # One row past the cap makes "at cap" distinguishable from "over cap".
     fetch_limit = min(sample_cap + 1, _POSTGRES_MAX_LIMIT)
     statement_timeout_ms = _statement_timeout_ms(timeout)
-    async with _bounded_checkout(pool, "dead_letter_summary") as conn:  # noqa: SIM117  # Why: the transaction context needs the connection this checkout binds; the two cannot be flattened.
+    async with _bounded_checkout(  # noqa: SIM117  # Why: the transaction context needs the connection this checkout binds; the two cannot be flattened.
+        pool, "dead_letter_summary", acquire_timeout=timeout
+    ) as conn:
         async with conn.transaction(readonly=True):
             # set_config binds; SET LOCAL cannot. force_custom_plan replans
             # against the tables' CURRENT shape, so a generic plan formed while
             # the open population was small cannot outlive it. A practically
             # unbounded LIMIT otherwise prices a bitmap scan plus sort above
-            # the ordered index walk; disable that plan for this transaction.
-            # Both GUCs reset with the transaction.
+            # the ordered index walk; disable both alternatives for this
+            # transaction. The sort pin also keeps time-ordered UUIDv7 ids on
+            # the open-entered index rather than the narrower open-source one.
+            # All four GUCs reset with the transaction.
             await conn.execute(
                 "SELECT set_config('statement_timeout', $1, true), "
                 "set_config('plan_cache_mode', 'force_custom_plan', true), "
-                "set_config('enable_bitmapscan', 'off', true)",
+                "set_config('enable_bitmapscan', 'off', true), "
+                "set_config('enable_sort', 'off', true)",
                 f"{statement_timeout_ms}ms",
             )
             try:

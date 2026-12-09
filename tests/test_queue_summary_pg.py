@@ -32,8 +32,12 @@ from taskq.client import JobsClient, TaskQ
 from taskq.testing import FakeClock, InMemoryBackend, make_enqueue_args
 from taskq.testing.pg import RowVisitCounter, install_row_visit_counter
 
+from ._read_bounds import plan_index_usage as _plan_index_usage
+from ._read_bounds import queue_summary_projection as _projection
+from ._read_bounds import seed_terminal_jobs as _seed_terminal
+
 if TYPE_CHECKING:
-    from taskq.backend._protocol import EnqueueArgs, QueueSummary
+    from taskq.backend._protocol import EnqueueArgs
     from taskq.testing.fixtures import JobsApp, ModulePgSchema
 
 pytestmark = pytest.mark.integration
@@ -55,20 +59,6 @@ def _memory_backend(now: datetime) -> InMemoryBackend:
     backend = InMemoryBackend(clock=FakeClock(now))
     backend.register_actor_config(actor="test_actor")
     return backend
-
-
-def _projection(summary: QueueSummary) -> tuple[object, ...]:
-    return (
-        summary.pending_jobs,
-        summary.scheduled_jobs,
-        summary.running_jobs,
-        summary.expired_lease_jobs,
-        summary.truncated,
-        tuple(
-            (row.queue, row.pending, row.scheduled, row.running, row.paused, row.max_concurrent)
-            for row in summary.queues
-        ),
-    )
 
 
 async def _set_queue(
@@ -105,10 +95,10 @@ async def _seed_live(
         f'INSERT INTO "{schema}".jobs ('
         "id, actor, queue, payload, status, max_attempts, retry_kind, scheduled_at, "
         "locked_by_worker, lock_expires_at, started_at, attempt, claim_epoch) "
-        "SELECT gen_random_uuid(), 'test_actor', $1, '{}'::jsonb, "
+        "SELECT uuidv7(), 'test_actor', $1, '{}'::jsonb, "
         f"$2::\"{schema}\".job_status, 3, 'transient', "
         "clock_timestamp() + make_interval(secs => $3), "
-        "CASE WHEN $2 = 'running' THEN gen_random_uuid() END, "
+        "CASE WHEN $2 = 'running' THEN uuidv7() END, "
         "CASE WHEN $2 = 'running' THEN clock_timestamp() + make_interval(secs => $4) END, "
         "CASE WHEN $2 = 'running' THEN clock_timestamp() END, "
         "CASE WHEN $2 = 'running' THEN 1 ELSE 0 END, "
@@ -118,18 +108,6 @@ async def _seed_live(
         status,
         scheduled_seconds_from_now,
         lock_expires_seconds_from_now,
-        count,
-    )
-
-
-async def _seed_terminal(conn: asyncpg.Connection, schema: str, count: int) -> None:
-    await conn.execute(
-        f'INSERT INTO "{schema}".jobs ('
-        "id, actor, queue, payload, status, max_attempts, retry_kind, scheduled_at, finished_at) "
-        "SELECT gen_random_uuid(), 'terminal_actor', 'terminal_queue', '{}'::jsonb, "
-        f"'succeeded'::\"{schema}\".job_status, 3, 'transient', "
-        "clock_timestamp() - interval '2 days', clock_timestamp() - interval '1 day' "
-        "FROM generate_series(1, $1)",
         count,
     )
 
@@ -368,6 +346,24 @@ async def test_queue_summary_queue_order_is_codepoint_stable_under_icu_collation
     assert summary.truncated is True
 
 
+async def test_queue_summary_timeout_bounds_a_saturated_pool(
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The read's timeout expires when its one available connection is held."""
+    pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=1)
+    try:
+        async with pool.acquire():
+            with pytest.raises(TimeoutError):
+                await _queue_summary(
+                    pool,
+                    render(module_pg_schema.schema_name),
+                    limit=1,
+                    timeout=0.1,
+                )
+    finally:
+        await pool.close()
+
+
 async def test_queue_summary_statement_timeout_bounds_a_blocked_read(
     clean_jobs_app: JobsApp,
 ) -> None:
@@ -409,7 +405,7 @@ async def test_queue_summary_runs_inside_a_read_only_transaction(
         await install_row_visit_counter(conn, schema)
         await conn.execute(f'DROP POLICY taskq_count_row_visits ON "{schema}".jobs')
         await conn.execute(
-            f'CREATE POLICY queue_summary_read_only_probe ON "{schema}".jobs '
+            f'CREATE POLICY queue_summary_read_only_visibility ON "{schema}".jobs '
             "USING (current_setting('transaction_read_only') = 'on')"
         )
         await _seed_live(conn, schema, status="pending", count=2)
@@ -425,7 +421,7 @@ async def test_queue_summary_runs_inside_a_read_only_transaction(
         summary = await _queue_summary(counter, bundle, limit=10, timeout=5.0)  # type: ignore[arg-type]  # Why: duck-typed pool; the production read only acquires from it.
     finally:
         await conn.execute(
-            f'DROP POLICY IF EXISTS queue_summary_read_only_probe ON "{schema}".jobs'
+            f'DROP POLICY IF EXISTS queue_summary_read_only_visibility ON "{schema}".jobs'
         )
         await conn.close()
 
@@ -455,7 +451,7 @@ class _ConcurrentInsertPool:
         await self._insert_conn.execute(
             f'INSERT INTO "{self._schema}".jobs (id, actor, queue, payload, status, '
             "max_attempts, retry_kind, scheduled_at) "
-            "VALUES (gen_random_uuid(), 'test_actor', 'default', '{}'::jsonb, "
+            "VALUES (uuidv7(), 'test_actor', 'default', '{}'::jsonb, "
             "'pending', 3, 'transient', clock_timestamp() - interval '1 minute')"
         )
 
@@ -515,24 +511,6 @@ async def test_queue_summary_reads_one_snapshot_across_both_statements(
     assert pool.inserted is True
     assert summary.pending_jobs == 1
     assert summary.queues[0].pending == 1
-
-
-def _plan_index_usage(plan: dict[str, Any]) -> list[tuple[str, str | None, str | None, str]]:
-    """(node type, relation, index name, index condition) per node."""
-    out: list[tuple[str, str | None, str | None, str]] = []
-    stack: list[dict[str, Any]] = [plan]
-    while stack:
-        node = stack.pop()
-        out.append(
-            (
-                str(node.get("Node Type")),
-                node.get("Relation Name"),
-                node.get("Index Name"),
-                str(node.get("Index Cond") or ""),
-            )
-        )
-        stack.extend(node.get("Plans") or [])
-    return out
 
 
 async def test_queue_summary_plans_are_index_served_without_scanning_jobs(

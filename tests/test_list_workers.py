@@ -23,6 +23,7 @@ from taskq.testing import FakeBackend, FakeClock, InMemoryBackend
 from ._read_bounds import (
     INVALID_TIMEOUT_BOUND_IDS,
     INVALID_TIMEOUT_BOUNDS,
+    AcquireTimeoutPool,
     RefusingPool,
     postgres_backend,
 )
@@ -91,6 +92,17 @@ async def test_postgres_list_workers_rejects_invalid_bounds_before_pool_checkout
 
     with pytest.raises(ValueError):
         await backend.list_workers(**bounds)  # type: ignore[arg-type]  # Why: the invalid arguments are the point of the case.
+
+
+async def test_list_workers_timeout_bounds_pool_acquisition() -> None:
+    """A saturated pool must not park the fleet read before its statement starts."""
+    pool = AcquireTimeoutPool()
+    backend = postgres_backend(pool)
+
+    with pytest.raises(TimeoutError):
+        await backend.list_workers(timeout=0.25)
+
+    assert pool.seen_timeout == 0.25
 
 
 def test_worker_fleet_dtos_are_frozen_with_immutable_sequences() -> None:

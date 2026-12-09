@@ -31,6 +31,7 @@ from ._dlq_memory import make_backend as _make_backend
 from ._read_bounds import (
     INVALID_TIMEOUT_BOUND_IDS,
     INVALID_TIMEOUT_BOUNDS,
+    AcquireTimeoutPool,
     RefusingPool,
     postgres_backend,
 )
@@ -148,6 +149,17 @@ async def test_postgres_rejects_invalid_bounds_before_pool_checkout(
 
     with pytest.raises(ValueError):
         await backend.dead_letter_summary(**bounds)  # type: ignore[arg-type]  # Why: the invalid arguments are the point of the case.
+
+
+async def test_dead_letter_summary_timeout_bounds_pool_acquisition() -> None:
+    """A saturated pool must not park the DLQ read before its statement starts."""
+    pool = AcquireTimeoutPool()
+    backend = postgres_backend(pool)
+
+    with pytest.raises(TimeoutError):
+        await backend.dead_letter_summary(timeout=0.25)
+
+    assert pool.seen_timeout == 0.25
 
 
 def test_summary_is_a_frozen_slots_value_with_scalar_fields() -> None:

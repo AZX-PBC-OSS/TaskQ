@@ -253,6 +253,16 @@ class Backend(Protocol):
     async def count_pending_jobs(self, actors: list[str]) -> dict[str, int]: ...
     async def get_actor_max_pending(self) -> dict[str, int | None]: ...
 
+    # Operational reads: one consistent, index-bounded snapshot each; never a
+    # terminal `jobs` or `job_attempts` scan. See "Operational reads" below.
+    async def queue_summary(self, *, limit: int = 200, timeout: float = 5.0) -> QueueSummary: ...
+    async def list_workers(
+        self, *, liveness_seconds: int = 30, limit: int = 200, timeout: float = 5.0
+    ) -> WorkerFleetSummary: ...
+    async def dead_letter_summary(
+        self, *, sample_cap: int = DEAD_LETTER_DEPTH_SAMPLE_CAP, timeout: float = 5.0
+    ) -> DeadLetterSummary: ...
+
     # Count
     async def count_active_jobs(self, queues: list[str]) -> int: ...
 
@@ -447,6 +457,16 @@ obligations:
   re-phases on same-value updates silently misbehaves, so this contract change
   folds into the unreleased v3 contract.
 
+`queue_summary`, `list_workers` and `dead_letter_summary` were added as
+required members: the three bounded operational reads an operator dashboard
+needs (see [Operational reads](#operational-reads)). A pre-v3 implementation
+lacks each method, so a caller raises `AttributeError` — loud, not silent.
+That matters more than usual here, because the tempting failure mode is the
+silent one: a backend that answered with an empty snapshot would read as "no
+backlog", "no workers registered" and "nothing to triage" while all three
+populations were non-empty, so the dashboard would look healthy exactly when it
+is not.
+
 Third-party backends should declare the version they implement as
 `BACKEND_PROTOCOL_VERSION: ClassVar[int]` and assert it against the canonical
 constant at import time, the same pattern `PostgresBackend` and
@@ -501,6 +521,72 @@ and nothing is lost.
 `SubJobEnqueuer` buffers scalar `EnqueueArgs` and managed batch entries alike,
 flushing them in call order on actor success, discarding on failure, and draining
 them for the same replay on `Snooze` / `RetryAfter` to simulate rollback semantics.
+
+---
+
+## Operational reads
+
+Three narrow, composable reads answer "what is happening right now" without
+paging a single row: `queue_summary` (live backlog per status and per queue),
+`list_workers` (the registered fleet, its liveness and its leader), and
+`dead_letter_summary` (open dead-letter depth and the oldest open episode's
+age). They exist so an operator dashboard never has to compose them from
+`list_jobs`/`list_dead_letters` pages, which is both unbounded work and a set of
+reads taken at different instants.
+
+Their DTOs (`QueueSummary`, `QueueDepthSummary`, `WorkerFleetSummary`,
+`WorkerInfo`, `DeadLetterSummary`) are frozen slotted dataclasses defined beside
+the protocol (`backend/_protocol.py`) and beside the dead-letter vocabulary
+(`dlq.py`), re-exported identically from `taskq`, `taskq.types` and
+`taskq.backend`.
+
+Each read keeps the same shape:
+
+- **One snapshot.** `queue_summary` and `list_workers` run in a single
+  `REPEATABLE READ READ ONLY` transaction, so the totals, the per-row page and
+  the liveness classification all describe one server-clock instant.
+  `dead_letter_summary` answers depth and oldest-episode age in one statement.
+- **Bounded by live state, never by history.** No statement reads a terminal
+  `jobs` row, an archived row, or a `job_attempts` row. `queue_summary` walks the
+  per-status partial indexes (`jobs_dispatch_idx`, `jobs_scheduled_wake_idx`,
+  `jobs_running_lock_expires_idx`), `list_workers` walks
+  `workers_last_seen_idx`, `jobs_locked_by_worker_running_idx` and the one-row
+  `maintenance_leader` primary key, and `dead_letter_summary` walks
+  `dead_letter_entries_open_entered_idx`. Growing the terminal population by an
+  order of magnitude changes neither the rows these reads visit nor the work they
+  do, only the table size.
+- **A page cap that reports itself.** `limit` (and `sample_cap` for the
+  dead-letter depth) is the row budget; each read fetches at most one row past
+  it so `truncated` distinguishes "exactly at the cap" from "more than the cap"
+  without materialising the rest. Fleet-wide counts and the leader verdict
+  describe the whole fleet, not just the returned page.
+- **Validated before the pool is touched.** A non-positive `limit`,
+  `liveness_seconds` or `sample_cap`, or a non-finite/non-positive `timeout`,
+  raises `ValueError` from both backends identically (`validate_*_bounds` in
+  `_protocol.py`), so a bad dashboard request costs no connection checkout.
+  `timeout` bounds pool acquisition and is armed as a transaction-local
+  `statement_timeout` for each statement.
+- **Absence is a value, never a zero.** `oldest_due_age_seconds` and
+  `oldest_open_age_seconds` are `None` when nothing is due or open, so "nothing
+  is late" and "nothing is one second late" stay distinguishable.
+
+`InMemoryBackend` mirrors `queue_summary` and `dead_letter_summary` exactly —
+the same live-status set and due/expiry predicates against its injected clock,
+the same paused-first queue page and `limit`/`sample_cap` truncation, the same
+open-episode saturation and age arithmetic — so a test that reads a summary
+cannot pass against semantics the production backend does not have.
+`list_workers` is the deliberate exception: it has no worker registry, and
+fabricating an empty fleet would read as "no workers are registered" for a
+perfectly healthy fleet, so it validates the bounds and then raises
+`NotImplementedError` instead.
+
+`dead_letter_summary` degrades to `installed=False` only for a schema it can
+positively identify as a pre-`01.00.48` installation (its migration ledger
+records the initial migration and not the one that creates
+`dead_letter_entries`). An unmigrated or unrelated schema, and a
+post-`01.00.48` schema whose table has gone missing, re-raise the driver error so
+`JobsClient` keeps translating it to `SchemaNotMigratedError` with the cause
+attached: a broken schema must not masquerade as a healthy empty queue.
 
 ---
 

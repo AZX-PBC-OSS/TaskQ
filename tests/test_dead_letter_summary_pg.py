@@ -102,7 +102,7 @@ async def _seed_episodes(
         f'INSERT INTO "{schema}".dead_letter_entries '  # Why: fixture-owned schema identifier; every value is a $N bind.
         "(source_job_id, source_attempt, actor, queue, original_status, dlq_reason, "
         "state, entered_at, closed_at) "
-        "SELECT gen_random_uuid(), 1, 'test_actor', 'default', "
+        "SELECT uuidv7(), 1, 'test_actor', 'default', "
         f"'failed'::\"{schema}\".job_status, 'failed', $1, "
         "clock_timestamp() - make_interval(secs => $2), "
         "CASE WHEN $3 THEN clock_timestamp() ELSE NULL END "
