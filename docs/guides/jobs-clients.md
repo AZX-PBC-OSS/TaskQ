@@ -62,31 +62,32 @@ crash-vs-shutdown accounting.
 1. [Job lifecycle](#job-lifecycle)
 2. [`TaskQ()`](#taskq)
 3. [`JobsClient`](#jobsclient)
-4. [Redis configuration & the broker probe](#redis-configuration-the-broker-probe)
-5. [`enqueue()`](#enqueue)
-6. [`enqueue_batch()`](#enqueue_batch)
-7. [`enqueue_batch_fast()`](#enqueue_batch_fast)
-8. [Batch failure policies](#batch-failure-policies)
-9. [Batch finalizer](#batch-finalizer)
-10. [`enqueue_batch_streaming()`](#enqueue_batch_streaming)
-11. [`wait_for_batch()`](#wait_for_batch)
-12. [`list_batches()`](#list_batches)
-13. [`BatchSummary`](#batchsummary)
-14. [`JobHandle[R]`](#jobhandler)
-15. [`get()`](#get)
-16. [`get_row()`](#get_row)
-17. [`cancel()`](#cancel)
-18. [`cancel_where()`](#cancel_where)
-19. [`list()`](#list)
-20. [Operational reads](#operational-reads)
-21. [Dead letters](#dead-letters)
-22. [`backpressure()`](#backpressure)
-23. [`SubJobEnqueuer`](#subjobenqueuer)
-24. [Error handling](#error-handling)
-25. [Full enqueue-and-wait example](#full-enqueue-and-wait-example)
-26. [Idempotency example](#idempotency-example)
-27. [Batch enqueue example](#batch-enqueue-example)
-28. [Tags](#tags)
+4. [The `TaskQClient` injection type](#the-taskqclient-injection-type)
+5. [Redis configuration & the broker probe](#redis-configuration-the-broker-probe)
+6. [`enqueue()`](#enqueue)
+7. [`enqueue_batch()`](#enqueue_batch)
+8. [`enqueue_batch_fast()`](#enqueue_batch_fast)
+9. [Batch failure policies](#batch-failure-policies)
+10. [Batch finalizer](#batch-finalizer)
+11. [`enqueue_batch_streaming()`](#enqueue_batch_streaming)
+12. [`wait_for_batch()`](#wait_for_batch)
+13. [`list_batches()`](#list_batches)
+14. [`BatchSummary`](#batchsummary)
+15. [`JobHandle[R]`](#jobhandler)
+16. [`get()`](#get)
+17. [`get_row()`](#get_row)
+18. [`cancel()`](#cancel)
+19. [`cancel_where()`](#cancel_where)
+20. [`list()`](#list)
+21. [Operational reads](#operational-reads)
+22. [Dead letters](#dead-letters)
+23. [`backpressure()`](#backpressure)
+24. [`SubJobEnqueuer`](#subjobenqueuer)
+25. [Error handling](#error-handling)
+26. [Full enqueue-and-wait example](#full-enqueue-and-wait-example)
+27. [Idempotency example](#idempotency-example)
+28. [Batch enqueue example](#batch-enqueue-example)
+29. [Tags](#tags)
 
 ---
 
@@ -156,7 +157,7 @@ from taskq.settings import TaskQSettings
 
 settings = TaskQSettings.load()
 async with TaskQ(dsn=str(settings.resolved_pg_dsn_pooled)) as tq:
-    ...  # tq is a JobsClient-compatible client
+    ...  # tq is a TaskQClient-compatible client
 ```
 
 `JobsClient` is lightweight: it performs no I/O at construction. Create one instance per
@@ -254,6 +255,53 @@ Returns the injected backend. Exposed so `JobHandle` and tooling can read the ba
 accessing the private `_backend` attribute.
 
 ---
+
+## The `TaskQClient` injection type
+
+`TaskQClient` is the structural `typing.Protocol` for a service that enqueues,
+queries, cancels, schedules, or inspects jobs. Both `TaskQ` (production) and
+`JobsClient` (tests, bound to an `InMemoryBackend`) satisfy it, so application
+code can annotate `client: TaskQClient` and take either:
+
+```python
+from datetime import UTC, datetime
+
+from taskq import JobFilter, JobPage, TaskQClient
+from taskq.client import JobsClient
+from taskq.testing.clock import FakeClock
+from taskq.testing.in_memory import InMemoryBackend
+
+
+async def pending_jobs(client: TaskQClient) -> JobPage:
+    return await client.list(JobFilter(status="pending"))
+
+
+clock = FakeClock(start=datetime(2025, 1, 1, tzinfo=UTC))
+client: TaskQClient = JobsClient(InMemoryBackend(clock=clock))
+page = await pending_jobs(client)
+assert page.jobs == []
+```
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+from taskq import TaskQ
+
+
+async def production_client(tq: TaskQ) -> JobPage:
+    return await pending_jobs(tq)
+```
+
+`TaskQClient` deliberately excludes lifecycle and backend-specific escape
+hatches — `open()`, `close()`, `pg_pool`, `redis_client`, `backend`, `actors`,
+`stream()`, `watch_events()`, `watch_reclaims()`, `retry_job()`, `schema`, and
+`reload_credentials()`. They are lifecycle- or backend-specific rather than
+portable consumer operations, so a service that takes a `TaskQClient` must not
+depend on them; take the concrete client when it genuinely needs one of those
+surfaces.
+
+The protocol is not `@runtime_checkable`: `isinstance()` on a runtime-checkable
+protocol tests attribute presence but not signatures, so it would accept a
+wrong-shaped client. Use `TaskQClient` in annotations and let the type checker
+verify a candidate.
 
 ## Redis configuration & the broker probe
 

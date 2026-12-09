@@ -10,7 +10,7 @@ from __future__ import annotations
 import dataclasses
 import importlib
 import inspect
-from typing import Protocol, get_args
+from typing import Protocol, get_args, get_type_hints
 from uuid import UUID
 
 import pytest
@@ -55,6 +55,7 @@ _NEW_EXPORTS = [
     "ScheduleConvergenceResult",
     "SystemClock",
     "TERMINAL_STATUSES",
+    "TaskQClient",
     "TaskQSettings",
     "WorkerFleetSummary",
     "WorkerInfo",
@@ -425,6 +426,102 @@ def test_parent_tags_documents_its_contract() -> None:
     """``parent_tags`` carries a non-empty docstring: the API reference and
     IDE hover render it, so an undocumented export would ship a blank page."""
     assert taskq.parent_tags.__doc__
+
+
+# -- TaskQClient structural client type --
+
+#: The exact operations a ``TaskQClient`` promises: the common surface shared
+#: by ``TaskQ`` and ``JobsClient``. Pinned as data so an accidental addition
+#: (a lifecycle or Postgres-only method leaking into the injection type) or a
+#: removal fails here; the dual-checker probe verifies signature compatibility.
+_TASKQ_CLIENT_SURFACE = frozenset(
+    {
+        "backpressure",
+        "cancel",
+        "cancel_where",
+        "converge_schedule",
+        "create_schedule",
+        "dead_letter_summary",
+        "delete_schedule",
+        "disable_schedules_for_actors",
+        "discard_dead_letters",
+        "enqueue",
+        "enqueue_batch",
+        "enqueue_batch_fast",
+        "enqueue_batch_streaming",
+        "get",
+        "get_batch",
+        "get_dead_letter",
+        "get_row",
+        "list",
+        "list_batches",
+        "list_dead_letters",
+        "list_schedules",
+        "list_workers",
+        "ping_redis",
+        "queue_summary",
+        "recover_auto_disabled_schedules",
+        "redis_configured",
+        "redrive_dead_letter",
+        "redrive_dead_letters",
+        "update_schedule",
+    }
+)
+
+
+def test_taskq_client_is_identity_reexport_from_the_defining_module() -> None:
+    """``TaskQClient`` is ONE class across ``taskq``, ``taskq.client``, and
+    ``taskq.client._protocol``, listed in both public ``__all__``s.
+
+    Identity, not ``==``: application annotations and an injected client must
+    name the same structural type, so a second alias object would silently
+    split the contract.
+    """
+    from taskq.client import _protocol
+
+    assert taskq.TaskQClient is _protocol.TaskQClient
+    assert taskq.client.TaskQClient is _protocol.TaskQClient
+    assert "TaskQClient" in taskq.__all__
+    assert "TaskQClient" in taskq.client.__all__
+
+
+def test_taskq_client_declares_the_shared_client_surface() -> None:
+    """The protocol declares exactly the operations both real clients share."""
+    declared = {name for name in vars(taskq.TaskQClient) if not name.startswith("_")}
+    assert declared == _TASKQ_CLIENT_SURFACE
+    for name in _TASKQ_CLIENT_SURFACE:
+        assert hasattr(taskq.TaskQ, name), f"TaskQ does not implement {name!r}"
+        assert hasattr(taskq.JobsClient, name), f"JobsClient does not implement {name!r}"
+
+
+def test_taskq_client_is_a_protocol_but_not_runtime_checkable() -> None:
+    """``TaskQClient`` is a structural ``Protocol`` and deliberately NOT
+    ``@runtime_checkable``: ``isinstance`` only checks attribute presence, not
+    signatures, so it would certify a wrong-shaped client as injectable."""
+    assert issubclass(taskq.TaskQClient, Protocol)
+    with pytest.raises(TypeError):
+        isinstance(object(), taskq.TaskQClient)
+
+
+def test_taskq_client_signatures_resolve_without_shadowing_the_builtin_list() -> None:
+    """Runtime annotation evaluation succeeds for the protocol, including the
+    operations whose return type is ``list[...]`` even though the protocol also
+    declares a ``list`` operation (the Python 3.14 PEP 649 shadowing hazard)."""
+    enqueue = inspect.signature(taskq.TaskQClient.enqueue)
+    assert "connection" in enqueue.parameters
+
+    hints = get_type_hints(taskq.TaskQClient.list_batches)
+    assert hints["return"] == list[taskq.BatchSummary]
+
+
+def test_taskq_client_defaults_match_both_concrete_clients() -> None:
+    """Default values are part of the public signature but invisible to assignability."""
+    for name in _TASKQ_CLIENT_SURFACE - {"redis_configured"}:
+        protocol_method = getattr(taskq.TaskQClient, name)
+        for client_type in (taskq.TaskQ, taskq.JobsClient):
+            concrete_method = getattr(client_type, name)
+            assert protocol_method.__defaults__ == concrete_method.__defaults__, name
+            assert protocol_method.__kwdefaults__ == concrete_method.__kwdefaults__, name
 
 
 # -- taskq.testing.template surface --

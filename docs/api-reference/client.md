@@ -1,11 +1,19 @@
 # Client
 
-`TaskQ`, `JobsClient`, `JobHandle`, `CancelResult`, `ActorsClient`, and `parent_tags`.
+`TaskQ`, `JobsClient`, `TaskQClient`, `JobHandle`, `CancelResult`, `ActorsClient`,
+and `parent_tags`.
+
+`TaskQClient` is the structural `typing.Protocol` satisfied by both `TaskQ` and
+`JobsClient`; annotate injected clients with it so application services take a
+production facade and an in-memory test client alike. See the [Clients guide's
+injection section](../guides/jobs-clients.md#the-taskqclient-injection-type).
 
 `TaskQ.watch_events()` streams the fleet's job lifecycle events; its read
 model, exports and error contract are on the [Lifecycle Events API
 reference](events.md), and the [Lifecycle Events guide](../guides/lifecycle-events.md)
 walks the cursor modes, delivery guarantees and a webhook delivery recipe.
+
+::: taskq.client._protocol
 
 ::: taskq.client._taskq
 

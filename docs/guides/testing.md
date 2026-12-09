@@ -193,6 +193,37 @@ archived_row = await backend.get_archived(job_id)
 
 ---
 
+### Typing the injected client
+
+Annotate a service's client parameter as `TaskQClient` — the structural
+protocol satisfied by both `TaskQ` and `JobsClient` — so the same service takes
+the in-memory client in unit tests and the production facade unchanged:
+
+```python
+from datetime import UTC, datetime
+
+from taskq import JobFilter, JobPage, TaskQClient
+from taskq.client import JobsClient
+from taskq.testing.clock import FakeClock
+from taskq.testing.in_memory import InMemoryBackend
+
+
+async def pending_jobs(client: TaskQClient) -> JobPage:
+    return await client.list(JobFilter(status="pending"))
+
+
+clock = FakeClock(start=datetime(2025, 1, 1, tzinfo=UTC))
+client: TaskQClient = JobsClient(InMemoryBackend(clock=clock))
+page = await pending_jobs(client)
+assert page.jobs == []
+```
+
+`TaskQClient` covers the enqueue, batch, schedule, dead-letter, and operational
+read operations plus `redis_configured` / `ping_redis`. Lifecycle and
+Postgres-only surfaces (`open()`, `pg_pool`, `stream()`, ...) are excluded, so a
+service typed against it cannot reach for something an in-memory client cannot
+honour; see the [Clients guide](../guides/jobs-clients.md#the-taskqclient-injection-type).
+
 ## FakeClock
 
 `FakeClock` is a deterministic clock for tests. Its canonical home is

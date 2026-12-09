@@ -145,6 +145,12 @@ _CORPUS: tuple[str, ...] = (
     # a wrong payload/result specialization, and a wrong enqueue payload red
     # on both checkers.
     "actor_with_options_negative_types.py",
+    # ``TaskQClient`` is satisfied by both ``TaskQ`` and a test
+    # ``JobsClient(InMemoryBackend(FakeClock(...)))`` with every grouped
+    # return type intact; a shape missing an operation, a shape with an
+    # incompatible operation signature, and the excluded lifecycle/backend
+    # surfaces red on both checkers.
+    "taskq_client_protocol_types.py",
 )
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 

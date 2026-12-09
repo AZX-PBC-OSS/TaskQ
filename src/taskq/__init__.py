@@ -89,6 +89,7 @@ from taskq.client import (
     JobsClient,
     QueueBackpressure,
     TaskQ,
+    TaskQClient,
     parent_tags,
 )
 from taskq.client._actors import ActorsClient
@@ -330,6 +331,7 @@ __all__ = [
     "SubJobEnqueuer",
     "SystemClock",
     "TaskQ",
+    "TaskQClient",
     "TaskQError",
     "TaskQSettings",
     "UniqueForLockTimeoutError",
