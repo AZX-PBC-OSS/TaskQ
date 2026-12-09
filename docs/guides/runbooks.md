@@ -465,13 +465,13 @@ The leader-count operand is what makes this alertable at all. A healthy multi-wo
 
 ## TaskQProgressPublishFailures
 
-**What fired.** `rate(taskq_progress_publish_failures_total[5m]) > 0` for 5 minutes: Redis publish round trips for progress events are failing. The counter is bumped on every failed publish attempt, labeled by `channel` (`per_job` or `global`) and `error_type` (the exception class name). The `progress-publish-failure` WARNING beside it is window-gated to one line per channel per minute, because a sustained Redis death fails every publish of every job and a log line per attempt is a flood, not a signal; the counter is the per-attempt aggregate the alert reads.
+**What fired.** `rate(taskq_progress_publish_failures_total[5m]) > 0` for 5 minutes: Redis publish round trips for progress events are failing. The counter is bumped on every failed publish attempt, labeled by `channel` (`per_job`, `root`, or `global`) and `error_type` (the exception class name). The `progress-publish-failure` WARNING beside it is window-gated to one line per channel per minute, because a sustained Redis death fails every publish of every job and a log line per attempt is a flood, not a signal; the counter is the per-attempt aggregate the alert reads.
 
 **What it means.** Only the real-time fanout degrades: the admin UI's live progress views fall back to polling at `TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS`, so pages stay correct and merely stale between polls. The progress rows themselves persist on a separate Postgres path, counted by `taskq_progress_flush_failures_total` (a `stage="per_job"` versus `stage="pool"` distinction, a different incident); a job's settled progress is not lost by a publish failure.
 
 **How to confirm.**
 
-- Metric: `taskq_progress_publish_failures_total` by `channel, error_type`. `per_job` failures drop live updates for individual jobs' viewers; `global` failures drop the fleet-wide progress channel. `error_type` distinguishes the shapes: connection classes are network between the worker and Redis, `ResponseError` is Redis answering with an error (read-only replica, maxmemory), timeout classes are saturation.
+- Metric: `taskq_progress_publish_failures_total` by `channel, error_type`. `per_job` failures drop live updates for individual jobs' viewers; `root` failures drop the updates a root-tree subscriber receives for a fan-out tree's descendants; `global` failures drop the fleet-wide progress channel. `error_type` distinguishes the shapes: connection classes are network between the worker and Redis, `ResponseError` is Redis answering with an error (read-only replica, maxmemory), timeout classes are saturation.
 - The admin UI shows the degradation directly: a page whose SSE stream cannot deliver events still polls, so "the page updates, only late" is the published symptom of this alert, never of the flush counter.
 
 **How to remediate.**

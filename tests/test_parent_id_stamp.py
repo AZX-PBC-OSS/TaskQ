@@ -399,9 +399,7 @@ _LINEAGE_ROOT_ID = new_job_id()
             JobLineage(_LINEAGE_ROOT_ID, _LINEAGE_ROOT_ID),
             id="descendant",
         ),
-        pytest.param(
-            _LINEAGE_PARENT_ID, {}, JobLineage(None, None), id="legacy-child-no-marker"
-        ),
+        pytest.param(_LINEAGE_PARENT_ID, {}, JobLineage(None, None), id="legacy-child-no-marker"),
         pytest.param(
             _LINEAGE_PARENT_ID,
             {ROOT_JOB_ID_METADATA_KEY: "not-a-uuid"},
@@ -673,12 +671,8 @@ _LINEAGE_ARMS: list[tuple[str, _LineageArm]] = [
 ]
 
 
-@pytest.mark.parametrize(
-    ("name", "write"), _LINEAGE_ARMS, ids=[name for name, _ in _LINEAGE_ARMS]
-)
-async def test_a_caller_cannot_forge_the_root_lineage(
-    name: str, write: _LineageArm
-) -> None:
+@pytest.mark.parametrize(("name", "write"), _LINEAGE_ARMS, ids=[name for name, _ in _LINEAGE_ARMS])
+async def test_a_caller_cannot_forge_the_root_lineage(name: str, write: _LineageArm) -> None:
     """A caller-supplied ``root_job_id`` is stripped on every enqueue arm.
 
     The stamp is the tree's identity: a forged one would plant the caller's
@@ -706,9 +700,7 @@ async def test_a_caller_cannot_forge_the_root_lineage(
         assert row.metadata["note"] == "user-data"
 
 
-@pytest.mark.parametrize(
-    ("name", "write"), _LINEAGE_ARMS, ids=[name for name, _ in _LINEAGE_ARMS]
-)
+@pytest.mark.parametrize(("name", "write"), _LINEAGE_ARMS, ids=[name for name, _ in _LINEAGE_ARMS])
 async def test_the_ambient_root_is_stamped_on_every_enqueue_arm(
     name: str, write: _LineageArm
 ) -> None:

@@ -1,14 +1,18 @@
 """Redis fire-and-forget publish helpers for progress events.
 
 Failure emission contract: every failed publish round trip bumps the
-``progress.publish_failures`` counter (the per-attempt aggregate, the
-observable that outages are alerted on), but the ``progress-publish-failure``
-WARNING is window-gated to one per channel per window, a sustained Redis
-death fails every publish attempt of every job, and a warning line per
-attempt is a log flood, not a signal.
+``progress.publish_failures`` counter once per channel the round trip
+covered (the per-attempt aggregate, the observable that outages are
+alerted on), but the ``progress-publish-failure`` WARNING is window-gated
+to one per channel per window, a sustained Redis death fails every publish
+attempt of every job, and a warning line per attempt is a log flood, not a
+signal. The counter's ``channel`` label is drawn from a fixed vocabulary
+(:data:`_ChannelLabel`), never from a job or root id, so a fleet with any
+number of trees keeps one series per label.
 """
 
 import asyncio
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from time import monotonic
 from typing import TYPE_CHECKING, Final, Literal
@@ -16,7 +20,7 @@ from uuid import UUID
 
 import structlog
 
-from taskq.constants import progress_channel, progress_global_channel
+from taskq.constants import progress_channel, progress_global_channel, progress_root_channel
 from taskq.obs import get_logger, record_progress_publish_failure
 from taskq.progress._buffer import _ProgressBuffer
 from taskq.progress._events import ProgressEvent
@@ -24,17 +28,20 @@ from taskq.progress._events import ProgressEvent
 if TYPE_CHECKING:
     import redis.asyncio as redis_async
 
+    from taskq.backend._protocol import JobId
     from taskq.settings import WorkerSettings
 
 __all__ = [
-    "_publish_event",
-    "_publish_event_dual",
+    "_publish_event_channels",
     "_publish_progress_event",
     "_publish_progress_event_coalesced",
     "_publish_state_change_event",
 ]
 
 _log: structlog.stdlib.BoundLogger = get_logger(__name__)
+
+type _ChannelLabel = Literal["per_job", "root", "global"]
+"""The bounded set of channel labels the failure observables carry."""
 
 _PUBLISH_TIMEOUT_S: Final[float] = 1.0
 """Bounded worst-case wait for any progress publish round trip."""
@@ -47,14 +54,14 @@ aggregate."""
 
 _publish_failure_warned: dict[str, float] = {}
 """Monotonic stamp of the last emitted publish-failure WARNING, keyed by
-channel label (bounded: the two-value channel vocabulary)."""
+channel label (bounded: the three-value channel vocabulary)."""
 
 
 def _publish_failure_warning_due(channel_labels: tuple[str, ...]) -> bool:
     """One WARNING per channel per window; every failure still counts.
 
-    A dual publish's single failed round trip covers every channel it
-    buffered, so its caller passes all covered labels: the warning fires
+    A multi-channel publish's single failed round trip covers every channel
+    it buffered, so its caller passes all covered labels: the warning fires
     when any covered channel is outside the window and the stamp then
     covers all of them.
     """
@@ -80,94 +87,104 @@ def _failure_identity(job_id: UUID, actor: str, seq: int, status: str | None) ->
     return fields
 
 
-async def _publish_event(
+def _event_channels(
+    settings: "WorkerSettings", job_id: UUID, root_job_id: "JobId | None"
+) -> tuple[tuple[_ChannelLabel, str], ...]:
+    """Every channel this job's event belongs on, in publish order.
+
+    The per-job channel always applies. A descendant job (its row names a
+    root other than itself) adds the root-tree channel, so a subscriber
+    watching the root sees the whole tree without one subscription per
+    child. The schema-wide channel is opt-in by settings. A standalone job
+    and a root job therefore publish exactly what they did before the tree
+    channel existed, and a descendant adds one pipelined command.
+    """
+    channels: list[tuple[_ChannelLabel, str]] = [
+        ("per_job", progress_channel(settings.schema_name, job_id))
+    ]
+    if root_job_id is not None and root_job_id != job_id:
+        channels.append(("root", progress_root_channel(settings.schema_name, root_job_id)))
+    if settings.progress_publish_global:
+        channels.append(("global", progress_global_channel(settings.schema_name)))
+    return tuple(channels)
+
+
+def _report_publish_failure(
+    channels: Sequence[tuple[_ChannelLabel, str]],
+    exc: BaseException,
+    *,
+    job_id: UUID,
+    actor: str,
+    seq: int,
+    status: str | None,
+) -> None:
+    """Emit the failure observables for one failed publish round trip.
+
+    A single-channel publish reports the channel it addressed under
+    ``channel`` (the shape the runbook's log query and alert history read);
+    a pipelined one reports the list under ``channels``. Either way the
+    window gate stamps every covered label, so a sustained outage yields at
+    most one WARNING per channel per window, and the counter gains one
+    increment per covered channel - both channel-level delivery failures are
+    true statements about one failed round trip.
+    """
+    labels = tuple(label for label, _ in channels)
+    if _publish_failure_warning_due(labels):
+        warning: dict[str, object] = {
+            "kind": "progress_publish_failure",
+            "error_type": type(exc).__name__,
+            **_failure_identity(job_id, actor, seq, status),
+        }
+        if len(channels) == 1:
+            warning["channel"] = channels[0][1]
+        else:
+            warning["channels"] = [channel for _label, channel in channels]
+        _log.warning("progress-publish-failure", **warning)
+    for label in labels:
+        record_progress_publish_failure(
+            channel=label,
+            error_type=type(exc).__name__,
+        )
+
+
+async def _publish_event_channels(
     redis_client: "redis_async.Redis",  # type: ignore[type-arg]  # Why: redis-py stubs expose Redis as an unparameterised generic; type arg cannot be supplied without a stubs update.
-    channel: str,
+    channels: Sequence[tuple[_ChannelLabel, str]],
     event_json: str,
     *,
     job_id: UUID,
     actor: str,
     seq: int,
     status: str | None = None,
-    channel_label: Literal["per_job", "global"],
 ) -> None:
-    """Fire-and-forget publish to a single Redis channel. Never raises.
+    """Fire-and-forget publish of one event to *channels*. Never raises.
+
+    One channel goes out as a single ``publish``. Two or more are buffered
+    locally and leave with one ``execute`` on a
+    ``pipeline(transaction=False)``: as separate awaited ``publish`` calls,
+    every event paid one sequential round trip per channel, and one
+    worst-case timeout budget each. The pipeline is non-transactional on
+    purpose: the publishes have no ordering dependency and no atomicity
+    requirement, so MULTI/EXEC would add two extra commands and an EXEC
+    reply for nothing. Fan-out is O(1) in the job's event rate: the number
+    of commands is bounded by the channel vocabulary, never by the tree
+    size.
 
     ``job_id`` / ``actor`` / ``status`` identify the event on the failure
     WARNING only (see :func:`_failure_identity`).
     """
     try:
-        await asyncio.wait_for(
-            redis_client.publish(channel, event_json), timeout=_PUBLISH_TIMEOUT_S
-        )
-    except Exception as exc:
-        if _publish_failure_warning_due((channel_label,)):
-            _log.warning(
-                "progress-publish-failure",
-                kind="progress_publish_failure",
-                channel=channel,
-                error_type=type(exc).__name__,
-                **_failure_identity(job_id, actor, seq, status),
+        if len(channels) == 1:
+            await asyncio.wait_for(
+                redis_client.publish(channels[0][1], event_json), timeout=_PUBLISH_TIMEOUT_S
             )
-        record_progress_publish_failure(
-            channel=channel_label,
-            error_type=type(exc).__name__,
-        )
-
-
-async def _publish_event_dual(
-    redis_client: "redis_async.Redis",  # type: ignore[type-arg]  # Why: redis-py stubs expose Redis as an unparameterised generic; type arg cannot be supplied without a stubs update.
-    per_job_channel: str,
-    global_channel: str,
-    event_json: str,
-    *,
-    job_id: UUID,
-    actor: str,
-    seq: int,
-    status: str | None = None,
-) -> None:
-    """Fire-and-forget publish of one event to the per-job and global
-    channels in a single pipelined round trip. Never raises.
-
-    ``job_id`` / ``actor`` / ``status`` identify the event on the failure
-    WARNING only (see :func:`_failure_identity`).
-
-    Both PUBLISH commands are buffered locally and leave with one
-    ``execute``, as two awaited ``publish`` calls, every progress event
-    paid two sequential round trips and two worst-case timeout budgets.
-    The pipeline is non-transactional on purpose: the two publishes have
-    no ordering dependency and no atomicity requirement, so MULTI/EXEC
-    would add two extra commands and an EXEC reply for nothing.
-    """
-    try:
-        async with redis_client.pipeline(transaction=False) as pipe:
-            pipe.publish(per_job_channel, event_json)
-            pipe.publish(global_channel, event_json)
-            await asyncio.wait_for(pipe.execute(), timeout=_PUBLISH_TIMEOUT_S)
+        else:
+            async with redis_client.pipeline(transaction=False) as pipe:
+                for _label, channel in channels:
+                    pipe.publish(channel, event_json)
+                await asyncio.wait_for(pipe.execute(), timeout=_PUBLISH_TIMEOUT_S)
     except Exception as exc:
-        # One execute serves both channels, so the emission gate consults
-        # both channel labels: the warning fires once for the round trip
-        # and stamps both channels' windows.
-        if _publish_failure_warning_due(("per_job", "global")):
-            _log.warning(
-                "progress-publish-failure",
-                kind="progress_publish_failure",
-                channels=[per_job_channel, global_channel],
-                error_type=type(exc).__name__,
-                **_failure_identity(job_id, actor, seq, status),
-            )
-        # One execute serves both channels, so a failed round trip means
-        # both channel-level delivery failures are true, recorded once
-        # each, which also preserves the counter total of the sequential
-        # shape this replaces, where a hard Redis outage incremented both.
-        record_progress_publish_failure(
-            channel="per_job",
-            error_type=type(exc).__name__,
-        )
-        record_progress_publish_failure(
-            channel="global",
-            error_type=type(exc).__name__,
-        )
+        _report_publish_failure(channels, exc, job_id=job_id, actor=actor, seq=seq, status=status)
 
 
 async def _publish_progress_event(
@@ -176,17 +193,26 @@ async def _publish_progress_event(
     actor: str,
     job_id: UUID,
     *,
+    parent_id: "JobId | None",
+    root_job_id: "JobId | None",
     step: int | None,
     percent: float | None,
     detail: str | None,
     data: dict[str, object] | None,
     seq: int,
 ) -> None:
-    """Build a kind='progress' event and publish to the per-job channel."""
+    """Build a kind='progress' event and publish it to its channels.
+
+    ``parent_id`` / ``root_job_id`` are the publishing job's lineage, taken
+    from its running context; a standalone job's event omits both and its
+    channels are the per-job (and optional global) ones alone.
+    """
     try:
         event = ProgressEvent(
             kind="progress",
             job_id=job_id,
+            parent_id=parent_id,
+            root_job_id=root_job_id,
             actor=actor,
             ts=datetime.now(UTC),
             seq=seq,
@@ -212,27 +238,14 @@ async def _publish_progress_event(
         )
         return
 
-    per_job_channel = progress_channel(settings.schema_name, job_id)
-    if settings.progress_publish_global:
-        await _publish_event_dual(
-            redis_client,
-            per_job_channel,
-            progress_global_channel(settings.schema_name),
-            event_json,
-            job_id=job_id,
-            actor=actor,
-            seq=seq,
-        )
-    else:
-        await _publish_event(
-            redis_client,
-            per_job_channel,
-            event_json,
-            job_id=job_id,
-            actor=actor,
-            seq=seq,
-            channel_label="per_job",
-        )
+    await _publish_event_channels(
+        redis_client,
+        _event_channels(settings, job_id, root_job_id),
+        event_json,
+        job_id=job_id,
+        actor=actor,
+        seq=seq,
+    )
 
 
 async def _publish_progress_event_coalesced(
@@ -242,6 +255,8 @@ async def _publish_progress_event_coalesced(
     job_id: UUID,
     buffer: _ProgressBuffer,
     *,
+    parent_id: "JobId | None",
+    root_job_id: "JobId | None",
     step: int | None,
     percent: float | None,
     detail: str | None,
@@ -269,6 +284,9 @@ async def _publish_progress_event_coalesced(
     (worker shutdown does not drain the latch, it abandons the tasks) a
     latched event is lost with it: the terminal state-change publish and
     the durable Postgres flush still carry the final state.
+
+    The lineage fields describe the publishing job, not the individual
+    call, so the latched drain re-publishes them unchanged.
     """
     try:
         await _publish_progress_event(
@@ -276,6 +294,8 @@ async def _publish_progress_event_coalesced(
             settings,
             actor,
             job_id,
+            parent_id=parent_id,
+            root_job_id=root_job_id,
             step=step,
             percent=percent,
             detail=detail,
@@ -293,6 +313,8 @@ async def _publish_progress_event_coalesced(
                 settings,
                 actor,
                 job_id,
+                parent_id=parent_id,
+                root_job_id=root_job_id,
                 step=pending.step,
                 percent=pending.percent,
                 detail=pending.detail,
@@ -313,23 +335,28 @@ async def _publish_state_change_event(
     actor: str,
     progress_buffers: "dict[UUID, _ProgressBuffer] | None",
     *,
+    parent_id: "JobId | None",
+    root_job_id: "JobId | None",
     status: str,
     terminal: bool,
     _override_seq: int | None = None,
     _override_pending_state: dict[str, object] | None = None,
 ) -> None:
-    """Publish a kind='state_change' event to per-job (and optionally global) channels.
+    """Publish a kind='state_change' event to the job's channels.
 
     Parameters are explicit (no WorkerDeps struct) for consistency with the
     rest of the progress module. ``actor`` is passed from ``job.actor`` at
-    each call site. The ``_override_seq`` and ``_override_pending_state``
-    parameters carry the seq and state the caller's terminal/requeue write
-    already computed, so every terminal publish site passes them and the
-    wire event carries exactly the consumed seq the ``mark_*`` write SETs
-    durably; the cancel/interrupted sites need them for the same reason
-    the other terminal sites do (the buffer has already been popped or the
-    state captured before the publish runs). The running transition passes
-    neither and reads the buffer's head directly.
+    each call site, and ``parent_id`` / ``root_job_id`` from the job row's
+    lineage, so a descendant's transition reaches the root-tree channel and
+    a standalone job's adds no tree channel. The ``_override_seq`` and
+    ``_override_pending_state`` parameters carry the seq and state the
+    caller's terminal/requeue write already computed, so every terminal
+    publish site passes them and the wire event carries exactly the
+    consumed seq the ``mark_*`` write SETs durably; the cancel/interrupted
+    sites need them for the same reason the other terminal sites do (the
+    buffer has already been popped or the state captured before the publish
+    runs). The running transition passes neither and reads the buffer's head
+    directly.
 
     State-change events CONSUME the next seq value: the seq is a strict
     total order over the job's whole event stream, so the event carries
@@ -368,6 +395,8 @@ async def _publish_state_change_event(
         event = ProgressEvent(
             kind="state_change",
             job_id=job_id,
+            parent_id=parent_id,
+            root_job_id=root_job_id,
             actor=actor,
             ts=datetime.now(UTC),
             seq=seq,
@@ -392,27 +421,13 @@ async def _publish_state_change_event(
             error_type=type(exc).__name__,
         )
         return
-    schema = settings.schema_name
-    per_job_channel = progress_channel(schema, job_id)
-    if settings.progress_publish_global:
-        await _publish_event_dual(
-            redis_client,
-            per_job_channel,
-            progress_global_channel(schema),
-            event_json,
-            job_id=job_id,
-            actor=actor,
-            seq=seq,
-            status=status,
-        )
-    else:
-        await _publish_event(
-            redis_client,
-            per_job_channel,
-            event_json,
-            job_id=job_id,
-            actor=actor,
-            seq=seq,
-            status=status,
-            channel_label="per_job",
-        )
+
+    await _publish_event_channels(
+        redis_client,
+        _event_channels(settings, job_id, root_job_id),
+        event_json,
+        job_id=job_id,
+        actor=actor,
+        seq=seq,
+        status=status,
+    )

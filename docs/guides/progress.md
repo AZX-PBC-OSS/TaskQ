@@ -49,8 +49,12 @@ server-to-client via:
 2. The per-job in-memory buffer is updated synchronously (last-writer-wins per field) and `seq` is
    incremented.
 3. A `kind="progress"` event is scheduled as a background task to publish to the Redis channel
-   `{schema}:progress:{job_id}`. `ctx.progress()` returns as soon as the buffer is updated;
-   does not wait for the publish to complete or even start.
+   `{schema}:progress:{job_id}` (the schema tag is `schema_channel_tag(schema)`). `ctx.progress()`
+   returns as soon as the buffer is updated; does not wait for the publish to complete or even start.
+   A job that belongs to a fan-out tree also publishes to its tree's channel,
+   `{schema}:tree:{root_job_id}`, in the same round trip, and the event carries the job's
+   `parent_id` and `root_job_id`; a standalone job adds no tree publish and its event carries
+   neither field, so its wire format is unchanged.
 4. A flush loop writes the latest coalesced state to the `jobs.progress_state` JSONB
    column and `jobs.progress_seq` counter. It parks while no buffer holds unflushed
    progress and is woken by the first `ctx.progress()` write, so an idle worker neither
@@ -177,6 +181,8 @@ cannot wait forever on a database that is not coming back; the last failure is c
 |---|---|---|
 | `kind` | `"progress" \| "state_change"` | Event class: `"progress"` is an incremental progress update, `"state_change"` a status transition or terminal exit. |
 | `job_id` | `UUID` | Job this event belongs to. |
+| `parent_id` | `UUID \| None` | The job's immediate parent when it was enqueued as a sub-job; `None` for a standalone job and for a job enqueued before parent linkage existed. |
+| `root_job_id` | `UUID \| None` | Root ancestor of the fan-out tree this job belongs to; `None` for a standalone job, for a root job (it has no ancestor), and for a child whose root predates the lineage stamp. |
 | `actor` | `str` | Actor name. |
 | `ts` | `datetime` | Server-side timestamp. |
 | `seq` | `int` | Strictly-monotone sequence number: the total order over the job's whole event stream, state-change events included. |

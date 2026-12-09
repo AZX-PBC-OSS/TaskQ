@@ -40,7 +40,7 @@ from taskq.backend.clock import SystemClock
 from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.context import JobContext as ProductionJobContext
 from taskq.testing.in_memory import InMemoryBackend, PassthroughPayload
-from taskq.testing.job_context import JobContext as TestingJobContext
+from taskq.testing.job_context import JobContext as MirrorJobContext
 
 #: The mirror's documented additions beyond the production field shape.
 #: ``deps`` and ``abort_requested`` are the mirror's original extras;
@@ -63,7 +63,7 @@ def test_testing_job_context_carries_every_actor_facing_field() -> None:
     readable under the test harness, or the harness certifies actors that
     break in production (and vice versa)."""
     production = _public_field_names(ProductionJobContext)
-    mirror = _public_field_names(TestingJobContext)
+    mirror = _public_field_names(MirrorJobContext)
 
     missing = production - mirror
     assert not missing, (
@@ -78,13 +78,11 @@ def test_testing_job_context_carries_every_actor_facing_field() -> None:
 
 @pytest.mark.parametrize(
     "context_type",
-    [ProductionJobContext, TestingJobContext],
+    [ProductionJobContext, MirrorJobContext],
     ids=["production", "testing-mirror"],
 )
 def test_lineage_fields_preserve_legacy_positional_construction(
-    context_type: Callable[
-        ..., ProductionJobContext[BaseModel] | TestingJobContext[BaseModel]
-    ],
+    context_type: Callable[..., ProductionJobContext[BaseModel] | MirrorJobContext[BaseModel]],
 ) -> None:
     """Adding lineage cannot shift the existing span and cancellation arguments."""
     span = NonRecordingSpan(SpanContext(0, 0, is_remote=False))
@@ -144,7 +142,7 @@ def test_testing_job_context_extras_are_the_documented_ones() -> None:
     ``deps`` (fixture-injected collaborators) and ``abort_requested``
     (the public spelling of production's private ``_abort_requested``) -
     a new extra is a deliberate act, not drift."""
-    extras = _public_field_names(TestingJobContext) - _public_field_names(ProductionJobContext)
+    extras = _public_field_names(MirrorJobContext) - _public_field_names(ProductionJobContext)
     assert extras == _MIRROR_EXTRAS, (
         f"testing JobContext grew undocumented extra field(s) {sorted(extras - _MIRROR_EXTRAS)}; "
         "if deliberate, document the addition in the mirror's docstring and register it here"

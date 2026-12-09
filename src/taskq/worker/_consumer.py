@@ -417,6 +417,7 @@ async def _run_terminal_path(  # pyright: ignore[reportUnusedFunction]  # Why: c
     job_exc: BaseException | None = None,
     disowned_jobs: set[UUID] | None = None,
     job_log: structlog.stdlib.BoundLogger | None = None,
+    ctx: JobContext[BaseModel] | None = None,
 ) -> AttemptOutcome:
     """Pre-terminal flush, handler call, dirty reset, publish, and outcome.
 
@@ -429,6 +430,9 @@ async def _run_terminal_path(  # pyright: ignore[reportUnusedFunction]  # Why: c
     would misclassify the infra error as the actor's failure (*job_exc*).
     The job row stays ``running``; it is disowned into *disowned_jobs* so
     the heartbeat stops renewing it and lock-lease expiry reclaims it.
+
+    ``ctx`` supplies the lineage captured before actor code ran. Pre-dispatch
+    callers have no context and resolve it from their unstarted row instead.
     """
     # The terminal double-write seam: every exception-routed terminal write
     # funnels here. A forked child that resumed mid-body reaches the same
@@ -476,6 +480,10 @@ async def _run_terminal_path(  # pyright: ignore[reportUnusedFunction]  # Why: c
             job.id,
             job.actor,
             progress_buffers,
+            parent_id=ctx.parent_id if ctx is not None else job.parent_id,
+            root_job_id=(
+                ctx.root_job_id if ctx is not None else resolve_job_lineage(job).root_job_id
+            ),
             status=status,
             terminal=terminal,
             _override_seq=_pseq,
@@ -960,6 +968,8 @@ async def _settle_unstarted_cancel(
             job.id,
             job.actor,
             progress_buffers,
+            parent_id=job.parent_id,
+            root_job_id=resolve_job_lineage(job).root_job_id,
             status="cancelled",
             terminal=True,
             _override_seq=terminal_seq,
@@ -1137,6 +1147,8 @@ async def _release_unstarted_row(
                 job.id,
                 job.actor,
                 progress_buffers,
+                parent_id=job.parent_id,
+                root_job_id=resolve_job_lineage(job).root_job_id,
                 status=release_outcome,
                 terminal=release_outcome == "failed",
                 _override_seq=terminal_seq,
@@ -1619,6 +1631,8 @@ async def consume_one_job(
                     job.id,
                     job.actor,
                     _progress_buffers,
+                    parent_id=job.parent_id,
+                    root_job_id=lineage.root_job_id,
                     status="running",
                     terminal=False,
                 )
@@ -1930,6 +1944,8 @@ async def consume_one_job(
                             job.id,
                             job.actor,
                             None,
+                            parent_id=job.parent_id,
+                            root_job_id=lineage.root_job_id,
                             status=_interrupted_status,
                             terminal=interrupt_outcome == "failed:DeadlineExceeded",
                             _override_seq=_cancel_seq,
@@ -2011,6 +2027,8 @@ async def consume_one_job(
                         job.id,
                         job.actor,
                         None,
+                        parent_id=job.parent_id,
+                        root_job_id=lineage.root_job_id,
                         status="cancelled",
                         terminal=True,
                         _override_seq=_cancel_seq,
@@ -2798,6 +2816,8 @@ async def _consume_transactional(
                 job.id,
                 job.actor,
                 progress_buffers,
+                parent_id=ctx.parent_id,
+                root_job_id=ctx.root_job_id,
                 status="succeeded",
                 terminal=True,
                 _override_seq=_tx_pseq,
@@ -3018,6 +3038,8 @@ async def _consume_autonomous(
             job.id,
             job.actor,
             progress_buffers,
+            parent_id=ctx.parent_id,
+            root_job_id=ctx.root_job_id,
             status="succeeded",
             terminal=True,
             _override_seq=_pseq,

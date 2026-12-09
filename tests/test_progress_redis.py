@@ -7,8 +7,8 @@ disposable Dragonfly, never the shared pair. These pins assert PUB/SUB
 FANOUT TIMING and COALESCING (delivery windows, "at most 2 received",
 ordering across round trips), the exact surface a shared-broker
 co-tenancy stall band reds without any defect in the code under test -
-the historical weather class (subscriber wake, then the ping pins, then
-attack478's CLIENT PAUSE). A private broker ends the class by
+the historical weather class (subscriber wake, then the ping pins, then a
+broker-wide CLIENT PAUSE). A private broker ends the class by
 construction; see ``taskq.testing.fixtures.redis_url``'s tenancy contract.
 
 Test plan
@@ -45,7 +45,7 @@ from taskq.actor import actor
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.client._enqueuer import SubJobEnqueuer
-from taskq.constants import progress_channel
+from taskq.constants import ROOT_JOB_ID_METADATA_KEY, progress_channel, progress_root_channel
 from taskq.context import JobContext
 from taskq.retry import RetryPolicy
 from taskq.settings import WorkerSettings
@@ -106,7 +106,7 @@ async def _setup_worker(
             "TASKQ_LOCK_LEASE": "30.0",
             "TASKQ_WATCHDOG_LOOP_LAG_BUDGET": "1.2",
             "TASKQ_WATCHDOG_LOOP_LAG_WARN_BUDGET": "0.5",
-            "TASKQ_WATCHDOG_CHECK_INTERVAL": "0.25",  # the lag lattice: check < warn (the F6 storm refusal)
+            "TASKQ_WATCHDOG_CHECK_INTERVAL": "0.25",  # the lag lattice: check < warn (the loop-lag storm refusal)
             "TASKQ_CANCELLATION_GRACE_PERIOD": "0.5",
             "TASKQ_CLEANUP_GRACE_PERIOD": "0.5",
         }
@@ -160,6 +160,9 @@ async def _enqueue_and_dispatch(
     backend: PostgresBackend,
     actor_name: str,
     wid: UUID,
+    *,
+    metadata: dict[str, object] | None = None,
+    parent_id: UUID | None = None,
 ) -> Any:  # returns JobRow
     from taskq.backend._protocol import EnqueueArgs
 
@@ -195,6 +198,8 @@ async def _enqueue_and_dispatch(
             # row 'scheduled', which the dispatch_batch below cannot
             # claim.
             scheduled_at=None,
+            metadata=metadata or {},
+            parent_id=parent_id,
         )
     )
 
@@ -584,5 +589,100 @@ async def test_tc1_publish_failure_counter_labeled_per_job(
         assert "per_job" in channel_labels, (
             f"expected 'per_job' in channel labels, got {channel_labels}"
         )
+    finally:
+        await stack.aclose()
+
+
+# ── a descendant's events reach the root's tree channel ─────────────
+
+
+async def test_descendant_events_reach_the_root_tree_channel(
+    pg_dsn: str, private_redis_url: str, module_pg_schema: ModulePgSchema
+) -> None:
+    """A job enqueued as a descendant publishes on its own channel AND on
+    its root's tree channel, carrying the lineage its row holds.
+
+    The row is real (PostgreSQL jsonb metadata written by the enqueue path),
+    the publish is the real worker, and the subscriber is a second Redis
+    connection, so the whole producer-to-channel path runs with no doubles.
+
+    Oracle: the tree channel receives the running transition, the actor's
+    progress event and the terminal transition, each naming the job's parent
+    and root. Ordering is not assumed: a collector stops only once it has
+    seen both the progress and a terminal event, and the run is bounded.
+    """
+    import redis.asyncio as redis_async
+
+    stack, deps, backend = await _setup_worker(
+        pg_dsn, private_redis_url, schema=module_pg_schema.schema_name
+    )
+    try:
+        wid = new_uuid()
+        parent_id = new_job_id()
+        root_id = new_job_id()
+        job_row = await _enqueue_and_dispatch(
+            deps,
+            backend,
+            "_progress_redis_single",
+            wid,
+            metadata={ROOT_JOB_ID_METADATA_KEY: str(root_id)},
+            parent_id=parent_id,
+        )
+        job_id: UUID = job_row.id
+        tree_channel = progress_root_channel(deps.settings.schema_name, root_id)
+
+        # socket_timeout explicit: redis-py 8 defaults it to 5s and the default
+        # fires on a fresh connection's handshake read under a stretched runner;
+        # the scenario's real bounds are this test's own wait_for windows.
+        redis_client = redis_async.from_url(
+            private_redis_url, decode_responses=False, socket_timeout=None
+        )
+        tree_events: list[dict[str, object]] = []
+        try:
+            pubsub = redis_client.pubsub()
+            # ``subscribe()`` awaits the server's confirmation, and messages that
+            # land before the collector's first read stay in the connection's
+            # buffer, so no settling delay is needed before consuming.
+            await pubsub.subscribe(tree_channel)
+
+            async def _collect_until_progress_and_terminal() -> None:
+                async for msg in pubsub.listen():
+                    if msg.get("type") != "message":
+                        continue
+                    tree_events.append(json.loads(msg["data"]))
+                    saw_progress = any(e.get("kind") == "progress" for e in tree_events)
+                    saw_terminal = any(e.get("terminal") is True for e in tree_events)
+                    if saw_progress and saw_terminal:
+                        return
+
+            consume_task = asyncio.create_task(
+                _consume(deps, backend, job_row, _progress_single_actor.fn, wid)
+            )
+            collect_task = asyncio.create_task(_collect_until_progress_and_terminal())
+
+            await asyncio.wait_for(
+                asyncio.gather(consume_task, collect_task),
+                timeout=30.0,
+            )
+
+            await pubsub.unsubscribe(tree_channel)
+            await pubsub.aclose()
+        finally:
+            await redis_client.aclose()
+
+        kinds_statuses = {(e.get("kind"), e.get("status")) for e in tree_events}
+        assert ("state_change", "running") in kinds_statuses, (
+            f"the running transition never reached the tree channel: {kinds_statuses}"
+        )
+        assert ("progress", "running") in kinds_statuses, (
+            f"the actor's progress event never reached the tree channel: {kinds_statuses}"
+        )
+        assert ("state_change", "succeeded") in kinds_statuses, (
+            f"the terminal transition never reached the tree channel: {kinds_statuses}"
+        )
+        for event in tree_events:
+            assert event["job_id"] == str(job_id), event
+            assert event["parent_id"] == str(parent_id), event
+            assert event["root_job_id"] == str(root_id), event
     finally:
         await stack.aclose()

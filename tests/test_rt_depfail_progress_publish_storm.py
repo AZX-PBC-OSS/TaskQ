@@ -1,12 +1,11 @@
-"""adversarial-review pin: progress-publish failure emission and task lifetime under Redis death.
+"""Progress-publish failure emission and task lifetime under Redis death.
 
 The bounded-never-raise contract of the publish helpers is pinned elsewhere
-(tests/test_progress_publish.py). This file hunts the two unpinned sides of
-sustained Redis death: (1) the failure-emission VOLUME - one WARNING per
-publish attempt forever is the storm-of-logs class; (2) the fire-and-forget
-publish task's lifetime - every round trip is bounded by
-``_PUBLISH_TIMEOUT_S`` even against a black-holed Redis, so the pending
-task set drains instead of parking.
+(tests/test_progress_publish.py). This file covers the two sides of a
+sustained Redis death: the failure-emission VOLUME - one WARNING per publish
+attempt forever is a log storm - and the fire-and-forget publish task's
+lifetime, every round trip is bounded by ``_PUBLISH_TIMEOUT_S`` even against
+a black-holed Redis, so the pending task set drains instead of parking.
 """
 
 import asyncio
@@ -23,7 +22,7 @@ import taskq.progress._publish as publish_mod
 from taskq._ids import new_job_id, new_uuid
 from taskq.constants import progress_channel, progress_global_channel
 from taskq.progress._buffer import _ProgressBuffer
-from taskq.progress._publish import _publish_event, _publish_event_dual
+from taskq.progress._publish import _publish_event_channels
 from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.clock import FakeClock
@@ -53,6 +52,38 @@ class _DeadPipeline:
         return None
 
 
+class _HangingPipeline:
+    """Pipeline whose execute reply never arrives."""
+
+    def __init__(self) -> None:
+        self.execute_started = asyncio.Event()
+        self.closed = asyncio.Event()
+
+    def publish(self, channel: str, payload: str) -> None:
+        return None
+
+    async def execute(self) -> list[int]:
+        self.execute_started.set()
+        await asyncio.sleep(3600)
+        return []
+
+    async def __aenter__(self) -> "_HangingPipeline":
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        self.closed.set()
+
+
+class _HangingPipelineRedisClient:
+    def __init__(self) -> None:
+        self.pipe = _HangingPipeline()
+        self.pipeline_kwargs: dict[str, object] = {}
+
+    def pipeline(self, **kwargs: object) -> _HangingPipeline:
+        self.pipeline_kwargs = dict(kwargs)
+        return self.pipe
+
+
 class _DeadRedisClient:
     """Client double whose every publish round trip raises immediately -
     the sustained-outage shape with no timeout wait to slow the test."""
@@ -73,23 +104,39 @@ def _settings() -> WorkerSettings:
     )
 
 
-async def _tick_publishes(client: object) -> None:
-    """One sustained-outage window: every progress tick attempts a publish
-    and every round trip fails."""
-    channel = progress_channel("taskq_rt", _JOB_ID)
+async def _tick_single_channel_publishes(client: object) -> None:
+    """One sustained-outage window against the single-channel path: every
+    progress tick attempts a publish and every round trip fails."""
+    channels = [("per_job", progress_channel("taskq_rt", _JOB_ID))]
     for seq in range(_ATTEMPTS):
-        await _publish_event(
+        await _publish_event_channels(
             client,  # type: ignore[arg-type]  # Why: duck-typed double standing in for redis.asyncio.Redis at the publish seam
-            channel,
+            channels,
             '{"v": 1}',
             job_id=_JOB_ID,
             actor="rt_actor",
             seq=seq,
-            channel_label="per_job",
         )
 
 
-@pytest.mark.parametrize("path", ["direct", "dual"])
+async def _tick_pipelined_publishes(client: object) -> None:
+    """The same sustained window against the pipelined path."""
+    channels = [
+        ("per_job", progress_channel("taskq_rt", _JOB_ID)),
+        ("global", progress_global_channel("taskq_rt")),
+    ]
+    for seq in range(_ATTEMPTS):
+        await _publish_event_channels(
+            client,  # type: ignore[arg-type]  # Why: duck-typed double standing in for redis.asyncio.Redis at the pipeline seam
+            channels,
+            '{"v": 1}',
+            job_id=_JOB_ID,
+            actor="rt_actor",
+            seq=seq,
+        )
+
+
+@pytest.mark.parametrize("path", ["single", "pipelined"])
 async def test_publish_failure_log_emission_is_bounded_under_sustained_outage(
     path: str,
 ) -> None:
@@ -97,29 +144,16 @@ async def test_publish_failure_log_emission_is_bounded_under_sustained_outage(
     the first failure reports the outage, subsequent failures inside a
     window are counted (the OTel counter aggregates every attempt) but must
     not emit one warning line per publish attempt forever - the same
-    window-gated emission the registry already applies to heal failures
-    (``_keyed_reservation_heal_failure_logged``).
-
-    Verdict asserted: BOUNDED EMISSION. Current posture is fail-open-RED
-    (storm of logs): every failed attempt emits its own warning line.
-    """
+    window-gated emission the registry applies to heal failures
+    (``_keyed_reservation_heal_failure_logged``)."""
     error = ConnectionError("redis dead")
     client = _DeadRedisClient(error)
 
     with structlog.testing.capture_logs() as captured:
-        if path == "direct":
-            await _tick_publishes(client)
+        if path == "single":
+            await _tick_single_channel_publishes(client)
         else:
-            for seq in range(_ATTEMPTS):
-                await _publish_event_dual(
-                    client,  # type: ignore[arg-type]  # Why: duck-typed double standing in for redis.asyncio.Redis at the pipeline seam
-                    progress_channel("taskq_rt", _JOB_ID),
-                    progress_global_channel("taskq_rt"),
-                    '{"v": 1}',
-                    job_id=_JOB_ID,
-                    actor="rt_actor",
-                    seq=seq,
-                )
+            await _tick_pipelined_publishes(client)
 
     failure_warnings = [
         e
@@ -127,25 +161,49 @@ async def test_publish_failure_log_emission_is_bounded_under_sustained_outage(
         if e.get("event") == "progress-publish-failure" and e.get("log_level") == "warning"
     ]
     assert len(failure_warnings) <= 2, (
-        f"DEPENDENCY-FAILURE contract (bounded failure emission): sustained Redis "
-        f"death must not emit one progress-publish-failure warning per publish "
-        f"attempt forever ({_ATTEMPTS} back-to-back failed attempts emitted "
-        f"{len(failure_warnings)} warning lines). The outage must be reported once "
-        "and remain observable through the counter, mirroring the registry's "
-        "window-gated heal-failure emission. Verdict: FAIL-OPEN-RED (storm of logs)."
+        "sustained Redis death must not emit one progress-publish-failure "
+        f"warning per publish attempt forever ({_ATTEMPTS} back-to-back failed "
+        f"attempts emitted {len(failure_warnings)} warning lines). The outage "
+        "must be reported once and remain observable through the counter, "
+        "mirroring the registry's window-gated heal-failure emission."
     )
+
+
+async def test_pipelined_publish_timeout_closes_the_pipeline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A black-holed pipelined execute obeys the same round-trip bound as a
+    direct publish, and timeout unwinds the pipeline instead of retaining it."""
+    client = _HangingPipelineRedisClient()
+    monkeypatch.setattr(publish_mod, "_PUBLISH_TIMEOUT_S", 0.05)
+    channels = [
+        ("per_job", progress_channel("taskq_rt", _JOB_ID)),
+        ("global", progress_global_channel("taskq_rt")),
+    ]
+
+    with structlog.testing.capture_logs():
+        async with asyncio.timeout(1.0):
+            await _publish_event_channels(
+                client,  # type: ignore[arg-type]  # Why: duck-typed double standing in for redis.asyncio.Redis at the pipeline seam
+                channels,
+                '{"v": 1}',
+                job_id=_JOB_ID,
+                actor="rt_actor",
+                seq=1,
+            )
+
+    assert client.pipe.execute_started.is_set()
+    assert client.pipe.closed.is_set()
+    assert client.pipeline_kwargs == {"transaction": False}
 
 
 async def test_publish_task_lifetime_bounded_under_hanging_redis(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A black-holed Redis (publish accepted, no reply, no FIN) must not
-    park the fire-and-forget progress publish task: every round trip is
-    bounded by ``_PUBLISH_TIMEOUT_S``, so the spawned task completes and
-    drains out of ``_pending_publish_tasks`` within the bound.
-
-    Verdict asserted: BOUNDED TASK LIFETIME (fail-closed never-park).
-    """
+    """A black-holed Redis (publish accepted, no reply, no FIN) must not park
+    the fire-and-forget progress publish task: every round trip is bounded by
+    ``_PUBLISH_TIMEOUT_S``, so the spawned task completes and drains out of
+    ``_pending_publish_tasks`` within the bound."""
 
     async def _hanging_publish(channel: str, payload: str) -> int:
         await asyncio.sleep(3600)
@@ -186,18 +244,16 @@ async def test_publish_task_lifetime_bounded_under_hanging_redis(
     )
     elapsed = monotonic() - t0
     assert not pending, (
-        "DEPENDENCY-FAILURE contract (bounded task lifetime): a black-holed Redis "
-        "must not park the fire-and-forget progress publish task - the round trip "
-        f"is bounded by _PUBLISH_TIMEOUT_S and the task must drain from "
-        f"pending_publish_tasks within that bound; still pending after "
-        f"{elapsed:.2f}s. Verdict: FAIL-CLOSED never-park (bounded)."
+        "a black-holed Redis must not park the fire-and-forget progress publish "
+        "task - the round trip is bounded by _PUBLISH_TIMEOUT_S and the task must "
+        f"drain from pending_publish_tasks within that bound; still pending after "
+        f"{elapsed:.2f}s"
     )
     assert elapsed < 1.0, (
         # Derived bound: the publish task's own bound is the monkeypatched
-        # _PUBLISH_TIMEOUT_S=0.2 (see line ~156); the drain-wait above polls
-        # until it lands, so elapsed ≈ 0.2s + poll granularity. 1.0 s = 5x
-        # the bound — scheduling slack only; the unbounded shape never
-        # drained at all.
+        # _PUBLISH_TIMEOUT_S=0.2; the drain-wait above polls until it lands,
+        # so elapsed is that bound plus poll granularity. 1.0 s is 5x the
+        # bound - scheduling slack only; the unbounded shape never drained.
         "the publish task must complete within the bound plus scheduling slack, "
         "not anywhere near the unbounded hang it was given"
     )

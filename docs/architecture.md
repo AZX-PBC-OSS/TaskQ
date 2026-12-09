@@ -1667,7 +1667,8 @@ runs at settings load so a template change cannot reintroduce the cliff. The
 wake trigger derives the same tag in SQL
 (`left(encode(sha224(...), 'hex'), 10)`), pinned end to end by
 `tests/test_notify_channel_length.py`. The progress channels
-(`taskq:{tag}:progress:{job_id}`, `taskq:{tag}:progress`) and the cron
+(`taskq:{tag}:progress:{job_id}`, `taskq:{tag}:tree:{root_job_id}`,
+`taskq:{tag}:progress`) and the cron
 commit-gate channel (`taskq_cron_commit_{tag}`) use the same tag.
 
 Channel name helpers validate the schema identifier against `_IDENT_RE` before

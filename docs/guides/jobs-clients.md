@@ -1437,7 +1437,10 @@ rows, and advancing only on the PG fallback would make the semantics backend-dep
 
 | Field | Type | Description |
 |---|---|---|
+| `kind` | `"progress" \| "state_change"` | Event class: an incremental progress update or a status transition (terminal exits included). |
 | `job_id` | `UUID` | The job this event belongs to. |
+| `parent_id` | `UUID \| None` | The job's immediate parent when it was enqueued as a sub-job, `None` otherwise. |
+| `root_job_id` | `UUID \| None` | Root ancestor of the fan-out tree the job belongs to, `None` when the job is standalone, is itself the tree's root, or predates the root-lineage stamp. |
 | `actor` | `str` | Actor name. |
 | `ts` | `datetime` | Server-side timestamp. |
 | `seq` | `int` | Strictly-monotone sequence number: the total order over the job's whole event stream (state-change events consume it too). Use for dedup and `Last-Event-ID` resumption. |

@@ -405,6 +405,8 @@ async def test_state_change_publish_after_flush_retire_carries_the_consumed_seq(
         _JOB_ID,
         "order_actor",
         {_JOB_ID: buf},
+        parent_id=None,
+        root_job_id=None,
         status="succeeded",
         terminal=True,
         _override_seq=consumed,

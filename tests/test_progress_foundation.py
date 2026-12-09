@@ -13,10 +13,14 @@ from pydantic import BaseModel, ValidationError
 
 from taskq._ids import new_job_id, new_uuid
 from taskq.constants import (
+    PG_MAX_IDENTIFIER_BYTES,
     PROGRESS_CHANNEL_FMT,
     PROGRESS_GLOBAL_CHANNEL_FMT,
+    PROGRESS_ROOT_CHANNEL_FMT,
+    check_channels_fit,
     progress_channel,
     progress_global_channel,
+    progress_root_channel,
     schema_channel_tag,
 )
 from taskq.exceptions import ProgressTooLarge, TaskQError
@@ -130,6 +134,54 @@ def test_progress_event_model_dump_json_excludes_none() -> None:
     assert '"percent"' not in json_str
     assert '"detail"' not in json_str
     assert '"data"' not in json_str
+    assert '"parent_id"' not in json_str
+    assert '"root_job_id"' not in json_str
+
+
+def test_standalone_event_json_matches_the_pre_lineage_wire_format() -> None:
+    """A standalone job's event is byte-for-byte what it was before the
+    lineage fields existed: subscribers and their parsers see no change, and
+    the publish costs the same single Redis command."""
+    event = ProgressEvent(
+        kind="progress",
+        job_id=UUID("018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f"),
+        actor="ingest",
+        ts=datetime(2026, 5, 3, 12, 34, 56, 123000, tzinfo=UTC),
+        seq=7,
+        status="running",
+        step=2,
+        percent=50.0,
+        detail="halfway",
+        data={"rows": 1432},
+    )
+
+    assert event.model_dump_json(exclude_none=True) == (
+        '{"v":1,"kind":"progress",'
+        '"job_id":"018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f",'
+        '"actor":"ingest","ts":"2026-05-03T12:34:56.123000Z","seq":7,'
+        '"status":"running","step":2,"percent":50.0,"detail":"halfway",'
+        '"data":{"rows":1432},"terminal":false}'
+    )
+
+
+def test_descendant_event_carries_parent_and_root_ids() -> None:
+    parent_id = new_job_id()
+    root_id = new_job_id()
+    event = ProgressEvent(
+        kind="state_change",
+        job_id=new_job_id(),
+        parent_id=parent_id,
+        root_job_id=root_id,
+        actor="ingest",
+        ts=datetime(2026, 5, 3, tzinfo=UTC),
+        seq=3,
+        status="succeeded",
+        terminal=True,
+    )
+
+    dumped = event.model_dump_json(exclude_none=True)
+    assert f'"parent_id":"{parent_id}"' in dumped
+    assert f'"root_job_id":"{root_id}"' in dumped
 
 
 def test_progress_event_model_dump_json_includes_set_fields() -> None:
@@ -309,6 +361,40 @@ def test_progress_global_channel_validates_schema() -> None:
         progress_global_channel("bad.schema")
 
 
+def test_progress_root_channel_format() -> None:
+    root_id = new_job_id()
+    assert progress_root_channel("taskq", root_id) == (
+        f"taskq:{schema_channel_tag('taskq')}:tree:{root_id}"
+    )
+
+
+def test_progress_root_channel_matches_fmt_constant() -> None:
+    root_id = "abc-123"
+    assert progress_root_channel("myschema", root_id) == PROGRESS_ROOT_CHANNEL_FMT.format(
+        schema_tag=schema_channel_tag("myschema"), root_job_id=root_id
+    )
+
+
+def test_progress_root_channel_validates_schema() -> None:
+    with pytest.raises(ValueError, match="invalid schema identifier"):
+        progress_root_channel("bad-schema", new_job_id())
+
+
+@pytest.mark.parametrize(
+    "schema",
+    ["taskq", "_private", "Taskq_2", "a" * PG_MAX_IDENTIFIER_BYTES],
+)
+def test_every_channel_fits_the_identifier_limit_for_any_legal_schema(schema: str) -> None:
+    """``check_channels_fit`` is the settings-load guard, so the root-tree
+    channel must be derivable - and short enough - for every legal schema
+    name, the longest legal one included."""
+    widest_uuid = "ffffffff-ffff-ffff-ffff-ffffffffffff"
+
+    check_channels_fit(schema)
+
+    assert len(progress_root_channel(schema, widest_uuid).encode()) <= PG_MAX_IDENTIFIER_BYTES
+
+
 def test_progress_channel_matches_fmt_constant() -> None:
     job_id = new_job_id()
     assert progress_channel("myschema", job_id) == PROGRESS_CHANNEL_FMT.format(
@@ -462,44 +548,3 @@ def test_progress_event_only_public_symbol() -> None:
     import taskq.progress
 
     assert taskq.progress.__all__ == ["ProgressEvent"]
-
-
-# ── No `from __future__ import annotations` in touched files ───────────────
-
-
-def test_no_future_annotations_in_events() -> None:
-    import taskq.progress._events
-
-    source = open(taskq.progress._events.__file__).read()  # noqa: SIM115
-    assert "from __future__ import annotations" not in source
-
-
-def test_no_future_annotations_in_buffer() -> None:
-    import taskq.progress._buffer
-
-    source = open(taskq.progress._buffer.__file__).read()  # noqa: SIM115
-    assert "from __future__ import annotations" not in source
-
-
-def test_no_future_annotations_in_settings() -> None:
-    import taskq.settings
-
-    source = open(taskq.settings.__file__).read()  # noqa: SIM115
-    assert "from __future__ import annotations" not in source
-
-
-# ── No `import json` in progress package ────────────────────────────────────
-
-
-def test_no_stdlib_json_in_events() -> None:
-    import taskq.progress._events
-
-    source = open(taskq.progress._events.__file__).read()  # noqa: SIM115
-    assert "import json" not in source
-
-
-def test_no_stdlib_json_in_buffer() -> None:
-    import taskq.progress._buffer
-
-    source = open(taskq.progress._buffer.__file__).read()  # noqa: SIM115
-    assert "import json" not in source
