@@ -2580,6 +2580,14 @@ async def test_make_redis_client_factory_live_acl_auth_and_pubsub_resp2(
         pubsub = client.pubsub()
         try:
             await pubsub.subscribe(channel)
+            # Wait for Redis to confirm the subscription before publishing on a
+            # second connection so publish never races ahead of SUBSCRIBE.
+            subscribed = False
+            async with asyncio.timeout(5.0):
+                while not subscribed:
+                    ack = await pubsub.get_message(ignore_subscribe_messages=False, timeout=1.0)
+                    if ack is not None and ack.get("type") == "subscribe":
+                        subscribed = True
             receivers = await client.publish(channel, b"acl-resp2-payload")
             assert receivers >= 1
             received: dict[str, Any] | None = None
