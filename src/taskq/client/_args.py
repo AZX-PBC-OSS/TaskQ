@@ -42,6 +42,7 @@ from taskq.backend._protocol import (
 from taskq.constants import (
     _MAX_TAG_LENGTH,  # pyright: ignore[reportPrivateUsage]  # Why: the shared tag length bound; constants is its home so the admin package can read it without importing the client.
     MAX_IDEMPOTENCY_KEY_BYTES,
+    ROOT_JOB_ID_METADATA_KEY,
     check_priority_domain,
 )
 from taskq.obs import otel_enabled, record_published_message, safe_start_span
@@ -259,6 +260,7 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
     idempotency_max_bytes: int = MAX_IDEMPOTENCY_KEY_BYTES,
     stamp_batch_id: str | None = None,
     parent_id: JobId | None = None,
+    stamp_root_job_id: JobId | None = None,
     item_index: int | None = None,
 ) -> EnqueueArgs:
     """Validate inputs and construct :class:`EnqueueArgs`.
@@ -266,6 +268,11 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
     Pure function, no I/O, no global state and no clock (see the module
     docstring): ``scheduled_at`` passes through as ``None`` when the caller
     wants "immediate", and the backend's server stamps and decides it.
+
+    ``parent_id`` and ``stamp_root_job_id`` are the fan-out lineage stamps:
+    the caller reads the ambient parent context once per call and passes
+    both in, so the root stamp lands in the same strip-then-stamp boundary
+    as the batch and cron stamps.
 
     Payload validation runs **first**, through
     :func:`~taskq._validation.validate_actor_payload` (the one sanitized
@@ -344,6 +351,12 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
     # is stripped here exactly like batch_id. The tick mints the stamp
     # itself, on args it builds directly, it never crosses this boundary.
     metadata_dict.pop("cron_schedule_id", None)
+    # Security boundary, same class: "root_job_id" is the library's
+    # forgery-proof root-lineage stamp, and descendant progress publishing and
+    # root-tree streaming both trust it as the tree's identity. A
+    # caller-supplied value would let any enqueue plant its job in a victim's
+    # tree, so it is stripped here exactly like batch_id and cron_schedule_id.
+    metadata_dict.pop(ROOT_JOB_ID_METADATA_KEY, None)
     # Library-side batch stamping, inside the boundary: the strip above runs
     # first regardless, so a caller-supplied batch_id can never survive, and
     # the only value that lands here is the library's own. Accepting the stamp
@@ -352,6 +365,11 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
     # plus a metadata dict merge per batch item.
     if stamp_batch_id is not None:
         metadata_dict["batch_id"] = stamp_batch_id
+    # The root stamp follows the same rule, and is written as text because
+    # that is what the value's jsonb round trip yields (the in-memory
+    # backend's synthetic display rows then carry the same shape PG does).
+    if stamp_root_job_id is not None:
+        metadata_dict[ROOT_JOB_ID_METADATA_KEY] = str(stamp_root_job_id)
     if ref.singleton:
         metadata_dict["singleton"] = True
 
@@ -442,6 +460,7 @@ def build_batch_args(
     *,
     max_pending_by_actor: Mapping[str, int | None] | None = None,
     parent_id: "JobId | None" = None,
+    stamp_root_job_id: "JobId | None" = None,
     idempotency_max_bytes: int = MAX_IDEMPOTENCY_KEY_BYTES,
     item_index_base: int | None = 0,
 ) -> list[EnqueueArgs]:
@@ -471,10 +490,10 @@ def build_batch_args(
     the caller's batch or stream. Pass ``None`` only when no item
     coordinate applies.
 
-    ``parent_id`` is the fan-out ledger stamp: the caller read
-    the ambient parent context once per call and passed it here, every
-    item carries it. Pure like the rest of the module — no contextvar
-    read inside.
+    ``parent_id`` is the fan-out ledger stamp and ``stamp_root_job_id`` the
+    root-lineage stamp: the caller read the ambient parent context once per
+    call and passed both here, every item carries them. Pure like the rest
+    of the module — no contextvar read inside.
     """
     args_list: list[EnqueueArgs] = []
     batch_id_str = str(batch_id)
@@ -504,6 +523,7 @@ def build_batch_args(
             # before the library's own batch_id is stamped.
             stamp_batch_id=batch_id_str,
             parent_id=parent_id,
+            stamp_root_job_id=stamp_root_job_id,
         )
         args_list.append(args)
     return args_list
@@ -537,6 +557,7 @@ def build_finalizer_args(
     *,
     max_pending: int | None = None,
     parent_id: "JobId | None" = None,
+    stamp_root_job_id: "JobId | None" = None,
     idempotency_max_bytes: int = MAX_IDEMPOTENCY_KEY_BYTES,
     item_index: int | None = None,
 ) -> EnqueueArgs:
@@ -562,6 +583,9 @@ def build_finalizer_args(
     layout; streaming batches leave it ``None`` until the stream length is
     known. ``max_pending`` optionally supplies the resolved effective cap
     for the finalizer's actor when already known before building.
+    ``parent_id`` and ``stamp_root_job_id`` ride every member *and* the
+    finalizer: the finalizer is no batch member, but it is still the
+    parent's child in the fan-out tree.
     """
     return build_enqueue_args(
         finalizer.actor_ref,
@@ -578,6 +602,7 @@ def build_finalizer_args(
         tags=finalizer.tags,
         idempotency_max_bytes=idempotency_max_bytes,
         parent_id=parent_id,
+        stamp_root_job_id=stamp_root_job_id,
         item_index=item_index,
     )
 

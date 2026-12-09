@@ -3,6 +3,8 @@
 Pure-Python tests against the in-memory backend. No PG required.
 """
 
+import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
@@ -15,11 +17,18 @@ from pydantic import BaseModel, TypeAdapter
 
 from taskq._ids import new_uuid
 from taskq.actor import ActorRef, actor
-from taskq.backend._protocol import BatchRow
+from taskq.backend._protocol import BatchRow, JobId, JobRow
 from taskq.batch import BatchHandle, EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
-from taskq.client._enqueuer import SubJobEnqueuer, replay_pending_operations
+from taskq.client._enqueuer import (
+    SubJobEnqueuer,
+    _root_job_id_var,
+    current_root_job_id,
+    replay_pending_operations,
+)
 from taskq.client._handle import JobHandle
+from taskq.constants import ROOT_JOB_ID_METADATA_KEY
+from taskq.context import JobContext
 from taskq.exceptions import (
     MaxPendingExceededError,
     PartialBatchError,
@@ -1919,3 +1928,307 @@ async def test_consume_one_job_propagates_settings_idempotency_max_bytes_to_ctx_
     assert outcome == "succeeded"
     assert len(caught) == 1
     assert "at most 64 UTF-8 bytes" in caught[0]
+
+
+# ── Root lineage through the running attempt ─────────────────────────
+#
+# The enqueue arms stamp what the attempt's ambient context says; these
+# tests prove the attempt's context is derived from the claimed row alone,
+# and that a root → child → grandchild chain keeps one root at any depth.
+
+
+async def _consume_lineage_attempt(
+    backend: InMemoryBackend,
+    clock: FakeClock,
+    *,
+    parent_ref: ActorRef[_Payload, _Result],
+    run_actor: Callable[[JobRow, JobContext[BaseModel]], Awaitable[object]],
+    parent_id: JobId | None = None,
+    metadata: dict[str, object] | None = None,
+    expected_outcome: str = "succeeded",
+) -> JobRow:
+    """Claim and run one job whose row carries *parent_id* and *metadata*.
+
+    The row is inserted directly so the test states the lineage under
+    examination rather than producing it; the attempt itself runs through
+    :func:`consume_one_job`, the production consumer that derives the
+    actor's lineage and the ambient child context.
+    """
+    from taskq.worker._consumer import consume_one_job
+
+    backend.register_actor_config(actor=parent_ref.name, queue=parent_ref.queue)
+    args = make_enqueue_args(
+        actor=parent_ref.name,
+        queue=parent_ref.queue,
+        payload={"value": "go"},
+        scheduled_at=clock.now(),
+        metadata=metadata,
+    )
+    await backend.enqueue(replace(args, parent_id=parent_id))
+    worker_id = new_uuid()
+    dispatched = await backend.dispatch_batch(
+        worker_id=worker_id,
+        queues=[parent_ref.queue],
+        limit=1,
+        lock_lease=timedelta(seconds=60),
+    )
+    assert len(dispatched) == 1
+
+    enqueuer = SubJobEnqueuer(
+        loop_scope_resolved=None,
+        worker_pool=_SENTINEL_POOL,  # type: ignore[arg-type]  # Why: the autonomous-fallback gate only None-checks the pool; the in-memory backend has none to hand.
+        backend=backend,
+        clock=clock,
+    )
+    outcome = await consume_one_job(
+        backend,
+        dispatched[0],
+        worker_id,
+        run_actor=run_actor,
+        actor_config=parent_ref,
+        payload_type=_Payload,
+        clock=clock,
+        enqueuer=enqueuer,
+    )
+    assert outcome == expected_outcome
+    return dispatched[0]
+
+
+async def test_root_attempt_stamps_its_tree_root_on_every_child() -> None:
+    """A root job is nobody's descendant, and its children descend from it."""
+    clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+    backend = InMemoryBackend(clock=clock)
+    child_ref = _make_actor_ref(name="lineage_root_child")
+    observed: dict[str, object] = {}
+    written: dict[str, JobId] = {}
+
+    async def _actor(_job: JobRow, ctx: JobContext[BaseModel]) -> _Result:
+        observed["parent_id"] = ctx.parent_id
+        observed["root_job_id"] = ctx.root_job_id
+        written["scalar"] = (await ctx.jobs.enqueue(child_ref, _Payload())).job_id
+        batch = await ctx.jobs.enqueue_batch(
+            [EnqueueItem(actor_ref=child_ref, payload=_Payload())],
+            finalizer=EnqueueItem(actor_ref=child_ref, payload=_Payload()),
+        )
+        written["member"] = batch.job_handles[0].job_id
+        assert batch.finalizer_handle is not None
+        written["finalizer"] = batch.finalizer_handle.job_id
+        return _Result()
+
+    root = await _consume_lineage_attempt(
+        backend, clock, parent_ref=_make_actor_ref(name="lineage_root"), run_actor=_actor
+    )
+
+    assert observed["parent_id"] is None
+    assert observed["root_job_id"] is None, "the root job is not its own descendant"
+    assert set(written) == {"scalar", "member", "finalizer"}, (
+        "the actor must have reached every child-creating arm the assertion covers"
+    )
+    for arm, job_id in written.items():
+        row = await backend.get(job_id)
+        assert row is not None, f"the {arm} arm wrote no row"
+        assert row.parent_id == root.id
+        assert row.metadata[ROOT_JOB_ID_METADATA_KEY] == str(root.id)
+
+
+async def test_descendant_attempt_children_inherit_the_same_root() -> None:
+    """Grandchildren of a stamped root carry that root, not their parent."""
+    clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+    backend = InMemoryBackend(clock=clock)
+    child_ref = _make_actor_ref(name="lineage_descendant_child")
+    root_id, parent_id = new_uuid(), new_uuid()
+    observed: dict[str, object] = {}
+    written: list[JobId] = []
+
+    async def _actor(_job: JobRow, ctx: JobContext[BaseModel]) -> _Result:
+        observed["parent_id"] = ctx.parent_id
+        observed["root_job_id"] = ctx.root_job_id
+        written.append((await ctx.jobs.enqueue(child_ref, _Payload())).job_id)
+        return _Result()
+
+    job = await _consume_lineage_attempt(
+        backend,
+        clock,
+        parent_ref=_make_actor_ref(name="lineage_descendant"),
+        run_actor=_actor,
+        parent_id=JobId(parent_id),
+        metadata={ROOT_JOB_ID_METADATA_KEY: str(root_id)},
+    )
+
+    assert observed["parent_id"] == parent_id
+    assert observed["root_job_id"] == root_id
+    assert len(written) == 1, "the assertion below reads the child this attempt enqueued"
+    child = await backend.get(written[0])
+    assert child is not None
+    assert child.parent_id == job.id, "the immediate parent must survive beside the root"
+    assert child.metadata[ROOT_JOB_ID_METADATA_KEY] == str(root_id)
+
+
+async def test_legacy_child_neither_guesses_nor_inherits_a_root() -> None:
+    """A row with ``parent_id`` but no valid marker has an unknowable root.
+
+    The immediate parent is never promoted to root, and an enclosing root
+    context (a sibling attempt on the same loop, which is what the
+    contextvar holds between attempts) must not be inherited: the attempt
+    sets ``None`` explicitly, so its children stay out of a stranger's tree.
+    """
+    clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+    backend = InMemoryBackend(clock=clock)
+    child_ref = _make_actor_ref(name="lineage_legacy_child")
+    parent_id, stranger_root = new_uuid(), new_uuid()
+    observed: dict[str, object] = {}
+    written: list[JobId] = []
+
+    async def _actor(_job: JobRow, ctx: JobContext[BaseModel]) -> _Result:
+        observed["parent_id"] = ctx.parent_id
+        observed["root_job_id"] = ctx.root_job_id
+        written.append((await ctx.jobs.enqueue(child_ref, _Payload())).job_id)
+        return _Result()
+
+    outer_token = _root_job_id_var.set(stranger_root)
+    try:
+        job = await _consume_lineage_attempt(
+            backend,
+            clock,
+            parent_ref=_make_actor_ref(name="lineage_legacy"),
+            run_actor=_actor,
+            parent_id=JobId(parent_id),
+        )
+        # The attempt unwound its own token: the enclosing context is back.
+        assert current_root_job_id() == stranger_root
+    finally:
+        _root_job_id_var.reset(outer_token)
+
+    assert observed["parent_id"] == parent_id
+    assert observed["root_job_id"] is None
+    assert len(written) == 1, "the assertion below reads the child this attempt enqueued"
+    child = await backend.get(written[0])
+    assert child is not None
+    assert child.parent_id == job.id
+    assert ROOT_JOB_ID_METADATA_KEY not in child.metadata
+
+
+async def test_three_level_fan_out_shares_one_root_and_immediate_parents() -> None:
+    """root → child → grandchild: one root, each job's own parent."""
+    clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+    backend = InMemoryBackend(clock=clock)
+    child_ref = _make_actor_ref(name="lineage_chain_child")
+    grandchild_ref = _make_actor_ref(name="lineage_chain_grandchild")
+    lineage_seen: dict[str, tuple[object, object]] = {}
+    ids: dict[str, JobId] = {}
+
+    async def _root_stub(_payload: object, ctx: Any) -> None:
+        lineage_seen["root"] = (ctx.parent_id, ctx.root_job_id)
+        ids["root"] = ctx.job_id
+        ids["child"] = (await ctx.jobs.enqueue(child_ref, _Payload())).job_id
+
+    async def _child_stub(_payload: object, ctx: Any) -> None:
+        lineage_seen["child"] = (ctx.parent_id, ctx.root_job_id)
+        ids["grandchild"] = (await ctx.jobs.enqueue(grandchild_ref, _Payload())).job_id
+
+    async def _grandchild_stub(_payload: object, ctx: Any) -> None:
+        lineage_seen["grandchild"] = (ctx.parent_id, ctx.root_job_id)
+
+    root_ref = _make_actor_ref(name="lineage_chain_root")
+    backend.register_stub(root_ref, _root_stub)
+    backend.register_stub(child_ref, _child_stub)
+    backend.register_stub(grandchild_ref, _grandchild_stub)
+
+    await backend.enqueue(
+        make_enqueue_args(
+            actor=root_ref.name,
+            queue=root_ref.queue,
+            payload={"value": "go"},
+            scheduled_at=clock.now(),
+        )
+    )
+    await backend.run_until_drained()
+
+    assert set(ids) == {"root", "child", "grandchild"}, "the drain must have run all three levels"
+    root_row = await backend.get(ids["root"])
+    child_row = await backend.get(ids["child"])
+    grandchild_row = await backend.get(ids["grandchild"])
+    assert root_row is not None
+    assert child_row is not None
+    assert grandchild_row is not None
+
+    # Each actor's own view: the root has no ancestor, everyone below it
+    # shares the root, and each reports its immediate parent.
+    assert lineage_seen["root"] == (None, None)
+    assert lineage_seen["child"] == (root_row.id, root_row.id)
+    assert lineage_seen["grandchild"] == (child_row.id, root_row.id)
+
+    # The durable rows agree, at every depth.
+    assert child_row.parent_id == root_row.id
+    assert child_row.metadata[ROOT_JOB_ID_METADATA_KEY] == str(root_row.id)
+    assert grandchild_row.parent_id == child_row.id
+    assert grandchild_row.metadata[ROOT_JOB_ID_METADATA_KEY] == str(root_row.id)
+
+
+async def test_a_failed_attempt_leaves_no_root_in_the_ambient_context() -> None:
+    """The attempt's root is unwound on the exception path too.
+
+    The reset lives in the consumer's single ``finally``, so a raising (or
+    cancelled) actor unwinds exactly as a returning one does. A leaked root
+    would stamp every later enqueue on the same loop with a tree the enqueue
+    has nothing to do with.
+    """
+    clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+    backend = InMemoryBackend(clock=clock)
+    child_ref = _make_actor_ref(name="lineage_raising_child")
+
+    async def _actor(_job: JobRow, ctx: JobContext[BaseModel]) -> _Result:
+        assert ctx.root_job_id is None
+        # The children read the ambient var, not ctx: it must already carry
+        # this attempt's root while the body runs.
+        assert current_root_job_id() == ctx.job_id
+        raise RuntimeError("actor body failed after the context was installed")
+
+    await _consume_lineage_attempt(
+        backend,
+        clock,
+        parent_ref=_make_actor_ref(name="lineage_raising"),
+        run_actor=_actor,
+        expected_outcome="scheduled",
+    )
+
+    assert current_root_job_id() is None
+    handle = await SubJobEnqueuer(
+        loop_scope_resolved=None,
+        worker_pool=_SENTINEL_POOL,  # type: ignore[arg-type]  # Why: the autonomous-fallback gate only None-checks the pool; the in-memory backend has none to hand.
+        backend=backend,
+        clock=clock,
+    ).enqueue(child_ref, _Payload())
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert ROOT_JOB_ID_METADATA_KEY not in row.metadata
+
+
+async def test_a_cancelled_attempt_leaves_no_root_in_the_ambient_context() -> None:
+    """Cancellation unwinds the attempt's root before later enqueues run."""
+    clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+    backend = InMemoryBackend(clock=clock)
+    child_ref = _make_actor_ref(name="lineage_cancelled_child")
+
+    async def _actor(_job: JobRow, ctx: JobContext[BaseModel]) -> _Result:
+        assert current_root_job_id() == ctx.job_id
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await _consume_lineage_attempt(
+            backend,
+            clock,
+            parent_ref=_make_actor_ref(name="lineage_cancelled"),
+            run_actor=_actor,
+        )
+
+    assert current_root_job_id() is None
+    handle = await SubJobEnqueuer(
+        loop_scope_resolved=None,
+        worker_pool=_SENTINEL_POOL,  # type: ignore[arg-type]  # Why: the autonomous-fallback gate only None-checks the pool; the in-memory backend has none to hand.
+        backend=backend,
+        clock=clock,
+    ).enqueue(child_ref, _Payload())
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert ROOT_JOB_ID_METADATA_KEY not in row.metadata

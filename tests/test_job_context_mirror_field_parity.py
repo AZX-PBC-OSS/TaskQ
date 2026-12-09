@@ -26,9 +26,20 @@ own. ``_StubContext`` is not walked here - it is a declared minimal subset
 ("the fields they read"), and its contract members are behaviour-pinned.
 """
 
+import asyncio
+from collections.abc import Callable
 from dataclasses import fields
 
+import pytest
+import structlog
+from opentelemetry.trace import NonRecordingSpan, SpanContext
+from pydantic import BaseModel
+
+from taskq._ids import new_uuid
+from taskq.backend.clock import SystemClock
+from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.context import JobContext as ProductionJobContext
+from taskq.testing.in_memory import InMemoryBackend, PassthroughPayload
 from taskq.testing.job_context import JobContext as TestingJobContext
 
 #: The mirror's documented additions beyond the production field shape.
@@ -63,6 +74,69 @@ def test_testing_job_context_carries_every_actor_facing_field() -> None:
         "narrow the mirror docstring's parity claim if the omission is "
         "deliberate"
     )
+
+
+@pytest.mark.parametrize(
+    "context_type",
+    [ProductionJobContext, TestingJobContext],
+    ids=["production", "testing-mirror"],
+)
+def test_lineage_fields_preserve_legacy_positional_construction(
+    context_type: Callable[
+        ..., ProductionJobContext[BaseModel] | TestingJobContext[BaseModel]
+    ],
+) -> None:
+    """Adding lineage cannot shift the existing span and cancellation arguments."""
+    span = NonRecordingSpan(SpanContext(0, 0, is_remote=False))
+    cancel_event = asyncio.Event()
+
+    job_id = new_uuid()
+    worker_id = new_uuid()
+    payload = PassthroughPayload()
+    jobs = SubJobEnqueuer(
+        loop_scope_resolved=None,
+        worker_pool=None,
+        backend=InMemoryBackend(SystemClock()),
+    )
+    log = structlog.get_logger("taskq.test")
+    if context_type is ProductionJobContext:
+        args = (
+            job_id,
+            "test_actor",
+            "default",
+            1,
+            0,
+            worker_id,
+            payload,
+            jobs,
+            log,
+            3,
+            span,
+            cancel_event,
+        )
+    else:
+        args = (
+            job_id,
+            "test_actor",
+            "default",
+            1,
+            0,
+            payload,
+            cancel_event,
+            worker_id,
+            jobs,
+            log,
+            3,
+            span,
+        )
+
+    ctx = context_type(*args)
+
+    assert ctx.snooze_count == 3
+    assert ctx.span is span
+    assert ctx.cancel_event is cancel_event
+    assert ctx.parent_id is None
+    assert ctx.root_job_id is None
 
 
 def test_testing_job_context_extras_are_the_documented_ones() -> None:

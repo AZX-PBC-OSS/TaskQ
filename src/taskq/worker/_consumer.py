@@ -60,7 +60,9 @@ from taskq.client._enqueuer import (
     _EnqueueOperation,
     _parent_job_id_var,
     _parent_tags_var,
+    _root_job_id_var,
     replay_pending_operations,
+    resolve_job_lineage,
 )
 from taskq.constants import (
     DEFAULT_MAX_RETRY_BACKOFF,
@@ -1411,27 +1413,35 @@ async def consume_one_job(
         # re-raised. Do not repeat a fenced cancel here.
         return denial_outcome
 
-    # This attempt's own buffer, captured for the exit paths below (the
-    # issue-461 class): the buffer is installed eagerly here and the same
-    # key can be overwritten by a later attempt's buffer when the lease
-    # lapses mid-run and the same worker re-claims the job, so the exits
-    # must remove and flush the entry this attempt installed, never a
-    # bare-id pop of whatever the key holds by then.
+    # This attempt's own buffer, captured for the exit paths below: the
+    # buffer is installed eagerly here and the same key can be overwritten
+    # by a later attempt's buffer when the lease lapses mid-run and the same
+    # worker re-claims the job, so the exits must remove and flush the entry
+    # this attempt installed, never a bare-id pop of whatever the key holds
+    # by then.
     _buf: _ProgressBuffer | None = None
+
+    # Derived from the row before any context token is set: everything the
+    # attempt installs is below, so nothing can raise between the sets and
+    # the try whose finally unwinds them.
+    lineage = resolve_job_lineage(job)
 
     _parent_tags_token = _parent_tags_var.set(tuple(job.tags))
     # The fan-out ledger stamp: the sibling contextvar, set and
     # reset with the tags token — every child enqueue under this attempt
-    # carries this job's id as parent_id.
+    # carries this job's id as parent_id. The root-lineage var is set
+    # unconditionally beside it: a legacy child's unknown root must CLEAR
+    # any enclosing root context, not inherit it.
     _parent_job_id_token = _parent_job_id_var.set(job.id)
+    _root_job_id_token = _root_job_id_var.set(lineage.children_root_job_id)
 
-    # This attempt's own registration, captured for the exit path below
-    # (issue 461): the lease can lapse mid-run, the same worker can
-    # re-claim the job, and the re-claimed attempt overwrites the
-    # registry key with its entry. The finally must deregister the entry
-    # this attempt registered, never a bare-id pop of whatever the key
-    # holds by then, or the stale exit evicts the live attempt's
-    # registration and every held_ids() reader misreads the map.
+    # This attempt's own registration, captured for the exit path below:
+    # the lease can lapse mid-run, the same worker can re-claim the job, and
+    # the re-claimed attempt overwrites the registry key with its entry. The
+    # finally must deregister the entry this attempt registered, never a
+    # bare-id pop of whatever the key holds by then, or the stale exit
+    # evicts the live attempt's registration and every held_ids() reader
+    # misreads the map.
     _active_entry: _ActiveJob | None = None
 
     try:
@@ -1492,12 +1502,11 @@ async def consume_one_job(
         # the seam precedes the install. The buffer is installed only after the
         # seam has declined to fire: the guard's return above would otherwise
         # exit between the install and the inner ``try`` whose ``finally`` is
-        # the buffer's only removal (the issue-461 map hygiene - every
-        # shutdown-raced dispatch would leak one ``progress_buffers`` entry,
-        # and the flush tick's dirty-scan would iterate it forever). The guard
-        # needs nothing the install provides - its inputs are the deps'
-        # shutdown stamp and the backend release - so the order is free, and
-        # the leak is not.
+        # the buffer's only removal (map hygiene: every shutdown-raced
+        # dispatch would leak one ``progress_buffers`` entry, and the flush
+        # tick's dirty-scan would iterate it forever). The guard needs nothing
+        # the install provides - its inputs are the deps' shutdown stamp and
+        # the backend release - so the order is free, and the leak is not.
         if _progress_buffers is not None:
             # attempt seeds the buffer's flush-fence epoch: a stale flush
             # landing after a same-worker redispatch to a later attempt
@@ -1549,6 +1558,8 @@ async def consume_one_job(
             payload=validated_payload,
             jobs=live_enqueuer,
             log=job_log,
+            parent_id=job.parent_id,
+            root_job_id=lineage.root_job_id,
             span=consumer_span if not isinstance(consumer_span, trace.NonRecordingSpan) else None,
             _progress_buffers=_progress_buffers,
             _progress_dirty_event=_progress_dirty_event,
@@ -1801,13 +1812,13 @@ async def consume_one_job(
                 # operator's verdict.
                 entry.cancel_origin = CancelOrigin.SHUTDOWN
                 entry.ctx._set_cancel_origin(CancelOrigin.SHUTDOWN)  # pyright: ignore[reportPrivateUsage]  # Why: the consumer is the designated writer of its own context's origin stamp when it completes the orchestration's missed stamp (set alongside the registry entry's, per the field's contract).
-            # Identity-scoped (the issue-461 class, the same fence the
-            # deregister below applies): the terminal override reads and
-            # removes this attempt's buffer, never a bare-id pop of the
-            # key. A same-worker re-claim overwrote the key with the live
-            # attempt's buffer; a stale attempt must neither consume the
-            # live attempt's seq as its terminal override nor evict the
-            # live buffer from the flush loop's dirty snapshots.
+            # Identity-scoped (the same fence the deregister below applies):
+            # the terminal override reads and removes this attempt's buffer,
+            # never a bare-id pop of the key. A same-worker re-claim
+            # overwrote the key with the live attempt's buffer; a stale
+            # attempt must neither consume the live attempt's seq as its
+            # terminal override nor evict the live buffer from the flush
+            # loop's dirty snapshots.
             _cancel_buf = _buf
             if _progress_buffers is not None and _progress_buffers.get(job.id) is _buf:
                 del _progress_buffers[job.id]
@@ -2084,11 +2095,11 @@ async def consume_one_job(
             # Best-effort crash flush: ensures partial progress_state reaches PG
             # even when the actor raises unexpectedly ().
             if _progress_buffers is not None and _buf is not None:
-                # Identity-scoped crash flush (the issue-461 class): the
-                # buffer leaves the map only when the key still holds this
-                # attempt's buffer, and the flushed buffer is the one this
-                # attempt installed. A stale attempt whose key a re-claim
-                # overwrote must not evict the live attempt's buffer (the
+                # Identity-scoped crash flush: the buffer leaves the map
+                # only when the key still holds this attempt's buffer, and
+                # the flushed buffer is the one this attempt installed. A
+                # stale attempt whose key a re-claim overwrote must not
+                # evict the live attempt's buffer (the
                 # flush loop would stop draining the live attempt's
                 # progress) nor crash-flush it as its own; the stale
                 # buffer's own flush, when it happens, is fenced per-row by
@@ -2113,6 +2124,7 @@ async def consume_one_job(
     finally:
         _parent_tags_var.reset(_parent_tags_token)
         _parent_job_id_var.reset(_parent_job_id_token)
+        _root_job_id_var.reset(_root_job_id_token)
         # Why unconditional, even when the terminal write failed: the actor
         # body has stopped either way, so the resource it was holding really
         # is free, keeping the slot until its lease expires would throttle

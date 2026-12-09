@@ -50,7 +50,7 @@ from taskq.actor_config_ops import ActorConfigRow
 from taskq.backend._protocol import Backend, DenialReason, JobId, JobRow, SnoozeOutcome
 from taskq.backend._sql import WORKER_REGISTRATION_SQL_TEMPLATE
 from taskq.backend.clock import Clock
-from taskq.client._enqueuer import SubJobEnqueuer, parent_tags
+from taskq.client._enqueuer import SubJobEnqueuer, parent_tags, resolve_job_lineage
 from taskq.connections import role_reaches_pooler
 from taskq.constants import (
     MAX_IDEMPOTENCY_KEY_BYTES,
@@ -2203,6 +2203,7 @@ async def _dispatch_flow_job(
             return "scheduled"
         return "noop"
 
+    lineage = resolve_job_lineage(job)
     ctx: JobContext[BaseModel] = JobContext(
         job_id=job.id,
         actor=job.actor,
@@ -2215,6 +2216,8 @@ async def _dispatch_flow_job(
         ),  # Why: the flow row's payload is the engine's own envelope dict, never the actor model — the generic's runtime face is the raw carrier.
         jobs=enqueuer,
         log=_consumer_log.bind(job_id=str(job.id), actor=job.actor, queue=job.queue),
+        parent_id=job.parent_id,
+        root_job_id=lineage.root_job_id,
     )
 
     async def _run() -> "FlowExecution":
@@ -2483,8 +2486,8 @@ async def consumer_loop_stub(
         # yield after the get, so the registry's epoch guard is what stops a
         # delayed stale local copy displacing a newer take's coverage.
         # The token is what scopes this iteration's resolve_claim below
-        # to its own claim (the issue-461 class): a same-worker re-claim
-        # can re-mark the key before this iteration unwinds.
+        # to its own claim: a same-worker re-claim can re-mark the key
+        # before this iteration unwinds.
         _claim = deps.active_jobs.mark_claimed(
             job.id,
             job.claim_epoch,
@@ -2501,11 +2504,17 @@ async def consumer_loop_stub(
         if current_task is None:
             raise RuntimeError("consumer_loop_stub must run inside a TaskGroup")
 
-        # The one parent context: tag inheritance and the fan-out ledger
-        # stamp — every child enqueue in the actor body carries
-        # this job's id as parent_id, the exact pending-children
-        # accounting the client's backpressure read serves.
-        with parent_tags(tuple(job.tags), job_id=job.id):
+        # The one parent context: tag inheritance and the fan-out lineage
+        # stamps — every child enqueue in the actor body carries this job's id
+        # as parent_id and the tree's root as root_job_id, the exact
+        # pending-children accounting the client's backpressure read serves
+        # and the tree identity descendant progress publishing keys on.
+        lineage = resolve_job_lineage(job)
+        with parent_tags(
+            tuple(job.tags),
+            job_id=job.id,
+            root_job_id=lineage.children_root_job_id,
+        ):
             ctx: JobContext[_StubPayload] = JobContext(
                 job_id=job.id,
                 actor=job.actor,
@@ -2515,6 +2524,8 @@ async def consumer_loop_stub(
                 snooze_count=job.snooze_count,
                 worker_id=worker_id,
                 payload=_StubPayload(),
+                parent_id=job.parent_id,
+                root_job_id=lineage.root_job_id,
                 jobs=SubJobEnqueuer(
                     loop_scope_resolved=None,
                     worker_pool=None,

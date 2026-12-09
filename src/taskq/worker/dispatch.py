@@ -44,7 +44,7 @@ from taskq.actor import ActorRef
 from taskq.backend._protocol import Backend, ConnLike, JobRow
 from taskq.backend.clock import Clock
 from taskq.batch import apply_batch_terminal_outcome
-from taskq.client._enqueuer import SubJobEnqueuer
+from taskq.client._enqueuer import SubJobEnqueuer, resolve_job_lineage
 from taskq.connections import unwrap_physical_conn
 from taskq.constants import DEFAULT_MAX_RETRY_BACKOFF
 from taskq.context import JobContext
@@ -791,6 +791,11 @@ async def dispatch_one_job(
                         payload=validated_payload,
                         jobs=job_enqueuer,
                         log=job_log,
+                        # The lineage is the row's own, so the context the
+                        # DI scope opens with agrees with the actor's live
+                        # context below.
+                        parent_id=job.parent_id,
+                        root_job_id=resolve_job_lineage(job).root_job_id,
                         span=consumer_span
                         if not isinstance(consumer_span, trace.NonRecordingSpan)
                         else None,

@@ -1127,6 +1127,9 @@ See [jobs-clients.md](jobs-clients.md) for the full tradeoff table.
   caller-supplied `metadata.singleton=True` on an ordinary actor is **not** stripped: it
   survives onto the row and triggers real single-flight behaviour (enqueue preflight and the
   `jobs_singleton_uniq` index key on it).
+- `metadata.root_job_id` is library-reserved and stripped from caller-supplied metadata: the
+  library stamps a child's tree root itself, so a caller cannot plant a job in someone else's
+  fan-out tree.
 - For fleet-wide completion *reactions* (rather than a finalizer), the durable-cursor pattern
   `TaskQ.watch_reclaims()` is documented in
   [architecture.md: which component drives each transition](../architecture.md#which-component-drives-each-transition).

@@ -783,9 +783,9 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
          domain-checked, and the leg every post-create reader resolves),
          ``run_reservations`` (resolved here from the workflow's own
          declaration against the run's input and canonicalized),
-         ``flow_id``/``workflow``, the barrier and terminal-effect
-         markers, the reservation lineage stamp, and the run-level terminal
-         hook's keys. A caller-written
+         ``flow_id``/``workflow``, ``root_job_id``, the barrier and
+         terminal-effect markers, the reservation lineage stamp, and the
+         run-level terminal hook's keys. A caller-written
          value would be skipped by the validation that produced the real
          one and split the run into two cohorts — this create's rows at
          one setting, every later reader at another.

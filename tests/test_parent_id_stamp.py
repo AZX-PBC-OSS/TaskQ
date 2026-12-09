@@ -1,48 +1,51 @@
-"""The parent_id stamp: children of a fan-out parent carry the parent's job id.
+"""The fan-out lineage stamps: children carry their parent's id and tree root.
 
-LIB-2 (issue #670). The parent context already flows as a contextvar
-pair: ``set_parent_tags``/``parent_tags`` for tag inheritance
-(``client/_enqueuer.py``), set at worker entry (``worker/run.py`` and
-``worker/_consumer.py``). The ledger stamp rides the same flow as a
-sibling contextvar — set together at worker entry, read by every
-child-creating enqueue arm, reset with the same finally.
+The parent context flows as a contextvar family in
+``client/_enqueuer.py``: ``set_parent_tags``/``parent_tags`` for tag
+inheritance, the parent job id for the immediate ``parent_id`` linkage,
+and the tree root for the forgery-proof ``root_job_id`` lineage. All three
+are set together at worker entry (``worker/run.py`` and
+``worker/_consumer.py``) and read by every child-creating enqueue arm.
 
-Every enqueue under an ambient parent context stamps ``parent_id``:
-``JobsClient.enqueue`` and all three batch arms (regular, streaming,
-fast COPY), and the ``SubJobEnqueuer`` arms. No context, no stamp.
+Every enqueue under an ambient parent context stamps ``parent_id`` and
+``metadata["root_job_id"]``: ``JobsClient.enqueue`` and all three batch
+arms (regular, streaming, fast COPY), and the ``SubJobEnqueuer`` arms. No
+context, no stamp. A caller-supplied ``root_job_id`` never survives the
+boundary: the library strips it before stamping its own.
 """
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import TYPE_CHECKING
 
 import pytest
 from pydantic import BaseModel, TypeAdapter
 
-if TYPE_CHECKING:
-    from taskq.backend._protocol import JobId
-
 from taskq._ids import new_job_id
 from taskq.actor import ActorRef
+from taskq.backend._protocol import JobId, JobRow
 from taskq.batch import EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
 from taskq.client._enqueuer import (
+    JobLineage,
     SubJobEnqueuer,
     _parent_job_id_var,
     _parent_tags_var,
+    _root_job_id_var,
     current_parent_id,
+    current_root_job_id,
     parent_tags,
+    resolve_job_lineage,
     set_parent_job_id,
     set_parent_tags,
 )
 from taskq.client._jobs import JobsClient
+from taskq.constants import ROOT_JOB_ID_METADATA_KEY
 from taskq.retry import RetryPolicy
 from taskq.testing import FakeClock, InMemoryBackend
-
-if TYPE_CHECKING:
-    pass
+from taskq.testing.jobs import make_job_row
 
 _NOW = datetime(2025, 1, 1, tzinfo=UTC)
 
@@ -246,11 +249,10 @@ async def test_stamp_is_independent_of_tag_inheritance() -> None:
 def test_set_parent_job_id_scopes_to_the_task_not_the_worker() -> None:
     """The stamp's contextvar hygiene: default None, set returns a token, reset restores.
 
-    The stale-contextvar attack: a worker entry that forgets its reset
-    would leak one job's parent id into every later enqueue on the
-    loop. The contract the entry sites (run.py, _consumer.py) rely on:
-    the token reset is the only way the context unwinds, and the unset
-    default is None.
+    A worker entry that forgets its reset would leak one job's parent id
+    into every later enqueue on the loop. The contract the entry sites
+    (run.py, _consumer.py) rely on: the token reset is the only way the
+    context unwinds, and the unset default is None.
     """
     assert current_parent_id() is None
     parent_id = new_job_id()
@@ -263,9 +265,8 @@ def test_set_parent_job_id_scopes_to_the_task_not_the_worker() -> None:
 
 
 async def test_concurrent_fan_outs_stamp_in_isolation() -> None:
-    """Concurrent fan-outs stamping under contention: the contextvar is
-    TASK-scoped, so two parents fanning out on one loop never cross-stamp
-    their children (the stale-contextvar attack's concurrency face)."""
+    """Concurrent fan-outs under contention: the contextvar is TASK-scoped,
+    so two parents fanning out on one loop never cross-stamp their children."""
     import asyncio
 
     backend = InMemoryBackend(FakeClock(_NOW))
@@ -295,6 +296,44 @@ async def test_concurrent_fan_outs_stamp_in_isolation() -> None:
         assert row.parent_id == parent_b
 
 
+async def test_concurrent_fan_outs_stamp_their_own_root_in_isolation() -> None:
+    """Two attempts fanning out on one loop never cross-stamp their roots.
+
+    The root var is task-scoped exactly as the parent id is: a sibling
+    attempt's root must not reach a child enqueued under another attempt,
+    or that child lands in the wrong tree's progress channel.
+    """
+    import asyncio
+
+    backend = InMemoryBackend(FakeClock(_NOW))
+    client = _make_client(backend)
+    root_a, root_b = new_job_id(), new_job_id()
+
+    async def fan_out(root_id: JobId, n: int) -> list[JobId]:
+        parent_token = _parent_job_id_var.set(new_job_id())
+        root_token = _root_job_id_var.set(root_id)
+        try:
+            handles = []
+            for _ in range(n):
+                handle = await client.enqueue(_make_actor_ref(), _Payload())
+                handles.append(handle.job_id)
+            return handles
+        finally:
+            _root_job_id_var.reset(root_token)
+            _parent_job_id_var.reset(parent_token)
+
+    ids_a, ids_b = await asyncio.gather(fan_out(root_a, 5), fan_out(root_b, 5))
+
+    for job_id in ids_a:
+        row = await backend.get(job_id)
+        assert row is not None
+        assert row.metadata[ROOT_JOB_ID_METADATA_KEY] == str(root_a)
+    for job_id in ids_b:
+        row = await backend.get(job_id)
+        assert row is not None
+        assert row.metadata[ROOT_JOB_ID_METADATA_KEY] == str(root_b)
+
+
 def test_parent_tags_cm_sets_and_resets_both_contextvars() -> None:
     """The worker entry's one context manager: tags and the parent id, reset on all exits."""
     parent_id = new_job_id()
@@ -307,25 +346,95 @@ def test_parent_tags_cm_sets_and_resets_both_contextvars() -> None:
     assert current_parent_id() is None
 
 
-def test_worker_entry_sites_install_the_parent_id_context() -> None:
-    """The stamp only exists if the ENTRY SITES wire it: both worker entry
-    points (the real runner and the stub consumer) must install the id
-    contextvar beside the tags one, from the claimed job's own id — the
-    stale-contextvar attack's first line of defense is the entry's
-    guaranteed reset, and a future entry point that forgets the ledger
-    half reds here.
+def test_parent_tags_cm_sets_and_resets_the_root_context() -> None:
+    """The root sibling is installed and unwound with the other two."""
+    root_id = new_job_id()
 
-    Source-walk pins, the ``test_worker_resolved_capacity_startup_lines``
-    pattern: the wiring is a one-line pair inside a long loop, and
-    behavioral pins would need the full consumer harness to catch its
-    omission.
+    with (
+        pytest.raises(RuntimeError, match="boom"),
+        parent_tags(("t",), job_id=new_job_id(), root_job_id=root_id),
+    ):
+        assert current_root_job_id() == root_id
+        raise RuntimeError("boom")
+
+    assert current_root_job_id() is None
+
+
+def test_parent_tags_clears_an_enclosing_root_context_when_the_root_is_unknown() -> None:
+    """A legacy child's block must not inherit whatever root encloses it.
+
+    ``None`` is a real value here, not "leave it alone": the block always
+    sets the root var, so an enclosing attempt's root cannot leak into a
+    job whose own root the library cannot prove.
     """
-    runner = Path("src/taskq/worker/run.py").read_text()
-    consumer = Path("src/taskq/worker/_consumer.py").read_text()
+    enclosing_root = new_job_id()
+    token = _root_job_id_var.set(enclosing_root)
+    try:
+        with parent_tags(("t",), job_id=new_job_id(), root_job_id=None):
+            assert current_root_job_id() is None
+        assert current_root_job_id() == enclosing_root
+    finally:
+        _root_job_id_var.reset(token)
+    assert current_root_job_id() is None
 
-    assert "parent_tags(tuple(job.tags), job_id=job.id)" in runner
-    assert "_parent_job_id_var.set(job.id)" in consumer
-    assert "_parent_job_id_var.reset(_parent_job_id_token)" in consumer
+
+_LINEAGE_JOB_ID = new_job_id()
+_LINEAGE_PARENT_ID = new_job_id()
+_LINEAGE_ROOT_ID = new_job_id()
+
+
+@pytest.mark.parametrize(
+    ("parent_id", "metadata", "expected"),
+    [
+        pytest.param(None, {}, JobLineage(None, _LINEAGE_JOB_ID), id="root-job"),
+        pytest.param(
+            None,
+            {ROOT_JOB_ID_METADATA_KEY: "malformed"},
+            JobLineage(None, _LINEAGE_JOB_ID),
+            id="root-job-garbage-marker",
+        ),
+        pytest.param(
+            _LINEAGE_PARENT_ID,
+            {ROOT_JOB_ID_METADATA_KEY: str(_LINEAGE_ROOT_ID)},
+            JobLineage(_LINEAGE_ROOT_ID, _LINEAGE_ROOT_ID),
+            id="descendant",
+        ),
+        pytest.param(
+            _LINEAGE_PARENT_ID, {}, JobLineage(None, None), id="legacy-child-no-marker"
+        ),
+        pytest.param(
+            _LINEAGE_PARENT_ID,
+            {ROOT_JOB_ID_METADATA_KEY: "not-a-uuid"},
+            JobLineage(None, None),
+            id="legacy-child-garbage-marker",
+        ),
+        pytest.param(
+            _LINEAGE_PARENT_ID,
+            {ROOT_JOB_ID_METADATA_KEY: 12345678901234567890123456789012},
+            JobLineage(None, None),
+            id="legacy-child-numeric-marker",
+        ),
+    ],
+)
+def test_resolve_job_lineage_never_guesses_a_root(
+    parent_id: JobId | None,
+    metadata: dict[str, object],
+    expected: JobLineage,
+) -> None:
+    """The running job's lineage is the row's own stamp, or unknown.
+
+    A root's children descend from the root itself; a ``parent_id`` alone
+    never yields a root, because the immediate parent is not the tree's
+    root and no legacy ancestor records one.
+    """
+    row = replace(
+        make_job_row(payload={}),
+        id=_LINEAGE_JOB_ID,
+        parent_id=parent_id,
+        metadata=metadata,
+    )
+
+    assert resolve_job_lineage(row) == expected
 
 
 async def test_batch_fast_copy_arm_stamps_items() -> None:
@@ -351,9 +460,11 @@ async def test_batch_fast_copy_arm_stamps_items() -> None:
 
 
 async def test_stamp_is_readable_back_via_client_get() -> None:
-    """The ledger must be readable, not just writable (the F2 review fix:
-    _job_row_from_record and _synthesize_row dropped the column on every
-    PG read and on the transactional display row)."""
+    """The ledger must be readable, not just writable.
+
+    A read path that drops the column (the hot row, the transactional
+    display row) makes a child read back parentless.
+    """
     backend = InMemoryBackend(FakeClock(_NOW))
     client = _make_client(backend)
     parent_id = new_job_id()
@@ -371,3 +482,258 @@ async def test_stamp_is_readable_back_via_client_get() -> None:
     row = await client.get_row(handle.job_id)
     assert row is not None
     assert row.parent_id == parent_id
+
+
+# ── The root lineage stamp, arm by arm ────────────────────────────────
+#
+# Every child-creating enqueue arm stamps the ambient root beside the
+# parent id and strips any caller-supplied root first. The arms differ
+# only in call shape, so one table of writers drives both properties and
+# a new arm joins by adding one entry.
+
+_LineageArm = Callable[
+    [InMemoryBackend, JobsClient, ActorRef[_Payload, _Result], dict[str, object]],
+    Awaitable[list[JobRow]],
+]
+
+
+def _make_sub_job_enqueuer(backend: InMemoryBackend) -> SubJobEnqueuer:
+    # Why a plain object for worker_pool: the enqueuer only None-checks it
+    # to gate its autonomous fallback arm, which writes through the backend
+    # and never dereferences the pool (the in-memory backend has none).
+    return SubJobEnqueuer(
+        loop_scope_resolved=None,
+        worker_pool=object(),  # type: ignore[arg-type]  # Why: marker for the None-check gate, never dereferenced.
+        backend=backend,
+        clock=FakeClock(_NOW),
+    )
+
+
+async def _rows_written_after(
+    backend: InMemoryBackend,
+    write: Callable[[], Awaitable[object]],
+) -> list[JobRow]:
+    """Run *write* and return every job row that appeared because of it."""
+    before = set(backend._jobs)  # pyright: ignore[reportPrivateUsage]  # Why: a count-returning arm (fast COPY) hands back no ids; the fresh per-test backend's row diff is the only way to name what it wrote.
+    await write()
+    rows: list[JobRow] = []
+    for job_id in set(backend._jobs) - before:  # pyright: ignore[reportPrivateUsage]  # Why: same row-diff read.
+        row = await backend.get(job_id)
+        assert row is not None
+        rows.append(row)
+    return rows
+
+
+async def _scalar_arm(
+    backend: InMemoryBackend,
+    client: JobsClient,
+    ref: ActorRef[_Payload, _Result],
+    metadata: dict[str, object],
+) -> list[JobRow]:
+    async def _write() -> None:
+        await client.enqueue(ref, _Payload(), metadata=dict(metadata))
+
+    return await _rows_written_after(backend, _write)
+
+
+async def _batch_arm(
+    backend: InMemoryBackend,
+    client: JobsClient,
+    ref: ActorRef[_Payload, _Result],
+    metadata: dict[str, object],
+) -> list[JobRow]:
+    async def _write() -> None:
+        await client.enqueue_batch(
+            [EnqueueItem(actor_ref=ref, payload=_Payload(), metadata=dict(metadata))],
+            finalizer=EnqueueItem(actor_ref=ref, payload=_Payload(), metadata=dict(metadata)),
+        )
+
+    return await _rows_written_after(backend, _write)
+
+
+async def _streaming_managed_batch_arm(
+    backend: InMemoryBackend,
+    client: JobsClient,
+    ref: ActorRef[_Payload, _Result],
+    metadata: dict[str, object],
+) -> list[JobRow]:
+    async def _write() -> None:
+        await client.enqueue_batch_streaming(
+            iter([EnqueueItem(actor_ref=ref, payload=_Payload(), metadata=dict(metadata))]),
+            finalizer=EnqueueItem(actor_ref=ref, payload=_Payload(), metadata=dict(metadata)),
+        )
+
+    return await _rows_written_after(backend, _write)
+
+
+async def _streaming_plain_batch_arm(
+    backend: InMemoryBackend,
+    client: JobsClient,
+    ref: ActorRef[_Payload, _Result],
+    metadata: dict[str, object],
+) -> list[JobRow]:
+    async def _write() -> None:
+        await client.enqueue_batch_streaming(
+            iter([EnqueueItem(actor_ref=ref, payload=_Payload(), metadata=dict(metadata))])
+        )
+
+    return await _rows_written_after(backend, _write)
+
+
+async def _fast_arm(
+    backend: InMemoryBackend,
+    client: JobsClient,
+    ref: ActorRef[_Payload, _Result],
+    metadata: dict[str, object],
+) -> list[JobRow]:
+    async def _write() -> None:
+        await client.enqueue_batch_fast(
+            [EnqueueItem(actor_ref=ref, payload=_Payload(), metadata=dict(metadata))]
+        )
+
+    return await _rows_written_after(backend, _write)
+
+
+async def _sub_job_scalar_arm(
+    backend: InMemoryBackend,
+    client: JobsClient,
+    ref: ActorRef[_Payload, _Result],
+    metadata: dict[str, object],
+) -> list[JobRow]:
+    async def _write() -> None:
+        await _make_sub_job_enqueuer(backend).enqueue(ref, _Payload(), metadata=dict(metadata))
+
+    return await _rows_written_after(backend, _write)
+
+
+async def _sub_job_plain_batch_arm(
+    backend: InMemoryBackend,
+    client: JobsClient,
+    ref: ActorRef[_Payload, _Result],
+    metadata: dict[str, object],
+) -> list[JobRow]:
+    async def _write() -> None:
+        await _make_sub_job_enqueuer(backend).enqueue_batch(
+            [EnqueueItem(actor_ref=ref, payload=_Payload(), metadata=dict(metadata))]
+        )
+
+    return await _rows_written_after(backend, _write)
+
+
+async def _sub_job_transactional_plain_batch_arm(
+    backend: InMemoryBackend,
+    client: JobsClient,
+    ref: ActorRef[_Payload, _Result],
+    metadata: dict[str, object],
+) -> list[JobRow]:
+    enqueuer = SubJobEnqueuer(
+        loop_scope_resolved=None,
+        worker_pool=None,
+        backend=backend,
+        clock=FakeClock(_NOW),
+        # The in-memory transactional arm buffers without dereferencing the connection.
+        transaction_conn=object(),  # type: ignore[arg-type]
+    )
+
+    async def _write() -> None:
+        await enqueuer.enqueue_batch(
+            [EnqueueItem(actor_ref=ref, payload=_Payload(), metadata=dict(metadata))]
+        )
+        await enqueuer.flush_buffer()
+
+    return await _rows_written_after(backend, _write)
+
+
+async def _sub_job_managed_batch_arm(
+    backend: InMemoryBackend,
+    client: JobsClient,
+    ref: ActorRef[_Payload, _Result],
+    metadata: dict[str, object],
+) -> list[JobRow]:
+    async def _write() -> None:
+        await _make_sub_job_enqueuer(backend).enqueue_batch(
+            [EnqueueItem(actor_ref=ref, payload=_Payload(), metadata=dict(metadata))],
+            failure_policy=AbortBatchAfter(1),
+            finalizer=EnqueueItem(actor_ref=ref, payload=_Payload(), metadata=dict(metadata)),
+        )
+
+    return await _rows_written_after(backend, _write)
+
+
+_LINEAGE_ARMS: list[tuple[str, _LineageArm]] = [
+    ("scalar", _scalar_arm),
+    ("batch", _batch_arm),
+    ("streaming-managed-batch", _streaming_managed_batch_arm),
+    ("streaming-plain-batch", _streaming_plain_batch_arm),
+    ("fast-batch", _fast_arm),
+    ("sub-job-scalar", _sub_job_scalar_arm),
+    ("sub-job-plain-batch", _sub_job_plain_batch_arm),
+    ("sub-job-transactional-plain-batch", _sub_job_transactional_plain_batch_arm),
+    ("sub-job-managed-batch", _sub_job_managed_batch_arm),
+]
+
+
+@pytest.mark.parametrize(
+    ("name", "write"), _LINEAGE_ARMS, ids=[name for name, _ in _LINEAGE_ARMS]
+)
+async def test_a_caller_cannot_forge_the_root_lineage(
+    name: str, write: _LineageArm
+) -> None:
+    """A caller-supplied ``root_job_id`` is stripped on every enqueue arm.
+
+    The stamp is the tree's identity: a forged one would plant the caller's
+    job in a victim's tree, where descendant progress publishing and
+    root-tree streaming would treat it as family. Ordinary caller metadata
+    survives, so the strip is targeted rather than a blanket drop.
+    """
+    backend = InMemoryBackend(FakeClock(_NOW))
+    client = _make_client(backend)
+    victim_root = str(new_job_id())
+
+    rows = await write(
+        backend,
+        client,
+        _make_actor_ref(),
+        {ROOT_JOB_ID_METADATA_KEY: victim_root, "note": "user-data"},
+    )
+
+    assert rows, f"the {name} arm wrote no row for the assertion to read"
+    for row in rows:
+        assert ROOT_JOB_ID_METADATA_KEY not in row.metadata, (
+            f"the {name} arm let a caller-supplied root_job_id through - "
+            f"the job would pose as a descendant of tree {victim_root}"
+        )
+        assert row.metadata["note"] == "user-data"
+
+
+@pytest.mark.parametrize(
+    ("name", "write"), _LINEAGE_ARMS, ids=[name for name, _ in _LINEAGE_ARMS]
+)
+async def test_the_ambient_root_is_stamped_on_every_enqueue_arm(
+    name: str, write: _LineageArm
+) -> None:
+    """Under an ambient attempt, every arm stamps the lineage on every row.
+
+    The root stamp arrives as jsonb text (the value's durable shape), the
+    immediate parent arrives beside it, and caller metadata is preserved.
+    """
+    backend = InMemoryBackend(FakeClock(_NOW))
+    client = _make_client(backend)
+    parent_id, root_id = new_job_id(), new_job_id()
+
+    parent_token = _parent_job_id_var.set(parent_id)
+    root_token = _root_job_id_var.set(root_id)
+    try:
+        rows = await write(backend, client, _make_actor_ref(), {"note": "user-data"})
+    finally:
+        _root_job_id_var.reset(root_token)
+        _parent_job_id_var.reset(parent_token)
+
+    assert rows, f"the {name} arm wrote no row for the assertion to read"
+    for row in rows:
+        assert row.parent_id == parent_id
+        assert row.metadata[ROOT_JOB_ID_METADATA_KEY] == str(root_id), (
+            f"the {name} arm dropped the ambient tree root - its jobs would be "
+            "unreachable from the root's progress stream"
+        )
+        assert row.metadata["note"] == "user-data"

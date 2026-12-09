@@ -71,6 +71,7 @@ __all__ = [
     "RECLAIM_OUTBOX_RETENTION_MULTIPLIER",
     "RELEASE_EXIT_TAIL_SLACK_SECS",
     "RESERVATION_RETRY_HINT_MARGIN",
+    "ROOT_JOB_ID_METADATA_KEY",
     "SMALLINT_MAX",
     "SMALLINT_MIN",
     "TERMINAL_WRITE_BUDGET_SECS",
@@ -1323,6 +1324,17 @@ WF_CANCEL_PRINCIPAL_KEY: Final[str] = "principal"
 """The operator's principal inside :data:`WF_CANCEL_METADATA_KEY` (resolved
 and redacted through ``taskq.audit.principal_subject`` before it is
 stored)."""
+
+ROOT_JOB_ID_METADATA_KEY: Final[str] = "root_job_id"
+"""The ``jobs.metadata`` key carrying the root ancestor of a fan-out tree.
+
+The enqueue boundary strips any caller-supplied value
+(:func:`taskq.client._args.build_enqueue_args`) and stamps its own from the
+enqueuing job's ambient root context, so the value is the library's word
+and not the caller's. A row carrying ``parent_id`` without a valid marker
+predates the stamp; :func:`taskq.client._enqueuer.resolve_job_lineage`
+refuses to guess its root from ``parent_id`` rather than fabricate one.
+"""
 
 QUEUE_CONCURRENCY_PREFIX: Final[str] = "taskq:global:queue:"
 """Reserved namespace for fleet-wide per-queue concurrency cap reservations.

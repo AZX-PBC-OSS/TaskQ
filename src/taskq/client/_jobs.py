@@ -75,7 +75,7 @@ from taskq.client._capacity import (
     DEFAULT_CAPACITY_READ_TIMEOUT,
     ActorCapacityCache,
 )
-from taskq.client._enqueuer import current_parent_id
+from taskq.client._enqueuer import current_parent_id, current_root_job_id
 from taskq.client._handle import JobHandle
 from taskq.client._redis_health import ping_redis_bounded
 from taskq.connections import _guard_caller_conn  # pyright: ignore[reportPrivateUsage]  # Why: the one in-flight caller-connection registry, shared with the workflow emit surfaces so cross-surface overlap is refused too.
@@ -753,6 +753,7 @@ class JobsClient:
                 fairness_key=fairness_key,
                 metadata=metadata,
                 parent_id=current_parent_id(),
+                stamp_root_job_id=current_root_job_id(),
                 identity_key=identity_key,
                 idempotency_key=idempotency_key,
                 idempotency_scope=idempotency_scope,
@@ -938,10 +939,12 @@ class JobsClient:
         # zero backend I/O, and the happy path validates each payload
         # exactly once (the validated model is what gets serialized).
         parent_id = current_parent_id()
+        root_job_id = current_root_job_id()
         args_list = build_batch_args(
             items,
             resolved_batch_id,
             parent_id=parent_id,
+            stamp_root_job_id=root_job_id,
             idempotency_max_bytes=self._idempotency_max_bytes,
             item_index_base=0,
         )
@@ -956,6 +959,7 @@ class JobsClient:
                 finalizer,
                 idempotency_max_bytes=self._idempotency_max_bytes,
                 parent_id=parent_id,
+                stamp_root_job_id=root_job_id,
                 item_index=len(items),
             )
 
@@ -1176,6 +1180,7 @@ class JobsClient:
                 finalizer,
                 idempotency_max_bytes=self._idempotency_max_bytes,
                 parent_id=current_parent_id(),
+                stamp_root_job_id=current_root_job_id(),
             )
 
         # Build a lazy generator of EnqueueArgs. The payload is validated
@@ -1194,8 +1199,9 @@ class JobsClient:
 
         # The ambient parent context, read once per call: the
         # generator is consumed lazily, possibly mid-transaction, so the
-        # contextvar is read at arm entry, never inside the generator.
+        # contextvars are read at arm entry, never inside the generator.
         ambient_parent_id = current_parent_id()
+        ambient_root_job_id = current_root_job_id()
 
         # Effective per-actor caps, memoized as actors appear (same
         # resolution as :meth:`enqueue` / :meth:`enqueue_batch`): without
@@ -1249,6 +1255,7 @@ class JobsClient:
                         # where no await is possible.
                         max_pending=effective_mp[ref.name],
                         parent_id=ambient_parent_id,
+                        stamp_root_job_id=ambient_root_job_id,
                         # The item's stream-global position: the atomic arm's
                         # generator enumerates the whole stream, so the raised
                         # PayloadValidationError names the caller's item directly.
@@ -1387,6 +1394,7 @@ class JobsClient:
                             resolved_batch_id,
                             max_pending_by_actor=effective_mp,
                             parent_id=ambient_parent_id,
+                            stamp_root_job_id=ambient_root_job_id,
                             idempotency_max_bytes=self._idempotency_max_bytes,
                             item_index_base=chunk_offset,
                         )
@@ -1572,6 +1580,7 @@ class JobsClient:
             items,
             resolved_batch_id,
             parent_id=current_parent_id(),
+            stamp_root_job_id=current_root_job_id(),
             idempotency_max_bytes=self._idempotency_max_bytes,
             item_index_base=0,
         )
