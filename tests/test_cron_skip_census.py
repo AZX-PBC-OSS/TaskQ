@@ -67,6 +67,7 @@ from .test_cron_loop import (
     _make_schedule_row,
     _SteppableMonotonic,
     _success_updates,
+    _suppression_updates,
     _tick,
 )
 from .test_cron_skipped_slots import (
@@ -434,10 +435,7 @@ async def test_a_budget_deferred_suppression_counts_only_once_it_commits(
     assert fired == 1, "tick 1: the consumer fires; the overdue peer defers"
     # The suppression UPDATE ran — the crash-window pin for the deferral
     # path: the write happened, the count has not.
-    suppressions = [
-        sql for sql, _args in conn.fetch_calls if "SET next_fire_at = f.next_fire" in sql
-    ]
-    assert len(suppressions) == 1
+    assert len(_suppression_updates(conn)) == 1
     assert counter_value(metric_reader, _SKIP_COUNTER) == 0, (
         "the rolled-back deferral counts nothing - its suppression UPDATE "
         "rolled back, the owed slots were not dropped by that tick"
