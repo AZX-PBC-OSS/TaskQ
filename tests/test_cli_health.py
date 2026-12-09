@@ -318,9 +318,16 @@ async def test_cli_metrics_exit_code_and_prometheus_body() -> None:
 # a real HealthServer to cover the status-line parsing and body-read branch.
 
 
-async def test_health_request_in_process_200_returns_zero() -> None:
+async def test_health_request_in_process_200_returns_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """_health_request against a healthy /live socket returns 0 in-process."""
     import taskq.cli as cli_mod
+
+    # Widen the 100 ms connect timeout when client and HealthServer share one
+    # event loop under coverage instrumentation; the fail-fast constant itself
+    # is pinned separately by test_cli_socket_absent_fail_fast_constant.
+    monkeypatch.setattr(cli_mod, "_CONNECT_TIMEOUT_S", 2.0)
 
     sock_path = _next_sock_path()
     deps = _make_deps(settings=_make_settings(sock_path))
@@ -335,9 +342,13 @@ async def test_health_request_in_process_200_returns_zero() -> None:
         await server.stop()
 
 
-async def test_health_request_in_process_non_2xx_returns_one() -> None:
+async def test_health_request_in_process_non_2xx_returns_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """_health_request against a failing /ready socket returns 1 in-process."""
     import taskq.cli as cli_mod
+
+    monkeypatch.setattr(cli_mod, "_CONNECT_TIMEOUT_S", 2.0)
 
     sock_path = _next_sock_path()
     pg_fail_pool = _StubPool(error=TimeoutError("acquire timed out"))

@@ -520,6 +520,27 @@ async def test_template_unseal_timeout_does_not_report_a_blocked_drop(
     )
 
 
+async def _assert_session_count(
+    pg_dsn: str,
+    expected: int,
+    *,
+    message: str = "",
+    max_wait_s: float = 5.0,
+) -> None:
+    """Wait briefly for PostgreSQL to reap closed backends from pg_stat_activity."""
+    observed = await _session_count(pg_dsn)
+    if observed == expected:
+        return
+    try:
+        async with asyncio.timeout(max_wait_s):
+            while observed != expected:
+                await asyncio.sleep(0.05)
+                observed = await _session_count(pg_dsn)
+    except TimeoutError:
+        pass
+    assert observed == expected, message or f"expected {expected} sessions, observed {observed}"
+
+
 @pytest.mark.parametrize(
     ("diagnostic_failure", "error_type"),
     [
@@ -591,7 +612,7 @@ async def test_failed_diagnostics_keep_the_drop_error_and_the_template_seal(
     assert all(conn.is_closed() for conn in opened), (
         "the diagnostic must close the session it opened even when its read fails"
     )
-    assert await _session_count(pg_dsn) == baseline
+    await _assert_session_count(pg_dsn, baseline)
 
 
 @pytest.mark.parametrize(
@@ -670,7 +691,7 @@ async def test_cancelled_diagnostics_propagate_signal_and_preserve_seal_and_clos
         assert all(conn.is_closed() for conn in opened), (
             "every session opened before cancellation must close deterministically"
         )
-        assert await _session_count(pg_dsn) == baseline
+        await _assert_session_count(pg_dsn, baseline)
     finally:
         for conn in opened:
             conn.terminate()
@@ -792,7 +813,7 @@ async def test_repeated_blocked_drops_leak_no_diagnostic_sessions(
         assert await _session_count(pg_dsn) == baseline + 1
     finally:
         await live_session.close()
-    assert await _session_count(pg_dsn) == baseline
+    await _assert_session_count(pg_dsn, baseline)
 
     drop_error = _drop_error("in-use")
     for index in range(3):
@@ -810,8 +831,10 @@ async def test_repeated_blocked_drops_leak_no_diagnostic_sessions(
         assert all(conn.is_closed() for conn in connections), (
             "both sessions must be closed before the drop error propagates, not reclaimed later"
         )
-        assert await _session_count(pg_dsn) == baseline, (
-            "a blocked drop must close its diagnostic session and leave no holder behind"
+        await _assert_session_count(
+            pg_dsn,
+            baseline,
+            message="a blocked drop must close its diagnostic session and leave no holder behind",
         )
 
     assert (
