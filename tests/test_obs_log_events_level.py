@@ -310,15 +310,18 @@ def test_filter_at_off_drops_the_event_stream(events_level: object) -> None:
         log = obs_mod.get_logger("taskq.test")
         log.warning("isolate-self-complete")
     assert len(cap) == 1
-    # Concurrent-index lifecycle events: completed drops at off, while started
-    # (unclassified fail-open) and WARNING failure survive so long builds and
-    # failures stay visible.
+    # Concurrent-index and per-migration lifecycle events: completed drops at
+    # off, while started (unclassified fail-open), the per-migration
+    # migration-starting line, and WARNING failure survive so long builds,
+    # crash attribution, and failures stay visible.
     with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
         log = obs_mod.get_logger("taskq.migrate")
+        log.info("migration-starting", key="01.00.00_01:pre")
         log.info("migration-concurrent-index-started", mode="concurrent")
         log.info("migration-concurrent-index-completed", outcome="ok")
         log.warning("migration-concurrent-index-failed", outcome="failed")
     assert [(e.get("event"), e.get("log_level")) for e in cap] == [
+        ("migration-starting", "info"),
         ("migration-concurrent-index-started", "info"),
         ("migration-concurrent-index-failed", "warning"),
     ]
@@ -424,6 +427,12 @@ def test_classification_table_pins() -> None:
     assert "migration-concurrent-index-started" not in obs_structlog._HAPPY_PATH_EVENTS
     assert "migration-concurrent-index-started" not in obs_structlog._ANOMALY_EVENTS
     assert "migration-concurrent-index-completed" not in obs_structlog._ANOMALY_EVENTS
+    # migration-starting is deliberately unclassified so crash attribution
+    # survives every events level, including off (see
+    # test_filter_at_off_drops_the_event_stream).
+    assert "migration-starting" not in obs_structlog._HAPPY_PATH_EVENTS
+    assert "migration-starting" not in obs_structlog._ANOMALY_EVENTS
+    assert "migration-starting" not in obs_structlog._DEBUG_ONLY_EVENTS
     for name in (
         "job-failed",
         "isolate-self-complete",

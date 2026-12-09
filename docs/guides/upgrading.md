@@ -267,6 +267,49 @@ escape hatch). For older transactional `CREATE INDEX` migrations on large
 tables, pre-building the index with `CREATE INDEX CONCURRENTLY` out of band
 still works seamlessly via `IF NOT EXISTS`.
 
+## Watching a migration run
+
+The runner reports each migration as it starts. Before the first statement of
+every migration it actually executes, it emits a structured INFO event on the
+`taskq.migrate` logger:
+
+| Field | Meaning |
+|---|---|
+| `key` | ledger identity, `{version}:{phase}` |
+| `filename` | the migration file now running |
+| `schema` | schema being migrated |
+| `phase` | `pre` or `post` |
+| `transactional` | the file's **declared** mode (`Migration.use_transaction`), the same value the ledger records |
+
+```console
+$ taskq migrate up --phase pre
+2026-12-09T09:14:02Z [info] migration-starting key=01.00.53_01:pre \
+    filename=01.00.53_01_pre_dead_letter_isolated_poison_classes.sql \
+    schema=taskq phase=pre transactional=True
+```
+
+The event fires for every migration that enters execution — transactional,
+non-transactional, and the private scratch/template seams alike — and never for
+migrations that are already applied or excluded by `--phase`, `--target`, or
+`--max-steps`, nor for a file refused by a pre-execution guard. It is
+intentionally left **unclassified** for `TASKQ_LOG_EVENTS_LEVEL` (like
+`migration-concurrent-index-started`), so it survives `warning` and `off`: when
+a deploy dies mid-migration, the last line in the stream names the file that
+was running.
+
+Programmatic callers can hook the same point synchronously by passing
+`on_migration_start=` to `apply_pending` or `apply_pending_locked`. The hook is
+called with the `Migration` about to run, after the `migration-starting` line
+and before its first statement, and must be **fast and nonblocking**: it is a
+plain synchronous callback for recording progress or emitting a metric, not a
+place to await I/O or offload work. If it raises, the run stops with
+`MigrationStartCallbackError` (public on `taskq.migrate`), whose `.migration`
+identifies the affected migration and whose message states that no SQL for it ran; migrations
+applied earlier in the same run stay applied and the chain of causes is
+preserved on `__cause__`. `apply_pending_locked` lets that error escape instead
+of converting it to the startup `migration failed` report, and still closes an
+owned connection and releases the advisory lock.
+
 ## Workflow run-scoped strict reservations (workflow schema 3)
 
 `run_reservations=` — a workflow's run-level buckets — ships with **no

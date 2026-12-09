@@ -1071,11 +1071,13 @@ and routine completion lines such as `migration-concurrent-index-completed`.
 Failures and anomalies (`job-failed`, `worker-watchdog-trip`,
 `migration-concurrent-index-failed`) continue to hit stderr at WARNING and
 above. Because OTel spans and the `job_events` ledger do not track in-flight
-schema migrations, `migration-concurrent-index-started` is intentionally left
-unclassified (fail-open) so long-running concurrent index builds still emit a
-start record at `warning` and `off`. The `trace_id`/`span_id` fields the
-processor chain injects (see the chain below) remain the correlation key from a
-surviving log line back to its span.
+schema migrations, `migration-starting` and
+`migration-concurrent-index-started` are intentionally left unclassified
+(fail-open) so every migration that begins, and every long-running concurrent
+index build, still emits a start record at `warning` and `off` — the last line
+before a crash names the file that was running. The `trace_id`/`span_id`
+fields the processor chain injects (see the chain below) remain the
+correlation key from a surviving log line back to its span.
 
 ### Processor chain
 

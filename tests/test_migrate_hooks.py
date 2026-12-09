@@ -15,7 +15,7 @@ import asyncpg
 import pytest
 from asyncpg.serverversion import split_server_version_string
 
-from taskq.migrate import apply_pending_locked
+from taskq.migrate import Migration, MigrationStartCallbackError, apply_pending_locked
 from tests._advisory_fake import AdvisoryLockState
 
 
@@ -32,6 +32,9 @@ class _FakeConn:
 
     def is_closed(self) -> bool:
         return self.closed
+
+    def is_in_transaction(self) -> bool:
+        return False
 
     async def execute(self, sql: str, *args: object) -> str:
         self.executed.append((sql, args))
@@ -212,3 +215,50 @@ async def test_conn_factory_error_raises_system_exit() -> None:
 
     with pytest.raises(SystemExit, match="migration failed"):
         await apply_pending_locked(schema="taskq", conn_factory=_boom_factory)
+
+
+# ── on_migration_start forwarding and typed escape ─────────────────────
+
+
+async def test_apply_pending_locked_forwards_on_migration_start_and_keeps_failure_typed() -> None:
+    """The startup wrapper forwards ``on_migration_start`` to ``apply_pending``
+    and lets a callback failure escape as ``MigrationStartCallbackError`` rather
+    than the ``SystemExit`` "migration failed" report, which would claim the
+    migration's SQL failed. The owned connection still closes and the advisory
+    lock is still released."""
+    migration = Migration(
+        version="90.70.00_01",
+        phase="pre",
+        description="start_signal_forwarded",
+        filename="90.70.00_01_pre_start_signal_forwarded.sql",
+        sql_template="SELECT 'forwarded_marker';",
+    )
+    conn = _FakeConn()
+    seen: list[Migration] = []
+    sink_closed = RuntimeError("progress sink is closed")
+    diagnose = AsyncMock()
+
+    def _refuse(m: Migration) -> None:
+        seen.append(m)
+        raise sink_closed
+
+    with (
+        patch("taskq.migrate.discover", return_value=[migration]),
+        patch("taskq.migrate.diagnose_apply_failure", new=diagnose),
+        pytest.raises(MigrationStartCallbackError) as exc_info,
+    ):
+        await apply_pending_locked(
+            schema="taskq",
+            conn_factory=_make_conn_factory(conn),  # type: ignore[arg-type]
+            on_migration_start=_refuse,
+        )
+
+    assert seen == [migration]
+    assert exc_info.value.migration is migration
+    assert exc_info.value.__cause__ is sink_closed
+    diagnose.assert_not_awaited()
+    assert not any("forwarded_marker" in sql for sql, _ in conn.executed), (
+        "the callback ran before the migration's SQL, so it must not have executed"
+    )
+    assert conn._advisory.holds == 0, "the advisory lock is released on the callback failure path"
+    assert conn.closed, "the owned connection is closed on the callback failure path"
