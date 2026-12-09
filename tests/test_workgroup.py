@@ -3378,7 +3378,15 @@ async def test_supervise_threads_has_isolated_actors_into_shutdown_grace_warning
         monkeypatch.setattr(loop, "remove_signal_handler", lambda _sig: True)
 
         with structlog.testing.capture_logs() as logs:
-            task = asyncio.create_task(_supervise(cfg, wg_instance=new_uuid(), health_pool=None))
+            task = asyncio.create_task(
+                _supervise(
+                    cfg,
+                    wg_instance=new_uuid(),
+                    health_pool=None,
+                    children={},
+                    shutting_down=asyncio.Event(),
+                )
+            )
             await asyncio.wait_for(sigterm_installed.wait(), timeout=5.0)
             installed_handlers[int(signal.SIGTERM)]()
             await asyncio.wait_for(task, timeout=5.0)
@@ -3440,7 +3448,15 @@ async def test_supervise_logs_isolated_pool_sizing_fanout_for_isolated_workgroup
         patch("asyncio.create_subprocess_exec", side_effect=_fake_spawn),
         structlog.testing.capture_logs() as logs,
     ):
-        task = asyncio.create_task(_supervise(cfg, wg_instance=new_uuid(), health_pool=None))
+        task = asyncio.create_task(
+            _supervise(
+                cfg,
+                wg_instance=new_uuid(),
+                health_pool=None,
+                children={w.name: _ChildState(spec=w) for w in cfg.workers},
+                shutting_down=asyncio.Event(),
+            )
+        )
         await asyncio.wait_for(sigterm_installed.wait(), timeout=5.0)
         installed_handlers[int(signal.SIGTERM)]()
         await asyncio.wait_for(task, timeout=5.0)
