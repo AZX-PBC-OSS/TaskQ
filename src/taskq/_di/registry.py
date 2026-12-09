@@ -214,6 +214,16 @@ class ProviderRegistry:
         )  # Why: internal map is dict[type, ProviderEntry[object]] (erasure boundary); get[T] recovers the type parameter
 
     @property
+    def is_sealed(self) -> bool:
+        """Whether :meth:`validate` has sealed this registry.
+
+        A caller that resolves a registry from a reference (``--di-registry``)
+        checks this: the bootstrapping consumer still has to register the
+        providers it owns, so a sealed registry cannot be handed over.
+        """
+        return self._sealed
+
+    @property
     def providers(self) -> dict[type, ProviderEntry[object]]:
         """Shallow copy preventing external mutation.
 

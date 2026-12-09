@@ -2,7 +2,7 @@
 
 import warnings
 from collections.abc import AsyncIterator, Iterator
-from typing import Annotated
+from typing import Annotated, Any, cast
 
 import pytest
 from pydantic import BaseModel
@@ -119,9 +119,28 @@ def test_register_class_duplicate_raises_value_error() -> None:
 
 def test_sealed_registry_rejects_registration() -> None:
     registry = ProviderRegistry()
-    registry._sealed = True
+    registry.validate()
     with pytest.raises(RuntimeError, match="sealed"):
         registry.register_value(_Settings, Scope.PROCESS, _Settings())
+
+
+def test_is_sealed_reports_the_validate_outcome() -> None:
+    """``is_sealed`` is the public read of the seal that registration enforces.
+
+    A resolver of a ``module:attr`` registry reference reads it to refuse a
+    registry its application already validated: bootstrap still has providers
+    of its own to register, and a sealed registry refuses them. It is
+    read-only, so no caller can unseal the invariant.
+    """
+    registry = ProviderRegistry()
+    registry.register_value(_Settings, Scope.PROCESS, _Settings())
+    assert registry.is_sealed is False
+
+    registry.validate()
+
+    assert registry.is_sealed is True
+    with pytest.raises(AttributeError):
+        cast(Any, registry).is_sealed = False
 
 
 # ── has_provider ──────────────────────────────────────────────────────

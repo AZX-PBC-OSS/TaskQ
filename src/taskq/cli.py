@@ -57,6 +57,7 @@ from taskq._cli_common import (
     duration_flag,
     format_max_attempts,
     load_cli_settings,
+    load_di_registry,
     load_pg_credential_provider,
     load_redis_credential_provider,
     resolve_provider_ref,
@@ -127,12 +128,17 @@ from taskq.connections import (
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex for defence-in-depth schema validation at this SQL interpolation site, the queue_ops convention.
     MAX_QUEUE_MAX_CONCURRENT,
+    NO_DI_REGISTRY_REF,
 )
 from taskq.exceptions import (
     ActorConfigDriftList,
     ActorDeregistrationError,
     ActorNotFoundError,
+    DependencyCycle,
+    DIError,
     EmptyFilterError,
+    MissingProvider,
+    ScopeViolation,
     UnsupportedPostgresVersionError,
     WorkflowCancellationRequiredError,
     WorkflowRetryRequiredError,
@@ -541,6 +547,32 @@ def _credential_connections(
     return conns, pg_provider, redis_provider
 
 
+def _di_validation_message(
+    exc: MissingProvider | DependencyCycle | ScopeViolation | DIError,
+    *,
+    di_registry_configured: bool,
+) -> str:
+    """The stderr line for a DI startup-validation refusal.
+
+    An actor whose provider nothing registered is usually a deployment that
+    never handed its registry over. When no ``--di-registry`` /
+    ``TASKQ_DI_REGISTRY`` is configured at all, the message names the setting
+    that would have supplied it; when one *was* configured the refusal is
+    about that registry's graph, so the operator is not told to set what is
+    already set.
+    """
+    if isinstance(exc, MissingProvider) and not di_registry_configured:
+        return (
+            f"{exc}\n"
+            "No --di-registry / TASKQ_DI_REGISTRY is configured for this worker, so "
+            "only TaskQ's built-in providers are registered. If the missing provider "
+            "is one your application supplies, register it in a "
+            "taskq.di.ProviderRegistry and name that registry with --di-registry "
+            "module:attr or TASKQ_DI_REGISTRY."
+        )
+    return str(exc)
+
+
 @worker_app.callback(invoke_without_command=True)
 def worker(
     actors: str = typer.Option(
@@ -678,6 +710,19 @@ def worker(
         "ref resolves to taskq.auth:USE_STATIC_CREDENTIALS, directly or from a "
         "factory. Overrides TASKQ_REDIS_CREDENTIAL_PROVIDER via dotenvmodel.",
     ),
+    di_registry: str | None = typer.Option(
+        None,
+        "--di-registry",
+        help="Module:attr reference to this worker's ProviderRegistry (e.g. "
+        "myapp.di:build_registry): an instance, or a synchronous zero-arg factory "
+        "returning one, that the application has not validated yet. The worker "
+        "registers its own providers and validates the result, so the "
+        "application's Clock, asyncpg pools, ErrorReporter, and RateLimitRegistry "
+        "take precedence over the built-in defaults. Use "
+        f"{NO_DI_REGISTRY_REF} to declare that no application providers exist. "
+        "Overrides TASKQ_DI_REGISTRY; an empty value is refused rather than "
+        "treated as unset.",
+    ),
 ) -> None:
     """Start a TaskQ worker consuming from the given actor registry."""
     if no_metrics_tcp and metrics_port is not None:
@@ -746,6 +791,23 @@ def worker(
     elif metrics_port is not None:
         settings.metrics_port = metrics_port
         neutralize_prometheus_pull_env(os.environ, strip_exporter=False)
+
+    # Resolved outside dotenvmodel on purpose: an empty optional value coerces
+    # to None on the way through the cascade, which would silently drop a
+    # `--di-registry ""` (e.g. an unset shell variable) instead of refusing it.
+    # The explicit flag is then written back so the settings the worker receives
+    # describe the configuration actually in force, as every other override does.
+    effective_di_ref = resolve_provider_ref(di_registry, settings.di_registry)
+    if di_registry is not None:
+        settings.di_registry = di_registry
+    # Before any credential provider is opened or OTel exporter configured: a
+    # bad DI ref must exit 1 without fetching a token or mutating global
+    # exporter state this process would then have to tear back down.
+    resolved_di_registry = (
+        load_di_registry(effective_di_ref, option="--di-registry")
+        if effective_di_ref is not None
+        else None
+    )
     connections, pg_provider, redis_provider = _credential_connections(
         settings,
         resolve_provider_ref(pg_credential_provider, settings.pg_credential_provider),
@@ -780,6 +842,7 @@ def worker(
         code = _worker_main(
             settings,
             actor_registry=registry,
+            di_registry=resolved_di_registry,
             connections=connections,
             pg_credential_provider=pg_provider,
             until_idle=until_idle,
@@ -797,6 +860,11 @@ def worker(
         # Why: the remedy hint is folded into ActorConfigDriftList.__str__
         # itself (see exceptions.py), don't print it a second time here.
         typer.echo(str(e), err=True)
+        raise typer.Exit(code=1) from None
+    except (MissingProvider, DependencyCycle, ScopeViolation, DIError) as e:
+        typer.echo(
+            _di_validation_message(e, di_registry_configured=effective_di_ref is not None), err=True
+        )
         raise typer.Exit(code=1) from None
     except InvalidPasswordError as e:
         # The default DSN points at localhost:5432 (quick-start.md); a

@@ -30,6 +30,8 @@ from dotenvmodel import DotEnvModelError
 
 from taskq._bounded_open import open_within_connect_budget
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded, close_provider_bounded
+from taskq._di._resolve import DIRegistryResolutionError, resolve_di_registry
+from taskq._di.registry import ProviderRegistry
 from taskq._text import PG_CREDENTIAL_PROVIDER_FLAG
 from taskq.auth import (
     CredentialProviderResolutionError,
@@ -56,6 +58,7 @@ __all__ = [
     "duration_flag",
     "format_max_attempts",
     "load_cli_settings",
+    "load_di_registry",
     "load_pg_credential_provider",
     "load_redis_credential_provider",
     "resolve_provider_ref",
@@ -289,7 +292,7 @@ def load_cli_settings[SettingsT: TaskQSettings](
 
 
 def resolve_provider_ref(flag: str | None, configured: str | None) -> str | None:
-    """Resolve a credential-provider ref: the explicit CLI flag beats settings.
+    """Resolve an optional reference: the explicit CLI flag beats settings.
 
     The refs are ordinary settings, so they take part in dotenvmodel's
     ``.env`` cascade like everything else; an omitted flag defers to the
@@ -334,6 +337,25 @@ def _resolve_cli_provider[ProviderT](
     try:
         return resolve(ref)
     except CredentialProviderResolutionError as exc:
+        typer.echo(f"{option}: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+
+
+def load_di_registry(ref: str, *, option: str) -> ProviderRegistry | None:
+    """Resolve a ``--di-registry`` style ref for one CLI command.
+
+    Returns ``None`` when the ref declares no application providers
+    deliberately (``taskq.di:NO_DI_REGISTRY``). Every unsafe shape - an
+    unresolvable or malformed ref, a bare class, a factory that raised or
+    returned ``None``, an async factory, an already-sealed registry - becomes
+    the operator-facing stderr line this command's flag names and exit 1. A
+    worker that booted with the default providers instead would dispatch
+    against a ``Clock``/pool/``ErrorReporter`` the application never chose and
+    look healthy doing it.
+    """
+    try:
+        return resolve_di_registry(ref)
+    except DIRegistryResolutionError as exc:
         typer.echo(f"{option}: {exc}", err=True)
         raise typer.Exit(code=1) from None
 

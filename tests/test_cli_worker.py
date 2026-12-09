@@ -1,7 +1,7 @@
 """Tests for taskq worker CLI subcommand."""
 
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -12,7 +12,16 @@ from typer.testing import CliRunner
 
 from taskq.actor import ActorRef, actor
 from taskq.cli import app, main
-from taskq.exceptions import ActorConfigDriftError, ActorConfigDriftList
+from taskq.constants import NO_DI_REGISTRY_REF
+from taskq.di import ProviderRegistry, Scope
+from taskq.exceptions import (
+    ActorConfigDriftError,
+    ActorConfigDriftList,
+    DependencyCycle,
+    DIError,
+    MissingProvider,
+    ScopeViolation,
+)
 from taskq.testing.assertions import plain_cli_output
 
 runner = CliRunner()
@@ -39,6 +48,37 @@ _BAD_TYPE_PATH = "tests.test_cli_worker:_BAD_TYPE"
 
 _WATCH_PATH_ONE = "/tmp/one"  # noqa: S108 # Why: literal never touched on disk - dev_watch_loop is stubbed.
 _WATCH_PATH_TWO = "/tmp/two"  # noqa: S108 # Why: literal never touched on disk - dev_watch_loop is stubbed.
+
+
+# ── DI registry targets ──────────────────────────────────────────────────
+
+_DI_REGISTRY = ProviderRegistry()
+
+#: Every call of a factory the worker resolved, so a test can prove the command
+#: never reached the credential path at all.
+_CREDENTIAL_PROVIDER_CALLS: list[int] = []
+
+#: Every build of the application's DI registry, so a test can prove resolution
+#: happens once per start and is never cached across starts.
+_DI_FACTORY_CALLS: list[int] = []
+
+
+def build_di_registry() -> ProviderRegistry:
+    return ProviderRegistry()
+
+
+def build_counted_di_registry() -> ProviderRegistry:
+    _DI_FACTORY_CALLS.append(1)
+    return ProviderRegistry()
+
+
+class _RecordingPgProvider:
+    async def get_pg_credential(self) -> Any: ...
+
+
+def make_recording_pg_provider() -> _RecordingPgProvider:
+    _CREDENTIAL_PROVIDER_CALLS.append(1)
+    return _RecordingPgProvider()
 
 
 def test_actors_resolution_passes_registry_to_worker_main(monkeypatch: Any) -> None:
@@ -709,3 +749,241 @@ def test_metrics_port_flag_strips_inherited_otel_prometheus_port(
         "otel_port": None,
         "otel_host": "127.0.0.1",
     }
+
+
+# ── --di-registry ────────────────────────────────────────────────────────
+
+
+def _capture_worker_main(monkeypatch: pytest.MonkeyPatch, captured: dict[str, Any]) -> None:
+    """Record what the bootstrap entrypoint receives without starting a worker."""
+
+    def fake_worker_main(settings: Any, **kwargs: Any) -> int:
+        captured["settings"] = settings
+        captured.update(kwargs)
+        return 0
+
+    monkeypatch.setattr("taskq.cli._worker_main", fake_worker_main)
+
+
+def _failing_worker_main(error: Exception) -> Callable[..., int]:
+    """A ``_worker_main`` stand-in that raises *error*, as bootstrap does."""
+
+    def fail(*_args: Any, **_kwargs: Any) -> int:
+        raise error
+
+    return fail
+
+
+def test_di_registry_defaults_to_no_application_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nothing configured passes ``None``: the worker keeps its built-in providers."""
+    captured: dict[str, Any] = {}
+    _capture_worker_main(monkeypatch, captured)
+
+    result = runner.invoke(app, ["worker", "--actors", _REGISTRY_PATH])
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert captured["di_registry"] is None
+    assert captured["settings"].di_registry is None
+
+
+def test_di_registry_flag_overrides_the_env_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``--di-registry`` is the highest-precedence surface for the reference."""
+    captured: dict[str, Any] = {}
+    _capture_worker_main(monkeypatch, captured)
+    monkeypatch.setenv("TASKQ_DI_REGISTRY", "taskq.di:NO_DI_REGISTRY")
+
+    result = runner.invoke(
+        app,
+        ["worker", "--actors", _REGISTRY_PATH, "--di-registry", f"{__name__}:_DI_REGISTRY"],
+    )
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert captured["di_registry"] is _DI_REGISTRY
+    assert captured["settings"].di_registry == f"{__name__}:_DI_REGISTRY"
+
+
+def test_di_registry_env_setting_reaches_the_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``TASKQ_DI_REGISTRY`` alone is enough: the omitted flag defers to it."""
+    captured: dict[str, Any] = {}
+    _capture_worker_main(monkeypatch, captured)
+    monkeypatch.setenv("TASKQ_DI_REGISTRY", f"{__name__}:build_di_registry")
+
+    result = runner.invoke(app, ["worker", "--actors", _REGISTRY_PATH])
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert isinstance(captured["di_registry"], ProviderRegistry)
+    assert captured["di_registry"].is_sealed is False
+
+
+def test_an_empty_di_registry_flag_is_refused_before_the_worker_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``--di-registry "$UNSET_VAR"`` fails closed instead of meaning "unset".
+
+    dotenvmodel coerces an empty optional value to ``None``, so a flag routed
+    through the settings cascade would drop the operator's explicit request and
+    start the worker on the built-in providers - the silent opt-out this whole
+    surface exists to prevent.
+    """
+    started: list[int] = []
+    monkeypatch.setattr("taskq.cli._worker_main", lambda *_a, **_kw: started.append(1) or 0)
+
+    result = runner.invoke(app, ["worker", "--actors", _REGISTRY_PATH, "--di-registry", ""])
+
+    assert result.exit_code == 1, f"stderr: {result.stderr}"
+    assert started == [], "the worker must not start on a refused reference"
+    err = plain_cli_output(result.stderr)
+    assert err.startswith("--di-registry: ")
+    assert "module:attr" in err
+
+
+def test_the_opt_out_sentinel_defeats_an_ambient_reference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``taskq.di:NO_DI_REGISTRY`` on the flag beats the env var and the dotfile.
+
+    A supervised child inherits its parent's environment (and, under
+    ``DOTENV_OVERRIDE=true``, its dotfiles); naming the sentinel is how one
+    worker in that fleet declares it has no application providers.
+    """
+    (tmp_path / ".env.local").write_text(f"TASKQ_DI_REGISTRY={__name__}:build_di_registry\n")
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+    monkeypatch.setenv("DOTENV_OVERRIDE", "true")
+    monkeypatch.setenv("TASKQ_DI_REGISTRY", f"{__name__}:build_di_registry")
+    captured: dict[str, Any] = {}
+    _capture_worker_main(monkeypatch, captured)
+
+    result = runner.invoke(
+        app,
+        ["worker", "--actors", _REGISTRY_PATH, "--di-registry", NO_DI_REGISTRY_REF],
+    )
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert captured["di_registry"] is None
+    assert captured["settings"].di_registry == NO_DI_REGISTRY_REF
+
+
+def test_a_bad_di_reference_exits_before_credentials_or_exporters_are_touched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The DI reference resolves first: no credential fetched, no OTel state set.
+
+    Both consumers mutate process-global state a failed start would then have
+    to unwind - a fetched token and a live exporter chain - so a bad reference
+    must exit 1 before either runs.
+    """
+    _CREDENTIAL_PROVIDER_CALLS.clear()
+    exporter_calls: list[int] = []
+    monkeypatch.setenv("TASKQ_PG_CREDENTIAL_PROVIDER", f"{__name__}:make_recording_pg_provider")
+    monkeypatch.setattr("taskq.cli.configure_exporters", lambda _settings: exporter_calls.append(1))
+
+    result = runner.invoke(
+        app,
+        ["worker", "--actors", _REGISTRY_PATH, "--di-registry", "no.such.module:REGISTRY"],
+    )
+
+    assert result.exit_code == 1, f"stderr: {result.stderr}"
+    assert _CREDENTIAL_PROVIDER_CALLS == [], "a credential provider was resolved"
+    assert exporter_calls == [], "OTel exporters were configured"
+    assert "module not found" in plain_cli_output(result.stderr)
+
+
+_DI_STARTUP_ERRORS = [
+    pytest.param(
+        MissingProvider(type_name="Clock", required_by="myapp.actors:run"),
+        id="missing-provider",
+    ),
+    pytest.param(DependencyCycle(["Clock", "Repo", "Clock"]), id="dependency-cycle"),
+    pytest.param(
+        ScopeViolation(
+            from_scope=Scope.LOOP, to_scope=Scope.PROCESS, type_name="Pool", dependent="Repo"
+        ),
+        id="scope-violation",
+    ),
+    pytest.param(DIError("unresolvable annotation in myapp.actors:run"), id="di-error"),
+]
+
+
+@pytest.mark.parametrize("error", _DI_STARTUP_ERRORS)
+def test_a_di_startup_validation_error_prints_clean_stderr_and_exits_1(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    """A bad provider graph is a startup refusal, not a traceback."""
+    monkeypatch.setattr("taskq.cli._worker_main", _failing_worker_main(error))
+
+    result = runner.invoke(
+        app,
+        ["worker", "--actors", _REGISTRY_PATH, "--di-registry", NO_DI_REGISTRY_REF],
+    )
+
+    assert result.exit_code == 1, f"stderr: {result.stderr}"
+    err = plain_cli_output(result.stderr)
+    assert str(error) in err
+    assert "Traceback" not in err
+
+
+def test_a_missing_provider_names_the_flags_when_no_registry_is_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The commonest cause of a missing provider is an unsupplied registry.
+
+    Without the hint the operator reads "no provider registered for Clock" and
+    has no pointer to the setting that would have registered it.
+    """
+    error = MissingProvider(type_name="Clock", required_by="myapp.actors:run")
+    monkeypatch.setattr("taskq.cli._worker_main", _failing_worker_main(error))
+
+    result = runner.invoke(app, ["worker", "--actors", _REGISTRY_PATH])
+
+    assert result.exit_code == 1, f"stderr: {result.stderr}"
+    err = plain_cli_output(result.stderr)
+    assert str(error) in err
+    assert "--di-registry" in err
+    assert "TASKQ_DI_REGISTRY" in err
+
+
+def test_a_missing_provider_does_not_name_the_flags_when_a_registry_is_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A configured reference means the graph is at fault, not the setting."""
+    error = MissingProvider(type_name="Clock", required_by="myapp.actors:run")
+    monkeypatch.setattr("taskq.cli._worker_main", _failing_worker_main(error))
+
+    result = runner.invoke(
+        app,
+        ["worker", "--actors", _REGISTRY_PATH, "--di-registry", NO_DI_REGISTRY_REF],
+    )
+
+    assert result.exit_code == 1, f"stderr: {result.stderr}"
+    err = plain_cli_output(result.stderr)
+    assert str(error) in err
+    assert "TASKQ_DI_REGISTRY" not in err
+
+
+def test_the_di_registry_factory_runs_once_per_start_and_is_never_cached(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Resolution builds one registry per start and shares nothing across starts.
+
+    A factory that opens pools or HTTP clients must be invoked exactly once per
+    worker: resolving it twice would leave the first set of resources unowned,
+    and caching the result would hand the next start the previous process's
+    registry.
+    """
+    _DI_FACTORY_CALLS.clear()
+    captured: list[Any] = []
+
+    def fake_worker_main(settings: Any, **kwargs: Any) -> int:
+        captured.append(kwargs["di_registry"])
+        return 0
+
+    monkeypatch.setattr("taskq.cli._worker_main", fake_worker_main)
+    monkeypatch.setenv("TASKQ_DI_REGISTRY", f"{__name__}:build_counted_di_registry")
+
+    for _ in range(2):
+        result = runner.invoke(app, ["worker", "--actors", _REGISTRY_PATH])
+        assert result.exit_code == 0, f"stderr: {result.stderr}"
+
+    assert len(_DI_FACTORY_CALLS) == 2, "one build per start"
+    assert all(isinstance(registry, ProviderRegistry) for registry in captured)
+    assert captured[0] is not captured[1], "a registry must not be reused across starts"

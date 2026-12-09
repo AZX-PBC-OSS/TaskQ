@@ -59,6 +59,7 @@ __all__ = [
     "MAX_QUEUE_MAX_CONCURRENT",
     "MAX_RESULT_BYTES",
     "MIN_DEFERRAL_INTERVAL",
+    "NO_DI_REGISTRY_REF",
     "PG_MAX_IDENTIFIER_BYTES",
     "PROGRESS_CHANNEL_FMT",
     "PROGRESS_GLOBAL_CHANNEL_FMT",
@@ -766,6 +767,17 @@ lives here rather than in either: :mod:`taskq.auth` resolves the reference to
 its :data:`~taskq.auth.USE_STATIC_CREDENTIALS` sentinel, and
 :mod:`taskq.settings` exempts exactly this literal from the credential-provider
 pool-floor refusal.
+"""
+
+NO_DI_REGISTRY_REF: Final[str] = "taskq.di:NO_DI_REGISTRY"
+"""The ``module:attr`` reference that declares a worker has no application providers.
+
+An operator writes this ref in ``--di-registry`` / ``TASKQ_DI_REGISTRY`` to opt
+out of DI deliberately - including from an inherited environment, where it
+overrides an ambient ``TASKQ_DI_REGISTRY``. It is a fact about two consumers, so
+it lives here rather than in either, exactly as
+:data:`USE_STATIC_CREDENTIALS_REF` does: :mod:`taskq.di` resolves it, and the
+operator CLI names it in help text and in its refusals.
 """
 
 WATCHDOG_METRICS_FLUSH_TIMEOUT_SECS: Final[float] = 2.0
