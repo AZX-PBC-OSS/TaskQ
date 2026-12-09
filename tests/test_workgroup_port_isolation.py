@@ -41,8 +41,29 @@ from tests._workgroup_health_child import (
 
 _REPO_ROOT: Final[Path] = Path(__file__).resolve().parent.parent
 
+# Dedicated non-ephemeral per-xdist-worker TCP port band (clear of Linux
+# 32768-60999 / macOS 49152-65535 ephemeral ranges and _prom_review's 30000+
+# band) so subprocess listeners never suffer bind-close-rebind EADDRINUSE races
+# against parallel xdist workers or kernel/Docker ephemeral sockets.
+_WORKGROUP_PORT_BASE: Final[int] = 28000
+_WORKGROUP_PORT_STRIDE: Final[int] = 100
+_next_port_offset: int = 0
+
 
 def _free_tcp_port() -> int:
+    global _next_port_offset
+    worker = os.environ.get("PYTEST_XDIST_WORKER", "")
+    worker_idx = int(worker[2:]) if worker.startswith("gw") and worker[2:].isdigit() else 0
+    band_start = _WORKGROUP_PORT_BASE + worker_idx * _WORKGROUP_PORT_STRIDE
+    for _ in range(_WORKGROUP_PORT_STRIDE):
+        candidate = band_start + (_next_port_offset % _WORKGROUP_PORT_STRIDE)
+        _next_port_offset += 1
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind(("127.0.0.1", candidate))
+            except OSError:
+                continue
+            return candidate
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
