@@ -14,11 +14,13 @@ import random
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from datetime import UTC, datetime
-from typing import Any, Final, assert_never, cast
+from typing import Any, Final, Literal, assert_never, cast
+from uuid import UUID
 
 import structlog
 from pydantic import ValidationError
 
+from taskq import _json
 from taskq._close import CLOSE_TIMEOUT_SECS, close_redis_bounded
 from taskq._ids import canonical_job_id
 from taskq.backend._protocol import Backend, JobId, JobRow, JobStatus
@@ -77,6 +79,25 @@ Nothing announces a job's progress or terminal write over NOTIFY, so a
 client without Redis observes the row at this cadence (the transport floors
 it at :data:`POLL_INTERVAL_FLOOR_SECS` and jitters each wait, so a tiny
 interval cannot hammer the database)."""
+
+
+type _StreamPollOperation = Literal["reconcile", "liveness", "decode"]
+"""Bounded attribution for database/decode failures charged to a Redis stream's budget."""
+
+
+def _coerce_job_id(value: object) -> JobId:
+    """Narrow a caller-supplied job id once to a canonical ``JobId`` (``UUID``).
+
+    ``JobId`` is a static ``NewType`` over ``UUID``, so a runtime caller can
+    still hand in an uppercase or hyphenless UUID string. Normalising once at
+    the transport boundary keeps channel names, tracker state, and backend
+    reads on the same canonical lowercase 36-character form.
+    """
+    if isinstance(value, UUID):
+        return JobId(UUID(bytes=value.bytes)) if type(value) is not UUID else JobId(value)
+    if isinstance(value, str):
+        return JobId(UUID(value))
+    raise TypeError(f"job_id must be a UUID or UUID string, got {type(value).__name__}")
 
 
 def _is_infra_error(exc: BaseException) -> bool:
@@ -215,7 +236,7 @@ async def redis_event_stream[EventT](
         except Exception as exc:
             if not _is_infra_error(exc):
                 raise
-            _budget_failure(exc)
+            _budget_failure(exc, operation="liveness")
             return None
 
     def _budget_reset() -> None:
@@ -224,16 +245,16 @@ async def redis_event_stream[EventT](
         failures_since = None
         consecutive_failures = 0
 
-    def _budget_failure(exc: Exception) -> None:
+    def _budget_failure(exc: Exception, *, operation: _StreamPollOperation) -> None:
         """Feed one infra failure to the stream's failure budget.
 
-        Both legs of the loop - the on_timeout re-read and decode_message
-        (which re-reads the row through the backend on ``TaskQ.stream``'s
-        transport) - funnel through here so the budget is the stream's,
-        not a leg's: either leg's failures spend the same run and neither
-        can hide from it. Warns once per failure and raises
-        :class:`~taskq.exceptions.StreamUnavailable` when failures span
-        the budget; the caller retries its leg when this returns.
+        All database-backed legs of the loop (``reconcile`` on timeout,
+        ``liveness`` in ``ends_after``, and ``decode`` when a message decoder
+        re-reads the row) funnel through here so the budget is the stream's,
+        not a leg's, while keeping the failing leg visible in logs. Warns once
+        per failure and raises :class:`~taskq.exceptions.StreamUnavailable`
+        when failures span the budget; the caller retries its leg when this
+        returns.
         """
         nonlocal failures_since, consecutive_failures
         now = clock()
@@ -245,6 +266,7 @@ async def redis_event_stream[EventT](
             logger.error(
                 "stream-poll-abandoned",
                 job_id=str(job_id),
+                operation=operation,
                 **channel_log_fields,
                 error_type=type(exc).__name__,
                 consecutive_failures=consecutive_failures,
@@ -257,14 +279,14 @@ async def redis_event_stream[EventT](
                 elapsed=elapsed,
                 last_error=exc,
             ) from exc
-        # One warning per failed call, named for the job and the
-        # exception type: enough to trace an outage, without the
-        # message text (server errors can quote data). The next poll
-        # timeout or message is the retry; a blip that clears is
-        # invisible beyond this line.
+        # One warning per failed call, named for the job, failing operation,
+        # and exception type: enough to trace an outage, without the message
+        # text (server errors can quote data). The next poll timeout or message
+        # is the retry; a blip that clears is invisible beyond this line.
         logger.warning(
             "stream-poll-error",
             job_id=str(job_id),
+            operation=operation,
             error_type=type(exc).__name__,
             consecutive_failures=consecutive_failures,
             elapsed_secs=round(elapsed, 3),
@@ -318,7 +340,7 @@ async def redis_event_stream[EventT](
         except Exception as exc:
             if not _is_infra_error(exc):
                 raise
-            _budget_failure(exc)
+            _budget_failure(exc, operation="decode")
             return None, False
         return event, True
 
@@ -351,7 +373,7 @@ async def redis_event_stream[EventT](
                     except Exception as exc:
                         if not _is_infra_error(exc):
                             raise
-                        _budget_failure(exc)
+                        _budget_failure(exc, operation="reconcile")
                         continue
                     if event is not None:
                         yield event
@@ -546,6 +568,8 @@ def row_to_progress_event(row: JobRow, *, status_changed: bool) -> ProgressEvent
     return ProgressEvent(
         kind=kind,  # type: ignore[arg-type]  # Why: kind is narrowed to "progress"|"state_change" by the ternary but pyright cannot track str→Literal narrowing.
         job_id=row.id,
+        parent_id=row.parent_id,
+        root_job_id=canonical_job_id(row.metadata.get(ROOT_JOB_ID_METADATA_KEY)),
         actor=row.actor,
         ts=datetime.now(UTC),
         seq=row.progress_seq,
@@ -619,6 +643,8 @@ async def progress_event_stream(
         raise NotImplementedError(
             "progress_stream requires Redis; in-memory backend does not support SSE."
         )
+
+    job_id = _coerce_job_id(job_id)
 
     if include_children:
         if redis_client is None or schema_name is None:
@@ -694,9 +720,30 @@ async def progress_event_stream(
                 yield event
         return
 
+    # Opening read for facade callers (missing_is_error=True) on PG fallback so
+    # an unknown id raises KeyError promptly and a live row replays once without
+    # waiting for the first poll interval.
+    last_seq = -1
+    last_status: JobStatus | None = None
+    if missing_is_error:
+        current = await backend.get(job_id)
+        if current is None:
+            raise KeyError(job_id)
+        yield row_to_progress_event(current, status_changed=True)
+        if current.status in TERMINAL_STATUSES:
+            return
+        last_seq = current.progress_seq
+        last_status = current.status
+
     # aclosing: same upstream-close contract as the Redis path above.
     async with contextlib.aclosing(
-        _pg_progress_event_stream(backend, job_id, missing_is_error=missing_is_error)
+        _pg_progress_event_stream(
+            backend,
+            job_id,
+            last_seq=last_seq,
+            last_status=last_status,
+            missing_is_error=missing_is_error,
+        )
     ) as feed:
         async for event in feed:
             yield event
@@ -769,7 +816,12 @@ async def _redis_progress_event_stream(
 
 
 async def _pg_progress_event_stream(
-    backend: Backend, job_id: JobId, *, missing_is_error: bool = False
+    backend: Backend,
+    job_id: JobId,
+    *,
+    last_seq: int = -1,
+    last_status: JobStatus | None = None,
+    missing_is_error: bool = False,
 ) -> AsyncGenerator[ProgressEvent, None]:
     """Postgres polling fallback of :func:`progress_event_stream`.
 
@@ -797,6 +849,8 @@ async def _pg_progress_event_stream(
             _row_to_event,
             job_id=job_id,
             poll_interval=PROGRESS_STREAM_PG_POLL_INTERVAL_SECS,
+            last_seq=last_seq,
+            last_status=last_status,
         )
     ) as stream:
         async for event in stream:
@@ -821,6 +875,7 @@ async def _tree_progress_event_stream(
     terminal message the fire-and-forget channel dropped is caught by the
     per-poll-timeout reconciliation.
     """
+    root_job_id = _coerce_job_id(root_job_id)
     tracker = RootTreeTracker(root_job_id)
     channels = (
         progress_channel(schema_name, root_job_id),
@@ -872,9 +927,18 @@ async def _tree_progress_event_stream(
         event = parse_progress_event(raw_str, job_id=root_job_id)
         if event is None:
             return None
+        # Check the raw wire id strings rather than Pydantic's coerced UUIDs so
+        # non-canonical renderings (uppercase, hyphenless) follow the same
+        # canonical-marker rule on both Python and SSE.
+        raw_envelope: object = _json.loads(raw_str)
+        envelope_map = (
+            cast("dict[str, object]", raw_envelope) if isinstance(raw_envelope, dict) else {}
+        )
+        raw_job_id = envelope_map.get("job_id")
+        raw_root_id = envelope_map.get("root_job_id")
         verdict = tracker.admit(
-            job_id=event.job_id,
-            root_job_id=event.root_job_id,
+            job_id=raw_job_id if isinstance(raw_job_id, str) else "",
+            root_job_id=raw_root_id if isinstance(raw_root_id, str) else None,
             seq=event.seq,
             status=event.status,
         )
@@ -885,15 +949,17 @@ async def _tree_progress_event_stream(
                 return None
             case TreeEnvelopeVerdict.NOT_IN_TREE:
                 # Never forwarded and never tracked - but never silent either:
-                # an envelope on this tree's channel naming another tree means
-                # a publisher stamped a lineage it should not have, which an
-                # operator has to be able to see.
+                # an envelope on this tree's channel naming another tree (or a
+                # non-canonical id rendering) means a publisher emitted lineage
+                # it should not have, which an operator has to be able to see.
                 logger.warning(
                     "progress-stream-foreign-event",
                     root_job_id=str(root_job_id),
-                    job_id=str(event.job_id),
+                    job_id=raw_job_id if isinstance(raw_job_id, str) else str(event.job_id),
                     envelope_root_id=(
-                        str(event.root_job_id) if event.root_job_id is not None else None
+                        raw_root_id
+                        if isinstance(raw_root_id, str)
+                        else (str(event.root_job_id) if event.root_job_id is not None else None)
                     ),
                 )
                 return None
@@ -940,6 +1006,12 @@ async def _tree_progress_event_stream(
                 f"root: a root-tree stream follows the ROOT's channel, so it must be "
                 f"opened on {declared_root} (or without include_children to follow "
                 f"this job alone)."
+            )
+        if row.parent_id is not None:
+            raise ValueError(
+                f"job {root_job_id} is a descendant (parent {row.parent_id}) with no canonical "
+                "root_job_id marker, so its tree root cannot be determined: omit "
+                "include_children to follow this job alone."
             )
         event = admit_root_row(row)
         if event is None or event.terminal or event.seq > 0 or event.kind == "state_change":

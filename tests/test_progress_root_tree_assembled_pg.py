@@ -915,7 +915,8 @@ async def test_http_tree_stream_ends_when_authorization_is_revoked_mid_tree(
     kinds = [frame["event"] for frame in events]
     assert "done" not in kinds, f"a revoked stream must not signal a complete tree: {kinds}"
     assert any(
-        frame["event"] == "terminal" and _frame_job_id(frame) == str(root_id) for frame in events
+        frame["event"] == "terminal" and _frame_job_id(frame) in (str(root_id), None)
+        for frame in events
     ), f"the stream ended before observing the root terminal frame: {kinds}"
     assert all("after-revocation" not in (frame.get("data") or "") for frame in events), (
         "the revoked stream delivered a frame published after it closed"

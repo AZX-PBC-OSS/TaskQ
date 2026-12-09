@@ -206,7 +206,9 @@ client facade: same events, same opening snapshot, same failure budget, no `JobH
 
 ### Streaming a fan-out tree
 
-A root job that fans out into sub-jobs - at any depth - can be watched as one stream:
+A root job that fans out into sub-jobs via `ctx.jobs` - at any depth - can be watched as one stream
+(workflow nodes have their own progress surface in [Workflow node progress](#workflow-node-progress)
+and are outside sub-job tree streaming):
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 async for event in handle.progress_stream(include_children=True):
@@ -217,32 +219,39 @@ async for event in handle.progress_stream(include_children=True):
 
 `TaskQ.progress_stream(job_id, include_children=True)` is the same stream from the client
 facade. `job_id` is the tree's **root**; the stream carries the root's own events (from its
-per-job channel) and every descendant's (from the tree channel) over **one** Redis
+per-job channel) and every stamped descendant's (from the tree channel) over **one** Redis
 subscription. On either entry point, both channels are subscribed before the stream reads
 the root row it opens with, so an event published while the stream opens is queued rather
 than lost. A missing root still raises `KeyError`, after that subscription has been released.
 
 What a tree stream guarantees:
 
-- **It ends when the tree comes to rest, not when the root finishes.** Closing requires the
-  root to be terminal *and* Postgres to report no live descendant
+- **It ends when the stamped tree comes to rest, not when the root finishes.** Closing requires
+  the root to be terminal *and* Postgres to report no live stamped descendant
   (`Backend.has_active_descendants`, an index-served existence read), so a root that finishes
   before its children keeps streaming. Once the root is terminal that check runs again on every
   poll timeout, so a terminal message Redis dropped still ends the stream within the timeout
-  (30 s).
+  (30 s). Pre-stamp descendants (parent-linked rows without a canonical `root_job_id` marker,
+  such as children enqueued by pre-upgrade workers during a rolling deploy) and workflow nodes
+  are outside tree streaming; a stream opened on a legacy root with unstamped descendants can
+  therefore complete before that work finishes.
 - **Cross-root envelopes are dropped**, with a `progress-stream-foreign-event` warning: an
   envelope whose job id is neither the root's nor marked with the root as its ancestor belongs
   to another tree and is never delivered or tracked.
 - **Duplicates are suppressed per job** on `(seq, status)`: a lower `seq` is stale and an equal
   `seq` with the same status is a repeat, while an equal `seq` with a *changed* status (a
   terminal write that did not advance the counter) is still delivered.
-- **The tree is bounded at 4096 distinct jobs.** Past
-  the bound the stream fails closed with `ProgressTreeTooLargeError` rather than forgetting an
-  earlier job id and re-delivering that job's later events as new. Split the fan-out into
-  narrower roots if a tree can exceed it.
-- **It must be opened on the tree's root.** A sub-job's own descendants publish to the ROOT's
-  tree channel, so `include_children=True` on a sub-job raises `ValueError` naming its root
-  rather than streaming that job alone and ending when it finished.
+- **The tree is bounded at 4096 distinct jobs across the stream's lifetime.** The cap counts
+  every distinct job ever seen while the stream is open (not just concurrent width), so both
+  wide fan-outs and long sequential chains exceeding 4096 jobs fail closed with
+  `ProgressTreeTooLargeError` rather than forgetting an earlier job id and re-delivering its
+  later events as new. Split the workload into smaller independent roots if a tree can exceed it.
+- **It must be opened on a tree root.** A sub-job's own descendants publish to the ROOT's tree
+  channel, so `include_children=True` on a stamped sub-job raises `ValueError` naming its root
+  rather than streaming that job alone and ending when it finished. A parent-linked row with no
+  canonical `root_job_id` marker (a pre-stamp descendant) is likewise refused with `ValueError`
+  because its tree root cannot be determined without guessing; parentless legacy roots remain
+  accepted.
 - **The stream needs Redis.** There is no Postgres poll fallback for a descendant set, so
   `include_children=True` raises `NotImplementedError` without a Redis client (and against
   `InMemoryBackend`). A root row that exists in neither `jobs` nor `jobs_archive` raises
@@ -292,7 +301,7 @@ GET /api/job/{job_id}/progress/stream
 | Code | Meaning |
 |---|---|
 | `200` | Stream established. (If initial setup exceeds the effective heartbeat interval and the pre-frame authorization recheck fails after response headers are committed, the stream closes with an empty `200` body and no SSE frames; a reconnecting client is then refused at request entry.) |
-| `400` | The resume cursor — the `Last-Event-ID` header or the `?last_event_id=` query parameter — is not a non-negative integer no greater than 2^31-1. The `400` names the rejected source. With `include_children=true`, *any* resume cursor is rejected (tree frames carry no id and the stream always opens on current state), and a `job_id` that is itself a descendant rather than a tree root is rejected naming its root. |
+| `400` | The resume cursor — the `Last-Event-ID` header or the `?last_event_id=` query parameter — is not a non-negative integer no greater than 2^31-1. The `400` names the rejected source. With `include_children=true`, *any* resume cursor is rejected (tree frames carry no id and the stream always opens on current state), a stamped descendant `job_id` is rejected naming its root, and a parent-linked row with no canonical `root_job_id` marker is rejected because its root cannot be determined. |
 | `403` | Per-job authorization denied at request entry (`authorize_job` returned a non-`True` value). |
 | `404` | Job not found (or `authorize_job` raised `HTTPException(status_code=404)` to hide job existence). |
 | `429` | Concurrent SSE connection limit (`max_sse_connections`) reached. |
@@ -333,9 +342,10 @@ stream nothing further is published to.
 
 ### Streaming a root tree over SSE
 
-`GET /api/job/{job_id}/progress/stream?include_children=true` streams a whole fan-out tree
-(root, children, grandchildren, any depth) over **one** SSE connection - the same Python-tree
-transport's root-tree mode, for browsers and HTTP clients:
+`GET /api/job/{job_id}/progress/stream?include_children=true` streams a stamped sub-job fan-out
+tree (root, children, grandchildren, any depth) over **one** SSE connection - the same
+Python-tree transport's root-tree mode, for browsers and HTTP clients (workflow nodes use
+[Workflow node progress](#workflow-node-progress) and are outside sub-job tree streaming):
 
 ```js
 const events = new EventSource(
@@ -354,16 +364,19 @@ its opening snapshot, and holds a single SSE slot. `authorize_job` gates the req
 (and authorizing the root transitively authorizes its forgery-proof descendants), and the
 ordinary session re-check and heartbeat-bounded per-job re-check continue mid-stream; a
 revocation ends the stream.
-- **It closes when the tree comes to rest.** The first frame is the root row as it stands. The
-stream then emits root and descendant `progress` and `terminal` frames and closes with
-`event: done` only once the root is terminal **and** PostgreSQL reports no live descendant
-(the same `has_active_descendants` read the Python client uses). A root that finishes before
-its children keeps streaming. When the root is already terminal at connect the stream either
-closes immediately (nothing live) or waits for the descendants. Every keepalive tick re-reads
-the root row and, once the root is terminal, checks the liveness answer, so a terminal message
-Redis dropped still ends the stream within one keepalive interval. A tick that finds state the
-channel did not deliver emits the root's row snapshot (the `progress_state` payload with no
-`job_id`; see [Frame payloads](#sse-stream)).
+- **It closes when the stamped tree comes to rest.** The first frame is the root row as it
+stands. The stream then emits root and stamped descendant `progress` and `terminal` frames and
+closes with `event: done` only once the root is terminal **and** PostgreSQL reports no live
+stamped descendant (the same `has_active_descendants` read the Python client uses). A root that
+finishes before its children keeps streaming. When the root is already terminal at connect the
+stream either closes immediately (nothing live) or waits for the descendants. Every keepalive
+tick re-reads the root row and, once the root is terminal, checks the liveness answer, so a
+terminal message Redis dropped still ends the stream within one keepalive interval. A tick that
+finds state the channel did not deliver emits the root's row snapshot (the `progress_state`
+payload with no `job_id`; see [Frame payloads](#sse-stream)). Pre-stamp descendants
+(parent-linked rows without a canonical `root_job_id` marker) and workflow nodes are outside
+tree streaming, so a legacy root with unstamped descendants can emit `done` before that work
+finishes.
 - **No resume cursor.** Tree frames carry no `id:`, and a request presenting `Last-Event-ID` or
 `?last_event_id=` is answered `400` before a slot or subscription is taken. A browser
 `EventSource` therefore reconnects on a clean latest-state snapshot rather than looping on a
@@ -373,12 +386,15 @@ log: a progress tick lost in flight is not re-sent.
   bridge's `taskq.sse.malformed_messages` counter (the Python transport logs a
   `progress-stream-foreign-event` warning instead). Duplicates are suppressed per job on
   `(seq, status)`, so a terminal transition that did not advance `seq` is still delivered.
-- **The tree is bounded at 4096 distinct jobs.** Past the bound the stream emits
-`event: error` with `data: {"error": "tree_too_large", "limit": 4096}` (no `id:`) and closes,
-releasing the slot and both subscriptions; it never silently forgets a job id. Split the
-fan-out into narrower roots if a tree can exceed the bound.
-- **It must be opened on the tree's root.** A descendant's events are published to the ROOT's
-tree channel, so `?include_children=true` on a sub-job is answered `400` naming the root.
+- **The tree is bounded at 4096 distinct jobs across the stream's lifetime.** The cap counts
+every distinct job ever seen while the stream is open (not just concurrent width): past the
+bound the stream emits `event: error` with `data: {"error": "tree_too_large", "limit": 4096}`
+(no `id:`) and closes, releasing the slot and both subscriptions; it never silently forgets a
+job id. Split the workload into smaller independent roots if a tree can exceed the bound.
+- **It must be opened on a tree root.** A descendant's events are published to the ROOT's tree
+channel, so `?include_children=true` on a stamped sub-job is answered `400` naming the root,
+and on a parent-linked legacy row without a canonical `root_job_id` marker is answered `400`
+because its root cannot be determined; parentless legacy roots remain accepted.
 
 If PostgreSQL cannot answer the reconciliation read, the stream closes without `event: done`
 (fail closed, never a stream that keeps a slot and a subscription alive on a tree it cannot

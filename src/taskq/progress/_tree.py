@@ -26,6 +26,7 @@ from enum import StrEnum
 from typing import Final
 from uuid import UUID
 
+from taskq._ids import canonical_job_id
 from taskq.exceptions import ProgressTreeTooLargeError
 
 __all__ = [
@@ -85,8 +86,11 @@ class RootTreeTracker:
     __slots__ = ("_root_job_id", "_root_text", "_seen_state")
 
     def __init__(self, root_job_id: UUID) -> None:
-        self._root_job_id = root_job_id
-        self._root_text = str(root_job_id)
+        canonical_root = (
+            UUID(bytes=root_job_id.bytes) if type(root_job_id) is not UUID else root_job_id
+        )
+        self._root_job_id = canonical_root
+        self._root_text = str(canonical_root)
         self._seen_state: dict[str, tuple[int, str]] = {}
 
     def admit(
@@ -101,12 +105,26 @@ class RootTreeTracker:
 
         *root_job_id* is the envelope's own lineage marker (``None`` when the
         publisher carried none), never the stream's root: the stream's root is
-        this tracker's. Raises
-        :class:`~taskq.exceptions.ProgressTreeTooLargeError` when the envelope
-        introduces a job past :data:`MAX_TRACKED_TREE_JOBS`.
+        this tracker's. String ids must be canonical lowercase 36-character
+        RFC 4122 UUIDs; any other rendering is refused as ``NOT_IN_TREE``.
+        Raises :class:`~taskq.exceptions.ProgressTreeTooLargeError` when the
+        envelope introduces a job past :data:`MAX_TRACKED_TREE_JOBS`.
         """
-        job = str(job_id)
-        if job != self._root_text and (root_job_id is None or str(root_job_id) != self._root_text):
+        if isinstance(job_id, str):
+            if canonical_job_id(job_id) is None:
+                return TreeEnvelopeVerdict.NOT_IN_TREE
+            job = job_id
+        else:
+            job = str(job_id)
+
+        if isinstance(root_job_id, str):
+            root_text = root_job_id if canonical_job_id(root_job_id) is not None else None
+        elif root_job_id is not None:
+            root_text = str(root_job_id)
+        else:
+            root_text = None
+
+        if job != self._root_text and root_text != self._root_text:
             return TreeEnvelopeVerdict.NOT_IN_TREE
         previous = self._seen_state.get(job)
         if previous is not None:

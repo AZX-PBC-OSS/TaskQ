@@ -591,9 +591,15 @@ async def test_statement_timeout_bounds_a_blocked_liveness_check(
     backend = clean_jobs_app.backend
     schema = _schema(clean_jobs_app)
 
-    async with _pool(clean_jobs_app).acquire() as holder, holder.transaction():
-        await holder.execute(f'LOCK TABLE "{schema}".jobs IN ACCESS EXCLUSIVE MODE')
-        with pytest.raises(asyncpg.QueryCanceledError):
-            await backend.has_active_descendants(new_job_id(), timeout=0.1)
+    async with _pool(clean_jobs_app).acquire() as holder:
+        # Warm a second pooled connection before locking so the 0.1s deadline
+        # exercises Postgres's server-side statement_timeout rather than a cold
+        # TCP handshake inside pool.acquire(timeout=0.1).
+        async with _pool(clean_jobs_app).acquire():
+            pass
+        async with holder.transaction():
+            await holder.execute(f'LOCK TABLE "{schema}".jobs IN ACCESS EXCLUSIVE MODE')
+            with pytest.raises(asyncpg.QueryCanceledError):
+                await backend.has_active_descendants(new_job_id(), timeout=0.1)
 
     assert await backend.has_active_descendants(new_job_id(), timeout=5.0) is False

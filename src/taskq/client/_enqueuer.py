@@ -259,11 +259,13 @@ def parent_tags(
     pending-children accounting the backpressure read serves), and the
     root id those children carry (:func:`resolve_job_lineage` derives it).
 
-    The root var is always SET, never skipped, even when *root_job_id* is
-    ``None``: a legacy child's block must clear any enclosing root context
-    so its sub-jobs cannot inherit a stranger's tree.
+    When *job_id* is provided, the root var is always SET even when
+    *root_job_id* is ``None`` so a legacy child's block clears any enclosing
+    root context rather than inheriting a stranger's tree. When both
+    *job_id* and *root_job_id* are omitted (a tags-only scope), neither
+    lineage ContextVar is touched.
 
-    Ensures all three ContextVars are reset on all exit paths (success,
+    Ensures all installed ContextVars are reset on all exit paths (success,
     exception, cancellation). Use this at worker entry points instead of
     manual set/reset::
 
@@ -274,12 +276,17 @@ def parent_tags(
     """
     token = _parent_tags_var.set(tags)
     id_token = _parent_job_id_var.set(job_id) if job_id is not None else None
-    root_token = _root_job_id_var.set(root_job_id)
+    root_token = (
+        _root_job_id_var.set(root_job_id)
+        if (job_id is not None or root_job_id is not None)
+        else None
+    )
     try:
         yield
     finally:
         _parent_tags_var.reset(token)
-        _root_job_id_var.reset(root_token)
+        if root_token is not None:
+            _root_job_id_var.reset(root_token)
         if id_token is not None:
             _parent_job_id_var.reset(id_token)
 

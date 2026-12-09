@@ -21,6 +21,8 @@ Covers:
 import asyncio
 import contextlib
 import dataclasses
+import functools
+import json
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import cast
@@ -1313,6 +1315,7 @@ async def test_redis_message_and_timeout_legs_share_one_failure_budget() -> None
     assert exc.consecutive_failures == 4
     assert exc.elapsed == 31.0
     assert [e["event"] for e in captured] == ["stream-poll-error"] * 3 + ["stream-poll-abandoned"]
+    assert [e["operation"] for e in captured] == ["decode", "decode", "reconcile", "reconcile"]
 
 
 # ── Root-tree streaming (include_children=True) ────────────────────────────
@@ -1914,8 +1917,153 @@ async def test_tree_stream_retries_a_transient_descendant_liveness_failure() -> 
     failures = [entry for entry in logs if entry["event"] == "stream-poll-error"]
     assert len(failures) == 1
     assert failures[0]["error_type"] == "InterfaceError"
+    assert failures[0]["operation"] == "liveness"
     assert _unsubscribed_channels(pubsub) == _subscribed_channels(pubsub)
     assert pubsub.aclose.await_count == 1  # type: ignore[union-attr] # Why: the transport always closes the pubsub it opened.
+
+
+async def test_tree_stream_attributes_reconcile_and_liveness_failures_on_shared_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reconciliation and descendant-liveness failures carry distinct ``operation``
+    attribution while still sharing the stream's single failure budget."""
+    from taskq.client import _transport
+
+    readings = iter([0.0, 12.0, 24.0, 31.0])
+    real_redis_event_stream = _transport.redis_event_stream
+    monkeypatch.setattr(
+        _transport,
+        "redis_event_stream",
+        functools.partial(real_redis_event_stream, clock=lambda: next(readings)),
+    )
+
+    backend = AsyncMock(spec=Backend)
+    get_calls = 0
+
+    async def _get(job_id: JobId) -> JobRow | None:
+        nonlocal get_calls
+        get_calls += 1
+        if get_calls == 1:
+            return _row_for(status="running", progress_seq=0)
+        if get_calls == 2:
+            raise asyncpg.InterfaceError("root read blip")
+        return _row_for(status="succeeded", progress_seq=2)
+
+    backend.get = _get
+    backend.has_active_descendants = AsyncMock(
+        side_effect=asyncpg.InterfaceError("liveness index unavailable")
+    )
+    pubsub = _make_pubsub_mock([None, None, None, None])
+    handle = _tree_handle(backend, pubsub=pubsub)
+
+    with (
+        structlog.testing.capture_logs() as logs,
+        pytest.raises(StreamUnavailable) as info,
+    ):
+        async with asyncio.timeout(10):
+            async for _ in handle.progress_stream(include_children=True):
+                pass
+
+    assert info.value.consecutive_failures == 4
+    poll_logs = [
+        entry for entry in logs if entry["event"] in ("stream-poll-error", "stream-poll-abandoned")
+    ]
+    assert [entry["event"] for entry in poll_logs] == [
+        "stream-poll-error",
+        "stream-poll-error",
+        "stream-poll-error",
+        "stream-poll-abandoned",
+    ]
+    assert [entry["operation"] for entry in poll_logs] == [
+        "reconcile",
+        "liveness",
+        "liveness",
+        "liveness",
+    ]
+    assert pubsub.aclose.await_count == 1  # type: ignore[union-attr] # Why: the transport always closes the pubsub it opened.
+
+
+async def test_tree_stream_drops_non_canonical_wire_id_envelopes() -> None:
+    """Non-canonical UUID renderings on the wire (uppercase, hyphenless) are
+    dropped as foreign events rather than coerced into lineage."""
+    backend = _tree_backend(root_rows=[_row_for()], active_descendants=[False])
+
+    def _raw_envelope(*, job_id: str, seq: int, root_job_id: str | None = None) -> bytes:
+        payload: dict[str, object] = {
+            "v": 1,
+            "kind": "progress",
+            "job_id": job_id,
+            "actor": _ACTOR,
+            "ts": datetime.now(UTC).isoformat(),
+            "seq": seq,
+            "status": "running",
+            "terminal": False,
+        }
+        if root_job_id is not None:
+            payload["root_job_id"] = root_job_id
+        return json.dumps(payload).encode()
+
+    pubsub = _make_pubsub_mock(
+        [
+            # Uppercase root_job_id on a descendant.
+            {
+                "type": "message",
+                "data": _raw_envelope(
+                    job_id=str(_CHILD_ID), seq=1, root_job_id=str(_ROOT_ID).upper()
+                ),
+            },
+            # Hyphenless root_job_id on a descendant.
+            {
+                "type": "message",
+                "data": _raw_envelope(job_id=str(_CHILD_ID), seq=2, root_job_id=_ROOT_ID.hex),
+            },
+            # Uppercase job_id on a descendant carrying canonical root_job_id.
+            {
+                "type": "message",
+                "data": _raw_envelope(
+                    job_id=str(_CHILD_ID).upper(), seq=3, root_job_id=str(_ROOT_ID)
+                ),
+            },
+            # Uppercase job_id on the root itself.
+            {
+                "type": "message",
+                "data": _raw_envelope(job_id=str(_ROOT_ID).upper(), seq=1),
+            },
+            # Canonical descendant and canonical root terminal still deliver.
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=1, kind="progress", job_id=_CHILD_ID, root_job_id=_ROOT_ID
+                ),
+            },
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=2,
+                    kind="state_change",
+                    status="succeeded",
+                    terminal=True,
+                    job_id=_ROOT_ID,
+                ),
+            },
+        ]
+    )
+    handle = _tree_handle(backend, pubsub=pubsub)
+
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(10):
+            events = [event async for event in handle.progress_stream(include_children=True)]
+
+    assert [(event.job_id, event.seq, event.terminal) for event in events] == [
+        (_CHILD_ID, 1, False),
+        (_ROOT_ID, 2, True),
+    ]
+    foreign = [entry for entry in logs if entry["event"] == "progress-stream-foreign-event"]
+    assert len(foreign) == 4
+    assert foreign[0]["envelope_root_id"] == str(_ROOT_ID).upper()
+    assert foreign[1]["envelope_root_id"] == _ROOT_ID.hex
+    assert foreign[2]["job_id"] == str(_CHILD_ID).upper()
+    assert foreign[3]["job_id"] == str(_ROOT_ID).upper()
 
 
 async def test_tree_stream_drops_a_cross_root_envelope_and_never_delivers_it() -> None:
@@ -2115,6 +2263,129 @@ async def test_tree_stream_refuses_a_descendant_that_is_not_the_tree_root() -> N
         progress_channel(_SCHEMA_LABEL, _CHILD_ID),
         progress_root_channel(_SCHEMA_LABEL, _CHILD_ID),
     )
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [{}, {"root_job_id": str(_ROOT_ID).upper()}],
+    ids=["no-marker", "non-canonical-marker"],
+)
+async def test_tree_stream_refuses_a_parent_linked_row_without_a_canonical_root_marker(
+    metadata: dict[str, object],
+) -> None:
+    """A parent-linked legacy child has an unknowable root and is refused rather
+    than accepted as a tree root, releasing its subscription cleanly."""
+    legacy_child = dataclasses.replace(
+        _row_for(_CHILD_ID),
+        parent_id=cast(JobId, _ROOT_ID),
+        metadata=metadata,
+    )
+    backend = _tree_backend(root_rows=[legacy_child])
+    pubsub = _make_pubsub_mock([])
+    handle = _handle_from_backend(
+        backend,
+        row=legacy_child,
+        redis_client=_tree_redis_client(pubsub),
+        settings=_tree_settings(),
+    )
+
+    with pytest.raises(ValueError, match="root cannot be determined"):
+        async with asyncio.timeout(10):
+            async for _ in handle.progress_stream(include_children=True):
+                pytest.fail("a parent-linked marker-less row cannot stream as a tree root")
+
+    assert _unsubscribed_channels(pubsub) == (
+        progress_channel(_SCHEMA_LABEL, _CHILD_ID),
+        progress_root_channel(_SCHEMA_LABEL, _CHILD_ID),
+    )
+    assert pubsub.aclose.await_count == 1  # type: ignore[union-attr] # Why: the transport always closes the pubsub it opened.
+
+
+async def test_tree_stream_allows_a_parentless_legacy_root_without_a_root_marker() -> None:
+    """A parentless row with no root_job_id marker is a valid root and streams normally."""
+    legacy_root = dataclasses.replace(
+        _row_for(_ROOT_ID, status="succeeded", progress_seq=2),
+        parent_id=None,
+        metadata={},
+    )
+    backend = _tree_backend(root_rows=[legacy_root], active_descendants=[False])
+    pubsub = _make_pubsub_mock([])
+    handle = _tree_handle(backend, pubsub=pubsub, root_row=legacy_root)
+
+    async with asyncio.timeout(10):
+        events = [event async for event in handle.progress_stream(include_children=True)]
+
+    assert [(event.job_id, event.status, event.terminal) for event in events] == [
+        (_ROOT_ID, "succeeded", True)
+    ]
+
+
+async def test_row_synthesised_events_carry_descendant_lineage_across_redis_and_pg(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Opening snapshots and Postgres polling events carry the same parent_id and
+    root_job_id as live published events, while standalone rows omit both."""
+    from taskq.client import _transport
+
+    monkeypatch.setattr(_transport, "PROGRESS_STREAM_PG_POLL_INTERVAL_SECS", 0)
+    descendant_row = dataclasses.replace(
+        _row_for(_CHILD_ID, status="succeeded", progress_seq=3),
+        parent_id=cast(JobId, _ROOT_ID),
+        metadata={"root_job_id": str(_ROOT_ID)},
+    )
+    legacy_child_row = dataclasses.replace(
+        _row_for(_CHILD_ID, status="succeeded", progress_seq=3),
+        parent_id=cast(JobId, _ROOT_ID),
+        metadata={},
+    )
+    standalone_row = dataclasses.replace(
+        _row_for(_ROOT_ID, status="succeeded", progress_seq=1),
+        parent_id=None,
+        metadata={},
+    )
+
+    # Redis opening snapshot for a stamped descendant carries both lineage fields.
+    redis_backend = _stub_backend(rows=[descendant_row])
+    pubsub = _make_pubsub_mock([])
+    redis_handle = _handle_from_backend(
+        redis_backend,
+        row=descendant_row,
+        redis_client=_tree_redis_client(pubsub),
+        settings=_tree_settings(),
+    )
+    redis_events = [event async for event in redis_handle.progress_stream()]
+    assert len(redis_events) == 1
+    assert (redis_events[0].parent_id, redis_events[0].root_job_id) == (_ROOT_ID, _ROOT_ID)
+
+    # Postgres polling fallback carries the identical lineage fields.
+    pg_backend = _stub_backend(rows=[descendant_row])
+    pg_handle = _handle_from_backend(pg_backend, row=descendant_row)
+    pg_events = [event async for event in pg_handle.progress_stream()]
+    assert len(pg_events) == 1
+    assert (pg_events[0].parent_id, pg_events[0].root_job_id) == (_ROOT_ID, _ROOT_ID)
+
+    # A legacy child preserves parent_id without guessing root_job_id.
+    legacy_events = [
+        event
+        async for event in _handle_from_backend(
+            _stub_backend(rows=[legacy_child_row]), row=legacy_child_row
+        ).progress_stream()
+    ]
+    assert len(legacy_events) == 1
+    assert (legacy_events[0].parent_id, legacy_events[0].root_job_id) == (_ROOT_ID, None)
+
+    # A standalone row keeps both fields None and omits them on exclude_none JSON.
+    standalone_events = [
+        event
+        async for event in _handle_from_backend(
+            _stub_backend(rows=[standalone_row]), row=standalone_row
+        ).progress_stream()
+    ]
+    assert len(standalone_events) == 1
+    assert (standalone_events[0].parent_id, standalone_events[0].root_job_id) == (None, None)
+    dumped = json.loads(standalone_events[0].model_dump_json(exclude_none=True))
+    assert "parent_id" not in dumped
+    assert "root_job_id" not in dumped
 
 
 async def test_tree_stream_raises_key_error_and_releases_the_pubsub_when_the_root_is_gone() -> None:
@@ -2361,8 +2632,8 @@ async def test_taskq_progress_stream_raises_when_a_pg_row_disappears(
     from taskq.client._taskq import TaskQ
 
     monkeypatch.setattr(_transport, "PROGRESS_STREAM_PG_POLL_INTERVAL_SECS", 0)
-    # The facade's existence check, one live polling snapshot, then removal.
-    backend = _stub_backend(rows=[_row_for(), _row_for()])
+    # One opening snapshot read, then removal on the first poll.
+    backend = _stub_backend(rows=[_row_for()])
     taskq = cast(TaskQ, _taskq_for(backend, redis_client=None))
     events: list[ProgressEvent] = []
 
@@ -2377,14 +2648,14 @@ async def test_taskq_progress_stream_raises_when_a_pg_row_disappears(
 
 @pytest.mark.parametrize(
     "reads_before_removal",
-    [1, 2],
-    ids=["before-transport-snapshot", "after-opening-snapshot"],
+    [0, 1],
+    ids=["missing-at-open", "after-opening-snapshot"],
 )
 async def test_taskq_progress_stream_raises_when_a_redis_row_disappears(
     monkeypatch: pytest.MonkeyPatch,
     reads_before_removal: int,
 ) -> None:
-    """Removal cannot strand the facade's Redis stream or hide an opening race."""
+    """Removal cannot strand the facade's Redis stream or miss an absent id."""
     from taskq.client import _transport
     from taskq.client._taskq import TaskQ
 
@@ -2409,8 +2680,150 @@ async def test_taskq_progress_stream_raises_when_a_redis_row_disappears(
                 events.append(event)
 
     assert info.value.args == (_ROOT_ID,)
-    assert len(events) == reads_before_removal - 1
-    assert pubsub.aclose.await_count == (0 if reads_before_removal == 1 else 1)  # type: ignore[union-attr] # Why: the pubsub close is the observable resource release.
+    assert len(events) == reads_before_removal
+    assert pubsub.aclose.await_count == reads_before_removal  # type: ignore[union-attr] # Why: the pubsub close is the observable resource release.
+
+
+async def test_taskq_progress_stream_single_job_redis_performs_one_opening_read() -> None:
+    """Single-job Redis mode reads the job row exactly once on open for both
+    existing and missing ids."""
+    from taskq.client._taskq import TaskQ
+
+    # Existing live job: one opening read before yielding snapshot and subscribing.
+    existing_calls = 0
+    existing_backend = AsyncMock(spec=Backend)
+
+    async def _get_existing(job_id: JobId) -> JobRow | None:
+        nonlocal existing_calls
+        existing_calls += 1
+        return _row_for(job_id, status="running", progress_seq=2)
+
+    existing_backend.get = _get_existing
+    pubsub = _make_pubsub_mock(
+        [
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=3, kind="state_change", status="succeeded", terminal=True, job_id=_ROOT_ID
+                ),
+            }
+        ]
+    )
+    taskq = cast(TaskQ, _taskq_for(existing_backend, redis_client=_tree_redis_client(pubsub)))
+    events = [event async for event in taskq.progress_stream(cast(JobId, _ROOT_ID))]
+    assert [event.seq for event in events] == [2, 3]
+    assert existing_calls == 1
+
+    # Missing job: prompt KeyError on a single read with zero pubsub subscriptions.
+    missing_calls = 0
+    missing_backend = AsyncMock(spec=Backend)
+
+    async def _get_missing(job_id: JobId) -> JobRow | None:
+        nonlocal missing_calls
+        missing_calls += 1
+        return None
+
+    missing_backend.get = _get_missing
+    missing_pubsub = _make_pubsub_mock([])
+    missing_taskq = cast(
+        TaskQ, _taskq_for(missing_backend, redis_client=_tree_redis_client(missing_pubsub))
+    )
+    with pytest.raises(KeyError) as info:
+        async for _ in missing_taskq.progress_stream(cast(JobId, _ROOT_ID)):
+            pytest.fail("missing job cannot yield")
+
+    assert info.value.args == (_ROOT_ID,)
+    assert missing_calls == 1
+    assert missing_pubsub.subscribe.await_count == 0  # type: ignore[union-attr] # Why: missing single-job check fails before subscribing.
+
+
+@pytest.mark.parametrize(
+    "raw_root_id",
+    [str(_ROOT_ID).upper(), _ROOT_ID.hex],
+    ids=["uppercase", "hyphenless"],
+)
+async def test_taskq_progress_stream_normalizes_non_canonical_uuid_strings(
+    raw_root_id: str,
+) -> None:
+    """Uppercase or hyphenless UUID strings passed to the facade are narrowed
+    once to canonical lowercase UUIDs for channels, tracker, and liveness."""
+    from taskq.client._taskq import TaskQ
+
+    seen_get_ids: list[JobId] = []
+    seen_liveness_ids: list[JobId] = []
+    backend = _tree_backend(
+        root_rows=[_row_for(_ROOT_ID, status="running", progress_seq=1)],
+        active_descendants=[False],
+    )
+    original_get = backend.get
+
+    async def _recording_get(job_id: JobId) -> JobRow | None:
+        seen_get_ids.append(job_id)
+        return await original_get(job_id)
+
+    async def _recording_liveness(root_job_id: JobId) -> bool:
+        seen_liveness_ids.append(root_job_id)
+        return False
+
+    backend.get = _recording_get
+    backend.has_active_descendants = AsyncMock(side_effect=_recording_liveness)
+    pubsub = _make_pubsub_mock(
+        [
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=1, kind="progress", job_id=_CHILD_ID, root_job_id=_ROOT_ID
+                ),
+            },
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=2,
+                    kind="state_change",
+                    status="succeeded",
+                    terminal=True,
+                    job_id=_ROOT_ID,
+                ),
+            },
+        ]
+    )
+    taskq = cast(TaskQ, _taskq_for(backend, redis_client=_tree_redis_client(pubsub)))
+
+    async with asyncio.timeout(10):
+        events = [
+            event
+            async for event in taskq.progress_stream(
+                cast(JobId, raw_root_id), include_children=True
+            )
+        ]
+
+    assert [(event.job_id, event.seq, event.terminal) for event in events] == [
+        (_ROOT_ID, 1, False),
+        (_CHILD_ID, 1, False),
+        (_ROOT_ID, 2, True),
+    ]
+    assert _subscribed_channels(pubsub) == (
+        progress_channel(_SCHEMA_LABEL, _ROOT_ID),
+        progress_root_channel(_SCHEMA_LABEL, _ROOT_ID),
+    )
+    assert seen_get_ids == [_ROOT_ID]
+    assert seen_liveness_ids == [_ROOT_ID]
+
+
+async def test_taskq_progress_stream_rejects_invalid_uuid_string() -> None:
+    """An unparseable job id string fails fast with ValueError before any I/O."""
+    from taskq.client._taskq import TaskQ
+
+    backend = AsyncMock(spec=Backend)
+    pubsub = _make_pubsub_mock([])
+    taskq = cast(TaskQ, _taskq_for(backend, redis_client=_tree_redis_client(pubsub)))
+
+    with pytest.raises(ValueError):
+        async for _ in taskq.progress_stream(cast(JobId, "not-a-uuid"), include_children=True):
+            pytest.fail("invalid job id cannot stream")
+
+    assert backend.get.await_count == 0
+    assert pubsub.subscribe.await_count == 0  # type: ignore[union-attr] # Why: invalid id fails before subscribing.
 
 
 async def test_taskq_progress_stream_streams_the_root_tree() -> None:

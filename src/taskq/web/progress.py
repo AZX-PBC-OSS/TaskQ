@@ -215,14 +215,18 @@ _monotonic_clock: Callable[[], float] = time.monotonic
 # byte-identical bodies to starlette's stdlib JSONResponse for these payloads.
 _OrjsonJSONResponse: "type[JSONResponse]" = orjson_response_class()
 
-# SQL for the progress snapshot read (both initial connect and reconnect).
+# SQL for single-job snapshot reads and tree-mode reconciliation ticks (which
+# read only progress_state, progress_seq, and status).
 _PROGRESS_SQL = 'SELECT progress_state, progress_seq, status FROM "{schema}".jobs WHERE id = $1'
 
-# Tree mode also reads the row's ``metadata``: the library-stamped lineage
-# marker is what refuses a stream opened on a sub-job (see
-# ``_refuse_descendant_root``), and the single-job read has no use for it.
-_TREE_ROOT_SQL = (
-    'SELECT progress_state, progress_seq, status, metadata FROM "{schema}".jobs WHERE id = $1'
+# Tree-mode opening read also selects ``parent_id`` and ``metadata`` so
+# ``_refuse_descendant_root`` can refuse both stamped descendants (naming their
+# root) and parent-linked legacy rows whose root cannot be determined. Quiet
+# reconciliation ticks reuse ``_PROGRESS_SQL`` so they never transfer or decode
+# unused caller metadata.
+_TREE_ROOT_OPEN_SQL = (
+    "SELECT progress_state, progress_seq, status, parent_id, metadata "
+    'FROM "{schema}".jobs WHERE id = $1'
 )
 
 # Statement timeout for the authoritative descendant-liveness read, and the
@@ -1036,9 +1040,9 @@ def _refuse_descendant_root(row: Mapping[str, Any], job_id: UUID) -> None:
 
     A descendant publishes into its ROOT's tree channel, so a stream opened on a
     sub-job would carry that job's events only and end the moment it terminated -
-    a subtree watch that quietly is not one. The library stamps the canonical
-    lineage marker on every descendant, so the row alone decides it and the
-    refusal can name the root to open instead.
+    a subtree watch that quietly is not one. A stamped descendant names its
+    root; a parent-linked legacy row without a canonical ``root_job_id`` marker
+    is also refused because its root cannot be determined without guessing.
     """
     metadata = jsonb_to_dict(row["metadata"], column="metadata")
     declared_root = (
@@ -1051,6 +1055,16 @@ def _refuse_descendant_root(row: Mapping[str, Any], job_id: UUID) -> None:
                 f"job {job_id} is a descendant of root {declared_root}, not a tree root: "
                 "include_children=true follows the ROOT's tree channel, so open the stream "
                 f"on {declared_root} (or omit include_children to follow this job alone)."
+            ),
+        )
+    parent_id = row["parent_id"]
+    if parent_id is not None:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"job {job_id} is a descendant (parent {parent_id}) with no canonical "
+                "root_job_id marker, so its tree root cannot be determined: "
+                "omit include_children to follow this job alone."
             ),
         )
 
@@ -1864,7 +1878,8 @@ def create_router(
         progress_topic = progress_channel(schema, job_id)
         tree_channels = (progress_topic, progress_root_channel(schema, job_id))
         channels: tuple[str, ...] = tree_channels if include_children else (progress_topic,)
-        progress_sql = (_TREE_ROOT_SQL if include_children else _PROGRESS_SQL).format(schema=schema)
+        reconcile_sql = _PROGRESS_SQL.format(schema=schema)
+        open_sql = _TREE_ROOT_OPEN_SQL.format(schema=schema) if include_children else reconcile_sql
         log_fields: dict[str, object] = (
             {"root_job_id": str(job_id), "channels": list(tree_channels)}
             if include_children
@@ -1930,7 +1945,7 @@ def create_router(
         try:
             async with asyncio.timeout(_STREAM_PG_READ_TIMEOUT_SECS + _BROKER_READ_GRACE_SECS):
                 async with pg_pool.acquire() as conn:
-                    row = await conn.fetchrow(progress_sql, job_id)
+                    row = await conn.fetchrow(open_sql, job_id)
         except TimeoutError as exc:
             await _release_pubsub()
             raise _postgres_unavailable() from exc
@@ -2013,7 +2028,7 @@ def create_router(
                     heartbeat_secs=_effective_heartbeat_secs,
                     pg_pool=pg_pool,
                     sql=sql,
-                    sql_text=progress_sql,
+                    sql_text=reconcile_sql,
                     session_verifier=_session_verifier,
                     pool_readiness=_pool_readiness,
                     job_authorizer=_job_authorizer,

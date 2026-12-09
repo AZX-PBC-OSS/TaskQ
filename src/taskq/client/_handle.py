@@ -389,17 +389,22 @@ class JobHandle[R: BaseModel | None]:
         diffs; a pool or connection error on a poll is retried on the next
         one.
 
-        ``include_children=True`` streams the whole fan-out tree rooted at
-        this job instead: this job's own channel plus the tree channel every
-        descendant publishes to, on one pubsub connection, at any depth. The
-        stream then ends only when Postgres reports both that the root is
-        terminal and that no descendant is still live, so a root that finishes
-        before its children keeps the stream open until the tree comes to
-        rest. That mode requires Redis - a descendant set has no bounded
+        ``include_children=True`` streams the stamped sub-job fan-out tree
+        rooted at this job instead: this job's own channel plus the tree
+        channel every stamped descendant publishes to, on one pubsub
+        connection, at any depth. The stream then ends only when Postgres
+        reports both that the root is terminal and that no stamped descendant
+        is still live, so a root that finishes before its children keeps the
+        stream open until the tree comes to rest. Pre-stamp descendants
+        (parent-linked rows without a canonical ``root_job_id`` marker) and
+        workflow nodes are outside tree streaming, so a legacy root with
+        unstamped descendants may end its stream before those descendants
+        finish. Tree mode requires Redis - a descendant set has no bounded
         Postgres poll fallback - and raises :class:`NotImplementedError`
         without it. It raises :class:`ValueError` when this job is itself a
-        descendant: a sub-job's children publish to the tree ROOT's channel,
-        so the stream must be opened on the root.
+        descendant (naming its root when stamped, or stating that its root
+        cannot be determined for a parent-linked row without a canonical
+        ``root_job_id`` marker).
 
         Raises :class:`NotImplementedError` when the backend does not
         support progress streaming (the in-memory backend sets its
@@ -437,8 +442,8 @@ class JobHandle[R: BaseModel | None]:
         In tree mode, envelopes naming another tree are dropped (with a
         warning) and never delivered or tracked, ``(seq, status)`` repeats per
         job are suppressed while a status change at an unchanged ``seq`` still
-        delivers, and a tree wider than the 4096 distinct jobs one stream
-        bounds itself to ends the stream with
+        delivers, and a tree exceeding 4096 distinct jobs ever seen across the
+        stream's lifetime ends the stream with
         :class:`~taskq.exceptions.ProgressTreeTooLargeError` rather than
         silently forgetting an earlier job.
 

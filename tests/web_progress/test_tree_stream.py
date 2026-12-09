@@ -209,12 +209,14 @@ def _row(
     status: str = "running",
     seq: int = 0,
     progress_state: dict[str, Any] | None = None,
+    parent_id: UUID | None = None,
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     return {
         "status": status,
         "progress_seq": seq,
         "progress_state": {"step": 1} if progress_state is None else progress_state,
+        "parent_id": parent_id,
         "metadata": {} if metadata is None else metadata,
     }
 
@@ -466,6 +468,58 @@ async def test_tree_stream_drops_foreign_and_malformed_envelopes_and_counts_them
 
     assert [frame.data for frame in frames[1:]] == [good["data"].decode()]
     assert counter_value(reader, "taskq.sse.malformed_messages") == 2
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_drops_non_canonical_wire_id_envelopes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-canonical UUID renderings (uppercase, hyphenless) are refused on SSE
+    just as on the Python client transport, counted on malformed_messages."""
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    from taskq.testing.otel import counter_value, setup_tracer
+
+    setup_tracer(monkeypatch)
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    counter = provider.get_meter("taskq").create_counter("taskq.sse.malformed_messages", unit="1")
+    monkeypatch.setattr(progress_mod, "_sse_malformed_counter", counter)
+
+    def _raw_envelope(*, job_id: str, seq: int, root_job_id: str | None = None) -> dict[str, Any]:
+        payload: dict[str, object] = {
+            "v": 1,
+            "kind": "progress",
+            "job_id": job_id,
+            "actor": "test_actor",
+            "ts": datetime(2026, 1, 1, tzinfo=UTC).isoformat(),
+            "seq": seq,
+            "status": "running",
+            "terminal": False,
+        }
+        if root_job_id is not None:
+            payload["root_job_id"] = root_job_id
+        return {"type": "message", "data": json.dumps(payload).encode()}
+
+    hex_root = UUID("11111111-aaaa-1111-bbbb-111111111111")
+    hex_child = UUID("22222222-aaaa-2222-bbbb-222222222222")
+    pool = _TreePool({hex_root: _row(status="running", seq=1)})
+    good = _published(job_id=hex_child, seq=1, root_job_id=hex_root)
+    pubsub = _ScriptedPubSub(
+        [
+            _raw_envelope(job_id=str(hex_child), seq=1, root_job_id=str(hex_root).upper()),
+            _raw_envelope(job_id=str(hex_child), seq=2, root_job_id=hex_root.hex),
+            _raw_envelope(job_id=str(hex_child).upper(), seq=3, root_job_id=str(hex_root)),
+            _raw_envelope(job_id=str(hex_root).upper(), seq=2),
+            good,
+        ]
+    )
+
+    frames = await _frames(await _open_tree(_endpoint(pool, pubsub), job_id=hex_root), limit=2)
+
+    assert [frame.data for frame in frames[1:]] == [good["data"].decode()]
+    assert counter_value(reader, "taskq.sse.malformed_messages") == 4
 
 
 @pytest.mark.asyncio
@@ -763,6 +817,58 @@ async def test_tree_stream_reconciliation_catches_a_dropped_root_terminal_messag
 
 
 @pytest.mark.asyncio
+async def test_tree_stream_reconciliation_projects_without_metadata_or_parent_id() -> None:
+    """Quiet-path reconciliation reads only status/progress_seq/progress_state,
+    never requesting or reading metadata or parent_id."""
+    projected_rows: list[dict[str, Any]] = []
+
+    class _ProjectingConn(_TreeConn):
+        async def fetchrow(self, query: str, *args: object) -> dict[str, Any] | None:
+            full_row = await super().fetchrow(query, *args)
+            if full_row is None:
+                return None
+            # Simulate PostgreSQL returning only the SELECT list columns.
+            head = query.split("FROM", 1)[0]
+            select_list = head.removeprefix("SELECT").strip()
+            cols = [col.strip() for col in select_list.split(",")]
+            projected = {col: full_row[col] for col in cols}
+            projected_rows.append(projected)
+            return projected
+
+    class _ProjectingCheckout(_TreeCheckout):
+        async def __aenter__(self) -> _TreeConn:
+            return _ProjectingConn(self._pool)
+
+    class _ProjectingPool(_TreePool):
+        def acquire(self, *, timeout: float | None = None) -> _TreeCheckout:
+            if self.acquire_error is not None:
+                raise self.acquire_error
+            return _ProjectingCheckout(self)
+
+    pool = _ProjectingPool({_ROOT: _row(status="running", seq=1, metadata={"big": "x" * 1024})})
+    pool.active_descendants = [False]
+
+    def _root_finishes() -> None:
+        # Reconciliation row deliberately lacks metadata and parent_id keys.
+        pool.rows[_ROOT] = {
+            "status": "succeeded",
+            "progress_seq": 2,
+            "progress_state": {"step": 2},
+        }
+        return None
+
+    pubsub = _ScriptedPubSub([_root_finishes])
+
+    frames = await _frames(await _open_tree(_endpoint(pool, pubsub)), limit=10)
+
+    assert [frame.event for frame in frames] == ["progress", "terminal", "done"]
+    assert json.loads(frames[1].data) == {"step": 2}
+    assert len(projected_rows) == 2
+    assert {"parent_id", "metadata"} <= projected_rows[0].keys()
+    assert set(projected_rows[1].keys()) == {"progress_state", "progress_seq", "status"}
+
+
+@pytest.mark.asyncio
 async def test_tree_stream_ends_when_reconciliation_cannot_reach_postgres() -> None:
     """A tick whose PostgreSQL read fails ends the stream without ``event: done``."""
     pool = _TreePool({_ROOT: _row(status="running", seq=1)})
@@ -968,6 +1074,49 @@ async def test_tree_stream_refuses_a_descendant_job_and_gives_back_its_subscript
         progress_root_channel(_STREAM_SCHEMA, _CHILD),
     ]
     assert redis.created[0].closed is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "metadata",
+    [{}, {"root_job_id": str(UUID("11111111-aaaa-1111-bbbb-111111111111")).upper()}],
+    ids=["no-marker", "non-canonical-marker"],
+)
+async def test_tree_stream_refuses_a_parent_linked_row_without_a_canonical_root_marker(
+    metadata: dict[str, Any],
+) -> None:
+    """A parent-linked legacy child has an unknowable root: HTTP 400 and clean release."""
+    pool = _TreePool({_CHILD: _row(status="running", parent_id=_ROOT, metadata=metadata)})
+    redis = _FreshPubSubRedis()
+    app = _app(pool, redis, max_sse_connections=1)
+
+    async with settled_sse_shutdown_watcher(), asgi_client(app) as client:
+        response = await client.get(f"/jobs/api/job/{_CHILD}/progress/stream?include_children=true")
+        assert response.status_code == 400, response.text
+        assert "root cannot be determined" in response.json()["detail"]
+
+        # Slot was released cleanly: another request still fits the cap of 1.
+        pool.rows[_ROOT] = _row(status="succeeded", seq=2, parent_id=None, metadata={})
+        follow_up = await client.get(f"/jobs/api/job/{_ROOT}/progress/stream?include_children=true")
+        assert follow_up.status_code == 200, follow_up.text
+
+    assert redis.created[0].unsubscribed == [
+        progress_channel(_STREAM_SCHEMA, _CHILD),
+        progress_root_channel(_STREAM_SCHEMA, _CHILD),
+    ]
+    assert redis.created[0].closed is True
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_allows_a_parentless_legacy_root_without_a_root_marker() -> None:
+    """A parentless legacy row (parent_id=None, no root marker) remains accepted as root."""
+    pool = _TreePool({_ROOT: _row(status="succeeded", seq=2, parent_id=None, metadata={})})
+    pool.active_descendants = [False]
+    pubsub = _ScriptedPubSub([])
+
+    frames = await _frames(await _open_tree(_endpoint(pool, pubsub)), limit=10)
+
+    assert [frame.event for frame in frames] == ["terminal", "done"]
 
 
 @pytest.mark.asyncio

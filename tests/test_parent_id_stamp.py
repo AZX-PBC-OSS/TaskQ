@@ -378,6 +378,18 @@ def test_parent_tags_clears_an_enclosing_root_context_when_the_root_is_unknown()
     assert current_root_job_id() is None
 
 
+def test_parent_tags_tags_only_nested_scope_preserves_enclosing_lineage() -> None:
+    """Omitting both ``job_id`` and ``root_job_id`` leaves enclosing parent and root intact."""
+    outer_parent = new_job_id()
+    outer_root = new_job_id()
+    with parent_tags(("outer",), job_id=outer_parent, root_job_id=outer_root):
+        with parent_tags(("inner",)):
+            assert current_parent_id() == outer_parent
+            assert current_root_job_id() == outer_root
+        assert current_parent_id() == outer_parent
+        assert current_root_job_id() == outer_root
+
+
 _LINEAGE_JOB_ID = new_job_id()
 _LINEAGE_PARENT_ID = new_job_id()
 _LINEAGE_ROOT_ID = new_job_id()
