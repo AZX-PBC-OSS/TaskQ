@@ -87,6 +87,7 @@ from taskq.settings import WorkerSettings
 from taskq.worker._bootstrap import run_worker_to_exit, worker_main, worker_main_async
 from taskq.worker._consumer import (
     _RATE_LIMIT_DEPENDENCY_EXCEPTIONS,
+    UnstartedReleaseOutcome,
     _acquire_for_actor_with_denial_retry,
     _interrupted_actor_hold,
     _release_unstarted_row,
@@ -1936,7 +1937,7 @@ async def _release_unstarted_claim_write(
     ) = None,
     outcome: SnoozeOutcome = "snoozed",
     denial_reason: DenialReason = "capacity",
-) -> str | None:
+) -> UnstartedReleaseOutcome | None:
     """Hand a claimed-but-never-started row back, terminalising a cancel.
 
     The pre-dispatch release shared by every arm above that claims a row and
@@ -2005,7 +2006,7 @@ async def _release_unstarted_claim(
     workflow_cancel: bool = False,
     outcome: SnoozeOutcome = "snoozed",
     denial_reason: DenialReason = "capacity",
-) -> str | None:
+) -> UnstartedReleaseOutcome | None:
     """Keep the complete release-and-cancel sequence owned through teardown.
 
     The row has no registry entry yet, so this release is its only writer,
@@ -2185,10 +2186,22 @@ async def _dispatch_flow_job(
                 snooze_for=timedelta(seconds=10),
                 metadata_update={"released_reason": "shutdown"},
                 workflow_cancel=True,
+                outcome="released",
             )
         finally:
             await shield_until_complete(_release_slot())
-        return "cancelled" if released == "cancelled" else "scheduled"
+        if released == "failed":
+            _consumer_log.warning(
+                "dispatch-flow-shutdown-release-deadline-exceeded",
+                job_id=str(job.id),
+                actor=job.actor,
+            )
+            return "failed"
+        if released == "cancelled":
+            return "cancelled"
+        if released == "scheduled":
+            return "scheduled"
+        return "noop"
 
     ctx: JobContext[BaseModel] = JobContext(
         job_id=job.id,

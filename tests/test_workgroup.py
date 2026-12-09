@@ -3394,3 +3394,60 @@ async def test_supervise_threads_has_isolated_actors_into_shutdown_grace_warning
     assert len(warnings) == 1
     assert warnings[0]["clean_exit_floor_seconds"] == 91.0
     assert warnings[0]["has_isolated_actors"] is True
+
+
+async def test_supervise_logs_isolated_pool_sizing_fanout_for_isolated_workgroups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a workgroup's actor registry contains ``@actor(isolate=True)``
+    handlers, supervisor startup logs ``workgroup-isolated-pool-sizing`` with
+    the worker count, per-worker pool sizes, and aggregate isolated child count."""
+    import os
+
+    from taskq._ids import new_uuid
+    from taskq.worker.workgroup import _supervise
+
+    for name in list(os.environ):
+        if name.startswith("TASKQ_"):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TASKQ_ISOLATE_POOL_SIZE", "2")
+
+    loop = asyncio.get_running_loop()
+    cfg = WorkgroupConfig(
+        actors="myapp.actors:registry",
+        supervisor=SupervisorConfig(shutdown_grace=100.0),
+        workers=[
+            WorkerSpec(name="cpu", queues=["cpu"], poll_interval=1.0, max_concurrency=4),
+            WorkerSpec(name="email", queues=["email"], poll_interval=1.0, max_concurrency=4),
+        ],
+        has_isolated_actors=True,
+    )
+    installed_handlers: dict[int, Any] = {}
+    sigterm_installed = asyncio.Event()
+
+    def _capture_signal_handler(sig: Any, callback: Any, *args: Any) -> None:
+        installed_handlers[int(sig)] = lambda: callback(*args)
+        if int(sig) == int(signal.SIGTERM):
+            sigterm_installed.set()
+
+    monkeypatch.setattr(loop, "add_signal_handler", _capture_signal_handler)
+    monkeypatch.setattr(loop, "remove_signal_handler", lambda _sig: True)
+
+    async def _fake_spawn(*_args: Any, **_kwargs: Any) -> FakeProcess:
+        return FakeProcess(returncode=None)
+
+    with (
+        patch("asyncio.create_subprocess_exec", side_effect=_fake_spawn),
+        structlog.testing.capture_logs() as logs,
+    ):
+        task = asyncio.create_task(_supervise(cfg, wg_instance=new_uuid(), health_pool=None))
+        await asyncio.wait_for(sigterm_installed.wait(), timeout=5.0)
+        installed_handlers[int(signal.SIGTERM)]()
+        await asyncio.wait_for(task, timeout=5.0)
+
+    sizing_logs = [e for e in logs if e.get("event") == "workgroup-isolated-pool-sizing"]
+    assert len(sizing_logs) == 1
+    assert sizing_logs[0]["worker_count"] == 2
+    assert sizing_logs[0]["per_worker_pool_sizes"] == {"cpu": 2, "email": 2}
+    assert sizing_logs[0]["total_isolated_children"] == 4
+    assert sizing_logs[0]["isolate_pool_size_configured"] == 2

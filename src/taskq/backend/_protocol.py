@@ -189,7 +189,7 @@ __all__ = [
 #     loudly with TypeError on the call.
 #     mark_snoozed's `outcome` parameter is narrowed from AttemptOutcome
 #     to SnoozeOutcome ('snoozed' | 'reservation_denied' |
-#     'rate_limit_denied') and validated at the Python boundary: the
+#     'rate_limit_denied' | 'released') and validated at the Python boundary: the
 #     five execution outcomes key no arm in the statement, so a caller
 #     passing one left PG firing no arm (job stranded 'running', the
 #     call returning 'noop') while the in-memory twin silently

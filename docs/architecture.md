@@ -183,7 +183,7 @@ class Backend(Protocol):
         metadata_update: dict | None = None,
         progress_seq: int = 0,
         progress_state: dict | None = None,
-        outcome: AttemptOutcome = "snoozed",
+        outcome: SnoozeOutcome = "snoozed",
     ) -> Literal["scheduled", "failed", "noop"]: ...
     async def mark_retry_after(
         self,

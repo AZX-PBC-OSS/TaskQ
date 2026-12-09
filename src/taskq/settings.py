@@ -3929,12 +3929,17 @@ class WorkerSettings(TaskQSettings):
         """Derived pool size for worker_pool: int(max_concurrency * 1.5)."""
         return int(self.max_concurrency * 1.5)
 
+    def resolved_isolate_pool_size_for(self, *, max_concurrency: int | None = None) -> int:
+        """Effective isolated pool slot count for *max_concurrency* (defaults to ``self.max_concurrency``)."""
+        if self.isolate_pool_size is not None:
+            return self.isolate_pool_size
+        cap = self.max_concurrency if max_concurrency is None else max_concurrency
+        return min(cap, max(1, _available_cpu_count()))
+
     @property
     def resolved_isolate_pool_size(self) -> int:
         """Effective number of slots in the isolated sync-actor process pool."""
-        if self.isolate_pool_size is not None:
-            return self.isolate_pool_size
-        return min(self.max_concurrency, max(1, _available_cpu_count()))
+        return self.resolved_isolate_pool_size_for()
 
     def worst_case_shutdown_seconds_for(
         self,

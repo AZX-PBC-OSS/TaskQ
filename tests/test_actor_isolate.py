@@ -53,6 +53,7 @@ from taskq.worker._watchdog import (
     LoopLiveness,
     _isolated_pgids,
     kill_all_isolated_pgids,
+    unregister_isolated_pgid,
 )
 from tests._isolate_actors import (
     ComputeInput,
@@ -2333,15 +2334,90 @@ async def test_degraded_close_reuses_single_deadline_and_avoids_duplicate_degrad
         assert len(degraded) == 1, f"expected exactly one degraded log, got {degraded}"
         assert degraded[0]["failed_slots"] == [0]
         assert degraded[0]["background_task_count"] == 0
+        slot_failures = [e for e in logs if e.get("event") == "isolated-pool-slot-close-failed"]
+        assert len(slot_failures) == 1
+        assert slot_failures[0]["slot_id"] == 0
+        assert slot_failures[0]["error_type"] == "TimeoutError"
+        assert "close_wait" in str(slot_failures[0]["error"])
+        assert "slot 0" in str(slot_failures[0]["error"])
     finally:
-        # Reap the real child process cleanly.
+        # Reap the real child process cleanly and unregister its PGID.
         if real_pgid is not None:
             with contextlib.suppress(OSError):
                 os.killpg(real_pgid, signal.SIGKILL)
         with contextlib.suppress(Exception):
             await real_proc.wait()
+        if real_pgid is not None:
+            unregister_isolated_pgid(real_pgid)
         slot.proc = None
         slot.pgid = None
+
+
+async def test_exhausted_close_envelope_releases_reaped_bookkeeping_and_marks_pool_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When ``close()`` runs under an already-exhausted close envelope, live
+    process handles and PGIDs stay preserved until reaping is confirmed; once
+    children are reaped, a resumed ``close()`` unregisters every PGID, clears
+    slot handles, marks ``pool.closed is True``, and emits no duplicate
+    ``isolated-pool-close-degraded`` warning."""
+    import taskq.worker._isolate as isolate_mod
+
+    monkeypatch.setattr(isolate_mod, "isolated_pool_close_timeout", lambda _grace: 0.0)
+    settings = _settings(
+        TASKQ_MAX_CONCURRENCY="2",
+        TASKQ_ISOLATE_POOL_SIZE="2",
+        TASKQ_ISOLATE_KILL_GRACE="0.1",
+    )
+    specs = verify_isolated_actors_resolvable({compute_isolated.name: compute_isolated})
+    pool = IsolatedProcessPool(specs=specs, settings=settings)
+    with structlog.testing.capture_logs() as open_logs:
+        await pool.open()
+
+    opened = [e for e in open_logs if e.get("event") == "isolated-pool-opened"]
+    assert len(opened) == 1
+    assert opened[0]["pool_size"] == 2
+    assert opened[0]["actor_count"] == 1
+    assert opened[0]["queues"] == list(settings.queues)
+
+    pids = [slot.proc.pid for slot in pool._slots if slot.proc is not None]
+    pgids = [slot.pgid for slot in pool._slots if slot.pgid is not None]
+    assert len(pids) == 2
+    assert len(pgids) == 2
+    try:
+        with structlog.testing.capture_logs() as logs:
+            await pool.close()
+            await wait_for_condition(
+                lambda: (
+                    all(_pid_is_gone(pid) for pid in pids)
+                    and all(
+                        slot.proc is None or slot.proc.returncode is not None
+                        for slot in pool._slots
+                    )
+                ),
+                timeout=5.0,
+                description="SIGKILLed children to exit and be reaped",
+            )
+            await pool.close()
+
+        assert pool.closed is True
+        assert all(pgid not in _isolated_pgids for pgid in pgids)
+        assert _isolated_pgids == set()
+        assert all(slot.proc is None and slot.pgid is None for slot in pool._slots)
+        degraded = [e for e in logs if e.get("event") == "isolated-pool-close-degraded"]
+        assert len(degraded) <= 1
+        if degraded:
+            assert not [e for e in logs if e.get("event") == "isolated-pool-closed"]
+    finally:
+        for slot in pool._slots:
+            if slot.pgid is not None:
+                with contextlib.suppress(OSError):
+                    os.killpg(slot.pgid, signal.SIGKILL)
+            if slot.proc is not None:
+                with contextlib.suppress(Exception):
+                    await slot.proc.wait()
+        for pgid in pgids:
+            unregister_isolated_pgid(pgid)
 
 
 async def test_spawn_and_handshake_failures_surface_bounded_traceback_and_scrubbed_stderr_tail(
@@ -2427,6 +2503,67 @@ async def test_spawn_and_handshake_failures_surface_bounded_traceback_and_scrubb
     stderr_tail = str(early_failures[0].get("stderr_tail", ""))
     assert "boot crash dsn=postgresql://svc:***@db.internal:5432/app" in stderr_tail
     assert "BootSecret42" not in stderr_tail
+    assert early_failures[0].get("error_traceback"), (
+        "parent-side spawn failure must preserve scrubbed parent traceback"
+    )
+    assert "_spawn_slot_locked" in str(early_failures[0]["error_traceback"])
+
+    # 3. Handshake timeout surfaces slot, phase, timeout duration, scrubbed
+    #    parent traceback, and scrubbed child stderr tail (never empty error_message).
+    hanging_script = (
+        "import sys, time; "
+        "sys.stderr.write('handshake hang dsn=postgresql://svc:HandshakeSecret99@db.internal:5432/app\\n'); "
+        "sys.stderr.flush(); "
+        "time.sleep(30)"
+    )
+
+    async def _spawn_hanging_child(*_args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        return await real_create_subprocess_exec(
+            sys.executable,
+            "-c",
+            hanging_script,
+            stdin=kwargs.get("stdin"),
+            stdout=kwargs.get("stdout"),
+            stderr=kwargs.get("stderr"),
+            start_new_session=kwargs.get("start_new_session", True),
+            pass_fds=kwargs.get("pass_fds", ()),
+            env=kwargs.get("env"),
+        )
+
+    monkeypatch.setattr(
+        isolate_mod,
+        "asyncio",
+        module_ns_proxy(asyncio, create_subprocess_exec=_spawn_hanging_child),
+    )
+    pool_timeout = IsolatedProcessPool(
+        specs=specs,
+        settings=_settings(
+            TASKQ_MAX_CONCURRENCY="1",
+            TASKQ_ISOLATE_POOL_SIZE="1",
+            TASKQ_ISOLATE_STARTUP_TIMEOUT="0.2",
+        ),
+    )
+    with structlog.testing.capture_logs() as timeout_logs, pytest.raises(ExceptionGroup) as eg_info:
+        await pool_timeout.open()
+    assert len(eg_info.value.exceptions) == 1
+    assert isinstance(eg_info.value.exceptions[0], TimeoutError)
+    assert "slot 0" in str(eg_info.value.exceptions[0])
+    assert "handshake" in str(eg_info.value.exceptions[0])
+    assert "0.2s" in str(eg_info.value.exceptions[0])
+
+    timeout_failures = [e for e in timeout_logs if e.get("event") == "isolated-worker-spawn-failed"]
+    assert len(timeout_failures) == 1
+    assert timeout_failures[0]["error_class"] == "TimeoutError"
+    err_msg = str(timeout_failures[0]["error_message"])
+    assert err_msg != ""
+    assert "slot 0" in err_msg and "handshake" in err_msg and "0.2s" in err_msg
+    err_tb = str(timeout_failures[0]["error_traceback"])
+    assert "_spawn_slot_locked" in err_tb
+    assert "TimeoutError" in err_tb
+    timeout_stderr = str(timeout_failures[0].get("stderr_tail", ""))
+    assert "HandshakeSecret99" not in timeout_stderr
+    if timeout_stderr:
+        assert "postgresql://svc:***@db.internal:5432/app" in timeout_stderr
 
 
 async def test_quote_and_escape_dense_request_payload_uses_single_pass_framing_and_exact_cap() -> (
@@ -2644,3 +2781,183 @@ async def test_recycle_spawn_failure_logs_warning_and_recovers_with_healthy_repl
         assert isinstance(res2.typed_result, ComputeOutput)
         assert res2.typed_result.result == 30
         assert res2.typed_result.pid == pid2
+
+
+async def test_two_slot_protocol_violation_recycles_only_offender_and_preserves_healthy_sibling() -> (
+    None
+):
+    """A wire-protocol violation on one slot kills and respawns ONLY the
+    offending slot while the healthy sibling keeps its original PID and
+    generation and continues executing jobs normally."""
+    async with _open_pool(
+        [compute_isolated],
+        TASKQ_MAX_CONCURRENCY="2",
+        TASKQ_ISOLATE_POOL_SIZE="2",
+    ) as pool:
+        pids_before = pool.slot_pids()
+        gens_before = pool.slot_generations()
+        pid0 = pids_before[0]
+        pid1 = pids_before[1]
+        assert pid0 is not None and pid1 is not None and pid0 != pid1
+
+        async with (
+            pool.acquire_slot_for_execution(
+                job_id=new_job_id(), actor_name=compute_isolated.name
+            ) as lease_a,
+            pool.acquire_slot_for_execution(
+                job_id=new_job_id(), actor_name=compute_isolated.name
+            ) as lease_b,
+        ):
+            offender_lease = lease_a if lease_a.slot.slot_id == 0 else lease_b
+            sibling_lease = lease_b if offender_lease is lease_a else lease_a
+            assert offender_lease.slot.slot_id == 0
+            assert sibling_lease.slot.slot_id == 1
+
+            bad_reader = asyncio.StreamReader()
+            corrupt = b"not-valid-json"
+            bad_reader.feed_data(FRAME_HEADER_STRUCT.pack(len(corrupt)) + corrupt)
+            bad_reader.feed_eof()
+            offender_lease.slot.reader = bad_reader
+
+            offender_task = asyncio.create_task(
+                pool.execute(
+                    actor_name=compute_isolated.name,
+                    job_id=new_job_id(),
+                    attempt=1,
+                    payload_json=ComputeInput(value=7, label="offender").model_dump_json(),
+                    result_max_bytes=pool._settings.result_max_bytes,
+                    result_adapter=compute_isolated.result_adapter,
+                    _lease=offender_lease,
+                )
+            )
+            sibling_res = await pool.execute(
+                actor_name=compute_isolated.name,
+                job_id=new_job_id(),
+                attempt=1,
+                payload_json=ComputeInput(value=11, label="sibling").model_dump_json(),
+                result_max_bytes=pool._settings.result_max_bytes,
+                result_adapter=compute_isolated.result_adapter,
+                _lease=sibling_lease,
+            )
+            assert isinstance(sibling_res.typed_result, ComputeOutput)
+            assert sibling_res.typed_result.result == 22
+            assert sibling_res.typed_result.pid == pid1
+
+            with pytest.raises(IsolatedProcessCrashedError) as exc_info:
+                await offender_task
+            assert exc_info.value.slot_id == 0
+            assert exc_info.value.reason == "protocol_error"
+
+        assert _pid_is_gone(pid0)
+        assert pool.slot_pids()[1] == pid1
+        assert pool.slot_generations()[1] == gens_before[1]
+
+        await wait_for_condition(
+            lambda: (
+                pool.slot_pids()[0] is not None
+                and pool.slot_pids()[0] != pid0
+                and pool.slot_state_counts()["idle"] == 2
+            ),
+            timeout=10.0,
+            description="offending slot 0 to respawn cleanly beside intact slot 1",
+        )
+        assert pool.slot_pids()[1] == pid1
+        assert pool.slot_generations()[1] == gens_before[1]
+        assert pool.slot_generations()[0] == gens_before[0] + 1
+
+        # Confirm healthy sibling still executes normally after offender's respawn.
+        async with (
+            pool.acquire_slot_for_execution(
+                job_id=new_job_id(), actor_name=compute_isolated.name
+            ) as l1,
+            pool.acquire_slot_for_execution(
+                job_id=new_job_id(), actor_name=compute_isolated.name
+            ) as l2,
+        ):
+            target = l1 if l1.slot.slot_id == 1 else l2
+            followup = await pool.execute(
+                actor_name=compute_isolated.name,
+                job_id=new_job_id(),
+                attempt=1,
+                payload_json=ComputeInput(value=13, label="sibling-followup").model_dump_json(),
+                result_max_bytes=pool._settings.result_max_bytes,
+                result_adapter=compute_isolated.result_adapter,
+                _lease=target,
+            )
+            assert isinstance(followup.typed_result, ComputeOutput)
+            assert followup.typed_result.result == 26
+            assert followup.typed_result.pid == pid1
+
+
+def test_isolate_otel_instruments_emit_bounded_attributes_and_respect_enabled_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All three isolate OTel instruments emit real SDK datapoints with bounded
+    attributes (clamping negative waits and unknown/high-cardinality crash
+    signals) and emit nothing when OTel is disabled."""
+    pytest.importorskip("opentelemetry.sdk")
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+    import taskq.obs as obs_mod
+    import taskq.obs._otel as otel_mod
+    from taskq.testing.otel import counter_data_points, histogram_points
+
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    meter = provider.get_meter(obs_mod.INSTRUMENTATION_NAME, otel_mod._version())
+
+    monkeypatch.setattr(
+        otel_mod,
+        "_isolate_slot_wait_seconds",
+        meter.create_histogram("taskq.isolate.slot_wait_seconds", unit="s"),
+    )
+    monkeypatch.setattr(
+        otel_mod,
+        "_isolate_process_recycles_total",
+        meter.create_counter("taskq.isolate.process_recycles_total", unit="1"),
+    )
+    monkeypatch.setattr(
+        otel_mod,
+        "_isolate_process_crashes_total",
+        meter.create_counter("taskq.isolate.process_crashes_total", unit="1"),
+    )
+
+    # Disabled gate: zero datapoints emitted.
+    otel_mod.set_otel_enabled(False)
+    otel_mod.record_isolate_slot_wait(0.5)
+    otel_mod.record_isolate_process_recycle(reason="max_tasks")
+    otel_mod.record_isolate_process_crash(signal="SIGKILL")
+    assert histogram_points(reader, "taskq.isolate.slot_wait_seconds") == []
+    assert counter_data_points(reader, "taskq.isolate.process_recycles_total") == []
+    assert counter_data_points(reader, "taskq.isolate.process_crashes_total") == []
+
+    # Enabled: real emission with clamping and bounded label values.
+    otel_mod.set_otel_enabled(True)
+    otel_mod.record_isolate_slot_wait(0.25)
+    otel_mod.record_isolate_slot_wait(-3.0)
+    otel_mod.record_isolate_process_recycle(reason="max_tasks")
+    otel_mod.record_isolate_process_recycle(reason="max_memory")
+    otel_mod.record_isolate_process_crash(signal="SIGKILL")
+    otel_mod.record_isolate_process_crash(signal="protocol_error")
+    otel_mod.record_isolate_process_crash(signal="SIGUSR1")
+    otel_mod.record_isolate_process_crash(signal="unbounded-job-id-42")
+
+    wait_pts = histogram_points(reader, "taskq.isolate.slot_wait_seconds")
+    assert len(wait_pts) == 1
+    assert wait_pts[0].count == 2
+    assert math.isclose(wait_pts[0].sum, 0.25)
+
+    recycle_pts = {
+        dict(dp.attributes)["reason"]: dp.value
+        for dp in counter_data_points(reader, "taskq.isolate.process_recycles_total")
+        if dp.attributes is not None
+    }
+    assert recycle_pts == {"max_tasks": 1, "max_memory": 1}
+
+    crash_pts = {
+        dict(dp.attributes)["signal"]: dp.value
+        for dp in counter_data_points(reader, "taskq.isolate.process_crashes_total")
+        if dp.attributes is not None
+    }
+    assert crash_pts == {"SIGKILL": 1, "protocol_error": 1, "other": 2}

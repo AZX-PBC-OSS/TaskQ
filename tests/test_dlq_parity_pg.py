@@ -86,7 +86,13 @@ async def test_list_selection_parity(
     await ensure_worker(pg_backend, worker_id)
     memory_backend = make_memory_backend()
 
-    for error_class in ("ValueError", "PayloadValidationError", "DeadlineExceeded"):
+    for error_class in (
+        "ValueError",
+        "PayloadValidationError",
+        "IsolatedPayloadTooLargeError",
+        "IsolatedResultValidationError",
+        "DeadlineExceeded",
+    ):
         await _pg_failed_job(pg_backend, worker_id, error_class=error_class)
         await memory_failed_job(memory_backend, error_class=error_class)
 
@@ -94,8 +100,14 @@ async def test_list_selection_parity(
     memory_entries = sorted(_project(entry) for entry in await _memory_entry(memory_backend))
 
     assert pg_entries == memory_entries
-    reasons_by_error = [row[4] for row in sorted(pg_entries, key=lambda row: row[2])]
-    assert reasons_by_error == ["deadline_exceeded", "poison", "failed"]
+    reasons_by_error = {row[2]: row[4] for row in pg_entries}
+    assert reasons_by_error == {
+        "DeadlineExceeded": "deadline_exceeded",
+        "IsolatedPayloadTooLargeError": "poison",
+        "IsolatedResultValidationError": "poison",
+        "PayloadValidationError": "poison",
+        "ValueError": "failed",
+    }
 
 
 async def test_redrive_outcome_parity(

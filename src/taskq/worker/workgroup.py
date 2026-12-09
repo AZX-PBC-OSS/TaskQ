@@ -71,6 +71,7 @@ from uuid import UUID
 import asyncpg
 import structlog
 
+from taskq._close import registry_has_isolated_actors
 from taskq._ids import new_uuid
 from taskq._json import dumps_str
 from taskq._reaper import cancel_and_reap_tasks, reap_cancelled_child
@@ -638,16 +639,11 @@ def _reject_unusable_provider_ref(value: str | None, *, where: str) -> None:
     )
 
 
-def _registry_has_isolated_actors(registry: Mapping[str, object]) -> bool:
-    """Return True when any registered actor declares ``isolate=True``."""
-    return any(getattr(ref, "isolate", False) is True for ref in registry.values())
-
-
 def load_workgroup_config(path: Path) -> WorkgroupConfig:
     """Load a workgroup configuration from a TOML file."""
     cfg = WorkgroupConfig.from_toml(path)
     registry = _resolve_actor_registry(cfg.actors)
-    cfg.has_isolated_actors = _registry_has_isolated_actors(registry)
+    cfg.has_isolated_actors = registry_has_isolated_actors(registry)
     _warn_on_actor_queues_no_child_consumes(cfg, registry)
     return cfg
 
@@ -754,12 +750,38 @@ def worst_case_shutdown_seconds(
     the rate-limit cancellation-cleanup tail, plus the isolated process pool
     teardown envelope when *has_isolated_actors* is ``True``) so the
     supervisor surface and the worker's own model stay one number, no
-    drift. Exposed here so ``taskq workgroup validate`` and operators'
-    sizing scripts can compare a config's ``shutdown_grace`` against the
-    floor it must cover, without importing worker bootstrap internals.
+    drift. Exposed here so the supervisor's startup grace check and
+    operators' sizing scripts can compare a config's ``shutdown_grace``
+    against the floor it must cover, without importing worker bootstrap
+    internals.
     """
     return settings.worst_case_shutdown_seconds_for(
         has_isolated_actors=has_isolated_actors,
+    )
+
+
+def _log_workgroup_isolated_pool_sizing(
+    config: WorkgroupConfig,
+    settings: WorkerSettings,
+) -> None:
+    """Emit startup sizing visibility for per-worker isolated-pool fan-out.
+
+    Each worker process in a workgroup imports the shared ``actors`` registry
+    and pre-warms its own isolated process pool whenever any ``isolate=True``
+    actor is registered, regardless of queue subscription. Logging the
+    per-worker and aggregate child counts makes total process fan-out visible
+    at startup without applying an unsafe boot-time queue filter.
+    """
+    per_worker_pool_sizes = {
+        w.name: settings.resolved_isolate_pool_size_for(max_concurrency=w.max_concurrency)
+        for w in config.workers
+    }
+    logger.info(
+        "workgroup-isolated-pool-sizing",
+        worker_count=len(config.workers),
+        per_worker_pool_sizes=per_worker_pool_sizes,
+        total_isolated_children=sum(per_worker_pool_sizes.values()),
+        isolate_pool_size_configured=settings.isolate_pool_size,
     )
 
 
@@ -1780,13 +1802,16 @@ async def _supervise(
     with contextlib.suppress(Exception):
         from taskq.settings import SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS, WorkerSettings
 
+        child_settings = WorkerSettings.load_with_overrides(
+            {}, field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS
+        )
         _warn_shutdown_grace_window(
             scfg,
-            WorkerSettings.load_with_overrides(
-                {}, field_names=SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS
-            ),
+            child_settings,
             has_isolated_actors=config.has_isolated_actors,
         )
+        if config.has_isolated_actors:
+            _log_workgroup_isolated_pool_sizing(config, child_settings)
 
     # ── Signal handler, just sets the event; real cleanup follows ────
     loop = asyncio.get_running_loop()

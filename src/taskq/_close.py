@@ -9,7 +9,7 @@ and without a deps↔shutdown module cycle.
 """
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from typing import TYPE_CHECKING, Literal, Protocol
 
@@ -32,6 +32,7 @@ __all__ = [
     "close_provider_bounded",
     "close_redis_bounded",
     "isolated_pool_close_timeout",
+    "registry_has_isolated_actors",
     "worst_case_teardown_tail",
 ]
 
@@ -116,6 +117,13 @@ PUBLISH_DRAIN_TIMEOUT_SECS: float = 2.0
 # fallback reap + pipe/drain-task cleanup.
 DEFAULT_ISOLATE_KILL_GRACE_SECS: float = 2.0
 ISOLATE_CLOSE_HEADROOM_SECS: float = 2.0
+
+
+def registry_has_isolated_actors(registry: Mapping[str, object] | None) -> bool:
+    """Return ``True`` when any registered actor declares ``isolate=True``."""
+    if not registry:
+        return False
+    return any(getattr(ref, "isolate", False) is True for ref in registry.values())
 
 
 def isolated_pool_close_timeout(

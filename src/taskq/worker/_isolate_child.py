@@ -842,8 +842,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     generation: int = args.generation
 
     # pass_fds clears FD_CLOEXEC so this child receives the pipes across exec;
-    # immediately mark them non-inheritable so actor-spawned descendants cannot
-    # keep the response pipe open and suppress EOF if this child is killed.
+    # immediately restore FD_CLOEXEC so exec'd descendants do not inherit the
+    # pipes (fork-without-exec descendants still inherit open FDs and are
+    # guarded by the parent-side proc.wait() race in _await_or_child_exit).
     os.set_inheritable(req_fd, False)
     os.set_inheritable(resp_fd, False)
 

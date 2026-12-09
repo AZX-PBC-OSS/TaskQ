@@ -618,3 +618,107 @@ def test_bounded_byte_ring_scrubs_uri_straddling_8kib_cut_and_logger_redacts_std
     assert "LoggerSecret888" not in scrubbed_tail
     assert "postgresql://u:***@host/db" in scrubbed_tail
     assert len(scrubbed_tail) > 2500
+
+
+def _read_child_frame_from_bytes(
+    wire_bytes: bytes,
+) -> tuple[dict[str, object], bytes | None] | None:
+    from taskq.worker._isolate_child import _read_frame
+
+    rfd, wfd = os.pipe()
+    try:
+        view = memoryview(wire_bytes)
+        written = 0
+        while written < len(wire_bytes):
+            written += os.write(wfd, view[written:])
+        os.close(wfd)
+        wfd = -1
+        return _read_frame(rfd)
+    finally:
+        os.close(rfd)
+        if wfd >= 0:
+            os.close(wfd)
+
+
+@pytest.mark.parametrize(
+    "bad_payload_len",
+    ["12", 1.5, None, -1, True, False],
+    ids=["str", "float", "none", "negative", "bool_true", "bool_false"],
+)
+def test_child_read_frame_rejects_invalid_payload_len(bad_payload_len: object) -> None:
+    from taskq.worker._isolate_child import FRAME_HEADER_STRUCT
+
+    body = _json_dumps({"op": "exec", "payload_len": bad_payload_len})
+    wire = FRAME_HEADER_STRUCT.pack(len(body)) + body
+    with pytest.raises(ValueError, match="payload_len must be non-negative int"):
+        _read_child_frame_from_bytes(wire)
+
+
+def test_child_read_frame_rejects_combined_frame_overflow_and_truncated_attachment() -> None:
+    from taskq.worker._isolate_child import FRAME_HEADER_STRUCT, MAX_INBOUND_FRAME_BYTES
+
+    # Combined header + payload_len exceeding MAX_INBOUND_FRAME_BYTES fails before reading attachment.
+    overflow_body = _json_dumps({"op": "exec", "payload_len": MAX_INBOUND_FRAME_BYTES})
+    overflow_wire = FRAME_HEADER_STRUCT.pack(len(overflow_body)) + overflow_body
+    with pytest.raises(ValueError, match="inbound IPC request size"):
+        _read_child_frame_from_bytes(overflow_wire)
+
+    # Zero attachment bytes following a positive payload_len raises EOFError.
+    missing_body = _json_dumps({"op": "exec", "payload_len": 16})
+    missing_wire = FRAME_HEADER_STRUCT.pack(len(missing_body)) + missing_body
+    with pytest.raises(EOFError, match="unexpected EOF reading IPC payload attachment"):
+        _read_child_frame_from_bytes(missing_wire)
+
+    # Partial attachment bytes raise truncated-frame EOFError.
+    partial_wire = FRAME_HEADER_STRUCT.pack(len(missing_body)) + missing_body + b"abc"
+    with pytest.raises(EOFError, match=r"truncated IPC frame \(3/16 bytes read\)"):
+        _read_child_frame_from_bytes(partial_wire)
+
+
+async def test_parent_read_frame_raw_rejects_malformed_json_types_zero_len_and_bad_result_len() -> (
+    None
+):
+    import asyncio
+
+    from taskq.worker._isolate import _WorkerSlot
+    from taskq.worker._isolate_child import FRAME_HEADER_STRUCT
+
+    settings = _settings(TASKQ_MAX_CONCURRENCY="1", TASKQ_ISOLATE_POOL_SIZE="1")
+    specs = verify_isolated_actors_resolvable({compute_isolated.name: compute_isolated})
+    pool = IsolatedProcessPool(specs=specs, settings=settings)
+
+    def _slot_with_wire(raw: bytes) -> _WorkerSlot:
+        reader = asyncio.StreamReader()
+        reader.feed_data(raw)
+        reader.feed_eof()
+        return _WorkerSlot(slot_id=0, reader=reader)
+
+    # 1. Zero-length header frame rejected as frame_too_large.
+    with pytest.raises(_ProtocolViolationError, match="header frame size 0") as zero_exc:
+        await pool._read_frame_raw(_slot_with_wire(FRAME_HEADER_STRUCT.pack(0)))
+    assert zero_exc.value.reason == "frame_too_large"
+
+    # 2. Malformed JSON rejected as protocol_error.
+    bad_json = b"{not-json"
+    with pytest.raises(_ProtocolViolationError, match="malformed JSON frame") as json_exc:
+        await pool._read_frame_raw(
+            _slot_with_wire(FRAME_HEADER_STRUCT.pack(len(bad_json)) + bad_json)
+        )
+    assert json_exc.value.reason == "protocol_error"
+
+    # 3. Non-object JSON bodies (list, int, str) rejected as protocol_error.
+    for non_obj in (b"[1, 2, 3]", b"42", b'"hello"'):
+        with pytest.raises(_ProtocolViolationError, match="must be a JSON object") as obj_exc:
+            await pool._read_frame_raw(
+                _slot_with_wire(FRAME_HEADER_STRUCT.pack(len(non_obj)) + non_obj)
+            )
+        assert obj_exc.value.reason == "protocol_error"
+
+    # 4. Invalid / negative / boolean result_len rejected as protocol_error.
+    for bad_result_len in ("5", -1, True, False, 1.5):
+        body = _json_dumps({"op": "ok", "result_len": bad_result_len})
+        with pytest.raises(
+            _ProtocolViolationError, match="result_len must be non-negative int or null"
+        ) as res_exc:
+            await pool._read_frame_raw(_slot_with_wire(FRAME_HEADER_STRUCT.pack(len(body)) + body))
+        assert res_exc.value.reason == "protocol_error"

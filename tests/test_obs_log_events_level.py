@@ -63,6 +63,8 @@ _HAPPY_REPRESENTATIVES = (
     "cron-schedule-converged",
     "stale-batches-completed",
     "migration-concurrent-index-completed",
+    "isolated-pool-opened",
+    "workgroup-isolated-pool-sizing",
 )
 _ANOMALY_REPRESENTATIVES = (
     "job-failed",
@@ -87,6 +89,7 @@ _ANOMALY_REPRESENTATIVES = (
     "isolate-pool-saturated-released",
     "isolate-slot-killed",
     "isolated-pool-close-failed",
+    "dispatch-flow-shutdown-release-deadline-exceeded",
 )
 _DEBUG_ONLY_REPRESENTATIVES = ("loop-lag", "poll-cadence")
 

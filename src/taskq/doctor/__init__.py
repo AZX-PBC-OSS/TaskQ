@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from taskq._close import registry_has_isolated_actors
 from taskq.actor import ActorRef
 from taskq.auth import PgCredentialProvider
 from taskq.doctor.engine import DoctorContext, doctor_report, unknown_taskq_env_vars
@@ -46,7 +47,7 @@ async def run(
     :func:`taskq.doctor.fetchers.collect`).
     """
     reads = await collect(settings, pg_provider=pg_provider)
-    has_isolated_actors = any(bool(getattr(ref, "isolate", False)) for ref in registry.values())
+    has_isolated_actors = registry_has_isolated_actors(registry)
     context = DoctorContext(
         registry=registry,
         reads=reads,

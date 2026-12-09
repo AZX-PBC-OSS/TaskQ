@@ -418,6 +418,7 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         "isolated-pool-opened",
         "isolated-pool-closed",
         "isolated-worker-recycling",
+        "workgroup-isolated-pool-sizing",
     }
 )
 
@@ -553,6 +554,7 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "isolated-pool-close-degraded",
         "isolated-pool-close-timeout-force-killing",
         "isolated-stream-drain-failed",
+        "dispatch-flow-shutdown-release-deadline-exceeded",
     }
 )
 

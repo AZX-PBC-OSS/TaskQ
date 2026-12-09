@@ -1017,6 +1017,9 @@ async def _with_acquire_cancel_fallback(
     return outcome
 
 
+type UnstartedReleaseOutcome = Literal["scheduled", "failed", "cancelled", "noop"]
+
+
 async def _release_unstarted_row(
     backend: Backend,
     job: JobRow,
@@ -1041,7 +1044,7 @@ async def _release_unstarted_row(
     ) = None,
     outcome: SnoozeOutcome = "snoozed",
     denial_reason: DenialReason = "capacity",
-) -> str | None:
+) -> UnstartedReleaseOutcome | None:
     """Release a pre-registration row and finish any cancel fall-through.
 
     One implementation for the shutdown seam and the dispatch-side arms. A
@@ -1166,7 +1169,7 @@ async def _release_unstarted_row(
 
 
 async def _finish_unstarted_release_outcome(
-    release_outcome: str | None,
+    release_outcome: UnstartedReleaseOutcome | None,
     *,
     backend: Backend,
     job: JobRow,
@@ -1460,10 +1463,11 @@ async def consume_one_job(
             # draining (the orchestrator's entry), so the two are one signal
             # with no await between them. This row never reached an actor, so
             # the claim bought nothing and spends nothing: mark_snoozed's
-            # default arm refunds the attempt increment and releases the row to
-            # the fleet on a short delay - the same bounded, fenced release the
-            # actor-not-found arm applies - and the outer finally below returns
-            # the acquired composition. The claim intent stays live until the
+            # ``outcome="released"`` arm refunds the attempt increment without
+            # incrementing snooze_count or rate_limit_blocked_count and releases
+            # the row to the fleet on a short delay - the same bounded, fenced
+            # release the actor-not-found arm applies - and the outer finally
+            # below returns the acquired composition. The claim intent stays live until the
             # consumer loop's own finally resolves it, so every hand-back pass
             # keeps excluding the row while this release is in flight. On an
             # infra failure the row stays running and is disowned: the

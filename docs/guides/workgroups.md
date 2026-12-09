@@ -130,6 +130,12 @@ pg_credential_provider = "myapp.auth:reports_credentials"
 | `startup_grace` | `float` | `15.0` | Grace period after spawn during which health checks are skipped. Prevents killing a worker that hasn't had time to register and heartbeat yet. |
 | `consecutive_failure_limit` | `int` | `3` | Number of consecutive failed health-check queries before the worker is declared dead. Prevents a transient DB outage from killing healthy workers. |
 
+### Process-isolated actors in a workgroup
+
+Every worker child in a workgroup imports the shared `actors` registry and pre-warms its own isolated process pool whenever that registry contains any `@actor(isolate=True)` handler — regardless of which queues that worker subscribes to (because stored queue assignments in `actor_config` can change after boot). That means `TASKQ_ISOLATE_POOL_SIZE` (or its CPU-count default `min(max_concurrency, max(1, available_cpu_count))`) multiplies by the number of workers in the workgroup.
+
+At startup, when `actors` contains isolated handlers, the supervisor emits `workgroup-isolated-pool-sizing` with `worker_count`, `per_worker_pool_sizes`, and `total_isolated_children`, and each worker logs `isolated-pool-opened` with its own `pool_size`, `actor_count`, and `queues`. In memory-constrained containers, set `TASKQ_ISOLATE_POOL_SIZE` explicitly or split isolated actors into a dedicated actor registry and workgroup so non-isolated workers do not pre-warm unused isolated child processes.
+
 ## Starting a workgroup
 
 ```shell
