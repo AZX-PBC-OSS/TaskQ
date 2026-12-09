@@ -265,6 +265,7 @@ checks without reaching into private attributes:
 @property
 def redis_configured(self) -> bool: ...
 
+
 async def ping_redis(self, *, timeout: float = 2.0) -> bool: ...
 ```
 
