@@ -77,6 +77,7 @@ from taskq.client._capacity import (
 )
 from taskq.client._enqueuer import current_parent_id
 from taskq.client._handle import JobHandle
+from taskq.client._redis_health import ping_redis_bounded
 from taskq.connections import _guard_caller_conn  # pyright: ignore[reportPrivateUsage]  # Why: the one in-flight caller-connection registry, shared with the workflow emit surfaces so cross-surface overlap is refused too.
 from taskq.constants import (
     DEAD_LETTER_DEPTH_SAMPLE_CAP,
@@ -357,6 +358,19 @@ class JobsClient:
         """
         return self._redis_client
 
+    @property
+    def redis_configured(self) -> bool:
+        """Whether a Redis client is configured on this client.
+
+        Zero I/O: reflects configuration, never broker reachability —
+        ``True`` for a caller-supplied ``redis_client`` and for the one
+        :meth:`_open_redis` built from ``redis_url``, ``False`` after
+        :meth:`close` drops the handle. Callers with optional Redis guard
+        with ``if client.redis_configured:``; use :meth:`ping_redis` to
+        ask whether the broker is actually reachable.
+        """
+        return self._redis_client is not None
+
     @contextmanager
     def _translate_schema_errors(self) -> Generator[None, None, None]:
         """Translate a missing-schema asyncpg error into an actionable one.
@@ -447,6 +461,24 @@ class JobsClient:
                 ) from exc
             self._redis_client = client
         self._settings = settings
+
+    async def ping_redis(self, *, timeout: float = 2.0) -> bool:  # noqa: ASYNC109  # Why: timeout is part of the public API contract; the probe runs under asyncio.timeout internally
+        """Probe broker connectivity with one bounded ``PING``.
+
+        Returns ``bool(result)`` — ``True`` on ``PONG`` — within
+        ``timeout`` seconds. Raises :class:`ValueError` for a ``timeout``
+        that cannot bound the probe (``bool``, non-numeric, ``nan``,
+        ``inf``, ``<= 0``), :class:`RuntimeError` when Redis is
+        unconfigured (never ``False``, which would conflate a PG-only
+        deployment with a broker outage — guard with
+        :attr:`redis_configured` instead), a chained
+        :class:`TimeoutError` when the probe exceeds the budget, and
+        propagates driver errors and :class:`asyncio.CancelledError`
+        unchanged. Never closes, replaces, or reinitializes the client.
+        """
+        return await ping_redis_bounded(
+            self._redis_client, timeout=timeout, source=type(self).__name__
+        )
 
     async def close(self) -> None:
         """Close the Redis client and release resources via the exit stack."""

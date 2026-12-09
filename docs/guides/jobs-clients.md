@@ -62,30 +62,31 @@ crash-vs-shutdown accounting.
 1. [Job lifecycle](#job-lifecycle)
 2. [`TaskQ()`](#taskq)
 3. [`JobsClient`](#jobsclient)
-4. [`enqueue()`](#enqueue)
-5. [`enqueue_batch()`](#enqueue_batch)
-6. [`enqueue_batch_fast()`](#enqueue_batch_fast)
-7. [Batch failure policies](#batch-failure-policies)
-8. [Batch finalizer](#batch-finalizer)
-9. [`enqueue_batch_streaming()`](#enqueue_batch_streaming)
-10. [`wait_for_batch()`](#wait_for_batch)
-11. [`list_batches()`](#list_batches)
-12. [`BatchSummary`](#batchsummary)
-13. [`JobHandle[R]`](#jobhandler)
-14. [`get()`](#get)
-15. [`get_row()`](#get_row)
-16. [`cancel()`](#cancel)
-17. [`cancel_where()`](#cancel_where)
-18. [`list()`](#list)
-19. [Operational reads](#operational-reads)
-20. [Dead letters](#dead-letters)
-21. [`backpressure()`](#backpressure)
-22. [`SubJobEnqueuer`](#subjobenqueuer)
-23. [Error handling](#error-handling)
-24. [Full enqueue-and-wait example](#full-enqueue-and-wait-example)
-25. [Idempotency example](#idempotency-example)
-26. [Batch enqueue example](#batch-enqueue-example)
-27. [Tags](#tags)
+4. [Redis configuration & the broker probe](#redis-configuration-the-broker-probe)
+5. [`enqueue()`](#enqueue)
+6. [`enqueue_batch()`](#enqueue_batch)
+7. [`enqueue_batch_fast()`](#enqueue_batch_fast)
+8. [Batch failure policies](#batch-failure-policies)
+9. [Batch finalizer](#batch-finalizer)
+10. [`enqueue_batch_streaming()`](#enqueue_batch_streaming)
+11. [`wait_for_batch()`](#wait_for_batch)
+12. [`list_batches()`](#list_batches)
+13. [`BatchSummary`](#batchsummary)
+14. [`JobHandle[R]`](#jobhandler)
+15. [`get()`](#get)
+16. [`get_row()`](#get_row)
+17. [`cancel()`](#cancel)
+18. [`cancel_where()`](#cancel_where)
+19. [`list()`](#list)
+20. [Operational reads](#operational-reads)
+21. [Dead letters](#dead-letters)
+22. [`backpressure()`](#backpressure)
+23. [`SubJobEnqueuer`](#subjobenqueuer)
+24. [Error handling](#error-handling)
+25. [Full enqueue-and-wait example](#full-enqueue-and-wait-example)
+26. [Idempotency example](#idempotency-example)
+27. [Batch enqueue example](#batch-enqueue-example)
+28. [Tags](#tags)
 
 ---
 
@@ -251,6 +252,77 @@ def backend(self) -> Backend: ...
 
 Returns the injected backend. Exposed so `JobHandle` and tooling can read the backend without
 accessing the private `_backend` attribute.
+
+---
+
+## Redis configuration & the broker probe
+
+Both `TaskQ` and `JobsClient` expose a zero-I/O configuration predicate and a bounded
+connectivity probe, so callers can gate optional Redis behaviour and run readiness
+checks without reaching into private attributes:
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+@property
+def redis_configured(self) -> bool: ...
+
+async def ping_redis(self, *, timeout: float = 2.0) -> bool: ...
+```
+
+### `redis_configured`
+
+`True` when a Redis client is configured — a caller-supplied `redis_client=` or the one
+TaskQ/JobsClient builds from `redis_url=` — `False` otherwise. It performs **no I/O** and
+is usable on `TaskQ` before `open()` (it reads the constructor's Redis configuration) and
+after `close()` (it still reports the configuration; it is a configuration predicate, not
+a liveness check). `JobsClient` has no pre-`open()` state, and its `close()` drops the
+handle, so the predicate reads `False` there. It says nothing about broker reachability —
+that is what `ping_redis()` is for.
+
+### `ping_redis()`
+
+Sends one `PING` to the broker, bounded by `timeout` seconds (default 2.0), and returns
+`True` on `PONG`. Safe to call repeatedly; it never closes, replaces, or reinitializes
+the client. Error semantics:
+
+| Outcome | When |
+|---|---|
+| `True` | The broker answered `PONG` within `timeout`. |
+| `ValueError` | `timeout` cannot bound a probe: a `bool`, a non-number, `NaN`/`inf`, or `<= 0`. Rejected before `PING` is sent. |
+| `TimeoutError` | The probe exceeded `timeout`; the scheduler's timeout is chained as `__cause__`. |
+| `RuntimeError("Redis is not configured on this client")` | Redis is unconfigured — deliberately **never** returns `False`, which would conflate a PG-only deployment with a broker outage. Guard with `redis_configured` or `redis_client is not None`. |
+| `ClientNotOpenError` (a `RuntimeError` subclass, `TaskQ` only) | Called before `open()` or after `close()`. |
+| Driver errors (`redis.RedisError`, `OSError`, …) and `asyncio.CancelledError` | Propagate unchanged. |
+
+```python
+import asyncio
+
+from taskq import TaskQ
+from taskq.settings import TaskQSettings
+
+
+async def main() -> None:
+    settings = TaskQSettings.load()
+
+    tq = TaskQ(
+        dsn=str(settings.resolved_pg_dsn_pooled),
+        redis_url=str(settings.redis_url) if settings.redis_url else None,
+    )
+    # Zero I/O, valid before open(): gate optional Redis wiring on it.
+    print(f"redis configured: {tq.redis_configured}")
+
+    async with tq:
+        if not tq.redis_configured:
+            print("redis not configured; skipping broker probe")
+            return
+        try:
+            healthy = await tq.ping_redis(timeout=2.0)
+            print(f"redis reachable: {healthy}")
+        except TimeoutError:
+            print("redis did not answer within 2s")
+
+
+asyncio.run(main())
+```
 
 ---
 

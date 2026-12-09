@@ -99,7 +99,9 @@ async def example_schema(docs_pg_dsn: str, example: DocsExample) -> AsyncIterato
         await conn.close()
 
 
-async def _run_example(example: DocsExample, schema: str, pg_dsn: str, redis_url: str) -> None:
+async def _run_example(
+    example: DocsExample, schema: str, pg_dsn: str, redis_url: str | None
+) -> None:
     """Execute one fence in a subprocess; fail with its stderr on any exit."""
     try:
         script = render_script(example.code)
@@ -115,7 +117,6 @@ async def _run_example(example: DocsExample, schema: str, pg_dsn: str, redis_url
             **os.environ,
             "TASKQ_PG_DSN": pg_dsn,
             "TASKQ_SCHEMA_NAME": schema,
-            "TASKQ_REDIS_URL": redis_url,
             # The adoption guides' fences import the repo's own examples
             # (examples/docshelf/*) — the adopter's checkout is the
             # environment the fence teaches from; the scenarios' worker
@@ -125,6 +126,10 @@ async def _run_example(example: DocsExample, schema: str, pg_dsn: str, redis_url
             # Hermetic: the developer's .env must not satisfy an example.
             "DOTENV_DIR": tmp,
         }
+        if redis_url is not None:
+            env["TASKQ_REDIS_URL"] = redis_url
+        else:
+            env.pop("TASKQ_REDIS_URL", None)
         proc = await asyncio.create_subprocess_exec(
             sys.executable,
             str(source),
@@ -153,6 +158,11 @@ async def _run_example(example: DocsExample, schema: str, pg_dsn: str, redis_url
 #: Collected once at import; the two guards below pin the population sizes.
 _EXECUTED_EXAMPLES: list[DocsExample] = [e for e in iter_examples() if e.executed]
 _NO_EXEC_EXAMPLES: list[DocsExample] = [e for e in iter_examples() if not e.executed]
+_REDIS_HEALTH_EXAMPLE = next(
+    e
+    for e in _EXECUTED_EXAMPLES
+    if e.path == "docs/guides/jobs-clients.md" and "ping_redis(" in e.code
+)
 
 
 @pytest.mark.parametrize("example", _EXECUTED_EXAMPLES, ids=lambda e: e.example_id)
@@ -164,6 +174,18 @@ async def test_docs_example(
 ) -> None:
     """One ```python fence from the docs runs green against the real package."""
     await _run_example(example, example_schema, docs_pg_dsn, redis_url)
+
+
+@pytest.mark.parametrize(
+    "example", [_REDIS_HEALTH_EXAMPLE], ids=lambda e: f"{e.example_id}-without-redis"
+)
+async def test_redis_health_example_supports_postgres_only_configuration(
+    example: DocsExample,
+    docs_pg_dsn: str,
+    example_schema: str,
+) -> None:
+    """The optional-Redis readiness example also runs when Redis is absent."""
+    await _run_example(example, example_schema, docs_pg_dsn, redis_url=None)
 
 
 def test_no_exec_tag_is_deliberate() -> None:
