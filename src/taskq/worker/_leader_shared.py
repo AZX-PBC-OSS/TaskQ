@@ -967,7 +967,8 @@ _EXPIRY_CTE_SQL = (
 # .format(schema=...) caller — tests/test_index_audit.py and the
 # benchmark — and an un-substituted format field here would KeyError those
 # callers).
-_EXPIRY_FLOOR_ANCHOR = "WHERE expire_at < statement_timestamp()"
+_EXPIRY_WINDOW_ANCHOR = "WHERE expire_at < statement_timestamp()"
+_EXPIRY_DELETE_ANCHOR = "WHERE id IN (SELECT id FROM expired)"
 _EXPIRY_FLOOR_PRED = " AND finished_at >= $2::timestamptz"
 
 
@@ -981,12 +982,22 @@ def _compose_expiry_sql(schema: str, floor: datetime | None) -> str:
     row pays the chunk-fan-out tax for deletions that are not ours to
     make. The bound is a parameter (a timestamptz), an eligible btree
     Index Cond by the same STABLE-bound rule the expire_at bound follows.
+
+    The write arm repeats the same bound on the same ``$2``. TimescaleDB
+    prunes — and therefore only locks — the chunks a statement's
+    partition-column constraint admits, and the ``id IN (...)`` arm alone
+    constrains nothing: without it the DELETE takes RowExclusiveLock on,
+    and decompresses, every policy-owned chunk still on disk, colliding
+    with the retention worker's chunk drops. Both arms carry the same
+    predicate, so the deleted set is unchanged.
     """
     sql = _EXPIRY_CTE_SQL.format(schema=schema)
     if floor is None:
         return sql
-    assert _EXPIRY_FLOOR_ANCHOR in sql, "expiry floor anchor drifted"
-    return sql.replace(_EXPIRY_FLOOR_ANCHOR, _EXPIRY_FLOOR_ANCHOR + _EXPIRY_FLOOR_PRED, 1)
+    assert _EXPIRY_WINDOW_ANCHOR in sql, "expiry floor window anchor drifted"
+    assert _EXPIRY_DELETE_ANCHOR in sql, "expiry floor write anchor drifted"
+    sql = sql.replace(_EXPIRY_WINDOW_ANCHOR, _EXPIRY_WINDOW_ANCHOR + _EXPIRY_FLOOR_PRED, 1)
+    return sql.replace(_EXPIRY_DELETE_ANCHOR, _EXPIRY_DELETE_ANCHOR + _EXPIRY_FLOOR_PRED, 1)
 
 
 def _effective_prune_batch_size(batch_size: int, sizer: SweepBatchSizer | None) -> int:

@@ -467,6 +467,9 @@ fully passed its retention. Two consequences to know:
   Postgres or any probe error) and bounds its DELETE with it: rows older
   than the floor are the POLICY's — silently, chunk-granular, watermark-blind
   — and the sweep does not pay the chunk-fan-out tax to re-delete them.
+  With the floor active, the bound sits on the candidate window AND on the
+  DELETE itself, so that write does not lock or decompress a policy-owned
+  chunk while the retention worker is dropping it.
   The ownership claim requires the policy to actually RUN: a PAUSED job
   (`alter_job(job_id, scheduled => FALSE)`) is registered but never
   executes, so it reads as "no floor" — the sweep resumes full-range on

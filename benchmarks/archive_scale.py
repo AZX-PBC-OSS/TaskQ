@@ -540,13 +540,12 @@ async def drain_expired(dsn: str, floor: datetime | None) -> dict[str, Any]:
     batches: list[float] = []
     deleted = 0
     try:
-        # Session-scoped, so it must ride this connection: the shipped
-        # 100k-tuple decompression budget hard-errors a sweep batch on
-        # compressed chunks (measured: the armed sweep — which deletes
-        # nothing at this seed, the policy owns the cohort — still
-        # decompressed the whole 10M table through its scan and died on
-        # the budget; the same trap enable_hypertables' probe warns
-        # about). The bench measures throughput, not the breaker.
+        # Session-scoped, so it must ride this connection. The full-range
+        # floor=None leg can decompress compressed chunks and hit the shipped
+        # 100k-tuple DML budget; the floor-composed leg excludes the
+        # policy-owned compressed cohort. The bench measures throughput, not
+        # the breaker, so it keeps the unlimited budget used by the original
+        # full-range measurement.
         await conn.execute("SET timescaledb.max_tuples_decompressed_per_dml_transaction = 0")
         while True:
             t0 = time.perf_counter()

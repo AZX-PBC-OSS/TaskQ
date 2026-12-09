@@ -104,6 +104,8 @@ from taskq.testing._shared_containers import (
 from taskq.timescale import enable_hypertables
 from taskq.worker.leader import archive_expiry_sweep, prune_terminal_jobs
 
+from .test_timescaledb_hypertables import _chunk_names
+
 pytestmark = [pytest.mark.integration, pytest.mark.timescale]
 
 #: Chunk interval the short test retentions clamp to (retention/4 clamped to
@@ -281,11 +283,6 @@ async def _wait_for(
             return
         await asyncio.sleep(0.5)
     raise AssertionError(f"timed out waiting for {what}")
-
-
-async def _chunk_names(conn: asyncpg.Connection, schema: str, table: str) -> list[str]:
-    rows = await conn.fetch(f'SELECT show_chunks(\'"{schema}"."{table}"\') AS ch')
-    return sorted(r["ch"] for r in rows)
 
 
 async def _chunks_dropped(

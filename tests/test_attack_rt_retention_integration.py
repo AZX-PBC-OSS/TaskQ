@@ -15,17 +15,20 @@ the optional hypertable mode and the flag boundary:
   retention-policy run drops the standing row's chunk underneath it.
 * Expiry sweep vs drop_chunks on the same rows: no double-delete, no
   resurrection, and the final state is the union of the two mechanisms'
-  legitimate targets.
+  legitimate targets — while the sweep holds no lock on the chunk the
+  policy owns (an old chunk held ACCESS EXCLUSIVE for the whole sweep).
 * The two directions of the chunk-granularity vs expire_at gap: rows
   outliving expire_at inside a young chunk are bounded by one chunk
   interval (verified against the live catalogs), and a chunk holding
   write-stamped rows (expire_at = finished_at + archive_retention) can
   never drop before its rows expire (verified as a catalog invariant that
   follows from the write's stamping contract).
-* Plan truth on the hypertable: the expiry sweep's bound is expire_at -
-  not the partition column - so chunk startup-pruning is impossible for it
-  by construction; the pin is per-chunk index-boundedness (no per-chunk
-  population walk), while partition-column windows must prune chunks.
+* Plan truth on the hypertable: without a policy floor the expiry sweep's
+  only bound is expire_at - not the partition column - so its candidate
+  window cannot prune chunks; the pin is per-chunk index-boundedness (no
+  per-chunk population walk), while partition-column windows must prune
+  chunks. The floor-composed statement's old-chunk exclusion is pinned
+  separately by the ACCESS EXCLUSIVE lock test.
 * The flag boundary on one database: off -> on -> off -> on converges with
   no duplicate policies, no orphaned chunks, the ledger checksums
   untouched, the off position a verified ZERO-SQL gate, and the vanilla
@@ -43,7 +46,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections.abc import Iterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -73,7 +76,8 @@ from taskq.worker.leader import archive_expiry_sweep, prune_terminal_jobs
 
 from .test_attack_prune_ghost import assert_master_invariant
 from .test_leader_prune import _apply, _seed_terminal_job, _seed_terminal_jobs_bulk
-from .test_timescaledb_hypertables import _RefusingConn, _schedule_policies
+from .test_timescale_retention_interplay import _seed_archive_row
+from .test_timescaledb_hypertables import _chunk_names, _RefusingConn, _schedule_policies
 
 pytestmark = [pytest.mark.integration, pytest.mark.timescale]
 
@@ -142,6 +146,69 @@ async def _wait_for_job_drained(
     )
 
 
+async def _schema_policy_jobs(conn: asyncpg.Connection, schema: str) -> list[asyncpg.Record]:
+    """Every TimescaleDB policy job registered on the schema's hypertables."""
+    return await conn.fetch(
+        "SELECT job_id, application_name FROM timescaledb_information.jobs "
+        "WHERE hypertable_schema = $1 ORDER BY job_id",
+        schema,
+    )
+
+
+async def _drain_claimed_policy_runs(conn: asyncpg.Connection, schema: str) -> None:
+    """Wait out any policy run the launcher had already claimed for *schema*.
+
+    Deferring a job's next_start stops FUTURE claims only: a run claimed
+    before the deferral still executes, and would land in the middle of a
+    test's seeds (or outlive the schema's teardown).
+    """
+    jobs = await _schema_policy_jobs(conn, schema)
+    for application_name in sorted({job["application_name"] for job in jobs}):
+        await _wait_for_job_drained(conn, application_name)
+
+
+async def _release_ts_schema(dsn: str, schema: str) -> None:
+    """Pause the schema's policy jobs, wait out a claimed run, then drop it.
+
+    The container is module-scoped, so a schema left armed keeps a
+    background worker waking against it for the rest of the module.
+    """
+    conn = await asyncpg.connect(dsn)
+    try:
+        for job in await _schema_policy_jobs(conn, schema):
+            await conn.execute("SELECT alter_job($1, scheduled => false)", job["job_id"])
+        await _drain_claimed_policy_runs(conn, schema)
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+    finally:
+        await conn.close()
+
+
+async def _retention_job_id(conn: asyncpg.Connection, schema: str, table: str) -> int:
+    """The registered retention policy job for one hypertable."""
+    job_id = await conn.fetchval(
+        "SELECT job_id FROM timescaledb_information.jobs "
+        "WHERE hypertable_schema = $1 AND hypertable_name = $2 "
+        "AND proc_name = 'policy_retention'",
+        schema,
+        table,
+    )
+    assert job_id is not None, f"no retention policy registered for {schema}.{table}"
+    return int(job_id)
+
+
+async def _chunk_holding(conn: asyncpg.Connection, schema: str, *, finished_at: datetime) -> str:
+    """The schema-qualified ``jobs_archive`` chunk that owns *finished_at*."""
+    row = await conn.fetchrow(
+        "SELECT chunk_schema, chunk_name FROM timescaledb_information.chunks "
+        "WHERE hypertable_schema = $1 AND hypertable_name = 'jobs_archive' "
+        "AND range_start <= $2 AND range_end > $2",
+        schema,
+        finished_at,
+    )
+    assert row is not None, f"no jobs_archive chunk covers {finished_at}"
+    return f"{row['chunk_schema']}.{row['chunk_name']}"
+
+
 async def _seed_ghost_pair(
     conn: asyncpg.Connection,
     schema: str,
@@ -207,10 +274,16 @@ async def _candidate_ids(
 async def _migrate_ts(
     conn: asyncpg.Connection, schema: str, dsn: str, *, flag: bool
 ) -> WorkerSettings:
-    """Migrate one fresh schema and (when the flag is on) convert it,
-    deferring the retention policies so the background workers cannot fire
-    mid-test (the legs that need a real policy run pull next_start back
-    themselves)."""
+    """Migrate one fresh schema and, when flagged, convert it with policies deferred.
+
+    ``enable_hypertables`` runs on this autocommit connection, never inside
+    an explicit transaction: its compression-policy registration retries
+    through ``try/except Exception`` without savepoints, so a caller's
+    transaction could not roll a half-applied conversion back. Registration
+    arms every policy at ~now, so deferral and draining any run the launcher
+    already claimed follow immediately. Tests trigger any later policy work
+    explicitly.
+    """
     await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
     await apply_pending(conn, schema=schema)
     settings = _ts_settings(dsn, schema, flag=flag)
@@ -222,6 +295,7 @@ async def _migrate_ts(
             "job_attempts_archive",
         }
         await _schedule_policies(conn, schema, next_start=datetime.now(UTC) + timedelta(days=3650))
+        await _drain_claimed_policy_runs(conn, schema)
     return settings
 
 
@@ -502,8 +576,13 @@ def timescale_dsn(timescale_container: Any) -> str:
 
 
 @pytest.fixture
-def ts_schema() -> str:
-    return "ts_atk_" + new_uuid().hex[:12]
+async def ts_schema(timescale_dsn: str) -> AsyncIterator[str]:
+    """A unique schema per test, released with no policy worker left on it."""
+    schema = "ts_atk_" + new_uuid().hex[:12]
+    try:
+        yield schema
+    finally:
+        await _release_ts_schema(timescale_dsn, schema)
 
 
 # ── 4. Re-archive racing the chunk boundary ──────────────────────────────
@@ -600,97 +679,149 @@ async def test_rearchive_racing_chunk_drop_folds_without_duplicates(
         await conn.close()
 
 
-# ── 5. Expiry sweep vs drop_chunks on the same rows ──────────────────────
+# ── 5. Expiry sweep vs drop_chunks on the same rows ─────────────────────
+
+#: Bound on the concurrent pair. Both calls are short (a handful of small
+#: batches and one chunk drop); the bound exists so a regression that blocks
+#: on a chunk lock fails this test instead of the lane's own timeout.
+_INTERPLAY_TIMEOUT_SECONDS = 60.0
 
 
 async def test_expiry_sweep_vs_chunk_drop_no_double_delete_no_resurrection(
     timescale_dsn: str, ts_schema: str
 ) -> None:
-    """Both retention mechanisms target the same rows simultaneously: the
-    sweep deletes by expire_at inside a young chunk, the policy drops an
-    old chunk wholesale (hand-set future expire_at stamps force the
-    collision - the write's own stamping contract is pinned separately).
-    Every row must be deleted exactly once, nothing may resurrect, and a
-    final sweep must be a no-op.
+    """Run archive expiry and the registered retention policy concurrently.
 
-    Only the RETENTION policies are pulled to now (the house
-    ``_force_policies_now`` filter, not the all-policy default): arming
-    the compression policy at the same instant deadlocks the retention
-    worker - observed live as ``deadlock detected`` between
-    ``policy_retention`` (waiting for AccessExclusiveLock on the chunk it
-    is about to drop) and ``policy_compression`` (holding it mid-columnstore
-    swap) - so the retention job fails and retries 5 minutes later, the
-    old chunk outlives the settle window, and the test reports rows
-    "surviving both mechanisms" that neither ever got to delete. The
-    compression policy stays deferred at ``_migrate_ts``'s horizon, like
-    every sweep leg in the sibling module."""
-    conn = await asyncpg.connect(timescale_dsn)
+    Independent connections start behind one barrier. The sweep must delete
+    exactly the young chunk's four expired rows while ``CALL run_job`` drops
+    the old chunk, leaving no archive rows and a no-op final sweep. Running
+    the job directly makes its completion synchronous; compression stays
+    deferred because a simultaneous columnstore swap can deadlock the drop.
+    """
+    sweep_conn = await asyncpg.connect(timescale_dsn)
+    policy_conn = await asyncpg.connect(timescale_dsn)
     try:
-        await _migrate_ts(conn, ts_schema, timescale_dsn, flag=True)
+        await _migrate_ts(sweep_conn, ts_schema, timescale_dsn, flag=True)
         now = datetime.now(UTC)
         old_fin = now - timedelta(days=3, hours=12)  # policy-droppable chunk
         young_fin = now - timedelta(hours=6)  # young chunk, policy-kept
-        seeded: list[Any] = []
         for fin, expire_offset in [
             (old_fin, timedelta(days=1)),  # old chunk, future expire_at
             (old_fin, timedelta(hours=-1)),  # old chunk, past expire_at
             (young_fin, timedelta(hours=-1)),  # young chunk, past expire_at
         ]:
             for _ in range(4):
-                jid = new_uuid()
-                await conn.execute(
-                    f"""INSERT INTO {ts_schema}.jobs_archive (
-                        id, actor, queue, payload, max_attempts, retry_kind, status,
-                        scheduled_at, schedule_to_close, finished_at, archived_at, expire_at
-                    ) VALUES ($1, 'a', 'default', '{{}}'::jsonb, 3, 'transient',
-                        'succeeded', $2, $3, $4, $2, $5)""",
-                    jid,
-                    fin,
-                    fin + timedelta(hours=1),
-                    fin,
-                    now + expire_offset,
+                await _seed_archive_row(
+                    sweep_conn, ts_schema, finished_at=fin, expire_at=now + expire_offset
                 )
-                seeded.append(jid)
+        old_chunk = await _chunk_holding(sweep_conn, ts_schema, finished_at=old_fin)
+        young_chunk = await _chunk_holding(sweep_conn, ts_schema, finished_at=young_fin)
+        assert old_chunk != young_chunk, "the seed must span two chunks"
+        retention_job = await _retention_job_id(sweep_conn, ts_schema, "jobs_archive")
 
-        # Arm only the retention policies (the compression policy stays at
-        # _migrate_ts's deferred horizon): see the docstring - a ~now
-        # compression run deadlocks the retention worker mid-drop and the
-        # chunk outlives every window this test polls.
-        await _schedule_policies(
-            conn, ts_schema, next_start=datetime.now(UTC), proc_name="policy_retention"
-        )
-        sweep_totals: list[int] = []
-        for _ in range(4):
-            result = await archive_expiry_sweep(conn, schema=ts_schema, batch_size=3)
-            sweep_totals.append(result.total_deleted)
-            await asyncio.sleep(0.25)
+        barrier = asyncio.Barrier(2)
 
-        # Settle: the policy's chunk drops finish the old-chunk rows.
-        remaining = -1
-        for _ in range(60):
-            remaining = await conn.fetchval(f"SELECT count(*) FROM {ts_schema}.jobs_archive")
-            if remaining == 0:
-                break
-            await asyncio.sleep(0.5)
-        assert remaining == 0, f"rows survived both mechanisms: {remaining}"
+        async def sweep() -> int:
+            await barrier.wait()
+            result = await archive_expiry_sweep(sweep_conn, schema=ts_schema, batch_size=3)
+            return result.total_deleted
 
-        # No resurrection: a final sweep and a poll of the table agree.
-        final_sweep = await archive_expiry_sweep(conn, schema=ts_schema, batch_size=100)
-        assert final_sweep.total_deleted == 0
-        assert await conn.fetchval(f"SELECT count(*) FROM {ts_schema}.jobs_archive") == 0
+        async def drop_old_chunk() -> None:
+            await barrier.wait()
+            await policy_conn.execute("CALL run_job($1)", retention_job)
+
+        async with asyncio.timeout(_INTERPLAY_TIMEOUT_SECONDS):
+            async with asyncio.TaskGroup() as tasks:
+                sweep_task = tasks.create_task(sweep())
+                tasks.create_task(drop_old_chunk())
+
         # The composed work distribution, exact and quiescent by
-        # construction: the four young-chunk past-expire rows are only
-        # reachable by the sweep (their chunk is policy-kept), and the
-        # four old-chunk past-expire rows are below the policy's floor -
-        # the sweep never pays for them (the sibling module's H7 pins the
-        # floor), so the first round drains exactly those four and the
-        # remaining rounds find the window empty. The old chunk's eight
-        # rows' fates: the four past-expire were left for the policy, the
-        # four future-expire were never the sweep's, and the whole chunk
-        # leaves through the policy's drop - asserted by the count above.
-        assert sum(sweep_totals) == 4, f"sweep deletions: {sweep_totals}"
+        # construction: the four young-chunk past-expire rows are the
+        # sweep's alone (their chunk is policy-kept), and the old chunk's
+        # eight rows are the policy's (four below the floor and past
+        # expire_at, four never the sweep's, one drop for all of them).
+        assert sweep_task.result() == 4, (
+            "the floor-bounded sweep owns exactly the young chunk's expired rows"
+        )
+
+        chunks_after = await _chunk_names(sweep_conn, ts_schema, "jobs_archive")
+        assert old_chunk not in chunks_after, "the policy did not drop the old chunk"
+        assert young_chunk in chunks_after, "the young chunk must survive the drop"
+        assert await sweep_conn.fetchval(f"SELECT count(*) FROM {ts_schema}.jobs_archive") == 0
+
+        # No resurrection: the settled state is a converged no-op.
+        final_sweep = await archive_expiry_sweep(sweep_conn, schema=ts_schema, batch_size=100)
+        assert final_sweep.total_deleted == 0
+        assert await sweep_conn.fetchval(f"SELECT count(*) FROM {ts_schema}.jobs_archive") == 0
     finally:
-        await conn.close()
+        await sweep_conn.close()
+        await policy_conn.close()
+
+
+async def test_expiry_sweep_never_locks_the_policy_owned_chunk(
+    timescale_dsn: str, ts_schema: str
+) -> None:
+    """An exclusively locked policy-owned chunk must not block archive expiry.
+
+    The sweep's own connection deletes the young chunk's expired rows while
+    the old rows and their holder's lock survive. A two-second statement
+    timeout turns a missing write-arm floor into a focused cancellation
+    instead of blocking until the lane timeout.
+    """
+    sweep_conn = await asyncpg.connect(timescale_dsn)
+    holder_conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _migrate_ts(sweep_conn, ts_schema, timescale_dsn, flag=True)
+        now = datetime.now(UTC)
+        old_fin = now - timedelta(days=3, hours=12)  # policy-owned chunk
+        young_fin = now - timedelta(hours=6)  # young chunk, sweep-owned
+        old_ids = {
+            await _seed_archive_row(
+                sweep_conn, ts_schema, finished_at=old_fin, expire_at=now - timedelta(hours=1)
+            )
+            for _ in range(2)
+        }
+        young_ids = {
+            await _seed_archive_row(
+                sweep_conn, ts_schema, finished_at=young_fin, expire_at=now - timedelta(hours=1)
+            )
+            for _ in range(2)
+        }
+        old_chunk = await _chunk_holding(sweep_conn, ts_schema, finished_at=old_fin)
+        chunk_schema, chunk_name = old_chunk.split(".", 1)
+        holder_pid = await holder_conn.fetchval("SELECT pg_backend_pid()")
+
+        async with holder_conn.transaction():
+            await holder_conn.execute(
+                f'LOCK TABLE "{chunk_schema}"."{chunk_name}" IN ACCESS EXCLUSIVE MODE'
+            )
+            result = await archive_expiry_sweep(
+                sweep_conn, schema=ts_schema, batch_size=100, statement_timeout_ms=2000
+            )
+            # The premise, verified from the other side: the old chunk really
+            # was exclusively locked while the sweep ran and returned.
+            locked = await sweep_conn.fetchval(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'relation' "
+                "AND relation = $1::regclass AND mode = 'AccessExclusiveLock' "
+                "AND pid = $2 AND granted",
+                f'"{chunk_schema}"."{chunk_name}"',
+                holder_pid,
+            )
+            assert locked == 1, "the old chunk was not held for the whole sweep"
+
+        assert result.total_deleted == 2, (
+            "the sweep deletes the young chunk's expired rows and none of the old chunk's"
+        )
+        surviving = {
+            r["id"] for r in await sweep_conn.fetch(f"SELECT id FROM {ts_schema}.jobs_archive")
+        }
+        assert surviving == old_ids, (
+            "the old chunk's rows are the policy's to drop; the young chunk's expired rows are gone"
+        )
+        assert not (young_ids & surviving)
+    finally:
+        await sweep_conn.close()
+        await holder_conn.close()
 
 
 # ── 6. The chunk-granularity vs expire_at gap, both directions ───────────
@@ -868,18 +999,14 @@ async def test_policy_never_drops_a_chunk_before_its_rows_expire(
 async def test_expiry_sweep_plan_is_index_bounded_per_chunk_and_windows_prune(
     timescale_dsn: str, ts_schema: str
 ) -> None:
-    """The expiry sweep's plan on the hypertable, and chunk pruning for
-    partition-column windows.
+    """Pin the no-floor expiry plan and partition-column window pruning.
 
-    The sweep bounds expire_at, which is not the partition column
-    (finished_at), so TimescaleDB cannot startup-prune chunks for it - by
-    construction, not by neglect. The bound that MUST hold instead: every
-    chunk the sweep touches is scanned through the expire_at index with
-    the bound as its Index Cond - no per-chunk population walk, the same
-    per-chunk guarantee the vanilla pin (test_index_audit) enforces for
-    the whole table. A finished_at-windowed read - the partition-column
-    shape every archive history consumer uses - must prune chunks for
-    real.
+    The bare expiry template bounds expire_at, not the finished_at partition
+    column, so every chunk its candidate window touches must use the
+    expire_at index as an Index Cond rather than walking the chunk
+    population. This is the no-floor/policy-less shape; the floor-composed
+    statement's old-chunk exclusion has its own lock-based regression test.
+    A finished_at-windowed read must prune chunks for real.
     """
     conn = await asyncpg.connect(timescale_dsn)
     compressor_conn = await asyncpg.connect(timescale_dsn)
@@ -895,16 +1022,11 @@ async def test_expiry_sweep_plan_is_index_bounded_per_chunk_and_windows_prune(
         for age_days in (6.0, 3.5, 1.5, 0.5):
             fin = now - timedelta(days=age_days)
             for _ in range(3):
-                await conn.execute(
-                    f"""INSERT INTO {ts_schema}.jobs_archive (
-                        id, actor, queue, payload, max_attempts, retry_kind, status,
-                        scheduled_at, schedule_to_close, finished_at, archived_at, expire_at
-                    ) VALUES (gen_random_uuid(), 'a', 'default', '{{}}'::jsonb, 3, 'transient',
-                        'succeeded', $1, $2, $3, $1, $4)""",
-                    fin,
-                    fin + timedelta(hours=1),
-                    fin,
-                    fin + _FOLD_ARCHIVE_RETENTION,
+                await _seed_archive_row(
+                    conn,
+                    ts_schema,
+                    finished_at=fin,
+                    expire_at=fin + _FOLD_ARCHIVE_RETENTION,
                 )
 
         # THE NEGATIVE CONTROL (the real engine, not a faked plan): the
@@ -1113,8 +1235,8 @@ async def test_expiry_sweep_plan_is_index_bounded_per_chunk_and_windows_prune(
                         assert "Index Scan" in line and "_jobs_archive_expire_at_idx" in line, (
                             f"a chunk scan in the expiry window is not index-bounded: {line}"
                         )
-                    # Every alive chunk is present in the sweep's plan (it cannot
-                    # prune them - its bound is not the partition column) and each is
+                    # Every alive chunk is present in this no-floor plan (its
+                    # only bound is not the partition column) and each is
                     # index-bounded above.
                     expired_chunks = {
                         tok

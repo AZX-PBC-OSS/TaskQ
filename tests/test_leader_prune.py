@@ -23,6 +23,10 @@ from taskq._json import dumps_str
 from taskq.backend._sql_templates import COPY_FROM_COLUMNS
 from taskq.constants import schema_lock_name
 from taskq.settings import TaskQSettings
+from taskq.worker._leader_shared import (  # pyright: ignore[reportPrivateUsage]  # Why: the rendered expiry statement is the unit under test; re-deriving it here would let the pin drift from the SQL the sweep actually runs.
+    _EXPIRY_CTE_SQL,
+    _compose_expiry_sql,
+)
 from taskq.worker.leader import (
     PruneResult,
     _load_actor_retention_overrides,
@@ -778,6 +782,34 @@ async def test_invalid_actor_retention_does_not_stop_global_prune(
 
 
 # ── Acceptance B - expiry sweep ───────────────────────────────────
+
+
+def test_expiry_sql_without_a_policy_floor_is_byte_identical() -> None:
+    """No policy floor (vanilla Postgres, policy-less hypertable): the
+    rendered statement is the bare template byte for byte.
+
+    Other modules bind ``_EXPIRY_CTE_SQL`` directly to EXPLAIN and prepare
+    it, so a floor mechanism that changed the unguarded rendering would
+    silently retire those pins instead of failing here.
+    """
+    assert _compose_expiry_sql("taskq", None) == _EXPIRY_CTE_SQL.format(schema="taskq")
+
+
+def test_expiry_sql_with_a_policy_floor_bounds_both_arms_by_the_same_parameter() -> None:
+    """A policy floor renders ``finished_at >= $2`` into the candidate
+    window AND the write arm, both on the same ``$2``.
+
+    The write arm's copy is what lets TimescaleDB exclude - and therefore
+    never lock or decompress - the policy-owned chunks: an ``id IN (...)``
+    predicate prunes nothing, so without it the DELETE re-opens every aged
+    chunk the retention worker is concurrently dropping.
+    """
+    sql = _compose_expiry_sql("taskq", datetime.now(UTC))
+    expired_arm, deleted_arm = sql.split("deleted AS (", 1)
+    floor_predicate = "finished_at >= $2::timestamptz"
+    assert floor_predicate in expired_arm
+    assert floor_predicate in deleted_arm
+    assert "$3" not in sql, "the floor must reuse $2, not bind a second parameter"
 
 
 async def test_expiry_sweep(pg_conn: asyncpg.Connection, settings: TaskQSettings) -> None:
