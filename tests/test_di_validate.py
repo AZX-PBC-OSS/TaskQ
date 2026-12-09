@@ -270,6 +270,139 @@ def test_seal_enforcement_after_validate() -> None:
         registry.register_value(_AsyncGraphClient, Scope.LOOP, _AsyncGraphClient())
 
 
+# ── check_valid: the same walk without sealing or caching ────────────────
+
+
+def test_check_valid_leaves_the_registry_unsealed_and_unmutated() -> None:
+    """A configuration check must not consume the registry it inspects.
+
+    ``taskq workgroup validate`` may run in a process that also holds the
+    application's module-level registry; a sealed or plan-cached registry
+    could no longer accept the providers a later in-process worker owns.
+    """
+    registry = ProviderRegistry()
+    registry.register_value(_Settings, Scope.PROCESS, _Settings())
+
+    def factory(dep: _AsyncGraphClient) -> _HttpClient:
+        return _HttpClient()
+
+    registry.register_factory(_HttpClient, Scope.LOOP, factory)
+
+    async def needs_client(payload: _Payload, client: _HttpClient) -> _Result:
+        return _Result(y=1)
+
+    actor = _make_actor_ref("needs_client", needs_client)
+    providers_before = registry.providers
+
+    registry.check_valid(actors=[actor], extra_provided={_AsyncGraphClient: Scope.LOOP})
+
+    assert registry.is_sealed is False
+    assert registry.providers == providers_before
+    assert registry._plan_cache == {}
+
+    # The registry is still usable by the worker that comes after the check.
+    registry.register_value(_AsyncGraphClient, Scope.LOOP, _AsyncGraphClient())
+    registry.validate(actors=[actor])
+    assert registry.is_sealed is True
+
+
+def test_check_valid_catches_missing_provider() -> None:
+    registry = ProviderRegistry()
+
+    def factory(dep: _AsyncGraphClient) -> _Settings:
+        return _Settings()
+
+    registry.register_factory(_Settings, Scope.TRANSIENT, factory)
+
+    with pytest.raises(MissingProvider) as exc_info:
+        registry.check_valid()
+
+    assert "AsyncGraphClient" in exc_info.value.type_name
+    assert registry.is_sealed is False
+
+    # A failed check leaves the registry exactly as usable as it found it.
+    registry.register_value(_AsyncGraphClient, Scope.LOOP, _AsyncGraphClient())
+    registry.validate()
+    assert registry.is_sealed is True
+
+
+def test_check_valid_catches_dependency_cycle() -> None:
+    registry = ProviderRegistry()
+
+    def factory_a(b: _AsyncGraphClient) -> _Settings:
+        return _Settings()
+
+    def factory_b(a: _Settings) -> _AsyncGraphClient:
+        return _AsyncGraphClient()
+
+    registry.register_factory(_Settings, Scope.TRANSIENT, factory_a)
+    registry.register_factory(_AsyncGraphClient, Scope.TRANSIENT, factory_b)
+
+    with pytest.raises(DependencyCycle):
+        registry.check_valid()
+
+
+def test_check_valid_catches_scope_violation() -> None:
+    registry = ProviderRegistry()
+    registry.register_value(_DbPool, Scope.LOOP, _DbPool())
+
+    def factory(pool: _DbPool) -> _Settings:
+        return _Settings()
+
+    registry.register_factory(_Settings, Scope.PROCESS, factory)
+
+    with pytest.raises(ScopeViolation):
+        registry.check_valid()
+
+
+def test_check_valid_accepts_worker_injected_providers() -> None:
+    """The worker registers ``asyncpg.Pool`` (and friends) itself before
+    validating, so a graph depending on one is valid in a child."""
+    registry = ProviderRegistry()
+
+    def factory(pool: _DbPool) -> _HttpClient:
+        return _HttpClient()
+
+    registry.register_factory(_HttpClient, Scope.LOOP, factory)
+
+    with pytest.raises(MissingProvider):
+        registry.check_valid()
+
+    registry.check_valid(extra_provided={_DbPool: Scope.LOOP})
+    assert registry.is_sealed is False
+
+
+def test_check_valid_keeps_a_registered_provider_over_extra_provided() -> None:
+    """The application's own registration wins, exactly as it does in the
+    worker's bootstrap, so the scope it chose is the scope checked."""
+    registry = ProviderRegistry()
+    registry.register_value(_DbPool, Scope.LOOP, _DbPool())
+
+    def factory(pool: _DbPool) -> _HttpClient:
+        return _HttpClient()
+
+    registry.register_factory(_HttpClient, Scope.LOOP, factory)
+
+    # The registered LOOP provider is a valid dependency of a LOOP provider;
+    # the supplied TRANSIENT entry would be a violation if it were applied.
+    registry.check_valid(extra_provided={_DbPool: Scope.TRANSIENT})
+    assert registry.is_sealed is False
+
+
+def test_check_valid_catches_missing_actor_dependency() -> None:
+    registry = ProviderRegistry()
+
+    async def needs_missing(payload: _Payload, dep: _AsyncGraphClient) -> _Result:
+        return _Result(y=1)
+
+    actor = _make_actor_ref("needs_missing", needs_missing)
+
+    with pytest.raises(MissingProvider) as exc_info:
+        registry.check_valid(actors=[actor])
+
+    assert exc_info.value.required_by == "needs_missing"
+
+
 # ── Plan cache populated ────────────────────────────────────────────────
 
 

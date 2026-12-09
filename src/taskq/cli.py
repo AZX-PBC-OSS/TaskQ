@@ -3117,6 +3117,7 @@ def workgroup_validate(
         WorkgroupStartupError,
         load_workgroup_config,
         resolve_workgroup_runtime,
+        validate_worker_di_registries,
     )
 
     try:
@@ -3130,6 +3131,7 @@ def workgroup_validate(
 
     try:
         runtime = resolve_workgroup_runtime(cfg)
+        di_registry_refs = validate_worker_di_registries(cfg)
     except (ValueError, WorkgroupStartupError, DotEnvModelError) as e:
         typer.echo(f"invalid config: {e}", err=True)
         raise typer.Exit(code=1) from None
@@ -3169,9 +3171,12 @@ def workgroup_validate(
     for w in cfg.workers:
         health = "health=on" if w.health.enabled else "health=off"
         metrics = f" metrics_port={w.metrics_port}" if w.metrics_port is not None else ""
+        di_registry = (
+            f" di_registry={di_registry_refs[w.name]}" if w.name in di_registry_refs else ""
+        )
         typer.echo(
             f"  {w.name}: queues={w.queues} "
-            f"poll={w.poll_interval}s concurrency={w.max_concurrency} {health}{metrics}"
+            f"poll={w.poll_interval}s concurrency={w.max_concurrency} {health}{metrics}{di_registry}"
         )
 
 

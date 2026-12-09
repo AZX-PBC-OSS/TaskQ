@@ -28,6 +28,7 @@ Config format (TOML)::
     poll_interval = 0.5
     pg_credential_provider = "infra.identity:pg_credentials"
     redis_credential_provider = "infra.identity:redis_credentials"
+    di_registry = "myapp.di:build_registry"
 
     [workers.health]
     enabled = true
@@ -40,7 +41,9 @@ A ``pg_credential_provider`` (or ``redis_credential_provider``) set at the
 ``[defaults]`` level applies to every worker that does not override it. A
 worker can deliberately opt back into static credentials with
 ``"taskq.auth:USE_STATIC_CREDENTIALS"``; another per-worker ref replaces
-the default for that worker alone.
+the default for that worker alone. ``di_registry`` resolves the same way, and
+``"taskq.di:NO_DI_REGISTRY"`` deliberately gives that worker no application
+providers at all.
 
 ``[supervisor].health_pg_credential_provider`` authenticates the
 supervisor's own health-check pool; unset, it follows
@@ -75,6 +78,7 @@ from taskq._close import registry_has_isolated_actors
 from taskq._ids import new_uuid
 from taskq._json import dumps_str
 from taskq._reaper import cancel_and_reap_tasks, reap_cancelled_child
+from taskq._refs import RefResolutionError, validate_ref_syntax
 from taskq._shield import shield_until_complete
 from taskq.constants import (
     _IDENT_RE as _SCHEMA_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining; same pattern as run.py.
@@ -99,6 +103,8 @@ from taskq.worker._workgroup_health import (
 )
 
 if TYPE_CHECKING:
+    from taskq._di.scope import Scope
+    from taskq.actor import ActorRef
     from taskq.settings import WorkerSettings
 
 __all__ = [
@@ -112,6 +118,7 @@ __all__ = [
     "load_workgroup_config",
     "resolve_workgroup_runtime",
     "run_forever",
+    "validate_worker_di_registries",
     "worst_case_shutdown_seconds",
 ]
 
@@ -273,6 +280,7 @@ class WorkerSpec:
     metrics_port: int | None = None  # per-worker Prometheus scrape port (1..65535; never inherited)
     queue_concurrency_reserved: dict[str, int] = field(default_factory=dict[str, int])
     queue_concurrency_weights: dict[str, int] = field(default_factory=dict[str, int])
+    di_registry: str | None = None  # module:attr DI registry, forwarded to the child CLI
 
     def cli_args(self) -> list[str]:
         """Build the CLI argument list for this worker."""
@@ -288,6 +296,11 @@ class WorkerSpec:
             args.extend(["--pg-credential-provider", self.pg_credential_provider])
         if self.redis_credential_provider is not None:
             args.extend(["--redis-credential-provider", self.redis_credential_provider])
+        # Forwarded verbatim (including taskq.di:NO_DI_REGISTRY) so a worker's
+        # own choice overrides both [defaults] and any ambient TASKQ_DI_REGISTRY
+        # the child inherits.
+        if self.di_registry is not None:
+            args.extend(["--di-registry", self.di_registry])
         if self.metrics_port is not None:
             args.extend(["--metrics-port", str(self.metrics_port)])
         else:
@@ -488,6 +501,7 @@ class WorkgroupConfig:
                     redis_credential_provider=_optional_str(
                         w, "redis_credential_provider", defaults.get("redis_credential_provider")
                     ),
+                    di_registry=_optional_str(w, "di_registry", defaults.get("di_registry")),
                     metrics_port=_optional_port(
                         w,
                         "metrics_port",
@@ -616,27 +630,31 @@ def _optional_queue_int_map(
         raise ValueError(f"{where}: {exc}") from exc
 
 
-def _reject_unusable_provider_ref(value: str | None, *, where: str) -> None:
-    """Refuse a credential-provider ref a consumer could never resolve.
+_CREDENTIAL_PROVIDER_EXAMPLE: Final[str] = "infra.identity:pg_credentials"
+_DI_REGISTRY_EXAMPLE: Final[str] = "myapp.di:build_registry"
+
+
+def _reject_unusable_ref(value: str | None, *, where: str, example: str) -> None:
+    """Refuse a ``module:attr`` ref a consumer could never resolve.
 
     Both the config loader (for the workgroup's own fields) and the child CLI
-    resolve these refs the same way, so an empty value or one without exactly
-    one module/attribute separator is certainly broken. Load time is the only
-    moment the operator still has the
+    resolve these refs the same way, so a value that fails the reference
+    syntax is certainly broken. Load time is the only moment the operator
+    still has the
     file open: forwarded as-is, a supervised child fails at ref resolution
     before it registers a heartbeat, and the supervisor restart-loops it
     against the burst budget with the real reason buried in the child's
     stderr stream.
+
+    The guard is the shared :func:`taskq._refs.validate_ref_syntax` the child
+    CLI's resolver uses, so the loader refuses exactly what the child would.
     """
     if value is None:
         return
-    module_name, separator, attr_name = value.partition(":")
-    if value.count(":") == 1 and separator and module_name and attr_name:
-        return
-    raise ValueError(
-        f"{where} must be a module:attr reference "
-        f"(e.g. 'infra.identity:pg_credentials') when present, got {value!r}"
-    )
+    try:
+        validate_ref_syntax(value, example=example)
+    except RefResolutionError as exc:
+        raise ValueError(f"{where} {exc}") from exc
 
 
 def load_workgroup_config(path: Path) -> WorkgroupConfig:
@@ -882,9 +900,18 @@ def _validate_config(cfg: WorkgroupConfig) -> None:
             f"supervisor.health_pg_schema {scfg.health_pg_schema!r} is not a valid "
             f"schema identifier (must match {_SCHEMA_RE.pattern})"
         )
-    _reject_unusable_provider_ref(
+    _reject_unusable_ref(
         scfg.health_pg_credential_provider,
         where="supervisor.health_pg_credential_provider",
+        example=_CREDENTIAL_PROVIDER_EXAMPLE,
+    )
+    # Checked on the raw [defaults] value, not only the per-worker result: an
+    # explicit `di_registry = ""` must fail closed rather than read as
+    # configured once a worker overrides the default.
+    _reject_unusable_ref(
+        _optional_str(cfg.defaults, "di_registry", None),
+        where="defaults.di_registry",
+        example=_DI_REGISTRY_EXAMPLE,
     )
     validate_optional_port(
         scfg.health_port,
@@ -927,11 +954,20 @@ def _validate_config(cfg: WorkgroupConfig) -> None:
                 "that consumes no queue dispatches nothing; omit the key to fall back "
                 "to [defaults].queues, or ['default'] when no default is set"
             )
-        _reject_unusable_provider_ref(
-            w.pg_credential_provider, where=f"worker[{w.name!r}].pg_credential_provider"
+        _reject_unusable_ref(
+            w.pg_credential_provider,
+            where=f"worker[{w.name!r}].pg_credential_provider",
+            example=_CREDENTIAL_PROVIDER_EXAMPLE,
         )
-        _reject_unusable_provider_ref(
-            w.redis_credential_provider, where=f"worker[{w.name!r}].redis_credential_provider"
+        _reject_unusable_ref(
+            w.redis_credential_provider,
+            where=f"worker[{w.name!r}].redis_credential_provider",
+            example=_CREDENTIAL_PROVIDER_EXAMPLE,
+        )
+        _reject_unusable_ref(
+            w.di_registry,
+            where=f"worker[{w.name!r}].di_registry",
+            example=_DI_REGISTRY_EXAMPLE,
         )
         if w.poll_interval <= 0:
             raise ValueError(f"worker[{w.name!r}].poll_interval must be > 0, got {w.poll_interval}")
@@ -976,6 +1012,145 @@ def _validate_config(cfg: WorkgroupConfig) -> None:
                     f"worker[{w.name!r}].health.consecutive_failure_limit must be > 0, "
                     f"got {w.health.consecutive_failure_limit}"
                 )
+
+
+def validate_worker_di_registries(cfg: WorkgroupConfig) -> dict[str, str]:
+    """Validate each worker's effective DI registry; return the ref per worker.
+
+    A child resolves its own registry at startup, registers the providers it
+    owns, then validates the graph. ``taskq workgroup validate`` owns the
+    one-shot pre-flight, so this runs the same graph check without performing
+    any registration: the resolved registry is left unsealed and its caches
+    untouched, because this process may also hold the application's
+    module-level registry and sealing it would make a later in-process worker
+    unable to register the providers it owns.
+
+    The effective reference per worker is its own ``[[workers]].di_registry``
+    (the TOML loader has already folded ``[defaults]`` in) or, when unset, the
+    ``TASKQ_DI_REGISTRY`` the child inherits from this process's environment
+    and ``.env`` cascade. A worker with neither is skipped, so env-less CI
+    validation of a config whose registry is supplied at deploy time does not
+    false-fail.
+
+    Returns the effective reference for every worker that has one, so the
+    caller's summary can show which registry each child will use. Raises
+    ``ValueError`` naming the worker and reference when a registry cannot be
+    resolved or fails the child's own validation.
+    """
+    from taskq._di._resolve import DIRegistryResolutionError, resolve_di_registry
+    from taskq._di.registry import ProviderRegistry
+    from taskq.exceptions import DependencyCycle, DIError, MissingProvider, ScopeViolation
+    from taskq.settings import WorkerSettings
+    from taskq.worker._bootstrap import (  # pyright: ignore[reportPrivateUsage]  # Why: the child's own bootstrap helpers are the single source of truth for what it injects and refuses; a copy here could drift from the worker this check is predicting.
+        _redis_extra_installed,
+        _resolve_rl_registry,
+        _validate_error_reporter_scope,
+    )
+
+    cascade = WorkerSettings.resolve_cascade_values(("TASKQ_DI_REGISTRY", "TASKQ_REDIS_URL"))
+    ambient_ref = cascade.get("TASKQ_DI_REGISTRY") or None
+    redis_configured = bool(cascade.get("TASKQ_REDIS_URL"))
+
+    refs = {
+        worker.name: worker.di_registry if worker.di_registry is not None else ambient_ref
+        for worker in cfg.workers
+    }
+    if not any(refs.values()):
+        return {}
+
+    extra_provided = _worker_injected_providers(
+        redis_available=redis_configured and _redis_extra_installed()
+    )
+    resolved: dict[str, ProviderRegistry | None] = {}
+    actors: list[ActorRef[Any, Any]] | None = None
+    for worker in cfg.workers:
+        ref = refs[worker.name]
+        if ref is None:
+            continue
+        try:
+            if ref not in resolved:
+                resolved[ref] = resolve_di_registry(ref)
+            registry = resolved[ref]
+            if actors is None:
+                actors = _resolve_actor_refs(cfg.actors)
+            if registry is None:
+                # The opt-out selects an empty application registry; the child
+                # still validates its actors against the worker-injected providers.
+                registry = ProviderRegistry()
+            # Apply the child's custom rate-limit registry kind/scope guard
+            # without registering or mutating the resolved instance.
+            try:
+                _resolve_rl_registry(None, registry)
+            except TypeError as exc:
+                raise DIError(str(exc)) from exc
+            registry.check_valid(actors=actors, extra_provided=extra_provided)
+            _validate_error_reporter_scope(registry)
+        except (
+            DIRegistryResolutionError,
+            MissingProvider,
+            DependencyCycle,
+            ScopeViolation,
+            DIError,
+        ) as exc:
+            raise ValueError(f"worker[{worker.name!r}].di_registry ({ref}): {exc}") from exc
+
+    return {name: ref for name, ref in refs.items() if ref is not None}
+
+
+def _worker_injected_providers(*, redis_available: bool) -> dict[type, Scope]:
+    """The providers a child worker registers before validating its graph.
+
+    Mirrors ``worker._bootstrap``'s auto-registration: ``WorkerSettings`` and
+    ``Clock`` at PROCESS scope, ``asyncpg.Pool`` and ``RateLimitRegistry`` at
+    LOOP scope, and ``redis.asyncio.Redis`` at LOOP scope only when the
+    ``[redis]`` extra is installed and ``TASKQ_REDIS_URL`` gives the child a
+    client to register. A type the application registered itself is not
+    overridden: ``check_valid`` keeps the caller's entry.
+    """
+    from taskq._di.scope import Scope
+    from taskq.backend.clock import Clock
+    from taskq.ratelimit.registry import RateLimitRegistry
+    from taskq.settings import WorkerSettings
+
+    provided: dict[type, Scope] = {
+        WorkerSettings: Scope.PROCESS,
+        Clock: Scope.PROCESS,
+        asyncpg.Pool: Scope.LOOP,
+        RateLimitRegistry: Scope.LOOP,
+    }
+    if redis_available:
+        import redis.asyncio as redis_async
+
+        provided[redis_async.Redis] = Scope.LOOP
+    return provided
+
+
+def _resolve_actor_refs(ref: str) -> list[ActorRef[Any, Any]]:
+    """Import the ``actors`` reference as the ``ActorRef`` handlers it names.
+
+    Reuses the config load's own resolution, then insists every value is a
+    handler: ``ProviderRegistry.check_valid`` walks handler signatures, and a
+    mapping of anything else would fail deep inside that walk instead of
+    naming the config mistake.
+    """
+    from taskq.actor import ActorRef
+
+    registry = _resolve_actor_registry(ref)
+    actors: list[ActorRef[Any, Any]] = []
+    not_handlers: list[str] = []
+    for name, value in registry.items():
+        if isinstance(value, ActorRef):
+            # Why: the registry is heterogeneous, and ActorRef[Any, Any] is the
+            # sanctioned erasure boundary (the same one validate() accepts).
+            actors.append(cast("ActorRef[Any, Any]", value))
+        else:
+            not_handlers.append(name)
+    if not_handlers:
+        raise ValueError(
+            f"actors reference {ref!r} maps {sorted(not_handlers)} to values that are not "
+            "ActorRef handlers; every child would fail to load this registry"
+        )
+    return actors
 
 
 # ── Supervisor runtime ────────────────────────────────────────────────────

@@ -1,13 +1,15 @@
 """Concrete ProviderRegistry, registration API and seal mechanics.
 
 The public surface (register_value / register_factory / register_class,
-has_provider, get[T], providers, validate) matches the
+has_provider, get[T], providers, validate, check_valid) matches the
 published block. The validate() method delegates the five-phase startup
-validation algorithm to ``_di._validate.run_validation``.
+validation algorithm to ``_di._validate.run_validation``; check_valid() runs
+the same walk without sealing the registry.
 """
 
 import inspect
 import warnings
+from collections.abc import Mapping
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -304,6 +306,48 @@ class ProviderRegistry:
             )
         finally:
             self._validating = False
+
+    def check_valid(
+        self,
+        actors: list["ActorRef[Any, Any]"] | None = None,
+        *,
+        extra_provided: Mapping[type, Scope] | None = None,
+    ) -> None:
+        """Run :meth:`validate`'s graph walk without sealing or mutating this registry.
+
+        Why this exists: a one-shot configuration check (``taskq workgroup
+        validate``) may run in a process that also holds the application's
+        module-level registry. Calling :meth:`validate` there would seal that
+        registry and fill its plan cache, so a later in-process worker could no
+        longer register the providers it owns. This walks the same phases and
+        discards the plan, leaving ``providers``, ``is_sealed``, and every
+        cache untouched.
+
+        *extra_provided* names providers a worker will register itself, mapped
+        to the scope it registers them at, so a graph depending on a built-in
+        such as ``asyncpg.Pool`` validates against the child's real
+        registration instead of failing as missing. A type the caller already
+        registered is never overridden by an entry here, matching the worker's
+        own "user registration wins" rule.
+
+        Raises the same ``MissingProvider`` / ``DependencyCycle`` /
+        ``ScopeViolation`` a worker's startup validation would.
+        """
+        if self._validated:
+            return
+        providers: dict[type, ProviderEntry[object]] = self._providers
+        if extra_provided:
+            providers = dict(self._providers)
+            for provided_type, scope in extra_provided.items():
+                if provided_type not in providers:
+                    providers[provided_type] = ProviderEntry[object](
+                        type_=provided_type,
+                        scope=scope,
+                        kind="value",
+                        impl=None,
+                        factory_shape=FactoryShape.VALUE,
+                    )
+        run_validation(providers, self._dep_edges, actors)
 
 
 def _collect_dep_edges(
