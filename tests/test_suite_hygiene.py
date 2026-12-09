@@ -186,18 +186,20 @@ def test_no_pytest_xdist_worker_derived_schema_names() -> None:
     ``clean_pg_conn`` / ``clean_jobs_app`` or a unique per-test name
     instead.
 
-    The allowlist covers NON-name uses only: ``_prom_review.py`` reads
-    the worker id to PARTITION EPHEMERAL PORTS (each xdist worker's
-    probes draw from their own 100-port band - the bind-close
-    allocation raced at -n 8 and the loser's exporter died EADDRINUSE).
-    ``test_shared_containers.py`` sets/removes it to exercise xdist versus
-    serial owner-liveness behavior. Neither use derives a persisted name.
+    The allowlist covers NON-name uses only: ``_prom_review.py`` and
+    ``test_workgroup_port_isolation.py`` read the worker id solely to
+    PARTITION TCP PORTS (each xdist worker draws from its own 100-port band
+    outside OS ephemeral ranges so bind-close-rebind allocation cannot race
+    with ``EADDRINUSE`` under ``-n 8``). ``test_shared_containers.py``
+    sets/removes it to exercise xdist versus serial owner-liveness behavior.
+    Neither use derives a persisted name.
     Any future use that touches a schema, a table, an identifier, or anything
     a database row remembers belongs NOWHERE in this list.
     """
     allowlist = {
         "_prom_review.py",  # port-band partition only (see above)
         "test_shared_containers.py",  # xdist/serial ownership probes only
+        "test_workgroup_port_isolation.py",  # TCP port-band partition only (see above)
     }
     offenders = [
         str(p.relative_to(_TESTS_DIR))
