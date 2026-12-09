@@ -1678,6 +1678,7 @@ app(["migrate", "up"], standalone_mode=False)
             True,
             ("migration-no-transaction",),
             (
+                "migration-starting",
                 "migration-advisory-lock-waiting",
                 "migration-concurrent-index-started",
                 "migration-concurrent-index-completed",
@@ -1692,6 +1693,7 @@ app(["migrate", "up"], standalone_mode=False)
             },
             False,
             (
+                "migration-starting",
                 "migration-advisory-lock-waiting",
                 "migration-no-transaction",
                 "migration-concurrent-index-started",
@@ -1708,6 +1710,7 @@ app(["migrate", "up"], standalone_mode=False)
             },
             True,
             (
+                "migration-starting",
                 "migration-advisory-lock-waiting",
                 "migration-no-transaction",
                 "migration-concurrent-index-started",
@@ -1724,6 +1727,7 @@ app(["migrate", "up"], standalone_mode=False)
             },
             True,
             (
+                "migration-starting",
                 "migration-advisory-lock-waiting",
                 "migration-no-transaction",
                 "migration-concurrent-index-started",
@@ -1739,6 +1743,7 @@ app(["migrate", "up"], standalone_mode=False)
             },
             True,
             (
+                "migration-starting",
                 "migration-no-transaction",
                 "migration-concurrent-index-started",
             ),

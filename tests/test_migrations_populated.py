@@ -829,6 +829,17 @@ def test_bundled_migrations_apply_stepwise_onto_populated_database(
                 await conn.reload_schema_state()
                 await _seed_slice(conn, schema, slice_id=slice_id, counts=counts)
                 await _assert_table_counts(conn, schema, counts)
+            # Bulk COPY across every migration slice leaves pg_statistic stale
+            # (or empty) before the real-API smoke runs; refresh planner stats
+            # on the dispatch-path tables just as operators do after bulk loads.
+            for table in (
+                "jobs",
+                "queues",
+                "actor_config",
+                "reservation_slots",
+                "rate_limit_buckets",
+            ):
+                await conn.execute(f'ANALYZE "{schema}"."{table}"')
         finally:
             await conn.close()
 
@@ -890,7 +901,13 @@ def test_bundled_migrations_apply_stepwise_onto_populated_database(
         ``job_events`` has no public append API at all - intermediate
         schemas are therefore seeded raw (schema-shaped), never via enqueue.
         """
-        settings = WorkerSettings.load_from_dict(make_integration_settings_dict(pg_dsn))
+        settings = WorkerSettings.load_from_dict(
+            make_integration_settings_dict(
+                pg_dsn,
+                dispatcher_command_timeout="15.0",
+                watchdog_stale_floor="20.0",
+            )
+        )
         settings.schema_name = schema
         stack = AsyncExitStack()
         deps = await stack.enter_async_context(open_worker_deps(settings))

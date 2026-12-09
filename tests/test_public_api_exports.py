@@ -511,3 +511,25 @@ def test_actor_exports_keep_option_sentinel_distinct_from_unset_and_none() -> No
     assert repr(KEEP) == "KEEP"
     assert KEEP is not UNSET
     assert KEEP is not None
+
+
+def test_migration_start_callback_error_is_public_on_the_migrate_module_only() -> None:
+    """The ``on_migration_start`` failure type is part of the public
+    ``taskq.migrate`` surface, matching every sibling migrate exception, and is
+    deliberately not re-exported from the ``taskq`` package."""
+    import taskq.migrate as migrate_mod
+
+    assert "MigrationStartCallbackError" in migrate_mod.__all__
+    assert issubclass(migrate_mod.MigrationStartCallbackError, RuntimeError)
+    error = migrate_mod.MigrationStartCallbackError(
+        migrate_mod.Migration(
+            version="01.00.00_01",
+            phase="pre",
+            description="public_surface",
+            filename="01.00.00_01_pre_public_surface.sql",
+            sql_template="SELECT 1;",
+        )
+    )
+    assert error.migration.filename == "01.00.00_01_pre_public_surface.sql"
+    assert not hasattr(taskq, "MigrationStartCallbackError")
+    assert "MigrationStartCallbackError" not in taskq.__all__

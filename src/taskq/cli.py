@@ -1096,7 +1096,7 @@ def _configure_migrate_logging() -> None:
 
     Resolves only ``TASKQ_LOG_LEVEL``, ``TASKQ_LOG_FORMAT``, and
     ``TASKQ_LOG_EVENTS_LEVEL`` so migration progress events
-    (``migration-concurrent-index-started``,
+    (``migration-starting``, ``migration-concurrent-index-started``,
     ``migration-concurrent-index-completed``,
     ``migration-concurrent-index-failed``, ``migration-advisory-lock-waiting``,
     ``migrate-status-invalid-index-check-failed``)

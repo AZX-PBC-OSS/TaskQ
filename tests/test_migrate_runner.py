@@ -191,14 +191,22 @@ async def test_guard_still_refuses_unguarded_post_within_truncation(
     guard: targeting the second post directly still refuses."""
     _patch_discover(monkeypatch, _two_pair_migrations())
     conn = _FakeMigrateConn(applied={"01.00.00_01:pre", "01.00.03_01:pre"})
+    seen: list[str] = []
 
-    with pytest.raises(ValueError, match="cannot be applied before its pre-phase"):
+    with (
+        structlog.testing.capture_logs() as captured,
+        pytest.raises(ValueError, match="cannot be applied before its pre-phase"),
+    ):
         await migrate_mod.apply_pending(
             conn,
             schema="taskq",
             phase="post",
             max_steps=2,  # type: ignore[arg-type]
+            on_migration_start=lambda m: seen.append(m.key),
         )
+
+    assert _start_events(captured) == []
+    assert seen == []
 
 
 async def test_guard_passes_when_pre_applied_earlier_in_same_run(
@@ -318,10 +326,21 @@ async def test_unknown_target_report_blames_no_migration_and_never_suggests_rest
     corrective guidance rather than claiming a restart self-heals."""
     _patch_discover(monkeypatch, _two_pair_migrations())
     conn = _FakeMigrateConn(applied={"01.00.00_01:pre"})
+    seen: list[str] = []
 
-    with pytest.raises(ValueError, match="unknown migration target") as excinfo:
-        await migrate_mod.apply_pending(conn, schema="taskq", target="99.99.99_01")  # type: ignore[arg-type]
+    with (
+        structlog.testing.capture_logs() as captured,
+        pytest.raises(ValueError, match="unknown migration target") as excinfo,
+    ):
+        await migrate_mod.apply_pending(
+            conn,  # type: ignore[arg-type]
+            schema="taskq",
+            target="99.99.99_01",
+            on_migration_start=lambda m: seen.append(m.key),
+        )
 
+    assert _start_events(captured) == []
+    assert seen == []
     d = await migrate_mod.diagnose_apply_failure(conn, "taskq", excinfo.value)  # type: ignore[arg-type]
 
     assert d.failed_filename is None, "an unknown target names no migration"
@@ -795,6 +814,445 @@ async def test_template_render_failure_attributes_offending_migration_and_execut
     assert second.filename in report
     assert first.filename not in report
     assert "Nothing was executed" in report
+
+
+# ── per-migration start signal ──────────────────────────────────────────
+
+
+def _record_event_on(timeline: list[tuple[str, Any]]) -> Callable[..., dict[str, Any]]:
+    """structlog processor recording each emitted event on a shared timeline."""
+
+    def processor(_logger: object, _method: str, event_dict: dict[str, Any]) -> dict[str, Any]:
+        timeline.append(("event", dict(event_dict)))
+        return event_dict
+
+    return processor
+
+
+class _TimelineConn(_FakeMigrateConn):
+    """_FakeMigrateConn recording each statement on a shared timeline so a test
+    can order the emitted start signal against the migration's own SQL."""
+
+    def __init__(self, applied: set[str], timeline: list[tuple[str, Any]]) -> None:
+        super().__init__(applied)
+        self._timeline = timeline
+
+    async def execute(self, sql: str, *args: object) -> str:
+        self._timeline.append(("sql", sql))
+        return await super().execute(sql, *args)
+
+
+def _start_signal_migration(version: str, *, marker: str) -> Migration:
+    """A transactional migration whose SQL carries *marker* so a test can tell
+    its statement apart from every other statement on the connection."""
+    return Migration(
+        version=version,
+        phase="pre",
+        description="start_signal",
+        filename=f"{version}_pre_start_signal.sql",
+        sql_template=f"SELECT '{marker}';\n",
+    )
+
+
+def _start_events(captured: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [entry for entry in captured if entry.get("event") == "migration-starting"]
+
+
+async def test_migration_starting_reports_identity_and_declared_mode_before_its_sql(
+    monkeypatch: Any,
+) -> None:
+    """Every migration entering execution logs ``migration-starting`` with its
+    own identity, schema, phase, and DECLARED transaction mode (what the ledger
+    records, not the effective mode), and the line lands before that
+    migration's first statement so a crash mid-migration attributes to the
+    migration that was running."""
+    transactional = _start_signal_migration("01.00.00_01", marker="tx_start_marker")
+    non_transactional = Migration(
+        version="01.00.01_01",
+        phase="pre",
+        description="start_signal_no_transaction",
+        filename="01.00.01_01_pre_start_signal_no_transaction.sql",
+        sql_template="-- taskq:no-transaction\nSELECT 'no_tx_start_marker';\n",
+        use_transaction=False,
+    )
+    post_migration = Migration(
+        version="01.00.01_01",
+        phase="post",
+        description="start_signal_post",
+        filename="01.00.01_01_post_start_signal_post.sql",
+        sql_template="SELECT 'post_start_marker';\n",
+    )
+    _patch_discover(monkeypatch, [transactional, non_transactional, post_migration])
+
+    timeline: list[tuple[str, Any]] = []
+    conn = _TimelineConn(applied=set(), timeline=timeline)
+    with structlog.testing.capture_logs(processors=[_record_event_on(timeline)]) as captured:
+        applied = await migrate_mod.apply_pending(
+            conn,  # type: ignore[arg-type]
+            schema="custom_schema",
+            phase=None,
+            on_migration_start=lambda m: timeline.append(("callback", m.key)),
+        )
+
+    assert [m.key for m in applied] == [
+        transactional.key,
+        non_transactional.key,
+        post_migration.key,
+    ]
+    assert _start_events(captured) == [
+        {
+            "event": "migration-starting",
+            "key": transactional.key,
+            "filename": transactional.filename,
+            "schema": "custom_schema",
+            "phase": "pre",
+            "transactional": True,
+            "log_level": "info",
+        },
+        {
+            "event": "migration-starting",
+            "key": non_transactional.key,
+            "filename": non_transactional.filename,
+            "schema": "custom_schema",
+            "phase": "pre",
+            "transactional": False,
+            "log_level": "info",
+        },
+        {
+            "event": "migration-starting",
+            "key": post_migration.key,
+            "filename": post_migration.filename,
+            "schema": "custom_schema",
+            "phase": "post",
+            "transactional": True,
+            "log_level": "info",
+        },
+    ]
+
+    for migration, marker in (
+        (transactional, "tx_start_marker"),
+        (non_transactional, "no_tx_start_marker"),
+        (post_migration, "post_start_marker"),
+    ):
+        start_index = next(
+            i
+            for i, (kind, payload) in enumerate(timeline)
+            if kind == "event"
+            and payload["event"] == "migration-starting"
+            and payload["key"] == migration.key
+        )
+        callback_index = next(
+            i
+            for i, (kind, payload) in enumerate(timeline)
+            if kind == "callback" and payload == migration.key
+        )
+        sql_index = next(
+            i for i, (kind, payload) in enumerate(timeline) if kind == "sql" and marker in payload
+        )
+        assert start_index < callback_index < sql_index, (
+            f"{migration.key} must log, invoke the callback, then execute its first statement"
+        )
+
+
+async def test_on_migration_start_receives_pending_migrations_in_execution_order(
+    monkeypatch: Any,
+) -> None:
+    """The hook receives the discovered ``Migration`` objects themselves, once
+    each, in execution order - and never an already-applied migration."""
+    first = _make_migration("01.00.00_01", "pre")
+    second = _make_migration("01.00.01_01", "pre")
+    already_applied = _make_migration("01.00.02_01", "pre")
+    _patch_discover(monkeypatch, [first, second, already_applied])
+    seen: list[Migration] = []
+
+    await migrate_mod.apply_pending(
+        _FakeMigrateConn(applied={already_applied.key}),  # type: ignore[arg-type]
+        schema="taskq",
+        on_migration_start=seen.append,
+    )
+
+    assert [m.key for m in seen] == [first.key, second.key]
+    assert seen[0] is first and seen[1] is second
+
+
+@pytest.mark.parametrize(
+    "run_kwargs",
+    [
+        pytest.param({"_transactional_scratch": True}, id="transactional-scratch"),
+        pytest.param({"_plain_concurrent_indexes": True}, id="plain-concurrent-indexes"),
+    ],
+)
+async def test_start_signal_fires_once_per_pending_migration_in_internal_scratch_modes(
+    monkeypatch: Any,
+    run_kwargs: dict[str, bool],
+) -> None:
+    """Both private execution seams (``disable_hypertables``' scratch rebuild
+    and the testing template DB) still emit one start signal per pending
+    migration and report the declared mode."""
+    migrations = [
+        Migration(
+            version="01.00.00_01",
+            phase="pre",
+            description="scratch_mode",
+            filename="01.00.00_01_pre_scratch_mode.sql",
+            sql_template=(
+                "-- taskq:no-transaction\n"
+                'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_scratch_idx ON "{schema}".jobs (queue);\n'
+            ),
+            use_transaction=False,
+        ),
+        Migration(
+            version="01.00.01_01",
+            phase="pre",
+            description="scratch_mode_second",
+            filename="01.00.01_01_pre_scratch_mode_second.sql",
+            sql_template=(
+                "-- taskq:no-transaction\n"
+                'CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_scratch_second_idx ON "{schema}".jobs (queue);\n'
+            ),
+            use_transaction=False,
+        ),
+    ]
+    _patch_discover(monkeypatch, migrations)
+    seen: list[str] = []
+    conn = _FakeMigrateConn(applied=set())
+
+    with structlog.testing.capture_logs() as captured:
+        await migrate_mod.apply_pending(
+            conn,  # type: ignore[arg-type]
+            schema="taskq",
+            on_migration_start=lambda m: seen.append(m.key),
+            **run_kwargs,
+        )
+
+    assert [e["key"] for e in _start_events(captured)] == [m.key for m in migrations]
+    assert {e["transactional"] for e in _start_events(captured)} == {False}
+    assert seen == [m.key for m in migrations]
+    index_statements = [sql for sql in conn.executed if "CREATE INDEX" in sql]
+    assert len(index_statements) == len(migrations)
+    assert all("CONCURRENTLY" not in sql for sql in index_statements)
+
+
+@pytest.mark.parametrize(
+    "bound",
+    [
+        pytest.param({"max_steps": 1}, id="max-steps-truncated"),
+        pytest.param({"target": "01.00.03_01"}, id="target-truncated"),
+    ],
+)
+async def test_migrations_that_never_enter_execution_emit_no_start_signal(
+    monkeypatch: Any,
+    bound: dict[str, object],
+) -> None:
+    """Already-applied, phase-filtered, and truncated migrations never reach
+    the loop, so only the migration that actually runs signals its start."""
+    _patch_discover(monkeypatch, _two_pair_migrations())
+    seen: list[str] = []
+    conn = _FakeMigrateConn(applied={"01.00.00_01:pre", "01.00.03_01:pre", "02.00.00_01:pre"})
+
+    with structlog.testing.capture_logs() as captured:
+        await migrate_mod.apply_pending(
+            conn,  # type: ignore[arg-type]
+            schema="taskq",
+            phase="post",  # type: ignore[arg-type]
+            on_migration_start=lambda m: seen.append(m.key),
+            **bound,  # type: ignore[arg-type]
+        )
+
+    assert [e["key"] for e in _start_events(captured)] == ["01.00.03_01:post"]
+    assert seen == ["01.00.03_01:post"]
+
+
+async def test_up_to_date_schema_emits_no_start_signal(monkeypatch: Any) -> None:
+    """Re-running ``migrate up`` against a fully migrated schema applies
+    nothing and therefore signals nothing."""
+    migrations = _two_pair_migrations()
+    _patch_discover(monkeypatch, migrations)
+    seen: list[str] = []
+    conn = _FakeMigrateConn(applied={m.key for m in migrations})
+
+    with structlog.testing.capture_logs() as captured:
+        applied = await migrate_mod.apply_pending(
+            conn,  # type: ignore[arg-type]
+            schema="taskq",
+            on_migration_start=lambda m: seen.append(m.key),
+        )
+
+    assert applied == []
+    assert _start_events(captured) == []
+    assert seen == []
+
+
+async def test_guard_error_refusal_emits_no_start_signal_and_keeps_its_attribution(
+    monkeypatch: Any,
+) -> None:
+    """A malformed ``-- taskq:no-transaction`` file is refused pre-execution:
+    it starts nothing, hands nothing to the hook, and its failure still names
+    the offending file so diagnosis reports zero execution."""
+    malformed = Migration(
+        version="01.00.01_01",
+        phase="pre",
+        description="malformed_transaction_control",
+        filename="01.00.01_01_pre_malformed_transaction_control.sql",
+        sql_template="-- taskq:no-transaction\nBEGIN;\nSELECT 1;\n",
+        use_transaction=False,
+    )
+    _patch_discover(monkeypatch, [malformed])
+    seen: list[str] = []
+
+    with (
+        structlog.testing.capture_logs() as captured,
+        pytest.raises(ValueError, match="transaction-control") as exc_info,
+    ):
+        await migrate_mod.apply_pending(
+            _FakeMigrateConn(applied=set()),  # type: ignore[arg-type]
+            schema="taskq",
+            on_migration_start=lambda m: seen.append(m.key),
+        )
+
+    assert _start_events(captured) == []
+    assert seen == []
+    ctx = get_failure_context(exc_info.value)
+    assert ctx is not None and ctx.failed_migration is malformed
+
+
+async def test_checksum_drift_refusal_emits_no_start_signal(monkeypatch: Any) -> None:
+    """A drifted ledger refuses the run before the loop: nothing signals a
+    start and no migration is handed to the hook."""
+    _patch_discover(monkeypatch, _two_pair_migrations())
+    seen: list[str] = []
+    conn = _DriftedLedgerConn(applied={"01.00.00_01:pre"})
+
+    with (
+        structlog.testing.capture_logs() as captured,
+        pytest.raises(migrate_mod.ChecksumDriftError),
+    ):
+        await migrate_mod.apply_pending(
+            conn,  # type: ignore[arg-type]
+            schema="taskq",
+            on_migration_start=lambda m: seen.append(m.key),
+        )
+
+    assert _start_events(captured) == []
+    assert seen == []
+
+
+async def test_caller_transaction_refusal_emits_no_start_signal(monkeypatch: Any) -> None:
+    """A non-transactional migration refused because the caller owns an open
+    transaction signals nothing: it never entered execution."""
+
+    class _InTxConn(_FakeMigrateConn):
+        def is_in_transaction(self) -> bool:
+            return True
+
+    nt = Migration(
+        version="01.00.01_01",
+        phase="pre",
+        description="no_transaction_in_caller_tx",
+        filename="01.00.01_01_pre_no_transaction_in_caller_tx.sql",
+        sql_template="-- taskq:no-transaction\nSELECT 1;\n",
+        use_transaction=False,
+    )
+    _patch_discover(monkeypatch, [nt])
+    seen: list[str] = []
+
+    with (
+        structlog.testing.capture_logs() as captured,
+        pytest.raises(ValueError, match="already inside a transaction"),
+    ):
+        await migrate_mod.apply_pending(
+            _InTxConn(applied=set()),  # type: ignore[arg-type]
+            schema="taskq",
+            on_migration_start=lambda m: seen.append(m.key),
+        )
+
+    assert _start_events(captured) == []
+    assert seen == []
+
+
+async def test_callback_failure_stops_the_run_with_zero_sql_for_that_migration(
+    monkeypatch: Any,
+) -> None:
+    """A raising ``on_migration_start`` stops the run as
+    ``MigrationStartCallbackError``: earlier migrations stay applied, the
+    failing one and every later one execute no SQL, the cause is chained, and
+    no failed-migration context is attached because no SQL failed."""
+    first = _start_signal_migration("01.00.00_01", marker="first_start_marker")
+    second = _start_signal_migration("01.00.01_01", marker="second_start_marker")
+    third = _start_signal_migration("01.00.02_01", marker="third_start_marker")
+    _patch_discover(monkeypatch, [first, second, third])
+    conn = _FakeMigrateConn(applied=set())
+    sink_closed = RuntimeError("progress sink is closed")
+
+    def _refuse_second(migration: Migration) -> None:
+        if migration.key == second.key:
+            raise sink_closed
+
+    with (
+        structlog.testing.capture_logs() as captured,
+        pytest.raises(migrate_mod.MigrationStartCallbackError) as exc_info,
+    ):
+        await migrate_mod.apply_pending(
+            conn,  # type: ignore[arg-type]
+            schema="taskq",
+            on_migration_start=_refuse_second,
+        )
+
+    error = exc_info.value
+    assert error.migration is second
+    assert error.__cause__ is sink_closed
+    assert get_failure_context(error) is None, "no SQL failed, so nothing may blame a migration"
+    assert second.filename in str(error)
+    assert "no SQL for that migration was executed" in str(error)
+    # The refused migration's start line lands (the hook runs after it) and the
+    # run never reaches the third.
+    assert [e["key"] for e in _start_events(captured)] == [first.key, second.key]
+    executed = " ".join(conn.executed)
+    assert "first_start_marker" in executed
+    assert "second_start_marker" not in executed
+    assert "third_start_marker" not in executed
+    assert sum("INSERT INTO" in sql for sql in conn.executed) == 1, (
+        "only the migration applied before the failure is recorded"
+    )
+
+
+@pytest.mark.parametrize(
+    "exception_type",
+    [
+        pytest.param(asyncio.CancelledError, id="cancelled"),
+        pytest.param(KeyboardInterrupt, id="keyboard-interrupt"),
+        pytest.param(SystemExit, id="system-exit"),
+    ],
+)
+async def test_callback_control_flow_exceptions_escape_unwrapped(
+    monkeypatch: Any,
+    exception_type: type[BaseException],
+) -> None:
+    """Cancellation and process-control signals are not callback failures:
+    they retain their identity and execute none of the migration's SQL."""
+    migration = _start_signal_migration("01.00.00_01", marker="control_flow_marker")
+    _patch_discover(monkeypatch, [migration])
+    conn = _FakeMigrateConn(applied=set())
+    control = exception_type("stop migration startup")
+
+    def _interrupt(_migration: Migration) -> None:
+        raise control
+
+    with (
+        structlog.testing.capture_logs() as captured,
+        pytest.raises(exception_type) as exc_info,
+    ):
+        await migrate_mod.apply_pending(
+            conn,  # type: ignore[arg-type]
+            schema="taskq",
+            on_migration_start=_interrupt,
+        )
+
+    assert exc_info.value is control
+    assert not isinstance(exc_info.value, migrate_mod.MigrationStartCallbackError)
+    assert get_failure_context(exc_info.value) is None
+    assert [e["key"] for e in _start_events(captured)] == [migration.key]
+    assert not any("control_flow_marker" in sql for sql in conn.executed)
 
 
 # ── migration_advisory_lock: reset-failure visibility ────────────────────

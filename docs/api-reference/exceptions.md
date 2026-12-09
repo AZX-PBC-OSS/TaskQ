@@ -12,8 +12,11 @@ the worker/subsystem errors (`BatchIdExistsError`, `PgCapabilityProbeError`,
 taxonomy does not index them. Operator machinery keeps its own typed errors
 beside its code, not here: `taskq.migrate`'s `MigrationLockTimeoutError` /
 `ChecksumDriftError` / `InvalidIndexAfterMigrationError` /
-`HypertableConcurrentIndexError` (the CLI surfaces them as `SystemExit`), the worker
-health probes' bind errors, `OtelExporterConfigurationError`,
+`HypertableConcurrentIndexError` (the CLI surfaces them as `SystemExit`) and
+`MigrationStartCallbackError` (which escapes `apply_pending_locked` unchanged
+rather than being converted to a startup `SystemExit` diagnosis — see
+[Watching a migration run](../guides/upgrading.md#watching-a-migration-run)),
+the worker health probes' bind errors, `OtelExporterConfigurationError`,
 `TimescaleDBUnavailableError`. None of them is a job-operation error.
 
 Import errors from it (or from `taskq` for the names the package re-exports;

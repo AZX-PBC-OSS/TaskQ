@@ -122,11 +122,13 @@ preserved``,
 ``workgroup-health-ready-recovered``,
 ``workgroup-health-live-recovered``,
 ``migration-concurrent-index-completed``)
-                                                   (``migration-concurrent-index-started``
-                                                   is deliberately left unclassified so it
-                                                   fails open at every level: OTel spans
-                                                   and ``job_events`` do not record in-flight
-                                                   schema index builds.)
+                                                   (``migration-starting`` and
+                                                   ``migration-concurrent-index-started``
+                                                   are deliberately left unclassified so
+                                                   they fail open at every level: neither
+                                                   OTel spans nor ``job_events`` record a
+                                                   migration's start, and crash attribution
+                                                   must survive ``warning`` and ``off``.)
 ``isolate-self-*``                     ANOMALY     A worker removed itself
                                                    from the fleet — an
                                                    operator event even at
@@ -415,9 +417,10 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         "cron-schedule-registered",
         "cron-schedule-converged",
         "cron-schedule-already-registered",
-        # Migration lifecycle completion line. ``migration-concurrent-index-started``
-        # is intentionally left unclassified (fail-open) so multi-hour builds
-        # still leave a start record under ``warning`` and ``off``.
+        # Migration lifecycle completion line. ``migration-starting`` and
+        # ``migration-concurrent-index-started`` are intentionally left
+        # unclassified (fail-open) so a migration's start, and multi-hour
+        # builds, still leave a record under ``warning`` and ``off``.
         "migration-concurrent-index-completed",
         # Isolated sync-actor pool lifecycle.
         "isolated-pool-opened",

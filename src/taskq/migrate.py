@@ -144,6 +144,7 @@ __all__ = [
     "Migration",
     "MigrationConnectionError",
     "MigrationLockTimeoutError",
+    "MigrationStartCallbackError",
     "Phase",
     "SchemaStatus",
     "apply_pending",
@@ -311,6 +312,31 @@ class MigrationConnectionError(RuntimeError):
             "own transaction management): acquire a connection from the "
             "pool and pass THAT — `async with pool.acquire() as conn: "
             "await apply_pending(conn, schema=…)`"
+        )
+
+
+class MigrationStartCallbackError(RuntimeError):
+    """An ``on_migration_start`` callback raised for a pending migration.
+
+    The callback runs after the ``migration-starting`` log line and before the
+    migration's own execution, so this failure means no SQL for ``migration``
+    was executed: migrations applied earlier in the same run stay applied, and
+    this one and every later one did not run. It is its own type rather than a
+    migration failure so that callers and the startup diagnosis never describe
+    it as one; the exception that made the callback raise is on
+    ``__cause__``.
+
+    ``on_migration_start`` is a synchronous, fast, nonblocking hook (record
+    progress, emit a metric): no awaiting, no thread offloading.
+    """
+
+    def __init__(self, migration: Migration) -> None:
+        self.migration = migration
+        super().__init__(
+            f"on_migration_start callback raised for migration "
+            f"{migration.filename!r} ({migration.key}): no SQL for that migration "
+            f"was executed. Migrations applied earlier in this run remain applied; "
+            f"this migration and every later one did not run."
         )
 
 
@@ -1153,6 +1179,7 @@ async def apply_pending(
     prefer_sql: bool = False,
     _transactional_scratch: bool = False,
     _plain_concurrent_indexes: bool = False,
+    on_migration_start: Callable[[Migration], None] | None = None,
 ) -> list[Migration]:
     """Apply pending migrations.
 
@@ -1213,6 +1240,15 @@ async def apply_pending(
         connection's startup metadata (see ``probe_pg_capabilities``). Set it
         when this connection's DSN may sit behind a transaction-mode pooler,
         whose startup answer is not evidence about the server behind it.
+    :param on_migration_start: called with each migration about to execute,
+        right after its ``migration-starting`` log line and before its first
+        statement. Synchronous, fast, and nonblocking: it must not await,
+        block on I/O, or offload work. Only migrations that actually enter
+        execution are reported (already-applied ones and ones excluded by
+        ``phase``/``target``/``max_steps`` are not), so it can drive a progress
+        gauge. If the callback raises, the run stops with
+        :class:`MigrationStartCallbackError` and no SQL for that migration or
+        any later one.
     :returns: migrations that were applied (in order).
     :raises ChecksumDriftError: when an applied migration's stored checksum
         differs from the file and ``allow_checksum_drift`` is False.
@@ -1231,6 +1267,9 @@ async def apply_pending(
         verification finds a concurrent index build missing or not
         ``indisvalid AND indisready AND indislive`` (the ledger transaction
         rolls back so the migration is not recorded).
+    :raises MigrationStartCallbackError: when ``on_migration_start`` raises for
+        a pending migration. No SQL for that migration or any later one ran;
+        earlier migrations in the same run stay applied.
     :raises ValueError: when inputs are invalid (schema, timeout bounds,
         unknown or phase-mismatched target), when a ``post`` migration precedes
         its ``pre`` counterpart, when a non-transactional migration fails
@@ -1483,6 +1522,33 @@ async def apply_pending(
         for plan in plans:
             migration = plan.migration
             current_migration_key[0] = migration.key
+            if plan.mode == "guard_error":
+                # Refused before execution: no start signal, no SQL, and the
+                # guard's own attribution so diagnosis names the offending file.
+                logger.warning(
+                    "migration-no-transaction",
+                    key=migration.key,
+                    filename=migration.filename,
+                )
+                assert plan.guard_error is not None
+                attach_failure_context(plan.guard_error, failed_migration=migration)
+                raise plan.guard_error
+            logger.info(
+                "migration-starting",
+                key=migration.key,
+                filename=migration.filename,
+                schema=schema,
+                phase=migration.phase,
+                transactional=migration.use_transaction,
+            )
+            if on_migration_start is not None:
+                # Outside the execution try: a callback failure is not a
+                # migration failure, so it must not pick up failed_migration
+                # context that diagnosis would report as failed SQL.
+                try:
+                    on_migration_start(migration)
+                except Exception as exc:
+                    raise MigrationStartCallbackError(migration) from exc
             try:
                 match plan.mode:
                     case "transactional":
@@ -1494,14 +1560,6 @@ async def apply_pending(
                             ddl_lock_timeout=ddl_lock_timeout,
                             ledger_ready=ledger_ready,
                         )
-                    case "guard_error":
-                        logger.warning(
-                            "migration-no-transaction",
-                            key=migration.key,
-                            filename=migration.filename,
-                        )
-                        assert plan.guard_error is not None
-                        raise plan.guard_error
                     case "transactional_stripped":
                         logger.warning(
                             "migration-no-transaction",
@@ -2357,6 +2415,7 @@ async def apply_pending_locked(
     direct_tls: bool = False,
     prefer_sql: bool = False,
     connect_timeout: float = DEFAULT_PG_CONNECT_TIMEOUT,
+    on_migration_start: Callable[[Migration], None] | None = None,
 ) -> list[Migration]:
     """Apply pending migrations under a session-level advisory lock.
 
@@ -2408,6 +2467,11 @@ async def apply_pending_locked(
     False: a drifted ledger is exactly the state a fleet must not start
     on.
 
+    ``on_migration_start`` passes through to :func:`apply_pending`: a
+    synchronous, fast, nonblocking hook called once per migration about to
+    execute, after its ``migration-starting`` log line and before its first
+    statement.
+
     Connection sources (mutually exclusive):
     * ``conn``, pre-constructed, caller-owned; not closed here.
     * ``conn_factory``, zero-arg async factory; closed in ``finally``.
@@ -2423,12 +2487,18 @@ async def apply_pending_locked(
     cleanly.  This is the recommended entry point for CLI ``--migrate``
     and admin sidecar ``TASKQ_MIGRATE_ON_START`` paths.
 
-    One failure keeps its typed form: a server below TaskQ's PostgreSQL
+    Two failures keep their typed form: a server below TaskQ's PostgreSQL
     floor raises :class:`UnsupportedPostgresVersionError` out of this
     wrapper rather than being converted. The diagnosis machinery below
     reports schema state, which says nothing useful about a server that
     is merely too old, and the typed error already carries the actionable
-    remedy.
+    remedy. A raising ``on_migration_start`` keeps its typed form for the
+    same reason: :class:`MigrationStartCallbackError` reports that no SQL ran
+    for that migration, which the diagnosis below would misreport as a
+    failed migration. Cleanup still runs on both paths:
+    ``_migration_advisory_lock_with_capabilities``'s ``finally`` releases any
+    held advisory lock, and ``apply_pending_locked``'s outer ``finally``
+    closes any owned connection.
 
     ``phase`` defaults to ``"pre"`` because this entry point fires on
     process lifecycle events nobody sequences, a pod restart, a rollout,
@@ -2478,6 +2548,7 @@ async def apply_pending_locked(
                 ddl_lock_timeout=ddl_lock_timeout,
                 allow_checksum_drift=allow_checksum_drift,
                 _pg_capabilities=capabilities,
+                on_migration_start=on_migration_start,
             )
         if applied:
             logger.info("migrations-applied-before-startup", count=len(applied))
@@ -2497,6 +2568,11 @@ async def apply_pending_locked(
         # Same reasoning, for the server-version refusal: the message names
         # the detected version, the floor, and the upgrade path, and the
         # diagnosis below would staple unrelated schema state onto it.
+        raise
+    except MigrationStartCallbackError:
+        # The callback ran before any SQL for that migration, so the diagnosis
+        # below would report a failed migration that never started. The cause
+        # that made the callback raise is already on __cause__.
         raise
     except Exception as exc:
         if c is None:
