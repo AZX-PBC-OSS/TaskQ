@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from collections.abc import AsyncGenerator, AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -44,11 +45,8 @@ from taskq.testing._shared_containers import (
 
 from ._assertions import fresh_worker_ids, poll_until, wait_for_worker_ready
 from ._image_hygiene import (
-    WHEEL_CACHE_DIR,
     remove_e2e_image,
     sweep_stale_e2e_images,
-    sweep_stale_wheel_cache_entries,
-    sweep_stale_wheel_scratch_dirs,
     worker_image_target,
 )
 
@@ -173,22 +171,16 @@ def e2e_network() -> Iterator[Network]:
     blocks the session.
 
     The same entry point sweeps this tier's IMAGE-level strays (see
-    :mod:`tests.e2e._image_hygiene`): pid-owned worker images and wheel
-    scratch dirs whose owner pid is dead, and wheel cache files past the
-    24 h age backstop. One ``[TaskQ]`` line records that the pass ran and
-    what it removed - its absence means Docker was unreachable.
+    :mod:`tests.e2e._image_hygiene`): pid-owned worker and example-image
+    repositories whose owner pid is dead. One ``[TaskQ]`` line records the
+    removed-image count (``0`` both when nothing was stale and when Docker
+    was unreachable).
     """
     from testcontainers.core.network import Network
 
     cleanup_stale_testcontainers()
     swept_images = sweep_stale_e2e_images()
-    swept_scratch = sweep_stale_wheel_scratch_dirs()
-    swept_wheels = sweep_stale_wheel_cache_entries()
-    print(
-        "[TaskQ] event=e2e-strays-swept "
-        f"e2e_images={swept_images} wheel_scratch_dirs={swept_scratch} "
-        f"wheel_cache_entries={swept_wheels}"
-    )
+    print(f"[TaskQ] event=e2e-strays-swept e2e_images={swept_images}")
     network = Network()
     network.name = f"taskq-e2e-net-{os.getpid()}"
     with network:
@@ -301,44 +293,20 @@ def e2e_dragonfly(e2e_network: Network) -> Iterator[E2EDragonfly]:
 # ── Session: worker image ─────────────────────────────────────────────────
 
 
-def _build_wheel() -> Path:
-    """Build the taskq wheel from current source and place it at a STABLE,
-    content-addressed path in ``dist-e2e-wheels/<sha16>/`` - always rebuilt,
-    so the suite tests the current source as a packaged artifact.
+def _build_wheel(out_dir: Path) -> Path:
+    """Build the taskq wheel from current source into *out_dir*; return it.
 
-    Why the two-step placement (scratch dir, then atomic move): the
-    containerspec content hash covers the copy layer's ``src`` PATH STRING,
-    not just the file bytes. The previous pid-unique ``dist-e2e-<pid>/``
-    path therefore leaked the pid into that hash - every run minted a NEW
-    image and paid a full pip-install rebuild even with unchanged source,
-    which is what stranded one ~277 MB image per run on the machine. A
-    content-addressed path is stable for identical content (repeat runs
-    reuse the same hash and BuildKit's cached layers) and unique per
-    content, so the placement is also concurrency-safe by construction:
-
-    - ``uv build`` runs in a pid-unique scratch dir, so concurrent builds
-      never race on a shared output file (the original reason the pid dir
-      existed - one process's rebuild could otherwise swap the file under
-      another's image build).
-    - The finished wheel is moved into the shared cache with ``os.replace``
-      - atomic on this filesystem, so a concurrent reader always sees a
-      complete wheel, and identical-content sessions write identical bytes
-      over each other harmlessly while different-content sessions target
-      different cache entries.
-
-    The scratch dir is removed eagerly here; a build that crashes mid-way
-    leaves its dir for the next session's dead-pid sweep
-    (:mod:`tests.e2e._image_hygiene`). The cached wheel entry stays for
-    reuse and is age-swept (24 h) or cleared by ``make clean-e2e``.
+    The caller owns *out_dir* (a short-lived OS tempdir), so a build writes
+    nothing into the repository. ``uv build`` always runs, so the session
+    tests the current source as a packaged artifact.
     """
     uv_bin = shutil.which("uv")
     if uv_bin is None:
         msg = "uv executable not found on PATH (required to build the worker wheel)"
         raise RuntimeError(msg)
-    scratch_dir = _REPO_ROOT / f"dist-e2e-{os.getpid()}"
     try:
         subprocess.run(  # noqa: S603  # Why: static argv, no shell, binary resolved via shutil.which; inputs are not user-controlled.
-            [uv_bin, "build", "--wheel", "--out-dir", str(scratch_dir)],
+            [uv_bin, "build", "--wheel", "--out-dir", str(out_dir)],
             cwd=_REPO_ROOT,
             check=True,
             capture_output=True,
@@ -347,26 +315,11 @@ def _build_wheel() -> Path:
     except subprocess.CalledProcessError as exc:
         msg = f"uv build --wheel failed (exit {exc.returncode}):\n{exc.stderr}"
         raise RuntimeError(msg) from exc
-    wheels = sorted(
-        scratch_dir.glob("taskq_py-*-py3-none-any.whl"),
-        key=lambda p: p.stat().st_mtime,
-    )
-    if not wheels:
-        msg = f"uv build --wheel succeeded but no wheel matched {scratch_dir}/taskq_py-*-py3-none-any.whl"
+    wheels = sorted(out_dir.glob("*.whl"))
+    if len(wheels) != 1:
+        msg = f"uv build --wheel produced {len(wheels)} wheels in {out_dir}, expected exactly one"
         raise RuntimeError(msg)
-    scratch_wheel = wheels[-1]
-    digest = hashlib.sha256(scratch_wheel.read_bytes()).hexdigest()[:16]
-    # The digest rides in a content-addressed subdir, not in the filename:
-    # pip validates wheel filenames (distribution-version-py-abi-plat)
-    # against the wheel's own metadata, so the file must keep its canonical
-    # name - which also keeps the image's ``pip install`` instruction
-    # byte-identical across runs, preserving BuildKit layer-cache affinity.
-    stable_dir = WHEEL_CACHE_DIR / digest
-    stable_dir.mkdir(parents=True, exist_ok=True)
-    stable_wheel = stable_dir / scratch_wheel.name
-    os.replace(scratch_wheel, stable_wheel)
-    shutil.rmtree(scratch_dir, ignore_errors=True)
-    return stable_wheel
+    return wheels[0]
 
 
 @pytest.fixture(scope="session")
@@ -376,50 +329,44 @@ def e2e_worker_image() -> Iterator[BuiltImage]:
 
     Wheel install validates the shipped artifact (packaging, entry points,
     dependency metadata). ``tests/e2e`` is copied last so actor edits bust
-    only the cheap final layer. The stable content-addressed wheel path
-    (see ``_build_wheel``) keeps the content hash - and therefore BuildKit's
-    layer cache - stable across runs; the per-session repository name
-    (``taskq-e2e-worker-r<pid>``, see :mod:`tests.e2e._image_hygiene`) only
-    re-tags, so a repeat run re-exports in seconds instead of re-installing.
+    only the cheap final layer. containerspec hashes copied content rather
+    than host paths, so the tempdir wheel location does not leak into the
+    content hash and identical wheel bytes reuse BuildKit's layers across
+    runs; the per-session repository name (``taskq-e2e-worker-r<pid>``, see
+    :mod:`tests.e2e._image_hygiene`) only re-tags, so a repeat run re-exports
+    in seconds instead of re-installing.
 
-    Why pid ownership: an image tagged under the shared name
-    ``taskq-e2e-worker:sha-<content hash>`` is never removed by teardown
-    (which deletes only the wheel dir), stranding one ~277 MB image per unique
-    source content (in practice one per run). Under a pid-owned name this
-    session's tag is exclusively its own - no concurrent session can be
-    using it, even one with byte-identical source - so teardown can remove
-    exactly this run's image and nothing pre-existing; a crashed run's
-    leftover is reclaimed by the next session's start (dead-pid sweep). The
-    repository still begins with ``taskq-e2e-worker``, so worker containers
-    remain sweep candidates for ``taskq.testing._shared_containers``.
-
-    Teardown removal is best-effort (a Docker hiccup is reported on one
-    ``[TaskQ]`` line, never raised); the leftover then falls to the next
-    session-start sweep. The cached wheel entry is not torn down - it is the
-    cross-run build cache.
+    The wheel lives in a short-lived OS tempdir that is removed as soon as
+    the build returns, so a normal run leaves no ``dist-e2e-*`` artifact
+    behind. Teardown removal is best-effort (a Docker hiccup emits a
+    :class:`RuntimeWarning`, never raised); a crashed run's leftover image is
+    reclaimed by the next session-start sweep.
     """
     from containerspec import DockerTarget, ImageSpec
 
-    wheel = _build_wheel()
-    spec = (
-        # pin_digest=False is deliberate: the suite tracks the floating
-        # python:3.12-slim tag so the worker runs on the minimum supported
-        # Python; upstream republishes (digest drift) are accepted.
-        ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
-        .copy(str(wheel), f"/app/dist/{wheel.name}")
-        .run_commands(f"pip install --no-cache-dir '/app/dist/{wheel.name}[redis]'")
-        .copy(str(_REPO_ROOT / "tests" / "e2e"), "/app/e2e")
-        .env({"PYTHONPATH": "/app"})
-        .workdir("/app")
-        .entrypoint(["python", "-m", "e2e.worker_entry"])
-    )
-    # Invariant: asyncio.run is only safe here because this sync session
-    # fixture is resolved before any event loop exists. No async fixture may
-    # lazily request this fixture via request.getfixturevalue - that
-    # would execute this body inside an already-running loop and raise.
-    built: BuiltImage = asyncio.run(spec.build(DockerTarget(worker_image_target(os.getpid()))))
-    yield built
-    remove_e2e_image(built.tag)
+    with tempfile.TemporaryDirectory(prefix="taskq-e2e-wheel-") as wheel_dir:
+        wheel = _build_wheel(Path(wheel_dir))
+        spec = (
+            # pin_digest=False is deliberate: the suite tracks the floating
+            # python:3.12-slim tag so the worker runs on the minimum supported
+            # Python; upstream republishes (digest drift) are accepted.
+            ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
+            .copy(str(wheel), f"/app/dist/{wheel.name}")
+            .run_commands(f"pip install --no-cache-dir '/app/dist/{wheel.name}[redis]'")
+            .copy(str(_REPO_ROOT / "tests" / "e2e"), "/app/e2e")
+            .env({"PYTHONPATH": "/app"})
+            .workdir("/app")
+            .entrypoint(["python", "-m", "e2e.worker_entry"])
+        )
+        # Invariant: asyncio.run is only safe here because this sync session
+        # fixture is resolved before any event loop exists. No async fixture may
+        # lazily request this fixture via request.getfixturevalue - that
+        # would execute this body inside an already-running loop and raise.
+        built: BuiltImage = asyncio.run(spec.build(DockerTarget(worker_image_target(os.getpid()))))
+    try:
+        yield built
+    finally:
+        remove_e2e_image(built.tag)
 
 
 # ── Module: schema + Dragonfly DB ─────────────────────────────────────────

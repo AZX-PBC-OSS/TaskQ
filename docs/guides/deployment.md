@@ -84,12 +84,12 @@ The examples Compose stack uses this opt-in today:
 (same `python:3.14-slim-trixie` base, `UV_PYTHON_PREFERENCE=only-system` and
 `UV_PYTHON=3.14` interpreter binding, pinned `uv`, locked `--no-dev`
 `fastapi`+`redis` sync, `pip` and cache removal, and non-root `taskq` runtime
-user, using containerspec's own staged-context and fixed-UID user/chown layers
-rather than byte-equal Dockerfile output) and builds it under a content-hashed
-tag; `examples/docker-compose.yml` picks that tag up from `TASKQ_EXAMPLE_IMAGE`,
-so repeated compose runs skip the docker build entirely — including after a
-BuildKit cache prune, where the warm run drops from tens of seconds to about
-one.
+user, using containerspec's own `.dockerignore`-aware COPY staging and
+fixed-UID user/chown layers rather than byte-equal Dockerfile output) and
+builds it under a content-hashed tag; `examples/docker-compose.yml` picks that
+tag up from `TASKQ_EXAMPLE_IMAGE`, so repeated compose runs skip the docker
+build entirely — including after a BuildKit cache prune, where the warm run
+drops from tens of seconds to about one.
 
 The default pull policy is `build` — a plain `docker compose up` always
 rebuilds THIS tree's image, so a cold start can never silently serve a
@@ -107,9 +107,9 @@ export TASKQ_EXAMPLE_PULL_POLICY=missing
 docker compose -f examples/docker-compose.yml up -d
 ```
 
-The production `Dockerfile` is deliberately NOT spec-expressed: containerspec
-cannot render its `HEALTHCHECK`, and its release-tag-only build cadence has
-no repeated-run cost for a content hash to amortize.
+The production `Dockerfile` is deliberately NOT spec-expressed: its
+release-tag-only build cadence has no repeated-run cost for a content hash to
+amortize.
 
 ### systemd
 

@@ -12,6 +12,7 @@ exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for 
 exclude-newer-span = "PT24H"
 
 [options.exclude-newer-package]
+containerspec = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 dotenvmodel = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
 markupsafe = false
 tors = { timestamp = "0001-01-01T00:00:00Z", span = "PT0S" }
@@ -668,11 +669,14 @@ wheels = [
 
 [[package]]
 name = "containerspec"
-version = "0.1.7"
+version = "0.3.1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/6b/f3/7681b2274048bd896b44320b7984a37f93417c02519e3ab91417356be3f8/containerspec-0.1.7.tar.gz", hash = "sha256:9b6f0f189a9501fa4031f7f074058592746929441299bf8c9519c9c0d11375b4", size = 144512, upload-time = "2026-07-22T22:59:31.325Z" }
+dependencies = [
+    { name = "tors" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/6a/72/a9fce64f8a0d0be9ed0157231be344e676af07622fd66b52404511720871/containerspec-0.3.1.tar.gz", hash = "sha256:9479d8fc4f3c1af49457173a12da6ac43876ed439b688a0ba2776c9dcbd6662f", size = 363461, upload-time = "2026-12-09T05:47:48.626Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/71/9b/c0ec4723759d6293a5e5bbec9b71265a6214cd6e44ebfe183237854ab4e5/containerspec-0.1.7-py3-none-any.whl", hash = "sha256:76d21f64b7c62424331331e6c116c596d64bd5a3fc7ceb45a325d5764b16ecfc", size = 34877, upload-time = "2026-07-22T22:59:30.22Z" },
+    { url = "https://files.pythonhosted.org/packages/ef/cd/ecb3a2ec91cba5faa62933e97c7045bc44869237d537316ea90a0822e3b1/containerspec-0.3.1-py3-none-any.whl", hash = "sha256:388e4a08ddb5565c22c2773ca9684f9f222c68ca87f755caea8e442f10a3c196", size = 101661, upload-time = "2026-12-09T05:47:47.609Z" },
 ]
 
 [package.optional-dependencies]
@@ -3485,7 +3489,7 @@ dev = [
     { name = "testcontainers", extras = ["postgres", "redis"], specifier = ">=4.14.2" },
     { name = "vulture", specifier = ">=2.16" },
 ]
-e2e = [{ name = "containerspec", extras = ["build"], specifier = ">=0.1.7" }]
+e2e = [{ name = "containerspec", extras = ["build"], specifier = ">=0.3.1" }]
 typeprobe = [
     { name = "pyright", specifier = "==1.1.414" },
     { name = "ty", specifier = "==0.0.112" },

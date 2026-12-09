@@ -186,11 +186,12 @@ required-version = ">=0.13.0"
 # Supply-chain hardening: never resolve to distributions published within the
 # last 24 hours, giving time for malicious releases to be detected and yanked.
 exclude-newer = "24 hours"
-# dotenvmodel and tors are published by the same org (AZX-PBC-OSS) as
-# TaskQ and are core dependencies; both are opted out of the 24-hour
-# supply-chain quarantine so same-day releases can be adopted immediately;
-# this is deliberate and scoped to the same-org packages only (every other
-# dep still honors the cooldown).
+# dotenvmodel, tors, and containerspec are published by the same org
+# (AZX-PBC-OSS) as TaskQ; dotenvmodel and tors are core dependencies and
+# containerspec is the e2e image builder. All three are opted out of the
+# 24-hour supply-chain quarantine so same-day releases can be adopted
+# immediately; this is deliberate and scoped to the same-org packages only
+# (every other dep still honors the cooldown).
 # markupsafe is opted out for a different reason: it's a toolchain transitive
 # (jinja2 via the fastapi extra; mkdocs, mkdocs-autorefs, and mkdocstrings
 # via the dev group's docs toolchain) pinned exactly by the lockfile and
@@ -199,7 +200,7 @@ exclude-newer = "24 hours"
 # ty is the second probe checker, pinned EXACTLY (0.0.112) by the typeprobe group —
 # the probe gate's reds are asserted against that release, so the quarantine
 # cutoff is waived for it the same way: the pin IS the review.
-exclude-newer-package = { dotenvmodel = "0d", tors = "0d", markupsafe = false, ty = "0d" }
+exclude-newer-package = { dotenvmodel = "0d", tors = "0d", containerspec = "0d", markupsafe = false, ty = "0d" }
 # Security floors for packages TaskQ does not depend on directly. A bare
 # `uv lock --upgrade-package` fixes the resolution once; a constraint keeps it
 # fixed, and fails the lock loudly if a parent ever pins back below the floor
@@ -1126,5 +1127,5 @@ typeprobe = [
 # non-e2e CI legs don't pull the docker SDK; collection of the tier is
 # gated separately via pytest --e2e (root conftest.py).
 e2e = [
-    "containerspec[build]>=0.1.7",
+    "containerspec[build]>=0.3.1",
 ]

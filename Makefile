@@ -8,7 +8,7 @@ help:
 	@echo "  make test-e2e      - Run e2e tests (containerized workers; serial)"
 	@echo "  make test-system   - Run the system-e2e tier (worker-subprocess lifecycles; -n 2)"
 	@echo "  make test-otel    - Run the OTLP round-trip validation lane (collector container; serial)"
-	@echo "  make clean-e2e    - Remove e2e strays (worker images, wheel cache, stale containers)"
+	@echo "  make clean-e2e    - Remove e2e Docker strays and legacy repo-root dist-e2e-* wheel dirs"
 	@echo "  make lint         - Run ruff linter"
 	@echo "  make format       - Format code with ruff"
 	@echo "  make type-check   - Run pyright type checker"
@@ -152,15 +152,16 @@ test-system: env
 test-docs-examples: env
 	$(UVRUN) pytest -m docs_examples
 
-# Manual cleanup of the e2e tier's machine-level strays: worker images the
-# tier built (pid-owned ones whose owner is dead, plus legacy
-# `taskq-e2e-worker:sha-*` tags from before session teardown removed images),
-# the wheel cache (`dist-e2e-wheels/`), dead-owner wheel scratch dirs, and
-# the standard stale-container/network sweep. A normal run's session teardown
-# already removes exactly that run's image; this target exists for crashed
-# runs' leftovers and the pre-teardown backlog. Follows the env discipline
-# like everything else: the script imports the docker SDK, which only the
-# e2e dependency group provides, so it runs through $(UVRUN) after `env`.
+# Manual cleanup of e2e Docker strays and legacy pre-upgrade repo-root
+# `dist-e2e-*` wheel directories: stale test containers and pid-suffixed
+# networks, pid-owned worker/example images whose owner pid is dead (including
+# crashed runs' leftovers), legacy `taskq-e2e-worker:sha-*` images, and
+# pre-upgrade `dist-e2e-wheels/` / dead-owner `dist-e2e-<pid>/` directories.
+# Current wheel builds use short-lived OS tempdirs cleaned up when the build
+# returns (and left to the OS temp reaper if hard-killed with SIGKILL), while
+# normal session teardown removes that run's image. Follows the env discipline
+# like everything else: the script imports the docker SDK, which only the e2e
+# dependency group provides, so it runs through $(UVRUN) after `env`.
 clean-e2e: env
 	$(UVRUN) python scripts/clean_e2e.py
 
