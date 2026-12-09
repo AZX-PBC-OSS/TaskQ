@@ -10,44 +10,51 @@ from typing import Any
 from fastapi import HTTPException, Request, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from taskq.web.admin.auth._session import ascii_tokens_match
+from taskq._token_auth import validate_bearer_token_value, verify_bearer_authorization
 
 __all__ = ["token_auth"]
 
 _bearer_scheme = HTTPBearer(auto_error=False)
 
 
-def token_auth(expected_token: str) -> Callable[..., Any]:
+def token_auth(
+    expected_token: str,
+    *,
+    field_name: str = "expected_token",
+) -> Callable[..., Any]:
     """Build a FastAPI dependency that validates a bearer token.
 
-    Raises :class:`ValueError` if *expected_token* is empty or contains
-    non-ASCII characters: an empty token would fail open, and non-ASCII
-    tokens cannot pass constant-time ASCII bearer comparison.
+    Raises :class:`ValueError` if *expected_token* is empty, non-ASCII, or
+    contains whitespace or ASCII control characters (matching the workgroup
+    supervisor health listener's startup validation so secrets with trailing
+    newlines fail fast instead of booting into permanent ``401`` responses).
 
-    The returned callable carries a ``session_verifier`` attribute -- the
-    re-check long-lived SSE streams re-invoke  -- so a router built with
-    this dependency re-validates the live request's bearer token at every
-    keepalive tick and before every streamed event.
+    Both the FastAPI dependency and its ``session_verifier`` re-check (invoked
+    by long-lived SSE streams on every keepalive tick and before every event)
+    enforce identical constant-time verification and fail closed on duplicate
+    ``Authorization`` headers.
     """
-    if not expected_token or not expected_token.isascii():
-        raise ValueError("expected_token must be a non-empty ASCII string")
+    validate_bearer_token_value(expected_token, field_name=field_name)
 
     async def _dependency(
-        credentials: HTTPAuthorizationCredentials | None = Security(_bearer_scheme),
+        request: Request,
+        _credentials: HTTPAuthorizationCredentials | None = Security(_bearer_scheme),
     ) -> str:
-        if credentials is None or not ascii_tokens_match(credentials.credentials, expected_token):
-            raise HTTPException(status_code=401, detail="invalid or missing bearer token")
+        # Keep Security(_bearer_scheme) so OpenAPI documents Bearer auth, while
+        # verifying the full Authorization header list via the shared helper so
+        # duplicate or malformed headers fail closed.
+        if not verify_bearer_authorization(
+            request.headers.getlist("authorization"), expected_token
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail="invalid or missing bearer token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
         return "authenticated"
 
     async def _verify(request: Request) -> bool:
-        # The same check the dependency runs, reading the request the stream
-        # arrived on: scheme and token must both match. No round trip, so a
-        # per-tick re-check costs one header parse and one compare.
-        authorization = request.headers.get("Authorization", "")
-        scheme, _, token = authorization.partition(" ")
-        if scheme.lower() != "bearer":
-            return False
-        return ascii_tokens_match(token.strip(), expected_token)
+        return verify_bearer_authorization(request.headers.getlist("authorization"), expected_token)
 
     cast_to_any: Any = _dependency
     cast_to_any.session_verifier = _verify

@@ -1647,11 +1647,14 @@ tier, maintenance-lock contention, rate-limit dependency outage, cron lock conte
 deferrals, cron skipped slots, unserved queue, stranded jobs, expired-lease zombies, workflow
 blocked-stuck, chain-barrier stall, dead-letter depth, dead-letter age) and the equivalent PrometheusRule
 CRD at `src/taskq/contrib/kubernetes/prometheus_rule.yaml`. Importing them is not enough; make
-sure something **scrapes the workers** (`TASKQ_METRICS_PORT`, every pod; see
-[deployment.md: Prometheus scrape](deployment.md#observability-setup)): the rules read
-worker-side series the admin process's `/jobs/health/metrics` never carries. The scrape listener
-binds nothing until the port is set, refuses startup (exit 1) if it cannot bind or configure, and
-serves an unauthenticated endpoint: pin it to the pod network with a
+sure something **scrapes the workers** (or receives their OTLP metrics — for standalone workers, set
+`TASKQ_METRICS_PORT` on every pod; in `taskq workgroup` deployments, ambient `TASKQ_METRICS_PORT` is
+ignored on child workers so configure unique per-worker `[[workers]].metrics_port` entries or use
+OTLP push; see [deployment.md: Prometheus scrape](deployment.md#observability-setup) and
+[workgroups.md: Prometheus metrics in workgroups](workgroups.md#prometheus-metrics-in-workgroups)):
+the rules read worker-side series the admin process's `/jobs/health/metrics` never carries. The
+scrape listener binds nothing until a port is set, refuses startup (exit 1) if it cannot bind or
+configure, and serves an unauthenticated endpoint: pin it to the pod network with a
 `TASKQ_METRICS_HOST=127.0.0.1` sidecar scraper, or scope it by network policy. Per-platform env
 blocks are in [deployment.md: Listener deployment recipes](deployment.md#listener-deployment-recipes).
 
@@ -1806,13 +1809,20 @@ mechanics of each item: [deployment.md: Production Checklist](deployment.md#prod
 - [ ] **Shutdown budget**: supervisor/`terminationGracePeriodSeconds` ≥
       `cancellation_grace + cleanup_grace + ~42 s close tail + 5 s rate-limit cleanup tail`
       (default model: 87 s), and ≥ your slowest actor
-- [ ] **Health probes**: `taskq health live/ready` wired (exec probes; TCP `TASKQ_HEALTH_PORT`
-      only where `httpGet` is forced); unique socket path AND unique probe port per process
-      (a bind collision fails the listener loudly but the boot continues; the orchestrator's
-      failed probes are the fail-closed backstop)
-- [ ] **Metrics scrape**: `TASKQ_METRICS_PORT` set on every worker (off unless set; scrape
-      endpoint unauthenticated, so pod network, loopback sidecar via `TASKQ_METRICS_HOST`, or
-      SG-scoped); a bind or config failure exits the worker, so a bad port shows up at deploy
+- [ ] **Health probes**: for standalone workers, `taskq health live/ready` wired (exec probes;
+      unauthenticated TCP `TASKQ_HEALTH_PORT` only where `httpGet` is forced) with a unique socket
+      path AND unique probe port per process (a TCP bind collision refuses startup with
+      `HealthTcpBindError`, while a Unix-socket collision warns and continues). For `taskq workgroup`
+      deployments, child TCP health ports are disabled and the supervisor owns the token-gated
+      aggregate TCP health listener (`[supervisor].health_port` / `TASKQ_HEALTH_PORT` +
+      `TASKQ_HEALTH_TOKEN`; see
+      [workgroups.md](workgroups.md#supervisor-aggregate-tcp-health-child-port-isolation))
+- [ ] **Metrics scrape**: for standalone workers, `TASKQ_METRICS_PORT` set on every worker (off
+      unless set; scrape endpoint unauthenticated, so pod network, loopback sidecar via
+      `TASKQ_METRICS_HOST`, or SG-scoped); a bind or config failure exits the worker, so a bad port
+      shows up at deploy. For `taskq workgroup` deployments, ambient `TASKQ_METRICS_PORT` is ignored
+      on children — configure unique per-worker `[[workers]].metrics_port` entries or use OTLP push
+      ([workgroups.md](workgroups.md#prometheus-metrics-in-workgroups))
 - [ ] **Redis** provisioned iff using Redis-backed limiters or real-time progress; PG fallback
       decision made; dev/prod symmetry checked
 - [ ] **Observability**: exporter wired *in-process* and verified to arrive; the alert rules from

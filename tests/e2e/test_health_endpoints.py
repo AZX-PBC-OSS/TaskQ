@@ -147,7 +147,7 @@ async def test_health_live_endpoint(
     Python one-liner inside the container that connects to the socket
     and issues a raw HTTP GET. The event-loop liveness probe schedules
     a ``call_later(0.01)`` callback and waits up to 1 s for it to fire
-    (``worker/health.py:_check_live``); a healthy worker returns
+    (``worker/health.py:check_live``); a healthy worker returns
     ``{"status":"ok"}`` with HTTP 200.
     """
     from .actors import WelcomeEmailPayload, send_welcome_email

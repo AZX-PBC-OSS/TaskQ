@@ -549,16 +549,25 @@ async def test_provider_configurable_by_env_var_alone(
     assert "dispatcher" in reloaded
 
 
-def test_workgroup_children_inherit_environment() -> None:
-    """_spawn_child passes no env= override, so children inherit the provider env."""
+def test_workgroup_children_inherit_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_spawn_child forwards the supervisor's provider env while stripping colliding TCP port vars."""
     from taskq.worker.workgroup import WorkerSpec, _ChildState, _spawn_child
+
+    monkeypatch.setenv("TASKQ_PG_CREDENTIAL_PROVIDER", "infra.auth:pg_provider")
+    monkeypatch.setenv("TASKQ_REDIS_CREDENTIAL_PROVIDER", "infra.auth:redis_provider")
+    monkeypatch.setenv("TASKQ_HEALTH_PORT", "18600")
+    monkeypatch.setenv("TASKQ_METRICS_PORT", "19464")
 
     child = _ChildState(spec=WorkerSpec(name="w1", queues=["default"]))
     with patch("asyncio.create_subprocess_exec", new_callable=AsyncMock) as mock_exec:
         mock_exec.return_value = MagicMock(stdout=None, stderr=None)
         asyncio.run(_spawn_child(child, "myapp.actors:registry", UUID(int=1)))
     assert mock_exec.call_args is not None
-    assert "env" not in mock_exec.call_args.kwargs
+    child_env = mock_exec.call_args.kwargs["env"]
+    assert child_env["TASKQ_PG_CREDENTIAL_PROVIDER"] == "infra.auth:pg_provider"
+    assert child_env["TASKQ_REDIS_CREDENTIAL_PROVIDER"] == "infra.auth:redis_provider"
+    assert "TASKQ_HEALTH_PORT" not in child_env
+    assert "TASKQ_METRICS_PORT" not in child_env
 
 
 def test_worker_subprocess_fails_loudly_on_bad_provider_env() -> None:

@@ -37,15 +37,18 @@ backoff_factor = 2.0        # multiplier per successive crash
 burst_limit = 10            # max restarts within burst_window
 burst_window = 60.0         # rolling window for burst counting (seconds)
 health_pg_credential_provider = "myapp.auth:pg_credentials"  # auth for the health-check pool
+health_host = "0.0.0.0"     # bind address for the supervisor aggregate TCP health listener
+health_port = 8600          # optional TCP port (0..65535; 0 = ephemeral) for aggregate /live and /ready
 
 # Required: at least one worker definition.
 [[workers]]
-name = "api"                # unique label, <= 43 chars (health socket path budget); used for DB correlation
+name = "api"                # unique ASCII segment [A-Za-z0-9._-]+ (not "."/".."), <= 43 bytes (health socket budget); used for DB correlation
 queues = ["default"]        # >= 1 queue this worker consumes; omit to inherit [defaults].queues / ["default"]
 max_concurrency = 8         # concurrent job limit
 poll_interval = 0.5         # producer polling cadence (seconds)
 worker_group = "default"    # observability span group name
 force_update_actor_config = false  # set true for one deploy when an actor's queue/metadata changes
+metrics_port = 9464         # optional per-worker Prometheus scrape port (1..65535; never inheritable via [defaults])
 
 # Optional: per-worker health checking via the database.
 [workers.health]
@@ -64,6 +67,8 @@ queue_concurrency_reserved = { email = 2 }
 queue_concurrency_weights = { email = 2, report = 2, cleanup = 1 }
 ```
 
+Each `[[workers]].name` must be unique within the workgroup, non-empty, match the single-segment ASCII charset `[A-Za-z0-9._-]+`, not be `.` or `..`, and stay within the 43-byte `AF_UNIX` `sun_path` budget so each child's per-generation Unix health socket (`/tmp/taskq_health_<name>_<uuid>.sock`) remains a safe filename directly inside `/tmp` on all supported platforms.
+
 `queue_concurrency_reserved` and `queue_concurrency_weights` are supported on both `[defaults]` and `[[workers]]` tables. A worker-level table replaces the `[defaults]` map wholesale (no implicit per-key merge). If a worker overrides `queues` while inheriting `[defaults]` capacity maps whose keys are not in that worker's `queues`, validation fails — override the map or clear it explicitly with `{}` on that worker. The supervisor validates the resolved policy at `taskq workgroup validate` and startup, and always passes explicit `--queue-concurrency-reserved` and `--queue-concurrency-weights` flags (including `'{}'`) to each child so ambient environment variables cannot inject an unvalidated policy.
 
 ### `[supervisor]` options
@@ -80,6 +85,8 @@ queue_concurrency_weights = { email = 2, report = 2, cleanup = 1 }
 | `health_pg_schema` | `str` | *none* | Override the Postgres schema for health checks. Falls back to `TASKQ_SCHEMA_NAME` when unset. |
 | `health_pg_direct_tls` | `bool` | inherits `TASKQ_PG_DIRECT_TLS` | Override PostgreSQL direct TLS for an explicit `health_pg_dsn` (the DSN must carry `sslmode=require`, `verify-ca` or `verify-full` when enabled). Unset, the health pool follows `TASKQ_PG_DIRECT_TLS` whether its DSN is explicit or inherited. |
 | `health_pg_credential_provider` | `str` | inherits `TASKQ_PG_CREDENTIAL_PROVIDER` | `module:attr` reference the health-check pool authenticates through, in the same shapes the worker accepts. It is the first tier of a three-tier precedence that applies whether `health_pg_dsn` is explicit or inherited: this key, then `TASKQ_PG_CREDENTIAL_PROVIDER`, then the health endpoint's static DSN password. Name `taskq.auth:USE_STATIC_CREDENTIALS` to keep a split health endpoint on its static DSN even when the deployment-wide variable names a real provider. A provider-backed pool is rebuilt on SIGHUP and on `TASKQ_RELOAD_INTERVAL` / the granted lease, keeping the live pool serving if a rebuild fails. |
+| `health_port` | `int` | inherits `TASKQ_HEALTH_PORT` | Optional TCP port (`0..65535`, `0` binds an OS ephemeral port) for the supervisor's aggregate HTTP health listener (`/live` and `/ready`). Unset in both TOML and environment means no TCP listener. Ignored when `TASKQ_HEALTH_ENABLED=false`. |
+| `health_host` | `str` | inherits `TASKQ_HEALTH_HOST` (`0.0.0.0`) | Bind address for the supervisor's aggregate TCP health listener. Only used when a supervisor `health_port` is resolved. |
 
 The same three-tier precedence applies whether `health_pg_dsn` is explicit or inherited. Setting `health_pg_credential_provider` to `taskq.auth:USE_STATIC_CREDENTIALS` deliberately selects the static DSN for a split health database, even when `TASKQ_PG_CREDENTIAL_PROVIDER` is set; naming an unusable ref fails the startup (exit 1) instead of letting health checks authenticate with a password the operator did not choose. The startup log records the selected mode as `workgroup.health_pool_ready`'s `provider_backed=True|False` (never a DSN or credential).
 
@@ -154,17 +161,101 @@ Unknown keys in the TOML are a warning, never a failure: the supervisor logs `wo
 Validation imports the `actors` module to resolve that reference, so run it where the application is importable: the deployment image, not a bare CI checkout. Resolving up front turns a spawn-crash-and-respawn cascade, whose real cause is buried under the restarts, into one message naming the reference. It also lets validate warn about an actor whose queue no `[[workers]]` entry consumes; that stays a warning, because another workgroup or deployment may consume it and no single supervisor knows the whole fleet.
 
 On shutdown:
-1. SIGTERM is forwarded to every child process.
+1. `SIGTERM` is forwarded to every child process (and `/ready` immediately answers `503` `shutting_down` while `/live` remains `200`).
 2. The supervisor waits up to `shutdown_grace` seconds for children to exit.
-3. Any remaining children are force-killed with SIGKILL.
-4. The supervisor cleans up stream tasks and the health-check PG pool, then exits 0.
+3. Any remaining children are force-killed with `SIGKILL` and stream/respawn tasks are reaped.
+4. Owned supervisor resources tear down in LIFO order: the health-check PG pool closes first (if opened), then the supervisor's TCP health listener stops (cancelling any in-flight readiness probe and closing the listening socket).
+5. On clean signal shutdown, the supervisor logs `workgroup-shutdown-complete` and exits `0`. If a background supervision loop (`liveness_monitor` or `health_loop`) crashes fatally, the supervisor logs `workgroup-background-task-failed`, runs the same child drain and LIFO resource teardown (closing the health-check PG pool and TCP health listener), omits `workgroup-shutdown-complete`, and propagates the `ExceptionGroup` so the process exits non-zero with a traceback.
 
 ### Exit codes
 
 | Code | Condition |
 |---|---|
-| `0` | Clean shutdown after signal |
-| `1` | Config file not found, invalid config, or health-check PG pool failed to initialise |
+| `0` | Clean shutdown after `SIGTERM` or `SIGINT` |
+| `1` | Startup refusal: config file not found or unreadable (`OSError`), invalid config (including unsafe worker names or resolved supervisor/worker port collisions), invalid settings-cascade environment value (`DotEnvModelError`), missing non-dev `TASKQ_HEALTH_TOKEN` when TCP health is enabled, supervisor TCP health port bind failure (`HealthTcpBindError`), or health-check PG pool initialization failure |
+| Non-zero (traceback) | Fatal background supervision loop crash (`ExceptionGroup`) or unexpected mid-run error after draining children and closing the health-check PG pool and owned TCP health listener in LIFO order |
+
+## Supervisor aggregate TCP health & child port isolation
+
+In a workgroup, TCP health port ownership belongs **exclusively to the supervisor**:
+
+- Each child worker always receives `--no-health-tcp` and binds only its per-generation Unix health socket (`--health-socket-path`). Even when `TASKQ_HEALTH_PORT` is present in the environment or a `.env` file (including with `DOTENV_OVERRIDE=true`), children never bind a TCP health listener and never collide with each other.
+- When `[supervisor].health_port` or `TASKQ_HEALTH_PORT` is configured (and `TASKQ_HEALTH_ENABLED` is `true`, the default), the supervisor binds one TCP HTTP listener on `[supervisor].health_host` / `TASKQ_HEALTH_HOST` serving `GET` and `HEAD` on `/live` and `/ready` (never `/tasks` or `/metrics`).
+- When `TASKQ_HEALTH_ENABLED=false`, the supervisor skips both token-policy enforcement and TCP listener binding. If a supervisor `health_port` (via `[supervisor].health_port` or `TASKQ_HEALTH_PORT`) is still configured, startup emits a `workgroup-health-http-disabled-with-port` warning and `taskq workgroup validate` reports the suppressed port.
+- When binding succeeds, the supervisor logs `workgroup-health-http-server-started` with `host`, `bound_host`, and `bound_port`. For ephemeral `health_port = 0`, the supervisor resolves and binds a single listening address (preferring IPv4 when available) so `bound_host` and `bound_port` unambiguously identify the live OS-assigned socket rather than binding separate ephemeral ports per address family. If the supervisor's TCP port cannot be bound, startup logs `workgroup-health-http-bind-failed` (`ERROR`) and fails closed with `HealthTcpBindError` before spawning any children.
+
+### Aggregate `/live` and `/ready` semantics
+
+- `GET` / `HEAD /live`: returns `200` (`{"status":"ok"}`) when the supervisor's event loop is responsive and at least one worker has not exhausted its restart burst budget; returns `503` (`{"status":"unhealthy"}`, plus `reason` when the event loop is unresponsive) if the event loop is unresponsive or every configured worker has latched `gave_up`. Remains responsive during graceful shutdown while children drain.
+- `GET` / `HEAD /ready`: returns `200` only when the supervisor is not shutting down, its event loop is responsive, every configured worker has a live current-generation process, and every worker's current-generation Unix health socket answers HTTP `200` on `/ready`. Otherwise returns `503` with a structured per-worker status using stable reason codes (`starting`, `socket_unreachable`, `probe_timeout`, `probe_error`, `sweep_deadline_exceeded`, `not_ready`, `invalid_response`, `restarting`, `permanently_failed`, `shutting_down`), carrying bounded child `details` when a child returns `503` with readiness reasons. `probe_timeout` means that child exhausted its own per-child probe budget, `probe_error` means an unexpected supervisor-side error occurred while probing that child (distinct from `invalid_response` for a malformed child HTTP response), and `sweep_deadline_exceeded` means the overall aggregate sweep deadline expired before that child could start or complete a full per-child probe. On `SIGTERM` / `SIGINT`, `/ready` returns `503` (`shutting_down`) without starting new child probes.
+- Concurrent `/ready` requests share a single in-flight aggregate probe across children, bounded by a concurrency cap of `16` concurrent Unix-socket probes (`waves = max(1, ceil(worker_count / 16))`) and a derived budget:
+  - Per-child timeout: `per_child = TASKQ_HEALTH_READINESS_CHECK_TIMEOUT + 3 * TASKQ_HEALTH_PG_PING_TIMEOUT + 1.0s + 0.5s` (`7.1s` at the default `5.0s` readiness-check timeout and `0.2s` PG ping timeout — accounting for the child's dispatcher pool acquire + query (`2 * pg_ping_timeout`), slot-pool ping (`1 * pg_ping_timeout`), event-loop liveness check (`1.0s`), one readiness-check budget, and `0.5s` transport margin). Because checks registered via `register_readiness_check` execute sequentially on each child with `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT` applied per check, keep the combined duration of all custom checks within `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT` (or raise `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT` accordingly) so a passing child never hits `probe_timeout`.
+  - Overall aggregate deadline: `waves * per_child + 1.0s` — `8.1s` for 1–16 workers (1 wave), `15.2s` for 17–32 workers (2 waves), and `29.4s` for 49 workers (4 waves) at defaults, so later waves always receive their full per-child probe budget.
+  - Set your orchestrator probe `timeoutSeconds` above the aggregate deadline (for example `timeoutSeconds: 10` for 1–16 workers or `timeoutSeconds: 18` for 17–32 workers at defaults). Completed probes are never cached or reused.
+
+### Authentication on the supervisor TCP health listener
+
+The supervisor TCP health listener follows the same fail-closed bearer-token policy as `taskq ui serve`:
+
+- Set `TASKQ_HEALTH_TOKEN` to a non-empty printable ASCII secret (no spaces, tabs, or ASCII control characters — trailing newlines from file-backed secrets are rejected at startup/validation): every `GET` and `HEAD` request must carry a single valid `Authorization: Bearer <token>` header; missing, wrong, or duplicate `Authorization` headers — or any malformed request header — receive `401 Unauthorized` with `WWW-Authenticate: Bearer`.
+- Outside `dev` / `development` (`TASKQ_ENVIRONMENT`), leaving `TASKQ_HEALTH_TOKEN` empty with the default `TASKQ_HEALTH_REQUIRE_TOKEN=true` refuses startup (and fails `taskq workgroup validate`) before any child is spawned.
+- In `dev` / `development`, or when you deliberately opt out with `TASKQ_HEALTH_REQUIRE_TOKEN=false` (for example behind strict pod network policy), the listener serves unauthenticated and logs a single `workgroup-health-no-token` startup warning.
+
+#### Kubernetes authenticated probe example
+
+Kubernetes does **not** expand `$(VAR)` environment-variable references inside `httpGet.httpHeaders[].value` (that syntax applies only to container `command` and `args`). Render the header value at deploy time from your secret store (for example via Helm, Kustomize, or ExternalSecrets) and set `timeoutSeconds` above the derived aggregate probe budget (`8.1s` for 1–16 workers at default `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT=5.0` and `TASKQ_HEALTH_PG_PING_TIMEOUT=0.2`, or higher for multi-wave workgroups):
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /live
+    port: 8600
+    httpHeaders:
+      - name: Authorization
+        value: "Bearer <rendered-health-token-from-secret>"
+  timeoutSeconds: 5
+readinessProbe:
+  httpGet:
+    path: /ready
+    port: 8600
+    httpHeaders:
+      - name: Authorization
+        value: "Bearer <rendered-health-token-from-secret>"
+  timeoutSeconds: 10
+```
+
+#### Azure Container Apps authenticated probe example
+
+```yaml
+probes:
+  - type: Liveness
+    httpGet:
+      path: /live
+      port: 8600
+      httpHeaders:
+        - name: Authorization
+          value: "Bearer <health-token-from-secret>"
+    timeoutSeconds: 5
+  - type: Readiness
+    httpGet:
+      path: /ready
+      port: 8600
+      httpHeaders:
+        - name: Authorization
+          value: "Bearer <health-token-from-secret>"
+    timeoutSeconds: 10
+```
+
+If your platform probe configuration cannot attach custom headers and your network boundary restricts access to the container port, explicitly set `TASKQ_HEALTH_REQUIRE_TOKEN=false`.
+
+### Prometheus metrics in workgroups
+
+The supervisor does **not** aggregate `/metrics` across children. Ambient `TASKQ_METRICS_PORT` from the supervisor environment is never forwarded to child workers (when at least one worker omits an explicit `[[workers]].metrics_port`, the supervisor emits one `workgroup-metrics-port-ignored` warning at startup and passes `--no-metrics-tcp` to those children). For children without an explicit `[[workers]].metrics_port`, the supervisor and `--no-metrics-tcp` also neutralize inherited OTel Prometheus pull variables (`OTEL_METRICS_EXPORTER=prometheus`, `OTEL_EXPORTER_PROMETHEUS_PORT`, and `OTEL_EXPORTER_PROMETHEUS_HOST`) — emitting one `workgroup-otel-prometheus-pull-ignored` startup warning naming the affected workers and stripped variable names — while preserving non-prometheus OTel exporters such as `otlp` or `console` in comma-separated lists. For children with an explicit `[[workers]].metrics_port`, inherited `OTEL_EXPORTER_PROMETHEUS_PORT` is stripped so it cannot override or collide with the configured per-worker port.
+
+To export worker metrics from a workgroup:
+
+- **Recommended (OTLP push):** configure standard OpenTelemetry OTLP push (`OTEL_EXPORTER_OTLP_ENDPOINT`) so every child pushes its own series without opening per-child scrape ports.
+- **Explicit per-worker scrape ports:** set a unique `metrics_port` (`1..65535`) on each `[[workers]]` entry. `metrics_port` is excluded from `[defaults]`, and both `taskq workgroup validate` and `taskq workgroup start` reject duplicate worker `metrics_port` values or any collision with the resolved supervisor `health_port`.
 
 ## How health checking works
 

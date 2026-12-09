@@ -568,3 +568,77 @@ def test_worker_cli_configures_exporters_before_worker_main(
     result = CliRunner().invoke(app, ["worker", "--actors", "tests.test_cli_worker:_REGISTRY"])
     assert result.exit_code == 1
     assert "no_such_exporter" in plain_cli_output(result.output)
+
+
+# ── Prometheus pull neutralization ────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("initial", "strip_exporter", "expected"),
+    [
+        pytest.param(
+            {
+                "OTEL_METRICS_EXPORTER": "prometheus",
+                "OTEL_EXPORTER_PROMETHEUS_PORT": "9464",
+                "OTEL_EXPORTER_PROMETHEUS_HOST": "127.0.0.1",
+            },
+            True,
+            {},
+            id="prometheus-only-without-otlp-endpoint",
+        ),
+        pytest.param(
+            {
+                "OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector:4317",
+                "OTEL_METRICS_EXPORTER": "prometheus",
+                "OTEL_EXPORTER_PROMETHEUS_PORT": "9464",
+            },
+            True,
+            {
+                "OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector:4317",
+                "OTEL_METRICS_EXPORTER": "none",
+            },
+            id="prometheus-only-with-otlp-endpoint-sets-none",
+        ),
+        pytest.param(
+            {
+                "OTEL_METRICS_EXPORTER": "otlp, prometheus",
+                "OTEL_EXPORTER_PROMETHEUS_PORT": "9464",
+                "OTEL_EXPORTER_PROMETHEUS_HOST": "127.0.0.1",
+            },
+            True,
+            {"OTEL_METRICS_EXPORTER": "otlp"},
+            id="otlp-and-prometheus-preserves-otlp",
+        ),
+        pytest.param(
+            {
+                "OTEL_METRICS_EXPORTER": "Prometheus, console",
+                "OTEL_EXPORTER_PROMETHEUS_PORT": "9464",
+            },
+            True,
+            {"OTEL_METRICS_EXPORTER": "console"},
+            id="mixed-case-prometheus-preserves-console",
+        ),
+        pytest.param(
+            {
+                "OTEL_METRICS_EXPORTER": "prometheus",
+                "OTEL_EXPORTER_PROMETHEUS_PORT": "9464",
+                "OTEL_EXPORTER_PROMETHEUS_HOST": "127.0.0.1",
+            },
+            False,
+            {
+                "OTEL_METRICS_EXPORTER": "prometheus",
+                "OTEL_EXPORTER_PROMETHEUS_HOST": "127.0.0.1",
+            },
+            id="port-only-strip-preserves-exporter-and-host",
+        ),
+    ],
+)
+def test_neutralize_prometheus_pull_env_preserves_other_exporters(
+    initial: dict[str, str],
+    strip_exporter: bool,
+    expected: dict[str, str],
+) -> None:
+    """neutralize_prometheus_pull_env strips Prometheus pull vars without disturbing sibling exporters."""
+    env = dict(initial)
+    exporter_mod.neutralize_prometheus_pull_env(env, strip_exporter=strip_exporter)
+    assert env == expected

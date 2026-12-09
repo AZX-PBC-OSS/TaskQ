@@ -14,8 +14,8 @@ from fastapi import APIRouter, Response
 
 from taskq import _json
 from taskq.worker.health import (
-    _check_live,  # pyright: ignore[reportPrivateUsage]  # Why: _check_live is a shared utility consumed by both transports (Unix socket + FastAPI); the underscore signals "internal to the health subsystem" not "private to health.py".
     build_ready_body,
+    check_live,
     compute_health,
 )
 
@@ -38,7 +38,7 @@ def create_health_router(deps: "WorkerDeps") -> APIRouter:
     @router.get("/live")
     async def live() -> Response:  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
         t0 = time.perf_counter()
-        ok, _msg = await _check_live()
+        ok, _msg = await check_live()
         status_code = 200 if ok else 503
         body_dict: dict[str, str] = {"status": "ok"} if ok else {"status": "unresponsive"}
         body_bytes = _json.dumps(body_dict)

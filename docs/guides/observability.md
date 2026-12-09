@@ -412,12 +412,21 @@ event); with an OTLP endpoint set as well,
 `metrics=otlp,prometheus source=env,prometheus`: both exporters share one
 provider. `OTEL_METRICS_EXPORTER=prometheus` with
 `OTEL_EXPORTER_PROMETHEUS_PORT`/`_HOST` is the SDK's own spelling of the
-same thing and works identically; `TASKQ_METRICS_PORT` is authoritative
-for the port when both are set, and the worker's own write of the port and
-host is scoped to the SDK call and rolled back, so neither value leaks to
-child processes. Unset, no listener is bound; when a provider is already
-installed by the embedding application, the worker wires nothing and the
-port stays unbound behind an `otel-exporter-scrape-not-served` WARNING.
+same thing and works identically on a standalone worker; `TASKQ_METRICS_PORT`
+is authoritative for the port when both are set, and the worker's own write of
+the port and host is scoped to the SDK call and rolled back, so neither value
+leaks to child processes. Passing `--no-metrics-tcp` to `taskq worker` (or
+spawning a workgroup child without an explicit `[[workers]].metrics_port`)
+disables both `TASKQ_METRICS_PORT` and inherited Prometheus pull variables
+(`OTEL_METRICS_EXPORTER=prometheus`, `OTEL_EXPORTER_PROMETHEUS_PORT`, and
+`OTEL_EXPORTER_PROMETHEUS_HOST`) so no scrape listener is bound, while
+preserving non-prometheus OTel exporters such as `otlp` or `console` in
+comma-separated lists; when a workgroup child sets `[[workers]].metrics_port`,
+inherited `OTEL_EXPORTER_PROMETHEUS_PORT` is stripped so it cannot override or
+collide with the worker's explicit port. Unset, no listener is bound; when a
+provider is already installed by the embedding application, the worker wires
+nothing and the port stays unbound behind an `otel-exporter-scrape-not-served`
+WARNING.
 
 > **The scrape endpoint is unauthenticated.** It exposes actor names,
 > queue names, and exception class names; never payloads or credentials,

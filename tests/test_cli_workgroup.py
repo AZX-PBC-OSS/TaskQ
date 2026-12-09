@@ -84,27 +84,36 @@ def test_workgroup_validate_config_not_found(tmp_path: Path) -> None:
 
 
 def test_workgroup_start_happy_path(monkeypatch: Any, tmp_path: Path) -> None:
-    """workgroup start loads config and awaits run_forever with the config path."""
+    """workgroup start loads config once and awaits run_forever with the loaded WorkgroupConfig."""
+    from taskq.worker.workgroup import WorkgroupConfig
+
     config_path = tmp_path / "workgroup.toml"
     config_path.write_text(_MINIMAL_VALID_TOML)
 
     captured: dict[str, Any] = {}
 
-    async def fake_run_forever(config: Path) -> None:
+    async def fake_run_forever(config: Path | WorkgroupConfig) -> None:
         captured["config"] = config
 
     monkeypatch.setattr("taskq.worker.workgroup.run_forever", fake_run_forever)
 
     result = runner.invoke(app, ["workgroup", "start", str(config_path)])
     assert result.exit_code == 0, f"stderr: {result.stderr}"
-    assert captured["config"] == config_path
+    assert isinstance(captured["config"], WorkgroupConfig)
+    assert captured["config"].actors == "myapp.actors:registry"
+    assert [w.name for w in captured["config"].workers] == ["api"]
 
 
 # ── workgroup validate ─────────────────────────────────────────────────────
 
 
-def test_workgroup_validate_happy_path(tmp_path: Path) -> None:
-    """workgroup validate reports 'config OK' and a summary line per worker."""
+def test_workgroup_validate_happy_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """workgroup validate reports 'config OK', supervisor health topology, and a summary line per worker."""
+    monkeypatch.delenv("TASKQ_HEALTH_PORT", raising=False)
+    monkeypatch.delenv("TASKQ_HEALTH_ENABLED", raising=False)
     config_path = tmp_path / "workgroup.toml"
     config_path.write_text(_MINIMAL_VALID_TOML)
 
@@ -114,6 +123,7 @@ def test_workgroup_validate_happy_path(tmp_path: Path) -> None:
     assert "config OK" in plain
     assert "1 worker(s)" in plain
     assert "actors='myapp.actors:registry'" in plain
+    assert "supervisor health: off (no port configured)" in plain
     assert "api:" in plain
     assert "health=off" in plain
 
@@ -322,6 +332,16 @@ def test_workgroup_validate_os_error(monkeypatch: Any, tmp_path: Path) -> None:
     assert "perm denied" in plain_cli_output(result.stderr)
 
 
+def test_workgroup_start_os_error(tmp_path: Path) -> None:
+    """workgroup start reports 'failed to read config' and exits 1 cleanly on OSError (e.g. directory path)."""
+    result = runner.invoke(app, ["workgroup", "start", str(tmp_path)])
+    assert result.exit_code == 1, f"stderr: {result.stderr}"
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    stderr = plain_cli_output(result.stderr)
+    assert "failed to read config" in stderr
+    assert "Traceback" not in stderr
+
+
 # ── python -m taskq entry point ───────────────────────────────────────────
 
 
@@ -343,3 +363,502 @@ def test_python_dash_m_taskq_entrypoint() -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert "workgroup" in plain_cli_output(proc.stdout)
+
+
+# ── Supervisor TCP health & per-worker metrics validation parity ──────────
+
+
+@pytest.mark.parametrize(
+    ("toml_body", "expected_fragment"),
+    [
+        pytest.param(
+            'actors = "myapp.actors:registry"\n'
+            "[supervisor]\n"
+            "health_port = true\n"
+            "[[workers]]\n"
+            'name = "api"\n'
+            'queues = ["default"]\n',
+            "supervisor.health_port",
+            id="supervisor-health-port-bool",
+        ),
+        pytest.param(
+            'actors = "myapp.actors:registry"\n'
+            "[supervisor]\n"
+            'health_port = "8600"\n'
+            "[[workers]]\n"
+            'name = "api"\n'
+            'queues = ["default"]\n',
+            "supervisor.health_port",
+            id="supervisor-health-port-str",
+        ),
+        pytest.param(
+            'actors = "myapp.actors:registry"\n'
+            "[supervisor]\n"
+            "health_port = -1\n"
+            "[[workers]]\n"
+            'name = "api"\n'
+            'queues = ["default"]\n',
+            "supervisor.health_port",
+            id="supervisor-health-port-negative",
+        ),
+        pytest.param(
+            'actors = "myapp.actors:registry"\n'
+            "[supervisor]\n"
+            "health_port = 65536\n"
+            "[[workers]]\n"
+            'name = "api"\n'
+            'queues = ["default"]\n',
+            "supervisor.health_port",
+            id="supervisor-health-port-above-max",
+        ),
+        pytest.param(
+            'actors = "myapp.actors:registry"\n'
+            "[[workers]]\n"
+            'name = "api"\n'
+            'queues = ["default"]\n'
+            "metrics_port = true\n",
+            "metrics_port",
+            id="worker-metrics-port-bool",
+        ),
+        pytest.param(
+            'actors = "myapp.actors:registry"\n'
+            "[[workers]]\n"
+            'name = "api"\n'
+            'queues = ["default"]\n'
+            'metrics_port = "9464"\n',
+            "metrics_port",
+            id="worker-metrics-port-str",
+        ),
+        pytest.param(
+            'actors = "myapp.actors:registry"\n'
+            "[[workers]]\n"
+            'name = "api"\n'
+            'queues = ["default"]\n'
+            "metrics_port = 0\n",
+            "metrics_port",
+            id="worker-metrics-port-zero",
+        ),
+        pytest.param(
+            'actors = "myapp.actors:registry"\n'
+            "[[workers]]\n"
+            'name = "api"\n'
+            'queues = ["default"]\n'
+            "metrics_port = -1\n",
+            "metrics_port",
+            id="worker-metrics-port-negative",
+        ),
+        pytest.param(
+            'actors = "myapp.actors:registry"\n'
+            "[[workers]]\n"
+            'name = "api"\n'
+            'queues = ["default"]\n'
+            "metrics_port = 65536\n",
+            "metrics_port",
+            id="worker-metrics-port-above-max",
+        ),
+        pytest.param(
+            'actors = "myapp.actors:registry"\n'
+            "[[workers]]\n"
+            'name = "alpha"\n'
+            'queues = ["default"]\n'
+            "metrics_port = 9464\n"
+            "[[workers]]\n"
+            'name = "beta"\n'
+            'queues = ["default"]\n'
+            "metrics_port = 9464\n",
+            "duplicate worker metrics_port 9464",
+            id="duplicate-worker-metrics-port",
+        ),
+        pytest.param(
+            'actors = "myapp.actors:registry"\n'
+            "[supervisor]\n"
+            "health_port = 8600\n"
+            "[[workers]]\n"
+            'name = "alpha"\n'
+            'queues = ["default"]\n'
+            "metrics_port = 8600\n",
+            "collides",
+            id="worker-metrics-port-collides-with-toml-health-port",
+        ),
+    ],
+)
+def test_workgroup_validate_and_start_reject_invalid_ports_identically(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    toml_body: str,
+    expected_fragment: str,
+) -> None:
+    """Invalid port types, bounds, duplicates, and collisions fail identically in validate and start."""
+    monkeypatch.setenv("TASKQ_HEALTH_TOKEN", "valid-ascii-token")
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(toml_body)
+
+    val_result = runner.invoke(app, ["workgroup", "validate", str(config_path)])
+    assert val_result.exit_code == 1, f"stdout: {val_result.output}"
+    assert expected_fragment in plain_cli_output(val_result.stderr)
+
+    start_result = runner.invoke(app, ["workgroup", "start", str(config_path)])
+    assert start_result.exit_code == 1, f"stdout: {start_result.output}"
+    assert expected_fragment in plain_cli_output(start_result.stderr)
+
+
+def test_workgroup_validate_accepts_ephemeral_supervisor_health_port_zero(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[supervisor].health_port = 0 is valid (ephemeral port) and does not bind during validate."""
+    monkeypatch.setenv("TASKQ_HEALTH_TOKEN", "valid-ascii-token")
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(
+        'actors = "myapp.actors:registry"\n'
+        "[supervisor]\n"
+        "health_port = 0\n"
+        'health_host = "127.0.0.1"\n'
+        "[[workers]]\n"
+        'name = "api"\n'
+        'queues = ["default"]\n'
+        "metrics_port = 19464\n"
+    )
+
+    bind_called = False
+
+    async def fail_if_bound(*args: Any, **kwargs: Any) -> Any:
+        nonlocal bind_called
+        bind_called = True
+        raise AssertionError("workgroup validate must never bind a TCP listener")
+
+    monkeypatch.setattr("asyncio.start_server", fail_if_bound)
+
+    result = runner.invoke(app, ["workgroup", "validate", str(config_path)])
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert bind_called is False
+    output = plain_cli_output(result.output)
+    assert "config OK" in output
+    assert "supervisor health: http://127.0.0.1:0 (ephemeral)" in output
+    assert "metrics_port=19464" in output
+
+
+def test_workgroup_validate_and_start_reject_env_supervisor_port_collision(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Worker metrics_port colliding with ambient TASKQ_HEALTH_PORT fails both validate and start."""
+    monkeypatch.setenv("TASKQ_HEALTH_PORT", "18600")
+    monkeypatch.setenv("TASKQ_HEALTH_TOKEN", "valid-ascii-token")
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(
+        'actors = "myapp.actors:registry"\n'
+        "[[workers]]\n"
+        'name = "api"\n'
+        'queues = ["default"]\n'
+        "metrics_port = 18600\n"
+    )
+
+    for cmd in ("validate", "start"):
+        result = runner.invoke(app, ["workgroup", cmd, str(config_path)])
+        assert result.exit_code == 1, f"{cmd} stdout: {result.output}"
+        assert "collides" in plain_cli_output(result.stderr)
+
+
+def test_workgroup_validate_and_start_enforce_non_dev_health_token_policy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing TASKQ_HEALTH_TOKEN outside dev fails both validate and start when health_port is set."""
+    monkeypatch.delenv("TASKQ_HEALTH_TOKEN", raising=False)
+    monkeypatch.delenv("TASKQ_ENVIRONMENT", raising=False)
+    monkeypatch.setenv("TASKQ_HEALTH_REQUIRE_TOKEN", "true")
+    monkeypatch.setenv("TASKQ_HEALTH_PORT", "0")
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(_MINIMAL_VALID_TOML)
+
+    for cmd in ("validate", "start"):
+        result = runner.invoke(app, ["workgroup", cmd, str(config_path)])
+        assert result.exit_code == 1, f"{cmd} stdout: {result.output}"
+        assert result.exception is None or isinstance(result.exception, SystemExit)
+        assert "TASKQ_HEALTH_TOKEN" in plain_cli_output(result.stderr)
+        if cmd == "start":
+            assert "workgroup failed to start" in plain_cli_output(result.stderr)
+
+
+def test_workgroup_start_bind_failure_exits_one_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A HealthTcpBindError at startup exits 1 with a clean diagnostic instead of a traceback."""
+    import socket
+
+    squatter = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    squatter.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    squatter.bind(("127.0.0.1", 0))
+    squatter.listen(1)
+    taken_port = int(squatter.getsockname()[1])
+
+    monkeypatch.setenv("TASKQ_HEALTH_TOKEN", "valid-ascii-token")
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(
+        'actors = "myapp.actors:registry"\n'
+        "[supervisor]\n"
+        f"health_port = {taken_port}\n"
+        'health_host = "127.0.0.1"\n'
+        "[[workers]]\n"
+        'name = "api"\n'
+        'queues = ["default"]\n'
+    )
+    try:
+        result = runner.invoke(app, ["workgroup", "start", str(config_path)])
+    finally:
+        squatter.close()
+
+    assert result.exit_code == 1
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    stderr = plain_cli_output(result.stderr)
+    assert "workgroup failed to start" in stderr
+    assert str(taken_port) in stderr
+
+
+def test_workgroup_start_propagates_unexpected_mid_run_runtime_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unexpected RuntimeErrors raised after startup propagate instead of being masked as startup failure."""
+    monkeypatch.delenv("TASKQ_HEALTH_PORT", raising=False)
+    monkeypatch.setenv("TASKQ_HEALTH_ENABLED", "false")
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(_MINIMAL_VALID_TOML)
+
+    async def crashing_supervise(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("unexpected mid-run supervisor fault")
+
+    monkeypatch.setattr("taskq.worker.workgroup._supervise", crashing_supervise)
+
+    result = runner.invoke(app, ["workgroup", "start", str(config_path)])
+    assert result.exit_code != 0
+    assert isinstance(result.exception, RuntimeError)
+    assert "unexpected mid-run supervisor fault" in str(result.exception)
+    assert "workgroup failed to start" not in plain_cli_output(result.stderr)
+
+
+def test_workgroup_start_does_not_mislabel_mid_run_os_error_as_config_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-config OSError escaping _supervise propagates instead of being mislabeled as config read."""
+    monkeypatch.delenv("TASKQ_HEALTH_PORT", raising=False)
+    monkeypatch.setenv("TASKQ_HEALTH_ENABLED", "false")
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(_MINIMAL_VALID_TOML)
+
+    async def failing_supervise(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("unexpected mid-run socket fault")
+
+    monkeypatch.setattr("taskq.worker.workgroup._supervise", failing_supervise)
+
+    result = runner.invoke(app, ["workgroup", "start", str(config_path)])
+    assert result.exit_code != 0
+    assert isinstance(result.exception, OSError)
+    assert "unexpected mid-run socket fault" in str(result.exception)
+    assert "failed to read config" not in plain_cli_output(result.stderr)
+
+
+def test_workgroup_start_propagates_unexpected_mid_run_value_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unexpected ValueError raised during post-startup supervision propagates instead of
+    being masked as a startup config error."""
+    monkeypatch.delenv("TASKQ_HEALTH_PORT", raising=False)
+    monkeypatch.setenv("TASKQ_HEALTH_ENABLED", "false")
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(_MINIMAL_VALID_TOML)
+
+    async def crashing_supervise(*_args: Any, **_kwargs: Any) -> None:
+        raise ValueError("unexpected mid-run supervisor value error")
+
+    monkeypatch.setattr("taskq.worker.workgroup._supervise", crashing_supervise)
+
+    result = runner.invoke(app, ["workgroup", "start", str(config_path)])
+    assert result.exit_code != 0
+    assert isinstance(result.exception, ValueError)
+    assert "unexpected mid-run supervisor value error" in str(result.exception)
+    assert "workgroup failed to start" not in plain_cli_output(result.stderr)
+
+
+def test_workgroup_validate_does_not_mislabel_settings_cascade_os_error_as_toml_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An OSError raised during resolve_workgroup_runtime is not mislabeled as a TOML read error."""
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(_MINIMAL_VALID_TOML)
+
+    def failing_resolve(_cfg: Any) -> Any:
+        raise OSError("dotenv permission denied")
+
+    monkeypatch.setattr("taskq.worker.workgroup.resolve_workgroup_runtime", failing_resolve)
+
+    result = runner.invoke(app, ["workgroup", "validate", str(config_path)])
+    assert result.exit_code != 0
+    assert isinstance(result.exception, OSError)
+    assert "dotenv permission denied" in str(result.exception)
+    assert "failed to read config" not in plain_cli_output(result.stderr)
+
+
+def test_workgroup_validate_skips_token_policy_when_health_disabled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TASKQ_HEALTH_ENABLED=false skips token-policy enforcement and reports the suppressed port."""
+    monkeypatch.delenv("TASKQ_HEALTH_TOKEN", raising=False)
+    monkeypatch.delenv("TASKQ_ENVIRONMENT", raising=False)
+    monkeypatch.setenv("TASKQ_HEALTH_REQUIRE_TOKEN", "true")
+    monkeypatch.setenv("TASKQ_HEALTH_ENABLED", "false")
+    monkeypatch.setenv("TASKQ_HEALTH_PORT", "18600")
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(_MINIMAL_VALID_TOML)
+
+    result = runner.invoke(app, ["workgroup", "validate", str(config_path)])
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    output = plain_cli_output(result.output)
+    assert "config OK" in output
+    assert (
+        "supervisor health: disabled (TASKQ_HEALTH_ENABLED=false; configured port 18600 ignored)"
+        in output
+    )
+
+
+def test_workgroup_validate_catches_dotenv_model_error_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Invalid env values (DotEnvModelError) exit 1 with a clear message and no traceback."""
+    monkeypatch.setenv("TASKQ_HEALTH_PORT", "not-a-number")
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(_MINIMAL_VALID_TOML)
+
+    result = runner.invoke(app, ["workgroup", "validate", str(config_path)])
+    assert result.exit_code == 1
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    stderr = plain_cli_output(result.stderr)
+    assert "invalid config" in stderr
+    assert "Traceback" not in stderr
+
+
+def test_defaults_table_excludes_metrics_port_and_warns(
+    tmp_path: Path,
+) -> None:
+    """Known worker-only keys under [defaults] emit a dedicated non-inheritable warning
+    (never 'check for typos'), while misspelled keys still emit the typo warning."""
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(
+        'actors = "myapp.actors:registry"\n'
+        "[defaults]\n"
+        "metrics_port = 9464\n"
+        "[[workers]]\n"
+        'name = "api"\n'
+        'queues = ["default"]\n'
+    )
+
+    result = runner.invoke(app, ["workgroup", "validate", str(config_path)])
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    stderr = plain_cli_output(result.stderr)
+    assert "non-inheritable" in stderr
+    assert "metrics_port" in stderr
+    assert "defaults" in stderr
+    assert "[[workers]]" in stderr
+    assert "check for typos" not in stderr
+    assert "metrics_port=9464" not in plain_cli_output(result.output)
+
+    typo_path = tmp_path / "workgroup-typo.toml"
+    typo_path.write_text(
+        'actors = "myapp.actors:registry"\n'
+        "[defaults]\n"
+        "metrcs_port = 9464\n"
+        "[[workers]]\n"
+        'name = "api"\n'
+        'queues = ["default"]\n'
+    )
+    typo_result = runner.invoke(app, ["workgroup", "validate", str(typo_path)])
+    assert typo_result.exit_code == 0, f"stderr: {typo_result.stderr}"
+    typo_stderr = plain_cli_output(typo_result.stderr)
+    assert "metrcs_port" in typo_stderr
+    assert "check for typos" in typo_stderr
+    assert "non-inheritable" not in typo_stderr
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        pytest.param("api/v2", id="forward-slash"),
+        pytest.param("api\\v2", id="backslash"),
+        pytest.param("..", id="dot-dot"),
+        pytest.param(".", id="single-dot"),
+        pytest.param("api\x00v2", id="nul-byte"),
+        pytest.param("api v2", id="whitespace"),
+    ],
+)
+def test_workgroup_validate_and_start_reject_unsafe_worker_names(
+    tmp_path: Path,
+    bad_name: str,
+) -> None:
+    """Unsafe worker names that could escape or break the child Unix socket path fail validate and start."""
+    import json
+
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(
+        'actors = "myapp.actors:registry"\n'
+        "[[workers]]\n"
+        f"name = {json.dumps(bad_name)}\n"
+        'queues = ["default"]\n'
+    )
+
+    for cmd in ("validate", "start"):
+        result = runner.invoke(app, ["workgroup", cmd, str(config_path)])
+        assert result.exit_code == 1, f"{cmd} stdout: {result.output}"
+        assert result.exception is None or isinstance(result.exception, SystemExit)
+        assert "safe single path segment" in plain_cli_output(result.stderr)
+
+
+def test_workgroup_validate_accepts_dotted_worker_name(tmp_path: Path) -> None:
+    """Dotted single-segment worker names such as 'api.v2' remain valid."""
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(
+        'actors = "myapp.actors:registry"\n[[workers]]\nname = "api.v2"\nqueues = ["default"]\n'
+    )
+
+    result = runner.invoke(app, ["workgroup", "validate", str(config_path)])
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert "api.v2:" in plain_cli_output(result.output)
+
+
+def test_workgroup_start_exits_nonzero_on_background_loop_exception_group(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A fatal background supervision loop crash inside run_forever exits non-zero (never 0)."""
+    from tests._workgroup_health_child import FakeChildProcess
+
+    monkeypatch.delenv("TASKQ_HEALTH_PORT", raising=False)
+    monkeypatch.setenv("TASKQ_HEALTH_ENABLED", "false")
+    config_path = tmp_path / "workgroup.toml"
+    config_path.write_text(_MINIMAL_VALID_TOML)
+
+    proc = FakeChildProcess(returncode=1)
+
+    async def fake_exec(*_args: Any, **_kwargs: Any) -> FakeChildProcess:
+        return proc
+
+    async def exploding_exit(*_args: Any, **_kwargs: Any) -> float | None:
+        raise ValueError("fatal liveness monitor bug")
+
+    monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
+    monkeypatch.setattr("taskq.worker.workgroup._handle_child_exit", exploding_exit)
+
+    result = runner.invoke(app, ["workgroup", "start", str(config_path)])
+    assert result.exit_code != 0
+    assert isinstance(result.exception, ExceptionGroup)
+    assert any(
+        isinstance(exc, ValueError) and "fatal liveness monitor bug" in str(exc)
+        for exc in result.exception.exceptions
+    )
+    assert "workgroup failed to start" not in plain_cli_output(result.stderr)

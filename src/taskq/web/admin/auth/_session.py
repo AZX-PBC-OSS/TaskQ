@@ -21,13 +21,14 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from hashlib import sha256
-from hmac import compare_digest
 from hmac import new as _hmac_new
 from typing import Any, NoReturn
 
 import structlog
 from fastapi import HTTPException, Request
 from fastapi.responses import RedirectResponse, Response
+
+from taskq._token_auth import ascii_tokens_match
 
 __all__ = [
     "SESSION_COOKIE_NAME",
@@ -81,23 +82,6 @@ def logout_csrf_token(session_secret: str, session_cookie: str) -> str:
     return _hmac_new(
         session_secret.encode(), _LOGOUT_CSRF_PURPOSE + session_cookie.encode(), sha256
     ).hexdigest()
-
-
-def ascii_tokens_match(presented: object, expected: str) -> bool:
-    """Constant-time compare a caller-supplied ASCII token against *expected*.
-
-    ``hmac.compare_digest`` raises ``TypeError`` on non-ASCII ``str`` inputs;
-    rejecting non-ASCII or empty values up front turns malformed caller input
-    into a clean mismatch instead of an unhandled server error.
-    """
-    return (
-        isinstance(presented, str)
-        and bool(presented)
-        and bool(expected)
-        and presented.isascii()
-        and expected.isascii()
-        and compare_digest(presented, expected)
-    )
 
 
 async def require_logout_csrf(request: Request, session_manager: "SessionManager") -> None:

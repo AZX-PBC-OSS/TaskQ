@@ -10,6 +10,7 @@ client; nothing here mocks the responder.
 import asyncio
 import contextlib
 import errno
+import json
 import os
 import pathlib
 import socket
@@ -21,104 +22,35 @@ from types import SimpleNamespace
 import pytest
 import structlog.testing
 
+from taskq.settings import WorkerSettings
+from taskq.testing.health import unique_health_sock_path
 from taskq.worker import (
     health as health_mod,  # pyright: ignore[reportPrivateImportUsage]  # Why: the namespace whose os binding must carry the stat fake (patch where it is looked up).
 )
-from taskq.worker._watchdog import LoopLiveness
 from taskq.worker.health import (
     HealthServer,
     HealthTcpBindError,
     HealthUnixBindCollisionError,
+    UnixHealthProbeResult,
+    probe_unix_health_socket,
+    read_http_request,
     register_readiness_check,
     unregister_readiness_check,
 )
-from taskq.worker.shutdown import ShutdownPhase
 from tests._ns_patch import module_ns_proxy
-
-# ── Stubs (mirroring tests/test_health.py) ─────────────────────────────
-
-
-class _FakeConn:
-    async def execute(self, query: str, *args: object) -> str:
-        return "SELECT 1"
-
-
-class _AcquireCtx:
-    def __init__(self, conn: _FakeConn | None = None, error: BaseException | None = None) -> None:
-        self._conn = conn
-        self._error = error
-
-    async def __aenter__(self) -> _FakeConn:
-        if self._error is not None:
-            raise self._error
-        assert self._conn is not None
-        return self._conn
-
-    async def __aexit__(self, *args: object) -> None:
-        pass
-
-
-class _StubPool:
-    def __init__(self, error: BaseException | None = None) -> None:
-        self._error = error
-
-    def acquire(self, timeout: float = 30.0) -> _AcquireCtx:
-        return _AcquireCtx(conn=_FakeConn() if self._error is None else None, error=self._error)
-
-
-_SOCK_ID_PREFIX = f"/tmp/tqhh-{os.getpid()}-"  # noqa: S108 # Why: AF_UNIX paths must stay under the 104-char sun_path limit; /tmp is the standard short location.
-_sock_id_seq = 0
+from tests._workgroup_health_child import (
+    StubPool as _StubPool,
+)
+from tests._workgroup_health_child import (
+    make_stub_worker_deps as _make_deps,
+)
+from tests._workgroup_health_child import (
+    make_stub_worker_settings as _make_settings,
+)
 
 
 def _next_sock_path() -> str:
-    global _sock_id_seq
-    _sock_id_seq += 1
-    return f"{_SOCK_ID_PREFIX}{_sock_id_seq}.sock"
-
-
-def _make_settings(
-    sock_path: str,
-    *,
-    health_port: int | None = None,
-    health_tasks_enabled: bool = False,
-) -> SimpleNamespace:
-    return SimpleNamespace(
-        health_pg_ping_timeout=0.2,
-        max_heartbeat_failures=3,
-        redis_url=None,
-        health_socket_path=sock_path,
-        health_tasks_enabled=health_tasks_enabled,
-        health_host="127.0.0.1",
-        health_port=health_port,
-        health_request_timeout=2.0,
-        health_max_header_bytes=16 * 1024,
-        health_readiness_check_timeout=5.0,
-        # Maintenance-health fields read by build_ready_body's
-        # maintenance_health view (only when the process-global OTel sweep
-        # caches are non-empty - i.e. when other sweep-recording tests ran
-        # earlier in this xdist worker process; without these the /ready
-        # handler raises AttributeError and answers 500). Mirrors the stub
-        # settings in tests/test_health.py and tests/test_web_health.py.
-        sweep_interval=30.0,
-        event_writer_batch_size=100,
-    )
-
-
-def _make_deps(settings: SimpleNamespace, *, pool: _StubPool | None = None) -> SimpleNamespace:
-    return SimpleNamespace(
-        shutdown_phase=ShutdownPhase.NONE,
-        dispatcher_pool=pool if pool is not None else _StubPool(),
-        # The per-slot transaction pool is conditional: None on every
-        # shape these tests exercise, so the readiness ping skips it.
-        slot_pool=None,
-        settings=settings,
-        is_leader=SimpleNamespace(is_set=lambda: False),
-        active_jobs=SimpleNamespace(count=lambda: 0),
-        heartbeat_failures=0,
-        redis_client=None,
-        liveness=LoopLiveness(),
-        shutdown_started_at=None,
-    )
+    return unique_health_sock_path("health_http")
 
 
 @contextlib.asynccontextmanager
@@ -667,7 +599,6 @@ async def test_unix_and_tcp_both_collide_refuses_startup_and_leaves_the_peer_alo
         pytest.param(b"GARBAGE\r\n\r\n", id="no-spaces"),
         pytest.param(b"\x00\x01\x02\xff\r\n\r\n", id="binary"),
         pytest.param(b"GET\r\n\r\n", id="truncated-request-line"),
-        pytest.param(b"GET /live\r\n\r\n", id="missing-version"),
     ],
 )
 async def test_malformed_request_does_not_kill_listener(raw: bytes) -> None:
@@ -677,6 +608,66 @@ async def test_malformed_request_does_not_kill_listener(raw: bytes) -> None:
         # The listener must still answer a well-formed probe afterwards.
         resp = await _tcp_get(_port(server), "/live")
     assert resp.startswith(b"HTTP/1.0 200 OK\r\n"), resp
+
+
+async def test_minimal_two_token_request_line_is_accepted() -> None:
+    """Minimal raw-socket probes omitting the HTTP version token are accepted."""
+    async with _running() as (server, _settings):
+        resp = await _tcp_request(_port(server), b"GET /live\r\n\r\n")
+    assert resp.startswith(b"HTTP/1.0 200 OK\r\n"), resp
+
+
+async def test_health_http_rejects_log_typed_low_cardinality_reasons() -> None:
+    """Bare-LF framing, oversized head, and read timeout emit WARNING with low-cardinality reason;
+    clean TCP close emits DEBUG only (never WARNING)."""
+    settings = _make_settings(_next_sock_path(), health_port=0)
+    settings.health_request_timeout = 0.1
+    settings.health_max_header_bytes = 128
+    server = HealthServer()
+    with structlog.testing.capture_logs() as logs:
+        await server.start(_make_deps(settings))
+        try:
+            port = _port(server)
+
+            # 1. Clean TCP open-and-close (TCP liveness check) -> client_closed at DEBUG only.
+            _, close_writer = await asyncio.open_connection("127.0.0.1", port)
+            close_writer.close()
+            await close_writer.wait_closed()
+
+            # 2. Bare-LF framing -> malformed_framing at WARNING.
+            with contextlib.suppress(OSError):
+                await _tcp_request(port, b"GET /live HTTP/1.1\nHost: localhost\r\n\r\n")
+
+            # 3. Oversized head -> oversized_head at WARNING.
+            with contextlib.suppress(OSError):
+                await _tcp_request(
+                    port, b"GET /live HTTP/1.1\r\nX-Big: " + b"a" * 256 + b"\r\n\r\n"
+                )
+
+            # 4. Stalled client -> read_timeout at WARNING.
+            t_reader, t_writer = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                t_writer.write(b"GET /live HTTP/1.1\r\n")
+                await t_writer.drain()
+                with contextlib.suppress(OSError):
+                    await asyncio.wait_for(t_reader.read(-1), timeout=2.0)
+            finally:
+                t_writer.close()
+                with contextlib.suppress(OSError):
+                    await t_writer.wait_closed()
+
+            # Follow-up valid probe ensures all prior connection handlers settled cleanly.
+            resp = await _tcp_get(port, "/live")
+            assert resp.startswith(b"HTTP/1.0 200 OK\r\n"), resp
+        finally:
+            await server.stop()
+
+    rejects = [e for e in logs if e.get("event") == "health-request-rejected"]
+    warning_reasons = {e["reason"] for e in rejects if e.get("log_level") == "warning"}
+    debug_reasons = {e["reason"] for e in rejects if e.get("log_level") == "debug"}
+    assert warning_reasons == {"malformed_framing", "oversized_head", "read_timeout"}
+    assert "client_closed" not in warning_reasons
+    assert "client_closed" in debug_reasons
 
 
 async def test_oversized_header_is_dropped_and_listener_survives() -> None:
@@ -731,6 +722,47 @@ async def test_drip_fed_headers_do_not_hold_the_connection_open() -> None:
 
         resp = await _tcp_get(_port(server), "/live")
     assert resp.startswith(b"HTTP/1.0 200 OK\r\n"), resp
+
+
+async def test_post_parse_value_error_returns_500_and_logs_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ValueError raised after valid HTTP parsing must return 500 and log health-request-error."""
+
+    async def exploding_compute_health(_deps: object) -> object:
+        raise ValueError("unexpected readiness serialization error")
+
+    monkeypatch.setattr(health_mod, "compute_health", exploding_compute_health)
+    with structlog.testing.capture_logs() as logs:
+        async with _running() as (server, _settings):
+            resp = await _tcp_get(_port(server), "/ready")
+
+    assert resp.startswith(b"HTTP/1.0 500 Internal Server Error\r\n"), resp
+    _, _, body = resp.partition(b"\r\n\r\n")
+    assert json.loads(body) == {"error": "internal"}
+    errors = [e for e in logs if e.get("event") == "health-request-error"]
+    assert len(errors) == 1
+    assert errors[0]["log_level"] == "error"
+    assert errors[0]["endpoint"] == "/ready"
+    assert errors[0]["error"] == "unexpected readiness serialization error"
+    assert errors[0]["error_type"] == "ValueError"
+    assert isinstance(errors[0]["exc_info"], ValueError)
+
+
+async def test_unknown_path_logs_bounded_other_endpoint_on_access_log() -> None:
+    """Unknown request paths are collapsed to 'other' on health-request access logs."""
+    attacker_path = "/attacker/high-cardinality/path-999"
+    with structlog.testing.capture_logs() as logs:
+        async with _running() as (server, _settings):
+            resp = await _tcp_get(_port(server), attacker_path)
+
+    assert resp.startswith(b"HTTP/1.0 404 Not Found\r\n"), resp
+    access_logs = [e for e in logs if e.get("event") == "health-request"]
+    assert len(access_logs) == 1
+    assert access_logs[0]["endpoint"] == "other"
+    assert access_logs[0]["status_code"] == 404
+    for event in logs:
+        assert attacker_path not in repr(event)
 
 
 # ── 6. Consumer-registered readiness checks ────────────────────────────
@@ -803,3 +835,241 @@ async def test_hanging_readiness_check_fails_closed() -> None:
         unregister_readiness_check("hang")
     assert resp.startswith(b"HTTP/1.0 503 Service Unavailable\r\n"), resp
     assert b"hang" in resp
+
+
+# ── 7. Standalone worker TCP listener remains unauthenticated with TASKQ_HEALTH_TOKEN ─
+
+
+async def test_standalone_worker_tcp_health_ignores_health_token() -> None:
+    """Standalone ``HealthServer`` serves ``/live`` and ``/ready`` unauthenticated even when
+    ``TASKQ_HEALTH_TOKEN`` and ``TASKQ_HEALTH_REQUIRE_TOKEN=true`` are configured on
+    real ``WorkerSettings`` outside dev."""
+    sock_path = _next_sock_path()
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://taskq:taskq@localhost:5432/taskq",
+            "TASKQ_ENVIRONMENT": "production",
+            "TASKQ_HEALTH_HOST": "127.0.0.1",
+            "TASKQ_HEALTH_PORT": "0",
+            "TASKQ_HEALTH_SOCKET_PATH": sock_path,
+            "TASKQ_HEALTH_TOKEN": "top-secret-supervisor-token",
+            "TASKQ_HEALTH_REQUIRE_TOKEN": "true",
+        }
+    )
+    server = HealthServer()
+    await server.start(_make_deps(settings))  # type: ignore[arg-type]
+    try:
+        port = _port(server)
+        live_resp = await _tcp_get(port, "/live")
+        ready_resp = await _tcp_get(port, "/ready")
+    finally:
+        await server.stop()
+
+    assert live_resp.startswith(b"HTTP/1.0 200 OK\r\n"), live_resp
+    assert ready_resp.startswith(b"HTTP/1.0 200 OK\r\n"), ready_resp
+    _, _, ready_body = ready_resp.partition(b"\r\n\r\n")
+    assert json.loads(ready_body)["ready"] is True
+
+
+# ── 8. Shared HTTP request-head parser & Unix-socket probe transport ────
+
+
+@contextlib.asynccontextmanager
+async def _raw_unix_responder(
+    response: bytes | None,
+    *,
+    delay_event: asyncio.Event | None = None,
+    hold_open: bool = False,
+) -> AsyncGenerator[str]:
+    sock_path = _next_sock_path()
+    stop_event = asyncio.Event()
+
+    async def _handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            with contextlib.suppress(TimeoutError, OSError):
+                await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=2.0)
+            if delay_event is not None:
+                wait_delay = asyncio.create_task(delay_event.wait())
+                wait_stop = asyncio.create_task(stop_event.wait())
+                try:
+                    await asyncio.wait(
+                        (wait_delay, wait_stop),
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for t in (wait_delay, wait_stop):
+                        if not t.done():
+                            t.cancel()
+                            with contextlib.suppress(asyncio.CancelledError):
+                                await t
+            if stop_event.is_set():
+                return
+            if response is not None:
+                writer.write(response)
+                await writer.drain()
+            if hold_open:
+                await stop_event.wait()
+        except (asyncio.CancelledError, OSError):
+            pass
+        finally:
+            writer.close()
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
+
+    server = await asyncio.start_unix_server(_handler, path=sock_path)
+    try:
+        yield sock_path
+    finally:
+        stop_event.set()
+        server.close()
+        await server.wait_closed()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(sock_path)
+
+
+async def test_read_http_request_parses_headers_and_enforces_strict_crlf_framing() -> None:
+    """Shared ``read_http_request`` collects duplicate Authorization headers (redacted from repr),
+    flags malformed headers, strips query strings, and rejects bare-LF framing."""
+    reader = asyncio.StreamReader()
+    reader.feed_data(
+        b"GET /ready?probe=1 HTTP/1.1\r\n"
+        b"Host: localhost\r\n"
+        b"authorization: Bearer one\r\n"
+        b"Authorization: Bearer two\r\n"
+        b"BadHeaderWithoutColon\r\n"
+        b"\r\n"
+    )
+    reader.feed_eof()
+    parsed = await read_http_request(reader, total_timeout=2.0, max_bytes=4096)
+    assert parsed is not None
+    assert parsed.method == "GET"
+    assert parsed.path == "/ready"
+    assert parsed.authorization_headers == (" Bearer one", " Bearer two")
+    assert parsed.has_malformed_header is True
+    assert "Bearer one" not in repr(parsed)
+    assert "Bearer two" not in repr(parsed)
+
+    for raw_bare_lf in (
+        b"GET /live HTTP/1.1\r\nHost: localhost\r\n\n",
+        b"GET /live HTTP/1.1\r\nHost: localhost\n\r\n",
+        b"GET /live HTTP/1.1\nHost: localhost\r\n\r\n",
+    ):
+        lf_reader = asyncio.StreamReader()
+        lf_reader.feed_data(raw_bare_lf)
+        lf_reader.feed_eof()
+        assert await read_http_request(lf_reader, total_timeout=2.0, max_bytes=4096) is None
+
+
+async def test_unix_probe_reads_real_health_server_ready_and_unready() -> None:
+    """probe_unix_health_socket classifies real HealthServer 200 and 503 responses and preserves reasons."""
+    ready_sock = _next_sock_path()
+    unready_sock = _next_sock_path()
+    ready_server = HealthServer()
+    unready_server = HealthServer()
+    await ready_server.start(_make_deps(_make_settings(ready_sock)))  # type: ignore[arg-type]
+    await unready_server.start(
+        _make_deps(_make_settings(unready_sock), pg_error=OSError("db down"))  # type: ignore[arg-type]
+    )
+    try:
+        res_ok = await probe_unix_health_socket(ready_sock)
+        res_fail = await probe_unix_health_socket(unready_sock)
+    finally:
+        await ready_server.stop()
+        await unready_server.stop()
+
+    assert res_ok == UnixHealthProbeResult(outcome="ready", status_code=200)
+    assert res_fail.outcome == "not_ready"
+    assert res_fail.status_code == 503
+    assert "pg_connection_error" in res_fail.reasons
+
+
+async def test_unix_probe_caps_extracted_reasons_count_and_length() -> None:
+    """Extracted child failure reasons are bounded in both count and per-reason length."""
+    body = json.dumps(
+        {"ready": False, "reasons": [f"r{i}-" + "x" * 300 for i in range(20)]}
+    ).encode()
+    resp = (
+        b"HTTP/1.0 503 Service Unavailable\r\n"
+        b"Content-Type: application/json\r\n"
+        + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+        + body
+    )
+    async with _raw_unix_responder(resp) as sock:
+        result = await probe_unix_health_socket(sock, request_timeout=2.0)
+    assert result.outcome == "not_ready"
+    assert result.status_code == 503
+    assert len(result.reasons) == 8
+    assert all(len(reason) <= 200 for reason in result.reasons)
+
+
+async def test_unix_probe_missing_socket_returns_unreachable_without_creating_file() -> None:
+    missing = _next_sock_path()
+    result = await probe_unix_health_socket(missing)
+    assert result == UnixHealthProbeResult(outcome="socket_unreachable", status_code=None)
+    assert not pathlib.Path(missing).exists()  # noqa: ASYNC240
+
+
+async def test_unix_probe_timeout_and_never_unlinks_socket() -> None:
+    never = asyncio.Event()
+    async with _raw_unix_responder(
+        b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}", delay_event=never
+    ) as sock:
+        result = await probe_unix_health_socket(sock, request_timeout=0.05)
+        assert result == UnixHealthProbeResult(outcome="probe_timeout", status_code=None)
+        assert pathlib.Path(sock).exists()  # noqa: ASYNC240
+
+
+async def test_unix_probe_cancellation_propagates_and_preserves_socket() -> None:
+    gate = asyncio.Event()
+    async with _raw_unix_responder(
+        b"HTTP/1.0 200 OK\r\nContent-Length: 2\r\n\r\n{}", delay_event=gate
+    ) as sock:
+        task = asyncio.create_task(probe_unix_health_socket(sock, request_timeout=5.0))
+        await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert pathlib.Path(sock).exists()  # noqa: ASYNC240
+
+
+@pytest.mark.parametrize(
+    "raw_response",
+    [
+        pytest.param(b"HTTP/1.0 200", id="truncated-status-line"),
+        pytest.param(
+            b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n", id="missing-header-end"
+        ),
+        pytest.param(
+            b'HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nContent-Length: 50\r\n\r\n{"ready":',
+            id="truncated-body-shorter-than-content-length",
+        ),
+        pytest.param(
+            b'HTTP/1.0 200 OK\r\nMalformedHeader\r\n\r\n{"ready":true}',
+            id="header-without-colon",
+        ),
+        pytest.param(
+            b"HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            id="chunked-transfer-encoding",
+        ),
+        pytest.param(
+            b'HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n{"ready":tru',
+            id="truncated-json-without-content-length",
+        ),
+        pytest.param(b"NOT_HTTP_AT_ALL\r\n\r\n", id="non-http-garbage"),
+    ],
+)
+async def test_unix_probe_rejects_malformed_or_truncated_200_as_invalid_response(
+    raw_response: bytes,
+) -> None:
+    """Truncated or malformed 200 responses must never be classified as ready."""
+    async with _raw_unix_responder(raw_response) as sock:
+        result = await probe_unix_health_socket(sock, request_timeout=2.0)
+    assert result.outcome == "invalid_response"
+
+
+async def test_unix_probe_rejects_oversized_response() -> None:
+    big_body = b"x" * 2048
+    resp = f"HTTP/1.0 200 OK\r\nContent-Length: {len(big_body)}\r\n\r\n".encode("ascii") + big_body
+    async with _raw_unix_responder(resp) as sock:
+        result = await probe_unix_health_socket(sock, max_response_bytes=512)
+    assert result.outcome == "invalid_response"

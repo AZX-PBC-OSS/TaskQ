@@ -388,14 +388,14 @@ async def test_run_forever_health_kill() -> None:
 
 @pytest.mark.asyncio
 async def test_run_forever_except_star_cleanup() -> None:
-    """The except* handler should clean up child state on background task failure.
+    """The except* handler cleans up child state and propagates background task failure.
 
     A liveness-monitor failure (patched _handle_child_exit raising) tears
     down the supervisor's TaskGroup; run_forever must log
-    workgroup-background-task-failed, reset child state, and still
-    complete its graceful shutdown instead of propagating. The failure
-    is injected through _handle_child_exit because a plain child exit
-    is handled by liveness_monitor and never reaches except*.
+    workgroup-background-task-failed, reset child state, shut down children,
+    skip workgroup-shutdown-complete, and re-raise the failure so the CLI
+    exits non-zero. The failure is injected through _handle_child_exit because
+    a plain child exit is handled by liveness_monitor and never reaches except*.
     """
     import structlog
 
@@ -450,24 +450,24 @@ async def test_run_forever_except_star_cleanup() -> None:
                 await asyncio.wait_for(exit_processed.wait(), timeout=5.0)
             except TimeoutError:
                 pytest.fail("the liveness monitor did not process the child exit within 5.0s")
-            try:
+            with pytest.raises(ExceptionGroup) as exc_info:
                 await asyncio.wait_for(task, timeout=5.0)
-            except TimeoutError:
-                pytest.fail(
-                    "run_forever did not complete its except* cleanup and graceful "
-                    "shutdown within 5.0s"
-                )
 
+        assert any(
+            isinstance(e, RuntimeError) and "simulated liveness-monitor failure" in str(e)
+            for e in exc_info.value.exceptions
+        )
         failures = [e for e in captured if e["event"] == "workgroup-background-task-failed"]
         assert failures, "the background task failure was not logged by the except* handler"
         assert failures[0]["error"] == "simulated liveness-monitor failure"
+        assert not any(e["event"] == "workgroup-shutdown-complete" for e in captured)
 
 
 @pytest.mark.asyncio
 async def test_run_forever_background_failure_logs_error_type_and_exc_info() -> None:
     """A background failure with an empty message (such as ``TimeoutError()``)
-    must still identify the exception type and attach ``exc_info`` before
-    tearing down the workgroup."""
+    must still identify the exception type, attach ``exc_info``, tear down the
+    workgroup, and propagate the failure."""
     import structlog
 
     config = WorkgroupConfig(
@@ -510,14 +510,17 @@ async def test_run_forever_background_failure_logs_error_type_and_exc_info() -> 
             await asyncio.wait_for(spawned.wait(), timeout=5.0)
             fake_proc._returncode = 1
             await asyncio.wait_for(exit_processed.wait(), timeout=5.0)
-            await asyncio.wait_for(task, timeout=5.0)
+            with pytest.raises(ExceptionGroup) as exc_info:
+                await asyncio.wait_for(task, timeout=5.0)
 
+    assert exc_info.value.exceptions == (raised,)
     failures = [e for e in captured if e["event"] == "workgroup-background-task-failed"]
     assert failures, "the background task failure was not logged by the except* handler"
     record = failures[0]
     assert record["error"] == ""
     assert record.get("error_type") == "TimeoutError"
     assert record.get("exc_info") is raised
+    assert not any(e["event"] == "workgroup-shutdown-complete" for e in captured)
 
 
 # ── Config parsing: from_toml / load_workgroup_config ───────────────
@@ -3243,7 +3246,15 @@ async def test_supervise_emits_shutdown_grace_warning_despite_ambient_worker_cap
     monkeypatch.setattr(loop, "remove_signal_handler", lambda _sig: True)
 
     with structlog.testing.capture_logs() as logs:
-        task = asyncio.create_task(_supervise(cfg, wg_instance=new_uuid(), health_pool=None))
+        task = asyncio.create_task(
+            _supervise(
+                cfg,
+                wg_instance=new_uuid(),
+                health_pool=None,
+                children={},
+                shutting_down=asyncio.Event(),
+            )
+        )
         await asyncio.wait_for(sigterm_installed.wait(), timeout=5.0)
         installed_handlers[int(signal.SIGTERM)]()
         await asyncio.wait_for(task, timeout=5.0)

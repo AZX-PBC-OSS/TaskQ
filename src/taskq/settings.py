@@ -766,19 +766,27 @@ class TaskQSettings(DotEnvConfig):
     health_token: SecretStr | None = Field(
         default="",
         description="TASKQ_HEALTH_TOKEN. Bearer token for machine-to-machine "
-        "access to the health/metrics endpoints that `taskq ui serve` "
-        "exposes: when set, those routes require a matching 'Authorization: "
-        "Bearer <token>' header. The worker's own health listeners never "
-        "check it - the unix socket is guarded by filesystem permissions, "
-        "and the TASKQ_HEALTH_PORT TCP listener (/live, /ready) answers "
-        "without a credential, so keep that port pod-network-only. Leave "
-        "empty for unauthenticated access - but see health_require_token, "
-        "which fails closed on an empty token outside dev.",
+        "access to the health/metrics endpoints that `taskq ui serve` exposes "
+        "and the workgroup supervisor's aggregate TCP health listener "
+        "(`[supervisor].health_port` / `TASKQ_HEALTH_PORT`): when set, those "
+        "surfaces require a matching 'Authorization: Bearer <token>' header. "
+        "Must be a non-empty printable ASCII token with no spaces, tabs, or "
+        "ASCII control characters (0x00-0x1F, 0x7F), so secrets with trailing "
+        "newlines fail fast at startup/validation instead of booting into "
+        "permanent 401 responses. Standalone and child worker health listeners "
+        "never check it - the worker unix socket is guarded by filesystem "
+        "permissions, and a standalone `taskq worker` TCP listener "
+        "(`TASKQ_HEALTH_PORT`) and Prometheus scrape listener "
+        "(`TASKQ_METRICS_PORT` / `[[workers]].metrics_port`) answer without a "
+        "credential, so keep those ports pod-network-only. Leave empty for "
+        "unauthenticated access - but see health_require_token, which fails "
+        "closed on an empty token outside dev.",
     )
     health_require_token: bool = Field(
         default=True,
         description="TASKQ_HEALTH_REQUIRE_TOKEN. When True (the default), "
-        "taskq ui serve raises RuntimeError if health_token is empty in a "
+        "both `taskq ui serve` and the workgroup supervisor's aggregate TCP "
+        "health listener raise RuntimeError if health_token is empty in a "
         "non-dev environment, failing closed. Set to False to suppress the "
         "error and allow unauthenticated health/metrics endpoints in non-dev "
         "(e.g. when relying on network policy / cluster-internal-only access "

@@ -9,7 +9,7 @@ from fastapi.routing import APIRoute
 
 
 class HeadForGetRoute(APIRoute):
-    """APIRoute that answers HEAD for GET routes (F6).
+    """APIRoute that answers HEAD for GET routes.
 
     Starlette's own ``Route`` adds HEAD to every GET route; FastAPI's
     ``APIRoute`` does not, so every monitor's ``HEAD`` check against a

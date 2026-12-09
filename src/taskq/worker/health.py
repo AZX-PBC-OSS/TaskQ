@@ -27,9 +27,9 @@ import errno
 import os
 import socket
 import time
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
-from typing import Literal, TypedDict
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field
+from typing import Final, Literal, TypedDict, cast
 
 import structlog
 
@@ -38,6 +38,7 @@ from taskq.obs import (
     _otel,  # pyright: ignore[reportPrivateUsage]  # Why: the sweep-health caches are module-level singletons owned by the obs layer; maintenance_health reads them directly (see its docstring for why that is the right seam).
     get_logger,
 )
+from taskq.obs._redact_exc import mask_credentials
 from taskq.settings import WorkerSettings
 from taskq.worker._watchdog import dump_task_stacks
 from taskq.worker.deps import POOL_INFRA_EXCEPTIONS, WorkerDeps
@@ -80,7 +81,7 @@ def default_worker_health_socket_path(pid: int | None = None) -> str:
     return f"/tmp/taskq_health_{os.getpid() if pid is None else pid}.sock"  # noqa: S108  # Why: per-worker socket files live in /tmp, the same prefix the workgroup supervisor's child paths use (workgroup._health_socket_path); production deployments point TASKQ_HEALTH_SOCKET_PATH at tmpfs instead.
 
 
-async def _write_response(
+async def write_http_response(
     writer: asyncio.StreamWriter,
     status: int,
     reason: bytes,
@@ -88,12 +89,20 @@ async def _write_response(
     body: bytes = b"",
     content_type: bytes = b"application/json",
     include_body: bool = True,
+    extra_headers: Sequence[tuple[bytes, bytes]] = (),
 ) -> None:
     """Write one minimal, close-delimited HTTP/1.0 response.
 
-    Deliberately hand-rolled rather than served by FastAPI/uvicorn: the ``web`` extra is optional
-    and a worker must never need it to answer a probe. A probe client needs only the status line,
-    ``Content-Length`` and a clean close.
+    Deliberately hand-rolled rather than served by FastAPI/uvicorn or ``h11``:
+
+    1. Keeps core ``taskq-py`` dependencies minimal (no new base HTTP dependency
+       outside the optional ``[fastapi]``/``[oidc]`` extras for a single-request,
+       body-free, ``Connection: close`` probe surface).
+    2. Preserves compatibility with minimal raw-socket probes and exact
+       auth-boundary semantics shared with :func:`read_http_request`.
+    3. The owned wire surface stays intentionally small with bounded total bytes,
+       bounded total deadline, strict CRLF framing, and zero request-body,
+       chunked-transfer, or keep-alive state.
 
     ``include_body=False`` serves HEAD: the headers a GET would produce, including the
     ``Content-Length`` of the body that was *not* sent, per RFC 9110 §9.3.2.
@@ -101,6 +110,8 @@ async def _write_response(
     writer.write(b"HTTP/1.0 %d " % status + reason + b"\r\n")
     if body:
         writer.write(b"Content-Type: " + content_type + b"\r\n")
+    for header_name, header_value in extra_headers:
+        writer.write(header_name + b": " + header_value + b"\r\n")
     writer.write(b"Content-Length: %d\r\n" % len(body))
     # Why explicit: nothing here ever serves a second request on a connection, and a probe
     # client that waits for a keep-alive it will not get burns its own timeoutSeconds.
@@ -173,12 +184,16 @@ class HealthReport:
     shutdown_elapsed_seconds: float | None
 
 
-async def _check_live() -> tuple[bool, str]:
+CHECK_LIVE_TIMEOUT_SECS: Final[float] = 1.0
+"""Maximum time :func:`check_live` waits for its event-loop callback to fire."""
+
+
+async def check_live() -> tuple[bool, str]:
     """Probe event-loop responsiveness via a scheduled callback.
 
-    Schedules ``loop.call_later(0.01, ...)`` and waits up to 1.0 s for
-    the callback to fire.  Returns ``(True, "ok")`` if the loop is
-    responsive.
+    Schedules ``loop.call_later(0.01, ...)`` and waits up to
+    :data:`CHECK_LIVE_TIMEOUT_SECS` (1.0 s) for the callback to fire.
+    Returns ``(True, "ok")`` if the loop is responsive.
     """
     loop = asyncio.get_running_loop()
     responded = asyncio.Event()
@@ -188,10 +203,10 @@ async def _check_live() -> tuple[bool, str]:
 
     loop.call_later(0.01, _on_fired)
     try:
-        await asyncio.wait_for(responded.wait(), timeout=1.0)
+        await asyncio.wait_for(responded.wait(), timeout=CHECK_LIVE_TIMEOUT_SECS)
         return True, "ok"
     except TimeoutError:
-        return False, "event loop unresponsive (timeout after 1.0s)"
+        return False, f"event loop unresponsive (timeout after {CHECK_LIVE_TIMEOUT_SECS}s)"
 
 
 async def _ping_slot_pool_once(deps: WorkerDeps) -> tuple[bool, str | None]:
@@ -304,7 +319,7 @@ async def compute_health(deps: WorkerDeps) -> HealthReport:
     if phase != ShutdownPhase.NONE:
         reasons.append(f"shutdown_phase={phase.name}")
 
-    live, live_msg = await _check_live()
+    live, live_msg = await check_live()
     if not live:
         ready = False
         reasons.append(f"event_loop_unresponsive: {live_msg}")
@@ -424,44 +439,349 @@ def _bind_unix_socket(path: str) -> socket.socket:
     return sock
 
 
-async def _read_request_head(
+_HTTP_TOKEN_BYTES: Final[frozenset[int]] = frozenset(
+    b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+)
+
+_DEFAULT_UNIX_PROBE_MAX_RESPONSE_BYTES: Final[int] = 64 * 1024
+"""Upper bound on a child Unix health response (status line + headers + body)."""
+
+_MAX_UNIX_PROBE_REASONS: Final[int] = 8
+"""Maximum number of readiness failure reasons extracted from a child JSON body."""
+
+_MAX_UNIX_PROBE_REASON_LEN: Final[int] = 200
+"""Maximum character length per extracted readiness failure reason."""
+
+
+def _is_valid_http_header_name(raw_name: bytes) -> bool:
+    """Return True when *raw_name* is a non-empty RFC 9110 token."""
+    return bool(raw_name) and all(byte in _HTTP_TOKEN_BYTES for byte in raw_name)
+
+
+type HttpRejectReason = Literal[
+    "client_closed",
+    "malformed_framing",
+    "oversized_head",
+    "read_timeout",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class ParsedHttpRequest:
+    """Minimal bounded HTTP request head parsed for health listeners."""
+
+    method: str
+    path: str
+    authorization_headers: tuple[str, ...] = field(repr=False)
+    has_malformed_header: bool = False
+
+
+async def read_http_request_outcome(
     reader: asyncio.StreamReader,
     *,
     total_timeout: float,
     max_bytes: int,
-) -> bytes | None:
-    """Read the request line and drain the headers, bounded in *time* and in *bytes*.
+) -> tuple[ParsedHttpRequest | None, HttpRejectReason | None]:
+    """Read and parse the request line and headers, returning ``(request, reject_reason)``.
 
-    Returns the request line, or ``None`` for a malformed, oversized or too-slow request (the
-    caller then closes without answering, there is nothing honest to say).
+    Shared by both :class:`HealthServer` and :class:`WorkgroupHealthServer`.
+    Why both bounds (and not a per-line timeout alone): a peer sending one valid
+    header line just under a per-line timeout never trips it while holding a
+    connection and server task open indefinitely; ``max_bytes`` covers the mirror
+    case of many tiny lines sent quickly inside the deadline.
 
-    Why both bounds, and why not a per-line timeout alone: a peer that sends one *valid* header
-    line just under a per-line timeout never trips it, while holding the connection, and its
-    server task, open indefinitely. The TCP listener is reachable from the pod network in a way
-    the Unix socket is not, so an unauthenticated peer must not be able to exhaust accept
-    capacity or file descriptors that way. ``max_bytes`` covers the mirror case: many tiny lines
-    sent fast enough to stay inside the deadline. Both are settings
-    (``health_request_timeout``, ``health_max_header_bytes``), not fixed constants, because the
-    right values track the orchestrator's own probe ``timeoutSeconds``.
+    Why this parser is intentionally owned instead of adopting ``h11``:
+
+    1. Keeps core ``taskq-py`` dependencies minimal (no new base HTTP dependency
+       outside ``[fastapi]``/``[oidc]`` for a single-request, body-free,
+       ``Connection: close`` probe surface).
+    2. Preserves compatibility with minimal raw-socket probes (``GET /live\\r\\n\\r\\n``,
+       HTTP/1.0 and HTTP/1.1 without ``Host``) and exact auth-boundary semantics
+       (flagging malformed headers for ``401`` on authenticated listeners and
+       passing non-ASCII ``Authorization`` values through to
+       :func:`~taskq._token_auth.verify_bearer_authorization`), whereas ``h11``
+       rejects missing version or ``Host`` as generic ``RemoteProtocolError``.
+    3. The owned surface is ~50 lines with bounded total bytes, bounded total
+       deadline, strict CRLF framing, and zero request-body, chunked-transfer,
+       or keep-alive state.
+
+    Enforces strict CRLF (``\\r\\n``) framing on both listeners: the request line
+    and every header line must end with ``\\r\\n``, and only ``\\r\\n`` or EOF
+    terminates the header section (bare-LF lines and terminators are rejected).
+    Collects all ``Authorization`` header values case-insensitively without
+    coalescing duplicates (so authenticated listeners can reject duplicate or
+    malformed authorization headers) and flags any malformed header line
+    (missing colon, obs-fold continuation, or invalid header name such as
+    trailing whitespace before the colon). Returns ``(None, reject_reason)`` with
+    a low-cardinality reason (``client_closed``, ``malformed_framing``,
+    ``oversized_head``, or ``read_timeout``) when no valid request is parsed.
     """
+    auth_values: list[str] = []
+    has_malformed_header = False
     try:
         async with asyncio.timeout(total_timeout):
             request_line = await reader.readline()
             if not request_line:
-                return None
+                return None, "client_closed"
             seen = len(request_line)
+            if seen > max_bytes:
+                return None, "oversized_head"
+            if not request_line.endswith(b"\r\n"):
+                return None, "malformed_framing"
+            parts = request_line[:-2].decode("ascii", errors="replace").split()
+            if len(parts) < 2:
+                return None, "malformed_framing"
+            method = parts[0]
+            # Probe configs may append a query string; route on the path alone.
+            path = parts[1].split("?", 1)[0]
+
             while True:
-                if seen > max_bytes:
-                    return None
                 line = await reader.readline()
                 seen += len(line)
+                if seen > max_bytes:
+                    return None, "oversized_head"
                 if line in (b"\r\n", b""):
                     break
-    except (TimeoutError, ValueError, ConnectionError, OSError):
-        # ValueError: StreamReader.readline() raises it when a single line exceeds the stream
-        # limit, an oversized header by another name.
-        return None
-    return request_line
+                if not line.endswith(b"\r\n"):
+                    return None, "malformed_framing"
+                raw_header = line[:-2]
+                if raw_header.startswith((b" ", b"\t")):
+                    has_malformed_header = True
+                    continue
+                raw_name, sep, raw_value = raw_header.partition(b":")
+                if not sep or not _is_valid_http_header_name(raw_name):
+                    has_malformed_header = True
+                    continue
+                if raw_name.decode("ascii").lower() == "authorization":
+                    # Decode with latin-1 so non-ASCII bytes survive into
+                    # verify_bearer_authorization where isascii() rejects them
+                    # cleanly with 401 without logging or raising.
+                    auth_values.append(raw_value.decode("latin-1"))
+    except TimeoutError:
+        return None, "read_timeout"
+    except ValueError:
+        # StreamReader.readline() raises ValueError when a single line exceeds
+        # the stream limit — an oversized header by another name.
+        return None, "oversized_head"
+    except (ConnectionError, OSError):
+        return None, "client_closed"
+    return (
+        ParsedHttpRequest(
+            method=method,
+            path=path,
+            authorization_headers=tuple(auth_values),
+            has_malformed_header=has_malformed_header,
+        ),
+        None,
+    )
+
+
+async def read_http_request(
+    reader: asyncio.StreamReader,
+    *,
+    total_timeout: float,
+    max_bytes: int,
+) -> ParsedHttpRequest | None:
+    """Read and parse the request line and headers, bounded in *time* and *bytes*.
+
+    Convenience wrapper around :func:`read_http_request_outcome` that returns the
+    parsed :class:`ParsedHttpRequest` or ``None`` on timeout, disconnect,
+    oversized head, non-CRLF framing, or unparseable request line. See
+    :func:`read_http_request_outcome` for the full framing contract and why
+    ``h11`` was evaluated and declined for this minimal probe surface.
+    """
+    parsed, _reason = await read_http_request_outcome(
+        reader,
+        total_timeout=total_timeout,
+        max_bytes=max_bytes,
+    )
+    return parsed
+
+
+type UnixProbeOutcome = Literal[
+    "ready",
+    "not_ready",
+    "socket_unreachable",
+    "probe_timeout",
+    "invalid_response",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class UnixHealthProbeResult:
+    """Typed outcome of a single Unix-socket HTTP health probe."""
+
+    outcome: UnixProbeOutcome
+    status_code: int | None = None
+    reasons: tuple[str, ...] = ()
+
+
+async def probe_unix_health_socket(
+    socket_path: str,
+    *,
+    path: str = "/ready",
+    request_timeout: float = 2.0,
+    max_response_bytes: int = _DEFAULT_UNIX_PROBE_MAX_RESPONSE_BYTES,
+) -> UnixHealthProbeResult:
+    """Probe a worker's Unix health socket over HTTP/1.0 with strict framing checks.
+
+    Connects read-only (never unlinks *socket_path*), bounds connect + send +
+    receive under a single *request_timeout* and *max_response_bytes* cap, validates
+    the HTTP status line, header syntax, and full body framing, and closes the
+    transport safely even on cancellation. A truncated or malformed ``200``
+    response is always classified as ``invalid_response``, never ``ready``.
+
+    Owned directly instead of adopting ``h11`` for the same architectural reasons
+    as :func:`read_http_request_outcome` and :func:`write_http_response`: keeps
+    core ``taskq-py`` free of an extra base HTTP dependency outside
+    ``[fastapi]``/``[oidc]`` for a single close-delimited ``GET`` probe over
+    AF_UNIX with strict CRLF framing, bounded total bytes + deadline, and zero
+    chunked-transfer or keep-alive state.
+    """
+    writer: asyncio.StreamWriter | None = None
+    try:
+        async with asyncio.timeout(request_timeout):
+            try:
+                reader, writer = await asyncio.open_unix_connection(
+                    socket_path,
+                    limit=max(1024, max_response_bytes),
+                )
+            except (FileNotFoundError, ConnectionRefusedError, OSError):
+                return UnixHealthProbeResult(outcome="socket_unreachable")
+
+            request_bytes = b"GET " + path.encode("ascii") + b" HTTP/1.0\r\nHost: localhost\r\n\r\n"
+            try:
+                writer.write(request_bytes)
+                await writer.drain()
+            except (ConnectionError, OSError):
+                return UnixHealthProbeResult(outcome="socket_unreachable")
+
+            try:
+                status_line = await reader.readline()
+            except (ValueError, ConnectionError, OSError):
+                return UnixHealthProbeResult(outcome="invalid_response")
+            if not status_line or not status_line.endswith(b"\r\n"):
+                return UnixHealthProbeResult(outcome="invalid_response")
+            seen = len(status_line)
+            if seen > max_response_bytes:
+                return UnixHealthProbeResult(outcome="invalid_response")
+
+            version, sp1, status_rest = status_line[:-2].partition(b" ")
+            if version not in (b"HTTP/1.0", b"HTTP/1.1") or sp1 != b" ":
+                return UnixHealthProbeResult(outcome="invalid_response")
+            code_bytes, _sp2, _reason = status_rest.partition(b" ")
+            if len(code_bytes) != 3 or not code_bytes.isdigit():
+                return UnixHealthProbeResult(outcome="invalid_response")
+            status_code = int(code_bytes)
+            if not (100 <= status_code <= 599):
+                return UnixHealthProbeResult(outcome="invalid_response")
+
+            content_length: int | None = None
+            content_type: str | None = None
+            saw_header_end = False
+            while True:
+                try:
+                    line = await reader.readline()
+                except (ValueError, ConnectionError, OSError):
+                    return UnixHealthProbeResult(outcome="invalid_response")
+                if not line:
+                    return UnixHealthProbeResult(outcome="invalid_response")
+                seen += len(line)
+                if seen > max_response_bytes:
+                    return UnixHealthProbeResult(outcome="invalid_response")
+                if line == b"\r\n":
+                    saw_header_end = True
+                    break
+                if not line.endswith(b"\r\n"):
+                    return UnixHealthProbeResult(outcome="invalid_response")
+                raw_header = line[:-2]
+                if raw_header.startswith((b" ", b"\t")):
+                    return UnixHealthProbeResult(outcome="invalid_response")
+                raw_name, sep, raw_val = raw_header.partition(b":")
+                if not sep or not _is_valid_http_header_name(raw_name):
+                    return UnixHealthProbeResult(outcome="invalid_response")
+                name = raw_name.decode("ascii").lower()
+                if name == "transfer-encoding":
+                    return UnixHealthProbeResult(outcome="invalid_response")
+                if name == "content-length":
+                    if not raw_val.isascii():
+                        return UnixHealthProbeResult(outcome="invalid_response")
+                    cl_str = raw_val.decode("ascii").strip(" \t")
+                    if not cl_str or not cl_str.isdigit():
+                        return UnixHealthProbeResult(outcome="invalid_response")
+                    cl_val = int(cl_str)
+                    if content_length is not None and content_length != cl_val:
+                        return UnixHealthProbeResult(outcome="invalid_response")
+                    content_length = cl_val
+                elif name == "content-type" and raw_val.isascii():
+                    content_type = raw_val.decode("ascii").strip(" \t").lower()
+
+            if not saw_header_end:
+                return UnixHealthProbeResult(outcome="invalid_response")
+
+            remaining_budget = max_response_bytes - seen
+            if content_length is not None:
+                if content_length > remaining_budget:
+                    return UnixHealthProbeResult(outcome="invalid_response")
+                try:
+                    body = await reader.readexactly(content_length)
+                except (asyncio.IncompleteReadError, ConnectionError, OSError):
+                    return UnixHealthProbeResult(outcome="invalid_response")
+            else:
+                chunks: list[bytes] = []
+                body_len = 0
+                try:
+                    while True:
+                        chunk = await reader.read(min(4096, remaining_budget + 1 - body_len))
+                        if not chunk:
+                            break
+                        body_len += len(chunk)
+                        if body_len > remaining_budget:
+                            return UnixHealthProbeResult(outcome="invalid_response")
+                        chunks.append(chunk)
+                except (ConnectionError, OSError):
+                    return UnixHealthProbeResult(outcome="invalid_response")
+                body = b"".join(chunks)
+
+            reasons: tuple[str, ...] = ()
+            if content_type is not None and content_type.split(";", 1)[0].strip() == (
+                "application/json"
+            ):
+                if not body:
+                    return UnixHealthProbeResult(outcome="invalid_response")
+                try:
+                    parsed: object = _json.loads(body)
+                except Exception:
+                    return UnixHealthProbeResult(outcome="invalid_response")
+                if not isinstance(parsed, dict):
+                    return UnixHealthProbeResult(outcome="invalid_response")
+                parsed_dict = cast("dict[object, object]", parsed)
+                raw_reasons: object = parsed_dict.get("reasons")
+                if isinstance(raw_reasons, list):
+                    raw_items = cast("list[object]", raw_reasons)
+                    extracted: list[str] = []
+                    for item in raw_items[:_MAX_UNIX_PROBE_REASONS]:
+                        if isinstance(item, str) and item:
+                            extracted.append(item[:_MAX_UNIX_PROBE_REASON_LEN])
+                    reasons = tuple(extracted)
+
+            if status_code == 200:
+                return UnixHealthProbeResult(outcome="ready", status_code=200)
+            return UnixHealthProbeResult(
+                outcome="not_ready",
+                status_code=status_code,
+                reasons=reasons,
+            )
+    except TimeoutError:
+        return UnixHealthProbeResult(outcome="probe_timeout")
+    finally:
+        if writer is not None:
+            writer.close()
+            # Transport close is synchronous on Unix sockets; wait_closed()
+            # drains the close callback. Do not suppress CancelledError so
+            # task cancellation propagates cleanly after closing the socket.
+            with contextlib.suppress(OSError, TimeoutError):
+                await asyncio.wait_for(writer.wait_closed(), timeout=0.25)
 
 
 class HealthTcpBindError(RuntimeError):
@@ -485,7 +805,8 @@ class HealthTcpBindError(RuntimeError):
             f"health TCP listener could not bind {host}:{port} ({cause}); "
             "the deployment's probes target this port, so refusing to start "
             "is the honest outcome, free the port or change "
-            "TASKQ_HEALTH_PORT / TASKQ_HEALTH_HOST"
+            "TASKQ_HEALTH_PORT / TASKQ_HEALTH_HOST (or [supervisor].health_port / "
+            "[supervisor].health_host for a workgroup)"
         )
 
 
@@ -536,6 +857,90 @@ class HealthUnixBindCollisionError(OSError):
             "the TCP probe listener is serving, so booting continues with "
             f"the Unix surface alone missing: {detail}",
         )
+
+
+_WORKER_HEALTH_ENDPOINTS: Final[frozenset[str]] = frozenset(
+    {"/live", "/ready", "/tasks", "/metrics"}
+)
+
+
+async def serve_http_health_connection(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    *,
+    request_timeout: float,
+    max_header_bytes: int,
+    known_endpoints: frozenset[str],
+    dispatch: Callable[[ParsedHttpRequest, asyncio.StreamWriter, bool], Awaitable[int]],
+    event_logger: structlog.stdlib.BoundLogger,
+    access_event: str,
+    error_event: str,
+    reject_event: str,
+) -> None:
+    """Shared HTTP/1.0 health-listener connection framing, error handling, and teardown.
+
+    Used by both :class:`HealthServer` and
+    :class:`taskq.worker._workgroup_health.WorkgroupHealthServer` so request
+    parsing (strict CRLF framing), bounded low-cardinality access/reject/error
+    logs, redacted exception + traceback reporting, best-effort ``500`` replies,
+    and deterministic writer teardown stay identical across both listeners.
+    """
+    t0 = time.perf_counter()
+    endpoint_label = "other"
+    status_code = 0
+    body_wanted = True
+    try:
+        parsed, reject_reason = await read_http_request_outcome(
+            reader,
+            total_timeout=request_timeout,
+            max_bytes=max_header_bytes,
+        )
+        if parsed is None:
+            if reject_reason == "client_closed":
+                event_logger.debug(reject_event, reason=reject_reason)
+            elif reject_reason is not None:
+                event_logger.warning(reject_event, reason=reject_reason)
+            return
+
+        endpoint_label = parsed.path if parsed.path in known_endpoints else "other"
+        body_wanted = parsed.method != "HEAD"
+        status_code = await dispatch(parsed, writer, body_wanted)
+    except (TimeoutError, ConnectionError):
+        pass
+    except Exception as exc:  # Why: catch-all guard logs unexpected handler errors with scrubbed message and traceback, then attempts a best-effort HTTP 500; writer may already be closed.
+        event_logger.error(
+            error_event,
+            endpoint=endpoint_label,
+            error=mask_credentials(str(exc)),
+            error_type=type(exc).__name__,
+            exc_info=exc,
+        )
+        with contextlib.suppress(
+            Exception
+        ):  # Why: 500 body write is best-effort; suppress write errors when client disconnected.
+            body = _json.dumps({"error": "internal"})
+            await write_http_response(
+                writer,
+                500,
+                b"Internal Server Error",
+                body=body,
+                include_body=body_wanted,
+            )
+            status_code = 500
+    finally:
+        with contextlib.suppress(OSError):
+            await writer.drain()
+        writer.close()
+        with contextlib.suppress(OSError):
+            await writer.wait_closed()
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    event_logger.debug(
+        access_event,
+        endpoint=endpoint_label,
+        status_code=status_code,
+        response_time_ms=elapsed_ms,
+    )
 
 
 class HealthServer:
@@ -717,78 +1122,52 @@ class HealthServer:
         *,
         transport: Literal["unix", "tcp"],
     ) -> None:
-        t0 = time.perf_counter()
-        endpoint = ""
-        status_code = 0
         deps = self._deps
         assert deps is not None
-        try:
-            request_line = await _read_request_head(
-                reader,
-                total_timeout=deps.settings.health_request_timeout,
-                max_bytes=deps.settings.health_max_header_bytes,
-            )
-            if request_line is None:
-                return
 
-            parts = request_line.decode("ascii", errors="replace").split()
-            if len(parts) < 2:
-                return
-            method, target = parts[0], parts[1]
-            # Probe configs may append a query string; route on the path alone.
-            path = target.split("?", 1)[0]
-            endpoint = path
-            body_wanted = method != "HEAD"
-
-            if method not in ("GET", "HEAD"):
-                await _write_response(writer, 404, b"Not Found")
-                status_code = 404
-            elif path == "/live":
-                status_code = await self._handle_live(writer, include_body=body_wanted)
-            elif path == "/ready":
-                status_code = await self._handle_ready(writer, include_body=body_wanted)
-            elif path == "/tasks":
-                status_code = await self._handle_tasks(
-                    writer, transport=transport, include_body=body_wanted
+        async def _dispatch(
+            parsed: ParsedHttpRequest,
+            conn_writer: asyncio.StreamWriter,
+            include_body: bool,
+        ) -> int:
+            if parsed.method not in ("GET", "HEAD"):
+                await write_http_response(conn_writer, 404, b"Not Found", include_body=include_body)
+                return 404
+            if parsed.path == "/live":
+                return await self._handle_live(conn_writer, include_body=include_body)
+            if parsed.path == "/ready":
+                return await self._handle_ready(conn_writer, include_body=include_body)
+            if parsed.path == "/tasks":
+                return await self._handle_tasks(
+                    conn_writer, transport=transport, include_body=include_body
                 )
-            elif path == "/metrics":
-                status_code = await self._handle_metrics(writer, include_body=body_wanted)
-            else:
-                await _write_response(writer, 404, b"Not Found")
-                status_code = 404
-        except (TimeoutError, ValueError, ConnectionError):
-            pass
-        except Exception:  # Why: catch-all guard writes best-effort HTTP 500; writer drain/write may already have failed.
-            with contextlib.suppress(
-                Exception
-            ):  # Why: 500 body write is best-effort; suppress write errors when client disconnected.
-                body = _json.dumps({"error": "internal"})
-                await _write_response(writer, 500, b"Internal Server Error", body=body)
-                status_code = 500
-        finally:
-            with contextlib.suppress(OSError):
-                await writer.drain()
-            writer.close()
-            with contextlib.suppress(OSError):
-                await writer.wait_closed()
+            if parsed.path == "/metrics":
+                return await self._handle_metrics(conn_writer, include_body=include_body)
+            await write_http_response(conn_writer, 404, b"Not Found", include_body=include_body)
+            return 404
 
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        logger.debug(
-            "health-request",
-            endpoint=endpoint,
-            status_code=status_code,
-            response_time_ms=elapsed_ms,
+        await serve_http_health_connection(
+            reader,
+            writer,
+            request_timeout=deps.settings.health_request_timeout,
+            max_header_bytes=deps.settings.health_max_header_bytes,
+            known_endpoints=_WORKER_HEALTH_ENDPOINTS,
+            dispatch=_dispatch,
+            event_logger=logger,
+            access_event="health-request",
+            error_event="health-request-error",
+            reject_event="health-request-rejected",
         )
 
     async def _handle_live(self, writer: asyncio.StreamWriter, *, include_body: bool = True) -> int:
-        ok, _msg = await _check_live()
+        ok, _msg = await check_live()
         if ok:
             body = _json.dumps({"status": "ok"})
-            await _write_response(writer, 200, b"OK", body=body, include_body=include_body)
+            await write_http_response(writer, 200, b"OK", body=body, include_body=include_body)
             return 200
         else:
             body = _json.dumps({"status": "unresponsive"})
-            await _write_response(
+            await write_http_response(
                 writer, 503, b"Service Unavailable", body=body, include_body=include_body
             )
             return 503
@@ -802,7 +1181,7 @@ class HealthServer:
         body = build_ready_body(report, deps)
         status_code = 200 if report.ready else 503
         reason = b"OK" if status_code == 200 else b"Service Unavailable"
-        await _write_response(writer, status_code, reason, body=body, include_body=include_body)
+        await write_http_response(writer, status_code, reason, body=body, include_body=include_body)
         return status_code
 
     async def _handle_tasks(
@@ -822,11 +1201,11 @@ class HealthServer:
             # Disabled by default (TASKQ_HEALTH_TASKS_ENABLED): the dump
             # endpoint is privileged, so a disabled state is
             # indistinguishable from a missing route.
-            await _write_response(writer, 404, b"Not Found")
+            await write_http_response(writer, 404, b"Not Found", include_body=include_body)
             return 404
         records = dump_task_stacks("http-tasks", detector="http")
         body = _json.dumps({"tasks": [rec.as_dict() for rec in records]})
-        await _write_response(
+        await write_http_response(
             writer,
             200,
             b"OK",
@@ -857,7 +1236,7 @@ class HealthServer:
             f"taskq_shutdown_phase {phase}\n"
         )
         body_bytes = body.encode()
-        await _write_response(
+        await write_http_response(
             writer,
             200,
             b"OK",

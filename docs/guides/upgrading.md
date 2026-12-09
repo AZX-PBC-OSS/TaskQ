@@ -77,6 +77,27 @@ This is a deliberate tradeoff, not a missing feature:
    started against a schema still missing a `pre`-phase migration refuses to
    boot rather than running against a schema behind its code.
 
+## Workgroup TCP health and metrics port ownership
+
+If you run `taskq workgroup start` with `TASKQ_HEALTH_PORT` or `TASKQ_METRICS_PORT` set in the container environment or `.env` (including single-worker workgroups), note the following behavioural changes:
+
+1. **`TASKQ_HEALTH_PORT` is now owned exclusively by the workgroup supervisor and enforces bearer-token auth outside dev.**
+   - Previously, `TASKQ_HEALTH_PORT` was inherited by every child worker, causing multi-worker workgroups to fail with `HealthTcpBindError` crash loops while single-worker workgroups served an unauthenticated worker listener directly.
+   - Now, children always run with `--no-health-tcp` (using only their per-generation Unix health sockets) and the supervisor serves aggregate `GET`/`HEAD` `/live` and `/ready` on `[supervisor].health_port` / `TASKQ_HEALTH_PORT`.
+   - Outside `dev`/`development`, the supervisor fails closed at startup unless `TASKQ_HEALTH_TOKEN` is configured (send `Authorization: Bearer <token>` from your ACA/Kubernetes probes) or you explicitly opt out with `TASKQ_HEALTH_REQUIRE_TOKEN=false`.
+   - Both `taskq ui serve` (via `token_auth`) and the workgroup supervisor now validate `TASKQ_HEALTH_TOKEN` at startup/validation as a non-empty printable ASCII bearer token with no spaces, tabs, or ASCII control characters (`0x00`–`0x1F`, `0x7F`). Secrets containing trailing newlines or whitespace (for example from file-backed secrets) now fail fast instead of booting into permanent `401` responses.
+2. **Ambient `TASKQ_METRICS_PORT` and OTel Prometheus pull variables are no longer forwarded to workgroup children.**
+   - When ambient `TASKQ_METRICS_PORT` is set and at least one worker omits `[[workers]].metrics_port`, the supervisor emits one `workgroup-metrics-port-ignored` startup warning and passes `--no-metrics-tcp` to those children.
+   - Inherited `OTEL_METRICS_EXPORTER=prometheus` and `OTEL_EXPORTER_PROMETHEUS_PORT`/`_HOST` are likewise neutralized for children without an explicit `[[workers]].metrics_port` (logging one `workgroup-otel-prometheus-pull-ignored` startup warning naming the affected workers and stripped variable names, while preserving other exporters such as `otlp` or `console`), and `OTEL_EXPORTER_PROMETHEUS_PORT` is stripped for all children so it cannot collide with an explicit per-worker port.
+   - To scrape Prometheus metrics from workgroup children, assign distinct `metrics_port` values (`1..65535`) on each `[[workers]]` entry in the TOML file (validated by `taskq workgroup validate` against duplicates and supervisor `health_port` collisions), or migrate to OTLP push (`OTEL_EXPORTER_OTLP_ENDPOINT`).
+3. **Workgroup `[[workers]].name` is restricted to safe single-segment ASCII names.**
+   - Each worker `name` must match `[A-Za-z0-9._-]+`, cannot be `.` or `..`, and must remain within the 43-byte `AF_UNIX` socket path budget so each child's Unix health socket stays a safe single filename inside `/tmp`.
+   - Configs containing spaces, path separators, or non-ASCII characters now fail `taskq workgroup validate` and `taskq workgroup start` — rename them to single-segment ASCII identifiers (for example, `name = "api v2"` → `name = "api-v2"` or `name = "api.v2"`).
+4. **Fatal workgroup supervision-loop crashes now propagate and exit non-zero.**
+   - Previously, an unexpected exception in a background supervision loop (`liveness_monitor` or `health_loop`) was logged and exited `0` after cleanup. Now the supervisor drains children, closes the health-check PG pool and owned TCP health listener in LIFO order, omits `workgroup-shutdown-complete`, and propagates the `ExceptionGroup` so orchestrators observe a non-zero exit with a traceback and restart the container.
+5. **Worker and workgroup health HTTP listeners now require strict CRLF framing.**
+   - Both the standalone worker health listener (`HealthServer`) and the workgroup supervisor listener (`WorkgroupHealthServer`) enforce strict `\r\n` line endings and `\r\n\r\n` header termination (rejecting bare-LF header terminators). Standard HTTP clients and platform probes are unaffected; custom raw-socket probe scripts sending bare `\n` must send `\r\n`.
+
 ## PostgreSQL 18.6 is the floor
 
 TaskQ refuses to run against a PostgreSQL older than **18.6**. That is the

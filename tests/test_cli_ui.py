@@ -1454,6 +1454,46 @@ def test_ui_serve_raises_runtime_error_no_health_token_non_dev(
         )
 
 
+@pytest.mark.parametrize(
+    "bad_token",
+    [
+        pytest.param("my-secret-value\n", id="trailing-newline"),
+        pytest.param("my-secret value", id="embedded-space"),
+        pytest.param("my-secret-caf\u00e9", id="non-ascii"),
+    ],
+)
+def test_ui_serve_rejects_unpresentable_health_token_with_clean_exit_one(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    bad_token: str,
+) -> None:
+    """Unpresentable TASKQ_HEALTH_TOKEN values exit 1 cleanly naming TASKQ_HEALTH_TOKEN without echoing the secret."""
+    import typer
+    from dotenvmodel.types import SecretStr
+
+    from taskq.cli import _ui_serve
+
+    _capture_app(monkeypatch)
+    settings = _dev_settings(monkeypatch)
+    settings.health_token = SecretStr(bad_token)
+
+    with pytest.raises(typer.Exit) as exc_info:
+        _ui_serve(
+            pg_dsn="postgresql://u:p@h:5432/db",
+            schema="taskq",
+            redis_url=None,
+            host="127.0.0.1",
+            port=9999,
+            run_migrate=False,
+            settings=settings,
+        )
+
+    assert exc_info.value.exit_code == 1
+    captured = capsys.readouterr()
+    assert "TASKQ_HEALTH_TOKEN" in captured.err
+    assert "my-secret" not in captured.err
+
+
 def test_ui_serve_succeeds_no_health_token_when_require_token_disabled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -24,7 +24,7 @@ startup line so an operator can verify the pipeline from the log alone.
 
 import importlib
 import os
-from collections.abc import Callable
+from collections.abc import Callable, MutableMapping
 from dataclasses import dataclass
 from typing import Literal, Protocol
 
@@ -41,6 +41,7 @@ __all__ = [
     "ExporterWiring",
     "OtelExporterConfigurationError",
     "configure_exporters",
+    "neutralize_prometheus_pull_env",
 ]
 
 _log: structlog.stdlib.BoundLogger = structlog.get_logger("taskq.obs._exporter")
@@ -161,6 +162,59 @@ def _env_names(var: str) -> tuple[str, ...]:
     return tuple(name.strip() for name in raw.split(",") if name.strip())
 
 
+def neutralize_prometheus_pull_env(
+    env: MutableMapping[str, str],
+    *,
+    strip_exporter: bool = True,
+) -> dict[str, str | None]:
+    """Neutralize OTel Prometheus pull-reader env vars while preserving other exporters.
+
+    When *strip_exporter* is ``True``, removes ``prometheus`` from
+    ``OTEL_METRICS_EXPORTER`` (preserving non-prometheus exporters such as
+    ``otlp`` or ``console`` in comma-separated lists) and strips
+    ``OTEL_EXPORTER_PROMETHEUS_PORT`` and ``OTEL_EXPORTER_PROMETHEUS_HOST``.
+    When ``OTEL_METRICS_EXPORTER`` listed only ``prometheus`` and an OTLP
+    endpoint is configured, it is rewritten to ``none`` rather than deleted so
+    the OTLP spec default does not unexpectedly activate metrics push.
+
+    When *strip_exporter* is ``False``, strips only
+    ``OTEL_EXPORTER_PROMETHEUS_PORT`` so an inherited port cannot override or
+    collide with an explicit per-worker ``metrics_port``.
+
+    Returns a snapshot of the previous values for every modified key so callers
+    can restore them in a scoped ``finally`` block when needed.
+    """
+    saved: dict[str, str | None] = {}
+    if _PROMETHEUS_PORT_ENV in env:
+        saved[_PROMETHEUS_PORT_ENV] = env.pop(_PROMETHEUS_PORT_ENV)
+    if not strip_exporter:
+        return saved
+    if _PROMETHEUS_HOST_ENV in env:
+        saved[_PROMETHEUS_HOST_ENV] = env.pop(_PROMETHEUS_HOST_ENV)
+    raw_metrics = env.get(OTEL_METRICS_EXPORTER)
+    if raw_metrics is not None:
+        names = [name.strip() for name in raw_metrics.split(",") if name.strip()]
+        if any(name.lower() == _PROMETHEUS_EXPORTER for name in names):
+            saved[OTEL_METRICS_EXPORTER] = raw_metrics
+            kept = [name for name in names if name.lower() != _PROMETHEUS_EXPORTER]
+            if kept:
+                env[OTEL_METRICS_EXPORTER] = ",".join(kept)
+            elif env.get(_OTLP_ENDPOINT_ENV, "").strip():
+                env[OTEL_METRICS_EXPORTER] = "none"
+            else:
+                env.pop(OTEL_METRICS_EXPORTER, None)
+    return saved
+
+
+def _restore_env(env: MutableMapping[str, str], saved: dict[str, str | None]) -> None:
+    """Restore *env* keys captured in *saved* to their pre-call state."""
+    for key, prior in saved.items():
+        if prior is None:
+            env.pop(key, None)
+        else:
+            env[key] = prior
+
+
 def _installed(module: str) -> bool:
     """Whether *module* imports, the real import, so a package whose
     parent is missing (``opentelemetry.sdk`` without the extra) answers
@@ -172,7 +226,11 @@ def _installed(module: str) -> bool:
     return True
 
 
-def _plan(settings: _ExporterSettings, *, prometheus_available: bool) -> _ExporterPlan:
+def _plan(
+    settings: _ExporterSettings,
+    *,
+    prometheus_available: bool,
+) -> _ExporterPlan:
     """Decide what to install from the environment and the settings.
 
     The defaults are the spec's: ``otlp`` for traces and metrics when an
@@ -197,7 +255,7 @@ def _plan(settings: _ExporterSettings, *, prometheus_available: bool) -> _Export
     if settings.metrics_port is not None and prometheus_available:
         sources.append(_PROMETHEUS_EXPORTER)
         prometheus_port = settings.metrics_port
-        if _PROMETHEUS_EXPORTER not in metric_names:
+        if not any(name.lower() == _PROMETHEUS_EXPORTER for name in metric_names):
             metric_names = (*metric_names, _PROMETHEUS_EXPORTER)
 
     return _ExporterPlan(
@@ -312,11 +370,7 @@ def configure_exporters(settings: _ExporterSettings) -> ExporterWiring:
         operator's own ``OTEL_EXPORTER_PROMETHEUS_*`` choice there."""
 
         def _restore() -> None:
-            for key, prior in saved.items():
-                if prior is None:
-                    del os.environ[key]
-                else:
-                    os.environ[key] = prior
+            _restore_env(os.environ, saved)
 
         return _restore
 
