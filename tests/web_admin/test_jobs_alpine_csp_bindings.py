@@ -31,21 +31,21 @@ import re
 import shutil
 import subprocess
 from collections.abc import Callable
-from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-pytestmark = [pytest.mark.fastapi]
-
 pytest.importorskip("fastapi")
+
+from . import ServedPage  # Why: importorskip guard must precede.
+
+pytestmark = [pytest.mark.fastapi]
 
 ADMIN_JS = Path(__file__).resolve().parents[2] / "src" / "taskq" / "web" / "static" / "admin.js"
 
 _DOT_PATH = re.compile(r"^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$")
 _FOR_EXPRESSION = re.compile(r"^([A-Za-z_$][\w$]*) in ([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)$")
-_ALPINE_ATTRIBUTE = re.compile(r"^(?:x-[a-z:-]+|:[a-z-]+|@[a-z.-]+)$")
 # Directives whose value is legitimately empty (they act on presence).
 _VALUE_LESS_DIRECTIVES = ("x-cloak", "x-ignore", "x-transition")
 
@@ -62,39 +62,12 @@ def _requires_node() -> str:
     return node
 
 
-class _AlpineAttributes(HTMLParser):
-    """Collects every Alpine directive an admin page carries (name, value)."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.attributes: list[tuple[str, str | None]] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        for name, value in attrs:
-            if _ALPINE_ATTRIBUTE.match(name):
-                self.attributes.append((name, value))
-
-    handle_startendtag = handle_starttag
-
-
-def _alpine_attributes(html: str) -> list[tuple[str, str | None]]:
-    parser = _AlpineAttributes()
-    parser.feed(html)
-    return parser.attributes
-
-
-def _island(html: str, island_id: str) -> str:
-    match = re.search(
-        rf'<script id="{island_id}" type="application/json">(.*?)</script>', html, re.S
-    )
-    assert match is not None, f"the page must render the #{island_id} JSON island"
-    return match.group(1)
-
-
-def _jobs_page(make_app: Callable[..., Any]) -> str:
+def _jobs_page(make_app: Callable[..., Any]) -> ServedPage:
     response = make_app().get("/jobs")
     assert response.status_code == 200, response.text[:400]
-    return response.text
+    page = ServedPage()
+    page.feed(response.text)
+    return page
 
 
 def test_every_jobs_directive_is_a_csp_dot_path(make_app: Callable[..., Any]) -> None:
@@ -103,7 +76,7 @@ def test_every_jobs_directive_is_a_csp_dot_path(make_app: Callable[..., Any]) ->
     component-only checks still pass. The pinned contract is the documented
     CSP form - a dot path, or an ``x-for="item in collection"`` whose
     collection is one."""
-    attributes = _alpine_attributes(_jobs_page(make_app))
+    attributes = _jobs_page(make_app).directives
 
     # Non-vacuity: the extractor must actually see the page's directives.
     names = {name for name, _ in attributes}
@@ -200,11 +173,11 @@ def test_every_jobs_directive_resolves_on_the_component(make_app: Callable[..., 
     resolve, leaving no tab highlight or an inert toggle even though every
     server-side render check passes."""
     node = _requires_node()
-    html = _jobs_page(make_app)
+    page = _jobs_page(make_app)
 
     component_names: list[str] = []
     expressions: list[str] = []
-    for name, value in _alpine_attributes(html):
+    for name, value in page.directives:
         if value is None or value == "":
             continue
         if name == "x-data":
@@ -228,8 +201,8 @@ def test_every_jobs_directive_resolves_on_the_component(make_app: Callable[..., 
                 {
                     "componentNames": component_names,
                     "expressions": expressions,
-                    "jobConfigIsland": _island(html, "taskq-job-config"),
-                    "statusClasses": _island(html, "taskq-status-classes"),
+                    "jobConfigIsland": page.island("taskq-job-config"),
+                    "statusClasses": page.island("taskq-status-classes"),
                 }
             ),
         ],

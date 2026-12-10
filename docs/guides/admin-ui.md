@@ -227,12 +227,19 @@ must append it (`response.headers.append("Content-Security-Policy", ...)`) to
 keep both — and a global policy of its own then applies to the admin pages
 too, whose templates need the inline styles described below.
 
-TaskQ deliberately emits no `script-src`/`style-src` policy of its own. Every
-admin page's executable script loads from the served `/static` directory and the
-vendored Alpine build is the CSP variant, so a host `script-src 'self'` runs the
-pages unchanged; `style-src` still needs `'unsafe-inline'` (progress-bar widths,
-the chrome's inline `<style>` block, HTMX indicators, Mermaid's inline SVG
-styles).
+TaskQ deliberately emits no `script-src`/`style-src` policy of its own; the
+content policy is the host's to own. The admin UI is built to live under a
+strict one:
+
+- **`script-src 'self'` is enough — no `'unsafe-inline'`.** No page carries an
+  inline executable `<script>`: the configuration each script needs arrives in
+  an inert `<script type="application/json">` data island that a served `/static/*.js`
+  parses. No page needs `'unsafe-eval'` either: the vendored
+  `@alpinejs/csp` build's evaluator resolves dot paths and never compiles an
+  expression string.
+- **`style-src` still needs `'unsafe-inline'`.** Progress-bar widths, the base
+  template's `<style>` block, the HTMX indicators, and Mermaid's inline SVG
+  styles are inline styles.
 
 ### Rate-limit reset endpoint
 
