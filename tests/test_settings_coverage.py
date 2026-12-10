@@ -304,14 +304,10 @@ class TestProgressSseCapFromSettings:
         from fastapi import HTTPException
         from fastapi.routing import APIRoute
 
-        from taskq.web import _sse_limit
         from taskq.web import progress as progress_mod
 
         monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
         monkeypatch.setenv("TASKQ_PROGRESS_MAX_SSE_CONNECTIONS", cap)
-        # The registry is process-global and keyed (family, limit); clear
-        # on entry too, a sibling suite's leak must not pre-fill slots.
-        _sse_limit._SEMAPHORES.clear()  # pyright: ignore[reportPrivateUsage]
 
         pool = _StubPool(dict(_PG_ROW))
         redis = _StubRedis()
@@ -332,19 +328,16 @@ class TestProgressSseCapFromSettings:
         request.headers.get.return_value = None  # no Last-Event-ID header
 
         first = await call(_JOB_ID, request)
-        try:
-            assert first.status_code == 200, "the first stream must be admitted"
-            if second_admitted:
-                second = await call(_JOB_ID, request)
-                assert second.status_code == 200, f"cap {cap} admits a second concurrent stream"
-            else:
-                with pytest.raises(HTTPException) as exc_info:
-                    await call(_JOB_ID, request)
-                assert exc_info.value.status_code == 429, (
-                    f"cap {cap} must reject the second concurrent stream with 429"
-                )
-        finally:
-            _sse_limit._SEMAPHORES.clear()  # pyright: ignore[reportPrivateUsage]
+        assert first.status_code == 200, "the first stream must be admitted"
+        if second_admitted:
+            second = await call(_JOB_ID, request)
+            assert second.status_code == 200, f"cap {cap} admits a second concurrent stream"
+        else:
+            with pytest.raises(HTTPException) as exc_info:
+                await call(_JOB_ID, request)
+            assert exc_info.value.status_code == 429, (
+                f"cap {cap} must reject the second concurrent stream with 429"
+            )
 
     async def test_default_cap_is_fifty_connections(self) -> None:
         """The documented default (50) and the field the factory reads agree."""

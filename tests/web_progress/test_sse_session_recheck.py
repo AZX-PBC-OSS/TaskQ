@@ -33,7 +33,6 @@ pytest.importorskip("sse_starlette")
 import structlog.testing
 from fastapi import FastAPI, HTTPException, Request
 
-import taskq.web._sse_limit as sse_limit
 from taskq._ids import new_uuid
 from taskq.web.admin.auth._session import IdentityClaims
 from taskq.web.progress import (
@@ -47,7 +46,9 @@ from tests.web_progress.test_integration import (
 pytestmark = [pytest.mark.fastapi]
 
 _HEARTBEAT = timedelta(milliseconds=20)
-_MAX_SSE = 2
+# One permit, so the mount's cap itself proves a replacement stream is
+# admitted only after the previous stream gave its slot back.
+_MAX_SSE = 1
 
 
 # ── doubles ───────────────────────────────────────────────────────────────
@@ -268,8 +269,10 @@ async def test_stream_opened_before_revocation_ends_after_recheck() -> None:
         await asyncio.sleep(0.05)
         assert pubsub.unsubscribed, "the revoked stream must unsubscribe its Redis subscription"
         assert pubsub.closed, "the revoked stream must close its Redis subscription"
-        slot = sse_limit._SEMAPHORES[("progress-stream", _MAX_SSE)]  # pyright: ignore[reportPrivateUsage]  # Why: no public accessor for the process-wide cap; the permit state is the assertion.
-        assert slot.locked() is False, (
+        # The mount's single permit is back: a replacement stream from a valid
+        # session is admitted rather than answered 429 at the cap.
+        auth_state["session_valid"] = True
+        assert await _stream_status(app, job_id) == 200, (
             "CONTRACT: the ended stream's SSE slot must be released, or every "
             "revocation leaks one slot from the connection cap"
         )
@@ -279,6 +282,19 @@ async def test_stream_opened_before_revocation_ends_after_recheck() -> None:
             with contextlib.suppress(BaseException):
                 await task
         await _reap_stream_teardown_tasks(baseline)
+
+
+async def _stream_status(app: FastAPI, job_id: UUID) -> int:
+    """Open one stream request that disconnects immediately, returning the
+    status the route admitted it with (200, or 429 at the mount's cap)."""
+    status_holder: list[int] = []
+
+    async def _send(message: dict[str, Any]) -> None:
+        if message["type"] == "http.response.start":
+            status_holder.append(message["status"])
+
+    await app(_asgi_scope(job_id), _immediate_disconnect, _send)
+    return status_holder[0]
 
 
 async def _get_state(app: FastAPI, job_id: UUID) -> int:

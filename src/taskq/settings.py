@@ -616,7 +616,8 @@ class TaskQSettings(DotEnvConfig):
         default=50,
         ge=1,
         description="TASKQ_PROGRESS_MAX_SSE_CONNECTIONS. Maximum concurrent "
-        "per-job progress SSE streams this process will serve. Each holds a "
+        "per-job progress SSE streams each progress router will serve; every "
+        "mounted router enforces its own budget. Each holds a "
         "Redis pubsub subscription and an asyncio task for as long as the "
         "client stays connected, so an uncapped endpoint is a resource-"
         "exhaustion surface on the app hosting the pipeline.",

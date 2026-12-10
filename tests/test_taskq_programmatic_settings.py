@@ -225,6 +225,81 @@ def test_explicit_arguments_are_validated_against_a_supplied_settings_snapshot(
         TaskQ(settings=_loaded(), **constructor_kwargs)
 
 
+def test_an_explicit_schema_replaces_an_invalid_mapping_schema_before_validation() -> None:
+    """The mapping's lower-precedence schema is unused once ``schema=`` is
+    explicit, so its invalid value cannot reject the winning configuration."""
+    tq = TaskQ(
+        settings={"pg_dsn": _DSN, "schema_name": "invalid-schema"},
+        schema="explicit",
+    )
+
+    assert tq.schema == "explicit"
+
+
+async def test_explicit_redis_arguments_replace_invalid_mapping_values_before_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit Redis URL and protocol arguments win before the raw mapping
+    is validated; only the configuration the client will use needs to load."""
+    _record_create_pool(monkeypatch)
+    builds = _record_redis_builds(monkeypatch)
+
+    async with TaskQ(
+        settings={
+            "pg_dsn": _DSN,
+            "redis_url": "http://not-redis",
+            "redis_protocol": "not-a-number",
+        },
+        redis_url="redis://explicit:6379/1",
+        redis_protocol=3,
+    ):
+        pass
+
+    assert builds == [("redis://explicit:6379/1", 3)]
+
+
+async def test_a_caller_owned_redis_client_suppresses_invalid_mapping_redis_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller-owned client is the whole Redis configuration, so unused raw
+    mapping URL/protocol values are cleared before settings validation."""
+    _record_create_pool(monkeypatch)
+    builds = _record_redis_builds(monkeypatch)
+    caller_client = _FakeRedis()
+
+    async with TaskQ(
+        settings={
+            "pg_dsn": _DSN,
+            "redis_url": "http://not-redis",
+            "redis_protocol": "not-a-number",
+        },
+        redis_client=caller_client,
+    ) as tq:
+        assert tq.redis_client is caller_client
+
+    assert builds == []
+
+
+@pytest.mark.parametrize("connection_source", ["pool", "pool_factory"])
+async def test_caller_owned_connections_replace_invalid_mapping_endpoints_before_validation(
+    connection_source: str,
+) -> None:
+    """An explicit pool or factory owns the connection source; an unused
+    mapping DSN cannot reject that winning source during settings loading."""
+
+    async def _factory() -> _FakePool:
+        return _FakePool()
+
+    source_kwargs: dict[str, Any] = (
+        {"pool": _FakePool()} if connection_source == "pool" else {"pool_factory": _factory}
+    )
+    async with TaskQ(
+        **source_kwargs,
+        settings={"pg_dsn": "http://not-postgres"},
+    ) as tq:
+        assert tq.schema == "taskq"
+
+
 # ── Pool / TLS / lifecycle settings reach the pool TaskQ builds ────────
 
 

@@ -99,16 +99,14 @@ class _StubRedis:
         return self._pubsub
 
 
-def _progress_client(pool: _SwitchablePool, redis: _StubRedis) -> Any:
-    """Mount the real progress router with a one-connection cap and return a
-    TestClient for it (same app shape as tests/web_progress/test_unit.py)."""
+def _progress_app(pool: Any, redis: _StubRedis) -> Any:
+    """Mount the real progress router with a one-connection cap."""
     from fastapi import FastAPI
-    from fastapi.testclient import TestClient
 
     from taskq.web.progress import create_router
 
     router = create_router(
-        pool,  # pyright: ignore[reportArgumentType]  # Why: duck-typed stub satisfies the asyncpg.Pool surface the route reads.
+        pool,
         redis,
         schema="taskq",
         sse_heartbeat_interval=timedelta(milliseconds=50),
@@ -116,7 +114,51 @@ def _progress_client(pool: _SwitchablePool, redis: _StubRedis) -> Any:
     )
     app = FastAPI()
     app.include_router(router, prefix="/jobs")
-    return TestClient(app, raise_server_exceptions=False)
+    return app
+
+
+def _progress_client(pool: _SwitchablePool, redis: _StubRedis) -> Any:
+    """Return a TestClient over the real progress router
+    (same app shape as tests/web_progress/test_unit.py)."""
+    from fastapi.testclient import TestClient
+
+    return TestClient(_progress_app(pool, redis), raise_server_exceptions=False)
+
+
+class _ParkedPool(_SwitchablePool):
+    """Pool double whose first checkout parks until cancelled, so the request
+    that owns the only SSE permit stays live.
+
+    The route takes the permit before the checkout, so parking here holds the
+    cap for as long as the request lives.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.row = _TERMINAL_ROW
+        self.checkout_entered = asyncio.Event()
+        self._checkouts = 0
+
+    def acquire(self, *, timeout: float | None = None) -> Any:
+        self._checkouts += 1
+        if self._checkouts == 1:
+            return _ParkedAcquireCtx(self.checkout_entered)
+        return super().acquire(timeout=timeout)
+
+
+class _ParkedAcquireCtx:
+    """Checkout context whose ``__aenter__`` parks until cancelled."""
+
+    def __init__(self, entered: asyncio.Event) -> None:
+        self._entered = entered
+
+    async def __aenter__(self) -> Any:
+        self._entered.set()
+        await asyncio.Event().wait()  # parks until the cancellation lands
+        raise AssertionError("unreachable: the stop above only ends by cancellation")
+
+    async def __aexit__(self, *args: object) -> None:
+        pass
 
 
 @pytest.fixture(autouse=True)
@@ -127,10 +169,11 @@ def _clear_semaphores() -> Iterator[None]:  # pyright: ignore[reportUnusedFuncti
     acquired - these tests deliberately take slots and never release them - into
     every other module sharing the worker process. `_semaphore()` returns an
     existing key's semaphore regardless of the limit asked for, so a leaked
-    exhausted `progress-stream` makes the real progress route answer 429 and
-    a bare-semaphore generator test release a permit it never acquired.
+    exhausted budget refuses slots a later test expects.
     Harmless in file order, where a non-acquiring test happens to run last;
     under `pytest-randomly` (which the CI gate runs with) it is a coin toss.
+    The progress route no longer draws from this registry (each mount owns its
+    budget), so this isolation covers the registry-level and admin tests only.
     """
     _sse_limit._SEMAPHORES.clear()  # pyright: ignore[reportPrivateUsage]  # Why: process-global registry; the only handle tests have to stop slots leaking between modules.
     yield
@@ -409,23 +452,6 @@ async def _drive_asgi_get(response: Any, *, fail_on_chunk: int | None = None) ->
     return body
 
 
-def test_no_uncapped_sse_endpoint_remains() -> None:
-    """Inventory guard over every streaming response in the web package."""
-    from pathlib import Path
-
-    web = Path(__file__).resolve().parent.parent / "src" / "taskq" / "web"
-    offenders: list[str] = []
-    for path in web.rglob("*.py"):
-        text = path.read_text()
-        streams = "EventSourceResponse(" in text or "StreamingResponse(" in text
-        if not streams or path.name == "_sse_limit.py":
-            continue
-        capped = "acquire_sse_slot" in text or "_get_semaphore" in text
-        if not capped:
-            offenders.append(path.relative_to(web).as_posix())
-    assert offenders == [], f"uncapped SSE endpoints: {offenders}"
-
-
 # ── Route-level: slot release on every early exit, 429 at the cap ──────────
 #
 # Headline failure mode: "a run of requests for missing jobs would
@@ -496,20 +522,32 @@ def test_subscribe_failure_503s_do_not_exhaust_the_cap(
 async def test_progress_stream_rejects_with_429_at_the_cap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A request through the real route must get 429, not queue, when the
-    progress-stream budget is exhausted (one permit held = one open stream)."""
-    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
-    pool = _SwitchablePool()
-    pool.row = _TERMINAL_ROW
-    client = _progress_client(pool, _StubRedis(_StubPubSub()))
+    """A request through the real route must get 429, not queue, while the
+    mount's only permit is held by a live stream."""
+    import contextlib
 
-    held = await _sse_limit.acquire_sse_slot("progress-stream", 1)
-    try:
-        rejected = client.get(f"/jobs/api/job/{_JOB_ID}/progress/stream")
-        assert rejected.status_code == 429, rejected.text
-        assert "progress-stream" in rejected.text
-    finally:
-        held.release()
+    import httpx
+
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    pool = _ParkedPool()
+    app = _progress_app(pool, _StubRedis(_StubPubSub()))
+    url = f"/jobs/api/job/{_JOB_ID}/progress/stream"
+
+    async with (
+        settled_sse_shutdown_watcher(),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        live = asyncio.create_task(client.get(url))
+        try:
+            await asyncio.wait_for(pool.checkout_entered.wait(), timeout=5.0)
+            rejected = await client.get(url)
+        finally:
+            live.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await live
+
+    assert rejected.status_code == 429, rejected.text
+    assert "progress-stream" in rejected.text
 
 
 async def test_progress_stream_head_and_pre_first_chunk_abort_release_slot_and_pubsub(

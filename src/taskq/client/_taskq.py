@@ -375,16 +375,23 @@ def _mapping_client_settings(
     overrides: Mapping[str, str | None],
     *,
     dsn: str | None,
+    schema: str | None,
+    redis_url: str | None,
+    redis_protocol: "RedisProtocol | None",
+    redis_client: Any | None,
     caller_owned_connections: bool,
 ) -> "TaskQSettings":
     """The client's settings resolved from a programmatic field-value mapping.
 
-    Scoped to the mapping's own keys (plus an explicit ``dsn=`` when given):
-    the caller stated every value this client gets, so no ambient ``TASKQ_*``
-    variable is consulted and an unrelated malformed one cannot fail
-    construction. A key naming a
-    ``TaskQSettings`` field this constructor does not read is refused here
-    rather than silently ignored; a key naming no field at all is refused by
+    Scoped to the mapping's own keys and the winning explicit constructor
+    arguments: the caller stated every value this client gets, so no ambient
+    ``TASKQ_*`` variable is consulted and an unrelated malformed one cannot
+    fail construction. Explicit values replace their mapping counterparts
+    before validation, and explicit connection sources suppress unused mapping
+    endpoints, so a lower-precedence raw value cannot reject the configuration
+    the client will actually use. A key naming a ``TaskQSettings`` field this
+    constructor does not read is refused here rather than silently ignored; a
+    key naming no field at all is refused by
     :meth:`TaskQSettings.load_with_overrides`, which owns that message.
     """
     from taskq.settings import CallerOwnedPoolSettings, TaskQSettings
@@ -400,11 +407,26 @@ def _mapping_client_settings(
         )
     model = CallerOwnedPoolSettings if caller_owned_connections else TaskQSettings
     load_overrides = dict(overrides)
-    if dsn is not None:
+    if caller_owned_connections:
+        # A pool or pool factory owns the dial target, so no mapping DSN is
+        # used. Clear all three before validation, including their URL parsing.
+        load_overrides.update(pg_dsn=None, pg_dsn_direct=None, pg_dsn_pooled=None)
+    elif dsn is not None:
         # Validate the endpoint that will actually be dialled. The explicit
         # source replaces every mapping DSN, including during post_load's TLS
         # check; a split endpoint that is never used cannot reject it.
         load_overrides.update(pg_dsn=dsn, pg_dsn_direct=None, pg_dsn_pooled=None)
+    if schema is not None:
+        load_overrides["schema_name"] = schema
+    if redis_client is not None:
+        # A caller-owned Redis client suppresses the mapping's Redis client
+        # configuration just as it suppresses a loaded settings object's.
+        load_overrides.update(redis_url=None, redis_protocol=None)
+    else:
+        if redis_url is not None:
+            load_overrides["redis_url"] = redis_url
+        if redis_protocol is not None:
+            load_overrides["redis_protocol"] = str(redis_protocol)
     return model.load_with_overrides(load_overrides, field_names=())
 
 
@@ -515,6 +537,10 @@ def _resolve_client_settings(
             base = _mapping_client_settings(
                 settings,
                 dsn=dsn,
+                schema=schema,
+                redis_url=redis_url,
+                redis_protocol=redis_protocol,
+                redis_client=redis_client,
                 caller_owned_connections=caller_owned_connections,
             )
         else:

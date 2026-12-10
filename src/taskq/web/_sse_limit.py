@@ -19,9 +19,12 @@ same finalizer: close the body generator deterministically, clean up
 resources acquired before the response existed, then release the leases
 synchronously.
 
-The semaphore is keyed by endpoint family and limit, and is process-local.
-Multiple worker processes each get their own budget, which is the same
-semantics the admin endpoint already had.
+The admin endpoint families share one process-local budget keyed by family
+and limit; multiple worker processes each get their own. The per-job
+progress router owns a budget per mounted router instead
+(:func:`acquire_sse_permit` over the semaphore its factory captured), because
+its cap comes from that mount's resolved settings and two mounts must not
+consume each other's permits.
 
 The module also owns the SSE session re-check (``session_gate``): the
 mid-stream verifier bound every streaming generator shares, beside the
@@ -63,6 +66,7 @@ __all__ = [
     "ManagedStreamingResponse",
     "SlotLease",
     "acquire_pool_listen_slot",
+    "acquire_sse_permit",
     "acquire_sse_slot",
     "pool_is_saturated",
     "pool_listen_limit",
@@ -416,7 +420,10 @@ def _semaphore(key: str, limit: int) -> asyncio.Semaphore:
     # could), and a later mount must enforce the limit it was given, keying
     # by family alone made the first mount's limit silently govern every
     # later one. Mounts that agree on the limit still share one budget,
-    # which is the cross-router sharing the family key exists to provide.
+    # which is the cross-router sharing the admin families exist to provide:
+    # their routes are one surface with one settings-derived cap. A family
+    # whose cap is per-mount (the progress router) passes its own semaphore
+    # to acquire_sse_permit instead of taking an entry here.
     scoped = (key, limit)
     if scoped not in _SEMAPHORES:
         _SEMAPHORES[scoped] = asyncio.Semaphore(limit)
@@ -436,28 +443,29 @@ async def _acquire_semaphore(semaphore: asyncio.Semaphore) -> None:
     await semaphore.acquire()
 
 
-async def acquire_sse_slot(
-    key: str,
-    limit: int,
+async def acquire_sse_permit(
+    semaphore: asyncio.Semaphore,
     *,
+    topic: str,
     surface: SseSurface = "progress",
     status_code: int = 429,
     headers: Mapping[str, str] | None = None,
-    metric_topic: str | None = None,
 ) -> asyncio.Semaphore:
-    """Take an SSE slot for *key* or fail fast with *status_code* (default 429).
+    """Take one permit from *semaphore*, or fail fast with *status_code* (429 default).
 
-    Returns the semaphore so the caller can hold its permit for the life of
+    The admission decision every SSE family shares: a budget with no free
+    permit refuses immediately rather than queueing (a queued client holds
+    the request open, which is the exhaustion being prevented), the
+    rejection is counted under *topic*, and an admitted connection opens the
+    gauge. *surface* names the endpoint family for the SSE gauges (the
+    closed ``SseSurface`` vocabulary).
+
+    Returns *semaphore* so the caller can hold its permit for the life of
     the stream. The caller wraps it in a :class:`SlotLease` carrying its
     gauge-decrement hook and hands the lease to its managed response, which
     owns the release on every exit path; releasing in the route handler
-    would free the slot while the stream is still open. *surface* names the
-    endpoint family for the SSE gauges (the closed SseSurface vocabulary);
-    *metric_topic* overrides the metric label when multiple topics share
-    one global budget key (such as :data:`ADMIN_SSE_BUDGET_KEY`).
+    would free the slot while the stream is still open.
     """
-    topic = metric_topic if metric_topic is not None else key
-    semaphore = _semaphore(key, limit)
     try:
         await _acquire_semaphore(semaphore)
     except TimeoutError:
@@ -469,6 +477,35 @@ async def acquire_sse_slot(
         ) from None
     record_sse_connection_opened(surface, topic)
     return semaphore
+
+
+async def acquire_sse_slot(
+    key: str,
+    limit: int,
+    *,
+    surface: SseSurface = "progress",
+    status_code: int = 429,
+    headers: Mapping[str, str] | None = None,
+    metric_topic: str | None = None,
+) -> asyncio.Semaphore:
+    """Take an SSE slot from the process-wide budget for *key* at *limit*.
+
+    The admin families' entry point: the budget is shared by every mount of
+    (*key*, *limit*) in this process, which is the deliberate global scope
+    their routes are configured for. A family whose cap belongs to one
+    mounted router calls :func:`acquire_sse_permit` with the semaphore its
+    factory owns instead. *metric_topic* overrides the metric label when
+    multiple topics share one global budget key (such as
+    :data:`ADMIN_SSE_BUDGET_KEY`).
+    """
+    topic = metric_topic if metric_topic is not None else key
+    return await acquire_sse_permit(
+        _semaphore(key, limit),
+        topic=topic,
+        surface=surface,
+        status_code=status_code,
+        headers=headers,
+    )
 
 
 def pool_listen_limit(pool: Any, *, dedicated: bool = False) -> int | None:
