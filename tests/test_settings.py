@@ -2507,53 +2507,63 @@ def test_shutdown_budget_flag_tracks_the_model(
     assert tighter.release_park_budget_bound < s.release_park_budget_bound
 
 
-# ── The empty-env guard runs on BOTH models ────────────────────────────
+# ── An empty value falls back to the field's declared default ──────────
 #
-# dotenvmodel coerces a present-but-empty value to None and then skips every
-# constraint and validator (None is its "no value" sentinel), so a
-# ``TASKQ_X=""`` on a non-Optional field loads None and the failure surfaces
-# later as a raw TypeError somewhere downstream. ``TaskQSettings.post_load``
-# claimed the guard in its own docstring while only ``WorkerSettings`` had it;
-# these pins hold both models to it.
+# ``TASKQ_X=""`` is a present value, and dotenvmodel resolves it for a
+# non-Optional scalar field to that field's declared default before constraints
+# and validator hooks run. Both models therefore load their shipped defaults for
+# these fields - a bounded field keeps its documented range, and post_load's
+# cross-field arithmetic runs on numbers instead of a ``None`` that would raise
+# a bare ``TypeError`` naming no setting.
 
 
+@pytest.mark.parametrize("validate", [True, False], ids=["validate_true", "validate_false"])
 @pytest.mark.parametrize(
     ("env_var", "field_name"),
     [
         ("TASKQ_PG_CONNECT_TIMEOUT", "pg_connect_timeout"),
         ("TASKQ_STATEMENT_CACHE_SIZE", "statement_cache_size"),
         ("TASKQ_ADMIN_PORT", "admin_port"),
+        ("TASKQ_PG_IS_POOLED", "pg_is_pooled"),
     ],
-    ids=["float", "int", "bounded-int"],
+    ids=["float", "int", "bounded-int", "bool"],
 )
-def test_taskq_settings_names_an_empty_value_for_a_non_optional_field(
-    env_var: str, field_name: str
+def test_taskq_settings_empty_value_loads_the_field_default(
+    env_var: str, field_name: str, validate: bool
 ) -> None:
-    """``TaskQSettings`` refuses ``TASKQ_X=""`` naming the variable."""
-    with pytest.raises(ValidationError, match=rf"{env_var} was set to an empty value") as refusal:
-        TaskQSettings.load_from_dict({env_var: ""})
+    """``TaskQSettings`` loads the declared default for ``TASKQ_X=""``."""
+    defaults = TaskQSettings.load_from_dict({}, validate=validate)
+    empty = TaskQSettings.load_from_dict({env_var: ""}, validate=validate)
 
-    assert refusal.value.field_name == field_name
-    assert refusal.value.env_var_name == env_var
-
-
-def test_worker_settings_names_every_empty_value_at_once() -> None:
-    """Several empty values aggregate, one error per variable."""
-    with pytest.raises(MultipleValidationErrors) as refusal:
-        _load(TASKQ_HEARTBEAT_INTERVAL="", TASKQ_DISPATCHER_POOL_SIZE="")
-
-    named = {error.field_name for error in refusal.value.errors}
-    assert named == {"heartbeat_interval", "dispatcher_pool_size"}
+    assert getattr(empty, field_name) == getattr(defaults, field_name)
 
 
-def test_an_empty_non_optional_value_is_named_before_the_crossfield_arithmetic() -> None:
-    """The guard reports the typo, not ``NoneType + float``.
+def test_worker_settings_empty_values_load_the_declared_defaults() -> None:
+    """Several empty values at once each fall back, and post_load still runs.
 
-    Without the guard the same load reaches the lock_lease arithmetic with a
-    ``None`` interval and raises a bare TypeError naming no setting at all.
+    ``heartbeat_interval`` and ``dispatcher_pool_size`` both feed
+    ``post_load``'s cross-field arithmetic, which raises a bare
+    ``NoneType + float`` rather than a settings verdict on a surviving
+    ``None``; the load completing is what proves it saw real numbers.
     """
-    with pytest.raises(ValidationError, match="TASKQ_HEARTBEAT_INTERVAL was set to an empty value"):
-        _load(TASKQ_HEARTBEAT_INTERVAL="")
+    defaults = _load()
+    empty = _load(TASKQ_HEARTBEAT_INTERVAL="", TASKQ_DISPATCHER_POOL_SIZE="")
+
+    assert empty.heartbeat_interval == defaults.heartbeat_interval
+    assert empty.dispatcher_pool_size == defaults.dispatcher_pool_size
+
+
+def test_worker_settings_load_from_the_environment_falls_back_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The process-environment path resolves ``""`` to the default as well.
+
+    An exported-but-empty variable (or a k8s ``value: ""``) reaches the
+    loader through ``load()``, not only through ``load_from_dict()``.
+    """
+    monkeypatch.setenv("TASKQ_HEARTBEAT_INTERVAL", "")
+
+    assert WorkerSettings.load().heartbeat_interval == _load().heartbeat_interval
 
 
 # ── Cross-field pool topology ─────────────────────────────────────────
@@ -2717,18 +2727,24 @@ def test_di_registry_env_value_from_a_dotenv_override_wins(
 
 @pytest.mark.parametrize("raw", ["nan", "inf"])
 def test_reload_interval_refuses_a_non_finite_value(raw: str) -> None:
-    # ``-inf`` is already rejected by ``gt=0``; the hook exists for the two
-    # values every ordered comparison lets through (``nan > 0`` is False but
+    # ``-inf`` is already rejected by ``gt=0``; the finite check exists for the
+    # two values every ordered comparison lets through (``nan > 0`` is False but
     # ``nan`` is not a comparison failure the constraint reports, and ``inf``
     # satisfies ``> 0`` outright).
-    with pytest.raises(DotEnvModelError, match="reload_interval must be a finite number"):
+    with pytest.raises(ValidationError) as refusal:
         _load(TASKQ_RELOAD_INTERVAL=raw)
+
+    assert refusal.value.field_name == "reload_interval"
+    assert refusal.value.env_var_name == "TASKQ_RELOAD_INTERVAL"
 
 
 @pytest.mark.parametrize("raw", ["nan", "inf"])
 def test_idle_max_runtime_refuses_a_non_finite_value(raw: str) -> None:
-    with pytest.raises(DotEnvModelError, match="idle_max_runtime must be a finite number"):
+    with pytest.raises(ValidationError) as refusal:
         _load(TASKQ_IDLE_MAX_RUNTIME=raw)
+
+    assert refusal.value.field_name == "idle_max_runtime"
+    assert refusal.value.env_var_name == "TASKQ_IDLE_MAX_RUNTIME"
 
 
 @pytest.mark.parametrize("raw", ["0", "-1"])
@@ -3076,7 +3092,8 @@ def test_pooled_only_resolution_on_taskq_settings_and_worker_rejection(validate:
 
 
 def test_is_dsn_configured_distinguishes_explicit_localhost_from_unset_and_provider_only() -> None:
-    """Explicit localhost counts as configured; default, unloaded, and provider-only do not."""
+    """Explicit localhost counts as configured; default, empty, unloaded, and
+    provider-only do not."""
     unloaded = TaskQSettings()
     assert unloaded.is_dsn_configured() is False
     with pytest.raises(RuntimeError, match="before post_load"):
@@ -3088,36 +3105,51 @@ def test_is_dsn_configured_distinguishes_explicit_localhost_from_unset_and_provi
     assert explicit_localhost.is_dsn_configured() is True
     assert str(explicit_localhost.resolved_pg_dsn_direct) == _DEFAULT_PG_DSN
 
+    # An empty value means "unset", so it resolves to the same shipped
+    # localhost default without claiming to be an explicit DSN: provenance
+    # must not turn an operator's blank variable into a chosen endpoint.
+    empty_base = TaskQSettings.load_from_dict({"TASKQ_PG_DSN": ""})
+    assert empty_base.is_dsn_configured() is False
+    assert str(empty_base.resolved_pg_dsn_direct) == _DEFAULT_PG_DSN
+
     provider_only = TaskQSettings.load_from_dict(
         {"TASKQ_PG_CREDENTIAL_PROVIDER": "myapp.auth:make_provider"}
     )
     assert provider_only.is_dsn_configured() is False
 
 
-def test_split_dsn_load_from_dict_accepts_field_names_and_empty_string_rules() -> None:
-    """Field-name keys set provenance, empty split vars coerce to unset, and empty base fails."""
+@pytest.mark.parametrize("validate", [True, False], ids=["validate_true", "validate_false"])
+def test_split_dsn_load_from_dict_accepts_field_names_and_empty_string_rules(
+    validate: bool,
+) -> None:
+    """Field-name keys set provenance, empty split vars load as unset, and an
+    empty base DSN falls back to the default beneath explicit split DSNs."""
     by_field = TaskQSettings.load_from_dict(
-        {"pg_dsn_direct": _DIRECT_DSN, "pg_dsn_pooled": _POOLED_DSN}
+        {"pg_dsn_direct": _DIRECT_DSN, "pg_dsn_pooled": _POOLED_DSN}, validate=validate
     )
     assert by_field.is_dsn_configured() is True
     assert str(by_field.resolved_pg_dsn_direct) == _DIRECT_DSN
     assert str(by_field.resolved_pg_dsn_pooled) == _POOLED_DSN
 
     empty_splits = TaskQSettings.load_from_dict(
-        {"TASKQ_PG_DSN_DIRECT": "", "TASKQ_PG_DSN_POOLED": ""}
+        {"TASKQ_PG_DSN_DIRECT": "", "TASKQ_PG_DSN_POOLED": ""}, validate=validate
     )
     assert empty_splits.is_dsn_configured() is False
     assert str(empty_splits.resolved_pg_dsn_direct) == _DEFAULT_PG_DSN
     assert str(empty_splits.resolved_pg_dsn_pooled) == _DEFAULT_PG_DSN
 
-    with pytest.raises(ValidationError, match="TASKQ_PG_DSN"):
-        TaskQSettings.load_from_dict(
-            {
-                "TASKQ_PG_DSN": "",
-                "TASKQ_PG_DSN_DIRECT": _DIRECT_DSN,
-                "TASKQ_PG_DSN_POOLED": _POOLED_DSN,
-            }
-        )
+    over_empty_base = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "",
+            "TASKQ_PG_DSN_DIRECT": _DIRECT_DSN,
+            "TASKQ_PG_DSN_POOLED": _POOLED_DSN,
+        },
+        validate=validate,
+    )
+    assert str(over_empty_base.pg_dsn) == _DEFAULT_PG_DSN
+    assert str(over_empty_base.resolved_pg_dsn_direct) == _DIRECT_DSN
+    assert str(over_empty_base.resolved_pg_dsn_pooled) == _POOLED_DSN
+    assert over_empty_base.is_dsn_configured() is True
 
 
 def test_split_dsn_load_respects_dotenv_cascade_and_override_precedence(
@@ -3145,6 +3177,26 @@ def test_split_dsn_load_respects_dotenv_cascade_and_override_precedence(
 
     file_wins = TaskQSettings.load(env_dir=tmp_path, override=True)
     assert str(file_wins.resolved_pg_dsn_direct) == _DIRECT_DSN
+
+
+def test_reload_treats_an_empty_base_dsn_as_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty value on reload clears explicit provenance and restores the default."""
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_POOLED", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DIRECT_TLS", raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN", _BASE_DSN)
+    settings = TaskQSettings.load(read_dotfiles=False)
+    assert settings.is_dsn_configured() is True
+
+    monkeypatch.setenv("TASKQ_PG_DSN", "")
+    settings.reload()
+
+    assert settings.is_dsn_configured() is False
+    assert str(settings.pg_dsn) == _DEFAULT_PG_DSN
+    assert str(settings.resolved_pg_dsn_direct) == _DEFAULT_PG_DSN
+    assert str(settings.resolved_pg_dsn_pooled) == _DEFAULT_PG_DSN
 
 
 def test_reload_resets_dsn_provenance_and_recovers_after_rejected_reload(

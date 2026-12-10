@@ -19,11 +19,11 @@ import re
 from collections.abc import Generator, Iterable, Mapping, Sized
 from datetime import timedelta
 from pathlib import Path
-from types import UnionType
-from typing import TYPE_CHECKING, Final, Self, Union, get_args, get_origin
+from typing import TYPE_CHECKING, Final, Self
 from uuid import UUID
 
 from dotenvmodel import (
+    LOGGER_NAME,
     DotEnvConfig,
     DotenvLayer,
     Field,
@@ -31,7 +31,10 @@ from dotenvmodel import (
     ValidationError,
     ValidatorContext,
     field_validator,
+    get_env_var_name,
     read_env_files,
+    resolve_env_value,
+    resolve_load_params,
 )
 from dotenvmodel.types import PostgresDsn, RedisDsn, SecretStr
 
@@ -89,8 +92,8 @@ from taskq.queue_capacity import (
     parse_queue_int_mapping,
 )
 
-# dotenvmodel 1.1.0's literal coercion matches the raw environment string
-# against the field's runtime annotation, which must stay ``int | None`` for
+# dotenvmodel's literal coercion matches the raw environment string against
+# the field's runtime annotation, which must stay ``int | None`` for
 # ``"2"``/``"3"``/``""`` to coerce; the validator below still enforces the
 # closed ``{2, 3, None}`` set at runtime, so type-checked consumers see the
 # narrowed alias and every consumer can pass ``settings.redis_protocol``
@@ -228,23 +231,6 @@ class SAMLSettings(DotEnvConfig):
 _VALID_SSO_BACKENDS = frozenset({"none", "oidc", "saml"})
 
 
-def _declared_non_optional(field_type: object) -> bool:
-    """True when *field_type* does not admit ``None`` (``T``, not ``T | None``).
-
-    The empty-env guard in ``TaskQSettings.post_load`` scopes itself to
-    non-Optional fields: an Optional field's None is a legitimate "not
-    supplied", a non-Optional field's None is the empty-value coercion
-    slipping past every constraint and validator. Handles both spellings
-    the declarations use, ``X | None`` (``types.UnionType``) and
-    ``Optional[X]`` (``typing.Union``); the metaclass resolves the
-    annotation strings to runtime types before ``_fields`` is built.
-    """
-    origin = get_origin(field_type)
-    if origin is Union or origin is UnionType:
-        return type(None) not in get_args(field_type)
-    return True
-
-
 def _sso_backend_validator(value: str, ctx: ValidatorContext) -> str:
     normalized = value.lower()
     if normalized not in _VALID_SSO_BACKENDS:
@@ -317,8 +303,8 @@ def _finite_float_or_none(value: float | None, ctx: ValidatorContext) -> float |
     """``_finite_float`` for a field whose ``None`` means "unset".
 
     ``None`` is dotenvmodel's "no value" sentinel and is left alone; any
-    supplied value must still be finite (:func:`_finite_float`), where the
-    ``ge`` bound alone would admit ``nan``.
+    supplied value must still be finite (:func:`_finite_float`), including
+    under ``validate=False`` when the built-in finite check does not run.
     """
     if value is None:
         return None
@@ -366,16 +352,16 @@ def _pool_min_size_validator(value: str, ctx: ValidatorContext) -> str:
 def _finite_float(value: float, ctx: ValidatorContext) -> float:
     """Refuse a non-finite float (``nan``/``inf``) in any duration or budget field.
 
-    Why a validator hook, not the built-in ``ge``/``gt``/``le``
-    constraints: those are comparison-built (``value < ge``), and every
-    ordered comparison against ``nan`` is ``False``, so ``nan`` slips
-    past every bound a field declares -- a heartbeat interval of ``nan``
-    loads clean and then schedules every beat on ``nan``, a
-    ``result_max_bytes`` of ``nan`` defeats the size cap the same way
-    (``len(data) > nan`` is always ``False``). The hook form also runs
-    under ``load_from_dict(..., validate=False)``, where built-in
-    constraints are skipped entirely, the same property
-    ``_log_format_validator`` documents.
+    Why a validator hook rather than relying on dotenvmodel's built-in
+    finite check: a heartbeat interval of ``nan`` loads clean through
+    every comparison-built bound (``nan < ge`` is ``False``) and then
+    schedules every beat on ``nan``, and a ``result_max_bytes`` of
+    ``nan`` defeats the size cap the same way (``len(data) > nan`` is
+    always ``False``). dotenvmodel only applies its finite check to a
+    field that declares a numeric bound, and skips built-in constraints
+    entirely under ``load_from_dict(..., validate=False)``; the hook
+    covers the unconstrained float fields and every unvalidated load,
+    the same property ``_log_format_validator`` documents.
 
     Finiteness only: the sign and magnitude bounds stay where they are
     declared (``ge``/``gt``/``le``), so each field's own constraint keeps
@@ -395,15 +381,14 @@ def _finite_float(value: float, ctx: ValidatorContext) -> float:
 class _NoEnvFilesWarningFilter(logging.Filter):
     """Drop only dotenvmodel's "No .env files found in <dir>" WARNING.
 
-    Why a logger-level filter works: every dotenvmodel 1.x module logs
-    through the single ``"dotenvmodel"`` logger (``LOGGER_NAME`` in
-    ``dotenvmodel/_constants.py``; ``loading.py`` hardcodes the same
-    string), there are no child loggers, so one filter sees all of its
-    records. Why prefix matching rather than raising the logger level:
-    the level approach swallows *every* dotenvmodel warning, hiding real
-    misconfiguration (e.g. an invalid ``DOTENV_OVERRIDE`` value falling
-    back to default precedence with zero signal); this drops exactly the
-    one known-noisy warning and leaves the rest visible.
+    Why a logger-level filter works: every dotenvmodel module logs through
+    the single :data:`dotenvmodel.LOGGER_NAME` logger, there are no child
+    loggers, so one filter sees all of its records. Why prefix matching
+    rather than raising the logger level: the level approach swallows
+    *every* dotenvmodel warning, hiding real misconfiguration (an invalid
+    ``DOTENV_OVERRIDE`` value falling back to default precedence, or a
+    duplicate key in a ``.env`` file) with zero signal; this drops exactly
+    the one known-noisy warning and leaves the rest visible.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
@@ -414,29 +399,14 @@ class _NoEnvFilesWarningFilter(logging.Filter):
 
 @contextlib.contextmanager
 def _suppress_no_env_files_warning() -> Generator[None]:
-    """Install :class:`_NoEnvFilesWarningFilter` on the ``dotenvmodel`` logger."""
-    dotenv_logger = logging.getLogger("dotenvmodel")
+    """Install :class:`_NoEnvFilesWarningFilter` on dotenvmodel's logger."""
+    dotenv_logger = logging.getLogger(LOGGER_NAME)
     no_env_files = _NoEnvFilesWarningFilter()
     dotenv_logger.addFilter(no_env_files)
     try:
         yield
     finally:
         dotenv_logger.removeFilter(no_env_files)
-
-
-def _cascade_value(env_var_name: str, params: LoadParams, layer: DotenvLayer | None) -> str | None:
-    """One variable's winner across the two value sources ``load()`` reads.
-
-    dotenvmodel applies its ``override`` policy once, against the whole
-    layer; this is the same policy for one name (the private
-    ``config._resolve_raw_value``, restated - see
-    :meth:`TaskQSettings.resolve_cascade_values`).
-    """
-    os_value = os.environ.get(env_var_name) if params.read_environ else None
-    file_value = layer.values.get(env_var_name) if layer is not None else None
-    if params.override:
-        return file_value if file_value is not None else os_value
-    return os_value if os_value is not None else file_value
 
 
 class TaskQSettings(DotEnvConfig):
@@ -1236,7 +1206,6 @@ class TaskQSettings(DotEnvConfig):
         """
         if not overrides and field_names is None:
             return cls.load()
-        from dotenvmodel.loading import get_env_var_name
 
         fields = cls.get_fields()
         selected = list(fields) if field_names is None else list(field_names)
@@ -1269,11 +1238,8 @@ class TaskQSettings(DotEnvConfig):
         entirely, ``read_environ=False`` excludes the process environment
         as a value source, and each winner is process-env-vs-dotfile per
         the resolved ``override`` (default: the process environment wins).
-        The winner selection replicates dotenvmodel's private
-        ``config._resolve_raw_value``: the function is not exported, so
-        its six-line policy is restated here and pinned by
-        ``tests/test_client_cli_first_use_bounded.py``'s precedence tests
-        in both directions.
+        Each winner is chosen by :func:`dotenvmodel.resolve_env_value`, the
+        same public rule ``load()`` applies per field.
 
         Why this exists: ``load()`` validates every field, so a caller that
         needs a handful of values (the client's lock-budget overlay, the
@@ -1291,13 +1257,11 @@ class TaskQSettings(DotEnvConfig):
         The "No .env files found" warning is filtered for the duration of
         the cascade read, exactly as :meth:`load` filters it.
         """
-        from dotenvmodel.loading import resolve_load_params
-
         params = resolve_load_params()
         layer = cls._read_cascade_layer(params)
         resolved: dict[str, str] = {}
         for env_var_name in env_var_names:
-            value = _cascade_value(env_var_name, params, layer)
+            value = resolve_env_value(env_var_name, dotenv_layer=layer, params=params)
             if value is not None:
                 resolved[env_var_name] = value
         return resolved
@@ -1319,8 +1283,6 @@ class TaskQSettings(DotEnvConfig):
         ``TASKQ_*`` name found in a ``.env`` file, which ``os.environ`` alone
         cannot see. Empty when dotfiles are switched off.
         """
-        from dotenvmodel.loading import resolve_load_params
-
         layer = cls._read_cascade_layer(resolve_load_params())
         return frozenset() if layer is None else frozenset(layer.values)
 
@@ -1496,24 +1458,15 @@ class TaskQSettings(DotEnvConfig):
         return errors or None
 
     def _validate_load_invariants(self) -> list[ValidationError]:
-        """The checks both settings models must pass, in the order their
-        remedies nest.
-
-        The empty-env guard is first: it turns a present-but-empty
-        non-Optional variable into a named error before any cross-field check
-        can meet the same ``None`` as a raw ``TypeError``. The pool-topology
-        contradictions follow.
+        """The checks both settings models must pass: the pool-topology
+        contradictions, in the order their remedies nest.
 
         ``WorkerSettings.post_load`` calls this too and adds its worker-only
         invariants on top, so a check that every load must satisfy has exactly
         one home - a new one cannot become reachable from ``TaskQSettings.load()``
         while the worker's own hook silently skips it.
         """
-        errors = _check_non_optional_empty_env(self)
-        if errors:
-            return errors
-        errors.extend(_validate_pg_topology(self))
-        return errors
+        return _validate_pg_topology(self)
 
     def _dialled_dsns(self) -> tuple[object, ...]:
         """The resolved role DSNs this model's TaskQ-built connections will dial.
@@ -1797,45 +1750,12 @@ def _env_var_name(model: TaskQSettings, field_name: str) -> str:
     """The env-var spelling of one settings field, exactly as ``load()`` spells it.
 
     ``FieldInfo.alias`` when the field declares one, else
-    ``env_prefix + FIELD_NAME.upper()``: the same mapping the load reads, so an
-    error that names a variable names the one the operator can search for.
+    ``env_prefix + FIELD_NAME.upper()``, computed by dotenvmodel's own
+    :func:`dotenvmodel.get_env_var_name`: the same mapping the load reads, so
+    an error that names a variable names the one the operator can search for.
     """
-    field_info = type(model)._fields[field_name][1]  # pyright: ignore[reportPrivateUsage]  # Why: the metaclass's field registry is the one authority on the field-to-env mapping; restating it would drift.
-    return field_info.alias if field_info.alias else f"{type(model).env_prefix}{field_name.upper()}"
-
-
-def _check_non_optional_empty_env(model: TaskQSettings) -> list[ValidationError]:
-    """Name every non-Optional field that loaded ``None`` from an empty value.
-
-    A present-but-empty value for a field that does not admit ``None``
-    coerces to ``None`` and skips every constraint and validator (dotenvmodel
-    validates coerced values; ``None`` is its "no value" sentinel), so the
-    ``None`` then flows past the field's documented range and, in
-    :meth:`WorkerSettings.post_load`, into cross-field arithmetic as a raw
-    ``TypeError`` (``NoneType + float``). Naming each offender here keeps the
-    operator's typo the subject of the error, and lets ``post_load`` return
-    before that arithmetic can turn the same ``None`` into an untyped crash.
-    """
-    errors: list[ValidationError] = []
-    for field_name, (field_type, _field_info) in type(model)._fields.items():  # pyright: ignore[reportPrivateUsage]  # Why: the metaclass's field registry is the one authority on what the config declares; a hand-maintained list of non-Optional fields would drift behind every new setting, the same drift the registry exists to prevent.
-        if not _declared_non_optional(field_type):
-            continue
-        if getattr(model, field_name) is not None:
-            continue
-        env_var = _env_var_name(model, field_name)
-        errors.append(
-            ValidationError(
-                field_name=field_name,
-                value=None,
-                error_msg=(
-                    f"{env_var} was set to an empty value, which parses as "
-                    f"unset; {field_name} is not optional, so no value was "
-                    "loaded. Provide a value or unset the variable."
-                ),
-                env_var_name=env_var,
-            )
-        )
-    return errors
+    field_info = type(model).get_fields()[field_name][1]
+    return get_env_var_name(field_name, field_info.alias, type(model).env_prefix)
 
 
 def _validate_direct_tls_dsns(model: TaskQSettings) -> list[ValidationError]:
@@ -3622,8 +3542,8 @@ class WorkerSettings(TaskQSettings):
         """
         errors: list[ValidationError] = []
 
-        # The invariant set every model shares (empty-env guard first, then the
-        # pool-topology contradictions), then DSN resolution and worker-only checks.
+        # The invariant set every model shares (the pool-topology
+        # contradictions), then DSN resolution and worker-only checks.
         errors.extend(self._validate_load_invariants())
         if errors:
             return errors
@@ -3947,7 +3867,7 @@ class WorkerSettings(TaskQSettings):
                     value=getattr(self, exc.field_name, None),
                     error_msg=str(exc),
                     env_var_name=_env_var_name(self, exc.field_name)
-                    if exc.field_name in type(self)._fields  # pyright: ignore[reportPrivateUsage]  # Why: reusing the class field registry to derive the exact env var name.
+                    if exc.field_name in type(self).get_fields()
                     else None,
                 )
             )

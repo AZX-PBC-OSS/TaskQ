@@ -32,6 +32,7 @@ from unittest.mock import AsyncMock
 
 import asyncpg
 import pytest
+from dotenvmodel import LOGGER_NAME
 from pydantic import BaseModel
 
 from taskq import TaskQ
@@ -338,7 +339,7 @@ def test_unlink_stale_socket_leaves_live_socket_alone() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 14. dotenvmodel ".env not found" warning suppression
+# 14. dotenvmodel warning filtering on settings load
 # ---------------------------------------------------------------------------
 
 
@@ -352,11 +353,42 @@ def test_taskq_settings_load_suppresses_dotenv_warning(
     monkeypatch.chdir(tmp_path)  # empty dir: guarantees "No .env files found"
     monkeypatch.setenv("TASKQ_PG_DSN", "postgresql://taskq:taskq@localhost:5432/taskq")
 
-    dotenv_logger = logging.getLogger("dotenvmodel")
+    dotenv_logger = logging.getLogger(LOGGER_NAME)
     original_level = dotenv_logger.level
     try:
-        with caplog.at_level(logging.WARNING, logger="dotenvmodel"):
+        with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
             TaskQSettings.load()
         assert not any("No .env files found" in r.message for r in caplog.records)
     finally:
         assert dotenv_logger.level == original_level, "logger level must be restored"
+
+
+def test_taskq_settings_load_keeps_other_dotenvmodel_warnings_visible(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Only the "No .env files found" warning is filtered, not the logger.
+
+    A duplicate key in a ``.env`` file is the misconfiguration the operator
+    most needs to see: the later assignment silently wins, so dropping the
+    warning would leave the earlier value looking effective.
+    """
+    from taskq.settings import TaskQSettings
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("DOTENV_DIR", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    (tmp_path / ".env").write_text(
+        "TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/first\n"
+        "TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/second\n",
+        encoding="utf-8",
+    )
+
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        # read_dotfiles=True: an explicit argument outranks an ambient
+        # DOTENV_READ_DOTFILES, so the cascade under test is always read.
+        settings = TaskQSettings.load(read_dotfiles=True)
+
+    assert any("Duplicate key 'TASKQ_PG_DSN'" in r.message for r in caplog.records)
+    assert str(settings.pg_dsn).rsplit("/", 1)[-1] == "second"

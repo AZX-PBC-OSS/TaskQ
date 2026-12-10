@@ -2124,7 +2124,7 @@ these two events must switch to `error_message`.
 > **Unreleased.** Breaking for deployments that rely on `.env` files
 > beating the process environment.
 
-dotenvmodel is bumped to 1.x (`>=1.1.0,<2`), adopting its 1.0 defaults.
+dotenvmodel is bumped to `>=1.5.0`, adopting its 1.x defaults.
 Environment-variable precedence flips: the process environment now beats
 `.env` files by default (previously `.env` values overwrote `os.environ`);
 restore the files-beat-env-vars behaviour with `DOTENV_OVERRIDE=true` or
@@ -3280,7 +3280,7 @@ visible to tag-based filters and bulk cancels.
 > **Unreleased.** Silent unless a `reload()` or a `validate=False` load
 > produces values an earlier load would have accepted.
 
-dotenvmodel is bumped to 1.x (`>=1.1.0,<2`, the same bump as the
+dotenvmodel is bumped to `>=1.5.0` (the same bump as the
 environment-variable precedence change earlier in this guide) and
 `WorkerSettings` uses dotenvmodel's
 native `post_load()` hook instead of manual `load()`/`load_from_dict()`
@@ -3293,6 +3293,47 @@ invariant-violating values now fails instead of silently succeeding.
 `TASKQ_LOG_FORMAT` could previously load silently) to a `validator` hook
 that runs regardless of `validate=`; its error message is now ``log_format
 must be one of ['console', 'json'], got <value>``.
+
+### Empty and whitespace-only scalar environment variables load declared defaults
+
+> **Unreleased.** Silent; a non-`Optional` numeric, boolean, duration, or DSN
+> `TASKQ_*` variable set to `""` (and a non-string scalar set to whitespace
+> such as `"   "`) now resolves to its shipped default instead of being
+> refused (or, for `default=True` booleans, coercing to `False`).
+
+Previously, TaskQ's empty-value guard rejected non-`Optional` numeric,
+duration, and DSN variables set to `""` at settings load with a typed error
+naming the offender (for example, an exported-but-empty
+`TASKQ_RESULT_MAX_BYTES` or a Kubernetes `value: ""` prevented startup), while
+empty or whitespace-only boolean variables coerced to `False`. dotenvmodel
+`>=1.5.0` now resolves present-but-empty values (and whitespace-only values on
+non-string scalars: numeric, boolean, duration, UUID, and path fields) to each
+field's declared default before constraints and validators run, so for those
+fields `""` (or whitespace on non-string scalars) means "leave this setting at
+its default":
+
+- **DSN (`TASKQ_PG_DSN=""`):** resolves to the shipped default
+  `postgresql://taskq:taskq@localhost:5432/taskq` with
+  `is_dsn_configured() == False`, preserving full split-DSN compatibility with
+  `TASKQ_PG_DSN_DIRECT` and `TASKQ_PG_DSN_POOLED` exactly as when
+  `TASKQ_PG_DSN` is unset. Multi-host libpq `PostgresDsn` strings (including
+  bracketed IPv6 literals) and Unix domain socket forms
+  (`?host=/var/run/postgresql`) continue to validate and expose per-endpoint
+  hosts.
+- **Booleans:** `default=True` safety and auth flags — such as
+  `TASKQ_ADMIN_UI_REQUIRE_AUTH`, `TASKQ_HEALTH_REQUIRE_TOKEN`, and
+  `TASKQ_WATCHDOG_ENABLED` — now remain `True` when set to `""` or whitespace
+  instead of coercing to `False`, while `False`-defaulted flags such as
+  `TASKQ_QUEUES_STRICT` and `TASKQ_PG_DIRECT_TLS` remain `False`.
+- **Numeric and duration fields:** load their declared defaults for `""` or
+  whitespace instead of failing settings load. ISO-8601 `timedelta` durations
+  (`PT5S`, `PT24H`, `P120D`, `P1DT2H`) continue to parse alongside
+  human-readable (`7d`, `1h30m`) and plain-seconds forms.
+
+String, string-like secret, and collection fields keep their existing
+empty/whitespace semantics (and a whitespace-only DSN is rejected as
+malformed). `Optional` fields resolve `""` (and whitespace for non-string
+scalars) to `None` (unset).
 
 ### Every mixed-clock decision is single-arbiter on the store's clock
 

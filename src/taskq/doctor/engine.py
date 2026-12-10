@@ -17,6 +17,8 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Final, cast
 
+from dotenvmodel import get_env_var_name
+
 from taskq.actor import ActorRef
 from taskq.actor_config_ops import ActorConfigRow
 from taskq.doctor.pg_engine import PgEngineSnapshot, pg_engine_findings
@@ -207,22 +209,21 @@ stays live on the names it does not define.
 def taskq_env_var_names() -> frozenset[str]:
     """Every ``TASKQ_*`` env-var name this package reads.
 
-    Derived from the models' own field registries (``get_fields``) with the
-    same mapping ``WorkerSettings.post_load`` uses for its empty-env
-    messages: ``FieldInfo.alias`` when one is set, else
-    ``env_prefix + FIELD_NAME.upper()``. ``WorkerSettings``' registry
-    includes every inherited ``TaskQSettings`` field; the base model and
-    the SSO sub-configs are unioned in explicitly so a legitimate
-    ``TASKQ_OIDC_*`` / ``TASKQ_SAML_*`` variable is never flagged unknown.
-    The shipped testing harness's own names are unioned in for the same
-    reason: they are read by this package, just not by a settings model.
+    Derived from the models' own field registries (``get_fields``) with
+    dotenvmodel's :func:`dotenvmodel.get_env_var_name` - ``FieldInfo.alias``
+    when one is set, else ``env_prefix + FIELD_NAME.upper()`` - so the
+    reported names cannot drift from the ones ``load()`` reads.
+    ``WorkerSettings``' registry includes every inherited ``TaskQSettings``
+    field; the base model and the SSO sub-configs are unioned in explicitly
+    so a legitimate ``TASKQ_OIDC_*`` / ``TASKQ_SAML_*`` variable is never
+    flagged unknown. The shipped testing harness's own names are unioned in
+    for the same reason: they are read by this package, just not by a
+    settings model.
     """
     names: set[str] = set(_SHIPPED_TESTING_ENV_VARS)
     for model in (TaskQSettings, WorkerSettings, OIDCSettings, SAMLSettings):
         for field_name, (_field_type, field_info) in model.get_fields().items():
-            names.add(
-                field_info.alias if field_info.alias else f"{model.env_prefix}{field_name.upper()}"
-            )
+            names.add(get_env_var_name(field_name, field_info.alias, model.env_prefix))
     return frozenset(names)
 
 
