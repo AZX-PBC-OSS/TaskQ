@@ -880,7 +880,11 @@ async def test_event_ttl_sweep_never_locks_the_policy_owned_chunk(
             assert warm == 0
 
         now = datetime.now(UTC)
-        below_floor_age = timedelta(days=10)  # policy-owned: older than 3 days
+        # 5 d clears the 3 d floor by more than one whole event chunk interval
+        # (event_retention_period / 4 = 1.75 d at the default), so the seed's
+        # chunk lies wholly below the floor at ANY phase of the absolute chunk
+        # grid - the invariant the lock hold below depends on.
+        below_floor_age = timedelta(days=5)  # policy-owned: past the 3-day floor
         inside_window_age = timedelta(days=2)  # expired under 1 day, above the floor
         below_ids = {
             await _seed_event(sweep_conn, ts_schema, occurred_at=now - below_floor_age, detail={})
@@ -898,6 +902,17 @@ async def test_event_ttl_sweep_never_locks_the_policy_owned_chunk(
         )
         assert old_chunk != young_chunk, "the seed must span two chunks"
         chunk_schema, chunk_name = old_chunk.split(".", 1)
+        # Exclusion prunes on the chunk's RANGE, not the row's timestamp: a
+        # chunk straddling the floor stays in the DELETE's plan, so the hold
+        # below would block a sweep that is behaving correctly - a failure
+        # indistinguishable from the regression this test exists to catch.
+        assert await sweep_conn.fetchval(
+            "SELECT range_end <= $3 FROM timescaledb_information.chunks "
+            "WHERE chunk_schema = $1 AND chunk_name = $2",
+            chunk_schema,
+            chunk_name,
+            now - widened,
+        ), "the locked chunk must lie wholly below the policy floor"
 
         async with holder_conn.transaction():
             await holder_conn.execute(

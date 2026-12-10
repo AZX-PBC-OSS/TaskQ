@@ -1004,7 +1004,10 @@ async def bench_events() -> dict[str, Any]:
             for label in ("plain", "ts"):
                 t0 = time.perf_counter()
                 cnt = await sweep_expired_events(
-                    conns[label], schema=SCHEMA, retention=EVENT_RETENTION
+                    conns[label],
+                    schema=SCHEMA,
+                    retention=EVENT_RETENTION,
+                    statement_timeout_ms=SWEEP_TIMEOUT_MS,
                 )
                 batches[label].append((time.perf_counter() - t0) * 1000)
                 deleted[label] += cnt
