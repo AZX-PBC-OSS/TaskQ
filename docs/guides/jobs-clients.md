@@ -2378,12 +2378,12 @@ explicit `tags` are passed, the sub-job carries the parent's tags. When explicit
 
 Pass `inherit_tags=False` to suppress inheritance for a specific sub-job.
 
-##### Setting the parent context: `parent_tags`
+#### Setting the parent context: `parent_tags`
 
 Inside a built-in worker, the parent context (tags and job id) is installed at worker
 entry, so an actor body needs no arguments. Consumers writing their own dispatch loop
 or test harness install the same context with
-[`parent_tags`](../api-reference/client.md#taskq.client.parent_tags), a public re-export from
+[`parent_tags`](../api-reference/client.md), a public re-export from
 `taskq.client` (and from `taskq`); an actor body can also nest it to re-scope tags
 for a subset of children:
 
