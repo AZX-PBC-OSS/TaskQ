@@ -697,6 +697,64 @@ def test_a_blank_redis_url_in_a_settings_mapping_is_refused() -> None:
         TaskQ(settings={"pg_dsn": _DSN, "redis_url": ""})
 
 
+@_SETTINGS_FORMS
+def test_settings_redis_protocol_without_any_redis_url_is_refused(use_mapping: bool) -> None:
+    settings = (
+        _mapping(TASKQ_REDIS_PROTOCOL="2") if use_mapping else _loaded(TASKQ_REDIS_PROTOCOL="2")
+    )
+    with pytest.raises(ValueError, match="requires 'redis_url'"):
+        TaskQ(settings=settings)
+
+
+@_SETTINGS_FORMS
+async def test_postgres_only_settings_without_redis_protocol_opens_cleanly(
+    monkeypatch: pytest.MonkeyPatch, use_mapping: bool
+) -> None:
+    _record_create_pool(monkeypatch)
+    builds = _record_redis_builds(monkeypatch)
+    settings = _mapping() if use_mapping else _loaded()
+
+    tq = TaskQ(settings=settings)
+    assert tq.redis_configured is False
+    async with tq:
+        assert tq.redis_client is None
+
+    assert builds == []
+
+
+@_SETTINGS_FORMS
+async def test_settings_redis_protocol_pairs_with_an_explicit_redis_url(
+    monkeypatch: pytest.MonkeyPatch, use_mapping: bool
+) -> None:
+    _record_create_pool(monkeypatch)
+    builds = _record_redis_builds(monkeypatch)
+    settings = (
+        _mapping(TASKQ_REDIS_PROTOCOL="2") if use_mapping else _loaded(TASKQ_REDIS_PROTOCOL="2")
+    )
+
+    async with TaskQ(settings=settings, redis_url="redis://explicit:6379/1"):
+        pass
+
+    assert builds == [("redis://explicit:6379/1", 2)]
+
+
+@_SETTINGS_FORMS
+async def test_caller_owned_redis_client_suppresses_settings_redis_protocol_without_url(
+    monkeypatch: pytest.MonkeyPatch, use_mapping: bool
+) -> None:
+    _record_create_pool(monkeypatch)
+    builds = _record_redis_builds(monkeypatch)
+    caller_client = _FakeRedis()
+    settings = (
+        _mapping(TASKQ_REDIS_PROTOCOL="2") if use_mapping else _loaded(TASKQ_REDIS_PROTOCOL="2")
+    )
+
+    async with TaskQ(settings=settings, redis_client=caller_client) as tq:
+        assert tq.redis_client is caller_client
+
+    assert builds == []
+
+
 def test_redis_protocol_with_a_caller_owned_client_is_refused() -> None:
     with pytest.raises(ValueError, match="caller-owned 'redis_client'"):
         TaskQ(settings=_loaded(), redis_client=_FakeRedis(), redis_protocol=3)

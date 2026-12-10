@@ -927,18 +927,22 @@ class TaskQ:
         through process-global environment variables. Omit it (the default)
         to keep the environment/``.env`` cascade the client has always read.
         A supplied object is snapshotted and validated once at construction -
-        an unloaded instance, an unknown field, or a field this constructor
-        does not read (``admin_port``) fails here - and every later
-        :meth:`open`, retry, and reopen reuses that snapshot without reading
-        the environment or ``.env`` files again. The caller's instance is
-        never mutated. It supplies the connection source (its explicitly
-        configured, resolved pooled DSN stands in for ``dsn`` when no explicit
-        source is given; otherwise construction refuses the localhost model
-        default), the default ``schema``, and the Redis configuration; each explicit
-        argument wins over its settings counterpart, an explicit
-        ``redis_client`` suppresses the settings' Redis configuration, and
-        ``settings.reload_interval`` is deliberately not honoured here
-        (pass ``reload_interval=``).
+        an unloaded settings instance (or an argument that is neither a
+        settings instance nor a mapping) fails here, and a mapping also
+        fails on an unknown field or a field this constructor does not read
+        (such as ``admin_port``) - and every later :meth:`open`, retry, and
+        reopen reuses that snapshot without reading the environment or
+        ``.env`` files again. The caller's instance is never mutated. It
+        supplies the connection source (its explicitly configured, resolved
+        pooled DSN stands in for ``dsn`` when no explicit source is given;
+        otherwise construction refuses the localhost model default), the
+        default ``schema``, and the Redis configuration; each explicit
+        argument wins over its settings counterpart, and an explicit
+        ``redis_client`` suppresses the settings' Redis configuration.
+        Non-client fields carried on a loaded instance (such as
+        ``admin_port``, ``reload_interval``, and ``pg_credential_provider``)
+        are ignored here - pass ``reload_interval=`` and ``pg_provider=``
+        for client credential rotation.
     """
 
     def __init__(
@@ -1005,10 +1009,14 @@ class TaskQ:
             None if resolved is None else resolved.settings
         )
         effective_dsn = dsn if resolved is None else resolved.dsn
-        # The explicit wire protocol needs a TaskQ-built Redis client to
-        # configure: the explicit URL, or the one the supplied settings carry.
+        # A wire protocol (explicit or from supplied settings) needs a
+        # TaskQ-built Redis client to configure: the explicit URL, or the one
+        # the supplied settings carry.
         effective_redis_url = redis_url if resolved is None else resolved.redis_url
-        if validated_redis_protocol is not None and effective_redis_url is None:
+        effective_redis_protocol: RedisProtocol | None = (
+            validated_redis_protocol if resolved is None else resolved.redis_protocol
+        )
+        if effective_redis_protocol is not None and effective_redis_url is None:
             raise ValueError(
                 "TaskQ 'redis_protocol' requires 'redis_url': there is no TaskQ-built "
                 "Redis client to configure"
@@ -1132,9 +1140,7 @@ class TaskQ:
         # pool, whose timeout is its owner's choice.
         self._pool_command_timeout: float | None = None
         self._redis_url = effective_redis_url
-        self._redis_protocol: RedisProtocol | None = (
-            validated_redis_protocol if resolved is None else resolved.redis_protocol
-        )
+        self._redis_protocol: RedisProtocol | None = effective_redis_protocol
         self._redis_client: "redis_async.Redis | None" = redis_client  # type: ignore[type-arg]  # noqa: UP037  # Why: erasure boundary, redis_async is under TYPE_CHECKING; string annotation avoids runtime import. type-arg: redis-py stubs expose Redis as an unparameterised generic. The caller-supplied client is stored here and forwarded to JobsClient without entering it on the exit stack.
         self._pg_conn_factory = pg_conn_factory
         self._listen_conn = listen_conn

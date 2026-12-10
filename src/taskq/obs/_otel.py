@@ -4829,7 +4829,7 @@ _sse_connections_gauge = get_meter().create_observable_gauge(
         "The progress budget belongs to each mounted router, so the progress "
         "series sums across a host's progress mounts; the applicable aggregate "
         "cap is the sum of their configured caps. "
-        "A value pinned at the configured cap with "
+        "A value pinned at the applicable aggregate cap with "
         "taskq.admin.sse.rejections_total rising is SSE saturation."
     ),
     unit="1",
@@ -4851,11 +4851,13 @@ def record_sse_rejection(
     having no capacity to spare for a LISTEN connection (including a
     ``max_size=1`` pool, which cannot spare one at all). Called from the
     shared ``acquire_sse_permit`` / ``acquire_pool_listen_slot`` helpers.
-    Same
-    closed label vocabulary as the connections gauge, so the two join:
-    rejections rising beside connections pinned at the cap is saturation;
-    rejections alone is a burst the cap absorbed. Respects
-    ``_otel_enabled``, no-op when False.
+    Same closed label vocabulary as the connections gauge, so the two join:
+    rejections rising beside connections pinned at the applicable aggregate
+    cap is saturation; rejections alone with headroom under the cap
+    indicates an absorbed burst on ``surface="admin"`` or a single progress
+    mount, whereas with multiple progress mounts one saturated mount can
+    reject while aggregate connections remain below the aggregate cap.
+    Respects ``_otel_enabled``, no-op when False.
     """
     if not _otel_enabled:
         return
