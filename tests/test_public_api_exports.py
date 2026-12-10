@@ -49,6 +49,7 @@ _NEW_EXPORTS = [
     "ProgressTreeTooLargeError",
     "QueueDepthSummary",
     "QueueSummary",
+    "RateLimitSynchronizationError",
     "RedriveBatchResult",
     "RedriveOutcome",
     "RedriveStatus",
@@ -60,6 +61,8 @@ _NEW_EXPORTS = [
     "TERMINAL_STATUSES",
     "TaskQClient",
     "TaskQSettings",
+    "WorkerBootError",
+    "WorkerBootPolicy",
     "WorkerFleetSummary",
     "WorkerInfo",
     "WorkerSettings",
@@ -97,6 +100,37 @@ def test_progress_tree_too_large_error_carries_its_bound() -> None:
     error = taskq.ProgressTreeTooLargeError(root_job_id, limit=4096, tracked=4096)
     assert (error.root_job_id, error.limit, error.tracked) == (root_job_id, 4096, 4096)
     assert "4096" in str(error)
+
+
+def test_worker_boot_policy_and_refusal_hierarchy_share_one_definition() -> None:
+    """The strict boot surface resolves to one object per name from every path.
+
+    A supervisor catching ``taskq.WorkerBootError`` must catch what worker
+    bootstrap raises, and the settings alias a deployment scripts against must
+    be the one the field is declared with; a re-exported copy would let the
+    refusal escape the handler silently.
+    """
+    import taskq.exceptions as exc_mod
+    import taskq.ratelimit as ratelimit_mod
+    import taskq.settings as settings_mod
+
+    assert taskq.WorkerBootPolicy is settings_mod.WorkerBootPolicy
+    assert "WorkerBootPolicy" in settings_mod.__all__
+    assert set(get_args(taskq.WorkerBootPolicy.__value__)) == {"warn", "error"}
+
+    for name in ("WorkerBootError", "RateLimitSynchronizationError"):
+        exported = getattr(taskq, name)
+        assert exported is getattr(exc_mod, name)
+        assert exported is getattr(ratelimit_mod, name)
+        assert name in exc_mod.__all__
+        assert name in ratelimit_mod.__all__
+        assert name in taskq.__all__
+
+    assert issubclass(taskq.WorkerBootError, taskq.TaskQError)
+    assert issubclass(taskq.RateLimitSynchronizationError, taskq.WorkerBootError)
+    # ``verify_reservation_slots`` is a standalone helper usable outside worker
+    # boot, so its error stays outside the boot-refusal hierarchy.
+    assert not issubclass(taskq.ReservationSlotShapeError, taskq.WorkerBootError)
 
 
 # -- Structural verification --

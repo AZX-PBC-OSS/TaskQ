@@ -153,6 +153,7 @@ from taskq.exceptions import (
     ProgressTreeTooLargeError,
     RateLimitCostError,
     RateLimitCostExceededError,
+    RateLimitSynchronizationError,
     ReservationSlotShapeError,
     ReservationSlotShapeViolation,
     ReservationUnavailable,
@@ -170,6 +171,7 @@ from taskq.exceptions import (
     UniqueForLockTimeoutError,
     UnknownQueueError,
     UnsupportedPostgresVersionError,
+    WorkerBootError,
     WorkerOwnershipMismatch,
     WorkflowCancellationRequiredError,
     WorkflowRetryRequiredError,
@@ -194,7 +196,13 @@ from taskq.retry import (
     rate_limit_aware_classifier,
 )
 from taskq.scheduler import register_cron
-from taskq.settings import OIDCSettings, SAMLSettings, TaskQSettings, WorkerSettings
+from taskq.settings import (
+    OIDCSettings,
+    SAMLSettings,
+    TaskQSettings,
+    WorkerBootPolicy,
+    WorkerSettings,
+)
 
 __all__ = [
     "TERMINAL_STATUSES",
@@ -303,6 +311,7 @@ __all__ = [
     "RateLimitBackend",
     "RateLimitCostError",
     "RateLimitCostExceededError",
+    "RateLimitSynchronizationError",
     "RedisCredential",
     "RedisCredentialProvider",
     "RedisFactory",
@@ -342,6 +351,8 @@ __all__ = [
     "UniqueForLockTimeoutError",
     "UnknownQueueError",
     "UnsupportedPostgresVersionError",
+    "WorkerBootError",
+    "WorkerBootPolicy",
     "WorkerConnections",
     "WorkerFleetSummary",
     "WorkerInfo",

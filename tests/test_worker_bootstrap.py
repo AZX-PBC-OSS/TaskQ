@@ -10,7 +10,8 @@ owned by integration tests.
 import asyncio
 import contextlib
 import json
-from collections.abc import Mapping
+import os
+from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, cast
 
 import asyncpg
@@ -19,12 +20,19 @@ import structlog
 from pydantic import BaseModel
 
 from taskq._di import ProviderRegistry, Scope
-from taskq._ids import new_base62
+from taskq._ids import new_base62, new_uuid
 from taskq.actor import ActorRef, actor
 from taskq.backend.clock import Clock
 from taskq.cron import CronScheduleSpec
-from taskq.exceptions import ActorConfigDriftList, MissingProvider
+from taskq.exceptions import (
+    ActorConfigDriftList,
+    MissingProvider,
+    RateLimitSynchronizationError,
+    ReservationSlotShapeError,
+    ReservationSlotShapeViolation,
+)
 from taskq.migrate import apply_pending
+from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.registry import registry as rl_registry
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.settings import WorkerSettings
@@ -491,6 +499,362 @@ async def test_clock_type_guard_raises_missing_provider(pg_dsn: str) -> None:
     assert exc_info.value.type_name == "Clock"
 
     await _cleanup_schema_for(pg_dsn, schema)
+
+
+# ── rate_limit_sync_failure_policy="error" - refuse the boot ────────
+
+
+async def _assert_refused_boot_left_no_live_state(
+    pg_dsn: str,
+    schema: str,
+    settings: WorkerSettings,
+) -> None:
+    """A refused boot leaves no worker row, no cron schedule, no health probe.
+
+    The observables a boot produces around the verification gate: a supervisor
+    retrying this replica must find nothing registered and nothing listening,
+    or the refusal looks like a healthy half-started worker.
+    """
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        workers = await conn.fetchval(f"SELECT count(*) FROM {schema}.workers")
+        schedules = await conn.fetchval(f"SELECT count(*) FROM {schema}.cron_schedules")
+    finally:
+        await conn.close()
+    assert workers == 0, "a refused boot must deregister the worker row it registered"
+    assert schedules == 0, "a refused boot must not have reached cron registration"
+    assert not await asyncio.to_thread(os.path.exists, settings.health_socket_path), (
+        "a refused boot must not have started the health server"
+    )
+
+
+def _boom(message: str) -> Callable[..., Awaitable[None]]:
+    async def _raise(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError(message)
+
+    return _raise
+
+
+def _cron_spec(actor: str) -> CronScheduleSpec:
+    return CronScheduleSpec(actor=actor, cron_expr="0 0 * * *", timezone="UTC")
+
+
+@pytest.mark.asyncio
+async def test_error_policy_bucket_sync_failure_refuses_boot(
+    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed rate-limit bucket publish refuses the boot under "error".
+
+    The worker's limiters would never be discoverable/spendable from PG, so
+    the refusal carries the original exception on ``__cause__`` for the
+    supervisor's log instead of booting a replica whose limits are unusable.
+    """
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    settings = _settings_for(pg_dsn, schema, rate_limit_sync_failure_policy="error")
+    monkeypatch.setattr("taskq.ratelimit.sync_rate_limit_buckets", _boom("buckets sync boom"))
+
+    with pytest.raises(RateLimitSynchronizationError) as raised:
+        await _main(settings, _cron_registry=[_cron_spec("refused_bucket_sync")])
+
+    cause = raised.value.__cause__
+    assert isinstance(cause, RuntimeError)
+    assert "buckets sync boom" in str(cause)
+    await _assert_refused_boot_left_no_live_state(pg_dsn, schema, settings)
+    await _cleanup_schema_for(pg_dsn, schema)
+
+
+@pytest.mark.asyncio
+async def test_error_policy_slot_sync_failure_refuses_boot(
+    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed slot reconcile refuses the boot under "error" - the buckets
+    the reservations acquire from may not exist, and every acquire would deny."""
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    settings = _settings_for(pg_dsn, schema, rate_limit_sync_failure_policy="error")
+    monkeypatch.setattr("taskq.ratelimit.sync_slots", _boom("slots sync boom"))
+
+    with pytest.raises(RateLimitSynchronizationError) as raised:
+        await _main(settings)
+
+    cause = raised.value.__cause__
+    assert isinstance(cause, RuntimeError)
+    assert "slots sync boom" in str(cause)
+    await _assert_refused_boot_left_no_live_state(pg_dsn, schema, settings)
+    await _cleanup_schema_for(pg_dsn, schema)
+
+
+@pytest.mark.asyncio
+async def test_error_policy_slot_materialisation_failure_refuses_boot(
+    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reservation whose rows cannot be materialised refuses the boot.
+
+    This refusal happens after ``register_worker``, so it also pins the
+    deterministic teardown: the exit-stack callback deregisters the worker row
+    while the pools are still open.
+    """
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    bucket = f"res_{new_base62()}".lower()
+    registry = RateLimitRegistry()
+    registry.register(ConcurrencyReservation(name=bucket, slots=1, lease=30.0, schema=schema))
+    settings = _settings_for(pg_dsn, schema, rate_limit_sync_failure_policy="error")
+
+    async def _raise_ensure_slots(
+        self: ConcurrencyReservation, pool: object, **_kwargs: object
+    ) -> None:
+        raise RuntimeError("ensure_slots boom")
+
+    monkeypatch.setattr(ConcurrencyReservation, "ensure_slots", _raise_ensure_slots)
+
+    with pytest.raises(RateLimitSynchronizationError) as raised:
+        await _main(
+            settings,
+            rate_limit_registry=registry,
+            _cron_registry=[_cron_spec("refused_ensure_slots")],
+        )
+
+    cause = raised.value.__cause__
+    assert isinstance(cause, RuntimeError)
+    assert "ensure_slots boom" in str(cause)
+    assert bucket in str(raised.value)
+    await _assert_refused_boot_left_no_live_state(pg_dsn, schema, settings)
+    await _cleanup_schema_for(pg_dsn, schema)
+
+
+@pytest.mark.asyncio
+async def test_error_policy_deregistration_failure_does_not_mask_the_refusal(
+    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cleanup failure is reported without replacing the boot refusal.
+
+    The supervisor must still receive the synchronization error and its exact
+    cause; the stale-worker sweep, not a changed exception contract, is the
+    backstop when the best-effort deregistration itself cannot complete.
+    """
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    try:
+        registry = RateLimitRegistry()
+        registry.register(
+            ConcurrencyReservation(
+                name=f"res_{new_base62()}".lower(), slots=1, lease=30.0, schema=schema
+            )
+        )
+        settings = _settings_for(pg_dsn, schema, rate_limit_sync_failure_policy="error")
+        ensure_failure = RuntimeError("ensure_slots boom")
+
+        async def _raise_ensure_slots(
+            self: ConcurrencyReservation, pool: object, **_kwargs: object
+        ) -> None:
+            raise ensure_failure
+
+        async def _raise_deregister(*_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("deregister boom")
+
+        monkeypatch.setattr(ConcurrencyReservation, "ensure_slots", _raise_ensure_slots)
+        monkeypatch.setattr("taskq.worker.run.deregister_worker", _raise_deregister)
+
+        with (
+            structlog.testing.capture_logs() as captured,
+            pytest.raises(RateLimitSynchronizationError) as raised,
+        ):
+            await _main(settings, rate_limit_registry=registry)
+
+        assert raised.value.__cause__ is ensure_failure
+        assert any(
+            event.get("event") == "deregister_worker_failed_in_boot_backstop" for event in captured
+        )
+        conn = await asyncpg.connect(pg_dsn)
+        try:
+            workers = await conn.fetchval(f"SELECT count(*) FROM {schema}.workers")
+        finally:
+            await conn.close()
+        assert workers == 1, "the fixture must prove deregistration really failed"
+    finally:
+        await _cleanup_schema_for(pg_dsn, schema)
+
+
+@pytest.mark.asyncio
+async def test_error_policy_unusable_slot_shape_refuses_boot(
+    pg_dsn: str,
+) -> None:
+    """A bucket whose stored rows cannot serve its cap refuses the boot.
+
+    A negative slot index survives every reconcile, so it is the shape only
+    the verifier catches; the refusal chains the verifier's own error, whose
+    per-bucket detail names the desired, usable, and conflicting counts.
+    """
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    bucket = f"res_{new_base62()}".lower()
+    registry = RateLimitRegistry()
+    registry.register(ConcurrencyReservation(name=bucket, slots=2, lease=30.0, schema=schema))
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await conn.execute(
+            f"INSERT INTO {schema}.reservation_slots (bucket_name, slot_index) VALUES ($1, -1)",
+            bucket,
+        )
+    finally:
+        await conn.close()
+    settings = _settings_for(pg_dsn, schema, rate_limit_sync_failure_policy="error")
+
+    with pytest.raises(RateLimitSynchronizationError) as raised:
+        await _main(
+            settings,
+            rate_limit_registry=registry,
+            _cron_registry=[_cron_spec("refused_slot_shape")],
+        )
+
+    cause = raised.value.__cause__
+    assert isinstance(cause, ReservationSlotShapeError)
+    assert cause.violations == (
+        ReservationSlotShapeViolation(
+            bucket_name=bucket, desired_slots=2, usable_slots=2, conflicting_slots=1
+        ),
+    )
+    await _assert_refused_boot_left_no_live_state(pg_dsn, schema, settings)
+    await _cleanup_schema_for(pg_dsn, schema)
+
+
+@pytest.mark.asyncio
+async def test_error_policy_boots_a_bucket_left_by_a_rolling_shrink(pg_dsn: str) -> None:
+    """A held, draining excess row from a live shrink must not fail boot.
+
+    That is the healthy state a rolling deploy shrinks into: the holder keeps
+    its slot until it finishes, and a version that treats the bucket's row
+    count as its cap would crash-loop every replica through the roll.
+    """
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    bucket = f"res_{new_base62()}".lower()
+    registry = RateLimitRegistry()
+    registry.register(ConcurrencyReservation(name=bucket, slots=2, lease=30.0, schema=schema))
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await conn.execute(
+            f"INSERT INTO {schema}.reservation_slots "
+            "(bucket_name, slot_index, job_id, held_by_worker_id, acquired_at, "
+            "lease_expires_at, draining) "
+            "VALUES ($1, 0, NULL, NULL, NULL, NULL, false), "
+            "       ($1, 1, NULL, NULL, NULL, NULL, false), "
+            "       ($1, 2, $2, $3, now(), now() + interval '1 hour', true)",
+            bucket,
+            new_uuid(),
+            new_uuid(),
+        )
+    finally:
+        await conn.close()
+    settings = _settings_for(pg_dsn, schema, rate_limit_sync_failure_policy="error")
+
+    async def _booted() -> bool:
+        # The health server binds its unix socket last, after the shape gate,
+        # cron registration and signal installation, so the file appearing is
+        # the whole boot passed (and it is the same observable the refusal
+        # tests assert stays absent).
+        return await asyncio.to_thread(os.path.exists, settings.health_socket_path)
+
+    await _run_until_ready(
+        lambda: _main(
+            settings,
+            rate_limit_registry=registry,
+            _cron_registry=[_cron_spec("shrink_actor")],
+        ),
+        _booted,
+    )
+
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        schedules = await conn.fetchval(
+            f"SELECT count(*) FROM {schema}.cron_schedules WHERE actor = 'shrink_actor'"
+        )
+        rows = await conn.fetch(
+            f"SELECT slot_index, draining FROM {schema}.reservation_slots "
+            "WHERE bucket_name = $1 ORDER BY slot_index",
+            bucket,
+        )
+    finally:
+        await conn.close()
+
+    assert schedules == 1, "the boot must pass the shape gate and reach cron registration"
+    assert [(row["slot_index"], row["draining"]) for row in rows] == [
+        (0, False),
+        (1, False),
+        (2, True),
+    ], "the shrink's held excess row must survive the boot untouched"
+    await _cleanup_schema_for(pg_dsn, schema)
+
+
+@pytest.mark.asyncio
+async def test_error_policy_reconciles_a_workflow_reservation_before_verifying_it(
+    pg_dsn: str,
+) -> None:
+    """A workflow bucket's stale excess row is reconciled before the shape gate.
+
+    Workflow reservations join the boot set after the first slot-sync pass. A
+    non-draining excess row left by the old, larger declaration must therefore
+    be removed by the reconcile paired with verification, not refuse a healthy
+    rolling shrink before the worker starts.
+    """
+    from taskq.workflows import Promise, StepContext, WorkflowApp, build, step
+
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    try:
+        bucket = f"res_{new_base62()}".lower()
+        previous = ConcurrencyReservation(name=bucket, slots=3, lease=30.0, schema=schema)
+        conn = await asyncpg.connect(pg_dsn)
+        try:
+            await previous.ensure_slots_on(conn)
+        finally:
+            await conn.close()
+
+        declared = ConcurrencyReservation(name=bucket, slots=2, lease=30.0)
+        app = WorkflowApp()
+
+        @app.actor(reservations=[declared])
+        async def workflow_guard(ctx: StepContext, payload: _Payload) -> None: ...
+
+        @app.workflow(f"strict_boot_{bucket}")
+        def strict_boot_flow() -> Promise[object]:
+            return build(step(workflow_guard, _Payload(x=1), key="guarded"))
+
+        settings = _settings_for(pg_dsn, schema, rate_limit_sync_failure_policy="error")
+
+        async def _booted() -> bool:
+            return await asyncio.to_thread(os.path.exists, settings.health_socket_path)
+
+        await _run_until_ready(
+            lambda: _main(
+                settings,
+                actor_registry={},
+                _cron_registry=[_cron_spec("workflow_shrink_actor")],
+            ),
+            _booted,
+        )
+
+        conn = await asyncpg.connect(pg_dsn)
+        try:
+            indices = await conn.fetch(
+                f"SELECT slot_index FROM {schema}.reservation_slots "
+                "WHERE bucket_name = $1 ORDER BY slot_index",
+                bucket,
+            )
+            schedules = await conn.fetchval(
+                f"SELECT count(*) FROM {schema}.cron_schedules "
+                "WHERE actor = 'workflow_shrink_actor'"
+            )
+        finally:
+            await conn.close()
+
+        assert [row["slot_index"] for row in indices] == [0, 1]
+        assert schedules == 1
+        assert declared.schema == "taskq", "boot must rebind a copy, not mutate the declaration"
+    finally:
+        await _cleanup_schema_for(pg_dsn, schema)
 
 
 # ── ensure_slots failure during reservation sync - warn and continue ──

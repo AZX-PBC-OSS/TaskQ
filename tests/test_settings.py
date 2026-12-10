@@ -637,6 +637,61 @@ def test_force_update_actor_config_via_env_true(monkeypatch: pytest.MonkeyPatch)
     assert s.force_update_actor_config is True
 
 
+# ── rate_limit_sync_failure_policy ──────────────────────────────────
+
+
+def test_rate_limit_sync_failure_policy_defaults_to_warn() -> None:
+    """The strict boot guard is opt-in: shipped deployments keep warning."""
+    assert _load().rate_limit_sync_failure_policy == "warn"
+
+
+def test_rate_limit_sync_failure_policy_accepts_error_via_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY=error opts into the boot refusal."""
+    monkeypatch.setenv("TASKQ_PG_DSN", _DSN)
+    monkeypatch.setenv("TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY", "error")
+    assert WorkerSettings.load().rate_limit_sync_failure_policy == "error"
+
+
+def test_rate_limit_sync_failure_policy_accepts_error_via_dict() -> None:
+    assert (
+        _load(TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY="error").rate_limit_sync_failure_policy
+        == "error"
+    )
+
+
+def test_rate_limit_sync_failure_policy_rejects_an_unknown_env_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The production environment-loading path rejects a misspelled policy."""
+    monkeypatch.setenv("TASKQ_PG_DSN", _DSN)
+    monkeypatch.setenv("TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY", "warning")
+
+    with pytest.raises(DotEnvModelError) as raised:
+        WorkerSettings.load()
+
+    assert "rate_limit_sync_failure_policy" in str(raised.value)
+
+
+@pytest.mark.parametrize("validate", [True, False])
+def test_rate_limit_sync_failure_policy_rejects_an_unknown_value(validate: bool) -> None:
+    """A typo must fail the load, never fall back to ``warn``.
+
+    Both validate modes: a deployment that believes it fails closed but
+    silently boots on ``"warning"`` is the failure this guards.
+    """
+    with pytest.raises(DotEnvModelError) as raised:
+        WorkerSettings.load_from_dict(
+            {
+                "TASKQ_PG_DSN": _DSN,
+                "TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY": "warning",
+            },
+            validate=validate,
+        )
+    assert "rate_limit_sync_failure_policy" in str(raised.value)
+
+
 # ── rate_limit_pg_fallback_enabled ──────────────────────────────────
 
 

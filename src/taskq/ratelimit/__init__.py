@@ -2,8 +2,10 @@
 
 from taskq.backend._protocol import RateLimitBackend
 from taskq.exceptions import (
+    RateLimitSynchronizationError,
     ReservationSlotShapeError,
     ReservationSlotShapeViolation,
+    WorkerBootError,
 )
 from taskq.ratelimit._provider import (
     get_redis_pool,
@@ -50,6 +52,7 @@ __all__ = [
     "RateLimitRef",
     "RateLimitRegistry",
     "RateLimitState",
+    "RateLimitSynchronizationError",
     "ReservationHandle",
     "ReservationRef",
     "ReservationSlotShapeError",
@@ -57,6 +60,7 @@ __all__ = [
     "SlidingWindow",
     "SyncResult",
     "TokenBucket",
+    "WorkerBootError",
     "get_redis_pool",
     "queue_concurrency_reservation_name",
     "register_rate_limit_registry",

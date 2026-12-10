@@ -71,6 +71,7 @@ from taskq.connections import (
     statement_cache_kwargs,
 )
 from taskq.constants import (
+    QUEUE_CONCURRENCY_PREFIX,
     TERMINAL_WRITE_BUDGET_SECS,  # Why: the release write's own budget: one of the two numbers the release-park lease warning's remedy arithmetic names.
     require_schema,
 )
@@ -79,7 +80,7 @@ from taskq.cron import (
     CronScheduleSpec,
     compute_next_fire_after,
 )
-from taskq.exceptions import MissingProvider, UnknownQueueError
+from taskq.exceptions import MissingProvider, RateLimitSynchronizationError, UnknownQueueError
 from taskq.obs import (
     clear_slot_pool_occupancy_source,
     events_level_filter,
@@ -1764,20 +1765,37 @@ async def _ensure_own_reservation_slots(
     budget every sibling bootstrap await carries. The bound matters because
     the dispatcher pool's ``command_timeout`` does not bound a pool ACQUIRE:
     under pool starvation a bare ``pool.acquire`` waits forever,
-    observed once as a 300s CI hang in this exact path). The pool-level
-    bound comes from ``ensure_slots``' ``timeout`` forward; a typed
-    ``ensure_slots_timeout`` warning (distinct from the generic
+    observed once as a 300s CI hang in this exact path. The checkout keeps
+    ``ensure_slots``' ``timeout`` forward, while an outer ``wait_for`` bounds
+    the whole call, including SQL on caller-supplied pools without a
+    driver-level command timeout.
+
+    Under the default ``rate_limit_sync_failure_policy="warn"`` a lapse is the
+    typed ``ensure_slots_timeout`` warning (distinct from the generic
     ``ensure_slots_failed`` so a starvation stall is diagnosable from logs
-    instead of surfacing as a mystery hang) is the failure surface:
-    observability, not a gate, a worker able to do work must start, the
-    same doctrine the resolved-capacity read above follows. The next
-    restart re-runs the idempotent materialisation.
+    instead of surfacing as a mystery hang) and a failure is
+    ``ensure_slots_failed``: observability, not a gate, a worker able to do
+    work must start, the same doctrine the resolved-capacity read above
+    follows, and the next restart re-runs the idempotent materialisation.
+    Under ``"error"`` the first failure refuses the boot instead, naming the
+    bucket; the refusal does not also log, so the cause is not reported twice.
     """
-    budget = deps.settings.dispatcher_command_timeout
+    settings = deps.settings
+    budget = settings.dispatcher_command_timeout
     for res in own_reservations:
         try:
-            await res.ensure_slots(deps.dispatcher_pool, timeout=budget)
+            await asyncio.wait_for(
+                res.ensure_slots(deps.dispatcher_pool, timeout=budget),
+                timeout=budget,
+            )
         except TimeoutError as exc:
+            if settings.rate_limit_sync_failure_policy == "error":
+                raise _rate_limit_sync_refusal(
+                    settings,
+                    f"materialising slot rows for reservation bucket {res.name!r}",
+                    exc,
+                    budget=budget,
+                ) from exc
             _startup_log.warning(
                 "ensure_slots_timeout",
                 bucket_name=res.name,
@@ -1785,11 +1803,163 @@ async def _ensure_own_reservation_slots(
                 error=str(exc),
             )
         except Exception as exc:
+            if settings.rate_limit_sync_failure_policy == "error":
+                raise _rate_limit_sync_refusal(
+                    settings,
+                    f"materialising slot rows for reservation bucket {res.name!r}",
+                    exc,
+                    budget=budget,
+                ) from exc
             _startup_log.warning(
                 "ensure_slots_failed",
                 bucket_name=res.name,
                 error=str(exc),
             )
+
+
+def _rate_limit_sync_refusal(
+    settings: WorkerSettings,
+    operation: str,
+    exc: Exception,
+    *,
+    budget: float,
+) -> RateLimitSynchronizationError:
+    """The one boot refusal for an unusable rate-limit/slot state.
+
+    Built rather than raised so each call site keeps its own ``from exc``:
+    the exact underlying exception stays on ``__cause__`` while the message
+    carries the operation, the schema, the boot budget, and the setting that
+    ordered the refusal.
+    """
+    return RateLimitSynchronizationError(
+        f"Refusing worker boot: {operation} failed in schema "
+        f"{settings.schema_name!r} within the {budget}s "
+        f"dispatcher_command_timeout: {exc!r}. "
+        "TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY='error' refuses a boot whose "
+        "rate-limit buckets or reservation slots may be unusable, because every "
+        "reservation acquire would deny and snooze its jobs indefinitely. Fix "
+        "the underlying error and restart the worker."
+    )
+
+
+async def _sync_rate_limit_buckets(
+    settings: WorkerSettings,
+    rl_registry: RateLimitRegistry,
+    deps: WorkerDeps,
+) -> None:
+    """Publish the registered rate-limit buckets at boot, bounded and policy-aware.
+
+    Bounded with ``dispatcher_command_timeout`` because the publish loop checks
+    a connection out and writes one row per PG-backed bucket, and a wedged pool
+    or store must not park startup past the budget every sibling boot step
+    carries. ``"warn"`` keeps the historical
+    ``sync_rate_limit_buckets_failed`` warning; ``"error"`` refuses the boot.
+    """
+    # Bound at call time, not module scope: the ratelimit package's public sync
+    # helpers are the seam an embedding (or a boot-mode test) replaces before
+    # the worker resolves them, and a shared reference would pin the original.
+    from taskq import ratelimit as ratelimit_api
+
+    budget = settings.dispatcher_command_timeout
+    try:
+        await asyncio.wait_for(
+            ratelimit_api.sync_rate_limit_buckets(
+                rl_registry, deps.worker_pool, schema=settings.schema_name
+            ),
+            timeout=budget,
+        )
+    except Exception as exc:
+        if settings.rate_limit_sync_failure_policy == "error":
+            raise _rate_limit_sync_refusal(
+                settings, "publishing rate-limit buckets", exc, budget=budget
+            ) from exc
+        _startup_log.warning(
+            "sync_rate_limit_buckets_failed",
+            error=str(exc),
+            error_type=type(exc).__name__,
+            timeout_seconds=budget,
+        )
+
+
+async def _sync_reservation_slots(
+    settings: WorkerSettings,
+    reservations: list[ConcurrencyReservation],
+    deps: WorkerDeps,
+) -> None:
+    """Reconcile *reservations*' slot rows to their declared caps, policy-aware.
+
+    ``sync_slots`` bounds its whole pass (one checkout, one statement per
+    bucket) with *timeout*. A bucket's ``skipped_held`` rows are the excess
+    rows a live shrink marks ``draining`` and leaves to their holders: a
+    report, never a failure. ``"warn"`` keeps the historical
+    ``sync_slots_failed`` warning; ``"error"`` refuses the boot.
+    """
+    from taskq import ratelimit as ratelimit_api
+
+    budget = settings.dispatcher_command_timeout
+    try:
+        await ratelimit_api.sync_slots(
+            reservations,
+            deps.worker_pool,
+            schema=settings.schema_name,
+            timeout=budget,
+        )
+    except Exception as exc:
+        if settings.rate_limit_sync_failure_policy == "error":
+            raise _rate_limit_sync_refusal(
+                settings, "reconciling reservation slot rows", exc, budget=budget
+            ) from exc
+        _startup_log.warning(
+            "sync_slots_failed",
+            error=str(exc),
+            error_type=type(exc).__name__,
+            timeout_seconds=budget,
+        )
+
+
+async def _verify_own_reservation_slots(
+    deps: WorkerDeps,
+    own_reservations: list[ConcurrencyReservation],
+) -> None:
+    """Refuse boot when this worker's own reservation buckets cannot serve their caps.
+
+    Only under ``rate_limit_sync_failure_policy="error"``: the default never
+    queries slot shapes, so a healthy-but-unverified boot stays exactly as
+    cheap as it was. The set verified is this worker's own declarations (vanilla
+    actors and workflow nodes), never the operator-mutable queue-cap buckets a
+    reused registry may still carry: those are reconciled by the fenced
+    ``sync_slots_with_conn`` path and refreshed live, so a concurrent
+    ``taskq queue set-cap`` must never fail a boot.
+
+    The verified buckets are reconciled first: the bootstrap's earlier sync pass
+    runs before the workflow reservations join ``own_reservations``, and
+    :func:`taskq.ratelimit.verify_reservation_slots` rightly rejects the
+    non-draining excess rows a shrunken bucket leaves behind.
+    """
+    settings = deps.settings
+    if settings.rate_limit_sync_failure_policy != "error":
+        return
+    from taskq import ratelimit as ratelimit_api
+
+    budget = settings.dispatcher_command_timeout
+    verified = [
+        res for res in own_reservations if not res.name.startswith(QUEUE_CONCURRENCY_PREFIX)
+    ]
+    await _sync_reservation_slots(settings, verified, deps)
+    try:
+        await ratelimit_api.verify_reservation_slots(
+            verified,
+            deps.dispatcher_pool,
+            schema=settings.schema_name,
+            timeout=budget,
+        )
+    except Exception as exc:
+        raise _rate_limit_sync_refusal(
+            settings,
+            f"verifying the slot shape of {len(verified)} own reservation bucket(s)",
+            exc,
+            budget=budget,
+        ) from exc
 
 
 def _bootstrap_guards_and_registries(
@@ -2157,8 +2327,6 @@ async def _main(
         # tests), not the gate's has_redis_configured.
         _emit_progress_fanout_unconfigured_warning(redis_client=deps.redis_client)
 
-        from taskq.ratelimit import sync_rate_limit_buckets, sync_slots
-
         # The resolved rate-limit registry may carry reservations declared
         # for other schemas/databases (e.g. sibling apps sharing one
         # registry). Only this worker's own schema is in scope: touching
@@ -2170,26 +2338,8 @@ async def _main(
             if res.schema == settings.schema_name
         ]
 
-        try:
-            await sync_rate_limit_buckets(
-                resolved_rl_registry, deps.worker_pool, schema=settings.schema_name
-            )
-        except Exception as exc:
-            _startup_log.warning(
-                "sync_rate_limit_buckets_failed",
-                error=str(exc),
-            )
-        try:
-            await sync_slots(
-                own_reservations,
-                deps.worker_pool,
-                schema=settings.schema_name,
-            )
-        except Exception as exc:
-            _startup_log.warning(
-                "sync_slots_failed",
-                error=str(exc),
-            )
+        await _sync_rate_limit_buckets(settings, resolved_rl_registry, deps)
+        await _sync_reservation_slots(settings, own_reservations, deps)
 
         # The scope bootstraps' first use of user-registered factories
         # runs in the pre-watchdog window (the loop keeps scheduling, so
@@ -2547,6 +2697,13 @@ async def _main(
         # acquire denying (ReservationUnavailable), the guarded steps parked
         # forever.
         await _ensure_own_reservation_slots(deps, own_reservations)
+        # The shape gate rides immediately after materialisation and before
+        # cron registration, signal installation, the health server and the
+        # worker TaskGroup: a refusal unwinds through the deregistration
+        # callback above while the pools are still open, so a replica a
+        # supervisor is about to retry never leaves a registered worker row or
+        # a listening probe behind.
+        await _verify_own_reservation_slots(deps, own_reservations)
 
         if _wf_execution is not None and _wf_cohort_configs:
             # an unconsumed projected wf queue refuses the boot — the vanilla

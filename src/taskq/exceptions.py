@@ -60,6 +60,7 @@ __all__ = [
     "RateLimitCostExceededError",
     "RateLimitDependencyUnavailable",
     "RateLimitStoreCorrupt",
+    "RateLimitSynchronizationError",
     "ReservationSlotShapeError",
     "ReservationSlotShapeViolation",
     "ReservationUnavailable",
@@ -84,6 +85,7 @@ __all__ = [
     "UniqueForLockTimeoutError",
     "UnknownQueueError",
     "UnsupportedPostgresVersionError",
+    "WorkerBootError",
     "WorkerOwnershipMismatch",
     "WorkflowCancellationRequiredError",
     "WorkflowRetryRequiredError",
@@ -989,6 +991,30 @@ class ReservationSlotShapeError(TaskQError):
         )
         lines.append(self.hint)
         super().__init__("\n".join(lines))
+
+
+class WorkerBootError(TaskQError):
+    """Base for opt-in worker bootstrap guards that refuse the boot.
+
+    Raised when a :data:`~taskq.settings.WorkerBootPolicy` setting is
+    ``"error"`` and boot cannot satisfy the guarantee it names. The exact
+    underlying failure rides ``__cause__`` (a sync error, a
+    :class:`TimeoutError`, or a :class:`ReservationSlotShapeError`), so a
+    supervisor catches one type for every opt-in refusal and still logs the
+    real cause. Bootstrap raises it cleanly: the layer that refuses does not
+    also log the same failure.
+    """
+
+
+class RateLimitSynchronizationError(WorkerBootError):
+    """Rate-limit buckets or reservation slot rows are unusable at boot.
+
+    Raised by worker bootstrap under ``rate_limit_sync_failure_policy="error"``
+    when publishing rate-limit buckets, reconciling this worker's reservation
+    slot rows, or verifying their shape fails or times out within
+    ``dispatcher_command_timeout``. The failing operation and bucket (where one
+    is named) are in the message and the underlying exception in ``__cause__``.
+    """
 
 
 class RateLimitCostError(TaskQError):
