@@ -115,7 +115,8 @@ class ClientNotOpenError(RuntimeError):
 
 
 class JobFailed(TaskQError):
-    """:meth:`JobHandle.wait` saw a non-success terminal state.
+    """:meth:`JobHandle.wait` or :meth:`JobHandle.poll_result` saw a
+    non-success terminal state.
 
     Carries the row so callers can inspect ``status``, ``error_class``,
     ``error_message``, and ``error_traceback``. Distinct from
@@ -133,7 +134,8 @@ class JobFailed(TaskQError):
 
 
 class ResultUnavailable(TaskQError):
-    """:meth:`JobHandle.wait` saw a terminal state but no usable result.
+    """:meth:`JobHandle.wait` or :meth:`JobHandle.poll_result` saw a
+    terminal state but no usable result.
 
     Causes:
     - result TTL expired before the call;

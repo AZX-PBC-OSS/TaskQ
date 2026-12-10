@@ -506,7 +506,7 @@ for tests and simulators.
 | `name` | `str` | Actor name (from `name=` or `fn.__qualname__`). |
 | `queue` | `str` | Default queue. |
 | `payload_type` | `type[P]` | The Pydantic model class for `P`. Used to validate raw payloads at dispatch time. |
-| `result_adapter` | `TypeAdapter[R]` | Pydantic `TypeAdapter` for `R`. Serialises the result to JSONB on the worker side and deserialises it in `JobHandle.wait()`. |
+| `result_adapter` | `TypeAdapter[R]` | Pydantic `TypeAdapter` for `R`. Serialises the result to JSONB on the worker side and deserialises it in `JobHandle.wait()` and `JobHandle.poll_result()`. |
 | `retry` | `RetryPolicy` | The actor's retry policy. |
 | `result_ttl` | `timedelta \| None` | Result retention window. |
 | `singleton` | `bool` | Whether singleton enforcement is active. |
@@ -1194,8 +1194,8 @@ transactional consume is silently disabled, not enabled.
 Handles returned by `ctx.jobs.enqueue()` and `ctx.jobs.enqueue_batch()` (both
 `batch.item_handles` and `batch.finalizer_handle`) do **not** have a client bound to them.
 Calling `.status()`, `.refresh()`, `.attempts()`, or `.cancel()` on these handles raises
-`RuntimeError`. `.wait()` works because it reads through the backend directly. To poll a sub-job's
-result from outside the actor body, pass its `job_id` to a full `JobsClient` instance:
+`RuntimeError`. `.wait()` and `.poll_result()` work because they read through the backend directly.
+To re-read a sub-job from application code, pass its `job_id` to a full `JobsClient` instance:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 sub_handle = await ctx.jobs.enqueue(process_item, ItemPayload(item_id=item_id))

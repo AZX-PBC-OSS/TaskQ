@@ -1,7 +1,11 @@
 # Client
 
-`TaskQ`, `JobsClient`, `TaskQClient`, `JobHandle`, `CancelResult`, `ActorsClient`,
-and `parent_tags`.
+`TaskQ`, `JobsClient`, `TaskQClient`, `JobHandle`, `NotFinished`, `CancelResult`,
+`ActorsClient`, and `parent_tags`.
+
+`NotFinished` is `JobHandle.poll_result()`'s frozen outcome for a non-terminal job;
+it carries the status the single read observed. See the [Clients guide's
+`poll_result()` section](../guides/jobs-clients.md#poll_result).
 
 `TaskQClient` is the structural `typing.Protocol` satisfied by both `TaskQ` and
 `JobsClient`; annotate injected clients with it so application services take a

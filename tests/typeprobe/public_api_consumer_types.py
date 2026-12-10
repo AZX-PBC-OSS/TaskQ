@@ -16,12 +16,15 @@ from uuid import UUID
 
 import asyncpg
 import structlog
+from pydantic import BaseModel
 
 from taskq import (
     DeadLetterSummary,
     JobHandle,
     JobRow,
     JobsClient,
+    JobStatus,
+    NotFinished,
     PgCredential,
     ProgressEvent,
     ProgressTreeTooLargeError,
@@ -58,6 +61,7 @@ from taskq.backend import (
 from taskq.backend import (
     retention_policy_floor as backend_retention_policy_floor,
 )
+from taskq.client import NotFinished as ClientNotFinished
 from taskq.connections import RedisFactory
 from taskq.obs import (
     ExcInfoSafeBoundLogger,
@@ -434,3 +438,69 @@ def prune_results_are_one_class_on_every_import_path(
     expire_before: datetime = expired.expire_before
     assert identical is authoritative
     return authoritative, expire_before
+
+
+# -- Bounded single-read result polling (``poll_result``) --
+
+
+class _OrderResult(BaseModel):
+    order_id: str
+
+
+def poll_outcome_resolves_to_one_type(outcome: ClientNotFinished) -> NotFinished:
+    """``taskq.client.NotFinished`` and ``taskq.NotFinished`` are one type."""
+    return outcome
+
+
+async def poll_result_narrows_a_typed_handle(handle: JobHandle[_OrderResult]) -> str | None:
+    """Matching ``NotFinished`` narrows ``R | NotFinished`` to the validated model."""
+    outcome = await handle.poll_result(read_timeout=2.0)
+    if isinstance(outcome, NotFinished):
+        return None
+    return outcome.order_id
+
+
+async def poll_result_narrows_a_none_handle(handle: JobHandle[None]) -> JobStatus | None:
+    """After matching ``NotFinished``, the terminal arm is exactly ``None``."""
+    outcome = await handle.poll_result()
+    if isinstance(outcome, NotFinished):
+        return outcome.status
+    return outcome
+
+
+async def poll_result_narrows_a_generic_handle[R: BaseModel | None](
+    handle: JobHandle[R],
+) -> R | JobStatus:
+    """Matching ``NotFinished`` also narrows a generic terminal arm to ``R``."""
+    outcome = await handle.poll_result()
+    if isinstance(outcome, NotFinished):
+        return outcome.status
+    return outcome
+
+
+async def poll_result_reports_the_non_terminal_status(
+    handle: JobHandle[_OrderResult],
+) -> JobStatus | None:
+    """An HTTP poll endpoint reads the live status off the outcome."""
+    outcome = await handle.poll_result()
+    return outcome.status if isinstance(outcome, NotFinished) else None
+
+
+async def pass_poll_result_read_timeout_positionally(handle: JobHandle[None]) -> None:
+    """``read_timeout`` is keyword-only: a positional bound must red."""
+    await handle.poll_result(
+        2.0
+    )  # MUST_ERROR(reportCallIssue, too-many-positional-arguments): read_timeout is keyword-only
+
+
+async def pass_poll_result_read_timeout_as_text(handle: JobHandle[None]) -> None:
+    """A text budget is not a delay: the checker refuses it before runtime validation."""
+    await handle.poll_result(
+        read_timeout="2.0"
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): read_timeout is float | None
+
+
+async def use_poll_result_without_narrowing(handle: JobHandle[_OrderResult]) -> str:
+    """Reading the result field off the outcome union without narrowing must red."""
+    outcome = await handle.poll_result()
+    return outcome.order_id  # MUST_ERROR(reportAttributeAccessIssue, missing-union-attribute): NotFinished has no order_id

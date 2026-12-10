@@ -1514,7 +1514,7 @@ handle: JobHandle[OrderResult] = await client.enqueue(process_order, payload)
 | `job_id` | `JobId` (UUID) | The job's unique identifier. |
 | `actor_name` | `str` | The actor this job targets. |
 | `queue` | `str` | The queue the job was enqueued on. |
-| `row` | `JobRow` | The last row this handle observed: seeded at construction by the row `enqueue()`/`get()` fetched, advanced by every row fetch through the handle (`refresh()`, `status()`, `wait()`), and free to read (no backend round trip). `progress_stream()` does not advance it; see [`progress_stream()`](#progress_stream). Read-only; assignment raises `AttributeError`. |
+| `row` | `JobRow` | The last row this handle observed: seeded at construction by the row `enqueue()`/`get()` fetched, advanced by every row fetch through the handle (`refresh()`, `status()`, `poll_result()`, `wait()`), and free to read (no backend round trip). `progress_stream()` does not advance it; see [`progress_stream()`](#progress_stream). Read-only; assignment raises `AttributeError`. |
 | `was_existing` | `bool` | `True` when the handle wraps a deduplicated (existing) job rather than a fresh insert. |
 
 ### Methods
@@ -1531,7 +1531,7 @@ property to the fetched row; on return, `row` is the terminal row the result was
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `timeout` | `float \| None` | `None` | Maximum seconds to wait. `None` means wait indefinitely. |
+| `timeout` | `float \| None` | `None` | Maximum seconds to wait. `None` means wait indefinitely. Otherwise this must be a finite non-negative number; invalid values raise `ValueError` before any backend call. Zero raises `TimeoutError` immediately. |
 
 **Returns:** `R`: the actor's validated return value. Never `R | None`.
 
@@ -1542,6 +1542,48 @@ property to the fetched row; on return, `row` is the terminal row the result was
 | `JobFailed` | Terminal status is not `"succeeded"` (`"failed"`, `"cancelled"`, `"crashed"`, `"abandoned"`). The `row` attribute carries the full `JobRow` for inspection. |
 | `ResultUnavailable` | Status is `"succeeded"` but no result is stored (TTL expired, actor returned `None` while `R` is non-`None`). The `row` attribute is available; `reason` distinguishes `"result_ttl_expired"` (the row carries the past `result_expires_at` stamp; the message names the expiry instant and says only that no result is stored, swept after expiry or the actor stored none, the stamp cannot distinguish the two) from `"not_stored"`. |
 | `TimeoutError` | `timeout` elapsed before a terminal transition was observed. |
+| `ValueError` | `timeout` is a `bool`, non-number, `NaN`, `±inf`, or negative; raised before any backend call. |
+
+#### `poll_result()`
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+async def poll_result(self, *, read_timeout: float | None = None) -> R | NotFinished: ...
+```
+
+One bounded backend read: at most one `backend.get`, never a poll or a sleep. Use it when the
+caller owns the poll cadence — an HTTP polling endpoint, a non-blocking orchestrator checking for
+a terminal result, or a `ctx.jobs` sub-handle. It works identically on client-backed and
+backend-only handles, and advances the handle's `row` property (and `archived`) to the row it
+read, exactly as `wait()` does.
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `read_timeout` | `float \| None` | `None` | Maximum seconds for the single backend read. `None` leaves it unbounded. Must be a finite positive number; anything else raises `ValueError` before the backend is touched. |
+
+**Returns:** `NotFinished(status=...)` when the job is not terminal (`pending`, `scheduled`, or
+`running`), otherwise the validated `R`. For `JobHandle[None]`, a terminal success returns
+`None`, which is distinct from `NotFinished`. `NotFinished` is a frozen, slotted dataclass
+exported from both `taskq` and `taskq.client`.
+
+**Raises:**
+
+| Exception | When |
+|---|---|
+| `JobFailed` | Terminal status is not `"succeeded"`; `row` carries the full terminal row. |
+| `ResultUnavailable` | Status is `"succeeded"` but no usable result is stored. |
+| `pydantic.ValidationError` | The stored result does not match `R`. |
+| `KeyError` | The job exists in neither `jobs` nor `jobs_archive`; the handle keeps its last observed row. |
+| `TimeoutError` | `read_timeout` elapsed before the read returned. A timeout raised by the driver propagates as itself. |
+| `ValueError` | `read_timeout` is a `bool`, non-number, `NaN`, `±inf`, or `<= 0`; raised before any backend call. |
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+from taskq import NotFinished
+
+outcome = await handle.poll_result(read_timeout=2.0)
+if isinstance(outcome, NotFinished):
+    return {"status": outcome.status}
+return {"status": "succeeded", "result": outcome}
+```
 
 #### `status()`
 
@@ -2439,8 +2481,9 @@ by application code. For actor-side usage see [Actor API: Sub-job enqueuing](act
 
 Handles returned by `ctx.jobs.enqueue()` and `ctx.jobs.enqueue_batch()` do **not** have a client
 bound to them. Calling `.status()`, `.refresh()`, `.attempts()`, or `.cancel()` on these handles
-raises `RuntimeError`. `.wait()` works because it reads through the backend directly. To poll a
-sub-job's result from outside the actor body, pass its `job_id` to a full `JobsClient` instance:
+raises `RuntimeError`. `.wait()` and `.poll_result()` work because they read through the backend
+directly. To re-read a sub-job from application code, pass its `job_id` to a full `JobsClient`
+instance:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 sub_handle = await ctx.jobs.enqueue(process_item, ItemPayload(item_id=item_id))
@@ -2671,8 +2714,8 @@ from taskq.exceptions import (
 | `BatchMaxPendingExceededError` | A bulk enqueue (`enqueue_batch()` / `enqueue_batch_fast()` / the chunked arm of `enqueue_batch_streaming()`) partitioned admission per actor and refused some: the within-cap actors' items were inserted first, then this raises. Fields: `refusals` (list of `MaxPendingExceededError`, one per over-cap actor), `refused_indices` (actor -> indices into the caller's items), `admitted_count` (int). Not a `MaxPendingExceededError` subclass: part of the batch is already stored; retry only the refused items or rely on idempotency keys. An `except BackpressureError` handler catches this too and must consult `admitted_count` / `refused_indices` before any whole-batch retry. |
 | `SingletonCollisionError` | `enqueue()` called for a singleton actor that already has an active job. Fields: `actor` (str), `blocking_job_id` (UUID or None), `retry_after` (timedelta or None). |
 | `PayloadValidationError` | Pydantic validation of the payload fails at enqueue time or at dispatch time. Non-retryable regardless of retry policy. Fields: `actor`, `payload_schema_ver`, `validation_errors`, `item_index`. |
-| `JobFailed` | `JobHandle.wait()` observed a non-success terminal status. Field: `row` (JobRow) with `status`, `error_class`, `error_message`, `error_traceback`. |
-| `ResultUnavailable` | `JobHandle.wait()` observed `"succeeded"` but no usable result is stored (TTL expired, `None` returned where `R` is non-`None`). Fields: `row` (JobRow), `reason` (`"result_ttl_expired"` | `"not_stored"`; the past stamp in the `"result_ttl_expired"` case proves the TTL elapsed, not whether a sweep removed the result). |
+| `JobFailed` | `JobHandle.wait()` or `JobHandle.poll_result()` observed a non-success terminal status. Field: `row` (JobRow) with `status`, `error_class`, `error_message`, `error_traceback`. |
+| `ResultUnavailable` | `JobHandle.wait()` or `JobHandle.poll_result()` observed `"succeeded"` but no usable result is stored (TTL expired, `None` returned where `R` is non-`None`). Fields: `row` (JobRow), `reason` (`"result_ttl_expired"` | `"not_stored"`; the past stamp in the `"result_ttl_expired"` case proves the TTL elapsed, not whether a sweep removed the result). |
 
 **Catching backpressure generically.** `MaxPendingExceededError`, `SingletonCollisionError`, and
 `BatchMaxPendingExceededError` all subclass `BackpressureError`, so `except BackpressureError` is a
