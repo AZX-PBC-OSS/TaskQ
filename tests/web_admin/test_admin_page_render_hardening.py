@@ -10,11 +10,9 @@ pinning the seams its matrix left thin:
    EXACT transport, forced through the real seam
    (``_factory.get_realtime_mode``, the function ``get_realtime_ctx``
    looks up at call time);
-2. inline event handlers: the rate-limits bucket reset was the first
-   fixed - a whole-repo render scan finds the others (the job detail
-   page's cancel/retry confirms interpolate ``job.id`` into inline
-   ``onclick`` JS strings, the same attribute-entity-decodes-before-JS
-   class);
+2. inline JavaScript: no served page ships ``on*=`` handlers, and the
+   destructive-action confirms ride escaped data attributes plus the
+   external chrome script's delegated submit listener;
 3. the tojson edges: the ``</script>`` break-out and the entity
    round-trip, evaluated under Node - and ``window.TASKQ_BASE_PATH``,
    still HTML-escaped inside a script context;
@@ -35,6 +33,7 @@ import re
 import shutil
 import subprocess
 from datetime import UTC, datetime
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -260,13 +259,10 @@ def test_degraded_mode_refreshes_like_polling(
 def test_no_page_serves_an_inline_event_handler(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """every rendered page, probed with hostile stored data (a bucket name
-    carrying the JS-string breakout the rate-limits fix removed), must ship
-    zero inline ``on*=`` handlers. The fix removed the bucket reset's
-    handler; the job detail page's cancel and retry confirms still
-    interpolate a value into inline onclick JS strings - the same
-    attribute-entity-decodes-before-the-JS-runs class, one missed instance
-    away from the next keyed-bucket bug."""
+    """Every rendered page, probed with hostile stored data (a bucket name
+    carrying a JS-string breakout), must ship zero inline ``on*=`` handlers.
+    Confirmation values ride escaped data attributes and the external chrome
+    listener, never inline JavaScript strings."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     monkeypatch.setenv("TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET", "true")
 
@@ -315,8 +311,8 @@ def test_job_detail_confirms_ride_data_not_inline_js(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The job detail page's cancel/retry confirms must carry the label as
-    escaped DATA and confirm through the delegated listener - the idiom
-    the rate-limits page was converted to."""
+    escaped DATA and confirm through the external chrome script's delegated
+    submit listener - the idiom the rate-limits page was converted to."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     client = _make_client(_ClockPool(_ClockConn(fetchrow=_job_row(_JOB_ID))))
     html = client.get(f"/jobs/{_JOB_ID}").text
@@ -324,6 +320,13 @@ def test_job_detail_confirms_ride_data_not_inline_js(
         "the cancel confirm's label must ride as a data attribute"
     )
     assert 'data-confirm-label="Retry job' not in html, "a running job renders no retry form"
+    assert "/static/chrome.js" in html, (
+        "the page must confirm through the external chrome script's delegated submit listener"
+    )
+    assert "addEventListener(" not in html, (
+        "the confirm listener ships in /static/chrome.js, never inline: a strict host "
+        "script-src 'self' blocks inline scripts"
+    )
 
     terminal_job = _job_row(_JOB_ID)
     terminal_job["status"] = "failed"
@@ -332,12 +335,76 @@ def test_job_detail_confirms_ride_data_not_inline_js(
     assert 'data-confirm-label="Retry job' in html, (
         "the retry confirm's label must ride as a data attribute"
     )
-    assert "addEventListener('submit'" in html or 'addEventListener("submit"' in html, (
-        "the page must confirm through a delegated submit listener"
-    )
 
 
 # ── 3. the tojson edges ───────────────────────────────────────────────────
+
+
+class _ExecutableInlineScripts(HTMLParser):
+    """Collects the bodies of inline executable <script> tags: those without
+    a src and with a script type, so inert JSON islands are skipped."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scripts: list[str] = []
+        self._current: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag != "script":
+            return
+        attributes = dict(attrs)
+        script_type = (attributes.get("type") or "").strip().lower()
+        executable = script_type in ("", "text/javascript", "module")
+        self._current = [] if executable and not attributes.get("src") else None
+
+    def handle_data(self, data: str) -> None:
+        if self._current is not None:
+            self._current.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script" and self._current is not None:
+            self.scripts.append("".join(self._current))
+            self._current = None
+
+
+def _inline_scripts(html: str) -> list[str]:
+    parser = _ExecutableInlineScripts()
+    parser.feed(html)
+    return parser.scripts
+
+
+def test_pages_with_destructive_confirms_ship_no_inline_scripts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The actors and rate-limits confirm listeners and the job detail one
+    live in the external chrome script: a strict host script-src 'self'
+    blocks every inline script, so a page that still carries one silently
+    loses its confirmation prompt."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET", "true")
+
+    class _BucketConn(_ClockConn):
+        async def fetch(self, query: str, *args: object) -> list[StubRecord]:
+            if "rate_limit_buckets" in query:
+                return [
+                    StubRecord(
+                        bucket_name="emails",
+                        kind="token_bucket",
+                        state={},
+                        updated_at=datetime(2026, 9, 27, 12, 0, tzinfo=UTC),
+                    )
+                ]
+            return []
+
+    client = _make_client(_ClockPool(_BucketConn(fetchrow=_job_row(_JOB_ID))))
+    for page in ("/actors", "/rate-limits"):
+        assert _inline_scripts(client.get(page).text) == [], (
+            f"{page} ships an inline executable script; its confirm must ride the external chrome script"
+        )
+    job_detail_scripts = _inline_scripts(client.get(f"/jobs/{_JOB_ID}").text)
+    assert not [s for s in job_detail_scripts if "confirm(" in s], (
+        "the job detail confirm must ride the external chrome script, not an inline block"
+    )
 
 
 def _job_config(client: TestClient, **params: str) -> str:

@@ -1,16 +1,6 @@
 {% extends "_base.html" %}
 {% set active_page = "actors" %}
 {% block title %}Actors — TaskQ Admin{% endblock %}
-{% block head %}
-<script>
-document.addEventListener('submit', function(e) {
-  var form = e.target;
-  if (!form.classList.contains('deregister-form')) return;
-  var actor = form.dataset.actor || 'this actor';
-  if (!confirm('Deregister ' + actor + '?')) e.preventDefault();
-});
-</script>
-{% endblock %}
 {% block content %}
 <div class="space-y-4">
   <div class="flex flex-wrap items-center justify-between gap-2">

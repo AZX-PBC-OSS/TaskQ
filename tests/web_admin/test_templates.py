@@ -1,5 +1,6 @@
 """Tests for base template rendering, static file serving, and template safety."""
 
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -89,6 +90,46 @@ def test_base_template_contains_htmx_script_tag(
     """DoD: _base.html includes an HTMX script tag referencing the /static/ path."""
     html = _render_base(monkeypatch=monkeypatch, pool=stub_pool)
     assert '<script src="/static/htmx.min.js"></script>' in html
+
+
+def test_base_template_chrome_carries_no_alpine_directives(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """The chrome's own controls are plain HTML and the external script: an
+    Alpine expression here would be blocked by a strict host script-src
+    'self' (and by the CSP-safe Alpine build)."""
+    html = _render_base(monkeypatch=monkeypatch, pool=stub_pool)
+    directives = re.findall(r"\s(?:x-[a-z-]+|@[a-z.]+)=", html)
+    assert directives == [], f"_base.html carries Alpine directives: {directives}"
+
+
+def test_base_template_theme_toggle_is_a_native_button_with_frame_zero_icons(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """The toggle stays a keyboard-operable button with an accessible name,
+    and both icon states are plain CSS visibility so the correct one shows on
+    frame 0 without waiting for a script."""
+    html = _render_base(monkeypatch=monkeypatch, pool=stub_pool)
+    button = re.search(r"<button[^>]*data-theme-toggle[^>]*>(.*?)</button>", html, re.S)
+    assert button is not None, "the theme toggle must be a button carrying the data hook"
+    start_tag = button.group(0)[: button.group(0).index(">") + 1]
+    assert 'type="button"' in start_tag, "the toggle must not submit a surrounding form"
+    assert 'aria-label="Toggle dark mode"' in start_tag, (
+        "the icon-only toggle needs an accessible name"
+    )
+    assert '<span class="theme-toggle-sun">☀</span>' in button.group(1)
+    assert '<span class="theme-toggle-moon">☾</span>' in button.group(1)
+
+    style = re.search(r"<style>(.*?)</style>", html, re.S)
+    assert style is not None, "the chrome must style the toggle's two icon states"
+    css = style.group(1)
+    for rule in (
+        r"\.theme-toggle-sun\s*\{\s*display:\s*inline;?\s*\}",
+        r"\.theme-toggle-moon\s*\{\s*display:\s*none;?\s*\}",
+        r"\.dark\s+\.theme-toggle-sun\s*\{\s*display:\s*none;?\s*\}",
+        r"\.dark\s+\.theme-toggle-moon\s*\{\s*display:\s*inline;?\s*\}",
+    ):
+        assert re.search(rule, css), f"the toggle's frame-0 rule is missing: {rule}"
 
 
 def test_meta_refresh_delay_is_floored_at_one_second(

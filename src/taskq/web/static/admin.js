@@ -10,12 +10,14 @@
     var ALL_STATUSES = ACTIVE_STATUSES.concat(TERMINAL_STATUSES);
 
     // ── The status colors' single client-side source ────────────────────
-    // The server emits the maps as JSON (window.__taskqStatusClasses,
-    // rendered from admin/_constants.py - the same map job_card's
+    // The server renders the maps into the inert #taskq-status-classes JSON
+    // island (from admin/_constants.py - the same map job_card's
     // status_badge macro renders badges from). The three maps below are
     // DERIVED views of it, never hand-maintained: a status color changes
     // in the Python dict or nowhere.
-    var SERVER_CLASSES = window.__taskqStatusClasses || { chip: {}, text: {}, badgeBase: "" };
+    var SERVER_CLASSES = JSON.parse(
+        document.getElementById("taskq-status-classes").textContent
+    );
 
     var STATUS_COLORS = {};
     var CHIP_COLORS = {};

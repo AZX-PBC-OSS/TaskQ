@@ -98,6 +98,8 @@ const filterForm = {
     closest() { return null; },
 };
 
+const statusIsland = { textContent: JSON.stringify({ chip: {}, text: {}, badgeBase: "" }) };
+
 global.window = { __taskqJobConfig: { tab: "live", liveOn: true, pollIntervalMs: 1000, basePath: "/admin" }, htmx: {} };
 global.document = {
     addEventListener(name, fn) { listeners[name] = fn; },
@@ -107,6 +109,7 @@ global.document = {
     },
     getElementById(id) {
         if (id === "job-table-container") return currentTableContainer;
+        if (id === "taskq-status-classes") return statusIsland;
         return filterForm;
     },
     querySelector(selector) {

@@ -1013,7 +1013,7 @@ not consume another mount's permits.
 | Layer | Technology | Role |
 |---|---|---|
 | Templating | Jinja2 (partials via `{% include %}`) | Server-rendered HTML fragments |
-| Reactivity | Alpine.js 3.x | `jobsPage`, `statusCombobox`, dark mode toggle |
+| Reactivity | Alpine.js 3.x | `jobsPage`, `statusCombobox` |
 | Partial updates | HTMX 2.x | `hx-get`, `hx-target`, `hx-trigger` for AJAX table refreshes |
 | Real-time push | SSE (`EventSource`) | State-change events pushed from server |
 | Icons | Lucide | Feather-compatible SVG icons |
@@ -1079,7 +1079,7 @@ Reusable Jinja2 partials live in `src/taskq/web/templates/_partials/`:
 ### Real-time mode badge
 
 Every page displays a mode badge in the top-right corner of the header (set in
-`_base.html:35`). The badge's `data-mode` attribute and label are driven by
+`_base.html`). The badge's `data-mode` attribute and label are driven by
 `realtime_mode` and `mode_label` template variables injected by route handlers.
 
 | Badge label | `data-mode` | Meaning |
@@ -1094,9 +1094,13 @@ The server re-checks Redis health every 5 seconds, caching the verdict in the
 app's active admin bundle (`AdminBundle.redis_health_cache`, published on
 `app.state.taskq_redis_health_cache`). The badge reflects the most recent check.
 
-The dark mode toggle (in `_base.html:37`) persists preference to `localStorage` and
-uses Alpine's `x-data` and `x-init` for immediate class application (no flash of
-unstyled content on page load).
+The dark mode toggle (in `_base.html`) persists preference to `localStorage`.
+`src/taskq/web/static/chrome.js` loads synchronously in `<head>`, applies the stored
+or system theme before first paint, re-creates Lucide icons after every HTMX swap, and
+holds the confirmation prompts for the destructive-action forms (the actors
+deregister, the rate-limit reset, and the job cancel/retry). Status colors reach the
+client as the inert `#taskq-status-classes` JSON island, the single source `admin.js`
+and `workflows.js` derive their class maps from.
 
 ---
 

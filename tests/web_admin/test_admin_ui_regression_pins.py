@@ -418,10 +418,14 @@ const form = {
 };
 
 global.window = { __taskqJobConfig: { tab: "live", liveOn: true, pollIntervalMs: 1000, basePath: "/admin" }, htmx: {} };
+const statusIsland = { textContent: JSON.stringify({ chip: {}, text: {}, badgeBase: "" }) };
 global.document = {
     addEventListener(name, fn) { if (name === "alpine:init") fn(); },
     body: { addEventListener() {}, removeEventListener() {} },
-    getElementById(id) { return id === "job-filters" ? form : null; },
+    getElementById(id) {
+        if (id === "taskq-status-classes") return statusIsland;
+        return id === "job-filters" ? form : null;
+    },
     querySelector() { return null; },
     createElement() { return { querySelector() { return null; } }; },
 };
@@ -466,16 +470,24 @@ def test_switch_tab_submits_the_clicked_tab_not_the_previous_one() -> None:
 def test_status_classes_blob_is_served_from_the_single_python_source(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The chrome emits the status→class maps as JSON, from the same dict
-    the status_badge macro renders badges from."""
+    """The chrome renders the status→class maps into the inert JSON island,
+    from the same dict the status_badge macro renders badges from."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
 
     bundle = create_router(StubPool())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
     html = bundle.templates.get_template("_base.html").render(
         realtime_mode="polling", mode_label="polling mode", suppress_refresh=True
     )
-    assert "__taskqStatusClasses" in html
-    assert "bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-300" in html
+    island = re.search(
+        r'<script id="taskq-status-classes" type="application/json">(.*?)</script>',
+        html,
+        re.S,
+    )
+    assert island is not None, "the chrome must render the status-classes JSON island"
+    classes = json.loads(island.group(1))
+    assert classes["chip"]["failed"] == "bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-300"
+    assert classes["text"]["failed"] == "text-red-600 dark:text-red-400"
+    assert classes["badgeBase"].startswith("inline-flex items-center px-2 py-0.5 rounded-full")
     macro = bundle.templates.from_string(
         "{% from '_partials/job_card.html' import status_badge %}{{ status_badge('failed') }}"
     ).render()
@@ -488,19 +500,27 @@ const src = fs.readFileSync(process.argv[process.argv.length - 2], "utf8");
 const mode = process.argv[process.argv.length - 1];
 
 const components = {};
-global.window = { __taskqJobConfig: { tab: "live", liveOn: true, pollIntervalMs: 1000, basePath: "/admin" }, htmx: {} };
-if (mode === "with-blob") {
+const island = { textContent: "" };
+if (mode === "with-map") {
     // A status the JS has never heard of, from the server's own map.
-    global.window.__taskqStatusClasses = {
+    island.textContent = JSON.stringify({
         chip: { weird: "bg-teal-100 text-teal-700 dark:bg-teal-900 dark:text-teal-300" },
         text: { weird: "text-teal-600 dark:text-teal-400" },
         badgeBase: "inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium ",
-    };
+    });
+} else {
+    // An island that maps nothing: any class the page still answers for
+    // "failed" here would be a hand-maintained copy, not the server's map.
+    island.textContent = JSON.stringify({ chip: {}, text: {}, badgeBase: "" });
 }
+global.window = { __taskqJobConfig: { tab: "live", liveOn: true, pollIntervalMs: 1000, basePath: "/admin" }, htmx: {} };
 global.document = {
     addEventListener(name, fn) { if (name === "alpine:init") fn(); },
     body: { addEventListener() {}, removeEventListener() {} },
-    getElementById() { return { requestSubmit() {}, querySelector() { return null; } }; },
+    getElementById(id) {
+        if (id === "taskq-status-classes") return island;
+        return { requestSubmit() {}, querySelector() { return null; } };
+    },
     querySelector() { return null; },
     createElement() { return { querySelector() { return null; } }; },
 };
@@ -530,13 +550,13 @@ process.stdout.write(JSON.stringify({
 
 
 @requires_node
-def test_admin_js_derives_its_status_maps_from_the_server_blob() -> None:
-    """The three JS maps are DERIVED views of the server's blob - a
+def test_admin_js_derives_its_status_maps_from_the_server_island() -> None:
+    """The three JS maps are DERIVED views of the server's island - a
     status that exists only in the server map still renders correctly."""
     node = shutil.which("node")
     assert node is not None
     result = subprocess.run(  # noqa: S603
-        [node, "-e", _STATUS_MAP_HARNESS, "--", str(_ADMIN_JS), "with-blob"],
+        [node, "-e", _STATUS_MAP_HARNESS, "--", str(_ADMIN_JS), "with-map"],
         capture_output=True,
         text=True,
         check=True,
@@ -552,12 +572,13 @@ def test_admin_js_derives_its_status_maps_from_the_server_blob() -> None:
 
 @requires_node
 def test_admin_js_has_no_hand_maintained_status_map_fallback() -> None:
-    """Mutation tooth of the derived-maps pin: with the blob absent, the maps answer NOTHING
-    (there is no hardcoded copy left to fall back to - the four maps died)."""
+    """Mutation tooth of the derived-maps pin: with an island that maps
+    nothing, the maps answer NOTHING even for "failed" - there is no
+    hardcoded copy left to fall back to (the four maps died)."""
     node = shutil.which("node")
     assert node is not None
     result = subprocess.run(  # noqa: S603
-        [node, "-e", _STATUS_MAP_HARNESS, "--", str(_ADMIN_JS), "no-blob"],
+        [node, "-e", _STATUS_MAP_HARNESS, "--", str(_ADMIN_JS), "empty-map"],
         capture_output=True,
         text=True,
         check=True,
@@ -972,12 +993,14 @@ const tableContainer = { outerHTML: "" };
 const SERVED_FRAGMENT = '<div id="job-table-container" tabindex="-1" data-total="3210"></div>';
 
 global.window = { __taskqJobConfig: { tab: "live", liveOn: true, pollIntervalMs: 1000, basePath: "/admin", totalCount: 0 }, htmx: {} };
+const statusIsland = { textContent: JSON.stringify({ chip: {}, text: {}, badgeBase: "" }) };
 global.document = {
     addEventListener(name, fn) { if (name === "alpine:init") fn(); },
     body: { addEventListener() {}, removeEventListener() {} },
     getElementById(id) {
         if (id === "job-filters") return form;
         if (id === "job-table-container") return tableContainer;
+        if (id === "taskq-status-classes") return statusIsland;
         return null;
     },
     querySelector() { return null; },

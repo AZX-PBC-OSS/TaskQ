@@ -53,6 +53,9 @@
                 or <code>POST {{ base_path }}/api/runs/{{ workflow_run_id }}/cancel</code>.
             </div>
             {% else %}
+            {# data-confirm-label is read by the chrome script's delegated
+               submit listener: the label rides as escaped data, never inside
+               an inline script string. #}
             <form method="post" action="{{ base_path }}/jobs/{{ job.id }}/cancel" class="inline-flex items-center gap-2">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 {# The reason lands in the audit trail and the job's event log, so the
@@ -101,19 +104,6 @@
             {% endif %}
         </div>
     </div>
-
-    {# The confirms are the rate-limits page's delegated-listener idiom, not
-       inline onclick strings: the HTML parser decodes attribute entities
-       before the JS runs, so an interpolated value carrying '); breaks the
-       string and executes. The label rides as escaped data; a document-level
-       submit listener reads it. #}
-    <script>
-    document.addEventListener('submit', function(e) {
-      var button = e.target.querySelector('[data-confirm-label]');
-      if (!button) return;
-      if (!confirm(button.dataset.confirmLabel)) e.preventDefault();
-    });
-    </script>
 
     {# Job Card #}
     <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-4">

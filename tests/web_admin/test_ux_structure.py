@@ -465,15 +465,21 @@ def test_cancel_redirect_carries_the_base_path(
 # ── Dark-mode first paint ───────────────────────────────────────────────
 
 
-def test_dark_class_is_applied_before_first_paint(
+def test_dark_mode_boots_before_first_paint_from_the_external_chrome_script(
     monkeypatch: pytest.MonkeyPatch, stub_pool: StubPool
 ) -> None:
-    """The pre-paint script in <head> reads the same localStorage key the
+    """The chrome script in <head> reads the same localStorage key the
     toggle persists to, so a dark-mode navigation does not flash white while
-    waiting for Alpine to boot."""
+    waiting for Alpine to boot. It is an external /static script loaded after
+    the status-classes island and before the stylesheet and Alpine: a strict
+    host script-src 'self' blocks inline scripts."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     client = _make_prefixed_app(stub_pool)
     html = client.get(f"{_PREFIX}/queues").text
     head = html[: html.find("</head>")]
-    assert "documentElement.classList.add" in head
-    assert head.find("documentElement.classList.add") < head.find("alpine.min.js")
+    chrome_tag = f'<script src="{_PREFIX}/static/chrome.js"></script>'
+    assert chrome_tag in head, "the chrome script must load in <head>, before first paint"
+    assert head.find('<script id="taskq-status-classes"') < head.find(chrome_tag)
+    assert head.find(chrome_tag) < head.find("/static/admin.css")
+    assert head.find(chrome_tag) < head.find("/static/alpine.min.js")
+    assert client.get(f"{_PREFIX}/static/chrome.js").status_code == 200

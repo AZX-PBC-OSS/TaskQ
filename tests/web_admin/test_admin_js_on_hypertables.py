@@ -478,6 +478,9 @@ def _diff(label: str, van: Any, ht: Any) -> None:
 
 _BADGE_RE = re.compile(r'class="taskq-badge[^"]*"\s*data-mode="([^"]*)">([^<]*)<')
 _CONFIG_RE = re.compile(r"(window\.__taskqJobConfig = \{.*?\};)", re.DOTALL)
+_STATUS_CLASSES_RE = re.compile(
+    r'<script id="taskq-status-classes" type="application/json">(.*?)</script>', re.DOTALL
+)
 _SECTION_RE = re.compile(
     r'id="progress-section"\s*data-job-id="([0-9a-f-]+)"\s*'
     r'data-progress-seq="(\d+)"\s*data-progress-state=\'([^\']*)\''
@@ -559,6 +562,12 @@ def _config_poll_ms(config_script: str) -> int:
     m = re.search(r"pollIntervalMs: (\d+)", config_script)
     assert m is not None, "the config script must carry the poll cadence"
     return int(m.group(1))
+
+
+def _status_classes(html: str) -> str:
+    m = _STATUS_CLASSES_RE.search(html)
+    assert m is not None, "the chrome must carry the status-classes JSON island"
+    return m.group(1)
 
 
 def _section(html: str) -> dict[str, str]:
@@ -682,6 +691,7 @@ global.document = {
     },
     getElementById(id) {
         if (id === "job-table-container") return container;
+        if (id === "taskq-status-classes") return { textContent: page.statusClasses };
         if (id === "job-filters") return { requestSubmit() { dom.push("submit"); }, querySelector() { return null; } };
         return null;
     },
@@ -962,6 +972,7 @@ async def _served_jobs_page(app: FastAPI) -> dict[str, Any]:
     fragment = _stable(await _html(app, "/admin/jobs?tab=live", headers={"HX-Request": "true"}))
     return {
         "configScript": _config_script(page_html),
+        "statusClasses": _status_classes(page_html),
         "badge": _badge(page_html),
         "fragment": fragment,
         "rows": _rows(fragment),
@@ -996,6 +1007,7 @@ def _admin_page(
 ) -> dict[str, Any]:
     return {
         "configScript": served["configScript"],
+        "statusClasses": served["statusClasses"],
         "fragment": served["fragment"],
         "rows": served["rows"],
         "ticks": ticks,
@@ -1078,6 +1090,7 @@ async def test_served_jobs_page_configures_the_component_identically(lab: _Lab) 
     )
     _diff_served_page("served jobs page", van["pageHtml"], ht["pageHtml"])
     _diff("served config script", van["configScript"], ht["configScript"])
+    _diff("served status classes island", van["statusClasses"], ht["statusClasses"])
     _diff("served table fragment", van["fragment"], ht["fragment"])
     _diff("served rows", van["rows"], ht["rows"])
     _diff(
@@ -1977,6 +1990,7 @@ async def test_the_archived_tab_paginates_across_the_chunk_boundary_identically(
         _admin_page(
             {
                 "configScript": _config_script(page1_van),
+                "statusClasses": _status_classes(page1_van),
                 "fragment": page2_van,
                 "rows": _rows(page2_van),
             },
@@ -1990,6 +2004,7 @@ async def test_the_archived_tab_paginates_across_the_chunk_boundary_identically(
         _admin_page(
             {
                 "configScript": _config_script(page1_ht),
+                "statusClasses": _status_classes(page1_ht),
                 "fragment": page2_ht,
                 "rows": _rows(page2_ht),
             },

@@ -433,6 +433,9 @@ async def test_rate_limit_reset_confirm_never_interpolates_the_bucket_name_into_
     assert 'data-bucket-name="emails&#39;); alert(1); (&#39;"' in html, (
         "the bucket name rides as escaped DATA, never inside JS"
     )
+    assert 'class="inline reset-form"' in html, (
+        "the chrome script's delegated submit listener keys on the form's class"
+    )
 
 
 # ── 4. asset graph and the JS config's raw values ────────────────────────
@@ -444,30 +447,35 @@ async def test_scripts_serve_alpine_from_the_shipped_static_dir(
 ) -> None:
     """The chrome loads Alpine from the same local /static dir as htmx: an
     air-gapped ops deployment (the admin UI's natural habitat) must not
-    lose every Alpine-driven control - the dark toggle, the status
-    combobox, the jobs page's live machinery - to a CDN unreachable."""
+    lose the Alpine-driven status combobox and jobs page's live machinery
+    to an unreachable CDN."""
     html = (await _get(module_pg_pool, module_pg_schema.schema_name, "/queues")).text
     assert "cdn.jsdelivr.net" not in html, "Alpine must load locally"
     assert "/static/alpine.min.js" in html
 
 
-async def test_lucide_icons_render_on_first_paint_and_survive_htmx_swaps(
+async def test_every_page_loads_the_external_chrome_script_that_boots_icons(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """Nothing called lucide.createIcons() at boot: every data-lucide icon
+    """Nothing called lucide.createIcons() at boot, so every data-lucide icon
     (the jobs tabs, the row's view action, the empty-state inbox, the
     pagination chevrons) rendered as an EMPTY <i> on first paint - the row
     action was a 28px invisible click target until the first poll swap
-    happened to re-create them. The boot must create them, and htmx swaps
-    (which replace icon-bearing fragments) must re-create them."""
+    happened to re-create them. The boot and the htmx re-create now live in
+    /static/chrome.js (their behaviour is driven under Node by the chrome
+    suite); every page must load that script, and it must be served."""
     schema = module_pg_schema.schema_name
     for page in ("/jobs", "/queues", "/history"):
         html = (await _get(module_pg_pool, schema, page)).text
-        assert "lucide.createIcons()" in html, f"{page} must create its icons on first paint"
-        assert "htmx:afterSwap" in html, (
-            f"{page}'s htmx-swapped fragments must re-create their icons"
+        assert "/static/chrome.js" in html, (
+            f"{page} must load the chrome script that boots its icons"
         )
+        assert "lucide.createIcons" not in html, (
+            f"{page} must not inline the icon boot: a strict host script-src 'self' blocks it"
+        )
+    chrome = await _get(module_pg_pool, schema, "/static/chrome.js")
+    assert chrome.status_code == 200, "the chrome script must be served from /static"
 
 
 async def test_jobs_page_js_config_carries_raw_filter_values(
