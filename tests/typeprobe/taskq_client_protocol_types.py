@@ -10,8 +10,8 @@ operational reads, Redis readiness).
 
 The red face pins what the protocol must reject: a shape that does not
 implement the surface, a shape whose operation signature is incompatible, and
-a caller reaching for lifecycle or backend-only escape hatches that an
-in-memory client cannot honour.
+a caller reaching for lifecycle or backend-specific escape hatches outside the
+portable injection seam.
 """
 
 from __future__ import annotations

@@ -349,7 +349,12 @@ class TaskQClient(Protocol):
         limit: int = 200,
         timeout: float = 5.0,  # noqa: ASYNC109  # Why: the timeout is part of the client contract, forwarded to the backend's bounded read.
     ) -> WorkerFleetSummary:
-        """Read a bounded snapshot of the registered worker fleet."""
+        """Read a bounded snapshot of the registered worker fleet.
+
+        Raises :class:`NotImplementedError` on
+        :class:`~taskq.testing.in_memory.InMemoryBackend`, which has no worker
+        registry.
+        """
         ...
 
     async def dead_letter_summary(

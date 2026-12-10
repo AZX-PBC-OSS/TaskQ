@@ -70,12 +70,15 @@ async def _create_worker(
     kept for tests that also write ``job_attempts`` or ``maintenance_leader``.
 
     ``queues`` defaults to ``["default"]``; an explicitly empty sequence is
-    preserved so tests can seed an empty-queue worker. ``last_seen_at`` must
-    be timezone-aware when given (a naive value raises ``ValueError`` before
-    any SQL runs); when omitted the database stamps ``now()``.
+    preserved so tests can seed an empty-queue worker. A bare string is
+    rejected rather than split into one queue per character. ``last_seen_at``
+    must be timezone-aware when given (a naive value raises ``ValueError``
+    before any SQL runs); when omitted the database stamps ``now()``.
     """
     if not _IDENT_RE.match(schema):
         raise ValueError(f"invalid schema name {schema!r}")
+    if isinstance(queues, str):
+        raise TypeError("queues must be a sequence of queue names, not a single string")
     if last_seen_at is not None and (
         last_seen_at.tzinfo is None or last_seen_at.utcoffset() is None
     ):
@@ -83,7 +86,7 @@ async def _create_worker(
             f"last_seen_at must be timezone-aware, got naive datetime {last_seen_at!r}"
         )
     await conn.execute(
-        f'INSERT INTO "{schema}".workers (id, hostname, pid, queues, last_seen_at) '  # noqa: S608
+        f'INSERT INTO "{schema}".workers (id, hostname, pid, queues, last_seen_at) '  # noqa: S608  # Why: schema is _IDENT_RE-validated; every value is $N-bound.
         "VALUES ($1, $2, $3, $4, COALESCE($5::timestamptz, now()))",
         worker_id,
         "test-host",

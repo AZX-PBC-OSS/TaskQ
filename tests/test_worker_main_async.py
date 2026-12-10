@@ -201,9 +201,9 @@ def test_signature_matches_worker_main() -> None:
 
     A divergent signature would push every caller back to ``_main`` for
     whatever the async form dropped, which is the bug this closes. The
-    exception is ``ready_event``: an ``asyncio.Event`` is bound to the loop
-    that created it, and ``worker_main`` owns its loop and returns only once
-    the worker is done, so the synchronous form has nothing to hand a caller.
+    exception is ``ready_event``: ``worker_main`` owns its loop and returns
+    only once the worker is done, so the synchronous form has no live-loop
+    readiness handoff to offer its caller.
     """
     sync_params = inspect.signature(worker_main).parameters
     async_params = inspect.signature(worker_main_async).parameters
@@ -443,6 +443,17 @@ async def test_client_typed_service_runs_identically_in_memory_and_on_postgres(
     unit_handle = await submit_charge_order(unit_client, _ChargePayload(order_id="ord-7"))
     await unit_backend.run_until_drained()
     await _assert_charge_workflow_completes(unit_client, unit_handle)
+
+    # The runner executes attempts inline in this task. A follow-up enqueue
+    # must therefore observe the consumer's finally-reset, not the last
+    # attempt's parent context.
+    standalone = await unit_client.enqueue(
+        record_ledger_entry, _LedgerPayload(receipt="standalone")
+    )
+    standalone_row = await unit_client.get_row(standalone.job_id)
+    assert standalone_row is not None
+    assert standalone_row.parent_id is None
+    assert standalone_row.tags == ()
 
     schema = f"twma_charge_{new_base62()}".lower()
     socket_path = unique_health_sock_path("worker_main_async_charge")

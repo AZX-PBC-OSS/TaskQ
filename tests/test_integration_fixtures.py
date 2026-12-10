@@ -536,9 +536,9 @@ class TestCreateWorkerOptions:
     and rejects naive datetimes before touching the database."""
 
     async def test_defaults_stamp_default_queue_and_database_now(
-        self, clean_pg_conn: object, module_pg_schema: ModulePgSchema
+        self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
     ) -> None:
-        conn: asyncpg.Connection = clean_pg_conn  # type: ignore[assignment]
+        conn = clean_pg_conn
         s = module_pg_schema.schema_name
         worker_id = new_uuid()
 
@@ -566,11 +566,11 @@ class TestCreateWorkerOptions:
     )
     async def test_custom_queues_persist_exact_names_in_order(
         self,
-        clean_pg_conn: object,
+        clean_pg_conn: asyncpg.Connection,
         module_pg_schema: ModulePgSchema,
         queues: Sequence[str],
     ) -> None:
-        conn: asyncpg.Connection = clean_pg_conn  # type: ignore[assignment]
+        conn = clean_pg_conn
         s = module_pg_schema.schema_name
         worker_id = new_uuid()
 
@@ -583,11 +583,11 @@ class TestCreateWorkerOptions:
     @pytest.mark.parametrize("queues", [[], ()], ids=["list", "tuple"])
     async def test_explicit_empty_queues_persist_empty_not_default(
         self,
-        clean_pg_conn: object,
+        clean_pg_conn: asyncpg.Connection,
         module_pg_schema: ModulePgSchema,
         queues: Sequence[str],
     ) -> None:
-        conn: asyncpg.Connection = clean_pg_conn  # type: ignore[assignment]
+        conn = clean_pg_conn
         s = module_pg_schema.schema_name
         worker_id = new_uuid()
 
@@ -615,11 +615,11 @@ class TestCreateWorkerOptions:
     )
     async def test_timezone_aware_last_seen_at_persists_exact_instant(
         self,
-        clean_pg_conn: object,
+        clean_pg_conn: asyncpg.Connection,
         module_pg_schema: ModulePgSchema,
         stamped: datetime,
     ) -> None:
-        conn: asyncpg.Connection = clean_pg_conn  # type: ignore[assignment]
+        conn = clean_pg_conn
         s = module_pg_schema.schema_name
         worker_id = new_uuid()
 
@@ -641,11 +641,11 @@ class TestCreateWorkerOptions:
     )
     async def test_naive_last_seen_at_raises_before_inserting(
         self,
-        clean_pg_conn: object,
+        clean_pg_conn: asyncpg.Connection,
         module_pg_schema: ModulePgSchema,
         naive: datetime,
     ) -> None:
-        conn: asyncpg.Connection = clean_pg_conn  # type: ignore[assignment]
+        conn = clean_pg_conn
         s = module_pg_schema.schema_name
         worker_id = new_uuid()
 
@@ -684,6 +684,14 @@ class TestCreateWorkerOptions:
         bound_queues = conn.calls[0][3]
         assert bound_queues == ["alpha"]
         assert bound_queues is not queues
+
+    async def test_bare_string_queues_are_rejected_before_database_call(self) -> None:
+        conn = _WorkerInsertRecorder()
+
+        with pytest.raises(TypeError, match=r"queues.*not a single string"):
+            await create_worker(conn, "taskq", new_uuid(), queues="default")
+
+        assert conn.calls == []
 
 
 # ── clean_jobs_app provides working backend ───────────────────

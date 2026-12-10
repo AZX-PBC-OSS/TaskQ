@@ -140,9 +140,9 @@ arrives as the task's own exception instead of a wait that outlives its
 timeout. The [testing guide](testing.md#embedded-worker-readiness) carries the
 full pattern and its teardown.
 
-`ready_event` is deliberately absent from `worker_main`: an `asyncio.Event` is
-bound to the loop that created it, and `worker_main` owns its loop and returns
-only once the worker has stopped.
+`ready_event` is deliberately absent from `worker_main`: the synchronous
+wrapper owns its loop and returns only once the worker has stopped, so it has
+no live-loop readiness handoff to offer its caller.
 
 ### Host-managed logging (`configure_logging=False`)
 

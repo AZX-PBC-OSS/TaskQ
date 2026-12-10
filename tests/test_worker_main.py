@@ -1829,6 +1829,57 @@ async def test_ready_event_from_previous_run_does_not_mark_restart_ready(
     assert ready_event.is_set() is False
 
 
+async def test_reused_ready_event_waits_for_a_successful_restart(
+    settings: WorkerSettings,
+) -> None:
+    """A second wait cannot complete on the previous successful run's signal."""
+    import taskq.worker.run as run_mod
+
+    ready_event = asyncio.Event()
+    second_registration_started = asyncio.Event()
+    finish_second_registration = asyncio.Event()
+
+    async def _gate_second_registration(pool: object, s: WorkerSettings, **kwargs: object) -> UUID:
+        second_registration_started.set()
+        await finish_second_registration.wait()
+        return new_uuid()
+
+    with patch("taskq.worker._bootstrap.setup_logging", autospec=True):
+        with _use_test_harness(settings):
+            assert await worker_main_async(settings, cron_registry=[], ready_event=ready_event) == 0
+            assert ready_event.is_set()
+
+        with (
+            _use_test_harness(settings),
+            patch.object(run_mod, "register_worker", side_effect=_gate_second_registration),
+        ):
+            worker = asyncio.create_task(
+                worker_main_async(settings, cron_registry=[], ready_event=ready_event)
+            )
+            ready_waiter = asyncio.create_task(ready_event.wait())
+            try:
+                async with asyncio.timeout(5.0):
+                    await second_registration_started.wait()
+                assert not ready_event.is_set()
+                assert not ready_waiter.done()
+
+                finish_second_registration.set()
+                async with asyncio.timeout(5.0):
+                    done, _ = await asyncio.wait(
+                        {ready_waiter, worker}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                assert ready_waiter in done
+                assert ready_event.is_set()
+                assert await worker == 0
+            finally:
+                finish_second_registration.set()
+                for task in (ready_waiter, worker):
+                    if not task.done():
+                        task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+
+
 def test_worker_main_leaves_the_host_signal_disposition_alone(
     settings: WorkerSettings,
 ) -> None:

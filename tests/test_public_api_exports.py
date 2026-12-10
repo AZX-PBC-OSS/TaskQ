@@ -10,7 +10,8 @@ from __future__ import annotations
 import dataclasses
 import importlib
 import inspect
-from typing import Protocol, get_args, get_type_hints
+import sys
+from typing import Protocol, TypeVar, get_args, get_origin, get_type_hints
 from uuid import UUID
 
 import pytest
@@ -514,14 +515,75 @@ def test_taskq_client_signatures_resolve_without_shadowing_the_builtin_list() ->
     assert hints["return"] == list[taskq.BatchSummary]
 
 
-def test_taskq_client_defaults_match_both_concrete_clients() -> None:
-    """Default values are part of the public signature but invisible to assignability."""
-    for name in _TASKQ_CLIENT_SURFACE - {"redis_configured"}:
-        protocol_method = getattr(taskq.TaskQClient, name)
-        for client_type in (taskq.TaskQ, taskq.JobsClient):
-            concrete_method = getattr(client_type, name)
-            assert protocol_method.__defaults__ == concrete_method.__defaults__, name
-            assert protocol_method.__kwdefaults__ == concrete_method.__kwdefaults__, name
+def _annotation_shape(annotation: object) -> object:
+    """Compare annotations structurally while ignoring per-method TypeVar identity."""
+    if isinstance(annotation, TypeVar):
+        return ("TypeVar", annotation.__name__)
+    if isinstance(annotation, type) and "[" in annotation.__qualname__:
+        # Pydantic creates a distinct generic model subclass per method.
+        return (annotation.__module__, annotation.__qualname__)
+    args = get_args(annotation)
+    if args:
+        return (get_origin(annotation), tuple(_annotation_shape(arg) for arg in args))
+    return annotation
+
+
+def _resolved_signature(owner: type, name: str) -> tuple[object, ...]:
+    from taskq.backend import _protocol
+
+    method = getattr(owner, name)
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        signature = inspect.signature(method, annotation_format=annotationlib.Format.STRING)
+        return (
+            tuple(
+                (
+                    parameter.name,
+                    parameter.kind,
+                    parameter.default,
+                    parameter.annotation.replace("builtins.", "")
+                    if isinstance(parameter.annotation, str)
+                    else parameter.annotation,
+                )
+                for parameter in signature.parameters.values()
+            ),
+            signature.return_annotation.replace("builtins.", "")
+            if isinstance(signature.return_annotation, str)
+            else signature.return_annotation,
+        )
+
+    signature = inspect.signature(method)
+    hints = get_type_hints(
+        method,
+        localns={
+            "ConnLike": _protocol.ConnLike,
+            "ScheduleHandle": taskq.ScheduleHandle,
+            "ScheduleRecord": taskq.ScheduleRecord,
+        },
+    )
+    parameters = tuple(
+        (
+            parameter.name,
+            parameter.kind,
+            parameter.default,
+            _annotation_shape(hints.get(parameter.name, parameter.annotation)),
+        )
+        for parameter in signature.parameters.values()
+    )
+    return parameters, _annotation_shape(hints.get("return", signature.return_annotation))
+
+
+@pytest.mark.parametrize("name", sorted(_TASKQ_CLIENT_SURFACE - {"redis_configured"}))
+def test_taskq_client_signatures_match_both_concrete_clients(name: str) -> None:
+    """Parameter and return annotations, kinds, and defaults cannot drift silently.
+
+    Structural assignability alone would allow the protocol to widen a parameter,
+    exposing calls that both concrete implementations reject.
+    """
+    expected = _resolved_signature(taskq.TaskQClient, name)
+    assert _resolved_signature(taskq.TaskQ, name) == expected
+    assert _resolved_signature(taskq.JobsClient, name) == expected
 
 
 # -- taskq.testing.template surface --

@@ -221,9 +221,10 @@ assert page.jobs == []
 
 `TaskQClient` covers the enqueue, batch, schedule, dead-letter, and operational
 read operations plus `redis_configured` / `ping_redis`. Lifecycle and
-Postgres-only surfaces (`open()`, `pg_pool`, `stream()`, ...) are excluded, so a
-service typed against it cannot reach for something an in-memory client cannot
-honour; see the [Clients guide](../guides/jobs-clients.md#the-taskqclient-injection-type).
+backend-specific escape hatches (`open()`, `pg_pool`, `stream()`, ...) are
+excluded. Each included operation keeps its backend contract: notably,
+`list_workers()` raises `NotImplementedError` on `InMemoryBackend`, which has no
+worker registry. See the [Clients guide](../guides/jobs-clients.md#the-taskqclient-injection-type).
 
 ## FakeClock
 
@@ -1183,7 +1184,7 @@ the worker is done.
 | `create_pending_job(conn, schema, ...)` | Insert a pending job row. |
 | `create_running_job(conn, schema, ...)` | Insert a running job + worker. |
 | `create_workered_running_job(conn, schema)` | Insert worker + running job, returns `(worker_id, job_id)`. |
-| `create_worker(conn, schema, worker_id, *, queues=None, last_seen_at=None)` | Insert a worker row; `queues` defaults to `["default"]` (an explicit empty sequence is preserved), `last_seen_at` must be timezone-aware when given, and omitting it stores the database's `now()`. |
+| `create_worker(conn, schema, worker_id, *, queues=None, last_seen_at=None)` | Insert a worker row; `queues` defaults to `["default"]` (an explicit empty sequence is preserved, and a bare string is rejected rather than split into characters), `last_seen_at` must be timezone-aware when given, and omitting it stores the database's `now()`. |
 | `seed_actors(conn, schema)` | Seed default `actor_config` rows. |
 | `reset_schema(conn, schema)` | Truncate all tables (FK-safe CASCADE) + re-seed. |
 | `truncate_schema(conn, schema)` | Truncate all tables. |

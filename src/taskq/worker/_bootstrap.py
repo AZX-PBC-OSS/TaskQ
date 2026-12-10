@@ -3611,8 +3611,9 @@ def worker_main(
     loop-bound dependencies (asyncpg pools) before constructing its actors
     cannot use it - await :func:`worker_main_async` from its own coroutine
     instead. Both take the same parameters, except that ``worker_main_async``
-    also takes ``ready_event``, which cannot exist here: an
-    :class:`asyncio.Event` is bound to the loop that created it.
+    also takes ``ready_event``. This synchronous wrapper owns its loop and
+    returns only after worker shutdown, so it has no live-loop readiness
+    handoff to offer its caller.
 
     ``actor_registry`` is a mapping from short name to :class:`ActorRef`
     containing every ``@actor``-decorated handler this worker intends to
@@ -3864,10 +3865,10 @@ async def worker_main_async(
     filter-precondition warnings and the exception-redaction ownership
     :func:`worker_main` documents for the opt-out path.
 
-    ``ready_event`` is this entrypoint's alone (``worker_main`` has no
-    equivalent: an :class:`asyncio.Event` is bound to the loop that created
-    it, and ``worker_main`` owns its loop and only returns once the worker is
-    done). Pass one when you launch the worker as a background task on your
+    ``ready_event`` is this entrypoint's alone. ``worker_main`` has no
+    equivalent because it owns its loop and returns only once the worker is
+    done, leaving no live-loop readiness handoff for its caller. Pass one when
+    you launch the worker as a background task on your
     own loop and need a deterministic signal to act on — typically an
     integration harness that enqueues work, or an app that starts its worker
     alongside its own server::
