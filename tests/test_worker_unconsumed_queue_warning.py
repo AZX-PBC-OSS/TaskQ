@@ -39,9 +39,11 @@ boot a real worker against real PostgreSQL to prove the wiring.
 """
 
 import logging
+import uuid
 
 import asyncpg
 import pytest
+import structlog.contextvars
 import structlog.testing
 from pydantic import BaseModel, TypeAdapter
 
@@ -322,6 +324,7 @@ async def test_main_warns_worker_consumes_nothing_without_an_actor_registry(
     )
 
     setup_logging(level="INFO", log_format="json")
+    structlog.contextvars.clear_contextvars()
     with caplog.at_level(logging.WARNING):
         code = await worker_main_async(
             settings,
@@ -342,6 +345,15 @@ async def test_main_warns_worker_consumes_nothing_without_an_actor_registry(
         f"warning, got {len(empty_records)}"
     )
     assert empty_records[0].levelno == logging.WARNING
+    record_payload = empty_records[0].msg
+    assert isinstance(record_payload, dict), (
+        f"expected structured log payload dict, got {record_payload!r}"
+    )
+    worker_id = record_payload.get("worker_id")
+    assert isinstance(worker_id, str) and worker_id, (
+        f"the warning must carry the registered worker_id correlation: {record_payload}"
+    )
+    uuid.UUID(worker_id)
 
 
 # ── The warning never becomes a refusal ──────────────────────────────

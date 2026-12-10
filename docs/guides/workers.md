@@ -979,10 +979,16 @@ followed a move keeps a fleet's two routing halves apart; under the default
 [`actor-config-queue-override`](#actorconfig-sync) warning.
 
 - A **missing** stored row is not drift: the first boot seeds it, and refusing
-  there would crash-loop every new actor's first deploy.
-- Every drift is named in one aggregated, sorted refusal as
+  there would crash-loop every new actor's first deploy. If two declarations in
+  that same boot (for example a vanilla `@actor` and a workflow step sharing an
+  actor name) disagree on the queue before any row exists, the guard refuses the
+  boot as a same-boot declaration conflict and tells you to align the
+  declarations rather than run `move-queue`.
+- Every stored drift is named in one aggregated, sorted refusal as
   `actor (stored=…, declared=…)`, with the remediation (`taskq actor-config
-  move-queue` or align the literal).
+  move-queue` or align the literal); same-boot declaration conflicts are
+  reported separately with both declared queues and prescribe aligning the
+  declarations.
 - The stored assignment is never overwritten by a boot. Move it with
   `taskq actor-config move-queue`.
 - `TASKQ_FORCE_UPDATE_ACTOR_CONFIG=true` does **not** bypass it: that flag owns
@@ -996,29 +1002,45 @@ an ordinary rolling move (see the procedure below).
 
 With `TASKQ_ACTOR_QUEUE_DRIFT_POLICY=error`, the normal rolling-move window —
 stored assignment already flipped, some pods still running the old literal — is
-exactly what the policy refuses. A pod restart or autoscale during the move
-would crash-loop. The safe procedure temporarily relaxes the guard, and the
-relaxation must reach the fleet **before** the assignment flips:
+exactly what the policy refuses. When `TASKQ_ACTOR_QUEUE_COVERAGE_POLICY=error`
+is also enabled, flipping the stored assignment to a target queue that pods do
+not yet consume refuses restarts with `ActorQueueCoverageError` as well (and
+under `TASKQ_QUEUES_STRICT=true`, adding an as-yet unrouted target queue to
+`TASKQ_QUEUES` *before* the flip refuses boot as an unrouted queue). A pod
+restart or autoscale during the move would crash-loop unless the active
+actor-queue guards are relaxed before the assignment flips:
 
-1. **Set `TASKQ_ACTOR_QUEUE_DRIFT_POLICY=warn` in the deployment configuration
-   and roll the fleet.** Every pod must be running with `warn` before the next
-   step; a pod still booted with `error` that restarts mid-move will refuse.
+1. **Relax the actor-queue guards to `warn` and roll the fleet.** Set
+   `TASKQ_ACTOR_QUEUE_DRIFT_POLICY=warn` — and, if
+   `TASKQ_ACTOR_QUEUE_COVERAGE_POLICY=error` is enabled, set
+   `TASKQ_ACTOR_QUEUE_COVERAGE_POLICY=warn` too — in the deployment
+   configuration and roll the fleet. Every pod must be running with `warn`
+   before the next step; a pod still booted with `error` that restarts mid-move
+   will refuse.
 2. **Run the move:** `taskq actor-config move-queue mailer email_tier`. The
-   stored assignment flips; old-literal pods keep booting (with the
-   `actor-config-queue-override` warning) and the stored queue routes the work.
-3. **Deploy the matching `@actor(queue=...)` and workflow
-   `step(..., queue=...)` declarations across the fleet** and keep every worker
-   consuming the old queue until its backlog has drained (see
+   stored assignment flips; old-literal pods keep booting (logging
+   `actor-config-queue-override`, plus `actors-on-unconsumed-queues` until the
+   target queue is added to `TASKQ_QUEUES`) and the stored queue routes the
+   work.
+3. **Add the target queue to `TASKQ_QUEUES` (while retaining the old queue) and
+   deploy the matching declarations across the fleet.** Add `email_tier` to
+   `TASKQ_QUEUES` — doing so after step 2 satisfies `TASKQ_QUEUES_STRICT=true`
+   because the stored assignment now routes to it — deploy the matching
+   `@actor(queue=...)` and workflow `step(..., queue=...)` declarations, and
+   keep every worker consuming the old queue until every producer runs the new
+   literal and its backlog has drained (see
    [Moving an actor between queues](#actorconfig-sync)).
-4. **Restore `TASKQ_ACTOR_QUEUE_DRIFT_POLICY=error` and roll the fleet again**
-   once every pod declares the moved assignment. From then on a stale literal
-   fails the boot instead of silently keeping a pod whose code disagrees with
-   the operator-owned routing.
+4. **Restore `TASKQ_ACTOR_QUEUE_DRIFT_POLICY=error` (and
+   `TASKQ_ACTOR_QUEUE_COVERAGE_POLICY=error` when used) and roll the fleet
+   again** once every pod consumes the target queue and declares the moved
+   assignment. Drop the old queue from `TASKQ_QUEUES` once its backlog has
+   drained and no actor routes to it. From then on a stale literal or uncovered
+   subscription fails the boot instead of silently drifting.
 
 For a fleet where moves are operator actions (not code changes), leave the
-policy at `error` between moves and re-run the four steps per move; nothing in
-the move itself requires the guard to be off beyond the window where literals
-and assignment disagree.
+policies at `error` between moves and re-run the four steps per move; nothing in
+the move itself requires the guards to be off beyond the window where
+subscriptions, literals, and the stored assignment are transitioning.
 
 ---
 

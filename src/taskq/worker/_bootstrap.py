@@ -973,34 +973,60 @@ def _refuse_actor_queue_assignment_drift(
     ``sync_actor_config``'s historical per-actor ``actor-config-queue-override``
     warning and its preserve-the-stored-queue contract. A missing stored row is
     allowed: the first declaration seeds it, and refusing there would make every
-    new actor's first deploy crash-loop. A later same-named declaration must
-    agree with that seed because its own sync will see the row the first sync
-    wrote. Every drift is named in one aggregated, deterministically sorted
-    refusal so a boot reports the whole divergence.
+    new actor's first deploy crash-loop. A later same-named declaration in that
+    same boot must still agree with the first declaration (otherwise the second
+    sync would immediately disagree with the row the first sync wrote), and is
+    reported separately as a same-boot declaration conflict rather than stored
+    drift so operators are told to align declarations instead of running
+    ``move-queue`` against a row that does not exist yet. Every divergence is
+    named in one aggregated, deterministically sorted refusal.
     """
     if settings.actor_queue_drift_policy != "error":
         return
-    assignments_at_sync = dict(stored_queues)
-    drifted: list[tuple[str, str, str]] = []
+    seeded_in_boot: dict[str, str] = {}
+    stored_drifted: set[tuple[str, str, str]] = set()
+    declaration_conflicts: set[tuple[str, str, str]] = set()
     for actor, declared in declared_queues:
-        stored = assignments_at_sync.setdefault(actor, declared)
-        if stored != declared:
-            drifted.append((actor, stored, declared))
-    drifted.sort()
-    if not drifted:
+        if actor in stored_queues:
+            stored = stored_queues[actor]
+            if stored != declared:
+                stored_drifted.add((actor, stored, declared))
+        else:
+            first_declared = seeded_in_boot.setdefault(actor, declared)
+            if first_declared != declared:
+                declaration_conflicts.add((actor, first_declared, declared))
+    if not stored_drifted and not declaration_conflicts:
         return
-    pairs = ", ".join(
-        f"{actor} (stored={stored}, declared={declared})" for actor, stored, declared in drifted
-    )
+    parts: list[str] = []
+    if stored_drifted:
+        pairs = ", ".join(
+            f"{actor} (stored={stored}, declared={declared})"
+            for actor, stored, declared in sorted(stored_drifted)
+        )
+        parts.append(
+            f"these actors' declared queues disagree with their stored "
+            f"actor_config assignment: {pairs}. The stored assignment routes "
+            "cron fires and re-pended rows and is never overwritten by boot. "
+            "Run `taskq actor-config move-queue` to move the stored assignment "
+            "to the declared queue, or align the @actor(queue=...) literal "
+            "(or the step's queue) with the stored assignment; while a rolling "
+            "move is in flight, set TASKQ_ACTOR_QUEUE_DRIFT_POLICY back to 'warn'."
+        )
+    if declaration_conflicts:
+        conflicts = ", ".join(
+            f"{actor} (declared={first}, also declared={second})"
+            for actor, first, second in sorted(declaration_conflicts)
+        )
+        parts.append(
+            f"these actors have conflicting queue declarations in this boot "
+            f"(no stored actor_config row exists yet): {conflicts}. The first "
+            "declaration would seed actor_config and the later declaration "
+            "would immediately disagree with it. Align the @actor(queue=...) "
+            "literal and workflow step(..., queue=...) declarations so each "
+            "actor declares one queue."
+        )
     raise ActorQueueAssignmentDriftError(
-        f"Refusing worker boot in schema {settings.schema_name!r}: these actors' "
-        f"declared queues disagree with their stored actor_config assignment: "
-        f"{pairs}. The stored assignment routes cron fires and re-pended rows "
-        "and is never overwritten by boot. Run `taskq actor-config move-queue` "
-        "to move the stored assignment to the declared queue, or align the "
-        "@actor(queue=...) literal (or the step's queue) with the stored "
-        "assignment; while a rolling move is in flight, set "
-        "TASKQ_ACTOR_QUEUE_DRIFT_POLICY back to 'warn'."
+        f"Refusing worker boot in schema {settings.schema_name!r}: " + " ".join(parts)
     )
 
 

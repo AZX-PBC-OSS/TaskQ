@@ -1195,6 +1195,82 @@ async def test_actor_queue_snapshot_query_is_bounded_by_the_boot_budget(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "failure_mode,expected_error_marker",
+    [
+        ("raise", "actor_config read boom"),
+        ("stall", "TimeoutError"),
+    ],
+    ids=["read_error", "read_timeout"],
+)
+async def test_unreadable_snapshot_warns_and_falls_back_to_literals_under_default_warn_policy(
+    pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+    expected_error_marker: str,
+) -> None:
+    """Under default ``"warn"`` policies, a failed or stalled assignment read
+    must log ``stored-queue-assignments-unreadable``, stay bounded by
+    ``dispatcher_command_timeout``, fall back to declaration literals, and let
+    the worker boot cleanly."""
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    # Seed the stored assignment on a consumed queue while declaring the actor
+    # on an unconsumed queue: falling back to literals flips coverage to warn
+    # on "reports", proving the fallback actually took effect.
+    await _seed_stored_assignment(pg_dsn, schema, "fallback_actor", "default")
+    settings = _settings_for(
+        pg_dsn,
+        schema,
+        queues="default",
+        dispatcher_command_timeout="1.0",
+    )
+    read_started = asyncio.Event()
+
+    async def _failing_read(*_args: object, **_kwargs: object) -> dict[str, str]:
+        read_started.set()
+        if failure_mode == "raise":
+            raise RuntimeError("actor_config read boom")
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr("taskq.worker._bootstrap.read_stored_queue_assignments", _failing_read)
+
+    try:
+        with structlog.testing.capture_logs() as captured:
+            code = await asyncio.wait_for(
+                _main(
+                    settings,
+                    actor_registry=_registry_for(name="fallback_actor", queue="reports"),
+                    until_idle=True,
+                    idle_settle_window=0.0,
+                    idle_poll_interval=0.1,
+                    idle_max_runtime=5.0,
+                ),
+                timeout=_BOOT_POLL_TIMEOUT,
+            )
+
+        assert code == 0
+        assert read_started.is_set()
+        unreadable = [
+            entry
+            for entry in captured
+            if entry.get("event") == "stored-queue-assignments-unreadable"
+        ]
+        assert len(unreadable) == 1, captured
+        assert unreadable[0]["log_level"] == "warning"
+        assert expected_error_marker in str(unreadable[0].get("error", "")), unreadable[0]
+
+        coverage_warnings = [
+            entry for entry in captured if entry.get("event") == "actors-on-unconsumed-queues"
+        ]
+        assert len(coverage_warnings) == 1, captured
+        assert coverage_warnings[0].get("actors") == {"fallback_actor": "reports"}
+    finally:
+        await _cleanup_schema_for(pg_dsn, schema)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "policy_name,stored_queue,expected_error,expected_route",
     [
         (
@@ -1213,10 +1289,10 @@ async def test_actor_queue_snapshot_query_is_bounded_by_the_boot_budget(
             "actor_queue_drift_policy",
             None,
             ActorQueueAssignmentDriftError,
-            "shared_actor (stored=reports, declared=default)",
+            "shared_actor (declared=reports, also declared=default)",
         ),
     ],
-    ids=["coverage", "drift", "first_boot_drift"],
+    ids=["coverage", "drift", "first_boot_declaration_conflict"],
 )
 async def test_actor_queue_guards_check_a_vanilla_declaration_sharing_a_workflow_actor_name(
     pg_dsn: str,
@@ -1230,7 +1306,9 @@ async def test_actor_queue_guards_check_a_vanilla_declaration_sharing_a_workflow
     Both declarations reach separate production sync calls. The shared guard
     must therefore judge both, rather than letting the projected cohort replace
     the vanilla declaration in an actor-keyed intermediate mapping. On a first
-    boot, the vanilla declaration is the stored row the workflow sync would see.
+    boot with no stored row yet, conflicting declarations are reported as a
+    same-boot declaration conflict (prescribing declaration alignment rather
+    than ``move-queue`` against a non-existent row).
     """
     from taskq.workflows import Promise, StepContext, WorkflowApp, build, step
 
@@ -1265,7 +1343,15 @@ async def test_actor_queue_guards_check_a_vanilla_declaration_sharing_a_workflow
                 idle_max_runtime=5.0,
             )
 
-        assert expected_route in str(raised.value), str(raised.value)
+        message = str(raised.value)
+        assert expected_route in message, message
+        if policy_name == "actor_queue_drift_policy" and stored_queue is None:
+            assert "stored=" not in message, message
+            assert "move-queue" not in message, message
+            assert "conflicting queue declarations" in message, message
+            assert "Align" in message, message
+        elif policy_name == "actor_queue_drift_policy" and stored_queue is not None:
+            assert "taskq actor-config move-queue" in message, message
         await _assert_refused_boot_left_no_live_state(pg_dsn, schema, settings)
         expected_stored = {} if stored_queue is None else {"shared_actor": stored_queue}
         assert await _stored_assignments(pg_dsn, schema) == expected_stored

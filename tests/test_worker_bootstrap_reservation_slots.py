@@ -403,7 +403,7 @@ async def test_error_policy_never_verifies_operator_mutable_queue_caps(
 ) -> None:
     """A queue-cap bucket a reused registry still carries is operator-mutable
     live state: the shape gate covers only this worker's own declarations, so a
-    concurrent ``taskq queue set-cap`` can never fail a boot."""
+    concurrent ``taskq queues set-max-concurrent`` can never fail a boot."""
     sync = _Recorder()
     verify = _Recorder()
     monkeypatch.setattr("taskq.ratelimit.sync_slots", sync)

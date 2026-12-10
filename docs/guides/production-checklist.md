@@ -80,13 +80,16 @@ Nothing here is new law; this page collects the operational invariants.
       leave `TASKQ_FORCE_UPDATE_ACTOR_CONFIG` set to work around a drift
       refusal — it owns structural `metadata` only.
       → [workers.md — Strict boot guards](workers.md#strict-boot-guards), [workers.md — the drift-guarded rolling move](workers.md#rolling-an-actors-queue-with-the-drift-guard-on), [api-reference/exceptions.md](../api-reference/exceptions.md)
-- [ ] **Operator queue moves under the drift guard follow the four-step
-      procedure** — relax to `warn` fleet-wide, `taskq actor-config
-      move-queue`, align the `@actor(queue=...)` / workflow
-      `step(..., queue=...)` declarations and drain the old queue, then restore
-      `error`. Flipping the stored assignment while pods
-      still boot `error` on the old literal makes every restart during the
-      move a crash-loop.
+- [ ] **Operator queue moves under the actor-queue guards follow the four-step
+      procedure** — relax `TASKQ_ACTOR_QUEUE_DRIFT_POLICY` (and
+      `TASKQ_ACTOR_QUEUE_COVERAGE_POLICY` when enabled) to `warn` fleet-wide,
+      run `taskq actor-config move-queue`, add the target queue to
+      `TASKQ_QUEUES` while retaining the old queue through drain (respecting
+      `TASKQ_QUEUES_STRICT`) and deploy the matching `@actor(queue=...)` /
+      workflow `step(..., queue=...)` declarations, then restore `error` once
+      subscriptions and literals agree. Flipping the stored assignment while
+      pods still boot `error` on the old literal or old queue set makes every
+      restart during the move a crash-loop.
       → [workers.md — the drift-guarded rolling move](workers.md#rolling-an-actors-queue-with-the-drift-guard-on)
 - [ ] **Versioning contract (the stamp read):** a workflow definition
       carries a content stamp; a redeploy that renames or removes a
