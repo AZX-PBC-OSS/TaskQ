@@ -22,6 +22,8 @@ dotenvmodel resolves a cascading chain of `.env` files at load time:
 
 **Precedence.** Process environment variables beat the merged `.env` cascade, which beats field defaults (dotenvmodel 1.x semantics, adopted by TaskQ). To opt back into the older files-beat-env-vars behaviour, set `DOTENV_OVERRIDE=true` or call `TaskQSettings.load(override=True)`.
 
+**Blank and whitespace-only values.** Setting a non-`Optional` numeric, boolean, duration, or DSN variable to `""` (or a non-string scalar variable to whitespace such as `"   "`) treats the variable as unset and falls back to the field's declared default — including `default=True` safety and auth flags. Setting an `Optional` variable to `""` (or whitespace for non-string scalars) resolves to `None`. String, `SecretStr`, and collection fields retain their empty/whitespace string semantics, and a whitespace-only DSN is rejected as malformed. Duration (`timedelta`) fields accept plain seconds (`"90"`), human-readable units (`"1h30m"`, `"7d"`), and ISO-8601 durations (`"PT5S"`, `"PT24H"`, `"P120D"`, `"P1DT2H"`). PostgreSQL DSN fields accept single-host URLs, libpq comma-separated multi-host lists (including bracketed IPv6 literals), and libpq Unix domain socket URLs (for example `postgresql:///taskq?host=/var/run/postgresql`).
+
 **Load-time knobs are process-environment-only.** `ENV` and the `DOTENV_*` variables (`DOTENV_OVERRIDE`, `DOTENV_READ_DOTFILES`, `DOTENV_READ_ENVIRON`, `DOTENV_LOAD_LOCAL`, `DOTENV_DIR`) are read from the process environment, or passed explicitly to `load()`, *before* any `.env` file is read. Setting them inside a `.env` file has no effect on that load: a value in a file cannot influence which files are selected or how they are applied. The two read knobs are symmetric: `read_dotfiles=False` skips the `.env` cascade (fields resolve from the process environment and defaults); `read_environ=False` skips the process environment (fields resolve from `.env` files and defaults).
 
 When the resolved env is `test` (case-insensitive), `.env.local` and `.env.test.local` are skipped, so gitignored local overrides cannot decide test outcomes. Restore them with `DOTENV_LOAD_LOCAL=true` (or `load_local=True`).
@@ -725,22 +727,22 @@ The worker pool is sized at 1.5× `TASKQ_MAX_CONCURRENCY` to provide burst headr
 
 ### `resolved_pg_dsn_direct`, `resolved_pg_dsn_pooled`, and `is_dsn_configured()`
 
-Both split-DSN fields (`TASKQ_PG_DSN_DIRECT`, `TASKQ_PG_DSN_POOLED`) and their resolved properties live on `TaskQSettings` (inherited by `WorkerSettings`). Raw `settings.pg_dsn` is never overwritten; `post_load()` resolves `pg_dsn_direct` and `pg_dsn_pooled` on load (leaving `pg_dsn_direct` as `None` only in the pooled-only shape), and `resolved_pg_dsn_direct` / `resolved_pg_dsn_pooled` expose those resolved endpoints with fail-closed checks:
+Both split-DSN fields (`TASKQ_PG_DSN_DIRECT`, `TASKQ_PG_DSN_POOLED`) and their resolved properties live on `TaskQSettings` (inherited by `WorkerSettings`). Raw `settings.pg_dsn` is never overwritten; `post_load()` resolves `pg_dsn_direct` and `pg_dsn_pooled` on load (leaving `pg_dsn_direct` as `None` only in the pooled-only shape), and `resolved_pg_dsn_direct` / `resolved_pg_dsn_pooled` expose those resolved endpoints with fail-closed checks. Empty (`""`) DSN values follow the `unset` rules in the table below identically (`is_dsn_configured() == False` when all three are empty or unset):
 
 | `TASKQ_PG_DSN` | `TASKQ_PG_DSN_DIRECT` | `TASKQ_PG_DSN_POOLED` | `is_dsn_configured()` | `resolved_pg_dsn_direct` | `resolved_pg_dsn_pooled` |
 |---|---|---|---|---|---|
-| unset | unset | unset | `False` | shipped localhost default | shipped localhost default |
-| `B` | unset | unset | `True` | `B` | `B` |
+| unset / `""` | unset / `""` | unset / `""` | `False` | shipped localhost default | shipped localhost default |
+| `B` | unset / `""` | unset / `""` | `True` | `B` | `B` |
 | `B` | `D` | `P` | `True` | `D` | `P` |
-| unset | `D` | `P` | `True` | `D` | `P` |
-| `B` | `D` | unset | `True` | `D` | `B` |
-| `B` | unset | `P` | `True` | `B` | `P` |
-| unset | `D` | unset | `True` | `D` | `D` |
-| unset | unset | `P` | `True` | raises `ValueError` (`WorkerSettings` rejects at load) | `P` |
+| unset / `""` | `D` | `P` | `True` | `D` | `P` |
+| `B` | `D` | unset / `""` | `True` | `D` | `B` |
+| `B` | unset / `""` | `P` | `True` | `B` | `P` |
+| unset / `""` | `D` | unset / `""` | `True` | `D` | `D` |
+| unset / `""` | unset / `""` | `P` | `True` | raises `ValueError` (`WorkerSettings` rejects at load) | `P` |
 
 - **`resolved_pg_dsn_direct`** is used by `dispatcher_pool`, `heartbeat_pool`, the per-slot pool, `notify_conn`, `leader_conn`, `taskq migrate up`, `taskq migrate disable-hypertables`, `taskq ui serve`, `taskq doctor`, and `taskq flows signal/resolve/abandon/cancel/retry`. When only `TASKQ_PG_DSN_POOLED` is configured (no base or direct DSN), accessing `resolved_pg_dsn_direct` raises `ValueError` naming `TASKQ_PG_DSN_DIRECT` / `TASKQ_PG_DSN` (CLI commands exit `1` before opening a connection), and `WorkerSettings.post_load()` rejects the configuration with `ValidationError`.
 - **`resolved_pg_dsn_pooled`** is used by `worker_pool` and short transactional CLI commands (`taskq dlq *`, `taskq job cancel/retry/cancel-where`). Non-session commands (`migrate status`, `flows list/status/holds`, `queues *`, `actor-config *`, `job show/events`, `insights`, `wf cache *`) prefer `resolved_pg_dsn_direct` whenever present and fall back to `resolved_pg_dsn_pooled` only in pooled-only deployments (set `TASKQ_PG_IS_POOLED=true` when this endpoint is a transaction-mode pooler).
-- **`is_dsn_configured()`** returns `True` iff at least one of `TASKQ_PG_DSN`, `TASKQ_PG_DSN_DIRECT`, or `TASKQ_PG_DSN_POOLED` was explicitly supplied (including an explicit localhost URL matching the default), and `False` when only the shipped default applies or only `TASKQ_PG_CREDENTIAL_PROVIDER` is set.
+- **`is_dsn_configured()`** returns `True` iff at least one of `TASKQ_PG_DSN`, `TASKQ_PG_DSN_DIRECT`, or `TASKQ_PG_DSN_POOLED` was explicitly supplied as a non-empty value (including an explicit localhost URL matching the default), and `False` when all three are unset or empty (`""`) so only the shipped default applies, or when only `TASKQ_PG_CREDENTIAL_PROVIDER` is set.
 
 ### `dispatcher_pool` command timeout
 

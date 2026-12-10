@@ -20,7 +20,7 @@ classifiers = [
 dependencies = [
     "asyncpg>=0.32.0",
     "croniter>=6.2.4",
-    "dotenvmodel>=1.1.0",
+    "dotenvmodel>=1.5.0",
     # 1.30.0 is the real floor for TaskQ's import surface, not a
     # latest-at-the-time-of-writing pin. Most of what src/taskq uses is
     # long-stable (trace.Span/SpanKind/StatusCode/Tracer, metrics.

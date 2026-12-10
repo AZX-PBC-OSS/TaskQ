@@ -285,7 +285,7 @@ def _settings_env_overlay(*, include_redis: bool = False) -> dict[str, str]:
     capability probe may trust the startup version answer and whether the
     client pool may keep its prepared-statement cache.
     """
-    from dotenvmodel.loading import get_env_var_name
+    from dotenvmodel import get_env_var_name
 
     from taskq.settings import TaskQSettings
 
@@ -320,7 +320,7 @@ def _resolve_default_schema_name() -> str:
     client never reads) raised in an embedder's constructor.
     Unset in every layer, the model's own shipped default applies.
     """
-    from dotenvmodel.loading import get_env_var_name
+    from dotenvmodel import get_env_var_name
 
     from taskq.settings import TaskQSettings
 
