@@ -17,7 +17,7 @@
 """
 
 from datetime import timedelta
-from typing import get_args, get_origin
+from typing import Literal, get_args, get_origin
 
 import pytest
 from dotenvmodel import (
@@ -64,18 +64,19 @@ def test_every_non_optional_field_handles_empty_env_value(
 ) -> None:
     """Every non-Optional field across ``TaskQSettings`` and ``WorkerSettings``
     keeps a non-``None`` contract when set to ``""`` under both validation
-    modes: scalar/DSN fields fall back to their declared default, and string or
-    collection fields either keep a non-``None`` empty value or fail with a
-    typed ``ValidationError`` naming the field."""
+    modes: scalar/DSN fields fall back to their declared default, and string,
+    ``Literal``, or collection fields either keep a non-``None`` empty value
+    or fail with a typed ``ValidationError`` / ``TypeCoercionError`` naming
+    the field."""
     defaults = config_cls.load_from_dict({}, validate=validate)
     for name, (field_type, _field_info) in config_cls.get_fields().items():
         if type(None) in get_args(field_type):
             continue
         env_var = _env_var(config_cls, name)
-        if field_type is str or get_origin(field_type) in {list, dict, set, tuple}:
+        if field_type is str or get_origin(field_type) in {Literal, list, dict, set, tuple}:
             try:
                 loaded = config_cls.load_from_dict({env_var: ""}, validate=validate)
-            except ValidationError as refusal:
+            except (ValidationError, TypeCoercionError) as refusal:
                 assert refusal.field_name == name
                 assert refusal.env_var_name == env_var
             else:

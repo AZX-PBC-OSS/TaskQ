@@ -117,7 +117,7 @@ limits or routing it cannot trust instead of serving work that will never
 dispatch.
 """
 
-# Same dotenvmodel 1.1.0 constraint as ``_RedisProtocolField`` above: the
+# Same dotenvmodel constraint as ``_RedisProtocolField`` above: the
 # field's runtime annotation drives coercion of the raw environment string, and
 # dotenvmodel cannot coerce a PEP 695 alias ("Unsupported type: ..."). Typed
 # consumers see the shared ``WorkerBootPolicy`` alias, the runtime branch hands
