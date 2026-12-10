@@ -1,12 +1,12 @@
-"""Unit tests for ConcurrencyReservation and _InMemorySlotTable.
+"""Unit tests for ConcurrencyReservation, its slot table, and the slot helpers.
 
-Tests through plus sync_slots
-unit tests. These validate the ConcurrencyReservation class and
-_InMemorySlotTable using the in-memory backend with FakeClock - no real PG
-instance required.
+These validate the ConcurrencyReservation class and _InMemorySlotTable using the
+in-memory backend with FakeClock, plus the input handling, bounding, and error
+contract of the slot helpers - no real PG instance required.
 """
 
 import asyncio
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
@@ -14,12 +14,17 @@ import pytest
 
 from taskq._ids import new_uuid
 from taskq.constants import DEFAULT_RESERVATION_BACKOFF, RESERVATION_RETRY_HINT_MARGIN
-from taskq.exceptions import ReservationUnavailable
+from taskq.exceptions import (
+    ReservationSlotShapeError,
+    ReservationSlotShapeViolation,
+    ReservationUnavailable,
+)
 from taskq.ratelimit.reservation import (
     ConcurrencyReservation,
     _InMemorySlotTable,
     _SlotState,
     sync_slots,
+    verify_reservation_slots,
 )
 from taskq.testing.clock import FakeClock
 
@@ -1030,3 +1035,140 @@ async def test_denial_with_no_live_expiry_falls_back_to_the_default_backoff() ->
 
     assert denied.value.retry_after == DEFAULT_RESERVATION_BACKOFF
     assert denied.value.retry_after >= timedelta(0)
+
+
+# ── verify_reservation_slots: inputs, bounding, and error contract ──────
+#
+# The row shapes these tests feed the double stand in for what the set-based
+# statement answers; tests/test_ratelimit_reservation_pg.py proves the
+# statement itself against real PostgreSQL, including the rolling shrink.
+
+
+class _SlotShapeQueryPool:
+    """Pool double recording the verification pass's checkouts and queries.
+
+    The database is a true external boundary, so it is the one thing doubled
+    here, and the rows it answers are the statement's result. The double is its
+    own connection: ``verify_reservation_slots`` only checks a connection out
+    and fetches rows.
+    """
+
+    def __init__(self, rows: Sequence[Mapping[str, object]] = ()) -> None:
+        self._rows = list(rows)
+        self.checkouts = 0
+        self.queries: list[tuple[str, tuple[object, ...]]] = []
+
+    @asynccontextmanager
+    async def acquire(self) -> AsyncGenerator["_SlotShapeQueryPool", None]:
+        self.checkouts += 1
+        yield self
+
+    async def fetch(self, sql: str, *args: object) -> list[Mapping[str, object]]:
+        self.queries.append((sql, args))
+        return self._rows
+
+
+async def test_verify_reservation_slots_empty_pass_performs_no_database_work() -> None:
+    """A worker with no reservations has nothing to verify and no DB dependency."""
+    pool = _SlotShapeQueryPool()
+
+    await verify_reservation_slots([], pool)  # type: ignore[arg-type]  # Why: the double stands in for asyncpg.Pool at the driver boundary.
+
+    assert (pool.checkouts, pool.queries) == (0, [])
+
+
+async def test_verify_reservation_slots_rejects_an_invalid_schema_before_the_empty_pass() -> None:
+    """An invalid schema name fails fast even when there is nothing to verify."""
+    pool = _SlotShapeQueryPool()
+
+    with pytest.raises(ValueError, match="invalid schema identifier"):
+        await verify_reservation_slots([], pool, schema="bad-schema;drop table")  # type: ignore[arg-type]  # Why: the double stands in for asyncpg.Pool at the driver boundary.
+
+    assert (pool.checkouts, pool.queries) == (0, [])
+
+
+async def test_verify_reservation_slots_rejects_conflicting_slot_counts() -> None:
+    """Two different caps for one bucket name is a caller error, not a shape
+    the database is asked about: the bucket has exactly one slot set."""
+    pool = _SlotShapeQueryPool()
+
+    with pytest.raises(ValueError, match="conflicting slot counts for reservation bucket 'gpu'"):
+        await verify_reservation_slots(
+            [_reservation(name="gpu", slots=4), _reservation(name="gpu", slots=3)],
+            pool,  # type: ignore[arg-type]  # Why: the double stands in for asyncpg.Pool at the driver boundary.
+        )
+
+    assert (pool.checkouts, pool.queries) == (0, [])
+
+
+async def test_verify_reservation_slots_checks_a_shared_bucket_once() -> None:
+    """A reservation declared by both a vanilla actor and a workflow node is
+    collected twice; the pass must check its bucket once, in name order.
+
+    A repeated target would multiply the statement's joined row counts and
+    fail a healthy bucket.
+    """
+    pool = _SlotShapeQueryPool()
+
+    await verify_reservation_slots(
+        [
+            _reservation(name="zeta", slots=3),
+            _reservation(name="alpha", slots=2),
+            _reservation(name="zeta", slots=3),
+        ],
+        pool,  # type: ignore[arg-type]  # Why: the double stands in for asyncpg.Pool at the driver boundary.
+    )
+
+    assert pool.checkouts == 1
+    ((_sql, args),) = pool.queries
+    assert args == (["alpha", "zeta"], [2, 3])
+
+
+async def test_verify_reservation_slots_names_every_violating_bucket() -> None:
+    """The statement's per-bucket counters become the error's structured
+    payload and its message, so a caller can act on one bucket without
+    parsing another's counts out of the text."""
+    pool = _SlotShapeQueryPool(
+        [
+            {
+                "bucket_name": "cpu",
+                "desired_slots": 2,
+                "usable_desired_slots": 2,
+                "conflicting_slots": 1,
+            },
+            {
+                "bucket_name": "gpu",
+                "desired_slots": 4,
+                "usable_desired_slots": 3,
+                "conflicting_slots": 0,
+            },
+        ]
+    )
+
+    with pytest.raises(ReservationSlotShapeError) as raised:
+        await verify_reservation_slots(
+            [_reservation(name="gpu", slots=4), _reservation(name="cpu", slots=2)],
+            pool,  # type: ignore[arg-type]  # Why: the double stands in for asyncpg.Pool at the driver boundary.
+        )
+
+    assert raised.value.violations == (
+        ReservationSlotShapeViolation(
+            bucket_name="cpu", desired_slots=2, usable_slots=2, conflicting_slots=1
+        ),
+        ReservationSlotShapeViolation(
+            bucket_name="gpu", desired_slots=4, usable_slots=3, conflicting_slots=0
+        ),
+    )
+    assert "cpu: desired=2 usable=2 conflicting=1" in str(raised.value)
+    assert "gpu: desired=4 usable=3 conflicting=0" in str(raised.value)
+
+
+async def test_verify_reservation_slots_timeout_bounds_a_wedged_store() -> None:
+    """Against a store whose checkout never returns, the caller's timeout
+    raises TimeoutError instead of parking worker boot indefinitely."""
+    with pytest.raises(TimeoutError):
+        await verify_reservation_slots(
+            [_reservation(name="gpu", slots=4)],
+            _HungAcquirePool(),  # type: ignore[arg-type]  # Why: the double stands in for a starved asyncpg.Pool.
+            timeout=0.05,
+        )

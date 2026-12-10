@@ -62,6 +62,35 @@ Nothing here is new law; this page collects the operational invariants.
       OR-combine and the env can only add strictness, never silence a
       declared contract.
       → [workers.md](workers.md), [configuration.md](configuration.md)
+- [ ] **Choose the strict boot guards for each supervised worker.** Where a
+      process supervisor retries a crashed replica and this worker's registry
+      should be covered by its own queue set, set
+      `TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY=error`,
+      `TASKQ_ACTOR_QUEUE_COVERAGE_POLICY=error`, and
+      `TASKQ_ACTOR_QUEUE_DRIFT_POLICY=error`. They turn the three silent
+      boot-time degradations — reservation slot rows that can never serve
+      their cap, actors routed to queues this worker never dispatches, and a
+      code literal that disagrees with the stored assignment — into
+      `WorkerBootError` refusals that deregister the worker row and start no
+      loops, cron schedules, or probes. Keep coverage at `warn` when an
+      intentional split-queue fleet shares a registry across workers with
+      different subscriptions; the guard judges each worker's own set. The
+      policies are orthogonal to `TASKQ_QUEUES_STRICT`; on a fixed single
+      topology keep both on, they close the loop from opposite ends. Never
+      leave `TASKQ_FORCE_UPDATE_ACTOR_CONFIG` set to work around a drift
+      refusal — it owns structural `metadata` only.
+      → [workers.md — Strict boot guards](workers.md#strict-boot-guards), [workers.md — the drift-guarded rolling move](workers.md#rolling-an-actors-queue-with-the-drift-guard-on), [api-reference/exceptions.md](../api-reference/exceptions.md)
+- [ ] **Operator queue moves under the actor-queue guards follow the four-step
+      procedure** — relax `TASKQ_ACTOR_QUEUE_DRIFT_POLICY` (and
+      `TASKQ_ACTOR_QUEUE_COVERAGE_POLICY` when enabled) to `warn` fleet-wide,
+      run `taskq actor-config move-queue`, add the target queue to
+      `TASKQ_QUEUES` while retaining the old queue through drain (respecting
+      `TASKQ_QUEUES_STRICT`) and deploy the matching `@actor(queue=...)` /
+      workflow `step(..., queue=...)` declarations, then restore `error` once
+      subscriptions and literals agree. Flipping the stored assignment while
+      pods still boot `error` on the old literal or old queue set makes every
+      restart during the move a crash-loop.
+      → [workers.md — the drift-guarded rolling move](workers.md#rolling-an-actors-queue-with-the-drift-guard-on)
 - [ ] **Versioning contract (the stamp read):** a workflow definition
       carries a content stamp; a redeploy that renames or removes a
       node strands in-flight runs at that node (they zombie) —

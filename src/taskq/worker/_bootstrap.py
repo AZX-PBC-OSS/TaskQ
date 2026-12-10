@@ -21,7 +21,7 @@ import logging
 import math
 import signal
 import threading
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any, cast
 
@@ -71,6 +71,7 @@ from taskq.connections import (
     statement_cache_kwargs,
 )
 from taskq.constants import (
+    QUEUE_CONCURRENCY_PREFIX,
     TERMINAL_WRITE_BUDGET_SECS,  # Why: the release write's own budget: one of the two numbers the release-park lease warning's remedy arithmetic names.
     require_schema,
 )
@@ -79,7 +80,14 @@ from taskq.cron import (
     CronScheduleSpec,
     compute_next_fire_after,
 )
-from taskq.exceptions import MissingProvider, UnknownQueueError
+from taskq.exceptions import (
+    ActorQueueAssignmentDriftError,
+    ActorQueueCoverageError,
+    MissingProvider,
+    RateLimitSynchronizationError,
+    UnknownQueueError,
+    WorkerBootError,
+)
 from taskq.obs import (
     clear_slot_pool_occupancy_source,
     events_level_filter,
@@ -900,6 +908,264 @@ def _emit_unconsumed_queue_startup_warnings(
             ", add the queue to some worker's TASKQ_QUEUES / --queues."
         ),
     )
+
+
+def _refuse_uncovered_actor_queues(
+    settings: WorkerSettings,
+    declared_queues: Collection[tuple[str, str]],
+    stored_queues: Mapping[str, str],
+) -> None:
+    """Refuse boot when an actor's effective queue is outside ``settings.queues``.
+
+    Only under ``actor_queue_coverage_policy="error"``: ``"warn"`` keeps the
+    historical aggregated warning below. The effective queue is the stored
+    ``actor_config`` assignment where a row exists and the declaration literal
+    otherwise — the stored row is what routes cron fires and re-pended rows, so
+    judging the literal instead would refuse the healthy rolling-deploy window
+    of a move and stay silent on the one state where routed work provably
+    cannot be claimed here.
+
+    Empty ``settings.queues`` is its own refusal even with no actors at all: a
+    worker that dispatches nothing can never run the work it serves, and the
+    warning's "a sibling may consume the queue" caveat does not apply.
+    """
+    if settings.actor_queue_coverage_policy != "error":
+        return
+    consumed = list(settings.queues)
+    if not consumed:
+        raise ActorQueueCoverageError(
+            f"Refusing worker boot in schema {settings.schema_name!r}: "
+            "TASKQ_QUEUES resolved to an empty list, so this worker dispatches "
+            "nothing and every job on every queue stays pending. Set "
+            "TASKQ_QUEUES (or --queues) to the queues this worker should "
+            "consume, or set TASKQ_ACTOR_QUEUE_COVERAGE_POLICY back to 'warn'."
+        )
+    consumed_set = set(consumed)
+    uncovered: list[tuple[str, str]] = []
+    for actor, declared in declared_queues:
+        effective = stored_queues.get(actor, declared)
+        if effective not in consumed_set:
+            uncovered.append((actor, effective))
+    uncovered.sort()
+    if not uncovered:
+        return
+    routes = ", ".join(f"{actor} -> {queue}" for actor, queue in uncovered)
+    raise ActorQueueCoverageError(
+        f"Refusing worker boot in schema {settings.schema_name!r}: these actors "
+        f"route to queues this worker does not consume: {routes} (this worker "
+        f"consumes {sorted(consumed_set)}). The dispatch claim matches only the "
+        "worker's own queues, so it cannot dispatch their jobs. Add each queue "
+        "to this worker's TASKQ_QUEUES / --queues, move the actor to a consumed "
+        "queue with `taskq actor-config move-queue`, remove its declaration "
+        "from this worker, or set "
+        "TASKQ_ACTOR_QUEUE_COVERAGE_POLICY back to 'warn'."
+    )
+
+
+def _refuse_actor_queue_assignment_drift(
+    settings: WorkerSettings,
+    declared_queues: Sequence[tuple[str, str]],
+    stored_queues: Mapping[str, str],
+) -> None:
+    """Refuse boot when a declared queue disagrees with the stored assignment.
+
+    Only under ``actor_queue_drift_policy="error"``; ``"warn"`` keeps
+    ``sync_actor_config``'s historical per-actor ``actor-config-queue-override``
+    warning and its preserve-the-stored-queue contract. A missing stored row is
+    allowed: the first declaration seeds it, and refusing there would make every
+    new actor's first deploy crash-loop. A later same-named declaration in that
+    same boot must still agree with the first declaration (otherwise the second
+    sync would immediately disagree with the row the first sync wrote), and is
+    reported separately as a same-boot declaration conflict rather than stored
+    drift so operators are told to align declarations instead of running
+    ``move-queue`` against a row that does not exist yet. Every divergence is
+    named in one aggregated, deterministically sorted refusal.
+    """
+    if settings.actor_queue_drift_policy != "error":
+        return
+    seeded_in_boot: dict[str, str] = {}
+    stored_drifted: set[tuple[str, str, str]] = set()
+    declaration_conflicts: set[tuple[str, str, str]] = set()
+    for actor, declared in declared_queues:
+        if actor in stored_queues:
+            stored = stored_queues[actor]
+            if stored != declared:
+                stored_drifted.add((actor, stored, declared))
+        else:
+            first_declared = seeded_in_boot.setdefault(actor, declared)
+            if first_declared != declared:
+                declaration_conflicts.add((actor, first_declared, declared))
+    if not stored_drifted and not declaration_conflicts:
+        return
+    parts: list[str] = []
+    if stored_drifted:
+        pairs = ", ".join(
+            f"{actor} (stored={stored}, declared={declared})"
+            for actor, stored, declared in sorted(stored_drifted)
+        )
+        parts.append(
+            f"these actors' declared queues disagree with their stored "
+            f"actor_config assignment: {pairs}. The stored assignment routes "
+            "cron fires and re-pended rows and is never overwritten by boot. "
+            "Run `taskq actor-config move-queue` to move the stored assignment "
+            "to the declared queue, or align the @actor(queue=...) literal "
+            "(or the step's queue) with the stored assignment; while a rolling "
+            "move is in flight, set TASKQ_ACTOR_QUEUE_DRIFT_POLICY back to 'warn'."
+        )
+    if declaration_conflicts:
+        conflicts = ", ".join(
+            f"{actor} (declared={first}, also declared={second})"
+            for actor, first, second in sorted(declaration_conflicts)
+        )
+        parts.append(
+            f"these actors have conflicting queue declarations in this boot "
+            f"(no stored actor_config row exists yet): {conflicts}. The first "
+            "declaration would seed actor_config and the later declaration "
+            "would immediately disagree with it. Align the @actor(queue=...) "
+            "literal and workflow step(..., queue=...) declarations so each "
+            "actor declares one queue."
+        )
+    raise ActorQueueAssignmentDriftError(
+        f"Refusing worker boot in schema {settings.schema_name!r}: " + " ".join(parts)
+    )
+
+
+def _stored_assignments_unreadable_refusal(
+    settings: WorkerSettings, exc: Exception, *, budget: float
+) -> WorkerBootError | None:
+    """The refusal an unreadable pre-sync snapshot earns, or ``None`` under warn.
+
+    Coverage is judged first (its guard runs first), so with both policies at
+    ``"error"`` the operator sees the coverage refusal; with only drift at
+    ``"error"`` the drift refusal carries the same cause. Never degrade to the
+    decorator literals under an ``"error"`` policy: a warning that silently
+    judges untrusted literals is how a worker serves work nothing dispatches.
+    """
+    if settings.actor_queue_coverage_policy == "error":
+        return ActorQueueCoverageError(
+            f"Refusing worker boot in schema {settings.schema_name!r}: the "
+            "stored actor queue assignments could not "
+            f"be read within the {budget}s "
+            f"dispatcher_command_timeout: {exc!r}. "
+            "TASKQ_ACTOR_QUEUE_COVERAGE_POLICY='error' refuses a boot whose "
+            "queue coverage cannot be checked against the operator-owned "
+            "assignments, because falling back to the decorator literals could "
+            "serve actors on queues this worker never dispatches. Fix the read "
+            "and restart the worker."
+        )
+    if settings.actor_queue_drift_policy == "error":
+        return ActorQueueAssignmentDriftError(
+            f"Refusing worker boot in schema {settings.schema_name!r}: the "
+            "stored actor queue assignments could not "
+            f"be read within the {budget}s "
+            f"dispatcher_command_timeout: {exc!r}. "
+            "TASKQ_ACTOR_QUEUE_DRIFT_POLICY='error' refuses a boot whose "
+            "declared queues cannot be checked against the operator-owned "
+            "assignments, because a silent fallback to the literals would hide "
+            "exactly the drift the policy exists to refuse. Fix the read and "
+            "restart the worker."
+        )
+    return None
+
+
+async def _read_stored_queue_assignments_before_sync(
+    deps: WorkerDeps,
+    actors: Collection[str],
+    log: structlog.stdlib.BoundLogger,
+) -> dict[str, str]:
+    """Read the pre-sync ``{actor: queue}`` snapshot every pre-sync guard judges.
+
+    One bounded read, before either ``sync_actor_config`` write: the coverage
+    warning, the coverage refusal, and the drift refusal must see the same
+    assignments, or a sync racing the boot lets them disagree with each other.
+    The wait is bounded by ``dispatcher_command_timeout`` (pool checkout and
+    query alike), the budget every sibling boot await carries.
+
+    A failed read refuses the boot when either policy is ``"error"``; under
+    ``"warn"`` it keeps the historical
+    ``stored-queue-assignments-unreadable`` warning and falls back to the
+    declaration literals, which the note explains.
+    """
+    settings = deps.settings
+    budget = settings.dispatcher_command_timeout
+    # Outside the try: a failure here is a caller bug, not an unreadable
+    # store, and must not be reported as one.
+    actor_names = sorted(actors)
+    try:
+        async with deps.dispatcher_pool.acquire(timeout=budget) as conn:
+            return await asyncio.wait_for(
+                read_stored_queue_assignments(conn, actor_names, schema=settings.schema_name),
+                timeout=budget,
+            )
+    except Exception as exc:
+        refusal = _stored_assignments_unreadable_refusal(settings, exc, budget=budget)
+        if refusal is not None:
+            raise refusal from exc
+        # warn, never quieter: with the read degraded the coverage check
+        # below runs on decorator literals it cannot trust, so its warning
+        # can fire on an actor the stored config routes to a queue this
+        # worker consumes (or stay silent on one it does not). A degraded
+        # read that looked like a healthy one would send operators chasing
+        # actors instead of the read.
+        log.warning(
+            "stored-queue-assignments-unreadable",
+            error=repr(exc),
+            note=(
+                "the stored queue assignments could not be read, so the "
+                "queue-coverage check falls back to the decorator "
+                "literals. The stored assignment, not the literal, is "
+                "what routes re-pended rows and cron fires, so a "
+                "coverage warning from this boot can be a false positive "
+                "and a missing one a false negative. Fix the read (the "
+                "dispatcher pool acquire or the actor_config query) "
+                "rather than filtering the warning."
+            ),
+        )
+        return {}
+
+
+async def _check_actor_queue_assignments_before_sync(
+    deps: WorkerDeps,
+    actor_registry: Mapping[str, ActorRef[Any, Any]] | None,
+    wf_configs: Sequence[ActorConfig],
+    log: structlog.stdlib.BoundLogger,
+) -> None:
+    """Judge actor queue coverage and stored-assignment drift before any sync.
+
+    Runs after ``register_worker`` (so a refusal unwinds through the
+    deregistration backstop while the pools are open) and before both
+    ``sync_actor_config`` calls (so a refusal leaves the operator-owned rows
+    untouched). ``wf_configs`` are the projected workflow cohorts: their queues
+    are inherited defaults, so a cohort on an unconsumed queue strands silently
+    and belongs in the same judgement as the vanilla actors.
+
+    Under the default ``"warn"``/``"warn"`` the only observable is the
+    historical coverage warning; a boot with no vanilla actor still runs the
+    pass so an empty ``settings.queues`` warns (or refuses) for a
+    pure-workflow process too. A pure-workflow boot under both ``"warn"``
+    policies keeps its no-pre-sync-read path: the cohorts' warning judges
+    declared queues, and neither refusal is on.
+    """
+    settings = deps.settings
+    # Keep every declaration in production sync order (vanilla, then workflow):
+    # collapsing same-named entries would hide one queue, and drift uses this
+    # order to derive the row each later sync will see. Only the SQL lookup
+    # deduplicates actor names.
+    declared_queues = [(ref.name, ref.queue) for ref in (actor_registry or {}).values()]
+    declared_queues.extend((config.actor, config.queue) for config in wf_configs)
+
+    stored_queues: Mapping[str, str] = {}
+    if actor_registry or (
+        wf_configs
+        and "error" in (settings.actor_queue_coverage_policy, settings.actor_queue_drift_policy)
+    ):
+        stored_queues = await _read_stored_queue_assignments_before_sync(
+            deps, {actor for actor, _declared in declared_queues}, log
+        )
+
+    _refuse_uncovered_actor_queues(settings, declared_queues, stored_queues)
+    _refuse_actor_queue_assignment_drift(settings, declared_queues, stored_queues)
+    _emit_unconsumed_queue_startup_warnings(settings, actor_registry or {}, log, stored_queues)
 
 
 def _fail_fast_on_unrouted_configured_queues(
@@ -1764,20 +2030,37 @@ async def _ensure_own_reservation_slots(
     budget every sibling bootstrap await carries. The bound matters because
     the dispatcher pool's ``command_timeout`` does not bound a pool ACQUIRE:
     under pool starvation a bare ``pool.acquire`` waits forever,
-    observed once as a 300s CI hang in this exact path). The pool-level
-    bound comes from ``ensure_slots``' ``timeout`` forward; a typed
-    ``ensure_slots_timeout`` warning (distinct from the generic
+    observed once as a 300s CI hang in this exact path. The checkout keeps
+    ``ensure_slots``' ``timeout`` forward, while an outer ``wait_for`` bounds
+    the whole call, including SQL on caller-supplied pools without a
+    driver-level command timeout.
+
+    Under the default ``rate_limit_sync_failure_policy="warn"`` a lapse is the
+    typed ``ensure_slots_timeout`` warning (distinct from the generic
     ``ensure_slots_failed`` so a starvation stall is diagnosable from logs
-    instead of surfacing as a mystery hang) is the failure surface:
-    observability, not a gate, a worker able to do work must start, the
-    same doctrine the resolved-capacity read above follows. The next
-    restart re-runs the idempotent materialisation.
+    instead of surfacing as a mystery hang) and a failure is
+    ``ensure_slots_failed``: observability, not a gate, a worker able to do
+    work must start, the same doctrine the resolved-capacity read above
+    follows, and the next restart re-runs the idempotent materialisation.
+    Under ``"error"`` the first failure refuses the boot instead, naming the
+    bucket; the refusal does not also log, so the cause is not reported twice.
     """
-    budget = deps.settings.dispatcher_command_timeout
+    settings = deps.settings
+    budget = settings.dispatcher_command_timeout
     for res in own_reservations:
         try:
-            await res.ensure_slots(deps.dispatcher_pool, timeout=budget)
+            await asyncio.wait_for(
+                res.ensure_slots(deps.dispatcher_pool, timeout=budget),
+                timeout=budget,
+            )
         except TimeoutError as exc:
+            if settings.rate_limit_sync_failure_policy == "error":
+                raise _rate_limit_sync_refusal(
+                    settings,
+                    f"materialising slot rows for reservation bucket {res.name!r}",
+                    exc,
+                    budget=budget,
+                ) from exc
             _startup_log.warning(
                 "ensure_slots_timeout",
                 bucket_name=res.name,
@@ -1785,11 +2068,163 @@ async def _ensure_own_reservation_slots(
                 error=str(exc),
             )
         except Exception as exc:
+            if settings.rate_limit_sync_failure_policy == "error":
+                raise _rate_limit_sync_refusal(
+                    settings,
+                    f"materialising slot rows for reservation bucket {res.name!r}",
+                    exc,
+                    budget=budget,
+                ) from exc
             _startup_log.warning(
                 "ensure_slots_failed",
                 bucket_name=res.name,
                 error=str(exc),
             )
+
+
+def _rate_limit_sync_refusal(
+    settings: WorkerSettings,
+    operation: str,
+    exc: Exception,
+    *,
+    budget: float,
+) -> RateLimitSynchronizationError:
+    """The one boot refusal for an unusable rate-limit/slot state.
+
+    Built rather than raised so each call site keeps its own ``from exc``:
+    the exact underlying exception stays on ``__cause__`` while the message
+    carries the operation, the schema, the boot budget, and the setting that
+    ordered the refusal.
+    """
+    return RateLimitSynchronizationError(
+        f"Refusing worker boot: {operation} failed in schema "
+        f"{settings.schema_name!r} within the {budget}s "
+        f"dispatcher_command_timeout: {exc!r}. "
+        "TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY='error' refuses a boot whose "
+        "rate-limit buckets or reservation slots may be unusable; broken slot "
+        "shapes can deny jobs indefinitely or admit work above the declared cap. Fix "
+        "the underlying error and restart the worker."
+    )
+
+
+async def _sync_rate_limit_buckets(
+    settings: WorkerSettings,
+    rl_registry: RateLimitRegistry,
+    deps: WorkerDeps,
+) -> None:
+    """Publish the registered rate-limit buckets at boot, bounded and policy-aware.
+
+    Bounded with ``dispatcher_command_timeout`` because the publish loop checks
+    a connection out and writes one row per PG-backed bucket, and a wedged pool
+    or store must not park startup past the budget every sibling boot step
+    carries. ``"warn"`` keeps the historical
+    ``sync_rate_limit_buckets_failed`` warning; ``"error"`` refuses the boot.
+    """
+    # Bound at call time, not module scope: the ratelimit package's public sync
+    # helpers are the seam an embedding (or a boot-mode test) replaces before
+    # the worker resolves them, and a shared reference would pin the original.
+    from taskq import ratelimit as ratelimit_api
+
+    budget = settings.dispatcher_command_timeout
+    try:
+        await asyncio.wait_for(
+            ratelimit_api.sync_rate_limit_buckets(
+                rl_registry, deps.worker_pool, schema=settings.schema_name
+            ),
+            timeout=budget,
+        )
+    except Exception as exc:
+        if settings.rate_limit_sync_failure_policy == "error":
+            raise _rate_limit_sync_refusal(
+                settings, "publishing rate-limit buckets", exc, budget=budget
+            ) from exc
+        _startup_log.warning(
+            "sync_rate_limit_buckets_failed",
+            error=str(exc),
+            error_type=type(exc).__name__,
+            timeout_seconds=budget,
+        )
+
+
+async def _sync_reservation_slots(
+    settings: WorkerSettings,
+    reservations: list[ConcurrencyReservation],
+    deps: WorkerDeps,
+) -> None:
+    """Reconcile *reservations*' slot rows to their declared caps, policy-aware.
+
+    ``sync_slots`` bounds its whole pass (one checkout, one statement per
+    bucket) with *timeout*. A bucket's ``skipped_held`` rows are the excess
+    rows a live shrink marks ``draining`` and leaves to their holders: a
+    report, never a failure. ``"warn"`` keeps the historical
+    ``sync_slots_failed`` warning; ``"error"`` refuses the boot.
+    """
+    from taskq import ratelimit as ratelimit_api
+
+    budget = settings.dispatcher_command_timeout
+    try:
+        await ratelimit_api.sync_slots(
+            reservations,
+            deps.worker_pool,
+            schema=settings.schema_name,
+            timeout=budget,
+        )
+    except Exception as exc:
+        if settings.rate_limit_sync_failure_policy == "error":
+            raise _rate_limit_sync_refusal(
+                settings, "reconciling reservation slot rows", exc, budget=budget
+            ) from exc
+        _startup_log.warning(
+            "sync_slots_failed",
+            error=str(exc),
+            error_type=type(exc).__name__,
+            timeout_seconds=budget,
+        )
+
+
+async def _verify_own_reservation_slots(
+    deps: WorkerDeps,
+    own_reservations: list[ConcurrencyReservation],
+) -> None:
+    """Refuse boot when this worker's own reservation buckets cannot serve their caps.
+
+    Only under ``rate_limit_sync_failure_policy="error"``: the default never
+    queries slot shapes, so a healthy-but-unverified boot stays exactly as
+    cheap as it was. The set verified is this worker's own declarations (vanilla
+    actors and workflow nodes), never the operator-mutable queue-cap buckets a
+    reused registry may still carry: those are reconciled by the fenced
+    ``sync_slots_with_conn`` path and refreshed live, so a concurrent
+    ``taskq queues set-max-concurrent`` must never fail this shape gate.
+
+    The verified buckets are reconciled first: the bootstrap's earlier sync pass
+    runs before the workflow reservations join ``own_reservations``, and
+    :func:`taskq.ratelimit.verify_reservation_slots` rightly rejects the
+    non-draining excess rows a shrunken bucket leaves behind.
+    """
+    settings = deps.settings
+    if settings.rate_limit_sync_failure_policy != "error":
+        return
+    from taskq import ratelimit as ratelimit_api
+
+    budget = settings.dispatcher_command_timeout
+    verified = [
+        res for res in own_reservations if not res.name.startswith(QUEUE_CONCURRENCY_PREFIX)
+    ]
+    await _sync_reservation_slots(settings, verified, deps)
+    try:
+        await ratelimit_api.verify_reservation_slots(
+            verified,
+            deps.dispatcher_pool,
+            schema=settings.schema_name,
+            timeout=budget,
+        )
+    except Exception as exc:
+        raise _rate_limit_sync_refusal(
+            settings,
+            f"verifying the slot shape of {len(verified)} own reservation bucket(s)",
+            exc,
+            budget=budget,
+        ) from exc
 
 
 def _bootstrap_guards_and_registries(
@@ -2157,8 +2592,6 @@ async def _main(
         # tests), not the gate's has_redis_configured.
         _emit_progress_fanout_unconfigured_warning(redis_client=deps.redis_client)
 
-        from taskq.ratelimit import sync_rate_limit_buckets, sync_slots
-
         # The resolved rate-limit registry may carry reservations declared
         # for other schemas/databases (e.g. sibling apps sharing one
         # registry). Only this worker's own schema is in scope: touching
@@ -2170,26 +2603,8 @@ async def _main(
             if res.schema == settings.schema_name
         ]
 
-        try:
-            await sync_rate_limit_buckets(
-                resolved_rl_registry, deps.worker_pool, schema=settings.schema_name
-            )
-        except Exception as exc:
-            _startup_log.warning(
-                "sync_rate_limit_buckets_failed",
-                error=str(exc),
-            )
-        try:
-            await sync_slots(
-                own_reservations,
-                deps.worker_pool,
-                schema=settings.schema_name,
-            )
-        except Exception as exc:
-            _startup_log.warning(
-                "sync_slots_failed",
-                error=str(exc),
-            )
+        await _sync_rate_limit_buckets(settings, resolved_rl_registry, deps)
+        await _sync_reservation_slots(settings, own_reservations, deps)
 
         # The scope bootstraps' first use of user-registered factories
         # runs in the pre-watchdog window (the loop keeps scheduling, so
@@ -2431,59 +2846,31 @@ async def _main(
         assert deps._exit_stack is not None  # open_worker_deps owns the stack while yielding
         deps._exit_stack.push_async_callback(_deregister_on_boot_failure)
 
+        # Every pre-sync actor-queue guard runs here: after
+        # bind_contextvars (the warnings carry the workers-row correlation),
+        # before both sync_actor_config calls (a refusal leaves the
+        # operator-owned rows untouched), and after the deregistration
+        # backstop above was pushed (a refusal deregisters the worker row
+        # while the pools are still open). The stored assignments are read
+        # once for the vanilla actors and the projected workflow cohorts
+        # together because the coverage warning, the coverage refusal, and
+        # the drift refusal must judge the same snapshot; the check runs even
+        # with no vanilla actor so an empty TASKQ_QUEUES is refused (or
+        # warned about) for a pure-workflow boot too.
+        await _check_actor_queue_assignments_before_sync(
+            deps, actor_registry, _wf_cohort_configs, _startup_log
+        )
+
+        # Deliberately outside the actor_registry gate: every reservation this
+        # process resolved — vanilla and workflow alike — needs its slot rows.
+        # Running both steps before either actor-config sync also means an
+        # error-policy materialisation/shape refusal leaves stored actor_config
+        # rows untouched. The deregistration backstop is already armed, and
+        # cron, signals, health, and the worker TaskGroup all come later.
+        await _ensure_own_reservation_slots(deps, own_reservations)
+        await _verify_own_reservation_slots(deps, own_reservations)
+
         if actor_registry is not None:
-            # Why: in this block, not the earlier actor_registry block
-            # above. Tradeoff: the earlier block needs nothing from the
-            # database, it would warn even when worker registration
-            # fails on a bad DSN or a pool stall, but it runs before
-            # bind_contextvars, so its warnings carry no worker_id
-            # correlation with the workers-table row; this block has the
-            # correlation and still precedes the sync_actor_config
-            # round-trip below, whose drift raise or pool-acquire stall
-            # would swallow a warning placed after it.
-            #
-            # The stored assignments are read first because they, not the
-            # decorator literals, decide where an actor's work routes.
-            # Read-only and best effort: a coverage warning must never be
-            # the thing that stops a worker able to do work from booting,
-            # so a failed read degrades to the literals. A pre-sync read is
-            # correct here: an actor with no stored row yet cannot be
-            # judged against a stored assignment it doesn't have, and
-            # falls back to the literal inside the emitter.
-            stored_queues: dict[str, str] = {}
-            try:
-                async with deps.dispatcher_pool.acquire(
-                    timeout=settings.dispatcher_command_timeout
-                ) as conn:
-                    stored_queues = await read_stored_queue_assignments(
-                        conn,
-                        list(actor_registry),
-                        schema=settings.schema_name,
-                    )
-            except Exception as exc:
-                # warn, never quieter: with the read degraded the coverage
-                # check below runs on decorator literals it cannot trust, so
-                # its warning can fire on an actor the stored config routes
-                # to a queue this worker consumes (or stay silent on one it
-                # does not). A degraded read that looked like a healthy one
-                # would send operators chasing actors instead of the read.
-                _startup_log.warning(
-                    "stored-queue-assignments-unreadable",
-                    error=repr(exc),
-                    note=(
-                        "the stored queue assignments could not be read, so the "
-                        "queue-coverage check falls back to the decorator "
-                        "literals. The stored assignment, not the literal, is "
-                        "what routes re-pended rows and cron fires, so a "
-                        "coverage warning from this boot can be a false positive "
-                        "and a missing one a false negative. Fix the read (the "
-                        "dispatcher pool acquire or the actor_config query) "
-                        "rather than filtering the warning."
-                    ),
-                )
-            _emit_unconsumed_queue_startup_warnings(
-                settings, actor_registry, _startup_log, stored_queues
-            )
             actor_configs = [actor_config_from_ref(ref) for ref in actor_registry.values()]
             async with deps.dispatcher_pool.acquire(
                 timeout=settings.dispatcher_command_timeout
@@ -2536,17 +2923,6 @@ async def _main(
                         log=_startup_log,
                         capacity_policy=queue_capacity_policy,
                     )
-
-        # deliberately outside the actor_registry gate. every reservation this
-        # process resolved — the vanilla actors' declarations and the workflow
-        # nodes' collected ones (the projection block above extends
-        # own_reservations) — gets its slot rows materialized here. A
-        # pure-workflow worker (no vanilla actors, an imported app) must ensure
-        # its own declared slots: gating this pass on the vanilla registry
-        # would leave the wf reservations registered but unslotted — every
-        # acquire denying (ReservationUnavailable), the guarded steps parked
-        # forever.
-        await _ensure_own_reservation_slots(deps, own_reservations)
 
         if _wf_execution is not None and _wf_cohort_configs:
             # an unconsumed projected wf queue refuses the boot — the vanilla

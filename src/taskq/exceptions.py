@@ -6,6 +6,7 @@ state transitions.
 """
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal
 from uuid import UUID
@@ -24,6 +25,8 @@ __all__ = [
     "ActorHasActiveJobsError",
     "ActorHasEnabledSchedulesError",
     "ActorNotFoundError",
+    "ActorQueueAssignmentDriftError",
+    "ActorQueueCoverageError",
     "BackpressureError",
     "BatchAbortedError",
     "BatchIdExistsError",
@@ -59,6 +62,9 @@ __all__ = [
     "RateLimitCostExceededError",
     "RateLimitDependencyUnavailable",
     "RateLimitStoreCorrupt",
+    "RateLimitSynchronizationError",
+    "ReservationSlotShapeError",
+    "ReservationSlotShapeViolation",
     "ReservationUnavailable",
     "ReservedTimerNamespaceError",
     "ResultTooLarge",
@@ -81,6 +87,7 @@ __all__ = [
     "UniqueForLockTimeoutError",
     "UnknownQueueError",
     "UnsupportedPostgresVersionError",
+    "WorkerBootError",
     "WorkerOwnershipMismatch",
     "WorkflowCancellationRequiredError",
     "WorkflowRetryRequiredError",
@@ -940,6 +947,105 @@ class ReservationUnavailable(TaskQError):
         self.bucket_name = bucket_name
         self.retry_after = retry_after
         self.source = source
+
+
+@dataclass(frozen=True, slots=True)
+class ReservationSlotShapeViolation:
+    """One reservation bucket whose stored slot rows cannot serve its cap.
+
+    ``usable_slots`` counts the desired indices (``0..desired_slots - 1``) that
+    exist and are not ``draining``; ``conflicting_slots`` counts rows that must
+    not exist at all (a negative index, or an excess index that is not
+    ``draining``). The draining excess rows an active rolling shrink leaves
+    behind are in neither count, which is why they do not fail verification.
+    """
+
+    bucket_name: str
+    desired_slots: int
+    usable_slots: int
+    conflicting_slots: int
+
+
+class ReservationSlotShapeError(TaskQError):
+    """One or more reservation buckets have an unusable stored slot shape.
+
+    Raised by :func:`taskq.ratelimit.verify_reservation_slots`. Every violating
+    bucket is named in :attr:`violations` with its desired, usable, and
+    conflicting counts, so a caller or an operator can tell a missing desired
+    row from a stale non-draining excess one without reading the slot table.
+    """
+
+    hint = (
+        "Each bucket needs every slot index 0..desired-1 present and not draining, "
+        "and no negative or non-draining excess rows. Re-run the bucket's slot "
+        "reconciliation (sync_slots), which restores the desired rows and clears "
+        "stale marks, and delete any negative-index row."
+    )
+
+    def __init__(self, violations: Sequence[ReservationSlotShapeViolation]) -> None:
+        self.violations = tuple(violations)
+        lines = [f"{len(self.violations)} reservation bucket(s) have an unusable slot shape:"]
+        lines.extend(
+            f"  {violation.bucket_name}: desired={violation.desired_slots} "
+            f"usable={violation.usable_slots} "
+            f"conflicting={violation.conflicting_slots}"
+            for violation in self.violations
+        )
+        lines.append(self.hint)
+        super().__init__("\n".join(lines))
+
+
+class WorkerBootError(TaskQError):
+    """Base for opt-in worker bootstrap guards that refuse the boot.
+
+    Raised when a :data:`~taskq.settings.WorkerBootPolicy` setting is
+    ``"error"`` and boot cannot satisfy the guarantee it names. When a guard
+    wraps an underlying failure (a sync error, a :class:`TimeoutError`, or a
+    :class:`ReservationSlotShapeError`), that failure rides ``__cause__``.
+    A supervisor therefore catches one type for every opt-in refusal and can
+    still log the real cause. Bootstrap raises cleanly: the layer that refuses
+    does not also log the same failure.
+    """
+
+
+class RateLimitSynchronizationError(WorkerBootError):
+    """Rate-limit buckets or reservation slot rows are unusable at boot.
+
+    Raised by worker bootstrap under ``rate_limit_sync_failure_policy="error"``
+    when publishing rate-limit buckets, reconciling or materialising this
+    worker's reservation slot rows, or verifying their shape fails or times out within
+    ``dispatcher_command_timeout``. The failing operation and bucket (where one
+    is named) are in the message and the underlying exception in ``__cause__``.
+    """
+
+
+class ActorQueueCoverageError(WorkerBootError):
+    """Registered actors route to queues this worker never dispatches.
+
+    Raised by worker bootstrap under ``actor_queue_coverage_policy="error"``
+    when ``TASKQ_QUEUES`` is empty, when a registered actor's effective queue
+    (its stored ``actor_config`` assignment, or the declared
+    ``@actor(queue=...)`` literal on a first boot) is outside this worker's
+    consumed set, or when the stored assignments cannot be read. The message
+    aggregates every offending ``actor -> queue`` route beside the consumed
+    set, so one boot reports every strand; an unreadable snapshot carries the
+    underlying exception in ``__cause__``.
+    """
+
+
+class ActorQueueAssignmentDriftError(WorkerBootError):
+    """A declared actor queue disagrees with its stored assignment.
+
+    Raised by worker bootstrap under ``actor_queue_drift_policy="error"``
+    before ``sync_actor_config`` writes, when one or more registered actors'
+    declared ``@actor(queue=...)`` (or a projected workflow cohort's queue)
+    differs from the operator-owned stored ``actor_config.queue``, or when the
+    stored assignments cannot be read. A missing stored row is allowed: the
+    first declaration seeds it, though a later same-named declaration must
+    agree with that seed. The message aggregates every drift and names the
+    remediation; an unreadable snapshot carries the underlying exception in
+    ``__cause__``.
+    """
 
 
 class RateLimitCostError(TaskQError):

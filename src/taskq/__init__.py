@@ -125,6 +125,8 @@ from taskq.exceptions import (
     ActorHasActiveJobsError,
     ActorHasEnabledSchedulesError,
     ActorNotFoundError,
+    ActorQueueAssignmentDriftError,
+    ActorQueueCoverageError,
     BackpressureError,
     BatchAbortedError,
     BatchMaxPendingExceededError,
@@ -153,6 +155,9 @@ from taskq.exceptions import (
     ProgressTreeTooLargeError,
     RateLimitCostError,
     RateLimitCostExceededError,
+    RateLimitSynchronizationError,
+    ReservationSlotShapeError,
+    ReservationSlotShapeViolation,
     ReservationUnavailable,
     ResultTooLarge,
     ResultUnavailable,
@@ -168,12 +173,14 @@ from taskq.exceptions import (
     UniqueForLockTimeoutError,
     UnknownQueueError,
     UnsupportedPostgresVersionError,
+    WorkerBootError,
     WorkerOwnershipMismatch,
     WorkflowCancellationRequiredError,
     WorkflowRetryRequiredError,
 )
 from taskq.obs import ErrorReporter, NullErrorReporter
 from taskq.progress import ProgressEvent
+from taskq.ratelimit import verify_reservation_slots
 from taskq.retry import (
     Fail,
     JobRetryState,
@@ -191,7 +198,13 @@ from taskq.retry import (
     rate_limit_aware_classifier,
 )
 from taskq.scheduler import register_cron
-from taskq.settings import OIDCSettings, SAMLSettings, TaskQSettings, WorkerSettings
+from taskq.settings import (
+    OIDCSettings,
+    SAMLSettings,
+    TaskQSettings,
+    WorkerBootPolicy,
+    WorkerSettings,
+)
 
 __all__ = [
     "TERMINAL_STATUSES",
@@ -209,6 +222,8 @@ __all__ = [
     "ActorHasActiveJobsError",
     "ActorHasEnabledSchedulesError",
     "ActorNotFoundError",
+    "ActorQueueAssignmentDriftError",
+    "ActorQueueCoverageError",
     "ActorRef",
     "ActorsClient",
     "Backend",
@@ -300,12 +315,15 @@ __all__ = [
     "RateLimitBackend",
     "RateLimitCostError",
     "RateLimitCostExceededError",
+    "RateLimitSynchronizationError",
     "RedisCredential",
     "RedisCredentialProvider",
     "RedisFactory",
     "RedriveBatchResult",
     "RedriveOutcome",
     "RedriveStatus",
+    "ReservationSlotShapeError",
+    "ReservationSlotShapeViolation",
     "ReservationUnavailable",
     "ResultTooLarge",
     "ResultUnavailable",
@@ -337,6 +355,8 @@ __all__ = [
     "UniqueForLockTimeoutError",
     "UnknownQueueError",
     "UnsupportedPostgresVersionError",
+    "WorkerBootError",
+    "WorkerBootPolicy",
     "WorkerConnections",
     "WorkerFleetSummary",
     "WorkerInfo",
@@ -364,6 +384,7 @@ __all__ = [
     "register_cron",
     "retention_policy_floor",
     "validate_actor_payload",
+    "verify_reservation_slots",
     "wait_for_batch",
 ]
 

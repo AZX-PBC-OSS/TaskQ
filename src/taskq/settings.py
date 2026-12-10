@@ -19,7 +19,7 @@ import re
 from collections.abc import Generator, Iterable, Mapping, Sized
 from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Self
+from typing import TYPE_CHECKING, Final, Literal, Self
 from uuid import UUID
 
 from dotenvmodel import (
@@ -105,11 +105,35 @@ if TYPE_CHECKING:
 else:
     _RedisProtocolField = int | None
 
+type WorkerBootPolicy = Literal["warn", "error"]
+"""How an opt-in worker bootstrap guard reacts to the condition it checks.
+
+``"warn"`` (the default, and the behaviour of every guard before this
+surface existed) logs the condition and lets the worker boot. ``"error"``
+refuses the boot with the guard's :class:`~taskq.exceptions.WorkerBootError`
+subclass. When the refusal wraps an underlying failure, that exact failure rides
+``__cause__``, so a process supervisor crash-loops a deployment whose rate
+limits or routing it cannot trust instead of serving work that will never
+dispatch.
+"""
+
+# Same dotenvmodel constraint as ``_RedisProtocolField`` above: the
+# field's runtime annotation drives coercion of the raw environment string, and
+# dotenvmodel cannot coerce a PEP 695 alias ("Unsupported type: ..."). Typed
+# consumers see the shared ``WorkerBootPolicy`` alias, the runtime branch hands
+# dotenvmodel the plain Literal it can match, and the validator hook keeps the
+# closed set checked independently of the built-in coercion.
+if TYPE_CHECKING:
+    _WorkerBootPolicyField: TypeAlias = WorkerBootPolicy  # noqa: UP040  # Why: see _RedisProtocolField above.
+else:
+    _WorkerBootPolicyField = Literal["warn", "error"]
+
 __all__ = [
     "SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS",
     "OIDCSettings",
     "SAMLSettings",
     "TaskQSettings",
+    "WorkerBootPolicy",
     "WorkerSettings",
 ]
 
@@ -238,6 +262,32 @@ def _sso_backend_validator(value: str, ctx: ValidatorContext) -> str:
             f"{ctx.field_name} must be one of {sorted(_VALID_SSO_BACKENDS)}, got {value!r}"
         )
     return normalized
+
+
+_VALID_WORKER_BOOT_POLICIES: Final = ("warn", "error")
+
+
+def _worker_boot_policy_validator(value: str, ctx: ValidatorContext) -> WorkerBootPolicy:
+    """Refuse a worker boot policy outside the closed ``warn``/``error`` set.
+
+    A validator hook rather than the built-in ``regex=`` constraint, for the
+    same reason as ``_schema_name_validator``: built-in constraints are
+    skipped under ``load_from_dict(..., validate=False)`` while hooks always
+    run, and a typo that silently loaded as ``warn`` would leave an operator
+    believing the deployment refuses an untrustworthy boot when it does not.
+    The Literal annotation already makes dotenvmodel's coercion reject an
+    unknown environment value; the hook is the same closed set enforced for
+    every other path that hands the field a value, and the sibling boot
+    policies reuse it verbatim.
+    """
+    if value not in _VALID_WORKER_BOOT_POLICIES:
+        raise ValueError(
+            f"{ctx.field_name} must be one of {', '.join(_VALID_WORKER_BOOT_POLICIES)}, "
+            f"got {value!r}"
+        )
+    # Narrowed by the membership check above; spelled out so the returned value
+    # and the declared Literal cannot drift apart.
+    return "error" if value == "error" else "warn"
 
 
 _VALID_FRAME_ANCESTORS = frozenset({"none", "self"})
@@ -3296,6 +3346,58 @@ class WorkerSettings(TaskQSettings):
         description="TASKQ_ARCHIVE_EXPIRY_CRON_EXPR. Full 5-field cron "
         "expression. When set, takes precedence over "
         "archive_expiry_schedule_utc.",
+    )
+
+    # -- Worker boot policies -------------------------------------------
+    rate_limit_sync_failure_policy: _WorkerBootPolicyField = Field(
+        default="warn",
+        validator=_worker_boot_policy_validator,
+        description="TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY. What worker boot "
+        "does when publishing the registered rate-limit buckets, reconciling "
+        "or materialising this worker's reservation slot rows, or verifying their shape fails "
+        "or exceeds dispatcher_command_timeout. 'warn' (the default) logs the "
+        "failure and boots, the historical behaviour: a worker whose slots "
+        "never materialised serves green health probes while every reservation "
+        "acquire denies and snoozes its jobs. 'error' refuses boot with "
+        "RateLimitSynchronizationError (a WorkerBootError) chaining the "
+        "underlying failure and deregistering any worker row it already "
+        "registered, so a process supervisor retries instead of running a "
+        "replica that can never dispatch reserved work. Independent of "
+        "TASKQ_QUEUES_STRICT.",
+    )
+    actor_queue_coverage_policy: _WorkerBootPolicyField = Field(
+        default="warn",
+        validator=_worker_boot_policy_validator,
+        description="TASKQ_ACTOR_QUEUE_COVERAGE_POLICY. What worker boot "
+        "does when this worker consumes no queues, when a registered actor "
+        "(vanilla or projected workflow cohort) routes to a queue outside "
+        "TASKQ_QUEUES, or when the stored actor_config queue assignments "
+        "cannot be read. 'warn' (the default) logs the aggregated coverage "
+        "warning and boots, the historical behaviour: heterogeneous fleets "
+        "legitimately split queues across workers, so one process cannot "
+        "know whether a sibling consumes the queue. 'error' refuses boot with "
+        "ActorQueueCoverageError (a WorkerBootError) naming every offending "
+        "actor -> queue route before any sync_actor_config write, because a "
+        "workflow cohort's queue is an inherited default and its stranding is "
+        "silent by construction. Orthogonal to TASKQ_QUEUES_STRICT: both may "
+        "be enabled together.",
+    )
+    actor_queue_drift_policy: _WorkerBootPolicyField = Field(
+        default="warn",
+        validator=_worker_boot_policy_validator,
+        description="TASKQ_ACTOR_QUEUE_DRIFT_POLICY. What worker boot "
+        "does when a registered actor's declared queue (the "
+        "@actor(queue=...) literal or a projected workflow cohort's queue) "
+        "disagrees with its stored actor_config assignment, or when the "
+        "stored assignments cannot be read. 'warn' (the default) leaves "
+        "sync_actor_config's historical actor-config-queue-override warning "
+        "and preserves the stored queue, the blessed rolling-deploy window "
+        "of `taskq actor-config move-queue`. 'error' refuses boot with "
+        "ActorQueueAssignmentDriftError (a WorkerBootError) before any "
+        "sync_actor_config write, naming every drifted actor and the "
+        "remediation; a missing stored row is allowed (the first boot seeds "
+        "it). TASKQ_FORCE_UPDATE_ACTOR_CONFIG does not bypass it, and the "
+        "stored queue is never overwritten.",
     )
 
     # -- Actor config drift handling ---------------------------------------

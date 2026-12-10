@@ -37,7 +37,7 @@ crash-expiry sweep - treats ``draining`` as "not capacity".
 
 import asyncio
 import threading
-from collections.abc import Container, Iterable
+from collections.abc import Container, Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
@@ -53,7 +53,11 @@ from taskq.constants import (
     RESERVATION_RETRY_HINT_MARGIN,
     require_schema,
 )
-from taskq.exceptions import ReservationUnavailable
+from taskq.exceptions import (
+    ReservationSlotShapeError,
+    ReservationSlotShapeViolation,
+    ReservationUnavailable,
+)
 from taskq.ratelimit._config_validation import require_positive_duration, require_positive_int
 
 if TYPE_CHECKING:
@@ -236,6 +240,54 @@ _SYNC_EXISTING_SQL_TEMPLATE = """\
 SELECT slot_index FROM "{schema}".reservation_slots
 WHERE bucket_name = $1
 ORDER BY slot_index"""
+
+# Rolling-shrink-safe bucket shape check, one statement for every requested
+# bucket. A bucket is usable iff every desired index ``0..N-1`` exists and is
+# NOT draining, and no row is negative or a non-draining excess index. The
+# excess rows a shrink could not preempt are marked ``draining`` by
+# ``sync_slots`` and fall into neither count, so a live shrink passes while its
+# holders finish; a bare ``count(*) = slots`` check false-fails that same
+# healthy shrink while reading a lost or draining desired row as normal.
+# ``targets`` is the caller's already-deduplicated input, so the LEFT JOIN can
+# never multiply a bucket's rows (which would inflate both counts).
+_VERIFY_SLOT_SHAPES_SQL_TEMPLATE = """\
+WITH targets AS MATERIALIZED (
+    SELECT bucket_name, desired_slots
+    FROM unnest(
+        $1::text[],
+        $2::int[]
+    ) AS t(bucket_name, desired_slots)
+),
+shapes AS (
+    SELECT
+        t.bucket_name,
+        t.desired_slots,
+        count(r.slot_index) FILTER (
+            WHERE r.slot_index >= 0
+              AND r.slot_index < t.desired_slots
+              AND NOT r.draining
+        ) AS usable_desired_slots,
+        count(r.slot_index) FILTER (
+            WHERE r.slot_index < 0
+               OR (
+                   r.slot_index >= t.desired_slots
+                   AND NOT r.draining
+               )
+        ) AS conflicting_slots
+    FROM targets AS t
+    LEFT JOIN "{schema}".reservation_slots AS r
+      ON r.bucket_name = t.bucket_name
+    GROUP BY t.bucket_name, t.desired_slots
+)
+SELECT
+    bucket_name,
+    desired_slots,
+    usable_desired_slots,
+    conflicting_slots
+FROM shapes
+WHERE usable_desired_slots <> desired_slots
+   OR conflicting_slots <> 0
+ORDER BY bucket_name"""
 
 # One statement, one bucket, three row sets: true inserts, held (marked)
 # excess rows, and deleted excess rows. The upsert attempts EVERY desired row
@@ -1385,3 +1437,84 @@ async def sync_slots(
     if timeout is not None:
         return await asyncio.wait_for(_sync_all(), timeout=timeout)
     return await _sync_all()
+
+
+def _desired_slots_by_bucket(
+    reservations: Sequence[ConcurrencyReservation],
+) -> dict[str, int]:
+    """One desired slot count per bucket, in bucket-name order.
+
+    A reservation shared by a vanilla actor and a workflow node reaches the
+    worker's registry once per declaration, so the same bucket is commonly
+    requested twice. The verification statement joins its targets against the
+    slot rows, so a repeated target would multiply that bucket's counts and
+    fail a healthy bucket; each name is therefore checked once. Two different
+    counts for one bucket name are a caller error - a bucket has exactly one
+    slot set - and are rejected before the database is touched.
+    """
+    desired_slots: dict[str, int] = {}
+    for reservation in reservations:
+        known = desired_slots.setdefault(reservation.bucket_name, reservation.slots)
+        if known != reservation.slots:
+            raise ValueError(
+                f"conflicting slot counts for reservation bucket "
+                f"{reservation.bucket_name!r}: {known} and {reservation.slots}"
+            )
+    return dict(sorted(desired_slots.items()))
+
+
+async def verify_reservation_slots(
+    reservations: Sequence[ConcurrencyReservation],
+    pool: "asyncpg.Pool",
+    *,
+    schema: str = "taskq",
+    timeout: "float | None" = None,  # noqa: ASYNC109  # Why: the bound is a per-call deadline the caller passes, not an enclosing asyncio.timeout scope.
+) -> None:
+    """Verify that every requested bucket's stored slot rows can serve its cap.
+
+    Raises :class:`~taskq.exceptions.ReservationSlotShapeError` naming every
+    bucket whose stored rows cannot serve the indices ``0..N-1``: a missing
+    desired index, a desired index marked ``draining``, a negative index, or an
+    excess index that is not ``draining``. Held rows pass - a bucket's usable
+    shape is its row set, not its current occupancy - and so do the draining
+    excess rows an active rolling shrink leaves behind (``slot_index >= N``
+    marked ``draining`` by :func:`sync_slots`), which is what makes this check
+    safe to run against a shrinking fleet.
+
+    All buckets are verified in ONE set-based statement, so a pass costs one
+    connection checkout and one round trip however many reservations are
+    requested; an empty *reservations* performs no database work at all.
+    Duplicate entries are verified once (a reservation shared across actors is
+    collected once per declaration), and two different slot counts for one
+    bucket name raise :class:`ValueError` before the database is touched.
+
+    *timeout* bounds the whole pass - the pool checkout and the statement - and
+    raises :class:`TimeoutError` when it fires, so a wedged table lock or a
+    starved pool cannot park the caller. ``None`` (the default) keeps the
+    unbounded shape for callers that manage their own deadline.
+    """
+    _validate_schema(schema)
+    desired_slots = _desired_slots_by_bucket(reservations)
+    if not desired_slots:
+        return
+
+    async def _verify() -> list[ReservationSlotShapeViolation]:
+        sql = _VERIFY_SLOT_SHAPES_SQL_TEMPLATE.format(schema=schema)
+        async with pool.acquire() as conn:
+            rows = await conn.fetch(sql, list(desired_slots), list(desired_slots.values()))
+        return [
+            ReservationSlotShapeViolation(
+                bucket_name=str(row["bucket_name"]),
+                desired_slots=int(row["desired_slots"]),
+                usable_slots=int(row["usable_desired_slots"]),
+                conflicting_slots=int(row["conflicting_slots"]),
+            )
+            for row in rows
+        ]
+
+    if timeout is not None:
+        violations = await asyncio.wait_for(_verify(), timeout=timeout)
+    else:
+        violations = await _verify()
+    if violations:
+        raise ReservationSlotShapeError(violations)

@@ -28,6 +28,8 @@ import taskq.testing.template
 _NEW_EXPORTS = [
     "ActorFirePolicy",
     "ActorFirePolicyLike",
+    "ActorQueueAssignmentDriftError",
+    "ActorQueueCoverageError",
     "Backend",
     "Clock",
     "CronDefinitionOwner",
@@ -49,20 +51,26 @@ _NEW_EXPORTS = [
     "ProgressTreeTooLargeError",
     "QueueDepthSummary",
     "QueueSummary",
+    "RateLimitSynchronizationError",
     "RedriveBatchResult",
     "RedriveOutcome",
     "RedriveStatus",
+    "ReservationSlotShapeError",
+    "ReservationSlotShapeViolation",
     "SAMLSettings",
     "ScheduleConvergenceResult",
     "SystemClock",
     "TERMINAL_STATUSES",
     "TaskQClient",
     "TaskQSettings",
+    "WorkerBootError",
+    "WorkerBootPolicy",
     "WorkerFleetSummary",
     "WorkerInfo",
     "WorkerSettings",
     "project_actor_fire_policy",
     "retention_policy_floor",
+    "verify_reservation_slots",
 ]
 
 
@@ -96,7 +104,78 @@ def test_progress_tree_too_large_error_carries_its_bound() -> None:
     assert "4096" in str(error)
 
 
+def test_worker_boot_policy_and_refusal_hierarchy_share_one_definition() -> None:
+    """The strict boot surface resolves to one object per name from every path.
+
+    A supervisor catching ``taskq.WorkerBootError`` must catch what worker
+    bootstrap raises, and the settings alias a deployment scripts against must
+    be the one the field is declared with; a re-exported copy would let the
+    refusal escape the handler silently.
+    """
+    import taskq.exceptions as exc_mod
+    import taskq.ratelimit as ratelimit_mod
+    import taskq.settings as settings_mod
+
+    assert taskq.WorkerBootPolicy is settings_mod.WorkerBootPolicy
+    assert "WorkerBootPolicy" in settings_mod.__all__
+    assert set(get_args(taskq.WorkerBootPolicy.__value__)) == {"warn", "error"}
+
+    for name in (
+        "WorkerBootError",
+        "RateLimitSynchronizationError",
+        "ActorQueueCoverageError",
+        "ActorQueueAssignmentDriftError",
+    ):
+        exported = getattr(taskq, name)
+        assert exported is getattr(exc_mod, name)
+        assert name in exc_mod.__all__
+        assert name in taskq.__all__
+
+    for name in ("WorkerBootError", "RateLimitSynchronizationError"):
+        assert getattr(taskq, name) is getattr(ratelimit_mod, name)
+        assert name in ratelimit_mod.__all__
+
+    assert issubclass(taskq.WorkerBootError, taskq.TaskQError)
+    assert issubclass(taskq.RateLimitSynchronizationError, taskq.WorkerBootError)
+    assert issubclass(taskq.ActorQueueCoverageError, taskq.WorkerBootError)
+    assert issubclass(taskq.ActorQueueAssignmentDriftError, taskq.WorkerBootError)
+    # ``verify_reservation_slots`` is a standalone helper usable outside worker
+    # boot, so its error stays outside the boot-refusal hierarchy.
+    assert not issubclass(taskq.ReservationSlotShapeError, taskq.WorkerBootError)
+
+
 # -- Structural verification --
+
+
+def test_verify_reservation_slots_is_one_public_surface() -> None:
+    """``verify_reservation_slots`` and its error resolve to the same objects
+    from every documented import path, and the error is a ``TaskQError``.
+
+    A supervisor catching ``taskq.ReservationSlotShapeError`` must catch what
+    ``taskq.ratelimit`` raises; a re-exported copy of the class instead of the
+    class itself would let the refusal escape the handler silently.
+    """
+    import taskq.exceptions as exc_mod
+    import taskq.ratelimit as ratelimit_mod
+
+    assert taskq.verify_reservation_slots is ratelimit_mod.verify_reservation_slots
+    assert "verify_reservation_slots" in ratelimit_mod.__all__
+    assert "verify_reservation_slots" in taskq.__all__
+
+    assert taskq.ReservationSlotShapeError is ratelimit_mod.ReservationSlotShapeError
+    assert taskq.ReservationSlotShapeError is exc_mod.ReservationSlotShapeError
+    assert taskq.ReservationSlotShapeViolation is ratelimit_mod.ReservationSlotShapeViolation
+    assert taskq.ReservationSlotShapeViolation is exc_mod.ReservationSlotShapeViolation
+    assert issubclass(taskq.ReservationSlotShapeError, taskq.TaskQError)
+    assert "ReservationSlotShapeError" in exc_mod.__all__
+    assert "ReservationSlotShapeError" in ratelimit_mod.__all__
+
+    violation = taskq.ReservationSlotShapeViolation(
+        bucket_name="gpu", desired_slots=4, usable_slots=3, conflicting_slots=0
+    )
+    error = taskq.ReservationSlotShapeError([violation])
+    assert error.violations == (violation,)
+    assert "gpu: desired=4 usable=3 conflicting=0" in str(error)
 
 
 def test_clock_is_runtime_checkable_protocol() -> None:

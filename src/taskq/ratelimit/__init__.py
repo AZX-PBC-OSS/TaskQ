@@ -1,6 +1,12 @@
 """Rate-limiting primitives for TaskQ."""
 
 from taskq.backend._protocol import RateLimitBackend
+from taskq.exceptions import (
+    RateLimitSynchronizationError,
+    ReservationSlotShapeError,
+    ReservationSlotShapeViolation,
+    WorkerBootError,
+)
 from taskq.ratelimit._provider import (
     get_redis_pool,
     register_rate_limit_registry,
@@ -25,7 +31,12 @@ from taskq.ratelimit.registry import (
     registry,
     sync_rate_limit_buckets,
 )
-from taskq.ratelimit.reservation import ConcurrencyReservation, SyncResult, sync_slots
+from taskq.ratelimit.reservation import (
+    ConcurrencyReservation,
+    SyncResult,
+    sync_slots,
+    verify_reservation_slots,
+)
 from taskq.ratelimit.sliding_window import SlidingWindow
 from taskq.ratelimit.token_bucket import TokenBucket
 
@@ -41,11 +52,15 @@ __all__ = [
     "RateLimitRef",
     "RateLimitRegistry",
     "RateLimitState",
+    "RateLimitSynchronizationError",
     "ReservationHandle",
     "ReservationRef",
+    "ReservationSlotShapeError",
+    "ReservationSlotShapeViolation",
     "SlidingWindow",
     "SyncResult",
     "TokenBucket",
+    "WorkerBootError",
     "get_redis_pool",
     "queue_concurrency_reservation_name",
     "register_rate_limit_registry",
@@ -53,4 +68,5 @@ __all__ = [
     "registry",
     "sync_rate_limit_buckets",
     "sync_slots",
+    "verify_reservation_slots",
 ]

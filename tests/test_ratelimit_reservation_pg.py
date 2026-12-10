@@ -1,9 +1,8 @@
-"""Integration tests for ConcurrencyReservation PG backend against testcontainers Postgres.
+"""Integration tests for the ConcurrencyReservation PG backend against testcontainers Postgres.
 
-through These verify the
-PG acquire/release lifecycle, SKIP LOCKED under contention, heartbeat
-lease extension, Sweep 4 reclamation, sync_slots against real PG, and
-release-gate with wrong worker_id.
+These verify the PG acquire/release lifecycle, SKIP LOCKED under contention,
+heartbeat lease extension, Sweep 4 reclamation, sync_slots and
+verify_reservation_slots against real PG, and release-gate with wrong worker_id.
 """
 
 import asyncio
@@ -20,12 +19,17 @@ from taskq._ids import new_base62, new_uuid
 from taskq.backend._sql import build_heartbeat_sql as _build_heartbeat_sql
 from taskq.backend.postgres import PostgresBackend
 from taskq.clock import FakeClock
-from taskq.exceptions import ReservationUnavailable
+from taskq.exceptions import (
+    ReservationSlotShapeError,
+    ReservationSlotShapeViolation,
+    ReservationUnavailable,
+)
 from taskq.ratelimit.reservation import (
     ConcurrencyReservation,
     SlotSyncTarget,
     sync_slots,
     sync_slots_with_conn,
+    verify_reservation_slots,
 )
 from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for_condition
@@ -1396,3 +1400,314 @@ async def test_a_keyed_ensure_still_stamps_static_rows(
     assert [r["keyed"] for r in marks] == [False, False], (
         "a keyed re-materialisation over static rows must not flip their mark"
     )
+
+
+# ── verify_reservation_slots() ─────────────────────────────────────
+#
+# The shapes a boot must accept versus refuse: a bucket whose desired rows are
+# all present (held or not) is usable; the draining excess rows an active
+# rolling shrink leaves behind are expected; a lost, draining, negative, or
+# non-draining excess row is not.
+
+
+async def _seed_slot_row(
+    pool: asyncpg.Pool,
+    schema: str,
+    bucket: str,
+    slot_index: int,
+) -> None:
+    """Insert one stray slot row directly - a shape no supported writer produces.
+
+    ``ensure_slots``/``sync_slots`` can only materialise a well-formed bucket
+    for a given cap, so the corrupted shapes verification must refuse (a stale
+    non-draining excess row, a negative index) are seeded at the table, where a
+    stale binary or a hand edit would leave them.
+    """
+    async with pool.acquire() as conn:
+        await conn.execute(
+            f'INSERT INTO "{schema}".reservation_slots (bucket_name, slot_index) '  # Why: the fixture's validated schema name; the values are $N-bound.
+            "VALUES ($1, $2)",
+            bucket,
+            slot_index,
+        )
+
+
+async def test_verify_reservation_slots_passes_for_a_materialised_bucket(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """The ordinary boot shape - every desired row present and free - passes."""
+    schema = module_pg_schema.schema_name
+    reservation = ConcurrencyReservation(name=_unique_name(), slots=3, lease=_LEASE, schema=schema)
+    await reservation.ensure_slots(module_pg_pool)
+
+    await verify_reservation_slots([reservation], module_pg_pool, schema=schema)
+
+
+async def test_verify_reservation_slots_passes_while_desired_rows_are_held(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """Held rows are usable capacity: verification checks a bucket's shape,
+    never its occupancy, so a fully busy bucket must not fail boot."""
+    schema = module_pg_schema.schema_name
+    reservation = ConcurrencyReservation(name=_unique_name(), slots=3, lease=_LEASE, schema=schema)
+    await reservation.ensure_slots(module_pg_pool)
+    for _ in range(3):
+        await reservation.acquire(new_uuid(), new_uuid(), module_pg_pool)
+
+    await verify_reservation_slots([reservation], module_pg_pool, schema=schema)
+
+
+async def test_verify_reservation_slots_passes_during_a_live_rolling_shrink(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """A real shrink below the in-flight count leaves held excess rows marked
+    draining; that is the healthy state a rolling deploy boots into, so it
+    must pass - the whole reason a raw ``count(*) = slots`` check crash-loops.
+    """
+    schema = module_pg_schema.schema_name
+    bucket = _unique_name()
+    reserving = ConcurrencyReservation(name=bucket, slots=4, lease=_LEASE, schema=schema)
+    await reserving.ensure_slots(module_pg_pool)
+    for _ in range(4):
+        await reserving.acquire(new_uuid(), new_uuid(), module_pg_pool)
+
+    shrunk = ConcurrencyReservation(name=bucket, slots=2, lease=_LEASE, schema=schema)
+    sync_result = await sync_slots([shrunk], module_pg_pool, schema=schema)
+
+    assert sorted(index for _, index in sync_result.skipped_held) == [2, 3]
+    await verify_reservation_slots([shrunk], module_pg_pool, schema=schema)
+
+
+async def test_verify_reservation_slots_reports_a_bucket_with_no_rows(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """The silent boot failure this helper exists for: a reservation whose
+    rows were never materialised denies every acquire while health stays green."""
+    schema = module_pg_schema.schema_name
+    bucket = _unique_name()
+    reservation = ConcurrencyReservation(name=bucket, slots=2, lease=_LEASE, schema=schema)
+
+    with pytest.raises(ReservationSlotShapeError) as raised:
+        await verify_reservation_slots([reservation], module_pg_pool, schema=schema)
+
+    assert raised.value.violations == (
+        ReservationSlotShapeViolation(
+            bucket_name=bucket, desired_slots=2, usable_slots=0, conflicting_slots=0
+        ),
+    )
+
+
+async def test_verify_reservation_slots_reports_a_missing_desired_row(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """One desired index gone (the slot the acquire CTE can never hand out)
+    is a violation even though the bucket's row count is only off by one."""
+    schema = module_pg_schema.schema_name
+    bucket = _unique_name()
+    reservation = ConcurrencyReservation(name=bucket, slots=3, lease=_LEASE, schema=schema)
+    await reservation.ensure_slots(module_pg_pool)
+    async with module_pg_pool.acquire() as conn:
+        await conn.execute(
+            f'DELETE FROM "{schema}".reservation_slots WHERE bucket_name = $1 AND slot_index = 1',  # Why: the fixture's validated schema name; the values are $N-bound.
+            bucket,
+        )
+
+    with pytest.raises(ReservationSlotShapeError) as raised:
+        await verify_reservation_slots([reservation], module_pg_pool, schema=schema)
+
+    assert raised.value.violations == (
+        ReservationSlotShapeViolation(
+            bucket_name=bucket, desired_slots=3, usable_slots=2, conflicting_slots=0
+        ),
+    )
+
+
+async def test_verify_reservation_slots_reports_a_draining_desired_row(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """A desired index marked draining is not capacity: the row exists but
+    every acquire skips it, so the bucket silently runs a slot short."""
+    schema = module_pg_schema.schema_name
+    bucket = _unique_name()
+    reservation = ConcurrencyReservation(name=bucket, slots=3, lease=_LEASE, schema=schema)
+    await reservation.ensure_slots(module_pg_pool)
+    async with module_pg_pool.acquire() as conn:
+        await conn.execute(
+            f'UPDATE "{schema}".reservation_slots SET draining = true '  # Why: the fixture's validated schema name; the values are $N-bound.
+            "WHERE bucket_name = $1 AND slot_index = 2",
+            bucket,
+        )
+
+    with pytest.raises(ReservationSlotShapeError) as raised:
+        await verify_reservation_slots([reservation], module_pg_pool, schema=schema)
+
+    assert raised.value.violations == (
+        ReservationSlotShapeViolation(
+            bucket_name=bucket, desired_slots=3, usable_slots=2, conflicting_slots=0
+        ),
+    )
+
+
+async def test_verify_reservation_slots_reports_a_non_draining_excess_row(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """An excess index above the cap that is still acquirable admits work the
+    declared concurrency forbids: over-capacity, not a shrink."""
+    schema = module_pg_schema.schema_name
+    bucket = _unique_name()
+    reservation = ConcurrencyReservation(name=bucket, slots=2, lease=_LEASE, schema=schema)
+    await reservation.ensure_slots(module_pg_pool)
+    await _seed_slot_row(module_pg_pool, schema, bucket, 2)
+
+    with pytest.raises(ReservationSlotShapeError) as raised:
+        await verify_reservation_slots([reservation], module_pg_pool, schema=schema)
+
+    assert raised.value.violations == (
+        ReservationSlotShapeViolation(
+            bucket_name=bucket, desired_slots=2, usable_slots=2, conflicting_slots=1
+        ),
+    )
+
+
+async def test_verify_reservation_slots_reports_a_negative_slot_index(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """A negative index is outside the desired range in the other direction:
+    it is a stray row no acquire can reach and no reconcile writes."""
+    schema = module_pg_schema.schema_name
+    bucket = _unique_name()
+    reservation = ConcurrencyReservation(name=bucket, slots=2, lease=_LEASE, schema=schema)
+    await reservation.ensure_slots(module_pg_pool)
+    await _seed_slot_row(module_pg_pool, schema, bucket, -1)
+
+    with pytest.raises(ReservationSlotShapeError) as raised:
+        await verify_reservation_slots([reservation], module_pg_pool, schema=schema)
+
+    assert raised.value.violations == (
+        ReservationSlotShapeViolation(
+            bucket_name=bucket, desired_slots=2, usable_slots=2, conflicting_slots=1
+        ),
+    )
+
+
+async def test_verify_reservation_slots_reports_every_violating_bucket_once(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """One pass names every broken bucket - and only those - in name order, so
+    an operator sees the whole repair list from a single boot refusal."""
+    schema = module_pg_schema.schema_name
+    healthy = ConcurrencyReservation(
+        name=f"{_unique_name()}_healthy", slots=1, lease=_LEASE, schema=schema
+    )
+    missing_rows = ConcurrencyReservation(
+        name=f"{_unique_name()}_missing", slots=2, lease=_LEASE, schema=schema
+    )
+    excess_row = ConcurrencyReservation(
+        name=f"{_unique_name()}_excess", slots=1, lease=_LEASE, schema=schema
+    )
+    await healthy.ensure_slots(module_pg_pool)
+    await excess_row.ensure_slots(module_pg_pool)
+    await _seed_slot_row(module_pg_pool, schema, excess_row.name, 3)
+
+    with pytest.raises(ReservationSlotShapeError) as raised:
+        await verify_reservation_slots(
+            [missing_rows, excess_row, healthy], module_pg_pool, schema=schema
+        )
+
+    reported = [
+        (
+            violation.bucket_name,
+            violation.desired_slots,
+            violation.usable_slots,
+            violation.conflicting_slots,
+        )
+        for violation in raised.value.violations
+    ]
+    assert reported == sorted(
+        [
+            (excess_row.name, 1, 1, 1),
+            (missing_rows.name, 2, 0, 0),
+        ]
+    ), "the refusal must list every broken bucket once, in bucket-name order"
+
+
+async def test_verify_reservation_slots_deduplicates_a_shared_reservation(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """The same bucket requested twice (declared by a vanilla actor and a
+    workflow node) verifies once: a repeated target would multiply the joined
+    row counts and fail a healthy bucket."""
+    schema = module_pg_schema.schema_name
+    reservation = ConcurrencyReservation(name=_unique_name(), slots=2, lease=_LEASE, schema=schema)
+    await reservation.ensure_slots(module_pg_pool)
+    counting = _CheckoutCountingPool(module_pg_pool)
+
+    await verify_reservation_slots(
+        [reservation, reservation],
+        counting,
+        schema=schema,  # type: ignore[arg-type]  # Why: the counter forwards acquire to the real pool.
+    )
+
+    assert (counting.acquires, counting.statements) == (1, 1)
+
+
+async def test_verify_reservation_slots_checks_the_whole_pass_in_one_query(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """Every requested bucket rides one set-based statement: a startup check
+    over many reservations must not pay a round trip per reservation."""
+    schema = module_pg_schema.schema_name
+    reservations = [
+        ConcurrencyReservation(name=_unique_name(), slots=slots, lease=_LEASE, schema=schema)
+        for slots in (1, 2, 3)
+    ]
+    for reservation in reservations:
+        await reservation.ensure_slots(module_pg_pool)
+    counting = _CheckoutCountingPool(module_pg_pool)
+
+    await verify_reservation_slots(reservations, counting, schema=schema)  # type: ignore[arg-type]  # Why: the counter forwards acquire to the real pool.
+
+    assert (counting.acquires, counting.statements) == (1, 1)
+
+
+async def test_verify_reservation_slots_times_out_on_a_wedged_slot_table(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """A lock held on the slot table (an operator's DDL, a wedged peer) must
+    not park the caller past its bound, and the timed-out checkout is released
+    with the pool still usable. The lock holder uses another pool so the
+    verifier checks out its sole connection and blocks in the query itself;
+    retaining that checkout would make the final verification fail."""
+    schema = module_pg_schema.schema_name
+    reservation = ConcurrencyReservation(name=_unique_name(), slots=2, lease=_LEASE, schema=schema)
+    pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=1)
+    try:
+        await reservation.ensure_slots(pool)
+
+        async with module_pg_pool.acquire() as locker:
+            transaction = locker.transaction()
+            await transaction.start()
+            try:
+                await locker.execute(
+                    f'LOCK TABLE "{schema}".reservation_slots IN ACCESS EXCLUSIVE MODE'  # Why: the fixture's validated schema name; the statement carries no values.
+                )
+                with pytest.raises(TimeoutError):
+                    await verify_reservation_slots([reservation], pool, schema=schema, timeout=0.2)
+            finally:
+                await transaction.rollback()
+
+        await verify_reservation_slots([reservation], pool, schema=schema, timeout=5)
+    finally:
+        pool.terminate()
