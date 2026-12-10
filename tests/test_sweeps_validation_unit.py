@@ -563,6 +563,34 @@ async def test_non_positive_event_statement_timeout_is_refused_before_any_probe(
     assert conn.executed == []
 
 
+@pytest.mark.parametrize(
+    ("candidate_schema", "batch_size", "expected_error"),
+    [
+        ("pg; --", 0, "invalid schema identifier"),
+        ("taskq", 0, "batch_size must be >= 1"),
+        ("taskq", 1, "statement_timeout_ms must be >= 1"),
+    ],
+    ids=("schema-before-batch", "batch-before-timeout", "timeout-before-retention"),
+)
+async def test_event_sweep_validation_uses_the_documented_precedence(
+    candidate_schema: str, batch_size: int, expected_error: str
+) -> None:
+    """Competing invalid arguments fail in the contract's guard order, pre-SQL."""
+    conn = _SweepConn()
+
+    with pytest.raises(ValueError, match=expected_error):
+        await _sweeps.sweep_expired_events(
+            conn,  # pyright: ignore[reportArgumentType]  # Why: the stub duck-types the ConnLike surface under test.
+            schema=candidate_schema,
+            retention=timedelta(0),
+            batch_size=batch_size,
+            statement_timeout_ms=0,
+        )
+
+    assert conn.fetched == []
+    assert conn.executed == []
+
+
 # ── The batch GUC lifecycle's fail-visible arm ──────────────────────────
 
 
