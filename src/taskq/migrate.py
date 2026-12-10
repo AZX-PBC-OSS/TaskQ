@@ -89,6 +89,7 @@ import random
 import re
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from importlib import resources
 from pathlib import Path
 from typing import Final, Literal, TypeAlias, assert_never
@@ -163,6 +164,12 @@ __all__ = [
 ]
 
 logger = structlog.get_logger("taskq.migrate")
+
+#: ``importlib.resources.files`` captured at module import time. Test suites
+#: monkeypatch ``resources.files`` to serve synthetic packages; comparing
+#: against this original by identity routes patched calls to the uncached
+#: traversal so the bundled caches only ever hold the real, immutable bundle.
+_DEFAULT_RESOURCES_FILES: Final = resources.files
 
 
 class _CapabilityProbeTimeoutError(TimeoutError):
@@ -454,11 +461,13 @@ def _refuse_duplicate_ledger_keys(migrations: list[Migration]) -> None:
         seen[migration.key] = migration.filename
 
 
-def discover() -> list[Migration]:
-    """Return all bundled migrations sorted by version, then ``pre`` before ``post``.
+def _discover_migrations_from_resources() -> tuple[Migration, ...]:
+    """Walk the ``taskq.migrations`` package and parse every bundled ``*.sql`` file.
 
-    Raises :class:`ValueError` when two bundled files map to one ledger
-    identity (see :func:`_refuse_duplicate_ledger_keys`).
+    The uncached traversal both discovery paths share: :func:`discover`
+    runs it directly when ``resources.files`` has been monkeypatched, and
+    through :func:`_bundled_migrations` (the process-lifetime cache)
+    otherwise.
     """
     found: list[Migration] = []
     package = resources.files("taskq.migrations")
@@ -489,7 +498,37 @@ def discover() -> list[Migration]:
         )
     found.sort(key=lambda m: (m.version, 0 if m.phase == "pre" else 1))
     _refuse_duplicate_ledger_keys(found)
-    return found
+    return tuple(found)
+
+
+@lru_cache(maxsize=1)
+def _bundled_migrations() -> tuple[Migration, ...]:
+    """The bundled migrations, cached for the process lifetime.
+
+    The bundle is immutable for a running process (adding a migration is a
+    new package version), so one bounded entry serves every warm call with
+    zero filesystem I/O. :class:`Migration` is frozen, so sharing the cached
+    instances is safe; the cache holds a tuple and callers receive fresh
+    list copies.
+    """
+    return _discover_migrations_from_resources()
+
+
+def discover() -> list[Migration]:
+    """Return all bundled migrations sorted by version, then ``pre`` before ``post``.
+
+    Warm calls against the real bundled package are served from a
+    process-lifetime cache (zero filesystem I/O) and return a fresh list
+    each time, so caller mutations cannot corrupt cached state. Tests that
+    monkeypatch ``resources.files`` to a synthetic package are served
+    uncached on every call and never pollute the bundled cache.
+
+    Raises :class:`ValueError` when two bundled files map to one ledger
+    identity (see :func:`_refuse_duplicate_ledger_keys`).
+    """
+    if resources.files is _DEFAULT_RESOURCES_FILES:
+        return list(_bundled_migrations())
+    return list(_discover_migrations_from_resources())
 
 
 def render(template: str, schema: str) -> str:
@@ -593,6 +632,37 @@ async def list_applied(conn: asyncpg.Connection, schema: str) -> set[str]:
     return set(applied_checksums)
 
 
+def _variant_templates_from_resources(filename: str) -> list[str]:
+    """Read the published historical versions of a migration file, bundled.
+
+    The uncached traversal both variant paths share:
+    :func:`_variant_templates` runs it directly when ``resources.files``
+    has been monkeypatched, and through :func:`_bundled_variant_templates`
+    (the bounded cache) otherwise.
+    """
+    package = resources.files("taskq.migrations")
+    variants: list[str] = []
+    variant_dir = package.joinpath("_variants").joinpath(Path(filename).stem)
+    if not variant_dir.is_dir():
+        return variants
+    entries = [e for e in variant_dir.iterdir() if e.is_file() and e.name.endswith(".sql")]
+    for entry in sorted(entries, key=lambda e: e.name):
+        variants.append(entry.read_text(encoding="utf-8-sig"))
+    return variants
+
+
+@lru_cache(maxsize=256)
+def _bundled_variant_templates(filename: str) -> tuple[str, ...]:
+    """The bundled variant templates for *filename*, cached.
+
+    Bounded by the number of distinct migration filenames a process can
+    ask about (one per bundled file), so the cache cannot grow with call
+    volume. Strings are immutable; the public helper hands out fresh list
+    copies.
+    """
+    return tuple(_variant_templates_from_resources(filename))
+
+
 def _variant_templates(filename: str) -> list[str]:
     """The published historical versions of a migration file, bundled.
 
@@ -604,16 +674,14 @@ def _variant_templates(filename: str) -> list[str]:
     checking database's own schema, so an accepted checksum is schema-
     agnostic by construction. Variants are code: reviewed, bundled, and
     versioned — adding one is a PR, never a runtime knob.
+
+    Warm calls against the real bundled package are served from a bounded
+    cache and return a fresh list each time; a monkeypatched
+    ``resources.files`` is served uncached and never pollutes the cache.
     """
-    package = resources.files("taskq.migrations")
-    variants: list[str] = []
-    variant_dir = package.joinpath("_variants").joinpath(Path(filename).stem)
-    if not variant_dir.is_dir():
-        return variants
-    entries = [e for e in variant_dir.iterdir() if e.is_file() and e.name.endswith(".sql")]
-    for entry in sorted(entries, key=lambda e: e.name):
-        variants.append(entry.read_text(encoding="utf-8-sig"))
-    return variants
+    if resources.files is _DEFAULT_RESOURCES_FILES:
+        return list(_bundled_variant_templates(filename))
+    return _variant_templates_from_resources(filename)
 
 
 def _accepted_checksums(m: Migration, schema: str) -> set[str]:
