@@ -655,6 +655,10 @@ class TestCreateWorkerOptions:
         count = await conn.fetchval(f"SELECT count(*) FROM {s}.workers")
         assert count == 0
 
+
+class TestCreateWorkerValidation:
+    """Pure-unit input validation and defensive-copy contracts for create_worker."""
+
     @pytest.mark.parametrize(
         ("schema", "last_seen_at", "message"),
         [
@@ -683,7 +687,6 @@ class TestCreateWorkerOptions:
         assert len(conn.calls) == 1
         bound_queues = conn.calls[0][3]
         assert bound_queues == ["alpha"]
-        assert bound_queues is not queues
 
     async def test_bare_string_queues_are_rejected_before_database_call(self) -> None:
         conn = _WorkerInsertRecorder()

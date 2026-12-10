@@ -377,6 +377,65 @@ async def test_nested_public_parent_tags_restores_the_outer_parent_context() -> 
         assert row.parent_id == expected_parent_id
 
 
+async def test_public_parent_tags_accepts_plain_uuid_from_job_context() -> None:
+    """``parent_tags(..., job_id=ctx.job_id)`` accepts plain ``UUID`` without a cast."""
+    import asyncio
+
+    import structlog
+
+    from taskq._ids import new_uuid
+    from taskq.context import JobContext
+
+    backend = InMemoryBackend(FakeClock(_NOW))
+    enqueuer = _make_enqueuer(backend)
+    ctx = JobContext(
+        job_id=new_uuid(),
+        actor="dispatch_tagged_orders",
+        queue="default",
+        attempt=1,
+        claim_epoch=1,
+        worker_id=new_uuid(),
+        payload=_Payload(),
+        cancel_event=asyncio.Event(),
+        jobs=enqueuer,
+        log=structlog.get_logger("taskq.test"),
+    )
+
+    with taskq.parent_tags(("tenant:acme", "priority:high"), job_id=ctx.job_id):
+        handle = await ctx.jobs.enqueue(_make_actor_ref(), _Payload())
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.tags == ("tenant:acme", "priority:high")
+    assert row.parent_id == ctx.job_id
+    assert _parent_tags_var.get() == ()
+    assert current_parent_id() is None
+
+
+async def test_nested_public_parent_tags_omitting_job_id_preserves_outer_parent() -> None:
+    """An inner ``parent_tags`` omitting ``job_id`` keeps the ambient parent id
+    and restores outer tags and parent id cleanly on exit."""
+    backend = InMemoryBackend(FakeClock(_NOW))
+    enqueuer = _make_enqueuer(backend)
+    outer_id = new_job_id()
+
+    with taskq.parent_tags(("outer",), job_id=outer_id):
+        with taskq.parent_tags(("inner",)):
+            inner_handle = await enqueuer.enqueue(_make_actor_ref(), _Payload())
+        outer_handle = await enqueuer.enqueue(_make_actor_ref(), _Payload())
+    after_handle = await enqueuer.enqueue(_make_actor_ref(), _Payload())
+
+    for handle, expected_tags, expected_parent_id in (
+        (inner_handle, ("inner",), outer_id),
+        (outer_handle, ("outer",), outer_id),
+        (after_handle, (), None),
+    ):
+        row = await backend.get(handle.job_id)
+        assert row is not None
+        assert row.tags == expected_tags
+        assert row.parent_id == expected_parent_id
+
+
 def test_parent_tags_cm_sets_and_resets_the_root_context() -> None:
     """The root sibling is installed and unwound with the other two."""
     root_id = new_job_id()

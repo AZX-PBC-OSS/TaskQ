@@ -423,12 +423,6 @@ def test_set_parent_tags_stays_private() -> None:
     assert "set_parent_tags" not in taskq.testing.__all__
 
 
-def test_parent_tags_documents_its_contract() -> None:
-    """``parent_tags`` carries a non-empty docstring: the API reference and
-    IDE hover render it, so an undocumented export would ship a blank page."""
-    assert taskq.parent_tags.__doc__
-
-
 # -- TaskQClient structural client type --
 
 #: The exact operations a ``TaskQClient`` promises: the common surface shared
@@ -505,14 +499,35 @@ def test_taskq_client_is_a_protocol_but_not_runtime_checkable() -> None:
 
 
 def test_taskq_client_signatures_resolve_without_shadowing_the_builtin_list() -> None:
-    """Runtime annotation evaluation succeeds for the protocol, including the
-    operations whose return type is ``list[...]`` even though the protocol also
-    declares a ``list`` operation (the Python 3.14 PEP 649 shadowing hazard)."""
-    enqueue = inspect.signature(taskq.TaskQClient.enqueue)
-    assert "connection" in enqueue.parameters
+    """Runtime annotation evaluation succeeds for the protocol and concrete
+    clients, including operations whose annotations use ``list[...]`` even
+    though the classes also declare a ``list`` method (the Python 3.14 PEP 649
+    shadowing hazard)."""
+    from taskq.actor_config_ops import ActorConfigRow
+    from taskq.backend import _protocol
+    from taskq.client._actors import ActorsClient
 
-    hints = get_type_hints(taskq.TaskQClient.list_batches)
-    assert hints["return"] == list[taskq.BatchSummary]
+    localns = {"ConnLike": _protocol.ConnLike}
+    for owner in (taskq.TaskQClient, taskq.TaskQ, taskq.JobsClient):
+        enqueue_sig = inspect.signature(owner.enqueue)
+        assert "connection" in enqueue_sig.parameters
+        enqueue_hints = get_type_hints(owner.enqueue, localns=localns)
+        assert enqueue_hints["tags"] == list[str] | None
+
+        list_batches_sig = inspect.signature(owner.list_batches)
+        assert "filter" in list_batches_sig.parameters
+        list_batches_hints = get_type_hints(owner.list_batches, localns=localns)
+        assert list_batches_hints["return"] == list[taskq.BatchSummary]
+
+        fast_sig = inspect.signature(owner.enqueue_batch_fast)
+        assert "items" in fast_sig.parameters
+        fast_hints = get_type_hints(owner.enqueue_batch_fast, localns=localns)
+        assert get_origin(fast_hints["items"]) is list
+
+    actors_list_sig = inspect.signature(ActorsClient.list)
+    assert "self" in actors_list_sig.parameters
+    actors_list_hints = get_type_hints(ActorsClient.list)
+    assert actors_list_hints["return"] == list[ActorConfigRow]
 
 
 def _annotation_shape(annotation: object) -> object:

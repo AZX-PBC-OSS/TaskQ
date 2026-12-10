@@ -13,6 +13,12 @@ model, exports and error contract are on the [Lifecycle Events API
 reference](events.md), and the [Lifecycle Events guide](../guides/lifecycle-events.md)
 walks the cursor modes, delivery guarantees and a webhook delivery recipe.
 
+`parent_tags` is the parent-context context manager the worker entry installs,
+re-exported on `taskq.client` and `taskq` (`from taskq.client import parent_tags`).
+The internal `set_parent_tags` setter stays private; see the [Clients guide's tag
+inheritance section](../guides/jobs-clients.md#setting-the-parent-context-parent_tags)
+for usage.
+
 ::: taskq.client._protocol
 
 ::: taskq.client._taskq
@@ -23,13 +29,4 @@ walks the cursor modes, delivery guarantees and a webhook delivery recipe.
 
 ::: taskq.client._actors.ActorsClient
 
-## `parent_tags()`
-
-The parent-context context manager the worker entry installs. Re-exported on
-`taskq.client` and on the `taskq` package — import it as `from taskq.client import
-parent_tags`. The internal `set_parent_tags` setter stays private; the context
-manager is the supported way to scope parent propagation. Usage is in the [Clients
-guide's tag inheritance
-section](../guides/jobs-clients.md#setting-the-parent-context-parent_tags).
-
-::: taskq.client._enqueuer.parent_tags
+::: taskq.client.parent_tags

@@ -2383,7 +2383,7 @@ Pass `inherit_tags=False` to suppress inheritance for a specific sub-job.
 Inside a built-in worker, the parent context (tags and job id) is installed at worker
 entry, so an actor body needs no arguments. Consumers writing their own dispatch loop
 or test harness install the same context with
-[`parent_tags`](../api-reference/client.md#parent_tags), a public re-export from
+[`parent_tags`](../api-reference/client.md#taskq.client.parent_tags), a public re-export from
 `taskq.client` (and from `taskq`); an actor body can also nest it to re-scope tags
 for a subset of children:
 
@@ -2399,13 +2399,17 @@ async def dispatch_tagged_orders(payload, ctx) -> None:
             await ctx.jobs.enqueue(enrich_item, order)
 ```
 
-The block sets the parent's tags for tag inheritance and — when `job_id=` is passed —
-the parent's job id for the fan-out ledger (`parent_id` stamped on every child enqueue,
-see [the fan-out half](#the-fan-out-half-exact-parent_id-accounting)). Both are reset on
-exit, success, exception, or cancellation. Tag inheritance applies to sub-job enqueuing
-(`ctx.jobs` inside an actor body), not to a plain `JobsClient.enqueue()`. The `job_id=` half
-also applies to `JobsClient`: its single and batch enqueues stamp the ambient parent id for the
-fan-out ledger, while leaving their explicitly supplied tags unchanged.
+The block sets the parent's tags for tag inheritance and — when `job_id=` is passed
+(accepting either `JobId` or a plain `UUID`, such as `ctx.job_id`) — the parent's job id
+for the fan-out ledger (`parent_id` stamped on every child enqueue, see
+[the fan-out half](#the-fan-out-half-exact-parent_id-accounting)). Omitting `job_id`
+leaves the ambient parent id (and root lineage) in place, so a nested
+`with parent_tags(("extra",)):` block can re-scope tags without disturbing parentage.
+Both tags and any installed parent id reset on exit within the current task (success,
+exception, or cancellation). Tag inheritance applies to sub-job enqueuing (`ctx.jobs`
+inside an actor body), not to a plain `JobsClient.enqueue()`. The `job_id=` half also
+applies to `JobsClient`: its single and batch enqueues stamp the ambient parent id for
+the fan-out ledger, while leaving their explicitly supplied tags unchanged.
 
 **Blast radius:** inherited tags make sub-jobs visible to `cancel_where` filters
 matching those tags. A shared/utility sub-job enqueued by a tenant-tagged parent

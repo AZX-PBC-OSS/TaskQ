@@ -15,6 +15,7 @@ either an :class:`~taskq.testing.in_memory.InMemoryBackend` (tests) or a
 """
 
 import asyncio
+import builtins  # Why: the ``list()`` method below would otherwise shadow the builtin in Python 3.14 annotation scope.
 import dataclasses
 from collections.abc import Callable, Collection, Generator, Iterable, Sequence
 from contextlib import AsyncExitStack, contextmanager
@@ -517,7 +518,7 @@ class JobsClient:
         trace_id: str | None = None,
         span_id: str | None = None,
         metadata: dict[str, object] | None = None,
-        tags: list[str] | None = None,
+        tags: builtins.list[str] | None = None,
         connection: "ConnLike | None" = None,
     ) -> JobHandle[R]:
         """Enqueue a job for the given actor and return a typed handle.
@@ -1459,7 +1460,7 @@ class JobsClient:
     async def list_batches(
         self,
         filter: BatchFilter,
-    ) -> list[BatchSummary]:
+    ) -> builtins.list[BatchSummary]:
         """List batches matching *filter*, returning :class:`BatchSummary` objects.
 
         Delegates to :meth:`Backend.list_batches` and maps each
@@ -1499,7 +1500,7 @@ class JobsClient:
 
     async def enqueue_batch_fast(
         self,
-        items: list[EnqueueItem[Any]],
+        items: builtins.list[EnqueueItem[Any]],
         *,
         batch_id: UUID | None = None,
         connection: "ConnLike | None" = None,

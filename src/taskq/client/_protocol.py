@@ -12,11 +12,15 @@ The protocol is deliberately structural and *not* ``@runtime_checkable``:
 never signatures, so it would certify a wrong-shaped object. Static checkers
 verify the full surface instead.
 
-Lifecycle and backend-specific escape hatches (``open``, ``close``,
-``pg_pool``, ``stream``, ``watch_events``, ``retry_job``, ``actors``, ...) are
-excluded because they are lifecycle- or backend-specific rather than portable
-across the injection seam; a service that takes a ``TaskQClient`` must not
-reach for them.
+The protocol is the shared :class:`~taskq.client.TaskQ` /
+:class:`~taskq.client.JobsClient` operation surface minus ``backend``,
+``close``, and ``redis_client``. Lifecycle and ``TaskQ``-only operations
+(``open``, ``pg_pool``, ``stream``, ``progress_stream``, ``watch_events``,
+``retry_job``, ``actors``, ...) are also absent because a service taking a
+``TaskQClient`` does not own lifecycle or low-level transport handles.
+Individual operations still carry their backend contracts (for example,
+:meth:`~TaskQClient.list_workers` raises :class:`NotImplementedError` on
+:class:`~taskq.testing.in_memory.InMemoryBackend`).
 """
 
 from __future__ import annotations

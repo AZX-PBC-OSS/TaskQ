@@ -1182,7 +1182,7 @@ the worker is done.
 | Helper | Description |
 |---|---|
 | `create_pending_job(conn, schema, ...)` | Insert a pending job row. |
-| `create_running_job(conn, schema, ...)` | Insert a running job + worker. |
+| `create_running_job(conn, schema, ...)` | Insert a running job row. |
 | `create_workered_running_job(conn, schema)` | Insert worker + running job, returns `(worker_id, job_id)`. |
 | `create_worker(conn, schema, worker_id, *, queues=None, last_seen_at=None)` | Insert a worker row; `queues` defaults to `["default"]` (an explicit empty sequence is preserved, and a bare string is rejected rather than split into characters), `last_seen_at` must be timezone-aware when given, and omitting it stores the database's `now()`. |
 | `seed_actors(conn, schema)` | Seed default `actor_config` rows. |
