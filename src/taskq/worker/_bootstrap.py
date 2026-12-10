@@ -2075,8 +2075,8 @@ def _rate_limit_sync_refusal(
         f"{settings.schema_name!r} within the {budget}s "
         f"dispatcher_command_timeout: {exc!r}. "
         "TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY='error' refuses a boot whose "
-        "rate-limit buckets or reservation slots may be unusable, because every "
-        "reservation acquire would deny and snooze its jobs indefinitely. Fix "
+        "rate-limit buckets or reservation slots may be unusable; broken slot "
+        "shapes can deny jobs indefinitely or admit work above the declared cap. Fix "
         "the underlying error and restart the worker."
     )
 
