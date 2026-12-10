@@ -354,6 +354,7 @@ async def lifespan(app: FastAPI):
         schema=settings.schema_name,
         auth_dependency=sso_bundle.dependency,
         base_path="/admin",
+        settings=settings,
     )
     setup_admin_state(app, bundle)
     app.include_router(sso_bundle.router, prefix="/admin")
@@ -370,6 +371,18 @@ identical. SSO sub-configs are separate `DotEnvConfig` classes with their own
 `env_prefix` (`TASKQ_OIDC_*`, `TASKQ_SAML_*`), accessed via lazy properties:
 `settings.oidc.issuer`, `settings.saml.entity_id`, etc. The env var names are
 unchanged from the flat-field layout.
+
+**The SSO sub-configs stay environment-backed.** `settings.oidc` and
+`settings.saml` read their `TASKQ_OIDC_*` / `TASKQ_SAML_*` variables lazily
+from the process environment and `.env` cascade on first access, and they are
+not fields a programmatic settings object carries or a `settings=` mapping
+can name: injecting programmatic settings into
+`admin.create_router(..., settings=...)` (see
+[admin-ui.md](admin-ui.md#programmatic-settings-injection)) changes what the
+routers enforce — auth gate, schema, SSE caps — but never the SSO
+configuration. A host that builds its SSO configuration in code constructs
+the `OIDCAuthConfig` / `SAMLAuthConfig` factories directly, exactly as the
+example above does, reading whatever source it chooses.
 
 The SSO routes (login/callback/logout, and SAML's metadata endpoint) stay
 out of the host app's OpenAPI schema by default; opt in with

@@ -705,6 +705,12 @@ async def test_pool_rotation_preserves_listen_budget_across_live_streams(
     monkeypatch.setattr(_sse_limit_mod, "_SEMAPHORES", {})
     monkeypatch.setattr(_sse_mod, "_RECONNECT_BACKOFF_INITIAL", 0.005)
     monkeypatch.setattr(_sse_mod, "_RECONNECT_BACKOFF_MAX", 0.01)
+    # The stub pool cannot carry a LISTEN connection, so the state feed's
+    # retries fail and, at the shipped bound, the stream gives up and releases
+    # its permits within milliseconds. This test is about the budget key
+    # outliving a pool rotation, not about the give-up policy, so the retries
+    # are kept alive for the test's duration instead of racing them.
+    monkeypatch.setattr(_sse_mod, "MAX_STREAM_CONSECUTIVE_FAILURES", 10_000)
 
     app = admin_app(_SizedPool(max_size=4, size=1, idle=1), schema="taskq")
     hold = asyncio.Event()

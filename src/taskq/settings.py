@@ -616,7 +616,8 @@ class TaskQSettings(DotEnvConfig):
         default=50,
         ge=1,
         description="TASKQ_PROGRESS_MAX_SSE_CONNECTIONS. Maximum concurrent "
-        "per-job progress SSE streams this process will serve. Each holds a "
+        "per-job progress SSE streams each progress router will serve; every "
+        "mounted router enforces its own budget. Each holds a "
         "Redis pubsub subscription and an asyncio task for as long as the "
         "client stays connected, so an uncapped endpoint is a resource-"
         "exhaustion surface on the app hosting the pipeline.",
@@ -1265,7 +1266,7 @@ class TaskQSettings(DotEnvConfig):
         env_names = [
             get_env_var_name(name, fields[name][1].alias, cls.env_prefix) for name in selected
         ]
-        overlay = cls.resolve_cascade_values(env_names)
+        overlay = cls.resolve_cascade_values(env_names) if env_names else {}
         for field_name, value in overrides.items():
             env_name = get_env_var_name(field_name, fields[field_name][1].alias, cls.env_prefix)
             if value is None:
@@ -1392,6 +1393,19 @@ class TaskQSettings(DotEnvConfig):
         gates fail closed.
         """
         return self.environment in {"dev", "development"}
+
+    @property
+    def is_loaded(self) -> bool:
+        """Whether this instance was populated by a load.
+
+        ``False`` on a bare ``TaskQSettings()`` / ``WorkerSettings()`` and
+        ``True`` after :meth:`load`, :meth:`load_from_dict`,
+        :meth:`load_with_overrides`, or :meth:`reload`. A bare instance has
+        field defaults but no validated topology (``resolved_pg_dsn_*`` raise
+        before ``post_load``), so consumers that take a caller-supplied
+        settings object use this to refuse one that never ran a load.
+        """
+        return self._loaded
 
     def is_dsn_configured(self) -> bool:
         """Whether any Postgres DSN setting was explicitly configured.

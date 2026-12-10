@@ -2754,6 +2754,10 @@ def _ui_serve(
                 redis_client=redis_client,
                 auth_dependency=auth_dependency,
                 base_path="/admin",
+                # This command already loaded the settings it resolved every
+                # other option from; handing them over keeps one instance as
+                # the source of truth and costs no second full load.
+                settings=settings,
             )
 
             setup_admin_state(application, bundle)

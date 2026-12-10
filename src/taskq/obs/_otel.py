@@ -4700,7 +4700,7 @@ per-job progress stream. A closed enum, never caller-supplied text.
 """
 
 type SseRejectionReason = Literal["sse_cap", "listen_cap", "pool_saturated"]
-"""Why an SSE connection attempt was refused: the process-wide SSE permit
+"""Why an SSE connection attempt was refused: the endpoint's SSE permit
 budget was full (``sse_cap``), the pool's dedicated LISTEN budget was full
 (``listen_cap``), or the pool itself had no capacity to spare for a LISTEN
 connection (``pool_saturated`` — which is also what a ``max_size=1`` pool
@@ -4734,9 +4734,8 @@ progress stream and the workflow run stream (the admin router's other two
 SSE endpoints), and the per-job progress stream's one family key. Enforced
 AT the instrument — a topic string from outside the vocabulary collapses
 onto the fixed ``_other_`` value, the ``_bounded_queue`` mechanism — so
-the shared ``acquire_sse_slot`` helper's family key (any string by
-signature, one constant per endpoint in production) can never grow the
-label set."""
+the shared admission helpers' topic labels (any string by signature, one
+constant per endpoint in production) can never grow the label set."""
 
 _SSE_TOPIC_OVERFLOW: str = "_other_"
 
@@ -4827,7 +4826,10 @@ _sse_connections_gauge = get_meter().create_observable_gauge(
         "one constant progress-stream family key for progress). Recorded in "
         "the process that serves the streams, so this series is exported on "
         "the admin's /jobs/health/metrics and never on a worker scrape. "
-        "A value pinned at the configured cap with "
+        "The progress budget belongs to each mounted router, so the progress "
+        "series sums across a host's progress mounts; the applicable aggregate "
+        "cap is the sum of their configured caps. "
+        "A value pinned at the applicable aggregate cap with "
         "taskq.admin.sse.rejections_total rising is SSE saturation."
     ),
     unit="1",
@@ -4841,17 +4843,21 @@ def record_sse_rejection(
     """Count one SSE connection attempt refused at a capacity boundary.
 
     *reason* separates the three refusal causes operators act on
-    differently: ``sse_cap`` is the process-wide SSE permit budget (HTTP
-    503 with ``Retry-After`` on the admin surface, HTTP 429 on the
-    progress surface), ``listen_cap`` is the pool's dedicated LISTEN
-    budget, and ``pool_saturated`` is the pool itself having no capacity
-    to spare for a LISTEN connection (including a ``max_size=1`` pool,
-    which cannot spare one at all). Called from the shared
-    ``acquire_sse_slot`` / ``acquire_pool_listen_slot`` helpers. Same
-    closed label vocabulary as the connections gauge, so the two join:
-    rejections rising beside connections pinned at the cap is saturation;
-    rejections alone is a burst the cap absorbed. Respects
-    ``_otel_enabled``, no-op when False.
+    differently: ``sse_cap`` is the endpoint's SSE permit budget (shared
+    process-wide by the admin families, one per mounted router for the
+    progress mount; HTTP 503 with ``Retry-After`` on the admin surface,
+    HTTP 429 on the progress surface), ``listen_cap`` is the pool's
+    dedicated LISTEN budget, and ``pool_saturated`` is the pool itself
+    having no capacity to spare for a LISTEN connection (including a
+    ``max_size=1`` pool, which cannot spare one at all). Called from the
+    shared ``acquire_sse_permit`` / ``acquire_pool_listen_slot`` helpers.
+    Same closed label vocabulary as the connections gauge, so the two join:
+    rejections rising beside connections pinned at the applicable aggregate
+    cap is saturation; rejections alone with headroom under the cap
+    indicates an absorbed burst on ``surface="admin"`` or a single progress
+    mount, whereas with multiple progress mounts one saturated mount can
+    reject while aggregate connections remain below the aggregate cap.
+    Respects ``_otel_enabled``, no-op when False.
     """
     if not _otel_enabled:
         return
@@ -4861,7 +4867,9 @@ def record_sse_rejection(
             "SSE connection attempts refused at a capacity boundary, by "
             "cause. Attributes: topic, surface (the same closed enums as "
             "taskq.admin.sse.connections, so the two join), and reason — "
-            "sse_cap (the process-wide SSE permit budget), listen_cap (the "
+            "sse_cap (the endpoint's SSE permit budget: shared process-wide "
+            "by the admin families, one per mounted progress router), "
+            "listen_cap (the "
             "pool's dedicated LISTEN budget), or pool_saturated (no pool "
             "capacity for a LISTEN connection). The other half of the "
             "saturation signature: connections pinned at the configured "

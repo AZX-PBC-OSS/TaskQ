@@ -1715,9 +1715,14 @@ class _BlockedFirstSubscribePubSub(_StubPubSub):
     def __init__(self, messages: list[dict[str, Any] | object | None]) -> None:
         super().__init__(messages)
         self.entered = asyncio.Event()
+        self._blocked = False
 
     async def subscribe(self, channel: str | bytes) -> None:
-        if not self.subscribed_channels:
+        # One-shot by flag, not by ``subscribed_channels``: a cancelled first
+        # subscribe never records its channel, so a channel-count guard would
+        # park every later subscribe too and the retry could never proceed.
+        if not self._blocked:
+            self._blocked = True
             self.entered.set()
             await asyncio.Event().wait()  # parks until the cancellation lands
         await super().subscribe(channel)
@@ -1771,8 +1776,6 @@ async def test_cancellation_between_subscribe_and_response_gives_pubsub_and_slot
     arms run the bounded cleanup and re-raise, where an Exception-only arm
     would skip the subscription cleanup and strand a broker subscription
     per cancelled request."""
-    import taskq.web._sse_limit as sse_limit_mod
-
     if blocking_step == "subscribe":
         blocking_pubsub = _BlockedFirstSubscribePubSub([])
         pubsub: _StubPubSub = blocking_pubsub
@@ -1800,24 +1803,24 @@ async def test_cancellation_between_subscribe_and_response_gives_pubsub_and_slot
         assert pubsub.closed is True, (
             f"cancellation during {blocking_step} failed to close the Redis pubsub"
         )
-        # The sole SSE permit came back with the subscription: the next
-        # stream is admitted at the limit of one.
-        await sse_limit_mod.acquire_sse_slot("progress-stream", 1)
+        # The sole SSE permit came back with the subscription: the mount's
+        # budget admits the next stream at the limit of one. A leaked permit
+        # would answer 429 here, before the handler runs.
+        retried = await endpoint(job_id=_JOB_ID, request=_mock_request(), last_event_id=None)
+        assert retried.status_code == 200, (
+            f"cancellation during {blocking_step} leaked the SSE slot"
+        )
     finally:
         task.cancel()
         # Only the task's own cancellation is contained here: any other
         # exception out of the endpoint must fail the test loudly.
         with contextlib.suppress(asyncio.CancelledError):
             await task
-        # Scoped registry cleanup: this test's tight (family, limit) key must
-        # not outlive it (the process-global map is shared across modules).
-        sse_limit_mod._SEMAPHORES.pop(("progress-stream", 1), None)  # pyright: ignore[reportPrivateUsage]  # Why: same process-global registry isolation the caps module's autouse fixture performs, scoped to this test's own key.
 
 
 @pytest.mark.asyncio
 async def test_repeat_cancellation_during_pre_response_cleanup_still_closes_pubsub() -> None:
     """A second cancel during cleanup must not strand the broker subscription."""
-    import taskq.web._sse_limit as sse_limit_mod
 
     class _GatedUnsubscribePubSub(_StubPubSub):
         def __init__(self) -> None:
@@ -1851,13 +1854,15 @@ async def test_repeat_cancellation_during_pre_response_cleanup_still_closes_pubs
 
         pubsub.allow_unsubscribe.set()
         await asyncio.wait_for(pubsub.close_finished.wait(), timeout=1.0)
-        await sse_limit_mod.acquire_sse_slot("progress-stream", 1)
+        # The permit came back with the subscription: the same mount's budget
+        # admits another stream.
+        retried = await endpoint(job_id=_JOB_ID, request=_mock_request(), last_event_id=None)
+        assert retried.status_code == 200, "repeat cancellation leaked the SSE slot"
     finally:
         pubsub.allow_unsubscribe.set()
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
-        sse_limit_mod._SEMAPHORES.pop(("progress-stream", 1), None)  # pyright: ignore[reportPrivateUsage]  # Why: isolate this test's process-global budget key.
 
 
 # ── Post-subscribe snapshot region gives the subscription back ────

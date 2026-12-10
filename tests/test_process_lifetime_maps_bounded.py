@@ -29,26 +29,28 @@ pytest.importorskip("fastapi")
 # ── taskq.web._sse_limit._SEMAPHORES ─────────────────────────────────────
 
 
-def test_sse_limit_semaphores_bounded_by_endpoint_family(
+def test_sse_limit_reuses_one_family_and_limit_entry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """N acquire/release rounds for the one family key -> the map gains one key.
+    """N acquire/release rounds reuse one ``(family, limit)`` map entry.
 
-    Every caller passes one of the fixed SSE endpoint-family strings and a
-    settings-derived limit, so the map is keyed by the (family, limit) cross
-    product of closed sets.
+    The admin family key is fixed, while each distinct configured limit
+    deliberately gets its own budget; this pin covers churn on one key, not a
+    closed set of limit values. The per-job progress router no longer draws
+    from the registry (each mount owns its semaphore), so the admin family key
+    is the population this pin exercises.
 
     The count is HERMETIC, not absolute: ``_SEMAPHORES`` is process-global,
     and other test files legitimately populate it with their own (family,
     limit) keys earlier in the run, so an absolute ``len(...) == 1`` flaked
     with 2 and 3 depending on file order. The behavior asserted is that
-    the map does not grow without bound under key churn: the pin snapshots
+    repeated use of one key does not grow the map: the pin snapshots
     the map's keys before the churn and asserts (a) the churn's own keys
     are exactly the one key it creates, and (b) the map grew by at most
     the churn's distinct-key count.
     """
     import taskq.obs._otel as otel_mod
-    from taskq.web._sse_limit import _SEMAPHORES, SlotLease, acquire_sse_slot
+    from taskq.web._sse_limit import _SEMAPHORES, ADMIN_SSE_BUDGET_KEY, SlotLease, acquire_sse_slot
 
     # The churn's leases carry no gauge hook, so the connections cache is
     # swapped for the test's duration (monkeypatch restores it at teardown).
@@ -56,11 +58,10 @@ def test_sse_limit_semaphores_bounded_by_endpoint_family(
     keys_before = set(_SEMAPHORES)
 
     async def _rounds(n: int) -> None:
-        # One loop for every round: an asyncio.Semaphore binds to the
-        # first loop that awaits it, which is exactly the process-lifetime
-        # sharing the module map exists to provide.
+        # One event loop drives every round, matching the process-local
+        # budget's intended reuse.
         for _ in range(n):
-            slot = await acquire_sse_slot("progress-stream", 4)
+            slot = await acquire_sse_slot(ADMIN_SSE_BUDGET_KEY, 4)
             SlotLease(slot).release()
 
     asyncio.run(_rounds(1_000))
@@ -70,10 +71,10 @@ def test_sse_limit_semaphores_bounded_by_endpoint_family(
     # limit) key the rounds create -- no per-round keys, no wider key
     # vocabulary than the family's closed set admits (the subset form
     # holds whether or not another test file already created the key).
-    assert added <= {("progress-stream", 4)}
+    assert added <= {(ADMIN_SSE_BUDGET_KEY, 4)}
     # ... and the churn's key is present after the churn: nothing evicted
     # the entry the rounds were sharing.
-    assert ("progress-stream", 4) in _SEMAPHORES
+    assert (ADMIN_SSE_BUDGET_KEY, 4) in _SEMAPHORES
     # (b) No unbounded growth across the churn, whatever the rest of the
     # run parked in the map before it: the growth is capped at the
     # churn's distinct-key count.

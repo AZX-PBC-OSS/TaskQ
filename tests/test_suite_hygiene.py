@@ -68,8 +68,6 @@ shipped helpers directly, so a regression in their wiring reds here.
 #     survives inspection; harmless, and cosmetic to unpick.)
 #   - test_leader_sweeps_coverage.py - the acquire-timeout AST invariant.
 #   - test_scheduled_writers_audit.py - inventory of `mark_*` methods.
-#   - test_sse_connection_caps.py::test_no_uncapped_sse_endpoint_remains -
-#     inventory over the web package; it guards endpoints not yet written.
 #   - the readme/deployment-guide checks in test_migrate_on_start_worker.py -
 #     documentation contracts, reading docs rather than source.
 #   - this file - greps the test tree for anti-patterns, which is its job

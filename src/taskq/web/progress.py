@@ -113,10 +113,11 @@ from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
 from taskq.web._readiness import AdminPoolUnavailableError
 from taskq.web._routing import HeadForGetRoute
+from taskq.web._settings import resolve_router_settings
 from taskq.web._sse_limit import (
     ManagedEventSourceResponse,
     SlotLease,
-    acquire_sse_slot,
+    acquire_sse_permit,
     release_stream_slot,
     session_gate,
 )
@@ -1439,7 +1440,8 @@ def create_router(
     pg_pool: asyncpg.Pool | None = None,
     redis_client: Any = None,  # redis.asyncio.Redis | None, typed Any at erasure boundary; redis is an optional dep
     *,
-    schema: str = "taskq",
+    schema: str | None = None,
+    settings: TaskQSettings | Mapping[str, str | None] | None = None,
     auth_dependency: Callable[..., Any] | None = None,
     authorize_job: JobAuthorizer | None = None,
     sse_heartbeat_interval: timedelta = timedelta(seconds=15),
@@ -1469,15 +1471,29 @@ def create_router(
         ``redis.asyncio.Redis`` instance, or ``None`` when Redis is not
         configured.  If ``None``, the SSE endpoint returns HTTP 503.
     schema:
-        PostgreSQL schema name (default ``"taskq"``).
+        PostgreSQL schema name. Defaults to *settings*' ``schema_name``
+        (``"taskq"`` unless configured), so an embedded host that supplies
+        settings does not repeat the schema here. ``resolve_schema``, when
+        given, remains the runtime authority per request.
+    settings:
+        Where the router's settings come from: a loaded
+        :class:`~taskq.settings.TaskQSettings` (used as given, with no
+        ``os.environ`` or dotfile reads), a mapping of settings field names
+        to raw values (resolved through ``load_with_overrides``, so unknown
+        field names raise ``ValueError``), or ``None`` (default) for the
+        ``.env`` cascade and process environment. The schema default, the
+        fail-closed auth gate, ``admin_acquire_timeout``, and
+        ``progress_max_sse_connections`` all come from the resolved settings,
+        so an injected instance - not a conflicting ambient
+        ``TASKQ_ENVIRONMENT`` - decides what this router enforces.
     auth_dependency:
         Optional FastAPI dependency callable; if provided it is injected via
         ``Depends()`` on all routes (same pattern as
-        ``taskq.web.admin.create_router``). Outside a dev environment
-        (``TASKQ_ENVIRONMENT`` not ``dev``/``development``) the factory
-        raises ``RuntimeError`` when it is omitted, unless
-        ``TASKQ_PROGRESS_REQUIRE_AUTH=false`` suppresses the check; serving
-        without auth always logs a warning.
+        ``taskq.web.admin.create_router``). Outside a dev environment (the
+        resolved settings' environment is not ``dev``/``development``) the
+        factory raises ``RuntimeError`` when it is omitted, unless the
+        resolved ``progress_require_auth`` is false; serving without auth
+        always logs a warning.
     authorize_job:
         Optional async per-job authorization hook
         (``Callable[[Request, UUID], Coroutine[Any, Any, bool]]``). Must be an
@@ -1503,9 +1519,13 @@ def create_router(
     sse_heartbeat_interval:
         Cadence for ``': keepalive'`` SSE comments (default 15 s).
     max_sse_connections:
-        Maximum concurrent progress streams this process will serve; further
-        connections get HTTP 429. Defaults to
-        ``TASKQ_PROGRESS_MAX_SSE_CONNECTIONS`` (50). Each stream holds a Redis
+        Maximum concurrent progress streams this router will serve; further
+        connections get HTTP 429. Defaults to the resolved settings'
+        ``progress_max_sse_connections`` (``TASKQ_PROGRESS_MAX_SSE_CONNECTIONS``,
+        itself defaulting to 50). The cap belongs to the mount: each router
+        enforces its own budget, so two routers in one process cannot consume
+        each other's permits, and the value each enforces is the one its own
+        resolved settings name. Each stream holds a Redis
         pubsub subscription and an asyncio task for as long as the client stays
         connected, so an uncapped endpoint lets any principal who can reach the
         route exhaust Redis connections, event-loop tasks and file descriptors
@@ -1560,7 +1580,22 @@ def create_router(
         from inside the route so a host's more specific exception handler
         cannot answer an admin request before the admin's boundary.
     """
-    require_schema(schema)
+    settings_to_resolve = settings
+    if isinstance(settings, Mapping) and (schema is not None or max_sse_connections is not None):
+        # Explicit factory arguments win before the mapping's raw values are
+        # validated. None removes the superseded value from both the mapping
+        # and its ambient cascade; the explicit argument is then applied below
+        # with its own established validation semantics.
+        mapping_settings = dict(settings)
+        if schema is not None:
+            mapping_settings["schema_name"] = None
+        if max_sse_connections is not None:
+            mapping_settings["progress_max_sse_connections"] = None
+        settings_to_resolve = mapping_settings
+    resolved_settings = resolve_router_settings(settings_to_resolve)
+    effective_schema = require_schema(
+        schema if schema is not None else resolved_settings.schema_name
+    )
 
     if authorize_job is not None and not _is_async_callable(authorize_job):
         raise TypeError(
@@ -1569,13 +1604,12 @@ def create_router(
             f"object with async def __call__), got {type(authorize_job).__name__}"
         )
 
-    settings = TaskQSettings.load()
-
     if auth_dependency is None:
-        if not settings.is_dev_environment and settings.progress_require_auth:
+        if not resolved_settings.is_dev_environment and resolved_settings.progress_require_auth:
             raise RuntimeError(
                 "progress router requires auth_dependency in non-dev environments "
-                "(set TASKQ_PROGRESS_REQUIRE_AUTH=false to disable)"
+                "(set TASKQ_PROGRESS_REQUIRE_AUTH=false when loading the router settings "
+                "to disable)"
             )
         # Why this warning sits outside the environment test that governs the
         # RuntimeError above: a dev-labeled process is the only configuration
@@ -1584,13 +1618,13 @@ def create_router(
         # non-dev branch meant the silent case was the dangerous one.
         suppressed_by = (
             "TASKQ_ENVIRONMENT is a dev environment, so the fail-closed startup check did not run"
-            if settings.is_dev_environment
+            if resolved_settings.is_dev_environment
             else "TASKQ_PROGRESS_REQUIRE_AUTH is false, so the fail-closed "
             "startup check was suppressed"
         )
         logger.warning(
             "progress-router-no-auth",
-            environment=settings.environment,
+            environment=resolved_settings.environment,
             detail=(
                 "the progress router is being served with no authentication: "
                 f"{suppressed_by}. The SSE stream and per-job state endpoints "
@@ -1598,7 +1632,8 @@ def create_router(
                 "stream holds a Redis pubsub subscription and an asyncio task "
                 "for as long as the client stays connected. Pass "
                 "auth_dependency to create_router, or set TASKQ_ENVIRONMENT "
-                "to the real environment so startup fails closed."
+                "to the real environment when loading the router settings so "
+                "startup fails closed."
             ),
         )
 
@@ -1682,7 +1717,7 @@ def create_router(
                 "frames."
             ),
         )
-    _acquire_timeout = settings.admin_acquire_timeout
+    _acquire_timeout = resolved_settings.admin_acquire_timeout
 
     # The degraded-mode log fires once per router, not per request: the
     # first stream a misconfigured portal refuses names the condition,
@@ -1697,7 +1732,7 @@ def create_router(
         return pg_pool
 
     def _constructed_schema() -> str:
-        return schema
+        return effective_schema
 
     _resolve_pool: Callable[..., Any] = (
         resolve_pg_pool if resolve_pg_pool is not None else _constructed_pool
@@ -1735,8 +1770,14 @@ def create_router(
         resolve_redis_client if resolve_redis_client is not None else _constructed_redis
     )
     if max_sse_connections is None:
-        max_sse_connections = settings.progress_max_sse_connections
-    _max_sse = max_sse_connections
+        max_sse_connections = resolved_settings.progress_max_sse_connections
+    # One budget per router, not one per process: the cap comes from this
+    # mount's resolved settings, so two mounts are two configurations and a
+    # saturated one-permit mount must not refuse another mount's first
+    # stream. A process-wide registry keyed by (family, limit) could not
+    # tell those mounts apart without leaking an entry per router, and the
+    # admin SSE routes keep their own deliberate process-wide budget.
+    _sse_budget = asyncio.Semaphore(max_sse_connections)
 
     # ----------------------------------------------------------------
     # SSE endpoint
@@ -1826,7 +1867,7 @@ def create_router(
         # unauthorized request or unconfigured Redis does not consume a slot)
         # and before any pubsub subscription is created, so a rejected
         # connection allocates nothing.
-        sse_slot_semaphore = await acquire_sse_slot("progress-stream", _max_sse)
+        sse_slot_semaphore = await acquire_sse_permit(_sse_budget, topic="progress-stream")
         # One idempotent owner for the permit and the gauge: whichever exit
         # reaches release first -- this handler's except-arm before a
         # response exists, the streaming generator's finally, or the managed

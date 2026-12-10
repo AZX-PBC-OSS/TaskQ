@@ -557,6 +557,8 @@ See [rate-limiting.md](rate-limiting.md) and [progress.md](progress.md) for deta
 
 The admin UI (`taskq ui serve`) is a FastAPI + Jinja2 dashboard on `TASKQ_ADMIN_HOST:TASKQ_ADMIN_PORT` (defaults: `0.0.0.0:8080`). It **fails closed by default**: in non-dev environments, `create_router()` raises `RuntimeError` if no `auth_dependency` and `TASKQ_ADMIN_UI_REQUIRE_AUTH=true` (the default).
 
+`taskq ui serve` is the environment-based deployment: it loads settings from the `TASKQ_*` variables and `.env` cascade, with explicit CLI flags applied over them. An admin UI embedded in your own FastAPI app — including several isolated admin apps served from one process — does not need to touch `os.environ`: pass a programmatic `TaskQSettings` (or a field mapping) as `create_router(..., settings=...)` and the resolved instance drives the auth gate, the schema, and the nested progress routes. See [admin-ui.md: Programmatic settings injection](admin-ui.md#programmatic-settings-injection) and [configuration.md: Programmatic settings injection](configuration.md#programmatic-settings-injection).
+
 | Variable | Default | Description |
 |---|---|---|
 | `TASKQ_ADMIN_UI_REQUIRE_AUTH` | `true` | Raises `RuntimeError` at startup if no `auth_dependency` in non-dev |
