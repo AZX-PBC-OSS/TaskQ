@@ -2548,9 +2548,10 @@ async def sweep_expired_events(
     server has a ``policy_retention`` job registered against
     ``job_events`` (:func:`taskq.backend._retention_floor.retention_policy_floor`,
     probed once per call — never per batch — and failing open to None on
-    any probe error), rows older than the policy's own ``drop_after``
-    horizon gain the ``occurred_at >= $floor`` conjunct and are left to
-    the policy, which drops them whole-chunk silently.  the BOUNDARY,
+    any probe error), the statement gains the ``occurred_at >= $floor``
+    conjunct so this sweep restricts itself to rows at or newer than the
+    policy's own ``drop_after`` horizon, leaving older rows to the
+    policy, which drops them whole-chunk silently.  the BOUNDARY,
     stated honestly: OLDER than the floor, the POLICY owns deletion
     (silent, chunk-granular, watermark-blind — a chunk drop advances no
     ``pruned_through_id``, see the pinned boundary in

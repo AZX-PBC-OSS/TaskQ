@@ -15,10 +15,15 @@ pending-reclaim drain.
 """
 
 import asyncio
+from collections import deque
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
+import asyncpg
+import pytest
+
+import taskq.obs._otel as otel_mod
 from taskq._ids import new_uuid
 from taskq.backend.clock import Clock
 from taskq.settings import WorkerSettings
@@ -85,9 +90,10 @@ class _RetentionBackend:
     the prune constant cannot stand in for deriving the configured bound.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, outcomes: list[int | Exception] | None = None) -> None:
         self.retention_calls: list[dict[str, object]] = []
         self.leaked_slots_calls = 0
+        self._outcomes: deque[int | Exception] = deque(outcomes or ())
 
     async def reclaim_expired_locks(self, cancel_grace: timedelta, cleanup_grace: timedelta) -> int:
         return 0
@@ -104,6 +110,9 @@ class _RetentionBackend:
     async def sweep_expired_results(
         self, conn: object, *, schema: str, batch_size: int, workflows_enabled: bool = True
     ) -> int:
+        return 0
+
+    async def prune_closed_dead_letters(self, retention: timedelta, *, batch_size: int) -> int:
         return 0
 
     async def sweep_expired_events(
@@ -123,19 +132,28 @@ class _RetentionBackend:
                 "statement_timeout_ms": statement_timeout_ms,
             }
         )
+        if self._outcomes:
+            outcome = self._outcomes.popleft()
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
         return 0
 
 
-def _deps(event_retention_period: str) -> WorkerDeps:
-    settings = WorkerSettings.load_from_dict(
-        {
-            "TASKQ_PG_DSN": "postgresql://x:x@localhost/x",
-            "TASKQ_SWEEP_INTERVAL": "0.05",
-            "TASKQ_DISPATCHER_COMMAND_TIMEOUT": "6",
-            "TASKQ_EVENT_RETENTION_PERIOD": event_retention_period,
-        },
-        validate=False,
-    )
+def _deps(
+    event_retention_period: str,
+    *,
+    extra: dict[str, str] | None = None,
+) -> WorkerDeps:
+    raw = {
+        "TASKQ_PG_DSN": "postgresql://x:x@localhost/x",
+        "TASKQ_SWEEP_INTERVAL": "0.01",
+        "TASKQ_DISPATCHER_COMMAND_TIMEOUT": "6",
+        "TASKQ_EVENT_RETENTION_PERIOD": event_retention_period,
+    }
+    if extra:
+        raw.update(extra)
+    settings = WorkerSettings.load_from_dict(raw, validate=False)
     deps = WorkerDeps(
         settings=settings,
         dispatcher_pool=_FakePool(),  # type: ignore[arg-type]  # Why: test double for asyncpg.Pool
@@ -238,3 +256,56 @@ async def test_disabled_event_retention_never_invokes_the_sweep() -> None:
         "disable sentinel, and a sweep that ran anyway would delete every "
         "event older than 'now'"
     )
+
+
+async def test_event_retention_latches_reduced_batch_size_after_deadline_timeouts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated deadline cancellations latch ``job_events_retention`` to the
+    reduced batch tier and publish label-matched used/configured gauges.
+
+    Non-deadline transient errors must not count toward the breaker, and once
+    latched the reduced tier persists across subsequent successful ticks.
+    """
+    import taskq.worker._leader_sweeps as sweeps_mod
+
+    async def _noop_sweep(*_args: object, **_kwargs: object) -> int:
+        return 0
+
+    monkeypatch.setattr(otel_mod, "_otel_enabled", True)
+    monkeypatch.setattr(sweeps_mod, "cleanup_stale_workers", _noop_sweep)
+    monkeypatch.setattr(sweeps_mod, "complete_stale_batches", _noop_sweep)
+    deps = _deps(
+        event_retention_period="3d",
+        extra={
+            "TASKQ_EVENT_RETENTION_BATCH_SIZE": "1000",
+            "TASKQ_EVENT_WRITER_REDUCED_BATCH_DIVISOR": "4",
+            "TASKQ_SWEEP_BREAKER_FAILURE_THRESHOLD": "2",
+            "TASKQ_WORKFLOWS_ENABLED": "false",
+        },
+    )
+    backend = _RetentionBackend(
+        outcomes=[
+            # Non-deadline transient errors must not latch the breaker.
+            asyncpg.ConnectionDoesNotExistError("connection lost"),
+            asyncpg.ConnectionDoesNotExistError("connection lost"),
+            # Two consecutive deadline cancellations reach threshold=2 and latch.
+            asyncpg.QueryCanceledError("canceling statement due to statement timeout"),
+            asyncpg.QueryCanceledError("canceling statement due to statement timeout"),
+            # Subsequent ticks run at the latched reduced tier (1000 // 4 = 250)
+            # and stay reduced even after succeeding.
+            250,
+            0,
+        ]
+    )
+    ctx = _ctx(deps, backend)
+
+    await _run_loop_until(ctx, lambda: len(backend.retention_calls) >= 6)
+
+    observed_sizes = [call["batch_size"] for call in backend.retention_calls[:6]]
+    assert observed_sizes == [1000, 1000, 1000, 1000, 250, 250], (
+        "non-deadline errors must leave the batch at 1000; two consecutive "
+        "deadline timeouts must latch the reduced tier (250) for subsequent ticks"
+    )
+    assert otel_mod._sweep_batch_size_cache["job_events_retention"] == 250  # pyright: ignore[reportPrivateUsage]  # Why: asserting the gauge cache that backs TaskQSweepDegraded.
+    assert otel_mod._sweep_batch_size_configured_cache["job_events_retention"] == 1000  # pyright: ignore[reportPrivateUsage]  # Why: asserting the label-matched configured gauge cache.

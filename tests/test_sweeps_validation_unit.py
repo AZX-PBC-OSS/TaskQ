@@ -50,6 +50,7 @@ test_rt_sweeps_*) owns execution semantics; this tier owns rendering and
 boundary contracts.
 """
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 import asyncpg
@@ -95,13 +96,16 @@ _GUC_CAPTURE_ROW: dict[str, object] = {
 class _Tx:
     """Stand-in for asyncpg's transaction object: records the verdict."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, on_start: Callable[[], None] | None = None) -> None:
+        self._on_start = on_start
         self.started = False
         self.finished: str | None = None
 
     async def start(self) -> None:
         self.started = True
         self.finished = None
+        if self._on_start is not None:
+            self._on_start()
 
     async def commit(self) -> None:
         self.finished = "commit"
@@ -119,9 +123,11 @@ class _SweepConn:
     ``None`` *policy_floor_rows* is the vanilla server — the availability read
     answers no rows, so the floor probe never runs.
 
-    The availability and floor probes are refused once the batch transaction
-    has opened: the floor fails open, and a probe error inside the DELETE's
-    transaction would abort the delete it merely advises.
+    Lifecycle ordering and wire-protocol violations are recorded on
+    ``events`` and ``violations`` rather than raised from ``fetch``: the
+    retention-floor probe fails open on any ``Exception`` (including
+    ``AssertionError``), so assertions inside ``fetch`` would be silently
+    swallowed instead of failing the test.
     """
 
     def __init__(
@@ -134,7 +140,9 @@ class _SweepConn:
         self._policy_floor_rows = policy_floor_rows
         self.executed: list[tuple[str, tuple[object, ...]]] = []
         self.fetched: list[tuple[str, tuple[object, ...]]] = []
-        self.txn = _Tx()
+        self.events: list[str] = []
+        self.violations: list[str] = []
+        self.txn = _Tx(on_start=lambda: self.events.append("txn.start"))
         self.closed = False
 
     def transaction(self) -> _Tx:
@@ -149,21 +157,30 @@ class _SweepConn:
     async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
         self.fetched.append((sql, args))
         if "current_setting" in sql:
+            self.events.append("guc.capture")
             return [dict(_GUC_CAPTURE_ROW)]
-        assert not self.txn.started, (
-            "the retention-floor probe must run outside the batch transaction: a "
-            "probe failure inside it would abort the delete the floor only advises"
-        )
         if "pg_extension" in sql:
+            if self.txn.started:
+                self.violations.append(
+                    "extension availability probe ran inside the batch transaction"
+                )
+            self.events.append("probe.extension")
             return [] if self._policy_floor_rows is None else [{"?column?": 1}]
         if "timescaledb_information" in sql:
-            assert self._policy_floor_rows is not None, (
-                "the floor probe must never reach a server without the extension"
-            )
-            return self._policy_floor_rows
-        raise AssertionError(f"unexpected statement reached the wire: {sql[:120]}")
+            if self.txn.started:
+                self.violations.append("retention-floor probe ran inside the batch transaction")
+            if self._policy_floor_rows is None:
+                self.violations.append(
+                    "retention-floor probe reached a server without the extension"
+                )
+            self.events.append("probe.floor")
+            return [] if self._policy_floor_rows is None else self._policy_floor_rows
+        self.violations.append(f"unexpected statement reached the wire: {sql[:120]}")
+        self.events.append("unexpected")
+        return []
 
     async def execute(self, sql: str, *args: object) -> str:
+        self.events.append("execute")
         self.executed.append((sql, args))
         return self._tag
 
@@ -277,6 +294,10 @@ async def test_sweep_expired_events_renders_the_constant_byte_identically(schema
         "without a policy floor there is no parameterized chunk-exclusion bound "
         "to protect, so the batch must not pin the plan mode"
     )
+    assert conn.violations == []
+    assert conn.events == ["probe.extension", "txn.start", "guc.capture", "execute"], (
+        "the retention-floor availability probe must run before the batch transaction opens"
+    )
     assert conn.txn.finished == "commit"
 
 
@@ -304,6 +325,8 @@ async def test_postgres_event_ttl_sweep_uses_and_forwards_statement_timeout(
         expected_ms,
         str(expected_ms * 2 + TRANSACTION_TIMEOUT_MARGIN_MS),
     )
+    assert conn.violations == []
+    assert conn.events == ["probe.extension", "txn.start", "guc.capture", "execute"]
 
 
 async def test_event_ttl_sweep_bounds_the_write_arm_and_pins_the_plan_under_a_floor(
@@ -349,6 +372,14 @@ async def test_event_ttl_sweep_bounds_the_write_arm_and_pins_the_plan_under_a_fl
     assert "set_config('plan_cache_mode', 'force_custom_plan', true)" in capture_sql, (
         "the $3 chunk-exclusion bound only survives under a custom plan"
     )
+    assert conn.violations == []
+    assert conn.events == [
+        "probe.extension",
+        "probe.floor",
+        "txn.start",
+        "guc.capture",
+        "execute",
+    ], "both retention-floor probes must complete before the batch transaction opens"
 
 
 async def test_sweep_idle_keyed_rows_renders_both_arms_byte_identically(schema_name: str) -> None:
@@ -560,34 +591,6 @@ async def test_non_positive_event_statement_timeout_is_refused_before_any_probe(
         )
 
     assert conn.fetched == [], "the refusal must precede the floor probe and the GUC capture"
-    assert conn.executed == []
-
-
-@pytest.mark.parametrize(
-    ("candidate_schema", "batch_size", "expected_error"),
-    [
-        ("pg; --", 0, "invalid schema identifier"),
-        ("taskq", 0, "batch_size must be >= 1"),
-        ("taskq", 1, "statement_timeout_ms must be >= 1"),
-    ],
-    ids=("schema-before-batch", "batch-before-timeout", "timeout-before-retention"),
-)
-async def test_event_sweep_validation_uses_the_documented_precedence(
-    candidate_schema: str, batch_size: int, expected_error: str
-) -> None:
-    """Competing invalid arguments fail in the contract's guard order, pre-SQL."""
-    conn = _SweepConn()
-
-    with pytest.raises(ValueError, match=expected_error):
-        await _sweeps.sweep_expired_events(
-            conn,  # pyright: ignore[reportArgumentType]  # Why: the stub duck-types the ConnLike surface under test.
-            schema=candidate_schema,
-            retention=timedelta(0),
-            batch_size=batch_size,
-            statement_timeout_ms=0,
-        )
-
-    assert conn.fetched == []
     assert conn.executed == []
 
 

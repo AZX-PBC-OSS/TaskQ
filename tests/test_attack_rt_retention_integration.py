@@ -843,10 +843,12 @@ async def test_event_ttl_sweep_never_locks_the_policy_owned_chunk(
 ) -> None:
     """An exclusively locked policy-owned chunk must not block event retention.
 
-    Warms the sweep connection with six prepared executions under the default
-    ``plan_cache_mode = auto`` (past PostgreSQL's five-custom-plan threshold)
-    before seeding rows, then holds the below-floor chunk ACCESS EXCLUSIVE and
-    runs the event-TTL sweep. The write arm carries the same policy floor as
+    Warms the sweep connection with six prepared executions while the session
+    keeps ``plan_cache_mode = auto`` (each shipped call pins a custom plan,
+    while an unpinned counterfactual crosses PostgreSQL's five-execution
+    custom-plan threshold and flips to a generic plan) before seeding rows,
+    then holds the below-floor chunk ACCESS EXCLUSIVE and runs the event-TTL
+    sweep. The write arm carries the same policy floor as
     the two read arms, so TimescaleDB prunes — and therefore locks — only the
     chunks the ``occurred_at >= $floor`` bound admits: the sweep deletes the
     above-floor expired rows while the below-floor rows are left to the policy
