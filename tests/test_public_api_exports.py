@@ -52,6 +52,8 @@ _NEW_EXPORTS = [
     "RedriveBatchResult",
     "RedriveOutcome",
     "RedriveStatus",
+    "ReservationSlotShapeError",
+    "ReservationSlotShapeViolation",
     "SAMLSettings",
     "ScheduleConvergenceResult",
     "SystemClock",
@@ -63,6 +65,7 @@ _NEW_EXPORTS = [
     "WorkerSettings",
     "project_actor_fire_policy",
     "retention_policy_floor",
+    "verify_reservation_slots",
 ]
 
 
@@ -97,6 +100,37 @@ def test_progress_tree_too_large_error_carries_its_bound() -> None:
 
 
 # -- Structural verification --
+
+
+def test_verify_reservation_slots_is_one_public_surface() -> None:
+    """``verify_reservation_slots`` and its error resolve to the same objects
+    from every documented import path, and the error is a ``TaskQError``.
+
+    A supervisor catching ``taskq.ReservationSlotShapeError`` must catch what
+    ``taskq.ratelimit`` raises; a re-exported copy of the class instead of the
+    class itself would let the refusal escape the handler silently.
+    """
+    import taskq.exceptions as exc_mod
+    import taskq.ratelimit as ratelimit_mod
+
+    assert taskq.verify_reservation_slots is ratelimit_mod.verify_reservation_slots
+    assert "verify_reservation_slots" in ratelimit_mod.__all__
+    assert "verify_reservation_slots" in taskq.__all__
+
+    assert taskq.ReservationSlotShapeError is ratelimit_mod.ReservationSlotShapeError
+    assert taskq.ReservationSlotShapeError is exc_mod.ReservationSlotShapeError
+    assert taskq.ReservationSlotShapeViolation is ratelimit_mod.ReservationSlotShapeViolation
+    assert taskq.ReservationSlotShapeViolation is exc_mod.ReservationSlotShapeViolation
+    assert issubclass(taskq.ReservationSlotShapeError, taskq.TaskQError)
+    assert "ReservationSlotShapeError" in exc_mod.__all__
+    assert "ReservationSlotShapeError" in ratelimit_mod.__all__
+
+    violation = taskq.ReservationSlotShapeViolation(
+        bucket_name="gpu", desired_slots=4, usable_slots=3, conflicting_slots=0
+    )
+    error = taskq.ReservationSlotShapeError([violation])
+    assert error.violations == (violation,)
+    assert "gpu: desired=4 usable=3 conflicting=0" in str(error)
 
 
 def test_clock_is_runtime_checkable_protocol() -> None:

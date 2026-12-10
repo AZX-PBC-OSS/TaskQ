@@ -153,6 +153,8 @@ from taskq.exceptions import (
     ProgressTreeTooLargeError,
     RateLimitCostError,
     RateLimitCostExceededError,
+    ReservationSlotShapeError,
+    ReservationSlotShapeViolation,
     ReservationUnavailable,
     ResultTooLarge,
     ResultUnavailable,
@@ -174,6 +176,7 @@ from taskq.exceptions import (
 )
 from taskq.obs import ErrorReporter, NullErrorReporter
 from taskq.progress import ProgressEvent
+from taskq.ratelimit import verify_reservation_slots
 from taskq.retry import (
     Fail,
     JobRetryState,
@@ -306,6 +309,8 @@ __all__ = [
     "RedriveBatchResult",
     "RedriveOutcome",
     "RedriveStatus",
+    "ReservationSlotShapeError",
+    "ReservationSlotShapeViolation",
     "ReservationUnavailable",
     "ResultTooLarge",
     "ResultUnavailable",
@@ -364,6 +369,7 @@ __all__ = [
     "register_cron",
     "retention_policy_floor",
     "validate_actor_payload",
+    "verify_reservation_slots",
     "wait_for_batch",
 ]
 
