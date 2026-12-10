@@ -469,17 +469,18 @@ fully passed its retention. Two consequences to know:
   — and the sweep does not pay the chunk-fan-out tax to re-delete them.
   With the floor active, the bound sits on the candidate window AND on the
   DELETE itself, and each floored batch pins `SET LOCAL plan_cache_mode =
-  'force_custom_plan'` so PostgreSQL keeps planning against the `$2` floor
-  value past the fifth prepared execution instead of falling back to a generic
-  plan that re-expands across every chunk. That write therefore does not lock
-  or decompress a policy-owned chunk while the retention worker is dropping
-  it, regardless of connection pooling or ambient session `plan_cache_mode`.
+  'force_custom_plan'` so PostgreSQL keeps planning against the floor
+  parameter past the fifth prepared execution instead of falling back to a
+  generic plan that re-expands across every chunk. That write therefore
+  does not lock or decompress a policy-owned chunk while the retention
+  worker is dropping it, regardless of connection pooling or ambient
+  session `plan_cache_mode`.
   The ownership claim requires the policy to actually RUN: a PAUSED job
   (`alter_job(job_id, scheduled => FALSE)`) is registered but never
   executes, so it reads as "no floor" — the sweep resumes full-range on
   the aged end rather than deferring to a policy that will never take it
   (pinned by the interplay module's paused-policy test).
-  Below the floor the sweep owns deletion row-exactly: the event TTL sweep
+  Newer than the floor the sweep owns deletion row-exactly: the event TTL sweep
   honors the reclaim-outbox carve-out there, and the archive expiry sweep
   honors `expire_at` exactly inside chunk lifetime (the policy's clock is
   `finished_at` — the chunk alignment column — so the floor bounds

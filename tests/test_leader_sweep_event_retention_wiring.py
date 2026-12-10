@@ -6,7 +6,8 @@ pinned against real Postgres by ``tests/test_job_retention_sweep.py``
 and ``tests/test_denial_and_retention_bounds.py``. What those files
 cannot see is the LEADER LOOP's driving of the seam: the block inside
 ``_sweep_loop`` must run one batch per tick with the operator's
-configured window and batch size, and the settings-level disable
+configured window and batch size under the prune family's per-batch
+server-side bound, and the settings-level disable
 sentinel (``timedelta(0)``) must keep the tick from invoking the sweep
 at all - the wiring contract, the same tier as
 ``tests/test_leader_sweep_reclaim_drain_wiring.py`` pins for the
@@ -23,6 +24,7 @@ from taskq.backend.clock import Clock
 from taskq.settings import WorkerSettings
 from taskq.testing.clock import FakeClock
 from taskq.worker._leader_shared import SweepContext
+from taskq.worker._leader_sweeps import _prune_statement_timeout_ms
 from taskq.worker.deps import WorkerDeps
 
 
@@ -73,6 +75,14 @@ class _RetentionBackend:
     runs; the PG-only sweeps (``sweep_leaked_reservation_slots`` /
     ``sweep_expired_results``) exist so the ``hasattr`` gate around the
     retention block is entered, and return 0 for the same reason.
+
+    ``statement_timeout_ms`` is required, not defaulted: the real
+    ``PostgresBackend`` signature has a default, so a double that mirrors it
+    would let a loop that stopped passing the bound keep passing this file
+    with the very value the default happens to equal (80% of the default
+    ``dispatcher_command_timeout`` is 4000 ms, the prune family's constant).
+    The wiring test also uses a non-default dispatcher timeout, so hardcoding
+    the prune constant cannot stand in for deriving the configured bound.
     """
 
     def __init__(self) -> None:
@@ -103,9 +113,15 @@ class _RetentionBackend:
         schema: str,
         retention: timedelta,
         batch_size: int,
+        statement_timeout_ms: int,
     ) -> int:
         self.retention_calls.append(
-            {"schema": schema, "retention": retention, "batch_size": batch_size}
+            {
+                "schema": schema,
+                "retention": retention,
+                "batch_size": batch_size,
+                "statement_timeout_ms": statement_timeout_ms,
+            }
         )
         return 0
 
@@ -115,6 +131,7 @@ def _deps(event_retention_period: str) -> WorkerDeps:
         {
             "TASKQ_PG_DSN": "postgresql://x:x@localhost/x",
             "TASKQ_SWEEP_INTERVAL": "0.05",
+            "TASKQ_DISPATCHER_COMMAND_TIMEOUT": "6",
             "TASKQ_EVENT_RETENTION_PERIOD": event_retention_period,
         },
         validate=False,
@@ -156,10 +173,10 @@ async def _run_loop_until(ctx: SweepContext, done: Callable[[], bool]) -> None:
 
 async def test_sweep_loop_drives_event_retention_with_configured_window() -> None:
     """One leader tick invokes the retention sweep once, on the dispatcher
-    pool, with the operator's configured window and batch size - the
-    wiring that turns ``sweep_expired_events`` into the retention
-    drain (one committed batch per tick, deliberately not a
-    ``_drain_bounded`` drain)."""
+    pool, with the operator's configured window, batch size and the prune
+    family's per-batch server-side bound - the wiring that turns
+    ``sweep_expired_events`` into the retention drain (one committed batch
+    per tick, deliberately not a ``_drain_bounded`` drain)."""
     deps = _deps(event_retention_period="3d")
     backend = _RetentionBackend()
     ctx = _ctx(deps, backend)
@@ -182,6 +199,19 @@ async def test_sweep_loop_drives_event_retention_with_configured_window() -> Non
         "constant-size against any backlog"
     )
     assert call["schema"] == deps.settings.schema_name
+    forwarded_timeout_ms = call["statement_timeout_ms"]
+    assert isinstance(forwarded_timeout_ms, int), "the batch bound must ride as an int"
+    assert forwarded_timeout_ms == _prune_statement_timeout_ms(
+        deps.settings.dispatcher_command_timeout
+    ), (
+        "the tick must forward the prune family's per-batch server-side bound - "
+        "without it the sweep runs unbounded, and a DELETE that merely runs slow "
+        "holds its transaction open past the pool's client-side deadline"
+    )
+    assert forwarded_timeout_ms < deps.settings.dispatcher_command_timeout * 1000, (
+        "the server-side abort must land strictly inside the pool's client-side "
+        "command timeout, which otherwise fires first as an opaque TimeoutError"
+    )
 
 
 async def test_disabled_event_retention_never_invokes_the_sweep() -> None:

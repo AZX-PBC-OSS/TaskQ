@@ -16,7 +16,8 @@ the optional hypertable mode and the flag boundary:
 * Expiry sweep vs drop_chunks on the same rows: no double-delete, no
   resurrection, and the final state is the union of the two mechanisms'
   legitimate targets — while the sweep holds no lock on the chunk the
-  policy owns (an old chunk held ACCESS EXCLUSIVE for the whole sweep).
+  policy owns (an old chunk held ACCESS EXCLUSIVE for the whole sweep),
+  for both the archive expiry sweep and the event-TTL sweep.
 * The two directions of the chunk-granularity vs expire_at gap: rows
   outliving expire_at inside a young chunk are bounded by one chunk
   interval (verified against the live catalogs), and a chunk holding
@@ -55,6 +56,9 @@ import pytest
 
 from taskq._ids import new_uuid
 from taskq.backend._sql_templates import render
+from taskq.backend._sweeps import (  # pyright: ignore[reportPrivateUsage]  # Why: this integration test runs the real event-TTL sweep statement, the same tier as the archive expiry sweep it sits beside.
+    sweep_expired_events,
+)
 from taskq.migrate import apply_pending
 from taskq.settings import TaskQSettings, WorkerSettings
 from taskq.testing._shared_containers import (
@@ -76,7 +80,11 @@ from taskq.worker.leader import archive_expiry_sweep, prune_terminal_jobs
 
 from .test_attack_prune_ghost import assert_master_invariant
 from .test_leader_prune import _apply, _seed_terminal_job, _seed_terminal_jobs_bulk
-from .test_timescale_retention_interplay import _seed_archive_row
+from .test_timescale_retention_interplay import (
+    _seed_archive_row,
+    _seed_event,
+    _widen_event_retention_policy,
+)
 from .test_timescaledb_hypertables import _chunk_names, _RefusingConn, _schedule_policies
 
 pytestmark = [pytest.mark.integration, pytest.mark.timescale]
@@ -196,16 +204,17 @@ async def _retention_job_id(conn: asyncpg.Connection, schema: str, table: str) -
     return int(job_id)
 
 
-async def _chunk_holding(conn: asyncpg.Connection, schema: str, *, finished_at: datetime) -> str:
-    """The schema-qualified ``jobs_archive`` chunk that owns *finished_at*."""
+async def _chunk_holding(conn: asyncpg.Connection, schema: str, table: str, *, at: datetime) -> str:
+    """The schema-qualified hypertable chunk that owns the instant *at*."""
     row = await conn.fetchrow(
         "SELECT chunk_schema, chunk_name FROM timescaledb_information.chunks "
-        "WHERE hypertable_schema = $1 AND hypertable_name = 'jobs_archive' "
-        "AND range_start <= $2 AND range_end > $2",
+        "WHERE hypertable_schema = $1 AND hypertable_name = $2 "
+        "AND range_start <= $3 AND range_end > $3",
         schema,
-        finished_at,
+        table,
+        at,
     )
-    assert row is not None, f"no jobs_archive chunk covers {finished_at}"
+    assert row is not None, f"no {table} chunk covers {at}"
     return f"{row['chunk_schema']}.{row['chunk_name']}"
 
 
@@ -714,8 +723,8 @@ async def test_expiry_sweep_vs_chunk_drop_no_double_delete_no_resurrection(
                 await _seed_archive_row(
                     sweep_conn, ts_schema, finished_at=fin, expire_at=now + expire_offset
                 )
-        old_chunk = await _chunk_holding(sweep_conn, ts_schema, finished_at=old_fin)
-        young_chunk = await _chunk_holding(sweep_conn, ts_schema, finished_at=young_fin)
+        old_chunk = await _chunk_holding(sweep_conn, ts_schema, "jobs_archive", at=old_fin)
+        young_chunk = await _chunk_holding(sweep_conn, ts_schema, "jobs_archive", at=young_fin)
         assert old_chunk != young_chunk, "the seed must span two chunks"
         retention_job = await _retention_job_id(sweep_conn, ts_schema, "jobs_archive")
 
@@ -786,7 +795,7 @@ async def test_expiry_sweep_never_locks_the_policy_owned_chunk(
             )
             for _ in range(2)
         }
-        old_chunk = await _chunk_holding(sweep_conn, ts_schema, finished_at=old_fin)
+        old_chunk = await _chunk_holding(sweep_conn, ts_schema, "jobs_archive", at=old_fin)
         chunk_schema, chunk_name = old_chunk.split(".", 1)
 
         # Warm the connection past PostgreSQL's 5-execution custom-plan window
@@ -824,6 +833,95 @@ async def test_expiry_sweep_never_locks_the_policy_owned_chunk(
             "the old chunk's rows are the policy's to drop; the young chunk's expired rows are gone"
         )
         assert not (young_ids & surviving)
+    finally:
+        await sweep_conn.close()
+        await holder_conn.close()
+
+
+async def test_event_ttl_sweep_never_locks_the_policy_owned_chunk(
+    timescale_dsn: str, ts_schema: str
+) -> None:
+    """An exclusively locked policy-owned chunk must not block event retention.
+
+    Warms the sweep connection with six prepared executions under the default
+    ``plan_cache_mode = auto`` (past PostgreSQL's five-custom-plan threshold)
+    before seeding rows, then holds the below-floor chunk ACCESS EXCLUSIVE and
+    runs the event-TTL sweep. The write arm carries the same policy floor as
+    the two read arms, so TimescaleDB prunes — and therefore locks — only the
+    chunks the ``occurred_at >= $floor`` bound admits: the sweep deletes the
+    above-floor expired rows while the below-floor rows are left to the policy
+    and the ``force_custom_plan`` pin keeps the prepared statement from flipping
+    to a generic plan that would re-expand the DELETE across every chunk. A
+    two-second statement timeout turns a missing write-arm floor or plan pin
+    into a focused cancellation instead of blocking until the lane timeout.
+    """
+    sweep_conn = await asyncpg.connect(timescale_dsn)
+    holder_conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _migrate_ts(sweep_conn, ts_schema, timescale_dsn, flag=True)
+        widened = timedelta(days=3)
+        await _widen_event_retention_policy(sweep_conn, ts_schema, widened)
+        # Re-registering the policy re-armed its job at ~now: wait out any run
+        # the launcher already claimed before the seeds land, or the policy's
+        # own drop_chunks races this test's below-floor chunk.
+        await _drain_claimed_policy_runs(sweep_conn, ts_schema)
+        assert await sweep_conn.fetchval("SHOW plan_cache_mode") == "auto"
+
+        # Warm the connection past PostgreSQL's 5-execution custom-plan window
+        # so a missing SET LOCAL plan_cache_mode = 'force_custom_plan' flips
+        # the prepared floor-composed DELETE onto a generic plan.
+        for _ in range(6):
+            warm = await sweep_expired_events(
+                sweep_conn,
+                schema=ts_schema,
+                retention=timedelta(days=1),
+                statement_timeout_ms=60_000,
+            )
+            assert warm == 0
+
+        now = datetime.now(UTC)
+        below_floor_age = timedelta(days=10)  # policy-owned: older than 3 days
+        inside_window_age = timedelta(days=2)  # expired under 1 day, above the floor
+        below_ids = {
+            await _seed_event(sweep_conn, ts_schema, occurred_at=now - below_floor_age, detail={})
+            for _ in range(2)
+        }
+        expired_ids = {
+            await _seed_event(sweep_conn, ts_schema, occurred_at=now - inside_window_age, detail={})
+            for _ in range(2)
+        }
+        old_chunk = await _chunk_holding(
+            sweep_conn, ts_schema, "job_events", at=now - below_floor_age
+        )
+        young_chunk = await _chunk_holding(
+            sweep_conn, ts_schema, "job_events", at=now - inside_window_age
+        )
+        assert old_chunk != young_chunk, "the seed must span two chunks"
+        chunk_schema, chunk_name = old_chunk.split(".", 1)
+
+        async with holder_conn.transaction():
+            await holder_conn.execute(
+                f'LOCK TABLE "{chunk_schema}"."{chunk_name}" IN ACCESS EXCLUSIVE MODE'
+            )
+            deleted = await sweep_expired_events(
+                sweep_conn,
+                schema=ts_schema,
+                retention=timedelta(days=1),
+                statement_timeout_ms=2000,
+            )
+
+        assert await sweep_conn.fetchval("SHOW plan_cache_mode") == "auto"
+        assert deleted == 2, (
+            "the sweep deletes the young chunk's expired rows and none of the policy-owned chunk's"
+        )
+        surviving = {
+            int(r["id"]) for r in await sweep_conn.fetch(f"SELECT id FROM {ts_schema}.job_events")
+        }
+        assert surviving == below_ids, (
+            "rows below the policy floor are the policy's to drop; the young "
+            "chunk's expired rows are gone"
+        )
+        assert not (expired_ids & surviving)
     finally:
         await sweep_conn.close()
         await holder_conn.close()

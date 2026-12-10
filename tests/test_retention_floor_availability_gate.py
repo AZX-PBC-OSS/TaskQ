@@ -43,11 +43,37 @@ from taskq.backend._sweeps import sweep_expired_events
 _TEST_EVENT_RETENTION = timedelta(seconds=3600)  # the event sweep's retention bound
 
 
+def _guc_capture_row() -> dict[str, Any]:
+    """One valid answer to the batch GUC capture statement."""
+    return {
+        "prev_statement_timeout": "0",
+        "prev_transaction_timeout": "0",
+        "prev_transaction_timeout_ms": 0,
+        "applied_statement_timeout_ms": 5_000,
+        "prev_plan_cache_mode": "auto",
+    }
+
+
+class _Txn:
+    async def start(self) -> None:
+        pass
+
+    async def commit(self) -> None:
+        pass
+
+    async def rollback(self) -> None:
+        pass
+
+
 class _RecordingConn:
     """A stub conn that records every statement and routes the two
     probes: the ``pg_extension`` availability check and the
     ``timescaledb_information`` floor probe — each with a configured
-    answer (rows, an exception, or an unhandled fallthrough)."""
+    answer (rows, an exception, or an unhandled fallthrough).
+
+    The batch GUC capture a sweep runs under is answered too, so driving the
+    real sweep body stays possible; it is not a catalog probe, so the
+    availability/floor statement filters never count it."""
 
     def __init__(
         self,
@@ -62,8 +88,19 @@ class _RecordingConn:
         self._availability_error = availability_error
         self._probe_rows = probe_rows if probe_rows is not None else []
 
+    def transaction(self) -> _Txn:
+        return _Txn()
+
+    def is_in_transaction(self) -> bool:
+        return False
+
+    def is_closed(self) -> bool:
+        return False
+
     async def fetch(self, sql: str, *args: object) -> list[dict[str, Any]]:
         self.statements.append(sql)
+        if "current_setting" in sql:
+            return [_guc_capture_row()]
         if "pg_extension" in sql:
             if self._availability_error is not None:
                 raise self._availability_error

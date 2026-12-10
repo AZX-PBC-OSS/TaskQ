@@ -107,6 +107,7 @@ class _KeyedReclaimBackend:
         schema: str,
         retention: timedelta,
         batch_size: int,
+        statement_timeout_ms: int,
     ) -> int:
         self.retention_calls += 1
         return 0

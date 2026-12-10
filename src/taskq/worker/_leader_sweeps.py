@@ -638,6 +638,9 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     schema=ctx.deps.settings.schema_name,
                     retention=ctx.deps.settings.event_retention_period,
                     batch_size=ctx.deps.settings.event_retention_batch_size,
+                    statement_timeout_ms=_prune_statement_timeout_ms(
+                        ctx.deps.settings.dispatcher_command_timeout
+                    ),
                 ),
             )
 

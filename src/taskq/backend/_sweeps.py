@@ -134,6 +134,7 @@ from taskq.constants import (
     DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
     DEFAULT_KEYED_ROW_RECLAIM_BATCH_SIZE,
     DEFAULT_MAX_RETRY_BACKOFF,
+    DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
     ERROR_CLASS_DEADLINE_EXCEEDED,
     ERROR_CLASS_WORKER_CRASHED,
     MIN_DEFERRAL_INTERVAL,
@@ -1369,6 +1370,10 @@ RETURNING e.id"""
 _EVENT_TTL_FLOOR_PRED = " AND occurred_at >= $3::timestamptz"
 _EVENT_TTL_MAIN_ARM_ANCHOR = "WHERE occurred_at < statement_timestamp() - $1::interval"
 _EVENT_TTL_OUTBOX_ARM_ANCHOR = "AND occurred_at < statement_timestamp() - $1::interval * "
+_EVENT_TTL_DELETE_ANCHOR = "WHERE e.id = to_delete.id"
+# The write arm's own spelling of the floor conjunct: its DELETE names the
+# hypertable "e", so the same bound rides as ``e.occurred_at``.
+_EVENT_TTL_DELETE_FLOOR_PRED = " AND e.occurred_at >= $3::timestamptz"
 
 
 def _render_event_ttl_sql(schema: str, floor: datetime | None) -> str:
@@ -1376,30 +1381,42 @@ def _render_event_ttl_sql(schema: str, floor: datetime | None) -> str:
 
     *floor* is None on vanilla Postgres / policy-less hypertables: the
     rendered statement is byte-identical to the pre-floor constant.  With
-    a floor, both arms gain the ``occurred_at >= $3`` conjunct — the
-    outbox arm included, because the floor's ownership claim is the
-    policy's, and the policy's chunk drops defeat the carve-out below the
-    floor regardless (pinned by
-    ``tests/test_timescale_retention_interplay.py``).  The anchors are
-    exact substrings of the rendered statement, so a future edit to the
-    template that silently invalidates this composition fails here
-    instead of mis-conjuncting the executed SQL.
+    a floor, both read arms and the outer ``DELETE`` gain the
+    ``occurred_at >= $3`` conjunct — the outbox arm included, because the
+    floor's ownership claim is the policy's, and the policy's chunk drops
+    defeat the carve-out below the floor regardless (pinned by
+    ``tests/test_timescale_retention_interplay.py``).  The write arm
+    repeats the same bound on the same ``$3``: TimescaleDB locks (and
+    decompresses) only the chunks a statement's partition-column
+    constraints admit, and the ``to_delete`` join constrains nothing, so a
+    bare write arm takes ``RowExclusiveLock`` on every policy-owned chunk
+    still on disk and collides with the retention worker's chunk drops
+    even when no row there is eligible.
+
+    Every anchor is an exact substring of the rendered statement and must
+    appear exactly once, so a future edit to the template that silently
+    invalidates this composition fails here instead of mis-conjuncting the
+    executed SQL.
+
+    Chunk exclusion for the parameterized ``$3`` floor holds only under a
+    custom plan: past PostgreSQL's five prepared executions under
+    ``plan_cache_mode = auto`` a generic plan can re-expand the DELETE
+    across all chunks, so a caller running the floor-composed statement
+    pins ``force_custom_plan`` for the batch (see
+    :func:`sweep_expired_events`).
     """
     sql = _render_event_ttl_base_sql(schema)
     if floor is None:
         return sql
     outbox_anchor = _EVENT_TTL_OUTBOX_ARM_ANCHOR + str(RECLAIM_OUTBOX_RETENTION_MULTIPLIER)
-    for anchor in (_EVENT_TTL_MAIN_ARM_ANCHOR, outbox_anchor):
-        assert anchor in sql, f"event-TTL floor anchor drifted: {anchor!r}"
-    return sql.replace(
-        _EVENT_TTL_MAIN_ARM_ANCHOR,
-        _EVENT_TTL_MAIN_ARM_ANCHOR + _EVENT_TTL_FLOOR_PRED,
-        1,
-    ).replace(
-        outbox_anchor,
-        outbox_anchor + _EVENT_TTL_FLOOR_PRED,
-        1,
-    )
+    for anchor, pred in (
+        (_EVENT_TTL_MAIN_ARM_ANCHOR, _EVENT_TTL_FLOOR_PRED),
+        (outbox_anchor, _EVENT_TTL_FLOOR_PRED),
+        (_EVENT_TTL_DELETE_ANCHOR, _EVENT_TTL_DELETE_FLOOR_PRED),
+    ):
+        assert sql.count(anchor) == 1, f"event-TTL floor anchor drifted: {anchor!r}"
+        sql = sql.replace(anchor, anchor + pred, 1)
+    return sql
 
 
 # Per-sweep batched attempt INSERT templates (schema baked in via .format
@@ -2488,6 +2505,7 @@ async def sweep_expired_events(
     schema: str,
     retention: timedelta,
     batch_size: int = DEFAULT_EVENT_RETENTION_BATCH_SIZE,
+    statement_timeout_ms: int = DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
 ) -> int:
     """Delete ``job_events`` rows older than *retention*, one bounded batch
     per call, regardless of parent-job status.
@@ -2554,6 +2572,18 @@ async def sweep_expired_events(
     every event older than now", the dangerous misreading, so it is
     rejected here as a caller wiring bug.
 
+    The DELETE runs as one bounded batch transaction
+    (:func:`taskq.backend._txn_gucs.bounded_batch_gucs`): a server-side
+    ``statement_timeout`` of *statement_timeout_ms* — the prune family's
+    bound, since this sweep deletes up to ``batch_size`` rows on a
+    dispatcher-pool connection and writes no ``job_events`` rows, so the
+    event writer's 2 s visibility margin does not bind it — the derived
+    cumulative ``transaction_timeout``, and, when a floor is present,
+    ``plan_cache_mode = 'force_custom_plan'`` so the ``$3`` chunk-exclusion
+    bound cannot degrade to a generic plan. The floor probe stays OUTSIDE
+    that transaction: it fails open, and a probe error must never abort
+    the delete.
+
     PG uses server-side ``statement_timestamp()`` for the age bound
     (STABLE, so the retention partial index serves it as an Index Cond ,
     see the module docstring); this function takes no ``now`` argument.
@@ -2562,6 +2592,7 @@ async def sweep_expired_events(
     """
     require_schema(schema)
     validate_positive("batch_size", batch_size)
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
     if retention <= timedelta(0):
         raise ValueError(
             f"retention must be positive, got {retention!r}; timedelta(0) is the "
@@ -2573,7 +2604,13 @@ async def sweep_expired_events(
     args: tuple[object, ...] = (retention, batch_size)
     if floor is not None:
         args = (retention, batch_size, floor)
-    tag = await conn.execute(sql, *args)
+    async with bounded_batch_gucs(
+        conn,
+        statement_timeout_ms=statement_timeout_ms,
+        statement_count=1,
+        force_custom_plan=floor is not None,
+    ):
+        tag = await conn.execute(sql, *args)
     count = parse_rowcount(tag)
     if count > 0:
         logger.debug(
