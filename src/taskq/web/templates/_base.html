@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" class="{{ 'dark' if dark else '' }}">
+<html lang="en">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -99,7 +99,7 @@
                 {# The two icons are plain CSS visibility, not an Alpine
                    binding: the sun/moon pair is correct on frame 0 without
                    waiting for a script to run. #}
-                <button type="button" data-theme-toggle class="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-700 transition-colors" aria-label="Toggle dark mode">
+                <button type="button" data-theme-toggle class="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-700 transition-colors" aria-label="Toggle dark mode" aria-pressed="false">
                     <span class="theme-toggle-sun">☀</span>
                     <span class="theme-toggle-moon">☾</span>
                 </button>

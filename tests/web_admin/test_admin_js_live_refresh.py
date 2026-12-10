@@ -105,12 +105,11 @@ const filterForm = {
 const statusIsland = { textContent: JSON.stringify({ chip: {}, text: {}, badgeBase: "" }) };
 
 global.window = { htmx: {} };
-// The page's config island, seeded from the same 22 fields jobs.html
+// The page's config island, seeded from the same 13 fields jobs.html
 // renders - the components' only configuration source.
 const jobConfig = {
-    tab: "live", basePath: "/admin", realtimeMode: "polling", pollIntervalMs: 1000,
-    actor: "", queue: "", timeRange: "", timeFrom: "", timeTo: "",
-    identityKey: "", fairnessKey: "", search: "", sort: "", order: "desc",
+    tab: "live", basePath: "/admin", pollIntervalMs: 1000,
+    sort: "", order: "desc",
     cursorAt: null, cursorId: null, cursorDir: null, liveOn: true,
     selectedStatuses: [], allStatuses: [], totalRows: 0, totalCount: 0,
 };

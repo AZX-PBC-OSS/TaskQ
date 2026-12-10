@@ -30,8 +30,7 @@ requires_node = pytest.mark.skipif(
 
 
 _HARNESS = r"""
-const fs = require("fs");
-const src = fs.readFileSync(process.argv[process.argv.length - 2], "utf8");
+const scriptPath = process.argv[process.argv.length - 2];
 const scenario = process.argv[process.argv.length - 1];
 
 const log = [];
@@ -63,6 +62,13 @@ if (scenario.includes("storage-blocked")) {
     global.localStorage = storage;
 }
 const documentElement = { classList: makeClassList() };
+const toggleAttributes = { "aria-pressed": "false" };
+const toggleButton = {
+    attributes: toggleAttributes,
+    closest(selector) { return selector === "[data-theme-toggle]" ? toggleButton : null; },
+    setAttribute(name, value) { toggleAttributes[name] = String(value); },
+    getAttribute(name) { return Object.prototype.hasOwnProperty.call(toggleAttributes, name) ? toggleAttributes[name] : null; },
+};
 
 function makeForm({ formClasses, dataset = {}, confirmLabel = null }) {
     return {
@@ -100,23 +106,29 @@ global.document = {
     readyState: scenario.includes("already-parsed") ? "complete" : "loading",
     documentElement,
     addEventListener(name, fn) { (listeners[name] = listeners[name] || []).push(fn); },
+    querySelectorAll(selector) { return selector === "[data-theme-toggle]" ? [toggleButton] : []; },
 };
 
 function fire(name, evt) {
     (listeners[name] || []).forEach((fn) => fn(evt));
 }
 
-new Function(src)();
+require(scriptPath);
 
 const out = {
     darkAtLoad: documentElement.classList.contains("dark"),
+    ariaPressedAtLoad: toggleButton.getAttribute("aria-pressed"),
     events: null,
     theme: null,
 };
 
+if (!scenario.startsWith("icons") && !scenario.startsWith("submit-")) {
+    fire("DOMContentLoaded", {});
+    out.ariaPressedAtReady = toggleButton.getAttribute("aria-pressed");
+}
+
 if (scenario.includes("toggle")) {
-    const button = { closest(selector) { return selector === "[data-theme-toggle]" ? button : null; } };
-    fire("click", event(button));
+    fire("click", event(toggleButton));
 }
 
 if (scenario === "click-elsewhere") {
@@ -132,6 +144,7 @@ if (scenario.startsWith("icons")) {
     }
     fire("DOMContentLoaded", {});
     fire("htmx:afterSwap", {});
+    out.ariaPressedAtReady = toggleButton.getAttribute("aria-pressed");
 }
 
 if (scenario.startsWith("submit-")) {
@@ -156,6 +169,7 @@ if (scenario.startsWith("submit-")) {
 }
 
 out.darkAfter = documentElement.classList.contains("dark");
+out.ariaPressedAfter = toggleButton.getAttribute("aria-pressed");
 out.theme = storage.theme === undefined ? null : storage.theme;
 out.events = log.slice();
 process.stdout.write(JSON.stringify(out));
@@ -167,7 +181,15 @@ def _run_chrome(scenario: str, *, theme: str | None = None) -> dict[str, object]
     assert node is not None, "node is not on PATH: chrome.js behaviour is driven under Node"
     prefix = f"global.__storedTheme = {json.dumps(theme)};\n" if theme is not None else ""
     result = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell; the script and scenario are this module's own constants.
-        [node, "-e", prefix + _HARNESS, "--", str(CHROME_JS), scenario],
+        [
+            node,
+            "--disallow-code-generation-from-strings",
+            "-e",
+            prefix + _HARNESS,
+            "--",
+            str(CHROME_JS),
+            scenario,
+        ],
         capture_output=True,
         text=True,
     )
@@ -194,18 +216,22 @@ def test_dark_mode_is_applied_before_first_paint(
     scenario: str, theme: str | None, expected_dark: bool
 ) -> None:
     """The chrome adds `.dark` on documentElement during the <head> load: a
-    stored choice wins, otherwise the system preference decides."""
+    stored choice wins, otherwise the system preference decides, and the toggle
+    button's aria-pressed syncs on DOM ready."""
     out = _run_chrome(scenario, theme=theme)
     assert out["darkAtLoad"] is expected_dark, out
+    assert out["ariaPressedAtReady"] == ("true" if expected_dark else "false"), out
 
 
 @requires_node
 def test_theme_toggle_persists_light_when_dark_is_switched_off() -> None:
-    """Switching dark off persists "light", so the next navigation paints
-    light without waiting for the system preference."""
+    """Switching dark off persists "light" and updates aria-pressed so the next
+    navigation paints light without waiting for the system preference."""
     out = _run_chrome("toggle-from-dark", theme="dark")
     assert out["darkAtLoad"] is True, out
+    assert out["ariaPressedAtReady"] == "true", out
     assert out["darkAfter"] is False, out
+    assert out["ariaPressedAfter"] == "false", out
     assert out["theme"] == "light", out
 
 
@@ -213,7 +239,9 @@ def test_theme_toggle_persists_light_when_dark_is_switched_off() -> None:
 def test_theme_toggle_persists_dark_when_light_is_switched_on() -> None:
     out = _run_chrome("toggle-from-light", theme="light")
     assert out["darkAtLoad"] is False, out
+    assert out["ariaPressedAtReady"] == "false", out
     assert out["darkAfter"] is True, out
+    assert out["ariaPressedAfter"] == "true", out
     assert out["theme"] == "dark", out
 
 

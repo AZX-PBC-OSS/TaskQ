@@ -779,10 +779,9 @@ async function main() {
     dom.push(`cfg:${JSON.stringify({
         tab: comp.tab,
         basePath: comp.basePath,
-        realtimeMode: comp.realtimeMode,
         pollIntervalMs: comp.pollIntervalMs,
         liveOn: comp.liveOn,
-        totalRows: comp.totalRows,
+        pageRows: comp.pageRows,
     })}`);
 
     if (scenario === "stalled-broker-calm") global.lastEventSource.emitError();
@@ -1118,7 +1117,7 @@ async def test_served_jobs_page_configures_the_component_identically(lab: _Lab) 
     assert state["basePath"] == "/admin"
     # The config's own census agrees with the served fragment's rows (the
     # row count moves when other tests enqueue; the agreement is the pin).
-    assert state["totalRows"] == len(ht["rows"])
+    assert state["pageRows"] == len(ht["rows"])
     assert state["pollIntervalMs"] > 0
     assert _verdict(log) == {"polling": True, "sse": True}
 

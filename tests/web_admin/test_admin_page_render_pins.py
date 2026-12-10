@@ -476,21 +476,28 @@ async def test_every_page_loads_the_external_chrome_script_that_boots_icons(
     assert chrome.status_code == 200, "the chrome script must be served from /static"
 
 
-async def test_jobs_page_js_config_carries_raw_filter_values(
+async def test_jobs_page_js_config_carries_raw_cursor_values(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """The jobs page's config ride an inert JSON island, never an inline
+    """The jobs page's config rides an inert JSON island, never an inline
     script interpolated through HTML escaping: inside a <script> block
-    entities are never decoded, so a search for O'Brien used to reach the JS
-    as O&#39;Brien - the config the live machinery reads carried corrupted
-    data. | tojson is both the JSON document and the script-safe encoding;
-    the pinned value is what the browser's own JSON.parse sees."""
+    entities are never decoded, so a cursor value carrying an apostrophe
+    used to reach the JS as ``O&#39;Brien`` - corrupting deep-linked polling.
+    ``| tojson`` is both the JSON document and the script-safe encoding;
+    the pinned value is what the browser's own ``JSON.parse`` sees."""
     import json
 
     html = (
         await _get(
-            module_pg_pool, module_pg_schema.schema_name, "/jobs", params={"search": "O'Brien"}
+            module_pg_pool,
+            module_pg_schema.schema_name,
+            "/jobs",
+            params={
+                "sort": "actor",
+                "cursor_at": "O'Brien",
+                "cursor_id": "0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e",
+            },
         )
     ).text
     match = re.search(
@@ -501,9 +508,9 @@ async def test_jobs_page_js_config_carries_raw_filter_values(
         "no HTML entity may survive inside the island: the browser decodes none of them there"
     )
     config = json.loads(match.group(1))
-    assert config["search"] == "O'Brien", (
-        f"the config the live machinery reads must carry the raw submitted "
-        f"value: {config['search']!r}"
+    assert config["cursorAt"] == "O'Brien", (
+        f"the config the live machinery reads must carry the raw cursor "
+        f"value: {config['cursorAt']!r}"
     )
 
 

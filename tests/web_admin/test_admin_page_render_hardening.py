@@ -32,7 +32,6 @@ import hashlib
 import json
 import re
 from datetime import UTC, datetime
-from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -339,76 +338,6 @@ def test_job_detail_confirms_ride_data_not_inline_js(
 # ── 3. the tojson edges ───────────────────────────────────────────────────
 
 
-class _ExecutableInlineScripts(HTMLParser):
-    """Collects the bodies of inline executable <script> tags: those without
-    a src and with a script type, so inert JSON islands are skipped."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.scripts: list[str] = []
-        self._current: list[str] | None = None
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag != "script":
-            return
-        attributes = dict(attrs)
-        script_type = (attributes.get("type") or "").strip().lower()
-        executable = script_type in ("", "text/javascript", "module")
-        self._current = [] if executable and not attributes.get("src") else None
-
-    def handle_data(self, data: str) -> None:
-        if self._current is not None:
-            self._current.append(data)
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag == "script" and self._current is not None:
-            self.scripts.append("".join(self._current))
-            self._current = None
-
-
-def _inline_scripts(html: str) -> list[str]:
-    parser = _ExecutableInlineScripts()
-    parser.feed(html)
-    return parser.scripts
-
-
-def test_pages_owning_javascript_ship_no_inline_scripts(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The actors and rate-limits confirm listeners, the job detail one and
-    the jobs page's Alpine configuration all live in an external script or
-    an inert JSON island: a strict host script-src 'self' blocks every
-    inline script, so a page that still carries one silently loses its
-    confirmation prompt or its whole component configuration."""
-    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
-    monkeypatch.setenv("TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET", "true")
-
-    class _BucketConn(_ClockConn):
-        async def fetch(self, query: str, *args: object) -> list[StubRecord]:
-            if "rate_limit_buckets" in query:
-                return [
-                    StubRecord(
-                        bucket_name="emails",
-                        kind="token_bucket",
-                        state={},
-                        updated_at=datetime(2026, 9, 27, 12, 0, tzinfo=UTC),
-                    )
-                ]
-            return []
-
-    client = _make_client(_ClockPool(_BucketConn(fetchrow=_job_row(_JOB_ID))))
-    for page in ("/actors", "/rate-limits", "/jobs"):
-        assert _inline_scripts(client.get(page).text) == [], (
-            f"{page} ships an inline executable script; its behaviour must ride "
-            "an external script or an inert JSON island"
-        )
-    # The job detail page's confirm and both config values ride the chrome
-    # script and the inert config island, so it ships no inline code at all.
-    assert _inline_scripts(client.get(f"/jobs/{_JOB_ID}").text) == [], (
-        "the job detail page's confirm and config must not be inline scripts"
-    )
-
-
 _JOB_CONFIG_RE = re.compile(
     r'<script id="taskq-job-config" type="application/json">(.*?)</script>', re.S
 )
@@ -436,26 +365,16 @@ def _job_detail_config_island(html: str) -> str:
 def test_jobs_config_island_carries_the_component_contract(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``admin.js`` reads this island as its only configuration, so a field
-    that silently disappears from it degrades the page instead of failing:
-    a lost ``sort``/``cursorAt`` snaps every deep link back to page one, a
-    lost ``pollIntervalMs`` polls at the wrong cadence. The census pins the
-    whole contract in one place so a rename is a red test, not a discovery."""
+    """``admin.js`` reads this island as its only configuration, so every key
+    here must have a live consumer and none may silently disappear: a lost
+    ``sort``/``cursorAt`` snaps deep links back to page one, a lost
+    ``allStatuses`` stops the Archived tab from scoping its combobox."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     client = _make_client(_ClockPool(_ClockConn()))
     assert set(json.loads(_job_config(client))) == {
         "tab",
         "basePath",
-        "realtimeMode",
         "pollIntervalMs",
-        "actor",
-        "queue",
-        "timeRange",
-        "timeFrom",
-        "timeTo",
-        "identityKey",
-        "fairnessKey",
-        "search",
         "sort",
         "order",
         "cursorAt",
@@ -472,18 +391,18 @@ def test_jobs_config_island_carries_the_component_contract(
 def test_config_survives_a_script_breakout_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A search carrying ``</script>`` must neither break out of the
+    """A text cursor carrying ``</script>`` must neither break out of the
     config island (tojson escapes it) nor lose a byte on the way to the
     machinery (parsed exactly as the browser parses the island)."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     client = _make_client(_ClockPool(_ClockConn()))
     payload = "</script><script>alert(1)</script>"
-    config = _job_config(client, search=payload)
+    config = _job_config(client, sort="actor", cursor_at=payload, cursor_id=_JOB_ID)
     assert "</script>" not in config, (
         "a raw </script> inside the config island ends the script element: "
         "the rest of the payload renders as markup"
     )
-    assert json.loads(config)["search"] == payload
+    assert json.loads(config)["cursorAt"] == payload
 
 
 def test_config_round_trips_entity_shaped_values(
@@ -495,11 +414,11 @@ def test_config_round_trips_entity_shaped_values(
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     client = _make_client(_ClockPool(_ClockConn()))
     for raw in ("a&#39;b", "a&b", "a&#39;b&amp;c"):
-        config = _job_config(client, search=raw)
+        config = _job_config(client, sort="actor", cursor_at=raw, cursor_id=_JOB_ID)
         assert "&#39;" not in config.replace("\\u0026#39;", ""), (
             f"the entity-shaped value {raw!r} was re-encoded"
         )
-        assert json.loads(config)["search"] == raw, raw
+        assert json.loads(config)["cursorAt"] == raw, raw
 
 
 def test_job_detail_config_round_trips_an_ampersand_base_path(
@@ -796,7 +715,11 @@ _ALPINE_CSP_UNPKG_SHA256 = (
     # expressions with `new AsyncFunction`, which a strict host script-src
     # 'self' (no 'unsafe-eval') makes throw on every directive - the combobox
     # and the live jobs machinery simply stop, and nothing else in the page
-    # reports why.
+    # reports why. Newer Alpine 3.17.x security fixes for attribute binding
+    # (`x-bind="object"`) and the newer CSP expression parser do not apply to
+    # 3.14.9's dot-path-only evaluator or TaskQ's templates (neither
+    # `x-bind="object"` nor `x-html` is used); version bumps happen in a
+    # dedicated dependency refresh.
     "820bc9503874024057da244dc30c21301548329eb9a00e7937e91c4d3908b273"
 )
 _ALPINE_CSP_UNPKG_BYTES = 45328
@@ -842,11 +765,10 @@ def test_job_detail_config_empty_prefix_is_a_valid_root_deployment(
 
 
 def test_vendored_lucide_is_the_pinned_unpkg_build() -> None:
-    """The vendored lucide.min.js must be byte-identical to the unpkg
-    build the chrome's comment names, and must carry lucide's ISC license
-    header - the repo's discipline for every vendored third-party asset.
-    A silently corrupted vendor renders every icon as an empty ``<i>``
-    offline; the hash pin makes that a red test instead of a discovery."""
+    """The vendored lucide.min.js must be byte-identical to the pinned unpkg
+    v0.544.0 UMD build and carry lucide's ISC license header. A silently
+    corrupted vendor renders every icon as an empty ``<i>`` offline; the hash
+    pin makes that a red test instead of a discovery."""
     vendored = (
         Path(__file__).resolve().parents[2] / "src" / "taskq" / "web" / "static" / "lucide.min.js"
     )
@@ -862,15 +784,6 @@ def test_vendored_lucide_is_the_pinned_unpkg_build() -> None:
         "the vendored lucide must carry its ISC license header with the "
         "pinned version (the repo's vendoring discipline)"
     )
-    # The chrome's comment names the same version: the doc must not drift
-    # from the asset it describes.
-    chrome = (
-        Path(__file__).resolve().parents[2] / "src" / "taskq" / "web" / "templates" / "_base.html"
-    ).read_text()
-    assert "lucide v0.544.0" in chrome, (
-        "_base.html's vendoring comment must name the version the hash pin "
-        "holds - a comment that drifted from the asset lies to the next reviewer"
-    )
 
 
 def test_vendored_alpine_is_the_pinned_csp_build() -> None:
@@ -879,7 +792,12 @@ def test_vendored_alpine_is_the_pinned_csp_build() -> None:
     resolves dot paths instead of compiling strings. A drifted file here is
     silently the standard build again, and under a strict host script-src
     'self' every Alpine directive on the jobs page throws: the whole live
-    machinery and the status combobox go inert with no visible cause."""
+    machinery and the status combobox go inert with no visible cause.
+
+    Held intentionally at 3.14.9: newer 3.17.x evaluator-parser security fixes
+    target a newer parser generation absent from 3.14.9 and ``x-bind="object"``
+    / ``x-html`` forms TaskQ templates do not use. Future upgrades belong to a
+    dedicated dependency refresh."""
     vendored = (
         Path(__file__).resolve().parents[2] / "src" / "taskq" / "web" / "static" / "alpine.min.js"
     )

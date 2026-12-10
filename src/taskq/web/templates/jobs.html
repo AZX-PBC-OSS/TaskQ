@@ -15,16 +15,7 @@
 {% set job_config = {
     "tab": tab,
     "basePath": base_path,
-    "realtimeMode": realtime_mode,
     "pollIntervalMs": poll_interval_ms,
-    "actor": actor_filter,
-    "queue": queue_filter,
-    "timeRange": time_range,
-    "timeFrom": time_from,
-    "timeTo": time_to,
-    "identityKey": identity_key,
-    "fairnessKey": fairness_key,
-    "search": search,
     "sort": sort,
     "order": order,
     "cursorAt": current_cursor_at,
@@ -117,7 +108,7 @@
                        aria-label - an orphaned <label> here would announce
                        itself as a form control name nothing owns. #}
                     <span class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Status</span>
-                    <button type="button" @click="toggleOpen"
+                    <button type="button" x-ref="trigger" @click="toggleOpen"
                             :aria-expanded="open" aria-haspopup="listbox" aria-label="Filter by status"
                             class="flex items-center gap-1.5 min-w-[140px] px-2.5 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 hover:border-slate-400 focus:ring-2 focus:ring-blue-500 outline-none">
                         <span class="flex-1 text-left truncate" x-text="displayText"></span>
@@ -141,17 +132,17 @@
                             <button type="button" @click="selectNone" class="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600">Clear</button>
                         </div>
                     </div>
-                    <div class="flex flex-wrap gap-1 mt-1" x-show="showSelectedChips">
-                        <template x-for="option in selectedOptions" :key="option.name">
+                    <div x-ref="chips" class="flex flex-wrap items-center gap-1 mt-1" x-show="showSelectedChips">
+                        <template x-for="option in visibleSelectedOptions" :key="option.name">
                             <span class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-xs font-medium"
                                   :class="option.chipClass">
                                 <span x-text="option.name"></span>
-                                <button type="button" @click="removeFromEvent" :data-status="option.name"
+                                <button type="button" data-status-chip-remove @click="removeFromEvent" :data-status="option.name"
                                         class="hover:opacity-70"><span class="sr-only" x-text="option.removeLabel"></span><span aria-hidden="true">&times;</span></button>
                             </span>
                         </template>
+                        <span x-show="showOverflowBadge" class="text-xs text-slate-500 dark:text-slate-400" x-text="overflowBadgeText"></span>
                     </div>
-                    <span x-show="showOverflowBadge" class="mt-1 text-xs text-slate-500 dark:text-slate-400" x-text="overflowBadgeText"></span>
                 </div>
 
                 <div class="min-w-[100px]">

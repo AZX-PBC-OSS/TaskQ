@@ -313,130 +313,55 @@ function makeForm(classes, dataset, confirmLabel) {
 }
 
 function chromeScenario() {
-    function boot(options) {
-        // chrome.js loads from <head> while the document is still parsing,
-        // so its icon boot waits for DOMContentLoaded - the path a page takes.
-        const dom = makeDom({ readyState: "loading" });
-        const store = { theme: options.theme };
-        const icons = [];
-        const confirms = [];
-        const answers = { accept: false };
-        if (options.blocked) {
-            global.localStorage = {
-                get theme() {
-                    throw new Error("storage disabled");
-                },
-                set theme(_value) {
-                    throw new Error("storage disabled");
-                },
-            };
-        } else {
-            global.localStorage = store;
-        }
-        const windowStub = makeWindow(dom.document, {
-            matchMedia: (query) => ({
-                matches: Boolean(options.systemDark) && query === "(prefers-color-scheme: dark)",
-                addEventListener() {},
-                addListener() {},
-            }),
-            confirm(message) {
-                confirms.push(message);
-                return answers.accept;
-            },
-        });
-        installGlobals(dom, windowStub);
-        loadFresh("chrome.js");
-        return { dom, store, icons, confirms, answers, window: windowStub };
-    }
-
-    const report = {};
-    const prePaint = {
-        systemDarkNoPreference: { systemDark: true },
-        systemLightNoPreference: { systemDark: false },
-        storedDarkSystemLight: { theme: "dark", systemDark: false },
-        storedLightSystemDark: { theme: "light", systemDark: true },
-    };
-    report.prePaint = {};
-    Object.keys(prePaint).forEach((name) => {
-        const env = boot(prePaint[name]);
-        report.prePaint[name] = env.dom.documentElement.classList.contains("dark");
+    // Lean no-codegen smoke check: the full chrome.js behavioral matrix lives
+    // in test_chrome_js.py (also executed under --disallow-code-generation-from-strings).
+    const toggle = makeElement("button");
+    toggle.closest = (selector) => (selector === "[data-theme-toggle]" ? toggle : null);
+    const dom = makeDom({
+        readyState: "loading",
+        querySelectorAll: (selector) => (selector === "[data-theme-toggle]" ? [toggle] : []),
     });
-
-    const toggleEnv = boot({ theme: "dark", systemDark: false });
-    report.toggle = { darkBefore: toggleEnv.dom.documentElement.classList.contains("dark") };
-    const toggle = {
-        closest: (selector) => (selector === "[data-theme-toggle]" ? toggle : null),
-    };
-    toggleEnv.dom.document.dispatchEvent({ type: "click", target: toggle });
-    report.toggle.darkAfter = toggleEnv.dom.documentElement.classList.contains("dark");
-    report.toggle.stored = toggleEnv.store.theme;
-
-    const blockedEnv = boot({ theme: "light", systemDark: false, blocked: true });
-    blockedEnv.dom.document.dispatchEvent({ type: "click", target: toggle });
-    report.blockedStorage = {
-        darkAfter: blockedEnv.dom.documentElement.classList.contains("dark"),
-    };
-
-    const iconsEnv = boot({ theme: "light", systemDark: false });
-    iconsEnv.window.lucide = {
-        createIcons() {
-            iconsEnv.icons.push("icons");
+    const store = { theme: "dark" };
+    const icons = [];
+    const confirms = [];
+    global.localStorage = store;
+    const windowStub = makeWindow(dom.document, {
+        confirm(message) {
+            confirms.push(message);
+            return false;
         },
-    };
-    iconsEnv.dom.fire("DOMContentLoaded");
-    iconsEnv.dom.fire("htmx:afterSwap");
-    report.icons = iconsEnv.icons.length;
-
-    const confirmCases = [
-        {
-            name: "deregister",
-            form: makeForm(["deregister-form"], { actor: "billing" }),
-            prompt: "Deregister billing?",
-        },
-        {
-            name: "rate-limit-reset",
-            form: makeForm(["reset-form"], { bucketName: "emails" }),
-            prompt: "Reset rate limit bucket 'emails' to full capacity?",
-        },
-        {
-            name: "job-cancel",
-            form: makeForm(["inline"], {}, "Cancel job 123?"),
-            prompt: "Cancel job 123?",
-        },
-    ];
-    report.confirms = [];
-    confirmCases.forEach((testCase) => {
-        const env = boot({ theme: "light", systemDark: false });
-        const event = {
-            type: "submit",
-            target: testCase.form,
-            defaultPrevented: false,
-            preventDefault() {
-                this.defaultPrevented = true;
+        lucide: {
+            createIcons() {
+                icons.push("icons");
             },
-        };
-        env.dom.document.dispatchEvent(event);
-        report.confirms.push({
-            name: testCase.name,
-            prompt: env.confirms.length ? env.confirms[0] : null,
-            prevented: event.defaultPrevented,
-        });
+        },
     });
-    const untouchedEnv = boot({ theme: "light", systemDark: false });
-    const untouchedEvent = {
+    installGlobals(dom, windowStub);
+    loadFresh("chrome.js");
+    dom.fire("DOMContentLoaded");
+    const darkBefore = dom.documentElement.classList.contains("dark");
+    const pressedBefore = toggle.getAttribute("aria-pressed");
+    dom.document.dispatchEvent({ type: "click", target: toggle });
+    dom.fire("htmx:afterSwap");
+    const submitEvent = {
         type: "submit",
-        target: makeForm(["m-0"], {}),
+        target: makeForm(["deregister-form"], { actor: "billing" }),
         defaultPrevented: false,
         preventDefault() {
             this.defaultPrevented = true;
         },
     };
-    untouchedEnv.dom.document.dispatchEvent(untouchedEvent);
-    report.unrelatedForm = {
-        prompts: untouchedEnv.confirms.length,
-        prevented: untouchedEvent.defaultPrevented,
+    dom.document.dispatchEvent(submitEvent);
+    return {
+        darkBefore,
+        pressedBefore,
+        darkAfter: dom.documentElement.classList.contains("dark"),
+        pressedAfter: toggle.getAttribute("aria-pressed"),
+        stored: store.theme,
+        icons: icons.length,
+        confirmPrompt: confirms[0] || null,
+        confirmPrevented: submitEvent.defaultPrevented,
     };
-    return report;
 }
 
 // ── alpine.min.js + admin.js: the jobs page's components ────────────────
@@ -492,7 +417,7 @@ function alpineScenario() {
     // x-data's value resolves against the registered components (Alpine's own
     // x-data directive evaluates with exactly this kind of scope).
     const dataScope = Object.assign({}, registrations);
-    const evaluationNode = { nodeType: 1, _x_dataStack: dataStack };
+    const evaluationNode = Object.assign(makeElement("div"), { _x_dataStack: dataStack });
     // The CSP evaluator walks a dot path segment by segment; a path whose head
     // is not in scope throws rather than answering undefined. Either shape
     // means "this directive does not resolve", which is the finding.
@@ -523,7 +448,7 @@ function alpineScenario() {
     }
     const optionSamples = [
         ...instances.statusCombobox.statusOptions,
-        ...instances.statusCombobox.selectedOptions,
+        ...instances.statusCombobox.visibleSelectedOptions,
     ];
     const unresolved = [];
     const handlersNotFunctions = [];
@@ -532,6 +457,14 @@ function alpineScenario() {
         const name = directive.name;
         const value = directive.value;
         if (!value) return; // a presence-only directive (x-cloak)
+        if (name === "x-ref") {
+            if (!/^[A-Za-z_$][\w$]*$/.test(value)) {
+                unresolved.push({ name, value, reason: "x-ref is not a plain identifier" });
+                return;
+            }
+            evaluated += 1;
+            return;
+        }
         if (name === "x-data") {
             const component = evaluate(value, { scope: dataScope });
             if (!component.ok || typeof component.value !== "function") {
@@ -604,30 +537,37 @@ function alpineScenario() {
     pageReport.liveInputWhilePaused = page.liveInputValue;
 
     const selection = {
+        allStatuses: combobox.allStatuses.slice(),
         displayBefore: combobox.displayText,
         showSelectedChipsBefore: combobox.showSelectedChips,
+        visibleChipCountBefore: combobox.visibleSelectedOptions.length,
         showOverflowBadgeBefore: combobox.showOverflowBadge,
+        overflowBadgeTextBefore: combobox.overflowBadgeText,
     };
-    // The served /jobs page seeds the filter with every status, so start the
-    // selection from a known empty state before toggling.
+    // The served /jobs page seeds the filter with the tab's statuses, so start
+    // the selection from a known empty state before toggling. Pick "succeeded"
+    // before "failed" so operator pick order differs from server order.
     combobox.selectNone();
-    fire("toggleFromEvent", { currentTarget: { value: "failed" } });
     fire("toggleFromEvent", { currentTarget: { value: "succeeded" } });
+    fire("toggleFromEvent", { currentTarget: { value: "failed" } });
     selection.selectedAfterAdd = combobox.selected.slice();
     selection.displayAfterAdd = combobox.displayText;
     selection.optionsSelected = combobox.statusOptions
         .filter((option) => option.selected)
         .map((option) => option.name);
-    selection.chipLabels = combobox.selectedOptions.map((option) => option.removeLabel);
+    selection.chipLabels = combobox.visibleSelectedOptions.map((option) => option.removeLabel);
     fire("removeFromEvent", { currentTarget: { dataset: { status: "failed" } } });
     selection.selectedAfterRemove = combobox.selected.slice();
     selection.displayAfterRemove = combobox.displayText;
     combobox.selectAll();
     selection.allText = combobox.displayText;
     selection.allCount = combobox.selected.length;
+    selection.allSelected = combobox.selected.slice();
     combobox.selectActive();
+    selection.activeCount = combobox.selected.length;
     selection.activeText = combobox.displayText;
     combobox.selectTerminal();
+    selection.terminalCount = combobox.selected.length;
     selection.terminalText = combobox.displayText;
     combobox.selectNone();
     selection.noneText = combobox.displayText;

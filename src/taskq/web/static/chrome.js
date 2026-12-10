@@ -28,6 +28,16 @@
         return window.matchMedia("(prefers-color-scheme: dark)").matches;
     }
 
+    function syncThemeToggleState() {
+        if (typeof document.querySelectorAll !== "function") return;
+        var pressed = document.documentElement.classList.contains("dark") ? "true" : "false";
+        document.querySelectorAll("[data-theme-toggle]").forEach(function (button) {
+            if (typeof button.setAttribute === "function") {
+                button.setAttribute("aria-pressed", pressed);
+            }
+        });
+    }
+
     var theme = storedTheme();
     if (theme === "dark" || (!theme && systemPrefersDark())) {
         document.documentElement.classList.add("dark");
@@ -38,6 +48,7 @@
         if (!target || typeof target.closest !== "function") return;
         if (!target.closest("[data-theme-toggle]")) return;
         persistTheme(document.documentElement.classList.toggle("dark") ? "dark" : "light");
+        syncThemeToggleState();
     });
 
     // ── Lucide icons ────────────────────────────────────────────────────
@@ -49,11 +60,16 @@
         if (window.lucide) window.lucide.createIcons();
     }
 
-    document.addEventListener("htmx:afterSwap", createIcons);
-    if (document.readyState === "loading") {
-        document.addEventListener("DOMContentLoaded", createIcons);
-    } else {
+    function syncChrome() {
         createIcons();
+        syncThemeToggleState();
+    }
+
+    document.addEventListener("htmx:afterSwap", syncChrome);
+    if (document.readyState === "loading") {
+        document.addEventListener("DOMContentLoaded", syncChrome);
+    } else {
+        syncChrome();
     }
 
     // ── destructive-action confirms ─────────────────────────────────────

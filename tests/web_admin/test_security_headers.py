@@ -470,3 +470,35 @@ def test_the_contract_covers_every_admin_html_route(strict_csp_admin_bundle: Adm
         f"uncovered Admin HTML routes: {sorted(html_routes - set(STRICT_CSP_ROUTE_URLS))}; "
         f"stale entries: {sorted(set(STRICT_CSP_ROUTE_URLS) - html_routes)}"
     )
+
+
+@pytest.mark.parametrize(
+    "asset_path",
+    [
+        "/static/alpine.min.js",
+        "/static/admin.js",
+        "/static/chrome.js",
+        "/static/realtime.js",
+    ],
+)
+def test_static_assets_require_revalidation_and_answer_304_on_matching_etag(
+    strict_csp_admin_app: FastAPI,
+    asset_path: str,
+) -> None:
+    """Unversioned static scripts must not be cached blindly across upgrades:
+    ``public, no-cache`` forces revalidation so fresh HTML never runs with a
+    stale script, while ``FileResponse``'s ETag still answers ``304`` fast."""
+    client = TestClient(strict_csp_admin_app)
+    first = client.get(asset_path)
+    assert first.status_code == 200
+    assert first.headers["cache-control"] == "public, no-cache"
+    etag = first.headers.get("etag")
+    assert etag, f"{asset_path} must emit an ETag validator for conditional revalidation"
+    assert first.headers.get("last-modified"), (
+        f"{asset_path} must emit Last-Modified alongside ETag"
+    )
+
+    revalidated = client.get(asset_path, headers={"If-None-Match": etag})
+    assert revalidated.status_code == 304
+    assert revalidated.content == b""
+    assert revalidated.headers["cache-control"] == "public, no-cache"

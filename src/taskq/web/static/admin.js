@@ -15,8 +15,8 @@
     var TAB_ACTIVE_CLASS = "border-blue-500 text-blue-600 dark:text-blue-400";
     var TAB_IDLE_CLASS =
         "border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 hover:border-slate-300";
-    // Above this many selected statuses the chips row collapses into a
-    // "+N more" badge; the row and the badge share the one threshold.
+    // Up to this many selected statuses render as inline chips; any
+    // remainder is counted by the sibling "+N more" badge.
     var MAX_INLINE_CHIPS = 3;
 
     // ── The status colors' single client-side source ────────────────────
@@ -54,22 +54,10 @@
             return {
                 tab: cfg.tab || "live",
                 basePath: cfg.basePath || "",
-                realtimeMode: cfg.realtimeMode || "polling",
                 pollIntervalMs: cfg.pollIntervalMs || 5000,
-                actor: cfg.actor || "",
-                queue: cfg.queue || "",
-                timeRange: cfg.timeRange || "",
-                timeFrom: cfg.timeFrom || "",
-                timeTo: cfg.timeTo || "",
-                identityKey: cfg.identityKey || "",
-                fairnessKey: cfg.fairnessKey || "",
-                search: cfg.search || "",
                 sort: cfg.sort || "",
                 order: cfg.order || "desc",
                 liveOn: cfg.liveOn !== false,
-                selectedStatuses: cfg.selectedStatuses || [],
-                allStatuses: cfg.allStatuses || [],
-                totalRows: cfg.totalRows || 0,
                 // The filtered set's size (the header's "of N"). Seeded from
                 // the server render and re-read from every swapped table
                 // fragment's data-total - the total the server already
@@ -500,10 +488,24 @@
         // ── statusCombobox component ────────────────────────────────────
         Alpine.data("statusCombobox", function () {
             var cfg = JOB_CONFIG;
+            // Honor the server's per-tab status list (live offers all 8,
+            // archived offers only the 5 terminal statuses) while filtering
+            // to known status metadata and preserving server order.
+            var configuredStatuses = Array.isArray(cfg.allStatuses)
+                ? cfg.allStatuses.filter(function (name, idx, list) {
+                    return typeof name === "string"
+                        && list.indexOf(name) === idx
+                        && (Object.prototype.hasOwnProperty.call(CHIP_COLORS, name)
+                            || ALL_STATUSES.indexOf(name) >= 0);
+                })
+                : [];
+            var availableStatuses = configuredStatuses.length > 0
+                ? configuredStatuses
+                : ALL_STATUSES.slice();
             return {
                 open: false,
                 selected: (cfg.selectedStatuses || []).slice(),
-                allStatuses: ALL_STATUSES,
+                allStatuses: availableStatuses,
 
                 get displayText() {
                     if (this.selected.length === 0) return "All statuses";
@@ -540,8 +542,12 @@
                     });
                 },
 
+                get visibleSelectedOptions() {
+                    return this.selectedOptions.slice(0, MAX_INLINE_CHIPS);
+                },
+
                 get showSelectedChips() {
-                    return this.selected.length > 0 && this.selected.length <= MAX_INLINE_CHIPS;
+                    return this.selected.length > 0;
                 },
 
                 get showOverflowBadge() {
@@ -560,7 +566,33 @@
                 // the event. Both funnel into toggle(status), the selection's
                 // single mutation path.
                 toggleFromEvent: function (evt) { this.toggle(evt.currentTarget.value); },
-                removeFromEvent: function (evt) { this.toggle(evt.currentTarget.dataset.status); },
+                removeFromEvent: function (evt) {
+                    var status = evt.currentTarget.dataset.status;
+                    var idx = this.selected.indexOf(status);
+                    // Capture component refs/root before removal: inside a
+                    // chip's click handler, $el is the button Alpine is about
+                    // to detach from the DOM.
+                    var refs = this.$refs;
+                    var chipsRoot = (refs && refs.chips) || this.$root || this.$el;
+                    var trigger = refs && refs.trigger;
+                    this.toggle(status);
+                    var restoreFocus = function () {
+                        var buttons = chipsRoot && typeof chipsRoot.querySelectorAll === "function"
+                            ? chipsRoot.querySelectorAll("[data-status-chip-remove]")
+                            : [];
+                        var target = buttons.length > 0
+                            ? buttons[Math.min(Math.max(idx, 0), buttons.length - 1)]
+                            : trigger;
+                        if (target && typeof target.focus === "function") {
+                            target.focus();
+                        }
+                    };
+                    if (typeof this.$nextTick === "function") {
+                        this.$nextTick(restoreFocus);
+                    } else {
+                        restoreFocus();
+                    }
+                },
 
                 toggle: function (s) {
                     var idx = this.selected.indexOf(s);
@@ -568,9 +600,19 @@
                     else this.selected.push(s);
                 },
 
-                selectAll: function () { this.selected = ALL_STATUSES.slice(); },
-                selectActive: function () { this.selected = ACTIVE_STATUSES.slice(); },
-                selectTerminal: function () { this.selected = TERMINAL_STATUSES.slice(); },
+                selectAll: function () { this.selected = this.allStatuses.slice(); },
+                selectActive: function () {
+                    var available = this.allStatuses;
+                    this.selected = ACTIVE_STATUSES.filter(function (s) {
+                        return available.indexOf(s) >= 0;
+                    });
+                },
+                selectTerminal: function () {
+                    var available = this.allStatuses;
+                    this.selected = TERMINAL_STATUSES.filter(function (s) {
+                        return available.indexOf(s) >= 0;
+                    });
+                },
                 selectNone: function () { this.selected = []; },
 
                 statusColor: function (s) { return STATUS_COLORS[s] || ""; },

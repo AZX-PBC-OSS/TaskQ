@@ -43,7 +43,11 @@ __all__ = [
 ]
 
 
-_ALPINE_ATTRIBUTE = re.compile(r"^(?:x-[a-z:-]+|:[a-z-]+|@[a-z.-]+)$")
+_ALPINE_ATTRIBUTE = re.compile(
+    r"^(?:x-[a-z][a-z0-9-]*(?::[a-z0-9:_-]+)?(?:\.[a-z0-9_-]+)*"
+    r"|:[a-z][a-z0-9:_-]*(?:\.[a-z0-9_-]+)*"
+    r"|@[a-z][a-z0-9:_-]*(?:\.[a-z0-9_-]+)*)$"
+)
 
 
 class ServedPage(HTMLParser):

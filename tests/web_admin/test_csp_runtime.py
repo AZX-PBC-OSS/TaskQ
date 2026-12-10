@@ -51,14 +51,19 @@ _HARNESS = Path(__file__).with_name("strict_csp_runtime.js")
 _STATIC_DIR = Path(__file__).resolve().parents[2] / "src" / "taskq" / "web" / "static"
 
 
-def _served_page(strict_csp_admin_app: FastAPI, route: str) -> ServedPage:
-    """The rendered page for one audited route, parsed for its script inputs."""
-    url = STRICT_CSP_ROUTE_URLS[route]
+def _served_url(strict_csp_admin_app: FastAPI, url: str) -> ServedPage:
+    """Any rendered admin URL, parsed for its script inputs."""
     response = TestClient(strict_csp_admin_app).get(url)
     assert response.status_code == 200, f"{url} answered {response.status_code}"
     page = ServedPage()
     page.feed(response.text)
+    page.close()
     return page
+
+
+def _served_page(strict_csp_admin_app: FastAPI, route: str) -> ServedPage:
+    """The rendered page for one audited route, parsed for its script inputs."""
+    return _served_url(strict_csp_admin_app, STRICT_CSP_ROUTE_URLS[route])
 
 
 def _directive_payload(page: ServedPage) -> list[dict[str, str]]:
@@ -111,9 +116,11 @@ def _chrome() -> dict[str, Any]:
     return _report("chrome", "{}")["result"]
 
 
-def _jobs(strict_csp_admin_app: FastAPI) -> tuple[ServedPage, dict[str, Any]]:
+def _jobs(
+    strict_csp_admin_app: FastAPI, *, url: str = "/jobs"
+) -> tuple[ServedPage, dict[str, Any]]:
     """The served jobs page and its scenario report (one harness run shared)."""
-    page = _served_page(strict_csp_admin_app, "/jobs")
+    page = _served_url(strict_csp_admin_app, url)
     payload = {
         "statusClasses": page.island("taskq-status-classes"),
         "jobConfig": page.island("taskq-job-config"),
@@ -125,44 +132,20 @@ def _jobs(strict_csp_admin_app: FastAPI) -> tuple[ServedPage, dict[str, Any]]:
 # ── chrome.js ────────────────────────────────────────────────────────────
 
 
-def test_the_theme_is_decided_before_the_first_paint() -> None:
-    """Stored preference wins; otherwise the system preference decides, on the
-    document element itself, before any paint."""
-    assert _chrome()["prePaint"] == {
-        "systemDarkNoPreference": True,
-        "systemLightNoPreference": False,
-        "storedDarkSystemLight": True,
-        "storedLightSystemDark": False,
+def test_chrome_js_loads_and_runs_under_the_no_codegen_ban() -> None:
+    """Smoke proof that ``chrome.js`` runs theme toggle, icon boot, and confirm
+    delegation under V8's literal codegen ban (the full behavioural matrix lives
+    in ``test_chrome_js.py``, which runs under the same flag)."""
+    assert _chrome() == {
+        "darkBefore": True,
+        "pressedBefore": "true",
+        "darkAfter": False,
+        "pressedAfter": "false",
+        "stored": "light",
+        "icons": 2,
+        "confirmPrompt": "Deregister billing?",
+        "confirmPrevented": True,
     }
-
-
-def test_the_theme_toggle_switches_and_persists_the_operators_choice() -> None:
-    """Clicking the toggle flips the theme and writes the next visit's
-    preference; a browser with storage disabled still flips the page."""
-    chrome = _chrome()
-    assert chrome["toggle"] == {"darkBefore": True, "darkAfter": False, "stored": "light"}
-    assert chrome["blockedStorage"]["darkAfter"] is True
-
-
-def test_the_icon_boot_runs_at_dom_ready_and_after_every_htmx_swap() -> None:
-    assert _chrome()["icons"] == 2
-
-
-def test_the_destructive_actions_confirm_with_the_documented_prompts() -> None:
-    """All three confirm shapes - deregister, rate-limit reset, and the
-    data-confirm-label button - ask their exact question and cancel on
-    dismissal; a form with no confirm contract submits untouched."""
-    chrome = _chrome()
-    assert chrome["confirms"] == [
-        {"name": "deregister", "prompt": "Deregister billing?", "prevented": True},
-        {
-            "name": "rate-limit-reset",
-            "prompt": "Reset rate limit bucket 'emails' to full capacity?",
-            "prevented": True,
-        },
-        {"name": "job-cancel", "prompt": "Cancel job 123?", "prevented": True},
-    ]
-    assert chrome["unrelatedForm"] == {"prompts": 0, "prevented": False}
 
 
 # ── alpine.min.js + admin.js ─────────────────────────────────────────────
@@ -233,25 +216,54 @@ def test_the_status_combobox_selection_works_under_the_no_codegen_ban(
     config = json.loads(page.island("taskq-job-config"))
     selection = jobs["selection"]
 
+    assert selection["allStatuses"] == config["allStatuses"]
     assert selection["displayBefore"] == "All statuses"
-    # The served filter selects every status, so the chips row collapses into
-    # the overflow badge.
-    assert selection["showSelectedChipsBefore"] is False
+    # Default /jobs selects all 8 statuses: the first 3 render as removable
+    # chips and the sibling badge counts the remaining 5.
+    assert selection["showSelectedChipsBefore"] is True
+    assert selection["visibleChipCountBefore"] == 3
     assert selection["showOverflowBadgeBefore"] is True
-    assert selection["selectedAfterAdd"] == ["failed", "succeeded"]
-    assert selection["displayAfterAdd"] == "failed, succeeded"
-    # The checkbox list renders in the component's status order, not the
-    # order the operator picked.
-    assert selection["optionsSelected"] == ["succeeded", "failed"]
-    assert selection["chipLabels"] == ["Remove failed", "Remove succeeded"]
+    assert selection["overflowBadgeTextBefore"] == "+5 more"
+    assert selection["selectedAfterAdd"] == ["succeeded", "failed"]
+    assert selection["displayAfterAdd"] == "succeeded, failed"
+    # The checkbox list renders in server allStatuses order, not the order the
+    # operator clicked.
+    assert selection["optionsSelected"] == ["failed", "succeeded"]
+    assert selection["chipLabels"] == ["Remove succeeded", "Remove failed"]
     assert selection["selectedAfterRemove"] == ["succeeded"]
     assert selection["displayAfterRemove"] == "succeeded"
     assert selection["allCount"] == len(config["allStatuses"])
+    assert selection["allSelected"] == config["allStatuses"]
     assert selection["allText"] == "All statuses"
+    assert selection["activeCount"] == 3
     assert selection["activeText"] == "3 selected"
+    assert selection["terminalCount"] == 5
     assert selection["terminalText"] == "5 selected"
     assert selection["noneText"] == "All statuses"
     assert selection["showSelectedChipsAfterNone"] is False
+
+
+def test_archived_jobs_combobox_uses_only_the_servers_terminal_statuses(
+    strict_csp_admin_app: FastAPI,
+) -> None:
+    """The Archived tab's JSON island supplies only the 5 terminal statuses:
+    ``statusCombobox`` must render only those 5 options and scope its All and
+    Active presets to them rather than offering impossible live statuses."""
+    page, jobs = _jobs(strict_csp_admin_app, url="/jobs?tab=archived")
+    config = json.loads(page.island("taskq-job-config"))
+    selection = jobs["selection"]
+    terminal = ["abandoned", "cancelled", "crashed", "failed", "succeeded"]
+
+    assert jobs["directives"]["unresolved"] == []
+    assert jobs["directives"]["handlersNotFunctions"] == []
+    assert config["allStatuses"] == terminal
+    assert selection["allStatuses"] == terminal
+    assert selection["visibleChipCountBefore"] == 3
+    assert selection["showOverflowBadgeBefore"] is True
+    assert selection["overflowBadgeTextBefore"] == "+2 more"
+    assert selection["allSelected"] == terminal
+    assert selection["allCount"] == 5
+    assert selection["activeCount"] == 0
 
 
 # ── realtime.js ──────────────────────────────────────────────────────────

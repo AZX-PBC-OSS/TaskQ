@@ -48,7 +48,7 @@ from fastapi.testclient import TestClient
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin import create_router, setup_admin_state
 
-from . import StubPool
+from . import ServedPage, StubPool
 from ._fixtures import UnreachablePgPool
 
 pytestmark = [pytest.mark.fastapi]
@@ -610,18 +610,13 @@ def test_admin_js_has_no_hand_maintained_status_map_fallback() -> None:
 # ── the combobox's CSP-safe option views ───────────────────────────────────
 
 _COMBOBOX_HARNESS = r"""
-const fs = require("fs");
-const src = fs.readFileSync(process.argv[process.argv.length - 1], "utf8");
+const scriptPath = process.argv[process.argv.length - 2];
+const payload = JSON.parse(process.argv[process.argv.length - 1]);
 
 const components = {};
 const islands = {
-    "taskq-status-classes": { textContent: JSON.stringify({
-        chip: { failed: "bg-red-100", running: "bg-blue-100" },
-        text: { failed: "text-red-600", running: "text-blue-600" },
-        badgeBase: "badge-base ",
-    }) },
-    // Two statuses already selected, as a filtered deep link renders them.
-    "taskq-job-config": { textContent: JSON.stringify({ tab: "live", liveOn: true, selectedStatuses: ["failed", "running"] }) },
+    "taskq-status-classes": { textContent: payload.statusClasses },
+    "taskq-job-config": { textContent: payload.jobConfig },
 };
 global.window = { htmx: {} };
 global.document = {
@@ -638,11 +633,27 @@ global.setInterval = () => 1;
 global.clearInterval = () => {};
 global.fetch = () => ({ then() { return { then() { return { catch() {} }; } }; } });
 
-new Function(src)();
+require(scriptPath);
 const combo = components["statusCombobox"]();
 const page = components["jobsPage"]();
+
+const focused = [];
+const triggerEl = { focus() { focused.push("trigger"); } };
+const chipsEl = {
+    querySelectorAll(selector) {
+        if (selector !== "[data-status-chip-remove]") return [];
+        return combo.visibleSelectedOptions.map((opt) => ({
+            dataset: { status: opt.name },
+            focus() { focused.push(`chip:${opt.name}`); },
+        }));
+    },
+};
+combo.$refs = { trigger: triggerEl, chips: chipsEl };
+combo.$nextTick = (fn) => fn();
+
 const state = () => ({
     selected: combo.selected.slice(),
+    visibleChipNames: combo.visibleSelectedOptions.map((o) => o.name),
     displayText: combo.displayText,
     showSelectedChips: combo.showSelectedChips,
     showOverflowBadge: combo.showOverflowBadge,
@@ -654,7 +665,7 @@ const out = { initial: state() };
 // own checked state and text class so the template needs a dot path only.
 out.optionForFailed = combo.statusOptions.find((o) => o.name === "failed");
 out.optionNames = combo.statusOptions.map((o) => o.name);
-out.chipForFailed = combo.selectedOptions.find((o) => o.name === "failed");
+out.chipForFailed = combo.visibleSelectedOptions.find((o) => o.name === "failed");
 
 // Ticking an option's checkbox (the event carries the clicked control).
 combo.toggleFromEvent({ currentTarget: { value: "succeeded" } });
@@ -664,7 +675,7 @@ out.checkedAfterCheck = combo.statusOptions.find((o) => o.name === "succeeded").
 // Removing a chip reads the status off the clicked chip button.
 combo.removeFromEvent({ currentTarget: { dataset: { status: "failed" } } });
 out.afterChipRemove = state();
-out.chipNamesAfterRemove = combo.selectedOptions.map((o) => o.name);
+out.chipNamesAfterRemove = combo.visibleSelectedOptions.map((o) => o.name);
 
 combo.selectActive();
 out.active = state();
@@ -675,16 +686,23 @@ out.none = state();
 combo.selectAll();
 out.all = state();
 
-// The exact display boundary: three chips fit; the fourth collapses the
-// row into a badge that counts selections beyond the three-chip threshold.
+// The exact display boundary: up to 3 chips render inline; beyond 3 the
+// first 3 stay visible and the badge counts only the remaining overflow.
 combo.selected = ["pending", "scheduled", "running"];
 out.atChipLimit = state();
 combo.selected = ["pending", "scheduled", "running", "succeeded"];
 out.firstOverflow = state();
-
-// A larger selection keeps the badge count aligned with the hidden chips.
 combo.selected = ["pending", "scheduled", "running", "succeeded", "failed"];
 out.overflow = state();
+
+// Focus restoration on chip removal: surviving chip at same index, then new
+// last chip when removing the end, then trigger when the final chip goes.
+focused.length = 0;
+combo.selected = ["pending", "scheduled", "running"];
+combo.removeFromEvent({ currentTarget: { dataset: { status: "scheduled" } } });
+combo.removeFromEvent({ currentTarget: { dataset: { status: "running" } } });
+combo.removeFromEvent({ currentTarget: { dataset: { status: "pending" } } });
+out.focusTrail = focused.slice();
 
 combo.toggleOpen();
 out.openAfterToggle = combo.open;
@@ -720,11 +738,31 @@ process.stdout.write(JSON.stringify(out));
 """
 
 
-def _drive_combobox() -> dict[str, Any]:
+def _drive_combobox(make_app: Any, *, params: dict[str, Any] | None = None) -> dict[str, Any]:
     node = shutil.which("node")
     assert node is not None
+    response = make_app().get(
+        "/jobs",
+        params={"status": ["failed", "running"]} if params is None else params,
+    )
+    assert response.status_code == 200, response.text[:400]
+    page = ServedPage()
+    page.feed(response.text)
+    page.close()
+    payload = {
+        "statusClasses": page.island("taskq-status-classes"),
+        "jobConfig": page.island("taskq-job-config"),
+    }
     result = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell; the harness and path are this file's own constants.
-        [node, "-e", _COMBOBOX_HARNESS, "--", str(_ADMIN_JS)],
+        [
+            node,
+            "--disallow-code-generation-from-strings",
+            "-e",
+            _COMBOBOX_HARNESS,
+            "--",
+            str(_ADMIN_JS),
+            json.dumps(payload),
+        ],
         capture_output=True,
         text=True,
     )
@@ -733,24 +771,26 @@ def _drive_combobox() -> dict[str, Any]:
 
 
 @requires_node
-def test_status_combobox_options_carry_their_own_checked_state_and_classes() -> None:
+def test_status_combobox_options_carry_their_own_checked_state_and_classes(
+    make_app: Any,
+) -> None:
     """The CSP build cannot evaluate `statusColor(option.name)`: each x-for
     row renders a per-option object that carries its label, its checked state
     and its text class, and each chip carries its chip class. Ticking a
     checkbox and removing a chip both read the clicked control off the event,
     because a CSP expression passes no arguments."""
-    out = _drive_combobox()
+    out = _drive_combobox(make_app)
 
     assert out["initial"]["selected"] == ["failed", "running"]
     assert out["optionForFailed"] == {
         "name": "failed",
         "selected": True,
-        "textClass": "text-red-600",
+        "textClass": "text-red-600 dark:text-red-400",
     }, out["optionForFailed"]
     assert "succeeded" in out["optionNames"]
     assert out["chipForFailed"] == {
         "name": "failed",
-        "chipClass": "bg-red-100",
+        "chipClass": "bg-red-100 text-red-700 dark:bg-red-900 dark:text-red-300",
         "removeLabel": "Remove failed",
     }, out["chipForFailed"]
 
@@ -763,11 +803,11 @@ def test_status_combobox_options_carry_their_own_checked_state_and_classes() -> 
 
 
 @requires_node
-def test_status_combobox_presets_and_summary_follow_the_selection() -> None:
+def test_status_combobox_presets_and_summary_follow_the_selection(make_app: Any) -> None:
     """The preset buttons replace the selection wholesale (Active, Terminal,
     Clear, All) and the button's summary follows it: the page has no
     expression to compute either."""
-    out = _drive_combobox()
+    out = _drive_combobox(make_app)
 
     assert out["active"]["selected"] == ["pending", "scheduled", "running"]
     assert out["terminal"]["selected"] == [
@@ -785,32 +825,52 @@ def test_status_combobox_presets_and_summary_follow_the_selection() -> None:
 
 
 @requires_node
-def test_status_combobox_swaps_its_chips_row_for_an_overflow_badge() -> None:
-    """Above the chip threshold the row would overflow the filter bar, so it
-    collapses into a "+N more" badge - previously an unreachable branch
-    (the badge sat inside a row hidden at exactly that threshold)."""
-    out = _drive_combobox()
+def test_status_combobox_keeps_three_visible_chips_and_counts_only_the_overflow(
+    make_app: Any,
+) -> None:
+    """Up to 3 selected statuses render inline; beyond 3 the first 3 chips
+    remain visible and removable while the sibling badge counts only the
+    remainder (3 visible + "+N more" == total selected)."""
+    out = _drive_combobox(make_app)
 
     assert out["initial"]["showSelectedChips"] is True
+    assert out["initial"]["visibleChipNames"] == ["failed", "running"]
     assert out["initial"]["showOverflowBadge"] is False
     assert out["atChipLimit"]["showSelectedChips"] is True
+    assert out["atChipLimit"]["visibleChipNames"] == ["pending", "scheduled", "running"]
     assert out["atChipLimit"]["showOverflowBadge"] is False
-    assert out["firstOverflow"]["showSelectedChips"] is False
+    assert out["firstOverflow"]["showSelectedChips"] is True
+    assert out["firstOverflow"]["visibleChipNames"] == ["pending", "scheduled", "running"]
     assert out["firstOverflow"]["showOverflowBadge"] is True
     assert out["firstOverflow"]["overflowBadgeText"] == "+1 more"
-    assert out["overflow"]["showSelectedChips"] is False
+    assert out["overflow"]["showSelectedChips"] is True
+    assert out["overflow"]["visibleChipNames"] == ["pending", "scheduled", "running"]
     assert out["overflow"]["showOverflowBadge"] is True
     assert out["overflow"]["overflowBadgeText"] == "+2 more"
+    assert out["all"]["showSelectedChips"] is True
+    assert len(out["all"]["visibleChipNames"]) == 3
+    assert out["all"]["showOverflowBadge"] is True
+    assert out["all"]["overflowBadgeText"] == "+5 more"
     assert out["none"]["showSelectedChips"] is False
+    assert out["none"]["visibleChipNames"] == []
     assert out["none"]["showOverflowBadge"] is False
 
 
 @requires_node
-def test_jobs_page_live_controls_are_bound_to_derived_state() -> None:
+def test_status_combobox_restores_keyboard_focus_on_chip_removal(make_app: Any) -> None:
+    """Removing a status chip must not drop focus to document.body: focus moves
+    to the next surviving chip (or the new last chip), and returns to the
+    combobox trigger once the last chip is removed."""
+    out = _drive_combobox(make_app)
+    assert out["focusTrail"] == ["chip:running", "chip:pending", "trigger"], out["focusTrail"]
+
+
+@requires_node
+def test_jobs_page_live_controls_are_bound_to_derived_state(make_app: Any) -> None:
     """Every class and label the live controls render is a component
     property: the CSP build resolves `liveTabClass` but cannot evaluate the
     ternary it replaced."""
-    out = _drive_combobox()
+    out = _drive_combobox(make_app)
 
     live, paused = out["live"], out["archivedPaused"]
     assert "border-blue-500" in live["liveTabClass"]

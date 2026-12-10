@@ -15,7 +15,7 @@ from jinja2 import nodes as jinja2_nodes
 
 from taskq.web.admin import create_router
 
-from . import _StubPool
+from . import ServedPage, _StubPool
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -96,11 +96,54 @@ def test_base_template_chrome_carries_no_alpine_directives(
     monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
 ) -> None:
     """The chrome's own controls are plain HTML and the external script: an
-    Alpine expression here would be blocked by a strict host script-src
-    'self' (and by the CSP-safe Alpine build)."""
+    Alpine binding here has no x-data root on inherited pages and would render
+    inert."""
     html = _render_base(monkeypatch=monkeypatch, pool=stub_pool)
-    directives = re.findall(r"\s(?:x-[a-z-]+|@[a-z.]+)=", html)
-    assert directives == [], f"_base.html carries Alpine directives: {directives}"
+    page = ServedPage()
+    page.feed(html)
+    page.close()
+    assert page.directives == [], f"_base.html carries Alpine directives: {page.directives}"
+
+
+@pytest.mark.parametrize(
+    ("markup", "expected"),
+    [
+        ('<div :class="active"></div>', [(":class", "active")]),
+        ('<div :class.camel="active"></div>', [(":class.camel", "active")]),
+        ('<button :aria-expanded="open"></button>', [(":aria-expanded", "open")]),
+        ('<button x-on:click="toggle"></button>', [("x-on:click", "toggle")]),
+        ('<button x-on:click.prevent="toggle"></button>', [("x-on:click.prevent", "toggle")]),
+        ('<div x-bind:class="active"></div>', [("x-bind:class", "active")]),
+        ('<div x-show.important="open"></div>', [("x-show.important", "open")]),
+        ('<button @click.stop="toggle"></button>', [("@click.stop", "toggle")]),
+        ('<button x-ref="trigger"></button>', [("x-ref", "trigger")]),
+        (
+            '<button type="button" data-theme-toggle aria-label="Toggle" hx-get="/jobs"></button>',
+            [],
+        ),
+    ],
+    ids=[
+        "shorthand-bind",
+        "shorthand-bind-modifier",
+        "shorthand-aria-bind",
+        "x-on",
+        "x-on-modifier",
+        "x-bind",
+        "x-show-modifier",
+        "shorthand-on-modifier",
+        "x-ref",
+        "plain-html-and-htmx",
+    ],
+)
+def test_served_page_extracts_all_alpine_directive_forms(
+    markup: str, expected: list[tuple[str, str | None]]
+) -> None:
+    """The shared HTMLParser grammar detects shorthand, colon-targeted, and
+    modifier-bearing Alpine directives while ignoring ordinary HTML/HTMX."""
+    page = ServedPage()
+    page.feed(markup)
+    page.close()
+    assert page.directives == expected
 
 
 def test_base_template_theme_toggle_is_a_native_button_with_frame_zero_icons(
@@ -116,6 +159,9 @@ def test_base_template_theme_toggle_is_a_native_button_with_frame_zero_icons(
     assert 'type="button"' in start_tag, "the toggle must not submit a surrounding form"
     assert 'aria-label="Toggle dark mode"' in start_tag, (
         "the icon-only toggle needs an accessible name"
+    )
+    assert 'aria-pressed="false"' in start_tag, (
+        "the toggle exposes pressed state for assistive technology"
     )
     assert '<span class="theme-toggle-sun">☀</span>' in button.group(1)
     assert '<span class="theme-toggle-moon">☾</span>' in button.group(1)
