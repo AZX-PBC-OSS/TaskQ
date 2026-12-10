@@ -553,15 +553,17 @@ never asked for.
 
 DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE: Final[int] = 200
 """Default per-transaction row cap for bounded foreground schedule bulk drains
-(``disable_schedules_for_actors`` and ``recover_auto_disabled_schedules``)."""
+(``disable_schedules_for_actors``, ``recover_auto_disabled_schedules``, and
+``prune_orphan_schedules``)."""
 
 DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS: Final[int] = 4000
 """Server-side ``statement_timeout`` (ms) for one foreground schedule bulk-drain batch.
 
 Independent of :data:`DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS` (1750 ms):
-``disable_schedules_for_actors`` and ``recover_auto_disabled_schedules`` write
-only ``cron_schedules`` rows and never insert ``job_events``, so they are not
-constrained by the 2 s :data:`RECLAIM_EVENT_VISIBILITY_DELAY` watermark. Sized
+``disable_schedules_for_actors``, ``recover_auto_disabled_schedules``, and
+``prune_orphan_schedules`` write only ``cron_schedules`` rows and never insert
+``job_events``, so they are not constrained by the 2 s
+:data:`RECLAIM_EVENT_VISIBILITY_DELAY` watermark. Sized
 at 80% of :data:`DEFAULT_DISPATCHER_COMMAND_TIMEOUT` (5.0 s), matching
 :data:`DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS`, so an overloaded database or
 contended row lock aborts cleanly server-side (SQLSTATE 57014) before the

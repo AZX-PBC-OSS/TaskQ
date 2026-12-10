@@ -85,6 +85,7 @@ _SEMANTIC_SEAMS: dict[str, str] = {
     "converge_schedule": "tests/test_cron_convergence.py",
     "disable_schedules_for_actors": "tests/test_cron_bulk_drain.py",
     "recover_auto_disabled_schedules": "tests/test_cron_bulk_drain.py",
+    "prune_orphan_schedules": "tests/test_cron_orphan_prune.py",
     "queue_summary": "tests/test_queue_summary_pg.py",
     "dead_letter_summary": "tests/test_dead_letter_summary_pg.py",
 }

@@ -738,8 +738,8 @@ class TaskQSettings(DotEnvConfig):
         le=86_400_000.0,
         description="TASKQ_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS (milliseconds). "
         "Server-side statement_timeout applied via SET LOCAL to each batch of "
-        "foreground schedule bulk drains (disable_schedules_for_actors and "
-        "recover_auto_disabled_schedules). Decoupled from "
+        "foreground schedule bulk drains (disable_schedules_for_actors, "
+        "recover_auto_disabled_schedules, and prune_orphan_schedules). Decoupled from "
         "event_writer_statement_timeout_ms because schedule drains never write "
         "job_events and are not bounded by reclaim_event_visibility_delay.",
         validator=_finite_float,

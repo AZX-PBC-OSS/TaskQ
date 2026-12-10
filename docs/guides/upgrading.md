@@ -4403,7 +4403,7 @@ nothing was lost, the move is documented here).
 ### Cron, queries, and admin
 
 - **Code-owned cron definition convergence, atomic schedule timing updates, and
-  bounded bulk lane teardown/recovery**:
+  bounded bulk lane teardown/recovery/pruning**:
   - `definition_owner` (`CronDefinitionOwner = "operator" | "code"`, default
     `"operator"`) on `cron()` and `CronScheduleSpec`: orthogonal to lifecycle
     `owner`, opts into converging stored definition columns (`cron_expr`,
@@ -4450,6 +4450,19 @@ nothing was lost, the move is documented here).
     `BackendSettings` embedders constructing `PostgresBackend` directly must
     now provide `schedule_drain_statement_timeout_ms: float` (default `4000.0`). See
     [cron.md](cron.md#auto-discovery-at-startup-and-definition-convergence).
+  - `prune_orphan_schedules(specs, *, owned_actors=(), removed_actors=(),
+    batch_size=200)` on `TaskQ`, `JobsClient`, and `TaskQClient` (and
+    `declared`/`owned_actors`/`removed_actors` on every `Backend`): the explicit
+    post-rollout deletion of schedule rows your code no longer declares. It is
+    deliberately **not** a worker boot hook and has no ambient setting, because
+    deleting at boot would race a rolling deploy. Scope it by actor
+    (`owned_actors` keep their declared rows, `removed_actors` lose every row),
+    pass the complete current registry as `specs`, and expect `ValueError` for
+    any scope that could delete more than you declared (an owned actor with no
+    declared pair, a still-declared removed actor, overlapping scopes, an
+    operator-owned spec for an in-scope actor). Re-running converges
+    idempotently; see
+    [cron.md](cron.md#pruning-orphaned-schedules-after-a-rename-or-actor-retirement).
 - **Cron schedule ownership model (`disabled_by`, migration `01.00.19_02`)**:
   `cron_schedules` gains a nullable `disabled_by text` column recording WHO
   disabled a schedule: `'auto'` (the cron loop's failure-count auto-disable),

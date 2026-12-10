@@ -58,7 +58,7 @@ from taskq.constants import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
 )
-from taskq.cron import ScheduleHandle
+from taskq.cron import CronScheduleSpec, ScheduleHandle
 from taskq.dlq import (
     DeadLetterEntry,
     DeadLetterFilter,
@@ -281,6 +281,17 @@ class TaskQClient(Protocol):
         batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     ) -> int:
         """Re-enable auto-disabled schedules of *actors*, returning the count."""
+        ...
+
+    async def prune_orphan_schedules(
+        self,
+        specs: Collection[CronScheduleSpec | tuple[str, str]],
+        *,
+        owned_actors: Collection[str] = (),
+        removed_actors: Collection[str] = (),
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    ) -> int:
+        """Delete stored schedules outside the *specs* declarations, returning the count."""
         ...
 
     async def get_dead_letter(self, dead_letter_id: UUID) -> DeadLetterEntry | None:

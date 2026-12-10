@@ -111,6 +111,7 @@ from taskq.backend._protocol import (
     SnoozeOutcome,
     WorkerFleetSummary,
     initial_schedule_disabled_by,
+    normalize_orphan_schedule_prune_scope,
     normalize_schedule_text_collection,
     validate_list_workers_bounds,
 )
@@ -1758,6 +1759,41 @@ class InMemoryBackend:
                 )
                 recovered += 1
         return recovered
+
+    async def prune_orphan_schedules(
+        self,
+        declared: Collection[tuple[str, str]],
+        *,
+        owned_actors: Collection[str] = (),
+        removed_actors: Collection[str] = (),
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    ) -> int:
+        """Delete stored schedules outside the *declared* keep-set for scoped actors.
+
+        The mirror of :meth:`PostgresBackend.prune_orphan_schedules`: rows of
+        *owned_actors* outside *declared* and every row of *removed_actors*
+        are deleted, declared rows and rows of unscoped actors are kept, and
+        the exact deleted count is returned. ``batch_size`` is validated but
+        does not bound anything here: the whole store is one in-process dict.
+        """
+        scope = normalize_orphan_schedule_prune_scope(
+            declared,
+            owned_actors=owned_actors,
+            removed_actors=removed_actors,
+            batch_size=batch_size,
+        )
+        candidates = set(scope.candidate_actors)
+        if not candidates:
+            return 0
+        keep = set(scope.declared)
+        doomed = [
+            sid
+            for sid, rec in self._schedules.items()
+            if rec.actor in candidates and (rec.actor, rec.name) not in keep
+        ]
+        for sid in doomed:
+            del self._schedules[sid]
+        return len(doomed)
 
     # ── Batch operations ──────────────────────────────────────────────
 

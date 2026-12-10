@@ -3053,6 +3053,7 @@ def record_cron_fired_to_paused_queue(actor: str) -> None:
 
 type ScheduleBulkDrainOperation = Literal[
     "disable_schedules_for_actors",
+    "prune_orphan_schedules",
     "recover_auto_disabled_schedules",
 ]
 """Closed ``operation`` label set for ``taskq.schedule.bulk_drain_timeouts``."""
@@ -3078,7 +3079,8 @@ def record_schedule_bulk_drain_timeout(operation: ScheduleBulkDrainOperation) ->
         description=(
             "Foreground schedule bulk-drain batches aborted by a deadline or "
             "server-side statement/transaction timeout. Attributes: operation "
-            "('disable_schedules_for_actors' | 'recover_auto_disabled_schedules'). "
+            "('disable_schedules_for_actors' | 'prune_orphan_schedules' | "
+            "'recover_auto_disabled_schedules'). "
             "Kept separate from taskq.maintenance_leader.sweep_timeouts so "
             "retryable foreground client calls do not trigger leader-sweep alerts."
         ),

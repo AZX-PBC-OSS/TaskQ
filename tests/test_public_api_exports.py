@@ -533,6 +533,7 @@ _TASKQ_CLIENT_SURFACE = frozenset(
         "list_schedules",
         "list_workers",
         "ping_redis",
+        "prune_orphan_schedules",
         "queue_summary",
         "recover_auto_disabled_schedules",
         "redis_configured",

@@ -520,6 +520,16 @@ class FakeBackend:
     ) -> int:
         raise NotImplementedError
 
+    async def prune_orphan_schedules(
+        self,
+        declared: Collection[tuple[str, str]],
+        *,
+        owned_actors: Collection[str] = (),
+        removed_actors: Collection[str] = (),
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    ) -> int:
+        raise NotImplementedError
+
 
 def as_backend(fb: FakeBackend) -> Backend:
     return cast(Backend, fb)

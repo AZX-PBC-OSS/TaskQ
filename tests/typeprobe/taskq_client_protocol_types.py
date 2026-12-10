@@ -53,7 +53,7 @@ from taskq import (
 from taskq._ids import new_job_id, new_uuid
 from taskq.batch import BatchHandle
 from taskq.client import JobsClient
-from taskq.cron import ScheduleHandle, ScheduleRecord
+from taskq.cron import CronScheduleSpec, ScheduleHandle, ScheduleRecord
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
 
@@ -253,6 +253,22 @@ async def schedule_operations_preserve_their_types(
         [produce.name], names=["hourly"], batch_size=100
     )
     assert_type(recovered, int)
+
+    pruned = await client.prune_orphan_schedules(
+        [
+            CronScheduleSpec(
+                actor=produce.name,
+                name="hourly",
+                cron_expr="0 * * * *",
+                definition_owner="code",
+            ),
+            ("produce", ""),
+        ],
+        owned_actors=[produce.name],
+        removed_actors=["retired"],
+        batch_size=100,
+    )
+    assert_type(pruned, int)
     return handle, schedules, converged, updated
 
 
@@ -354,6 +370,7 @@ class SurfaceWithoutScheduleRecovery:
     update_schedule: Any = None
     delete_schedule: Any = None
     disable_schedules_for_actors: Any = None
+    prune_orphan_schedules: Any = None
     get_dead_letter: Any = None
     list_dead_letters: Any = None
     redrive_dead_letter: Any = None

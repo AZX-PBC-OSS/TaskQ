@@ -266,6 +266,7 @@ _NO_STORED_STATE_ESCAPES: dict[str, str] = {
     "mark_cancelled": "returns bool",
     "poll_cancel_flags": "returns CancelFlag - frozen, scalar fields only",
     "prune_old_batches": "returns a count",
+    "prune_orphan_schedules": "returns a count; scalar string-collection inputs",
     "prune_closed_dead_letters": "returns a count",
     "redrive_dead_letter": (
         "returns RedriveOutcome - frozen scalars; the clone is built inside the backend"

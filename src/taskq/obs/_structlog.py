@@ -117,6 +117,7 @@ preserved``,
 ``cron-schedule-registered``,
 ``cron-schedule-converged``,
 ``cron-schedule-already-registered``,
+``cron-orphan-schedules-pruned``,
 ``health-http-server-started``,
 ``workgroup-health-http-server-started``,
 ``workgroup-health-ready-recovered``,
@@ -417,6 +418,7 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         "cron-schedule-registered",
         "cron-schedule-converged",
         "cron-schedule-already-registered",
+        "cron-orphan-schedules-pruned",
         # Migration lifecycle completion line. ``migration-starting`` and
         # ``migration-concurrent-index-started`` are intentionally left
         # unclassified (fail-open) so a migration's start, and multi-hour
