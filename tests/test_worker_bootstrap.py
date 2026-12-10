@@ -12,7 +12,8 @@ import contextlib
 import json
 import os
 from collections.abc import Awaitable, Callable, Mapping
-from typing import Any, cast
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, cast
 
 import asyncpg
 import pytest
@@ -36,10 +37,13 @@ from taskq.exceptions import (
 from taskq.migrate import apply_pending
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.registry import registry as rl_registry
-from taskq.ratelimit.reservation import ConcurrencyReservation
+from taskq.ratelimit.reservation import ConcurrencyReservation, sync_slots
 from taskq.settings import WorkerSettings
 from taskq.testing.health import unique_health_sock_path
 from taskq.worker.run import _main
+
+if TYPE_CHECKING:
+    from taskq.workflows import WorkflowApp
 
 pytestmark = pytest.mark.integration
 
@@ -895,6 +899,18 @@ async def _stored_assignments(pg_dsn: str, schema: str) -> dict[str, str]:
     return {row["actor"]: row["queue"] for row in rows}
 
 
+async def _actor_config_snapshot(pg_dsn: str, schema: str) -> list[dict[str, object]]:
+    """Every stored actor-config value, for refused-boot no-write assertions."""
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        rows = await conn.fetch(
+            f'SELECT * FROM "{schema}".actor_config ORDER BY actor'  # Why: schema is a test-generated identifier.
+        )
+    finally:
+        await conn.close()
+    return [dict(row) for row in rows]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("with_registry", [False, True])
 async def test_coverage_error_policy_refuses_boot_on_empty_queues(
@@ -1384,6 +1400,320 @@ async def test_drift_error_policy_is_not_bypassed_by_force_update_actor_config(
     await _assert_refused_boot_left_no_live_state(pg_dsn, schema, settings)
     assert await _stored_assignments(pg_dsn, schema) == {"forced_actor": "reports"}
     await _cleanup_schema_for(pg_dsn, schema)
+
+
+# ── the assembled strict posture: every guard on one boot ─────────
+
+_ASSEMBLED_QUEUES = "default,etl"
+
+
+@dataclass(frozen=True)
+class _AssembledStrictBoot:
+    """One schema carrying every surface the three strict boot policies judge.
+
+    A vanilla actor on each consumed queue, a projected workflow cohort with
+    its own reservation, a live rolling shrink whose held excess row
+    ``sync_slots`` marked ``draining``, and stored assignments that agree with
+    every declaration: the assembled topology all three opt-in guards must
+    admit.
+    """
+
+    schema: str
+    default_actor: str
+    etl_actor: str
+    workflow_actor: str
+    vanilla_bucket: str
+    shrink_bucket: str
+    settings: WorkerSettings
+    registry: dict[str, ActorRef[Any, Any]]
+    rate_limits: RateLimitRegistry
+    #: Holds the weakly-registered app so its cohort is still projected when
+    #: ``_main`` runs; the boot's app registry does not keep it alive.
+    app: "WorkflowApp"
+
+
+async def _assembled_strict_boot(pg_dsn: str) -> _AssembledStrictBoot:
+    """Migrate a fresh schema and seed the full strict-boot topology."""
+    from taskq.workflows import Promise, StepContext, WorkflowApp, build, step
+
+    token = new_base62().lower()
+    schema = f"twb_{token}"
+    default_actor = f"boot_default_{token}"
+    etl_actor = f"boot_etl_{token}"
+    workflow_actor = f"boot_wf_{token}"
+    vanilla_bucket = f"res_vanilla_{token}"
+    shrink_bucket = f"res_shrink_{token}"
+
+    await _prepare_schema_for(pg_dsn, schema)
+
+    vanilla_reservation = ConcurrencyReservation(name=vanilla_bucket, slots=2, lease=600.0)
+    shrink_declaration = ConcurrencyReservation(name=shrink_bucket, slots=2, lease=600.0)
+
+    app = WorkflowApp()
+
+    @app.actor(name=workflow_actor, queue="etl", reservations=[shrink_declaration])
+    async def _workflow_body(ctx: StepContext, payload: _Payload) -> None: ...
+
+    @app.workflow(f"boot_flow_{token}")
+    def _flow() -> Promise[object]:
+        return build(
+            step(_workflow_body, _Payload(x=1), key="guarded", actor=workflow_actor, queue="etl")
+        )
+
+    @actor(name=default_actor, queue="default")  # type: ignore[call-overload] # Why: test-only stub.
+    async def _default_body(payload: _Payload) -> None: ...
+
+    @actor(name=etl_actor, queue="etl", reservations=[vanilla_reservation])  # type: ignore[call-overload] # Why: test-only stub.
+    async def _etl_body(payload: _Payload) -> None: ...
+
+    pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=4)
+    try:
+        # The live rolling shrink: three slots busy when the cap drops to two,
+        # so the excess row survives, marked draining, for its holder instead
+        # of being deleted.
+        fat = ConcurrencyReservation(name=shrink_bucket, slots=3, lease=600.0, schema=schema)
+        await sync_slots([fat], pool, schema=schema)
+        for _ in range(3):
+            await fat.acquire(new_uuid(), new_uuid(), pool)
+        shrunk = ConcurrencyReservation(name=shrink_bucket, slots=2, lease=600.0, schema=schema)
+        shrink = await sync_slots([shrunk], pool, schema=schema)
+        await sync_slots(
+            [ConcurrencyReservation(name=vanilla_bucket, slots=2, lease=600.0, schema=schema)],
+            pool,
+            schema=schema,
+        )
+    finally:
+        await pool.close()
+
+    for actor_name, queue in (
+        (default_actor, "default"),
+        (etl_actor, "etl"),
+        (workflow_actor, "etl"),
+    ):
+        await _seed_stored_assignment(pg_dsn, schema, actor_name, queue)
+
+    # Fixture integrity, not the behaviour under test: a shrink that deleted
+    # the held row would leave nothing for the boot's shape gate to tolerate.
+    assert shrink.skipped_held == [(shrink_bucket, 2)], (
+        f"the shrink fixture must leave the held excess row draining, got {shrink.skipped_held}"
+    )
+
+    return _AssembledStrictBoot(
+        schema=schema,
+        default_actor=default_actor,
+        etl_actor=etl_actor,
+        workflow_actor=workflow_actor,
+        vanilla_bucket=vanilla_bucket,
+        shrink_bucket=shrink_bucket,
+        settings=_settings_for(
+            pg_dsn,
+            schema,
+            queues=_ASSEMBLED_QUEUES,
+            queues_strict="true",
+            force_update_actor_config="true",
+            rate_limit_sync_failure_policy="error",
+            actor_queue_coverage_policy="error",
+            actor_queue_drift_policy="error",
+        ),
+        registry={
+            default_actor: _default_body,  # type: ignore[dict-item] # Why: heterogeneous ActorRef types.
+            etl_actor: _etl_body,  # type: ignore[dict-item] # Why: heterogeneous ActorRef types.
+        },
+        rate_limits=RateLimitRegistry(),
+        app=app,
+    )
+
+
+def _assembled_assignments(topology: _AssembledStrictBoot) -> dict[str, str]:
+    """The stored assignments the seeded declarations agree with."""
+    return {
+        topology.default_actor: "default",
+        topology.etl_actor: "etl",
+        topology.workflow_actor: "etl",
+    }
+
+
+async def _boot_assembled_strict(topology: _AssembledStrictBoot) -> None:
+    """Boot the assembled strict worker through ``_main`` and stop it cleanly.
+
+    The health socket binds after every guard, cron registration and signal
+    installation, so its appearance proves the whole boot passed; the helper
+    then cancels ``_main``, the supervisor's teardown.
+    """
+    settings = topology.settings
+
+    async def _booted() -> bool:
+        return await asyncio.to_thread(os.path.exists, settings.health_socket_path)
+
+    await _run_until_ready(
+        lambda: _main(
+            settings,
+            actor_registry=topology.registry,
+            _cron_registry=[_cron_spec("assembled_boot_cron_actor")],
+            rate_limit_registry=topology.rate_limits,
+        ),
+        _booted,
+    )
+
+
+@pytest.mark.asyncio
+async def test_assembled_strict_boot_admits_a_live_rolling_shrink(pg_dsn: str) -> None:
+    """Every guard on at once: coverage, drift, slot shape, and a live shrink.
+
+    All three policies are ``error`` alongside ``queues_strict=True`` and
+    ``force_update_actor_config=True``; vanilla and workflow actors carry their
+    reservations, the stored assignments agree, and the reservation bucket a
+    workflow node declares is mid-shrink with a held draining excess row. The
+    assembled worker boots through ``_main``, reaches cron registration and the
+    health server, and shuts down leaving no worker row and no probe socket.
+    """
+    topology = await _assembled_strict_boot(pg_dsn)
+    try:
+        await _boot_assembled_strict(topology)
+
+        conn = await asyncpg.connect(pg_dsn)
+        try:
+            workers = await conn.fetchval(f"SELECT count(*) FROM {topology.schema}.workers")
+            schedules = await conn.fetchval(
+                f"SELECT count(*) FROM {topology.schema}.cron_schedules "
+                "WHERE actor = 'assembled_boot_cron_actor'"
+            )
+            slots = await conn.fetch(
+                f"SELECT slot_index, draining, job_id FROM {topology.schema}.reservation_slots "
+                "WHERE bucket_name = $1 ORDER BY slot_index",
+                topology.shrink_bucket,
+            )
+        finally:
+            await conn.close()
+
+        assert workers == 0, "a clean shutdown must deregister the worker row it registered"
+        assert schedules == 1, "the boot must reach cron registration, past every guard"
+        assert [(row["slot_index"], row["draining"]) for row in slots] == [
+            (0, False),
+            (1, False),
+            (2, True),
+        ], "the live shrink's held excess row must survive the boot untouched"
+        assert slots[2]["job_id"] is not None, "the draining row must still belong to its holder"
+        assert await _stored_assignments(pg_dsn, topology.schema) == _assembled_assignments(
+            topology
+        ), "the boot must preserve the stored assignments it admitted"
+        assert not await asyncio.to_thread(os.path.exists, topology.settings.health_socket_path), (
+            "a clean shutdown must release the probe listener"
+        )
+    finally:
+        await _cleanup_schema_for(pg_dsn, topology.schema)
+
+
+@pytest.mark.asyncio
+async def test_assembled_strict_boot_refuses_an_unusable_slot_shape(pg_dsn: str) -> None:
+    """The rate-limit guard is the last gate and still has teeth.
+
+    Coverage and drift both pass on the assembled topology; a stored row no
+    acquire can ever use (a negative index) survives every reconcile, so the
+    shape verification is the gate that must refuse.
+    """
+    topology = await _assembled_strict_boot(pg_dsn)
+    try:
+        before = await _actor_config_snapshot(pg_dsn, topology.schema)
+        conn = await asyncpg.connect(pg_dsn)
+        try:
+            await conn.execute(
+                f'INSERT INTO "{topology.schema}".reservation_slots '  # Why: schema is a test-generated identifier.
+                "(bucket_name, slot_index) VALUES ($1, -1)",
+                topology.vanilla_bucket,
+            )
+        finally:
+            await conn.close()
+
+        with pytest.raises(RateLimitSynchronizationError) as raised:
+            await _main(
+                topology.settings,
+                actor_registry=topology.registry,
+                _cron_registry=[_cron_spec("assembled_boot_cron_actor")],
+                rate_limit_registry=topology.rate_limits,
+            )
+
+        assert isinstance(raised.value.__cause__, ReservationSlotShapeError)
+        assert topology.vanilla_bucket in str(raised.value.__cause__)
+        await _assert_refused_boot_left_no_live_state(pg_dsn, topology.schema, topology.settings)
+        assert await _actor_config_snapshot(pg_dsn, topology.schema) == before, (
+            "the refusal must leave every stored actor_config column unchanged"
+        )
+    finally:
+        await _cleanup_schema_for(pg_dsn, topology.schema)
+
+
+@pytest.mark.asyncio
+async def test_assembled_strict_boot_refuses_an_actor_routed_off_the_consumed_set(
+    pg_dsn: str,
+) -> None:
+    """The coverage guard refuses before the first sync seeds the stranger."""
+    topology = await _assembled_strict_boot(pg_dsn)
+    try:
+        before = await _actor_config_snapshot(pg_dsn, topology.schema)
+        uncovered = f"boot_uncovered_{new_base62()}".lower()
+
+        @actor(name=uncovered, queue="analytics")  # type: ignore[call-overload] # Why: test-only stub.
+        async def _uncovered_body(payload: _Payload) -> None: ...
+
+        with pytest.raises(ActorQueueCoverageError) as raised:
+            await _main(
+                topology.settings,
+                actor_registry={
+                    **topology.registry,
+                    uncovered: _uncovered_body,  # type: ignore[dict-item] # Why: heterogeneous ActorRef types.
+                },
+                _cron_registry=[_cron_spec("assembled_boot_cron_actor")],
+                rate_limit_registry=topology.rate_limits,
+            )
+
+        assert f"{uncovered} -> analytics" in str(raised.value), str(raised.value)
+        await _assert_refused_boot_left_no_live_state(pg_dsn, topology.schema, topology.settings)
+        assert await _actor_config_snapshot(pg_dsn, topology.schema) == before, (
+            "the refusal must land before the sync seeds or updates any actor"
+        )
+    finally:
+        await _cleanup_schema_for(pg_dsn, topology.schema)
+
+
+@pytest.mark.asyncio
+async def test_assembled_strict_boot_refuses_a_declared_queue_that_drifted(pg_dsn: str) -> None:
+    """The drift guard refuses a consumed-but-disagreeing assignment.
+
+    The stored queue is moved to a queue this worker does consume, so coverage
+    admits the actor; only the declared-vs-stored comparison can refuse, and
+    the stored row must survive untouched.
+    """
+    topology = await _assembled_strict_boot(pg_dsn)
+    try:
+        conn = await asyncpg.connect(pg_dsn)
+        try:
+            await conn.execute(
+                f'UPDATE "{topology.schema}".actor_config SET queue = $1 WHERE actor = $2',  # Why: schema is a test-generated identifier.
+                "etl",
+                topology.default_actor,
+            )
+        finally:
+            await conn.close()
+        before = await _actor_config_snapshot(pg_dsn, topology.schema)
+
+        with pytest.raises(ActorQueueAssignmentDriftError) as raised:
+            await _main(
+                topology.settings,
+                actor_registry=topology.registry,
+                _cron_registry=[_cron_spec("assembled_boot_cron_actor")],
+                rate_limit_registry=topology.rate_limits,
+            )
+
+        assert f"{topology.default_actor} (stored=etl, declared=default)" in str(raised.value), str(
+            raised.value
+        )
+        await _assert_refused_boot_left_no_live_state(pg_dsn, topology.schema, topology.settings)
+        assert await _actor_config_snapshot(pg_dsn, topology.schema) == before, (
+            "the refusal must leave every stored actor_config column unchanged"
+        )
+    finally:
+        await _cleanup_schema_for(pg_dsn, topology.schema)
 
 
 # ── ensure_slots failure during reservation sync - warn and continue ──

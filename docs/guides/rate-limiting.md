@@ -307,6 +307,110 @@ finally:
     await gpu_res.release(slot_index, worker_id)
 ```
 
+### `verify_reservation_slots(reservations, pool, *, schema="taskq", timeout=None) -> None`
+
+Module-level function. Verifies that a bucket's stored `reservation_slots` rows
+can serve its declared cap, and raises `ReservationSlotShapeError` naming every
+violating bucket when they cannot. It is the read-only companion of
+`sync_slots`: `sync_slots` reconciles the rows to the cap (inserting missing
+indices, deleting free excess, marking held excess `draining`), this proves the
+result can serve it.
+
+A bucket passes iff:
+
+- every declared index `0..N-1` exists and is not `draining`,
+- no row has a negative `slot_index`, and
+- no row at an index `>= N` exists that is not `draining`.
+
+Occupancy does not matter: a fully held bucket is healthy capacity. So is an
+**active rolling shrink** — the excess rows `sync_slots` cannot delete because a
+job still holds them are marked `draining`, and this check treats that mark as
+the stash it is. What it does not tolerate is a bucket whose stored rows no
+longer match what a healthy reconcile produces (a missing index, a negative
+one, a desired index still marked `draining`, or a non-draining excess row left
+by a cap change nobody reconciled): those states can deny every acquire, leave
+the bucket a slot short, or admit work above its declared cap. On its own the
+check therefore assumes the bucket has been reconciled — an `ensure` pass materialises missing rows but never drains the
+excess a shrink leaves behind, so call `sync_slots` first.
+
+All buckets are verified in **one** set-based statement: one connection
+checkout and one round trip, however many reservations are passed. An empty
+`reservations` performs no database work at all; duplicate entries for one
+bucket are checked once, and two different `slots` for one bucket name raise
+`ValueError` before the database is touched. The keyword-only `timeout` bounds
+the whole pass (checkout and statement) and raises `TimeoutError` when it
+fires; `None` keeps the unbounded shape for callers that manage their own
+deadline.
+
+The error is a plain `TaskQError` — deliberately not a `WorkerBootError`,
+because this helper is usable outside worker boot — and its `.violations`
+carries one `ReservationSlotShapeViolation(bucket_name, desired_slots,
+usable_slots, conflicting_slots)` per broken bucket, so callers and probes can
+act on the counts instead of parsing the message.
+
+Set `TASKQ_SCHEMA_NAME` to a **scratch schema** before running this example: it
+writes `gpu_slots` and deliberately adds an invalid row.
+
+```python
+import asyncio
+import os
+
+import asyncpg
+import taskq.migrate
+from taskq import ReservationSlotShapeError, verify_reservation_slots
+from taskq._ids import new_job_id, new_uuid
+from taskq.ratelimit import ConcurrencyReservation, sync_slots
+
+
+async def main() -> None:
+    dsn = os.environ["TASKQ_PG_DSN"]
+    schema = os.environ["TASKQ_SCHEMA_NAME"]
+    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="pre")
+    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="post")
+    pool = await asyncpg.create_pool(dsn)
+    try:
+        four = ConcurrencyReservation(name="gpu_slots", slots=4, lease=600.0, schema=schema)
+        await sync_slots([four], pool, schema=schema)
+
+        # A live shrink: all four slots are busy when the cap drops to two, so
+        # the excess rows stay behind, marked draining, for their holders.
+        for _ in range(4):
+            await four.acquire(new_job_id(), new_uuid(), pool)
+        shrunk = ConcurrencyReservation(name="gpu_slots", slots=2, lease=600.0, schema=schema)
+        result = await sync_slots([shrunk], pool, schema=schema)
+        # The shrink left the two slots their holders still occupy in place.
+        assert result.skipped_held == [("gpu_slots", 2), ("gpu_slots", 3)], result.skipped_held
+
+        # Held desired rows and the shrink's draining excess rows are healthy.
+        await verify_reservation_slots([shrunk], pool, schema=schema)
+
+        # A row no acquire can ever use is the refusal.
+        await pool.execute(
+            f'INSERT INTO "{schema}".reservation_slots (bucket_name, slot_index) VALUES ($1, -1)',
+            "gpu_slots",
+        )
+        try:
+            await verify_reservation_slots([shrunk], pool, schema=schema)
+        except ReservationSlotShapeError as exc:
+            print([v.bucket_name for v in exc.violations])
+        else:
+            raise AssertionError("a negative slot index must be refused")
+    finally:
+        await pool.close()
+
+
+asyncio.run(main())
+```
+
+!!! note "At worker boot"
+    Under `TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY=error` the worker bootstrap
+    reconciles this worker's own declared reservations (vanilla actors and
+    workflow nodes) and then runs this check over them, refusing the boot with
+    `RateLimitSynchronizationError` if it fails. Operator-mutable queue-cap
+    buckets (`taskq:global:queue:<queue>`) are excluded — they are reconciled
+    by the queue-cap pass and refreshed live. See
+    [workers.md: Rate-limit and reservation slot synchronization](workers.md#rate-limit-and-reservation-slot-synchronization).
+
 ---
 
 ## Queue-level concurrency cap

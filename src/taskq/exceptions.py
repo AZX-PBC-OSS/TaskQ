@@ -1012,8 +1012,8 @@ class RateLimitSynchronizationError(WorkerBootError):
     """Rate-limit buckets or reservation slot rows are unusable at boot.
 
     Raised by worker bootstrap under ``rate_limit_sync_failure_policy="error"``
-    when publishing rate-limit buckets, reconciling this worker's reservation
-    slot rows, or verifying their shape fails or times out within
+    when publishing rate-limit buckets, reconciling or materialising this
+    worker's reservation slot rows, or verifying their shape fails or times out within
     ``dispatcher_command_timeout``. The failing operation and bucket (where one
     is named) are in the message and the underlying exception in ``__cause__``.
     """

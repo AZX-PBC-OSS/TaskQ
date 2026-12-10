@@ -505,7 +505,7 @@ Rate limits are not enforced, jobs are denied with `ReservationUnavailable` unex
 | `[redis]` extra missing | `TokenBucket(backend="redis")` without the `redis` package raises `ImportError` at acquire time. |
 | In-memory backend | `backend="memory"` is per-process only; state not shared across workers. |
 | Primitives not registered | Actor references names not in the `RateLimitRegistry`. DI validation raises `MissingProvider` at startup. |
-| Reservation slots not synced | `reservation_slots` table has the wrong row count for the configured `slots`. |
+| Reservation slots not synced | `reservation_slots` is missing rows for the configured `slots` (every acquire denies), or holds rows the cap cannot serve (a negative index, a desired index still marked `draining`, a stale non-draining excess row). |
 
 ### Diagnosis
 
@@ -541,7 +541,8 @@ LIMIT 50;
 - **Missing `[redis]` extra:** `uv add "taskq-py[redis]"`.
 - **In-memory backend:** switch to `backend="redis"` or `backend="postgres"` for multi-worker deployments. Memory is for tests only.
 - **Primitives not registered:** register all primitives on the `registry` singleton before the worker starts. DI validation checks each actor's `rate_limits`/`reservations` names at startup.
-- **Reservation slots out of sync:** call `sync_slots()` after changing slot counts. Sustained rate limiting accumulates jobs as `scheduled` (no retry budget consumed: a denied job is rescheduled until capacity frees or its `schedule_to_close` deadline expires through the ordinary deadline path; no denial terminalises a job on its own); monitor queue depth, as there is no built-in backpressure beyond `max_pending`.
+- **Reservation slots out of sync:** call `sync_slots()` after changing slot counts, then confirm the shape with `verify_reservation_slots()` (which passes a busy bucket and a live shrink's draining excess rows, and names every bucket that cannot serve its cap). Sustained rate limiting accumulates jobs as `scheduled` (no retry budget consumed: a denied job is rescheduled until capacity frees or its `schedule_to_close` deadline expires through the ordinary deadline path; no denial terminalises a job on its own); monitor queue depth, as there is no built-in backpressure beyond `max_pending`.
+- **Stop the whole class at boot:** set `TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY=error` and a worker whose buckets or slot rows cannot be published, reconciled, materialised, or verified refuses to start with `RateLimitSynchronizationError` instead of serving green probes while every acquire denies. See [workers.md: Strict boot guards](workers.md#strict-boot-guards).
 - **One job is slow while the fleet looks healthy:** a denial writes no `job_events` and no `job_attempts` row, so the aggregated `rate_limit_blocked_count` column on the job row is the per-job record of how much contention that job absorbed. Order by it to find the starving job; the fleet-wide OTel denial counters only tell you the fleet is shedding admissions.
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
@@ -565,17 +566,29 @@ The worker process exits immediately with a non-zero exit code and an error or t
 | Migration not applied | TaskQ tables do not exist; queries raise `UndefinedTableError`. |
 | Actor registry import error | `module:attr` does not resolve: module not found, attribute missing, or wrong type. |
 | DI validation failure | `MissingProvider`, `ScopeViolation`, or `DependencyCycle` during `registry.validate()`. |
-| `ActorConfigDriftList` | Registered `queue` or `metadata` differs from the stored `actor_config` row (structural drift); `--force-update-actor-config` not set. `max_concurrent` / `max_pending` / `result_ttl` never cause this: those are operator-owned and cannot drift; see [ActorConfig sync](workers.md#actorconfig-sync). |
+| `ActorConfigDriftList` | Registered `metadata` differs from the stored `actor_config` row; `--force-update-actor-config` is not set. Queue disagreement is handled by `ActorQueueAssignmentDriftError` when its policy is `error`. `max_concurrent` / `max_pending` / `result_ttl` never cause this: those are operator-owned and cannot drift; see [ActorConfig sync](workers.md#actorconfig-sync). |
+| `RateLimitSynchronizationError` | `TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY=error` is on and a rate-limit bucket publish, reservation slot reconcile/materialisation, or slot-shape verification failed or overran `TASKQ_DISPATCHER_COMMAND_TIMEOUT`. Under the default `warn` the same lapse only logs a warning. |
+| `ActorQueueCoverageError` | `TASKQ_ACTOR_QUEUE_COVERAGE_POLICY=error` is on and `TASKQ_QUEUES` is empty, a registered actor (or projected workflow cohort) routes to a queue this worker does not consume, or the stored assignments could not be read. |
+| `ActorQueueAssignmentDriftError` | `TASKQ_ACTOR_QUEUE_DRIFT_POLICY=error` is on and an actor's declared queue disagrees with its stored `actor_config.queue`, or the stored assignments could not be read. A first deploy with no stored row is not drift. |
 | Timing invariant violation | `lock_lease < max(heartbeat_interval, heartbeat_command_timeout) + (max_heartbeat_failures + 1) * (heartbeat_interval + heartbeat_command_timeout)`, or `cancellation + cleanup >= termination_grace - 5.0` or `>= lock_lease`. |
 
 ### Diagnosis
 
-Read the stderr output. `ActorConfigDriftList` produces a clean one-line error; other failures produce a traceback. Check migration status and actor config, and compare against your `@actor` decorator parameters (only `queue` and `metadata` participate in drift; `max_concurrent`, `max_pending`, and `result_ttl` are operator-owned once a row exists):
+Read the stderr output. `ActorConfigDriftList` produces a clean one-line error; other failures produce a traceback. The three opt-in refusals are subclasses of `WorkerBootError`. When a refusal wraps an underlying failure, its `__cause__` is that exact failure (a `RuntimeError` from the store, a `TimeoutError`, or a `ReservationSlotShapeError`), so log the cause chain, not just the top message. Check migration status and actor config, and compare against your `@actor` decorator parameters (`ActorConfigDriftList` covers `metadata`; queue disagreement belongs to the actor-queue drift policy; `max_concurrent`, `max_pending`, and `result_ttl` are operator-owned once a row exists):
 
 ```shell
 taskq migrate status
 taskq actor-config list
 taskq actor-config diff --actors myapp.actors:registry
+```
+
+For `RateLimitSynchronizationError`, the message names the failed operation and schema; inspect the bucket's rows:
+
+```sql
+SELECT bucket_name, slot_index, draining, job_id
+FROM {schema}.reservation_slots
+WHERE bucket_name = '<bucket from the message>'
+ORDER BY slot_index;
 ```
 
 ```sql
@@ -590,8 +603,11 @@ SELECT actor, max_concurrent, max_pending, queue FROM {schema}.actor_config ORDE
   python -c "from myapp.actors import registry; print(type(registry))"
   ```
 - **DI validation failure:** `MissingProvider` = missing provider. `ScopeViolation` = wider scope depends on narrower. `DependencyCycle` = provider cycle. Register the missing provider or fix the scope/cycle. See [dependency-injection.md](dependency-injection.md).
-- **ActorConfigDriftList:** this is always a `queue` or `metadata` mismatch. Deploy the first pod with `--force-update-actor-config`, then remaining pods without it. Do not leave it set permanently. If you only meant to change `max_concurrent` / `max_pending` / `result_ttl`, you don't need this flag at all: deploy normally, then run `taskq actor-config set <actor> ...`.
+- **ActorConfigDriftList:** this is a `metadata` mismatch. Deploy the first pod with `--force-update-actor-config`, then remaining pods without it. Do not leave it set permanently. If you only meant to change `max_concurrent` / `max_pending` / `result_ttl`, you don't need this flag at all: deploy normally, then run `taskq actor-config set <actor> ...`.
 - **Timing invariant violations:** adjust settings so `lock_lease >= max(heartbeat_interval, heartbeat_command_timeout) + (max_heartbeat_failures + 1) * (heartbeat_interval + heartbeat_command_timeout)` and `cancellation + cleanup < termination_grace - 5.0` and `< lock_lease`.
+- **`RateLimitSynchronizationError`:** fix the underlying cause the message and `__cause__` name, then restart; the boot-time syncs are idempotent, so the next boot reconciles the rows. If the shape is the cause, `sync_slots` the named bucket (a desired index marked `draining` or a non-draining stale excess row is cleared by a reconcile) or delete a negative-index row, then verify with `verify_reservation_slots`. If you only want the historical warn-and-boot behaviour, unset `TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY`.
+- **`ActorQueueCoverageError`:** add every queue the refusal names to **this** worker's `TASKQ_QUEUES` / `--queues`, move the actor to a queue this worker consumes with `taskq actor-config move-queue`, remove declarations it should not serve from this worker, or return the policy to `warn` for a deliberately heterogeneous fleet. Adding the queue only to a sibling does not let this worker's guard pass. A worker with an empty `TASKQ_QUEUES` needs the queues it should serve.
+- **`ActorQueueAssignmentDriftError`:** the stored assignment is the operator-owned routing truth; run `taskq actor-config move-queue <actor> <declared-queue>` to adopt the new literal, or align the `@actor(queue=...)` literal / step `queue=` with the stored assignment. Do not use `--force-update-actor-config` for this: it does not touch the queue column. During a rolling move, follow [the drift-guarded rolling move](workers.md#rolling-an-actors-queue-with-the-drift-guard-on).
 
 ---
 
@@ -742,7 +758,7 @@ Re-run query 2 a minute apart: **unchanged counts mean no progress**, whatever t
 - **Workers fresh but nothing progressing:** work through [Jobs stuck in `pending`](#1-jobs-stuck-in-pending) and [Jobs stuck in `scheduled`](#2-jobs-stuck-in-scheduled), including the promotion stall, whose whole signature is healthy workers plus zero promotion.
 - **`max_concurrent = 0`:** drain mode. `taskq actor-config set <actor> --max-concurrent N` to restore; effective next dispatch cycle.
 - **`max_concurrent` unexpectedly `NULL`:** under the default `capacity_owner="operator"`, capacity fields are seed-only so a decorator literal added after first registration never updates the stored row. Audit with `taskq actor-config diff --actors ...`, tune it live with `taskq actor-config set`, or opt the actor into `capacity_owner="code"` so boot sync converges declared capacity (`max_concurrent`, `result_ttl`, and explicit `max_pending=N`/`None`; omitted `max_pending` is preserved). See [ActorConfig sync](workers.md#actorconfig-sync).
-- **Queue mismatch:** align `TASKQ_QUEUES` with the queues actually used, and confirm via `workers.queues`.
+- **Queue mismatch:** align `TASKQ_QUEUES` with the queues actually used, and confirm via `workers.queues`. Set `TASKQ_ACTOR_QUEUE_COVERAGE_POLICY=error` to make this worker refuse to start when it serves an actor whose work it can never claim, instead of running healthy and useless.
 - **Alert on the DB, not on logs:** page on `max(clock_timestamp() - last_seen_at)` across `{schema}.workers` and on job-completion throughput. A log-based liveness alert cannot detect this failure mode, which is what let it run unnoticed.
 
 ---

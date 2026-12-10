@@ -954,9 +954,10 @@ def _refuse_uncovered_actor_queues(
         f"Refusing worker boot in schema {settings.schema_name!r}: these actors "
         f"route to queues this worker does not consume: {routes} (this worker "
         f"consumes {sorted(consumed_set)}). The dispatch claim matches only the "
-        "worker's own queues, so their jobs would sit pending forever. Add each "
-        "queue to a worker's TASKQ_QUEUES / --queues, move the actor with "
-        "`taskq actor-config move-queue`, or set "
+        "worker's own queues, so it cannot dispatch their jobs. Add each queue "
+        "to this worker's TASKQ_QUEUES / --queues, move the actor to a consumed "
+        "queue with `taskq actor-config move-queue`, remove its declaration "
+        "from this worker, or set "
         "TASKQ_ACTOR_QUEUE_COVERAGE_POLICY back to 'warn'."
     )
 
@@ -2167,7 +2168,7 @@ async def _verify_own_reservation_slots(
     actors and workflow nodes), never the operator-mutable queue-cap buckets a
     reused registry may still carry: those are reconciled by the fenced
     ``sync_slots_with_conn`` path and refreshed live, so a concurrent
-    ``taskq queue set-cap`` must never fail a boot.
+    ``taskq queues set-max-concurrent`` must never fail this shape gate.
 
     The verified buckets are reconciled first: the bootstrap's earlier sync pass
     runs before the workflow reservations join ``own_reservations``, and
@@ -2834,6 +2835,15 @@ async def _main(
             deps, actor_registry, _wf_cohort_configs, _startup_log
         )
 
+        # Deliberately outside the actor_registry gate: every reservation this
+        # process resolved — vanilla and workflow alike — needs its slot rows.
+        # Running both steps before either actor-config sync also means an
+        # error-policy materialisation/shape refusal leaves stored actor_config
+        # rows untouched. The deregistration backstop is already armed, and
+        # cron, signals, health, and the worker TaskGroup all come later.
+        await _ensure_own_reservation_slots(deps, own_reservations)
+        await _verify_own_reservation_slots(deps, own_reservations)
+
         if actor_registry is not None:
             actor_configs = [actor_config_from_ref(ref) for ref in actor_registry.values()]
             async with deps.dispatcher_pool.acquire(
@@ -2887,24 +2897,6 @@ async def _main(
                         log=_startup_log,
                         capacity_policy=queue_capacity_policy,
                     )
-
-        # deliberately outside the actor_registry gate. every reservation this
-        # process resolved — the vanilla actors' declarations and the workflow
-        # nodes' collected ones (the projection block above extends
-        # own_reservations) — gets its slot rows materialized here. A
-        # pure-workflow worker (no vanilla actors, an imported app) must ensure
-        # its own declared slots: gating this pass on the vanilla registry
-        # would leave the wf reservations registered but unslotted — every
-        # acquire denying (ReservationUnavailable), the guarded steps parked
-        # forever.
-        await _ensure_own_reservation_slots(deps, own_reservations)
-        # The shape gate rides immediately after materialisation and before
-        # cron registration, signal installation, the health server and the
-        # worker TaskGroup: a refusal unwinds through the deregistration
-        # callback above while the pools are still open, so a replica a
-        # supervisor is about to retry never leaves a registered worker row or
-        # a listening probe behind.
-        await _verify_own_reservation_slots(deps, own_reservations)
 
         if _wf_execution is not None and _wf_cohort_configs:
             # an unconsumed projected wf queue refuses the boot — the vanilla

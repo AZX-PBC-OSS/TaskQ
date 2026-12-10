@@ -227,7 +227,7 @@ Actors declare which queue they target via `@actor(queue="...")`. A worker that 
 
 An actor registered on a queue this worker does not consume is **stranded from this worker's perspective**: `enqueue` keeps succeeding (any client can insert into any queue), but this worker's dispatch CTE filters `jobs.queue = ANY($queues)` and will never claim those jobs. If no *other* worker consumes the queue either, the jobs sit `pending` forever with no error anywhere: the silent pile-up failure mode.
 
-This is deliberately a warning, not a fatal error, because a split-queue topology is legitimate: one process consuming `["default"]` while another consumes `["cron"]` is a normal deployment shape. The check is judged against the **stored** `actor_config.queue` when a stored row already exists, the assignment `taskq queue migrate` rewrites and the cron leader's fires follow, falling back to the `@actor(queue=...)` literal only for an actor with no stored row yet (this check runs before the row is seeded on a first-ever boot). A worker whose code literal has not yet caught up with a fleet-wide queue move is the normal, blessed state during a rolling deploy, so judging coverage by the literal alone would warn on that healthy window instead of on the actor whose routed work nothing can actually claim. At bootstrap, every worker whose registry contains an actor routed to a queue outside its own subscription logs one warning:
+This is deliberately a warning, not a fatal error, because a split-queue topology is legitimate: one process consuming `["default"]` while another consumes `["cron"]` is a normal deployment shape. A single-worker deployment has no such excuse, so [`TASKQ_ACTOR_QUEUE_COVERAGE_POLICY=error`](#actor-queue-coverage) turns this observation into a refused boot. The check is judged against the **stored** `actor_config.queue` when a stored row already exists, the assignment `taskq actor-config move-queue` rewrites and the cron leader's fires follow, falling back to the `@actor(queue=...)` literal only for an actor with no stored row yet (this check runs before the row is seeded on a first-ever boot). A worker whose code literal has not yet caught up with a fleet-wide queue move is the normal state during a rolling deploy: the stored assignment already routes its work, so the coverage check judges that and stays quiet. At bootstrap, every worker whose registry contains an actor routed to a queue outside its own subscription logs one warning:
 
 ```
 actors-on-unconsumed-queues  actors={"mailer": "email", "nightly": "cron"}  queues=["cron", "email"]  worker_queues=["default"]
@@ -239,7 +239,7 @@ How to detect and resolve stranding:
 
 - **At startup**: the `actors-on-unconsumed-queues` warning names every affected actor, the queue that actually routes it (the stored assignment when one exists), and this worker's subscription, with the distinct unconsumed queue names in the `queues` field.
 - **After the fact**: `taskq actor-config list` shows each registered actor's stored `queue` column; cross-check that every queue appearing there is consumed by *some* worker's `TASKQ_QUEUES` / `--queues`. The admin UI's Jobs page (`taskq ui serve`) shows pending jobs per queue and makes a growing backlog on one queue visible.
-- **Fix**: either add the actor's queue to this worker (`TASKQ_QUEUES=default,cron` / repeat the `--queues` flag), or point the actor at a consumed queue via `@actor(queue=...)` and re-register (see [troubleshooting.md](troubleshooting.md), "Jobs stuck in `pending`").
+- **Fix**: either add the actor's queue to this worker (`TASKQ_QUEUES=default,cron` / repeat the `--queues` flag), or move the actor to a consumed queue with `taskq actor-config move-queue` and align its declaration (see [troubleshooting.md](troubleshooting.md), "Jobs stuck in `pending`").
 
 ### Worker consumes no queues
 
@@ -249,7 +249,7 @@ A second bootstrap warning covers the blunter misconfiguration: `TASKQ_QUEUES` r
 worker-consumes-no-queues  worker_queues=[]
 ```
 
-**Fix:** set `TASKQ_QUEUES` (or pass `--queues` once per queue) to the queues this worker should consume.
+**Fix:** set `TASKQ_QUEUES` (or pass `--queues` once per queue) to the queues this worker should consume. [`TASKQ_ACTOR_QUEUE_COVERAGE_POLICY=error`](#actor-queue-coverage) refuses the boot on this condition instead of warning.
 
 ### Queue dispatch modes
 
@@ -780,7 +780,7 @@ At startup, after `register_worker`, the worker calls `sync_actor_config` for ev
 - **Capacity fields** (`max_concurrent`, `max_pending`, `result_ttl`) follow `capacity_owner`:
   - Under the default **`capacity_owner="operator"`**, all three columns are **operator-owned**. The `@actor(...)` literal only *seeds* the value the first time a row is created for that actor (an omitted `max_pending` seeds SQL `NULL`). On every subsequent startup, the stored value wins: a differing explicit literal is expected (an operator tuned it), is never an error, and is logged at info level as `actor-config-capacity-override`, while omitting `max_pending` (`UNSET`) emits no drift log. The operator UPSERT omits these columns from `DO UPDATE SET`, so nothing a worker does at startup can clobber an operator's change.
   - Under the opt-in **`capacity_owner="code"`**, the startup UPSERT converges declared capacity on every boot and logs each change at WARNING (`actor-config-capacity-code-change`): `max_concurrent` and `result_ttl` always converge to the code literal; an explicit `max_pending=N` converges to `N`, an explicit `max_pending=None` clears the stored column to SQL `NULL`, and omitting `max_pending` (`UNSET`) leaves whatever cap is currently stored untouched with no drift log.
-- **The queue assignment** is operator-owned the same way, moved by `taskq actor-config move-queue`, never by a boot. A registered literal that differs from the stored queue is the rolling-deploy window of a move (or a literal that has not followed the assignment yet): the worker logs `actor-config-queue-override` at WARNING and boots, and the UPSERT never writes the column back on conflict, so a stale-literal pod cannot undo the move. The warning is louder than the capacity one on purpose: the cron leader's fires follow the stored queue while producers enqueue by their own literal, so a persistent mismatch means the fleet's two routing halves disagree; reconcile with `taskq actor-config move-queue` or by deploying the matching literal.
+- **The queue assignment** is operator-owned the same way, moved by `taskq actor-config move-queue`, never by a boot. A registered literal that differs from the stored queue is the rolling-deploy window of a move (or a literal that has not followed the assignment yet): the worker logs `actor-config-queue-override` at WARNING and boots, and the UPSERT never writes the column back on conflict, so a stale-literal pod cannot undo the move. Set [`TASKQ_ACTOR_QUEUE_DRIFT_POLICY=error`](#actor-queue-assignment-drift) to refuse that window instead, and follow [the drift-guarded rolling move](#rolling-an-actors-queue-with-the-drift-guard-on) when you do. The warning is louder than the capacity one on purpose: the cron leader's fires follow the stored queue while producers enqueue by their own literal, so a persistent mismatch means the fleet's two routing halves disagree; reconcile with `taskq actor-config move-queue` or by deploying the matching literal.
 - **Metadata** still guards against real bugs (no operator surface can move it, so any mismatch is one) and behaves exactly as before:
   - **`force=False` (default):** a mismatch raises `ActorConfigDriftList` and the worker refuses to start. The CLI prints the drift details and instructs the operator to re-run with `--force-update-actor-config`.
   - **`force=True`:** logs `actor-config-drift-overwrite` at ERROR for each drifted field and overwrites the stored value.
@@ -854,6 +854,174 @@ The fields checked for structural drift are: `metadata`. Actor name changes requ
 
 ---
 
+## Strict boot guards
+
+Three opt-in settings turn a bootstrap condition that is warning-only by
+default into a refused boot. Each is a `WorkerBootPolicy` — `"warn"` (the
+default) or `"error"` — and any other value fails settings load rather than
+booting a replica with the guard silently off. The type is importable
+(`from taskq import WorkerBootPolicy`) for code that assembles
+`WorkerSettings` programmatically.
+
+| Setting | Default | Boot refuses under `"error"` when … |
+|---|---|---|
+| `TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY` | `warn` | publishing the registered rate-limit buckets, reconciling this worker's reservation slot rows, materialising them, or verifying their shape fails or overruns `TASKQ_DISPATCHER_COMMAND_TIMEOUT` |
+| `TASKQ_ACTOR_QUEUE_COVERAGE_POLICY` | `warn` | `TASKQ_QUEUES` is empty, a registered actor (vanilla or projected workflow cohort) routes to a queue this worker does not consume, or the stored assignments cannot be read |
+| `TASKQ_ACTOR_QUEUE_DRIFT_POLICY` | `warn` | an actor's declared queue disagrees with its stored `actor_config.queue`, or the stored assignments cannot be read |
+
+Every refusal raises a subclass of `WorkerBootError` (itself a `TaskQError`),
+and a refusal that wraps an underlying failure chains it on `__cause__`, so a
+supervisor can log the exact cause and not just the policy verdict:
+
+```python no-exec — not executed: fragment of a supervisor's boot wrapper
+from taskq import (
+    ActorQueueAssignmentDriftError,
+    ActorQueueCoverageError,
+    RateLimitSynchronizationError,
+    WorkerBootError,
+)
+from taskq.worker import worker_main_async
+
+try:
+    exit_code = await worker_main_async(settings)
+except RateLimitSynchronizationError:
+    ...  # buckets/slots unusable; fix the store and let the supervisor retry
+except ActorQueueCoverageError:
+    ...  # this worker serves actors whose work it can never claim
+except ActorQueueAssignmentDriftError:
+    ...  # declared routing disagrees with the operator-owned assignment
+except WorkerBootError:
+    ...  # the base, for a wrapper that treats every opt-in refusal alike
+except Exception:
+    ...  # an ordinary boot failure, not a policy refusal
+```
+
+A refusal is a clean boot failure, never a half-started worker. The actor-queue
+guards and the reservation materialisation/shape gate run after
+`register_worker`; the initial bucket/slot synchronization can refuse earlier.
+Every refusal lands before either `sync_actor_config` write, cron registration,
+signal installation, the health server and the worker `TaskGroup`. A refusing
+process therefore leaves stored `actor_config` rows unchanged and deregisters
+any worker row it registered (no fresh-heartbeated ghost for the staleness
+sweep).
+
+All three are independent opt-ins. Enabling them together is the strict
+single-deploy posture: the three silent boot-time degradations these policies
+cover become refusals a process supervisor retries.
+
+### Rate-limit and reservation slot synchronization
+
+`TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY=error` covers four bootstrap steps, each
+bounded by `TASKQ_DISPATCHER_COMMAND_TIMEOUT` (pool checkout and statement
+alike):
+
+1. publishing the registered rate-limit buckets (`sync_rate_limit_buckets`),
+2. reconciling this worker's reservation slot rows (`sync_slots`),
+3. materialising each of this worker's own reservations (`ensure_slots`), and
+4. verifying the stored slot shape of those reservations
+   (`verify_reservation_slots`, see
+   [rate-limiting.md](rate-limiting.md#verify_reservation_slotsreservations-pool-schemataskq-timeoutnone-none)).
+
+The scope is this worker's **statically declared** reservations — the vanilla
+actors' and workflow nodes' `ConcurrencyReservation`s. Operator-mutable
+queue-cap buckets (`taskq:global:queue:<queue>`) are excluded: they are
+reconciled by the queue-cap startup pass and refreshed live, so a concurrent
+`taskq queues set-max-concurrent` cannot make this shape gate refuse a boot.
+
+A non-empty `SyncResult.skipped_held` is a report, never a failure: those are
+the excess rows an active rolling shrink marked `draining` and left to their
+holders. Before verifying, boot reconciles the exact set it verifies, so a
+bucket shrunk since its last boot does not fail on the stale rows the previous
+cap left behind. The verifier itself only judges the capacity a bucket can
+serve, not whether it is busy: held rows pass.
+
+The default `"warn"` keeps the historical events (`sync_rate_limit_buckets_failed`,
+`sync_slots_failed`, `ensure_slots_timeout`, `ensure_slots_failed`) and boots
+anyway. That is the silent failure mode this policy exists for: the worker
+serves green health probes while every reservation acquire denies and snoozes
+its jobs. Reach for `"error"` wherever a process supervisor exists to retry.
+
+### Actor queue coverage
+
+`TASKQ_ACTOR_QUEUE_COVERAGE_POLICY=error` refuses the boot when this worker
+serves work it can never dispatch:
+
+- `TASKQ_QUEUES` resolves to an empty list — also when no vanilla actor is
+  registered, because a pure-workflow process strands its cohorts the same way;
+- a registered actor's **effective** queue — the stored `actor_config.queue`
+  when a row exists, the `@actor(queue=...)` (or the projected workflow
+  cohort's) literal only on a first boot — is outside `TASKQ_QUEUES`;
+- the stored assignments cannot be read: a policy that judges coverage must
+  never silently fall back to literals nothing routes by.
+
+Every offending `actor -> queue` route is named in one aggregated,
+deterministically sorted refusal, alongside the worker's consumed set. It covers
+vanilla actors and projected workflow cohorts in the same judgement, before
+either sync writes.
+
+The judgment is deliberately *not* the same question as
+[`TASKQ_QUEUES_STRICT`](#queue-selection): strict mode's worker-side gate refuses
+a **configured queue nothing routes to** (and its submit-side gate refuses an
+enqueue no assignment serves), while this policy refuses an **actor routed to a
+queue this worker does not consume**. The two are orthogonal and may be enabled
+together; together they close the loop from both ends. The default `"warn"` keeps
+the aggregated `actors-on-unconsumed-queues` / `worker-consumes-no-queues`
+warnings, which are correct for heterogeneous fleets where a sibling worker
+legitimately consumes the queue.
+
+### Actor queue assignment drift
+
+`TASKQ_ACTOR_QUEUE_DRIFT_POLICY=error` refuses the boot when an actor's declared
+queue disagrees with the operator-owned stored assignment. The stored queue is
+what routes cron fires and re-pended rows, so a build whose literal never
+followed a move keeps a fleet's two routing halves apart; under the default
+`"warn"` that divergence is `sync_actor_config`'s
+[`actor-config-queue-override`](#actorconfig-sync) warning.
+
+- A **missing** stored row is not drift: the first boot seeds it, and refusing
+  there would crash-loop every new actor's first deploy.
+- Every drift is named in one aggregated, sorted refusal as
+  `actor (stored=…, declared=…)`, with the remediation (`taskq actor-config
+  move-queue` or align the literal).
+- The stored assignment is never overwritten by a boot. Move it with
+  `taskq actor-config move-queue`.
+- `TASKQ_FORCE_UPDATE_ACTOR_CONFIG=true` does **not** bypass it: that flag owns
+  structural `metadata` only, and the queue column is not metadata.
+
+Under the default `"warn"`, `sync_actor_config` keeps emitting
+`actor-config-queue-override` and booting, which is the correct behaviour during
+an ordinary rolling move (see the procedure below).
+
+### Rolling an actor's queue with the drift guard on
+
+With `TASKQ_ACTOR_QUEUE_DRIFT_POLICY=error`, the normal rolling-move window —
+stored assignment already flipped, some pods still running the old literal — is
+exactly what the policy refuses. A pod restart or autoscale during the move
+would crash-loop. The safe procedure temporarily relaxes the guard, and the
+relaxation must reach the fleet **before** the assignment flips:
+
+1. **Set `TASKQ_ACTOR_QUEUE_DRIFT_POLICY=warn` in the deployment configuration
+   and roll the fleet.** Every pod must be running with `warn` before the next
+   step; a pod still booted with `error` that restarts mid-move will refuse.
+2. **Run the move:** `taskq actor-config move-queue mailer email_tier`. The
+   stored assignment flips; old-literal pods keep booting (with the
+   `actor-config-queue-override` warning) and the stored queue routes the work.
+3. **Deploy the matching `@actor(queue=...)` and workflow
+   `step(..., queue=...)` declarations across the fleet** and keep every worker
+   consuming the old queue until its backlog has drained (see
+   [Moving an actor between queues](#actorconfig-sync)).
+4. **Restore `TASKQ_ACTOR_QUEUE_DRIFT_POLICY=error` and roll the fleet again**
+   once every pod declares the moved assignment. From then on a stale literal
+   fails the boot instead of silently keeping a pod whose code disagrees with
+   the operator-owned routing.
+
+For a fleet where moves are operator actions (not code changes), leave the
+policy at `error` between moves and re-run the four steps per move; nothing in
+the move itself requires the guard to be off beyond the window where literals
+and assignment disagree.
+
+---
+
 ## Running multiple workers
 
 Multiple worker processes against the same database are fully supported. Each process registers a separate row in `{schema}.workers` with its own UUID, hostname, and PID.
@@ -862,7 +1030,7 @@ Multiple worker processes against the same database are fully supported. Each pr
 
 **Single leader.** Only one worker holds the `taskq:maintenance_leader:<schema>` advisory lock at a time. Other workers retry election on every `heartbeat_interval` tick. If the leader pod dies, the lock is released when the connection closes, and another worker wins the next election.
 
-**Rolling deploy gotcha.** Old and new worker versions that declare different `queue` literals for the same actor name both boot: each logs `actor-config-queue-override` (the old side) or matches (the new side), and the stored assignment (the newest one, moved by `taskq actor-config move-queue`) stays authoritative throughout the rollout. Make sure workers consume both queues for the duration of the window and drop the old queue from `TASKQ_QUEUES` only after every producer runs the new literal and its backlog has drained.
+**Rolling deploy gotcha.** Old and new worker versions that declare different `queue` literals for the same actor name both boot: each logs `actor-config-queue-override` (the old side) or matches (the new side), and the stored assignment (the newest one, moved by `taskq actor-config move-queue`) stays authoritative throughout the rollout. With `TASKQ_ACTOR_QUEUE_DRIFT_POLICY=error` that window is a refusal instead — follow [the drift-guarded rolling move](#rolling-an-actors-queue-with-the-drift-guard-on). Make sure workers consume both queues for the duration of the window and drop the old queue from `TASKQ_QUEUES` only after every producer runs the new literal and its backlog has drained.
 
 A rolling deploy that changes `metadata` for the same actor name still trips the startup guard: new pods fail with `ActorConfigDriftList`. Best practice:
 
@@ -1161,7 +1329,11 @@ All variables use the `TASKQ_` prefix. `WorkerSettings` extends `TaskQSettings`;
 | `TASKQ_WORKER_GROUP` | `str` | `default` | Consumer group name on CONSUMER spans |
 | `TASKQ_LOG_FORMAT` | `str` | `json` | `json` or `console` |
 | `TASKQ_LOG_LEVEL` | `str` | `INFO` | Root logger level with `configure_logging=True`; only the `"taskq"` logger level with `configure_logging=False` |
-| `TASKQ_FORCE_UPDATE_ACTOR_CONFIG` | `bool` | `False` | Overwrite metadata-drifted actor-config rows without raising (the queue assignment and capacity fields are never boot-rewritten); see [ActorConfig sync](#actorconfig-sync) |
+| `TASKQ_FORCE_UPDATE_ACTOR_CONFIG` | `bool` | `False` | Overwrite metadata-drifted actor-config rows without raising (the queue assignment and capacity fields are never boot-rewritten, and it does not bypass `TASKQ_ACTOR_QUEUE_DRIFT_POLICY=error`); see [ActorConfig sync](#actorconfig-sync) |
+| `TASKQ_QUEUES_STRICT` | `bool` | `False` | Refuse a submit whose queue no registered assignment and no declared queue set serves, and a worker boot whose configured queue nothing routes to; orthogonal to the actor-queue boot policies below |
+| `TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY` | `warn` \| `error` | `warn` | Refuse the boot when rate-limit bucket publish, slot reconcile/materialisation, or slot-shape verification fails; see [Strict boot guards](#strict-boot-guards) |
+| `TASKQ_ACTOR_QUEUE_COVERAGE_POLICY` | `warn` \| `error` | `warn` | Refuse the boot when this worker consumes no queues or serves an actor routed to a queue it does not consume; see [Actor queue coverage](#actor-queue-coverage) |
+| `TASKQ_ACTOR_QUEUE_DRIFT_POLICY` | `warn` \| `error` | `warn` | Refuse the boot when a declared queue disagrees with the stored assignment; see [Actor queue assignment drift](#actor-queue-assignment-drift) |
 | `TASKQ_PRUNE_SCHEDULE_UTC` | `str` | `03:00` | Daily fire time for the prune sweep (Sweep 5) in `HH:MM` UTC. Ignored when `TASKQ_PRUNE_CRON_EXPR` is set. |
 | `TASKQ_PRUNE_CRON_EXPR` | `str \| None` | `None` | Full 5-field cron for the prune sweep; overrides `TASKQ_PRUNE_SCHEDULE_UTC`. |
 | `TASKQ_PRUNE_BATCH_SIZE` | `int` | `10000` | Rows per prune CTE batch. |

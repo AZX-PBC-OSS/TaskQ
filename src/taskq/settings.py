@@ -111,9 +111,10 @@ type WorkerBootPolicy = Literal["warn", "error"]
 ``"warn"`` (the default, and the behaviour of every guard before this
 surface existed) logs the condition and lets the worker boot. ``"error"``
 refuses the boot with the guard's :class:`~taskq.exceptions.WorkerBootError`
-subclass, whose ``__cause__`` is the exact underlying failure, so a process
-supervisor crash-loops a deployment whose rate limits or routing it cannot
-trust instead of serving work that will never dispatch.
+subclass. When the refusal wraps an underlying failure, that exact failure rides
+``__cause__``, so a process supervisor crash-loops a deployment whose rate
+limits or routing it cannot trust instead of serving work that will never
+dispatch.
 """
 
 # Same dotenvmodel 1.1.0 constraint as ``_RedisProtocolField`` above: the
@@ -3353,7 +3354,7 @@ class WorkerSettings(TaskQSettings):
         validator=_worker_boot_policy_validator,
         description="TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY. What worker boot "
         "does when publishing the registered rate-limit buckets, reconciling "
-        "this worker's reservation slot rows, or verifying their shape fails "
+        "or materialising this worker's reservation slot rows, or verifying their shape fails "
         "or exceeds dispatcher_command_timeout. 'warn' (the default) logs the "
         "failure and boots, the historical behaviour: a worker whose slots "
         "never materialised serves green health probes while every reservation "
