@@ -227,9 +227,9 @@ async def test_surrogate_progress_state_lands_escaped(
         )
     assert row is not None
     assert row["status"] == "succeeded"
-    import orjson
+    from taskq._json import loads
 
-    progress = orjson.loads(row["progress_state"])
+    progress = loads(row["progress_state"])
     assert progress["detail"] == {"name": "\\udcff"}, (
         f"the surrogate must land escaped (visible in the stored jsonb), got {progress!r}"
     )

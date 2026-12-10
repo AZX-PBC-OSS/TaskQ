@@ -375,9 +375,9 @@ async def test_fastapi_app_enqueue_and_stream(
         post_resp = await _asgi_request(app, "POST", "/jobs")
         assert post_resp["status"] == 200
 
-        import orjson
+        from taskq._json import loads
 
-        body = orjson.loads(post_resp["body"])
+        body = loads(post_resp["body"])
         assert "job_id" in body, f"response body missing job_id: {body!r}"
         job_id = body["job_id"]
 

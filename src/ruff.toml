@@ -2,7 +2,7 @@
 #
 # `src/` inherits the repository's rules and adds one ban the rest of the repo
 # cannot carry: stdlib `json`. Every JSON read and write goes through
-# `taskq._json` (orjson-backed, with TaskQ's own NUL and surrogate handling),
+# `taskq._json` (meteorjson-backed, with TaskQ's own NUL and surrogate handling),
 # so a direct stdlib import would silently diverge on those semantics. Tests,
 # scripts, benchmarks, examples and validation code legitimately use stdlib
 # `json` and live outside this tree, which is why the ban is scoped here
@@ -14,4 +14,4 @@ extend = "../pyproject.toml"
 cache-dir = "../.ruff_cache"
 
 [lint.flake8-tidy-imports.extend-banned-api]
-"json".msg = "Import `taskq._json` (`dumps`, `loads`) instead of stdlib `json` — the library's JSON boundary carries orjson semantics plus TaskQ's NUL/surrogate handling. If a stdlib `json` use is genuinely correct here, add `# noqa: TID251` with a `Why:` comment."
+"json".msg = "Import `taskq._json` (`dumps`, `loads`) instead of stdlib `json` — the library's JSON boundary carries meteorjson semantics plus TaskQ's NUL/surrogate handling. If a stdlib `json` use is genuinely correct here, add `# noqa: TID251` with a `Why:` comment."

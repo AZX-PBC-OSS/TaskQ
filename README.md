@@ -284,7 +284,7 @@ src/taskq/
   aws.py               - AWS IAM RDS credential provider (`taskq-py[aws]`)
   vault.py             - HashiCorp Vault dynamic DB credential provider (`taskq-py[vault]`)
   connections.py       - BYO asyncpg/Redis connection & pool factory helpers
-  _json.py             - orjson-backed dumps/loads (stdlib json never imported)
+  _json.py             - meteorjson-backed dumps/loads (stdlib json never imported)
 examples/              - runnable FastAPI trigger app, workflow demos, & worker entrypoints
 docker-compose.yml     - Postgres 18 + Redis 8 for local dev
 ```
@@ -300,7 +300,7 @@ docker-compose.yml     - Postgres 18 + Redis 8 for local dev
 | typer        | CLI definitions                                        |
 | pydantic v2  | Data models and validation                             |
 | dotenvmodel  | Typed env config with cascading `.env` discovery       |
-| orjson       | JSON serialization                                     |
+| meteorjson   | JSON serialization                                     |
 | structlog    | Structured logging                                     |
 | OpenTelemetry SDK (+ optional OTLP exporter) | Vendor-neutral observability |
 

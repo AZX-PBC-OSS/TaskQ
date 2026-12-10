@@ -446,9 +446,9 @@ def bench_poll_state_twin(data_items: int) -> tuple[str, float, float, bool, str
     A: the current shape - asyncpg's jsonb str is parsed (loads) and the
        response dict is re-encoded (dumps).
     B: variant - the raw jsonb text is embedded verbatim via
-       orjson.Fragment; zero parse, zero re-encode of the state.
+       meteorjson.Fragment; zero parse, zero re-encode of the state.
     """
-    import orjson
+    import meteorjson
 
     from taskq._json import dumps_str, loads
 
@@ -458,7 +458,7 @@ def bench_poll_state_twin(data_items: int) -> tuple[str, float, float, bool, str
     def a() -> bytes:
         parsed = loads(raw_jsonb)
         progress_state = parsed if isinstance(parsed, dict) else None
-        return orjson.dumps(
+        return meteorjson.dumps(
             {
                 "status": "running",
                 "progress_state": progress_state,
@@ -467,10 +467,10 @@ def bench_poll_state_twin(data_items: int) -> tuple[str, float, float, bool, str
         )
 
     def b() -> bytes:
-        return orjson.dumps(
+        return meteorjson.dumps(
             {
                 "status": "running",
-                "progress_state": orjson.Fragment(raw_jsonb.encode()),
+                "progress_state": meteorjson.Fragment(raw_jsonb.encode()),
                 "progress_seq": 7,
             }
         )

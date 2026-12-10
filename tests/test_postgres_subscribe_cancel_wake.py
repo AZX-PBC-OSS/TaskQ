@@ -33,10 +33,10 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 import asyncpg
-import orjson
 import pytest
 
 from taskq._ids import new_job_id, new_uuid
+from taskq._json import dumps_str
 from taskq.backend._protocol import EnqueueArgs
 from taskq.constants import events_channel, wake_channel, worker_channel
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
@@ -58,7 +58,7 @@ pytestmark = pytest.mark.integration
 
 def _cancel_payload(job_id: str, worker_id: str) -> str:
     """Build a JSON cancel payload matching the production ``pg_notify`` format."""
-    return orjson.dumps({"type": "cancel", "job_id": job_id, "worker_id": worker_id}).decode()
+    return dumps_str({"type": "cancel", "job_id": job_id, "worker_id": worker_id})
 
 
 def _make_enqueue_args(

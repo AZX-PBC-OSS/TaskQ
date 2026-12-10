@@ -11,6 +11,7 @@ is the source of truth.
 
 from __future__ import annotations
 
+import sys
 from uuid import UUID
 
 import asyncpg
@@ -441,3 +442,32 @@ def test_live_nul_is_detected_at_the_max_result_bytes_boundary(n_units: int) -> 
     assert len(payload) == size
     assert _encoded_has_nul(payload) is True
     assert _oracle(payload) is True
+
+
+# ── JSON backend security invariants ────────────────────────────────────
+
+
+class TestJsonBackendSecurityInvariants:
+    """Behavioral regression tests for the meteorjson-backed JSON boundary."""
+
+    def test_loads_rejects_released_memoryview_with_value_error(self) -> None:
+        """A released memoryview raises ValueError cleanly instead of dereferencing freed memory."""
+        mv = memoryview(b'{"ok":true}')
+        mv.release()
+        with pytest.raises(ValueError):
+            loads(mv)
+
+    def test_loads_rejects_excessive_nesting_depth_with_value_error(self) -> None:
+        """Deeply nested documents fail with ValueError rather than overflowing the stack."""
+        deep = "[" * 2000 + "]" * 2000
+        with pytest.raises(ValueError):
+            loads(deep)
+
+    def test_importing_taskq_does_not_load_orjson(self) -> None:
+        """TaskQ's JSON boundary binds to meteorjson and never loads the orjson package."""
+        import taskq
+        import taskq._json
+
+        assert taskq._json.loads(taskq._json.dumps({"ok": True})) == {"ok": True}
+        assert taskq.__name__ == "taskq"
+        assert "orjson" not in sys.modules

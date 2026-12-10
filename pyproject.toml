@@ -21,6 +21,9 @@ dependencies = [
     "asyncpg>=0.32.0",
     "croniter>=6.2.4",
     "dotenvmodel>=1.5.0",
+    # Patched drop-in replacement for orjson addressing PYSEC-2026-4403 through
+    # PYSEC-2026-4406 (planned long-term migration prior to May 31, 2027 EOL).
+    "meteorjson>=3.13.0",
     # 1.30.0 is the real floor for TaskQ's import surface, not a
     # latest-at-the-time-of-writing pin. Most of what src/taskq uses is
     # long-stable (trace.Span/SpanKind/StatusCode/Tracer, metrics.
@@ -36,7 +39,6 @@ dependencies = [
     # so a >=1.44.0 floor makes TaskQ and Azure Monitor / Application
     # Insights export mutually unresolvable.
     "opentelemetry-api>=1.30.0",
-    "orjson>=3.11.9",
     "pydantic>=2.13.4",
     "structlog>=26.1.0",
     # First-party Rust text/redaction toolkit (AZX PBC). >=0.23.0 provides

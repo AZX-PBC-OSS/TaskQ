@@ -571,13 +571,13 @@ def test_notify_hostile_payload_drops_with_its_counter(
 def test_notify_valid_cancel_payload_still_wakes(_notify_counter: list[int]) -> None:
     """The counter counts only DROPS: a well-formed cancel envelope still
     wakes the subscribers and does not touch the parse-failed counter."""
-    import orjson
+    from taskq._json import dumps_str
 
     backend = _BackendStub()
     event = asyncio.Event()
     backend._cancel_subscribers.append(event)
     cb = notify_mod._make_events_callback(backend, _WORKER_ID)
-    payload = orjson.dumps({"type": "cancel", "job_id": "x", "worker_id": str(_WORKER_ID)}).decode()
+    payload = dumps_str({"type": "cancel", "job_id": "x", "worker_id": str(_WORKER_ID)})
     cb(None, 0, "channel", payload)  # pyright: ignore[reportArgumentType]  # Why: duck-typed backend/connection, see above.
     assert event.is_set()
     assert _notify_counter[0] == 0

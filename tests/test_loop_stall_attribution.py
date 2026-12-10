@@ -6,7 +6,7 @@ main thread, with the real ``LoopLagWatchdog`` thread sampling it:
 - ``blocking_call``: an actor whose body calls ``time.sleep`` releases the
   GIL, so the watchdog thread keeps ticking (its own waits stay on time)
   while the loop cannot schedule.
-- ``gil_held``: an actor whose body parses a large document with orjson
+- ``gil_held``: an actor whose body parses a large document with meteorjson
   holds the GIL for the whole parse, starving even the watchdog thread's
   wakeups (the second classifier signal).
 
@@ -24,7 +24,7 @@ import structlog
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from pydantic import BaseModel
 
-orjson = pytest.importorskip("orjson")
+meteorjson = pytest.importorskip("meteorjson")
 
 import taskq.obs as obs_mod  # noqa: E402  # Why: importorskip guard must precede.
 import taskq.obs._otel as otel_mod  # noqa: E402
@@ -46,7 +46,7 @@ class _Payload(BaseModel):
     value: int = 0
 
 
-# A document sized so one orjson parse holds the GIL for far longer than
+# A document sized so one meteorjson parse holds the GIL for far longer than
 # the warn budget (about 60ms per parse against a 50ms warn budget): an
 # unmistakable hold, not scheduler noise. Built once at import: building
 # it inside the probe would itself stall the loop with pure-Python work
@@ -61,9 +61,9 @@ async def _blocking_probe(payload: _Payload) -> None:
 
 @actor(name="stall_gil_probe", queue="default")
 async def _gil_probe(payload: _Payload) -> None:
-    orjson.loads(_GIL_DOCUMENT)
-    orjson.loads(_GIL_DOCUMENT)
-    orjson.loads(_GIL_DOCUMENT)
+    meteorjson.loads(_GIL_DOCUMENT)
+    meteorjson.loads(_GIL_DOCUMENT)
+    meteorjson.loads(_GIL_DOCUMENT)
     # Keep the loop blocked after the parses: the watchdog thread, starved
     # since the first parse began, only gets to poll once the GIL frees,
     # and this keeps the actor's own frame on the stack it samples there
