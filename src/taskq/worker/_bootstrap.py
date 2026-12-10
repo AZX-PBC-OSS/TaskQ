@@ -3908,11 +3908,16 @@ async def worker_main_async(
                     await worker
             return 0
 
-    The event is raised once, synchronously, after all required bootstrap
-    work (pools, worker registration, actor/queue capacity sync, rate-limit
-    and reservation sync, cron convergence, isolated process-pool warm-up,
-    and health/metrics listener startup when health is enabled) and after
-    every long-lived sibling task has been spawned. It does **not** mean the
+    The entrypoint clears the event before any bootstrap work, so one event
+    can be reused across worker restarts. The clear lands when the worker task
+    first runs, so create that task before anything waits on the event (as
+    above): a waiter built earlier, or a bare ``await ready.wait()``, still
+    returns on the previous run's stale signal. It is then raised once,
+    synchronously, after all required bootstrap work (pools, worker
+    registration, actor/queue capacity sync, rate-limit and reservation sync,
+    cron convergence, isolated process-pool warm-up, and health/metrics
+    listener startup when health is enabled) and after every long-lived
+    sibling task has been spawned. It does **not** mean the
     first heartbeat has landed or that probes answer ``200``: ``/ready``
     follows the worker's own readiness checks, so a fresh worker can report
     not-ready for a beat after
@@ -3921,6 +3926,10 @@ async def worker_main_async(
     worker task as well as the event: a failed boot must surface its
     exception immediately instead of parking until the timeout.
     """
+    if ready_event is not None:
+        # A reused event belongs to this boot, not the previous worker run.
+        ready_event.clear()
+
     from taskq.scheduler import get_registered_crons
 
     schedule_specs = cron_registry if cron_registry is not None else get_registered_crons()

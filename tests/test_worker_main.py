@@ -19,7 +19,7 @@ import logging
 import signal
 from collections.abc import AsyncIterator, Callable, Coroutine, Generator
 from contextlib import AsyncExitStack, ExitStack, contextmanager
-from typing import Any, cast
+from typing import Any, Never, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
@@ -1794,6 +1794,38 @@ async def test_ready_event_stays_unset_when_startup_fails_before_the_live_loop(
     ):
         await _main(settings, ready_event=ready_event)
 
+    assert ready_event.is_set() is False
+
+
+async def test_ready_event_from_previous_run_does_not_mark_restart_ready(
+    settings: WorkerSettings,
+) -> None:
+    """A reused event is cleared before a restarted worker begins bootstrap.
+
+    Embedders can keep one event across worker restarts. Its signal from the
+    previous run must not release the next readiness wait before dependencies open.
+    """
+    ready_event = asyncio.Event()
+    ready_event.set()
+    ready_during_pool_open: list[bool] = []
+
+    async def _fail_dispatcher_pool() -> Never:
+        ready_during_pool_open.append(ready_event.is_set())
+        raise RuntimeError("dispatcher pool unavailable")
+
+    connections = WorkerConnections(dispatcher_pool_factory=_fail_dispatcher_pool)
+    with (
+        patch("taskq.worker._bootstrap.setup_logging", autospec=True),
+        pytest.raises(RuntimeError, match="dispatcher pool unavailable"),
+    ):
+        await worker_main_async(
+            settings,
+            connections=connections,
+            cron_registry=[],
+            ready_event=ready_event,
+        )
+
+    assert ready_during_pool_open == [False]
     assert ready_event.is_set() is False
 
 
