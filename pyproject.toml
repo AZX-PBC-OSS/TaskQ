@@ -1097,7 +1097,7 @@ dev = [
     # reads ``self._id``, so no declared ``xdist_group`` reached the scheduler
     # and every grouped test was split across workers. Lift the cap once an
     # xdist release reads pytest 9.2's node ID.
-    "pytest>=9.1.1,<9.2.0",
+    "pytest>=9.1.1,<9.3.0",
     "pytest-asyncio>=1.4.0",
     "pytest-cov>=7.1.0",
     "pytest-gremlins>=1.9.0",
