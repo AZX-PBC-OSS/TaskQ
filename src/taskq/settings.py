@@ -3364,6 +3364,40 @@ class WorkerSettings(TaskQSettings):
         "replica that can never dispatch reserved work. Independent of "
         "TASKQ_QUEUES_STRICT.",
     )
+    actor_queue_coverage_policy: _WorkerBootPolicyField = Field(
+        default="warn",
+        validator=_worker_boot_policy_validator,
+        description="TASKQ_ACTOR_QUEUE_COVERAGE_POLICY. What worker boot "
+        "does when this worker consumes no queues, when a registered actor "
+        "(vanilla or projected workflow cohort) routes to a queue outside "
+        "TASKQ_QUEUES, or when the stored actor_config queue assignments "
+        "cannot be read. 'warn' (the default) logs the aggregated coverage "
+        "warning and boots, the historical behaviour: heterogeneous fleets "
+        "legitimately split queues across workers, so one process cannot "
+        "know whether a sibling consumes the queue. 'error' refuses boot with "
+        "ActorQueueCoverageError (a WorkerBootError) naming every offending "
+        "actor -> queue route before any sync_actor_config write, because a "
+        "workflow cohort's queue is an inherited default and its stranding is "
+        "silent by construction. Orthogonal to TASKQ_QUEUES_STRICT: both may "
+        "be enabled together.",
+    )
+    actor_queue_drift_policy: _WorkerBootPolicyField = Field(
+        default="warn",
+        validator=_worker_boot_policy_validator,
+        description="TASKQ_ACTOR_QUEUE_DRIFT_POLICY. What worker boot "
+        "does when a registered actor's declared queue (the "
+        "@actor(queue=...) literal or a projected workflow cohort's queue) "
+        "disagrees with its stored actor_config assignment, or when the "
+        "stored assignments cannot be read. 'warn' (the default) leaves "
+        "sync_actor_config's historical actor-config-queue-override warning "
+        "and preserves the stored queue, the blessed rolling-deploy window "
+        "of `taskq actor-config move-queue`. 'error' refuses boot with "
+        "ActorQueueAssignmentDriftError (a WorkerBootError) before any "
+        "sync_actor_config write, naming every drifted actor and the "
+        "remediation; a missing stored row is allowed (the first boot seeds "
+        "it). TASKQ_FORCE_UPDATE_ACTOR_CONFIG does not bypass it, and the "
+        "stored queue is never overwritten.",
+    )
 
     # -- Actor config drift handling ---------------------------------------
     force_update_actor_config: bool = Field(

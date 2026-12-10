@@ -28,6 +28,8 @@ import taskq.testing.template
 _NEW_EXPORTS = [
     "ActorFirePolicy",
     "ActorFirePolicyLike",
+    "ActorQueueAssignmentDriftError",
+    "ActorQueueCoverageError",
     "Backend",
     "Clock",
     "CronDefinitionOwner",
@@ -118,16 +120,25 @@ def test_worker_boot_policy_and_refusal_hierarchy_share_one_definition() -> None
     assert "WorkerBootPolicy" in settings_mod.__all__
     assert set(get_args(taskq.WorkerBootPolicy.__value__)) == {"warn", "error"}
 
-    for name in ("WorkerBootError", "RateLimitSynchronizationError"):
+    for name in (
+        "WorkerBootError",
+        "RateLimitSynchronizationError",
+        "ActorQueueCoverageError",
+        "ActorQueueAssignmentDriftError",
+    ):
         exported = getattr(taskq, name)
         assert exported is getattr(exc_mod, name)
-        assert exported is getattr(ratelimit_mod, name)
         assert name in exc_mod.__all__
-        assert name in ratelimit_mod.__all__
         assert name in taskq.__all__
+
+    for name in ("WorkerBootError", "RateLimitSynchronizationError"):
+        assert getattr(taskq, name) is getattr(ratelimit_mod, name)
+        assert name in ratelimit_mod.__all__
 
     assert issubclass(taskq.WorkerBootError, taskq.TaskQError)
     assert issubclass(taskq.RateLimitSynchronizationError, taskq.WorkerBootError)
+    assert issubclass(taskq.ActorQueueCoverageError, taskq.WorkerBootError)
+    assert issubclass(taskq.ActorQueueAssignmentDriftError, taskq.WorkerBootError)
     # ``verify_reservation_slots`` is a standalone helper usable outside worker
     # boot, so its error stays outside the boot-refusal hierarchy.
     assert not issubclass(taskq.ReservationSlotShapeError, taskq.WorkerBootError)

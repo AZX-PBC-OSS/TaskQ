@@ -25,6 +25,8 @@ __all__ = [
     "ActorHasActiveJobsError",
     "ActorHasEnabledSchedulesError",
     "ActorNotFoundError",
+    "ActorQueueAssignmentDriftError",
+    "ActorQueueCoverageError",
     "BackpressureError",
     "BatchAbortedError",
     "BatchIdExistsError",
@@ -997,12 +999,12 @@ class WorkerBootError(TaskQError):
     """Base for opt-in worker bootstrap guards that refuse the boot.
 
     Raised when a :data:`~taskq.settings.WorkerBootPolicy` setting is
-    ``"error"`` and boot cannot satisfy the guarantee it names. The exact
-    underlying failure rides ``__cause__`` (a sync error, a
-    :class:`TimeoutError`, or a :class:`ReservationSlotShapeError`), so a
-    supervisor catches one type for every opt-in refusal and still logs the
-    real cause. Bootstrap raises it cleanly: the layer that refuses does not
-    also log the same failure.
+    ``"error"`` and boot cannot satisfy the guarantee it names. When a guard
+    wraps an underlying failure (a sync error, a :class:`TimeoutError`, or a
+    :class:`ReservationSlotShapeError`), that failure rides ``__cause__``.
+    A supervisor therefore catches one type for every opt-in refusal and can
+    still log the real cause. Bootstrap raises cleanly: the layer that refuses
+    does not also log the same failure.
     """
 
 
@@ -1014,6 +1016,35 @@ class RateLimitSynchronizationError(WorkerBootError):
     slot rows, or verifying their shape fails or times out within
     ``dispatcher_command_timeout``. The failing operation and bucket (where one
     is named) are in the message and the underlying exception in ``__cause__``.
+    """
+
+
+class ActorQueueCoverageError(WorkerBootError):
+    """Registered actors route to queues this worker never dispatches.
+
+    Raised by worker bootstrap under ``actor_queue_coverage_policy="error"``
+    when ``TASKQ_QUEUES`` is empty, when a registered actor's effective queue
+    (its stored ``actor_config`` assignment, or the declared
+    ``@actor(queue=...)`` literal on a first boot) is outside this worker's
+    consumed set, or when the stored assignments cannot be read. The message
+    aggregates every offending ``actor -> queue`` route beside the consumed
+    set, so one boot reports every strand; an unreadable snapshot carries the
+    underlying exception in ``__cause__``.
+    """
+
+
+class ActorQueueAssignmentDriftError(WorkerBootError):
+    """A declared actor queue disagrees with its stored assignment.
+
+    Raised by worker bootstrap under ``actor_queue_drift_policy="error"``
+    before ``sync_actor_config`` writes, when one or more registered actors'
+    declared ``@actor(queue=...)`` (or a projected workflow cohort's queue)
+    differs from the operator-owned stored ``actor_config.queue``, or when the
+    stored assignments cannot be read. A missing stored row is allowed: the
+    first declaration seeds it, though a later same-named declaration must
+    agree with that seed. The message aggregates every drift and names the
+    remediation; an unreadable snapshot carries the underlying exception in
+    ``__cause__``.
     """
 
 

@@ -9,36 +9,36 @@ Decoration-time validation checks queue NAME FORMAT only, so bootstrap,
 where a process holds both every served actor's declared queue and its
 own consumed queues, is the only fix surface.
 
-Adversarial review rework notes pinned by this file:
+The coverage contract pinned by this file:
 
 - one aggregated event per boot, not one per actor: workgroup children
   each import the full actor registry while consuming a queue subset,
   so per-actor warnings would storm exactly the healthy heterogeneous
-  fleets the issue blesses. The affected actor→queue mapping rides the
-  ``actors`` field (the shape documented in docs/guides/workers.md, from
-  the parallel agent's committed variant), with the distinct unconsumed
-  queue names in ``queues`` and the worker's subscription in
-  ``worker_queues``.
+  fleets the warning blesses. The affected actor→queue mapping rides the
+  ``actors`` field (the shape documented in docs/guides/workers.md),
+  with the distinct unconsumed queue names in ``queues`` and the worker's
+  subscription in ``worker_queues``.
 - Empty ``settings.queues`` is a different, unambiguous failure - a
   worker that dispatches nothing - with its own single event.
 - A wiring pin: helper-level tests stay green when the production call
-  in ``_main`` is deleted, so the call itself is asserted structurally.
+  in ``_main`` is deleted, so the boot's own behaviour is asserted through
+  ``worker_main_async`` - both the vanilla registry's aggregate and the
+  registry-less empty-queues warning.
 
-Two cases are ported from the parallel agent's superseded
-``test_worker_queue_subscription_warnings.py`` (its remaining cases
-duplicated the controls above): the all-consumed multi-queue worker,
-and the two-unconsumed-queues mapping that discriminates per-actor
-filtering across multiple offending queues.
+Additional cases cover the all-consumed multi-queue worker and the
+two-unconsumed-queues mapping that discriminates per-actor filtering
+across multiple offending queues.
 
-Pure-Python unit tests - no PG required. Warnings are asserted as
-actually emitted (event, level, fields) via ``structlog.testing.
-capture_logs``, mirroring ``tests/test_migrate_on_start_worker.py``;
-the emitter is imported through the ``taskq.worker.run`` re-export seam,
-matching ``tests/test_worker_startup_warnings.py``.
+Pure-Python unit tests - no PG required - assert the emitter directly.
+Warnings are asserted as actually emitted (event, level, fields) via
+``structlog.testing.capture_logs``, mirroring
+``tests/test_migrate_on_start_worker.py``; the emitter is imported through
+the ``taskq.worker.run`` re-export seam, matching
+``tests/test_worker_startup_warnings.py``. The ``integration``-marked cases
+boot a real worker against real PostgreSQL to prove the wiring.
 """
 
 import logging
-from pathlib import Path
 
 import asyncpg
 import pytest
@@ -190,9 +190,8 @@ def test_mixed_registry_names_only_the_unconsumed_actors() -> None:
 
 
 def test_multi_queue_worker_consuming_all_actor_queues_stays_silent() -> None:
-    """Ported from the parallel agent's superseded suite: a worker
-    consuming several queues with actors targeting each of them is the
-    legitimate split-queue topology on one worker - per-actor silence
+    """A worker consuming several queues with actors targeting each of them
+    is the legitimate split-queue topology on one worker - per-actor silence
     must hold, not just for the everything-on-default shape."""
     settings = _make_settings(queues_csv="default,cron")
     registry = {
@@ -209,12 +208,11 @@ def test_multi_queue_worker_consuming_all_actor_queues_stays_silent() -> None:
 
 
 def test_mixed_registry_two_unconsumed_queues_maps_each_actor_to_its_queue() -> None:
-    """Ported from the parallel agent's superseded suite: one consumed
-    actor plus two unconsumed actors on DIFFERENT queues - the case that
-    discriminates the actor→queue mapping itself, which two parallel
-    name/queue lists cannot express (who is on which queue?). The mapping
-    is emitted sorted by actor name so the event is byte-stable across
-    boots."""
+    """One consumed actor plus two unconsumed actors on DIFFERENT queues -
+    the case that discriminates the actor→queue mapping itself, which two
+    parallel name/queue lists cannot express (who is on which queue?). The
+    mapping is emitted sorted by actor name so the event is byte-stable
+    across boots."""
     settings = _make_settings(queues_csv="default")
     registry = {
         "alpha": _make_actor_ref(name="alpha", queue="default"),
@@ -294,88 +292,56 @@ def test_empty_queues_with_empty_registry_still_warns_once() -> None:
     assert len([e for e in logs if e["event"] == _EMPTY_QUEUES_EVENT]) == 1
 
 
-def test_main_wires_the_warning_after_worker_id_and_before_sync() -> None:
-    """Structural wiring pin: ``_main`` must call the emitter exactly once,
-    inside an ``actor_registry is not None`` guard, after
-    ``bind_contextvars`` (worker_id correlation with the workers-table
-    row) and before ``sync_actor_config`` (whose drift raise or
-    pool-acquire stall would swallow a warning placed after it).
+@pytest.mark.integration
+async def test_main_warns_worker_consumes_nothing_without_an_actor_registry(
+    pg_dsn: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """``_main`` runs the empty-queues guard even with no actor registry.
 
-    Adversarial review motivation: deleting the production call leaves every
-    helper-level unit test green - they invoke the helper directly - so
-    the call itself needs its own guard. AST-based, not source-text
-    matching, so it is robust to reformatting (the
-    ``test_sweep_loop_acquire_calls_pass_timeout_ast`` house pattern).
+    A pure-workflow worker serves projected cohorts but no vanilla actor, so a
+    registry-gated warning would stay silent on the one process shape whose
+    cohorts have nowhere to dispatch. The boot must still succeed (the default
+    policy is ``"warn"``) and carry the warning exactly once.
     """
-    import ast
+    schema = f"tuwq_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await apply_pending(conn, schema=schema)
+    finally:
+        await conn.close()
 
-    import taskq.worker._bootstrap as bootstrap_mod
-
-    source = ast.parse(Path(bootstrap_mod.__file__).read_text())
-
-    main_fn = next(
-        (
-            node
-            for node in ast.walk(source)
-            if isinstance(node, ast.AsyncFunctionDef) and node.name == "_main"
-        ),
-        None,
-    )
-    assert main_fn is not None, "_main must exist in taskq.worker._bootstrap"
-
-    def _call_name(call: ast.Call) -> str | None:
-        func = call.func
-        if isinstance(func, ast.Name):
-            return func.id
-        if isinstance(func, ast.Attribute):
-            return func.attr
-        return None
-
-    emit_calls: list[ast.Call] = []
-    bind_calls: list[ast.Call] = []
-    sync_calls: list[ast.Call] = []
-    for node in ast.walk(main_fn):
-        if not isinstance(node, ast.Call):
-            continue
-        name = _call_name(node)
-        if name == "_emit_unconsumed_queue_startup_warnings":
-            emit_calls.append(node)
-        elif name == "bind_contextvars":
-            bind_calls.append(node)
-        elif name == "sync_actor_config":
-            sync_calls.append(node)
-
-    assert len(emit_calls) == 1, (
-        "expected exactly one _emit_unconsumed_queue_startup_warnings call "
-        f"in _main, found {len(emit_calls)} at lines {[c.lineno for c in emit_calls]}"
-    )
-    emit = emit_calls[0]
-    assert bind_calls, "_main must call bind_contextvars"
-    assert sync_calls, "_main must call sync_actor_config"
-
-    guard_holds_emit = any(
-        any(call is emit for call in ast.walk(node) if isinstance(call, ast.Call))
-        for node in ast.walk(main_fn)
-        if isinstance(node, ast.If)
-        and isinstance(node.test, ast.Compare)
-        and isinstance(node.test.left, ast.Name)
-        and node.test.left.id == "actor_registry"
-        and len(node.test.ops) == 1
-        and isinstance(node.test.ops[0], ast.IsNot)
-    )
-    assert guard_holds_emit, (
-        "the _emit_unconsumed_queue_startup_warnings call must live inside "
-        "an `if actor_registry is not None:` guard in _main"
+    settings = WorkerSettings.load_from_dict(
+        {
+            "pg_dsn": pg_dsn,
+            "schema_name": schema,
+            "queues": "",
+            "health_socket_path": unique_health_sock_path("no_queues"),
+        }
     )
 
-    assert emit.lineno > min(b.lineno for b in bind_calls), (
-        "the emit call must come AFTER bind_contextvars so the warning "
-        "carries the worker_id correlation"
+    setup_logging(level="INFO", log_format="json")
+    with caplog.at_level(logging.WARNING):
+        code = await worker_main_async(
+            settings,
+            actor_registry=None,
+            cron_registry=[],
+            until_idle=True,
+            idle_settle_window=0.3,
+            idle_poll_interval=0.1,
+            idle_max_runtime=45.0,
+        )
+
+    assert code == 0, "the default warn policy must let the worker boot"
+    empty_records = [
+        record for record in caplog.records if _EMPTY_QUEUES_EVENT in record.getMessage()
+    ]
+    assert len(empty_records) == 1, (
+        "the registry-less boot must emit exactly one worker-consumes-no-queues "
+        f"warning, got {len(empty_records)}"
     )
-    assert emit.lineno < min(s.lineno for s in sync_calls), (
-        "the emit call must come BEFORE sync_actor_config, whose drift "
-        "raise or pool-acquire stall would swallow the warning"
-    )
+    assert empty_records[0].levelno == logging.WARNING
 
 
 # ── The warning never becomes a refusal ──────────────────────────────

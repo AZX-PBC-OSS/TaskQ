@@ -26,6 +26,8 @@ from taskq.backend.clock import Clock
 from taskq.cron import CronScheduleSpec
 from taskq.exceptions import (
     ActorConfigDriftList,
+    ActorQueueAssignmentDriftError,
+    ActorQueueCoverageError,
     MissingProvider,
     RateLimitSynchronizationError,
     ReservationSlotShapeError,
@@ -855,6 +857,533 @@ async def test_error_policy_reconciles_a_workflow_reservation_before_verifying_i
         assert declared.schema == "taskq", "boot must rebind a copy, not mutate the declaration"
     finally:
         await _cleanup_schema_for(pg_dsn, schema)
+
+
+# ── actor_queue_coverage_policy="error" - refuse the boot ──────────
+
+
+def _registry_for(*, name: str, queue: str) -> Mapping[str, ActorRef[Any, Any]]:
+    """A one-actor registry whose declaration names *queue*."""
+
+    @actor(name=name, queue=queue)  # type: ignore[call-overload] # Why: test-only stub.
+    async def _handler(payload: _Payload) -> None: ...
+
+    return {name: _handler}
+
+
+async def _seed_stored_assignment(pg_dsn: str, schema: str, actor: str, queue: str) -> None:
+    """Seed an ``actor_config`` row whose stored queue routes *actor*."""
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await conn.execute(
+            f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES ($1, $2)',  # Why: schema is a test-generated identifier.
+            actor,
+            queue,
+        )
+    finally:
+        await conn.close()
+
+
+async def _stored_assignments(pg_dsn: str, schema: str) -> dict[str, str]:
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        rows = await conn.fetch(
+            f'SELECT actor, queue FROM "{schema}".actor_config ORDER BY actor'  # Why: schema is a test-generated identifier.
+        )
+    finally:
+        await conn.close()
+    return {row["actor"]: row["queue"] for row in rows}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_registry", [False, True])
+async def test_coverage_error_policy_refuses_boot_on_empty_queues(
+    pg_dsn: str, with_registry: bool
+) -> None:
+    """A worker consuming nothing can never dispatch the work it serves.
+
+    Under ``"error"`` that is a refusal with or without a vanilla actor
+    registry: a pure-workflow boot strands its cohorts exactly the same way,
+    so the empty-queues guard must not be gated on the registry being
+    present.
+    """
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    settings = _settings_for(pg_dsn, schema, queues="", actor_queue_coverage_policy="error")
+    registry = (
+        _registry_for(name="coverage_empty_queues", queue="default") if with_registry else None
+    )
+
+    with pytest.raises(ActorQueueCoverageError) as raised:
+        await _main(
+            settings,
+            actor_registry=registry,
+            _cron_registry=[_cron_spec("coverage_empty_queues")],
+        )
+
+    message = str(raised.value)
+    assert "TASKQ_QUEUES" in message, "the refusal must name the empty setting"
+    assert "TASKQ_ACTOR_QUEUE_COVERAGE_POLICY" in message, (
+        "the refusal must name the policy that ordered it"
+    )
+    await _assert_refused_boot_left_no_live_state(pg_dsn, schema, settings)
+    await _cleanup_schema_for(pg_dsn, schema)
+
+
+@pytest.mark.asyncio
+async def test_coverage_error_policy_refuses_first_boot_unconsumed_literal(
+    pg_dsn: str,
+) -> None:
+    """First boot (no stored row): the declared literal is the effective queue."""
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    settings = _settings_for(pg_dsn, schema, queues="default", actor_queue_coverage_policy="error")
+
+    with pytest.raises(ActorQueueCoverageError) as raised:
+        await _main(
+            settings,
+            actor_registry=_registry_for(name="unserved_literal_actor", queue="reports"),
+            _cron_registry=[_cron_spec("unserved_literal_actor")],
+        )
+
+    message = str(raised.value)
+    assert "unserved_literal_actor -> reports" in message, message
+    assert "['default']" in message, "the refusal must name the worker's consumed set"
+    await _assert_refused_boot_left_no_live_state(pg_dsn, schema, settings)
+    assert await _stored_assignments(pg_dsn, schema) == {}, (
+        "the refusal must land before the first sync seeds the row"
+    )
+    await _cleanup_schema_for(pg_dsn, schema)
+
+
+@pytest.mark.asyncio
+async def test_coverage_error_policy_refuses_stored_assignment_off_the_consumed_set(
+    pg_dsn: str,
+) -> None:
+    """The stored assignment wins over the literal, so a moved actor is judged
+    on where its work actually routes."""
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    await _seed_stored_assignment(pg_dsn, schema, "moved_actor", "reports")
+    settings = _settings_for(pg_dsn, schema, queues="default", actor_queue_coverage_policy="error")
+
+    with pytest.raises(ActorQueueCoverageError) as raised:
+        await _main(
+            settings,
+            # The literal names the consumed queue; only the stored row shows
+            # the actor's work now routes to an unconsumed one.
+            actor_registry=_registry_for(name="moved_actor", queue="default"),
+            _cron_registry=[_cron_spec("moved_actor")],
+        )
+
+    assert "moved_actor -> reports" in str(raised.value), str(raised.value)
+    await _assert_refused_boot_left_no_live_state(pg_dsn, schema, settings)
+    assert await _stored_assignments(pg_dsn, schema) == {"moved_actor": "reports"}, (
+        "the refusal must leave the operator-owned assignment untouched"
+    )
+    await _cleanup_schema_for(pg_dsn, schema)
+
+
+@pytest.mark.asyncio
+async def test_coverage_error_policy_admits_a_stored_assignment_into_a_consumed_queue(
+    pg_dsn: str,
+) -> None:
+    """The healthy rolling-deploy window of a move: literal and stored disagree,
+    but the stored assignment routes into a queue this worker consumes."""
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    await _seed_stored_assignment(pg_dsn, schema, "rolling_deploy_actor", "default")
+    settings = _settings_for(pg_dsn, schema, queues="default", actor_queue_coverage_policy="error")
+
+    async def _booted() -> bool:
+        return await asyncio.to_thread(os.path.exists, settings.health_socket_path)
+
+    await _run_until_ready(
+        lambda: _main(
+            settings,
+            actor_registry=_registry_for(name="rolling_deploy_actor", queue="legacy_queue"),
+            _cron_registry=[_cron_spec("rolling_deploy_actor")],
+        ),
+        _booted,
+    )
+
+    assert await _stored_assignments(pg_dsn, schema) == {"rolling_deploy_actor": "default"}, (
+        "the boot must preserve the stored assignment its coverage check trusted"
+    )
+    await _cleanup_schema_for(pg_dsn, schema)
+
+
+@pytest.mark.asyncio
+async def test_coverage_error_policy_boots_alongside_queues_strict(pg_dsn: str) -> None:
+    """Both fail-closed knobs together: a routing-correct topology boots."""
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    settings = _settings_for(
+        pg_dsn,
+        schema,
+        queues="default",
+        queues_strict="true",
+        actor_queue_coverage_policy="error",
+    )
+
+    async def _booted() -> bool:
+        return await asyncio.to_thread(os.path.exists, settings.health_socket_path)
+
+    await _run_until_ready(
+        lambda: _main(
+            settings,
+            actor_registry=_registry_for(name="strict_route_actor", queue="default"),
+            _cron_registry=[_cron_spec("strict_route_actor")],
+        ),
+        _booted,
+    )
+
+    assert await _stored_assignments(pg_dsn, schema) == {"strict_route_actor": "default"}
+    await _cleanup_schema_for(pg_dsn, schema)
+
+
+@pytest.mark.asyncio
+async def test_coverage_error_policy_refuses_unconsumed_workflow_cohort(
+    pg_dsn: str,
+) -> None:
+    """A projected workflow cohort's queue is an inherited default, so a cohort
+    outside the consumed set strands its rows silently; the coverage refusal
+    judges it with the vanilla actors, before the cohort sync writes."""
+    from taskq.workflows import Promise, StepContext, WorkflowApp, build, step
+
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    settings = _settings_for(pg_dsn, schema, queues="etl", actor_queue_coverage_policy="error")
+
+    app = WorkflowApp()
+
+    async def _body(ctx: StepContext, payload: _Payload) -> None: ...
+
+    @app.workflow("unserved_cohort_flow")
+    def _flow() -> Promise[object]:
+        return build(
+            step(_body, _Payload(x=1), key="step", actor="wf_unserved_cohort", queue="reports")
+        )
+
+    with pytest.raises(ActorQueueCoverageError) as raised:
+        await _main(
+            settings, actor_registry=None, _cron_registry=[_cron_spec("wf_unserved_cohort")]
+        )
+
+    assert "wf_unserved_cohort -> reports" in str(raised.value), str(raised.value)
+    assert "['etl']" in str(raised.value)
+    await _assert_refused_boot_left_no_live_state(pg_dsn, schema, settings)
+    await _cleanup_schema_for(pg_dsn, schema)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "policy_overrides,expected_error,policy_setting",
+    [
+        (
+            {"actor_queue_coverage_policy": "error"},
+            ActorQueueCoverageError,
+            "TASKQ_ACTOR_QUEUE_COVERAGE_POLICY",
+        ),
+        (
+            {"actor_queue_drift_policy": "error"},
+            ActorQueueAssignmentDriftError,
+            "TASKQ_ACTOR_QUEUE_DRIFT_POLICY",
+        ),
+        (
+            {"actor_queue_coverage_policy": "error", "actor_queue_drift_policy": "error"},
+            ActorQueueCoverageError,
+            "TASKQ_ACTOR_QUEUE_COVERAGE_POLICY",
+        ),
+    ],
+    ids=["coverage", "drift", "both_policies_coverage_first"],
+)
+async def test_actor_queue_policies_fail_closed_on_an_unreadable_snapshot(
+    pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    policy_overrides: dict[str, str],
+    expected_error: type[ActorQueueCoverageError] | type[ActorQueueAssignmentDriftError],
+    policy_setting: str,
+) -> None:
+    """An unreadable assignment snapshot must not silently degrade to literals.
+
+    The failing read keeps the underlying exception on ``__cause__``, and with
+    both policies at ``"error"`` the coverage refusal wins because its guard
+    is judged first.
+    """
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    settings = _settings_for(pg_dsn, schema, **policy_overrides)
+    read_failure = RuntimeError("actor_config read boom")
+
+    async def _raise_read(*_args: object, **_kwargs: object) -> dict[str, str]:
+        raise read_failure
+
+    monkeypatch.setattr("taskq.worker._bootstrap.read_stored_queue_assignments", _raise_read)
+
+    with pytest.raises(expected_error) as raised:
+        await _main(
+            settings,
+            actor_registry=_registry_for(name="unreadable_snapshot_actor", queue="default"),
+            _cron_registry=[_cron_spec("unreadable_snapshot_actor")],
+        )
+
+    assert raised.value.__cause__ is read_failure
+    assert policy_setting in str(raised.value)
+    await _assert_refused_boot_left_no_live_state(pg_dsn, schema, settings)
+    await _cleanup_schema_for(pg_dsn, schema)
+
+
+@pytest.mark.asyncio
+async def test_actor_queue_snapshot_query_is_bounded_by_the_boot_budget(
+    pg_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stalled assignment query refuses at the configured boot deadline.
+
+    Pool checkout has its own driver timeout, but a caller-supplied pool need
+    not bound SQL execution. The outer bootstrap bound must cover the query.
+    """
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    settings = _settings_for(
+        pg_dsn,
+        schema,
+        dispatcher_command_timeout="1.0",
+        actor_queue_coverage_policy="error",
+    )
+    read_started = asyncio.Event()
+
+    async def _stall_read(*_args: object, **_kwargs: object) -> dict[str, str]:
+        read_started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr("taskq.worker._bootstrap.read_stored_queue_assignments", _stall_read)
+
+    try:
+        with pytest.raises(ActorQueueCoverageError) as raised:
+            await asyncio.wait_for(
+                _main(
+                    settings,
+                    actor_registry=_registry_for(name="stalled_snapshot_actor", queue="default"),
+                ),
+                timeout=_BOOT_POLL_TIMEOUT,
+            )
+
+        assert read_started.is_set()
+        assert isinstance(raised.value.__cause__, TimeoutError)
+        await _assert_refused_boot_left_no_live_state(pg_dsn, schema, settings)
+    finally:
+        await _cleanup_schema_for(pg_dsn, schema)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "policy_name,stored_queue,expected_error,expected_route",
+    [
+        (
+            "actor_queue_coverage_policy",
+            None,
+            ActorQueueCoverageError,
+            "shared_actor -> reports",
+        ),
+        (
+            "actor_queue_drift_policy",
+            "default",
+            ActorQueueAssignmentDriftError,
+            "shared_actor (stored=default, declared=reports)",
+        ),
+        (
+            "actor_queue_drift_policy",
+            None,
+            ActorQueueAssignmentDriftError,
+            "shared_actor (stored=reports, declared=default)",
+        ),
+    ],
+    ids=["coverage", "drift", "first_boot_drift"],
+)
+async def test_actor_queue_guards_check_a_vanilla_declaration_sharing_a_workflow_actor_name(
+    pg_dsn: str,
+    policy_name: str,
+    stored_queue: str | None,
+    expected_error: type[ActorQueueCoverageError] | type[ActorQueueAssignmentDriftError],
+    expected_route: str,
+) -> None:
+    """A same-named workflow cohort must not hide a vanilla queue declaration.
+
+    Both declarations reach separate production sync calls. The shared guard
+    must therefore judge both, rather than letting the projected cohort replace
+    the vanilla declaration in an actor-keyed intermediate mapping. On a first
+    boot, the vanilla declaration is the stored row the workflow sync would see.
+    """
+    from taskq.workflows import Promise, StepContext, WorkflowApp, build, step
+
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    if stored_queue is not None:
+        await _seed_stored_assignment(pg_dsn, schema, "shared_actor", stored_queue)
+    settings = _settings_for(
+        pg_dsn,
+        schema,
+        queues="default",
+        force_update_actor_config="true",
+        **{policy_name: "error"},
+    )
+
+    app = WorkflowApp()
+
+    async def _body(ctx: StepContext, payload: _Payload) -> None: ...
+
+    @app.workflow(f"shared_actor_{policy_name}_{stored_queue or 'first_boot'}")
+    def _flow() -> Promise[object]:
+        return build(step(_body, _Payload(x=1), key="step", actor="shared_actor", queue="default"))
+
+    try:
+        with pytest.raises(expected_error) as raised:
+            await _main(
+                settings,
+                actor_registry=_registry_for(name="shared_actor", queue="reports"),
+                until_idle=True,
+                idle_settle_window=0.0,
+                idle_poll_interval=0.1,
+                idle_max_runtime=5.0,
+            )
+
+        assert expected_route in str(raised.value), str(raised.value)
+        await _assert_refused_boot_left_no_live_state(pg_dsn, schema, settings)
+        expected_stored = {} if stored_queue is None else {"shared_actor": stored_queue}
+        assert await _stored_assignments(pg_dsn, schema) == expected_stored
+    finally:
+        await _cleanup_schema_for(pg_dsn, schema)
+
+
+# ── actor_queue_drift_policy="error" - refuse the boot ──────────────
+
+
+@pytest.mark.asyncio
+async def test_drift_error_policy_refuses_stored_vs_declared_mismatch(pg_dsn: str) -> None:
+    """A declared queue disagreeing with the operator-owned stored assignment
+    refuses the boot before any sync write and leaves the row untouched."""
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    await _seed_stored_assignment(pg_dsn, schema, "stored_drift_actor", "reports")
+    settings = _settings_for(pg_dsn, schema, actor_queue_drift_policy="error")
+
+    with pytest.raises(ActorQueueAssignmentDriftError) as raised:
+        await _main(
+            settings,
+            actor_registry=_registry_for(name="stored_drift_actor", queue="default"),
+            _cron_registry=[_cron_spec("stored_drift_actor")],
+        )
+
+    message = str(raised.value)
+    assert "stored_drift_actor (stored=reports, declared=default)" in message, message
+    assert "taskq actor-config move-queue" in message, "the remediation must be named"
+    await _assert_refused_boot_left_no_live_state(pg_dsn, schema, settings)
+    assert await _stored_assignments(pg_dsn, schema) == {"stored_drift_actor": "reports"}, (
+        "the refusal must leave the stored assignment untouched"
+    )
+    await _cleanup_schema_for(pg_dsn, schema)
+
+
+@pytest.mark.asyncio
+async def test_drift_error_policy_aggregates_vanilla_and_workflow_drift(pg_dsn: str) -> None:
+    """One aggregated, deterministically sorted refusal covers vanilla actors
+    and projected workflow cohorts alike; a missing row is not drift."""
+    from taskq.workflows import Promise, StepContext, WorkflowApp, build, step
+
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    await _seed_stored_assignment(pg_dsn, schema, "zulu_actor", "stored_zulu")
+    await _seed_stored_assignment(pg_dsn, schema, "wf_zulu_cohort", "stored_wf")
+    settings = _settings_for(pg_dsn, schema, actor_queue_drift_policy="error")
+
+    app = WorkflowApp()
+
+    async def _body(ctx: StepContext, payload: _Payload) -> None: ...
+
+    @app.workflow("stored_drift_flow")
+    def _flow() -> Promise[object]:
+        return build(
+            step(_body, _Payload(x=1), key="step", actor="wf_zulu_cohort", queue="declared_wf")
+        )
+
+    with pytest.raises(ActorQueueAssignmentDriftError) as raised:
+        await _main(
+            settings,
+            # ``alpha_actor`` has no stored row yet: the first boot seeds it, so
+            # it is not drift and must not appear in the refusal.
+            actor_registry={
+                **_registry_for(name="zulu_actor", queue="declared_zulu"),
+                **_registry_for(name="alpha_actor", queue="default"),
+            },
+            _cron_registry=[_cron_spec("zulu_actor")],
+        )
+
+    message = str(raised.value)
+    assert "zulu_actor (stored=stored_zulu, declared=declared_zulu)" in message, message
+    assert "wf_zulu_cohort (stored=stored_wf, declared=declared_wf)" in message, message
+    assert "alpha_actor" not in message, "a missing stored row is not drift"
+    assert message.index("wf_zulu_cohort") < message.index("zulu_actor"), (
+        f"the aggregated refusal must be sorted deterministically: {message}"
+    )
+    await _assert_refused_boot_left_no_live_state(pg_dsn, schema, settings)
+    assert await _stored_assignments(pg_dsn, schema) == {
+        "wf_zulu_cohort": "stored_wf",
+        "zulu_actor": "stored_zulu",
+    }
+    await _cleanup_schema_for(pg_dsn, schema)
+
+
+@pytest.mark.asyncio
+async def test_drift_error_policy_admits_a_first_boot_without_stored_rows(pg_dsn: str) -> None:
+    """No stored row yet: the boot seeds it, so there is nothing to drift from."""
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    settings = _settings_for(pg_dsn, schema, actor_queue_drift_policy="error")
+
+    async def _booted() -> bool:
+        return await asyncio.to_thread(os.path.exists, settings.health_socket_path)
+
+    await _run_until_ready(
+        lambda: _main(
+            settings,
+            actor_registry=_registry_for(name="first_boot_actor", queue="default"),
+            _cron_registry=[_cron_spec("first_boot_actor")],
+        ),
+        _booted,
+    )
+
+    assert await _stored_assignments(pg_dsn, schema) == {"first_boot_actor": "default"}
+    await _cleanup_schema_for(pg_dsn, schema)
+
+
+@pytest.mark.asyncio
+async def test_drift_error_policy_is_not_bypassed_by_force_update_actor_config(
+    pg_dsn: str,
+) -> None:
+    """``force`` owns structural metadata only: it must not silence the queue
+    drift refusal or overwrite the stored queue."""
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    await _seed_stored_assignment(pg_dsn, schema, "forced_actor", "reports")
+    settings = _settings_for(
+        pg_dsn,
+        schema,
+        actor_queue_drift_policy="error",
+        force_update_actor_config="true",
+    )
+
+    with pytest.raises(ActorQueueAssignmentDriftError):
+        await _main(
+            settings,
+            actor_registry=_registry_for(name="forced_actor", queue="default"),
+            _cron_registry=[_cron_spec("forced_actor")],
+        )
+
+    await _assert_refused_boot_left_no_live_state(pg_dsn, schema, settings)
+    assert await _stored_assignments(pg_dsn, schema) == {"forced_actor": "reports"}
+    await _cleanup_schema_for(pg_dsn, schema)
 
 
 # ── ensure_slots failure during reservation sync - warn and continue ──
