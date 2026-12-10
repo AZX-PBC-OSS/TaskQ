@@ -1,14 +1,17 @@
 """Shared test utilities for the taskq.web.admin test suite.
 
-Stub classes for duck-typing asyncpg and Redis primitives in unit tests.
-Pytest fixtures that use these classes live in ``_fixtures.py``, which
+Stub classes for duck-typing asyncpg and Redis primitives in unit tests, and
+the parser both Alpine-contract suites read a served page with. Pytest
+fixtures that use these classes live in ``_fixtures.py``, which
 ``tests/conftest.py`` imports and registers so fixture resolution never
 depends on conftest adjacency (see that module's docstring).
 """
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
+from html.parser import HTMLParser
 from typing import Any
 from uuid import UUID
 
@@ -25,6 +28,7 @@ from taskq.dlq import (
 )
 
 __all__ = [
+    "ServedPage",
     "SizedPool",
     "StubAcquireContext",
     "StubBackend",
@@ -37,6 +41,61 @@ __all__ = [
     "bounded",
     "revision_memo",
 ]
+
+
+_ALPINE_ATTRIBUTE = re.compile(
+    r"^(?:x-[a-z][a-z0-9-]*(?::[a-z0-9:_-]+)?(?:\.[a-z0-9_-]+)*"
+    r"|:[a-z][a-z0-9:_-]*(?:\.[a-z0-9_-]+)*"
+    r"|@[a-z][a-z0-9:_-]*(?:\.[a-z0-9_-]+)*)$"
+)
+
+
+class ServedPage(HTMLParser):
+    """The script inputs a rendered admin page carries.
+
+    ``directives`` is every Alpine attribute the page binds (name, value, in
+    document order) - the contract the CSP evaluator is judged against -
+    and ``islands`` is the text of each inert ``type="application/json"``
+    element a served ``/static/*.js`` parses. Collected from the parsed
+    response, never from template source, so a rendered page is the only
+    input.
+
+    ``handle_startendtag`` shares ``handle_starttag``: a self-closing element
+    (``<input ... />``) still carries the directives that matter.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.directives: list[tuple[str, str | None]] = []
+        self.islands: dict[str, str] = {}
+        self._island_id: str | None = None
+        self._body: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        if tag == "script" and (attributes.get("type") or "").strip().lower() == "application/json":
+            self._island_id = attributes.get("id") or ""
+            self._body = []
+        for name, value in attrs:
+            if _ALPINE_ATTRIBUTE.match(name):
+                self.directives.append((name, value))
+
+    handle_startendtag = handle_starttag
+
+    def handle_data(self, data: str) -> None:
+        if self._island_id is not None:
+            self._body.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script" and self._island_id is not None:
+            self.islands[self._island_id] = "".join(self._body)
+            self._island_id = None
+            self._body = []
+
+    def island(self, island_id: str) -> str:
+        """One island's text, or a failure naming the island the page owes."""
+        assert island_id in self.islands, f"the page must render the #{island_id} JSON island"
+        return self.islands[island_id]
 
 
 def bounded(pool: Any) -> Any:
@@ -404,6 +463,15 @@ class StubBackend:
         self, filters: DeadLetterFilter, *, limit: int = 50, cursor: str | None = None
     ) -> DeadLetterPage:
         return DeadLetterPage(entries=list(self._dead_letter_entries), next_cursor=None)
+
+    async def get_dead_letter(self, dead_letter_id: UUID) -> DeadLetterEntry | None:
+        """The detail page's keyed read (the AdminReadBackend protocol's
+        third verb), answered from the same entries ``list_dead_letters``
+        serves so a double never advertises an entry it cannot then read."""
+        for entry in self._dead_letter_entries:
+            if entry.dead_letter_id == dead_letter_id:
+                return entry
+        return None
 
     async def redrive_dead_letters(
         self, filters: DeadLetterFilter, **kwargs: Any

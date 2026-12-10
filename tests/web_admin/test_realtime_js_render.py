@@ -48,10 +48,10 @@ requires_node = pytest.mark.skipif(
     shutil.which("node") is None, reason="realtime.js behaviour is driven under Node"
 )
 
-# A minimal browser whose DOM logs every mutation. The badge and the
-# progress section are the elements the module touches; the poll answers
-# scenario-scripted snapshots (304 when the script says so); timers are
-# virtual. Between ticks the harness cuts the mutation log with a
+# A minimal browser whose DOM logs every mutation. The badge, the progress
+# section, and the page's config island are the elements the module touches;
+# the poll answers scenario-scripted snapshots (304 when the script says so);
+# timers are virtual. Between ticks the harness cuts the mutation log with a
 # ``poll:N`` marker, so a tick that writes nothing shows up as an empty
 # segment.
 _HARNESS = r"""
@@ -157,8 +157,12 @@ let now = 0;
 let timers = [];
 let nextTimer = 1;
 
-global.window = { TASKQ_BASE_PATH: "" };
-global.POLL_INTERVAL_MS = 1000;
+// job_detail.html's config island, the driver's only source for its URL
+// prefix and poll cadence; the pump below ticks at the same cadence.
+const POLL_MS = 1000;
+const jobDetailConfig = {
+    textContent: JSON.stringify({ basePath: "", pollIntervalMs: POLL_MS }),
+};
 
 const badge = {
     attrs: { "data-mode": sseScenario ? "realtime" : "polling" },
@@ -224,6 +228,7 @@ global.document = {
     getElementById(id) {
         if (id === "progress-section") return section;
         if (id === "progress-timeline") return timeline;
+        if (id === "taskq-job-detail-config") return jobDetailConfig;
         return null;
     },
     querySelector(sel) { return sel === ".taskq-badge" ? badge : null; },
@@ -294,7 +299,7 @@ global.clearInterval = (id) => { timers = timers.filter((t) => t.id !== id); };
 // microtasks, so the pump yields once after each firing to let them land
 // BEFORE the next tick - the per-tick log segmentation depends on it.
 async function advanceOneTick() {
-    const target = now + POLL_INTERVAL_MS;
+    const target = now + POLL_MS;
     while (true) {
         const due = timers.filter((t) => t.due <= target).sort((a, b) => a.due - b.due)[0];
         if (!due) break;

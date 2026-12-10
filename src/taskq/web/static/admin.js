@@ -1,6 +1,7 @@
 /**
  * TaskQ Admin — Alpine.js components.
- * Uses Alpine.data() registrations; config passed via window.__taskqJobConfig.
+ * Uses Alpine.data() registrations; the jobs page's configuration is read
+ * from the inert #taskq-job-config JSON island.
  */
 (function () {
     "use strict";
@@ -9,13 +10,32 @@
     var TERMINAL_STATUSES = ["succeeded", "failed", "cancelled", "crashed", "abandoned"];
     var ALL_STATUSES = ACTIVE_STATUSES.concat(TERMINAL_STATUSES);
 
+    // Classes the page binds as whole strings (the CSP evaluator has no
+    // ternaries, and Tailwind's scanner needs each literal intact).
+    var TAB_ACTIVE_CLASS = "border-blue-500 text-blue-600 dark:text-blue-400";
+    var TAB_IDLE_CLASS =
+        "border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 hover:border-slate-300";
+    // Up to this many selected statuses render as inline chips; any
+    // remainder is counted by the sibling "+N more" badge.
+    var MAX_INLINE_CHIPS = 3;
+
     // ── The status colors' single client-side source ────────────────────
-    // The server emits the maps as JSON (window.__taskqStatusClasses,
-    // rendered from admin/_constants.py - the same map job_card's
+    // The server renders the maps into the inert #taskq-status-classes JSON
+    // island (from admin/_constants.py - the same map job_card's
     // status_badge macro renders badges from). The three maps below are
     // DERIVED views of it, never hand-maintained: a status color changes
     // in the Python dict or nowhere.
-    var SERVER_CLASSES = window.__taskqStatusClasses || { chip: {}, text: {}, badgeBase: "" };
+    var SERVER_CLASSES = JSON.parse(
+        document.getElementById("taskq-status-classes").textContent
+    );
+
+    // The page's own configuration, from the inert island jobs.html renders
+    // (this file is loaded by that page alone). A missing island throws here
+    // instead of letting the components run on defaults: a page that lost
+    // its config is broken, and live-polling defaults would hide it.
+    var JOB_CONFIG = JSON.parse(
+        document.getElementById("taskq-job-config").textContent
+    );
 
     var STATUS_COLORS = {};
     var CHIP_COLORS = {};
@@ -30,26 +50,14 @@
 
         // ── jobsPage component ──────────────────────────────────────────
         Alpine.data("jobsPage", function () {
-            var cfg = window.__taskqJobConfig || {};
+            var cfg = JOB_CONFIG;
             return {
                 tab: cfg.tab || "live",
                 basePath: cfg.basePath || "",
-                realtimeMode: cfg.realtimeMode || "polling",
                 pollIntervalMs: cfg.pollIntervalMs || 5000,
-                actor: cfg.actor || "",
-                queue: cfg.queue || "",
-                timeRange: cfg.timeRange || "",
-                timeFrom: cfg.timeFrom || "",
-                timeTo: cfg.timeTo || "",
-                identityKey: cfg.identityKey || "",
-                fairnessKey: cfg.fairnessKey || "",
-                search: cfg.search || "",
                 sort: cfg.sort || "",
                 order: cfg.order || "desc",
                 liveOn: cfg.liveOn !== false,
-                selectedStatuses: cfg.selectedStatuses || [],
-                allStatuses: cfg.allStatuses || [],
-                totalRows: cfg.totalRows || 0,
                 // The filtered set's size (the header's "of N"). Seeded from
                 // the server render and re-read from every swapped table
                 // fragment's data-total - the total the server already
@@ -108,9 +116,58 @@
                     if (this.liveOn) this.startLive();
                 },
 
-                rangeText: function () {
+                get rangeText() {
                     if (!this.totalCount) return "0";
                     return "1\u2013" + this.pageRows + " of " + this.totalCount.toLocaleString();
+                },
+
+                // The template's zero-argument views. The tagged
+                // @alpinejs/csp evaluator resolves dot paths only, so every
+                // derived value the page renders lives here instead of as
+                // an expression, and every handler is argument-free (the
+                // ones that need the element read it off the event).
+                get liveTabClass() {
+                    return this.tab === "live" ? TAB_ACTIVE_CLASS : TAB_IDLE_CLASS;
+                },
+
+                get archivedTabClass() {
+                    return this.tab === "archived" ? TAB_ACTIVE_CLASS : TAB_IDLE_CLASS;
+                },
+
+                get isLiveTab() {
+                    return this.tab === "live";
+                },
+
+                get isPaused() {
+                    return !this.liveOn;
+                },
+
+                get liveInputValue() {
+                    return this.liveOn ? "on" : "off";
+                },
+
+                get liveToggleClass() {
+                    return this.liveOn ? "bg-blue-600" : "bg-slate-300 dark:bg-slate-600";
+                },
+
+                get liveKnobClass() {
+                    return this.liveOn ? "translate-x-4" : "translate-x-0";
+                },
+
+                get liveLabelClass() {
+                    return this.liveOn ? "text-green-600 dark:text-green-400" : "text-slate-400";
+                },
+
+                get liveLabelText() {
+                    return this.liveOn ? "\u25cf Live" : "\u25cb Paused";
+                },
+
+                switchToLive: function () {
+                    this.switchTab("live");
+                },
+
+                switchToArchived: function () {
+                    this.switchTab("archived");
                 },
 
                 syncTotalFromContainer: function (container) {
@@ -239,7 +296,7 @@
                         var liveContainer = document.getElementById("job-table-container");
                         self.syncPageRows();
                         self.syncTotalFromContainer(liveContainer);
-                        self.statusAnnouncement = "Showing " + self.rangeText() + " results";
+                        self.statusAnnouncement = "Showing " + self.rangeText + " results";
                         if (self.pendingTableFocus) {
                             self.pendingTableFocus = false;
                             if (liveContainer && typeof liveContainer.focus === "function") {
@@ -430,17 +487,111 @@
 
         // ── statusCombobox component ────────────────────────────────────
         Alpine.data("statusCombobox", function () {
-            var cfg = window.__taskqJobConfig || {};
+            var cfg = JOB_CONFIG;
+            // Honor the server's per-tab status list (live offers all 8,
+            // archived offers only the 5 terminal statuses) while filtering
+            // to known status metadata and preserving server order.
+            var configuredStatuses = Array.isArray(cfg.allStatuses)
+                ? cfg.allStatuses.filter(function (name, idx, list) {
+                    return typeof name === "string"
+                        && list.indexOf(name) === idx
+                        && (Object.prototype.hasOwnProperty.call(CHIP_COLORS, name)
+                            || ALL_STATUSES.indexOf(name) >= 0);
+                })
+                : [];
+            var availableStatuses = configuredStatuses.length > 0
+                ? configuredStatuses
+                : ALL_STATUSES.slice();
             return {
                 open: false,
                 selected: (cfg.selectedStatuses || []).slice(),
-                allStatuses: ALL_STATUSES,
+                allStatuses: availableStatuses,
 
-                displayText: function () {
+                get displayText() {
                     if (this.selected.length === 0) return "All statuses";
-                    if (this.selected.length >= ALL_STATUSES.length) return "All statuses";
+                    if (this.selected.length >= this.allStatuses.length) return "All statuses";
                     if (this.selected.length <= 2) return this.selected.join(", ");
                     return this.selected.length + " selected";
+                },
+
+                // The x-for rows render one object per option, each carrying
+                // its own label and classes: a CSP dot path can read
+                // `option.textClass`, but not `statusColor(option.name)`.
+                get statusOptions() {
+                    var self = this;
+                    return this.allStatuses.map(function (name) {
+                        return {
+                            name: name,
+                            selected: self.selected.indexOf(name) >= 0,
+                            textClass: self.statusColor(name),
+                        };
+                    });
+                },
+
+                get selectedOptions() {
+                    var self = this;
+                    return this.selected.map(function (name) {
+                        return {
+                            name: name,
+                            chipClass: self.chipColor(name),
+                            // The chip's removal button is an "&times;" glyph:
+                            // without a name it announces as "times" instead
+                            // of naming the status it drops.
+                            removeLabel: "Remove " + name,
+                        };
+                    });
+                },
+
+                get visibleSelectedOptions() {
+                    return this.selectedOptions.slice(0, MAX_INLINE_CHIPS);
+                },
+
+                get showSelectedChips() {
+                    return this.selected.length > 0;
+                },
+
+                get showOverflowBadge() {
+                    return this.selected.length > MAX_INLINE_CHIPS;
+                },
+
+                get overflowBadgeText() {
+                    return "+" + (this.selected.length - MAX_INLINE_CHIPS) + " more";
+                },
+
+                toggleOpen: function () { this.open = !this.open; },
+                closeOpen: function () { this.open = false; },
+
+                // The event-carrying handlers: CSP expressions pass no
+                // arguments, so the clicked control's own value is read off
+                // the event. Both funnel into toggle(status), the selection's
+                // single mutation path.
+                toggleFromEvent: function (evt) { this.toggle(evt.currentTarget.value); },
+                removeFromEvent: function (evt) {
+                    var status = evt.currentTarget.dataset.status;
+                    var idx = this.selected.indexOf(status);
+                    // Capture component refs/root before removal: inside a
+                    // chip's click handler, $el is the button Alpine is about
+                    // to detach from the DOM.
+                    var refs = this.$refs;
+                    var chipsRoot = (refs && refs.chips) || this.$root || this.$el;
+                    var trigger = refs && refs.trigger;
+                    this.toggle(status);
+                    var restoreFocus = function () {
+                        var buttons = chipsRoot && typeof chipsRoot.querySelectorAll === "function"
+                            ? chipsRoot.querySelectorAll("[data-status-chip-remove]")
+                            : [];
+                        var target = buttons.length > 0
+                            ? buttons[Math.min(Math.max(idx, 0), buttons.length - 1)]
+                            : trigger;
+                        if (target && typeof target.focus === "function") {
+                            target.focus();
+                        }
+                    };
+                    if (typeof this.$nextTick === "function") {
+                        this.$nextTick(restoreFocus);
+                    } else {
+                        restoreFocus();
+                    }
                 },
 
                 toggle: function (s) {
@@ -449,9 +600,19 @@
                     else this.selected.push(s);
                 },
 
-                selectAll: function () { this.selected = ALL_STATUSES.slice(); },
-                selectActive: function () { this.selected = ACTIVE_STATUSES.slice(); },
-                selectTerminal: function () { this.selected = TERMINAL_STATUSES.slice(); },
+                selectAll: function () { this.selected = this.allStatuses.slice(); },
+                selectActive: function () {
+                    var available = this.allStatuses;
+                    this.selected = ACTIVE_STATUSES.filter(function (s) {
+                        return available.indexOf(s) >= 0;
+                    });
+                },
+                selectTerminal: function () {
+                    var available = this.allStatuses;
+                    this.selected = TERMINAL_STATUSES.filter(function (s) {
+                        return available.indexOf(s) >= 0;
+                    });
+                },
                 selectNone: function () { this.selected = []; },
 
                 statusColor: function (s) { return STATUS_COLORS[s] || ""; },

@@ -1166,16 +1166,21 @@ const tableEl = el("div");
 tableEl.attrs["data-csrf"] = "the-token";
 const graphHost = el("div");
 
+const statusIsland = el("script");
+statusIsland.textContent = JSON.stringify({
+  chip: { failed: "chip-failed", pending: "chip-pending" },
+  text: {},
+  badgeBase: "b ",
+});
+
 let es = null;
-global.window = {
-  __taskqStatusClasses: { chip: { failed: "chip-failed", pending: "chip-pending" }, badgeBase: "b " },
-  confirm: () => true,
-};
+global.window = { confirm: () => true };
 global.CSS = { escape: (s) => s };
 global.document = {
   getElementById(id) {
     if (id === "wf-boot") return bootEl;
     if (id === "wf-graph-host") return graphHost;
+    if (id === "taskq-status-classes") return statusIsland;
     return null;
   },
   querySelector(sel) {
@@ -1213,6 +1218,7 @@ const form = midRow.parts.actions.children.find(
 );
 const out = { added: null, errorCell: midRow.parts.error.textContent };
 out.added = form ? { action: form.action, csrf: (form.children[0] || {}).value } : null;
+out.failedChip = midRow.parts.chip.className;
 
 // FRAME 2: mid LEAVES failed — the affordance must be REMOVED.
 frame({
@@ -1222,16 +1228,16 @@ frame({
 });
 out.removed = midRow.parts.actions.textContent;
 out.errorAfter = midRow.parts.error.textContent;
+out.unknownStatusChip = midRow.parts.chip.className;
 console.log(JSON.stringify(out));
 """
 
 
-def test_the_retry_affordance_adds_and_removes_live_under_node() -> None:
-    """H-C9 (the affordance's BEHAVIOR, driven under Node): a row that
-    ARRIVES at failed gains the retry form (native POST, the stamped
-    CSRF, the retry action); a row that LEAVES failed loses it; the
-    Error cell patches from the frame's class both ways. The red: the
-    affordance rendered once at page load and never tracked the state."""
+def test_live_node_frames_update_the_retry_affordance_error_and_status_chip() -> None:
+    """A row that arrives at failed gains the retry form (native POST, the
+    stamped CSRF, the retry action); a row that leaves failed loses it. The
+    Error cell and status chip patch from each frame, with chip classes read
+    from the server's JSON island and unknown statuses falling back to pending."""
     import subprocess
     from pathlib import Path
 
@@ -1258,6 +1264,8 @@ def test_the_retry_affordance_adds_and_removes_live_under_node() -> None:
     )
     assert out["errorCell"] == "RuntimeError", out
     assert out["errorAfter"] == "—", out
+    assert out["failedChip"] == "b chip-failed", out
+    assert out["unknownStatusChip"] == "b chip-pending", out
 
 
 async def test_the_panel_children_render_is_capped_with_the_more_arm(

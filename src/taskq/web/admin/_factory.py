@@ -741,12 +741,15 @@ class _CsrfRoute(AdminErrorBoundaryRoute):
         old for CSP Level 2 still honours, and a browser that supports both
         ignores XFO, so there is no conflict to resolve.
 
-        The CSP carries ``frame-ancestors`` and nothing else on purpose. The
-        admin templates use inline ``<script>`` blocks and inline ``style=``
-        attributes, so any ``default-src``/``script-src`` policy tight enough
-        to be worth having would break the UI, and one loose enough not to
-        (``'unsafe-inline'``) would buy nothing. Tightening that is a
-        template change, not a header change.
+        The CSP carries ``frame-ancestors`` and nothing else on purpose: the
+        content policy belongs to the host, and the admin pages are built to
+        live under a strict one. Every executable script loads from the served
+        ``/static`` directory and the vendored Alpine build is the CSP variant,
+        so a host ``script-src 'self'`` — no ``'unsafe-inline'``, no
+        ``'unsafe-eval'`` — runs the pages unchanged. A host ``style-src``
+        still needs ``'unsafe-inline'``: progress-bar widths, the base
+        template's ``<style>`` block, the HTMX indicators, and Mermaid's inline
+        SVG styles are inline styles.
 
         When a host application already put a ``Content-Security-Policy`` on
         the response (a custom route on ``bundle.router`` returning its own

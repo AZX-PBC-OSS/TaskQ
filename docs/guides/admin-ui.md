@@ -225,12 +225,21 @@ set, and one that assigns `Content-Security-Policy` replaces TaskQ's
 `X-Frame-Options` half of the defence. A middleware that owns the header
 must append it (`response.headers.append("Content-Security-Policy", ...)`) to
 keep both — and a global policy of its own then applies to the admin pages
-too, whose templates need the inline scripts and styles described below.
+too, whose templates need the inline styles described below.
 
-TaskQ deliberately emits no `script-src`/`style-src` policy of its own: the
-admin UI's vendored Alpine.js and Mermaid assets require inline scripts and
-styles, so a strict policy would break the pages it protects. Tightening
-that needs a dedicated initiative.
+TaskQ deliberately emits no `script-src`/`style-src` policy of its own; the
+content policy is the host's to own. The admin UI is built to live under a
+strict one:
+
+- **`script-src 'self'` is enough — no `'unsafe-inline'`.** No page carries an
+  inline executable `<script>`: the configuration each script needs arrives in
+  an inert `<script type="application/json">` data island that a served `/static/*.js`
+  parses. No page needs `'unsafe-eval'` either: the vendored
+  `@alpinejs/csp` build's evaluator resolves dot paths and never compiles an
+  expression string.
+- **`style-src` still needs `'unsafe-inline'`.** Progress-bar widths, the base
+  template's `<style>` block, the HTMX indicators, and Mermaid's inline SVG
+  styles are inline styles.
 
 ### Rate-limit reset endpoint
 
@@ -766,7 +775,7 @@ JSON probe answering `{"realtime": true|false}` from the same per-app cached Red
 
 ### `GET /admin/static/{path}`
 
-Serves static assets (CSS, JS, images) from the bundled static directory. Path traversal is prevented: requests whose resolved path falls outside the static directory return `404`.
+Serves static assets (CSS, JS, images) from the bundled static directory with `Cache-Control: public, no-cache` and standard `ETag`/`Last-Modified` validators so browsers revalidate cleanly across upgrades (`304 Not Modified` when unchanged) instead of pairing fresh HTML with stale scripts. Path traversal is prevented: requests whose resolved path falls outside the static directory return `404`.
 
 ### Health routes
 
@@ -1013,7 +1022,7 @@ not consume another mount's permits.
 | Layer | Technology | Role |
 |---|---|---|
 | Templating | Jinja2 (partials via `{% include %}`) | Server-rendered HTML fragments |
-| Reactivity | Alpine.js 3.x | `jobsPage`, `statusCombobox`, dark mode toggle |
+| Reactivity | Alpine.js 3.14.9 (CSP build) | `jobsPage`, `statusCombobox` |
 | Partial updates | HTMX 2.x | `hx-get`, `hx-target`, `hx-trigger` for AJAX table refreshes |
 | Real-time push | SSE (`EventSource`) | State-change events pushed from server |
 | Icons | Lucide | Feather-compatible SVG icons |
@@ -1025,8 +1034,21 @@ Tailwind CSS builds with explicit source scoping in `src/taskq/web/static/tailwi
 
 **`jobsPage`** (`admin.js`): the main job listing page component. Registered via
 `Alpine.data("jobsPage", ...)` and wired in `jobs.html` with `x-data="jobsPage"`.
-Configuration is passed from the Jinja2 template via `window.__taskqJobConfig`, set in
-a `<script>` block in the page's `{% block head %}`.
+Configuration is passed from the Jinja2 template through the inert JSON island
+`<script id="taskq-job-config" type="application/json">` in the page's
+`{% block head %}`, which `admin.js` parses (a strict host `script-src 'self'`
+blocks inline scripts, and no HTML entity decodes inside a `<script>` element).
+
+The vendored `alpine.min.js` is the official `@alpinejs/csp@3.14.9` build (`45,328` bytes, SHA-256 `820bc9503874024057da244dc30c21301548329eb9a00e7937e91c4d3908b273`, verified in the render-hardening test suite). Its evaluator resolves dot paths only: it compiles no expression strings, so it needs no `'unsafe-eval'`. Newer Alpine 3.17.x security fixes for attribute binding (`x-bind="object"`) and the newer CSP expression parser do not affect `@alpinejs/csp@3.14.9` or TaskQ's templates (which use neither `x-bind="object"` nor `x-html`); upgrading to a newer Alpine series is handled through a dedicated dependency refresh.
+Every expression-bearing directive in `jobs.html` must therefore be a plain
+property path (`x-text="rangeText"`, `:class="liveTabClass"`,
+`@click="switchToLive"`) or an `x-for="item in collection"`, backed by a getter
+or a zero-argument handler on the component; presence-only directives such as
+`x-cloak` and static ref declarations such as `x-ref="trigger"` need no
+component expression. A handler that needs the clicked control reads it
+off the event (`event.currentTarget`). Operators and function-call syntax
+(with or without arguments) do not evaluate: Alpine logs a CSP interpretation
+error and the binding has no useful value.
 
 Key features:
 - **Tab switching** (`switchTab`): switches between "Live Jobs" and "Archived" views
@@ -1079,7 +1101,7 @@ Reusable Jinja2 partials live in `src/taskq/web/templates/_partials/`:
 ### Real-time mode badge
 
 Every page displays a mode badge in the top-right corner of the header (set in
-`_base.html:35`). The badge's `data-mode` attribute and label are driven by
+`_base.html`). The badge's `data-mode` attribute and label are driven by
 `realtime_mode` and `mode_label` template variables injected by route handlers.
 
 | Badge label | `data-mode` | Meaning |
@@ -1094,9 +1116,13 @@ The server re-checks Redis health every 5 seconds, caching the verdict in the
 app's active admin bundle (`AdminBundle.redis_health_cache`, published on
 `app.state.taskq_redis_health_cache`). The badge reflects the most recent check.
 
-The dark mode toggle (in `_base.html:37`) persists preference to `localStorage` and
-uses Alpine's `x-data` and `x-init` for immediate class application (no flash of
-unstyled content on page load).
+The dark mode toggle (in `_base.html`) persists preference to `localStorage`.
+`src/taskq/web/static/chrome.js` loads synchronously in `<head>`, applies the stored
+or system theme before first paint, re-creates Lucide icons after every HTMX swap, and
+holds the confirmation prompts for the destructive-action forms (the actors
+deregister, the rate-limit reset, and the job cancel/retry). Status colors reach the
+client as the inert `#taskq-status-classes` JSON island, the single source `admin.js`
+and `workflows.js` derive their class maps from.
 
 ---
 

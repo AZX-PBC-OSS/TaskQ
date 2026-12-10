@@ -3,24 +3,6 @@
 
 {% block title %}Rate Limits — TaskQ Admin{% endblock %}
 
-{% block head %}
-<script>
-{# The reset confirm is a delegated listener reading the bucket name from
-   a data attribute - the actors page's deregister idiom. The bucket name
-   must never ride inside an inline JS string: an onclick="confirm('... {{
-   bucket }} ...')" interpolates operator-stored text (keyed buckets
-   materialize per-key names) into a JS string context, and the HTML
-   parser decodes the attribute's entities before the JS runs, so a name
-   carrying '); breaks the string and executes. #}
-document.addEventListener('submit', function(e) {
-  var form = e.target;
-  if (!form.classList.contains('reset-form')) return;
-  var bucket = form.dataset.bucketName || 'this bucket';
-  if (!confirm("Reset rate limit bucket '" + bucket + "' to full capacity?")) e.preventDefault();
-});
-</script>
-{% endblock %}
-
 {% block content %}
 <h2 class="text-xl font-semibold tracking-tight mb-4">Rate Limits</h2>
 

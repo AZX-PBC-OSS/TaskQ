@@ -29,6 +29,10 @@ pytest.importorskip("fastapi")
 
 ADMIN_JS = Path(__file__).resolve().parents[2] / "src" / "taskq" / "web" / "static" / "admin.js"
 
+_JOB_CONFIG_RE = re.compile(
+    r'<script id="taskq-job-config" type="application/json">(.*?)</script>', re.S
+)
+
 
 def _node_or_skip() -> str:
     node = shutil.which("node")
@@ -98,7 +102,18 @@ const filterForm = {
     closest() { return null; },
 };
 
-global.window = { __taskqJobConfig: { tab: "live", liveOn: true, pollIntervalMs: 1000, basePath: "/admin" }, htmx: {} };
+const statusIsland = { textContent: JSON.stringify({ chip: {}, text: {}, badgeBase: "" }) };
+
+global.window = { htmx: {} };
+// The page's config island, seeded from the same 13 fields jobs.html
+// renders - the components' only configuration source.
+const jobConfig = {
+    tab: "live", basePath: "/admin", pollIntervalMs: 1000,
+    sort: "", order: "desc",
+    cursorAt: null, cursorId: null, cursorDir: null, liveOn: true,
+    selectedStatuses: [], allStatuses: [], totalRows: 0, totalCount: 0,
+};
+const jobConfigIsland = { textContent: "" };
 global.document = {
     addEventListener(name, fn) { listeners[name] = fn; },
     body: {
@@ -107,6 +122,8 @@ global.document = {
     },
     getElementById(id) {
         if (id === "job-table-container") return currentTableContainer;
+        if (id === "taskq-status-classes") return statusIsland;
+        if (id === "taskq-job-config") return jobConfigIsland;
         return filterForm;
     },
     querySelector(selector) {
@@ -228,24 +245,24 @@ function advance(ms) {
     now = target;
 }
 
-if (scenario === "starts-paused") global.window.__taskqJobConfig.liveOn = false;
+if (scenario === "starts-paused") jobConfig.liveOn = false;
 if (scenario === "poll-preserves-deep-linked-sort") {
-    global.window.__taskqJobConfig.sort = "started_at";
-    global.window.__taskqJobConfig.order = "asc";
+    jobConfig.sort = "started_at";
+    jobConfig.order = "asc";
 }
 if (scenario === "poll-preserves-deep-linked-cursor") {
-    global.window.__taskqJobConfig.cursorAt = "";
-    global.window.__taskqJobConfig.cursorId = "0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e";
-    global.window.__taskqJobConfig.cursorDir = "prev";
-    global.window.__taskqJobConfig.sort = "started_at";
-    global.window.__taskqJobConfig.order = "desc";
+    jobConfig.cursorAt = "";
+    jobConfig.cursorId = "0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e";
+    jobConfig.cursorDir = "prev";
+    jobConfig.sort = "started_at";
+    jobConfig.order = "desc";
 }
 if (scenario === "failed-navigation-keeps-current-page") {
-    global.window.__taskqJobConfig.cursorAt = "2026-09-16T11:00:00";
-    global.window.__taskqJobConfig.cursorId = "0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e";
-    global.window.__taskqJobConfig.cursorDir = "prev";
-    global.window.__taskqJobConfig.sort = "started_at";
-    global.window.__taskqJobConfig.order = "asc";
+    jobConfig.cursorAt = "2026-09-16T11:00:00";
+    jobConfig.cursorId = "0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e";
+    jobConfig.cursorDir = "prev";
+    jobConfig.sort = "started_at";
+    jobConfig.order = "asc";
 }
 if (
     scenario === "archived-htmx-swap"
@@ -253,11 +270,12 @@ if (
     || scenario === "switch-archived-to-live"
     || scenario === "switch-archived-to-live-while-paused"
 ) {
-    global.window.__taskqJobConfig.tab = "archived";
+    jobConfig.tab = "archived";
 }
 if (scenario === "switch-archived-to-live-while-paused") {
-    global.window.__taskqJobConfig.liveOn = false;
+    jobConfig.liveOn = false;
 }
+jobConfigIsland.textContent = JSON.stringify(jobConfig);
 new Function(src)();
 listeners["alpine:init"]();
 const page = components.jobsPage();
@@ -521,6 +539,13 @@ def test_poll_preserves_a_nullable_sort_cursor() -> None:
         assert query["order"] == ["desc"], log
 
 
+def _job_config(html: str) -> dict[str, Any]:
+    """The jobs page's inert config island, parsed as the browser does."""
+    match = _JOB_CONFIG_RE.search(html)
+    assert match is not None, "the jobs page must embed its config island"
+    return json.loads(match.group(1))
+
+
 def test_jobs_page_supplies_the_deep_linked_sort_to_live_refresh(
     make_app: Callable[..., Any],
 ) -> None:
@@ -529,10 +554,9 @@ def test_jobs_page_supplies_the_deep_linked_sort_to_live_refresh(
     response = make_app().get("/jobs", params={"sort": "started_at", "order": "asc"})
 
     assert response.status_code == 200
-    match = re.search(r"window\.__taskqJobConfig = (\{.*?\});", response.text, re.S)
-    assert match is not None
-    assert 'sort: "started_at"' in match.group(1)
-    assert 'order: "asc"' in match.group(1)
+    config = _job_config(response.text)
+    assert config["sort"] == "started_at"
+    assert config["order"] == "asc"
 
 
 @requires_node
@@ -570,11 +594,10 @@ def test_jobs_page_supplies_a_deep_linked_cursor_to_live_refresh(
     )
 
     assert response.status_code == 200
-    match = re.search(r"window\.__taskqJobConfig = (\{.*?\});", response.text, re.S)
-    assert match is not None
-    assert 'cursorAt: ""' in match.group(1)
-    assert 'cursorId: "0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e"' in match.group(1)
-    assert 'cursorDir: "prev"' in match.group(1)
+    config = _job_config(response.text)
+    assert config["cursorAt"] == ""
+    assert config["cursorId"] == "0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e"
+    assert config["cursorDir"] == "prev"
 
 
 @requires_node

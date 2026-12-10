@@ -70,8 +70,12 @@ function mark(name) {
 let nextTimer = 1;
 const timers = [];
 
-global.window = { TASKQ_BASE_PATH: "" };
-global.POLL_INTERVAL_MS = 1000;
+// job_detail.html's config island, the driver's only source for its URL
+// prefix and poll cadence; the pump below ticks at the same cadence.
+const POLL_MS = 1000;
+const jobDetailConfig = {
+    textContent: JSON.stringify({ basePath: "", pollIntervalMs: POLL_MS }),
+};
 
 const sseScenario = scenario === "sse-replay-and-stale";
 
@@ -139,6 +143,7 @@ global.document = {
     getElementById(id) {
         if (id === "progress-section") return section;
         if (id === "progress-timeline") return timeline;
+        if (id === "taskq-job-detail-config") return jobDetailConfig;
         return null;
     },
     querySelector(sel) { return sel === ".taskq-badge" ? badge : null; },
@@ -218,7 +223,7 @@ async function settle() {
 
 async function firePoll() {
     for (const t of timers.slice()) {
-        if (t.ms === POLL_INTERVAL_MS) {
+        if (t.ms === POLL_MS) {
             t.fn();
             await settle();
         }

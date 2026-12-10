@@ -1,5 +1,6 @@
 """Tests for base template rendering, static file serving, and template safety."""
 
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -14,7 +15,7 @@ from jinja2 import nodes as jinja2_nodes
 
 from taskq.web.admin import create_router
 
-from . import _StubPool
+from . import ServedPage, _StubPool
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -89,6 +90,92 @@ def test_base_template_contains_htmx_script_tag(
     """DoD: _base.html includes an HTMX script tag referencing the /static/ path."""
     html = _render_base(monkeypatch=monkeypatch, pool=stub_pool)
     assert '<script src="/static/htmx.min.js"></script>' in html
+
+
+def test_base_template_chrome_carries_no_alpine_directives(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """The chrome's own controls are plain HTML and the external script: an
+    Alpine binding here has no x-data root on inherited pages and would render
+    inert."""
+    html = _render_base(monkeypatch=monkeypatch, pool=stub_pool)
+    page = ServedPage()
+    page.feed(html)
+    page.close()
+    assert page.directives == [], f"_base.html carries Alpine directives: {page.directives}"
+
+
+@pytest.mark.parametrize(
+    ("markup", "expected"),
+    [
+        ('<div :class="active"></div>', [(":class", "active")]),
+        ('<div :class.camel="active"></div>', [(":class.camel", "active")]),
+        ('<button :aria-expanded="open"></button>', [(":aria-expanded", "open")]),
+        ('<button x-on:click="toggle"></button>', [("x-on:click", "toggle")]),
+        ('<button x-on:click.prevent="toggle"></button>', [("x-on:click.prevent", "toggle")]),
+        ('<div x-bind:class="active"></div>', [("x-bind:class", "active")]),
+        ('<div x-show.important="open"></div>', [("x-show.important", "open")]),
+        ('<button @click.stop="toggle"></button>', [("@click.stop", "toggle")]),
+        ('<button x-ref="trigger"></button>', [("x-ref", "trigger")]),
+        (
+            '<button type="button" data-theme-toggle aria-label="Toggle" hx-get="/jobs"></button>',
+            [],
+        ),
+    ],
+    ids=[
+        "shorthand-bind",
+        "shorthand-bind-modifier",
+        "shorthand-aria-bind",
+        "x-on",
+        "x-on-modifier",
+        "x-bind",
+        "x-show-modifier",
+        "shorthand-on-modifier",
+        "x-ref",
+        "plain-html-and-htmx",
+    ],
+)
+def test_served_page_extracts_all_alpine_directive_forms(
+    markup: str, expected: list[tuple[str, str | None]]
+) -> None:
+    """The shared HTMLParser grammar detects shorthand, colon-targeted, and
+    modifier-bearing Alpine directives while ignoring ordinary HTML/HTMX."""
+    page = ServedPage()
+    page.feed(markup)
+    page.close()
+    assert page.directives == expected
+
+
+def test_base_template_theme_toggle_is_a_native_button_with_frame_zero_icons(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """The toggle stays a keyboard-operable button with an accessible name,
+    and both icon states are plain CSS visibility so the correct one shows on
+    frame 0 without waiting for a script."""
+    html = _render_base(monkeypatch=monkeypatch, pool=stub_pool)
+    button = re.search(r"<button[^>]*data-theme-toggle[^>]*>(.*?)</button>", html, re.S)
+    assert button is not None, "the theme toggle must be a button carrying the data hook"
+    start_tag = button.group(0)[: button.group(0).index(">") + 1]
+    assert 'type="button"' in start_tag, "the toggle must not submit a surrounding form"
+    assert 'aria-label="Toggle dark mode"' in start_tag, (
+        "the icon-only toggle needs an accessible name"
+    )
+    assert 'aria-pressed="false"' in start_tag, (
+        "the toggle exposes pressed state for assistive technology"
+    )
+    assert '<span class="theme-toggle-sun">☀</span>' in button.group(1)
+    assert '<span class="theme-toggle-moon">☾</span>' in button.group(1)
+
+    style = re.search(r"<style>(.*?)</style>", html, re.S)
+    assert style is not None, "the chrome must style the toggle's two icon states"
+    css = style.group(1)
+    for rule in (
+        r"\.theme-toggle-sun\s*\{\s*display:\s*inline;?\s*\}",
+        r"\.theme-toggle-moon\s*\{\s*display:\s*none;?\s*\}",
+        r"\.dark\s+\.theme-toggle-sun\s*\{\s*display:\s*none;?\s*\}",
+        r"\.dark\s+\.theme-toggle-moon\s*\{\s*display:\s*inline;?\s*\}",
+    ):
+        assert re.search(rule, css), f"the toggle's frame-0 rule is missing: {rule}"
 
 
 def test_meta_refresh_delay_is_floored_at_one_second(

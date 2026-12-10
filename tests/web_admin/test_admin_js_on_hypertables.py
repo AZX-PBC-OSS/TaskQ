@@ -18,7 +18,7 @@ The operator/user question each test answers:
 
 * served jobs page (1): "does the page I open configure the live table
   identically when the rows come from hypertables?" — the real-time badge,
-  the ``window.__taskqJobConfig`` script and the mode probe, engine-diffed.
+  the ``#taskq-job-config`` island and the mode probe, engine-diffed.
 * stalled broker (2, the #487 contract): "when the events broker stalls, does
   my table keep updating calmly — and identically?" — SSE dies, the poll
   carries the page, the swap payloads do not churn, the EventSource is left
@@ -477,15 +477,22 @@ def _diff(label: str, van: Any, ht: Any) -> None:
 # ── Extraction: the page data the JS consumes, read off the served html ──
 
 _BADGE_RE = re.compile(r'class="taskq-badge[^"]*"\s*data-mode="([^"]*)">([^<]*)<')
-_CONFIG_RE = re.compile(r"(window\.__taskqJobConfig = \{.*?\};)", re.DOTALL)
+_JOB_CONFIG_RE = re.compile(
+    r'<script id="taskq-job-config" type="application/json">(.*?)</script>', re.DOTALL
+)
+_STATUS_CLASSES_RE = re.compile(
+    r'<script id="taskq-status-classes" type="application/json">(.*?)</script>', re.DOTALL
+)
+_JOB_DETAIL_CONFIG_RE = re.compile(
+    r'<script id="taskq-job-detail-config" type="application/json">(.*?)</script>',
+    re.DOTALL,
+)
 _SECTION_RE = re.compile(
     r'id="progress-section"\s*data-job-id="([0-9a-f-]+)"\s*'
     r'data-progress-seq="(\d+)"\s*data-progress-state=\'([^\']*)\''
 )
 _ROW_RE = re.compile(r'data-job-id="([0-9a-f-]{36})"\s*data-status="([a-z]+)"')
 _NEXT_LINK_RE = re.compile(r'<a href="([^"]+)"[^>]*>\s*Next(?: page)?\s*<')
-_POLL_MS_RE = re.compile(r"const POLL_INTERVAL_MS = (\d+);")
-_BASE_PATH_RE = re.compile(r'window\.TASKQ_BASE_PATH = "([^"]*)"')
 # The relative-time prose two requests milliseconds apart can disagree on
 # at a humanize boundary — stripped before whole-page differentials so the
 # comparison tests structure, not wall-clock prose (the sibling module's
@@ -549,16 +556,30 @@ def _badge(html: str) -> tuple[str, str]:
     return (m.group(1), m.group(2))
 
 
-def _config_script(html: str) -> str:
-    m = _CONFIG_RE.search(html)
-    assert m is not None, "the jobs page must carry the component's config script"
+def _job_config_island(html: str) -> str:
+    m = _JOB_CONFIG_RE.search(html)
+    assert m is not None, "the jobs page must carry the component's config island"
     return m.group(1)
 
 
-def _config_poll_ms(config_script: str) -> int:
-    m = re.search(r"pollIntervalMs: (\d+)", config_script)
-    assert m is not None, "the config script must carry the poll cadence"
-    return int(m.group(1))
+def _config_poll_ms(job_config_island: str) -> int:
+    return int(json.loads(job_config_island)["pollIntervalMs"])
+
+
+def _status_classes(html: str) -> str:
+    m = _STATUS_CLASSES_RE.search(html)
+    assert m is not None, "the chrome must carry the status-classes JSON island"
+    return m.group(1)
+
+
+def _job_detail_config_island(html: str) -> str:
+    """The job detail page's inert config island exactly as served - the
+    driver's only source for its URL prefix and poll cadence. The Node
+    harness parses this text itself, so the served bytes and the driver's
+    own parser are the seam the browser exercises."""
+    m = _JOB_DETAIL_CONFIG_RE.search(html)
+    assert m is not None, "the job detail page must carry its config JSON island"
+    return m.group(1)
 
 
 def _section(html: str) -> dict[str, str]:
@@ -642,9 +663,9 @@ let timers = [];
 let nextTimer = 1;
 let components = {};
 
-// window: the SERVED config script evals onto it (the page's own script tag).
+// window: htmx only - the page's own configuration arrives through the
+// served #taskq-job-config JSON island, exactly as the browser reads it.
 global.window = { htmx: {} };
-new Function("window", page.configScript)(global.window);
 
 // The table container: its outerHTML swap is the poll's whole DOM outcome.
 const container = {
@@ -682,6 +703,8 @@ global.document = {
     },
     getElementById(id) {
         if (id === "job-table-container") return container;
+        if (id === "taskq-status-classes") return { textContent: page.statusClasses };
+        if (id === "taskq-job-config") return { textContent: page.jobConfigIsland };
         if (id === "job-filters") return { requestSubmit() { dom.push("submit"); }, querySelector() { return null; } };
         return null;
     },
@@ -756,10 +779,9 @@ async function main() {
     dom.push(`cfg:${JSON.stringify({
         tab: comp.tab,
         basePath: comp.basePath,
-        realtimeMode: comp.realtimeMode,
         pollIntervalMs: comp.pollIntervalMs,
         liveOn: comp.liveOn,
-        totalRows: comp.totalRows,
+        pageRows: comp.pageRows,
     })}`);
 
     if (scenario === "stalled-broker-calm") global.lastEventSource.emitError();
@@ -788,6 +810,7 @@ main();
 
 
 # The realtime.js driver: the job-detail progress machine against the
+# served config island (the driver's own URL prefix and cadence source), the
 # served section seed (the exact cursor + state the template rendered), the
 # served poll bodies (real endpoint responses, 304s included) and scripted
 # SSE frames. The DOM stub logs every mutation — the render/dedup contract
@@ -806,8 +829,11 @@ let now = 0;
 let timers = [];
 let nextTimer = 1;
 
-global.window = { TASKQ_BASE_PATH: page.basePath };
-global.POLL_INTERVAL_MS = page.pollIntervalMs;
+// The SERVED config island, parsed here exactly as the driver parses it:
+// its only source for the URL prefix and the poll cadence the pump ticks
+// at.
+const servedConfig = JSON.parse(page.configIsland);
+const jobDetailConfig = { textContent: page.configIsland };
 
 const badge = {
     attrs: { "data-mode": page.mode },
@@ -863,6 +889,7 @@ global.document = {
     getElementById(id) {
         if (id === "progress-section") return section;
         if (id === "progress-timeline") return timeline;
+        if (id === "taskq-job-detail-config") return jobDetailConfig;
         return null;
     },
     querySelector(sel) { return sel === ".taskq-badge" ? badge : null; },
@@ -906,7 +933,7 @@ global.clearInterval = (id) => { timers = timers.filter((t) => t.id !== id); };
 async function hop() { await new Promise((resolve) => setImmediate(resolve)); }
 
 async function advanceOneTick() {
-    const target = now + page.pollIntervalMs;
+    const target = now + servedConfig.pollIntervalMs;
     while (true) {
         const due = timers.filter((t) => t.due <= target).sort((a, b) => a.due - b.due)[0];
         if (!due) break;
@@ -961,7 +988,8 @@ async def _served_jobs_page(app: FastAPI) -> dict[str, Any]:
     page_html = await _html(app, "/admin/jobs?tab=live")
     fragment = _stable(await _html(app, "/admin/jobs?tab=live", headers={"HX-Request": "true"}))
     return {
-        "configScript": _config_script(page_html),
+        "jobConfigIsland": _job_config_island(page_html),
+        "statusClasses": _status_classes(page_html),
         "badge": _badge(page_html),
         "fragment": fragment,
         "rows": _rows(fragment),
@@ -971,22 +999,17 @@ async def _served_jobs_page(app: FastAPI) -> dict[str, Any]:
 
 async def _served_detail_page(app: FastAPI, job_id: uuid.UUID) -> dict[str, Any]:
     """The detail page's JS inputs: the served badge mode, the section seed
-    (the exact cursor + state the template rendered) and the poll cadence."""
+    (the exact cursor + state the template rendered), and the config island
+    the driver parses for its URL prefix and poll cadence."""
     html = await _html(app, f"/admin/jobs/{job_id}")
     section = _section(html)
-    poll_match = _POLL_MS_RE.search(html)
-    base_path_match = _BASE_PATH_RE.search(html)
-    assert poll_match is not None and base_path_match is not None, (
-        "the detail page must carry the poll cadence and the base path"
-    )
     return {
         "mode": _badge(html)[0],
         "jobId": section["job_id"],
         "seq": section["seq"],
         "stateJson": section["state_json"],
         "state": json.loads(section["state_json"]),
-        "pollIntervalMs": int(poll_match.group(1)),
-        "basePath": base_path_match.group(1),
+        "configIsland": _job_detail_config_island(html),
         "html": html,
     }
 
@@ -995,12 +1018,13 @@ def _admin_page(
     served: dict[str, Any], *, ticks: int, notify: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     return {
-        "configScript": served["configScript"],
+        "jobConfigIsland": served["jobConfigIsland"],
+        "statusClasses": served["statusClasses"],
         "fragment": served["fragment"],
         "rows": served["rows"],
         "ticks": ticks,
         "notify": notify,
-        "pollIntervalMs": _config_poll_ms(served["configScript"]),
+        "pollIntervalMs": _config_poll_ms(served["jobConfigIsland"]),
     }
 
 
@@ -1018,8 +1042,7 @@ def _rt_page(
         "jobId": app_page["jobId"],
         "seq": app_page["seq"],
         "stateJson": app_page["stateJson"],
-        "pollIntervalMs": app_page["pollIntervalMs"],
-        "basePath": app_page["basePath"],
+        "configIsland": app_page["configIsland"],
         "flow": flow,
         "polls": polls or [],
         "frames": frames or [],
@@ -1066,7 +1089,7 @@ def _dom_writes(log: dict[str, list[str]]) -> list[str]:
 async def test_served_jobs_page_configures_the_component_identically(lab: _Lab) -> None:
     """Operator question: does the page I open configure the live table
     identically when the rows come from hypertables? The served badge (mode
-    + label), the served ``__taskqJobConfig`` script, the mode probe and the
+    + label), the served ``#taskq-job-config`` island, the mode probe and the
     initial component state the harness derives from them must all be
     engine-identical — and the concrete values pinned (live tab, live on,
     the real poll cadence)."""
@@ -1077,7 +1100,8 @@ async def test_served_jobs_page_configures_the_component_identically(lab: _Lab) 
         "no Redis configured: the served badge must state polling calmly"
     )
     _diff_served_page("served jobs page", van["pageHtml"], ht["pageHtml"])
-    _diff("served config script", van["configScript"], ht["configScript"])
+    _diff("served config island", van["jobConfigIsland"], ht["jobConfigIsland"])
+    _diff("served status classes island", van["statusClasses"], ht["statusClasses"])
     _diff("served table fragment", van["fragment"], ht["fragment"])
     _diff("served rows", van["rows"], ht["rows"])
     _diff(
@@ -1093,7 +1117,7 @@ async def test_served_jobs_page_configures_the_component_identically(lab: _Lab) 
     assert state["basePath"] == "/admin"
     # The config's own census agrees with the served fragment's rows (the
     # row count moves when other tests enqueue; the agreement is the pin).
-    assert state["totalRows"] == len(ht["rows"])
+    assert state["pageRows"] == len(ht["rows"])
     assert state["pollIntervalMs"] > 0
     assert _verdict(log) == {"polling": True, "sse": True}
 
@@ -1976,7 +2000,8 @@ async def test_the_archived_tab_paginates_across_the_chunk_boundary_identically(
         "drive-refresh",
         _admin_page(
             {
-                "configScript": _config_script(page1_van),
+                "jobConfigIsland": _job_config_island(page1_van),
+                "statusClasses": _status_classes(page1_van),
                 "fragment": page2_van,
                 "rows": _rows(page2_van),
             },
@@ -1989,7 +2014,8 @@ async def test_the_archived_tab_paginates_across_the_chunk_boundary_identically(
         "drive-refresh",
         _admin_page(
             {
-                "configScript": _config_script(page1_ht),
+                "jobConfigIsland": _job_config_island(page1_ht),
+                "statusClasses": _status_classes(page1_ht),
                 "fragment": page2_ht,
                 "rows": _rows(page2_ht),
             },

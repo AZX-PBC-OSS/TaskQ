@@ -27,9 +27,12 @@
   // and 404s.
   var BASE = boot.basePath || "";
 
-  // ── the status chips' source (the one map — _base.html emits it; the
-  // node table's live patch derives its classes from the same blob) ──
-  var statusClasses = window.__taskqStatusClasses || null;
+  // ── the status chips' source (the one map — _base.html renders the
+  // inert #taskq-status-classes JSON island; the node table's live patch
+  // derives its classes from the same map) ──
+  var statusClasses = JSON.parse(
+    document.getElementById("taskq-status-classes").textContent
+  );
 
   // ── the state classes (the legend declares them; the CSS fills them) ──
   var STATUS_CLASSES = [
@@ -156,7 +159,7 @@
     var row = document.querySelector('[data-wf-node-row="' + CSS.escape(key) + '"]');
     if (!row || !node) return;
     var chip = row.querySelector('[data-wf-node-chip]');
-    if (chip && statusClasses) {
+    if (chip) {
       // an unknown status paints as pending — the server's own status_class default
       // (and the chip map's).
       var cls = statusClasses.chip[node.status] || statusClasses.chip.pending;

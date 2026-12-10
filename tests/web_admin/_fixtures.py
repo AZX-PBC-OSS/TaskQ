@@ -27,8 +27,10 @@ import asyncio
 import re
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
+from uuid import UUID
 
 import httpx
 import pytest
@@ -42,8 +44,10 @@ if TYPE_CHECKING:
     from taskq.backend.postgres import PostgresBackend
     from taskq.web.admin import AdminBundle
 
+from . import RENDER_ONLY_SCRIPTS
 from . import StubBackend as _StubBackend
 from . import StubPool as _StubPool
+from . import StubRecord as _StubRecord
 
 _WEB_ADMIN_DIR = Path(__file__).resolve().parent
 
@@ -174,6 +178,229 @@ def make_app_with_backend(stub_pool: _StubPool) -> Callable[..., Any]:
         return TestClient(app), backend  # pyright: ignore[reportReturnType]
 
     return _factory
+
+
+# ── The strict-CSP contract's representative rows ───────────────────────
+#
+# One row per detail template: enough for that page to render its real markup,
+# which is what the response contract and the runtime proof need. The rows are
+# not a schema census - a template that starts reading a new column renders an
+# empty field here just as it would for a sparse real row - so the suites that
+# own each page's content still carry its data pins. The job row is the shape
+# the job detail route's ``SELECT *`` projects; the workflow root is the run
+# header a node-free run carries.
+
+_CSP_ROW_TIME = datetime(2026, 9, 27, 12, 0, 0, tzinfo=UTC)
+_CSP_JOB_ID = "0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e"
+_CSP_WORKER_ID = "00000000-0000-0000-0000-000000000002"
+_CSP_BATCH_ID = "00000000-0000-0000-0000-000000000001"
+_CSP_DEAD_LETTER_ID = "018f2f70-0000-7000-8000-000000000000"
+
+_CSP_JOB_ROW = _StubRecord(
+    id=_CSP_JOB_ID,
+    actor="send_email",
+    queue="default",
+    status="running",
+    priority=0,
+    attempt=1,
+    max_attempts=3,
+    retry_kind="transient",
+    scheduled_at=_CSP_ROW_TIME,
+    started_at=_CSP_ROW_TIME,
+    finished_at=None,
+    progress_state={"step": "stage", "percent": 50},
+    progress_seq=2,
+    payload=None,
+    metadata=None,
+    result=None,
+    error_class=None,
+    error_message=None,
+    error_traceback=None,
+    tags=[],
+    trace_id=None,
+    span_id=None,
+    locked_by_worker="w12345678",
+    lock_expires_at=_CSP_ROW_TIME,
+    cancel_requested_at=None,
+    cancel_phase=0,
+    step_key=None,
+    idempotency_key=None,
+    idempotency_scope="",
+    payload_schema_ver=1,
+    schedule_to_close=None,
+    start_to_close=None,
+    heartbeat_timeout=None,
+    last_heartbeat_at=None,
+    result_size_bytes=None,
+    result_expires_at=None,
+    archived_at=None,
+)
+
+_CSP_WORKER_ROW = _StubRecord(
+    id=_CSP_WORKER_ID,
+    hostname="worker-1",
+    pid=42,
+    queues=["default"],
+    last_seen_at=_CSP_ROW_TIME,
+    started_at=_CSP_ROW_TIME,
+    is_leader=True,
+    is_alive=True,
+    last_seen_age_s=1.0,
+    running_jobs=1,
+)
+
+_CSP_BATCH_ROW = _StubRecord(
+    id=_CSP_BATCH_ID,
+    queue="default",
+    status="running",
+    expected_size=2,
+    consecutive_failures=0,
+    failure_threshold=3,
+    finalizer_job_id=None,
+    originating_actor="send_email",
+    created_at=_CSP_ROW_TIME,
+    completed_at=None,
+    metadata={},
+)
+
+_CSP_WORKFLOW_ROOT_ROW = _StubRecord(
+    id=_CSP_JOB_ID,
+    actor="demo_flow",
+    status="succeeded",
+    created_at=_CSP_ROW_TIME,
+    finished_at=_CSP_ROW_TIME,
+    cancel_requested_at=None,
+    error_class=None,
+    error_message=None,
+    workflow="demo_flow",
+    parent_flow_id=None,
+)
+
+#: The scripted pool's answers. The render tier's named page scripts
+#: (``RENDER_ONLY_SCRIPTS``) answer the list pages; the entries here are
+#: inserted ahead of them because a detail route's read carries a more
+#: specific fragment of the same statement family - the worker overview and
+#: its drilldown share one SELECT head, and only the drilldown appends
+#: ``WHERE w.id = $2``, so fragment order decides which row type a checkout
+#: is answered with.
+_CSP_SCRIPTS: dict[str, object] = {
+    # worker detail: the shared SELECT head narrowed to one worker
+    "WHERE w.id = $2": _CSP_WORKER_ROW,
+    # job detail: the row, its attempts/events, and its audit trail
+    'SELECT * FROM "taskq".jobs WHERE id = $1': _CSP_JOB_ROW,
+    'FROM "taskq".job_attempts WHERE job_id': [],
+    'FROM "taskq".job_events WHERE job_id': [],
+    "target_type = 'job' AND target_id": [],
+    # worker detail: its running jobs and recent attempts
+    "WHERE locked_by_worker = $1 AND status = 'running'": [],
+    'FROM "taskq".job_attempts WHERE worker_id': [],
+    # batch detail: the batch, its status counts, archived-member count, and
+    # member page
+    "finalizer_job_id, originating_actor, created_at, completed_at, metadata": _CSP_BATCH_ROW,
+    "SELECT status, count(*) AS count": [],
+    "FROM \"taskq\".jobs_archive WHERE metadata->>'batch_id'": 0,
+    "SELECT id, actor, queue, status, attempt, max_attempts, retry_kind": [],
+    # workflow detail: the run's root row, then the empty node, edge, hold,
+    # child-flow and map-progress reads of a node-free run
+    "metadata->>'parent_flow_id' AS parent_flow_id": _CSP_WORKFLOW_ROOT_ROW,
+    "j.metadata->>'flow_id')::uuid = $1::uuid": [],
+    'FROM "taskq".wf_signals WHERE workflow_id': [],
+    "CROSS JOIN LATERAL jsonb_array_elements_text": [],
+    # the workflows list and the insights page's aggregates
+    "d.deferring": [],
+    "WITH due AS (": [],
+    "SELECT u.queue,": [],
+    "SELECT ac.actor,": [],
+    "SELECT s.id AS schedule_id": [],
+}
+
+#: Every Admin GET route that returns HTML, keyed by the router's path
+#: template and mapped to a URL that renders its real template over
+#: :data:`_CSP_SCRIPTS`. The strict-CSP response contract proves it covers
+#: exactly the router's HTML route table, so a page added later fails that
+#: proof until it is audited here; the runtime proof reuses the same URLs to
+#: feed each page's JSON islands to the scripts that consume them.
+STRICT_CSP_ROUTE_URLS: dict[str, str] = {
+    "/queues": "/queues",
+    "/queues/{queue:path}": "/queues/default",
+    "/jobs": "/jobs",
+    "/jobs/{job_id}": f"/jobs/{_CSP_JOB_ID}",
+    "/dead-letters": "/dead-letters",
+    "/dead-letters/{dead_letter_id}": f"/dead-letters/{_CSP_DEAD_LETTER_ID}",
+    "/history": "/history",
+    "/insights": "/insights",
+    "/workers": "/workers",
+    "/workers/{worker_id}": f"/workers/{_CSP_WORKER_ID}",
+    "/leader": "/leader",
+    "/actors": "/actors",
+    "/batches": "/batches",
+    "/batches/{batch_id}": f"/batches/{_CSP_BATCH_ID}",
+    "/workflows": "/workflows",
+    "/workflows/{run_id}": f"/workflows/{_CSP_JOB_ID}",
+    "/schedules": "/schedules",
+    "/rate-limits": "/rate-limits",
+    "/reservations": "/reservations",
+}
+
+
+@pytest.fixture()
+def strict_csp_admin_bundle() -> AdminBundle:
+    """The admin bundle over the representative-rows pool.
+
+    Exposed alongside the mounted app because the strict-CSP response
+    contract proves its coverage from the router's own HTML route table, not
+    from a hand-kept list that would go stale the first time a page is
+    added.
+    """
+    from taskq.dlq import DeadLetterEntry
+    from taskq.web.admin import create_router
+
+    from . import StubBackend, StubPool
+
+    entry = DeadLetterEntry(
+        dead_letter_id=UUID(_CSP_DEAD_LETTER_ID),
+        source_job_id=UUID(_CSP_JOB_ID),
+        source_attempt=1,
+        source_finished_at=_CSP_ROW_TIME,
+        actor="send_email",
+        queue="default",
+        error_class="ValueError",
+        original_status="failed",
+        dlq_reason="retries_exhausted",
+        owner_kind="job",
+        flow_id=None,
+        step_key=None,
+        has_batch_id=False,
+        entered_at=_CSP_ROW_TIME,
+        state="open",
+    )
+    # setdefault keeps the more specific fragments above ahead of the render
+    # tier's shared ones without letting one overwrite the other.
+    scripts = dict(_CSP_SCRIPTS)
+    for fragment, answer in RENDER_ONLY_SCRIPTS.items():
+        scripts.setdefault(fragment, answer)
+    return create_router(
+        StubPool(scripts=scripts),  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        backend=StubBackend(dead_letter_entries=[entry]),
+    )
+
+
+@pytest.fixture()
+def strict_csp_admin_app(strict_csp_admin_bundle: AdminBundle) -> FastAPI:
+    """The admin router mounted the way a host mounts it.
+
+    The strict-CSP suites drive this app from both ends: the response
+    contract parses what each route sends, and the runtime proof feeds the
+    JSON islands those pages emit into the scripts that consume them.
+    """
+    from fastapi import FastAPI
+
+    from taskq.web.admin import setup_admin_state
+
+    app = FastAPI()
+    setup_admin_state(app, strict_csp_admin_bundle)
+    app.include_router(strict_csp_admin_bundle.router)
+    return app
 
 
 async def get_csrf_then_post(

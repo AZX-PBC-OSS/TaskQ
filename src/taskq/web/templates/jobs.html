@@ -4,39 +4,30 @@
 {% block title %}Jobs — TaskQ Admin{% endblock %}
 
 {% block head %}
-{# Every value reaches a <script> block, so every string is encoded as a
-   JS literal (| tojson), never HTML-escaped: inside <script> the browser
-   decodes no entities, so the HTML-escaped form reached the JS config
-   with the entities intact (a search for O'Brien read back as
-   O&#39;Brien) - corrupted data on the very object the live machinery
-   reads. | tojson is also the script-safe JSON encoding (it escapes <,
-   >, &, and quotes as JS escapes), so the XSS boundary holds. #}
-<script>
-window.__taskqJobConfig = {
-    tab: {{ tab | tojson }},
-    basePath: {{ base_path | tojson }},
-    realtimeMode: {{ realtime_mode | tojson }},
-    pollIntervalMs: {{ poll_interval_ms }},
-    actor: {{ actor_filter | tojson }},
-    queue: {{ queue_filter | tojson }},
-    timeRange: {{ time_range | tojson }},
-    timeFrom: {{ time_from | tojson }},
-    timeTo: {{ time_to | tojson }},
-    identityKey: {{ identity_key | tojson }},
-    fairnessKey: {{ fairness_key | tojson }},
-    search: {{ search | tojson }},
-    sort: {{ sort | tojson }},
-    order: {{ order | tojson }},
-    cursorAt: {{ current_cursor_at | tojson }},
-    cursorId: {{ current_cursor_id | tojson }},
-    cursorDir: {{ current_cursor_dir | tojson }},
-    liveOn: {{ 'true' if live == 'on' else 'false' }},
-    selectedStatuses: {{ statuses | tojson }},
-    allStatuses: {{ all_statuses | tojson }},
-    totalRows: {{ total_rows }},
-    totalCount: {{ total_count }}
-};
-</script>
+{# The components' configuration is inert JSON, not an inline script: a
+   strict host script-src 'self' blocks inline code, and admin.js parses
+   this island as its single source. Every string is encoded with
+   | tojson, never HTML-escaped: the browser decodes no entities inside a
+   <script> block, so an escaped value reached the machinery corrupted (a
+   search for O'Brien arrived as O&#39;Brien). | tojson is also the
+   script-safe encoding (it escapes <, >, & and quotes as JS escapes), so
+   a filter value holding </script> cannot end the element. #}
+{% set job_config = {
+    "tab": tab,
+    "basePath": base_path,
+    "pollIntervalMs": poll_interval_ms,
+    "sort": sort,
+    "order": order,
+    "cursorAt": current_cursor_at,
+    "cursorId": current_cursor_id,
+    "cursorDir": current_cursor_dir,
+    "liveOn": live == 'on',
+    "selectedStatuses": statuses,
+    "allStatuses": all_statuses,
+    "totalRows": total_rows,
+    "totalCount": total_count
+} %}
+<script id="taskq-job-config" type="application/json">{{ job_config | tojson }}</script>
 <script src="{{ base_path }}/static/admin.js"></script>
 {% endblock %}
 
@@ -53,20 +44,20 @@ window.__taskqJobConfig = {
            announcement: it speaks on operator-initiated swaps only,
            never on the background poll, which would chatter at screen
            readers every few seconds on a busy queue. #}
-        <span class="text-xs text-slate-500 dark:text-slate-400">Showing <span x-text="rangeText()">1–{{ total_rows | default(0) }} of {{ "{:,}".format(total_count | default(0)) }}</span> results</span>
+        <span class="text-xs text-slate-500 dark:text-slate-400">Showing <span x-text="rangeText">1–{{ total_rows | default(0) }} of {{ "{:,}".format(total_count | default(0)) }}</span> results</span>
         <span class="sr-only" role="status" aria-live="polite" x-text="statusAnnouncement">Showing 1–{{ total_rows | default(0) }} of {{ "{:,}".format(total_count | default(0)) }} results</span>
     </div>
 
     {# Tabs #}
     <div class="border-b border-slate-200 dark:border-slate-700">
         <nav class="flex gap-0 -mb-px">
-            <button @click="switchTab('live')"
-                    :class="tab === 'live' ? 'border-blue-500 text-blue-600 dark:text-blue-400' : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 hover:border-slate-300'"
+            <button @click="switchToLive"
+                    :class="liveTabClass"
                     class="px-4 py-2.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap">
                 <i data-lucide="radio" class="w-3.5 h-3.5 inline mr-1.5"></i> Live Jobs
             </button>
-            <button @click="switchTab('archived')"
-                    :class="tab === 'archived' ? 'border-blue-500 text-blue-600 dark:text-blue-400' : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300 hover:border-slate-300'"
+            <button @click="switchToArchived"
+                    :class="archivedTabClass"
                     class="px-4 py-2.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap">
                 <i data-lucide="archive" class="w-3.5 h-3.5 inline mr-1.5"></i> Archived
             </button>
@@ -84,7 +75,7 @@ window.__taskqJobConfig = {
               class="space-y-3">
 
             <input type="hidden" name="tab" :value="tab">
-            <input type="hidden" name="live" :value="liveOn ? 'on' : 'off'">
+            <input type="hidden" name="live" :value="liveInputValue">
 
             <div class="flex flex-wrap gap-2 items-end">
                 <div class="flex-1 min-w-[140px]">
@@ -117,39 +108,40 @@ window.__taskqJobConfig = {
                        aria-label - an orphaned <label> here would announce
                        itself as a form control name nothing owns. #}
                     <span class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Status</span>
-                    <button type="button" @click="open = !open"
+                    <button type="button" x-ref="trigger" @click="toggleOpen"
                             :aria-expanded="open" aria-haspopup="listbox" aria-label="Filter by status"
                             class="flex items-center gap-1.5 min-w-[140px] px-2.5 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 hover:border-slate-400 focus:ring-2 focus:ring-blue-500 outline-none">
-                        <span class="flex-1 text-left truncate" x-text="displayText()"></span>
+                        <span class="flex-1 text-left truncate" x-text="displayText"></span>
                         <i data-lucide="chevrons-up-down" class="w-3.5 h-3.5 text-slate-400 shrink-0"></i>
                     </button>
-                    <div x-show="open" x-cloak @click.outside="open = false"
+                    <div x-show="open" x-cloak @click.outside="closeOpen"
                          class="absolute z-50 mt-1 w-56 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-600 rounded-lg shadow-lg py-1 max-h-64 overflow-y-auto">
-                        <template x-for="s in allStatuses" :key="s">
+                        <template x-for="option in statusOptions" :key="option.name">
                             <label class="flex items-center gap-2 px-3 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer text-sm">
-                                <input type="checkbox" :value="s" name="status"
-                                       :checked="selected.includes(s)"
-                                       @change="toggle(s)"
+                                <input type="checkbox" :value="option.name" name="status"
+                                       :checked="option.selected"
+                                       @change="toggleFromEvent"
                                        class="rounded border-slate-300 text-blue-600 focus:ring-blue-500">
-                                <span x-text="s" class="capitalize" :class="statusColor(s)"></span>
+                                <span x-text="option.name" class="capitalize" :class="option.textClass"></span>
                             </label>
                         </template>
                         <div class="border-t border-slate-200 dark:border-slate-600 mt-1 pt-1 px-2 flex gap-1 flex-wrap">
-                            <button type="button" @click="selectAll()" class="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600">All</button>
-                            <button type="button" @click="selectActive()" class="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600">Active</button>
-                            <button type="button" @click="selectTerminal()" class="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600">Terminal</button>
-                            <button type="button" @click="selectNone()" class="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600">Clear</button>
+                            <button type="button" @click="selectAll" class="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600">All</button>
+                            <button type="button" @click="selectActive" class="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600">Active</button>
+                            <button type="button" @click="selectTerminal" class="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600">Terminal</button>
+                            <button type="button" @click="selectNone" class="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600">Clear</button>
                         </div>
                     </div>
-                    <div class="flex flex-wrap gap-1 mt-1" x-show="selected.length > 0 && selected.length < 4">
-                        <template x-for="s in selected" :key="s">
+                    <div x-ref="chips" class="flex flex-wrap items-center gap-1 mt-1" x-show="showSelectedChips">
+                        <template x-for="option in visibleSelectedOptions" :key="option.name">
                             <span class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-xs font-medium"
-                                  :class="chipColor(s)">
-                                <span x-text="s"></span>
-                                <button type="button" @click="toggle(s)" class="hover:opacity-70">&times;</button>
+                                  :class="option.chipClass">
+                                <span x-text="option.name"></span>
+                                <button type="button" data-status-chip-remove @click="removeFromEvent" :data-status="option.name"
+                                        class="hover:opacity-70"><span class="sr-only" x-text="option.removeLabel"></span><span aria-hidden="true">&times;</span></button>
                             </span>
                         </template>
-                        <span x-show="selected.length >= 4" class="text-xs text-slate-500 dark:text-slate-400" x-text="'+' + (selected.length - 3) + ' more'"></span>
+                        <span x-show="showOverflowBadge" class="text-xs text-slate-500 dark:text-slate-400" x-text="overflowBadgeText"></span>
                     </div>
                 </div>
 
@@ -207,17 +199,17 @@ window.__taskqJobConfig = {
             </div>
 
             {# Live refresh toggle #}
-            <div x-show="tab === 'live'" class="flex items-center gap-3 pt-1 border-t border-slate-200 dark:border-slate-700">
-                <span class="text-xs text-slate-500 dark:text-slate-400">Live refresh</span>
-                <button type="button" @click="toggleLive()"
-                        :class="liveOn ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-600'"
+            <div x-show="isLiveTab" class="flex items-center gap-3 pt-1 border-t border-slate-200 dark:border-slate-700">
+                <span id="live-refresh-label" class="text-xs text-slate-500 dark:text-slate-400">Live refresh</span>
+                <button type="button" @click="toggleLive"
+                        :class="liveToggleClass"
                         class="relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-1"
-                        role="switch" :aria-checked="liveOn">
-                    <span :class="liveOn ? 'translate-x-4' : 'translate-x-0'"
+                        role="switch" aria-labelledby="live-refresh-label" :aria-checked="liveOn">
+                    <span :class="liveKnobClass"
                           class="pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out"></span>
                 </button>
-                <span class="text-xs" :class="liveOn ? 'text-green-600 dark:text-green-400' : 'text-slate-400'" x-text="liveOn ? '● Live' : '○ Paused'"></span>
-                <span x-show="!liveOn" class="text-xs text-slate-400">table frozen until resumed</span>
+                <span class="text-xs" :class="liveLabelClass" x-text="liveLabelText"></span>
+                <span x-show="isPaused" class="text-xs text-slate-400">table frozen until resumed</span>
             </div>
         </form>
     </div>

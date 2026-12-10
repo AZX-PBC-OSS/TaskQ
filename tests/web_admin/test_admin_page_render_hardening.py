@@ -10,14 +10,13 @@ pinning the seams its matrix left thin:
    EXACT transport, forced through the real seam
    (``_factory.get_realtime_mode``, the function ``get_realtime_ctx``
    looks up at call time);
-2. inline event handlers: the rate-limits bucket reset was the first
-   fixed - a whole-repo render scan finds the others (the job detail
-   page's cancel/retry confirms interpolate ``job.id`` into inline
-   ``onclick`` JS strings, the same attribute-entity-decodes-before-JS
-   class);
+2. inline JavaScript: no served page ships ``on*=`` handlers or an inline
+   executable ``<script>``, and the destructive-action confirms ride
+   escaped data attributes plus the external chrome script's delegated
+   submit listener;
 3. the tojson edges: the ``</script>`` break-out and the entity
-   round-trip, evaluated under Node - and ``window.TASKQ_BASE_PATH``,
-   still HTML-escaped inside a script context;
+   round-trip on the jobs page's inert config island, and the job detail
+   page's island, which carries the mounted prefix unescaped;
 4. the cap's uniformity: one LIMIT value across every capped surface, and
    a truncation notice on every capped render that says so;
 5. the offline pin: every page's script graph must be LOCAL (lucide was
@@ -32,8 +31,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import shutil
-import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -260,13 +257,10 @@ def test_degraded_mode_refreshes_like_polling(
 def test_no_page_serves_an_inline_event_handler(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """every rendered page, probed with hostile stored data (a bucket name
-    carrying the JS-string breakout the rate-limits fix removed), must ship
-    zero inline ``on*=`` handlers. The fix removed the bucket reset's
-    handler; the job detail page's cancel and retry confirms still
-    interpolate a value into inline onclick JS strings - the same
-    attribute-entity-decodes-before-the-JS-runs class, one missed instance
-    away from the next keyed-bucket bug."""
+    """Every rendered page, probed with hostile stored data (a bucket name
+    carrying a JS-string breakout), must ship zero inline ``on*=`` handlers.
+    Confirmation values ride escaped data attributes and the external chrome
+    listener, never inline JavaScript strings."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     monkeypatch.setenv("TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET", "true")
 
@@ -315,8 +309,8 @@ def test_job_detail_confirms_ride_data_not_inline_js(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The job detail page's cancel/retry confirms must carry the label as
-    escaped DATA and confirm through the delegated listener - the idiom
-    the rate-limits page was converted to."""
+    escaped DATA and confirm through the external chrome script's delegated
+    submit listener - the idiom the rate-limits page was converted to."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     client = _make_client(_ClockPool(_ClockConn(fetchrow=_job_row(_JOB_ID))))
     html = client.get(f"/jobs/{_JOB_ID}").text
@@ -324,6 +318,13 @@ def test_job_detail_confirms_ride_data_not_inline_js(
         "the cancel confirm's label must ride as a data attribute"
     )
     assert 'data-confirm-label="Retry job' not in html, "a running job renders no retry form"
+    assert "/static/chrome.js" in html, (
+        "the page must confirm through the external chrome script's delegated submit listener"
+    )
+    assert "addEventListener(" not in html, (
+        "the confirm listener ships in /static/chrome.js, never inline: a strict host "
+        "script-src 'self' blocks inline scripts"
+    )
 
     terminal_job = _job_row(_JOB_ID)
     terminal_job["status"] = "failed"
@@ -332,57 +333,76 @@ def test_job_detail_confirms_ride_data_not_inline_js(
     assert 'data-confirm-label="Retry job' in html, (
         "the retry confirm's label must ride as a data attribute"
     )
-    assert "addEventListener('submit'" in html or 'addEventListener("submit"' in html, (
-        "the page must confirm through a delegated submit listener"
-    )
 
 
 # ── 3. the tojson edges ───────────────────────────────────────────────────
 
 
+_JOB_CONFIG_RE = re.compile(
+    r'<script id="taskq-job-config" type="application/json">(.*?)</script>', re.S
+)
+
+_JOB_DETAIL_CONFIG_RE = re.compile(
+    r'<script id="taskq-job-detail-config" type="application/json">(.*?)</script>', re.S
+)
+
+
 def _job_config(client: TestClient, **params: str) -> str:
     html = client.get("/jobs", params=params).text
-    match = re.search(r"window\.__taskqJobConfig = (\{.*?\});", html, re.S)
-    assert match is not None, "the jobs page must embed its JS config"
+    match = _JOB_CONFIG_RE.search(html)
+    assert match is not None, "the jobs page must embed its config island"
     return match.group(1)
 
 
-def _node_eval(src: str) -> Any:
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("the config's runtime value is evaluated under Node")
-    result = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell; the script is this test's own constant and the config arrives on stdin.
-        [
-            node,
-            "-e",
-            'const src = require("fs").readFileSync(0, "utf8");'
-            " const window = {};"
-            ' const cfg = eval("(" + src + ")");'
-            " console.log(JSON.stringify(cfg));",
-        ],
-        input=src,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
-    return json.loads(result.stdout)
+def _job_detail_config_island(html: str) -> str:
+    """The raw JSON text of the job detail page's config island - the
+    driver's single source for its URL prefix and poll cadence."""
+    match = _JOB_DETAIL_CONFIG_RE.search(html)
+    assert match is not None, "the job detail page must embed its config island"
+    return match.group(1)
+
+
+def test_jobs_config_island_carries_the_component_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``admin.js`` reads this island as its only configuration, so every key
+    here must have a live consumer and none may silently disappear: a lost
+    ``sort``/``cursorAt`` snaps deep links back to page one, a lost
+    ``allStatuses`` stops the Archived tab from scoping its combobox."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    client = _make_client(_ClockPool(_ClockConn()))
+    assert set(json.loads(_job_config(client))) == {
+        "tab",
+        "basePath",
+        "pollIntervalMs",
+        "sort",
+        "order",
+        "cursorAt",
+        "cursorId",
+        "cursorDir",
+        "liveOn",
+        "selectedStatuses",
+        "allStatuses",
+        "totalRows",
+        "totalCount",
+    }
 
 
 def test_config_survives_a_script_breakout_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A search carrying ``</script>`` must neither break out of the
-    script block (tojson escapes it) nor lose a byte on the way to the
-    machinery (evaluated under Node)."""
+    """A text cursor carrying ``</script>`` must neither break out of the
+    config island (tojson escapes it) nor lose a byte on the way to the
+    machinery (parsed exactly as the browser parses the island)."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     client = _make_client(_ClockPool(_ClockConn()))
     payload = "</script><script>alert(1)</script>"
-    config = _job_config(client, search=payload)
+    config = _job_config(client, sort="actor", cursor_at=payload, cursor_id=_JOB_ID)
     assert "</script>" not in config, (
-        "a raw </script> inside the config block ends the script element: "
+        "a raw </script> inside the config island ends the script element: "
         "the rest of the payload renders as markup"
     )
-    assert _node_eval(config)["search"] == payload
+    assert json.loads(config)["cursorAt"] == payload
 
 
 def test_config_round_trips_entity_shaped_values(
@@ -394,38 +414,30 @@ def test_config_round_trips_entity_shaped_values(
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     client = _make_client(_ClockPool(_ClockConn()))
     for raw in ("a&#39;b", "a&b", "a&#39;b&amp;c"):
-        config = _job_config(client, search=raw)
+        config = _job_config(client, sort="actor", cursor_at=raw, cursor_id=_JOB_ID)
         assert "&#39;" not in config.replace("\\u0026#39;", ""), (
             f"the entity-shaped value {raw!r} was re-encoded"
         )
-        assert _node_eval(config)["search"] == raw, raw
+        assert json.loads(config)["cursorAt"] == raw, raw
 
 
-def test_taskq_base_path_is_script_encoded(
+def test_job_detail_config_round_trips_an_ampersand_base_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """job_detail.html's ``window.TASKQ_BASE_PATH = "{{ base_path }}"`` is
-    the exact bug the tojson pass fixed on the jobs page: HTML escaping
-    inside a <script> block mangles the value (an ``&`` in the prefix
-    reaches realtime.js as ``&amp;`` and every fetch 404s). A config
-    string in a script context is a JS literal, not an HTML attribute."""
+    """The island's ``basePath`` must be the raw prefix, not the HTML-escaped
+    one: an ``&`` in the deployed prefix used to reach realtime.js as
+    ``&amp;`` and every URL it built 404ed, because entities never decode
+    inside a script block. tojson is both the raw value and the script-safe
+    encoding."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     base_path = "/taskq&env=prod"  # a prefix carrying an ampersand
     client = _make_client(_ClockPool(_ClockConn(fetchrow=_job_row(_JOB_ID))), base_path=base_path)
-    html = client.get(f"/jobs/{_JOB_ID}").text
-    match = re.search(r"window\.TASKQ_BASE_PATH = (.*?);</script>", html, re.S)
-    assert match is not None, "the page must embed its base path config"
-    literal = match.group(1).strip()
-    assert literal.startswith('"') and literal.endswith('"'), (
-        f"TASKQ_BASE_PATH must be a JS string literal, got {literal!r}"
+    island = _job_detail_config_island(client.get(f"/jobs/{_JOB_ID}").text)
+    assert "&amp;" not in island, (
+        "an HTML-escaped ampersand corrupts every URL realtime.js builds from the prefix"
     )
-    assert json.loads(literal) == base_path, (
-        f"TASKQ_BASE_PATH rendered as {literal!r}; the JS literal must "
-        f"evaluate to the raw prefix {base_path!r}"
-    )
-    assert "&amp;" not in literal, (
-        "HTML entities never decode inside a script block: an escaped "
-        "ampersand corrupts every URL realtime.js builds from it"
+    assert json.loads(island)["basePath"] == base_path, (
+        f"the island must carry the raw prefix, got {island!r}"
     )
 
 
@@ -679,12 +691,12 @@ def test_prefix_walk_covers_every_url_bearing_attribute(
 
 # ── 6. this suite's own hardening: the cells its earlier pins left unpinned ─
 #
-# Three pins over the gaps the earlier pins left: the base-path literal
-# was pinned for the ampersand prefix only (the ``</script>`` break-out
-# and the empty root-deployment prefix were not), and the vendored lucide
-# file had no integrity pin at all - a silently corrupted vendor is the
-# air-gap failure the local-only move was made to prevent, discovered
-# only when the icons never render.
+# Pins over the gaps the earlier pins left: the job detail config's base
+# path was pinned for the ampersand prefix only (the ``</script>``
+# break-out and the empty root-deployment prefix were not), and the
+# vendored lucide file had no integrity pin at all - a silently corrupted
+# vendor is the air-gap failure the local-only move was made to prevent,
+# discovered only when the icons never render.
 
 _LUCIDE_UNPKG_SHA256 = (
     # The hash of the bytes https://unpkg.com/lucide@0.544.0/dist/umd/lucide.min.js
@@ -695,46 +707,56 @@ _LUCIDE_UNPKG_SHA256 = (
     "72646e574ecc776f056949d914e5f461881e639b236910680e38b097d3561634"
 )
 
+_ALPINE_CSP_UNPKG_SHA256 = (
+    # The hash of https://unpkg.com/@alpinejs/csp@3.14.9/dist/cdn.min.js,
+    # verified by fetch + compare when vendored. The pin holds the CSP
+    # variant specifically: the standard 3.14.9 build is within a kilobyte of
+    # the same size and carries the same version string, but compiles its
+    # expressions with `new AsyncFunction`, which a strict host script-src
+    # 'self' (no 'unsafe-eval') makes throw on every directive - the combobox
+    # and the live jobs machinery simply stop, and nothing else in the page
+    # reports why. Newer Alpine 3.17.x security fixes for attribute binding
+    # (`x-bind="object"`) and the newer CSP expression parser do not apply to
+    # 3.14.9's dot-path-only evaluator or TaskQ's templates (neither
+    # `x-bind="object"` nor `x-html` is used); version bumps happen in a
+    # dedicated dependency refresh.
+    "820bc9503874024057da244dc30c21301548329eb9a00e7937e91c4d3908b273"
+)
+_ALPINE_CSP_UNPKG_BYTES = 45328
 
-def test_taskq_base_path_survives_a_script_breakout_prefix(
+
+def test_job_detail_config_survives_a_script_breakout_base_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The base-path pin covered the ``&`` prefix; the ``</script>`` prefix
-    is the same literal in the same script context and must be pinned too:
-    tojson must escape it into the JS string, and the JS value must
-    round-trip to the raw prefix."""
+    """A prefix carrying ``</script>`` must not break out of the config
+    island: tojson escapes it, so the rest of the payload parses back as
+    the base path instead of rendering as markup."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
-    payload = "</script><script>alert(1)</script>"
+    payload = '</script><script>alert(\'"breakout")</script>'
     client = _make_client(_ClockPool(_ClockConn(fetchrow=_job_row(_JOB_ID))), base_path=payload)
-    html = client.get(f"/jobs/{_JOB_ID}").text
-    match = re.search(r"window\.TASKQ_BASE_PATH = (.*?);</script>", html, re.S)
-    assert match is not None, "the page must embed its base path config"
-    literal = match.group(1).strip()
-    assert "</script>" not in literal, (
-        "a raw </script> inside the TASKQ_BASE_PATH script block ends the "
-        "script element: the rest of the prefix renders as markup"
+    island = _job_detail_config_island(client.get(f"/jobs/{_JOB_ID}").text)
+    assert "</script>" not in island, (
+        "a raw </script> inside the config island ends the script element: "
+        "the rest of the prefix renders as markup"
     )
-    assert json.loads(literal) == payload, (
-        f"TASKQ_BASE_PATH rendered as {literal!r}; the JS literal must "
-        f"evaluate to the raw prefix {payload!r}"
+    assert json.loads(island)["basePath"] == payload, (
+        f"the island must round-trip the raw prefix, got {island!r}"
     )
 
 
-def test_taskq_base_path_empty_prefix_is_a_valid_root_deployment(
+def test_job_detail_config_empty_prefix_is_a_valid_root_deployment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A root deployment (no prefix) renders ``window.TASKQ_BASE_PATH = "";``
-    - the literal must still be a JSON string (not ``null``/``undefined``
-    or a bare word), and every URL the page builds from the concatenation
-    must be root-absolute."""
+    """A root deployment (no prefix) renders an empty ``basePath`` string -
+    the driver prefixes every URL it builds with it, so an empty string is
+    the root mount and must not arrive as null or a missing key."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS", "5.0")
     client = _make_client(_ClockPool(_ClockConn(fetchrow=_job_row(_JOB_ID))), base_path="")
     html = client.get(f"/jobs/{_JOB_ID}").text
-    match = re.search(r"window\.TASKQ_BASE_PATH = (.*?);</script>", html, re.S)
-    assert match is not None, "the page must embed its base path config"
-    literal = match.group(1).strip()
-    assert literal == '""', (
-        f"an empty base_path must render as the empty JS string literal, got {literal!r}"
+    config = json.loads(_job_detail_config_island(html))
+    assert config == {"basePath": "", "pollIntervalMs": 5000}, (
+        f"the root deployment's island must carry the empty prefix and the cadence, got {config!r}"
     )
     for src in re.findall(r'<script[^>]*\bsrc="([^"]+)"', html):
         assert src.startswith("/static/"), (
@@ -743,11 +765,10 @@ def test_taskq_base_path_empty_prefix_is_a_valid_root_deployment(
 
 
 def test_vendored_lucide_is_the_pinned_unpkg_build() -> None:
-    """The vendored lucide.min.js must be byte-identical to the unpkg
-    build the chrome's comment names, and must carry lucide's ISC license
-    header - the repo's discipline for every vendored third-party asset.
-    A silently corrupted vendor renders every icon as an empty ``<i>``
-    offline; the hash pin makes that a red test instead of a discovery."""
+    """The vendored lucide.min.js must be byte-identical to the pinned unpkg
+    v0.544.0 UMD build and carry lucide's ISC license header. A silently
+    corrupted vendor renders every icon as an empty ``<i>`` offline; the hash
+    pin makes that a red test instead of a discovery."""
     vendored = (
         Path(__file__).resolve().parents[2] / "src" / "taskq" / "web" / "static" / "lucide.min.js"
     )
@@ -763,12 +784,33 @@ def test_vendored_lucide_is_the_pinned_unpkg_build() -> None:
         "the vendored lucide must carry its ISC license header with the "
         "pinned version (the repo's vendoring discipline)"
     )
-    # The chrome's comment names the same version: the doc must not drift
-    # from the asset it describes.
-    chrome = (
-        Path(__file__).resolve().parents[2] / "src" / "taskq" / "web" / "templates" / "_base.html"
-    ).read_text()
-    assert "lucide v0.544.0" in chrome, (
-        "_base.html's vendoring comment must name the version the hash pin "
-        "holds - a comment that drifted from the asset lies to the next reviewer"
+
+
+def test_vendored_alpine_is_the_pinned_csp_build() -> None:
+    """The vendored alpine.min.js must be byte-identical to
+    ``@alpinejs/csp@3.14.9``'s CDN build - the variant whose evaluator
+    resolves dot paths instead of compiling strings. A drifted file here is
+    silently the standard build again, and under a strict host script-src
+    'self' every Alpine directive on the jobs page throws: the whole live
+    machinery and the status combobox go inert with no visible cause.
+
+    Held intentionally at 3.14.9: newer 3.17.x evaluator-parser security fixes
+    target a newer parser generation absent from 3.14.9 and ``x-bind="object"``
+    / ``x-html`` forms TaskQ templates do not use. Future upgrades belong to a
+    dedicated dependency refresh."""
+    vendored = (
+        Path(__file__).resolve().parents[2] / "src" / "taskq" / "web" / "static" / "alpine.min.js"
     )
+    assert vendored.exists(), "the vendored Alpine asset must ship in the static dir"
+    body = vendored.read_bytes()
+    assert len(body) == _ALPINE_CSP_UNPKG_BYTES, (
+        f"alpine.min.js is {len(body)} bytes, not the pinned "
+        f"{_ALPINE_CSP_UNPKG_BYTES} of @alpinejs/csp@3.14.9"
+    )
+    assert hashlib.sha256(body).hexdigest() == _ALPINE_CSP_UNPKG_SHA256, (
+        "alpine.min.js's bytes drifted from the pinned @alpinejs/csp 3.14.9 "
+        "build - re-vendor consciously and update the pin, or restore the "
+        "exact file (the standard build needs 'unsafe-eval' and breaks under "
+        "a strict host policy)"
+    )
+    assert b'version:"3.14.9"' in body, "the vendored Alpine must carry the version the pin holds"

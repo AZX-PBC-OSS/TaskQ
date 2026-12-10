@@ -1,13 +1,17 @@
-"""Framing defence and CSRF-cookie ``Secure`` behaviour on the admin UI.
+"""Security response contracts on the admin UI: framing, CSRF-cookie
+``Secure``, and strict host Content-Security-Policy compatibility.
 
-Both gaps matter specifically behind a TLS-terminating edge (Azure Application
-Gateway / App Service): the app sees plain ``http`` internally, so anything
-derived from ``request.url.scheme`` is wrong there.
+The framing and cookie gaps matter specifically behind a TLS-terminating
+edge (Azure Application Gateway / App Service): the app sees plain ``http``
+internally, so anything derived from ``request.url.scheme`` is wrong there.
 
-Every assertion here is on an observable response header - never on source text.
+Every assertion here is on an observable response - a header, or the markup
+an ``HTMLParser`` reads off a real HTTP response - never on source text.
 """
 
+import json
 from collections.abc import Callable
+from html.parser import HTMLParser
 
 import pytest
 
@@ -15,9 +19,18 @@ pytest.importorskip("fastapi")
 pytest.importorskip("jinja2")
 
 import structlog.types
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
+from httpx import Response
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+from taskq.web.admin import AdminBundle
 
 from . import StubPool
+from ._fixtures import STRICT_CSP_ROUTE_URLS
 
 
 def _set_cookie(client: TestClient, path: str, name: str) -> str:
@@ -193,3 +206,299 @@ def test_matching_scheme_and_configuration_does_not_warn(
 
     events = [e for e in structlog_capture if e.get("event") == "admin-ui-cookie-scheme-mismatch"]
     assert not events, events
+
+
+# ── Strict host Content-Security-Policy (script-src 'self') ───────────────
+#
+# A host mounts the admin router under its own policy. The strict one is
+# `script-src 'self'`: no inline script, no `eval`, no `new Function`. TaskQ
+# emits no script-src of its own, so the host's middleware supplies it, and
+# TaskQ's `frame-ancestors` must survive alongside it. These tests drive the
+# assembled app over HTTP and read the parsed response: a template that starts
+# shipping inline code again fails here even though every server-side render
+# assertion still passes.
+
+_HOST_SCRIPT_SRC = "script-src 'self'"
+_FRAME_ANCESTORS = "frame-ancestors 'none'"
+_DATA_ISLAND_TYPE = "application/json"
+_URL_BEARING_ATTRIBUTES = frozenset({"href", "src", "action", "formaction", "xlink:href"})
+
+
+class _AppendHostCsp:
+    """A host application's strict-CSP middleware over the mounted admin app.
+
+    Pure ASGI, and an append: Starlette runs middleware outside the route, so
+    assigning the header here would drop the ``frame-ancestors`` policy the
+    admin router set - the host middleware pattern
+    ``docs/guides/admin-ui.md`` documents.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_host_policy(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message).append("Content-Security-Policy", _HOST_SCRIPT_SRC)
+            await send(message)
+
+        await self.app(scope, receive, send_with_host_policy)
+
+
+class _CspResponseAudit(HTMLParser):
+    """What a strict ``script-src 'self'`` policy judges in one parsed page.
+
+    Collects each ``<script>`` element's loading shape (external ``src`` vs
+    the ``type`` of an inline element), every ``on*=`` attribute, and every
+    ``javascript:`` URL. Script bodies are captured verbatim: the browser does
+    not decode character references inside a script element, and neither does
+    this parser.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scripts: list[dict[str, str | None]] = []
+        self.inline_handlers: list[tuple[str, str]] = []
+        self.javascript_urls: list[tuple[str, str, str]] = []
+        self._open_script: dict[str, str | None] | None = None
+        self._body: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        for name, value in attrs:
+            if name.startswith("on") and len(name) > 2:
+                self.inline_handlers.append((tag, name))
+            if (
+                name in _URL_BEARING_ATTRIBUTES
+                and value is not None
+                and value.strip().lower().startswith("javascript:")
+            ):
+                self.javascript_urls.append((tag, name, value))
+        if tag == "script":
+            self._open_script = {
+                "src": attributes.get("src"),
+                "type": (attributes.get("type") or "").strip().lower(),
+            }
+            self._body = []
+
+    def handle_data(self, data: str) -> None:
+        if self._open_script is not None:
+            self._body.append(data)
+
+    def _finish_script(self) -> None:
+        if self._open_script is None:
+            return
+        self.scripts.append({**self._open_script, "body": "".join(self._body)})
+        self._open_script = None
+        self._body = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script":
+            self._finish_script()
+
+    def close(self) -> None:
+        super().close()
+        # Browsers execute an unclosed script at EOF; audit it too.
+        self._finish_script()
+
+
+def _script_violations(
+    client: TestClient, path: str, audit: _CspResponseAudit, assets: dict[str, Response]
+) -> list[str]:
+    """Every way one page's scripts can break a ``script-src 'self'`` policy."""
+    problems: list[str] = []
+    external = 0
+    islands = 0
+    for script in audit.scripts:
+        src = script["src"]
+        if src is None:
+            if script["type"] != _DATA_ISLAND_TYPE:
+                problems.append(
+                    f"{path}: inline executable <script type={script['type'] or 'text/javascript'}>, "
+                    "which a strict host policy blocks"
+                )
+                continue
+            try:
+                json.loads(script["body"] or "")
+            except ValueError as exc:
+                problems.append(f"{path}: the {_DATA_ISLAND_TYPE} island does not parse: {exc}")
+            islands += 1
+            continue
+        external += 1
+        if (script["body"] or "").strip():
+            problems.append(f"{path}: <script src={src!r}> also carries an inline body")
+        if not src.startswith("/static/"):
+            problems.append(f"{path}: {src!r} is not a same-origin /static asset")
+            continue
+        if src not in assets:
+            assets[src] = client.get(src)
+        asset = assets[src]
+        if asset.status_code != 200:
+            problems.append(f"{path}: {src} answered {asset.status_code}, not 200")
+        elif not asset.text:
+            problems.append(f"{path}: {src} served an empty body")
+    # Non-vacuity: every admin page extends the base layout, so a page that
+    # renders no external script (or no island) is a page this audit never
+    # really looked at.
+    if external == 0:
+        problems.append(f"{path}: rendered no external script for the audit to judge")
+    if islands == 0:
+        problems.append(f"{path}: rendered no JSON island for the audit to parse")
+    return problems
+
+
+def _response_violations(
+    client: TestClient, path: str, response: Response, assets: dict[str, Response]
+) -> list[str]:
+    problems: list[str] = []
+    policies = response.headers.get_list("content-security-policy")
+    if policies.count(_HOST_SCRIPT_SRC) != 1:
+        problems.append(
+            f"{path}: the host {_HOST_SCRIPT_SRC!r} policy is missing or duplicated: {policies}"
+        )
+    if _FRAME_ANCESTORS not in policies:
+        problems.append(
+            f"{path}: TaskQ's {_FRAME_ANCESTORS!r} policy was replaced by the host's: {policies}"
+        )
+    audit = _CspResponseAudit()
+    audit.feed(response.text)
+    audit.close()
+    problems += [
+        f"{path}: inline event handler {name}= on <{tag}>" for tag, name in audit.inline_handlers
+    ]
+    problems += [
+        f"{path}: javascript: URL in {name}= on <{tag}> ({value!r})"
+        for tag, name, value in audit.javascript_urls
+    ]
+    problems += _script_violations(client, path, audit, assets)
+    return problems
+
+
+def test_every_admin_page_satisfies_a_strict_host_csp(strict_csp_admin_app: FastAPI) -> None:
+    """Every Admin HTML route, served under ``Content-Security-Policy:
+    script-src 'self'``, ships zero inline executable script, zero inline
+    event handler, zero ``javascript:`` URL, only same-origin ``/static``
+    scripts that serve 200, and JSON islands that parse. Both the host's
+    policy and TaskQ's framing policy ride every response."""
+    client = TestClient(_AppendHostCsp(strict_csp_admin_app))
+    # One fetch per distinct asset: every page references the same handful.
+    assets: dict[str, Response] = {}
+    violations: list[str] = []
+    for path in STRICT_CSP_ROUTE_URLS.values():
+        response = client.get(path)
+        if response.status_code != 200:
+            violations.append(f"{path}: answered {response.status_code}, not 200")
+            continue
+        violations += _response_violations(client, path, response, assets)
+    assert violations == [], "\n".join(violations)
+
+
+def test_the_response_audit_checks_a_script_closed_by_end_of_document(
+    strict_csp_admin_app: FastAPI,
+) -> None:
+    """HTML ends a script at EOF too; an unclosed tag must not evade the audit."""
+    response = Response(
+        200,
+        headers=[
+            ("content-security-policy", _HOST_SCRIPT_SRC),
+            ("content-security-policy", _FRAME_ANCESTORS),
+        ],
+        text=(
+            '<script src="/static/chrome.js"></script>'
+            '<script type="application/json">{}</script>'
+            "<script>alert(1)"
+        ),
+    )
+
+    violations = _response_violations(TestClient(strict_csp_admin_app), "/broken", response, {})
+
+    assert violations == [
+        "/broken: inline executable <script type=text/javascript>, "
+        "which a strict host policy blocks"
+    ]
+
+
+def test_the_html_error_page_satisfies_a_strict_host_csp(strict_csp_admin_app: FastAPI) -> None:
+    """A 404 an operator actually hits - an unknown dead-letter id - renders
+    the branded HTML error page, and that page is subject to the same policy
+    as every list and detail page."""
+    client = TestClient(_AppendHostCsp(strict_csp_admin_app))
+    path = "/dead-letters/00000000-0000-0000-0000-0000000000ff"
+    # A browser navigation: the admin answers an operator's 404 with the
+    # branded HTML page only for an HTML-wanting request.
+    response = client.get(path, headers={"accept": "text/html"})
+    assert response.status_code == 404, response.text[:400]
+    assert "text/html" in response.headers["content-type"]
+    violations = _response_violations(client, path, response, {})
+    assert violations == [], "\n".join(violations)
+
+
+def test_the_mounted_root_redirects_into_an_audited_page(strict_csp_admin_app: FastAPI) -> None:
+    """``/`` is a redirect rather than a page, so the sweep cannot audit it
+    directly; pin that it lands on a page the sweep does audit."""
+    client = TestClient(_AppendHostCsp(strict_csp_admin_app))
+    response = client.get("/", follow_redirects=False)
+    assert response.status_code == 302, response.status_code
+    policies = response.headers.get_list("content-security-policy")
+    assert policies.count(_HOST_SCRIPT_SRC) == 1, policies
+    assert _FRAME_ANCESTORS in policies, policies
+    # Relative on purpose: the target resolves below whatever prefix the
+    # admin is mounted under, and never escapes it.
+    assert response.headers["location"] == "queues"
+    assert client.get("/", follow_redirects=True).url.path == "/queues"
+
+
+def _serves_html(route: APIRoute) -> bool:
+    response_class: object = route.response_class
+    return isinstance(response_class, type) and issubclass(response_class, HTMLResponse)
+
+
+def test_the_contract_covers_every_admin_html_route(strict_csp_admin_bundle: AdminBundle) -> None:
+    """The audit's page list is checked against the router's own HTML route
+    table: a new page fails here until its template is audited, rather than
+    silently escaping a hand-kept list."""
+    html_routes = {
+        route.path
+        for route in strict_csp_admin_bundle.router.routes
+        if isinstance(route, APIRoute) and _serves_html(route) and "GET" in (route.methods or ())
+    }
+    assert html_routes == set(STRICT_CSP_ROUTE_URLS), (
+        f"uncovered Admin HTML routes: {sorted(html_routes - set(STRICT_CSP_ROUTE_URLS))}; "
+        f"stale entries: {sorted(set(STRICT_CSP_ROUTE_URLS) - html_routes)}"
+    )
+
+
+@pytest.mark.parametrize(
+    "asset_path",
+    [
+        "/static/alpine.min.js",
+        "/static/admin.js",
+        "/static/chrome.js",
+        "/static/realtime.js",
+    ],
+)
+def test_static_assets_require_revalidation_and_answer_304_on_matching_etag(
+    strict_csp_admin_app: FastAPI,
+    asset_path: str,
+) -> None:
+    """Unversioned static scripts must not be cached blindly across upgrades:
+    ``public, no-cache`` forces revalidation so fresh HTML never runs with a
+    stale script, while ``FileResponse``'s ETag still answers ``304`` fast."""
+    client = TestClient(strict_csp_admin_app)
+    first = client.get(asset_path)
+    assert first.status_code == 200
+    assert first.headers["cache-control"] == "public, no-cache"
+    etag = first.headers.get("etag")
+    assert etag, f"{asset_path} must emit an ETag validator for conditional revalidation"
+    assert first.headers.get("last-modified"), (
+        f"{asset_path} must emit Last-Modified alongside ETag"
+    )
+
+    revalidated = client.get(asset_path, headers={"If-None-Match": etag})
+    assert revalidated.status_code == 304
+    assert revalidated.content == b""
+    assert revalidated.headers["cache-control"] == "public, no-cache"

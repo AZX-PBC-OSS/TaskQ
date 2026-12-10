@@ -462,6 +462,36 @@ async def test_actors_page_renders_executor_stats(
     assert "90 / 90" in html  # p50 / p95
 
 
+async def test_actors_page_renders_the_deregister_form_the_chrome_script_confirms(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The deregister prompt lives in the external chrome script's delegated
+    submit listener, which keys on the form's class and reads the actor name
+    from its data attribute: the rendered form must supply both."""
+    from taskq.actor_config import ActorConfig
+    from taskq.worker.startup import sync_actor_config
+
+    schema = module_pg_schema.schema_name
+    await sync_actor_config(
+        clean_pg_conn,
+        [ActorConfig(actor="send_email", max_concurrent=4, queue="default")],
+        schema=schema,
+    )
+    app = _stats_app(module_pg_pool, schema)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        html = (await client.get("/actors")).text
+    assert 'data-actor="send_email"' in html, (
+        "the deregister prompt reads the actor name from the form's data attribute"
+    )
+    assert 'class="deregister-form"' in html, (
+        "the chrome script's delegated submit listener keys on the form's class"
+    )
+
+
 async def test_actors_page_renders_the_window_toggle(
     clean_pg_conn: asyncpg.Connection,
     module_pg_pool: asyncpg.Pool,

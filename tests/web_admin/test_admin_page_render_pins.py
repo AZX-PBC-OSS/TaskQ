@@ -25,9 +25,7 @@ oracle. The pins hold four contracts:
 
 from __future__ import annotations
 
-import asyncio
 import re
-import shutil
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -433,6 +431,9 @@ async def test_rate_limit_reset_confirm_never_interpolates_the_bucket_name_into_
     assert 'data-bucket-name="emails&#39;); alert(1); (&#39;"' in html, (
         "the bucket name rides as escaped DATA, never inside JS"
     )
+    assert 'class="inline reset-form"' in html, (
+        "the chrome script's delegated submit listener keys on the form's class"
+    )
 
 
 # ── 4. asset graph and the JS config's raw values ────────────────────────
@@ -444,78 +445,72 @@ async def test_scripts_serve_alpine_from_the_shipped_static_dir(
 ) -> None:
     """The chrome loads Alpine from the same local /static dir as htmx: an
     air-gapped ops deployment (the admin UI's natural habitat) must not
-    lose every Alpine-driven control - the dark toggle, the status
-    combobox, the jobs page's live machinery - to a CDN unreachable."""
+    lose the Alpine-driven status combobox and jobs page's live machinery
+    to an unreachable CDN."""
     html = (await _get(module_pg_pool, module_pg_schema.schema_name, "/queues")).text
     assert "cdn.jsdelivr.net" not in html, "Alpine must load locally"
     assert "/static/alpine.min.js" in html
 
 
-async def test_lucide_icons_render_on_first_paint_and_survive_htmx_swaps(
+async def test_every_page_loads_the_external_chrome_script_that_boots_icons(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """Nothing called lucide.createIcons() at boot: every data-lucide icon
+    """Nothing called lucide.createIcons() at boot, so every data-lucide icon
     (the jobs tabs, the row's view action, the empty-state inbox, the
     pagination chevrons) rendered as an EMPTY <i> on first paint - the row
     action was a 28px invisible click target until the first poll swap
-    happened to re-create them. The boot must create them, and htmx swaps
-    (which replace icon-bearing fragments) must re-create them."""
+    happened to re-create them. The boot and the htmx re-create now live in
+    /static/chrome.js (their behaviour is driven under Node by the chrome
+    suite); every page must load that script, and it must be served."""
     schema = module_pg_schema.schema_name
     for page in ("/jobs", "/queues", "/history"):
         html = (await _get(module_pg_pool, schema, page)).text
-        assert "lucide.createIcons()" in html, f"{page} must create its icons on first paint"
-        assert "htmx:afterSwap" in html, (
-            f"{page}'s htmx-swapped fragments must re-create their icons"
+        assert "/static/chrome.js" in html, (
+            f"{page} must load the chrome script that boots its icons"
         )
+        assert "lucide.createIcons" not in html, (
+            f"{page} must not inline the icon boot: a strict host script-src 'self' blocks it"
+        )
+    chrome = await _get(module_pg_pool, schema, "/static/chrome.js")
+    assert chrome.status_code == 200, "the chrome script must be served from /static"
 
 
-async def test_jobs_page_js_config_carries_raw_filter_values(
+async def test_jobs_page_js_config_carries_raw_cursor_values(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """The jobs page's <script> config interpolated filter values through
-    HTML escaping: inside a <script> block entities are never decoded, so
-    a search for O'Brien reached the JS as O&#39;Brien - the config the
-    live machinery reads carried corrupted data. JS-string-literal
-    encoding (| tojson) is the contract for a script context; the pinned
-    value is what the BROWSER's JS engine sees, evaluated under Node (the
-    repository's only JS runtime, the live-refresh harnesses' idiom)."""
+    """The jobs page's config rides an inert JSON island, never an inline
+    script interpolated through HTML escaping: inside a <script> block
+    entities are never decoded, so a cursor value carrying an apostrophe
+    used to reach the JS as ``O&#39;Brien`` - corrupting deep-linked polling.
+    ``| tojson`` is both the JSON document and the script-safe encoding;
+    the pinned value is what the browser's own ``JSON.parse`` sees."""
     import json
-    import subprocess
 
     html = (
         await _get(
-            module_pg_pool, module_pg_schema.schema_name, "/jobs", params={"search": "O'Brien"}
+            module_pg_pool,
+            module_pg_schema.schema_name,
+            "/jobs",
+            params={
+                "sort": "actor",
+                "cursor_at": "O'Brien",
+                "cursor_id": "0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e",
+            },
         )
     ).text
-    match = re.search(r"window\.__taskqJobConfig = (\{.*?\});", html, re.S)
-    assert match is not None, "the jobs page must embed its JS config"
-    assert "&#39;" not in match.group(1), (
-        "no HTML entity may survive inside the script block: the browser decodes none of them there"
+    match = re.search(
+        r'<script id="taskq-job-config" type="application/json">(.*?)</script>', html, re.S
     )
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("the config's runtime value is evaluated under Node")
-    result = await asyncio.to_thread(
-        subprocess.run,  # Why: fixed argv, no shell; the script is this test's own constant and the config arrives on stdin.
-        [
-            node,
-            "-e",
-            'const src = require("fs").readFileSync(0, "utf8");'
-            " const window = {};"
-            ' const cfg = eval("(" + src + ")");'
-            " console.log(JSON.stringify(cfg));",
-        ],
-        input=match.group(1),
-        capture_output=True,
-        text=True,
+    assert match is not None, "the jobs page must embed its config island"
+    assert "&#39;" not in match.group(1).replace("\\u0026#39;", ""), (
+        "no HTML entity may survive inside the island: the browser decodes none of them there"
     )
-    assert result.returncode == 0, result.stderr
-    config = json.loads(result.stdout)
-    assert config["search"] == "O'Brien", (
-        f"the config the live machinery reads must carry the raw submitted "
-        f"value: {config['search']!r}"
+    config = json.loads(match.group(1))
+    assert config["cursorAt"] == "O'Brien", (
+        f"the config the live machinery reads must carry the raw cursor "
+        f"value: {config['cursorAt']!r}"
     )
 
 

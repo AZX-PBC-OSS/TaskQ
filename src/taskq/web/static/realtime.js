@@ -1,7 +1,31 @@
 (function () {
     "use strict";
 
-    const BASE = window.TASKQ_BASE_PATH || "";
+    // The page's server-rendered inputs - the mounted URL prefix and the
+    // poll cadence - arrive in one inert JSON island. Reading it here
+    // fails loudly on a page that renders no island (or an island whose
+    // keys drifted) instead of building prefix-less URLs, or arming a
+    // ``setInterval`` with an undefined delay, which fires as fast as the
+    // browser allows. An inline assignment cannot carry them: a strict
+    // host script-src 'self' blocks inline code.
+    function readConfig() {
+        const el = document.getElementById("taskq-job-detail-config");
+        if (!el) {
+            throw new Error(
+                "realtime.js: the #taskq-job-detail-config JSON island is missing",
+            );
+        }
+        const config = JSON.parse(el.textContent);
+        if (typeof config.basePath !== "string" || typeof config.pollIntervalMs !== "number") {
+            throw new Error(
+                "realtime.js: #taskq-job-detail-config must carry {basePath: string, pollIntervalMs: number}",
+            );
+        }
+        return config;
+    }
+
+    const CONFIG = readConfig();
+    const BASE = CONFIG.basePath;
 
     const MODE_LABELS = {
         realtime: "real-time mode",
@@ -410,7 +434,7 @@
                 .catch(function () {
                     pollInFlight = false;
                 });
-        }, POLL_INTERVAL_MS);
+        }, CONFIG.pollIntervalMs);
 
         pollingActive = true;
         // A restart (the stream dropped) must not inherit a wedged guard

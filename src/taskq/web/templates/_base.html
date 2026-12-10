@@ -1,20 +1,8 @@
 <!DOCTYPE html>
-<html lang="en" class="{{ 'dark' if dark else '' }}">
+<html lang="en">
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    {# Applied before first paint: without it the server-rendered document is
-       light until Alpine boots, so dark-mode users get a white flash on every
-       navigation. Reads the same localStorage/matchMedia key the toggle below
-       persists to. #}
-    <script>
-        (function () {
-            var t = localStorage.theme;
-            if (t === "dark" || (!t && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
-                document.documentElement.classList.add("dark");
-            }
-        })();
-    </script>
     {% if not suppress_refresh | default(false) %}
     {# The page's only refresh transport is this meta refresh, so it is
        suppressed only by a page declaring its own (suppress_refresh) -
@@ -36,21 +24,30 @@
     <meta http-equiv="refresh" content="{{ [poll_interval_ms // 1000, 1] | max }}">
     {% endif %}
     {# The status colors' single source (admin/_constants.py), rendered as
-       the JSON blob admin.js derives its STATUS_COLORS / CHIP_COLORS /
-       BADGE_CLASSES maps from - four hand-maintained copies died; a status
-       color changes here or nowhere. #}
-    <script>window.__taskqStatusClasses = {
-        chip: {{ status_chip_classes | tojson }},
-        text: {{ status_text_classes | tojson }},
-        badgeBase: {{ badge_chip_base | tojson }}
-    };</script>
+       an inert JSON island admin.js and workflows.js parse for their
+       STATUS_COLORS / CHIP_COLORS / BADGE_CLASSES views - four
+       hand-maintained copies died; a status color changes here or nowhere. #}
+    <script id="taskq-status-classes" type="application/json">{{ {
+        "chip": status_chip_classes,
+        "text": status_text_classes,
+        "badgeBase": badge_chip_base
+    } | tojson }}</script>
+    {# The chrome loads synchronously, before the stylesheet and Alpine: the
+       theme must be on documentElement before first paint, or a dark-mode
+       user sees a white frame on every navigation. It also owns the icon
+       boot and destructive-action confirms, so those behaviours need no
+       inline script (a strict host script-src 'self' blocks inline code). #}
+    <script src="{{ base_path }}/static/chrome.js"></script>
     <title>{% block title %}TaskQ Admin{% endblock %}</title>
     <link rel="stylesheet" href="{{ base_path }}/static/admin.css">
     {# Alpine loads from the same local /static dir as htmx: an air-gapped
-       ops deployment (the admin UI's natural habitat) must not lose every
-       Alpine-driven control - the dark toggle, the status combobox, the
-       jobs page's live machinery - to a CDN it cannot reach. The shipped
-       alpine.min.js is the version the CDN tag pins (3.14.9). #}
+       ops deployment (the admin UI's natural habitat) must not lose the
+       Alpine-driven status combobox and jobs page's live machinery to a
+       CDN it cannot reach. The shipped alpine.min.js is the official
+       @alpinejs/csp 3.14.9 build (pinned by SHA-256 in the render
+       hardening suite): its evaluator resolves dot paths only, so under a
+       strict host script-src 'self' it needs neither 'unsafe-eval' nor
+       inline expressions. #}
     <script defer src="{{ base_path }}/static/alpine.min.js"></script>
     {# lucide ships from the same local /static dir as Alpine and htmx:
        the air-gapped ops deployment argument that moved Alpine applies
@@ -62,6 +59,13 @@
     <script src="{{ base_path }}/static/htmx.min.js"></script>
     <style>
         [x-cloak] { display: none !important; }
+        /* The theme toggle's frame-0 state: the light-mode sun and the
+           dark-mode moon. Plain rules rather than `dark:` utilities so the
+           committed admin.css build needs no churn for a two-state icon. */
+        .theme-toggle-sun { display: inline; }
+        .theme-toggle-moon { display: none; }
+        .dark .theme-toggle-sun { display: none; }
+        .dark .theme-toggle-moon { display: inline; }
         .htmx-indicator { opacity: 0; transition: opacity 200ms ease-in; }
         .htmx-request .htmx-indicator, .htmx-request.htmx-indicator { opacity: 1; }
         .job-row { transition: background-color 0.3s ease; }
@@ -72,9 +76,7 @@
     </style>
     {% block head %}{% endblock %}
 </head>
-<body class="bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 min-h-screen antialiased"
-      x-data="{ dark: localStorage.theme === 'dark' || (!localStorage.theme && window.matchMedia('(prefers-color-scheme: dark)').matches) }"
-      x-init="$watch('dark', v => { localStorage.theme = v ? 'dark' : 'light'; document.documentElement.classList.toggle('dark', v) }); dark && document.documentElement.classList.add('dark')">
+<body class="bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 min-h-screen antialiased">
 {% set active_page = active_page|default("") %}
     <header class="bg-slate-900 dark:bg-slate-950 border-b border-slate-700">
         <div class="max-w-7xl mx-auto px-4 py-3 flex items-center justify-between">
@@ -94,9 +96,12 @@
                     <button type="submit" class="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-700 transition-colors" aria-label="Sign out">Sign out</button>
                 </form>
                 {% endif %}
-                <button @click="dark = !dark" class="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-700 transition-colors" aria-label="Toggle dark mode">
-                    <span x-show="!dark">☀</span>
-                    <span x-show="dark">☾</span>
+                {# The two icons are plain CSS visibility, not an Alpine
+                   binding: the sun/moon pair is correct on frame 0 without
+                   waiting for a script to run. #}
+                <button type="button" data-theme-toggle class="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-slate-700 transition-colors" aria-label="Toggle dark mode" aria-pressed="false">
+                    <span class="theme-toggle-sun">☀</span>
+                    <span class="theme-toggle-moon">☾</span>
                 </button>
             </div>
         </div>
@@ -150,22 +155,5 @@
     <footer class="border-t border-slate-200 dark:border-slate-800 py-4 text-center text-xs text-slate-500 dark:text-slate-400">
         <p>TaskQ Admin</p>
     </footer>
-    {# lucide never created its icons: nothing called createIcons() at
-       boot, so every data-lucide icon (the jobs tabs, the row's view
-       action, the empty-state inbox, the pagination chevrons) rendered as
-       an empty <i> on first paint - the row action was a 28px invisible
-       click target until admin.js's first poll swap happened to re-create
-       the jobs table's. Create on first paint, and re-create after every
-       htmx swap: the swapped-in fragments carry icon nodes no other code
-       touches. (admin.js's own createIcons after its fetch swaps stays -
-       the double call is idempotent.) Guarded: the lucide CDN tag is the
-       one script this chrome loads remotely, and a deployment that cannot
-       reach it must lose the decoration, never the page. #}
-    <script>
-        if (window.lucide) lucide.createIcons();
-        document.body.addEventListener("htmx:afterSwap", function () {
-            if (window.lucide) lucide.createIcons();
-        });
-    </script>
 </body>
 </html>

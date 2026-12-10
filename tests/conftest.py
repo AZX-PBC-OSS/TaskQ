@@ -182,6 +182,8 @@ from tests.web_admin._fixtures import (
     _dev_env,
     make_app,
     make_app_with_backend,
+    strict_csp_admin_app,
+    strict_csp_admin_bundle,
     structlog_capture,
     stub_pool,
 )
@@ -1164,6 +1166,8 @@ __all__ = [
     "reset_schema",
     "seed_actors",
     "setup_running_job",
+    "strict_csp_admin_app",
+    "strict_csp_admin_bundle",
     "structlog_capture",
     "stub_pool",
     "truncate_schema",
