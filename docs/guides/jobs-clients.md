@@ -61,33 +61,34 @@ crash-vs-shutdown accounting.
 
 1. [Job lifecycle](#job-lifecycle)
 2. [`TaskQ()`](#taskq)
-3. [`JobsClient`](#jobsclient)
-4. [The `TaskQClient` injection type](#the-taskqclient-injection-type)
-5. [Redis configuration & the broker probe](#redis-configuration-the-broker-probe)
-6. [`enqueue()`](#enqueue)
-7. [`enqueue_batch()`](#enqueue_batch)
-8. [`enqueue_batch_fast()`](#enqueue_batch_fast)
-9. [Batch failure policies](#batch-failure-policies)
-10. [Batch finalizer](#batch-finalizer)
-11. [`enqueue_batch_streaming()`](#enqueue_batch_streaming)
-12. [`wait_for_batch()`](#wait_for_batch)
-13. [`list_batches()`](#list_batches)
-14. [`BatchSummary`](#batchsummary)
-15. [`JobHandle[R]`](#jobhandler)
-16. [`get()`](#get)
-17. [`get_row()`](#get_row)
-18. [`cancel()`](#cancel)
-19. [`cancel_where()`](#cancel_where)
-20. [`list()`](#list)
-21. [Operational reads](#operational-reads)
-22. [Dead letters](#dead-letters)
-23. [`backpressure()`](#backpressure)
-24. [`SubJobEnqueuer`](#subjobenqueuer)
-25. [Error handling](#error-handling)
-26. [Full enqueue-and-wait example](#full-enqueue-and-wait-example)
-27. [Idempotency example](#idempotency-example)
-28. [Batch enqueue example](#batch-enqueue-example)
-29. [Tags](#tags)
+3. [Programmatic settings injection](#programmatic-settings-injection)
+4. [`JobsClient`](#jobsclient)
+5. [The `TaskQClient` injection type](#the-taskqclient-injection-type)
+6. [Redis configuration & the broker probe](#redis-configuration-the-broker-probe)
+7. [`enqueue()`](#enqueue)
+8. [`enqueue_batch()`](#enqueue_batch)
+9. [`enqueue_batch_fast()`](#enqueue_batch_fast)
+10. [Batch failure policies](#batch-failure-policies)
+11. [Batch finalizer](#batch-finalizer)
+12. [`enqueue_batch_streaming()`](#enqueue_batch_streaming)
+13. [`wait_for_batch()`](#wait_for_batch)
+14. [`list_batches()`](#list_batches)
+15. [`BatchSummary`](#batchsummary)
+16. [`JobHandle[R]`](#jobhandler)
+17. [`get()`](#get)
+18. [`get_row()`](#get_row)
+19. [`cancel()`](#cancel)
+20. [`cancel_where()`](#cancel_where)
+21. [`list()`](#list)
+22. [Operational reads](#operational-reads)
+23. [Dead letters](#dead-letters)
+24. [`backpressure()`](#backpressure)
+25. [`SubJobEnqueuer`](#subjobenqueuer)
+26. [Error handling](#error-handling)
+27. [Full enqueue-and-wait example](#full-enqueue-and-wait-example)
+28. [Idempotency example](#idempotency-example)
+29. [Batch enqueue example](#batch-enqueue-example)
+30. [Tags](#tags)
 
 ---
 
@@ -103,21 +104,22 @@ this table consolidates the constructor surface in one place.
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `dsn` | `str \| None` | `None` | Postgres DSN string. Mutually exclusive with `pool` and `pool_factory` (exactly one of the three is required). |
+| `dsn` | `str \| None` | `None` | Explicit Postgres DSN string. Mutually exclusive with `pool` and `pool_factory`. When all three are omitted, a supplied `settings` object or mapping must configure a DSN; construction refuses the implicit localhost default otherwise. |
 | `pool` | `asyncpg.Pool \| None` | `None` | An already-open pool. Caller-owned: `close()` will not close it. |
 | `pool_factory` | `PoolFactory \| None` | `None` | Zero-arg async factory returning an `asyncpg.Pool`, invoked and **owned** by TaskQ at `open()`; `reload_credentials()` re-invokes it to rotate the pool in place. Pair with `taskq.auth.make_pg_pool_factory` for rotating-credential deployments. |
-| `pg_provider` | `PgCredentialProvider \| None` | `None` | Sugar for `pool_factory=make_pg_pool_factory(dsn, pg_provider, init_size=..., max_size=...)` — requires `dsn`, mutually exclusive with `pool_factory`. |
-| `schema` | `str \| None` | `None` | TaskQ schema name. When omitted, resolved the way the worker and CLI resolve it: `TASKQ_SCHEMA_NAME` from the environment / `.env` cascade, final default `"taskq"`. An explicit value always wins. |
-| `min_pool_size` | `int` | `1` | Initial connection count; with `TASKQ_POOL_MIN_SIZE=auto`, static-DSN pools maintain `min_size=1` while provider-backed pools keep `min_size=0` so idle connections can expire. Only used when `dsn` or `pg_provider` is provided. |
-| `max_pool_size` | `int` | `5` | Maximum pool connections. Only used when `dsn` or `pg_provider` is provided. |
-| `redis_url` | `str \| None` | `None` | Redis URL for real-time progress fanout. TaskQ creates and owns the client; `close()` closes it. Mutually exclusive with `redis_client`. |
-| `redis_client` | `redis.asyncio.Redis \| None` | `None` | An already-open Redis client. Caller-owned; `close()` will not close it. |
-| `redis_protocol` | `Literal[2, 3] \| None` | `None` | RESP protocol for the TaskQ-built Redis client. Requires `redis_url`, cannot be combined with caller-owned `redis_client`, and overrides `TASKQ_REDIS_PROTOCOL` when supplied. An explicit `?protocol=` query parameter on `redis_url` retains redis-py's URL precedence. |
+| `pg_provider` | `PgCredentialProvider \| None` | `None` | Sugar for `pool_factory=make_pg_pool_factory(dsn, pg_provider, init_size=..., max_size=...)` — requires an explicit `dsn` or a DSN resolved from supplied `settings`, and is mutually exclusive with `pool_factory`. |
+| `schema` | `str \| None` | `None` | TaskQ schema name. An explicit value wins; otherwise supplied `settings.schema_name` applies. With `settings=None`, the client resolves `TASKQ_SCHEMA_NAME` from the environment / `.env` cascade, with final default `"taskq"`. |
+| `min_pool_size` | `int` | `1` | Initial connection count; with `TASKQ_POOL_MIN_SIZE=auto`, static-DSN pools maintain `min_size=1` while provider-backed pools keep `min_size=0` so idle connections can expire. Used for every pool TaskQ builds itself — from an explicit `dsn`, a DSN supplied `settings` resolve, or the `pg_provider` sugar; a caller-owned `pool`/`pool_factory` is used as-is. |
+| `max_pool_size` | `int` | `5` | Maximum pool connections. Same scope as `min_pool_size`: every pool TaskQ builds itself, never a caller-owned `pool`/`pool_factory`. |
+| `redis_url` | `str \| None` | `None` | Redis URL for real-time progress fanout. TaskQ creates and owns the client; `close()` closes it. Mutually exclusive with `redis_client`. When omitted, supplied `settings.redis_url` applies. |
+| `redis_client` | `redis.asyncio.Redis \| None` | `None` | An already-open Redis client. Caller-owned; `close()` will not close it. Suppresses any Redis URL/protocol on supplied `settings`. |
+| `redis_protocol` | `Literal[2, 3] \| None` | `None` | RESP protocol for the TaskQ-built Redis client. Requires an explicit `redis_url` or one from supplied `settings`, cannot be combined with caller-owned `redis_client`, and overrides the settings' protocol when supplied. An explicit `?protocol=` query parameter on the winning Redis URL retains redis-py's URL precedence. |
 | `pg_conn_factory` | `ConnFactory \| None` | `None` | Zero-arg async factory returning an `asyncpg.Connection` for the LISTEN/NOTIFY transport behind `watch_reclaims()`. For deployments with no DSN (e.g. AAD-managed-identity auth) that still want the reclaim wake-up. Mutually exclusive with `listen_conn`. |
 | `listen_conn` | `asyncpg.Connection \| None` | `None` | A pre-constructed LISTEN connection. Caller-owned; TaskQ does not close it. Share one across callers. |
-| `reload_interval` | `float \| None` | `None` | Seconds between automatic credential-reload rebuilds of a factory-built pool; the client-side `TASKQ_RELOAD_INTERVAL`. `None` derives the cadence from the credential's lease (a leaseless factory is never rebuilt automatically). Requires `pool_factory`/`pg_provider` and a positive value — a `ValueError` at construction otherwise, never a silent ignore. |
+| `reload_interval` | `float \| None` | `None` | Seconds between automatic credential-reload rebuilds of a factory-built pool. This is an explicit constructor argument: `settings.reload_interval` is not honoured on `TaskQ(...)`. `None` derives the cadence from the credential's lease (a leaseless factory is never rebuilt automatically). Requires `pool_factory`/`pg_provider` and a positive value — a `ValueError` at construction otherwise, never a silent ignore. |
 | `poll_timeout` | `float` | `30.0` | Maximum seconds between transport wakeups before re-fetching job state. On Postgres alone, `stream()` has no wakeups and polls every `min(poll_timeout, 0.5)` seconds (never below 0.1 s, jittered ±20%). |
 | `reclaim_event_visibility_delay` | `timedelta \| None` | `None` (`taskq.constants.RECLAIM_EVENT_VISIBILITY_DELAY`, 2 s) | The margin `watch_reclaims()` and `watch_events()` assume between a `job_events` writer's INSERT and its COMMIT. Must match the worker fleet's margin: the correctness depends on writer transaction duration, not reader preference. |
+| `settings` | `TaskQSettings \| Mapping[str, str \| None] \| None` | `None` | Programmatic configuration for embedders that must not configure themselves through process-global environment variables. See [Programmatic settings injection](#programmatic-settings-injection). |
 
 `TaskQ` is also the actor-management surface: `tq.actors` (an `ActorsClient`)
 exposes `list()` / `get()` / `set_capacity()` / `deregister()`; see
@@ -146,6 +148,127 @@ the retry door that owns it (`retry_workflow_node` / `taskq flows retry <run_id>
 other terminal node states, cancelled runs, and roots require a new run.
 `wf_after_terminal_effect` leaves, `loop.escalation` rows, and vanilla jobs with
 a coincidental `metadata.flow_id` are re-pended as usual.
+
+---
+
+## Programmatic settings injection
+
+By default `TaskQ` resolves its configuration from the process environment and
+the `.env` cascade. An application that embeds TaskQ — a library inside someone
+else's service, or several isolated clients in one process — cannot ask its host
+to mutate `os.environ`. For those hosts, `TaskQ(..., settings=...)` accepts the
+configuration programmatically:
+
+```python
+import asyncio
+
+from taskq import TaskQ
+from taskq.settings import TaskQSettings
+
+
+async def main() -> None:
+    # A loaded settings object. load_from_dict builds one without the
+    # environment cascade; load_with_overrides deliberately layers over it
+    # (see configuration.md). Here the environment supplies the DSN, as in
+    # any normal deployment.
+    settings = TaskQSettings.load()
+    async with TaskQ(settings=settings) as tq:
+        print(f"schema: {tq.schema}")
+
+
+asyncio.run(main())
+```
+
+### Accepted forms
+
+| Form | Behaviour |
+|---|---|
+| `None` (default) | The process environment and `.env` cascade, exactly as `TaskQ` has always resolved them. |
+| `TaskQSettings` (including a `WorkerSettings` subclass) | Deep-copied into a detached snapshot at construction; that snapshot's validated values drive the client, with zero `os.environ` or `.env` reads at construction or `open()`. A `WorkerSettings` snapshot keeps its `queues` / `queues_strict` semantics. |
+| `Mapping[str, str \| None]` | Field names mapped to raw values, scoped strictly to the settings a client consumes (connection source, schema, Redis, pool/TLS tuning, enqueue lock budgets, and client behaviour fields). A field the client does not read is refused rather than silently ignored. |
+
+A mapping's keys are **settings field names** (`pg_dsn`, `schema_name`,
+`redis_url`, …), the same spelling `TaskQSettings.load_with_overrides({...})`
+takes. An embedder that wants a fully validated settings object of its own —
+rather than a per-surface mapping — builds one with
+`TaskQSettings.load_from_dict({...})` (keys are env-var spellings, and nothing
+but the dict is read) or `load_with_overrides({...})` (the fields it does not
+name keep their ambient env/`.env` values); see
+[configuration.md](configuration.md#programmatic-settings-injection).
+
+The mapping form, naming only the fields this client consumes:
+
+```python
+import asyncio
+
+from taskq import TaskQ
+from taskq.settings import TaskQSettings
+
+
+async def main() -> None:
+    # In a real embedder these values come from the host's own configuration,
+    # not from the environment; the loaded settings only stand in for them
+    # in this runnable example.
+    loaded = TaskQSettings.load()
+    client_settings = {
+        "pg_dsn": str(loaded.resolved_pg_dsn_pooled),
+        "schema_name": loaded.schema_name,
+    }
+    async with TaskQ(settings=client_settings) as tq:
+        print(f"schema: {tq.schema}")
+
+
+asyncio.run(main())
+```
+
+### Fail-fast at construction
+
+An invalid `settings` argument is refused at construction, before any I/O:
+
+- A `TaskQSettings` (or `WorkerSettings`) instance that never ran a load — a
+  bare `TaskQSettings()` — raises `ValueError`: its field defaults carry no
+  validated topology. Load it first (`load()`, `load_from_dict({...})`, or
+  `load_with_overrides({...})`); `TaskQSettings.is_loaded` tells the two
+  apart.
+- A mapping naming a field `TaskQ` does not read — an unknown name, or a known
+  field that belongs to another surface (`admin_port`, `health_token`,
+  `reload_interval`, the SSO and worker-only knobs) — raises `ValueError`
+  naming the unsupported field(s), so a typo can never silently configure
+  nothing.
+- Any other type raises `TypeError` naming the accepted forms.
+
+```python no-exec — not executed: fragment, documents refusals that must raise
+from taskq import TaskQ
+from taskq.settings import TaskQSettings
+
+TaskQ(settings=TaskQSettings())  # ValueError: the instance never ran a load
+TaskQ(settings={"admin_port": "8080", "pg_dsn": "postgresql://u:p@h/db"})
+# ValueError: unsupported field(s): admin_port
+```
+
+### Snapshot discipline
+
+A supplied settings object is deep-copied into a detached snapshot at
+construction (the copy keeps a `WorkerSettings` subclass). Every later
+`open()`, failed-open retry, and close/reopen reuses that snapshot with zero
+environment or `.env` reads — even if `os.environ` changes in between — and
+the caller's own instance is never mutated: mutating it or calling its
+`reload()` after construction does not move an already-built client. Two
+clients built from one settings instance stay isolated from each other.
+
+### Precedence
+
+| Concern | Rule |
+|---|---|
+| Connection source | Explicit `dsn=`, `pool=`, or `pool_factory=` wins (existing mutual-exclusion rules unchanged). With no explicit source, the settings' explicitly configured, resolved pooled DSN is the dial target; when the settings declare no DSN and no source was given, construction raises `ValueError` instead of silently dialing the localhost default. |
+| Schema | Explicit `schema=` > supplied settings' `schema_name` > `"taskq"`. With `settings=None`, the environment / `.env` cascade supplies `schema_name` before that final default. |
+| Redis | An explicit `redis_client=` suppresses the settings' Redis configuration entirely (nothing is built). Otherwise explicit `redis_url=` / `redis_protocol=` win over the settings'; a blank `redis_url=""` is still a `ValueError`. |
+
+`settings.reload_interval` is deliberately **not** honoured on `TaskQ(...)` —
+the credential-reload cadence stays a constructor/factory-driven argument
+(`reload_interval=`), which also raises `ValueError` where there is nothing to
+rebuild (`dsn=` / `pool=`). A mapping that names `reload_interval` is refused
+as a non-client field, per the fail-fast rules above.
 
 ---
 

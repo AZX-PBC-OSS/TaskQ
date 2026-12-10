@@ -1656,7 +1656,8 @@ def create_router(
         if not is_dev_env and resolved_settings.admin_ui_require_auth:
             raise RuntimeError(
                 "admin UI requires auth_dependency in non-dev environments "
-                "(set TASKQ_ADMIN_UI_REQUIRE_AUTH=false to disable)"
+                "(set TASKQ_ADMIN_UI_REQUIRE_AUTH=false when loading the router settings "
+                "to disable)"
             )
         # Why this warning sits outside the environment test that governs the
         # RuntimeError above: a dev-labeled process is the only configuration
@@ -1680,8 +1681,8 @@ def create_router(
                 "deployment mislabeled as dev disables this check and the "
                 "health/metrics token check (TASKQ_HEALTH_REQUIRE_TOKEN) at "
                 "the same time. Pass auth_dependency to create_router, or "
-                "set TASKQ_ENVIRONMENT to the real environment so startup "
-                "fails closed."
+                "set TASKQ_ENVIRONMENT to the real environment when loading "
+                "the router settings so startup fails closed."
             ),
         )
 

@@ -88,9 +88,12 @@ services:
 
 The admin UI **fails closed** in non-dev environments when no authentication
 is configured. `admin_ui_require_auth` defaults to `True`, so
-`create_router()` raises `RuntimeError` if `auth_dependency=None` and
-`TASKQ_ENVIRONMENT` is not `dev` or `development`. This prevents accidentally
-deploying an unauthenticated admin UI in production.
+`create_router()` raises `RuntimeError` if `auth_dependency=None` and the
+resolved settings' environment is not `dev` or `development`
+(`TASKQ_ENVIRONMENT` on the default path; an injected `settings=` instance
+decides it otherwise — see
+[Programmatic settings injection](#programmatic-settings-injection)). This
+prevents accidentally deploying an unauthenticated admin UI in production.
 
 ```sh
 # The default: fails closed in non-dev:
@@ -938,7 +941,7 @@ All pages remain fully functional; data is just slightly less fresh than in real
 | `TASKQ_REDIS_URL` | _(none)_ | When set, per-job progress streams over Redis pub/sub and the rate-limits page shows live Redis state. Must be a valid Redis URL (e.g. `redis://localhost:6379/0`). |
 | `TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS` | `2.0` | Page refresh interval (seconds). Minimum: 0.1 s. |
 | `TASKQ_ADMIN_MAX_SSE_CONNECTIONS` | `50` | Global cap on concurrent admin SSE connections across all `/sse/{topic}` topics and admin workflow/flow streams. |
-| `TASKQ_PROGRESS_MAX_SSE_CONNECTIONS` | `50` | Cap on concurrent per-job progress streams in this process. |
+| `TASKQ_PROGRESS_MAX_SSE_CONNECTIONS` | `50` | Cap on concurrent per-job progress streams in each mounted progress router. Separate mounts do not consume one another's permits. |
 
 ### SSE connection limits
 
@@ -995,8 +998,11 @@ keepalive cadence, including when the Redis client itself is caller-owned.
 
 The per-job progress stream (`GET /admin/jobs/api/job/{job_id}/progress/stream`)
 releases its Postgres connection immediately after the initial snapshot read
-and streams over Redis pub/sub, capped independently by
-`TASKQ_PROGRESS_MAX_SSE_CONNECTIONS` (`429 Too Many Requests` when full).
+and streams over Redis pub/sub. Each mounted progress router owns a separate
+budget sized by its resolved `progress_max_sse_connections`
+(`TASKQ_PROGRESS_MAX_SSE_CONNECTIONS` in the environment cascade), rejecting
+excess connections with `429 Too Many Requests`. One mount's open streams do
+not consume another mount's permits.
 
 ---
 
@@ -1181,9 +1187,9 @@ bundle = create_router(
 |---|---|---|---|
 | `pg_pool` | `asyncpg.Pool \| None` | `None` | Asyncpg connection pool for the read pages. Required unless `client` supplies its own; a bundle built before the pool exists binds it in `setup_admin_state()`. |
 | `client` | `TaskQ \| None` | `None` | Serve the admin UI from a `TaskQ` client: its schema is inherited (pass `schema` only to confirm it), its live pool serves admin reads (including `/dead-letters` through the bounded read adapter), its live backend serves mutations through the bounded mutation view, and its live Redis client serves progress and rate-limit state — all honoring `TASKQ_ADMIN_ACQUIRE_TIMEOUT` and following `reload_credentials()`. Construction reads only `client.schema`, so it may run before `TaskQ.open()`; the client must be open by `setup_admin_state()`. Cannot be combined with `pg_pool`, `backend`, or `redis_client` (`ValueError`). |
-| `schema` | `str \| None` | `None` (`"taskq"` without `client`) | Postgres schema. Must match `[A-Za-z_][A-Za-z0-9_]*`; raises `ValueError` otherwise. With `client`, omit it to inherit the client's schema; a different value raises `ValueError`. |
+| `schema` | `str \| None` | `None` (`client.schema` with a client; otherwise the resolved settings' `schema_name`, default `"taskq"`) | Postgres schema. Must match `[A-Za-z_][A-Za-z0-9_]*`; raises `ValueError` otherwise. With `client`, omit it to inherit the client's schema; a different value raises `ValueError`. |
 | `redis_client` | `redis.asyncio.Redis \| None` | `None` | Optional Redis client. Enables live Redis state on the rate-limits page. |
-| `auth_dependency` | `Callable \| None` | `None` | FastAPI dependency applied to all routes. If `None` and `TASKQ_ENVIRONMENT` is not `dev`/`development`, `create_router()` raises `RuntimeError` (default fail-closed). Set `TASKQ_ADMIN_UI_REQUIRE_AUTH=false` to suppress the error and allow unauthenticated access behind a reverse proxy. |
+| `auth_dependency` | `Callable \| None` | `None` | FastAPI dependency applied to all routes. If `None` and the resolved settings' environment is not `dev`/`development`, `create_router()` raises `RuntimeError` when their `admin_ui_require_auth` is true (the default fail-closed posture). Set `TASKQ_ADMIN_UI_REQUIRE_AUTH=false` in the environment cascade, or `admin_ui_require_auth=false` on injected settings, only to allow unauthenticated access behind a reverse proxy. |
 | `base_path` | `str` | `""` | Must match the prefix passed to `include_router`. Injected as a Jinja2 global so templates build correct URLs. |
 | `backend` | `Backend \| None` | `None` | Optional pre-built `Backend` to reuse — from a `TaskQ` client, read its read-only `tq.backend` accessor. When `None`, **no Backend is built**: `app.state.taskq_backend` stays `None`, the backend-mediated mutation routes (`jobs/{id}/cancel`, `jobs/{id}/retry`, `schedules/{id}/run`, the dead-letter `dead-letters/...` redrive/discard routes) answer `503`, and the pages hide their buttons (the bundle is what the templates read). Both standalone mounts (`backend=None`) and concrete `PostgresBackend` deployments have the dead-letter read pages (`/dead-letters`, detail, and bulk-mutation re-renders) served through the shared bounded PostgreSQL read adapter over the admin `pg_pool` under the bundle's `schema`, honoring `TASKQ_ADMIN_ACQUIRE_TIMEOUT`; concrete `PostgresBackend` mutations are wrapped so every pool checkout is bounded without mutating the supplied backend (non-PostgreSQL backends such as `InMemoryBackend` pass through verbatim). A concrete `PostgresBackend` whose `backend.schema != schema` raises `ValueError` at `create_router()` construction or `setup_admin_state()` readiness (schema equality is enforced at construction and readiness, not re-checked on a later mid-life `app.state.taskq_backend` swap). Pass an explicit Backend to enable mutations — `create_router` never constructs one from `pg_pool`/`schema`. |
 | `rate_limit_registry` | `RateLimitRegistry \| None` | `None` | Optional owned `RateLimitRegistry` the admin pages read configured primitives from — pass the API-process instance in a multi-process deployment. Default `None` resolves to the module singleton, so same-process behavior is unchanged. |
@@ -1191,6 +1197,7 @@ bundle = create_router(
 | `session_verifier` | `Callable[[Request], Awaitable[bool]] \| None` | `None` | Optional async re-check long-lived SSE streams re-invoke, returning whether the session that opened the stream is still valid. When omitted, it is derived from the `session_verifier` attribute the taskq auth dependencies (`create_auth_dependency`, `token_auth`) attach to their returned callable. A host supplying its own `auth_dependency` without that attribute must pass `session_verifier` explicitly to keep the re-check; otherwise the admin `/sse/{topic}` streams authenticate once at subscribe with no mid-stream re-check, and a one-per-router `admin-sse-no-session-verifier` warning fires at startup. |
 | `stream_pool` | `asyncpg.Pool \| None` | `None` | Optional pool dedicated to the long-lived PostgreSQL `LISTEN` connections behind the admin SSE feeds (`/sse/{topic}`, `/sse/holds`) and the workflow progress stream, so they cannot consume the primary pool's capacity. A dedicated pool may spend its whole `max_size` on LISTEN streams; the shared primary pool keeps half of its `max_size` for page renders. May be combined with `client` (the short-lived reads stay on the client's primary pool), and a host may swap `app.state.taskq_stream_pool` at runtime to move reconnects onto a replacement. Passing the primary pool itself (`stream_pool is pg_pool`) normalizes to shared mode. TaskQ never closes it: the pool belongs to the host. |
 | `workflow_app` | `WorkflowApp \| None` | `None` | Optional mounted `WorkflowApp` (from `taskq.workflows`); the workflow-run page's typed resolve/deliver actions validate operator input through its bound gates. Without one those endpoints answer `501` with the named reason — no untyped deliver surface ships. |
+| `settings` | `TaskQSettings \| Mapping[str, str \| None] \| None` | `None` | Where this router's configuration comes from. See [Programmatic settings injection](#programmatic-settings-injection). |
 | `include_in_schema` | `bool` | `False` | Controls whether admin HTML, SSE, and nested progress routes appear in the host app's `/openapi.json`. Defaults to `False` so embedding the admin UI does not pollute host API specs or generated API clients. Pass `True` to opt in. |
 | `redirect_bare_prefix` | `bool` | `False` | When `True` and `base_path` is a non-empty relative path (for example `"/taskq"`), registers a bare-prefix `GET`/`HEAD` route that redirects `{base_path}` to `{base_path}/` (`307`, preserving query strings). Useful when the host app mounts an SPA catch-all (`/{full_path:path}`) after the admin router, which would otherwise swallow requests to `{base_path}` without a trailing slash. Ignored for root mounts (`base_path=""`); raises `ValueError` if `base_path` is not a safe relative same-origin path. |
 
@@ -1216,6 +1223,7 @@ async def lifespan(app: FastAPI):
             auth_dependency=None,  # pass a FastAPI dependency to protect all routes
             base_path="/admin",
             redirect_bare_prefix=True,  # optional: redirect /admin -> /admin/ ahead of SPA catch-alls
+            settings=settings,  # resolve once; the same instance drives the auth gate, schema, and nested progress routes
         )
         setup_admin_state(app, bundle)  # populates app.state.taskq_* attributes
         app.include_router(bundle.router, prefix="/admin")
@@ -1226,6 +1234,61 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 ```
+
+### Programmatic settings injection
+
+By default `create_router()` resolves its configuration from the process
+environment and the `.env` cascade. A host that must not configure itself
+through process-global environment variables — or that serves several admin
+apps from one process — passes the configuration programmatically with
+`settings=`:
+
+- a loaded `TaskQSettings` is used as given, with zero `os.environ` or
+  `.env` reads (an instance that never ran a load raises `ValueError`);
+- a `Mapping[str, str | None]` of settings field names to raw values is
+  resolved through `TaskQSettings.load_with_overrides(...)`, so a field the
+  mapping does not name keeps its ambient value and an unknown field name
+  raises `ValueError`;
+- `None` (the default) keeps the environment cascade.
+
+The resolved instance is published on `AdminBundle.settings` and
+`app.state.taskq_settings`, drives the fail-closed auth gate, the pages'
+polling interval, the CSRF cookie and framing policy, and is propagated to the
+nested progress router this one mounts — the exact same instance, with no
+second settings load. The schema resolves from a wired `client` first — its
+schema is the answer, and an explicit `schema=` that disagrees with it is
+refused rather than splitting reads and writes — then from an explicit
+`schema=` when there is no client, and otherwise from the resolved settings'
+`schema_name` (`"taskq"` when the settings never configured one):
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+bundle = create_router(
+    pool,
+    schema=None,  # inherit settings.schema_name
+    auth_dependency=auth_dependency,
+    base_path="/admin",
+    settings=host_settings,  # a loaded TaskQSettings or a field mapping
+)
+# A loaded host_settings instance is also bundle.settings; a mapping resolves
+# to a new instance. setup_admin_state(app, bundle) publishes the resolved
+# instance on app.state.taskq_settings and nested progress uses its values.
+```
+
+Two apps mounted in one process — each built from its own `TaskQSettings`
+instance and wired with its own `setup_admin_state()` call — serve isolated
+settings, schemas, and nested per-job progress SSE budgets with no
+`os.environ` mutation: each bundle carries its own settings, DB-clock offset,
+and Redis-health cache, and the fail-closed auth gate reads the instance its
+own router was built with, never a conflicting ambient `TASKQ_ENVIRONMENT`.
+The separate admin `/sse/{topic}` and workflow/flow streams retain their
+shared process-wide budget described above.
+
+One explicit boundary: the SSO sub-configs (`settings.oidc` / `settings.saml`)
+remain **environment-backed** singletons regardless of how the router's
+settings were supplied — they are not fields a `settings=` mapping or a
+programmatic instance overrides. Programmatic SSO configuration constructs
+`OIDCAuthConfig` / `SAMLAuthConfig` factories directly; see
+[sso.md](sso.md#mounting-into-an-existing-fastapi-app).
 
 ### Host `app.state` isolation and OpenAPI hygiene
 

@@ -422,11 +422,15 @@ app.include_router(progress_router, prefix="/jobs")
 ```
 
 **Fail-closed outside dev.** The `auth_dependency=None` default is not usable
-in a non-dev environment: `create_router()` raises `RuntimeError` when
-`TASKQ_ENVIRONMENT` is anything other than `dev` or `development` (the same
-fail-closed gate as the admin UI; see
-[admin-ui.md](admin-ui.md#fail-closed-by-default)). Opt out only when an
-authenticating ingress covers the mount point:
+in a non-dev environment: `create_router()` raises `RuntimeError` when the
+resolved settings' environment is anything other than `dev` or `development`
+(the same fail-closed gate as the admin UI; see
+[admin-ui.md](admin-ui.md#fail-closed-by-default)). The gate reads the
+**resolved settings** — an injected `settings=` instance when one is supplied
+(see [Programmatic settings](#programmatic-settings)), the environment cascade
+otherwise — so a host that injects a non-dev settings object fails closed even
+when a conflicting `TASKQ_ENVIRONMENT=dev` sits in the process environment.
+Opt out only when an authenticating ingress covers the mount point:
 
 ```sh
 export TASKQ_PROGRESS_REQUIRE_AUTH=false
@@ -452,18 +456,46 @@ yourself at a different prefix. Without Redis configured, the stream endpoint re
 |---|---|---|---|
 | `pg_pool` | `asyncpg.Pool \| None` | `None` | Connection pool for snapshot reads. May be omitted when `resolve_pg_pool` supplies the live pool per request; one of the two is required (`ValueError` otherwise). |
 | `redis_client` | `redis.asyncio.Redis \| None` | `None` | Redis client. Pass `None` to disable streaming (SSE returns 503). |
-| `schema` | `str` | `"taskq"` | PostgreSQL schema; must match the backend. |
-| `auth_dependency` | `Callable \| None` | `None` | FastAPI `Depends`-compatible callable applied to all routes. Outside dev (`TASKQ_ENVIRONMENT` not `dev`/`development`) the factory raises `RuntimeError` when omitted: the default is not usable in non-dev unless `TASKQ_PROGRESS_REQUIRE_AUTH=false` suppresses the check (only for mounts behind an authenticating ingress). Serving without auth always logs a `progress-router-no-auth` warning. |
+| `schema` | `str \| None` | `None` (the resolved settings' `schema_name`, `"taskq"` unless configured) | PostgreSQL schema; must match the backend. When omitted, derived from the resolved settings' `schema_name` so a host that supplies settings does not repeat the schema here. `resolve_schema`, when given, remains the per-request runtime authority. |
+| `settings` | `TaskQSettings \| Mapping[str, str \| None] \| None` | `None` | Where the router's settings come from: a loaded `TaskQSettings` (used as given, zero `os.environ`/`.env` reads), a mapping of settings field names to raw values (resolved through `load_with_overrides`, so unknown field names raise `ValueError` and unnamed fields keep their ambient values), or `None` (default) for the environment/`.env` cascade. Drives the schema default, fail-closed auth gate, pool-checkout timeout, and SSE connection cap. See [Programmatic settings](#programmatic-settings). |
+| `auth_dependency` | `Callable \| None` | `None` | FastAPI `Depends`-compatible callable applied to all routes. Outside dev (the resolved settings' environment is not `dev`/`development`) the factory raises `RuntimeError` when omitted: the default is not usable in non-dev unless `progress_require_auth` is false on the resolved settings (`TASKQ_PROGRESS_REQUIRE_AUTH=false` through the environment or an injected instance) — only for mounts behind an authenticating ingress. Serving without auth always logs a `progress-router-no-auth` warning. |
 | `authorize_job` | `JobAuthorizer \| None` | `None` | Optional async per-job authorization hook (`Callable[[Request, UUID], Coroutine[Any, Any, bool]]`) for multi-tenant deployments. Validated at `create_router()` time: must be an `async def` callable (`async def` function, bound async method, `functools.partial` wrapping one, or callable object with `async def __call__`); non-callables and synchronous callables raise `TypeError`. Runs at handler entry on both endpoints (after FastAPI dependency resolution) before checking Redis availability, acquiring SSE slots, subscribing to Redis, or querying Postgres, and re-runs on live SSE streams on a heartbeat-bounded cadence. Does not replace or bypass `auth_dependency`. See [Per-job authorization (multi-tenant)](#per-job-authorization-multi-tenant). |
 | `session_verifier` | `Callable[[Request], Awaitable[bool]] \| None` | `None` | Async re-check for long-lived streams: invoked before every streamed event and at every keepalive tick, a `False` (or raising) result ends the stream, so a session revoked mid-stream stops receiving frames within one keepalive interval, capped at 60 s. When omitted, the router derives it from the `session_verifier` attribute taskq's `create_auth_dependency`/`token_auth` attach to the callable they return; a custom `auth_dependency` without that attribute logs a `progress-stream-no-session-verifier` warning and streams authenticate once, at subscribe only. |
 | `sse_heartbeat_interval` | `timedelta` | `timedelta(seconds=15)` | Interval for keepalive SSE comments. The keepalive tick is also the session and per-job authorization re-check cadence, so the effective interval is capped at 60 s: a revoked session or tenant grant ends a quiet stream within at most 60 s, whatever this is set to. |
-| `max_sse_connections` | `int \| None` | `None` (`TASKQ_PROGRESS_MAX_SSE_CONNECTIONS`, default 50) | Maximum concurrent progress streams this process will serve; further connections get HTTP 429. Each stream holds a Redis pubsub subscription and an asyncio task for as long as the client stays connected. See [admin-ui.md: SSE connection limits](admin-ui.md#sse-connection-limits). |
+| `max_sse_connections` | `int \| None` | `None` (the resolved settings' `progress_max_sse_connections`, default 50) | Maximum concurrent progress streams this mounted router will serve; further connections get HTTP 429. Each router owns a separate budget, so mounts never consume one another's permits. Each stream holds a Redis pubsub subscription and an asyncio task for as long as the client stays connected. See [admin-ui.md: SSE connection limits](admin-ui.md#sse-connection-limits). |
 | `resolve_pg_pool` | `Callable[[Request], asyncpg.Pool \| None] \| None` | `None` | Per-request resolver for the pool, used instead of `pg_pool` when given. A host whose pool is replaced while it runs (`taskq ui serve` rebuilds it on a credential rotation) resolves the live one per request. A FastAPI dependency: it may declare `request: Request`. A resolver that reports no pool (`None`, or the admin's `AdminPoolUnavailableError` for a closed `TaskQ` client) answers `503 {"detail": "postgres_unavailable"}` with `Retry-After: 2`. |
 | `pool_readiness` | `Callable[[Request], bool] \| None` | `None` | Optional cheap, synchronous liveness check for an already-started stream. The embedded admin checks its live primary pool so closing its client ends the Redis-backed stream at the next keepalive. |
 | `resolve_schema` | `Callable[[Request], str] \| None` | `None` | Per-request schema resolver. The embedded admin uses it so replacing the mounted bundle also moves nested progress reads onto the replacement's schema. A FastAPI dependency: it may declare `request: Request`. |
 | `resolve_redis_client` | `Callable[[Request], Any] \| None` | `None` | Per-request resolver for the Redis client, used instead of `redis_client` when given — same credential-rotation pattern as `resolve_pg_pool`. A FastAPI dependency: it may declare `request: Request`. |
 | `include_in_schema` | `bool` | `False` | Whether this router's routes appear in the host app's OpenAPI schema. Streaming endpoints make poor codegen targets (the SSE wire shape is not expressible as a JSON schema), so the routes stay out unless a host explicitly opts in. |
 | `route_class` | `type[HeadForGetRoute]` | `HeadForGetRoute` | The `APIRoute` subclass every route is built with. The admin bundle passes its own subclass so an admin progress request renders the admin's error surfaces ahead of a host exception handler; leave the default when mounting the router yourself. |
+
+### Programmatic settings
+
+A host that must not configure itself through process-global environment
+variables — or that mounts several progress routers with distinct settings in
+one process — passes the configuration programmatically:
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+progress_router = create_router(
+    pg_pool,
+    redis_client,
+    auth_dependency=require_authenticated_user,  # still required outside dev
+    settings=host_settings,  # a loaded TaskQSettings, or a field mapping
+)
+```
+
+A loaded `TaskQSettings` is used as given — zero `os.environ` or `.env` reads
+— so the schema default, fail-closed auth gate, pool-checkout timeout, and
+SSE connection cap come from the injected instance, in isolation from whatever
+the ambient `TASKQ_*` variables say (an instance that never ran a load raises
+`ValueError`). A `Mapping[str, str | None]` of settings field names to raw
+values is resolved through `TaskQSettings.load_with_overrides(...)`: unnamed
+fields keep their ambient values, unknown field names raise `ValueError`.
+`schema=` (and the per-request `resolve_schema`) still outrank the settings'
+`schema_name` when supplied. See
+[admin-ui.md: Programmatic settings injection](admin-ui.md#programmatic-settings-injection)
+for the admin router's identical surface and its nested propagation.
 
 ---
 

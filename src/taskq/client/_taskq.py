@@ -838,16 +838,18 @@ class TaskQ:
         a client constructed with no opinion lands in the schema its worker
         fleet is listening on. An explicit value always wins.
     min_pool_size:
-        Connections the pool opens up front (asyncpg ``init_size``). Only
-        used when ``dsn`` or ``pg_provider`` is provided (both build the
-        pool through the same factory path; a caller-supplied ``pool`` /
-        ``pool_factory`` is used as-is). ``TASKQ_POOL_MIN_SIZE`` resolves the
-        maintained floor (0 for provider-backed pools, 1 for static-DSN pools
-        in ``auto``), while idle connections above that floor recycle through
-        ``max_inactive_connection_lifetime``.
+        Connections the pool opens up front (asyncpg ``init_size``). Used for
+        every pool TaskQ builds itself - from an explicit ``dsn``, a DSN a
+        supplied ``settings`` object resolves, or the ``pg_provider`` sugar,
+        which all build through the same pool path; a caller-supplied
+        ``pool`` / ``pool_factory`` is used as-is. ``TASKQ_POOL_MIN_SIZE``
+        resolves the maintained floor (0 for provider-backed pools, 1 for
+        static-DSN pools in ``auto``), while idle connections above that
+        floor recycle through ``max_inactive_connection_lifetime``.
     max_pool_size:
-        Maximum pool connections. Only used when ``dsn`` or
-        ``pg_provider`` is provided.
+        Maximum pool connections. Same scope as ``min_pool_size``: every pool
+        TaskQ builds itself, never a caller-supplied ``pool`` /
+        ``pool_factory``.
     redis_url:
         Redis URL string. Mutually exclusive with ``redis_client``.
         The library creates and owns the Redis client; ``close()`` will

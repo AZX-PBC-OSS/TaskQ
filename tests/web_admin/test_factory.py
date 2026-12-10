@@ -974,6 +974,19 @@ def test_injected_non_dev_settings_fail_closed_over_an_ambient_dev_environment(
         )
 
 
+def test_injected_auth_refusal_remedy_names_the_router_settings(
+    stub_pool: _StubPool,
+) -> None:
+    """The remedy must target the injected instance: changing the ambient
+    variable cannot relax a gate that deliberately ignores that variable."""
+    settings = TaskQSettings.load_from_dict({"TASKQ_ENVIRONMENT": "production"})
+
+    with pytest.raises(RuntimeError, match="admin UI requires auth_dependency") as exc_info:
+        create_router(stub_pool, settings=settings)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+    assert "when loading the router settings" in str(exc_info.value)
+
+
 def test_injected_dev_settings_serve_over_an_ambient_production_environment(
     monkeypatch: pytest.MonkeyPatch,
     stub_pool: _StubPool,
@@ -993,6 +1006,7 @@ def test_injected_dev_settings_serve_over_an_ambient_production_environment(
     ]
     assert [w["environment"] for w in admin_warnings] == ["dev"]
     assert [w["environment"] for w in progress_warnings] == ["dev"]
+    assert "when loading the router settings" in admin_warnings[0]["detail"]
 
 
 @pytest.mark.parametrize(
