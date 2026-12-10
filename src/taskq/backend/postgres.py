@@ -246,6 +246,7 @@ from taskq.constants import (
     DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
     DEFAULT_KEYED_ROW_RECLAIM_BATCH_SIZE,
     DEFAULT_MAX_RETRY_BACKOFF,
+    DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
     DEFAULT_RECLAIM_POLL_LIMIT,
     RECLAIM_EVENT_VISIBILITY_DELAY,
     require_schema,
@@ -1892,12 +1893,14 @@ class PostgresBackend:
         schema: str,
         retention: timedelta,
         batch_size: int = DEFAULT_EVENT_RETENTION_BATCH_SIZE,
+        statement_timeout_ms: int = DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
     ) -> int:
         return await sweep_expired_events(
             conn,
             schema=schema,
             retention=retention,
             batch_size=batch_size,
+            statement_timeout_ms=statement_timeout_ms,
         )
 
     @staticmethod

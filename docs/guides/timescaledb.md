@@ -75,7 +75,7 @@ branches actually implement, not aspiration:
 | Hypertables (the three retention tables) | **yes** | **yes** (conversion itself is Apache-licensed) | **no** — plain tables |
 | Columnstore (compression) on the archives | **yes** — the two archive tables; `job_events` stays rowstore by measurement | **no** — a Timescale-license feature; the server refuses every compression API (`add_columnstore_policy` and the columnstore `ALTER TABLE ... SET` options raise under the apache license, measured on the pinned `2.32.1-pg18` image) | **no** |
 | Policy-driven chunk-drop retention | **yes** — retention + compression policies registered per deploy | **no** — the policies are *also* Timescale-license features; the server refuses `add_retention_policy` under the license (measured on the pinned `2.32.1-pg18` image) | **no** |
-| What retention does instead | the row-level sweeps still expire inside young chunks (below the policy floor); `expire_at` exact only there | the row-level sweeps own **all** of retention: bounded batch deletes, `expire_at` exact everywhere, the event-prune watermark kept | the row-level sweeps own **all** of retention: bounded batch deletes, `expire_at` exact everywhere, the event-prune watermark kept |
+| What retention does instead | the row-level sweeps still expire inside young chunks (newer than the policy floor); `expire_at` exact only there | the row-level sweeps own **all** of retention: bounded batch deletes, `expire_at` exact everywhere, the event-prune watermark kept | the row-level sweeps own **all** of retention: bounded batch deletes, `expire_at` exact everywhere, the event-prune watermark kept |
 | `enable_hypertables` with the flag on | converts all three tables, registers retention + compression policies | converts all three tables, registers **nothing**, reports the skip in `HypertableReport.policies_skipped` and logs `hypertable-policy-registration-skipped` | refuses loudly (`TimescaleDBUnavailableError`) |
 | `taskq migrate disable-hypertables` | full mirror: policies removed, vanilla shapes restored | mirror without the policy-removal calls (none can exist); the loud surviving-policy check stays | zero-statement no-op |
 
@@ -469,17 +469,18 @@ fully passed its retention. Two consequences to know:
   — and the sweep does not pay the chunk-fan-out tax to re-delete them.
   With the floor active, the bound sits on the candidate window AND on the
   DELETE itself, and each floored batch pins `SET LOCAL plan_cache_mode =
-  'force_custom_plan'` so PostgreSQL keeps planning against the `$2` floor
-  value past the fifth prepared execution instead of falling back to a generic
-  plan that re-expands across every chunk. That write therefore does not lock
-  or decompress a policy-owned chunk while the retention worker is dropping
-  it, regardless of connection pooling or ambient session `plan_cache_mode`.
+  'force_custom_plan'` so PostgreSQL keeps planning against the floor
+  parameter past the fifth prepared execution instead of falling back to a
+  generic plan that re-expands across every chunk. That write therefore
+  does not lock or decompress a policy-owned chunk while the retention
+  worker is dropping it, regardless of connection pooling or ambient
+  session `plan_cache_mode`.
   The ownership claim requires the policy to actually RUN: a PAUSED job
   (`alter_job(job_id, scheduled => FALSE)`) is registered but never
   executes, so it reads as "no floor" — the sweep resumes full-range on
   the aged end rather than deferring to a policy that will never take it
   (pinned by the interplay module's paused-policy test).
-  Below the floor the sweep owns deletion row-exactly: the event TTL sweep
+  Newer than the floor the sweep owns deletion row-exactly: the event TTL sweep
   honors the reclaim-outbox carve-out there, and the archive expiry sweep
   honors `expire_at` exactly inside chunk lifetime (the policy's clock is
   `finished_at` — the chunk alignment column — so the floor bounds

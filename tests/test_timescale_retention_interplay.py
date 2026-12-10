@@ -61,9 +61,9 @@ And the floor pins (H7-H10): TaskQ's sweeps do not pay to re-delete the
 aged end the policy owns. When a ``policy_retention`` job is registered
 against the table, the sweeps probe its own ``drop_after`` horizon once
 per run (``taskq.timescale.retention_policy_floor``) and bound their
-DELETEs below-nothing at it: above the floor the POLICY owns deletion
-(silent, chunk-granular, watermark-blind); below it the sweep owns
-deletion (row-exact, watermark-visible). On vanilla Postgres the probe
+DELETEs at it: rows older than the floor are the POLICY's (silent,
+chunk-granular, watermark-blind); newer rows are the sweep's (row-exact,
+watermark-visible). On vanilla Postgres the probe
 fails open to None and the sweeps run full-range, byte-identical to the
 pre-floor behavior.
 
@@ -262,6 +262,33 @@ async def _force_policies_now(conn: asyncpg.Connection, schema: str) -> None:
                 if attempt == 2:
                     raise
                 await asyncio.sleep(0.05)
+
+
+async def _widen_event_retention_policy(
+    conn: asyncpg.Connection, schema: str, widened: timedelta
+) -> None:
+    """Re-register ``job_events``' retention policy at *widened* and re-defer it.
+
+    ``add_retention_policy`` with ``if_not_exists`` only avoids a duplicate
+    job; it never moves an existing policy's interval, so the old job is
+    removed first. Registration re-arms the background job at ~now, undoing
+    the fixture's far-future deferral: the worker would race the test's seeds
+    and its ``drop_chunks`` would take ACCESS EXCLUSIVE on the below-floor
+    chunk while the test holds row locks, which PG answers with
+    DeadlockDetectedError. The tests that widen read the policy's registered
+    config and run any drop themselves, so the job goes back to the fixture's
+    contract.
+    """
+    await conn.execute(
+        "SELECT remove_retention_policy($1::regclass, if_exists => TRUE)",
+        f'"{schema}"."job_events"',
+    )
+    await conn.execute(
+        "SELECT add_retention_policy($1::regclass, $2::interval, if_not_exists => TRUE)",
+        f'"{schema}"."job_events"',
+        widened,
+    )
+    await _schedule_policies(conn, schema, next_start=datetime.now(UTC) + timedelta(days=3650))
 
 
 async def _wait_for(
@@ -1112,29 +1139,7 @@ async def test_policy_floor_bounds_the_event_ttl_sweep_and_the_window_stays_exac
     )
 
     widened = timedelta(days=3)
-    await ts_conn.execute(
-        "SELECT remove_retention_policy($1::regclass, if_exists => TRUE)",
-        f'"{ts_schema}"."job_events"',
-    )
-    await ts_conn.execute(
-        "SELECT add_retention_policy($1::regclass, $2::interval, if_not_exists => TRUE)",
-        f'"{ts_schema}"."job_events"',
-        widened,
-    )
-    # add_retention_ policy re-arms the policy's background job at ~now —
-    # undoing the ts_conn fixture's far-future deferral. The bgw then races the
-    # test: its drop_chunks takes AccessExclusiveLock on the below-floor chunk
-    # while this connection holds row locks from the seeds and the red sweep —
-    # PG answers the mutual wait with DeadlockDetectedError on the green-phase
-    # seed (deterministic 3/3, the policy's first run lands within the test's
-    # own window every time). The test reads the policy's registered config
-    # (the floor assertion above — a config read, not a run) and never needs
-    # the policy to fire mid-test, so the job goes back to the fixture's
-    # contract: next_start in the far future, the drop belongs to nobody's
-    # clock but an explicit _force_policies_now call.
-    await _schedule_policies(
-        ts_conn, ts_schema, next_start=datetime.now(UTC) + timedelta(days=3650)
-    )
+    await _widen_event_retention_policy(ts_conn, ts_schema, widened)
     now = datetime.now(UTC)
     floor = await retention_policy_floor(ts_conn, ts_schema, "job_events", "occurred_at", now=now)
     assert floor == now - widened, (
@@ -1473,13 +1478,49 @@ async def test_probe_row_without_the_drop_after_key_fails_open_and_the_sweep_run
         retention_policy_floor,  # pyright: ignore[reportPrivateUsage]  # Why: the floor lives in the asyncpg-free probe module (deploy-step-free, the testing parity seam's contract).
     )
 
+    class _Txn:
+        async def start(self) -> None:
+            pass
+
+        async def commit(self) -> None:
+            pass
+
+        async def rollback(self) -> None:
+            pass
+
     class _KeylessRowConn:
-        """A stub conn whose fetched rows carry none of the probe's keys."""
+        """A stub conn whose floor-probe rows carry none of the probe's keys.
+
+        It also carries the batch surface ``sweep_expired_events`` runs under
+        (transaction + GUC capture): the fail-open pin is about the PROBE's
+        rows, not about skipping the bounded batch the sweep owes the database.
+        """
 
         def __init__(self) -> None:
             self.executes: list[tuple[str, tuple[object, ...]]] = []
+            self.captured: list[tuple[str, tuple[object, ...]]] = []
 
-        async def fetch(self, sql: str, *args: object) -> list[dict[str, int]]:
+        def transaction(self) -> _Txn:
+            return _Txn()
+
+        def is_in_transaction(self) -> bool:
+            return False
+
+        def is_closed(self) -> bool:
+            return False
+
+        async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
+            if "current_setting" in sql:
+                self.captured.append((sql, args))
+                return [
+                    {
+                        "prev_statement_timeout": "0",
+                        "prev_transaction_timeout": "0",
+                        "prev_transaction_timeout_ms": 0,
+                        "applied_statement_timeout_ms": 5_000,
+                        "prev_plan_cache_mode": "auto",
+                    }
+                ]
             return [{"rows_examined": 3}]  # no 'drop_after', no 'db_now'
 
         async def execute(self, sql: str, *args: object) -> str:
@@ -1492,16 +1533,23 @@ async def test_probe_row_without_the_drop_after_key_fails_open_and_the_sweep_run
     )
 
     deleted = await sweep_expired_events(
-        conn, schema="tsr_stub", retention=_TEST_EVENT_RETENTION, batch_size=100
+        conn,  # pyright: ignore[reportArgumentType]  # Why: the stub duck-types the ConnLike surface under test.
+        schema="tsr_stub",
+        retention=_TEST_EVENT_RETENTION,
+        batch_size=100,
     )
     assert deleted == 0
     [(sql, args)] = conn.executes
-    assert len(args) == 2, (
+    assert args == (_TEST_EVENT_RETENTION, 100), (
         "full-range: only the retention bound and the batch LIMIT ride as "
         "parameters — the floor's $3 must be absent when the probe fails open"
     )
     assert "occurred_at >= $3" not in sql, (
         "full-range: the floor conjunct must be absent from the rendered statement"
+    )
+    [(capture_sql, _)] = conn.captured
+    assert "plan_cache_mode" not in capture_sql, (
+        "no floor means no parameterized chunk-exclusion bound to protect"
     )
 
 

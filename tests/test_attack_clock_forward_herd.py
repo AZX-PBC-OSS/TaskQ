@@ -151,7 +151,7 @@ _EVENTS_BATCH = 10_000
 # the shared runner's weather, not slow, and a wall-clock budget cannot
 # sit between that tail and any bound (the prune pin measured m ~ 10x,
 # m ~ 75x and m > 300x on the same runners). So: the pin joins the serial
-# load_sensitive lane (the prune pin's #523 precedent - no leg co-tenancy,
+# load_sensitive lane (the prune pin's precedent - no leg co-tenancy,
 # the multiplier bounded), and this budget keeps the two jobs a wall clock
 # can do: bound a hung statement and cancel a population-wide write on a
 # healthy runner. 30 s is ~600x the warm pass; with the re-drive bound
@@ -936,15 +936,16 @@ async def _drive_events_to_completion(
     experiences it: one committed batch per call, and a deadline-cancelled
     batch is a PAUSE, not a failure.
 
-    The session-level ``statement_timeout`` is this drain's HANG GUARD (the
-    budget's rationale sits on _EVENTS_TIMEOUT_MS): the sweep statement
-    itself carries no server-side bound (the production tick absorbs the
-    deadline family into the next tick instead), so the guard is bound here,
-    on the harness's own connection, and restored in ``finally``.
+    ``_EVENTS_TIMEOUT_MS`` rides the call as the batch's own
+    ``statement_timeout_ms`` - the sweep bounds every batch server-side (the
+    production tick derives the prune family's bound from the dispatcher
+    pool's command timeout, scaled here to this rig's hang-guard budget) - so
+    the harness supplies the budget with the call rather than arming a
+    session-level guard the batch's own ``SET LOCAL`` would replace.
 
-    A statement the server cancels at the guard committed nothing (one
-    statement, autocommit): the aborted batch's rows are still eligible and
-    the next pass re-selects exactly them, so the harness re-drives on the
+    A statement the server cancels at that bound committed nothing (one
+    statement, one transaction): the aborted batch's rows are still eligible
+    and the next pass re-selects exactly them, so the harness re-drives on the
     deadline family the same way the leader loop re-drives - up to
     _EVENTS_REDRIVE_ATTEMPTS attempts, then the raise surfaces (a wedged
     drain ends red, never hung).
@@ -954,45 +955,44 @@ async def _drive_events_to_completion(
     the full eligible backlog) and the drain's whole total. The per-pass
     batch bound is asserted here, on every pass: the pin's shape tooth.
     """
-    prev = await conn.fetchval("SELECT current_setting('statement_timeout')")
-    await conn.execute("SELECT set_config('statement_timeout', $1, false)", str(_EVENTS_TIMEOUT_MS))
     first: int | None = None
     total = 0
     passes = 0
-    try:
-        for attempt in range(_EVENTS_REDRIVE_ATTEMPTS):
-            try:
-                while True:
-                    passes += 1
-                    if passes > 1_000:
-                        raise AssertionError(
-                            "the events drain exceeded 1000 passes without a "
-                            "clean tick: the sweep re-selects rows it already "
-                            "deleted, the drain never converges"
-                        )
-                    rows = await PostgresBackend.sweep_expired_events(
-                        conn, schema=schema, retention=retention, batch_size=batch_size
+    for attempt in range(_EVENTS_REDRIVE_ATTEMPTS):
+        try:
+            while True:
+                passes += 1
+                if passes > 1_000:
+                    raise AssertionError(
+                        "the events drain exceeded 1000 passes without a "
+                        "clean tick: the sweep re-selects rows it already "
+                        "deleted, the drain never converges"
                     )
-                    assert rows <= batch_size, (
-                        f"a pass deleted {rows} rows, past the {batch_size} batch bound"
-                    )
-                    if first is None:
-                        first = rows
-                    total += rows
-                    if rows == 0:
-                        assert first is not None
-                        return first, total
-            except DEADLINE_ERRORS:
-                if attempt == _EVENTS_REDRIVE_ATTEMPTS - 1:
-                    raise
-                continue
-        raise AssertionError(
-            f"the events drain exhausted its {_EVENTS_REDRIVE_ATTEMPTS} re-drive "
-            "attempts on deadline cancellations: the statement is wedged, not "
-            "weathered"
-        )
-    finally:
-        await conn.execute("SELECT set_config('statement_timeout', $1, false)", prev)
+                rows = await PostgresBackend.sweep_expired_events(
+                    conn,
+                    schema=schema,
+                    retention=retention,
+                    batch_size=batch_size,
+                    statement_timeout_ms=_EVENTS_TIMEOUT_MS,
+                )
+                assert rows <= batch_size, (
+                    f"a pass deleted {rows} rows, past the {batch_size} batch bound"
+                )
+                if first is None:
+                    first = rows
+                total += rows
+                if rows == 0:
+                    assert first is not None
+                    return first, total
+        except DEADLINE_ERRORS:
+            if attempt == _EVENTS_REDRIVE_ATTEMPTS - 1:
+                raise
+            continue
+    raise AssertionError(
+        f"the events drain exhausted its {_EVENTS_REDRIVE_ATTEMPTS} re-drive "
+        "attempts on deadline cancellations: the statement is wedged, not "
+        "weathered"
+    )
 
 
 # ── 6. The TTL'd event rows: one bounded batch per tick, outbox spared

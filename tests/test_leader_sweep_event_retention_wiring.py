@@ -6,7 +6,8 @@ pinned against real Postgres by ``tests/test_job_retention_sweep.py``
 and ``tests/test_denial_and_retention_bounds.py``. What those files
 cannot see is the LEADER LOOP's driving of the seam: the block inside
 ``_sweep_loop`` must run one batch per tick with the operator's
-configured window and batch size, and the settings-level disable
+configured window and batch size under the prune family's per-batch
+server-side bound, and the settings-level disable
 sentinel (``timedelta(0)``) must keep the tick from invoking the sweep
 at all - the wiring contract, the same tier as
 ``tests/test_leader_sweep_reclaim_drain_wiring.py`` pins for the
@@ -14,15 +15,21 @@ pending-reclaim drain.
 """
 
 import asyncio
+from collections import deque
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
+import asyncpg
+import pytest
+
+import taskq.obs._otel as otel_mod
 from taskq._ids import new_uuid
 from taskq.backend.clock import Clock
 from taskq.settings import WorkerSettings
 from taskq.testing.clock import FakeClock
 from taskq.worker._leader_shared import SweepContext
+from taskq.worker._leader_sweeps import _prune_statement_timeout_ms
 from taskq.worker.deps import WorkerDeps
 
 
@@ -73,11 +80,20 @@ class _RetentionBackend:
     runs; the PG-only sweeps (``sweep_leaked_reservation_slots`` /
     ``sweep_expired_results``) exist so the ``hasattr`` gate around the
     retention block is entered, and return 0 for the same reason.
+
+    ``statement_timeout_ms`` is required, not defaulted: the real
+    ``PostgresBackend`` signature has a default, so a double that mirrors it
+    would let a loop that stopped passing the bound keep passing this file
+    with the very value the default happens to equal (80% of the default
+    ``dispatcher_command_timeout`` is 4000 ms, the prune family's constant).
+    The wiring test also uses a non-default dispatcher timeout, so hardcoding
+    the prune constant cannot stand in for deriving the configured bound.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, outcomes: list[int | Exception] | None = None) -> None:
         self.retention_calls: list[dict[str, object]] = []
         self.leaked_slots_calls = 0
+        self._outcomes: deque[int | Exception] = deque(outcomes or ())
 
     async def reclaim_expired_locks(self, cancel_grace: timedelta, cleanup_grace: timedelta) -> int:
         return 0
@@ -96,6 +112,9 @@ class _RetentionBackend:
     ) -> int:
         return 0
 
+    async def prune_closed_dead_letters(self, retention: timedelta, *, batch_size: int) -> int:
+        return 0
+
     async def sweep_expired_events(
         self,
         conn: object,
@@ -103,22 +122,38 @@ class _RetentionBackend:
         schema: str,
         retention: timedelta,
         batch_size: int,
+        statement_timeout_ms: int,
     ) -> int:
         self.retention_calls.append(
-            {"schema": schema, "retention": retention, "batch_size": batch_size}
+            {
+                "schema": schema,
+                "retention": retention,
+                "batch_size": batch_size,
+                "statement_timeout_ms": statement_timeout_ms,
+            }
         )
+        if self._outcomes:
+            outcome = self._outcomes.popleft()
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
         return 0
 
 
-def _deps(event_retention_period: str) -> WorkerDeps:
-    settings = WorkerSettings.load_from_dict(
-        {
-            "TASKQ_PG_DSN": "postgresql://x:x@localhost/x",
-            "TASKQ_SWEEP_INTERVAL": "0.05",
-            "TASKQ_EVENT_RETENTION_PERIOD": event_retention_period,
-        },
-        validate=False,
-    )
+def _deps(
+    event_retention_period: str,
+    *,
+    extra: dict[str, str] | None = None,
+) -> WorkerDeps:
+    raw = {
+        "TASKQ_PG_DSN": "postgresql://x:x@localhost/x",
+        "TASKQ_SWEEP_INTERVAL": "0.01",
+        "TASKQ_DISPATCHER_COMMAND_TIMEOUT": "6",
+        "TASKQ_EVENT_RETENTION_PERIOD": event_retention_period,
+    }
+    if extra:
+        raw.update(extra)
+    settings = WorkerSettings.load_from_dict(raw, validate=False)
     deps = WorkerDeps(
         settings=settings,
         dispatcher_pool=_FakePool(),  # type: ignore[arg-type]  # Why: test double for asyncpg.Pool
@@ -156,10 +191,10 @@ async def _run_loop_until(ctx: SweepContext, done: Callable[[], bool]) -> None:
 
 async def test_sweep_loop_drives_event_retention_with_configured_window() -> None:
     """One leader tick invokes the retention sweep once, on the dispatcher
-    pool, with the operator's configured window and batch size - the
-    wiring that turns ``sweep_expired_events`` into the retention
-    drain (one committed batch per tick, deliberately not a
-    ``_drain_bounded`` drain)."""
+    pool, with the operator's configured window, batch size and the prune
+    family's per-batch server-side bound - the wiring that turns
+    ``sweep_expired_events`` into the retention drain (one committed batch
+    per tick, deliberately not a ``_drain_bounded`` drain)."""
     deps = _deps(event_retention_period="3d")
     backend = _RetentionBackend()
     ctx = _ctx(deps, backend)
@@ -182,6 +217,19 @@ async def test_sweep_loop_drives_event_retention_with_configured_window() -> Non
         "constant-size against any backlog"
     )
     assert call["schema"] == deps.settings.schema_name
+    forwarded_timeout_ms = call["statement_timeout_ms"]
+    assert isinstance(forwarded_timeout_ms, int), "the batch bound must ride as an int"
+    assert forwarded_timeout_ms == _prune_statement_timeout_ms(
+        deps.settings.dispatcher_command_timeout
+    ), (
+        "the tick must forward the prune family's per-batch server-side bound - "
+        "without it the sweep runs unbounded, and a DELETE that merely runs slow "
+        "holds its transaction open past the pool's client-side deadline"
+    )
+    assert forwarded_timeout_ms < deps.settings.dispatcher_command_timeout * 1000, (
+        "the server-side abort must land strictly inside the pool's client-side "
+        "command timeout, which otherwise fires first as an opaque TimeoutError"
+    )
 
 
 async def test_disabled_event_retention_never_invokes_the_sweep() -> None:
@@ -208,3 +256,56 @@ async def test_disabled_event_retention_never_invokes_the_sweep() -> None:
         "disable sentinel, and a sweep that ran anyway would delete every "
         "event older than 'now'"
     )
+
+
+async def test_event_retention_latches_reduced_batch_size_after_deadline_timeouts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated deadline cancellations latch ``job_events_retention`` to the
+    reduced batch tier and publish label-matched used/configured gauges.
+
+    Non-deadline transient errors must not count toward the breaker, and once
+    latched the reduced tier persists across subsequent successful ticks.
+    """
+    import taskq.worker._leader_sweeps as sweeps_mod
+
+    async def _noop_sweep(*_args: object, **_kwargs: object) -> int:
+        return 0
+
+    monkeypatch.setattr(otel_mod, "_otel_enabled", True)
+    monkeypatch.setattr(sweeps_mod, "cleanup_stale_workers", _noop_sweep)
+    monkeypatch.setattr(sweeps_mod, "complete_stale_batches", _noop_sweep)
+    deps = _deps(
+        event_retention_period="3d",
+        extra={
+            "TASKQ_EVENT_RETENTION_BATCH_SIZE": "1000",
+            "TASKQ_EVENT_WRITER_REDUCED_BATCH_DIVISOR": "4",
+            "TASKQ_SWEEP_BREAKER_FAILURE_THRESHOLD": "2",
+            "TASKQ_WORKFLOWS_ENABLED": "false",
+        },
+    )
+    backend = _RetentionBackend(
+        outcomes=[
+            # Non-deadline transient errors must not latch the breaker.
+            asyncpg.ConnectionDoesNotExistError("connection lost"),
+            asyncpg.ConnectionDoesNotExistError("connection lost"),
+            # Two consecutive deadline cancellations reach threshold=2 and latch.
+            asyncpg.QueryCanceledError("canceling statement due to statement timeout"),
+            asyncpg.QueryCanceledError("canceling statement due to statement timeout"),
+            # Subsequent ticks run at the latched reduced tier (1000 // 4 = 250)
+            # and stay reduced even after succeeding.
+            250,
+            0,
+        ]
+    )
+    ctx = _ctx(deps, backend)
+
+    await _run_loop_until(ctx, lambda: len(backend.retention_calls) >= 6)
+
+    observed_sizes = [call["batch_size"] for call in backend.retention_calls[:6]]
+    assert observed_sizes == [1000, 1000, 1000, 1000, 250, 250], (
+        "non-deadline errors must leave the batch at 1000; two consecutive "
+        "deadline timeouts must latch the reduced tier (250) for subsequent ticks"
+    )
+    assert otel_mod._sweep_batch_size_cache["job_events_retention"] == 250  # pyright: ignore[reportPrivateUsage]  # Why: asserting the gauge cache that backs TaskQSweepDegraded.
+    assert otel_mod._sweep_batch_size_configured_cache["job_events_retention"] == 1000  # pyright: ignore[reportPrivateUsage]  # Why: asserting the label-matched configured gauge cache.

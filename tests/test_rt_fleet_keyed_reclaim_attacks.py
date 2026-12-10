@@ -1055,6 +1055,7 @@ class _PreMigrationBackend:
         schema: str,
         retention: timedelta,
         batch_size: int,
+        statement_timeout_ms: int,
     ) -> int:
         return 0
 

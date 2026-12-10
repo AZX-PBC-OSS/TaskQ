@@ -48,6 +48,8 @@ from taskq.obs import (
     get_logger,
     otel_enabled,
     record_lock_contention,
+    record_sweep_batch_size,
+    record_sweep_batch_size_configured,
     record_sweep_success,
     record_sweep_timeout,
     update_actor_backlog_cache,
@@ -627,19 +629,47 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                 ),
             )
 
+    # Lazy sizer: built on the first retention tick so the breaker's one-way
+    # latch survives across ticks without reading settings on backends that
+    # never enter this gated arm.
+    event_retention_sizer: SweepBatchSizer | None = None
+
     async def event_retention_call() -> int:
+        nonlocal event_retention_sizer
         async with ctx.deps.dispatcher_pool.acquire(
             timeout=ctx.deps.settings.dispatcher_command_timeout
         ) as conn:
-            return cast(
-                "int",
-                await ctx.backend.sweep_expired_events(  # type: ignore[reportAttributeAccessIssue]  # Why: guarded by the spec's hasattr gate; only PostgresBackend implements these maintenance sweeps.
-                    conn,
-                    schema=ctx.deps.settings.schema_name,
-                    retention=ctx.deps.settings.event_retention_period,
-                    batch_size=ctx.deps.settings.event_retention_batch_size,
-                ),
+            if event_retention_sizer is None:
+                event_retention_sizer = SweepBatchSizer(
+                    default_size=ctx.deps.settings.event_retention_batch_size,
+                    divisor=ctx.deps.settings.event_writer_reduced_batch_divisor,
+                    failure_threshold=ctx.deps.settings.sweep_breaker_failure_threshold,
+                    window_secs=ctx.deps.settings.sweep_breaker_window_secs,
+                )
+            size = event_retention_sizer.effective_size()
+            record_sweep_batch_size("job_events_retention", size)
+            record_sweep_batch_size_configured(
+                "job_events_retention", event_retention_sizer.default_size
             )
+            try:
+                count = cast(
+                    "int",
+                    await ctx.backend.sweep_expired_events(  # type: ignore[reportAttributeAccessIssue]  # Why: guarded by the spec's hasattr gate; only PostgresBackend implements these maintenance sweeps.
+                        conn,
+                        schema=ctx.deps.settings.schema_name,
+                        retention=ctx.deps.settings.event_retention_period,
+                        batch_size=size,
+                        statement_timeout_ms=_prune_statement_timeout_ms(
+                            ctx.deps.settings.dispatcher_command_timeout
+                        ),
+                    ),
+                )
+            except Exception as exc:
+                if _is_deadline_family(exc):
+                    event_retention_sizer.on_timeout()
+                raise
+            event_retention_sizer.on_success()
+            return count
 
     async def keyed_reclaim_call() -> int:
         async with ctx.deps.dispatcher_pool.acquire(
