@@ -11,7 +11,7 @@ answer an admin route's failure.
 """
 
 import inspect
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, MutableMapping
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Protocol, cast
@@ -62,8 +62,11 @@ class HostApplication(Protocol):
     @property
     def state(self) -> Any: ...
 
+    # Why mutable: removing an installation has no Starlette API, so uninstall
+    # writes and deletes this plain dict directly. Starlette and FastAPI both
+    # keep their handlers there.
     @property
-    def exception_handlers(self) -> Mapping[Any, _ExceptionHandler]: ...
+    def exception_handlers(self) -> MutableMapping[Any, _ExceptionHandler]: ...
 
     middleware_stack: Any
 
@@ -186,6 +189,46 @@ def install_admin_error_handlers(
     # in-place path above.
     if installed_or_reclaimed and app.middleware_stack is not None:
         app.middleware_stack = app.build_middleware_stack()
+
+
+def uninstall_admin_error_handlers(app: HostApplication) -> None:
+    """Remove this module's installation from *app*, restoring the host's own.
+
+    The identity-checked counterpart of :func:`install_admin_error_handlers`,
+    for a host that tears its admin mount down at lifespan shutdown. A slot is
+    only written back while it still holds the wrapper this module installed
+    there, so a host exception handler registered (or replaced) after the
+    installation keeps answering its own routes. Every other slot is deleted,
+    leaving the app's dispatch table exactly as the host left it before setup.
+
+    A live installation also sits inside a middleware stack Starlette built
+    from a snapshot of the dispatch table, so that stack is dropped (``None``,
+    rebuilt on the next request) instead of rebuilt here: rebuilding
+    re-instantiates every host middleware, which a shutdown must not do, and
+    dropping it releases the wrappers' closed-over templates immediately.
+
+    Idempotent: an app that never installed anything, or that was already
+    uninstalled, is left untouched.
+    """
+    existing: Any = getattr(app.state, _ERROR_HANDLER_STATE_ATTR, None)
+    if not isinstance(existing, _ExceptionHandlerInstallation):
+        return
+    installation = existing
+    for exc_type, wrapper in installation.installed.items():
+        if app.exception_handlers.get(exc_type) is not wrapper:
+            # The host overwrote this slot after setup; the slot is its own.
+            continue
+        prior = installation.prior_host_handlers.get(exc_type)
+        if prior is not None:
+            app.exception_handlers[exc_type] = prior
+        else:
+            del app.exception_handlers[exc_type]
+    installation.installed.clear()
+    installation.renderers.clear()
+    installation.prior_host_handlers.clear()
+    delattr(app.state, _ERROR_HANDLER_STATE_ATTR)
+    if app.middleware_stack is not None:
+        app.middleware_stack = None
 
 
 def _installation_for(app: HostApplication) -> _ExceptionHandlerInstallation:

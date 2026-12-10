@@ -849,3 +849,22 @@ def test_migration_start_callback_error_is_public_on_the_migrate_module_only() -
     assert error.migration.filename == "01.00.00_01_pre_public_surface.sql"
     assert not hasattr(taskq, "MigrationStartCallbackError")
     assert "MigrationStartCallbackError" not in taskq.__all__
+
+
+def test_admin_lifecycle_pair_is_public_on_the_admin_module_only() -> None:
+    """``teardown_admin_state`` is exported beside ``setup_admin_state`` from
+    ``taskq.web.admin``, the module a host embedding the admin UI imports, and
+    stays off the top-level package: the admin surface needs the optional
+    ``taskq[fastapi]`` extra."""
+    pytest.importorskip("fastapi")
+    pytest.importorskip("jinja2")
+
+    import taskq.web.admin as admin_mod
+    from taskq.web.admin._factory import (  # pyright: ignore[reportPrivateUsage]  # Why: identity is what the export promises, and the definition lives in the private factory module.
+        teardown_admin_state as defined_teardown_admin_state,
+    )
+
+    assert "teardown_admin_state" in admin_mod.__all__
+    assert admin_mod.teardown_admin_state is defined_teardown_admin_state
+    assert not hasattr(taskq, "teardown_admin_state")
+    assert "teardown_admin_state" not in taskq.__all__

@@ -15,6 +15,10 @@ read on every request. A closed client or an unbound deferred pool is reported
 as :class:`~taskq.web._readiness.AdminPoolUnavailableError`, which the error
 boundary renders as the same ``503 postgres_unavailable`` outage a dead
 database answers.
+
+The other half of that contract is the key inventory below
+(:data:`_ADMIN_STATE_ATTRS`): setup publishes it, teardown deletes it, and the
+legacy fallback applies exactly when none of the wiring markers is present.
 """
 
 from typing import Any
@@ -49,6 +53,34 @@ _NAMESPACED_ADMIN_STATE_KEYS: tuple[str, ...] = (
     "taskq_client",
     "taskq_pg_pool",
     "taskq_schema",
+)
+
+#: Every ``app.state`` attribute the admin wiring publishes, in one inventory.
+#: ``setup_admin_state`` writes all of them except ``taskq_listen_budget``
+#: (created on the first LISTEN stream, keyed by the pool's budget) and
+#: ``taskq_exception_handlers`` (written by the error-handler installation), and
+#: ``teardown_admin_state`` deletes each one that is present. A key added to the
+#: wiring without joining this tuple would survive teardown into the next
+#: lifespan, so the embedded-mount suite pins the published set against it.
+_ADMIN_STATE_ATTRS: tuple[str, ...] = (
+    "taskq_actor_fire_policies",
+    "taskq_backend",
+    "taskq_base_path",
+    "taskq_client",
+    "taskq_db_clock_offset",
+    "taskq_exception_handlers",
+    "taskq_listen_budget",
+    "taskq_pg_pool",
+    "taskq_pool_backend",
+    "taskq_rate_limit_registry",
+    "taskq_redis_client",
+    "taskq_redis_health_cache",
+    "taskq_schema",
+    "taskq_session_verifier",
+    "taskq_settings",
+    "taskq_stream_pool",
+    "taskq_templates",
+    "taskq_workflow_app",
 )
 
 

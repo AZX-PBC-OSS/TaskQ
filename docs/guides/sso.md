@@ -325,7 +325,7 @@ from contextlib import asynccontextmanager
 import asyncpg
 from fastapi import FastAPI
 from taskq.settings import TaskQSettings
-from taskq.web.admin import create_router, setup_admin_state
+from taskq.web.admin import create_router, setup_admin_state, teardown_admin_state
 from taskq.web.admin.auth import OIDCAuthConfig, create_oidc_auth
 
 
@@ -334,33 +334,38 @@ async def lifespan(app: FastAPI):
     settings = TaskQSettings.load()
     pool = await asyncpg.create_pool(str(settings.resolved_pg_dsn_direct))
 
-    oidc = settings.oidc
-    sso_config = OIDCAuthConfig(
-        issuer=oidc.issuer,
-        client_id=oidc.client_id,
-        # Settings secret fields are SecretStr (masked in any repr or error);
-        # unwrap at the boundary where the runtime auth config needs the
-        # plain string.
-        client_secret=oidc.client_secret.get_secret_value(),
-        redirect_uri=oidc.redirect_uri,
-        session_secret=oidc.session_secret.get_secret_value(),
-        group_claim=oidc.group_claim,
-        allowed_groups=oidc.allowed_groups_set,
-    )
-    sso_bundle = create_oidc_auth(sso_config, base_path="/admin")
+    try:
+        oidc = settings.oidc
+        sso_config = OIDCAuthConfig(
+            issuer=oidc.issuer,
+            client_id=oidc.client_id,
+            # Settings secret fields are SecretStr (masked in any repr or error);
+            # unwrap at the boundary where the runtime auth config needs the
+            # plain string.
+            client_secret=oidc.client_secret.get_secret_value(),
+            redirect_uri=oidc.redirect_uri,
+            session_secret=oidc.session_secret.get_secret_value(),
+            group_claim=oidc.group_claim,
+            allowed_groups=oidc.allowed_groups_set,
+        )
+        sso_bundle = create_oidc_auth(sso_config, base_path="/admin")
 
-    bundle = create_router(
-        pool,
-        schema=settings.schema_name,
-        auth_dependency=sso_bundle.dependency,
-        base_path="/admin",
-        settings=settings,
-    )
-    setup_admin_state(app, bundle)
-    app.include_router(sso_bundle.router, prefix="/admin")
-    app.include_router(bundle.router, prefix="/admin")
-    yield
-    await pool.close()
+        bundle = create_router(
+            pool,
+            schema=settings.schema_name,
+            auth_dependency=sso_bundle.dependency,
+            base_path="/admin",
+            settings=settings,
+        )
+        setup_admin_state(app, bundle)
+        app.include_router(sso_bundle.router, prefix="/admin")
+        app.include_router(bundle.router, prefix="/admin")
+        yield
+    finally:
+        try:
+            await pool.close()
+        finally:
+            teardown_admin_state(app)
 
 
 app = FastAPI(lifespan=lifespan)

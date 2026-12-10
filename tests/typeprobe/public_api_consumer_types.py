@@ -16,6 +16,7 @@ from uuid import UUID
 
 import asyncpg
 import structlog
+from fastapi import FastAPI
 
 from taskq import (
     DeadLetterSummary,
@@ -75,6 +76,7 @@ from taskq.timescale import (
 from taskq.timescale import (
     retention_policy_floor as timescale_retention_policy_floor,
 )
+from taskq.web.admin import teardown_admin_state
 from taskq.worker import (
     run_worker_to_exit,
     worker_main,
@@ -111,6 +113,13 @@ async def query_retention_floors(
     backend_clear_cache()
     timescale_clear_cache()
     return floor_top, floor_backend, floor_timescale
+
+
+def tear_down_an_embedded_admin(app: FastAPI) -> None:
+    """The admin lifecycle pair type-checks from its documented import path: a
+    host's FastAPI app is what the synchronous teardown boundary accepts, and
+    it returns nothing to await."""
+    teardown_admin_state(app)
 
 
 def configure_embedded_host_logging() -> tuple[str, bool, bool]:

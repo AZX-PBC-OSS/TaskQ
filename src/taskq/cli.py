@@ -2519,7 +2519,7 @@ def _ui_serve(
         ) from exc
 
     from taskq.web._routing import HeadForGetRoute
-    from taskq.web.admin import create_router, setup_admin_state
+    from taskq.web.admin import create_router, setup_admin_state, teardown_admin_state
 
     sso_bundle = _build_sso_bundle(settings, base_path="/admin")
     auth_dependency = sso_bundle.dependency if sso_bundle is not None else None
@@ -2561,8 +2561,15 @@ def _ui_serve(
         from taskq.worker.health import check_live
 
         async with AsyncExitStack() as stack:
-            # Pushed first so they unwind last: the pool and Redis client
-            # built through them close before the credential they used.
+            # Pushed first, so it unwinds last of all: after the pool close and
+            # any pending credential rotation below, both of which resolve the
+            # live pool from app.state. It also runs when startup fails
+            # partway, so a half-wired app never carries admin state into a
+            # restart.
+            stack.callback(teardown_admin_state, application)
+            # Pushed after the admin teardown, so they unwind before it: the
+            # pool and Redis client built through them close before the
+            # credential they used.
             for provider in providers:
                 stack.push_async_callback(
                     close_provider_bounded, provider, "ui-admin", CLOSE_TIMEOUT_SECS
@@ -2761,9 +2768,9 @@ def _ui_serve(
             )
 
             setup_admin_state(application, bundle)
-            # Armed only now: setup_admin_state copies the bundle's pool onto
+            # Armed only now: setup_admin_state publishes the bundle's pool on
             # app.state, so a rotation running before this point could be
-            # undone by that copy.
+            # undone by that write.
             if pool_factory is not None:
                 await stack.enter_async_context(
                     _ui_credential_rotation(application, pool_factory, settings)

@@ -18,6 +18,7 @@ from taskq.web.admin._factory import (
     get_templates,
     get_workflow_app,
     setup_admin_state,
+    teardown_admin_state,
     validate_csrf,
 )
 
@@ -38,5 +39,6 @@ __all__ = [
     "get_workflow_app",
     "project_actor_fire_policy",
     "setup_admin_state",
+    "teardown_admin_state",
     "validate_csrf",
 ]
