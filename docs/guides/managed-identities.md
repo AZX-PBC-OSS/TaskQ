@@ -1035,8 +1035,9 @@ caller-supplied pools are in play with no provider). The `taskq worker` CLI pass
 `worker_main` drives its own `asyncio.Runner`. If your actors are closures
 over dependencies you have to build first. An `asyncpg.Pool` is **loop-bound**,
 so it must be created on the loop the worker will run on, so await
-`worker_main_async` from your own coroutine instead. Same parameters, same
-exit codes; `worker_main` is the thin sync wrapper over it.
+`worker_main_async` from your own coroutine instead. Same parameters (it adds
+only the async-only `ready_event` readiness signal), same exit codes;
+`worker_main` is the thin sync wrapper over it.
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 import asyncio, asyncpg

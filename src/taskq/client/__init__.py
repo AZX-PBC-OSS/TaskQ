@@ -3,7 +3,8 @@ cancelling jobs, plus actor management (listing, capacity tuning,
 deregistration).
 
 Re-exports :class:`JobsClient`, :class:`ActorsClient`, :class:`JobHandle`,
-:class:`TaskQ`, and :class:`JobEvent`.
+:class:`TaskQ`, :class:`JobEvent`, the :class:`TaskQClient` structural type, and
+:func:`parent_tags` parent-context context manager.
 Import from ``taskq.client`` (or from ``taskq`` which re-exports these
 names).
 
@@ -11,9 +12,10 @@ anchors:  (public API ownership).
 """
 
 from taskq.client._actors import ActorsClient
-from taskq.client._enqueuer import SubJobEnqueuer
+from taskq.client._enqueuer import SubJobEnqueuer, parent_tags
 from taskq.client._handle import JobHandle
 from taskq.client._jobs import JobsClient
+from taskq.client._protocol import TaskQClient
 from taskq.client._taskq import JobEvent, TaskQ
 from taskq.types import (
     BackpressureSnapshot,
@@ -33,4 +35,6 @@ __all__ = [
     "QueueBackpressure",
     "SubJobEnqueuer",
     "TaskQ",
+    "TaskQClient",
+    "parent_tags",
 ]

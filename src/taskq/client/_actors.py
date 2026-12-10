@@ -6,6 +6,7 @@ injected pool, delegates to ``taskq.actor_config_ops``, and returns
 the result.
 """
 
+import builtins  # Why: the ``list()`` method below would otherwise shadow the builtin in Python 3.14 annotation scope.
 from typing import TYPE_CHECKING
 
 from taskq.actor_config_ops import (
@@ -53,7 +54,7 @@ class ActorsClient:
         self._pool = pool
         self._schema = schema
 
-    async def list(self) -> list[ActorConfigRow]:
+    async def list(self) -> builtins.list[ActorConfigRow]:
         """List all stored actor_config rows, ordered by actor name."""
         async with self._pool.acquire() as conn:
             return await list_actor_configs(conn, schema=self._schema)

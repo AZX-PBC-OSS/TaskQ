@@ -8,6 +8,7 @@ Failure isolation - ExceptionGroup propagation.
 register_worker / deregister_worker SQL shape and timeout uniformity.
 Try/finally cleanup paths.
 Test seam - _local_queue_seed injects jobs into consumer stubs.
+ready_event - raised at the live-loop boundary, never on a failed boot.
 """
 
 import asyncio
@@ -16,9 +17,9 @@ import inspect
 import json
 import logging
 import signal
-from collections.abc import AsyncIterator, Callable, Generator
+from collections.abc import AsyncIterator, Callable, Coroutine, Generator
 from contextlib import AsyncExitStack, ExitStack, contextmanager
-from typing import Any, cast
+from typing import Any, Never, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 from uuid import UUID
 
@@ -71,6 +72,24 @@ def _sigterm_mask() -> set[int | signal.Signals] | None:
     """Read the host mask where POSIX exposes it (Windows has no mask API)."""
     sigmask = getattr(signal, "pthread_sigmask", None)
     return sigmask(signal.SIG_BLOCK, set()) if sigmask is not None else None
+
+
+@contextmanager
+def _patch_main_recording(captured: dict[str, object], *, exit_code: int = 0) -> Generator[None]:
+    """Replace ``_main`` with a recorder of the keyword arguments forwarded.
+
+    ``**kwargs`` on purpose: this fake stands in for a private seam whose
+    surface grows, and a hand-copied signature turns every new parameter into
+    a failure here even when the wrapper forwards it correctly. These tests
+    assert the forwarded values, not the seam's shape.
+    """
+
+    async def _fake_main(s: WorkerSettings, **kwargs: object) -> int:
+        captured.update(kwargs)
+        return exit_code
+
+    with patch("taskq.worker._bootstrap._main", side_effect=_fake_main):
+        yield
 
 
 def _stub_deps(settings: WorkerSettings) -> WorkerDeps:
@@ -1348,28 +1367,7 @@ def test_worker_main_runs_under_asyncio_runner_and_returns_exit_code(
     """
     captured_kwargs: dict[str, object] = {}
 
-    async def _fake_main(
-        s: WorkerSettings,
-        *,
-        actor_registry: object = None,
-        _registry: object = None,
-        _cron_registry: object = None,
-        connections: object = None,
-        pg_credential_provider: object = None,
-        rate_limit_registry: object = None,
-        until_idle: bool = False,
-        idle_settle_window: float | None = None,
-        idle_poll_interval: float | None = None,
-        idle_max_runtime: float | None = None,
-    ) -> int:
-        captured_kwargs["actor_registry"] = actor_registry
-        captured_kwargs["_registry"] = _registry
-        captured_kwargs["_cron_registry"] = _cron_registry
-        captured_kwargs["connections"] = connections
-        captured_kwargs["rate_limit_registry"] = rate_limit_registry
-        return 7
-
-    with patch("taskq.worker._bootstrap._main", side_effect=_fake_main):
+    with _patch_main_recording(captured_kwargs, exit_code=7):
         result = worker_main(settings, cron_registry=[])
 
     assert result == 7
@@ -1380,25 +1378,8 @@ def test_worker_main_uses_get_registered_crons_when_cron_registry_omitted(
     settings: WorkerSettings,
 ) -> None:
     """worker_main falls back to get_registered_crons() when cron_registry is None."""
-
-    async def _fake_main(
-        s: WorkerSettings,
-        *,
-        actor_registry: object = None,
-        _registry: object = None,
-        _cron_registry: object = None,
-        connections: object = None,
-        pg_credential_provider: object = None,
-        rate_limit_registry: object = None,
-        until_idle: bool = False,
-        idle_settle_window: float | None = None,
-        idle_poll_interval: float | None = None,
-        idle_max_runtime: float | None = None,
-    ) -> int:
-        return 0
-
     with (
-        patch("taskq.worker._bootstrap._main", side_effect=_fake_main),
+        _patch_main_recording({}),
         patch("taskq.scheduler.get_registered_crons", return_value=[]) as mock_get_registered_crons,
     ):
         result = worker_main(settings)
@@ -1413,24 +1394,7 @@ def test_worker_main_forwards_connections_to_main(settings: WorkerSettings) -> N
     sentinel = WorkerConnections()
     captured: dict[str, object] = {}
 
-    async def _fake_main(
-        s: WorkerSettings,
-        *,
-        actor_registry: object = None,
-        _registry: object = None,
-        _cron_registry: object = None,
-        connections: object = None,
-        pg_credential_provider: object = None,
-        rate_limit_registry: object = None,
-        until_idle: bool = False,
-        idle_settle_window: float | None = None,
-        idle_poll_interval: float | None = None,
-        idle_max_runtime: float | None = None,
-    ) -> int:
-        captured["connections"] = connections
-        return 0
-
-    with patch("taskq.worker._bootstrap._main", side_effect=_fake_main):
+    with _patch_main_recording(captured):
         result = worker_main(settings, cron_registry=[], connections=sentinel)
 
     assert result == 0
@@ -1731,6 +1695,189 @@ async def test_without_until_idle_no_drain_monitor(settings: WorkerSettings) -> 
     with _use_test_harness(settings, set_shutdown=True):
         result = await _main(settings)
     assert result == 0
+
+
+# ── ready_event: the in-process startup signal ───────────────────────
+
+
+async def test_ready_event_is_unset_through_startup_and_raised_once_siblings_run(
+    settings: WorkerSettings,
+) -> None:
+    """``ready_event`` is raised at the live-loop boundary, not during boot.
+
+    A caller that enqueues on this signal can only be correct if readiness
+    trails every startup step and every sibling spawn. Registration and health
+    startup see the event clear; the drain monitor is also created clear and
+    entered with it raised. The entry observation proves no ``await``
+    intervenes after the final spawn: one would let the sibling run first.
+    """
+    import taskq.worker.run as run_mod
+
+    ready_event = asyncio.Event()
+    drain_entered = asyncio.Event()
+    observed: dict[str, bool] = {}
+
+    with _use_test_harness(settings, set_shutdown=False) as h:
+
+        async def _record_registration(pool: object, s: WorkerSettings, **kwargs: object) -> UUID:
+            observed["registration"] = ready_event.is_set()
+            return h.worker_id
+
+        async def _record_health_start(server: object, deps: WorkerDeps) -> None:
+            observed["health_start"] = ready_event.is_set()
+
+        async def _record_drain_entry() -> None:
+            observed["drain_entry"] = ready_event.is_set()
+            drain_entered.set()
+            assert h.shutdown_event is not None
+            await h.shutdown_event.wait()
+
+        def _record_drain_spawn(*args: object, **kwargs: object) -> Coroutine[Any, Any, None]:
+            observed["drain_spawn"] = ready_event.is_set()
+            return _record_drain_entry()
+
+        with (
+            patch.object(run_mod, "register_worker", side_effect=_record_registration),
+            patch("taskq.worker._bootstrap.HealthServer.start", new=_record_health_start),
+            patch("taskq.worker.drain.drain_monitor_loop", new=_record_drain_spawn),
+        ):
+            worker = asyncio.create_task(
+                _main(
+                    settings,
+                    until_idle=True,
+                    idle_settle_window=60.0,
+                    idle_poll_interval=0.1,
+                    idle_max_runtime=60.0,
+                    ready_event=ready_event,
+                )
+            )
+            try:
+                async with asyncio.timeout(5.0):
+                    await drain_entered.wait()
+                assert ready_event.is_set() is True
+                assert observed == {
+                    "registration": False,
+                    "health_start": False,
+                    "drain_spawn": False,
+                    "drain_entry": True,
+                }
+                assert h.shutdown_event is not None
+                h.shutdown_event.set()
+                assert await worker == 0
+            finally:
+                if not worker.done():
+                    worker.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await worker
+
+
+async def test_ready_event_stays_unset_when_startup_fails_before_the_live_loop(
+    settings: WorkerSettings,
+) -> None:
+    """A failing boot leaves ``ready_event`` unset: the caller learns from the task.
+
+    Raising it in a ``finally`` would hand a waiter a green light for a
+    worker that never reached the loop, the hang this parameter removes
+    traded for a silent half-started worker.
+    """
+    import taskq.worker.run as run_mod
+
+    ready_event = asyncio.Event()
+
+    async def _failing_register(pool: object, s: WorkerSettings, **kwargs: object) -> UUID:
+        raise RuntimeError("workers table unavailable")
+
+    with (
+        _use_test_harness(settings),
+        patch.object(run_mod, "register_worker", side_effect=_failing_register),
+        pytest.raises(RuntimeError, match="workers table unavailable"),
+    ):
+        await _main(settings, ready_event=ready_event)
+
+    assert ready_event.is_set() is False
+
+
+async def test_ready_event_from_previous_run_does_not_mark_restart_ready(
+    settings: WorkerSettings,
+) -> None:
+    """A reused event is cleared before a restarted worker begins bootstrap.
+
+    Embedders can keep one event across worker restarts. Its signal from the
+    previous run must not release the next readiness wait before dependencies open.
+    """
+    ready_event = asyncio.Event()
+    ready_event.set()
+    ready_during_pool_open: list[bool] = []
+
+    async def _fail_dispatcher_pool() -> Never:
+        ready_during_pool_open.append(ready_event.is_set())
+        raise RuntimeError("dispatcher pool unavailable")
+
+    connections = WorkerConnections(dispatcher_pool_factory=_fail_dispatcher_pool)
+    with (
+        patch("taskq.worker._bootstrap.setup_logging", autospec=True),
+        pytest.raises(RuntimeError, match="dispatcher pool unavailable"),
+    ):
+        await worker_main_async(
+            settings,
+            connections=connections,
+            cron_registry=[],
+            ready_event=ready_event,
+        )
+
+    assert ready_during_pool_open == [False]
+    assert ready_event.is_set() is False
+
+
+async def test_reused_ready_event_waits_for_a_successful_restart(
+    settings: WorkerSettings,
+) -> None:
+    """A second wait cannot complete on the previous successful run's signal."""
+    import taskq.worker.run as run_mod
+
+    ready_event = asyncio.Event()
+    second_registration_started = asyncio.Event()
+    finish_second_registration = asyncio.Event()
+
+    async def _gate_second_registration(pool: object, s: WorkerSettings, **kwargs: object) -> UUID:
+        second_registration_started.set()
+        await finish_second_registration.wait()
+        return new_uuid()
+
+    with patch("taskq.worker._bootstrap.setup_logging", autospec=True):
+        with _use_test_harness(settings):
+            assert await worker_main_async(settings, cron_registry=[], ready_event=ready_event) == 0
+            assert ready_event.is_set()
+
+        with (
+            _use_test_harness(settings),
+            patch.object(run_mod, "register_worker", side_effect=_gate_second_registration),
+        ):
+            worker = asyncio.create_task(
+                worker_main_async(settings, cron_registry=[], ready_event=ready_event)
+            )
+            ready_waiter = asyncio.create_task(ready_event.wait())
+            try:
+                async with asyncio.timeout(5.0):
+                    await second_registration_started.wait()
+                assert not ready_event.is_set()
+                assert not ready_waiter.done()
+
+                finish_second_registration.set()
+                async with asyncio.timeout(5.0):
+                    done, _ = await asyncio.wait(
+                        {ready_waiter, worker}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                assert ready_waiter in done
+                assert ready_event.is_set()
+                assert await worker == 0
+            finally:
+                finish_second_registration.set()
+                for task in (ready_waiter, worker):
+                    if not task.done():
+                        task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
 
 
 def test_worker_main_leaves_the_host_signal_disposition_alone(

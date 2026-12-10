@@ -20,12 +20,13 @@ Connection resolution, in priority order:
    for the single-slot / autonomous path.
 4. The worker pool, autonomous commit, no transactional semantics.
 
-Parent-tag propagation: the consumer sets the parent job's tags via
-``set_parent_tags()`` before actor invocation and resets them after
-(via ``parent_tags()`` context manager or manual token reset). The
-``contextvars.ContextVar`` ensures concurrent consumers in the same
-event loop each see their own parent tags, asyncio Tasks copy the
-context at creation time.
+Parent-tag propagation: the worker entry installs the parent job's tags
+and lineage around the actor invocation and unwinds them after (``parent_tags()``
+in ``worker/run.py``, a direct set/reset of the three contextvars in
+``worker/_consumer.py``); ``set_parent_tags()`` / ``set_parent_job_id()`` are
+the token-returning setters for callers that manage the reset themselves. The
+``contextvars.ContextVar`` ensures concurrent consumers in the same event loop
+each see their own parent tags, asyncio Tasks copy the context at creation time.
 """
 
 from __future__ import annotations
@@ -202,10 +203,10 @@ def _missing_schema_errors() -> tuple[type[BaseException], ...]:
 def set_parent_tags(tags: tuple[str, ...]) -> contextvars.Token[tuple[str, ...]]:
     """Set the parent job's tags for sub-job tag inheritance.
 
-    Called by the consumer before actor invocation. The returned token
-    must be used to reset the context after the actor completes, use
-    ``_parent_tags_var.reset(token)`` or the ``parent_tags()`` context
-    manager.
+    The token-returning counterpart of :func:`parent_tags`' *tags* argument,
+    for callers that manage the reset themselves. The returned token must be
+    used to reset the context after the actor completes, use
+    ``_parent_tags_var.reset(token)``.
     """
     return _parent_tags_var.set(tags)
 
@@ -213,8 +214,8 @@ def set_parent_tags(tags: tuple[str, ...]) -> contextvars.Token[tuple[str, ...]]
 def set_parent_job_id(job_id: JobId) -> contextvars.Token[JobId | None]:
     """Set the enqueuing parent's job id for child fan-out accounting.
 
-    Called by the worker entry points beside :func:`set_parent_tags` (or
-    through :func:`parent_tags`' ``job_id`` parameter). The returned
+    The token-returning counterpart of :func:`parent_tags`' *job_id*
+    parameter, for callers that manage the reset themselves. The returned
     token must be used to reset the context after the actor completes,
     use ``_parent_job_id_var.reset(token)``.
     """
@@ -247,9 +248,9 @@ def current_root_job_id() -> JobId | None:
 @contextlib.contextmanager
 def parent_tags(
     tags: tuple[str, ...],
-    job_id: JobId | None = None,
+    job_id: JobId | UUID | None = None,
     *,
-    root_job_id: JobId | None = None,
+    root_job_id: JobId | UUID | None = None,
 ) -> Generator[None, None, None]:
     """Context manager that sets the parent context for the duration of the block.
 
@@ -259,26 +260,32 @@ def parent_tags(
     pending-children accounting the backpressure read serves), and the
     root id those children carry (:func:`resolve_job_lineage` derives it).
 
-    When *job_id* is provided, the root var is always SET even when
-    *root_job_id* is ``None`` so a legacy child's block clears any enclosing
-    root context rather than inheriting a stranger's tree. When both
-    *job_id* and *root_job_id* are omitted (a tags-only scope), neither
-    lineage ContextVar is touched.
+    *job_id* and *root_job_id* accept either a :class:`~taskq.JobId` or a
+    plain :class:`~uuid.UUID` (such as :attr:`JobContext.job_id`).
 
-    Ensures all installed ContextVars are reset on all exit paths (success,
-    exception, cancellation). Use this at worker entry points instead of
-    manual set/reset::
+    Omitting *job_id* (and *root_job_id*) leaves the ambient parent id and
+    root lineage in place so a nested tags-only block can re-scope tags
+    without disturbing parentage. When *job_id* is provided, the root var is
+    always SET even when *root_job_id* is ``None`` so a legacy child's block
+    clears any enclosing root context rather than inheriting a stranger's
+    tree.
+
+    All installed ContextVars (tags, parent id, and root lineage) are reset
+    on exit within the current task (success, exception, or cancellation).
+    Use this at worker entry points instead of manual set/reset::
 
         lineage = resolve_job_lineage(job)
         with parent_tags(tuple(job.tags), job_id=job.id, root_job_id=lineage.children_root_job_id):
             # actor invocation, sub-job enqueues, etc.
             ...
     """
+    normalized_job_id = JobId(job_id) if job_id is not None else None
+    normalized_root_job_id = JobId(root_job_id) if root_job_id is not None else None
     token = _parent_tags_var.set(tags)
-    id_token = _parent_job_id_var.set(job_id) if job_id is not None else None
+    id_token = _parent_job_id_var.set(normalized_job_id) if normalized_job_id is not None else None
     root_token = (
-        _root_job_id_var.set(root_job_id)
-        if (job_id is not None or root_job_id is not None)
+        _root_job_id_var.set(normalized_root_job_id)
+        if (normalized_job_id is not None or normalized_root_job_id is not None)
         else None
     )
     try:

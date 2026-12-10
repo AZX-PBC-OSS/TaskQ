@@ -15,7 +15,9 @@ from __future__ import annotations
 import asyncio
 import inspect
 import threading
+from collections.abc import Sequence
 from contextlib import AsyncExitStack
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlsplit
@@ -30,6 +32,7 @@ from taskq.testing.fixtures import ModulePgSchema, pg_backend_on_throwaway_schem
 from taskq.testing.jobs import make_enqueue_args
 from taskq.testing.pg import (
     DEFAULT_ACTORS,
+    create_worker,
     drop_schema_bounded,
     seed_actors,
     truncate_schema,
@@ -496,6 +499,202 @@ class TestCleanPgConn:
         s = module_pg_schema.schema_name
         count = await conn.fetchval(f"SELECT count(*) FROM {s}.schema_migrations")
         assert count > 0
+
+
+# ── create_worker's optional queues and last_seen_at ──────────
+
+
+class _TzinfoWithoutOffset(tzinfo):
+    """A tzinfo that claims awareness but yields no offset - the
+    ``utcoffset() is None`` shape ``create_worker`` must treat as naive.
+    """
+
+    def utcoffset(self, dt: datetime | None) -> timedelta | None:
+        return None
+
+    def dst(self, dt: datetime | None) -> timedelta | None:
+        return None
+
+    def tzname(self, dt: datetime | None) -> str | None:
+        return None
+
+
+class _WorkerInsertRecorder:
+    """Database boundary double that retains the arguments bound by create_worker."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[object, ...]] = []
+
+    async def execute(self, _query: str, *args: object) -> str:
+        self.calls.append(args)
+        return "INSERT 0 1"
+
+
+@pytest.mark.integration
+class TestCreateWorkerOptions:
+    """create_worker persists the queues and last_seen_at it is given,
+    and rejects naive datetimes before touching the database."""
+
+    async def test_defaults_stamp_default_queue_and_database_now(
+        self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+    ) -> None:
+        conn = clean_pg_conn
+        s = module_pg_schema.schema_name
+        worker_id = new_uuid()
+
+        async with conn.transaction():
+            await create_worker(conn, s, worker_id)
+            row = await conn.fetchrow(
+                f"SELECT queues, last_seen_at, now() AS db_now FROM {s}.workers WHERE id = $1",
+                worker_id,
+            )
+
+        assert row is not None
+        assert row["queues"] == ["default"]
+        # now() is transaction-stable, so exact equality proves the database
+        # stamped the value without relying on a client clock or a tolerance.
+        assert row["last_seen_at"] is not None
+        assert row["last_seen_at"] == row["db_now"]
+
+    @pytest.mark.parametrize(
+        "queues",
+        [
+            ["alpha", "beta"],
+            ("alpha", "beta"),
+        ],
+        ids=["list", "tuple"],
+    )
+    async def test_custom_queues_persist_exact_names_in_order(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        queues: Sequence[str],
+    ) -> None:
+        conn = clean_pg_conn
+        s = module_pg_schema.schema_name
+        worker_id = new_uuid()
+
+        await create_worker(conn, s, worker_id, queues=queues)
+
+        row = await conn.fetchrow(f"SELECT queues FROM {s}.workers WHERE id = $1", worker_id)
+        assert row is not None
+        assert row["queues"] == ["alpha", "beta"]
+
+    @pytest.mark.parametrize("queues", [[], ()], ids=["list", "tuple"])
+    async def test_explicit_empty_queues_persist_empty_not_default(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        queues: Sequence[str],
+    ) -> None:
+        conn = clean_pg_conn
+        s = module_pg_schema.schema_name
+        worker_id = new_uuid()
+
+        await create_worker(conn, s, worker_id, queues=queues)
+
+        row = await conn.fetchrow(f"SELECT queues FROM {s}.workers WHERE id = $1", worker_id)
+        assert row is not None
+        assert row["queues"] == []
+
+    @pytest.mark.parametrize(
+        "stamped",
+        [
+            datetime(2026, 1, 1, 12, 0, microsecond=123456, tzinfo=UTC),
+            datetime(
+                2026,
+                1,
+                1,
+                21,
+                0,
+                microsecond=123456,
+                tzinfo=timezone(timedelta(hours=9)),
+            ),
+        ],
+        ids=["utc", "non-utc-offset"],
+    )
+    async def test_timezone_aware_last_seen_at_persists_exact_instant(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        stamped: datetime,
+    ) -> None:
+        conn = clean_pg_conn
+        s = module_pg_schema.schema_name
+        worker_id = new_uuid()
+
+        await create_worker(conn, s, worker_id, last_seen_at=stamped)
+
+        row = await conn.fetchrow(f"SELECT last_seen_at FROM {s}.workers WHERE id = $1", worker_id)
+        assert row is not None
+        # Aware datetimes compare by instant, so a fixed non-UTC offset
+        # must round-trip to the same moment, not the same wall clock.
+        assert row["last_seen_at"] == stamped
+
+    @pytest.mark.parametrize(
+        "naive",
+        [
+            datetime(2026, 1, 1, 12, 0),
+            datetime(2026, 1, 1, 12, 0, tzinfo=_TzinfoWithoutOffset()),
+        ],
+        ids=["tzinfo-none", "tzinfo-no-offset"],
+    )
+    async def test_naive_last_seen_at_raises_before_inserting(
+        self,
+        clean_pg_conn: asyncpg.Connection,
+        module_pg_schema: ModulePgSchema,
+        naive: datetime,
+    ) -> None:
+        conn = clean_pg_conn
+        s = module_pg_schema.schema_name
+        worker_id = new_uuid()
+
+        with pytest.raises(ValueError, match="timezone-aware"):
+            await create_worker(conn, s, worker_id, last_seen_at=naive)
+
+        count = await conn.fetchval(f"SELECT count(*) FROM {s}.workers")
+        assert count == 0
+
+
+class TestCreateWorkerValidation:
+    """Pure-unit input validation and defensive-copy contracts for create_worker."""
+
+    @pytest.mark.parametrize(
+        ("schema", "last_seen_at", "message"),
+        [
+            ("not-valid", None, "invalid schema"),
+            ("taskq", datetime(2026, 1, 1, 12, 0), "timezone-aware"),
+        ],
+        ids=["schema", "naive-last-seen"],
+    )
+    async def test_invalid_arguments_raise_before_database_call(
+        self, schema: str, last_seen_at: datetime | None, message: str
+    ) -> None:
+        conn = _WorkerInsertRecorder()
+
+        with pytest.raises(ValueError, match=message):
+            await create_worker(conn, schema, new_uuid(), last_seen_at=last_seen_at)
+
+        assert conn.calls == []
+
+    async def test_queue_list_is_copied_before_database_binding(self) -> None:
+        conn = _WorkerInsertRecorder()
+        queues = ["alpha"]
+
+        await create_worker(conn, "taskq", new_uuid(), queues=queues)
+        queues.append("later")
+
+        assert len(conn.calls) == 1
+        bound_queues = conn.calls[0][3]
+        assert bound_queues == ["alpha"]
+
+    async def test_bare_string_queues_are_rejected_before_database_call(self) -> None:
+        conn = _WorkerInsertRecorder()
+
+        with pytest.raises(TypeError, match=r"queues.*not a single string"):
+            await create_worker(conn, "taskq", new_uuid(), queues="default")
+
+        assert conn.calls == []
 
 
 # ── clean_jobs_app provides working backend ───────────────────

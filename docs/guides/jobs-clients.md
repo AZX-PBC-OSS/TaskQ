@@ -62,31 +62,32 @@ crash-vs-shutdown accounting.
 1. [Job lifecycle](#job-lifecycle)
 2. [`TaskQ()`](#taskq)
 3. [`JobsClient`](#jobsclient)
-4. [Redis configuration & the broker probe](#redis-configuration-the-broker-probe)
-5. [`enqueue()`](#enqueue)
-6. [`enqueue_batch()`](#enqueue_batch)
-7. [`enqueue_batch_fast()`](#enqueue_batch_fast)
-8. [Batch failure policies](#batch-failure-policies)
-9. [Batch finalizer](#batch-finalizer)
-10. [`enqueue_batch_streaming()`](#enqueue_batch_streaming)
-11. [`wait_for_batch()`](#wait_for_batch)
-12. [`list_batches()`](#list_batches)
-13. [`BatchSummary`](#batchsummary)
-14. [`JobHandle[R]`](#jobhandler)
-15. [`get()`](#get)
-16. [`get_row()`](#get_row)
-17. [`cancel()`](#cancel)
-18. [`cancel_where()`](#cancel_where)
-19. [`list()`](#list)
-20. [Operational reads](#operational-reads)
-21. [Dead letters](#dead-letters)
-22. [`backpressure()`](#backpressure)
-23. [`SubJobEnqueuer`](#subjobenqueuer)
-24. [Error handling](#error-handling)
-25. [Full enqueue-and-wait example](#full-enqueue-and-wait-example)
-26. [Idempotency example](#idempotency-example)
-27. [Batch enqueue example](#batch-enqueue-example)
-28. [Tags](#tags)
+4. [The `TaskQClient` injection type](#the-taskqclient-injection-type)
+5. [Redis configuration & the broker probe](#redis-configuration-the-broker-probe)
+6. [`enqueue()`](#enqueue)
+7. [`enqueue_batch()`](#enqueue_batch)
+8. [`enqueue_batch_fast()`](#enqueue_batch_fast)
+9. [Batch failure policies](#batch-failure-policies)
+10. [Batch finalizer](#batch-finalizer)
+11. [`enqueue_batch_streaming()`](#enqueue_batch_streaming)
+12. [`wait_for_batch()`](#wait_for_batch)
+13. [`list_batches()`](#list_batches)
+14. [`BatchSummary`](#batchsummary)
+15. [`JobHandle[R]`](#jobhandler)
+16. [`get()`](#get)
+17. [`get_row()`](#get_row)
+18. [`cancel()`](#cancel)
+19. [`cancel_where()`](#cancel_where)
+20. [`list()`](#list)
+21. [Operational reads](#operational-reads)
+22. [Dead letters](#dead-letters)
+23. [`backpressure()`](#backpressure)
+24. [`SubJobEnqueuer`](#subjobenqueuer)
+25. [Error handling](#error-handling)
+26. [Full enqueue-and-wait example](#full-enqueue-and-wait-example)
+27. [Idempotency example](#idempotency-example)
+28. [Batch enqueue example](#batch-enqueue-example)
+29. [Tags](#tags)
 
 ---
 
@@ -156,7 +157,7 @@ from taskq.settings import TaskQSettings
 
 settings = TaskQSettings.load()
 async with TaskQ(dsn=str(settings.resolved_pg_dsn_pooled)) as tq:
-    ...  # tq is a JobsClient-compatible client
+    ...  # tq is a TaskQClient-compatible client
 ```
 
 `JobsClient` is lightweight: it performs no I/O at construction. Create one instance per
@@ -254,6 +255,53 @@ Returns the injected backend. Exposed so `JobHandle` and tooling can read the ba
 accessing the private `_backend` attribute.
 
 ---
+
+## The `TaskQClient` injection type
+
+`TaskQClient` is the structural `typing.Protocol` for a service that enqueues,
+queries, cancels, schedules, or inspects jobs. Both `TaskQ` (production) and
+`JobsClient` (tests, bound to an `InMemoryBackend`) satisfy it, so application
+code can annotate `client: TaskQClient` and take either:
+
+```python
+from datetime import UTC, datetime
+
+from taskq import JobFilter, JobPage, TaskQClient
+from taskq.client import JobsClient
+from taskq.testing.clock import FakeClock
+from taskq.testing.in_memory import InMemoryBackend
+
+
+async def pending_jobs(client: TaskQClient) -> JobPage:
+    return await client.list(JobFilter(status="pending"))
+
+
+clock = FakeClock(start=datetime(2025, 1, 1, tzinfo=UTC))
+client: TaskQClient = JobsClient(InMemoryBackend(clock=clock))
+page = await pending_jobs(client)
+assert page.jobs == []
+```
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+from taskq import TaskQ
+
+
+async def production_client(tq: TaskQ) -> JobPage:
+    return await pending_jobs(tq)
+```
+
+`TaskQClient` deliberately excludes lifecycle and backend-specific escape
+hatches — `open()`, `close()`, `pg_pool`, `redis_client`, `backend`, `actors`,
+`stream()`, `watch_events()`, `watch_reclaims()`, `retry_job()`, `schema`, and
+`reload_credentials()`. They are lifecycle- or backend-specific rather than
+portable consumer operations, so a service that takes a `TaskQClient` must not
+depend on them; take the concrete client when it genuinely needs one of those
+surfaces.
+
+The protocol is not `@runtime_checkable`: `isinstance()` on a runtime-checkable
+protocol tests attribute presence but not signatures, so it would accept a
+wrong-shaped client. Use `TaskQClient` in annotations and let the type checker
+verify a candidate.
 
 ## Redis configuration & the broker probe
 
@@ -2329,6 +2377,39 @@ explicit `tags` are passed, the sub-job carries the parent's tags. When explicit
 | `False` | `["new-tag"]` | `("new-tag",)` (explicit only) |
 
 Pass `inherit_tags=False` to suppress inheritance for a specific sub-job.
+
+#### Setting the parent context: `parent_tags`
+
+Inside a built-in worker, the parent context (tags and job id) is installed at worker
+entry, so an actor body needs no arguments. Consumers writing their own dispatch loop
+or test harness install the same context with
+[`parent_tags`](../api-reference/client.md), a public re-export from
+`taskq.client` (and from `taskq`); an actor body can also nest it to re-scope tags
+for a subset of children:
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+from taskq.client import parent_tags
+
+
+@actor()
+async def dispatch_tagged_orders(payload, ctx) -> None:
+    with parent_tags(("tenant:acme", "priority:high"), job_id=ctx.job_id):
+        for order in payload.orders:
+            # child inherits ("tenant:acme", "priority:high"), parent_id stamped
+            await ctx.jobs.enqueue(enrich_item, order)
+```
+
+The block sets the parent's tags for tag inheritance and — when `job_id=` is passed
+(accepting either `JobId` or a plain `UUID`, such as `ctx.job_id`) — the parent's job id
+for the fan-out ledger (`parent_id` stamped on every child enqueue, see
+[the fan-out half](#the-fan-out-half-exact-parent_id-accounting)). Omitting `job_id`
+leaves the ambient parent id (and root lineage) in place, so a nested
+`with parent_tags(("extra",)):` block can re-scope tags without disturbing parentage.
+Both tags and any installed parent id reset on exit within the current task (success,
+exception, or cancellation). Tag inheritance applies to sub-job enqueuing (`ctx.jobs`
+inside an actor body), not to a plain `JobsClient.enqueue()`. The `job_id=` half also
+applies to `JobsClient`: its single and batch enqueues stamp the ambient parent id for
+the fan-out ledger, while leaving their explicitly supplied tags unchanged.
 
 **Blast radius:** inherited tags make sub-jobs visible to `cancel_where` filters
 matching those tags. A shared/utility sub-job enqueued by a tenant-tagged parent

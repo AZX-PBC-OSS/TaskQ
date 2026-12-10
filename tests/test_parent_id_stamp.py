@@ -23,6 +23,7 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import BaseModel, TypeAdapter
 
+import taskq
 from taskq._ids import new_job_id
 from taskq.actor import ActorRef
 from taskq.backend._protocol import JobId, JobRow
@@ -82,6 +83,16 @@ def _make_client(backend: InMemoryBackend) -> JobsClient:
     return JobsClient(backend, clock=FakeClock(_NOW))
 
 
+def _make_enqueuer(backend: InMemoryBackend) -> SubJobEnqueuer:
+    """The autonomous sub-job enqueuer: no LOOP-scope connection, no real pool."""
+    return SubJobEnqueuer(
+        loop_scope_resolved=None,
+        worker_pool=object(),
+        backend=backend,
+        clock=FakeClock(_NOW),
+    )
+
+
 async def test_single_enqueue_stamps_the_ambient_parent() -> None:
     backend = InMemoryBackend(FakeClock(_NOW))
     client = _make_client(backend)
@@ -106,6 +117,21 @@ async def test_single_enqueue_without_context_stamps_nothing() -> None:
     row = await backend.get(handle.job_id)
     assert row is not None
     assert row.parent_id is None
+
+
+async def test_public_parent_tags_scopes_jobs_client_parent_id_not_tag_inheritance() -> None:
+    """The public context stamps client parentage without inventing tag inheritance."""
+    backend = InMemoryBackend(FakeClock(_NOW))
+    client = _make_client(backend)
+    parent_id = new_job_id()
+
+    with taskq.parent_tags(("tenant-acme",), job_id=parent_id):
+        handle = await client.enqueue(_make_actor_ref(), _Payload())
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.parent_id == parent_id
+    assert row.tags == ()
 
 
 async def test_batch_arm_stamps_every_item() -> None:
@@ -155,12 +181,7 @@ async def test_batch_streaming_arm_stamps_items() -> None:
 async def test_sub_job_enqueuer_stamps_the_parent() -> None:
     """The worker-side child-creating path: SubJobEnqueuer under the parent context."""
     backend = InMemoryBackend(FakeClock(_NOW))
-    enqueuer = SubJobEnqueuer(
-        loop_scope_resolved=None,
-        worker_pool=object(),
-        backend=backend,
-        clock=FakeClock(_NOW),
-    )
+    enqueuer = _make_enqueuer(backend)
     parent_id = new_job_id()
 
     token = _parent_job_id_var.set(parent_id)
@@ -176,12 +197,7 @@ async def test_sub_job_enqueuer_stamps_the_parent() -> None:
 
 async def test_sub_job_enqueuer_without_context_stamps_nothing() -> None:
     backend = InMemoryBackend(FakeClock(_NOW))
-    enqueuer = SubJobEnqueuer(
-        loop_scope_resolved=None,
-        worker_pool=object(),
-        backend=backend,
-        clock=FakeClock(_NOW),
-    )
+    enqueuer = _make_enqueuer(backend)
     handle = await enqueuer.enqueue(_make_actor_ref(), _Payload())
     row = await backend.get(handle.job_id)
     assert row is not None
@@ -192,12 +208,7 @@ async def test_sub_job_managed_batch_stamps_members_and_finalizer() -> None:
     """The managed-batch arm preserves the fan-out ledger on every job,
     including the finalizer that deliberately carries no batch metadata."""
     backend = InMemoryBackend(FakeClock(_NOW))
-    enqueuer = SubJobEnqueuer(
-        loop_scope_resolved=None,
-        worker_pool=object(),
-        backend=backend,
-        clock=FakeClock(_NOW),
-    )
+    enqueuer = _make_enqueuer(backend)
     parent_id = new_job_id()
 
     token = _parent_job_id_var.set(parent_id)
@@ -224,12 +235,7 @@ async def test_stamp_is_independent_of_tag_inheritance() -> None:
     suppresses its parent's tags is still the parent's child.
     """
     backend = InMemoryBackend(FakeClock(_NOW))
-    enqueuer = SubJobEnqueuer(
-        loop_scope_resolved=None,
-        worker_pool=object(),
-        backend=backend,
-        clock=FakeClock(_NOW),
-    )
+    enqueuer = _make_enqueuer(backend)
     parent_id = new_job_id()
 
     token = _parent_job_id_var.set(parent_id)
@@ -339,11 +345,95 @@ def test_parent_tags_cm_sets_and_resets_both_contextvars() -> None:
     parent_id = new_job_id()
 
     with pytest.raises(RuntimeError, match="boom"), parent_tags(("t",), job_id=parent_id):
+        assert _parent_tags_var.get() == ("t",)
         assert current_parent_id() == parent_id
         raise RuntimeError("boom")
 
-    # Both unwound on the exception path — no stale parent id.
+    # Both unwound on the exception path — no stale parent context.
+    assert _parent_tags_var.get() == ()
     assert current_parent_id() is None
+
+
+async def test_nested_public_parent_tags_restores_the_outer_parent_context() -> None:
+    """A nested tag scope restores the outer tags and parent id, then clears both on exit."""
+    backend = InMemoryBackend(FakeClock(_NOW))
+    enqueuer = _make_enqueuer(backend)
+    outer_id, inner_id = new_job_id(), new_job_id()
+
+    with taskq.parent_tags(("outer",), job_id=outer_id):
+        with taskq.parent_tags(("inner",), job_id=inner_id):
+            inner_handle = await enqueuer.enqueue(_make_actor_ref(), _Payload())
+        outer_handle = await enqueuer.enqueue(_make_actor_ref(), _Payload())
+    after_handle = await enqueuer.enqueue(_make_actor_ref(), _Payload())
+
+    for handle, expected_tags, expected_parent_id in (
+        (inner_handle, ("inner",), inner_id),
+        (outer_handle, ("outer",), outer_id),
+        (after_handle, (), None),
+    ):
+        row = await backend.get(handle.job_id)
+        assert row is not None
+        assert row.tags == expected_tags
+        assert row.parent_id == expected_parent_id
+
+
+async def test_public_parent_tags_accepts_plain_uuid_from_job_context() -> None:
+    """``parent_tags(..., job_id=ctx.job_id)`` accepts plain ``UUID`` without a cast."""
+    import asyncio
+
+    import structlog
+
+    from taskq._ids import new_uuid
+    from taskq.context import JobContext
+
+    backend = InMemoryBackend(FakeClock(_NOW))
+    enqueuer = _make_enqueuer(backend)
+    ctx = JobContext(
+        job_id=new_uuid(),
+        actor="dispatch_tagged_orders",
+        queue="default",
+        attempt=1,
+        claim_epoch=1,
+        worker_id=new_uuid(),
+        payload=_Payload(),
+        cancel_event=asyncio.Event(),
+        jobs=enqueuer,
+        log=structlog.get_logger("taskq.test"),
+    )
+
+    with taskq.parent_tags(("tenant:acme", "priority:high"), job_id=ctx.job_id):
+        handle = await ctx.jobs.enqueue(_make_actor_ref(), _Payload())
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.tags == ("tenant:acme", "priority:high")
+    assert row.parent_id == ctx.job_id
+    assert _parent_tags_var.get() == ()
+    assert current_parent_id() is None
+
+
+async def test_nested_public_parent_tags_omitting_job_id_preserves_outer_parent() -> None:
+    """An inner ``parent_tags`` omitting ``job_id`` keeps the ambient parent id
+    and restores outer tags and parent id cleanly on exit."""
+    backend = InMemoryBackend(FakeClock(_NOW))
+    enqueuer = _make_enqueuer(backend)
+    outer_id = new_job_id()
+
+    with taskq.parent_tags(("outer",), job_id=outer_id):
+        with taskq.parent_tags(("inner",)):
+            inner_handle = await enqueuer.enqueue(_make_actor_ref(), _Payload())
+        outer_handle = await enqueuer.enqueue(_make_actor_ref(), _Payload())
+    after_handle = await enqueuer.enqueue(_make_actor_ref(), _Payload())
+
+    for handle, expected_tags, expected_parent_id in (
+        (inner_handle, ("inner",), outer_id),
+        (outer_handle, ("outer",), outer_id),
+        (after_handle, (), None),
+    ):
+        row = await backend.get(handle.job_id)
+        assert row is not None
+        assert row.tags == expected_tags
+        assert row.parent_id == expected_parent_id
 
 
 def test_parent_tags_cm_sets_and_resets_the_root_context() -> None:

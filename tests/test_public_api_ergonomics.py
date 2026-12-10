@@ -11,7 +11,6 @@ below hold those fixes in place.
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import inspect
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, cast
@@ -40,8 +39,9 @@ _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 def _row(status: JobStatus = "running", progress_seq: int = 0) -> JobRow:
-    row = make_job_row(status=status, progress_seq=progress_seq, actor="test_actor")
-    return dataclasses.replace(row, id=cast(JobId, _JOB_ID))
+    return make_job_row(
+        status=status, progress_seq=progress_seq, actor="test_actor", job_id=_JOB_ID
+    )
 
 
 def _load_settings() -> TaskQSettings:

@@ -10,13 +10,15 @@ from __future__ import annotations
 import dataclasses
 import importlib
 import inspect
-from typing import Protocol, get_args
+import sys
+from typing import Protocol, TypeVar, get_args, get_origin, get_type_hints
 from uuid import UUID
 
 import pytest
 
 import taskq
 import taskq.backend
+import taskq.client
 import taskq.dlq
 import taskq.events
 import taskq.testing.template
@@ -54,6 +56,7 @@ _NEW_EXPORTS = [
     "ScheduleConvergenceResult",
     "SystemClock",
     "TERMINAL_STATUSES",
+    "TaskQClient",
     "TaskQSettings",
     "WorkerFleetSummary",
     "WorkerInfo",
@@ -383,6 +386,219 @@ def test_the_events_feed_does_not_replace_the_job_stream_event() -> None:
     assert taskq.events.EventRow is not taskq.JobEvent
     assert callable(taskq.TaskQ.watch_events)
     assert callable(taskq.TaskQ.stream)
+
+
+# -- parent_tags public re-export --
+
+
+def test_parent_tags_is_identity_reexport_from_the_defining_module() -> None:
+    """``parent_tags`` is ONE object across ``taskq``, ``taskq.client``, and
+    ``taskq.client._enqueuer``, listed in both public ``__all__``s.
+
+    Identity, not ``==``: the worker entry and a consumer's custom dispatch
+    loop must drive the same contextvars, so a wrapper that merely behaved
+    alike would split the parent context in two.
+    """
+    from taskq.client import _enqueuer
+
+    assert taskq.parent_tags is _enqueuer.parent_tags
+    assert taskq.client.parent_tags is _enqueuer.parent_tags
+    assert "parent_tags" in taskq.__all__
+    assert "parent_tags" in taskq.client.__all__
+
+
+def test_parent_tags_is_not_exposed_from_taskq_testing() -> None:
+    """``parent_tags`` is production contextvar machinery, not a test double:
+    ``taskq.testing`` neither exports it nor carries the attribute."""
+    assert "parent_tags" not in taskq.testing.__all__
+    assert not hasattr(taskq.testing, "parent_tags")
+
+
+def test_set_parent_tags_stays_private() -> None:
+    """The raw token setter stays private: ``parent_tags`` is the supported
+    surface for scoping parent propagation, so no ``__all__`` advertises
+    ``set_parent_tags``."""
+    assert "set_parent_tags" not in taskq.__all__
+    assert "set_parent_tags" not in taskq.client.__all__
+    assert "set_parent_tags" not in taskq.testing.__all__
+
+
+# -- TaskQClient structural client type --
+
+#: The exact operations a ``TaskQClient`` promises: the common surface shared
+#: by ``TaskQ`` and ``JobsClient``. Pinned as data so an accidental addition
+#: (a lifecycle or Postgres-only method leaking into the injection type) or a
+#: removal fails here; the dual-checker probe verifies signature compatibility.
+_TASKQ_CLIENT_SURFACE = frozenset(
+    {
+        "backpressure",
+        "cancel",
+        "cancel_where",
+        "converge_schedule",
+        "create_schedule",
+        "dead_letter_summary",
+        "delete_schedule",
+        "disable_schedules_for_actors",
+        "discard_dead_letters",
+        "enqueue",
+        "enqueue_batch",
+        "enqueue_batch_fast",
+        "enqueue_batch_streaming",
+        "get",
+        "get_batch",
+        "get_dead_letter",
+        "get_row",
+        "list",
+        "list_batches",
+        "list_dead_letters",
+        "list_schedules",
+        "list_workers",
+        "ping_redis",
+        "queue_summary",
+        "recover_auto_disabled_schedules",
+        "redis_configured",
+        "redrive_dead_letter",
+        "redrive_dead_letters",
+        "update_schedule",
+    }
+)
+
+
+def test_taskq_client_is_identity_reexport_from_the_defining_module() -> None:
+    """``TaskQClient`` is ONE class across ``taskq``, ``taskq.client``, and
+    ``taskq.client._protocol``, listed in both public ``__all__``s.
+
+    Identity, not ``==``: application annotations and an injected client must
+    name the same structural type, so a second alias object would silently
+    split the contract.
+    """
+    from taskq.client import _protocol
+
+    assert taskq.TaskQClient is _protocol.TaskQClient
+    assert taskq.client.TaskQClient is _protocol.TaskQClient
+    assert "TaskQClient" in taskq.__all__
+    assert "TaskQClient" in taskq.client.__all__
+
+
+def test_taskq_client_declares_the_shared_client_surface() -> None:
+    """The protocol declares exactly the operations both real clients share."""
+    declared = {name for name in vars(taskq.TaskQClient) if not name.startswith("_")}
+    assert declared == _TASKQ_CLIENT_SURFACE
+    for name in _TASKQ_CLIENT_SURFACE:
+        assert hasattr(taskq.TaskQ, name), f"TaskQ does not implement {name!r}"
+        assert hasattr(taskq.JobsClient, name), f"JobsClient does not implement {name!r}"
+
+
+def test_taskq_client_is_a_protocol_but_not_runtime_checkable() -> None:
+    """``TaskQClient`` is a structural ``Protocol`` and deliberately NOT
+    ``@runtime_checkable``: ``isinstance`` only checks attribute presence, not
+    signatures, so it would certify a wrong-shaped client as injectable."""
+    assert issubclass(taskq.TaskQClient, Protocol)
+    with pytest.raises(TypeError):
+        isinstance(object(), taskq.TaskQClient)
+
+
+def test_taskq_client_signatures_resolve_without_shadowing_the_builtin_list() -> None:
+    """Runtime annotation evaluation succeeds for the protocol and concrete
+    clients, including operations whose annotations use ``list[...]`` even
+    though the classes also declare a ``list`` method (the Python 3.14 PEP 649
+    shadowing hazard)."""
+    from taskq.actor_config_ops import ActorConfigRow
+    from taskq.backend import _protocol
+    from taskq.client._actors import ActorsClient
+
+    localns = {"ConnLike": _protocol.ConnLike}
+    for owner in (taskq.TaskQClient, taskq.TaskQ, taskq.JobsClient):
+        enqueue_sig = inspect.signature(owner.enqueue)
+        assert "connection" in enqueue_sig.parameters
+        enqueue_hints = get_type_hints(owner.enqueue, localns=localns)
+        assert enqueue_hints["tags"] == list[str] | None
+
+        list_batches_sig = inspect.signature(owner.list_batches)
+        assert "filter" in list_batches_sig.parameters
+        list_batches_hints = get_type_hints(owner.list_batches, localns=localns)
+        assert list_batches_hints["return"] == list[taskq.BatchSummary]
+
+        fast_sig = inspect.signature(owner.enqueue_batch_fast)
+        assert "items" in fast_sig.parameters
+        fast_hints = get_type_hints(owner.enqueue_batch_fast, localns=localns)
+        assert get_origin(fast_hints["items"]) is list
+
+    actors_list_sig = inspect.signature(ActorsClient.list)
+    assert "self" in actors_list_sig.parameters
+    actors_list_hints = get_type_hints(ActorsClient.list)
+    assert actors_list_hints["return"] == list[ActorConfigRow]
+
+
+def _annotation_shape(annotation: object) -> object:
+    """Compare annotations structurally while ignoring per-method TypeVar identity."""
+    if isinstance(annotation, TypeVar):
+        return ("TypeVar", annotation.__name__)
+    if isinstance(annotation, type) and "[" in annotation.__qualname__:
+        # Pydantic creates a distinct generic model subclass per method.
+        return (annotation.__module__, annotation.__qualname__)
+    args = get_args(annotation)
+    if args:
+        return (get_origin(annotation), tuple(_annotation_shape(arg) for arg in args))
+    return annotation
+
+
+def _resolved_signature(owner: type, name: str) -> tuple[object, ...]:
+    from taskq.backend import _protocol
+
+    method = getattr(owner, name)
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        signature = inspect.signature(method, annotation_format=annotationlib.Format.STRING)
+        return (
+            tuple(
+                (
+                    parameter.name,
+                    parameter.kind,
+                    parameter.default,
+                    parameter.annotation.replace("builtins.", "")
+                    if isinstance(parameter.annotation, str)
+                    else parameter.annotation,
+                )
+                for parameter in signature.parameters.values()
+            ),
+            signature.return_annotation.replace("builtins.", "")
+            if isinstance(signature.return_annotation, str)
+            else signature.return_annotation,
+        )
+
+    signature = inspect.signature(method)
+    hints = get_type_hints(
+        method,
+        localns={
+            "ConnLike": _protocol.ConnLike,
+            "ScheduleHandle": taskq.ScheduleHandle,
+            "ScheduleRecord": taskq.ScheduleRecord,
+        },
+    )
+    parameters = tuple(
+        (
+            parameter.name,
+            parameter.kind,
+            parameter.default,
+            _annotation_shape(hints.get(parameter.name, parameter.annotation)),
+        )
+        for parameter in signature.parameters.values()
+    )
+    return parameters, _annotation_shape(hints.get("return", signature.return_annotation))
+
+
+@pytest.mark.parametrize("name", sorted(_TASKQ_CLIENT_SURFACE - {"redis_configured"}))
+def test_taskq_client_signatures_match_both_concrete_clients(name: str) -> None:
+    """Parameter and return annotations, kinds, and defaults cannot drift silently.
+
+    Structural assignability alone would allow the protocol to widen a parameter,
+    exposing calls that both concrete implementations reject.
+    """
+    expected = _resolved_signature(taskq.TaskQClient, name)
+    assert _resolved_signature(taskq.TaskQ, name) == expected
+    assert _resolved_signature(taskq.JobsClient, name) == expected
 
 
 # -- taskq.testing.template surface --

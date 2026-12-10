@@ -18,18 +18,19 @@ application code never pulls in test-only helpers.
 ## Contents
 
 1. [InMemoryBackend](#inmemorybackend)
-2. [Testing workflows (the real-PG face)](#testing-workflows-the-real-pg-face)
-3. [FakeClock](#fakeclock)
-4. [run_until_drained](#run_until_drained)
+2. [FakeClock](#fakeclock)
+3. [run_until_drained](#run_until_drained)
+4. [Testing workflows (the real-PG face)](#testing-workflows-the-real-pg-face)
 5. [Testing cancellation](#testing-cancellation)
 6. [Pytest fixtures](#pytest-fixtures)
 7. [Isolating logging state](#isolating-logging-state)
 8. [OTel test utilities](#otel-test-utilities)
 9. [Assertions](#assertions)
-10. [Chaos testing](#chaos-testing)
-11. [Property-based testing](#property-based-testing)
-12. [Integration tests](#integration-tests)
-13. [PostgreSQL template databases](#postgresql-template-databases)
+10. [Job-row builders](#job-row-builders)
+11. [Chaos testing](#chaos-testing)
+12. [Property-based testing](#property-based-testing)
+13. [Integration tests](#integration-tests)
+14. [PostgreSQL template databases](#postgresql-template-databases)
 
 ---
 
@@ -192,6 +193,38 @@ archived_row = await backend.get_archived(job_id)
 ```
 
 ---
+
+### Typing the injected client
+
+Annotate a service's client parameter as `TaskQClient` — the structural
+protocol satisfied by both `TaskQ` and `JobsClient` — so the same service takes
+the in-memory client in unit tests and the production facade unchanged:
+
+```python
+from datetime import UTC, datetime
+
+from taskq import JobFilter, JobPage, TaskQClient
+from taskq.client import JobsClient
+from taskq.testing.clock import FakeClock
+from taskq.testing.in_memory import InMemoryBackend
+
+
+async def pending_jobs(client: TaskQClient) -> JobPage:
+    return await client.list(JobFilter(status="pending"))
+
+
+clock = FakeClock(start=datetime(2025, 1, 1, tzinfo=UTC))
+client: TaskQClient = JobsClient(InMemoryBackend(clock=clock))
+page = await pending_jobs(client)
+assert page.jobs == []
+```
+
+`TaskQClient` covers the enqueue, batch, schedule, dead-letter, and operational
+read operations plus `redis_configured` / `ping_redis`. Lifecycle and
+backend-specific escape hatches (`open()`, `pg_pool`, `stream()`, ...) are
+excluded. Each included operation keeps its backend contract: notably,
+`list_workers()` raises `NotImplementedError` on `InMemoryBackend`, which has no
+worker registry. See the [Clients guide](../guides/jobs-clients.md#the-taskqclient-injection-type).
 
 ## FakeClock
 
@@ -802,6 +835,36 @@ assert_has_otel_event(
 
 ---
 
+## Job-row builders
+
+`make_job_row` builds a `JobRow` fixture with sensible defaults for unit
+tests that call consumer or backend code directly. Three fields accept an
+explicit value when a test needs determinism; omitting each keeps the
+default:
+
+```python
+from datetime import UTC, datetime
+from uuid import UUID
+
+from taskq.testing.jobs import make_job_row
+
+worker_id = UUID("11111111-2222-3333-4444-555555555555")
+
+# Pin the id (accepts a plain UUID or a JobId) instead of a fresh UUIDv7.
+pinned = make_job_row(job_id=UUID("0195cb60-7a52-7cc0-9e5a-3b0d1c4f2a11"))
+
+# A running row with no worker lock: pass None explicitly, because omitting
+# locked_by_worker derives the lock from the status (the module's worker id
+# when status="running", None otherwise). An explicit UUID pins any status.
+unlocked_running = make_job_row(status="running", locked_by_worker=None)
+pinned_lock = make_job_row(status="pending", locked_by_worker=worker_id)
+
+# Seed the heartbeat timestamp (None by default).
+heartbeating = make_job_row(status="running", last_heartbeat_at=datetime(2026, 6, 1, tzinfo=UTC))
+```
+
+---
+
 ## Chaos testing
 
 `taskq.testing.asyncpg_chaos` provides `ChaosConnection` and `ChaosPool` for
@@ -1033,6 +1096,85 @@ self-isolates it. If you build worker env dicts for that tier, set
 `WorkerSettings.load_from_dict(...)` so an incoherent timing override fails at
 fixture setup rather than inside the container.
 
+### Embedded worker readiness
+
+A harness that launches a real worker inside the test's own event loop needs
+to know when bootstrap finished: pools opened, the `workers` row registered,
+actor and queue capacity synced, crons converged, health listener startup
+finished (when health is enabled), and the consumer loops spawned. Polling the
+database or calling `asyncio.sleep(...)` cannot tell you that, and a startup
+failure before the
+live loop leaves a naive waiter hanging forever.
+
+Pass `ready_event` to `worker_main_async` and wait for it with
+`asyncio.FIRST_COMPLETED` against the worker task, so the same wait also
+surfaces a failed boot:
+
+```python no-exec — not executed: starts a real worker that runs until its own shutdown, and continues a module the guide is building
+import asyncio
+import contextlib
+
+from taskq.worker.run import worker_main_async
+
+
+async def test_my_actor_round_trips(pg_dsn: str, actor_registry) -> None:
+    ready = asyncio.Event()
+    worker = asyncio.create_task(
+        worker_main_async(
+            make_integration_settings(pg_dsn),
+            actor_registry=actor_registry,
+            cron_registry=[],
+            ready_event=ready,
+        )
+    )
+    ready_waiter = asyncio.create_task(ready.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {ready_waiter, worker},
+            timeout=30.0,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if not done:
+            raise TimeoutError("the worker did not signal readiness within 30 seconds")
+        if not ready.is_set():
+            # Startup failed before the live loop: the worker task carries
+            # the real cause, and ready_event stays unset forever.
+            worker.result()
+            raise AssertionError("the worker exited before it signalled readiness")
+        if worker in done:
+            # A clean until_idle exit is not a failed boot, but this test
+            # still requires a live worker for its advertised round-trip.
+            worker.result()
+            raise AssertionError("the worker exited before the workload ran")
+
+        # Bootstrap completed: enqueue work and assert on results.
+
+    finally:
+        ready_waiter.cancel()
+        worker.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await ready_waiter
+        with contextlib.suppress(asyncio.CancelledError):
+            await worker
+```
+
+What the event means, exactly: all required bootstrap work has finished
+(pool open, worker registration, actor and queue capacity sync, rate-limit
+and reservation sync, cron registration and convergence, isolated process-pool
+warm-up, and health/metrics listener startup when health is enabled) and every
+long-lived sibling task has been spawned. It is raised synchronously, with no
+intervening `await`, so a waiter never observes a half-started worker. It does
+**not** promise that the first heartbeat has landed, so `/ready` can still
+answer `503` for a beat afterwards; probe `/live` when you need to confirm
+that a health listener is serving.
+
+A boot that raises before the live loop never raises the event, which is why
+the wait above also watches the worker task: waiting on the event alone turns
+a startup failure into a wait until the timeout, while watching both surfaces
+the exception immediately through the completed task. The synchronous
+`worker_main` has no `ready_event` — it owns its loop and returns only once
+the worker is done.
+
 ### PG row helpers
 
 `taskq.testing.pg` provides helpers for creating test fixtures directly in PG:
@@ -1040,9 +1182,9 @@ fixture setup rather than inside the container.
 | Helper | Description |
 |---|---|
 | `create_pending_job(conn, schema, ...)` | Insert a pending job row. |
-| `create_running_job(conn, schema, ...)` | Insert a running job + worker. |
+| `create_running_job(conn, schema, ...)` | Insert a running job row. |
 | `create_workered_running_job(conn, schema)` | Insert worker + running job, returns `(worker_id, job_id)`. |
-| `create_worker(conn, schema, worker_id)` | Insert a worker row. |
+| `create_worker(conn, schema, worker_id, *, queues=None, last_seen_at=None)` | Insert a worker row; `queues` defaults to `["default"]` (an explicit empty sequence is preserved, and a bare string is rejected rather than split into characters), `last_seen_at` must be timezone-aware when given, and omitting it stores the database's `now()`. |
 | `seed_actors(conn, schema)` | Seed default `actor_config` rows. |
 | `reset_schema(conn, schema)` | Truncate all tables (FK-safe CASCADE) + re-seed. |
 | `truncate_schema(conn, schema)` | Truncate all tables. |
