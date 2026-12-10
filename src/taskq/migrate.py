@@ -87,8 +87,9 @@ import hashlib
 import math
 import random
 import re
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from importlib import resources
 from pathlib import Path
 from typing import Final, Literal, TypeAlias, assert_never
@@ -152,6 +153,7 @@ __all__ = [
     "checksum_drifts",
     "diagnose_apply_failure",
     "discover",
+    "evaluate_schema_status",
     "list_applied",
     "list_invalid_indexes",
     "migration_advisory_lock",
@@ -163,6 +165,12 @@ __all__ = [
 ]
 
 logger = structlog.get_logger("taskq.migrate")
+
+#: ``importlib.resources.files`` captured at module import time. Test suites
+#: monkeypatch ``resources.files`` to serve synthetic packages; comparing
+#: against this original by identity routes patched calls to the uncached
+#: traversal so the bundled caches only ever hold the real, immutable bundle.
+_DEFAULT_RESOURCES_FILES: Final = resources.files
 
 
 class _CapabilityProbeTimeoutError(TimeoutError):
@@ -454,11 +462,13 @@ def _refuse_duplicate_ledger_keys(migrations: list[Migration]) -> None:
         seen[migration.key] = migration.filename
 
 
-def discover() -> list[Migration]:
-    """Return all bundled migrations sorted by version, then ``pre`` before ``post``.
+def _discover_migrations_from_resources() -> tuple[Migration, ...]:
+    """Walk the ``taskq.migrations`` package and parse every bundled ``*.sql`` file.
 
-    Raises :class:`ValueError` when two bundled files map to one ledger
-    identity (see :func:`_refuse_duplicate_ledger_keys`).
+    The uncached traversal both discovery paths share: :func:`discover`
+    runs it directly when ``resources.files`` has been monkeypatched, and
+    through :func:`_bundled_migrations` (the process-lifetime cache)
+    otherwise.
     """
     found: list[Migration] = []
     package = resources.files("taskq.migrations")
@@ -489,7 +499,37 @@ def discover() -> list[Migration]:
         )
     found.sort(key=lambda m: (m.version, 0 if m.phase == "pre" else 1))
     _refuse_duplicate_ledger_keys(found)
-    return found
+    return tuple(found)
+
+
+@lru_cache(maxsize=1)
+def _bundled_migrations() -> tuple[Migration, ...]:
+    """The bundled migrations, cached for the process lifetime.
+
+    The bundle is immutable for a running process (adding a migration is a
+    new package version), so one bounded entry serves every warm call with
+    zero filesystem I/O. :class:`Migration` is frozen, so sharing the cached
+    instances is safe; the cache holds a tuple and callers receive fresh
+    list copies.
+    """
+    return _discover_migrations_from_resources()
+
+
+def discover() -> list[Migration]:
+    """Return all bundled migrations sorted by version, then ``pre`` before ``post``.
+
+    Warm calls against the real bundled package are served from a
+    process-lifetime cache (zero filesystem I/O) and return a fresh list
+    each time, so caller mutations cannot corrupt cached state. Tests that
+    monkeypatch ``resources.files`` to a synthetic package are served
+    uncached on every call and never pollute the bundled cache.
+
+    Raises :class:`ValueError` when two bundled files map to one ledger
+    identity (see :func:`_refuse_duplicate_ledger_keys`).
+    """
+    if resources.files is _DEFAULT_RESOURCES_FILES:
+        return list(_bundled_migrations())
+    return list(_discover_migrations_from_resources())
 
 
 def render(template: str, schema: str) -> str:
@@ -507,9 +547,9 @@ def render(template: str, schema: str) -> str:
 class SchemaStatus:
     """Phase-aware migration status snapshot for one PostgreSQL schema.
 
-    Returned by :func:`schema_status`. Captures the discovered bundled
-    migrations, the ledger keys recorded in ``{schema}.schema_migrations``,
-    and any applied checksum drifts from a single read-only pass.
+    Returned by :func:`schema_status` and :func:`evaluate_schema_status`.
+    Captures the discovered bundled migrations, the supplied ledger keys, and
+    any applied checksum drifts.
     """
 
     schema: str
@@ -593,17 +633,13 @@ async def list_applied(conn: asyncpg.Connection, schema: str) -> set[str]:
     return set(applied_checksums)
 
 
-def _variant_templates(filename: str) -> list[str]:
-    """The published historical versions of a migration file, bundled.
+def _variant_templates_from_resources(filename: str) -> list[str]:
+    """Read the published historical versions of a migration file, bundled.
 
-    Some migrations exist in more than one published version: the bytes
-    were amended after first shipping, and databases that applied the
-    earlier bytes carry its checksum in their ledger forever. One file
-    cannot match two ledgers; the variants directory carries the published
-    history instead, and the drift check renders each variant with the
-    checking database's own schema, so an accepted checksum is schema-
-    agnostic by construction. Variants are code: reviewed, bundled, and
-    versioned — adding one is a PR, never a runtime knob.
+    The uncached traversal both variant paths share:
+    :func:`_variant_templates` runs it directly when ``resources.files``
+    has been monkeypatched, and through :func:`_bundled_variant_templates`
+    (the bounded cache) otherwise.
     """
     package = resources.files("taskq.migrations")
     variants: list[str] = []
@@ -616,6 +652,39 @@ def _variant_templates(filename: str) -> list[str]:
     return variants
 
 
+@lru_cache(maxsize=256)
+def _bundled_variant_templates(filename: str) -> tuple[str, ...]:
+    """The bundled variant templates for *filename*, cached.
+
+    Bounded by the number of distinct migration filenames a process can
+    ask about (one per bundled file), so the cache cannot grow with call
+    volume. Strings are immutable; the public helper hands out fresh list
+    copies.
+    """
+    return tuple(_variant_templates_from_resources(filename))
+
+
+def _variant_templates(filename: str) -> list[str]:
+    """The published historical versions of a migration file, bundled.
+
+    Some migrations exist in more than one published version: the bytes
+    were amended after first shipping, and databases that applied the
+    earlier bytes carry its checksum in their ledger forever. One file
+    cannot match two ledgers; the variants directory carries the published
+    history instead, and the drift check renders each variant with the
+    checking database's own schema, so an accepted checksum is schema-
+    agnostic by construction. Variants are code: reviewed, bundled, and
+    versioned — adding one is a PR, never a runtime knob.
+
+    Warm calls against the real bundled package are served from a bounded
+    cache and return a fresh list each time; a monkeypatched
+    ``resources.files`` is served uncached and never pollutes the cache.
+    """
+    if resources.files is _DEFAULT_RESOURCES_FILES:
+        return list(_bundled_variant_templates(filename))
+    return _variant_templates_from_resources(filename)
+
+
 def _accepted_checksums(m: Migration, schema: str) -> set[str]:
     """Every ledger checksum this migration's history legitimately
     produced: the current file's, plus each published variant's."""
@@ -626,8 +695,8 @@ def _accepted_checksums(m: Migration, schema: str) -> set[str]:
 
 
 def _detect_checksum_drifts(
-    all_migrations: list[Migration],
-    applied_checksums: dict[str, str],
+    all_migrations: Sequence[Migration],
+    applied_checksums: Mapping[str, str],
     schema: str,
 ) -> list[ChecksumDrift]:
     """Compare every APPLIED migration's ledger checksum against the file.
@@ -673,6 +742,43 @@ async def checksum_drifts(conn: asyncpg.Connection, *, schema: str) -> dict[str,
     return {d.key: d for d in drift_list}
 
 
+def evaluate_schema_status(
+    applied: Mapping[str, str],
+    *,
+    schema: str = "taskq",
+) -> SchemaStatus:
+    """Evaluate migration readiness against the bundled migrations, with no database.
+
+    ``applied`` maps ledger keys (``{version}:{phase}``, the ``version`` column
+    of ``{schema}.schema_migrations``) to the checksums recorded when they ran.
+    Hosts that already hold those rows on a connection the runner cannot use —
+    a SQLAlchemy ``AsyncConnection`` readiness probe, for example — evaluate
+    phase-aware readiness and historical checksum drift in memory instead of
+    opening a second ``asyncpg`` connection or reimplementing the comparison.
+
+    ``schema`` must be the schema the checksums came from: the ledger records
+    SHA-256 over the *schema-rendered* SQL, so a mismatched schema reports
+    applied schema-qualified migrations (those whose rendered SQL depends on
+    the schema) as drifted. It is validated before discovery, so a bad
+    identifier fails closed without filesystem work.
+
+    :func:`schema_status` reads the same rows over ``asyncpg`` and delegates
+    here, so both surfaces answer identically; prefer it when you hold a raw
+    ``asyncpg.Connection``. Drift and readiness rules are documented on
+    :class:`SchemaStatus` and :class:`ChecksumDrift`.
+    """
+    if not _IDENT_RE.match(schema):
+        raise ValueError(f"invalid schema name {schema!r}")
+    all_migrations = discover()
+    drifts = tuple(_detect_checksum_drifts(all_migrations, applied, schema))
+    return SchemaStatus(
+        schema=schema,
+        discovered=tuple(m.key for m in all_migrations),
+        applied=frozenset(applied),
+        drifts=drifts,
+    )
+
+
 async def schema_status(
     conn: asyncpg.Connection,
     *,
@@ -680,10 +786,12 @@ async def schema_status(
 ) -> SchemaStatus:
     """Inspect migration readiness and currency for *schema*.
 
-    Read-only: performs one :func:`discover` pass and at most two lightweight
-    ``SELECT`` queries against ``information_schema.tables`` and
-    ``{schema}.schema_migrations`` with zero writes, zero transactions, and
-    zero advisory locks.
+    Read-only: performs at most two lightweight ``SELECT`` queries against
+    ``information_schema.tables`` and ``{schema}.schema_migrations`` with zero
+    writes, zero transactions, and zero advisory locks, then delegates to
+    :func:`evaluate_schema_status` (one cached :func:`discover` pass). Hosts
+    that already hold the ledger rows on another driver's connection should
+    call :func:`evaluate_schema_status` directly instead.
 
     An uninitialized schema (or missing ``schema_migrations`` table) returns an
     empty ``applied`` set with all discovered migrations in ``pending``,
@@ -691,14 +799,7 @@ async def schema_status(
     propagate directly so an unreadable ledger never reports as healthy.
     """
     _, applied_checksums = await _read_ledger_checksums(conn, schema)
-    all_migrations = discover()
-    drifts = tuple(_detect_checksum_drifts(all_migrations, applied_checksums, schema))
-    return SchemaStatus(
-        schema=schema,
-        discovered=tuple(m.key for m in all_migrations),
-        applied=frozenset(applied_checksums),
-        drifts=drifts,
-    )
+    return evaluate_schema_status(applied_checksums, schema=schema)
 
 
 _LIST_INVALID_INDEXES_SQL: Final[str] = (

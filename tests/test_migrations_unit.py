@@ -7,7 +7,9 @@ that don't need a live database connection.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
@@ -276,6 +278,211 @@ def test_bundled_migrations_have_unique_ledger_keys() -> None:
         "file of a collision violates it on every fresh-schema apply. "
         "Renumber one file's version-sequence pair."
     )
+
+
+# ── bundled discovery & variant caches ───────────────────────────────────
+
+
+def _count_path_io(monkeypatch: pytest.MonkeyPatch) -> dict[str, int]:
+    """Wrap ``pathlib.Path``'s traversal methods with delegating call counters.
+
+    ``migrate.resources.files`` is left untouched, so the identity guard in
+    ``taskq.migrate`` keeps serving the cached bundled helpers and the counts
+    measure real filesystem traversal.
+    """
+    counts = {"iterdir": 0, "is_file": 0, "is_dir": 0, "read_text": 0}
+    for name in counts:
+        original: Callable[..., object] = getattr(Path, name)
+
+        def counted(
+            self: Path,
+            *args: object,
+            _original: Callable[..., object] = original,
+            _name: str = name,
+            **kwargs: object,
+        ) -> object:
+            counts[_name] += 1
+            return _original(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, name, counted)
+    return counts
+
+
+def _migration_with_bundled_variants() -> Migration:
+    return next(
+        m
+        for m in migrate.discover()
+        if migrate._variant_templates(m.filename)  # pyright: ignore[reportPrivateUsage]  # Why: the cache tests pin the bundled helper's warm behaviour directly.
+    )
+
+
+def test_warm_discovery_and_variant_reads_perform_no_filesystem_io() -> None:
+    """Warm discover() and _variant_templates() serve the caches with zero
+    filesystem traversal.
+
+    Frequent readiness probes must not re-walk the 100+ bundled SQL files
+    on the event loop. A cold positive-control window first proves the Path
+    instrumentation observes real traversal on uncached reads; the warm
+    counted window then repeats each call and must observe no traversal.
+    """
+    variant_migration = _migration_with_bundled_variants()
+    migrate._bundled_migrations.cache_clear()  # pyright: ignore[reportPrivateUsage]  # Why: clears the process cache so the positive-control window measures real cold traversal.
+    migrate._bundled_variant_templates.cache_clear()  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+
+    with pytest.MonkeyPatch.context() as cold_patch:
+        cold_counts = _count_path_io(cold_patch)
+        cold_migrations = migrate.discover()
+        cold_templates = migrate._variant_templates(variant_migration.filename)  # pyright: ignore[reportPrivateUsage]  # Why: exercises the bundled variant cache path directly.
+
+    assert cold_migrations
+    assert cold_templates
+    assert cold_counts["iterdir"] > 0
+    assert cold_counts["is_file"] > 0
+    assert cold_counts["is_dir"] > 0
+    assert cold_counts["read_text"] > 0
+
+    with pytest.MonkeyPatch.context() as warm_patch:
+        warm_counts = _count_path_io(warm_patch)
+        repeated = [migrate.discover() for _ in range(2)]
+        templates = migrate._variant_templates(variant_migration.filename)  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+
+    assert repeated[0] == repeated[1] == cold_migrations
+    assert templates == cold_templates
+    assert warm_counts == {"iterdir": 0, "is_file": 0, "is_dir": 0, "read_text": 0}
+
+
+def test_warm_drift_checks_perform_no_filesystem_io() -> None:
+    """A warm readiness drift check caches missing variant directories too."""
+    migrations = migrate.discover()
+    applied = {m.key: m.checksum("taskq") for m in migrations}
+    migrate._bundled_variant_templates.cache_clear()  # pyright: ignore[reportPrivateUsage]  # Why: clears the variant cache so the positive-control window measures real cold traversal.
+
+    with pytest.MonkeyPatch.context() as cold_patch:
+        cold_counts = _count_path_io(cold_patch)
+        assert migrate._detect_checksum_drifts(migrations, applied, "taskq") == []  # pyright: ignore[reportPrivateUsage]  # Why: drives the shared readiness/apply drift path without a database.
+
+    assert cold_counts["is_dir"] > 0
+    assert cold_counts["iterdir"] > 0
+    assert cold_counts["is_file"] > 0
+    assert cold_counts["read_text"] > 0
+
+    with pytest.MonkeyPatch.context() as warm_patch:
+        warm_counts = _count_path_io(warm_patch)
+        assert migrate._detect_checksum_drifts(migrations, applied, "taskq") == []  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+
+    assert warm_counts == {"iterdir": 0, "is_file": 0, "is_dir": 0, "read_text": 0}
+
+
+def test_warm_evaluate_schema_status_performs_no_filesystem_io() -> None:
+    """The pure readiness entry point rides the warm bundled caches.
+
+    Hosts without an asyncpg connection evaluate readiness on every probe,
+    including against a ledger holding a migration's published historical
+    checksum, so neither the bundle nor the variant history may be re-walked.
+    """
+    migrations = migrate.discover()
+    variant_migration = _migration_with_bundled_variants()
+    historical_template = migrate._variant_templates(  # pyright: ignore[reportPrivateUsage]  # Why: reads a published historical template to construct the ledger checksum.
+        variant_migration.filename
+    )[0]
+    applied = {m.key: m.checksum("taskq") for m in migrations}
+    applied[variant_migration.key] = hashlib.sha256(
+        migrate.render(historical_template, "taskq").encode("utf-8")
+    ).hexdigest()
+    migrate._bundled_migrations.cache_clear()  # pyright: ignore[reportPrivateUsage]  # Why: clears both caches so the positive-control window measures real cold traversal.
+    migrate._bundled_variant_templates.cache_clear()  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+
+    with pytest.MonkeyPatch.context() as cold_patch:
+        cold_counts = _count_path_io(cold_patch)
+        cold_status = migrate.evaluate_schema_status(applied)
+
+    assert cold_status.drifts == ()
+    assert cold_status.is_current is True
+    assert cold_counts["iterdir"] > 0
+    assert cold_counts["is_file"] > 0
+    assert cold_counts["is_dir"] > 0
+    assert cold_counts["read_text"] > 0
+
+    with pytest.MonkeyPatch.context() as warm_patch:
+        warm_counts = _count_path_io(warm_patch)
+        status = migrate.evaluate_schema_status(applied)
+
+    assert status == cold_status
+    assert warm_counts == {"iterdir": 0, "is_file": 0, "is_dir": 0, "read_text": 0}
+
+
+def test_discover_returns_caller_isolated_copies_on_warm_calls() -> None:
+    """Warm discover() returns equal sequences as distinct list instances.
+
+    Callers receive fresh lists over the cached migrations, so mutating a
+    returned list (clear, append) cannot corrupt cached process state.
+    """
+    first = migrate.discover()
+    second = migrate.discover()
+    assert first == second
+    assert first is not second
+
+    first.clear()
+    third = migrate.discover()
+
+    assert third == second
+    assert len(third) > 0
+
+
+def test_variant_templates_returns_caller_isolated_copies_on_warm_calls() -> None:
+    """_variant_templates() returns fresh lists for a migration with
+    bundled variants; mutating one result never alters later results."""
+    target = _migration_with_bundled_variants()
+    first = migrate._variant_templates(target.filename)  # pyright: ignore[reportPrivateUsage]  # Why: the cache tests pin the bundled helper's warm behaviour directly.
+    second = migrate._variant_templates(target.filename)  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+    assert first == second
+    assert first is not second
+
+    first.clear()
+
+    assert migrate._variant_templates(target.filename) == second  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+    assert second
+
+
+def test_monkeypatched_resources_files_serves_fake_without_poisoning_bundled_cache(
+    tmp_path: Path,
+) -> None:
+    """A patched resources.files is served uncached on every call — including
+    when a synthetic variant collides with an already-warm bundled filename —
+    and once it unwinds the real cached bundle is served again, unpolluted."""
+    real = migrate.discover()
+    variant_migration = _migration_with_bundled_variants()
+    real_variants = migrate._variant_templates(variant_migration.filename)  # pyright: ignore[reportPrivateUsage]  # Why: the cache tests pin the bundled helper's warm behaviour directly.
+    assert real_variants
+    filename = "01.00.00_01_pre_cache_fake.sql"
+    migration_file = tmp_path / filename
+    migration_file.write_text("SELECT 1;", encoding="utf-8")
+    variant_dir = tmp_path / "_variants" / Path(filename).stem
+    variant_dir.mkdir(parents=True)
+    variant_file = variant_dir / "00.sql"
+    variant_file.write_text("SELECT 2;", encoding="utf-8")
+    same_key_variant_dir = tmp_path / "_variants" / Path(variant_migration.filename).stem
+    same_key_variant_dir.mkdir(parents=True)
+    same_key_variant_file = same_key_variant_dir / "00.sql"
+    same_key_variant_file.write_text("SELECT 5;", encoding="utf-8")
+
+    with pytest.MonkeyPatch.context() as resources_patch:
+        resources_patch.setattr(migrate.resources, "files", lambda _pkg: tmp_path)
+
+        assert [m.filename for m in migrate.discover()] == [filename]
+        assert migrate._variant_templates(filename) == ["SELECT 2;"]  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+        assert migrate._variant_templates(variant_migration.filename) == ["SELECT 5;"]  # pyright: ignore[reportPrivateUsage]  # Why: verifies same-key bypass against a warm bundled entry.
+
+        migration_file.write_text("SELECT 3;", encoding="utf-8")
+        variant_file.write_text("SELECT 4;", encoding="utf-8")
+        same_key_variant_file.write_text("SELECT 6;", encoding="utf-8")
+
+        assert [m.sql_template for m in migrate.discover()] == ["SELECT 3;"]
+        assert migrate._variant_templates(filename) == ["SELECT 4;"]  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+        assert migrate._variant_templates(variant_migration.filename) == ["SELECT 6;"]  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+
+    assert migrate.discover() == real
+    assert migrate._variant_templates(variant_migration.filename) == real_variants  # pyright: ignore[reportPrivateUsage]  # Why: as above.
 
 
 # ── use_transaction / no-transaction directive ─────────────────────────────

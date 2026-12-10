@@ -11,9 +11,12 @@ tests/test_migrate_coverage.py.
 """
 
 import asyncio
+import hashlib
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import FrozenInstanceError
+from importlib import resources
+from pathlib import Path
 from typing import Any
 
 import asyncpg
@@ -3056,3 +3059,221 @@ async def test_schema_status_propagates_database_and_discovery_errors(
     monkeypatch.setattr(migrate_mod, "discover", _boom)
     with pytest.raises(ValueError, match="corrupt migration filename"):
         await migrate_mod.schema_status(healthy_conn, schema="taskq")  # type: ignore[arg-type]
+
+
+async def test_schema_status_matches_pure_evaluation_for_same_ledger() -> None:
+    """Both public surfaces agree on a mixed ledger with drift and forward keys."""
+    migrations = migrate_mod.discover()
+    drifted = next(m for m in migrations if m.phase == "pre")
+    applied = {m.key: m.checksum("tenant") for m in migrations if m.phase == "pre"}
+    applied[drifted.key] = "0" * 64
+    applied["99.00.00_01:pre"] = "a" * 64
+    conn = _ReadOnlyLedgerConn(
+        table_exists=True,
+        rows=[{"version": key, "checksum": checksum} for key, checksum in applied.items()],
+    )
+
+    database_status = await migrate_mod.schema_status(conn, schema="tenant")  # type: ignore[arg-type]
+    pure_status = migrate_mod.evaluate_schema_status(applied, schema="tenant")
+
+    assert database_status == pure_status
+    assert database_status.drifts
+    assert database_status.pending_post
+    assert database_status.unknown == frozenset({"99.00.00_01:pre"})
+
+
+# ── evaluate_schema_status: pure contract ────────────────────────────────
+
+
+def _applied_checksums(migrations: list[Migration], *, schema: str = "taskq") -> dict[str, str]:
+    """The ledger mapping a database holding *migrations* would record."""
+    return {m.key: m.checksum(schema) for m in migrations}
+
+
+def test_evaluate_schema_status_rejects_invalid_schema_before_discovery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A bad schema identifier fails closed before any discovery work."""
+    discover_calls = 0
+
+    def _counting_discover() -> list[Migration]:
+        nonlocal discover_calls
+        discover_calls += 1
+        return []
+
+    monkeypatch.setattr(migrate_mod, "discover", _counting_discover)
+
+    with pytest.raises(ValueError, match="invalid schema name"):
+        migrate_mod.evaluate_schema_status({}, schema="bad; drop table")
+
+    assert discover_calls == 0
+
+
+def test_evaluate_schema_status_empty_discovery_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Discovering no migrations is neither ready nor current."""
+    _patch_discover(monkeypatch, [])
+
+    status = migrate_mod.evaluate_schema_status({})
+
+    assert status.schema == "taskq"
+    assert status.discovered == ()
+    assert status.applied == frozenset()
+    assert status.pending == ()
+    assert status.is_ready is False
+    assert status.is_current is False
+
+
+def test_evaluate_schema_status_fully_applied_is_ready_and_current(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ledger holding every bundled migration's current checksum is current."""
+    migrations = _two_pair_migrations()
+    _patch_discover(monkeypatch, migrations)
+
+    status = migrate_mod.evaluate_schema_status(_applied_checksums(migrations))
+
+    assert status.discovered == tuple(m.key for m in migrations)
+    assert status.applied == frozenset(m.key for m in migrations)
+    assert status.pending == ()
+    assert status.drifts == ()
+    assert status.is_ready is True
+    assert status.is_current is True
+
+
+def test_evaluate_schema_status_uses_the_requested_schema_for_checksums(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-default ledger is checked against SQL rendered for that schema."""
+    migration = Migration(
+        version="01.00.00_01",
+        phase="pre",
+        description="schema-qualified ledger",
+        filename="01.00.00_01_pre_schema_qualified_ledger.sql",
+        sql_template='SELECT * FROM "{schema}".jobs;',
+    )
+    _patch_discover(monkeypatch, [migration])
+    applied = {migration.key: migration.checksum("tenant")}
+
+    status = migrate_mod.evaluate_schema_status(applied, schema="tenant")
+
+    assert status.drifts == ()
+    assert status.is_ready is True
+    assert status.is_current is True
+
+
+def test_evaluate_schema_status_pending_pre_blocks_readiness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pending pre-phase migrations keep a pod out of service."""
+    migrations = _two_pair_migrations()
+    _patch_discover(monkeypatch, migrations)
+
+    status = migrate_mod.evaluate_schema_status({})
+
+    assert status.pending == status.discovered
+    assert status.pending_pre == tuple(m.key for m in migrations if m.phase == "pre")
+    assert status.pending_post == tuple(m.key for m in migrations if m.phase == "post")
+    assert status.is_ready is False
+    assert status.is_current is False
+
+
+def test_evaluate_schema_status_pending_post_only_is_ready_not_current(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The rolling-deploy window: pre-phase applied, post-phase still pending."""
+    migrations = _two_pair_migrations()
+    _patch_discover(monkeypatch, migrations)
+    applied = _applied_checksums([m for m in migrations if m.phase == "pre"])
+
+    status = migrate_mod.evaluate_schema_status(applied)
+
+    assert status.pending_pre == ()
+    assert status.pending_post == tuple(m.key for m in migrations if m.phase == "post")
+    assert status.drifts == ()
+    assert status.is_ready is True
+    assert status.is_current is False
+
+
+def test_evaluate_schema_status_unknown_ledger_keys_do_not_block_readiness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Forward ledger keys from a newer release are tolerated but not current."""
+    migrations = _two_pair_migrations()
+    _patch_discover(monkeypatch, migrations)
+    applied = _applied_checksums(migrations)
+    applied["99.00.00_01:pre"] = "a" * 64
+
+    status = migrate_mod.evaluate_schema_status(applied)
+
+    assert status.unknown == frozenset({"99.00.00_01:pre"})
+    assert status.pending == ()
+    assert status.drifts == ()
+    assert status.is_ready is True
+    assert status.is_current is False
+
+
+def test_evaluate_schema_status_reports_drifts_in_discovery_order(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Drifted applied migrations are reported in discover() order and fail readiness."""
+    migrations = _two_pair_migrations()
+    _patch_discover(monkeypatch, migrations)
+    applied = _applied_checksums(migrations)
+    for key in (migrations[4].key, migrations[0].key):
+        applied[key] = "0" * 64
+
+    status = migrate_mod.evaluate_schema_status(applied)
+
+    assert [d.key for d in status.drifts] == [migrations[0].key, migrations[4].key]
+    assert [d.stored for d in status.drifts] == ["0" * 64, "0" * 64]
+    assert status.pending == ()
+    assert status.is_ready is False
+    assert status.is_current is False
+
+
+def _migration_with_published_history() -> tuple[Migration, set[str]]:
+    """A bundled migration with published variants, plus every ledger checksum
+    its published bytes can produce (bytes → render → hash).
+
+    Derived from the bundle's own data, independent of the drift guard's
+    internals, the way an operator reproduces a ledger checksum by hand.
+    """
+    package = resources.files("taskq.migrations")
+    for migration in migrate_mod.discover():
+        variants = package.joinpath("_variants").joinpath(Path(migration.filename).stem)
+        if not variants.is_dir():
+            continue
+        templates = [
+            migration.sql_template,
+            *(
+                entry.read_text(encoding="utf-8-sig")
+                for entry in sorted(variants.iterdir())
+                if entry.is_file() and entry.name.endswith(".sql")
+            ),
+        ]
+        return migration, {
+            hashlib.sha256(migrate_mod.render(t, "taskq").encode("utf-8")).hexdigest()
+            for t in templates
+        }
+    raise AssertionError("the bundle carries no published migration history")
+
+
+def test_evaluate_schema_status_accepts_a_published_variant_checksum() -> None:
+    """A ledger checksum from a migration's published history is not drift.
+
+    Amended bundled files keep the checksum of the bytes a database actually
+    applied, so the pure evaluator must accept every published vintage.
+    """
+    variant_migration, published = _migration_with_published_history()
+    historical = sorted(published - {variant_migration.checksum("taskq")})
+    assert historical, f"{variant_migration.filename} has no historical variant to accept"
+    applied = _applied_checksums(migrate_mod.discover())
+    applied[variant_migration.key] = historical[0]
+
+    status = migrate_mod.evaluate_schema_status(applied)
+
+    assert status.drifts == ()
+    assert status.is_ready is True
+    assert status.is_current is True
