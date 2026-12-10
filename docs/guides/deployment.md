@@ -469,7 +469,7 @@ Choose the predicate that matches your deployment policy:
 
 An uninitialized schema (or missing `schema_migrations` table) returns an empty `applied` set with all discovered migrations in `pending` and `is_ready=False`, `is_current=False`. Database and discovery errors propagate directly so an unreadable ledger never reports as healthy. Because the ledger `SELECT` can queue behind in-flight migration DDL, wrap standalone `schema_status(...)` calls in `asyncio.timeout(...)` when your endpoint does not already enforce a probe budget (checks registered on the worker via `register_readiness_check` already receive `TASKQ_HEALTH_READINESS_CHECK_TIMEOUT`).
 
-A host that already holds the ledger rows on a connection the runner cannot use (a SQLAlchemy `AsyncConnection` readiness probe, for example) evaluates the same snapshot in memory with `taskq.migrate.evaluate_schema_status(applied, *, schema="taskq")`, where `applied` maps each `schema_migrations.version` to its stored `checksum`. It opens no connection of its own and performs no filesystem I/O once the bundle is cached, and `schema_status` delegates to it, so both surfaces answer identically. Read the rows from the host's own connection — never a second checkout:
+A host that already holds the ledger rows on a connection the runner cannot use (a SQLAlchemy `AsyncConnection` readiness probe, for example) evaluates the same snapshot in memory with `taskq.migrate.evaluate_schema_status(applied, *, schema="taskq")`, where `applied` maps each `schema_migrations.version` to its stored `checksum`. It opens no connection of its own and performs no filesystem I/O once the bundle is cached, and `schema_status` delegates to it, so both surfaces answer identically. Read the rows from the host's own connection — never a second checkout — guarding the not-yet-migrated state with the same `information_schema.tables` existence probe `schema_status` uses, so a database with no ledger table yet yields the empty-`applied` not-ready status instead of an undefined-table error:
 
 ```python no-exec — not executed: the host's own SQLAlchemy engine and session
 from sqlalchemy import text
@@ -479,17 +479,24 @@ from taskq.constants import quote_ident
 from taskq.migrate import SchemaStatus, evaluate_schema_status
 
 
-async def check_schema_readiness(
-    sa_conn: AsyncConnection, *, schema: str = "taskq"
-) -> SchemaStatus:
+async def read_schema_status(sa_conn: AsyncConnection, *, schema: str = "taskq") -> SchemaStatus:
     # Validate before interpolating the identifier; values remain bound parameters.
     ledger = f"{quote_ident(schema)}.schema_migrations"
-    rows = await sa_conn.execute(text(f"SELECT version, checksum FROM {ledger}"))
-    applied = {row.version: row.checksum for row in rows}
+    ledger_exists = await sa_conn.scalar(
+        text(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.tables"
+            " WHERE table_schema = :schema AND table_name = 'schema_migrations')"
+        ),
+        {"schema": schema},
+    )
+    applied: dict[str, str] = {}
+    if ledger_exists:
+        rows = await sa_conn.execute(text(f"SELECT version, checksum FROM {ledger}"))
+        applied = {row.version: row.checksum for row in rows}
     return evaluate_schema_status(applied, schema=schema)
 ```
 
-Pass the schema the checksums were actually read from: ledger checksums are SHA-256 over the *schema-rendered* SQL, so a mismatched `schema` reports every applied migration as drifted. `evaluate_schema_status` rejects a non-identifier `schema` with `ValueError` before doing any work; the query that reads the ledger must be built from that same validated name.
+Choose the readiness predicate for the returned `SchemaStatus` exactly as in the `check_schema_readiness` example above. Pass the schema the checksums were actually read from: ledger checksums are SHA-256 over the *schema-rendered* SQL, so a mismatched `schema` reports every applied migration as drifted. `evaluate_schema_status` rejects a non-identifier `schema` with `ValueError` before doing any work; the query that reads the ledger must be built from that same validated name.
 
 !!! note "Connection type (`asyncpg.Connection`)"
     `schema_status` expects a raw `asyncpg.Connection` (the same contract as `list_applied` and `apply_pending`). Applications backed by SQLAlchemy should read `version`/`checksum` from `{schema}.schema_migrations` on their own `AsyncConnection` and pass those rows to `evaluate_schema_status` — no extra pool checkout and no reimplemented drift logic. Only when no such connection is at hand do you need a direct `asyncpg` connection (or to unwrap the raw asyncpg driver connection, for example via `await sa_conn.get_raw_connection()` and its `.driver_connection` attribute) to call `schema_status`; never pass an `AsyncSession` or `AsyncConnection` to it.

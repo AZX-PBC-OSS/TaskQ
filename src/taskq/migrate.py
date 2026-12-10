@@ -548,9 +548,8 @@ class SchemaStatus:
     """Phase-aware migration status snapshot for one PostgreSQL schema.
 
     Returned by :func:`schema_status` and :func:`evaluate_schema_status`.
-    Captures the discovered bundled migrations, the ledger keys recorded in
-    ``{schema}.schema_migrations``, and any applied checksum drifts from a
-    single read-only pass.
+    Captures the discovered bundled migrations, the supplied ledger keys, and
+    any applied checksum drifts.
     """
 
     schema: str

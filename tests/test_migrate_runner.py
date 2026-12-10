@@ -3061,6 +3061,27 @@ async def test_schema_status_propagates_database_and_discovery_errors(
         await migrate_mod.schema_status(healthy_conn, schema="taskq")  # type: ignore[arg-type]
 
 
+async def test_schema_status_matches_pure_evaluation_for_same_ledger() -> None:
+    """Both public surfaces agree on a mixed ledger with drift and forward keys."""
+    migrations = migrate_mod.discover()
+    drifted = next(m for m in migrations if m.phase == "pre")
+    applied = {m.key: m.checksum("tenant") for m in migrations if m.phase == "pre"}
+    applied[drifted.key] = "0" * 64
+    applied["99.00.00_01:pre"] = "a" * 64
+    conn = _ReadOnlyLedgerConn(
+        table_exists=True,
+        rows=[{"version": key, "checksum": checksum} for key, checksum in applied.items()],
+    )
+
+    database_status = await migrate_mod.schema_status(conn, schema="tenant")  # type: ignore[arg-type]
+    pure_status = migrate_mod.evaluate_schema_status(applied, schema="tenant")
+
+    assert database_status == pure_status
+    assert database_status.drifts
+    assert database_status.pending_post
+    assert database_status.unknown == frozenset({"99.00.00_01:pre"})
+
+
 # ── evaluate_schema_status: pure contract ────────────────────────────────
 
 
