@@ -87,7 +87,7 @@ import hashlib
 import math
 import random
 import re
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from importlib import resources
@@ -153,6 +153,7 @@ __all__ = [
     "checksum_drifts",
     "diagnose_apply_failure",
     "discover",
+    "evaluate_schema_status",
     "list_applied",
     "list_invalid_indexes",
     "migration_advisory_lock",
@@ -546,9 +547,10 @@ def render(template: str, schema: str) -> str:
 class SchemaStatus:
     """Phase-aware migration status snapshot for one PostgreSQL schema.
 
-    Returned by :func:`schema_status`. Captures the discovered bundled
-    migrations, the ledger keys recorded in ``{schema}.schema_migrations``,
-    and any applied checksum drifts from a single read-only pass.
+    Returned by :func:`schema_status` and :func:`evaluate_schema_status`.
+    Captures the discovered bundled migrations, the ledger keys recorded in
+    ``{schema}.schema_migrations``, and any applied checksum drifts from a
+    single read-only pass.
     """
 
     schema: str
@@ -694,8 +696,8 @@ def _accepted_checksums(m: Migration, schema: str) -> set[str]:
 
 
 def _detect_checksum_drifts(
-    all_migrations: list[Migration],
-    applied_checksums: dict[str, str],
+    all_migrations: Sequence[Migration],
+    applied_checksums: Mapping[str, str],
     schema: str,
 ) -> list[ChecksumDrift]:
     """Compare every APPLIED migration's ledger checksum against the file.
@@ -741,6 +743,42 @@ async def checksum_drifts(conn: asyncpg.Connection, *, schema: str) -> dict[str,
     return {d.key: d for d in drift_list}
 
 
+def evaluate_schema_status(
+    applied: Mapping[str, str],
+    *,
+    schema: str = "taskq",
+) -> SchemaStatus:
+    """Evaluate migration readiness against the bundled migrations, with no database.
+
+    ``applied`` maps ledger keys (``{version}:{phase}``, the ``version`` column
+    of ``{schema}.schema_migrations``) to the checksums recorded when they ran.
+    Hosts that already hold those rows on a connection the runner cannot use —
+    a SQLAlchemy ``AsyncConnection`` readiness probe, for example — evaluate
+    phase-aware readiness and historical checksum drift in memory instead of
+    opening a second ``asyncpg`` connection or reimplementing the comparison.
+
+    ``schema`` must be the schema the checksums came from: the ledger records
+    SHA-256 over the *schema-rendered* SQL, so a mismatched schema reports every
+    applied migration as drifted. It is validated before discovery, so a bad
+    identifier fails closed without filesystem work.
+
+    :func:`schema_status` reads the same rows over ``asyncpg`` and delegates
+    here, so both surfaces answer identically; prefer it when you hold a raw
+    ``asyncpg.Connection``. Drift and readiness rules are documented on
+    :class:`SchemaStatus`.
+    """
+    if not _IDENT_RE.match(schema):
+        raise ValueError(f"invalid schema name {schema!r}")
+    all_migrations = discover()
+    drifts = tuple(_detect_checksum_drifts(all_migrations, applied, schema))
+    return SchemaStatus(
+        schema=schema,
+        discovered=tuple(m.key for m in all_migrations),
+        applied=frozenset(applied),
+        drifts=drifts,
+    )
+
+
 async def schema_status(
     conn: asyncpg.Connection,
     *,
@@ -748,10 +786,12 @@ async def schema_status(
 ) -> SchemaStatus:
     """Inspect migration readiness and currency for *schema*.
 
-    Read-only: performs one :func:`discover` pass and at most two lightweight
-    ``SELECT`` queries against ``information_schema.tables`` and
-    ``{schema}.schema_migrations`` with zero writes, zero transactions, and
-    zero advisory locks.
+    Read-only: performs at most two lightweight ``SELECT`` queries against
+    ``information_schema.tables`` and ``{schema}.schema_migrations`` with zero
+    writes, zero transactions, and zero advisory locks, then delegates to
+    :func:`evaluate_schema_status` (one cached :func:`discover` pass). Hosts
+    that already hold the ledger rows on another driver's connection should
+    call :func:`evaluate_schema_status` directly instead.
 
     An uninitialized schema (or missing ``schema_migrations`` table) returns an
     empty ``applied`` set with all discovered migrations in ``pending``,
@@ -759,14 +799,7 @@ async def schema_status(
     propagate directly so an unreadable ledger never reports as healthy.
     """
     _, applied_checksums = await _read_ledger_checksums(conn, schema)
-    all_migrations = discover()
-    drifts = tuple(_detect_checksum_drifts(all_migrations, applied_checksums, schema))
-    return SchemaStatus(
-        schema=schema,
-        discovered=tuple(m.key for m in all_migrations),
-        applied=frozenset(applied_checksums),
-        drifts=drifts,
-    )
+    return evaluate_schema_status(applied_checksums, schema=schema)
 
 
 _LIST_INVALID_INDEXES_SQL: Final[str] = (

@@ -7,6 +7,7 @@ that don't need a live database connection.
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -348,6 +349,33 @@ def test_warm_drift_checks_perform_no_filesystem_io(
     counts = _count_path_io(monkeypatch)
 
     assert migrate._detect_checksum_drifts(migrations, applied, "taskq") == []  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+    assert counts == {"iterdir": 0, "is_file": 0, "is_dir": 0, "read_text": 0}
+
+
+def test_warm_evaluate_schema_status_performs_no_filesystem_io() -> None:
+    """The pure readiness entry point rides the warm bundled caches.
+
+    Hosts without an asyncpg connection evaluate readiness on every probe,
+    including against a ledger holding a migration's published historical
+    checksum, so neither the bundle nor the variant history may be re-walked.
+    """
+    migrations = migrate.discover()
+    variant_migration = _migration_with_bundled_variants()
+    historical_template = migrate._variant_templates(  # pyright: ignore[reportPrivateUsage]  # Why: warms the variant cache with a published historical template for the counted window below.
+        variant_migration.filename
+    )[0]
+    applied = {m.key: m.checksum("taskq") for m in migrations}
+    applied[variant_migration.key] = hashlib.sha256(
+        migrate.render(historical_template, "taskq").encode("utf-8")
+    ).hexdigest()
+    assert migrate.evaluate_schema_status(applied).is_current is True  # warm
+
+    with pytest.MonkeyPatch.context() as path_patch:
+        counts = _count_path_io(path_patch)
+        status = migrate.evaluate_schema_status(applied)
+
+    assert status.drifts == ()
+    assert status.is_current is True
     assert counts == {"iterdir": 0, "is_file": 0, "is_dir": 0, "read_text": 0}
 
 

@@ -794,18 +794,21 @@ def test_all_is_sorted() -> None:
     )
 
 
-def test_migrate_exports_schema_status_without_top_level_reexport() -> None:
-    """``SchemaStatus`` and ``schema_status`` are public on ``taskq.migrate`` only."""
+def test_migrate_readiness_surface_is_public_on_migrate_only() -> None:
+    """``SchemaStatus`` and both readiness evaluators are public on
+    ``taskq.migrate`` only — never re-exported from ``taskq``."""
     import taskq.migrate as migrate_mod
 
-    assert "SchemaStatus" in migrate_mod.__all__
-    assert "schema_status" in migrate_mod.__all__
+    readiness_names = ("SchemaStatus", "schema_status", "evaluate_schema_status")
+    assert [name for name in readiness_names if name in migrate_mod.__all__] == list(
+        readiness_names
+    )
     assert dataclasses.is_dataclass(migrate_mod.SchemaStatus)
     assert callable(migrate_mod.schema_status)
-    assert not hasattr(taskq, "SchemaStatus")
-    assert not hasattr(taskq, "schema_status")
-    assert "SchemaStatus" not in taskq.__all__
-    assert "schema_status" not in taskq.__all__
+    assert callable(migrate_mod.evaluate_schema_status)
+    for name in readiness_names:
+        assert not hasattr(taskq, name), f"taskq.{name} must stay module-scoped"
+        assert name not in taskq.__all__
 
 
 def test_actor_exports_keep_option_sentinel_distinct_from_unset_and_none() -> None:
