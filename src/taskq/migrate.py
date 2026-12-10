@@ -757,14 +757,15 @@ def evaluate_schema_status(
     opening a second ``asyncpg`` connection or reimplementing the comparison.
 
     ``schema`` must be the schema the checksums came from: the ledger records
-    SHA-256 over the *schema-rendered* SQL, so a mismatched schema reports every
-    applied migration as drifted. It is validated before discovery, so a bad
+    SHA-256 over the *schema-rendered* SQL, so a mismatched schema reports
+    applied schema-qualified migrations (those whose rendered SQL depends on
+    the schema) as drifted. It is validated before discovery, so a bad
     identifier fails closed without filesystem work.
 
     :func:`schema_status` reads the same rows over ``asyncpg`` and delegates
     here, so both surfaces answer identically; prefer it when you hold a raw
     ``asyncpg.Connection``. Drift and readiness rules are documented on
-    :class:`SchemaStatus`.
+    :class:`SchemaStatus` and :class:`ChecksumDrift`.
     """
     if not _IDENT_RE.match(schema):
         raise ValueError(f"invalid schema name {schema!r}")
