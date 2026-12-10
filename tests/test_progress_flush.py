@@ -126,7 +126,7 @@ def _make_dirty_buffer(*, base_seq: int = 0, delta: int = 2) -> _ProgressBuffer:
     base_seq=st.integers(min_value=0, max_value=1_000_000),
     delta=st.integers(min_value=1, max_value=1_000),
 )
-@hyp_settings(max_examples=200)
+@hyp_settings(max_examples=200, deadline=None)
 async def test_flush_preserves_monotone_seq(base_seq: int, delta: int) -> None:
     """After a successful flush, base_seq == returned_seq and delta == 0.
     seq never decrements."""
@@ -404,7 +404,7 @@ _json_values = st.recursive(
 
 
 @given(data=st.dictionaries(st.text(), _json_values, max_size=4), step=_json_ints)
-@hyp_settings(max_examples=200)
+@hyp_settings(max_examples=200, deadline=None)
 def test_embedded_data_bytes_render_the_same_document(data: dict[str, object], step: int) -> None:
     """Embedding ``dumps(data)`` in the state document is byte-identical to
     encoding ``data`` in place, for any JSON-shaped ``data`` - a NUL

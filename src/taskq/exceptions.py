@@ -752,7 +752,7 @@ class CorruptJobDataError(TaskQError):
       shape, so they decode through :func:`jsonb_to_value` with only the
       malformed-text guard: a valid list or scalar round-trips.
 
-    The raw driver/JSON errors (``orjson.JSONDecodeError``, a
+    The raw driver/JSON errors (``meteorjson.JSONDecodeError``, a
     ``ValueError``) are re-raised as this class so every consumer sees
     one named ``error_class`` instead of a driver vocabulary word.
 
@@ -789,7 +789,7 @@ class UnencodableValue(TypeError):
 
     The canonical case is a lone surrogate (``"\\udcff"``, exactly what
     ``os.fsdecode`` of a non-UTF-8 filename byte yields): a legal Python
-    ``str`` that orjson refuses to encode. Non-``str`` dict keys and
+    ``str`` that meteorjson refuses to encode. Non-``str`` dict keys and
     objects the fallback cannot convert raise the same class. Raised by
     :func:`taskq._json.dumps`, the single serialization boundary, so
     every producer sees one class; subclassing :class:`TypeError` keeps

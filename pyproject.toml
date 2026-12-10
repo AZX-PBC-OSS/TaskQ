@@ -21,8 +21,9 @@ dependencies = [
     "asyncpg>=0.32.0",
     "croniter>=6.2.4",
     "dotenvmodel>=1.5.0",
-    # Patched drop-in replacement for orjson addressing PYSEC-2026-4403 through
-    # PYSEC-2026-4406 (planned long-term migration prior to May 31, 2027 EOL).
+    # Trail of Bits drop-in fork of orjson carrying fixes for PYSEC-2026-4403
+    # through PYSEC-2026-4406 (no upstream orjson fixed release exists; Alpha
+    # classifier, maintenance committed through 2027-05-31 — migrate before EOL).
     "meteorjson>=3.13.0",
     # 1.30.0 is the real floor for TaskQ's import surface, not a
     # latest-at-the-time-of-writing pin. Most of what src/taskq uses is
@@ -203,6 +204,9 @@ exclude-newer = "24 hours"
 # the probe gate's reds are asserted against that release, so the quarantine
 # cutoff is waived for it the same way: the pin IS the review.
 exclude-newer-package = { dotenvmodel = "0d", tors = "0d", containerspec = "0d", markupsafe = false, ty = "0d" }
+# Prevent accidental transitive re-introduction of unpatched orjson
+# (PYSEC-2026-4403..4406) via any future dependency or compatibility extra.
+exclude-dependencies = ["orjson"]
 # Security floors for packages TaskQ does not depend on directly. A bare
 # `uv lock --upgrade-package` fixes the resolution once; a constraint keeps it
 # fixed, and fails the lock loudly if a parent ever pins back below the floor
