@@ -10,12 +10,13 @@ pinning the seams its matrix left thin:
    EXACT transport, forced through the real seam
    (``_factory.get_realtime_mode``, the function ``get_realtime_ctx``
    looks up at call time);
-2. inline JavaScript: no served page ships ``on*=`` handlers, and the
-   destructive-action confirms ride escaped data attributes plus the
-   external chrome script's delegated submit listener;
+2. inline JavaScript: no served page ships ``on*=`` handlers or an inline
+   executable ``<script>``, and the destructive-action confirms ride
+   escaped data attributes plus the external chrome script's delegated
+   submit listener;
 3. the tojson edges: the ``</script>`` break-out and the entity
-   round-trip, evaluated under Node - and the job detail page's inert
-   config island, which carries the mounted prefix unescaped;
+   round-trip on the jobs page's inert config island, and the job detail
+   page's island, which carries the mounted prefix unescaped;
 4. the cap's uniformity: one LIMIT value across every capped surface, and
    a truncation notice on every capped render that says so;
 5. the offline pin: every page's script graph must be LOCAL (lucide was
@@ -30,8 +31,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import shutil
-import subprocess
 from datetime import UTC, datetime
 from html.parser import HTMLParser
 from pathlib import Path
@@ -373,13 +372,14 @@ def _inline_scripts(html: str) -> list[str]:
     return parser.scripts
 
 
-def test_pages_with_destructive_confirms_ship_no_inline_scripts(
+def test_pages_owning_javascript_ship_no_inline_scripts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The actors and rate-limits confirm listeners and the job detail one
-    live in the external chrome script: a strict host script-src 'self'
-    blocks every inline script, so a page that still carries one silently
-    loses its confirmation prompt."""
+    """The actors and rate-limits confirm listeners, the job detail one and
+    the jobs page's Alpine configuration all live in an external script or
+    an inert JSON island: a strict host script-src 'self' blocks every
+    inline script, so a page that still carries one silently loses its
+    confirmation prompt or its whole component configuration."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     monkeypatch.setenv("TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET", "true")
 
@@ -397,9 +397,10 @@ def test_pages_with_destructive_confirms_ship_no_inline_scripts(
             return []
 
     client = _make_client(_ClockPool(_BucketConn(fetchrow=_job_row(_JOB_ID))))
-    for page in ("/actors", "/rate-limits"):
+    for page in ("/actors", "/rate-limits", "/jobs"):
         assert _inline_scripts(client.get(page).text) == [], (
-            f"{page} ships an inline executable script; its confirm must ride the external chrome script"
+            f"{page} ships an inline executable script; its behaviour must ride "
+            "an external script or an inert JSON island"
         )
     # The job detail page's confirm and both config values ride the chrome
     # script and the inert config island, so it ships no inline code at all.
@@ -408,16 +409,20 @@ def test_pages_with_destructive_confirms_ship_no_inline_scripts(
     )
 
 
-def _job_config(client: TestClient, **params: str) -> str:
-    html = client.get("/jobs", params=params).text
-    match = re.search(r"window\.__taskqJobConfig = (\{.*?\});", html, re.S)
-    assert match is not None, "the jobs page must embed its JS config"
-    return match.group(1)
-
+_JOB_CONFIG_RE = re.compile(
+    r'<script id="taskq-job-config" type="application/json">(.*?)</script>', re.S
+)
 
 _JOB_DETAIL_CONFIG_RE = re.compile(
     r'<script id="taskq-job-detail-config" type="application/json">(.*?)</script>', re.S
 )
+
+
+def _job_config(client: TestClient, **params: str) -> str:
+    html = client.get("/jobs", params=params).text
+    match = _JOB_CONFIG_RE.search(html)
+    assert match is not None, "the jobs page must embed its config island"
+    return match.group(1)
 
 
 def _job_detail_config_island(html: str) -> str:
@@ -428,42 +433,57 @@ def _job_detail_config_island(html: str) -> str:
     return match.group(1)
 
 
-def _node_eval(src: str) -> Any:
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("the config's runtime value is evaluated under Node")
-    result = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell; the script is this test's own constant and the config arrives on stdin.
-        [
-            node,
-            "-e",
-            'const src = require("fs").readFileSync(0, "utf8");'
-            " const window = {};"
-            ' const cfg = eval("(" + src + ")");'
-            " console.log(JSON.stringify(cfg));",
-        ],
-        input=src,
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
-    return json.loads(result.stdout)
+def test_jobs_config_island_carries_the_component_contract(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``admin.js`` reads this island as its only configuration, so a field
+    that silently disappears from it degrades the page instead of failing:
+    a lost ``sort``/``cursorAt`` snaps every deep link back to page one, a
+    lost ``pollIntervalMs`` polls at the wrong cadence. The census pins the
+    whole contract in one place so a rename is a red test, not a discovery."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    client = _make_client(_ClockPool(_ClockConn()))
+    assert set(json.loads(_job_config(client))) == {
+        "tab",
+        "basePath",
+        "realtimeMode",
+        "pollIntervalMs",
+        "actor",
+        "queue",
+        "timeRange",
+        "timeFrom",
+        "timeTo",
+        "identityKey",
+        "fairnessKey",
+        "search",
+        "sort",
+        "order",
+        "cursorAt",
+        "cursorId",
+        "cursorDir",
+        "liveOn",
+        "selectedStatuses",
+        "allStatuses",
+        "totalRows",
+        "totalCount",
+    }
 
 
 def test_config_survives_a_script_breakout_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A search carrying ``</script>`` must neither break out of the
-    script block (tojson escapes it) nor lose a byte on the way to the
-    machinery (evaluated under Node)."""
+    config island (tojson escapes it) nor lose a byte on the way to the
+    machinery (parsed exactly as the browser parses the island)."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     client = _make_client(_ClockPool(_ClockConn()))
     payload = "</script><script>alert(1)</script>"
     config = _job_config(client, search=payload)
     assert "</script>" not in config, (
-        "a raw </script> inside the config block ends the script element: "
+        "a raw </script> inside the config island ends the script element: "
         "the rest of the payload renders as markup"
     )
-    assert _node_eval(config)["search"] == payload
+    assert json.loads(config)["search"] == payload
 
 
 def test_config_round_trips_entity_shaped_values(
@@ -479,7 +499,7 @@ def test_config_round_trips_entity_shaped_values(
         assert "&#39;" not in config.replace("\\u0026#39;", ""), (
             f"the entity-shaped value {raw!r} was re-encoded"
         )
-        assert _node_eval(config)["search"] == raw, raw
+        assert json.loads(config)["search"] == raw, raw
 
 
 def test_job_detail_config_round_trips_an_ampersand_base_path(
@@ -768,6 +788,19 @@ _LUCIDE_UNPKG_SHA256 = (
     "72646e574ecc776f056949d914e5f461881e639b236910680e38b097d3561634"
 )
 
+_ALPINE_CSP_UNPKG_SHA256 = (
+    # The hash of https://unpkg.com/@alpinejs/csp@3.14.9/dist/cdn.min.js,
+    # verified by fetch + compare when vendored. The pin holds the CSP
+    # variant specifically: the standard 3.14.9 build is within a kilobyte of
+    # the same size and carries the same version string, but compiles its
+    # expressions with `new AsyncFunction`, which a strict host script-src
+    # 'self' (no 'unsafe-eval') makes throw on every directive - the combobox
+    # and the live jobs machinery simply stop, and nothing else in the page
+    # reports why.
+    "820bc9503874024057da244dc30c21301548329eb9a00e7937e91c4d3908b273"
+)
+_ALPINE_CSP_UNPKG_BYTES = 45328
+
 
 def test_job_detail_config_survives_a_script_breakout_base_path(
     monkeypatch: pytest.MonkeyPatch,
@@ -837,4 +870,37 @@ def test_vendored_lucide_is_the_pinned_unpkg_build() -> None:
     assert "lucide v0.544.0" in chrome, (
         "_base.html's vendoring comment must name the version the hash pin "
         "holds - a comment that drifted from the asset lies to the next reviewer"
+    )
+
+
+def test_vendored_alpine_is_the_pinned_csp_build() -> None:
+    """The vendored alpine.min.js must be byte-identical to
+    ``@alpinejs/csp@3.14.9``'s CDN build - the variant whose evaluator
+    resolves dot paths instead of compiling strings. A drifted file here is
+    silently the standard build again, and under a strict host script-src
+    'self' every Alpine directive on the jobs page throws: the whole live
+    machinery and the status combobox go inert with no visible cause."""
+    vendored = (
+        Path(__file__).resolve().parents[2] / "src" / "taskq" / "web" / "static" / "alpine.min.js"
+    )
+    assert vendored.exists(), "the vendored Alpine asset must ship in the static dir"
+    body = vendored.read_bytes()
+    assert len(body) == _ALPINE_CSP_UNPKG_BYTES, (
+        f"alpine.min.js is {len(body)} bytes, not the pinned "
+        f"{_ALPINE_CSP_UNPKG_BYTES} of @alpinejs/csp@3.14.9"
+    )
+    assert hashlib.sha256(body).hexdigest() == _ALPINE_CSP_UNPKG_SHA256, (
+        "alpine.min.js's bytes drifted from the pinned @alpinejs/csp 3.14.9 "
+        "build - re-vendor consciously and update the pin, or restore the "
+        "exact file (the standard build needs 'unsafe-eval' and breaks under "
+        "a strict host policy)"
+    )
+    assert b'version:"3.14.9"' in body, "the vendored Alpine must carry the version the pin holds"
+    # The chrome's comment names the variant and version: a comment that
+    # drifted from the asset lies to the next reviewer.
+    chrome = (
+        Path(__file__).resolve().parents[2] / "src" / "taskq" / "web" / "templates" / "_base.html"
+    ).read_text()
+    assert "@alpinejs/csp 3.14.9" in chrome, (
+        "_base.html's vendoring comment must name the CSP build and version the hash pin holds"
     )

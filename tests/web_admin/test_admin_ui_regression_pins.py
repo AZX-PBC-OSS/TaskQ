@@ -426,13 +426,15 @@ const form = {
     },
 };
 
-global.window = { __taskqJobConfig: { tab: "live", liveOn: true, pollIntervalMs: 1000, basePath: "/admin" }, htmx: {} };
+global.window = { htmx: {} };
 const statusIsland = { textContent: JSON.stringify({ chip: {}, text: {}, badgeBase: "" }) };
+const jobConfigIsland = { textContent: JSON.stringify({ tab: "live", liveOn: true, pollIntervalMs: 1000, basePath: "/admin" }) };
 global.document = {
     addEventListener(name, fn) { if (name === "alpine:init") fn(); },
     body: { addEventListener() {}, removeEventListener() {} },
     getElementById(id) {
         if (id === "taskq-status-classes") return statusIsland;
+        if (id === "taskq-job-config") return jobConfigIsland;
         return id === "job-filters" ? form : null;
     },
     querySelector() { return null; },
@@ -448,19 +450,21 @@ global.fetch = () => ({ then() { return { then() { return { catch() {} }; } }; }
 new Function(src)();
 const page = components["jobsPage"]();
 page.init();
-// The operator clicks the Archived tab: the SUBMITTED tab parameter must
-// be the tab they clicked, not the one they were on.
-page.switchTab("archived");
+// The operator clicks each tab through the zero-argument handlers the CSP
+// template binds: the SUBMITTED tab parameter must be the tab they clicked,
+// not the one they were on.
+page.switchToArchived();
+page.switchToLive();
 process.stdout.write(JSON.stringify(log));
 """
 
 
 @requires_node
-def test_switch_tab_submits_the_clicked_tab_not_the_previous_one() -> None:
-    """switchTab sets the hidden input's value DIRECTLY before
-    requestSubmit - Alpine's :value binding flushes asynchronously, so the
-    submitted form carried the PREVIOUS tab and the server rendered (and
-    the poll kept re-serving) the tab the operator just left."""
+def test_tab_click_wrappers_submit_the_clicked_tab_not_the_previous_one() -> None:
+    """The CSP click handlers reach switchTab, which sets the hidden input
+    DIRECTLY before requestSubmit - Alpine's :value binding flushes
+    asynchronously, so submitting without that sync would carry the PREVIOUS
+    tab and render (and keep polling) the tab the operator just left."""
     node = shutil.which("node")
     assert node is not None
     result = subprocess.run(  # noqa: S603
@@ -470,7 +474,10 @@ def test_switch_tab_submits_the_clicked_tab_not_the_previous_one() -> None:
         check=True,
     )
     log = json.loads(result.stdout)
-    assert log == ["submit:tab=archived:live=on"], log
+    assert log == [
+        "submit:tab=archived:live=on",
+        "submit:tab=live:live=on",
+    ], log
 
 
 # ── one source for the status colors ──────────────────────────────────────
@@ -522,12 +529,14 @@ if (mode === "with-map") {
     // "failed" here would be a hand-maintained copy, not the server's map.
     island.textContent = JSON.stringify({ chip: {}, text: {}, badgeBase: "" });
 }
-global.window = { __taskqJobConfig: { tab: "live", liveOn: true, pollIntervalMs: 1000, basePath: "/admin" }, htmx: {} };
+global.window = { htmx: {} };
+const jobConfigIsland = { textContent: JSON.stringify({ tab: "live", liveOn: true, pollIntervalMs: 1000, basePath: "/admin" }) };
 global.document = {
     addEventListener(name, fn) { if (name === "alpine:init") fn(); },
     body: { addEventListener() {}, removeEventListener() {} },
     getElementById(id) {
         if (id === "taskq-status-classes") return island;
+        if (id === "taskq-job-config") return jobConfigIsland;
         return { requestSubmit() {}, querySelector() { return null; } };
     },
     querySelector() { return null; },
@@ -596,6 +605,228 @@ def test_admin_js_has_no_hand_maintained_status_map_fallback() -> None:
     assert out["chip"] == "", out
     assert out["text"] == "", out
     assert out["badge"] == "", out
+
+
+# ── the combobox's CSP-safe option views ───────────────────────────────────
+
+_COMBOBOX_HARNESS = r"""
+const fs = require("fs");
+const src = fs.readFileSync(process.argv[process.argv.length - 1], "utf8");
+
+const components = {};
+const islands = {
+    "taskq-status-classes": { textContent: JSON.stringify({
+        chip: { failed: "bg-red-100", running: "bg-blue-100" },
+        text: { failed: "text-red-600", running: "text-blue-600" },
+        badgeBase: "badge-base ",
+    }) },
+    // Two statuses already selected, as a filtered deep link renders them.
+    "taskq-job-config": { textContent: JSON.stringify({ tab: "live", liveOn: true, selectedStatuses: ["failed", "running"] }) },
+};
+global.window = { htmx: {} };
+global.document = {
+    addEventListener(name, fn) { if (name === "alpine:init") fn(); },
+    body: { addEventListener() {}, removeEventListener() {} },
+    getElementById(id) { return islands[id] || null; },
+    querySelector() { return null; },
+    createElement() { return { querySelector() { return null; } }; },
+};
+global.Alpine = { data(name, factory) { components[name] = factory; } };
+global.FormData = class { *[Symbol.iterator]() {} };
+global.EventSource = class { addEventListener() {} close() {} };
+global.setInterval = () => 1;
+global.clearInterval = () => {};
+global.fetch = () => ({ then() { return { then() { return { catch() {} }; } }; } });
+
+new Function(src)();
+const combo = components["statusCombobox"]();
+const page = components["jobsPage"]();
+const state = () => ({
+    selected: combo.selected.slice(),
+    displayText: combo.displayText,
+    showSelectedChips: combo.showSelectedChips,
+    showOverflowBadge: combo.showOverflowBadge,
+    overflowBadgeText: combo.overflowBadgeText,
+});
+const out = { initial: state() };
+
+// The option view the x-for renders: one object per status, carrying its
+// own checked state and text class so the template needs a dot path only.
+out.optionForFailed = combo.statusOptions.find((o) => o.name === "failed");
+out.optionNames = combo.statusOptions.map((o) => o.name);
+out.chipForFailed = combo.selectedOptions.find((o) => o.name === "failed");
+
+// Ticking an option's checkbox (the event carries the clicked control).
+combo.toggleFromEvent({ currentTarget: { value: "succeeded" } });
+out.afterCheck = state();
+out.checkedAfterCheck = combo.statusOptions.find((o) => o.name === "succeeded").selected;
+
+// Removing a chip reads the status off the clicked chip button.
+combo.removeFromEvent({ currentTarget: { dataset: { status: "failed" } } });
+out.afterChipRemove = state();
+out.chipNamesAfterRemove = combo.selectedOptions.map((o) => o.name);
+
+combo.selectActive();
+out.active = state();
+combo.selectTerminal();
+out.terminal = state();
+combo.selectNone();
+out.none = state();
+combo.selectAll();
+out.all = state();
+
+// The exact display boundary: three chips fit; the fourth collapses the
+// row into a badge that counts selections beyond the three-chip threshold.
+combo.selected = ["pending", "scheduled", "running"];
+out.atChipLimit = state();
+combo.selected = ["pending", "scheduled", "running", "succeeded"];
+out.firstOverflow = state();
+
+// A larger selection keeps the badge count aligned with the hidden chips.
+combo.selected = ["pending", "scheduled", "running", "succeeded", "failed"];
+out.overflow = state();
+
+combo.toggleOpen();
+out.openAfterToggle = combo.open;
+combo.closeOpen();
+out.openAfterClose = combo.open;
+
+// The jobs page's own live controls, read as the template binds them.
+page.tab = "live"; page.liveOn = true;
+out.live = {
+    liveTabClass: page.liveTabClass,
+    archivedTabClass: page.archivedTabClass,
+    isLiveTab: page.isLiveTab,
+    isPaused: page.isPaused,
+    liveInputValue: page.liveInputValue,
+    liveToggleClass: page.liveToggleClass,
+    liveKnobClass: page.liveKnobClass,
+    liveLabelClass: page.liveLabelClass,
+    liveLabelText: page.liveLabelText,
+};
+page.tab = "archived"; page.liveOn = false;
+out.archivedPaused = {
+    liveTabClass: page.liveTabClass,
+    archivedTabClass: page.archivedTabClass,
+    isLiveTab: page.isLiveTab,
+    isPaused: page.isPaused,
+    liveInputValue: page.liveInputValue,
+    liveToggleClass: page.liveToggleClass,
+    liveKnobClass: page.liveKnobClass,
+    liveLabelClass: page.liveLabelClass,
+    liveLabelText: page.liveLabelText,
+};
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+def _drive_combobox() -> dict[str, Any]:
+    node = shutil.which("node")
+    assert node is not None
+    result = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell; the harness and path are this file's own constants.
+        [node, "-e", _COMBOBOX_HARNESS, "--", str(_ADMIN_JS)],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+@requires_node
+def test_status_combobox_options_carry_their_own_checked_state_and_classes() -> None:
+    """The CSP build cannot evaluate `statusColor(option.name)`: each x-for
+    row renders a per-option object that carries its label, its checked state
+    and its text class, and each chip carries its chip class. Ticking a
+    checkbox and removing a chip both read the clicked control off the event,
+    because a CSP expression passes no arguments."""
+    out = _drive_combobox()
+
+    assert out["initial"]["selected"] == ["failed", "running"]
+    assert out["optionForFailed"] == {
+        "name": "failed",
+        "selected": True,
+        "textClass": "text-red-600",
+    }, out["optionForFailed"]
+    assert "succeeded" in out["optionNames"]
+    assert out["chipForFailed"] == {
+        "name": "failed",
+        "chipClass": "bg-red-100",
+        "removeLabel": "Remove failed",
+    }, out["chipForFailed"]
+
+    # A checkbox tick adds the status and marks that row checked.
+    assert "succeeded" in out["afterCheck"]["selected"], out["afterCheck"]
+    assert out["checkedAfterCheck"] is True
+    # A chip removal drops it.
+    assert out["afterChipRemove"]["selected"] == ["running", "succeeded"], out["afterChipRemove"]
+    assert out["chipNamesAfterRemove"] == ["running", "succeeded"]
+
+
+@requires_node
+def test_status_combobox_presets_and_summary_follow_the_selection() -> None:
+    """The preset buttons replace the selection wholesale (Active, Terminal,
+    Clear, All) and the button's summary follows it: the page has no
+    expression to compute either."""
+    out = _drive_combobox()
+
+    assert out["active"]["selected"] == ["pending", "scheduled", "running"]
+    assert out["terminal"]["selected"] == [
+        "succeeded",
+        "failed",
+        "cancelled",
+        "crashed",
+        "abandoned",
+    ]
+    assert out["none"]["selected"] == []
+    assert out["none"]["displayText"] == "All statuses"
+    assert len(out["all"]["selected"]) == 8
+    assert out["all"]["displayText"] == "All statuses"
+    assert out["initial"]["displayText"] == "failed, running"
+
+
+@requires_node
+def test_status_combobox_swaps_its_chips_row_for_an_overflow_badge() -> None:
+    """Above the chip threshold the row would overflow the filter bar, so it
+    collapses into a "+N more" badge - previously an unreachable branch
+    (the badge sat inside a row hidden at exactly that threshold)."""
+    out = _drive_combobox()
+
+    assert out["initial"]["showSelectedChips"] is True
+    assert out["initial"]["showOverflowBadge"] is False
+    assert out["atChipLimit"]["showSelectedChips"] is True
+    assert out["atChipLimit"]["showOverflowBadge"] is False
+    assert out["firstOverflow"]["showSelectedChips"] is False
+    assert out["firstOverflow"]["showOverflowBadge"] is True
+    assert out["firstOverflow"]["overflowBadgeText"] == "+1 more"
+    assert out["overflow"]["showSelectedChips"] is False
+    assert out["overflow"]["showOverflowBadge"] is True
+    assert out["overflow"]["overflowBadgeText"] == "+2 more"
+    assert out["none"]["showSelectedChips"] is False
+    assert out["none"]["showOverflowBadge"] is False
+
+
+@requires_node
+def test_jobs_page_live_controls_are_bound_to_derived_state() -> None:
+    """Every class and label the live controls render is a component
+    property: the CSP build resolves `liveTabClass` but cannot evaluate the
+    ternary it replaced."""
+    out = _drive_combobox()
+
+    live, paused = out["live"], out["archivedPaused"]
+    assert "border-blue-500" in live["liveTabClass"]
+    assert "border-blue-500" not in live["archivedTabClass"]
+    assert "border-blue-500" in paused["archivedTabClass"]
+    assert "border-blue-500" not in paused["liveTabClass"]
+    assert live["isLiveTab"] is True and paused["isLiveTab"] is False
+    assert live["isPaused"] is False and paused["isPaused"] is True
+    assert live["liveInputValue"] == "on" and paused["liveInputValue"] == "off"
+    assert live["liveToggleClass"] == "bg-blue-600"
+    assert paused["liveToggleClass"] == "bg-slate-300 dark:bg-slate-600"
+    assert live["liveKnobClass"] == "translate-x-4"
+    assert paused["liveKnobClass"] == "translate-x-0"
+    assert "text-green-600" in live["liveLabelClass"]
+    assert live["liveLabelText"].endswith("Live")
+    assert paused["liveLabelText"].endswith("Paused")
 
 
 # ── the a11y attributes ─────────────────────────────────────────────────────
@@ -1001,8 +1232,9 @@ const tableContainer = { outerHTML: "" };
 // total the server computed for those rows.
 const SERVED_FRAGMENT = '<div id="job-table-container" tabindex="-1" data-total="3210"></div>';
 
-global.window = { __taskqJobConfig: { tab: "live", liveOn: true, pollIntervalMs: 1000, basePath: "/admin", totalCount: 0 }, htmx: {} };
+global.window = { htmx: {} };
 const statusIsland = { textContent: JSON.stringify({ chip: {}, text: {}, badgeBase: "" }) };
+const jobConfigIsland = { textContent: JSON.stringify({ tab: "live", liveOn: true, pollIntervalMs: 1000, basePath: "/admin", totalCount: 0 }) };
 global.document = {
     addEventListener(name, fn) { if (name === "alpine:init") fn(); },
     body: { addEventListener() {}, removeEventListener() {} },
@@ -1010,6 +1242,7 @@ global.document = {
         if (id === "job-filters") return form;
         if (id === "job-table-container") return tableContainer;
         if (id === "taskq-status-classes") return statusIsland;
+        if (id === "taskq-job-config") return jobConfigIsland;
         return null;
     },
     querySelector() { return null; },
@@ -1055,7 +1288,7 @@ async function main() {
     page.init();
     page.refreshTable();
     for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
-    process.stdout.write(JSON.stringify({ log, range: page.rangeText(), total: page.totalCount }));
+    process.stdout.write(JSON.stringify({ log, range: page.rangeText, total: page.totalCount }));
 }
 
 main();

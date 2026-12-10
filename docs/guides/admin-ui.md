@@ -225,12 +225,14 @@ set, and one that assigns `Content-Security-Policy` replaces TaskQ's
 `X-Frame-Options` half of the defence. A middleware that owns the header
 must append it (`response.headers.append("Content-Security-Policy", ...)`) to
 keep both — and a global policy of its own then applies to the admin pages
-too, whose templates need the inline scripts and styles described below.
+too, whose templates need the inline styles described below.
 
-TaskQ deliberately emits no `script-src`/`style-src` policy of its own: the
-admin UI's vendored Alpine.js and Mermaid assets require inline scripts and
-styles, so a strict policy would break the pages it protects. Tightening
-that needs a dedicated initiative.
+TaskQ deliberately emits no `script-src`/`style-src` policy of its own. Every
+admin page's executable script loads from the served `/static` directory and the
+vendored Alpine build is the CSP variant, so a host `script-src 'self'` runs the
+pages unchanged; `style-src` still needs `'unsafe-inline'` (progress-bar widths,
+the chrome's inline `<style>` block, HTMX indicators, Mermaid's inline SVG
+styles).
 
 ### Rate-limit reset endpoint
 
@@ -1013,7 +1015,7 @@ not consume another mount's permits.
 | Layer | Technology | Role |
 |---|---|---|
 | Templating | Jinja2 (partials via `{% include %}`) | Server-rendered HTML fragments |
-| Reactivity | Alpine.js 3.x | `jobsPage`, `statusCombobox` |
+| Reactivity | Alpine.js 3.14.9 (CSP build) | `jobsPage`, `statusCombobox` |
 | Partial updates | HTMX 2.x | `hx-get`, `hx-target`, `hx-trigger` for AJAX table refreshes |
 | Real-time push | SSE (`EventSource`) | State-change events pushed from server |
 | Icons | Lucide | Feather-compatible SVG icons |
@@ -1025,8 +1027,21 @@ Tailwind CSS builds with explicit source scoping in `src/taskq/web/static/tailwi
 
 **`jobsPage`** (`admin.js`): the main job listing page component. Registered via
 `Alpine.data("jobsPage", ...)` and wired in `jobs.html` with `x-data="jobsPage"`.
-Configuration is passed from the Jinja2 template via `window.__taskqJobConfig`, set in
-a `<script>` block in the page's `{% block head %}`.
+Configuration is passed from the Jinja2 template through the inert JSON island
+`<script id="taskq-job-config" type="application/json">` in the page's
+`{% block head %}`, which `admin.js` parses (a strict host `script-src 'self'`
+blocks inline scripts, and no HTML entity decodes inside a `<script>` element).
+
+The vendored `alpine.min.js` is the CSP build, whose evaluator resolves dot
+paths only: it compiles no expression strings, so it needs no `'unsafe-eval'`.
+Every expression-bearing directive in `jobs.html` must therefore be a plain
+property path (`x-text="rangeText"`, `:class="liveTabClass"`,
+`@click="switchToLive"`) or an `x-for="item in collection"`, backed by a getter
+or a zero-argument handler on the component; presence-only directives such as
+`x-cloak` need no expression. A handler that needs the clicked control reads it
+off the event (`event.currentTarget`). Operators and function-call syntax
+(with or without arguments) do not evaluate: Alpine logs a CSP interpretation
+error and the binding has no useful value.
 
 Key features:
 - **Tab switching** (`switchTab`): switches between "Live Jobs" and "Archived" views

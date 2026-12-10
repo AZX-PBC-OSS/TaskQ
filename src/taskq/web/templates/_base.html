@@ -43,8 +43,11 @@
     {# Alpine loads from the same local /static dir as htmx: an air-gapped
        ops deployment (the admin UI's natural habitat) must not lose the
        Alpine-driven status combobox and jobs page's live machinery to a
-       CDN it cannot reach. The shipped
-       alpine.min.js is the version the CDN tag pins (3.14.9). #}
+       CDN it cannot reach. The shipped alpine.min.js is the official
+       @alpinejs/csp 3.14.9 build (pinned by SHA-256 in the render
+       hardening suite): its evaluator resolves dot paths only, so under a
+       strict host script-src 'self' it needs neither 'unsafe-eval' nor
+       inline expressions. #}
     <script defer src="{{ base_path }}/static/alpine.min.js"></script>
     {# lucide ships from the same local /static dir as Alpine and htmx:
        the air-gapped ops deployment argument that moved Alpine applies

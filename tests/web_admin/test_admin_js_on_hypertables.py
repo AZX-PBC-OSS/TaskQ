@@ -18,7 +18,7 @@ The operator/user question each test answers:
 
 * served jobs page (1): "does the page I open configure the live table
   identically when the rows come from hypertables?" — the real-time badge,
-  the ``window.__taskqJobConfig`` script and the mode probe, engine-diffed.
+  the ``#taskq-job-config`` island and the mode probe, engine-diffed.
 * stalled broker (2, the #487 contract): "when the events broker stalls, does
   my table keep updating calmly — and identically?" — SSE dies, the poll
   carries the page, the swap payloads do not churn, the EventSource is left
@@ -477,7 +477,9 @@ def _diff(label: str, van: Any, ht: Any) -> None:
 # ── Extraction: the page data the JS consumes, read off the served html ──
 
 _BADGE_RE = re.compile(r'class="taskq-badge[^"]*"\s*data-mode="([^"]*)">([^<]*)<')
-_CONFIG_RE = re.compile(r"(window\.__taskqJobConfig = \{.*?\};)", re.DOTALL)
+_JOB_CONFIG_RE = re.compile(
+    r'<script id="taskq-job-config" type="application/json">(.*?)</script>', re.DOTALL
+)
 _STATUS_CLASSES_RE = re.compile(
     r'<script id="taskq-status-classes" type="application/json">(.*?)</script>', re.DOTALL
 )
@@ -554,16 +556,14 @@ def _badge(html: str) -> tuple[str, str]:
     return (m.group(1), m.group(2))
 
 
-def _config_script(html: str) -> str:
-    m = _CONFIG_RE.search(html)
-    assert m is not None, "the jobs page must carry the component's config script"
+def _job_config_island(html: str) -> str:
+    m = _JOB_CONFIG_RE.search(html)
+    assert m is not None, "the jobs page must carry the component's config island"
     return m.group(1)
 
 
-def _config_poll_ms(config_script: str) -> int:
-    m = re.search(r"pollIntervalMs: (\d+)", config_script)
-    assert m is not None, "the config script must carry the poll cadence"
-    return int(m.group(1))
+def _config_poll_ms(job_config_island: str) -> int:
+    return int(json.loads(job_config_island)["pollIntervalMs"])
 
 
 def _status_classes(html: str) -> str:
@@ -663,9 +663,9 @@ let timers = [];
 let nextTimer = 1;
 let components = {};
 
-// window: the SERVED config script evals onto it (the page's own script tag).
+// window: htmx only - the page's own configuration arrives through the
+// served #taskq-job-config JSON island, exactly as the browser reads it.
 global.window = { htmx: {} };
-new Function("window", page.configScript)(global.window);
 
 // The table container: its outerHTML swap is the poll's whole DOM outcome.
 const container = {
@@ -704,6 +704,7 @@ global.document = {
     getElementById(id) {
         if (id === "job-table-container") return container;
         if (id === "taskq-status-classes") return { textContent: page.statusClasses };
+        if (id === "taskq-job-config") return { textContent: page.jobConfigIsland };
         if (id === "job-filters") return { requestSubmit() { dom.push("submit"); }, querySelector() { return null; } };
         return null;
     },
@@ -988,7 +989,7 @@ async def _served_jobs_page(app: FastAPI) -> dict[str, Any]:
     page_html = await _html(app, "/admin/jobs?tab=live")
     fragment = _stable(await _html(app, "/admin/jobs?tab=live", headers={"HX-Request": "true"}))
     return {
-        "configScript": _config_script(page_html),
+        "jobConfigIsland": _job_config_island(page_html),
         "statusClasses": _status_classes(page_html),
         "badge": _badge(page_html),
         "fragment": fragment,
@@ -1018,13 +1019,13 @@ def _admin_page(
     served: dict[str, Any], *, ticks: int, notify: dict[str, Any] | None = None
 ) -> dict[str, Any]:
     return {
-        "configScript": served["configScript"],
+        "jobConfigIsland": served["jobConfigIsland"],
         "statusClasses": served["statusClasses"],
         "fragment": served["fragment"],
         "rows": served["rows"],
         "ticks": ticks,
         "notify": notify,
-        "pollIntervalMs": _config_poll_ms(served["configScript"]),
+        "pollIntervalMs": _config_poll_ms(served["jobConfigIsland"]),
     }
 
 
@@ -1089,7 +1090,7 @@ def _dom_writes(log: dict[str, list[str]]) -> list[str]:
 async def test_served_jobs_page_configures_the_component_identically(lab: _Lab) -> None:
     """Operator question: does the page I open configure the live table
     identically when the rows come from hypertables? The served badge (mode
-    + label), the served ``__taskqJobConfig`` script, the mode probe and the
+    + label), the served ``#taskq-job-config`` island, the mode probe and the
     initial component state the harness derives from them must all be
     engine-identical — and the concrete values pinned (live tab, live on,
     the real poll cadence)."""
@@ -1100,7 +1101,7 @@ async def test_served_jobs_page_configures_the_component_identically(lab: _Lab) 
         "no Redis configured: the served badge must state polling calmly"
     )
     _diff_served_page("served jobs page", van["pageHtml"], ht["pageHtml"])
-    _diff("served config script", van["configScript"], ht["configScript"])
+    _diff("served config island", van["jobConfigIsland"], ht["jobConfigIsland"])
     _diff("served status classes island", van["statusClasses"], ht["statusClasses"])
     _diff("served table fragment", van["fragment"], ht["fragment"])
     _diff("served rows", van["rows"], ht["rows"])
@@ -2000,7 +2001,7 @@ async def test_the_archived_tab_paginates_across_the_chunk_boundary_identically(
         "drive-refresh",
         _admin_page(
             {
-                "configScript": _config_script(page1_van),
+                "jobConfigIsland": _job_config_island(page1_van),
                 "statusClasses": _status_classes(page1_van),
                 "fragment": page2_van,
                 "rows": _rows(page2_van),
@@ -2014,7 +2015,7 @@ async def test_the_archived_tab_paginates_across_the_chunk_boundary_identically(
         "drive-refresh",
         _admin_page(
             {
-                "configScript": _config_script(page1_ht),
+                "jobConfigIsland": _job_config_island(page1_ht),
                 "statusClasses": _status_classes(page1_ht),
                 "fragment": page2_ht,
                 "rows": _rows(page2_ht),

@@ -2098,6 +2098,42 @@ def test_jobs_page_exposes_polite_status_region_and_focusable_table_container(
     assert showing_regions[0].get("aria-live") == "polite"
 
 
+def test_live_refresh_switch_is_named_by_its_visible_label(
+    make_app: Callable[..., Any],
+) -> None:
+    """The switch contains only its decorative knob, so its accessible name
+    must come from the adjacent visible "Live refresh" label."""
+    switch_attrs: dict[str, str | None] = {}
+    label_parts: list[str] = []
+
+    class _SwitchParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self._in_label = False
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            attr_map = dict(attrs)
+            if attr_map.get("role") == "switch":
+                switch_attrs.update(attr_map)
+            if attr_map.get("id") == "live-refresh-label":
+                self._in_label = True
+
+        def handle_data(self, data: str) -> None:
+            if self._in_label:
+                label_parts.append(data)
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag == "span" and self._in_label:
+                self._in_label = False
+
+    response = make_app().get("/jobs")
+    assert response.status_code == 200
+    _SwitchParser().feed(response.text)
+
+    assert switch_attrs.get("aria-labelledby") == "live-refresh-label", switch_attrs
+    assert _squashed(label_parts) == "Live refresh", label_parts
+
+
 def test_error_class_round_trips_escaped_through_the_filter_form(
     make_app: Callable[..., Any],
 ) -> None:

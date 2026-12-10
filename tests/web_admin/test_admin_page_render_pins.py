@@ -25,9 +25,7 @@ oracle. The pins hold four contracts:
 
 from __future__ import annotations
 
-import asyncio
 import re
-import shutil
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -482,45 +480,27 @@ async def test_jobs_page_js_config_carries_raw_filter_values(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """The jobs page's <script> config interpolated filter values through
-    HTML escaping: inside a <script> block entities are never decoded, so
-    a search for O'Brien reached the JS as O&#39;Brien - the config the
-    live machinery reads carried corrupted data. JS-string-literal
-    encoding (| tojson) is the contract for a script context; the pinned
-    value is what the BROWSER's JS engine sees, evaluated under Node (the
-    repository's only JS runtime, the live-refresh harnesses' idiom)."""
+    """The jobs page's config ride an inert JSON island, never an inline
+    script interpolated through HTML escaping: inside a <script> block
+    entities are never decoded, so a search for O'Brien used to reach the JS
+    as O&#39;Brien - the config the live machinery reads carried corrupted
+    data. | tojson is both the JSON document and the script-safe encoding;
+    the pinned value is what the browser's own JSON.parse sees."""
     import json
-    import subprocess
 
     html = (
         await _get(
             module_pg_pool, module_pg_schema.schema_name, "/jobs", params={"search": "O'Brien"}
         )
     ).text
-    match = re.search(r"window\.__taskqJobConfig = (\{.*?\});", html, re.S)
-    assert match is not None, "the jobs page must embed its JS config"
-    assert "&#39;" not in match.group(1), (
-        "no HTML entity may survive inside the script block: the browser decodes none of them there"
+    match = re.search(
+        r'<script id="taskq-job-config" type="application/json">(.*?)</script>', html, re.S
     )
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("the config's runtime value is evaluated under Node")
-    result = await asyncio.to_thread(
-        subprocess.run,  # Why: fixed argv, no shell; the script is this test's own constant and the config arrives on stdin.
-        [
-            node,
-            "-e",
-            'const src = require("fs").readFileSync(0, "utf8");'
-            " const window = {};"
-            ' const cfg = eval("(" + src + ")");'
-            " console.log(JSON.stringify(cfg));",
-        ],
-        input=match.group(1),
-        capture_output=True,
-        text=True,
+    assert match is not None, "the jobs page must embed its config island"
+    assert "&#39;" not in match.group(1).replace("\\u0026#39;", ""), (
+        "no HTML entity may survive inside the island: the browser decodes none of them there"
     )
-    assert result.returncode == 0, result.stderr
-    config = json.loads(result.stdout)
+    config = json.loads(match.group(1))
     assert config["search"] == "O'Brien", (
         f"the config the live machinery reads must carry the raw submitted "
         f"value: {config['search']!r}"
