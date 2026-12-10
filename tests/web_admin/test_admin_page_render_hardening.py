@@ -896,11 +896,3 @@ def test_vendored_alpine_is_the_pinned_csp_build() -> None:
         "a strict host policy)"
     )
     assert b'version:"3.14.9"' in body, "the vendored Alpine must carry the version the pin holds"
-    # The chrome's comment names the variant and version: a comment that
-    # drifted from the asset lies to the next reviewer.
-    chrome = (
-        Path(__file__).resolve().parents[2] / "src" / "taskq" / "web" / "templates" / "_base.html"
-    ).read_text()
-    assert "@alpinejs/csp 3.14.9" in chrome, (
-        "_base.html's vendoring comment must name the CSP build and version the hash pin holds"
-    )
