@@ -133,6 +133,16 @@ until the pool rebuilds; the issued username always overrides the DSN's
 user.
 `enrich_pg_dsn` handles either case.
 
+Both `PgCredential.password` and `RedisCredential.password` must be a
+**non-empty string**: an empty, `None`, or non-`str` password - typically a
+malformed provider response - raises `ValueError` at construction, and the
+error never echoes the rejected value. Opaque non-empty strings, whitespace
+included, are secrets and are accepted verbatim. On the factory path a
+malformed password therefore fails closed before any driver call: the
+Postgres builders reject it before `asyncpg` is called, and the Redis
+builder validates one credential before it constructs the client, so a
+provider that cannot issue a well-formed one costs no connection attempt.
+
 ### Factory builders
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
@@ -154,6 +164,11 @@ invocation fetches a fresh credential and calls `asyncpg.create_pool` /
 automatically via the redis-py `CredentialProvider` adapter, bounded by
 `acquisition_timeout` (default `DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS`,
 30 s) so a stalled custom provider cannot hang reconnects indefinitely.
+`redis.from_url` is lazy, so `make_redis_client_factory` validates one
+credential of its own before returning the client; a provider that refuses
+to issue a well-formed one fails the build instead of reaching the server.
+The connection still fetches its own credential, so a reconnect always
+authenticates with a fresh lease.
 
 **Preserving session state across pool releases (`init=` + `reset=`)**:
 `make_pg_pool_factory` forwards `reset=` verbatim to `asyncpg.create_pool`
@@ -839,8 +854,10 @@ Set `TASKQ_RELOAD_INTERVAL` to choose the cadence yourself. For Redis,
 `VaultDynamicRedisProvider` (and `VaultDynamicProvider`) returns
 `RedisCredential(username=..., password=..., lease_duration=...)` and plugs
 into `make_redis_client_factory`, where redis-py re-fetches credentials on
-reconnect. `VaultDynamicProvider` tracks `last_pg_lease_duration` and
-`last_redis_lease_duration` independently.
+reconnect - and each client build issues one further lease to validate the
+provider's response before a connection is attempted (see
+[Factory builders](#factory-builders)). `VaultDynamicProvider` tracks
+`last_pg_lease_duration` and `last_redis_lease_duration` independently.
 
 Each issued lease is logged as `vault-lease-issued` with `service`, `role`,
 `mount_point`, `username`, `lease_id`, `lease_duration`, and `renewable`

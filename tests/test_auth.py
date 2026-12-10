@@ -146,6 +146,10 @@ class _FakeRedisProvider:
         self._password = password
         self.calls = 0
 
+    def issue(self, password: str) -> None:
+        """Change the password the next credential is issued with."""
+        self._password = password
+
     async def get_redis_credential(self) -> RedisCredential:
         self.calls += 1
         return RedisCredential(username=self._username, password=self._password)
@@ -203,6 +207,187 @@ def test_redis_credential_repr_masks_password() -> None:
     assert "redis-token-DO-NOT-PRINT" not in r
     assert "redis-principal" in r
     assert "RedisCredential" in r
+
+
+# ---- Fail-closed non-empty password validation --------------------------------------------------------------------
+
+
+class _SecretBearingPassword:
+    """A non-str password whose repr/str carries a secret sentinel.
+
+    Stands in for a malformed provider response whose only representation
+    leaks secret material; the rejection path must never render it.
+    """
+
+    def __repr__(self) -> str:
+        return "<client-secret-DO-NOT-PRINT>"
+
+    def __str__(self) -> str:
+        return "<client-secret-DO-NOT-PRINT>"
+
+
+_CREDENTIAL_CARRIERS = (PgCredential, RedisCredential)
+
+
+def _make_carrier(
+    carrier_type: type[PgCredential | RedisCredential], password: Any
+) -> PgCredential | RedisCredential:
+    """Construct *carrier_type* with *password* (RedisCredential requires a username)."""
+    username = "test-principal" if carrier_type is RedisCredential else None
+    return carrier_type(username=username, password=password)  # type: ignore[arg-type]  # Why: deliberately constructing carriers with a malformed password is the behaviour under test.
+
+
+@pytest.mark.parametrize("carrier_type", _CREDENTIAL_CARRIERS)
+@pytest.mark.parametrize(
+    "bad_password", ["", None, b"token-bytes", 42, True, _SecretBearingPassword()]
+)
+def test_credential_carriers_reject_empty_or_non_string_passwords(
+    carrier_type: type[PgCredential | RedisCredential], bad_password: Any
+) -> None:
+    """A malformed provider password fails closed at construction, before any driver call.
+
+    The message is a fixed constant, so it can never echo the rejected
+    value - not even for an object whose repr carries secret material.
+    """
+    with pytest.raises(ValueError) as excinfo:
+        _make_carrier(carrier_type, bad_password)
+    assert str(excinfo.value) == f"{carrier_type.__name__}.password must be a non-empty string"
+
+
+@pytest.mark.parametrize("carrier_type", _CREDENTIAL_CARRIERS)
+def test_credential_carriers_never_echo_a_secret_bearing_rejected_password(
+    carrier_type: type[PgCredential | RedisCredential],
+) -> None:
+    """The rejection of a repr-bearing secret object leaves no trace of it in the error."""
+    with pytest.raises(ValueError) as excinfo:
+        _make_carrier(carrier_type, _SecretBearingPassword())
+    assert "client-secret-DO-NOT-PRINT" not in str(excinfo.value)
+    assert "client-secret-DO-NOT-PRINT" not in repr(excinfo.value)
+
+
+def test_password_validation_precedes_other_credential_validation() -> None:
+    """A malformed password cannot be masked by another invalid carrier field."""
+    with pytest.raises(ValueError) as pg_error:
+        PgCredential(password=None, lease_duration=0, static_username=True)  # type: ignore[arg-type]  # Why: deliberately malformed password is the behaviour under test.
+    assert str(pg_error.value) == "PgCredential.password must be a non-empty string"
+
+    with pytest.raises(ValueError) as redis_error:
+        RedisCredential(username="u", password=None, lease_duration=0)  # type: ignore[arg-type]  # Why: deliberately malformed password is the behaviour under test.
+    assert str(redis_error.value) == "RedisCredential.password must be a non-empty string"
+
+
+@pytest.mark.parametrize("carrier_type", _CREDENTIAL_CARRIERS)
+@pytest.mark.parametrize("whitespace_password", [" ", "\t\n"])
+def test_credential_carriers_accept_whitespace_only_passwords_verbatim(
+    carrier_type: type[PgCredential | RedisCredential], whitespace_password: str
+) -> None:
+    """Whitespace-only strings are opaque secrets - accepted verbatim, never stripped."""
+    cred = _make_carrier(carrier_type, whitespace_password)
+    assert cred.password == whitespace_password
+
+
+class _BrokenPasswordPgProvider:
+    """Fake PgCredentialProvider whose issued credential fails closed on an invalid password."""
+
+    def __init__(self, password: Any) -> None:
+        self._password = password
+
+    async def get_pg_credential(self) -> PgCredential:
+        return PgCredential(password=self._password)  # type: ignore[arg-type]  # Why: deliberately constructing with a malformed password is the behaviour under test.
+
+
+class _BrokenPasswordRedisProvider:
+    """Fake RedisCredentialProvider whose issued credential fails closed on an invalid password."""
+
+    def __init__(self, password: Any) -> None:
+        self._password = password
+
+    async def get_redis_credential(self) -> RedisCredential:
+        return RedisCredential(username="test-principal", password=self._password)  # type: ignore[arg-type]  # Why: deliberately constructing with a malformed password is the behaviour under test.
+
+
+@pytest.mark.parametrize("bad_password", ["", None, b"token-bytes", 42])
+async def test_pg_pool_factory_never_creates_a_pool_on_an_invalid_password(
+    bad_password: Any,
+) -> None:
+    """A provider whose credential fails closed raises before asyncpg.create_pool runs."""
+    factory = make_pg_pool_factory(
+        "postgresql://user@host:5432/db", _BrokenPasswordPgProvider(bad_password)
+    )
+    with (
+        patch("asyncpg.create_pool", new=AsyncMock()) as mock_create,
+        pytest.raises(ValueError, match="PgCredential\\.password must be a non-empty string"),
+    ):
+        await factory()
+    mock_create.assert_not_awaited()
+
+
+@pytest.mark.parametrize("bad_password", ["", None, b"token-bytes", 42])
+async def test_dedicated_conn_factory_never_connects_on_an_invalid_password(
+    bad_password: Any,
+) -> None:
+    """A provider whose credential fails closed raises before asyncpg.connect runs."""
+    factory = make_dedicated_conn_factory(
+        "postgresql://user@host:5432/db", _BrokenPasswordPgProvider(bad_password)
+    )
+    with (
+        patch("asyncpg.connect", new=AsyncMock()) as mock_connect,
+        pytest.raises(ValueError, match="PgCredential\\.password must be a non-empty string"),
+    ):
+        await factory()
+    mock_connect.assert_not_awaited()
+
+
+@pytest.mark.parametrize("bad_password", ["", None, b"token-bytes", 42])
+async def test_redis_client_factory_never_connects_on_an_invalid_password(
+    bad_password: Any,
+) -> None:
+    """A malformed provider credential fails the build closed, before redis-py
+    opens a socket.
+
+    The factory is the only way to obtain a client, and redis-py asks the
+    provider only after it has connected, so the credential has to be
+    validated here for a broken provider to cost no connection attempt.
+    """
+    factory = make_redis_client_factory(
+        "rediss://cache.test.invalid:6380/0", _BrokenPasswordRedisProvider(bad_password)
+    )
+    with (
+        patch("asyncio.open_connection", new=AsyncMock()) as mock_open,
+        pytest.raises(ValueError, match="RedisCredential\\.password must be a non-empty string"),
+    ):
+        await factory()
+    mock_open.assert_not_awaited()
+
+
+async def test_redis_connection_withholds_a_credential_that_turns_malformed() -> None:
+    """A provider that degrades after the build transmits nothing: redis-py has
+    opened its socket by the time it asks for the credential, so the carrier's
+    ValueError ends the attempt before a HELLO/AUTH frame is written."""
+    provider = _FakeRedisProvider(username="redis-user", password="redis-tok")
+    factory = make_redis_client_factory("rediss://cache.test.invalid:6380/0", provider)
+    client: Any = None
+    with patch("asyncio.open_connection", new=AsyncMock()) as mock_open:
+        reader = MagicMock()
+        writer = MagicMock()
+        writer.transport.get_extra_info.return_value = None
+        # Why: redis-py refuses to write on a closing transport, so an
+        # is_closing() left truthy by the double would withhold every frame
+        # itself and "nothing was written" would prove nothing.
+        writer.transport.is_closing.return_value = False
+        mock_open.return_value = (reader, writer)
+        try:
+            client = await factory()
+            provider.issue("")
+            with pytest.raises(
+                ValueError, match="RedisCredential\\.password must be a non-empty string"
+            ):
+                await client.ping()
+            mock_open.assert_awaited_once()
+            writer.writelines.assert_not_called()
+        finally:
+            if client is not None:
+                await client.aclose()
 
 
 # ---- Protocol structural matching ----------------------------------------------------------------------------
@@ -2101,6 +2286,9 @@ async def test_make_redis_client_factory_builds_with_credential_provider() -> No
     call_kwargs = mock_from_url.call_args.kwargs
     assert "credential_provider" in call_kwargs
     assert call_kwargs["decode_responses"] is False
+    # Building the client validates one credential before the client exists,
+    # and that credential is not reused: the connection fetches its own.
+    assert provider.calls == 1
 
     # redis-py's async connection calls get_credentials_async on every
     # (re)connect - not get_credentials - so that's the method that must
@@ -2109,7 +2297,7 @@ async def test_make_redis_client_factory_builds_with_credential_provider() -> No
     username, password = await adapter.get_credentials_async()
     assert username == "my-oid"
     assert password == "redis-tok"
-    assert provider.calls == 1
+    assert provider.calls == 2
 
     # The sync get_credentials is intentionally unsupported (async-only client).
     with pytest.raises(NotImplementedError):
@@ -2655,15 +2843,16 @@ async def test_make_redis_client_factory_enforces_acquisition_timeout() -> None:
         _HangingRedisProvider(),
         acquisition_timeout=0.05,
     )
-    with patch("redis.asyncio.Redis.from_url", return_value=MagicMock()) as mock_from_url:
+    with (
+        patch("redis.asyncio.Redis.from_url", return_value=MagicMock()) as mock_from_url,
+        structlog.testing.capture_logs() as captured,
+        pytest.raises(TimeoutError),
+    ):
         await factory()
-
-    adapter = mock_from_url.call_args.kwargs["credential_provider"]
-    with structlog.testing.capture_logs() as captured, pytest.raises(TimeoutError):
-        await adapter.get_credentials_async()
 
     entry = next(log for log in captured if log["event"] == "redis-credential-fetch-timed-out")
     assert entry["timeout_s"] == 0.05
+    mock_from_url.assert_not_called()
 
 
 async def test_make_redis_client_factory_provider_timeout_not_mislabeled_as_acquisition_deadline() -> (
@@ -2682,17 +2871,18 @@ async def test_make_redis_client_factory_provider_timeout_not_mislabeled_as_acqu
         _ProviderTimeoutRedisProvider(),
         acquisition_timeout=30.0,
     )
-    with patch("redis.asyncio.Redis.from_url", return_value=MagicMock()) as mock_from_url:
+    with (
+        patch("redis.asyncio.Redis.from_url", return_value=MagicMock()) as mock_from_url,
+        structlog.testing.capture_logs() as captured,
+        pytest.raises(TimeoutError, match="cache endpoint connect timed out"),
+    ):
         await factory()
-
-    adapter = mock_from_url.call_args.kwargs["credential_provider"]
-    with structlog.testing.capture_logs() as captured, pytest.raises(TimeoutError):
-        await adapter.get_credentials_async()
 
     assert not any(log.get("event") == "redis-credential-fetch-timed-out" for log in captured)
     entry = next(log for log in captured if log.get("event") == "redis-credential-fetch-failed")
     assert entry["error_type"] == "TimeoutError"
     assert "secret-DO-NOT-LOG" not in repr(captured)
+    mock_from_url.assert_not_called()
 
 
 @pytest.mark.parametrize(

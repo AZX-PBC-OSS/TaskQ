@@ -1517,7 +1517,10 @@ class WorkerConnections:
     factory replaces the TaskQ-built client and must apply these kwargs
     itself — without them an idle-closed broker connection surfaces as a
     raw ``ConnectionError`` in the progress-stream pubsub and as
-    rate-limiter warning noise (see ``docs/guides/managed-identities.md``)."""
+    rate-limiter warning noise (see ``docs/guides/managed-identities.md``).
+    A credential-backed factory also fetches and validates one credential
+    before it returns the client, so building it is bounded network I/O
+    rather than a pure constructor."""
 
     def __post_init__(self) -> None:
         """Reject concrete + factory for the same role (configuration error)."""

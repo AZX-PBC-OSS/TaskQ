@@ -1358,8 +1358,10 @@ async def open_worker_deps(
             # to detect or recover it. reload_factory_timeout is the same
             # bound the notify and leader factory opens above and the
             # reload path apply to every factory call, not a second
-            # mechanism. The redis_url path below needs none of this:
-            # from_url is lazy (no network round trip at construction).
+            # mechanism. The redis_url path below needs none of this: it is
+            # static-URL only and from_url is lazy (no network round trip at
+            # construction), while a credential-backed factory fetches one
+            # credential before it returns.
             try:
                 redis_client = await asyncio.wait_for(
                     conns.redis_client_factory(),

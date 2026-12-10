@@ -314,8 +314,8 @@ async def test_vault_redis_provider_returns_dynamic_credential_and_logs_without_
 
 
 async def test_vault_redis_provider_end_to_end_through_make_redis_client_factory() -> None:
-    """make_redis_client_factory adapts VaultDynamicRedisProvider so every reconnect
-    fetches a fresh Vault Redis ACL credential pair."""
+    """make_redis_client_factory validates one Vault Redis lease at build time and
+    adapts the provider so every reconnect fetches a fresh lease of its own."""
     client = _fake_hvac_client_with_distinct_leases()
     provider = VaultDynamicRedisProvider(client, role="taskq-redis")
     factory = make_redis_client_factory("rediss://redis.internal:6380/0", provider)
@@ -323,11 +323,12 @@ async def test_vault_redis_provider_end_to_end_through_make_redis_client_factory
     with patch("redis.asyncio.Redis.from_url", return_value=MagicMock()) as mock_from_url:
         await factory()
 
+    # Lease 1 was the build-time preflight; the connections fetch their own.
     adapter = mock_from_url.call_args.kwargs["credential_provider"]
     first = await adapter.get_credentials_async()
     second = await adapter.get_credentials_async()
-    assert first == ("v-taskq-redis-1", "pw-1")
-    assert second == ("v-taskq-redis-2", "pw-2")
+    assert first == ("v-taskq-redis-2", "pw-2")
+    assert second == ("v-taskq-redis-3", "pw-3")
 
 
 async def test_vault_dynamic_provider_single_and_split_mounts_track_leases_independently() -> None:

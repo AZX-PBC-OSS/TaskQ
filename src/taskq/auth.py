@@ -177,6 +177,17 @@ def _validate_lease_duration(lease_duration: float | None) -> None:
         )
 
 
+def _validate_non_empty_password(password: object, *, credential_type: str) -> None:
+    """Reject a non-string or empty provider-issued password, fail-closed.
+
+    The message never interpolates the value, not even via repr: a malformed
+    provider response must not leak secret material into the error. Opaque
+    non-empty strings - whitespace included - are secrets and pass verbatim.
+    """
+    if not isinstance(password, str) or password == "":
+        raise ValueError(f"{credential_type}.password must be a non-empty string")
+
+
 # --- Credential data carriers ---
 
 
@@ -228,6 +239,7 @@ class PgCredential:
     override_dsn_username: bool = True
 
     def __post_init__(self) -> None:
+        _validate_non_empty_password(self.password, credential_type="PgCredential")
         _validate_lease_duration(self.lease_duration)
         if self.static_username and self.username is None:
             raise ValueError("static_username=True requires a non-None username")
@@ -263,6 +275,7 @@ class RedisCredential:
     lease_duration: float | None = None
 
     def __post_init__(self) -> None:
+        _validate_non_empty_password(self.password, credential_type="RedisCredential")
         _validate_lease_duration(self.lease_duration)
 
 
@@ -297,8 +310,10 @@ class RedisCredentialProvider(Protocol):
     """Provides rotating Redis credentials on demand.
 
     Implementations fetch a fresh (username, token/password) each call.
-    Called by :func:`make_redis_client_factory` on every reconnect via
-    the redis-py ``CredentialProvider`` adapter.
+    Called by :func:`make_redis_client_factory` once when it builds a
+    client - to validate the response before any connection is attempted -
+    and again on every reconnect via the redis-py ``CredentialProvider``
+    adapter, which is what a connection authenticates with.
     """
 
     async def get_redis_credential(self) -> RedisCredential:
@@ -1455,6 +1470,18 @@ def make_redis_client_factory(
     (TLS) URL - with a plain ``redis://`` URL the bearer token is sent
     unencrypted, and the factory logs a warning.
 
+    Every call acquires and validates one credential **before** it builds
+    the client, so a provider that issues a malformed one (an empty or
+    non-``str`` password, rejected by :class:`RedisCredential`) fails
+    closed with that carrier's secret-safe :class:`ValueError` and no
+    connection attempt. redis-py asks the provider only after it has
+    opened the socket, so this preflight is the earliest point at which
+    the response can be checked. It costs one extra
+    ``provider.get_redis_credential()`` call per client build (for a
+    dynamic issuer, one extra short-lived lease); the connection still
+    fetches its own credential at AUTH time, which is what keeps a
+    reconnect on a fresh lease.
+
     ``protocol`` optionally pins the Redis RESP wire protocol (``2`` for
     RESP2, ``3`` for RESP3, or ``None`` to leave URL ``?protocol=`` /
     redis-py defaults untouched). Invalid values are rejected eagerly with
@@ -1462,9 +1489,9 @@ def make_redis_client_factory(
     ``None``.
 
     ``acquisition_timeout`` bounds each ``provider.get_redis_credential()``
-    call made on Redis connect/reconnect (default
-    :data:`DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS`) so a stalled
-    custom provider cannot hang reconnects indefinitely.
+    call - the build-time preflight and every Redis connect/reconnect
+    (default :data:`DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS`) - so a
+    stalled custom provider cannot hang a build or a reconnect indefinitely.
 
     Each invocation starts from TaskQ's shared resilience defaults
     (:func:`taskq._redis_client.build_redis_resilience_kwargs`:
@@ -1550,6 +1577,12 @@ def make_redis_client_factory(
                     "unencrypted; use rediss:// (TLS) instead."
                 ),
             )
+        # Why here: redis-py requests the credential only in
+        # AbstractConnection.on_connect_check_health, after _connect() has
+        # opened the socket, so a broken provider would reach the wire first.
+        # This is not the client's credential - the connection fetches its
+        # own at AUTH time, which is what keeps a reconnect fresh.
+        await adapter.get_credentials_async()
         # Fresh kwargs per call, never mutating client_kwargs: this factory
         # runs on initial open and every credential reload, so each reload
         # gets a fresh Retry instance and identical caller overrides.

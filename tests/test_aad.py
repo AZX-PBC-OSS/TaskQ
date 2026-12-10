@@ -28,6 +28,7 @@ from taskq.aad import (
     EntraIdPgProvider,
     EntraIdProvider,
     EntraIdRedisProvider,
+    _decode_jwt_claim,
     _decode_jwt_identity_name,
     _default_credential,
     fetch_pg_access_token,
@@ -298,6 +299,103 @@ async def test_fetch_redis_credentials_non_object_jwt_payload_raises_valueerror(
     cred = _FakeCredential(token=jwt)
     with pytest.raises(ValueError, match="oid"):
         await fetch_redis_credentials(cred)
+
+
+# ── Malformed-token fail-closed validation ────────────────────────────────────────────
+
+
+class _SecretBearingToken:
+    """A non-str token whose repr/str carries a secret sentinel.
+
+    Stands in for a malformed provider response whose only representation
+    leaks secret material; the rejection path must never render it.
+    """
+
+    def __repr__(self) -> str:
+        return "<access-token-secret-DO-NOT-PRINT>"
+
+    def __str__(self) -> str:
+        return "<access-token-secret-DO-NOT-PRINT>"
+
+
+class _AnyTokenCredential:
+    """Sync credential returning a canned token of any shape - the malformed-token fixture."""
+
+    def __init__(self, token: Any) -> None:
+        self._access_token = _FakeAccessToken(token)  # type: ignore[arg-type]  # Why: _FakeAccessToken is typed str; the malformed-token fixture deliberately hands over non-str values.
+
+    def get_token(self, *scopes: str, **_kw: object) -> _FakeAccessToken:
+        return self._access_token
+
+
+_MALFORMED_TOKENS = (None, "", b"token-bytes", 42, _SecretBearingToken())
+
+
+@pytest.mark.parametrize("malformed_token", _MALFORMED_TOKENS)
+async def test_fetch_pg_access_token_fails_closed_on_malformed_token(malformed_token: Any) -> None:
+    """An empty/None/non-str token raises the secret-safe ValueError, never an AttributeError."""
+    with pytest.raises(ValueError) as excinfo:
+        await fetch_pg_access_token(_AnyTokenCredential(malformed_token))
+    assert str(excinfo.value) == "PgCredential.password must be a non-empty string"
+
+
+@pytest.mark.parametrize("malformed_token", _MALFORMED_TOKENS)
+async def test_fetch_redis_credentials_fails_closed_on_malformed_token(
+    malformed_token: Any,
+) -> None:
+    """An empty/None/non-str token fails closed before any JWT decoding runs."""
+    with pytest.raises(ValueError) as excinfo:
+        await fetch_redis_credentials(_AnyTokenCredential(malformed_token), username="explicit-oid")
+    assert str(excinfo.value) == "RedisCredential.password must be a non-empty string"
+
+
+@pytest.mark.parametrize("fetcher", [fetch_pg_access_token, fetch_redis_credentials])
+async def test_malformed_token_rejection_never_echoes_the_token_value(fetcher: Any) -> None:
+    """Even a repr-bearing secret token leaves no trace of it in the raised error."""
+    with pytest.raises(ValueError) as excinfo:
+        await fetcher(_AnyTokenCredential(_SecretBearingToken()))
+    assert "access-token-secret-DO-NOT-PRINT" not in str(excinfo.value)
+    assert "access-token-secret-DO-NOT-PRINT" not in repr(excinfo.value)
+
+
+@pytest.mark.parametrize("malformed_token", _MALFORMED_TOKENS)
+async def test_entra_id_pg_provider_fails_closed_on_malformed_token(malformed_token: Any) -> None:
+    """EntraIdPgProvider surfaces the token validation instead of building a carrier."""
+    provider = EntraIdPgProvider(_AnyTokenCredential(malformed_token))
+    with pytest.raises(ValueError, match="PgCredential\\.password must be a non-empty string"):
+        await provider.get_pg_credential()
+
+
+@pytest.mark.parametrize("malformed_token", _MALFORMED_TOKENS)
+async def test_entra_id_redis_provider_fails_closed_on_malformed_token(
+    malformed_token: Any,
+) -> None:
+    """EntraIdRedisProvider surfaces the token validation instead of building a carrier."""
+    provider = EntraIdRedisProvider(_AnyTokenCredential(malformed_token))
+    with pytest.raises(ValueError, match="RedisCredential\\.password must be a non-empty string"):
+        await provider.get_redis_credential()
+
+
+@pytest.mark.parametrize("malformed_token", _MALFORMED_TOKENS)
+async def test_entra_id_provider_fails_closed_on_malformed_token_for_both_services(
+    malformed_token: Any,
+) -> None:
+    """The combined provider preserves each service's carrier-specific rejection."""
+    provider = EntraIdProvider(_AnyTokenCredential(malformed_token))
+
+    with pytest.raises(ValueError) as pg_error:
+        await provider.get_pg_credential()
+    assert str(pg_error.value) == "PgCredential.password must be a non-empty string"
+
+    with pytest.raises(ValueError) as redis_error:
+        await provider.get_redis_credential()
+    assert str(redis_error.value) == "RedisCredential.password must be a non-empty string"
+
+
+@pytest.mark.parametrize("non_string_jwt", [None, b"header.payload.sig", 42, ["header", "payload"]])
+def test_decode_jwt_claim_returns_none_for_non_string_jwt(non_string_jwt: Any) -> None:
+    """A non-str JWT is malformed by definition - None, never an AttributeError."""
+    assert _decode_jwt_claim(non_string_jwt, "oid") is None
 
 
 # ── Missing extra ──────────────────────────────────────────────────────
