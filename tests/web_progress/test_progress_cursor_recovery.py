@@ -302,8 +302,12 @@ let now = 0;
 let timers = [];
 let nextTimer = 1;
 
-global.window = { TASKQ_BASE_PATH: "" };
-global.POLL_INTERVAL_MS = 1000;
+// job_detail.html's config island: the driver's only source for its URL
+// prefix and poll cadence.
+const POLL_MS = 1000;
+const jobDetailConfig = {
+    textContent: JSON.stringify({ basePath: "", pollIntervalMs: POLL_MS }),
+};
 
 const badge = {
     attrs: { "data-mode": "realtime" },
@@ -365,7 +369,10 @@ const elements = { "progress-section": section, "progress-timeline": timeline };
 
 global.document = {
     addEventListener(name, fn) { if (name === "DOMContentLoaded") fn(); },
-    getElementById(id) { return elements[id] ?? null; },
+    getElementById(id) {
+        if (id === "taskq-job-detail-config") return jobDetailConfig;
+        return elements[id] ?? null;
+    },
     querySelector(sel) { return sel === ".taskq-badge" ? badge : null; },
     createElement(tag) { return makeNode(tag); },
 };

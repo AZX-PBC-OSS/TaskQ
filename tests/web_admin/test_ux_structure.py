@@ -7,6 +7,7 @@ pagination bar's disabled states, and the job-detail progress driver being
 loaded in polling mode.
 """
 
+import json
 import re
 from datetime import UTC, datetime
 from html.parser import HTMLParser
@@ -397,13 +398,30 @@ def test_job_detail_loads_the_progress_driver_in_polling_mode(
     """The progress script block renders without Redis too: realtime.js opens
     the SSE stream in real-time mode and polls the state endpoint otherwise,
     so gating the include on realtime_mode left no-Redis deployments with a
-    progress section nothing ever updated."""
+    progress section nothing ever updated. Its two inputs - the mounted URL
+    prefix and the poll cadence - ride the inert JSON island beside it, the
+    only place the driver reads them from."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
-    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    monkeypatch.setenv("TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS", "5.0")
+    bundle = create_router(stub_pool, base_path=_PREFIX)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
     template = bundle.templates.get_template("job_detail.html")
     html = template.render(job=_detail_job_data(), attempts=[], events=[])
-    assert "static/realtime.js" in html
-    assert "POLL_INTERVAL_MS" in html
+    driver_tag = f'<script src="{_PREFIX}/static/realtime.js"></script>'
+    driver_start = html.find(driver_tag)
+    assert driver_start >= 0, "job_detail.html must load its prefixed external driver"
+    island = re.search(
+        r'<script id="taskq-job-detail-config" type="application/json">(.*?)</script>',
+        html,
+        re.S,
+    )
+    assert island is not None, "job_detail.html must render the driver's config island"
+    assert json.loads(island.group(1)) == {"basePath": _PREFIX, "pollIntervalMs": 5000}
+    assert island.start() < driver_start, (
+        "the driver parses its island eagerly, so the island must be parsed first"
+    )
+    assert html[island.end() : driver_start].strip() == "", (
+        "the config island must immediately precede the external driver"
+    )
 
 
 # ── SSE mode probe ──────────────────────────────────────────────────────

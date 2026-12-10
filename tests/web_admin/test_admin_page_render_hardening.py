@@ -14,8 +14,8 @@ pinning the seams its matrix left thin:
    destructive-action confirms ride escaped data attributes plus the
    external chrome script's delegated submit listener;
 3. the tojson edges: the ``</script>`` break-out and the entity
-   round-trip, evaluated under Node - and ``window.TASKQ_BASE_PATH``,
-   still HTML-escaped inside a script context;
+   round-trip, evaluated under Node - and the job detail page's inert
+   config island, which carries the mounted prefix unescaped;
 4. the cap's uniformity: one LIMIT value across every capped surface, and
    a truncation notice on every capped render that says so;
 5. the offline pin: every page's script graph must be LOCAL (lucide was
@@ -401,9 +401,10 @@ def test_pages_with_destructive_confirms_ship_no_inline_scripts(
         assert _inline_scripts(client.get(page).text) == [], (
             f"{page} ships an inline executable script; its confirm must ride the external chrome script"
         )
-    job_detail_scripts = _inline_scripts(client.get(f"/jobs/{_JOB_ID}").text)
-    assert not [s for s in job_detail_scripts if "confirm(" in s], (
-        "the job detail confirm must ride the external chrome script, not an inline block"
+    # The job detail page's confirm and both config values ride the chrome
+    # script and the inert config island, so it ships no inline code at all.
+    assert _inline_scripts(client.get(f"/jobs/{_JOB_ID}").text) == [], (
+        "the job detail page's confirm and config must not be inline scripts"
     )
 
 
@@ -411,6 +412,19 @@ def _job_config(client: TestClient, **params: str) -> str:
     html = client.get("/jobs", params=params).text
     match = re.search(r"window\.__taskqJobConfig = (\{.*?\});", html, re.S)
     assert match is not None, "the jobs page must embed its JS config"
+    return match.group(1)
+
+
+_JOB_DETAIL_CONFIG_RE = re.compile(
+    r'<script id="taskq-job-detail-config" type="application/json">(.*?)</script>', re.S
+)
+
+
+def _job_detail_config_island(html: str) -> str:
+    """The raw JSON text of the job detail page's config island - the
+    driver's single source for its URL prefix and poll cadence."""
+    match = _JOB_DETAIL_CONFIG_RE.search(html)
+    assert match is not None, "the job detail page must embed its config island"
     return match.group(1)
 
 
@@ -468,31 +482,23 @@ def test_config_round_trips_entity_shaped_values(
         assert _node_eval(config)["search"] == raw, raw
 
 
-def test_taskq_base_path_is_script_encoded(
+def test_job_detail_config_round_trips_an_ampersand_base_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """job_detail.html's ``window.TASKQ_BASE_PATH = "{{ base_path }}"`` is
-    the exact bug the tojson pass fixed on the jobs page: HTML escaping
-    inside a <script> block mangles the value (an ``&`` in the prefix
-    reaches realtime.js as ``&amp;`` and every fetch 404s). A config
-    string in a script context is a JS literal, not an HTML attribute."""
+    """The island's ``basePath`` must be the raw prefix, not the HTML-escaped
+    one: an ``&`` in the deployed prefix used to reach realtime.js as
+    ``&amp;`` and every URL it built 404ed, because entities never decode
+    inside a script block. tojson is both the raw value and the script-safe
+    encoding."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     base_path = "/taskq&env=prod"  # a prefix carrying an ampersand
     client = _make_client(_ClockPool(_ClockConn(fetchrow=_job_row(_JOB_ID))), base_path=base_path)
-    html = client.get(f"/jobs/{_JOB_ID}").text
-    match = re.search(r"window\.TASKQ_BASE_PATH = (.*?);</script>", html, re.S)
-    assert match is not None, "the page must embed its base path config"
-    literal = match.group(1).strip()
-    assert literal.startswith('"') and literal.endswith('"'), (
-        f"TASKQ_BASE_PATH must be a JS string literal, got {literal!r}"
+    island = _job_detail_config_island(client.get(f"/jobs/{_JOB_ID}").text)
+    assert "&amp;" not in island, (
+        "an HTML-escaped ampersand corrupts every URL realtime.js builds from the prefix"
     )
-    assert json.loads(literal) == base_path, (
-        f"TASKQ_BASE_PATH rendered as {literal!r}; the JS literal must "
-        f"evaluate to the raw prefix {base_path!r}"
-    )
-    assert "&amp;" not in literal, (
-        "HTML entities never decode inside a script block: an escaped "
-        "ampersand corrupts every URL realtime.js builds from it"
+    assert json.loads(island)["basePath"] == base_path, (
+        f"the island must carry the raw prefix, got {island!r}"
     )
 
 
@@ -746,12 +752,12 @@ def test_prefix_walk_covers_every_url_bearing_attribute(
 
 # ── 6. this suite's own hardening: the cells its earlier pins left unpinned ─
 #
-# Three pins over the gaps the earlier pins left: the base-path literal
-# was pinned for the ampersand prefix only (the ``</script>`` break-out
-# and the empty root-deployment prefix were not), and the vendored lucide
-# file had no integrity pin at all - a silently corrupted vendor is the
-# air-gap failure the local-only move was made to prevent, discovered
-# only when the icons never render.
+# Pins over the gaps the earlier pins left: the job detail config's base
+# path was pinned for the ampersand prefix only (the ``</script>``
+# break-out and the empty root-deployment prefix were not), and the
+# vendored lucide file had no integrity pin at all - a silently corrupted
+# vendor is the air-gap failure the local-only move was made to prevent,
+# discovered only when the icons never render.
 
 _LUCIDE_UNPKG_SHA256 = (
     # The hash of the bytes https://unpkg.com/lucide@0.544.0/dist/umd/lucide.min.js
@@ -763,45 +769,38 @@ _LUCIDE_UNPKG_SHA256 = (
 )
 
 
-def test_taskq_base_path_survives_a_script_breakout_prefix(
+def test_job_detail_config_survives_a_script_breakout_base_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The base-path pin covered the ``&`` prefix; the ``</script>`` prefix
-    is the same literal in the same script context and must be pinned too:
-    tojson must escape it into the JS string, and the JS value must
-    round-trip to the raw prefix."""
+    """A prefix carrying ``</script>`` must not break out of the config
+    island: tojson escapes it, so the rest of the payload parses back as
+    the base path instead of rendering as markup."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
-    payload = "</script><script>alert(1)</script>"
+    payload = '</script><script>alert(\'"breakout")</script>'
     client = _make_client(_ClockPool(_ClockConn(fetchrow=_job_row(_JOB_ID))), base_path=payload)
-    html = client.get(f"/jobs/{_JOB_ID}").text
-    match = re.search(r"window\.TASKQ_BASE_PATH = (.*?);</script>", html, re.S)
-    assert match is not None, "the page must embed its base path config"
-    literal = match.group(1).strip()
-    assert "</script>" not in literal, (
-        "a raw </script> inside the TASKQ_BASE_PATH script block ends the "
-        "script element: the rest of the prefix renders as markup"
+    island = _job_detail_config_island(client.get(f"/jobs/{_JOB_ID}").text)
+    assert "</script>" not in island, (
+        "a raw </script> inside the config island ends the script element: "
+        "the rest of the prefix renders as markup"
     )
-    assert json.loads(literal) == payload, (
-        f"TASKQ_BASE_PATH rendered as {literal!r}; the JS literal must "
-        f"evaluate to the raw prefix {payload!r}"
+    assert json.loads(island)["basePath"] == payload, (
+        f"the island must round-trip the raw prefix, got {island!r}"
     )
 
 
-def test_taskq_base_path_empty_prefix_is_a_valid_root_deployment(
+def test_job_detail_config_empty_prefix_is_a_valid_root_deployment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A root deployment (no prefix) renders ``window.TASKQ_BASE_PATH = "";``
-    - the literal must still be a JSON string (not ``null``/``undefined``
-    or a bare word), and every URL the page builds from the concatenation
-    must be root-absolute."""
+    """A root deployment (no prefix) renders an empty ``basePath`` string -
+    the driver prefixes every URL it builds with it, so an empty string is
+    the root mount and must not arrive as null or a missing key."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS", "5.0")
     client = _make_client(_ClockPool(_ClockConn(fetchrow=_job_row(_JOB_ID))), base_path="")
     html = client.get(f"/jobs/{_JOB_ID}").text
-    match = re.search(r"window\.TASKQ_BASE_PATH = (.*?);</script>", html, re.S)
-    assert match is not None, "the page must embed its base path config"
-    literal = match.group(1).strip()
-    assert literal == '""', (
-        f"an empty base_path must render as the empty JS string literal, got {literal!r}"
+    config = json.loads(_job_detail_config_island(html))
+    assert config == {"basePath": "", "pollIntervalMs": 5000}, (
+        f"the root deployment's island must carry the empty prefix and the cadence, got {config!r}"
     )
     for src in re.findall(r'<script[^>]*\bsrc="([^"]+)"', html):
         assert src.startswith("/static/"), (

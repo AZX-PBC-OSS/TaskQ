@@ -481,14 +481,16 @@ _CONFIG_RE = re.compile(r"(window\.__taskqJobConfig = \{.*?\};)", re.DOTALL)
 _STATUS_CLASSES_RE = re.compile(
     r'<script id="taskq-status-classes" type="application/json">(.*?)</script>', re.DOTALL
 )
+_JOB_DETAIL_CONFIG_RE = re.compile(
+    r'<script id="taskq-job-detail-config" type="application/json">(.*?)</script>',
+    re.DOTALL,
+)
 _SECTION_RE = re.compile(
     r'id="progress-section"\s*data-job-id="([0-9a-f-]+)"\s*'
     r'data-progress-seq="(\d+)"\s*data-progress-state=\'([^\']*)\''
 )
 _ROW_RE = re.compile(r'data-job-id="([0-9a-f-]{36})"\s*data-status="([a-z]+)"')
 _NEXT_LINK_RE = re.compile(r'<a href="([^"]+)"[^>]*>\s*Next(?: page)?\s*<')
-_POLL_MS_RE = re.compile(r"const POLL_INTERVAL_MS = (\d+);")
-_BASE_PATH_RE = re.compile(r'window\.TASKQ_BASE_PATH = "([^"]*)"')
 # The relative-time prose two requests milliseconds apart can disagree on
 # at a humanize boundary — stripped before whole-page differentials so the
 # comparison tests structure, not wall-clock prose (the sibling module's
@@ -567,6 +569,16 @@ def _config_poll_ms(config_script: str) -> int:
 def _status_classes(html: str) -> str:
     m = _STATUS_CLASSES_RE.search(html)
     assert m is not None, "the chrome must carry the status-classes JSON island"
+    return m.group(1)
+
+
+def _job_detail_config_island(html: str) -> str:
+    """The job detail page's inert config island exactly as served - the
+    driver's only source for its URL prefix and poll cadence. The Node
+    harness parses this text itself, so the served bytes and the driver's
+    own parser are the seam the browser exercises."""
+    m = _JOB_DETAIL_CONFIG_RE.search(html)
+    assert m is not None, "the job detail page must carry its config JSON island"
     return m.group(1)
 
 
@@ -798,6 +810,7 @@ main();
 
 
 # The realtime.js driver: the job-detail progress machine against the
+# served config island (the driver's own URL prefix and cadence source), the
 # served section seed (the exact cursor + state the template rendered), the
 # served poll bodies (real endpoint responses, 304s included) and scripted
 # SSE frames. The DOM stub logs every mutation — the render/dedup contract
@@ -816,8 +829,11 @@ let now = 0;
 let timers = [];
 let nextTimer = 1;
 
-global.window = { TASKQ_BASE_PATH: page.basePath };
-global.POLL_INTERVAL_MS = page.pollIntervalMs;
+// The SERVED config island, parsed here exactly as the driver parses it:
+// its only source for the URL prefix and the poll cadence the pump ticks
+// at.
+const servedConfig = JSON.parse(page.configIsland);
+const jobDetailConfig = { textContent: page.configIsland };
 
 const badge = {
     attrs: { "data-mode": page.mode },
@@ -873,6 +889,7 @@ global.document = {
     getElementById(id) {
         if (id === "progress-section") return section;
         if (id === "progress-timeline") return timeline;
+        if (id === "taskq-job-detail-config") return jobDetailConfig;
         return null;
     },
     querySelector(sel) { return sel === ".taskq-badge" ? badge : null; },
@@ -916,7 +933,7 @@ global.clearInterval = (id) => { timers = timers.filter((t) => t.id !== id); };
 async function hop() { await new Promise((resolve) => setImmediate(resolve)); }
 
 async function advanceOneTick() {
-    const target = now + page.pollIntervalMs;
+    const target = now + servedConfig.pollIntervalMs;
     while (true) {
         const due = timers.filter((t) => t.due <= target).sort((a, b) => a.due - b.due)[0];
         if (!due) break;
@@ -982,22 +999,17 @@ async def _served_jobs_page(app: FastAPI) -> dict[str, Any]:
 
 async def _served_detail_page(app: FastAPI, job_id: uuid.UUID) -> dict[str, Any]:
     """The detail page's JS inputs: the served badge mode, the section seed
-    (the exact cursor + state the template rendered) and the poll cadence."""
+    (the exact cursor + state the template rendered), and the config island
+    the driver parses for its URL prefix and poll cadence."""
     html = await _html(app, f"/admin/jobs/{job_id}")
     section = _section(html)
-    poll_match = _POLL_MS_RE.search(html)
-    base_path_match = _BASE_PATH_RE.search(html)
-    assert poll_match is not None and base_path_match is not None, (
-        "the detail page must carry the poll cadence and the base path"
-    )
     return {
         "mode": _badge(html)[0],
         "jobId": section["job_id"],
         "seq": section["seq"],
         "stateJson": section["state_json"],
         "state": json.loads(section["state_json"]),
-        "pollIntervalMs": int(poll_match.group(1)),
-        "basePath": base_path_match.group(1),
+        "configIsland": _job_detail_config_island(html),
         "html": html,
     }
 
@@ -1030,8 +1042,7 @@ def _rt_page(
         "jobId": app_page["jobId"],
         "seq": app_page["seq"],
         "stateJson": app_page["stateJson"],
-        "pollIntervalMs": app_page["pollIntervalMs"],
-        "basePath": app_page["basePath"],
+        "configIsland": app_page["configIsland"],
         "flow": flow,
         "polls": polls or [],
         "frames": frames or [],

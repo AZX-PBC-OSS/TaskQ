@@ -247,8 +247,12 @@ const src = fs.readFileSync(process.argv[process.argv.length - 1], "utf8");
 const dom = [];
 const created = [];
 
-global.window = { TASKQ_BASE_PATH: "" };
-global.POLL_INTERVAL_MS = 1000;
+// job_detail.html's config island: the driver's only source for its URL
+// prefix and poll cadence (the pump below ticks at that cadence).
+const POLL_MS = 1000;
+const jobDetailConfig = {
+    textContent: JSON.stringify({ basePath: "", pollIntervalMs: POLL_MS }),
+};
 
 const serverEntry = {
     _name: "server-entry",
@@ -300,7 +304,12 @@ const section = {
 
 global.document = {
     addEventListener(name, fn) { if (name === "DOMContentLoaded") fn(); },
-    getElementById(id) { return id === "progress-timeline" ? timeline : id === "progress-section" ? section : null; },
+    getElementById(id) {
+        if (id === "progress-timeline") return timeline;
+        if (id === "progress-section") return section;
+        if (id === "taskq-job-detail-config") return jobDetailConfig;
+        return null;
+    },
     querySelector(sel) { return sel === ".taskq-badge" ? { getAttribute() { return "polling"; }, setAttribute() {}, textContent: "" } : null; },
     createElement(tag) { return makeNode(tag); },
 };
@@ -342,7 +351,7 @@ async function drain(target) {
 
 async function main() {
     new Function(src)();
-    await drain(now + POLL_INTERVAL_MS * 2);
+    await drain(now + POLL_MS * 2);
     const live = created.filter((n) => String(n.className).includes("progress-event"));
     process.stdout.write(JSON.stringify({
         dom,

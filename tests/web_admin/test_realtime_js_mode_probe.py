@@ -28,9 +28,10 @@ requires_node = pytest.mark.skipif(
     shutil.which("node") is None, reason="realtime.js behaviour is driven under Node"
 )
 
-# A minimal browser: the badge and progress section are the two elements the
-# module touches; fetch answers /sse/mode with the scripted verdict and every
-# other URL (the poll) with an empty body; timers are virtual.
+# A minimal browser: the badge, the progress section, and the page's config
+# island are the elements the module touches; fetch answers /sse/mode with the
+# scripted verdict and every other URL (the poll) with an empty body; timers
+# are virtual.
 _HARNESS = r"""
 const fs = require("fs");
 const src = fs.readFileSync(process.argv[process.argv.length - 2], "utf8");
@@ -42,11 +43,25 @@ let timers = [];
 let nextTimer = 1;
 let wantRealtime = scenario === "redis-returns";
 
-global.window = { TASKQ_BASE_PATH: "/taskq" };
-global.POLL_INTERVAL_MS = 1000;
+// The page's config: job_detail.html renders it as an inert JSON island,
+// so the harness serves it through getElementById like the real page. The
+// two withheld shapes are what a broken page can serve instead: no island
+// at all, and an island whose keys drifted from the driver's contract.
+const pollIntervalMs = scenario === "configured-cadence" ? 2500 : 1000;
+let config = {
+    textContent: JSON.stringify({ basePath: "/taskq", pollIntervalMs }),
+};
+if (scenario === "missing-config") config = null;
+if (scenario === "drifted-config") {
+    config = { textContent: JSON.stringify({ basePath: "/taskq" }) };
+}
 
 const badge = {
-    attrs: { "data-mode": scenario === "redis-returns" ? "polling-degraded" : "realtime" },
+    attrs: {
+        "data-mode": scenario === "redis-returns"
+            ? "polling-degraded"
+            : scenario === "configured-cadence" ? "polling" : "realtime",
+    },
     textContent: "",
     setAttribute(k, v) { this.attrs[k] = v; },
     getAttribute(k) { return this.attrs[k]; },
@@ -55,7 +70,11 @@ const section = { attrs: { "data-job-id": "j1" }, getAttribute(k) { return this.
 
 global.document = {
     addEventListener(name, fn) { if (name === "DOMContentLoaded") fn(); },
-    getElementById(id) { return id === "progress-section" ? section : null; },
+    getElementById(id) {
+        if (id === "progress-section") return section;
+        if (id === "taskq-job-detail-config") return config;
+        return null;
+    },
     querySelector(sel) { return sel === ".taskq-badge" ? badge : null; },
     createElement() { return {}; },
 };
@@ -101,7 +120,7 @@ main();
 """
 
 
-def _drive(scenario: str) -> list[str]:
+def _run(scenario: str) -> subprocess.CompletedProcess[str]:
     node = shutil.which("node")
     assert node is not None
     # No per-spawn wall-clock deadline on purpose: the harness is fully
@@ -115,11 +134,15 @@ def _drive(scenario: str) -> list[str]:
     # in addopts, every lane): it fails the hung test by name with a
     # stack dump instead of guessing a threshold no load condition can
     # justify.
-    result = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell; the harness and scenario names are this file's own constants.
+    return subprocess.run(  # noqa: S603  # Why: fixed argv, no shell; the harness and scenario names are this file's own constants.
         [node, "-e", _HARNESS, "--", str(REALTIME_JS), scenario],
         capture_output=True,
         text=True,
     )
+
+
+def _drive(scenario: str) -> list[str]:
+    result = _run(scenario)
     if result.returncode != 0:
         # Surface the child's stderr: a harness crash (a stub drift, a
         # scenario typo) must name the JS error, not exit status 1.
@@ -159,3 +182,53 @@ def test_redis_failing_degrades_a_realtime_page_to_polling() -> None:
     log = _drive("realtime-stays")
     assert "sse-close" in log
     assert log[-1] == "mode:polling-degraded"
+
+
+@requires_node
+@pytest.mark.parametrize(
+    ("scenario", "reason"),
+    [
+        ("missing-config", "the #taskq-job-detail-config JSON island is missing"),
+        (
+            "drifted-config",
+            "must carry {basePath: string, pollIntervalMs: number}",
+        ),
+    ],
+)
+def test_the_driver_refuses_to_boot_without_a_usable_config_island(
+    scenario: str, reason: str
+) -> None:
+    """The config island is the driver's only source for its URL prefix and
+    poll cadence, so a page that renders it missing (or with drifted keys)
+    must stop the driver at load, naming what it needed. A quiet fallback
+    is the failure this pins against: an absent prefix 404s every request,
+    and an absent cadence arms ``setInterval`` with ``undefined``, which
+    fires as fast as the browser allows. Nothing is requested in either
+    case."""
+    result = _run(scenario)
+    assert result.returncode != 0, (
+        f"the driver booted without usable config and issued: {result.stdout!r}"
+    )
+    assert reason in result.stderr, (
+        f"the boot failure must name what the page failed to supply, got: {result.stderr!r}"
+    )
+    assert result.stdout.strip() == "", (
+        f"a driver that could not read its config must issue no requests, got: {result.stdout!r}"
+    )
+
+
+@requires_node
+def test_polling_uses_the_islands_configured_cadence_and_base_path() -> None:
+    """A non-default island cadence must reach the polling timer itself.
+
+    Driving 30 virtual seconds at 2.5 seconds per poll proves both the delay
+    and the mounted state URL; a hardcoded one-second timer would issue 30
+    requests instead of 12.
+    """
+    log = _drive("configured-cadence")
+
+    state_polls = [entry for entry in log if entry == "fetch:/taskq/jobs/api/job/j1/state"]
+    assert len(state_polls) == 12, log
+    assert not any(entry == "fetch:/jobs/api/job/j1/state" for entry in log), (
+        "the state poll must retain the island's mounted base path"
+    )

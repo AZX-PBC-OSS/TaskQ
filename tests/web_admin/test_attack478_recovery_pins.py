@@ -66,9 +66,10 @@ requires_node = pytest.mark.skipif(
 )
 
 # Virtual-clock harness. Everything the module can observe is scripted:
-# the badge mode, the section attributes, fetch bodies per URL (the
-# server's ETag contract modelled once: an If-None-Match equal to the
-# row's progress_seq is answered 304 with no body), a manually driven
+# the page's config island, the badge mode, the section attributes, fetch
+# bodies per URL (the server's ETag contract modelled once: an
+# If-None-Match equal to the row's progress_seq is answered 304 with no
+# body), a manually driven
 # EventSource whose handlers the scenario fires, and an advance() that
 # runs due timers in order. stats is the pin's liveness counter set.
 _HARNESS = r"""
@@ -96,8 +97,12 @@ let timers = [];
 let nextTimer = 1;
 let es = null;
 
-global.window = { TASKQ_BASE_PATH: "/taskq" };
-global.POLL_INTERVAL_MS = scenario.pollIntervalMs || 1000;
+// job_detail.html's config island: the driver's only source for its URL
+// prefix and poll cadence.
+const POLL_MS = scenario.pollIntervalMs || 1000;
+const jobDetailConfig = {
+    textContent: JSON.stringify({ basePath: "/taskq", pollIntervalMs: POLL_MS }),
+};
 
 const badge = {
     attrs: { "data-mode": scenario.badgeMode },
@@ -158,6 +163,7 @@ global.document = {
     getElementById(id) {
         if (id === "progress-section") return section;
         if (id === "progress-timeline") return timeline;
+        if (id === "taskq-job-detail-config") return jobDetailConfig;
         return null;
     },
     querySelector(sel) { return sel === ".taskq-badge" ? badge : null; },
@@ -191,7 +197,7 @@ function fireSSE(ev) {
 }
 
 global.setInterval = (fn, ms) => {
-    if (ms === POLL_INTERVAL_MS) stats.intervalsCreated += 1;
+    if (ms === POLL_MS) stats.intervalsCreated += 1;
     const id = nextTimer++;
     timers.push({ id, fn, ms, due: now + ms, kind: "interval" });
     return id;
@@ -297,7 +303,7 @@ if (scenario.horizonMs > now) advance(scenario.horizonMs - now);
 // live poller intervals only: the 30 s health probe is a separate,
 // legitimately-lifelong interval and must not pollute the poller's count
 stats.liveIntervals = timers.filter(
-    (t) => t.kind === "interval" && t.ms === POLL_INTERVAL_MS
+    (t) => t.kind === "interval" && t.ms === POLL_MS
 ).length;
 stats.mode = badge.attrs["data-mode"];
 stats.esLive = es !== null && !es.closed;
@@ -650,8 +656,8 @@ def _mutated_empty_giveup() -> Path:
         (
             "if (fingerprint === null || fingerprint === lastRenderedFingerprint) return;",
             "if (fingerprint === null) {"
-            " window.__emptySkips = (window.__emptySkips || 0) + 1;"
-            " if (window.__emptySkips >= 3) {"
+            " globalThis.__emptySkips = (globalThis.__emptySkips || 0) + 1;"
+            " if (globalThis.__emptySkips >= 3) {"
             " if (eventSource) { eventSource.close(); eventSource = null; }"
             " stopPolling(); }"
             " return; }"

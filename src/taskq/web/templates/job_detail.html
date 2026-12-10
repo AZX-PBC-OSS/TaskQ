@@ -348,14 +348,19 @@
        stream in real-time mode and falls back to polling the state endpoint
        everywhere else, so gating this block on realtime_mode left pure-polling
        deployments (no Redis) with a progress section nothing ever updated.
-       POLL_INTERVAL_MS feeds both paths. #}
-    <script>const POLL_INTERVAL_MS = {{ poll_interval_ms }};</script>
-    {# A config string in a script context is a JS literal, not an HTML
-       attribute: ``{{ base_path }}`` HTML-escapes, and entities never
-       decode inside a script block - an ``&`` in the deployed prefix
-       reached realtime.js as ``&amp;`` and corrupted every URL it built.
-       | tojson is both the raw value and the script-safe encoding. #}
-    <script>window.TASKQ_BASE_PATH = {{ base_path | tojson }};</script>
+
+       Both of its inputs - the mounted URL prefix and the poll cadence -
+       ride one inert JSON island rather than inline script assignments: a
+       strict host script-src 'self' blocks inline code, and a blocked
+       assignment left the driver without either value. tojson is both the
+       raw value and the script-safe encoding - ``{{ base_path }}``
+       HTML-escapes, and entities never decode inside a script block, so an
+       ``&`` in the deployed prefix would reach the driver as ``&amp;`` and
+       corrupt every URL it builds. #}
+    <script id="taskq-job-detail-config" type="application/json">{{ {
+        "basePath": base_path,
+        "pollIntervalMs": poll_interval_ms
+    } | tojson }}</script>
     <script src="{{ base_path }}/static/realtime.js"></script>
 
     {# Attempt History #}
