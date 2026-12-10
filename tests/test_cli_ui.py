@@ -473,6 +473,50 @@ def test_ui_serve_lifespan_creates_pool_and_redirects_root(
     assert pool.terminated is False
 
 
+def test_ui_serve_hands_its_loaded_settings_to_the_admin_router(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``taskq ui serve`` already loaded the settings it resolved every other
+    option from, so the admin router serves from that instance instead of
+    loading a second one. The ambient environment is then made unloadable: a
+    duplicate load fails startup rather than quietly re-reading it."""
+    import uvicorn
+
+    import taskq.cli as cli_mod
+
+    captured: dict[str, object] = {}
+
+    def _fake_uvicorn_run(app: object, **kwargs: object) -> None:
+        captured["app"] = app
+
+    monkeypatch.setattr(uvicorn, "run", _fake_uvicorn_run)
+    monkeypatch.setattr(cli_mod.asyncpg, "create_pool", lambda *a, **kw: _FakePool())
+
+    settings = _dev_settings(monkeypatch)
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "not-a-number")
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from taskq.cli import _ui_serve
+
+    _ui_serve(
+        pg_dsn="postgresql://u:p@h:5432/db",
+        schema="taskq",
+        redis_url=None,
+        host="127.0.0.1",
+        port=9999,
+        run_migrate=False,
+        settings=settings,
+    )
+
+    app = captured["app"]
+    assert isinstance(app, FastAPI)
+    with TestClient(app) as client:
+        assert client.get("/admin/", follow_redirects=False).status_code == 302
+        assert app.state.taskq_settings is settings
+
+
 # ── Bounded pool close at lifespan exit ─────────────────────────────────
 #
 # The lifespan entered the pool on the AsyncExitStack (``Pool.__aexit__``

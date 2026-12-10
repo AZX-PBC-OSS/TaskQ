@@ -1,5 +1,7 @@
 """Tests for taskq.web.admin: create_router factory function and related invariants."""
 
+import asyncio
+import contextlib
 import os
 import subprocess
 import sys
@@ -7,7 +9,9 @@ from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, cast
+from uuid import UUID
 
+import httpx
 import pytest
 import structlog.testing
 
@@ -19,6 +23,8 @@ from fastapi.testclient import TestClient
 
 import taskq.web.admin._factory as _factory_mod
 from taskq import TaskQ
+from taskq.constants import progress_channel
+from taskq.settings import TaskQSettings
 from taskq.web.admin import (
     ActorFirePolicy,
     ActorFirePolicyLike,
@@ -29,8 +35,10 @@ from taskq.web.admin import (
     setup_admin_state,
     validate_csrf,
 )
+from tests._sse_asgi import open_sse_stream, settled_sse_shutdown_watcher
 
-from . import StubBackend, _StubPool
+from . import StubBackend, StubRecord, _StubPool
+from ._fixtures import postgres_backend_for_pool
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -726,8 +734,6 @@ def _clock_offset_probe_app(stub_pool: _StubPool, offset: Any) -> Any:
     tested through the request path."""
     from fastapi import APIRouter, Depends, FastAPI
 
-    from taskq.settings import TaskQSettings
-
     app = FastAPI()
     app.state.pg_pool = stub_pool
     app.state.settings = TaskQSettings()
@@ -936,3 +942,509 @@ def test_create_router_does_not_warn_when_fire_policies_are_supplied(
 
     warnings = [e for e in structlog_capture if e.get("event") == "admin-ui-no-actor-fire-policies"]
     assert warnings == []
+
+
+# ── Programmatic settings ──────────────────────────────────────────────
+#
+# ``create_router(settings=...)`` accepts a loaded TaskQSettings, a mapping of
+# settings field names, or None (the environment cascade). The resolved
+# instance - not a conflicting ambient environment - owns the auth gate, the
+# template's polling interval, the cookie/framing policy, and the schema, and
+# the same instance is what the nested progress router this factory mounts
+# enforces. Every case states its own settings, so none of them depends on the
+# ambient ``TASKQ_*`` shell the suite happens to run in.
+
+
+def _loaded_settings(**env_values: str) -> TaskQSettings:
+    """A loaded settings instance for a dev-labelled host, stated here."""
+    return TaskQSettings.load_from_dict({"TASKQ_ENVIRONMENT": "dev", **env_values})
+
+
+def test_injected_non_dev_settings_fail_closed_over_an_ambient_dev_environment(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """The injected instance decides the auth gate: a production-labelled
+    instance refuses an unauthenticated admin UI even though the process
+    environment says dev."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+
+    with pytest.raises(RuntimeError, match="admin UI requires auth_dependency"):
+        create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+            stub_pool, settings=TaskQSettings.load_from_dict({"TASKQ_ENVIRONMENT": "production"})
+        )
+
+
+def test_injected_dev_settings_serve_over_an_ambient_production_environment(
+    monkeypatch: pytest.MonkeyPatch,
+    stub_pool: _StubPool,
+    structlog_capture: list[dict[str, Any]],
+) -> None:
+    """A dev-labelled injected instance serves with a warning even though the
+    process environment says production - and so does the nested progress
+    router, which would otherwise load that production environment and raise
+    before the admin mount existed."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "production")
+
+    create_router(stub_pool, settings=_loaded_settings())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+    admin_warnings = [e for e in structlog_capture if e.get("event") == "admin-ui-no-auth"]
+    progress_warnings = [
+        e for e in structlog_capture if e.get("event") == "progress-router-no-auth"
+    ]
+    assert [w["environment"] for w in admin_warnings] == ["dev"]
+    assert [w["environment"] for w in progress_warnings] == ["dev"]
+
+
+@pytest.mark.parametrize(
+    ("injected_require_auth", "ambient_require_auth", "expected_error"),
+    [
+        pytest.param("false", "true", False, id="injected_suppression_wins"),
+        pytest.param("true", "false", True, id="injected_requirement_wins"),
+    ],
+)
+def test_injected_admin_auth_requirement_ignores_the_ambient_requirement(
+    monkeypatch: pytest.MonkeyPatch,
+    stub_pool: _StubPool,
+    injected_require_auth: str,
+    ambient_require_auth: str,
+    expected_error: bool,
+) -> None:
+    """The injected requirement owns the admin gate in both directions."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "production")
+    monkeypatch.setenv("TASKQ_ADMIN_UI_REQUIRE_AUTH", ambient_require_auth)
+    # Keep the nested router permissive on both sides so only the admin gate decides.
+    monkeypatch.setenv("TASKQ_PROGRESS_REQUIRE_AUTH", "false")
+    settings = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_ENVIRONMENT": "production",
+            "TASKQ_ADMIN_UI_REQUIRE_AUTH": injected_require_auth,
+            "TASKQ_PROGRESS_REQUIRE_AUTH": "false",
+        }
+    )
+
+    if expected_error:
+        with pytest.raises(RuntimeError, match="admin UI requires auth_dependency"):
+            create_router(stub_pool, settings=settings)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        return
+
+    bundle = create_router(stub_pool, settings=settings)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    assert bundle.settings is settings
+
+
+def test_injected_settings_are_the_single_instance_the_admin_publishes(
+    stub_pool: _StubPool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One instance: the bundle's, the published ``app.state`` value, the one
+    the templates render from, and the only settings the factory consults.
+
+    The ambient environment is made unloadable (a non-numeric acquire bound),
+    so a factory that fell back to the cascade would raise rather than quietly
+    serving from an environment nobody stated.
+    """
+    injected = _loaded_settings(TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS="7.5")
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "not-a-number")
+
+    bundle = create_router(stub_pool, settings=injected)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+
+    assert bundle.settings is injected
+    assert app.state.taskq_settings is injected
+    assert bundle.templates.globals["poll_interval_ms"] == 7500
+
+
+class _ProgressPubSub:
+    """redis-py PubSub double for the nested progress bridge.
+
+    Records the subscribed channel and fires ``subscribed``, so a test can
+    observe that a stream holds its admission permit before driving the next
+    request against the same mount. ``get_message`` blocks for the caller's own
+    bound, as a real broker read does, so a served stream suspends instead of
+    spinning the event loop while it holds its slot.
+    """
+
+    def __init__(self) -> None:
+        self.subscribed_channels: list[str | bytes] = []
+        self.subscribed = asyncio.Event()
+        # Never set: this double publishes no progress events, so a read waits
+        # out the caller's own bound exactly as a broker read with nothing to
+        # deliver does.
+        self._no_message = asyncio.Event()
+
+    async def subscribe(self, channel: str | bytes) -> None:
+        self.subscribed_channels.append(channel)
+        self.subscribed.set()
+
+    async def get_message(
+        self,
+        *,
+        ignore_subscribe_messages: bool = True,
+        timeout: float = 0,  # noqa: ASYNC109  # Why: mirrors redis-py PubSub.get_message's signature.
+    ) -> dict[str, Any] | None:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(self._no_message.wait(), timeout=timeout)
+        return None
+
+    async def unsubscribe(self, channel: str | bytes) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _ProgressRedis:
+    """Redis client double whose ``pubsub()`` answers one ``_ProgressPubSub``."""
+
+    def __init__(self) -> None:
+        self.pubsub_instance = _ProgressPubSub()
+
+    def pubsub(self) -> _ProgressPubSub:
+        return self.pubsub_instance
+
+
+_PROGRESS_JOB_ID = UUID("00000000-0000-0000-0000-000000000001")
+
+
+def _scripted_progress_pool(schema: str, *, progress_seq: int) -> _StubPool:
+    """A pool answering one schema's progress read and nothing else.
+
+    The statement is scripted with its schema qualifier, so a router serving
+    another app's schema fails loudly instead of quietly answering this row.
+    """
+    return _StubPool(
+        scripts={
+            f'"{schema}".jobs WHERE id = $1': StubRecord(
+                {
+                    "status": "running",
+                    "progress_seq": progress_seq,
+                    "progress_state": {"step": progress_seq},
+                }
+            )
+        }
+    )
+
+
+async def test_the_nested_progress_routes_enforce_the_injected_sse_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cap the admin's nested progress routes enforce is the injected
+    instance's, not the ambient environment's: the ambient limit disagrees, and
+    one held stream is enough to refuse the next."""
+    monkeypatch.setenv("TASKQ_PROGRESS_MAX_SSE_CONNECTIONS", "9")
+    redis = _ProgressRedis()
+    bundle = create_router(
+        _scripted_progress_pool("nested_cap", progress_seq=3),  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool double.
+        redis_client=redis,  # pyright: ignore[reportArgumentType]  # Why: duck-typed Redis double.
+        settings=_loaded_settings(
+            TASKQ_SCHEMA_NAME="nested_cap", TASKQ_PROGRESS_MAX_SSE_CONNECTIONS="1"
+        ),
+    )
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router, prefix="/admin")
+    stream_url = f"/admin/jobs/api/job/{_PROGRESS_JOB_ID}/progress/stream"
+
+    release = asyncio.Event()
+    held = asyncio.create_task(open_sse_stream(app, stream_url, hold_until=release))
+    try:
+        await asyncio.wait_for(redis.pubsub_instance.subscribed.wait(), timeout=5.0)
+        rejected = await open_sse_stream(app, stream_url)
+    finally:
+        release.set()
+        held_status = await held
+
+    assert held_status == 200
+    assert rejected == 429
+
+
+def test_an_unloaded_settings_instance_is_refused(stub_pool: _StubPool) -> None:
+    """A bare instance carries field defaults but no validated topology, so
+    serving from it would answer the schema and auth gate from values nobody
+    chose."""
+    with pytest.raises(ValueError, match="never ran a load"):
+        create_router(stub_pool, settings=TaskQSettings())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [42, object(), ["admin_ui_polling_interval_seconds"], "taskq"],
+    ids=["int", "object", "list", "str"],
+)
+def test_a_settings_type_that_is_neither_settings_nor_mapping_is_refused(
+    stub_pool: _StubPool, settings: object
+) -> None:
+    with pytest.raises(TypeError, match="loaded TaskQSettings"):
+        create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+            stub_pool,
+            settings=settings,  # type: ignore[arg-type]  # Why: the runtime type guard is what this pins; the annotation forbids the value on purpose.
+        )
+
+
+def test_a_mapping_supplies_settings_field_values(
+    stub_pool: _StubPool,
+) -> None:
+    """The mapping form is a set of field overrides resolved by the settings
+    loader, so its values reach the same places a loaded instance's do."""
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        stub_pool, settings={"admin_ui_polling_interval_seconds": "3.5"}
+    )
+
+    assert bundle.templates.globals["poll_interval_ms"] == 3500
+
+
+def test_a_mapping_with_an_unknown_field_is_refused(stub_pool: _StubPool) -> None:
+    """A misspelt key must not be silently dropped: the operator would then
+    believe a setting took effect that never did."""
+    with pytest.raises(ValueError, match="admin_ui_polling_intervall"):
+        create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+            stub_pool, settings={"admin_ui_polling_intervall": "3.5"}
+        )
+
+
+def test_settings_none_keeps_the_environment_cascade(
+    stub_pool: _StubPool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The default form resolves the ``.env`` cascade and process environment,
+    including the schema and polling interval."""
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", "ambient_schema")
+    monkeypatch.setenv("TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS", "4.5")
+
+    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+    assert bundle.schema == "ambient_schema"
+    assert bundle.templates.globals["poll_interval_ms"] == 4500
+
+
+# ── Schema precedence ─────────────────────────────────────────────────
+#
+# ``explicit schema=`` > the ``client``'s schema > ``resolved_settings``'
+# ``schema_name`` > the model default (``"taskq"``). The resolved schema is
+# the bundle's, published as ``app.state.taskq_schema``, and the nested
+# progress routes read it per request through the admin's resolver.
+
+
+def test_an_explicit_schema_wins_over_the_injected_settings_schema(
+    stub_pool: _StubPool,
+) -> None:
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        stub_pool,
+        schema="explicit_schema",
+        settings=_loaded_settings(TASKQ_SCHEMA_NAME="settings_schema"),
+    )
+
+    assert bundle.schema == "explicit_schema"
+
+
+def test_an_explicit_schema_replaces_an_invalid_mapping_schema_before_validation(
+    stub_pool: _StubPool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The unused mapping and ambient schema cannot reject the explicit winner."""
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", "also-invalid")
+
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        stub_pool,
+        schema="explicit_schema",
+        settings={"schema_name": "invalid-schema"},
+    )
+
+    assert bundle.schema == "explicit_schema"
+
+
+def test_the_clients_schema_replaces_an_invalid_mapping_schema_before_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wired client owns the schema without validating the unused mapping value."""
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", "also-invalid")
+
+    bundle = create_router(
+        client=_unopened_client(schema="client_schema"),
+        settings={"schema_name": "invalid-schema"},
+    )
+
+    assert bundle.schema == "client_schema"
+
+
+def test_an_injected_settings_schema_wins_over_the_ambient_one(
+    stub_pool: _StubPool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", "ambient_schema")
+
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        stub_pool, settings=_loaded_settings(TASKQ_SCHEMA_NAME="settings_schema")
+    )
+
+    assert bundle.schema == "settings_schema"
+
+
+def test_a_settings_schema_left_unset_falls_back_to_the_model_default(
+    stub_pool: _StubPool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("TASKQ_SCHEMA_NAME", raising=False)
+
+    bundle = create_router(stub_pool, settings=_loaded_settings())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+    assert bundle.schema == "taskq"
+
+
+def test_the_clients_schema_outranks_the_injected_settings_schema() -> None:
+    """A client's schema is the one its pool, backend, and enqueues use, so
+    inheriting it keeps the admin's reads and writes together."""
+    tq = _unopened_client(schema="client_schema")
+
+    bundle = create_router(
+        client=tq, settings=_loaded_settings(TASKQ_SCHEMA_NAME="settings_schema")
+    )
+
+    assert bundle.schema == "client_schema"
+    assert bundle.settings.schema_name == "settings_schema", (
+        "the client's schema decides the mount; the injected instance is still "
+        "what the bundle serves every other setting from"
+    )
+
+
+def test_a_backend_on_another_schema_is_refused_against_the_resolved_schema(
+    stub_pool: _StubPool,
+) -> None:
+    """Resolution happens before the backend check, so a backend disagreeing
+    with the settings-derived schema is refused at construction rather than
+    reading one schema while writing another."""
+    backend = postgres_backend_for_pool(stub_pool, "other_schema")
+
+    with pytest.raises(ValueError, match="does not match the admin schema"):
+        create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+            stub_pool,
+            backend=backend,
+            settings=_loaded_settings(TASKQ_SCHEMA_NAME="settings_schema"),
+        )
+
+
+# ── Two assembled admin + progress apps in one process ────────────────
+
+
+async def test_two_assembled_admin_apps_keep_their_injected_settings_isolated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two apps assembled through the production entry points - ``TaskQ``, the
+    admin factory, ``setup_admin_state``, and the nested progress routes -
+    serve their own settings, schema, polling interval, cookie/framing policy,
+    and progress state and stream in one process.
+
+    Every ambient value disagrees with both apps, and the ambient acquire bound
+    is not a number: an assembly that fell back to the environment cascade
+    would fail before serving rather than quietly agreeing with the ambient
+    environment.
+    """
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "production")
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", "ambient_schema")
+    monkeypatch.setenv("TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS", "42")
+    monkeypatch.setenv("TASKQ_ADMIN_UI_SECURE_COOKIES", "true")
+    monkeypatch.setenv("TASKQ_ADMIN_UI_FRAME_ANCESTORS", "self")
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "not-a-number")
+
+    assembled: dict[str, tuple[FastAPI, TaskQSettings, _ProgressRedis]] = {}
+    clients: list[TaskQ] = []
+    try:
+        for name, polling, secure_cookies, frame_ancestors, progress_seq in (
+            ("alpha", "7.5", "true", "self", 11),
+            ("beta", "1.5", "false", "none", 22),
+        ):
+            schema = f"{name}_schema"
+            settings = _loaded_settings(
+                TASKQ_SCHEMA_NAME=schema,
+                TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS=polling,
+                TASKQ_ADMIN_UI_SECURE_COOKIES=secure_cookies,
+                TASKQ_ADMIN_UI_FRAME_ANCESTORS=frame_ancestors,
+            )
+            redis = _ProgressRedis()
+            client = TaskQ(
+                pool=_scripted_progress_pool(schema, progress_seq=progress_seq),  # type: ignore[arg-type]  # Why: duck-typed pool double; any object stands in for a caller-owned pool.
+                settings=settings,
+                redis_client=redis,
+            )
+            await client.open()
+            clients.append(client)
+            bundle = create_router(client=client, settings=settings)
+            app = FastAPI()
+            setup_admin_state(app, bundle)
+            app.include_router(bundle.router, prefix="/admin")
+            assembled[name] = (app, settings, redis)
+
+        alpha_app, alpha_settings, alpha_redis = assembled["alpha"]
+        beta_app, beta_settings, beta_redis = assembled["beta"]
+
+        async with (
+            settled_sse_shutdown_watcher(),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=alpha_app),
+                base_url="http://alpha",
+                follow_redirects=False,
+            ) as alpha_client,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=beta_app),
+                base_url="http://beta",
+                follow_redirects=False,
+            ) as beta_client,
+        ):
+            alpha_root = await alpha_client.get("/admin/")
+            beta_root = await beta_client.get("/admin/")
+            alpha_state = await alpha_client.get(f"/admin/jobs/api/job/{_PROGRESS_JOB_ID}/state")
+            beta_state = await beta_client.get(f"/admin/jobs/api/job/{_PROGRESS_JOB_ID}/state")
+            alpha_frames: list[str] = []
+            beta_frames: list[str] = []
+            alpha_stream = await open_sse_stream(
+                alpha_app,
+                f"/admin/jobs/api/job/{_PROGRESS_JOB_ID}/progress/stream",
+                frames=alpha_frames,
+            )
+            beta_stream = await open_sse_stream(
+                beta_app,
+                f"/admin/jobs/api/job/{_PROGRESS_JOB_ID}/progress/stream",
+                frames=beta_frames,
+            )
+
+        # Published state: each app serves its own instance, schema, and
+        # polling interval, and nothing loaded from the environment.
+        assert alpha_app.state.taskq_settings is alpha_settings
+        assert beta_app.state.taskq_settings is beta_settings
+        assert alpha_app.state.taskq_settings is not beta_app.state.taskq_settings
+        assert (alpha_app.state.taskq_schema, beta_app.state.taskq_schema) == (
+            "alpha_schema",
+            "beta_schema",
+        )
+        assert alpha_app.state.taskq_templates.globals["poll_interval_ms"] == 7500
+        assert beta_app.state.taskq_templates.globals["poll_interval_ms"] == 1500
+
+        # Security headers follow each app's own cookie and framing policy.
+        assert alpha_root.status_code == 302
+        assert beta_root.status_code == 302
+        alpha_cookie = alpha_root.headers["set-cookie"]
+        beta_cookie = beta_root.headers["set-cookie"]
+        assert "Secure" in alpha_cookie and "Secure" not in beta_cookie
+        assert alpha_root.headers["content-security-policy"] == "frame-ancestors 'self'"
+        assert beta_root.headers["content-security-policy"] == "frame-ancestors 'none'"
+        assert alpha_root.headers["x-frame-options"] == "SAMEORIGIN"
+        assert beta_root.headers["x-frame-options"] == "DENY"
+
+        # Progress state and stream answer each app's own schema: the reads
+        # are scripted per schema, and each stream subscribed its own channel.
+        assert alpha_state.status_code == 200, alpha_state.text
+        assert beta_state.status_code == 200, beta_state.text
+        assert alpha_state.json()["progress_seq"] == 11
+        assert beta_state.json()["progress_seq"] == 22
+        assert alpha_stream == 200
+        assert beta_stream == 200
+        assert '{"step":11}' in "".join(alpha_frames)
+        assert '{"step":22}' in "".join(beta_frames)
+        assert alpha_redis.pubsub_instance.subscribed_channels == [
+            progress_channel("alpha_schema", _PROGRESS_JOB_ID)
+        ]
+        assert beta_redis.pubsub_instance.subscribed_channels == [
+            progress_channel("beta_schema", _PROGRESS_JOB_ID)
+        ]
+
+        # Nothing mutated the process environment to get there.
+        assert os.environ["TASKQ_SCHEMA_NAME"] == "ambient_schema"
+        assert os.environ["TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS"] == "42"
+    finally:
+        for client in clients:
+            await client.close()

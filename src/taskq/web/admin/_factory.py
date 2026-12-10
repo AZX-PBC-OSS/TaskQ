@@ -35,6 +35,7 @@ from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.registry import registry as _rl_singleton
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
+from taskq.web._settings import resolve_router_settings
 from taskq.web.admin import _static
 from taskq.web.admin._constants import (
     BADGE_CHIP_BASE,
@@ -872,6 +873,12 @@ class AdminBundle:
     wired a :class:`TaskQ` client, ``client`` is that client and the live
     pool, backend, and Redis client are read from it on every request.
 
+    ``settings`` is the resolved :class:`~taskq.settings.TaskQSettings` this
+    bundle serves from: the instance the host injected, or the environment
+    cascade when it injected none. ``setup_admin_state`` publishes it as
+    ``app.state.taskq_settings``, and the nested progress router mounted
+    inside ``router`` enforces the same instance.
+
     ``stream_pool`` is the host's dedicated pool for long-lived LISTEN
     streams, or ``None`` when they share the primary pool. TaskQ never closes
     it.
@@ -952,13 +959,18 @@ def _legacy_taskq_keys_being_shadowed(state: Any, bundle: AdminBundle) -> list[s
     return shadowed
 
 
-def _resolve_wiring_schema(schema: str | None, client: "TaskQ | None") -> str:
+def _resolve_wiring_schema(schema: str | None, client: "TaskQ | None", settings_schema: str) -> str:
     """The schema the whole wiring agrees on, validated as a SQL identifier.
 
     ``None`` is the omitted-value sentinel: a client's own schema when one is
-    given, otherwise the default. An explicit schema that disagrees with the
-    client is refused here rather than discovered on the first page view,
+    given, otherwise the resolved settings' ``schema_name`` (``"taskq"`` when
+    the settings never configured one). An explicit schema that disagrees with
+    the client is refused here rather than discovered on the first page view,
     because the two halves would then read one schema and write another.
+
+    The client outranks the settings: a client may itself have been built from
+    settings, and its schema is the one its pool, backend, and enqueues use, so
+    inheriting it is the only answer that keeps reads and writes together.
     """
     if client is not None:
         if schema is not None and schema != client.schema:
@@ -967,7 +979,7 @@ def _resolve_wiring_schema(schema: str | None, client: "TaskQ | None") -> str:
                 f"{client.schema!r}; omit schema to inherit the client's"
             )
         return require_schema(client.schema)
-    return require_schema(schema if schema is not None else "taskq")
+    return require_schema(schema if schema is not None else settings_schema)
 
 
 def _reject_client_resource_conflicts(
@@ -1418,6 +1430,7 @@ def create_router(
     redirect_bare_prefix: bool = False,
     client: "TaskQ | None" = None,
     stream_pool: asyncpg.Pool | None = None,
+    settings: TaskQSettings | Mapping[str, str | None] | None = None,
 ) -> AdminBundle:
     """Create the admin UI FastAPI router.
 
@@ -1453,6 +1466,20 @@ def create_router(
     ``base_path`` must match the prefix passed to ``include_router`` (e.g.
     ``"/admin"``).  It is injected as a Jinja2 global so templates can build
     prefix-safe URLs with ``{{ base_path }}/queues`` etc.
+
+    ``settings`` is where this router's configuration comes from: a loaded
+    :class:`~taskq.settings.TaskQSettings` (used as given, with no
+    ``os.environ`` or dotfile reads, so an embedded host decides what the
+    admin enforces), a mapping of settings field names to raw values (resolved
+    through ``load_with_overrides``, so unknown field names raise
+    ``ValueError`` and a field the mapping does not name keeps its ambient
+    value), or ``None`` (default) for the ``.env`` cascade and process
+    environment. The resolved instance is published on ``AdminBundle.settings``
+    and ``app.state.taskq_settings``, drives the fail-closed auth gate, the
+    template's polling interval, the CSRF cookie and framing policy, and is
+    propagated to the nested progress router this one mounts. The schema
+    resolves as ``schema=`` (or the ``client``'s when one is wired) and
+    otherwise this instance's ``schema_name``.
 
     Every call returns a bundle that owns its own DB clock offset and Redis
     health cache, so two admin apps served from one process never render
@@ -1509,7 +1536,15 @@ def create_router(
     string. Requires ``base_path`` to be set, and the prefix is validated
     (same-origin relative path) before any redirect is built from it.
     """
-    resolved_schema = _resolve_wiring_schema(schema, client)
+    settings_to_resolve = settings
+    if isinstance(settings, Mapping) and (schema is not None or client is not None):
+        # The explicit or client schema wins before the unused mapping and
+        # ambient values are validated, matching the other factory surfaces.
+        mapping_settings = dict(settings)
+        mapping_settings["schema_name"] = None
+        settings_to_resolve = mapping_settings
+    resolved_settings = resolve_router_settings(settings_to_resolve)
+    resolved_schema = _resolve_wiring_schema(schema, client, resolved_settings.schema_name)
     _reject_client_resource_conflicts(
         client=client,
         pg_pool=pg_pool,
@@ -1529,8 +1564,6 @@ def create_router(
         # another name: normalize so the LISTEN budget (and every consumer's
         # dedicated flag) reads one normalized value.
         normalized_stream_pool = None
-
-    settings = TaskQSettings.load()
 
     # Session re-check derivation : prefer the explicit parameter, fall
     # back to the attribute the taskq auth dependencies attach. An auth
@@ -1566,7 +1599,8 @@ def create_router(
     clock_offset = _DbClockOffset()
     health_cache = _RedisHealthCache()
     env.globals["base_path"] = base_path  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals; str is valid.
-    env.globals["poll_interval_ms"] = int(settings.admin_ui_polling_interval_seconds * 1000)  # pyright: ignore[reportArgumentType]  # Why: same as above; int is a valid template global.
+    poll_interval_ms = int(resolved_settings.admin_ui_polling_interval_seconds * 1000)
+    env.globals["poll_interval_ms"] = poll_interval_ms  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals; int is valid.
     # Why a callable rather than a plain value: the token is per request (the
     # auth dependency arms it from the live sso session cookie), so it cannot
     # be baked into the environment at startup. The chrome calls it to decide
@@ -1610,7 +1644,7 @@ def create_router(
         Depends(_app_caches_dependency(clock_offset, health_cache)),
     ]
     router_kwargs: dict[str, Any] = {
-        "route_class": _csrf_route_class(settings),
+        "route_class": _csrf_route_class(resolved_settings),
         "dependencies": router_dependencies,
         "include_in_schema": include_in_schema,
     }
@@ -1618,8 +1652,8 @@ def create_router(
     router = APIRouter(**router_kwargs)
 
     if auth_dependency is None:
-        is_dev_env = settings.is_dev_environment
-        if not is_dev_env and settings.admin_ui_require_auth:
+        is_dev_env = resolved_settings.is_dev_environment
+        if not is_dev_env and resolved_settings.admin_ui_require_auth:
             raise RuntimeError(
                 "admin UI requires auth_dependency in non-dev environments "
                 "(set TASKQ_ADMIN_UI_REQUIRE_AUTH=false to disable)"
@@ -1637,7 +1671,7 @@ def create_router(
         )
         logger.warning(
             "admin-ui-no-auth",
-            environment=settings.environment,
+            environment=resolved_settings.environment,
             detail=(
                 "admin UI is being served with no authentication: "
                 f"{suppressed_by}. Every admin route is reachable by anyone "
@@ -1692,6 +1726,10 @@ def create_router(
         resolve_redis_client=get_redis_client,
         session_verifier=session_verifier,
         include_in_schema=include_in_schema,
+        # The resolved instance, not the environment: the nested routes must
+        # enforce the same configuration as the mount that owns them, and a
+        # second load here would read whatever the ambient environment says.
+        settings=resolved_settings,
         # The progress routes share the admin mount, so they share its error
         # boundary: a host handler for a more specific exception class must
         # not answer an admin progress request before the admin's surface.
@@ -1709,7 +1747,7 @@ def create_router(
         pg_pool=pg_pool,
         schema=resolved_schema,
         redis_client=redis_client,
-        settings=settings,
+        settings=resolved_settings,
         base_path=base_path,
         db_clock_offset=clock_offset,
         redis_health_cache=health_cache,
