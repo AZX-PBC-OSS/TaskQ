@@ -133,7 +133,7 @@ class Backend(Protocol):
         fallback_result_ttl: timedelta | None = None,
         *,
         result_bytes: bytes | None = None,
-    ) -> bool: ...  # result OR result_bytes (its orjson encoding); never both
+    ) -> bool: ...  # result OR result_bytes (its meteorjson encoding); never both
     async def mark_succeeded_with_conn(
         self,
         conn,
@@ -383,7 +383,7 @@ forever; the cache raises `TypeError` at first use instead).
 keeps the enqueue-pinned `result_expires_at`, silently expiring results at
 completion; a v2 implementation errors loudly on the unexpected keyword at
 the first succeeded job).  The same methods gained the `result_bytes`
-keyword: the result's orjson encoding, produced once by the worker
+keyword: the result's meteorjson encoding, produced once by the worker
 consumer.  An implementation that ignores it stores a NULL result (and NULL
 `result_size_bytes`) for every consumer-completed job, silently; it must
 bind `result_bytes.decode("utf-8")`, store `result_size_bytes =

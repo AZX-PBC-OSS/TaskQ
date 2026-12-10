@@ -1,4 +1,4 @@
-"""orjson-backed JSON helpers.
+"""meteorjson-backed JSON helpers.
 
 The library never imports stdlib ``json`` directly. Use ``dumps`` / ``loads``
 from this module so behaviour is consistent and the serialization hot path
@@ -14,10 +14,10 @@ field type is the source of truth, not the deserializer's guess.
 
 from __future__ import annotations
 
-import json as _stdlib_json  # noqa: TID251  # Why: orjson silently keeps the last value on duplicate JSON object keys; stdlib json.loads with object_pairs_hook is the proven parser that rejects duplicate keys without hand-rolling a parser.
+import json as _stdlib_json  # noqa: TID251  # Why: meteorjson silently keeps the last value on duplicate JSON object keys; stdlib json.loads with object_pairs_hook is the proven parser that rejects duplicate keys without hand-rolling a parser.
 from typing import Any, Final
 
-import orjson
+import meteorjson
 from tors import contains_unescaped
 
 from taskq.exceptions import UnencodableValue
@@ -37,7 +37,7 @@ __all__ = [
     "structlog_serializer",
 ]
 
-# orjson renders a NUL codepoint as exactly these six bytes.
+# meteorjson renders a NUL codepoint as exactly these six bytes.
 _NUL_ESCAPE_BYTES = b"\\u0000"
 
 NUL_JSONB_ERROR: Final[str] = (
@@ -53,14 +53,14 @@ and no site can drift behind the wording tests pin.
 """
 
 
-def _orjson_fallback(obj: Any) -> Any:
-    """Convert types orjson can't serialize natively to a JSON-safe form.
+def _json_fallback(obj: Any) -> Any:
+    """Convert types meteorjson can't serialize natively to a JSON-safe form.
 
-    Only reached when *obj* is not a type orjson handles (UUID, datetime,
+    Only reached when *obj* is not a type meteorjson handles (UUID, datetime,
     str, int, float, bool, None, list, dict).  Kept fast-path: the vast
     majority of values never hit this function.
     """
-    cls: type[Any] = type(obj)  # pyright: ignore[reportUnknownVariableType]  # Why: obj is Any from orjson's default function; type() always returns a valid type object.
+    cls: type[Any] = type(obj)  # pyright: ignore[reportUnknownVariableType]  # Why: obj is Any from meteorjson's default function; type() always returns a valid type object.
     mod = cls.__module__
     name = cls.__qualname__
 
@@ -77,7 +77,7 @@ def _orjson_fallback(obj: Any) -> Any:
 
 
 def dumps(value: Any, /, *, sort_keys: bool = False) -> bytes:
-    """Serialize to bytes. Uses orjson defaults (UTC datetimes, UUID, etc.).
+    """Serialize to bytes. Uses meteorjson defaults (UTC datetimes, UUID, etc.).
 
     Set ``sort_keys`` for canonical comparisons that require recursive
     lexicographic object-key ordering.
@@ -102,7 +102,7 @@ def dumps(value: Any, /, *, sort_keys: bool = False) -> bytes:
     otherwise surface as a silently rewritten key on read-back. NUL handling
     (``dumps_jsonb_str``) and all other behaviour are unchanged.
 
-    Every ``TypeError`` orjson raises here, a lone surrogate, a
+    Every ``TypeError`` meteorjson raises here, a lone surrogate, a
     non-``str`` dict key, an object the fallback cannot convert, is
     re-raised as :class:`~taskq.exceptions.UnencodableValue` (a
     ``TypeError`` subclass, so ``except TypeError`` callers and wording
@@ -112,27 +112,29 @@ def dumps(value: Any, /, *, sort_keys: bool = False) -> bytes:
     escapes rather than strands.
     """
     try:
-        return orjson.dumps(
+        return meteorjson.dumps(
             value,
-            default=_orjson_fallback,
+            default=_json_fallback,
             option=(
-                orjson.OPT_NAIVE_UTC | orjson.OPT_UTC_Z | (orjson.OPT_SORT_KEYS if sort_keys else 0)
+                meteorjson.OPT_NAIVE_UTC
+                | meteorjson.OPT_UTC_Z
+                | (meteorjson.OPT_SORT_KEYS if sort_keys else 0)
             ),
         )
     except TypeError as exc:
         raise UnencodableValue(str(exc)) from exc
 
 
-def embed_encoded(data: bytes, /) -> orjson.Fragment:
+def embed_encoded(data: bytes, /) -> meteorjson.Fragment:
     """Wrap :func:`dumps` output so a containing document embeds it verbatim.
 
-    orjson emits a nested value exactly as it emits that value at top
+    meteorjson emits a nested value exactly as it emits that value at top
     level, so a document built around the embedded bytes is byte-identical
     to one that encodes the original value in place, for the price of a
     copy of the bytes rather than a second walk of the value. The bytes
-    must be :func:`dumps` output: orjson embeds a fragment unvalidated.
+    must be :func:`dumps` output: meteorjson embeds a fragment unvalidated.
     """
-    return orjson.Fragment(data)
+    return meteorjson.Fragment(data)
 
 
 def dumps_str(value: Any, /, *, sort_keys: bool = False) -> str:
@@ -151,7 +153,7 @@ def dumps_str(value: Any, /, *, sort_keys: bool = False) -> str:
 
 
 def _encoded_has_nul(data: bytes, /) -> bool:
-    """True when *data* (orjson output) encodes a real NUL codepoint.
+    """True when *data* (meteorjson output) encodes a real NUL codepoint.
 
     Delegates to tors's ``contains_unescaped`` (Rust, zero-copy,
     GIL-released), the escape-parity scan: an occurrence of
@@ -289,7 +291,7 @@ def loads(data: bytes | bytearray | memoryview | str, /) -> Any:
     ``model_validate`` coerces them to ``UUID`` when the field is typed
     ``UUID``, and keeps them as ``str`` when the field is typed ``str``.
     """
-    return orjson.loads(data)
+    return meteorjson.loads(data)
 
 
 def loads_strict_json_object(raw: str, /, *, what: str = "JSON object") -> dict[str, object]:
@@ -331,19 +333,19 @@ def loads_strict_json_object(raw: str, /, *, what: str = "JSON object") -> dict[
 
 def decode_result_bytes(data: bytes, /) -> Any:
     """Decode pre-serialized ``result_bytes`` for storage, rejecting
-     undecodable input with the canonical message.
+    undecodable input with the canonical message.
 
-     Both backends' ``result_bytes`` boundaries call this one helper, so a
-     bad encoding raises a byte-identical ``ValueError`` on either backend
-    , the standard the NUL and empty guards already hold. Bound as text
-     and cast server-side, the same bytes would surface as a
-     ``PostgresError`` the terminal-write classification reads as
-     transient infrastructure, looping the job through reclaim on a
-     permanent data defect; orjson output is always valid JSON, so this
-     fires only for direct Backend-protocol callers. The parse also
-     proves the bytes are decodable utf-8 (orjson rejects undecodable
-     input with the same exception family), so a caller binding
-     ``data.decode("utf-8")`` afterwards cannot fail there.
+    Both backends' ``result_bytes`` boundaries call this one helper, so a
+    bad encoding raises a byte-identical ``ValueError`` on either backend,
+    the standard the NUL and empty guards already hold. Bound as text and
+    cast server-side, the same bytes would surface as a ``PostgresError``
+    the terminal-write classification reads as transient infrastructure,
+    looping the job through reclaim on a permanent data defect;
+    :func:`dumps` output is always valid JSON, so this fires only for
+    direct Backend-protocol callers. The parse also proves the bytes are
+    decodable UTF-8 (``meteorjson`` rejects undecodable input with the same
+    exception family), so a caller binding ``data.decode("utf-8")``
+    afterwards cannot fail there.
     """
     try:
         return loads(data)
@@ -358,7 +360,7 @@ def structlog_serializer(value: Any, /, **_kwargs: Any) -> str:
     """Serialize to ``str`` for structlog's ``JSONRenderer(serializer=...)``.
 
     Accepts and ignores ``**_kwargs`` (e.g. ``default``) that structlog passes
-    internally, orjson handles all types we encounter natively and does not
-    use the ``default`` fallback that stdlib ``json`` requires.
+    internally; meteorjson handles all types we encounter natively and does
+    not use the ``default`` fallback that stdlib ``json`` requires.
     """
     return dumps_str(value)

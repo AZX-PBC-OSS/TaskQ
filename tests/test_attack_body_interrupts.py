@@ -43,11 +43,11 @@ from dataclasses import replace as _dc_replace
 from datetime import UTC, datetime, timedelta
 
 import asyncpg
-import orjson
 import pytest
 from pydantic import BaseModel
 
 from taskq._ids import new_uuid
+from taskq._json import loads
 from taskq.backend._protocol import JobRow
 from taskq.constants import check_max_attempts_domain
 from taskq.context import JobContext
@@ -649,9 +649,7 @@ async def test_body_that_finished_inside_the_deadline_is_not_a_timeout(
 
     assert outcome == "succeeded", outcome
     assert len(backend.mark_succeeded_calls) == 1, backend.mark_succeeded_calls
-    assert orjson.loads(backend.mark_succeeded_calls[0][3]) == {"ok": True}, (
-        backend.mark_succeeded_calls
-    )
+    assert loads(backend.mark_succeeded_calls[0][3]) == {"ok": True}, backend.mark_succeeded_calls
     assert not backend.mark_failed_or_retry_calls, backend.mark_failed_or_retry_calls
     assert body_result == {"ok": True}
     assert probe.fires == 1, (
@@ -728,9 +726,7 @@ async def test_sync_body_that_finished_inside_the_deadline_is_not_a_timeout(
 
     assert outcome == "succeeded", outcome
     assert len(backend.mark_succeeded_calls) == 1, backend.mark_succeeded_calls
-    assert orjson.loads(backend.mark_succeeded_calls[0][3]) == {"ok": True}, (
-        backend.mark_succeeded_calls
-    )
+    assert loads(backend.mark_succeeded_calls[0][3]) == {"ok": True}, backend.mark_succeeded_calls
     assert not backend.mark_failed_or_retry_calls, backend.mark_failed_or_retry_calls
     assert not timeout_metric_calls, timeout_metric_calls
     assert not any(entry.get("event") == "job_timeout" for entry in logs), logs
@@ -907,9 +903,7 @@ async def test_deadline_cancel_landing_on_a_recorded_in_time_body_is_its_outcome
 
     assert outcome == "succeeded", outcome
     assert len(backend.mark_succeeded_calls) == 1, backend.mark_succeeded_calls
-    assert orjson.loads(backend.mark_succeeded_calls[0][3]) == {"ok": True}, (
-        backend.mark_succeeded_calls
-    )
+    assert loads(backend.mark_succeeded_calls[0][3]) == {"ok": True}, backend.mark_succeeded_calls
     assert not backend.mark_failed_or_retry_calls, backend.mark_failed_or_retry_calls
     assert not backend.mark_cancelled_calls, backend.mark_cancelled_calls
     assert not timeout_metric_calls, timeout_metric_calls
@@ -1090,9 +1084,7 @@ async def test_body_stamped_exactly_at_the_deadline_is_its_own_outcome(
 
     assert outcome == "succeeded", outcome
     assert len(backend.mark_succeeded_calls) == 1, backend.mark_succeeded_calls
-    assert orjson.loads(backend.mark_succeeded_calls[0][3]) == {"ok": True}, (
-        backend.mark_succeeded_calls
-    )
+    assert loads(backend.mark_succeeded_calls[0][3]) == {"ok": True}, backend.mark_succeeded_calls
     assert not backend.mark_failed_or_retry_calls, backend.mark_failed_or_retry_calls
     assert not backend.mark_cancelled_calls, backend.mark_cancelled_calls
     assert not timeout_metric_calls, timeout_metric_calls

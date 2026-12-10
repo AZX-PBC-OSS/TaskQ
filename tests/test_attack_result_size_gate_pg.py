@@ -86,12 +86,12 @@ def make_backend(module_pg_pool: asyncpg.Pool, module_pg_schema: ModulePgSchema)
 
 
 def _sized_result(size_target: int) -> bytes:
-    """orjson output measuring exactly *size_target* bytes: the blob key
+    """Serialized JSON bytes measuring exactly *size_target* bytes: the blob key
     pads to the byte, asserted below so a format drift fails loudly here
     and not as a confusing off-by-one downstream."""
-    import orjson
+    from taskq._json import dumps
 
-    data = orjson.dumps({"blob": "x" * (size_target - 11)})
+    data = dumps({"blob": "x" * (size_target - 11)})
     assert len(data) == size_target, (len(data), size_target)
     return data
 
@@ -124,10 +124,10 @@ class TestResultSizeGateBoundary:
         # against the exact input, and result_size_bytes is the input
         # byte length - the same number the gate measured at the
         # boundary, recorded without truncation.
-        import orjson
+        from taskq._json import loads
 
         assert row["result"] is not None
-        assert orjson.loads(str(row["result"])) == orjson.loads(data)
+        assert loads(str(row["result"])) == loads(data)
 
     async def test_exactly_at_cap_is_stored_in_full(
         self,

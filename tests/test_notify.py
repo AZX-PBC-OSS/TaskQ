@@ -22,6 +22,7 @@ from unittest.mock import AsyncMock, Mock
 import asyncpg
 import pytest
 
+from taskq._json import dumps_str
 from taskq.backend.clock import Clock
 from taskq.backend.postgres import PostgresBackend
 from taskq.constants import (
@@ -1784,11 +1785,7 @@ class TestCancelEventRouting:
         job_id: str = "job-abc",
         worker_id: uuid.UUID = _WORKER_ID,
     ) -> str:
-        import orjson
-
-        return orjson.dumps(
-            {"type": "cancel", "job_id": job_id, "worker_id": str(worker_id)}
-        ).decode()
+        return dumps_str({"type": "cancel", "job_id": job_id, "worker_id": str(worker_id)})
 
     async def test_events_callback_wakes_cancel_subscriber_for_matching_worker(self) -> None:
         """Fleet events callback sets _cancel_subscribers when worker_id matches."""
@@ -1820,9 +1817,7 @@ class TestCancelEventRouting:
         backend = _make_backend()
         cb = _make_events_callback(backend, _WORKER_ID)
 
-        import orjson
-
-        payload = orjson.dumps({"type": "reschedule", "worker_id": str(_WORKER_ID)}).decode()
+        payload = dumps_str({"type": "reschedule", "worker_id": str(_WORKER_ID)})
 
         async with backend.subscribe_cancel_wake() as event:
             cb(_mock_conn(), 0, "taskq_events_taskq_test", payload)
@@ -1863,9 +1858,7 @@ class TestCancelEventRouting:
         backend = _make_backend()
         cb = _make_worker_events_callback(backend)
 
-        import orjson
-
-        payload = orjson.dumps({"type": "heartbeat_ping", "worker_id": str(_WORKER_ID)}).decode()
+        payload = dumps_str({"type": "heartbeat_ping", "worker_id": str(_WORKER_ID)})
 
         async with backend.subscribe_cancel_wake() as event:
             cb(_mock_conn(), 0, f"taskq_worker_taskq_test_{_WORKER_ID}", payload)
@@ -1887,11 +1880,7 @@ class TestCancelEventRouting:
         backend = _make_backend()
         cb = _make_worker_events_callback(backend)
 
-        import orjson
-
-        payload = orjson.dumps(
-            {"type": "cancel", "job_id": "x", "worker_id": str(_WORKER_ID)}
-        ).decode()
+        payload = dumps_str({"type": "cancel", "job_id": "x", "worker_id": str(_WORKER_ID)})
 
         async with (
             backend.subscribe_cancel_wake() as event_a,

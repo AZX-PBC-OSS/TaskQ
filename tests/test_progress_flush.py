@@ -14,7 +14,7 @@ from typing import cast
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
-import orjson
+import meteorjson
 import pytest
 import structlog
 from hypothesis import given
@@ -329,7 +329,7 @@ async def test_flush_buffer_rejects_nul_before_touching_connection() -> None:
 
 
 def _encodes_of(data: dict[str, object], encoded: list[object]) -> int:
-    """How many orjson encodes walked *data*, at top level or as a value."""
+    """How many meteorjson encodes walked *data*, at top level or as a value."""
     return sum(
         1
         for value in encoded
@@ -366,13 +366,13 @@ async def test_flush_binds_the_data_bytes_ctx_progress_already_encoded(
     and the document it binds is byte-identical to a fresh encode of the
     snapshot - key order, nesting and escaping included."""
     encoded: list[object] = []
-    real_dumps = orjson.dumps
+    real_dumps = meteorjson.dumps
 
     def recording_dumps(value: object, *args: object, **kwargs: object) -> bytes:
         encoded.append(value)
-        return real_dumps(value, *args, **kwargs)  # type: ignore[arg-type]  # Why: pass-through of orjson's own keyword options.
+        return real_dumps(value, *args, **kwargs)  # type: ignore[arg-type]  # Why: pass-through of meteorjson's own keyword options.
 
-    monkeypatch.setattr(orjson, "dumps", recording_dumps)
+    monkeypatch.setattr(meteorjson, "dumps", recording_dumps)
 
     job_id = UUID("00000000-0000-0000-0000-aabbccddee02")
     buf = _ProgressBuffer(job_id=job_id, base_seq=0, attempt=1)

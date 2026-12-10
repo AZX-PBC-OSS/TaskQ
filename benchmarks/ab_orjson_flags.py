@@ -25,27 +25,27 @@ from uuid import (
     uuid4,  # noqa: TID251  # Why: throwaway payload ids for a serialization A/B; PK locality is not the variable under test.
 )
 
-import orjson
+import meteorjson
 
 sys.path.insert(0, str(Path(__file__).parent))
 
 import stress_dispatch
 from bench_hotspots import ABResult, ab_bench, report
 
-_A_FLAGS = orjson.OPT_NAIVE_UTC | orjson.OPT_UTC_Z | orjson.OPT_NON_STR_KEYS
-_B_FLAGS = orjson.OPT_NAIVE_UTC | orjson.OPT_UTC_Z
+_A_FLAGS = meteorjson.OPT_NAIVE_UTC | meteorjson.OPT_UTC_Z | meteorjson.OPT_NON_STR_KEYS
+_B_FLAGS = meteorjson.OPT_NAIVE_UTC | meteorjson.OPT_UTC_Z
 
 
 # Mirror dumps() exactly: same default fallback, only the flags differ.
-from taskq._json import _orjson_fallback  # noqa: E402
+from taskq._json import _json_fallback  # noqa: E402
 
 
 def dumps_a(value: object) -> bytes:
-    return orjson.dumps(value, default=_orjson_fallback, option=_A_FLAGS)
+    return meteorjson.dumps(value, default=_json_fallback, option=_A_FLAGS)
 
 
 def dumps_b(value: object) -> bytes:
-    return orjson.dumps(value, default=_orjson_fallback, option=_B_FLAGS)
+    return meteorjson.dumps(value, default=_json_fallback, option=_B_FLAGS)
 
 
 # ── TaskQ-shaped payloads (all str keys) ──────────────────────────────
@@ -145,7 +145,7 @@ def main() -> None:
                 batch=500,
                 batches=7,
                 correct=True,
-                note="B drops OPT_NON_STR_KEYS only; default=_orjson_fallback on both sides",
+                note="B drops OPT_NON_STR_KEYS only; default=_json_fallback on both sides",
             )
         )
 
