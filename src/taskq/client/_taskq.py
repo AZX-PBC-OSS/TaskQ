@@ -425,6 +425,12 @@ def _mapping_client_settings(
     else:
         if redis_url is not None:
             load_overrides["redis_url"] = redis_url
+        elif (mapping_redis_url := overrides.get("redis_url")) is not None and not (
+            mapping_redis_url.strip()
+        ):
+            # Optional DSN fields coerce a blank string to None; refuse it here
+            # rather than silently disabling Redis behind the caller's back.
+            raise ValueError("TaskQ 'settings' redis_url must be a non-empty URL or None")
         if redis_protocol is not None:
             load_overrides["redis_protocol"] = str(redis_protocol)
     return model.load_with_overrides(load_overrides, field_names=())

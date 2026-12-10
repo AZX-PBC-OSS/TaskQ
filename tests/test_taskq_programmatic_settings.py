@@ -147,6 +147,16 @@ def _loaded(**overrides: str) -> TaskQSettings:
     return TaskQSettings.load_from_dict(base)
 
 
+def _mapping(**overrides: str) -> dict[str, str]:
+    base = {"pg_dsn": _DSN}
+    base.update({name.removeprefix("TASKQ_").lower(): value for name, value in overrides.items()})
+    return base
+
+
+_SETTINGS_FORMS = pytest.mark.parametrize(
+    "use_mapping", [False, True], ids=["loaded_settings", "mapping"]
+)
+
 # ── Accepted forms and fail-closed construction ────────────────────────
 
 
@@ -357,14 +367,17 @@ async def test_caller_owned_connections_replace_invalid_mapping_endpoints_before
         ),
     ],
 )
+@_SETTINGS_FORMS
 async def test_a_pool_setting_reaches_the_taskq_built_pool(
     overrides: dict[str, str],
     expected_kwargs: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
+    use_mapping: bool,
 ) -> None:
     captured = _record_create_pool(monkeypatch)
+    settings = _mapping(**overrides) if use_mapping else _loaded(**overrides)
 
-    async with TaskQ(settings=_loaded(**overrides)):
+    async with TaskQ(settings=settings):
         pass
 
     for kwarg, expected in expected_kwargs.items():
@@ -374,8 +387,9 @@ async def test_a_pool_setting_reaches_the_taskq_built_pool(
         )
 
 
+@_SETTINGS_FORMS
 async def test_the_idle_lifetime_setting_reaches_the_pool(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, use_mapping: bool
 ) -> None:
     """``pool_max_inactive_lifetime`` is the base of the per-pool jitter draw.
 
@@ -386,7 +400,12 @@ async def test_the_idle_lifetime_setting_reaches_the_pool(
     """
     captured = _record_create_pool(monkeypatch)
 
-    async with TaskQ(settings=_loaded(TASKQ_POOL_MAX_INACTIVE_LIFETIME="600")):
+    settings = (
+        _mapping(TASKQ_POOL_MAX_INACTIVE_LIFETIME="600")
+        if use_mapping
+        else _loaded(TASKQ_POOL_MAX_INACTIVE_LIFETIME="600")
+    )
+    async with TaskQ(settings=settings):
         pass
 
     lifetime = captured["max_inactive_connection_lifetime"]
@@ -400,14 +419,17 @@ async def test_the_idle_lifetime_setting_reaches_the_pool(
         pytest.param({}, True, id="enabled_by_default"),
     ],
 )
+@_SETTINGS_FORMS
 async def test_the_tcp_keepalive_setting_drives_the_pool_init_hook(
     overrides: dict[str, str],
     keepalive_applied: bool,
     monkeypatch: pytest.MonkeyPatch,
+    use_mapping: bool,
 ) -> None:
     captured = _record_create_pool(monkeypatch)
+    settings = _mapping(**overrides) if use_mapping else _loaded(**overrides)
 
-    async with TaskQ(settings=_loaded(**overrides)):
+    async with TaskQ(settings=settings):
         init = captured["init"]
         transport = MagicMock()
         socket_mock = MagicMock()
@@ -423,8 +445,9 @@ async def test_the_tcp_keepalive_setting_drives_the_pool_init_hook(
     assert socket_mock.setsockopt.called is keepalive_applied
 
 
+@_SETTINGS_FORMS
 async def test_the_listen_connection_rides_the_supplied_settings(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, use_mapping: bool
 ) -> None:
     """The reclaim LISTEN connection dials with the same endpoint, TLS mode,
     and connect budget the settings gave the pool - never a split negotiation."""
@@ -436,11 +459,12 @@ async def test_the_listen_connection_rides_the_supplied_settings(
         raise RuntimeError("stop after the connect attempt")
 
     monkeypatch.setattr(asyncpg, "connect", _connect)
-    settings = _loaded(
-        TASKQ_PG_DSN=_TLS_DSN,
-        TASKQ_PG_DIRECT_TLS="true",
-        TASKQ_PG_CONNECT_TIMEOUT="11",
-    )
+    overrides = {
+        "TASKQ_PG_DSN": _TLS_DSN,
+        "TASKQ_PG_DIRECT_TLS": "true",
+        "TASKQ_PG_CONNECT_TIMEOUT": "11",
+    }
+    settings = _mapping(**overrides) if use_mapping else _loaded(**overrides)
 
     async with TaskQ(settings=settings) as tq:
         with pytest.raises(RuntimeError, match="stop after the connect attempt"):
@@ -455,15 +479,21 @@ async def test_the_listen_connection_rides_the_supplied_settings(
 # ── Lock budgets, schema, and client-behaviour settings ────────────────
 
 
+@_SETTINGS_FORMS
 async def test_a_lock_budget_setting_rederives_the_pool_bound(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, use_mapping: bool
 ) -> None:
     """A budget widened on the settings re-derives the pool's per-query bound
     (the same 80 % share the env cascade gets), and the backend receives the
     budget itself unclamped."""
     captured = _record_create_pool(monkeypatch)
 
-    async with TaskQ(settings=_loaded(TASKQ_UNIQUE_FOR_LOCK_TIMEOUT_MS="20000")) as tq:
+    settings = (
+        _mapping(TASKQ_UNIQUE_FOR_LOCK_TIMEOUT_MS="20000")
+        if use_mapping
+        else _loaded(TASKQ_UNIQUE_FOR_LOCK_TIMEOUT_MS="20000")
+    )
+    async with TaskQ(settings=settings) as tq:
         deps = tq._deps  # pyright: ignore[reportPrivateUsage]  # Why: the budgets reach the backend only as SQL parameters; the deps settings object is the wiring seam open() hands it.
         assert deps is not None
         assert deps.settings.unique_for_lock_timeout_ms == 20000.0
@@ -471,14 +501,20 @@ async def test_a_lock_budget_setting_rederives_the_pool_bound(
     assert captured["command_timeout"] == 25.0
 
 
+@_SETTINGS_FORMS
 async def test_the_schedule_drain_timeout_setting_rederives_the_pool_bound(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, use_mapping: bool
 ) -> None:
     """The drain statement timeout shares the client pool's derived bound, so
     a widened value is observable without reaching into the backend."""
     captured = _record_create_pool(monkeypatch)
 
-    async with TaskQ(settings=_loaded(TASKQ_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS="24000")):
+    settings = (
+        _mapping(TASKQ_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS="24000")
+        if use_mapping
+        else _loaded(TASKQ_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS="24000")
+    )
+    async with TaskQ(settings=settings):
         pass
 
     assert captured["command_timeout"] == 30.0
@@ -497,15 +533,18 @@ async def test_the_schedule_drain_timeout_setting_rederives_the_pool_bound(
         ),
     ],
 )
+@_SETTINGS_FORMS
 def test_schema_precedence(
     settings_env: dict[str, str],
     explicit_schema: str | None,
     expected: str,
     monkeypatch: pytest.MonkeyPatch,
+    use_mapping: bool,
 ) -> None:
     monkeypatch.delenv("TASKQ_SCHEMA_NAME", raising=False)
+    settings = _mapping(**settings_env) if use_mapping else _loaded(**settings_env)
 
-    tq = TaskQ(settings=_loaded(**settings_env), schema=explicit_schema)
+    tq = TaskQ(settings=settings, schema=explicit_schema)
 
     assert tq.schema == expected
 
@@ -531,12 +570,18 @@ async def test_the_worker_settings_queues_reach_the_jobs_client(
     assert jobs_client._settings is snapshot  # pyright: ignore[reportPrivateUsage]  # Why: JobClient reads its queue rule off this exact object.
 
 
+@_SETTINGS_FORMS
 async def test_the_worker_liveness_setting_reaches_the_jobs_client(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, use_mapping: bool
 ) -> None:
     _record_create_pool(monkeypatch)
+    settings = (
+        _mapping(TASKQ_ADMIN_WORKER_LIVENESS_SECONDS="4321")
+        if use_mapping
+        else _loaded(TASKQ_ADMIN_WORKER_LIVENESS_SECONDS="4321")
+    )
 
-    async with TaskQ(settings=_loaded(TASKQ_ADMIN_WORKER_LIVENESS_SECONDS="4321")) as tq:
+    async with TaskQ(settings=settings) as tq:
         jobs_client = tq._client  # pyright: ignore[reportPrivateUsage]  # Why: JobsClient's fleet-liveness window is read off the settings object it holds; that object is the wiring seam.
         assert jobs_client is not None
         jobs_settings = jobs_client._settings  # pyright: ignore[reportPrivateUsage]  # Why: same.
@@ -545,8 +590,9 @@ async def test_the_worker_liveness_setting_reaches_the_jobs_client(
     assert jobs_settings.admin_worker_liveness_seconds == 4321
 
 
+@_SETTINGS_FORMS
 async def test_the_idempotency_key_cap_setting_is_enforced_on_enqueue(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, use_mapping: bool
 ) -> None:
     _record_create_pool(monkeypatch)
 
@@ -566,7 +612,12 @@ async def test_the_idempotency_key_cap_setting_is_enforced_on_enqueue(
         max_pending=3,
     )
 
-    async with TaskQ(settings=_loaded(TASKQ_IDEMPOTENCY_KEY_MAX_BYTES="64")) as tq:
+    settings = (
+        _mapping(TASKQ_IDEMPOTENCY_KEY_MAX_BYTES="64")
+        if use_mapping
+        else _loaded(TASKQ_IDEMPOTENCY_KEY_MAX_BYTES="64")
+    )
+    async with TaskQ(settings=settings) as tq:
         with pytest.raises(ValueError, match="64 UTF-8 bytes"):
             await tq.enqueue(ref, _Payload(), idempotency_key="x" * 65)
 
@@ -574,12 +625,14 @@ async def test_the_idempotency_key_cap_setting_is_enforced_on_enqueue(
 # ── Redis configuration ───────────────────────────────────────────────
 
 
+@_SETTINGS_FORMS
 async def test_the_settings_redis_configuration_builds_the_client(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, use_mapping: bool
 ) -> None:
     _record_create_pool(monkeypatch)
     builds = _record_redis_builds(monkeypatch)
-    settings = _loaded(TASKQ_REDIS_URL="redis://cache:6379/2", TASKQ_REDIS_PROTOCOL="2")
+    overrides = {"TASKQ_REDIS_URL": "redis://cache:6379/2", "TASKQ_REDIS_PROTOCOL": "2"}
+    settings = _mapping(**overrides) if use_mapping else _loaded(**overrides)
 
     tq = TaskQ(settings=settings)
     assert tq.redis_configured is True
@@ -639,6 +692,11 @@ def test_invalid_redis_arguments_are_still_refused(
         TaskQ(settings=_loaded(), **taskq_kwargs)
 
 
+def test_a_blank_redis_url_in_a_settings_mapping_is_refused() -> None:
+    with pytest.raises(ValueError, match="non-empty URL"):
+        TaskQ(settings={"pg_dsn": _DSN, "redis_url": ""})
+
+
 def test_redis_protocol_with_a_caller_owned_client_is_refused() -> None:
     with pytest.raises(ValueError, match="caller-owned 'redis_client'"):
         TaskQ(settings=_loaded(), redis_client=_FakeRedis(), redis_protocol=3)
@@ -647,15 +705,17 @@ def test_redis_protocol_with_a_caller_owned_client_is_refused() -> None:
 # ── Connection-source precedence ──────────────────────────────────────
 
 
+@_SETTINGS_FORMS
 async def test_the_settings_pooled_dsn_is_the_dial_target(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, use_mapping: bool
 ) -> None:
     captured = _record_create_pool(monkeypatch)
-    settings = _loaded(
-        TASKQ_PG_DSN="postgresql://base@base/db",
-        TASKQ_PG_DSN_DIRECT="postgresql://direct@direct/db",
-        TASKQ_PG_DSN_POOLED="postgresql://pooled@pooled/db",
-    )
+    overrides = {
+        "TASKQ_PG_DSN": "postgresql://base@base/db",
+        "TASKQ_PG_DSN_DIRECT": "postgresql://direct@direct/db",
+        "TASKQ_PG_DSN_POOLED": "postgresql://pooled@pooled/db",
+    }
+    settings = _mapping(**overrides) if use_mapping else _loaded(**overrides)
 
     async with TaskQ(settings=settings):
         pass
@@ -712,8 +772,9 @@ def test_settings_without_a_dsn_and_no_connection_source_are_refused() -> None:
         TaskQ(settings=TaskQSettings.load_from_dict({}))
 
 
+@_SETTINGS_FORMS
 def test_pg_provider_derives_its_dsn_and_topology_from_the_settings(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, use_mapping: bool
 ) -> None:
     """``pg_provider`` sugar reads the snapshot: the settings' resolved DSN
     stands in for ``dsn=``, and the pooler/TLS/cache/lifecycle knobs it bakes
@@ -732,12 +793,13 @@ def test_pg_provider_derives_its_dsn_and_topology_from_the_settings(
         return _open_pool
 
     monkeypatch.setattr("taskq.auth.make_pg_pool_factory", _recording_factory)
-    settings = _loaded(
-        TASKQ_PG_DSN=_TLS_DSN,
-        TASKQ_PG_IS_POOLED="true",
-        TASKQ_PG_DIRECT_TLS="true",
-        TASKQ_UNIQUE_FOR_LOCK_TIMEOUT_MS="20000",
-    )
+    overrides = {
+        "TASKQ_PG_DSN": _TLS_DSN,
+        "TASKQ_PG_IS_POOLED": "true",
+        "TASKQ_PG_DIRECT_TLS": "true",
+        "TASKQ_UNIQUE_FOR_LOCK_TIMEOUT_MS": "20000",
+    }
+    settings = _mapping(**overrides) if use_mapping else _loaded(**overrides)
 
     TaskQ(settings=settings, pg_provider=_Provider())
 
