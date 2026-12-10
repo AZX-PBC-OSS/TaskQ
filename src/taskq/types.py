@@ -6,6 +6,10 @@
 a circular import, see its docstring).
 ``StateChangeEvent`` is the JSON payload stored in
 ``job_events.detail`` for rows with ``kind='state_change'``.
+``PruneResult`` and ``ArchiveExpiryResult`` are the structured return values
+of the terminal-job prune and archive-expiry sweeps. They live here, not in
+the asyncpg-importing ``worker`` modules, so test helpers can return them
+without pulling the driver into a driver-free import boundary.
 
 ``BulkCancelResult`` is re-exported here (not defined) because
 ``types.py`` imports from ``backend._protocol``, defining it here would
@@ -31,11 +35,13 @@ from taskq.backend._protocol import (
 from taskq.dlq import DeadLetterSummary
 
 __all__ = [
+    "ArchiveExpiryResult",
     "BackpressureSnapshot",
     "BackpressureState",
     "BulkCancelResult",
     "CancelResult",
     "DeadLetterSummary",
+    "PruneResult",
     "QueueBackpressure",
     "QueueDepthSummary",
     "QueueSummary",
@@ -147,6 +153,42 @@ class BackpressureSnapshot(BaseModel):
     (monotonic-clock delta at read time). Bounded by the cache's TTL
     (default 5) when a snapshot exists; ``None`` when no snapshot
     exists — then every cap half reads ``unknown`` with its reason."""
+
+
+@dataclass(frozen=True, slots=True)
+class PruneResult:
+    """Outcome of one terminal-job prune run.
+
+    ``total_deleted`` and ``archived`` move together: the prune moves each
+    selected row to the archive tier and deletes it from the live table in
+    the same statement. ``by_actor``/``by_status`` are the deleted-row
+    counts per grouping, ``cutoffs`` reports each terminal status's retention
+    boundary from the run's database-clock reading, and ``duration_ms`` is the
+    elapsed run time in milliseconds.
+    """
+
+    total_deleted: int
+    archived: int
+    by_actor: dict[str, int]
+    by_status: dict[str, int]
+    cutoffs: dict[str, datetime]
+    duration_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class ArchiveExpiryResult:
+    """Outcome of one archive-expiry run.
+
+    ``expire_before`` is a database-clock reading taken before the batch loop;
+    each batch's expiry predicate uses its own ``statement_timestamp()``.
+    ``by_status`` is the deleted-row counts per status and ``duration_ms`` is
+    the elapsed run time in milliseconds.
+    """
+
+    total_deleted: int
+    by_status: dict[str, int]
+    expire_before: datetime
+    duration_ms: int
 
 
 class CancelResult(BaseModel):

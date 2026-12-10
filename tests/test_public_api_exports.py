@@ -868,3 +868,37 @@ def test_admin_lifecycle_pair_is_public_on_the_admin_module_only() -> None:
     assert admin_mod.teardown_admin_state is defined_teardown_admin_state
     assert not hasattr(taskq, "teardown_admin_state")
     assert "teardown_admin_state" not in taskq.__all__
+
+
+# -- Testing terminal-job prune surface --
+
+
+def test_prune_result_types_are_one_class_on_every_public_path() -> None:
+    """``PruneResult`` and ``ArchiveExpiryResult`` live in the driver-free
+    ``taskq.types`` and every worker/testing re-export resolves to that same
+    class object, so a test asserting on a prune result never compares two
+    look-alike classes and importing them never pulls the driver."""
+    import taskq.testing.pg as testing_pg
+    import taskq.types as types_mod
+    import taskq.worker._leader_shared as leader_shared
+    import taskq.worker.leader as leader_mod
+
+    for name in ("ArchiveExpiryResult", "PruneResult"):
+        canonical = getattr(types_mod, name)
+        assert name in types_mod.__all__
+        for module in (leader_shared, leader_mod, testing_pg, taskq.testing):
+            assert getattr(module, name) is canonical, f"{module.__name__}.{name}"
+            assert name in module.__all__, f"{module.__name__}.__all__ is missing {name}"
+
+
+def test_prune_terminal_jobs_is_public_on_the_testing_surface() -> None:
+    """``taskq.testing.pg.prune_terminal_jobs`` is re-exported unchanged from
+    ``taskq.testing`` and stays off the top-level package: it is a
+    test-support helper, not a production client operation."""
+    import taskq.testing.pg as testing_pg
+
+    assert "prune_terminal_jobs" in testing_pg.__all__
+    assert "prune_terminal_jobs" in taskq.testing.__all__
+    assert taskq.testing.prune_terminal_jobs is testing_pg.prune_terminal_jobs
+    assert "prune_terminal_jobs" not in taskq.__all__
+    assert not hasattr(taskq, "prune_terminal_jobs")

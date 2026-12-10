@@ -1,17 +1,23 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any, NamedTuple
 from uuid import UUID
 
 from taskq._ids import new_uuid
 from taskq._json import dumps_str
+from taskq.backend._protocol import ConnLike
+from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining
+    DEFAULT_PRUNE_BATCH_SIZE,
+    DEFAULT_PRUNE_RETENTION,
+    DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
     require_schema,
 )
 from taskq.testing.assertions import parse_detail
+from taskq.types import ArchiveExpiryResult, PruneResult
 
 if TYPE_CHECKING:
     import asyncpg
@@ -22,7 +28,9 @@ if TYPE_CHECKING:
 __all__ = [
     "DEFAULT_ACTORS",
     "SCHEMA_DROP_TIMEOUT_SECS",
+    "ArchiveExpiryResult",
     "JobTriple",
+    "PruneResult",
     "RowVisitCounter",
     "create_pending_job",
     "create_running_job",
@@ -32,6 +40,7 @@ __all__ = [
     "get_job_triple",
     "install_row_visit_counter",
     "parse_detail",
+    "prune_terminal_jobs",
     "read_row_visits",
     "reset_schema",
     "seed_actors",
@@ -818,3 +827,110 @@ class _CountingConnection:
             return result
 
         return _measured
+
+
+# ── Terminal-job retention ─────────────────────────────────────────────
+
+
+def _reject_negative_windows(label: str, windows: Mapping[str, timedelta]) -> None:
+    """Raise ``ValueError`` naming every key whose window is negative."""
+    negative = sorted(name for name, window in windows.items() if window < timedelta(0))
+    if negative:
+        raise ValueError(f"{label} must not be negative; got a negative window for {negative}")
+
+
+async def prune_terminal_jobs(
+    conn: ConnLike,
+    schema: str = "taskq",
+    *,
+    retention: timedelta | None = None,
+    retention_per_status: Mapping[str, timedelta] | None = None,
+    archive_retention: timedelta = DEFAULT_PRUNE_RETENTION,
+    actor_overrides: Mapping[str, timedelta] | None = None,
+    batch_size: int = DEFAULT_PRUNE_BATCH_SIZE,
+    statement_timeout_ms: int = DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
+    workflows_enabled: bool = True,
+) -> PruneResult:
+    """Run the real terminal-job prune against *conn*, for integration tests.
+
+    Wraps :func:`taskq.worker._leader_shared.prune_terminal_jobs` — the same
+    archive-and-delete SQL the maintenance leader runs, with the same bounded,
+    self-committing batches, ``statement_timeout`` bound, workflow-liveness
+    holds and metrics — so a test exercises production retention behaviour
+    instead of a hand-written approximation. Safe inside an already-open
+    transaction: each batch becomes a savepoint of it and the batch's
+    ``SET LOCAL`` bounds are restored on exit.
+
+    The leader-only knobs stay internal: this helper always drains to
+    completion (no ``drain_gate``) and starts no sweep breaker (no ``sizer``).
+
+    Args:
+        conn: A driver connection or pool proxy on a migrated schema.
+        schema: Schema holding the TaskQ tables.
+        retention: One window applied to every terminal status.
+        retention_per_status: Per-status windows; a terminal status absent
+            from the mapping keeps :data:`~taskq.constants.DEFAULT_PRUNE_RETENTION`.
+            Mutually exclusive with *retention*.
+        archive_retention: How long an archived row lives before the
+            archive-expiry sweep may delete it.
+        actor_overrides: Per-actor windows, each applied only where it is
+            shorter than the status's window.
+        batch_size: Rows per committed batch.
+        statement_timeout_ms: Server-side bound per batch statement.
+        workflows_enabled: Set ``False`` only for a schema without workflow
+            tables; it drops the workflow root/liveness holds.
+
+    With neither *retention* nor *retention_per_status* the prune uses
+    ``timedelta(0)`` for every terminal status, so a test can seed terminal
+    rows and prune them with no retention boilerplate.
+
+    Raises:
+        ValueError: both retention arguments given, an unknown status in
+            *retention_per_status*, a negative *retention*, per-status window,
+            *archive_retention*, or *actor_overrides* window, or any bound the
+            underlying prune validates (schema identifier, positive batch size
+            and statement timeout).
+
+    The module stays importable without the asyncpg driver: the driver-backed
+    implementation is imported inside this function's body.
+    """
+    if retention is not None and retention_per_status is not None:
+        raise ValueError(
+            "pass retention or retention_per_status, not both: retention applies one "
+            "window to every terminal status, retention_per_status sets them individually"
+        )
+    if retention is not None:
+        if retention < timedelta(0):
+            raise ValueError(f"retention must not be negative, got {retention!r}")
+        windows: dict[str, timedelta] = dict.fromkeys(TERMINAL_STATUSES, retention)
+    elif retention_per_status is not None:
+        unknown = sorted(set(retention_per_status) - TERMINAL_STATUSES)
+        if unknown:
+            raise ValueError(
+                f"retention_per_status names non-terminal status(es) {unknown}; "
+                f"terminal statuses are {sorted(TERMINAL_STATUSES)}"
+            )
+        windows = dict(retention_per_status)
+        _reject_negative_windows("retention_per_status", windows)
+    else:
+        windows = dict.fromkeys(TERMINAL_STATUSES, timedelta(0))
+    if archive_retention < timedelta(0):
+        raise ValueError(f"archive_retention must not be negative, got {archive_retention!r}")
+    overrides = None if actor_overrides is None else dict(actor_overrides)
+    if overrides is not None:
+        _reject_negative_windows("actor_overrides", overrides)
+
+    from taskq.worker._leader_shared import (
+        prune_terminal_jobs as _prune_terminal_jobs,
+    )
+
+    return await _prune_terminal_jobs(
+        conn,
+        retention_per_status=windows,
+        archive_retention=archive_retention,
+        batch_size=batch_size,
+        schema=schema,
+        actor_overrides=overrides,
+        statement_timeout_ms=statement_timeout_ms,
+        workflows_enabled=workflows_enabled,
+    )

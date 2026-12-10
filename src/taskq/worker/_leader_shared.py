@@ -55,6 +55,7 @@ from taskq.obs import (
 )
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.settings import WorkerSettings
+from taskq.types import ArchiveExpiryResult, PruneResult
 from taskq.worker.deps import WorkerDeps
 
 __all__ = [
@@ -245,24 +246,6 @@ async def cleanup_stale_workers(
     sql = _CLEANUP_STALE_WORKERS_SQL.format(schema=schema)
     tag = await conn.execute(sql, staleness, worker_id, batch_size)
     return int(tag.rsplit(" ", 1)[-1]) if tag else 0
-
-
-@dataclass(frozen=True, slots=True)
-class PruneResult:
-    total_deleted: int
-    archived: int
-    by_actor: dict[str, int]
-    by_status: dict[str, int]
-    cutoffs: dict[str, datetime]
-    duration_ms: int
-
-
-@dataclass(frozen=True, slots=True)
-class ArchiveExpiryResult:
-    total_deleted: int
-    by_status: dict[str, int]
-    expire_before: datetime
-    duration_ms: int
 
 
 _QUERY_QUEUE_DEPTH_SQL_TEMPLATE = (

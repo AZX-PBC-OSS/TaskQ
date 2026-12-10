@@ -106,9 +106,10 @@ def test_testing_exposes_job_context() -> None:
 _HEAVY_DEPENDENCIES = ("pytest", "asyncpg", "redis", "testcontainers", "opentelemetry.sdk")
 
 
-@pytest.mark.parametrize("module", ["taskq.testing", "taskq.testing.logging"])
+@pytest.mark.parametrize("module", ["taskq.testing", "taskq.testing.pg", "taskq.testing.logging"])
 def test_testing_surface_imports_without_heavy_dependencies(module: str) -> None:
-    """The test-support namespace and its logging sandbox import no heavy dependency."""
+    """The test-support namespace, its PG helpers, and its logging sandbox
+    import no heavy dependency."""
     script = (
         "import sys\n"
         f"import {module}\n"
@@ -158,6 +159,30 @@ def test_retention_policy_floor_get_type_hints_resolves_without_asyncpg() -> Non
         "assert 'asyncpg' not in sys.modules, 'asyncpg leaked during get_type_hints'\n"
     )
     result = subprocess.run(  # noqa: S603  # Why: fixed literal test script run under current interpreter, never user input.
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_prune_terminal_jobs_get_type_hints_resolves_without_asyncpg() -> None:
+    """``typing.get_type_hints(taskq.testing.pg.prune_terminal_jobs)`` resolves
+    without the driver: the helper annotates ``ConnLike`` and ``PruneResult``
+    from driver-free modules, so an integration test can import and introspect
+    it in a process that never loads asyncpg."""
+    script = (
+        "import sys\n"
+        "import typing\n"
+        "from taskq.testing.pg import prune_terminal_jobs\n"
+        "hints = typing.get_type_hints(prune_terminal_jobs)\n"
+        "assert {'conn', 'schema', 'retention', 'retention_per_status', "
+        "'archive_retention', 'actor_overrides', 'batch_size', "
+        "'statement_timeout_ms', 'workflows_enabled', 'return'} <= set(hints)\n"
+        "assert 'asyncpg' not in sys.modules, 'asyncpg leaked during get_type_hints'\n"
+    )
+    result = subprocess.run(  # noqa: S603  # Why: fixed literal script run under current interpreter, never user input.
         [sys.executable, "-c", script],
         capture_output=True,
         text=True,

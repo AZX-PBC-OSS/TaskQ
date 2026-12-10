@@ -59,6 +59,7 @@ from taskq.testing.pg import (
     create_worker,
     create_workered_running_job,
     get_job_triple,
+    prune_terminal_jobs,
     reset_schema,
     seed_actors,
     setup_running_job,
@@ -66,15 +67,18 @@ from taskq.testing.pg import (
 )
 from taskq.testing.settings import make_integration_settings, make_integration_settings_dict
 from taskq.testing.spy import WarningSpy
+from taskq.types import ArchiveExpiryResult, PruneResult
 
 __all__ = [
     "DEFAULT_ACTORS",
+    "ArchiveExpiryResult",
     "EmptyPayload",
     "FakeBackend",
     "FakeClock",
     "InMemoryBackend",
     "JobContext",
     "JobTriple",
+    "PruneResult",
     "StubActorConfig",
     "WarningSpy",
     "as_backend",
@@ -99,6 +103,7 @@ __all__ = [
     "make_job_row",
     "parse_detail",
     "pg_now",
+    "prune_terminal_jobs",
     "reset_schema",
     "seed_actors",
     "setup_running_job",

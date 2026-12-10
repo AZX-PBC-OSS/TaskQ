@@ -1189,7 +1189,53 @@ the worker is done.
 | `reset_schema(conn, schema)` | Truncate all tables (FK-safe CASCADE) + re-seed. |
 | `truncate_schema(conn, schema)` | Truncate all tables. |
 | `get_job_triple(conn, schema, job_id)` | Fetch job + actor config + worker. |
+| `prune_terminal_jobs(conn, schema="taskq", ...)` | Run the leader's real archive-and-delete prune; see [Terminal-job retention](#terminal-job-retention). |
 | `DEFAULT_ACTORS` | Default actor names seeded for tests. |
+
+#### Terminal-job retention
+
+`prune_terminal_jobs` runs the maintenance leader's real archive-and-delete
+prune against a migrated schema. Integration tests that assert retention,
+archiving, or actor-specific windows use it instead of importing
+`taskq.worker._leader_shared` (an asyncpg-importing private module) or
+hand-writing an approximation of the SQL:
+
+```python no-exec — not executed: fragment, conn and schema come from the integration fixture
+from datetime import timedelta
+
+from taskq.testing.pg import prune_terminal_jobs
+
+# No retention arguments: eligible terminal rows are archived immediately.
+result = await prune_terminal_jobs(conn, schema)
+
+# Production-shaped windows for one status and one actor.
+result = await prune_terminal_jobs(
+    conn,
+    schema,
+    retention_per_status={"succeeded": timedelta(hours=1)},
+    archive_retention=timedelta(days=7),
+    actor_overrides={"reporting_actor": timedelta(minutes=10)},
+)
+assert result.by_status == {"succeeded": 1}
+```
+
+It returns `taskq.types.PruneResult` (`total_deleted`, `archived`, `by_actor`,
+`by_status`, `cutoffs`, `duration_ms`) and runs the leader's bounded,
+self-committing batches under a server-side `statement_timeout`. Called
+inside an open transaction its batches become savepoints of it and the
+caller's rollback discards them. The leader's workflow root/liveness holds
+still apply.
+
+`retention` and `retention_per_status` are mutually exclusive; with neither,
+every terminal status gets `timedelta(0)`. A terminal status absent from
+`retention_per_status` keeps `DEFAULT_PRUNE_RETENTION` (30 days). Negative
+windows, unknown statuses, and passing both retention arguments raise
+`ValueError` before any SQL runs.
+
+`PruneResult` and `ArchiveExpiryResult` live in the driver-free `taskq.types`
+module and are re-exported unchanged from `taskq.testing` and
+`taskq.testing.pg`, so importing the helper (and introspecting its type
+hints) never loads the asyncpg driver.
 
 ### Two-pod / chaos scenarios
 

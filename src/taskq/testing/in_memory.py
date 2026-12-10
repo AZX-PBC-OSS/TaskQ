@@ -256,13 +256,13 @@ from taskq.testing._terminal import (
     _write_attempt,
     _write_cancel_escalation,
 )
+from taskq.types import ArchiveExpiryResult, PruneResult
 
 if TYPE_CHECKING:
     # TYPE_CHECKING-only: a runtime taskq.actor import would pull asyncpg
     # into the driver-free testing boundary (pinned by
     # test_testing_no_transitive_asyncpg).
     from taskq.actor import ActorRef
-    from taskq.worker.leader import ArchiveExpiryResult, PruneResult
 
 __all__ = [
     "BACKEND_PROTOCOL_VERSION",
@@ -1244,10 +1244,10 @@ class InMemoryBackend:
         archive_retention: timedelta,
         *,
         statuses: frozenset[str] | None = None,
-    ) -> "PruneResult":
+    ) -> PruneResult:
         return _archive_terminal_jobs(self, retention, archive_retention, statuses=statuses)
 
-    def expire_archived_jobs(self) -> "ArchiveExpiryResult":
+    def expire_archived_jobs(self) -> ArchiveExpiryResult:
         return _expire_archived_jobs(self)
 
     async def get_archived(self, job_id: JobId) -> _ArchivedJobRow | None:

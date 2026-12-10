@@ -9,8 +9,8 @@ must fail on both checkers.
 
 from __future__ import annotations
 
-from collections.abc import Coroutine
-from datetime import datetime
+from collections.abc import Coroutine, Mapping
+from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -70,12 +70,15 @@ from taskq.obs import (
     set_events_level,
 )
 from taskq.settings import TaskQSettings
+from taskq.testing import PruneResult as TestingPruneResult
+from taskq.testing.pg import prune_terminal_jobs
 from taskq.timescale import (
     clear_timescaledb_availability_cache as timescale_clear_cache,
 )
 from taskq.timescale import (
     retention_policy_floor as timescale_retention_policy_floor,
 )
+from taskq.types import ArchiveExpiryResult, PruneResult
 from taskq.web.admin import teardown_admin_state
 from taskq.worker import (
     run_worker_to_exit,
@@ -366,3 +369,53 @@ async def pass_taskq_include_children_positionally(taskq: TaskQ, handle: JobHand
         handle.job_id, True
     ):  # MUST_ERROR(reportCallIssue, too-many-positional-arguments): include_children is keyword-only
         pass
+
+
+# -- Testing terminal-job prune helper --
+
+
+async def prune_terminal_jobs_through_the_testing_helper(
+    conn: asyncpg.Connection,
+    retention: timedelta | None = None,
+    retention_per_status: Mapping[str, timedelta] | None = None,
+) -> PruneResult:
+    """Documented helper call shapes type-check from their public path, and
+    the result's fields read as the types the guide documents."""
+    result: PruneResult = await prune_terminal_jobs(
+        conn,
+        "taskq",
+        retention=retention,
+        retention_per_status=retention_per_status,
+        archive_retention=timedelta(days=30),
+        actor_overrides={"actor_a": timedelta(days=1)},
+        batch_size=500,
+        statement_timeout_ms=2_000,
+        workflows_enabled=True,
+    )
+    deleted: int = result.total_deleted
+    archived: int = result.archived
+    by_status: dict[str, int] = result.by_status
+    cutoffs: dict[str, datetime] = result.cutoffs
+    assert deleted >= 0 and archived >= 0 and by_status is not None and cutoffs is not None
+    return result
+
+
+async def prune_terminal_jobs_with_only_the_defaults(
+    conn: asyncpg.Connection,
+) -> PruneResult:
+    """The zero-boilerplate form: connection only, driver-free result type."""
+    return await prune_terminal_jobs(conn)
+
+
+def prune_results_are_one_class_on_every_import_path(
+    from_testing: TestingPruneResult,
+    from_types: PruneResult,
+    expired: ArchiveExpiryResult,
+) -> tuple[PruneResult, datetime]:
+    """``taskq.testing``, ``taskq.testing.pg`` and ``taskq.types`` name the same
+    result classes, and ``ArchiveExpiryResult`` is interchangeable too."""
+    identical: PruneResult = from_testing
+    authoritative: PruneResult = from_types
+    expire_before: datetime = expired.expire_before
+    assert identical is authoritative
+    return authoritative, expire_before
