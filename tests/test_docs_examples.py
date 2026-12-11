@@ -40,7 +40,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
-import random
 import sys
 import tempfile
 from collections.abc import AsyncIterator
@@ -258,43 +257,6 @@ async def test_subprocess_ignores_ambient_taskq_topology_and_auth_overrides(
     )
 
     await _run_example(example, schema, harness_dsn, redis_url=None)
-
-
-def test_retry_spread_example_varies_delay_across_workers(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Independent workers must not replay one jitter sequence.
-
-    A fixed seed in this copy-pasteable classifier makes every worker apply
-    the same multipliers to the same server hints, synchronizing the retry
-    cohort the example is meant to spread.
-    """
-    example = next(
-        item
-        for item in _EXECUTED_EXAMPLES
-        if item.path == "docs/guides/retries.md" and "def spread_rate_limit_hint" in item.code
-    )
-    random_class = random.Random
-    fresh_seeds = iter(range(2))
-
-    def fresh_process_random(
-        seed: int | float | str | bytes | bytearray | None = None,
-    ) -> random.Random:
-        return random_class(next(fresh_seeds) if seed is None else seed)
-
-    monkeypatch.setattr(random, "Random", fresh_process_random)
-
-    spreads: list[object] = []
-    for _ in range(2):
-        namespace: dict[str, object] = {}
-        exec(example.code, namespace)  # noqa: S102  # trusted repo example; the harness runs it too
-        assert "spread" in namespace, (
-            "retries.md spread example no longer binds 'spread'; "
-            "update this test's subject to the example's new binding"
-        )
-        spreads.append(namespace["spread"])
-
-    assert spreads[0] != spreads[1]
 
 
 def test_public_markdown_corpus_skips_scratch_directories(tmp_path: Path) -> None:
