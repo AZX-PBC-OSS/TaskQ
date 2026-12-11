@@ -2791,8 +2791,13 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                                     name = "_other_"
                                 key = (name, str(row["state"]))
                                 collapsed[key] = collapsed.get(key, 0) + int(row["count"])
-                            update_wf_progress_cache(collapsed)
+                            # Demotion may have cleared caches while this read was
+                            # in flight; re-check before writing with no await in
+                            # between so a demoted pod cannot republish stale counts.
+                            if ctx.deps.leading():
+                                update_wf_progress_cache(collapsed)
                         except Exception as exc:
+                            update_wf_progress_cache({})
                             _sampler_read_failed(
                                 ctx, "wf_progress", "wf-progress-sampling-failed", exc
                             )
@@ -2819,12 +2824,12 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     _queue_utilization(due_depth, live_workers, capacity)
                 )
             except Exception as exc:
-                # A failure in an earlier queue read bypasses both dead-letter
-                # reads; do not leave their previous samples looking freshly
-                # sampled.
+                # A failure in an earlier queue read bypasses the isolated
+                # samplers below; clear them so stale samples do not look current.
                 update_dead_letter_cache(None, None)
                 update_dead_letter_prune_backlog_cache(None, None)
                 clear_disabled_schedules_count()
+                update_wf_progress_cache({})
                 _sampler_read_failed(ctx, "queue_depth", "queue-depth-sampling-failed", exc)
         await _sleep_interruptible(shutdown, ctx.deps.settings.queue_depth_interval)
 

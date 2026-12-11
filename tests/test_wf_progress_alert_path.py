@@ -28,6 +28,8 @@ no process registers.
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import re
 import subprocess
 import sys
@@ -43,14 +45,19 @@ import pytest
 import yaml
 
 from taskq._ids import new_uuid
+from taskq.backend._protocol import JobId
+from taskq.testing.health import unique_health_sock_path
+from taskq.workflows._sweep import sweep_join_rederive
+from taskq.workflows.engine import render_workflow_sql
 from tests._prom_review import (
+    REPO_ROOT,
     docker_available,
     free_tcp_port,
     parse_exposition,
     probe_env,
     run_promtool_rule_tests,
 )
-from tests._wf_fixtures import seed_flow, seed_join
+from tests._wf_fixtures import seed_edge, seed_flow, seed_join
 
 pytest.importorskip("opentelemetry.exporter.prometheus")
 
@@ -61,86 +68,14 @@ RULES_PATH = (
 )
 
 _ALERT = "TaskQWorkflowBlockedStuck"
-
-#: The worker boot order is the shipped one (``cli.py``): settings, exporter
-#: wiring, then ``worker._main``. ``PROBE_WORKFLOW``'s registration is what
-#: keeps the seeded run's series under its own name instead of the ``_other_``
-#: collapse, and the ready file is written at the boundary ``ready_event``
-#: marks — after every startup step, before the live loops take over — so the
-#: parent never guesses how long a boot takes.
-_WORKER_SCRIPT = """
-import asyncio
-import os
-
-from pydantic import BaseModel
-
-from taskq import JobContext, actor
-from taskq.workflows import Promise, StepContext, WorkflowApp, build, step
-
-WORKFLOW_NAME = os.environ["PROBE_WORKFLOW"]
-READY_PATH = os.environ["PROBE_READY_PATH"]
-
-
-class P(BaseModel):
-    value: int = 1
-
-
-@actor(name="wf_progress_probe_actor", queue="wf_progress_probe")
-async def probe_actor(payload: P, ctx: JobContext[P]) -> None:
-    return None
-
-
-_probe_app = WorkflowApp()
-
-
-async def _body(ctx: StepContext) -> None:
-    return None
-
-
-@_probe_app.workflow(WORKFLOW_NAME)
-def _flow() -> Promise[None]:
-    return build(step(_body, key="join_wait"))
-
-
-async def main() -> None:
-    from taskq.obs import configure_exporters
-    from taskq.settings import WorkerSettings
-    from taskq.worker.run import _main
-
-    settings = WorkerSettings.load()
-    configure_exporters(settings)
-    ready = asyncio.Event()
-    worker = asyncio.create_task(
-        _main(
-            settings,
-            actor_registry={probe_actor.name: probe_actor},
-            ready_event=ready,
-        )
-    )
-    ready_waiter = asyncio.create_task(ready.wait())
-    try:
-        done, _ = await asyncio.wait(
-            {worker, ready_waiter}, return_when=asyncio.FIRST_COMPLETED
-        )
-        if worker in done:
-            await worker
-            raise RuntimeError("the worker exited before signalling readiness")
-        with open(READY_PATH, "w") as fh:
-            fh.write("ready\\n")
-        await worker
-    finally:
-        ready_waiter.cancel()
-        try:
-            await ready_waiter
-        except asyncio.CancelledError:
-            pass
-
-
-asyncio.run(main())
-"""
+_ALERT_QUEUE = "wf_progress_alert"
 
 
 # ── the real worker, scraped over its own metrics port ─────────────
+
+
+class _WorkerExitedError(AssertionError):
+    """Raised when the worker subprocess exits before the expected condition."""
 
 
 @dataclass(frozen=True)
@@ -163,10 +98,10 @@ class _Worker:
         # wait behind a blocking socket read.
         return await asyncio.to_thread(_fetch)
 
-    def died(self, what: str) -> AssertionError:
-        return AssertionError(f"{what}: the worker exited before it:\n{self._log()}")
+    def died(self, what: str) -> _WorkerExitedError:
+        return _WorkerExitedError(f"{what}: the worker exited before it:\n{self.log_tail()}")
 
-    def _log(self) -> str:
+    def log_tail(self) -> str:
         return self.log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
 
 
@@ -175,14 +110,15 @@ async def _await_true(
     condition: Callable[[], Awaitable[bool]],
     description: str,
     *,
+    diagnostic: Callable[[], str] | None = None,
     timeout: float = 90.0,  # noqa: ASYNC109  # Why: the repo's wait-helper shape; callers pass per-call deadlines.
 ) -> None:
     """Bounded wait on a worker-process observable.
 
-    A condition that never becomes true fails naming what never happened; a
-    worker that exits first fails with its boot log, because the alternative
-    (a timeout on a dead process) sends the reader hunting for a timing bug
-    that is actually a startup defect.
+    A worker that exits early fails immediately with its boot log; a timeout
+    while the worker is still alive fails with both the last observed scrape
+    outcome and the worker log tail so composition failures surface their root
+    cause on the first run.
     """
     from taskq.testing.assertions import wait_for_condition
 
@@ -191,7 +127,20 @@ async def _await_true(
             raise worker.died(description)
         return await condition()
 
-    await wait_for_condition(_checked, description=description, timeout=timeout, poll_interval=0.2)
+    try:
+        await wait_for_condition(
+            _checked, description=description, timeout=timeout, poll_interval=0.2
+        )
+    except _WorkerExitedError:
+        raise
+    except AssertionError as exc:
+        parts = [str(exc)]
+        if diagnostic is not None:
+            last = diagnostic()
+            if last:
+                parts.append(f"last scrape outcome: {last}")
+        parts.append(f"worker log tail:\n{worker.log_tail()}")
+        raise AssertionError("\n".join(parts)) from exc
 
 
 async def _ready_file_exists(path: Path) -> bool:
@@ -207,25 +156,29 @@ async def _running_worker(
     ready_path = workdir / "worker.ready"
     log_path = workdir / "worker.log"
     env = probe_env(
-        PROBE_WORKFLOW=workflow,
-        PROBE_READY_PATH=str(ready_path),
+        PYTHONPATH=os.pathsep.join([str(REPO_ROOT / "src"), str(REPO_ROOT)]),
+        WORKER_HARNESS_CONFIGURE_EXPORTERS="1",
+        WORKER_HARNESS_WORKFLOW_NAME=workflow,
+        WORKER_HARNESS_ACTOR_QUEUE=_ALERT_QUEUE,
+        WORKER_HARNESS_READY_PATH=str(ready_path),
         TASKQ_PG_DSN=pg_dsn,
         TASKQ_SCHEMA_NAME=schema,
         # The seeded rows live on ``default``; serving only this queue keeps
         # the worker from dispatching them, so the row states the sampler
         # reads stay exactly what the test seeded.
-        TASKQ_QUEUES="wf_progress_probe",
+        TASKQ_QUEUES=_ALERT_QUEUE,
         TASKQ_WORKFLOWS_ENABLED="true",
         TASKQ_QUEUE_DEPTH_INTERVAL="1",
+        TASKQ_METRICS_HOST="127.0.0.1",
         TASKQ_METRICS_PORT=str(port),
-        OTEL_EXPORTER_PROMETHEUS_PORT=str(port),
+        TASKQ_HEALTH_SOCKET_PATH=unique_health_sock_path("wf_progress_alert"),
         TASKQ_LOG_LEVEL="WARNING",
     )
     with log_path.open("w", encoding="utf-8") as log_file:
         proc = await asyncio.create_subprocess_exec(
             sys.executable,
-            "-c",
-            _WORKER_SCRIPT,
+            "-m",
+            "tests._worker_harness",
             cwd=str(workdir),
             env=env,
             stdout=log_file,
@@ -330,10 +283,38 @@ def _make_sweep_ctx(pg_dsn: str, wf_schema: str, wf_pool: asyncpg.Pool) -> Any:
     )
 
 
+async def _seed_pending_parent(
+    conn: asyncpg.Connection,
+    schema: str,
+    flow_id: JobId,
+    *,
+    step_key: str = "upstream",
+) -> JobId:
+    """Seed a live upstream node on ``default`` so a join-wait row has a real
+    parent edge in ``wf_edge`` and ``wf_join_rederive`` never diagnoses it as
+    an edge-less ``orphan_parent``."""
+    parent_id = new_uuid()
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs (id, actor, queue, payload, max_attempts, '  # noqa: S608  # Why: the only interpolation is the fixture's validated schema identifier; every value is a bind parameter.
+        "retry_kind, status, step_key, deps_pending, metadata, fairness_key, scheduled_at) "
+        "VALUES ($1, 'wf', 'default', '{}', 3, 'transient', 'pending', $2, 0, "
+        "$3::jsonb, $4, now() - interval '1 hour')",
+        parent_id,
+        step_key,
+        json.dumps({"flow_id": str(flow_id)}),
+        str(flow_id),
+    )
+    return JobId(parent_id)
+
+
 async def _delete_seeded_flow(wf_pool: asyncpg.Pool, wf_schema: str, flow_id: Any) -> None:
     """Remove a pin's committed rows after the producers that read them are
     gone (a committed seed has no rollback; the cleanup is the isolation)."""
     async with wf_pool.acquire() as cleanup:
+        await cleanup.execute(
+            f'DELETE FROM "{wf_schema}".wf_edge WHERE flow_id = $1',  # noqa: S608  # Why: the only interpolation is the fixture's validated schema identifier; the row id is a bind parameter.
+            flow_id,
+        )
         await cleanup.execute(
             f'DELETE FROM "{wf_schema}".jobs '  # noqa: S608  # Why: the only interpolation is the fixture's validated schema identifier; the row id is a bind parameter.
             "WHERE id = $1 OR (metadata->>'flow_id')::uuid = $1",
@@ -482,51 +463,81 @@ async def test_the_shipped_blocked_rule_fires_and_resolves_on_a_real_workers_own
         # sibling pins.
         async with wf_pool.acquire() as seed_conn:
             root = await seed_flow(seed_conn, wf_schema, workflow=workflow_name)
-            # A join-wait: pending with an unresolved dependency behind a
-            # 'join' stamp — the blocked representation the alert exists for.
-            await seed_join(seed_conn, wf_schema, root, step_key="join_wait", deps=1)
+            # Production-truthful join shape: a live upstream parent connected
+            # via wf_edge to the join-wait row, so wf_join_rederive leaves the
+            # join waiting instead of stamping orphan_parent.
+            parent_id = await _seed_pending_parent(seed_conn, wf_schema, root)
+            join_id = await seed_join(seed_conn, wf_schema, root, step_key="join_wait", deps=1)
+            await seed_edge(seed_conn, wf_schema, join_id, parent_id, root)
 
         async with _running_worker(pg_dsn, wf_schema, workflow_name, tmp_path) as worker:
+            last_blocked_scrape = "no scrape attempted yet"
 
             async def _blocked_published() -> bool:
+                nonlocal last_blocked_scrape
                 try:
                     exposition = await worker.scrape()
-                except OSError:
-                    return False  # the listener is up before its first tick
-                return _node_view_counts(exposition, workflow_name).get("blocked") == 1.0
+                except OSError as exc:
+                    last_blocked_scrape = f"{type(exc).__name__}: {exc}"
+                    return False  # the listener may not be bound before the first tick
+                counts = _node_view_counts(exposition, workflow_name)
+                series = _wf_series_lines(exposition, workflow_name)
+                if not series:
+                    series = [
+                        line
+                        for line in exposition.splitlines()
+                        if line.startswith("taskq_wf_progress_nodes_total{")
+                    ]
+                last_blocked_scrape = f"counts={counts!r}, series={series!r}"
+                return counts.get("blocked") == 1.0
 
             await _await_true(
                 worker,
                 _blocked_published,
                 "the worker's scrape to publish the seeded blocked node count",
+                diagnostic=lambda: last_blocked_scrape,
             )
             blocked_exposition = await worker.scrape()
             blocked_counts = _node_view_counts(blocked_exposition, workflow_name)
-            assert blocked_counts == {"blocked": 1.0}, (
+            assert blocked_counts == {"blocked": 1.0, "pending": 1.0}, (
                 f"the worker's own scrape reads {blocked_counts} for {workflow_name}; the "
-                "seeded join-wait row must derive exactly one blocked node"
+                "seeded upstream + join-wait rows must derive one pending and one blocked node"
             )
+
+            # Drive a production join-rederive pass before clearing the
+            # dependency to confirm the live sweep does not stamp orphan_parent
+            # and prevent recovery.
+            await sweep_join_rederive(wf_pool, render_workflow_sql(wf_schema))
 
             await _clear_join_dependency(wf_pool, wf_schema, root)
 
+            last_clear_scrape = "no scrape attempted yet"
+
             async def _blocked_cleared() -> bool:
+                nonlocal last_clear_scrape
                 try:
                     exposition = await worker.scrape()
-                except OSError:
+                except OSError as exc:
+                    last_clear_scrape = f"{type(exc).__name__}: {exc}"
                     return False
-                return "blocked" not in _node_view_counts(exposition, workflow_name)
+                counts = _node_view_counts(exposition, workflow_name)
+                series = _wf_series_lines(exposition, workflow_name)
+                last_clear_scrape = f"counts={counts!r}, series={series!r}"
+                return "blocked" not in counts
 
             await _await_true(
                 worker,
                 _blocked_cleared,
                 "the worker's scrape to drop the resolved row's blocked count",
+                diagnostic=lambda: last_clear_scrape,
             )
             resolved_exposition = await worker.scrape()
             resolved_series = _wf_series_lines(resolved_exposition, workflow_name)
             resolved_counts = _node_view_counts(resolved_exposition, workflow_name)
-            # Not vacuous: the row is still there, now deriving the fired
-            # join's pending. A rebind that never ran would keep `blocked`.
-            assert resolved_counts == {"pending": 1.0}, (
+            # Not vacuous: both nodes are still present, with the fired join
+            # now deriving pending alongside its upstream parent. A rebind that
+            # never ran would keep `blocked`.
+            assert resolved_counts == {"pending": 2.0}, (
                 f"after the dependency cleared the scrape reads {resolved_counts} for "
                 f"{workflow_name}; the sampler is merging instead of rebinding, so the "
                 "gauge pins its last non-zero count and the alert never resolves"
@@ -600,3 +611,34 @@ async def test_the_sampler_collapses_an_unregistered_workflow_onto_the_other_buc
     finally:
         if root is not None:
             await _delete_seeded_flow(wf_pool, wf_schema, root)
+
+
+async def test_await_true_timeout_reports_worker_log_and_last_scrape_outcome(
+    tmp_path: Path,
+) -> None:
+    """When a live worker never exposes the expected series, ``_await_true``
+    surfaces both the last scrape outcome and the worker log tail on timeout."""
+    from types import SimpleNamespace
+    from typing import cast
+
+    log_path = tmp_path / "worker.log"
+    log_path.write_text("boot line\nmetrics listener bind error\n", encoding="utf-8")
+    live_proc = cast("asyncio.subprocess.Process", SimpleNamespace(returncode=None))
+    worker = _Worker(port=0, log_path=log_path, proc=live_proc)
+
+    async def _never_ready() -> bool:
+        return False
+
+    with pytest.raises(AssertionError) as exc_info:
+        await _await_true(
+            worker,
+            _never_ready,
+            "the worker's scrape to publish the blocked series",
+            diagnostic=lambda: "ConnectionRefusedError: [Errno 61] Connection refused",
+            timeout=0.05,
+        )
+
+    message = str(exc_info.value)
+    assert "the worker's scrape to publish the blocked series" in message
+    assert "ConnectionRefusedError: [Errno 61] Connection refused" in message
+    assert "metrics listener bind error" in message

@@ -149,6 +149,7 @@ from taskq.obs import (  # pyright: ignore[reportPrivateUsage]  # Why: the sweep
     update_ratelimit_bucket_tokens_cache,
     update_reservation_slots_cache,
     update_stranded_jobs_cache,
+    update_wf_progress_cache,
 )
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.types import ArchiveExpiryResult, PruneResult
@@ -842,6 +843,10 @@ class MaintenanceLeader:
         # so a demoted pod stops exporting stale cron counts rather than
         # claiming 0 over a table it no longer samples.
         _otel.clear_disabled_schedules_count()
+        # Clear the leader-sampled wf-progress rollup to absent so a demoted
+        # pod never keeps serving a frozen state="blocked" count after recovery
+        # on the new leader.
+        update_wf_progress_cache({})
 
     async def _close_leader_owned_conns(self, *, mid_run: bool = True) -> None:
         """Demote, then close the leader-owned dedicated conns, bounded.

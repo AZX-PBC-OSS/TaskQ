@@ -13,10 +13,14 @@ a RUNNABLE path + the captured output:
   SIGKILLed; a fresh worker re-claims it (the lease expiry + the
   reclaim) and the run COMPLETES. The operator's resilience story,
   runnable end to end.
-* **LEG 3 — OBSERVABILITY**: a LIVE Prometheus scrape of a real wf
-  run: the maintenance leader's sampler feeds
-  ``taskq.wf_progress_nodes_total{workflow,state}``; the worker's
-  /metrics renders it — the scrape output captured verbatim.
+* **LEG 3 — OBSERVABILITY**: a real workflow run driven to its hold,
+  followed by ``WORKFLOW_PROGRESS_SQL`` + registered-name collapse in
+  process and Prometheus rendering through ``create_metrics_router`` —
+  the rendered ``taskq_wf_progress_nodes_total{workflow,state}`` output
+  captured verbatim. (For the live maintenance-leader sampler served on
+  a worker's ``TASKQ_METRICS_PORT`` listener, see
+  ``tests/test_wf_progress_alert_path.py`` and
+  ``docs/guides/observability.md``.)
 * **LEG 4 — FORK/ROUTER**: the streaming router conditional router LIVE: the chain's
   SCREEN step routes each record — READABLE → index, UNREADABLE →
   dead_letter; the totals are the fence (a non-total route is refused
@@ -312,29 +316,21 @@ print(response.text, end="")
 async def test_leg3_the_live_wf_gauge_scrape(
     module_pg_pool: Any, module_pg_schema: Any, wf_conn: Any
 ) -> None:
-    """A LIVE Prometheus scrape of a real wf run: the maintenance
-    leader's sampler feeds ``taskq.wf_progress_nodes_total``; the
-    /metrics ENDPOINT's actual response is captured verbatim.
+    """Prometheus rendering of a real workflow run: drives the run to its hold,
+    executes ``WORKFLOW_PROGRESS_SQL`` and the registered-name collapse in
+    process, feeds the resulting cache to a fresh subprocess serving
+    ``create_metrics_router``, and captures the ``/metrics`` response verbatim.
 
-    The earlier "capture" was the
-    test's own f-string rendering — never scraped — carrying an ILLEGAL
-    metric name (the dotted ``taskq.wf_progress_nodes_total`` never
-    leaves the process: the Prometheus bridge's translation is dots →
-    underscores) and a WRONG label (a ``workflow="None"`` series the
-    real sampler can never emit — it collapses every unregistered
-    workflow onto ``_other_``). This capture is the endpoint's byte-
-    verbatim output; both defects are impossible in it, and the pins
-    below red if either shape ever returns.
+    This leg exercises the SQL derivation, registered-name collapse, and
+    metrics-router rendering in process without booting a worker process; for
+    the live maintenance-leader sampler served on a worker's
+    ``TASKQ_METRICS_PORT`` listener, see ``tests/test_wf_progress_alert_path.py``
+    and ``docs/guides/observability.md``.
 
-    the SCRAPE RUNS IN A SUBPROCESS — the endpoint e2e's own isolation
-    shape: the wf gauge's instrument binds at import to whatever provider
-    is then process-global, and a provider another test installed first
-    strands it there forever (OTel's own law: real-provider meters never
-    rebind — only the pre-provider proxy does). In a long CI session the
-    scrape then came back EMPTY. The
-    subprocess wires the provider at its process start, before the first
-    ``taskq.obs`` import — the shipped serve path's real boot order,
-    order-immune by construction."""
+    The subprocess wires the provider at process start, before the first
+    ``taskq.obs`` import — the shipped serve path's boot order — so the
+    module-level gauge instrument binds to the isolated ``MeterProvider``
+    regardless of test execution order."""
     pytest.importorskip("fastapi")
     pytest.importorskip("opentelemetry.exporter.prometheus")
     schema = module_pg_schema.schema_name
