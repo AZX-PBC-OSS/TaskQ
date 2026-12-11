@@ -122,9 +122,8 @@ async def _wait_for_drain_parked_on_row_lock(
     satisfied this gate as written, landing the raced COMMIT before
     ``deregister_actor``'s preflight running-check ran and turning the
     constructed TOCTOU into an ``ActorHasActiveJobsError`` refusal (the
-    CI failure this scope now excludes; pinned suite-wide by
-    ``test_suite_hygiene.py``).  The claimer is ``idle in transaction``
-    while it holds the row lock, so it cannot be the match.
+    CI failure this scope now excludes).  The claimer is ``idle in
+    transaction`` while it holds the row lock, so it cannot be the match.
     """
     deadline = asyncio.get_running_loop().time() + budget
     while asyncio.get_running_loop().time() < deadline:

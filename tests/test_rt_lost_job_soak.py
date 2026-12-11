@@ -690,7 +690,7 @@ async def stop_worker_and_reap_bootstrap(
             live = [f"  - task {t.get_name()!r} still pending: {t!r}" for t in pending]
             lines.append(
                 f"TEARDOWN LEAK: {len(pending)} worker-bootstrap task(s) survived "
-                f"cancel+await for {reap_timeout:.0f}s - the module loop is not "
+                f"cancel+await for {reap_timeout:g}s - the module loop is not "
                 "clean at test end. Live tasks:"
             )
             lines.extend(live)

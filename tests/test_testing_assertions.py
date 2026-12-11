@@ -79,9 +79,7 @@ def test_cli_help_markers_survive_ci_colorization(
 
     def invoke_help_with(env_key: str, monkeypatch: pytest.MonkeyPatch) -> str:
         # The env mutation rides monkeypatch, never a bare os.environ write:
-        # the suite-hygiene guard (test_no_test_file_writes_os_environ_directly)
-        # exists because an unteardown env write leaks into later tests'
-        # settings loads (the atk_iso incident).
+        # an unteardown env write leaks into later tests' settings loads.
         monkeypatch.setenv(env_key, "1")
         try:
             importlib.reload(typer.rich_utils)

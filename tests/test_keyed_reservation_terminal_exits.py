@@ -53,8 +53,8 @@ class _SessionPayload(BaseModel):
 
 
 def _schema() -> str:
-    """This file's dedicated schema (local, per the suite-hygiene rule
-    against module-level schema constants)."""
+    """This file's dedicated schema, kept local: a module-level constant
+    would be shared and stale across this file's tests."""
     return "taskq_keyed_terminal_exits"
 
 

@@ -88,17 +88,19 @@ _settles_in_flight = 0
 _settles_flag_baseline = False
 
 
-async def settle_sse_library_watcher(since: Set[asyncio.Task[object]]) -> None:
+async def settle_sse_library_watcher(
+    since: Set[asyncio.Task[object]], *, exit_wait: float = _WATCHER_EXIT_WAIT_SECS
+) -> None:
     """End the shutdown watcher minted since *since*, and nothing else.
 
-    Sets the library's public application-exit flag, waits a bounded time
-    for the tasks minted since *since* to finish under it, and restores
-    the flag's prior value: the first settle in a flight records that
-    value and the last to finish restores it, so overlapping settles
-    cannot strand the flag set. Completed tasks' outcomes are retrieved,
-    so a task that died with a real exception is never reported
-    unretrieved. Tasks still pending when the bound expires are left
-    exactly as they are: the leak guard names them, which is the point.
+    Sets the library's public application-exit flag, waits up to *exit_wait*
+    for the tasks minted since *since* to finish under it, and restores the
+    flag's prior value: the first settle in a flight records that value and
+    the last to finish restores it, so overlapping settles cannot strand the
+    flag set. Completed tasks' outcomes are retrieved, so a task that died
+    with a real exception is never reported unretrieved. Tasks still pending
+    when the bound expires are left exactly as they are: the leak guard names
+    them, which is the point.
     """
     global _settles_in_flight, _settles_flag_baseline
     current = asyncio.current_task()
@@ -112,7 +114,7 @@ async def settle_sse_library_watcher(since: Set[asyncio.Task[object]]) -> None:
     AppStatus.should_exit = True
     _settles_in_flight += 1
     try:
-        done, _left_pending = await asyncio.wait(pending, timeout=_WATCHER_EXIT_WAIT_SECS)
+        done, _left_pending = await asyncio.wait(pending, timeout=exit_wait)
         for task in done:
             with contextlib.suppress(asyncio.CancelledError):
                 task.exception()
@@ -123,7 +125,9 @@ async def settle_sse_library_watcher(since: Set[asyncio.Task[object]]) -> None:
 
 
 @contextlib.asynccontextmanager
-async def settled_sse_shutdown_watcher() -> AsyncGenerator[None, None]:
+async def settled_sse_shutdown_watcher(
+    *, exit_wait: float = _WATCHER_EXIT_WAIT_SECS
+) -> AsyncGenerator[None, None]:
     """Wrap one direct ASGI drive of an ``EventSourceResponse``-family
     response so the shutdown watcher it mints is ended on every exit.
 
@@ -131,13 +135,14 @@ async def settled_sse_shutdown_watcher() -> AsyncGenerator[None, None]:
     ``finally``, so the abort paths — a send failure, a client disconnect
     surfacing as an exception — end the watcher too. Drives that mint
     nothing (HEAD short-circuits, ``ManagedStreamingResponse`` streams)
-    settle no task and return immediately.
+    settle no task and return immediately. *exit_wait* is the settle's own
+    bound; callers that know their watcher's poll cadence may tighten it.
     """
     before: set[asyncio.Task[object]] = asyncio.all_tasks()
     try:
         yield
     finally:
-        await settle_sse_library_watcher(before)
+        await settle_sse_library_watcher(before, exit_wait=exit_wait)
 
 
 def _asgi_http_scope(path: str, *, method: str = "GET") -> dict[str, Any]:

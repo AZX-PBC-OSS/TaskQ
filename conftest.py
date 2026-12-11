@@ -9,12 +9,13 @@ tier from being collected on every invocation shape, and ``pytest_configure`` /
 
 import faulthandler
 import functools
+import inspect
 import ipaddress
 import os
 import socket
-import sys
 from collections.abc import Iterator
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -156,6 +157,28 @@ _BLOCKED_ATTEMPTS: list[tuple[str, str]] = []
 _WATCHDOG_FORCE_EXITS: list[tuple[str, str]] = []
 
 
+def _worker_report_pairs(workeroutput: object, key: str) -> list[tuple[object, object]]:
+    """The ``(first, second)`` pairs an xdist worker forwarded under *key*.
+
+    ``workeroutput`` crosses the worker/controller channel untyped, so the
+    payload is narrowed here once: a missing or malformed report is no report,
+    never a session-ending unpack error.
+    """
+    if not isinstance(workeroutput, dict):
+        return []
+    raw = cast("dict[str, object]", workeroutput).get(key)
+    if not isinstance(raw, list):
+        return []
+    pairs: list[tuple[object, object]] = []
+    for entry in cast("list[object]", raw):
+        if not isinstance(entry, tuple):
+            continue
+        item = cast("tuple[object, ...]", entry)
+        if len(item) == 2:
+            pairs.append((item[0], item[1]))
+    return pairs
+
+
 class _ForceExitIntercepted(SystemExit):
     """Raised in place of an intercepted ``os._exit``.
 
@@ -191,15 +214,15 @@ def _intercepted_force_exit(code: int) -> None:
     watchdog still force-exits real workers; tests that pin the exit path
     patch ``os._exit`` themselves and simply layer over this one.
     """
-    frame = sys._getframe(1)
-    site = f"{frame.f_code.co_filename}:{frame.f_lineno} ({frame.f_code.co_name})"
+    caller = inspect.stack(0)[1]
+    site = f"{caller.filename}:{caller.lineno} ({caller.function})"
     _WATCHDOG_FORCE_EXITS.append((str(code), site))
     os.write(
         2,
         f"\n=== pytest intercepted a force-exit (code={code}) at {site} - "
         "the test process would have died here ===\n".encode(),
     )
-    faulthandler.dump_traceback(fd=2, all_threads=True)
+    faulthandler.dump_traceback(file=2, all_threads=True)
     raise _ForceExitIntercepted(code)
 
 
@@ -260,7 +283,8 @@ def _is_local_target(address: object) -> bool:
     """
     if not isinstance(address, tuple) or not address:
         return True
-    host = address[0]
+    sockaddr = cast("tuple[object, ...]", address)
+    host = sockaddr[0]
     if not isinstance(host, str) or not host:
         return True
     return _is_local_literal(host) or _resolves_only_locally(host)
@@ -276,8 +300,8 @@ def _blocked_message(nodeid: str, address: object, via: str) -> str:
         "Most likely cause: an HTTP mock stopped matching, so the call fell "
         "through to the real endpoint. Every HTTP mock in this suite goes "
         "through tests/http_mock.py, whose router targets every installed "
-        "httpcore (httpx's and httpx2's); tests/test_suite_hygiene.py pins "
-        "that no test bypasses it.\n"
+        "httpcore (httpx's and httpx2's); tests/test_http_mock.py proves each "
+        "installed stack actually reaches it.\n"
         "Second most likely cause: a test fake points at a routable domain "
         "(example.com, login.microsoftonline.com), so a mock miss reaches a real "
         "server instead of failing. Point fakes at an unroutable name "
@@ -326,18 +350,18 @@ def _no_outbound_network(request: pytest.FixtureRequest) -> Iterator[None]:
     real_connect_ex = socket.socket.connect_ex
 
     def _guard(self: socket.socket, address: object, *args: object) -> object:
+        nodeid = cast("str", request.node.nodeid)
         if _is_local_target(address):
             return real_connect(self, address, *args)  # type: ignore[arg-type]
-        _BLOCKED_ATTEMPTS.append((request.node.nodeid, repr(address)))
-        raise OutboundNetworkBlockedError(_blocked_message(request.node.nodeid, address, "connect"))
+        _BLOCKED_ATTEMPTS.append((nodeid, repr(address)))
+        raise OutboundNetworkBlockedError(_blocked_message(nodeid, address, "connect"))
 
     def _guard_ex(self: socket.socket, address: object, *args: object) -> object:
+        nodeid = cast("str", request.node.nodeid)
         if _is_local_target(address):
             return real_connect_ex(self, address, *args)  # type: ignore[arg-type]
-        _BLOCKED_ATTEMPTS.append((request.node.nodeid, repr(address)))
-        raise OutboundNetworkBlockedError(
-            _blocked_message(request.node.nodeid, address, "connect_ex")
-        )
+        _BLOCKED_ATTEMPTS.append((nodeid, repr(address)))
+        raise OutboundNetworkBlockedError(_blocked_message(nodeid, address, "connect_ex"))
 
     socket.socket.connect = _guard  # type: ignore[method-assign]
     socket.socket.connect_ex = _guard_ex  # type: ignore[method-assign]
@@ -362,10 +386,10 @@ class _FailOnSkipPlugin:
 
     def _reason(self, longrepr: object) -> str:
         if isinstance(longrepr, tuple):
-            items: tuple[object, ...] = longrepr
+            items = cast("tuple[object, ...]", longrepr)
             if len(items) >= 3:
                 return str(items[2])
-        return str(longrepr)
+        return str(cast("object", longrepr))
 
     def pytest_collectreport(self, report: pytest.CollectReport) -> None:
         if report.skipped and not hasattr(report, "wasxfail"):
@@ -377,14 +401,10 @@ class _FailOnSkipPlugin:
 
     def pytest_testnodedown(self, node: object, error: object) -> None:
         del error
-        workeroutput: object = getattr(node, "workeroutput", None)
-        if not isinstance(workeroutput, dict):
-            return
-        forwarded: object = workeroutput.get("taskq_skipped_items")
-        if isinstance(forwarded, list):
-            for entry in forwarded:
-                if isinstance(entry, tuple) and len(entry) == 2:
-                    self._record(str(entry[0]), str(entry[1]))
+        for nodeid, reason in _worker_report_pairs(
+            getattr(node, "workeroutput", None), "taskq_skipped_items"
+        ):
+            self._record(str(nodeid), str(reason))
 
     def pytest_sessionfinish(self, session: pytest.Session, exitstatus: int) -> None:
         output = getattr(self._config, "workeroutput", None)
@@ -412,10 +432,9 @@ def pytest_configure(config: pytest.Config) -> None:
     condition is defeated at the mechanism, so the warning is retired rather
     than fires forever: ``tests/http_mock.py`` registers a respx mocker whose
     targets include every installed core (``httpcore`` and ``httpcore2``)
-    behind one route table, and ``tests/test_suite_hygiene.py`` pins both the
-    entry point (no bare ``respx.mock``, no httpx/httpx2 client-class bridge)
-    and the interception itself (a request on each installed stack must reach
-    the mock, or the suite fails). The outbound-network guard in this file is
+    behind one route table, and ``tests/test_http_mock.py`` pins the
+    interception itself (a request on each installed stack must reach the
+    mock, or the suite fails). The outbound-network guard in this file is
     the backstop for anything the pins cannot see. Retiring the warning does
     not weaken any of that; a warning that fired on every run of every leg
     trained the reader to dismiss it.
@@ -448,23 +467,29 @@ def pytest_sessionfinish(session: pytest.Session) -> None:
 def pytest_testnodedown(node: object, error: object) -> None:
     """Collect a finished xdist worker's blocked attempts on the controller."""
     del error
-    forwarded = getattr(node, "workeroutput", {}).get("taskq_blocked_attempts") or []
-    _BLOCKED_ATTEMPTS.extend((str(nodeid), str(address)) for nodeid, address in forwarded)
-    exits = getattr(node, "workeroutput", {}).get("taskq_force_exits") or []
-    _WATCHDOG_FORCE_EXITS.extend((str(code), str(site)) for code, site in exits)
+    workeroutput = getattr(node, "workeroutput", None)
+    _BLOCKED_ATTEMPTS.extend(
+        (str(nodeid), str(address))
+        for nodeid, address in _worker_report_pairs(workeroutput, "taskq_blocked_attempts")
+    )
+    _WATCHDOG_FORCE_EXITS.extend(
+        (str(code), str(site))
+        for code, site in _worker_report_pairs(workeroutput, "taskq_force_exits")
+    )
 
 
 def pytest_terminal_summary(terminalreporter: pytest.TerminalReporter) -> None:
-    """List every connection the guard blocked this session.
+    """List blocked connections and intercepted force-exits from this session.
 
     Collects the scattered per-test failures into one place, including the ones
     that happened inside xdist workers (see `pytest_sessionfinish`).
     """
-    if not _BLOCKED_ATTEMPTS:
+    if not _BLOCKED_ATTEMPTS and not _WATCHDOG_FORCE_EXITS:
         return
-    terminalreporter.section("outbound connections blocked", red=True)
-    for nodeid, address in _BLOCKED_ATTEMPTS:
-        terminalreporter.line(f"  {nodeid} -> {address}")
+    if _BLOCKED_ATTEMPTS:
+        terminalreporter.section("outbound connections blocked", red=True)
+        for nodeid, address in _BLOCKED_ATTEMPTS:
+            terminalreporter.line(f"  {nodeid} -> {address}")
     if _WATCHDOG_FORCE_EXITS:
         terminalreporter.section("intercepted force-exits", red=True)
         for code, site in _WATCHDOG_FORCE_EXITS:

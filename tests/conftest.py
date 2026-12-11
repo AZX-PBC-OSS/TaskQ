@@ -475,8 +475,8 @@ def _reset_warn_once_stamps() -> Iterator[None]:  # pyright: ignore[reportUnused
 
 def _reset_warn_once_stamps_reset() -> None:
     """The reset body of :func:`_reset_warn_once_stamps`, module-level so
-    the suite-hygiene pin can exercise it directly (a fixture cannot be
-    re-entered through the real request)."""
+    ``tests/test_harness_guards.py`` can exercise it directly (a fixture
+    cannot be re-entered through the real request)."""
     import taskq.progress._publish as publish_mod
     import taskq.worker._consumer as consumer_mod
     import taskq.worker.dispatch as dispatch_mod
@@ -494,9 +494,9 @@ def _leaked_pending_task_report(
     """The loud failure text for tasks a test left pending on its event
     loop, or ``None`` when nothing leaked.
 
-    Module-level (not fixture-local) so the suite-hygiene pin can exercise
-    the classification directly - the report is the guard's whole
-    contract: a leak must be named, never silently tolerated.
+    Module-level (not fixture-local) so ``tests/test_harness_guards.py``
+    can exercise the classification directly - the report is the guard's
+    whole contract: a leak must be named, never silently tolerated.
     """
     leaked = sorted(
         (t for t in after - before if not t.done()),
@@ -595,9 +595,18 @@ def pytest_runtest_call(item: pytest.Item) -> object:
 #: The central drain's bounds: the whole drain is bounded by the budget
 #: (under the 300s per-test timeout); the natural-completion grace inside
 #: it sits at the dispatcher command timeout's 5s default, so a healthy
-#: release finishes naturally instead of being cancelled and detached.
+#: release finishes naturally instead of being cancelled and detached;
+#: after that each cancel step waits up to ``_DRAIN_CANCEL_STEP_SECONDS``
+#: for the cancelled set before the drain re-checks for spawned children.
+#:
+#: Read at call time (``_drain_to_quiescence`` resolves each ``None``
+#: argument from these module globals) so the guard's own tests can
+#: tighten them for the duration of one test: the leak-guard pins drive
+#: deliberately-leaking bodies and would otherwise pay the production
+#: bounds on every case.
 _DRAIN_BUDGET_SECONDS = 10.0
 _DRAIN_NATURAL_GRACE_SECONDS = 5.0
+_DRAIN_CANCEL_STEP_SECONDS = 1.0
 
 #: The benign release-tail class is the real asyncpg pool release only:
 #: the task's coroutine must be the installed
@@ -644,7 +653,9 @@ async def _drain_to_quiescence(
     tasks: set[asyncio.Task[object]],
     *,
     before: set[asyncio.Task[object]],
-    budget: float = _DRAIN_BUDGET_SECONDS,
+    budget: float | None = None,
+    natural_grace: float | None = None,
+    cancel_step: float | None = None,
 ) -> tuple[list[asyncio.Task[object]], list[asyncio.Task[object]]]:
     """Drain a leaked task tree to quiescence, bounded by *budget*.
 
@@ -655,7 +666,16 @@ async def _drain_to_quiescence(
     survivors)``: the drained completed and are the caller's to classify
     (the release tails are benign, the rest are the test's failure); the
     survivors failed the bound and always fail the test.
+
+    The three bounds default to the module constants, resolved here rather
+    than at import so the guard's tests can tighten them per test.
     """
+    if budget is None:
+        budget = _DRAIN_BUDGET_SECONDS
+    if natural_grace is None:
+        natural_grace = _DRAIN_NATURAL_GRACE_SECONDS
+    if cancel_step is None:
+        cancel_step = _DRAIN_CANCEL_STEP_SECONDS
     deadline = loop.time() + budget
     # The ownership seeds: the call-end window's tasks, done or pending.
     # A seed's context carries the call owner (the root test task the
@@ -677,17 +697,15 @@ async def _drain_to_quiescence(
     processed: set[asyncio.Task[object]] = set(tasks)
     drained: list[asyncio.Task[object]] = []
 
-    natural_grace = True
+    cancelling = False
     while pending and loop.time() < deadline:
-        if natural_grace:
-            await asyncio.wait(
-                pending, timeout=min(_DRAIN_NATURAL_GRACE_SECONDS, deadline - loop.time())
-            )
-            natural_grace = False
+        if not cancelling:
+            await asyncio.wait(pending, timeout=min(natural_grace, deadline - loop.time()))
+            cancelling = True
         else:
             for t in pending:
                 t.cancel()
-            await asyncio.wait(pending, timeout=min(1.0, deadline - loop.time()))
+            await asyncio.wait(pending, timeout=min(cancel_step, deadline - loop.time()))
         completed = {t for t in pending if t.done()}
         for t in completed:
             # The drain owns the tasks it completed: retrieve their
@@ -996,9 +1014,8 @@ def _publish_run_isolation_token(  # pyright: ignore[reportUnusedFunction]  # Wh
     token = str(tmp_path_factory.getbasetemp())
     # A raw ``MonkeyPatch`` instance, not the function-scoped fixture (this is
     # session-scoped): the sanctioned env seam with correct undo semantics -
-    # ``os.environ[...] =`` here would be the suite's one direct env write,
-    # and the suite-hygiene env pin (test_no_test_file_writes_os_environ)
-    # bans that class outright.
+    # a bare ``os.environ[...] =`` here would be the test tree's one direct
+    # env write, with no teardown on the failure path.
     mp = pytest.MonkeyPatch()
     mp.setenv(RUN_TOKEN_ENV_VAR, token)
     try:

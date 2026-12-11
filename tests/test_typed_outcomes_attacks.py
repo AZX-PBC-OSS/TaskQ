@@ -634,10 +634,9 @@ def _run_nets_in_scratch(
         **os.environ,
         "PYTHONPATH": str(scratch / "src"),
         "TASKQ_TEST_RUN_TOKEN": (
-            # The sanctioned seam (run_isolation_token's own input, not the
-            # raw worker id the suite-hygiene pin bans): under xdist this is
-            # the worker id, so parallel scenarios on different workers mint
-            # distinct tokens.
+            # The sanctioned seam (run_isolation_token's own input, never
+            # the bare worker id): under xdist this is the worker id, so
+            # parallel scenarios on different workers mint distinct tokens.
             f"scratch_{os.environ.get('TASKQ_TEST_RUN_TOKEN', 'main')}_{token_suffix}"
         ),
     }

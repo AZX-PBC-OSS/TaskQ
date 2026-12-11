@@ -3,13 +3,13 @@
 These tests require a running Postgres container (testcontainers).
 Marked ``integration`` so they are skipped in non-integration runs.
 
-The redteam repro of the concurrent-serial-runs collision landed on THIS
-module's hashed module-database name (``tq_db_5a19dc6e3f4c``), derived by
+A reproduced concurrent-serial-runs collision landed on THIS module's
+hashed module-database name (``tq_db_5a19dc6e3f4c``), derived by
 its ``pg_dsn`` fixture. The guard against it -
-``test_module_db_names_diverge_across_serial_run_tokens`` - lives in
-``tests/test_suite_hygiene.py``, alongside the rest of the run-isolation
-naming seam's unit tests (``run_isolation_token`` / ``_module_db_name``),
-which is where that seam is owned and where the guard needs no container.
+``test_module_db_names_diverge_across_serial_run_tokens`` - lives with the
+rest of the run-isolation naming seam's pins (``run_isolation_token`` /
+``_module_db_name``) in ``tests/test_harness_guards.py``, which is where
+that seam is owned and where the guard needs no container.
 """
 
 # Why: pytest.raises must wrap the async with statement; combined with-form is not valid here.

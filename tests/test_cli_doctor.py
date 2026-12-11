@@ -1066,8 +1066,8 @@ async def test_doctor_platform_grace_above_worst_case_confirms_coverage(
 def _clean_taskq_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Strip every ambient ``TASKQ_`` variable so the env scan under test
     starts from a known-clean process environment. The sanctioned
-    monkeypatch seam - the suite-hygiene pin bans direct ``os.environ``
-    writes in tests - and the same discipline conftest applies to the
+    monkeypatch seam - a bare ``os.environ`` write has no teardown on the
+    failure path - and the same discipline conftest applies to the
     OTel trigger variables: the scan reads the REAL process environment
     at doctor runtime, so the developer's ambient ``TASKQ_*`` must not
     decide what a finding test sees."""

@@ -459,6 +459,91 @@ async def test_lag_watchdog_flushes_metrics_before_force_exit(
     )
 
 
+async def test_watchdog_trip_does_not_kill_the_test_process(
+    intercepted_force_exits: list[tuple[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A terminal watchdog trip in-process is a recorded event, not a dead
+    pytest worker.
+
+    The worker watchdog's contract is ``os._exit(EXIT_WATCHDOG)`` - right for a
+    production worker, fatal for the harness: in-process the "worker" IS the
+    pytest worker, so an un-intercepted trip kills the whole xdist node
+    mid-suite, and the trip's dump is lost to the captured-output buffer a hard
+    exit never flushes. Root ``conftest.py`` replaces ``os._exit`` for the test
+    process: the dump goes to fd 2, the trip is recorded, and ``SystemExit``
+    propagates in the calling thread instead. This pin drives the real detector
+    through that seam on a fake clock - no wall-clock stall and no load lottery
+    - and asserts the trip is both survivable and named.
+    """
+    from taskq.worker import _watchdog as mod
+
+    seen_before = len(intercepted_force_exits)
+
+    t, clock = _clock()
+    watchdog = mod.LoopLagWatchdog(
+        asyncio.get_running_loop(),
+        mod.LoopLiveness(clock=clock),
+        budget=0.3,
+        warn_budget=30.0,  # above the terminal budget: the exit path under test is tier 2's
+        startup_grace=0.0,  # armed immediately
+        poll_interval=0.01,
+        clock=clock,
+    )
+    t[0] = 1.0  # one beat-less second: past the budget, inside the warn budget
+
+    # Let the real _watch loop poll once. If the terminal trip regresses, the
+    # next wait stops the loop so the missing SystemExit fails immediately
+    # instead of spinning on the fixed fake clock until pytest's outer timeout.
+    waits = 0
+
+    def _stop_after_one_poll(_timeout: float | None = None) -> bool:
+        nonlocal waits
+        waits += 1
+        return waits > 1
+
+    monkeypatch.setattr(watchdog._stop, "wait", _stop_after_one_poll)
+
+    with pytest.raises(SystemExit):
+        watchdog._watch()
+
+    intercepted = intercepted_force_exits[seen_before:]
+    assert intercepted, (
+        "the watchdog trip was not intercepted - the detector never reached "
+        "os._exit, so the seam's regression protection is vacuous"
+    )
+    code, site = intercepted[-1]
+    assert code == str(mod.EXIT_WATCHDOG), (
+        f"the intercepted exit code is not EXIT_WATCHDOG: {code!r} at {site}"
+    )
+    assert "_poll" in site, f"the trip must name the watchdog's caller frame: {site}"
+
+
+def test_intercepted_force_exit_summary_does_not_depend_on_network_blocks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A watchdog-only session still lists its intercepted exit and call site."""
+    import conftest as root_conftest
+
+    summary_lines: list[str] = []
+
+    class _Terminal:
+        def section(self, name: str, **_kwargs: object) -> None:
+            summary_lines.append(name)
+
+        def line(self, line: str) -> None:
+            summary_lines.append(line)
+
+    code = "2"
+    site = "worker.py:100 (_poll)"
+    monkeypatch.setattr(root_conftest, "_BLOCKED_ATTEMPTS", [])
+    monkeypatch.setattr(root_conftest, "_WATCHDOG_FORCE_EXITS", [(code, site)])
+
+    root_conftest.pytest_terminal_summary(_Terminal())  # type: ignore[arg-type]  # Why: the terminal reporter's section/line output surface is the behaviour under test.
+
+    assert summary_lines == ["intercepted force-exits", f"  code={code} at {site}"]
+
+
 async def test_trip_kills_isolated_pgids_before_force_exit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

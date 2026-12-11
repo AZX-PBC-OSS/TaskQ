@@ -333,9 +333,8 @@ async def test_the_two_repair_seams_collide_on_one_missing_row_without_clobberin
             if second.done():
                 return True
             # Pid plus datname scope: the exact pid names one session, and
-            # the datname scope is the suite-hygiene gate's rule for every
-            # pg_stat_activity read on the shared cluster (see
-            # tests/test_suite_hygiene.py's section comment).
+            # the datname scope keeps the cluster-wide view from reporting
+            # another module's parked statement on the shared cluster.
             waiting = await heartbeat_conn.fetchval(
                 "SELECT wait_event_type FROM pg_stat_activity "
                 "WHERE pid = $1 AND datname = current_database()",

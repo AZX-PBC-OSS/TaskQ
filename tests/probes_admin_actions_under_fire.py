@@ -129,9 +129,9 @@ def _module() -> types.ModuleType:
 def demo_env() -> Iterator[types.ModuleType]:
     """The module's dev posture + its WorkflowApp module (the typed
     door's source), for the whole module's life."""
-    # The dev posture rides a raw MonkeyPatch (the suite-hygiene law: a
-    # bare os.environ write has no teardown — the atk_iso incident). The
-    # undo() runs at the fixture's end, every exit path.
+    # The dev posture rides a raw MonkeyPatch because a bare os.environ
+    # write has no teardown. The undo() runs at the fixture's end on every
+    # exit path.
     env_patch = pytest.MonkeyPatch()
     env_patch.setenv("TASKQ_ENVIRONMENT", "dev")
     env_patch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "true")

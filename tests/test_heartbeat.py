@@ -88,8 +88,8 @@ class FakeConn:
             }
         raise AssertionError(
             f"FakeConn: no named answer for statement {sql!r} (args {args!r}) - "
-            "the fail-closed rule (tests/test_suite_hygiene.py) forbids a "
-            "silent default: name the statement shape or fix the wiring"
+            "a fake connection must fail closed, never answer with a silent "
+            "default: name the statement shape or fix the wiring"
         )
 
     async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:

@@ -87,9 +87,9 @@ def compose_schema() -> str:
     ``TASKQ_SCHEMA_NAME``, so every service resolves the library default: the
     database and the TaskQ schema are both the deployment's fixed ``taskq`` -
     not a per-test marker. The value lives in this fixture rather than a
-    module-level constant (the suite-hygiene pin bans shared schema
-    constants) while staying the one honest source for the name the stack
-    under test is pinned to.
+    module-level constant (a shared schema constant goes stale across tests)
+    while staying the one honest source for the name the stack under test is
+    pinned to.
     """
     return "taskq"
 

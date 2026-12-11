@@ -174,8 +174,7 @@ async def _another_backend_waits_on_a_lock(conn: asyncpg.Connection) -> bool:
     The server-side fact a race harness waits for, never a sleep. Scoped to
     ``current_database()``: the shared test cluster hosts every module's own
     database, and another module's parked statement is not this test's
-    contention (tests/test_suite_hygiene.py's rule for every
-    ``pg_stat_activity`` read).
+    contention.
     """
     waiting = await conn.fetchval(
         "SELECT count(*) FROM pg_stat_activity "

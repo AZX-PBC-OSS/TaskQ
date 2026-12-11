@@ -133,7 +133,7 @@ Two rules follow from it:
 
 So a bare `respx.mock()` intercepts at most half of the OIDC flow, and the rest escapes the mock entirely — with no error from respx itself. This is not hypothetical. In a sibling repo the same shape (authlib 1.8 preferring `httpx2` whenever it is importable, so its OAuth client silently moved off the stack respx patched) sent unit-lane traffic to the real Microsoft Entra endpoint for months while the suite stayed green, because the fake issuer was a routable Microsoft domain and the live error response happened to satisfy the assertion.
 
-The old workaround — a fixture in `tests/test_sso_oidc.py` monkeypatching `httpx2.AsyncClient` to `httpx.AsyncClient` — is retired and now banned: it made the mocks apply while exercising a client class production never constructs, hiding any httpx2-only difference in timeouts, redirects, TLS verification, proxies or exception types. `tests/http_mock.py` replaces it with `MultiCoreMocker`, a respx `Mocker` subclass whose targets cover every installed httpcore stack (`httpcore` and `httpcore2`), so ONE router with ONE route table mocks both stacks at once — the OIDC callback needs both mocked inside a single test. Route every HTTP mock through its `mock_http()` context manager, and assert which stack issued each request with `stacks_for(url)`:
+The old workaround — a fixture in `tests/test_sso_oidc.py` monkeypatching `httpx2.AsyncClient` to `httpx.AsyncClient` — is retired: it made the mocks apply while exercising a client class production never constructs, hiding any httpx2-only difference in timeouts, redirects, TLS verification, proxies or exception types. `tests/http_mock.py` replaces it with `MultiCoreMocker`, a respx `Mocker` subclass whose targets cover every installed httpcore stack (`httpcore` and `httpcore2`), so ONE router with ONE route table mocks both stacks at once — the OIDC callback needs both mocked inside a single test. Route every HTTP mock through its `mock_http()` context manager, and assert which stack issued each request with `stacks_for(url)`:
 
 ```python
 from tests.http_mock import mock_http, stacks_for
@@ -144,7 +144,7 @@ with mock_http() as router:
     assert stacks_for(url) == {"httpx2"}
 ```
 
-Three things guard it now: the socket guard above blocks any call that slips past a mock, `pytest_configure` (root `conftest.py`) warns at session start whenever both stacks are importable, and `tests/test_suite_hygiene.py` keeps the suite pointed at the helper — no test may bridge one stack's client class to the other's, no test may call `respx.mock()` directly, and every installed stack must actually be intercepted (verified by making a real request on each one).
+Two things guard the runtime path now: the socket guard above blocks any call that slips past a mock, and `tests/test_http_mock.py` proves the interception itself — a real request on every installed stack must reach the route table. Direct `respx.mock()` prevention belongs to the native Ruff `TID251` banned-api rule, not a source-scanning test.
 
 ### Property-Based Tests
 

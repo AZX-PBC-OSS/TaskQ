@@ -61,8 +61,7 @@ def schema_name() -> str:
     This tier never touches real PG (the pool is an ``AsyncMock``/simulator),
     so the value is an arbitrary marker string; it lives in a per-test fixture
     rather than a module-level constant so the flush pins get it from one
-    place without re-introducing the shared/stale-constant anti-pattern the
-    suite-hygiene pin bans.
+    place without re-introducing the shared/stale-constant anti-pattern.
     """
     return "taskq_test"
 
