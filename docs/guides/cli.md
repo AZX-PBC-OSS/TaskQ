@@ -144,6 +144,8 @@ applied: 1
 
 A `✔` marker indicates the migration has been applied. An empty marker indicates it is pending. Migrations are discovered from the built-in migration directory in the package.
 
+For a readiness probe inside an application, do not shell out to this command: `taskq.migrate.schema_status(conn, schema=...)` answers the same question read-only, with no advisory lock and at most two `SELECT`s. See [Deployment: programmatic readiness checks](deployment.md#programmatic-readiness-checks-schema_status).
+
 **Exit codes:**
 
 | Code | Meaning |

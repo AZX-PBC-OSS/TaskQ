@@ -232,7 +232,7 @@ You do not need to duplicate `TASKQ_PG_DSN` when both `TASKQ_PG_DSN_DIRECT` and 
 
 ### Enterprise DSN surfaces: multi-host, TLS, IPv6, Unix sockets
 
-Every DSN form below rides the same pipeline: an env var parses into pydantic's `PostgresDsn`, `post_load` applies the direct/pooled fallback, `str()` serializes it, and the string goes to asyncpg's own connection resolver (the pool factories add no rewriting of their own — only the credential-injecting paths in `taskq.auth` touch the string, via `ensure_sslmode_require` / `enrich_pg_dsn`). Each surface's behaviour here is pinned by `tests/test_enterprise_dsn_surfaces.py`, and the latency numbers ops quotes ride `benchmarks/latency_ladder.py`.
+Every DSN form below rides the same pipeline: an env var parses into pydantic's `PostgresDsn`, `post_load` applies the direct/pooled fallback, `str()` serializes it, and the string goes to asyncpg's own connection resolver (the pool factories add no rewriting of their own — only the credential-injecting paths in `taskq.auth` touch the string, via `ensure_sslmode_require` / `enrich_pg_dsn`). The latency numbers ops quotes ride `benchmarks/latency_ladder.py`.
 
 **Multi-host DSNs work end to end.** The libpq multi-host form is accepted natively by asyncpg and passes through TaskQ's whole pipeline un-mangled — settings roundtrip, the `pg_dsn_direct`/`pg_dsn_pooled` fallback, the rewriters, and the pool factories:
 
@@ -243,8 +243,8 @@ TASKQ_PG_DSN=postgresql://taskq:secret@pg1.internal:5432,pg2.internal:5432/taskq
 
 `target_session_attrs=read-write` rides the query string untouched and asyncpg enforces it per host: a pool built from this DSN lands on a read-write session or fails to connect. The splitting of direct and pooled DSNs is per-DSN, not global — one side can name a multi-host failover pair while the other points at PgBouncer. Two caveats, both pinned as deliberate:
 
-- The `pool-release-failed` / connection log lines name the DSN's first host only (`taskq._dsn.dsn_host` is a logging helper; the query-carried Unix-socket form logs `unknown`). No routing decision reads it.
-- **AWS IAM auth (`taskq.aws.RdsIamProvider`) parses multi-host DSNs.** The token is signed for the FIRST hostspec (the one libpq tries first) and rides the DSN's shared userinfo password slot — i.e. every hostspec's — through `enrich_pg_dsn`, with hosts, ports and `sslmode` intact (pinned, including a live connect whose failure is the server's own auth error, proving the rewritten DSN reaches Postgres well-formed). A failover to a later host re-signs on the next pool rebuild (`SIGHUP` / `TASKQ_RELOAD_INTERVAL`).
+- The `pool-release-failed` / connection log lines name the DSN's first host only (the query-carried Unix-socket form logs `unknown`). No routing decision reads it.
+- **AWS IAM auth (`taskq.aws.RdsIamProvider`) parses multi-host DSNs.** The token is signed for the FIRST hostspec (the one libpq tries first) and rides the DSN's shared userinfo password slot — i.e. every hostspec's — through `enrich_pg_dsn`, with hosts, ports and `sslmode` intact (a live connect reaches Postgres well-formed and fails only on the server's own auth answer). A failover to a later host re-signs on the next pool rebuild (`SIGHUP` / `TASKQ_RELOAD_INTERVAL`).
 
 **TLS is opt-in per DSN, and the failure is honest.** The plain DSN path adds no `sslmode` — asyncpg's own `prefer` default governs, so a DSN without one connects to a non-TLS dev container happily. `sslmode=require` (or stronger) in the DSN is honored by every pool TaskQ builds, because the DSN string reaches `asyncpg.create_pool` verbatim:
 
@@ -1047,7 +1047,7 @@ TASKQ_METRICS_PORT=9464
 - **Loopback bind + reverse proxy** (the default posture): set `TASKQ_HEALTH_HOST=127.0.0.1` and front the worker with nginx, which terminates the ALB target-group health check on `http://127.0.0.1:8600/ready` and can require-scrape `/metrics`. Nothing outside the host can reach either listener.
 - **Security-group-scoped `0.0.0.0`**: leave `TASKQ_HEALTH_HOST` at its default and restrict the security group so only the scraper (or ALB) security group may reach 8600 and 9464. The scrape endpoint is unauthenticated, so the SG is the only thing standing between it and the VPC.
 
-Either way the metrics listener still refuses startup on a bind failure (exit 1), and a health-port collision is a WARN plus failed probes, so give each instance on a shared host its own port.
+Either way the metrics listener still refuses startup on a bind failure (exit 1), and a health-port collision is fatal too: the worker logs `health-http-bind-failed` (ERROR) and exits with `HealthTcpBindError` rather than serve a probe port that answers for someone else's process. Give each instance on a shared host its own port.
 
 #### docker / docker-compose
 
@@ -1227,7 +1227,7 @@ Use `TASKQ_LOG_FORMAT=json` (the default) in production. Every log line includes
 
 ### Horizontal scaling
 
-Adding worker processes is the primary scaling lever. Multiple workers against the same database are fully supported: dispatch uses `FOR UPDATE SKIP LOCKED`, so concurrent workers never pick up the same job. Only one worker per schema holds the maintenance leader advisory lock (the lock name is schema-qualified, so each schema in a shared database elects its own leader); if the leader dies, another worker wins the next election. Scale by increasing replica count (`kubectl scale deployment taskq-worker --replicas=10`).
+Adding worker processes is the primary scaling lever. Multiple workers against the same database are fully supported: dispatch uses `FOR UPDATE SKIP LOCKED`, so concurrent workers never pick up the same job. Only one worker per schema holds maintenance leadership, a row lease on `{schema}.maintenance_leader` (the advisory lock `taskq:maintenance_leader:<schema>` is taken afterwards as a roll-protection courtesy, so each schema in a shared database elects its own leader); if the leader dies, another worker claims the row once the lease lapses. Scale by increasing replica count (`kubectl scale deployment taskq-worker --replicas=10`).
 
 ### Queue partitioning
 

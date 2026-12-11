@@ -400,8 +400,11 @@ intent — a rate limit means "wait it out", the unbounded-in-attempts behaviour
   *before* the built-in in the composition, or rename it.
 
 Everything else returns `None`: a 500 keeps its bounded transient budget and a 404 its
-non-retryable verdict even when the built-in is composed in. The override sets
-`kind="indefinite"` only — the declared policy's backoff curve (jitter, cap,
+non-retryable verdict even when the built-in is composed in. On a claimed 429 with a parsed
+hint the override carries that delay (`RetryOverride(kind="indefinite", delay=<hint>)`,
+never jittered; `max_retry_backoff` caps it and `MIN_DEFERRAL_INTERVAL` floors it); with no
+usable hint it sets
+`kind="indefinite"` alone, and the declared policy's backoff curve (jitter, cap,
 `max_retry_backoff`) keeps computing *when* to retry. For a known-duration wait that
 spends no attempt budget, raise `RetryAfter(delay, consume_budget=False)` from the actor
 body instead ([§9](#9-control-flow-signals)).
@@ -522,29 +525,41 @@ an explicit override delay is an explicit direction, and the library never mutat
 value your classifier specified (drawing ±20% over the server's horizon would schedule
 retries *before* it). So the default needs no `jitter=0.0` escape for exact
 `Retry-After` compliance any more, and a fleet that wants its workers fielding the same
-hint not to come due in lockstep spreads the hint itself, in its own classifier. This
-fragment is deliberately not executed — it binds names from the earlier examples and
-illustrates the wrapping pattern only, so it is set as indented text rather than a
-`​```python` fence (the executor collects those):
+hint not to come due in lockstep spreads the hint itself, in its own classifier:
 
-    import random
+```python
+import random
+from datetime import timedelta
 
-    from taskq.retry import RetryOverride, apply_jitter
+from taskq.retry import RetryOverride, apply_jitter, rate_limit_aware_classifier
 
-    _spread_rng = random.Random()
+_spread_rng = random.Random(0)
 
-    def spread_rate_limit_hint(exc: BaseException, attempt: int) -> RetryOverride | None:
-        """The built-in's recognition, plus opt-in fleet-spread on the hint."""
-        override = rate_limit_aware_classifier(exc, attempt)
-        if override is not None and override.delay is not None:
-            return RetryOverride(
-                kind=override.kind,
-                delay=apply_jitter(override.delay, 0.2, _spread_rng),
-            )
-        return override
 
-    # register the wrapper instead of the bare built-in:
-    #     retry_classifier=spread_rate_limit_hint
+def spread_rate_limit_hint(exc: BaseException, attempt: int) -> RetryOverride | None:
+    """The built-in's recognition, plus opt-in fleet-spread on the hint."""
+    override = rate_limit_aware_classifier(exc, attempt)
+    if override is not None and override.delay is not None:
+        return RetryOverride(
+            kind=override.kind,
+            delay=apply_jitter(override.delay, 0.2, _spread_rng),
+        )
+    return override
+
+
+class Http429Error(Exception):
+    status_code = 429
+    headers = {"Retry-After": "10"}
+
+
+spread = spread_rate_limit_hint(Http429Error(), 1)
+assert spread is not None and spread.delay is not None
+assert spread.kind == "indefinite"
+assert timedelta(seconds=8) <= spread.delay <= timedelta(seconds=12)
+
+# register the wrapper instead of the bare built-in:
+#     retry_classifier=spread_rate_limit_hint
+```
 
 The spread is yours to shape (`apply_jitter` is the same multiplicative-symmetric band
 the curve uses, and it is your explicit direction now, so the default is not choosing
@@ -637,20 +652,44 @@ safely with the rate-limit built-in in either order.
 
 Defaults, composed after the rate-limit built-in (the recommended order); the
 configured variant shows sets replacing the defaults and name lists extending and
-excluding by exact class name. This fragment is deliberately not executed — it binds
-names from the earlier examples and illustrates configuration shape only, so it is
-set as indented text rather than a `​```python` fence (the executor collects those,
-and this fragment's names are bound by the earlier fences):
+excluding by exact class name:
 
-    composed = compose_retry_classifiers(
-        rate_limit_aware_classifier,  # 429s, Retry-After hints
-        failure_taxonomy_classifier(),  # connection/timeout/5xx/4xx shapes
-    )
-    taxonomy = failure_taxonomy_classifier(
-        transient_status=frozenset({408, 425, *range(500, 600)}),
-        include_names=DEFAULT_TRANSIENT_EXCEPTION_NAMES | {"VendorFlake"},
-        exclude_names={"ReadTimeout"},
-    )
+```python
+from taskq.retry import (
+    DEFAULT_TRANSIENT_EXCEPTION_NAMES,
+    RetryOverride,
+    compose_retry_classifiers,
+    failure_taxonomy_classifier,
+    rate_limit_aware_classifier,
+)
+
+composed = compose_retry_classifiers(
+    rate_limit_aware_classifier,  # 429s, Retry-After hints
+    failure_taxonomy_classifier(),  # connection/timeout/5xx/4xx shapes
+)
+taxonomy = failure_taxonomy_classifier(
+    transient_status=frozenset({408, 425, *range(500, 600)}),
+    include_names=DEFAULT_TRANSIENT_EXCEPTION_NAMES | {"VendorFlake"},
+    exclude_names={"ReadTimeout"},
+)
+
+
+class VendorFlake(Exception):
+    pass
+
+
+class ConnectTimeout(Exception):
+    pass
+
+
+class ReadTimeout(Exception):
+    pass
+
+
+assert taxonomy(VendorFlake(), 1) == RetryOverride(kind="transient")
+assert taxonomy(ConnectTimeout(), 1) == RetryOverride(kind="transient")
+assert taxonomy(ReadTimeout(), 1) is None
+```
 
 Precedence, pinned by tests: `exclude_names` → transient signals (connection class,
 TimeoutError `isinstance`, name include-set, the opt-in suffix inference,
@@ -667,8 +706,7 @@ configuration says.
     policy. It never returns `indefinite`, so composing it needs no deadline argument:
     a transient actor's budget still applies. The indefinite kind is reserved for the
     rate-limit built-in above, whose danger block documents the deadline its override
-    requires. Pin:
-    `tests/test_failure_taxonomy_classifier.py::test_taxonomy_never_returns_indefinite`.
+    requires.
 
 ### Don't want 429 doing (indefinite) backoff? You have three explicit ways out
 
@@ -689,10 +727,14 @@ place here:
 2. **Claim 429 in your taxonomy's `transient_status`.** Run the taxonomy without
    the built-in and claim the 429s as bounded-transient yourself:
 
-       taxonomy = failure_taxonomy_classifier(
-           transient_status=frozenset({408, 425, 429, *range(500, 600)}),  # the defaults, plus 429
-       )
-       taxonomy(Http429Error(), 1)  # → RetryOverride(kind="transient"): max_attempts governs
+   ```python no-exec — not executed: illustrative snippet; Http429Error stands in for your client's error
+   from taskq.retry import failure_taxonomy_classifier
+
+   taxonomy = failure_taxonomy_classifier(
+       transient_status=frozenset({408, 425, 429, *range(500, 600)}),  # the defaults, plus 429
+   )
+   taxonomy(Http429Error(), 1)  # → RetryOverride(kind="transient"): max_attempts governs
+   ```
 
    Passing the set replaces the defaults wholesale (no implicit merge), so spell
    out the whole set, defaults included. The claim is
@@ -713,10 +755,14 @@ place here:
    never sees one (first override wins; the short-circuit is the same mechanism
    [pinned above](#composing-classifiers-compose_retry_classifiers-and-rate_limit_aware_classifier)).
 
-       hook = compose_retry_classifiers(
-           my_rate_limit_fence,  # claims 429s on your terms
-           rate_limit_aware_classifier,  # never consulted for a 429 yours claimed
-       )
+   ```python no-exec — not executed: illustrative snippet; my_rate_limit_fence is your own classifier
+   from taskq.retry import compose_retry_classifiers, rate_limit_aware_classifier
+
+   hook = compose_retry_classifiers(
+       my_rate_limit_fence,  # claims 429s on your terms
+       rate_limit_aware_classifier,  # never consulted for a 429 yours claimed
+   )
+   ```
 
 And the runbook-exact case — retry at exactly the server's `Retry-After`, no
 spread — is the default now: an explicit override delay is honored exactly, no
@@ -1044,7 +1090,7 @@ Three things fall outside that count. A hold is not free on the crash side: each
 
 A graceful shutdown is different in mechanism but not in cost: the worker announces it is leaving, in-flight actors observe the cancel event, and any job still running when the grace periods expire is *released* back to the fleet. The interrupted attempt is spent, not refunded: it did start executing, and refunding it would let the re-run share the attempt epoch with the process that is still shutting down. The re-run claims the next attempt number, and `interrupt_count` on the job row carries the aggregate. A deploy therefore trades one attempt of budget for the guarantee that no attempt epoch is ever shared between a dying process and its replacement.
 
-The guarantee has a second leg: the row's `claim_epoch`, a non-saturating internal claim identity bumped by exactly 1 per claim, which every terminal write fences on beside the attempt number, so two executions can never hold the same fence, even once the displayed `attempt` counter parks at the smallint ceiling. See `01.00.18_02_pre_claim_epoch.sql` for the invariant.
+The guarantee has a second leg: the row's `claim_epoch`, a non-saturating internal claim identity bumped by exactly 1 per claim. Worker-owned terminal and hand-back writes fence on it beside the attempt number, so two claimed executions cannot hold the same fence, even once the displayed `attempt` counter parks at the smallint ceiling. The cancel ladder's post-commit `mark_abandoned` is the deliberate exception; see [Architecture: Key Invariants](../architecture.md#key-invariants) and `01.00.18_02_pre_claim_epoch.sql` for the invariant.
 
 The operator controls for how quickly a crash is *detected* are the heartbeat knobs: `heartbeat_interval` (how often a worker proves it is alive), `lock_lease` (how long a claim survives without one: the startup-validated cascade invariant `lock_lease >= max(heartbeat_interval, heartbeat_command_timeout) + (max_heartbeat_failures + 1) × (heartbeat_interval + heartbeat_command_timeout)` (58 s at the defaults) keeps a slow-but-live worker from being reclaimed), and the per-actor `heartbeat_timeout`. Tightening them reclaims crashed work sooner at the cost of reclaiming slow-but-alive workers. See [workers.md](workers.md) for the settings and [ops.md](ops.md) for the `crashed` and `abandoned` state definitions.
 
@@ -1069,14 +1115,6 @@ alerting and fan-out; they are not the redrive path. See
 
 ---
 
-**See also:**
-- [ops.md](ops.md): operations & adoption guide: timeout policy by workload class, failure-classification doctrine, footguns
-- `actors.md`: full `@actor` decorator reference.
-- `workers.md`: `WorkerSettings.max_retry_backoff`, `WorkerSettings.default_start_to_close`, and other worker-level settings.
-- `jobs-clients.md`: `schedule_to_close`, `start_to_close`, and other enqueue-time options.
-
----
-
 ## 14. Workflows: the ladder inside a fan-out
 
 A workflow node's retry ladder takes the `max_attempts` and retry-kind
@@ -1091,7 +1129,7 @@ compile time, and only a previously persisted legacy row keeps that
 vocabulary. The
 workflow-specific rules compose on top:
 
-* **Ladder retries emit no workflow terminal** (P3 decision 7): a child
+* **Ladder retries emit no workflow terminal**: a child
   mid-ladder decrements nothing, cascades nothing, fans in nothing — the
   join's counter moves ONLY at exhaustion. See
   [workflows.md](workflows.md#the-failed-parent-propagation).
@@ -1102,3 +1140,11 @@ workflow-specific rules compose on top:
   fires with the partial result. The two semantics side by side, with the
   peer-cancel record and the skip rule: [workflows.md's failure
   section](workflows.md#the-failed-parent-propagation).
+
+---
+
+**See also:**
+- [ops.md](ops.md): operations & adoption guide: timeout policy by workload class, failure-classification doctrine, footguns
+- [actors.md](actors.md): full `@actor` decorator reference.
+- [workers.md](workers.md): `WorkerSettings.max_retry_backoff`, `WorkerSettings.default_start_to_close`, and other worker-level settings.
+- [jobs-clients.md](jobs-clients.md): `schedule_to_close`, `start_to_close`, and other enqueue-time options.

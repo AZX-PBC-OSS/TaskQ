@@ -46,7 +46,7 @@ Related docs: [api-reference/testing.md](api-reference/testing.md), [index.md](i
 │                               ▼                          │
 │  ┌───────────────┐   ┌───────────────────────────────┐   │
 │  │ MaintenanceLeader │   │     ProducerLoop             │   │
-│  │ (advisory lock,│   │  dispatch_batch() →           │   │
+│  │ (row lease,    │   │  dispatch_batch() →           │   │
 │  │  sweeps, cron) │   │  ConsumerLoop × N             │   │
 │  └───────────────┘   └───────────────────────────────┘   │
 │                                                          │
@@ -133,6 +133,8 @@ class Backend(Protocol):
         fallback_result_ttl: timedelta | None = None,
         *,
         result_bytes: bytes | None = None,
+        attempt: int | None = None,
+        claim_epoch: int | None = None,
     ) -> bool: ...  # result OR result_bytes (its taskq._json.dumps encoding); never both
     async def mark_succeeded_with_conn(
         self,
@@ -145,6 +147,8 @@ class Backend(Protocol):
         fallback_result_ttl: timedelta | None = None,
         *,
         result_bytes: bytes | None = None,
+        attempt: int | None = None,
+        claim_epoch: int | None = None,
     ) -> bool: ...
     async def mark_failed_or_retry(
         self,
@@ -154,6 +158,9 @@ class Backend(Protocol):
         retry_delay: timedelta | None,
         progress_seq: int = 0,
         progress_state: dict | None = None,
+        *,
+        attempt: int | None = None,
+        claim_epoch: int | None = None,
     ) -> JobRow: ...
     async def mark_cancelled(
         self,
@@ -161,6 +168,9 @@ class Backend(Protocol):
         worker_id: UUID,
         progress_seq: int = 0,
         progress_state: dict | None = None,
+        *,
+        attempt: int | None = None,
+        claim_epoch: int | None = None,
     ) -> bool: ...
     async def write_cancel_escalation(
         self,
@@ -184,6 +194,9 @@ class Backend(Protocol):
         progress_seq: int = 0,
         progress_state: dict | None = None,
         outcome: SnoozeOutcome = "snoozed",
+        attempt: int | None = None,
+        claim_epoch: int | None = None,
+        denial_reason: DenialReason = "capacity",
     ) -> Literal["scheduled", "failed", "noop"]: ...
     async def mark_retry_after(
         self,
@@ -194,6 +207,8 @@ class Backend(Protocol):
         consume_budget: bool = True,
         progress_seq: int = 0,
         progress_state: dict | None = None,
+        attempt: int | None = None,
+        claim_epoch: int | None = None,
     ) -> Literal["scheduled", "failed:DeadlineExceeded", "failed:MaxAttemptsExceeded", "noop"]: ...
 
     # Attempt history
@@ -1079,8 +1094,7 @@ statement, the mode resolve and the claimable probe are read-only, and an
 empty round holds no locks between window expansions, so a transaction added
 two round trips per round and nothing else (asyncpg sends `BEGIN` and `COMMIT`
 as separate statements). A cache-hit round that claims is exactly one
-statement; an empty round is the claim plus one probe (pinned by
-`tests/test_round_trip_budgets.py`).
+statement; an empty round is the claim plus one probe.
 
 | Mode | Ordering | Use case |
 |---|---|---|
@@ -1630,7 +1644,10 @@ keeps winning.
    (Sweep 1, uses `FOR UPDATE SKIP LOCKED`), `deadline_sweep` (Sweep 2), and,
    when the backend supports them, `sweep_leaked_reservation_slots` (Sweep 4),
    `sweep_expired_results`, `cleanup_stale_workers`,
-   `sweep_expired_events`, `sweep_idle_keyed_rows`, and
+   `sweep_expired_events`, `sweep_idle_keyed_rows`, `prune_closed_dead_letters`
+   (`dlq_prune`: closed dead-letter episodes past
+   `TASKQ_DLQ_CLOSED_RETENTION_PERIOD`; an open episode and a `redriven` episode
+   whose source is still in `jobs` are never age-deleted), and
    `complete_stale_batches` (see [Batch Subsystem](#batch-subsystem)). The
    workflow recovery arms ride the same leader-only loop, gated on the backend
    implementing the workflow sweep surface (`workflow_sweeps_capable`, a
@@ -1737,8 +1754,8 @@ schema length (14 characters for the per-worker channel). The fixed-width tag
 makes every channel's length independent of the schema; `check_channels_fit`
 runs at settings load so a template change cannot reintroduce the cliff. The
 wake trigger derives the same tag in SQL
-(`left(encode(sha224(...), 'hex'), 10)`), pinned end to end by
-`tests/test_notify_channel_length.py`. The progress channels
+(`left(encode(sha224(...), 'hex'), 10)`), so no channel can outgrow the
+identifier limit. The progress channels
 (`taskq:{tag}:progress:{job_id}`, `taskq:{tag}:tree:{root_job_id}`,
 `taskq:{tag}:progress`) and the cron
 commit-gate channel (`taskq_cron_commit_{tag}`) use the same tag.
@@ -1770,9 +1787,8 @@ once. Postgres coalesces identical
 `(channel, payload)` notifications within one transaction, so a batch costs
 one delivery per distinct queue. An app-side broadcast after the INSERT was
 redundant with the trigger and produced a second delivery on a caller's bare
-connection (pinned by `tests/test_enqueue_wake_source.py`). A plain pool
-enqueue is therefore exactly one statement, `INSERT … RETURNING *`, in autocommit
-(`tests/test_round_trip_budgets.py`).
+connection. A plain pool
+enqueue is therefore exactly one statement, `INSERT … RETURNING *`, in autocommit.
 
 An empty payload wakes every subscriber unfiltered: it comes from the COPY fixup's bulk wake (a
 batch spanning queues cannot name one queue) or from an older trigger still live in a rolling
@@ -2358,10 +2374,44 @@ compared against)**:
 ## Data model
 
 Source of truth: `src/taskq/migrations/` (the `CREATE TABLE` statements and
-the `COMMENT ON` annotations the migrations carry; the tables below match
-those comments exactly). The three core tables' roles and the archive tiers
-are described in [Schema Design Decisions](#schema-design-decisions); this
-section is the column-level reference.
+the `COMMENT ON` annotations the migrations carry). The three core tables'
+roles and the archive tiers are described in [Schema Design Decisions](#schema-design-decisions);
+the `jobs` / `job_attempts` / `job_events` subsections below are the column-level
+reference for the hot path, transcribed from those comments.
+
+### Tables at a glance
+
+Every table lives inside the taskq schema (see [Multi-schema coexistence](guides/maintenance-sweeps.md#4-multi-schema-coexistence));
+nothing is in `public`.
+
+| Table | Holds | Written by |
+|---|---|---|
+| `jobs` | Current snapshot of every live and terminal job, including the retry curve stamped at enqueue (`retry_base_seconds`, `retry_cap_seconds`, `retry_backoff`, `retry_jitter`) so a reclaim can reconstruct the policy. | enqueue, dispatch claim, consumer terminal writes, sweeps |
+| `job_attempts` | Per-attempt history, keyed `(job_id, attempt)`; cascades from its job. | consumer, reclaim/deadline sweeps, heartbeat isolate |
+| `job_events` | Immutable append-only transition/cancel/heartbeat/progress log; the cursor `watch_events` and `poll_reclaim_events` resume from. | consumer, sweeps, cancel/retry paths, progress flush |
+| `job_events_prune_state` | The event-retention watermark: highest `job_events` id a retention deleter has committed below-or-at. A stream cursor behind it fails visible (`EventRetentionGapError`). | event-retention and terminal-prune sweeps |
+| `jobs_archive`, `job_attempts_archive` | Terminal rows moved out of the hot tables by the daily prune sweep, hard-deleted by archive expiry once `expire_at` passes. | prune / archive-expiry sweeps |
+| `workers` | Worker liveness and membership: hostname, pid, queues, `worker_label`, `workgroup_instance`, `last_seen_at`. | worker heartbeat, `cleanup_stale_workers` |
+| `maintenance_leader` | The leadership row lease: `worker_id`, `elected_at`, `last_seen_at`, and the holder-written `expires_at`. The row alone decides the election (see [Leader Election](#leader-election)). | `leader_conn` claim/renew/resign |
+| `actor_config` | The per-actor config row: `max_concurrent`, `max_pending`, `queue`, retry defaults, `result_ttl`, structural `metadata`. Under `capacity_owner="operator"`, stored capacity values (`max_concurrent`, `max_pending`, `result_ttl`) win over decorator literals; queue and metadata have separate ownership rules. | `sync_actor_config`, `taskq actor-config *` |
+| `queues` | Registered queue names and their `mode` (`strict_fifo` / `round_robin`), `max_concurrent` and `paused_at`. | dispatch/actor-config registration, `taskq queues *`, Admin UI |
+| `cron_schedules` | One row per `(actor, name)`: expression, timezone, DST strategy, `next_fire_at`, enable state and failure strikes. | worker registration/tick, client schedule CRUD, Admin UI |
+| `reservation_slots` | The physical concurrency slots, keyed `(bucket_name, slot_index)`, with the holder `job_id`, `held_by_worker_id`, lease and the `keyed`/`draining` markers. This table is the cap's authority, never an in-process counter. | `sync_slots`, acquire/release, lease sweeps |
+| `rate_limit_buckets`, `rate_limit_window_entries` | Postgres-backed token-bucket / sliding-window state, whether Postgres is the declared backend or the Redis fallback. | PG limiter backends, keyed-bucket publication, admin reset |
+| `batches` | Batch lifecycle for `enqueue_batch` / `wait_for_batch`: expected size, failure policy, terminal state. | client and in-actor batch enqueue, consumer terminal outcomes, `complete_stale_batches` |
+| `dead_letter_entries` | The formal dead-letter queue: one episode per terminal `failed` / `crashed` transition (except a workflow run's `__flow__` root), referencing the source job's id, attempt, actor, queue, error class and structural `dlq_reason`. No payload, traceback or result is duplicated here. | the `dead_letter_entry_capture` trigger on `jobs` (so every terminal writer is covered), the source-reopen trigger, operator redrive/discard, `dlq_prune` |
+| `wf_edge` | The workflow dependency-edge ledger; the join counter's only truth source. | workflow fork and join |
+| `wf_join_fire` | The exactly-once join fire ledger, `UNIQUE(join_job_id)`. | join finalize |
+| `wf_outbox` | The fired join's consumer bindings, drained idempotently. | join finalize, outbox drain |
+| `wf_step_ledger` | Attempt records whose claim arbiter keys `(flow, step, map_index, attempt, claim_epoch)`; the unique index physically blocks double-recording one claim. | workflow runner |
+| `wf_signals` | Human-in-the-loop hold rows: the row is the truth, the notification only a knock. A partial unique index covers unresolved holds, each hold carrying its own `hold_epoch`. | workflow hold/resolve, `taskq flows *` |
+| `wf_node_progress`, `wf_node_stream` | The progress STATE channel (latest-wins per `(node, channel)` plus an occurrence counter) and the bounded append-only STREAM ring. | workflow progress writers |
+| `wf_step_cache` | The cross-run step cache, content-addressed by code-version hash plus canonical input, success-only, with an in-DB TTL. | workflow runner, retention sweep, `taskq wf cache *` |
+| `wf_emit_capacity`, `wf_emit_intent_rotation` | One row per bounded run carrying its immutable bound plus wake/handled promotion-intent generations, and the singleton fairness-rotation cursor. Neither stores capacity totals or executable work. | workflow creation, emit-capacity drain |
+| `wf_rootless_sweep_state` | The persisted cursors of the rootless flow-history walks, one row per arm. | workflow recovery sweeps |
+| `schema_migrations` | The applied-migration ledger: `version` (`{version}:{phase}`) → the SHA-256 checksum recorded when it ran. | the migration runner |
+| `admin_audit` | Audit trail of admin-UI operator mutations: principal, action, target, reason, extras. No FK to `jobs` (it must outlive pruned targets). | admin UI mutations |
+| `saml_replay_store` | Cross-replica single-use store for SAML assertion IDs and answered AuthnRequest IDs, each with an expiry. | SAML admin auth |
 
 ### `jobs` (the hot table)
 
@@ -2381,7 +2431,7 @@ values and their transitions are in [State Machine](#state-machine).
 | `status` | `job_status NOT NULL DEFAULT 'pending'` | See [State Machine](#state-machine). |
 | `priority` | `smallint NOT NULL DEFAULT 0` | Dispatch order within a queue. |
 | `attempt` | `smallint NOT NULL DEFAULT 0` | The displayed, saturating retry counter. |
-| `claim_epoch` | `bigint NOT NULL DEFAULT 0` (migration `01.00.18_02`) | "Non-saturating claim-epoch fence. Bumped by exactly 1 on every successful dispatch claim"; every terminal/ownership write fences on it. |
+| `claim_epoch` | `bigint NOT NULL DEFAULT 0` (migration `01.00.18_02`) | "Non-saturating claim-epoch fence. Bumped by exactly 1 on every successful dispatch claim"; worker-owned terminal and hand-back writes fence on it (the `mark_abandoned` exception is in Key Invariant #3). |
 | `max_attempts` | `smallint NOT NULL` | Retry budget; ceiling `MAX_ATTEMPTS_SMALLINT_CEILING` (32767). |
 | `retry_kind` | `text NOT NULL` | `transient` / `indefinite` / `non_retryable` (CHECK-constrained). |
 | `retry_base_seconds`, `retry_cap_seconds`, `retry_backoff`, `retry_jitter` | migration `01.00.12_03` | The actor's retry curve, stamped on the row so a reclaim can reconstruct the policy. |
@@ -2423,7 +2473,7 @@ job via ON DELETE CASCADE." Primary key `(job_id, attempt)`.
 | `started_at` | `timestamptz NOT NULL` | Attempt start. |
 | `finished_at` | `timestamptz` | Attempt end (`NULL` while running). |
 | `outcome` | `text` | "Valid values: succeeded, failed, snoozed, cancelled, crashed. Error class distinguishes sub-types (e.g. DeadlineExceeded, WorkerCrashed, MaxAttemptsExceeded)." — the outcome vocabulary every attempt-quality query groups by. |
-| `error_class`, `error_message`, `error_traceback` | `text` | This attempt's failure, redacted. |
+| `error_class`, `error_message`, `error_traceback` | `text` | This attempt's failure. The message is scrubbed; the traceback strips rejected validation inputs but may retain PostgreSQL `DETAIL:` row values inside the database trust boundary. |
 | `duration_ms` | `int` | Attempt wall-clock duration. |
 | `worker_id` | `uuid` | FK to `workers(id)` ON DELETE SET NULL. |
 | `metadata` | `jsonb NOT NULL DEFAULT '{}'` | Attempt-level detail. |
@@ -2495,8 +2545,9 @@ the placeholder in SQL files and `_IDENT_RE`-validated interpolation in Python.
 
 `attempt` is the displayed, saturating retry counter; `claim_epoch` is its
 non-saturating fencing twin, a `bigint` bumped by exactly 1 per claim and
-fenced on by every terminal/ownership write. See
-`01.00.18_02_pre_claim_epoch.sql` for the invariant.
+compared by worker-owned terminal and hand-back writes (the `mark_abandoned`
+exception is in Key Invariant #3). See `01.00.18_02_pre_claim_epoch.sql` for
+the invariant.
 
 This separation keeps the `jobs` hot path narrow (fewer columns updated per
 transaction) while providing full per-attempt forensics in `job_attempts` and
@@ -2698,7 +2749,7 @@ Source: `src/taskq/obs/`.
 ### OTel span hierarchy
 
 ```
-PRODUCER span: "send <queue>" (SpanKind.PRODUCER)
+PRODUCER span: "enqueue <actor>" (SpanKind.PRODUCER)
   → trace_id + span_id stored on jobs row at enqueue
 
 DISPATCH span: "dispatch" (SpanKind.INTERNAL)
@@ -2769,11 +2820,24 @@ These invariants must remain true across all changes.
    retries on the next tick. The delivery is first-delivery-only: a task
    already cancelling or done takes no second cancel.
 
-3. **Terminal writes own their row**: `mark_succeeded`, `mark_failed_or_retry`,
-   `mark_cancelled`, `mark_abandoned` all guard with
-   `WHERE status = 'running' AND locked_by_worker = $worker_id`. A rowcount of 0
-   means the write was a no-op (concurrent writer already moved the row).
-   `WorkerOwnershipMismatch` is raised for unexpected ownership failures.
+3. **Terminal writes own their row**: the worker-owned writers `mark_succeeded`,
+   `mark_failed_or_retry`, and `mark_cancelled` guard with
+   `WHERE status = 'running' AND locked_by_worker = $worker_id AND attempt = $attempt`,
+   where `attempt` is the epoch the writing execution's own claim returned. Because the
+   displayed `attempt` counter saturates at the `smallint` ceiling (32767), the fence also
+   carries `claim_epoch = $epoch`, the row's non-saturating claim counter (a `bigint`
+   bumped by exactly 1 on every successful dispatch claim, migration `01.00.18_02`).
+   Fences compare equality, never magnitude, so a stale execution is fenced out on
+   every path, including at the attempt ceiling where `attempt` alone can no longer
+   tell two executions apart; the reclaim sweeps that clear a lock deliberately leave
+   `claim_epoch` untouched, and the next claim bumps it. `mark_abandoned` is the deliberate
+   exception: the cancel ladder's post-commit writer takes only the job id and guards on
+   `status = 'running'` plus `(cancel_phase = 2 OR lock_expires_at IS NULL)`. Its controller
+   queues that write only when the same tick's PG poll still proves this worker owns the row.
+   For `mark_succeeded` and `mark_cancelled`, a rowcount of 0 returns `False`: the fenced write
+   was a no-op because a concurrent writer already moved the row. `mark_failed_or_retry` instead
+   raises `WorkerOwnershipMismatch` on a fenced-out write; `safe_mark_failed_or_retry` translates
+   that into the `None` its handlers treat as a no-op.
    A pool-path terminal write that fails with an infrastructure error is
    retried a bounded number of times (`terminal-write-retry`); when the budget
    is spent the row stays `running` and the worker **disowns** it
@@ -2810,16 +2874,9 @@ These invariants must remain true across all changes.
    ledger keeps the stored checksum, so the drift warning re-fires on every
    later run; applied migrations never re-run. This applies to prose too:
    migration comments are part of the checksummed bytes, so rewording a
-   comment in an applied file is the same break as editing its SQL. The
-   house rule going forward is that migration prose follows the same bans
-   as every other surface (no em-dashes, no filler vocabulary, no ticket
-   references, no competitor attributions) FROM THE FIRST LINE of a new
-   file; files a release has shipped are frozen byte-for-byte
-   (`tests/data/released_migrations.sha256`, enforced by
-   `tests/test_migrations_released_frozen.py`) and are never edited, prose
-   included. The violations already frozen into shipped files are
-   grandfathered; a prose audit's scope states that released migration
-   files are excluded, so it never re-flags them.
+   comment in an applied file is the same break as editing its SQL. Released
+   migration files are frozen byte-for-byte (one recorded checksum per shipped
+   file in a checked-in manifest) and are never edited, prose included.
 
 8. **`BACKEND_PROTOCOL_VERSION` is checked at import time**: both
    `PostgresBackend` and `InMemoryBackend` assert the version constant at module
@@ -2828,6 +2885,72 @@ These invariants must remain true across all changes.
    only when an existing member's contract changes in a way old implementations
    would silently mishandle (see *When the version bumps* under
    §Backend protocol above).
+
+## Platform and shared primitives
+
+Source: `src/taskq/backend/_pg_capabilities.py`, `src/taskq/worker/_isolate_child.py`,
+`src/taskq/_json.py`, `src/taskq/obs/_redact_exc.py`.
+
+### PostgreSQL 18.6+ (19 supported)
+
+The server floor is **PostgreSQL 18.6**: `MIN_PG_VERSION_NUM` is `180006`, and `require_supported_pg`
+rejects anything older up front with `UnsupportedPostgresVersionError` naming the detected version,
+so a client, a worker, or `taskq migrate` fails at startup rather than on a later syntax error. The
+floor is a *patch* level because the cancel and terminal paths read pre-update rows (`RETURNING OLD`),
+which PostgreSQL reports correctly from 18.6 on. The bundled migrations use PostgreSQL 18 SQL —
+native `uuidv7()` column defaults, storage/autovacuum reloptions on the high-churn tables, and the
+plan shapes the dispatch CTE relies on.
+
+Pools are floor-checked at startup and after credential rotation; the worker records the worker
+pool's answer on its backend. The probe prefers asyncpg's startup metadata and falls back to a
+`server_version_num` read when the connection reaches a transaction-mode pooler or the metadata is
+unusable. It yields `PgCapabilities` (`server_version_num`, `major`, `minor`, `version_text`,
+`supports_on_conflict_do_select`). The one capability so far is PostgreSQL 19's
+`ON CONFLICT ... DO SELECT`, which lets a single statement resolve an upsert and read the surviving
+row. On 18.x, and on a declared transaction-mode pooler (where a cached statement must not cross a
+server remap), the backend keeps the two-step path, so one binary runs on both majors.
+
+### Process isolation: `@actor(isolate=True)`
+
+A plain `def` actor runs on the worker's event loop via `asyncio.to_thread`: it cannot be killed, so
+`start_to_close` frees the slot but the thread runs on. `@actor(isolate=True)` moves the attempt into
+the worker's pre-warmed `spawn` child-process pool instead, which is what buys a hard kill: expiry,
+forced cancellation, recycling and shutdown terminate the child's whole process group with `SIGTERM`
+then `SIGKILL` after `TASKQ_ISOLATE_KILL_GRACE` (default 2 s). It is deliberately restrictive — the
+handler must be a top-level importable `def handler(payload)`; `async def`, `JobContext`, DI
+dependencies, lambdas, local closures and `__main__` functions are rejected with `ValueError`. The
+process boundary is also a state boundary: the child is a fresh interpreter that re-imports the
+actor's module, so it inherits none of the parent's live objects (clients, circuit breakers,
+counters, cached state) and receives only the payload. It evaluates `non_retryable_exceptions`,
+`BUILTIN_NON_RETRYABLE_EXCEPTIONS` and `retry_classifier` against the *live* exception and hands the
+parent a scrubbed, framed `IsolatedActorError` carrying that judged outcome. A mid-flight
+child crash surfaces as `IsolatedProcessCrashedError` and bypasses the classifier, falling back to
+the actor's static `RetryPolicy`. Payload crossing the boundary is size-bounded
+(`IsolatedPayloadTooLargeError`, terminal); result encoding enforces the persisted-result cap
+(`ResultTooLarge`, terminal), and parent-side result validation raises
+`IsolatedResultValidationError` (also terminal).
+
+### JSON and secret redaction (`meteorjson`, `tors`)
+
+Serialization and redaction are library primitives, never hand-rolled. `taskq._json` is the only
+JSON seam: it uses `meteorjson` for encoding (with an explicit stdlib-`json` parser for the strict
+duplicate-key rejection meteorjson does not provide), and every payload, result, metadata and
+progress write goes through it, so NUL rejection (`NUL_JSONB_ERROR`), lone-surrogate sanitisation and
+UUID/datetime encoding have exactly one implementation.
+
+Redaction is `tors`, called from `taskq.obs._redact_exc` for exception messages and telemetry-bound
+tracebacks. Spans and logs receive the scrubbed `message` / `stacktrace`; the durable `error_message`
+is scrubbed too. The durable `error_traceback` is a separate surface: it strips rejected validation
+inputs but, for ordinary in-process failures, deliberately retains PostgreSQL `DETAIL:` row values
+inside the database trust boundary. Do not treat stored tracebacks as secret-free.
+
+On the scrubbed surfaces, `scrub_secrets` rewrites recognised vendor secret material and marker-scoped
+JWTs into short correlation tokens, and the canonical `scrub_log_text` chain masks URI and libpq
+credentials, authorization values, OAuth token fields and presigned-URL signatures and drops
+PostgreSQL `DETAIL:` lines. The credential-masking stages are unconditional (a library update that
+adds a secret family is picked up without a Python prefilter); only the `DETAIL` drop is toggled by
+`TASKQ_EXCEPTION_REDACTION_ENABLED`. Scrubbed message text is then character-bounded
+(`TASKQ_EXCEPTION_MESSAGE_MAX_CHARS`, default 2000) with an explicit truncation marker.
 
 ## Performance Benchmarking Toolkit
 

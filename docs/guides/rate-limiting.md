@@ -74,8 +74,8 @@ Returns `count` tokens to the bucket. Used on the rollback path only; do not cal
 ```python
 import asyncio
 from datetime import timedelta, UTC, datetime
+from taskq import FakeClock
 from taskq.ratelimit import TokenBucket
-from taskq.testing.clock import FakeClock
 
 bucket = TokenBucket(
     name="stripe_api",
@@ -158,8 +158,8 @@ All four keyword arguments default to `None`. `clock` drives the memory backend 
 
 ```python
 from datetime import timedelta, UTC, datetime
+from taskq import FakeClock
 from taskq.ratelimit import SlidingWindow
-from taskq.testing.clock import FakeClock
 
 sw_log = SlidingWindow(
     name="vendor_x_per_min",
@@ -283,9 +283,8 @@ print(result.inserted, result.deleted, result.skipped_held)
 
 ```python
 from datetime import timedelta, UTC, datetime
-from taskq._ids import new_job_id, new_uuid
+from taskq import FakeClock, new_uuid
 from taskq.ratelimit import ConcurrencyReservation
-from taskq.testing.clock import FakeClock
 
 clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
 
@@ -296,7 +295,7 @@ gpu_res = ConcurrencyReservation(
     clock=clock,  # omit in production; pass pg_pool to acquire() instead
 )
 
-job_id = new_job_id()
+job_id = new_uuid()
 worker_id = new_uuid()
 
 slot_index = await gpu_res.acquire(job_id, worker_id)
@@ -353,20 +352,20 @@ writes `gpu_slots` and deliberately adds an invalid row.
 
 ```python
 import asyncio
-import os
 
 import asyncpg
 import taskq.migrate
-from taskq import ReservationSlotShapeError, verify_reservation_slots
-from taskq._ids import new_job_id, new_uuid
+from taskq import ReservationSlotShapeError, new_uuid, verify_reservation_slots
 from taskq.ratelimit import ConcurrencyReservation, sync_slots
+from taskq.settings import TaskQSettings
 
 
 async def main() -> None:
-    dsn = os.environ["TASKQ_PG_DSN"]
-    schema = os.environ["TASKQ_SCHEMA_NAME"]
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="pre")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="post")
+    settings = TaskQSettings.load()
+    dsn = str(settings.resolved_pg_dsn_direct)
+    schema = str(settings.schema_name)
+    # phase=None applies every migration phase, matching `taskq migrate up`.
+    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase=None)
     pool = await asyncpg.create_pool(dsn)
     try:
         four = ConcurrencyReservation(name="gpu_slots", slots=4, lease=600.0, schema=schema)
@@ -375,7 +374,7 @@ async def main() -> None:
         # A live shrink: all four slots are busy when the cap drops to two, so
         # the excess rows stay behind, marked draining, for their holders.
         for _ in range(4):
-            await four.acquire(new_job_id(), new_uuid(), pool)
+            await four.acquire(new_uuid(), new_uuid(), pool)
         shrunk = ConcurrencyReservation(name="gpu_slots", slots=2, lease=600.0, schema=schema)
         result = await sync_slots([shrunk], pool, schema=schema)
         # The shrink left the two slots their holders still occupy in place.
@@ -558,14 +557,14 @@ stamp and the boot registration, not the throttle):
 
 ```python
 import asyncio
-import os
 from typing import Literal
 
 import asyncpg
 from pydantic import BaseModel
 
 import taskq.migrate
-from taskq.ratelimit.token_bucket import TokenBucket
+from taskq.ratelimit import TokenBucket
+from taskq.settings import TaskQSettings
 from taskq.workflows import (
     FlowRunner,
     Promise,
@@ -584,8 +583,8 @@ class Ingest(BaseModel):
 
 
 class Image(BaseModel):
-    # The DISTINCT required faces are the law the union consumer's
-    # discriminator (E16) demands: field-identical members decode by
+    # The DISTINCT required faces are what the union consumer's
+    # discriminator demands: field-identical members decode by
     # first-match luck downstream — carry the discriminator even when
     # this page never decodes the union.
     kind: Literal["image"]
@@ -638,10 +637,11 @@ def demo() -> Promise[object]:
 
 
 async def main() -> None:
-    dsn = os.environ["TASKQ_PG_DSN"]
-    schema = os.environ.get("TASKQ_SCHEMA_NAME", "taskq")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="pre")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="post")
+    settings = TaskQSettings.load()
+    dsn = str(settings.resolved_pg_dsn_direct)
+    schema = str(settings.schema_name)
+    # phase=None applies every migration phase, matching `taskq migrate up`.
+    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase=None)
     runner = FlowRunner(app.get("step_rate_limit_demo"), await asyncpg.create_pool(dsn), schema)
     flow_id = (await runner.create_flow()).flow_id
     await runner.drive(flow_id, until="terminal")
@@ -828,7 +828,7 @@ def rl_registry() -> RateLimitRegistry:
   `FakeClock` via `acquire(clock=...)` (`TokenBucket` / `SlidingWindow`) or
   the `clock=` constructor parameter (`ConcurrencyReservation`).
 - Worker-level tests: pass the fresh instance to
-  `_main(..., rate_limit_registry=...)`; actor-declared instances
+  `worker_main(..., rate_limit_registry=...)`; actor-declared instances
   auto-populate it.
 - Calling `acquire_for_actor` directly (no bootstrap) with actor-declared
   instances? Register them first: registration is the worker's job, not the
@@ -1132,7 +1132,12 @@ ref = RateLimitRef(name="stripe_api", count=2.0)
 res_ref = ReservationRef(name="gpu_slots")
 ```
 
-These are Pydantic models for callers that resolve primitives manually and need structured metadata. The `@actor` decorator accepts `list[str | KeyedRateLimitRef]` for `rate_limits` and `list[str | KeyedReservationRef]` for `reservations`; `RateLimitRef` objects are not accepted by `@actor`, and the `count` field has no effect at dispatch time. The dispatch path always acquires exactly `1.0` token per rate-limit name.
+These are Pydantic models for callers that resolve primitives manually and need structured metadata. The `@actor` decorator takes
+`list[str | KeyedRateLimitRef | TokenBucket | SlidingWindow]` for `rate_limits` and
+`list[str | KeyedReservationRef | ConcurrencyReservation]` for `reservations`; a `RateLimitRef` is not
+accepted by `@actor`, and its `count` field has no effect at dispatch time. The dispatch path charges
+exactly `1.0` token per rate-limit name (a `KeyedRateLimitRef` may charge a per-job `cost_fn`
+instead).
 
 `RateLimitRef.count` must be `> 0` while a dynamic `KeyedRateLimitRef.cost_fn` and a direct `TokenBucket.acquire(count=0)` accept `0` as a legitimate no-op spend: a static zero-token declaration would impose no limit and usually hides a configuration mistake, so it fails at construction; a per-job or per-call zero merely means "this one costs nothing".
 
@@ -1616,7 +1621,7 @@ async def charge_card(payload: ChargePayload) -> None:
 
 ```python no-exec — not executed: continues the user-local module the guide is building
 # worker.py
-from taskq.worker.run import worker_main
+from taskq.worker import worker_main
 from taskq.settings import WorkerSettings
 import actors  # noqa: F401: registers primitives as a side effect
 
@@ -1635,8 +1640,8 @@ Use `backend="memory"` and `FakeClock` for fully deterministic tests with no ext
 
 ```python
 from datetime import UTC, datetime, timedelta
+from taskq import FakeClock
 from taskq.ratelimit import TokenBucket
-from taskq.testing.clock import FakeClock
 
 START = datetime(2025, 1, 1, tzinfo=UTC)
 
@@ -1665,7 +1670,7 @@ async def test_token_bucket_refill() -> None:
     assert r.allowed
 ```
 
-`FakeClock` is importable from `taskq.testing.clock`. `clock.advance(delta)` moves the clock forward without sleeping. Backward steps are safe; the implementation clamps elapsed time to zero. `taskq.testing.clock` and the canonical home `taskq.clock` re-export the same class object — see [Testing API reference](../api-reference/testing.md#fakeclock-one-class-four-import-paths).
+`FakeClock` is importable from `taskq` (canonical) and re-exported by `taskq.clock` and `taskq.testing`; `clock.advance(delta)` moves the clock forward without sleeping. Backward steps are safe; the implementation clamps elapsed time to zero — see [Testing API reference](../api-reference/testing.md#fakeclock-one-class-four-import-paths).
 
 For sliding window tests:
 

@@ -264,7 +264,7 @@ whenever the DSN already carries userinfo (`enrich_pg_dsn` drops stale
 `password=` values and any `user=` query value shadowed by userinfo).
 
 **sslmode**: both the factories and `enrich_pg_dsn` add
-`sslmode=require` **only when the DSN has no explicit sslmode; an
+`sslmode=require` **only when the DSN has no explicit sslmode**; an
 explicit `verify-ca` / `verify-full` is preserved (never downgraded) and
 is recommended where your server presents a verifiable certificate.
 `require` encrypts the connection but does **not** verify the server
@@ -981,7 +981,7 @@ These don't warrant a dedicated extra: implement a
 
 ### GCP Cloud SQL IAM
 
-Use the official `google-cloud-sql-connector: it handles token refresh
+Use the official `google-cloud-sql-connector`: it handles token refresh
 and mTLS automatically, so you don't need a credential provider. Build a
 pool factory on the connector's async API (`create_async_connector` +
 `connect_async` with the `"asyncpg"` driver and `enable_iam_auth=True`),
@@ -1109,7 +1109,7 @@ back to the existing DSN construction, so the change is purely additive.
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 from taskq import WorkerConnections
-from taskq.worker.run import worker_main
+from taskq.worker import worker_main
 
 worker_main(
     settings,
