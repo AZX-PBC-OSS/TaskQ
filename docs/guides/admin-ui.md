@@ -1256,7 +1256,7 @@ bundle = create_router(
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     pool = await asyncpg.create_pool(str(settings.resolved_pg_dsn_direct))
     try:
         setup_admin_state(app, bundle, pg_pool=pool)  # publishes app.state.taskq_*
