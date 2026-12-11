@@ -51,11 +51,10 @@ Papered defects and pins
    RED: ``test_rate_limit_reset_log_framing_no_raw_control_chars``.
 
 4. GREEN PIN - the SSO group allowlist gates *mutations*, not only reads:
-   a signed session outside ``allowed_groups`` is refused (401) on
+   a signed session outside ``allowed_groups`` is refused (403) on
    ``POST /jobs/{id}/cancel`` before the handler runs. The
-   ``warn_if_no_group_allowlist`` text says "admin read access"
-   (_session.py:55) - this pin documents that the same single gate also
-   covers every write endpoint, which the warning understates.
+   ``warn_if_no_group_allowlist`` text names reads and actions alike - this
+   pin documents that the same single gate covers every write endpoint.
 """
 
 # ruff: noqa: S608  # Why: every schema interpolation is a fixture-derived test
@@ -359,8 +358,8 @@ async def test_sso_group_allowlist_gates_mutations_not_only_reads(
     route - mutations included - through the SSO group allowlist
     (_factory.py:547-548 inserts the auth dependency first, so it runs
     before the route's CSRF check). The ``warn_if_no_group_allowlist``
-    text speaks of "admin read access" (_session.py:55); this pin documents
-    that the same single gate also decides every write endpoint.
+    text names reads and actions alike; this pin documents that the same
+    single gate also decides every write endpoint.
     """
     job_id = new_uuid()
     backend = _RecordingBackend(make_job_row(status="pending"))
@@ -380,10 +379,11 @@ async def test_sso_group_allowlist_gates_mutations_not_only_reads(
         denied = await _csrf_post(
             c, f"/jobs/{job_id}/cancel", data={"reason": "rt-outside-allowlist"}
         )
-        assert denied.status_code == 401, (
+        assert denied.status_code == 403, (
             "CONTRACT: the SSO group allowlist gates admin mutations, not only reads - "
-            "an authenticated-but-out-of-allowlist session must be refused (401 for "
-            f"non-HTML clients) before the handler runs; got {denied.status_code}"
+            "an authenticated-but-out-of-allowlist session must be refused (403: they "
+            "already completed SSO, so a login redirect would loop) before the handler "
+            f"runs; got {denied.status_code}"
         )
         assert backend.cancel_calls == [], "the refused request must never reach the backend"
 

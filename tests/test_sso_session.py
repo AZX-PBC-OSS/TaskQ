@@ -141,6 +141,54 @@ def test_no_cookie_redirects_for_browser() -> None:
     resp = client.get("/protected", headers={"accept": "text/html"}, follow_redirects=False)
     assert resp.status_code == 302
     assert resp.headers["location"] == "/login"
+    assert resp.headers["cache-control"] == "no-store", (
+        "the hand-off is answered per caller; a shared cache that stored it would "
+        "replay a stale login redirect to a browser whose session has changed"
+    )
+
+
+def test_no_cookie_returns_401_for_htmx_even_when_accepting_html() -> None:
+    """An htmx partial request must receive 401 rather than 302 so htmx does
+    not transparently follow a redirect and swap a login page into the container."""
+    manager = SessionManager(secret="test-secret-key-32bytes-long!!", max_age_seconds=3600)
+    app = _make_app(manager, frozenset(), login_path="/login")
+    client = TestClient(app)
+    resp = client.get(
+        "/protected",
+        headers={"accept": "text/html", "hx-request": "true"},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 401
+    assert "location" not in resp.headers
+    assert resp.json() == {"detail": "not authenticated"}
+
+
+@pytest.mark.parametrize(
+    "bad_login_path",
+    [
+        "https://evil.example/login",
+        "//evil.example/login",
+        r"/\evil.example/login",
+        "/login\r\nX-Injected: 1",
+        "/admin/../login",
+        "login",
+        "",
+    ],
+    ids=[
+        "absolute-url",
+        "protocol-relative",
+        "backslash",
+        "control-chars",
+        "dot-dot",
+        "relative-no-slash",
+        "empty",
+    ],
+)
+def test_create_auth_dependency_rejects_unsafe_login_path(bad_login_path: str) -> None:
+    """``login_path`` is validated as a same-origin path at construction time."""
+    manager = SessionManager(secret="test-secret-key-32bytes-long!!", max_age_seconds=3600)
+    with pytest.raises(ValueError, match="login_path"):
+        create_auth_dependency(manager, frozenset(), login_path=bad_login_path)
 
 
 def test_valid_session_passes_with_no_allowlist() -> None:
@@ -164,14 +212,32 @@ def test_user_in_allowed_group_passes() -> None:
     assert resp.status_code == 200
 
 
-def test_user_not_in_allowed_group_returns_401() -> None:
+def test_user_not_in_allowed_group_returns_403() -> None:
+    """An authenticated identity outside the allowlist is refused, not logged in
+    again: a redirect back to the IdP re-authenticates them and returns them to
+    the same refusal, which is a loop with no way out."""
     manager = SessionManager(secret="test-secret-key-32bytes-long!!", max_age_seconds=3600)
     app = _make_app(manager, frozenset({"admins"}))
     client = TestClient(app)
     cookie = manager.create_session_cookie(_make_claims(groups=frozenset({"viewers"})))
     client.cookies.set("taskq_session", cookie)
     resp = client.get("/protected", headers={"accept": "application/json"})
-    assert resp.status_code == 401
+    assert resp.status_code == 403
+    assert resp.json() == {"detail": "not authorized"}
+
+
+def test_user_not_in_allowed_group_is_not_redirected_for_browser() -> None:
+    """The 403 is the whole answer for a browser too: no ``Location``, so no
+    IdP round trip that ends in the same refusal."""
+    manager = SessionManager(secret="test-secret-key-32bytes-long!!", max_age_seconds=3600)
+    app = _make_app(manager, frozenset({"admins"}), login_path="/login")
+    client = TestClient(app)
+    cookie = manager.create_session_cookie(_make_claims(groups=frozenset({"viewers"})))
+    client.cookies.set("taskq_session", cookie)
+    resp = client.get("/protected", headers={"accept": "text/html"}, follow_redirects=False)
+    assert resp.status_code == 403
+    assert "location" not in resp.headers
+    assert resp.json() == {"detail": "not authorized"}
 
 
 # ── Logout clears cookie ──────────────────────────────────────────────────

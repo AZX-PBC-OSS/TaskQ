@@ -265,7 +265,7 @@ def test_group_claim_user_in_allowed_group_passes() -> None:
     assert resp.json()["groups"] == ["admins", "viewers"]
 
 
-def test_group_claim_user_not_in_allowed_group_401() -> None:
+def test_group_claim_user_not_in_allowed_group_403() -> None:
     config = _config(group_claim="groups", allowed_groups=frozenset({"admins"}))
     app = _make_app(config)
     client = TestClient(app)
@@ -281,7 +281,7 @@ def test_group_claim_user_not_in_allowed_group_401() -> None:
         )
 
     resp = client.get("/admin/protected", headers={"accept": "application/json"})
-    assert resp.status_code == 401
+    assert resp.status_code == 403
 
 
 # ── group_resolver invoked when group claim absent ────────────────────────

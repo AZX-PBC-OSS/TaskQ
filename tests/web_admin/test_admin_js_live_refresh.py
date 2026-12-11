@@ -76,6 +76,7 @@ function makeContainer(total) {
         get outerHTML() { return this._outerHTML; },
         set outerHTML(html) {
             this._outerHTML = html;
+            log.push("table-replaced:" + this.getAttribute("data-total"));
             // Assigning outerHTML replaces a connected element in the DOM.
             if (currentTableContainer === this) {
                 const match = html.match(/data-total="(\d+)"/);
@@ -104,7 +105,13 @@ const filterForm = {
 
 const statusIsland = { textContent: JSON.stringify({ chip: {}, text: {}, badgeBase: "" }) };
 
-global.window = { htmx: {} };
+global.window = {
+    htmx: {},
+    location: {
+        assign(url) { log.push("navigate:" + url); },
+        reload() { log.push("reload"); },
+    },
+};
 // The page's config island, seeded from the same 13 fields jobs.html
 // renders - the components' only configuration source.
 const jobConfig = {
@@ -124,7 +131,10 @@ global.document = {
         if (id === "job-table-container") return currentTableContainer;
         if (id === "taskq-status-classes") return statusIsland;
         if (id === "taskq-job-config") return jobConfigIsland;
-        return filterForm;
+        if (id === "job-filters") return filterForm;
+        // /jobs renders no shared status island; a page element that is not
+        // scripted here is absent, exactly as admin.js's own lookups expect.
+        return null;
     },
     querySelector(selector) {
         if (selector === "#job-table-container tbody") {
@@ -140,6 +150,7 @@ global.document = {
                     scenario === "focus-on-user-swaps-not-live-poll"
                     || scenario === "stale-poll-after-user-swap"
                     || scenario === "out-of-order-table-polls"
+                    || scenario === "live-poll-refusal-recovery"
                 )) {
                     const match = this.innerHTML.match(/data-total="(\d+)"/);
                     const parsed = makeContainer(match ? Number(match[1]) : null);
@@ -174,6 +185,43 @@ global.clearInterval = (id) => { timers = timers.filter((t) => t.id !== id); };
 global.fetch = (url) => {
     log.push("fetch:" + url.split("?")[0]);
     log.push("qs:" + (url.split("?")[1] || ""));
+    if (scenario.indexOf("live-poll-401") === 0) {
+        // The server refuses the poll before authentication; HX-Redirect is
+        // the full-page sign-in URL, when it sends one at all.
+        const redirectTarget = {
+            "live-poll-401-same-origin-redirect": "/login?next=%2Fadmin%2Fjobs",
+            "live-poll-401-cross-origin-redirect": "https://idp.example/login",
+            "live-poll-401-protocol-relative-redirect": "//idp.example/login",
+            "live-poll-401-backslash-redirect": "/\\idp.example/login",
+        }[scenario] || null;
+        return Promise.resolve({
+            status: 401,
+            headers: { get(name) { return name.toLowerCase() === "hx-redirect" ? redirectTarget : null; } },
+            text: () => Promise.resolve(""),
+        });
+    }
+    if (scenario === "live-poll-403-refusal") {
+        return Promise.resolve({
+            status: 403,
+            headers: { get() { return null; } },
+            text: () => Promise.resolve("<html><body>Access denied</body></html>"),
+        });
+    }
+    if (scenario === "live-poll-refusal-recovery") {
+        const fetchCount = log.filter((entry) => entry === "fetch:/admin/jobs").length;
+        if (fetchCount === 1) {
+            return Promise.resolve({
+                status: 403,
+                headers: { get() { return null; } },
+                text: () => Promise.resolve("<html><body>Access denied</body></html>"),
+            });
+        }
+        return Promise.resolve({
+            status: 200,
+            headers: { get() { return null; } },
+            text: () => Promise.resolve('<div id="job-table-container" tabindex="-1" data-total="5"></div>'),
+        });
+    }
     if (scenario === "focus-on-user-swaps-not-live-poll") {
         return Promise.resolve({
             text: () => Promise.resolve('<div id="job-table-container" tabindex="-1" data-total="3"></div>'),
@@ -182,10 +230,17 @@ global.fetch = (url) => {
     if (
         scenario === "stale-poll-after-user-swap"
         || scenario === "out-of-order-table-polls"
+        || scenario === "stale-live-poll-401"
     ) {
         const responseTotal = scenario === "out-of-order-table-polls" && pollResolvers.length === 1 ? 7 : 3;
         return new Promise((resolve) => {
             pollResolvers.push(() => resolve({
+                status: scenario === "stale-live-poll-401" ? 401 : 200,
+                headers: { get(name) {
+                    return scenario === "stale-live-poll-401" && name.toLowerCase() === "hx-redirect"
+                        ? "/login?next=%2Fadmin%2Fjobs"
+                        : null;
+                } },
                 text: () => Promise.resolve(`<div id="job-table-container" tabindex="-1" data-total="${responseTotal}"></div>`),
             }));
         });
@@ -406,21 +461,46 @@ if (scenario === "poll-while-sse-connected") {
     // arrives afterwards and must be discarded.
     pollResolvers[1]();
     pollResolvers[0]();
+} else if (scenario === "stale-live-poll-401") {
+    page.refreshTable();
+    const nextLink = makeTableLink("pagination");
+    htmxRequest({ cursor_at: "2026-09-16T12:00:00", cursor_id: "j9", cursor_dir: "next" }, nextLink);
+    htmxTableSwap(7, nextLink);
+    // The operator's newer navigation has already landed when the older
+    // poll's refusal arrives.
+    pollResolvers[0]();
+} else if (scenario.indexOf("live-poll-401") === 0 || scenario === "live-poll-403-refusal") {
+    page.refreshTable();
+} else if (scenario === "live-poll-refusal-recovery") {
+    page.refreshTable();
+    setImmediate(() => {
+        log.push("after-refusal-pollError:" + page.pollError);
+        page.refreshTable();
+        setImmediate(() => setImmediate(finish));
+    });
+} else if (scenario === "live-poll-reload-action") {
+    page.reloadPage();
 }
 function finish() {
     log.push("pageRows:" + page.pageRows);
     log.push("totalCount:" + page.totalCount);
     log.push("announcement:" + page.statusAnnouncement);
+    log.push("pollError:" + page.pollError);
     log.push("polling:" + (page.pollTimer !== null) + " sse:" + (page.eventSource !== null));
     process.stdout.write(JSON.stringify(log));
 }
 
-if (
+if (scenario === "live-poll-refusal-recovery") {
+    // finish() is scheduled after both polls settle above.
+} else if (
     scenario === "focus-on-user-swaps-not-live-poll"
     || scenario === "stale-poll-after-user-swap"
     || scenario === "poll-during-user-request"
     || scenario === "poll-before-user-swap"
     || scenario === "out-of-order-table-polls"
+    || scenario === "stale-live-poll-401"
+    || scenario === "live-poll-403-refusal"
+    || scenario.indexOf("live-poll-401") === 0
 ) {
     setImmediate(() => setImmediate(finish));
 } else {
@@ -831,6 +911,118 @@ def test_an_older_poll_response_cannot_overwrite_a_newer_poll_total() -> None:
     its filtered total."""
     log = _drive("out-of-order-table-polls")
     assert "totalCount:7" in log, log
+
+
+# ── A live poll refused before authentication ──────────────────────────
+#
+# The poll runs on a timer with no operator watching it, so a refused poll
+# cannot show its own error: it either takes the whole page to the host's
+# sign-in route, or leaves the visible table exactly as it was.
+
+
+@requires_node
+def test_a_stale_refused_poll_cannot_navigate_after_a_newer_table_swap() -> None:
+    """Latest-request-wins covers authentication too: an old 401 arriving after
+    the operator's newer navigation must not send the settled page to login or
+    raise a stale refusal banner."""
+    log = _drive("stale-live-poll-401")
+
+    assert not [entry for entry in log if entry.startswith("navigate:")], log
+    assert "pollError:" in log, log
+    assert "totalCount:7" in log, log
+
+
+@requires_node
+def test_a_refused_live_poll_navigates_to_the_sign_in_page() -> None:
+    """The server's ``HX-Redirect`` is a full-page sign-in hand-off, not a
+    fragment: swapping a login page into #job-table-container would leave the
+    operator with an error banner and no way to authenticate."""
+    log = _drive("live-poll-401-same-origin-redirect")
+
+    assert "navigate:/login?next=%2Fadmin%2Fjobs" in log, log
+    assert not [entry for entry in log if entry.startswith("table-replaced:")], log
+    assert "pollError:" in log, log
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "live-poll-401-cross-origin-redirect",
+        "live-poll-401-protocol-relative-redirect",
+        "live-poll-401-backslash-redirect",
+    ],
+)
+@requires_node
+def test_a_refused_live_poll_ignores_a_redirect_off_this_origin(scenario: str) -> None:
+    """Only a same-origin path without backslashes is followed: an absolute,
+    protocol-relative, or backslash value is rejected and surfaced as a 401
+    refusal notice rather than navigating off-origin."""
+    log = _drive(scenario)
+
+    assert not [entry for entry in log if entry.startswith("navigate:")], log
+    assert not [entry for entry in log if entry.startswith("table-replaced:")], log
+    poll_errors = [entry for entry in log if entry.startswith("pollError:")]
+    assert len(poll_errors) == 1 and "401" in poll_errors[0], log
+    assert log[-1] == "polling:true sse:true", log
+
+
+@requires_node
+def test_a_refused_live_poll_without_a_sign_in_url_leaves_the_table_alone() -> None:
+    """A mount whose host configured no login route leaves the visible table
+    intact and surfaces a persistent 401 notice so stale rows never look live."""
+    log = _drive("live-poll-401-without-redirect")
+
+    assert not [entry for entry in log if entry.startswith("navigate:")], log
+    assert not [entry for entry in log if entry.startswith("table-replaced:")], log
+    poll_errors = [entry for entry in log if entry.startswith("pollError:")]
+    assert len(poll_errors) == 1 and "401" in poll_errors[0], log
+
+
+@requires_node
+def test_a_403_live_poll_surfaces_an_access_denied_notice_without_touching_the_table() -> None:
+    """A group-mismatch 403 keeps the table intact without navigating and
+    surfaces a visible 403 refusal notice."""
+    log = _drive("live-poll-403-refusal")
+
+    assert not [entry for entry in log if entry.startswith("navigate:")], log
+    assert not [entry for entry in log if entry.startswith("table-replaced:")], log
+    poll_errors = [entry for entry in log if entry.startswith("pollError:")]
+    assert len(poll_errors) == 1 and "403" in poll_errors[0], log
+
+
+@requires_node
+def test_a_poll_refusal_notice_clears_after_a_successful_refresh() -> None:
+    """Once a subsequent live poll succeeds and swaps the table, the refusal
+    notice clears so the operator sees live status again."""
+    log = _drive("live-poll-refusal-recovery")
+
+    after_refusal = [entry for entry in log if entry.startswith("after-refusal-pollError:")]
+    assert len(after_refusal) == 1 and "403" in after_refusal[0], log
+    assert "table-replaced:0" in log, log
+    assert "totalCount:5" in log, log
+    assert "pollError:" in log, log
+
+
+@requires_node
+def test_the_refusal_banner_reload_action_reloads_the_page() -> None:
+    """Clicking the refusal banner's reload button delegates to ``location.reload``."""
+    log = _drive("live-poll-reload-action")
+
+    assert "reload" in log, log
+
+
+def test_jobs_page_renders_an_accessible_live_poll_refusal_banner(
+    make_app: Callable[..., Any],
+) -> None:
+    """``jobs.html`` renders a strict-CSP-safe ``role="alert"`` banner wired to
+    ``jobsPage``'s refusal state and reload action."""
+    response = make_app().get("/jobs")
+
+    assert response.status_code == 200
+    assert 'role="alert"' in response.text
+    assert 'x-show="hasPollError"' in response.text
+    assert 'x-text="pollError"' in response.text
+    assert '@click="reloadPage"' in response.text
 
 
 @requires_node

@@ -537,7 +537,10 @@ global.document = {
     getElementById(id) {
         if (id === "taskq-status-classes") return island;
         if (id === "taskq-job-config") return jobConfigIsland;
-        return { requestSubmit() {}, querySelector() { return null; } };
+        if (id === "job-filters") return { requestSubmit() {}, querySelector() { return null; } };
+        // The page's shared status island is absent on /jobs: a page element
+        // that is not scripted here is absent, as admin.js's lookups expect.
+        return null;
     },
     querySelector() { return null; },
     createElement() { return { querySelector() { return null; } }; },
@@ -658,6 +661,10 @@ const state = () => ({
     showSelectedChips: combo.showSelectedChips,
     showOverflowBadge: combo.showOverflowBadge,
     overflowBadgeText: combo.overflowBadgeText,
+    // The selection the hidden status inputs submit (one per selected
+    // status): the form's values are this view of `selected`, not the
+    // dropdown's display rows.
+    submitted: combo.submittedOptions.map((o) => o.name),
 });
 const out = { initial: state() };
 
@@ -800,6 +807,10 @@ def test_status_combobox_options_carry_their_own_checked_state_and_classes(
     # A chip removal drops it.
     assert out["afterChipRemove"]["selected"] == ["running", "succeeded"], out["afterChipRemove"]
     assert out["chipNamesAfterRemove"] == ["running", "succeeded"]
+    # The submitted status list is the selection itself, so the page posts
+    # exactly what the operator picked.
+    assert out["initial"]["submitted"] == ["failed", "running"]
+    assert out["afterChipRemove"]["submitted"] == out["afterChipRemove"]["selected"]
 
 
 @requires_node
@@ -819,6 +830,7 @@ def test_status_combobox_presets_and_summary_follow_the_selection(make_app: Any)
     ]
     assert out["none"]["selected"] == []
     assert out["none"]["displayText"] == "All statuses"
+    assert out["none"]["submitted"] == out["all"]["selected"]
     assert len(out["all"]["selected"]) == 8
     assert out["all"]["displayText"] == "All statuses"
     assert out["initial"]["displayText"] == "failed, running"
@@ -895,14 +907,32 @@ def test_jobs_page_live_controls_are_bound_to_derived_state(make_app: Any) -> No
 def test_status_combobox_carries_a11y_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The status combobox announces its state: aria-expanded tracks the
-    Alpine `open` flag and the popup role is declared."""
+    """The status combobox announces its state on every page that renders it:
+    aria-expanded tracks the Alpine `open` flag, the trigger points at the popup
+    it discloses, its accessible name is the visible caption plus the visible
+    selection summary (an aria-label would discard both), and the no-JS control
+    is a label-bound select rather than an orphan."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
 
     bundle = create_router(StubPool())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
-    source = bundle.templates.loader.get_source(bundle.templates, "jobs.html")[0]  # pyright: ignore[reportOptionalMemberAccess]  # Why: PackageLoader.get_source is not None for a bundled template.
-    assert ':aria-expanded="open"' in source
-    assert 'aria-haspopup="listbox"' in source
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router)
+    client = TestClient(app)
+    for page, native_id in (("/jobs", "job-filter-status"), ("/history", "history-filter-status")):
+        html = client.get(page).text
+        assert ':aria-expanded="open"' in html, page
+        assert f'aria-controls="{native_id}-options"' in html, page
+        assert f'aria-labelledby="{native_id}-label {native_id}-summary"' in html, page
+        assert 'aria-label="Filter by status"' not in html, (
+            f"{page}: an invisible name would override the visible caption and "
+            "selection summary a screen reader should hear"
+        )
+        assert f'<span id="{native_id}-label"' in html, page
+        assert f'<span id="{native_id}-summary"' in html, page
+        assert f'<div id="{native_id}-options" role="group"' in html, page
+        assert f'<label for="{native_id}"' in html, page
+        assert f'<select id="{native_id}" name="status" multiple' in html, page
 
 
 def test_row_view_action_carries_an_accessible_name(

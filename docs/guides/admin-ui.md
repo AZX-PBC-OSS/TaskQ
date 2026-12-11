@@ -51,7 +51,7 @@ The server reads configuration from the standard `TASKQ_` environment variables 
 | `TASKQ_SCHEMA_NAME` | `taskq` | Postgres schema containing TaskQ tables. |
 | `TASKQ_ENVIRONMENT` | _(none)_ | Set to `dev` or `development` to bypass the fail-closed auth check (local development only). |
 | `TASKQ_ADMIN_UI_REQUIRE_AUTH` | `true` | When `true` (the default), `create_router()` raises `RuntimeError` in non-dev environments if no `auth_dependency` is configured. Set to `false` to suppress the error and allow an unauthenticated admin UI behind a reverse proxy (not recommended unless you have an external auth layer). |
-| `TASKQ_ADMIN_ACTIONS_ENABLED` | `false` | When `true`, enables destructive admin actions: job cancel, job retry, schedule run-now, queue pause/resume, and queue concurrency caps. When `false` (the default), these endpoints return `403`. Separate from `auth_dependency`, which controls read access to all admin routes. Note: from the standalone `taskq ui serve`, the three backend-mediated routes answer `503` even when this is `true` (no Backend is configured there) — see the warning at the top of this page. |
+| `TASKQ_ADMIN_ACTIONS_ENABLED` | `false` | When `true`, enables destructive admin actions: job cancel, job retry, schedule run-now, queue pause/resume, and queue concurrency caps. When `false` (the default), these endpoints return `403`. Separate from `auth_dependency`, which controls read access to all dynamic admin routes. Note: from the standalone `taskq ui serve`, the three backend-mediated routes answer `503` even when this is `true` (no Backend is configured there) — see the warning at the top of this page. |
 | `TASKQ_ADMIN_MAX_SSE_CONNECTIONS` | `50` | Global cap on concurrent admin SSE connections across all admin topics and stream endpoints (returns `503` with `Retry-After: 2` when exhausted). Dedicated Postgres `LISTEN` streams are additionally capped at half of the shared primary pool's `max_size`, or at the whole `max_size` of a host-supplied `stream_pool`. |
 | `TASKQ_ADMIN_ACQUIRE_TIMEOUT` | `5.0` | Seconds a request waits for a Postgres pool checkout (including shared SAML callback replay-store checkouts) or a Redis read before answering `503` (`Retry-After: 2`) — or failing closed on SAML callback. A wedged pool or a black-holed broker fails the request visibly instead of hanging it and every request behind it. |
 | `TASKQ_HEALTH_TOKEN` | _(none)_ | Bearer token for machine-to-machine access to `/jobs/health/*` endpoints. When set, must be a non-empty printable ASCII token with no spaces, tabs, or ASCII control characters (`0x00`–`0x1F`, `0x7F`), and health/metrics routes require a matching `Authorization: Bearer <token>` header. Leave empty for unauthenticated cluster-internal access. |
@@ -124,7 +124,8 @@ TASKQ_ENVIRONMENT=development taskq ui serve
 
 When embedding the admin router in your own FastAPI app, pass an
 `auth_dependency` callable. This is applied as a FastAPI `Depends()` to every
-route in the router:
+dynamic route in the router (the `/static/*` assets are exempt, so an
+unauthenticated error page can still load its stylesheet and scripts):
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 from fastapi import Depends, HTTPException, Security
@@ -155,13 +156,79 @@ bundle = create_router(
     pg_pool,
     schema="taskq",
     redis_client=None,
-    auth_dependency=require_token,  # protects all routes
+    auth_dependency=require_token,  # protects all dynamic routes
     base_path="/admin",
 )
 ```
 
 Any FastAPI dependency callable works: `HTTPBearer`, `HTTPBasic`, OAuth2,
 custom session middleware, etc.
+
+Pass it here rather than mounting the router with outer dependencies
+(`app.include_router(bundle.router, dependencies=[Depends(...)])`). An
+`include_router` dependency wraps *every* route the router exposes, `/static/*`
+included, so the stylesheet and scripts an unauthenticated `401`/`403` error
+page loads are refused before they are served, and the page renders unstyled
+and without its chrome. `auth_dependency` reaches the same dynamic routes - the
+admin's own pages and mutations, and any custom route you register on
+`bundle.router` - while leaving the static assets reachable, cacheable, and
+free of the CSRF cookie.
+
+### Handing a refused caller back to your app
+
+An embedded admin mount does not own your login route or your home page, so
+tell it where they are:
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+bundle = create_router(
+    pg_pool,
+    schema="taskq",
+    auth_dependency=require_admin,
+    base_path="/admin",
+    login_url="/login",  # the host's own login route
+    login_next_param="next",  # the query parameter it reads the return path from
+    home_url="/",  # the host's own home page
+)
+```
+
+Both URLs are same-origin absolute paths (`/login`, `/?from=admin`). A scheme, a
+host, a `//host` prefix, a fragment, a backslash, a control or whitespace
+character, or a `..` segment raises `ValueError` when `create_router()` is
+called - before the app serves a request - as does a `login_url` on the admin
+mount root (a guaranteed redirect loop) or one whose query already carries
+`login_next_param`. `login_next_param=None` sends the caller to the bare login
+URL, for a login endpoint that reads no return path.
+
+What the mount does with them on pre-auth `401`/`403` refusals, and nothing else:
+
+| Refused request | Answer |
+|---|---|
+| A machine route (`/api/*`, `/jobs/api/*`, `/sse/*`, `/jobs/count`) or a non-HTML `Accept` | `401 {"detail": ...}` with `Cache-Control: no-store`; never a redirect |
+| An htmx request (`HX-Request: true`) on a page route | when `login_url` is configured and not self-targeting, `401` with `HX-Redirect: <login target>`, so htmx navigates the whole page instead of swapping a login page into the table it polled (`GET`/`HEAD` carry the requested page+query in `login_next_param`; non-`GET`/`HEAD` mutations carry the mount landing page `<base_path>/`) |
+| A browser `GET`/`HEAD` on a page route | `302` to `login_url` with the page it asked for appended as `login_next_param=<path?query>`, plus `Cache-Control: no-store`; the exception's other headers (`Set-Cookie`, `WWW-Authenticate`) survive the hand-off |
+| A browser `POST`/`PUT`/... | the `401` error page with a `Sign in` button pointing to `login_url` with `login_next_param=<base_path>/` (the mount landing page) so signing in lands on a valid `GET` page rather than `405` or an unintended detail route — a mutating request is never replayed through a login redirect |
+| A pre-auth `403` | the `403` error page ("Access denied") with `Return to home`; never the login route, because the caller already authenticated |
+| A post-auth `401`/`403` | the ordinary authenticated error page, with the admin chrome and `Back to Queues`; no login redirect |
+
+`login_url`, `login_next_param`, and `HX-Redirect` govern pre-auth `401` refusals.
+A dependency that raises its own `3xx` redirect — including TaskQ's built-in
+OIDC/SAML `create_auth_dependency()` on browser HTML navigations — passes through
+untouched with its own `Location` taking precedence. Custom redirect-based
+dependencies should raise `401` (not `302`) for non-HTML and `HX-Request: true`
+requests so htmx does not transparently follow `302` and swap a login page into
+the polled container (TaskQ's built-in SSO dependency already does this).
+
+For `GET`/`HEAD` requests, the return path is derived from the ASGI scope (`root_path` plus the request's
+own path and query), never from `Host`, `Referer`, `X-Forwarded-Host`, or
+`HX-Current-URL`: those are caller-supplied, so trusting one would turn your
+login route into an open redirect. For non-`GET`/`HEAD` requests, the return
+path is the mount landing page (`<root_path><base_path>/`). A return path longer than 2048 characters,
+or one that is not a safe same-origin path, is dropped rather than reflected -
+the hand-off still happens, just without a `next`. A request whose path is
+already the login (or home) route keeps the error page instead, because
+redirecting it there would loop. The options matter only to a mount with an
+`auth_dependency`: the `403` and the CTAs are pre-auth surfaces, so a mount
+that authenticates nobody never renders them.
 
 ### Protecting `taskq ui serve` with a reverse proxy
 
@@ -251,7 +318,7 @@ form POST. Resets are logged at `WARNING` level.
 Keep this disabled in production unless operators need fast incident-response
 capability. If enabled, ensure the authentication layer (middleware or reverse
 proxy) covers this endpoint; it is protected by the same `auth_dependency`
-as all other routes.
+as all other dynamic routes.
 
 ### Job cancel and retry endpoints
 
@@ -501,6 +568,8 @@ The **Error** column carries the job's `error_class` as a monospace badge (`—`
 | `cursor_dir` | No | `next` (default) or `prev`: a `prev` turn walks from the cursor back toward the top of the display order. |
 
 Returns `400` if a `status` value is not one of the eight job statuses, if the three cursor parameters are not all provided together, if a non-empty cursor timestamp does not parse as ISO 8601 (whitespace-only values included), or if any query parameter the page does not declare is present — a filter the page does not declare is refused, never silently ignored. Empty cursor parameters retain their clearing behaviour; whitespace-only timestamps in a complete cursor never fall back to page 1.
+
+The **Status** filter is the same shared strict-CSP combobox the jobs page renders (one Jinja macro, `_partials/status_combobox.html`, one `statusCombobox` component): selected statuses show as chips (three inline, the rest counted by a `+N more` badge), Escape closes the dropdown and returns focus to its trigger, and a JS-disabled browser keeps a label-bound native multi-select preloaded with the server's selection. The page ships no meta refresh and no poll: a reload would wipe the actor/queue/error-class text an operator is typing and close the dropdown mid-selection. Press **Filter** to re-run the query.
 
 Archived rows (from `jobs_archive`) are shown with an "archived" badge in the Source column. Still-live terminal rows (not yet pruned from `jobs`) are shown as "live".
 
@@ -777,6 +846,13 @@ JSON probe answering `{"realtime": true|false}` from the same per-app cached Red
 
 Serves static assets (CSS, JS, images) from the bundled static directory with `Cache-Control: public, no-cache` and standard `ETag`/`Last-Modified` validators so browsers revalidate cleanly across upgrades (`304 Not Modified` when unchanged) instead of pairing fresh HTML with stale scripts. Path traversal is prevented: requests whose resolved path falls outside the static directory return `404`.
 
+These requests answer before `auth_dependency` and before the router's
+clock/pool refresh, and they mint no `taskq_csrf_token` cookie: they are what
+an unauthenticated `401`/`403` error page needs in order to render at all, and
+a token beside `Cache-Control: public` is a cookie a shared cache may store and
+replay. The framing refusal (`Content-Security-Policy: frame-ancestors` plus
+`X-Frame-Options`) is applied to every outcome, `304` and `404` included.
+
 ### Health routes
 
 `taskq ui serve` mounts lightweight health endpoints at `/jobs/health/`:
@@ -838,8 +914,9 @@ taskq ui serve
 ## How pages refresh
 
 Most pages refresh by **polling Postgres**; that is the source of truth in every
-configuration. The dead-letter pages are the exception: they do not poll, because polling would
-erase unsubmitted filter/discard input and one-shot bulk summaries. Two things sit on top of the
+configuration. The operator-input pages are the exception: the dead-letter pages, queue detail,
+and `/history` do not poll, because polling would erase unsubmitted filter/discard/capacity input
+(and, on `/history`, close the status combobox mid-selection). Two things sit on top of the
 polling pages, and neither replaces Postgres:
 
 * **The jobs page's SSE accelerator.** With the *Live refresh* toggle on, the jobs
@@ -858,12 +935,16 @@ polling pages, and neither replaces Postgres:
   `GET /admin/jobs/api/job/{job_id}/state`.
 
 The polling cadence is `TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS` (default `2.0` s,
-minimum `0.1` s) on every page that polls.
+minimum `0.1` s) on every page that polls. A page declares whether it refreshes at all:
+`/jobs`, `/queues` (real-time mode) and the job detail page own a JS transport and suppress the
+meta refresh, while `/history`, queue detail, and the dead-letter pages suppress it with no
+transport at all because their filter or capacity-editor state belongs to the operator.
 
 ### The mode badge
 
-Every page shows a badge in the top-right corner. It reports the Redis health
-check that gates the **progress stream**; it says nothing about the jobs page's
+Ordinary admin pages show a badge in the top-right corner; error pages omit it
+because they do not measure a mode. The badge reports the Redis health check
+that gates the **progress stream**; it says nothing about the jobs page's
 `LISTEN` accelerator, which needs no Redis.
 
 | Badge label | `data-mode` value | Meaning |
@@ -1040,7 +1121,7 @@ Configuration is passed from the Jinja2 template through the inert JSON island
 blocks inline scripts, and no HTML entity decodes inside a `<script>` element).
 
 The vendored `alpine.min.js` is the official `@alpinejs/csp@3.14.9` build (`45,328` bytes, SHA-256 `820bc9503874024057da244dc30c21301548329eb9a00e7937e91c4d3908b273`, verified in the render-hardening test suite). Its evaluator resolves dot paths only: it compiles no expression strings, so it needs no `'unsafe-eval'`. Newer Alpine 3.17.x security fixes for attribute binding (`x-bind="object"`) and the newer CSP expression parser do not affect `@alpinejs/csp@3.14.9` or TaskQ's templates (which use neither `x-bind="object"` nor `x-html`); upgrading to a newer Alpine series is handled through a dedicated dependency refresh.
-Every expression-bearing directive in `jobs.html` must therefore be a plain
+Every expression-bearing directive on `/jobs` and `/history` must therefore be a plain
 property path (`x-text="rangeText"`, `:class="liveTabClass"`,
 `@click="switchToLive"`) or an `x-for="item in collection"`, backed by a getter
 or a zero-argument handler on the component; presence-only directives such as
@@ -1082,10 +1163,23 @@ Key features:
   announces; operator-initiated HTMX swaps (pagination, sort) move focus to
   the swapped container and update the polite `role="status"` region once.
 
-**`statusCombobox`** (`admin.js`): a reactive multi-select dropdown for
-job status filtering. Supports Select All, Active, Terminal, and Clear presets.
-Statuses are rendered with color-coded classes from `STATUS_COLORS` and `CHIP_COLORS`
-lookup maps.
+**`statusCombobox`** (`admin.js`): a reactive multi-select dropdown for job
+status filtering, rendered on both `/jobs` and `/history` from the shared
+`_partials/status_combobox.html` macro. Supports Select All, Active, Terminal,
+and Clear presets. Statuses are rendered with color-coded classes from
+`STATUS_COLORS` and `CHIP_COLORS` lookup maps, and the selection is submitted
+by hidden `status` inputs bound to it (the dropdown's checkboxes carry no name
+of their own, so a form never submits a value twice). Clear submits every
+available status explicitly, so it means no status restriction even on
+`/history`, where omitting `status` restores the terminal-only default. Escape
+closes the dropdown and returns focus to its trigger; removing a chip moves focus to the
+next surviving chip, or back to the trigger when it was the last. The
+component reads its options and starting selection from the page's inert JSON
+island: `/jobs` uses `#taskq-job-config` (the same island `jobsPage` parses),
+`/history` uses `#taskq-status-combobox-config`. A page that renders neither
+island fails the script load loudly instead of running on defaults; `jobsPage`
+is registered only where `#taskq-job-config` exists, so `/history` starts no
+poll and opens no stream.
 
 ### Partial templates
 
@@ -1095,14 +1189,16 @@ Reusable Jinja2 partials live in `src/taskq/web/templates/_partials/`:
 |---|---|
 | `job_table.html` | Full job listing table with sortable headers, pagination, status badges, progress bars, and tag chips. Included via `{% include %}` from `jobs.html`. |
 | `job_card.html` | `status_badge`, `duration_fmt`, and `timestamp_cell` macros shared by `job_table.html` and `job_detail.html`. |
+| `status_combobox.html` | The `status_combobox` macro (the enhanced strict-CSP combobox plus its `<noscript>` native multi-select) and `status_combobox_config` (the inert JSON island `/history` configures it from). Rendered by `jobs.html` and `history.html`. |
 | `table.html` | Generic `styled_table` macro with `table_header`, `table_body`, `table_row`, and `table_cell` call blocks. Used by `workers.html`, `queues.html`, and other list pages for consistent styling. |
 | `error.html` | The rendered error page (the branded 503 when Postgres is unreachable; the HTML-wanting 404/400/422s). See [Error pages](#error-pages). |
 
 ### Real-time mode badge
 
-Every page displays a mode badge in the top-right corner of the header (set in
-`_base.html`). The badge's `data-mode` attribute and label are driven by
-`realtime_mode` and `mode_label` template variables injected by route handlers.
+Ordinary admin pages display a mode badge in the top-right corner of the header
+(set in `_base.html`); error pages do not. The badge's `data-mode` attribute and
+label are driven by `realtime_mode` and `mode_label` template variables injected
+by route handlers.
 
 | Badge label | `data-mode` | Meaning |
 |---|---|---|
@@ -1135,13 +1231,41 @@ bundle's state:
 - **Postgres unreachable** (the connection-failure family: `PostgresConnectionError`,
   `CannotConnectNowError`, `TooManyConnectionsError`, `InterfaceError`, and the
   socket-level shapes): an operator route renders the branded 503 page — "the queue
-  database is unreachable" — with the meta refresh retained, so the page retries itself
-  when the database returns; a machine route answers `503 {"detail":
-  "postgres_unavailable"}` with `Retry-After`. SQL-level errors are NOT in the family: a
-  bad query is a bug (500), not an outage.
+  database is unreachable" — which retries itself at the interval its `Retry-After: 5`
+  announces, so the page comes back on its own when the database does; a machine route
+  answers `503 {"detail": "postgres_unavailable"}` with `Retry-After`. SQL-level errors
+  are NOT in the family: a bad query is a bug (500), not an outage.
 - **The HTML-wanting 4xxs**: a missing job's `404`, a refused filter's `400` (the detail
   names the accepted set), an unparseable parameter's `422` — each renders the error
-  page for a request that wants `text/html`.
+  page for a request that wants `text/html`. A refusal is a settled answer, so these
+  pages carry no meta refresh: reloading one every poll interval would be a reload
+  loop, not an error report.
+- **A redirect, a `204` or a `304`** raised inside the mount is passed through as an
+  empty response with the caller's status and headers (`Location`, validators, cache
+  policy) intact. Rendering a page over one would make an SSO hand-off unfollowable and
+  discard a `304`'s validators.
+
+Who asked decides how much chrome a rendered refusal carries. The router marks a request
+`_taskq_auth_passed` once its auth stage completes, and a page rendered before that point
+— a pre-auth `401` or `403` — drops the admin navigation, the sign-out control, the brand
+link, and the `Back to Queues` CTA, all of which lead back into a mount that has already
+refused the caller. Such a page keeps its branding (the stylesheet, `chrome.js`, the
+dark-mode toggle), and a `401` or pre-auth `403` is answered `Cache-Control: no-store` in
+both the HTML and the JSON envelope so a shared cache cannot replay "sign in" to a caller
+whose session has since changed.
+
+A host that configured `login_url` / `home_url` replaces that dead end with its own
+escape hatches: an unauthenticated navigation is redirected to the login route, a
+mutating `401` page offers `Sign in` (and `Return to home` when configured), and a
+pre-auth `403` page offers `Return to home`. See
+[Handing a refused caller back to your app](#handing-a-refused-caller-back-to-your-app)
+for the full request matrix.
+
+The router's own `404`/`405` also renders minimal chrome whenever the mount has an
+`auth_dependency`, even for an operator with a valid session: no route matched, so the auth
+dependency could not mark the request. A refusal raised inside a matched route runs after
+authentication and keeps the full chrome. A deployment mounted with no `auth_dependency`
+at all never renders a pre-auth page.
 
 The API-ish routes (`/api/*`, `/jobs/api/*`, `/jobs/count`, `/sse/*`) always keep JSON.
 
@@ -1201,7 +1325,7 @@ bundle = create_router(
     pg_pool,
     schema="taskq",
     redis_client=None,  # pass a redis.asyncio.Redis instance to enable live Redis state
-    auth_dependency=None,  # pass a FastAPI dependency callable to protect all routes
+    auth_dependency=None,  # pass a FastAPI dependency callable to protect all dynamic routes
     base_path="/admin",
     backend=None,  # pass your TaskQ client's backend (tq.backend) to enable the cancel/retry/run-now buttons
     actor_fire_policies={
@@ -1218,7 +1342,7 @@ bundle = create_router(
 | `client` | `TaskQ \| None` | `None` | Serve the admin UI from a `TaskQ` client: its schema is inherited (pass `schema` only to confirm it), its live pool serves admin reads (including `/dead-letters` through the bounded read adapter), its live backend serves mutations through the bounded mutation view, and its live Redis client serves progress and rate-limit state — all honoring `TASKQ_ADMIN_ACQUIRE_TIMEOUT` and following `reload_credentials()`. Construction reads only `client.schema`, so it may run before `TaskQ.open()`; the client must be open by `setup_admin_state()`. Cannot be combined with `pg_pool`, `backend`, or `redis_client` (`ValueError`). |
 | `schema` | `str \| None` | `None` (`client.schema` with a client; otherwise the resolved settings' `schema_name`, default `"taskq"`) | Postgres schema. Must match `[A-Za-z_][A-Za-z0-9_]*`; raises `ValueError` otherwise. With `client`, omit it to inherit the client's schema; a different value raises `ValueError`. |
 | `redis_client` | `redis.asyncio.Redis \| None` | `None` | Optional Redis client. Enables live Redis state on the rate-limits page. |
-| `auth_dependency` | `Callable \| None` | `None` | FastAPI dependency applied to all routes. If `None` and the resolved settings' environment is not `dev`/`development`, `create_router()` raises `RuntimeError` when their `admin_ui_require_auth` is true (the default fail-closed posture). Set `TASKQ_ADMIN_UI_REQUIRE_AUTH=false` in the environment cascade, or `admin_ui_require_auth=false` on injected settings, only to allow unauthenticated access behind a reverse proxy. |
+| `auth_dependency` | `Callable \| None` | `None` | FastAPI dependency applied to every dynamic route (the `/static/*` assets are exempt, so an unauthenticated error page can still load its stylesheet and scripts). If `None` and the resolved settings' environment is not `dev`/`development`, `create_router()` raises `RuntimeError` when their `admin_ui_require_auth` is true (the default fail-closed posture). Set `TASKQ_ADMIN_UI_REQUIRE_AUTH=false` in the environment cascade, or `admin_ui_require_auth=false` on injected settings, only to allow unauthenticated access behind a reverse proxy. |
 | `base_path` | `str` | `""` | Must match the prefix passed to `include_router`. Injected as a Jinja2 global so templates build correct URLs. |
 | `backend` | `Backend \| None` | `None` | Optional pre-built `Backend` to reuse — from a `TaskQ` client, read its read-only `tq.backend` accessor. When `None`, **no Backend is built**: `app.state.taskq_backend` stays `None`, the backend-mediated mutation routes (`jobs/{id}/cancel`, `jobs/{id}/retry`, `schedules/{id}/run`, the dead-letter `dead-letters/...` redrive/discard routes) answer `503`, and the pages hide their buttons (the bundle is what the templates read). Both standalone mounts (`backend=None`) and concrete `PostgresBackend` deployments have the dead-letter read pages (`/dead-letters`, detail, and bulk-mutation re-renders) served through the shared bounded PostgreSQL read adapter over the admin `pg_pool` under the bundle's `schema`, honoring `TASKQ_ADMIN_ACQUIRE_TIMEOUT`; concrete `PostgresBackend` mutations are wrapped so every pool checkout is bounded without mutating the supplied backend (non-PostgreSQL backends such as `InMemoryBackend` pass through verbatim). A concrete `PostgresBackend` whose `backend.schema != schema` raises `ValueError` at `create_router()` construction or `setup_admin_state()` readiness (schema equality is enforced at construction and readiness, not re-checked on a later mid-life `app.state.taskq_backend` swap). Pass an explicit Backend to enable mutations — `create_router` never constructs one from `pg_pool`/`schema`. |
 | `rate_limit_registry` | `RateLimitRegistry \| None` | `None` | Optional owned `RateLimitRegistry` the admin pages read configured primitives from — pass the API-process instance in a multi-process deployment. Default `None` resolves to the module singleton, so same-process behavior is unchanged. |
@@ -1229,6 +1353,9 @@ bundle = create_router(
 | `settings` | `TaskQSettings \| Mapping[str, str \| None] \| None` | `None` | Where this router's configuration comes from. See [Programmatic settings injection](#programmatic-settings-injection). |
 | `include_in_schema` | `bool` | `False` | Controls whether admin HTML, SSE, and nested progress routes appear in the host app's `/openapi.json`. Defaults to `False` so embedding the admin UI does not pollute host API specs or generated API clients. Pass `True` to opt in. |
 | `redirect_bare_prefix` | `bool` | `False` | When `True` and `base_path` is a non-empty relative path (for example `"/taskq"`), registers a bare-prefix `GET`/`HEAD` route that redirects `{base_path}` to `{base_path}/` (`307`, preserving query strings). Useful when the host app mounts an SPA catch-all (`/{full_path:path}`) after the admin router, which would otherwise swallow requests to `{base_path}` without a trailing slash. Ignored for root mounts (`base_path=""`); raises `ValueError` if `base_path` is not a safe relative same-origin path. |
+| `login_url` | `str \| None` | `None` | The host's own login route (for example `"/login"`), as a same-origin absolute path. A pre-auth browser navigation is redirected there with the caller's page appended under `login_next_param`; htmx requests get it as `HX-Redirect`. Raises `ValueError` for anything but a safe same-origin path, for a URL on the admin mount root, or for one whose query already carries `login_next_param`. See [Handing a refused caller back to your app](#handing-a-refused-caller-back-to-your-app). |
+| `login_next_param` | `str \| None` | `"next"` | The query parameter on `login_url` that receives the caller's own page. Must match `^[A-Za-z_][A-Za-z0-9_.-]{0,63}$`; `None` appends nothing, for a login endpoint that reads no return path. |
+| `home_url` | `str \| None` | `None` | The host's own home page (for example `"/"`), as a same-origin absolute path. A pre-auth refusal offers it as the `Return to home` CTA, so a caller who cannot enter the mount is not stranded on the error page. Validated exactly like `login_url`. |
 
 `create_router()` returns an `AdminBundle` containing the router and all values needed for `app.state`. Call it before the first request and populate `app.state` via `setup_admin_state()`; when the pool or client only exists inside your lifespan, build the router with no pool and bind it in `setup_admin_state(app, bundle, pg_pool=...)` (or pass `client=` to `create_router()`), which is the readiness boundary that fails fast if nothing is bound. Then mount the router once, and pair the setup call with [`teardown_admin_state()`](#teardown_admin_state-lifespan-shutdown) in the lifespan:
 
@@ -1248,7 +1375,7 @@ settings = TaskQSettings.load()
 bundle = create_router(
     schema=settings.schema_name,
     redis_client=None,  # pass a redis.asyncio.Redis instance for live state
-    auth_dependency=None,  # pass a FastAPI dependency to protect all routes
+    auth_dependency=None,  # pass a FastAPI dependency to protect all dynamic routes
     base_path="/admin",
     redirect_bare_prefix=True,  # optional: redirect /admin -> /admin/ ahead of SPA catch-alls
     settings=settings,  # resolve once; the same instance drives the auth gate, schema, and nested progress routes
@@ -1440,11 +1567,11 @@ its CSRF-protected custom forms.
 
 Register custom routes on `bundle.router` **before** `app.include_router(...)`:
 every route registered on the admin router is served through its CSRF route
-class, so the first `GET` issues the synchronizer token — as an `HttpOnly`,
-`Secure` (per `TASKQ_ADMIN_UI_SECURE_COOKIES`), `SameSite=Strict` cookie, and
-the same value to the page through the `get_csrf_token` dependency for the
-hidden form field. The `POST` then declares `validate_csrf` and compares the
-halves:
+class, so the route's first `GET` that answers `2xx` (never an empty `204`)
+issues the synchronizer token — as an `HttpOnly`, `Secure` (per
+`TASKQ_ADMIN_UI_SECURE_COOKIES`), `SameSite=Strict` cookie, and the same value
+to the page through the `get_csrf_token` dependency for the hidden form field.
+The `POST` then declares `validate_csrf` and compares the halves:
 
 ```python no-exec — not executed: needs a live pool and a running server; the behaviour is pinned end-to-end by the embedded-mount tests
 import asyncpg

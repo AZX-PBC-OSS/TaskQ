@@ -1710,7 +1710,15 @@ class _JobsPageReader(HTMLParser):
 
     def _record_filter_control(self, attributes: dict[str, str | None], value: str) -> None:
         """A form control inside #job-filters: its submitted value and id,
-        and the wrap-association of any label currently open around it."""
+        and the wrap-association of any label currently open around it.
+
+        The wrapping association holds whether or not the control has a name:
+        the combobox's checkboxes are display state with no name of their own
+        (the hidden inputs submit the selection), and their labels still
+        associate implicitly.
+        """
+        for label in self._open_labels:
+            label["wrapped"] = True
         name = attributes.get("name")
         if name is None:
             return
@@ -1718,8 +1726,6 @@ class _JobsPageReader(HTMLParser):
         control_id = attributes.get("id")
         if control_id is not None:
             self.filter_input_ids[name] = control_id
-        for label in self._open_labels:
-            label["wrapped"] = True
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attributes = dict(attrs)

@@ -59,6 +59,43 @@ curl -X DELETE http://localhost:8000/jobs/{job_id}
 # → {"cancelled": true}
 ```
 
+## Embedding the admin UI in production
+
+`main.py` is a demo with no authentication. A production host mounts the admin
+router behind its own auth dependency and tells the mount where its login and
+home routes live, so a refused caller is handed back to the host rather than
+to a dead end:
+
+```python no-exec — fragment: require_admin and pool are supplied by the host
+from fastapi import FastAPI
+
+from taskq.web.admin import create_router, setup_admin_state
+
+from .auth import require_admin  # your dependency: raise 401/403, return an identity
+
+bundle = create_router(
+    auth_dependency=require_admin,
+    base_path="/admin",
+    login_url="/login",  # same-origin path; the mount appends the caller's page
+    home_url="/",  # same-origin path; offered as "Return to home"
+)
+app = FastAPI()
+setup_admin_state(app, bundle, pg_pool=pool)  # call from your lifespan with its live pool
+app.include_router(bundle.router, prefix="/admin")
+```
+
+When `require_admin` raises `401`, an unauthenticated browser navigation to `/admin/queues` becomes
+`302 /login?next=%2Fadmin%2Fqueues`; the htmx and `admin.js` polls get the same
+target as `HX-Redirect` and navigate the whole page; a `403` from your
+dependency is shown as "Access denied" with a `Return to home` link and is
+never redirected back to the IdP. Machine routes (`/admin/api/*`,
+`/admin/jobs/api/*`, `/admin/sse/*`, `/admin/jobs/count`) always answer
+`401 {"detail": ...}` instead, and both surfaces are `Cache-Control: no-store`.
+
+Every admin page reads live state from PostgreSQL, so a production mount also
+passes `pg_pool`/`schema` (or `client=`) and a `backend` for the mutation
+buttons - see the admin UI guide's `create_router()` table.
+
 ## Docker Compose
 
 ```bash

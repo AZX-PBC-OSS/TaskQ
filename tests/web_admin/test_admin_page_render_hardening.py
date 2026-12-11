@@ -130,9 +130,14 @@ _MATRIX: dict[str, tuple[dict[str, bool], dict[str, bool]]] = {
         {"meta": False, "htmx": False, "admin.js": False, "realtime.js": True},
         {"meta": False, "htmx": False, "admin.js": False, "realtime.js": True},
     ),
+    # /history owns its filter state, not a refresh: admin.js drives the status
+    # combobox, and a meta refresh every poll interval would wipe filter text
+    # the operator is typing and close the dropdown mid-selection (the
+    # dead-letter pages' rule). The page's table is refreshed by the operator's
+    # own filter submit.
     "/history": (
-        {"meta": True, "htmx": False, "admin.js": False, "realtime.js": False},
-        {"meta": True, "htmx": False, "admin.js": False, "realtime.js": False},
+        {"meta": False, "htmx": False, "admin.js": True, "realtime.js": False},
+        {"meta": False, "htmx": False, "admin.js": True, "realtime.js": False},
     ),
     "/workers": (
         {"meta": True, "htmx": False, "admin.js": False, "realtime.js": False},
@@ -226,7 +231,9 @@ def test_degraded_mode_refreshes_like_polling(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The badge's THIRD state (polling-degraded) is a polling mode: the
-    meta refresh runs and no page's JS poll takes it over."""
+    meta refresh runs and no page's JS poll takes it over - except the
+    filter-driven pages, which own their input state rather than a refresh.
+    """
     import taskq.web.admin._factory as factory_module
 
     async def _degraded(redis_client: object | None, health_cache: object) -> tuple[str, str]:
@@ -243,7 +250,10 @@ def test_degraded_mode_refreshes_like_polling(
             assert 'http-equiv="refresh"' in html, page
             assert 'hx-trigger="every' not in html, page
         elif page == "/history":
-            assert 'http-equiv="refresh"' in html, page
+            assert 'http-equiv="refresh"' not in html, (
+                "a filter-driven page must not reload out from under a typed filter"
+            )
+            assert "static/admin.js" in html, page
         else:
             assert 'http-equiv="refresh"' not in html, (
                 f"{page} owns its transport in every mode; a meta refresh "

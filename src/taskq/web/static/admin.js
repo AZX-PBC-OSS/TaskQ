@@ -1,7 +1,11 @@
 /**
  * TaskQ Admin — Alpine.js components.
- * Uses Alpine.data() registrations; the jobs page's configuration is read
- * from the inert #taskq-job-config JSON island.
+ * Uses Alpine.data() registrations. Both /jobs and /history load this file:
+ * /jobs renders #taskq-job-config (the jobsPage configuration, which also
+ * carries the combobox's statuses) and /history renders only
+ * #taskq-status-combobox-config. A page that rendered neither is broken, and
+ * the load throws instead of letting the components run on defaults that
+ * would hide it.
  */
 (function () {
     "use strict";
@@ -29,13 +33,26 @@
         document.getElementById("taskq-status-classes").textContent
     );
 
-    // The page's own configuration, from the inert island jobs.html renders
-    // (this file is loaded by that page alone). A missing island throws here
-    // instead of letting the components run on defaults: a page that lost
-    // its config is broken, and live-polling defaults would hide it.
-    var JOB_CONFIG = JSON.parse(
-        document.getElementById("taskq-job-config").textContent
+    // The page's own configuration, from the inert islands the templates
+    // render. Both pages load this file: /jobs renders #taskq-job-config (the
+    // full jobsPage configuration, whose allStatuses/selectedStatuses are also
+    // the combobox's), /history renders #taskq-status-combobox-config alone.
+    // A page that rendered neither is broken, and throwing here names it
+    // instead of letting the components run on defaults.
+    var JOB_CONFIG_ISLAND = document.getElementById("taskq-job-config");
+    var STATUS_CONFIG_ISLAND = document.getElementById("taskq-status-combobox-config");
+    if (!JOB_CONFIG_ISLAND && !STATUS_CONFIG_ISLAND) {
+        throw new Error(
+            "admin.js: the page rendered neither #taskq-status-combobox-config "
+            + "nor #taskq-job-config"
+        );
+    }
+    var STATUS_CONFIG = JSON.parse(
+        (STATUS_CONFIG_ISLAND || JOB_CONFIG_ISLAND).textContent
     );
+    var JOB_CONFIG = JOB_CONFIG_ISLAND
+        ? JSON.parse(JOB_CONFIG_ISLAND.textContent)
+        : null;
 
     var STATUS_COLORS = {};
     var CHIP_COLORS = {};
@@ -49,7 +66,10 @@
     document.addEventListener("alpine:init", function () {
 
         // ── jobsPage component ──────────────────────────────────────────
-        Alpine.data("jobsPage", function () {
+        // Configured by #taskq-job-config, which only /jobs renders: the
+        // factory is registered below only on that page, so /history never
+        // starts a poll or opens a stream for a table it does not have.
+        var jobsPageComponent = function () {
             var cfg = JOB_CONFIG;
             return {
                 tab: cfg.tab || "live",
@@ -89,6 +109,9 @@
                 // navigation supersedes a poll already in flight. A late
                 // poll must not restore older rows or an older total.
                 tableRequestSerial: 0,
+                // Set when a live poll is refused (401 without a same-origin
+                // redirect, or 403); cleared when a subsequent refresh lands.
+                pollError: "",
                 eventSource: null,
                 pollTimer: null,
                 // The page the operator is on. A full render seeds a
@@ -160,6 +183,14 @@
 
                 get liveLabelText() {
                     return this.liveOn ? "\u25cf Live" : "\u25cb Paused";
+                },
+
+                get hasPollError() {
+                    return this.pollError !== "";
+                },
+
+                reloadPage: function () {
+                    window.location.reload();
                 },
 
                 switchToLive: function () {
@@ -294,6 +325,7 @@
                             self.pendingTableLocation = null;
                         }
                         var liveContainer = document.getElementById("job-table-container");
+                        self.pollError = "";
                         self.syncPageRows();
                         self.syncTotalFromContainer(liveContainer);
                         self.statusAnnouncement = "Showing " + self.rangeText + " results";
@@ -442,8 +474,38 @@
                         params.set("cursor_dir", cursor.dir);
                     }
                     fetch(this.basePath + "/jobs?" + params.toString(), { headers: { "HX-Request": "true" } })
-                        .then(function (r) { return r.text(); })
+                        .then(function (r) {
+                            if (requestSerial !== self.tableRequestSerial) return null;
+                            // A live poll cannot complete sign-in itself, and
+                            // swapping a refusal into #job-table-container
+                            // leaves the operator stranded. When the server
+                            // names a sign-in path in HX-Redirect, perform a
+                            // defence-in-depth same-origin check (the server
+                            // already validates it) before navigating; when no
+                            // redirect is available, surface a visible notice
+                            // so stale rows never look live.
+                            if (r.status === 401) {
+                                var target = r.headers.get("HX-Redirect");
+                                if (
+                                    target
+                                    && target.indexOf("/") === 0
+                                    && target.indexOf("//") !== 0
+                                    && target.indexOf("\\") === -1
+                                ) {
+                                    window.location.assign(target);
+                                    return null;
+                                }
+                                self.pollError = "Live refresh refused (401): authentication required. Displayed jobs may be stale \u2014 reload the page to sign in again.";
+                                return null;
+                            }
+                            if (r.status === 403) {
+                                self.pollError = "Live refresh refused (403): access denied. Displayed jobs may be stale.";
+                                return null;
+                            }
+                            return r.text();
+                        })
                         .then(function (html) {
+                            if (html === null) return;
                             if (requestSerial !== self.tableRequestSerial) return;
                             // The operator's HTMX swap may have landed while
                             // this read was in flight. Its captured container
@@ -453,7 +515,10 @@
                             var tmp = document.createElement("div");
                             tmp.innerHTML = html;
                             var el = tmp.querySelector("#job-table-container");
-                            if (el) { container.outerHTML = el.outerHTML; }
+                            if (el) {
+                                container.outerHTML = el.outerHTML;
+                                self.pollError = "";
+                            }
                             if (window.lucide) lucide.createIcons();
                             // The range follows the table the operator is
                             // actually reading, and the filtered total comes
@@ -483,14 +548,19 @@
                     }
                 }
             };
-        });
+        };
+
+        if (JOB_CONFIG) {
+            Alpine.data("jobsPage", jobsPageComponent);
+        }
 
         // ── statusCombobox component ────────────────────────────────────
         Alpine.data("statusCombobox", function () {
-            var cfg = JOB_CONFIG;
-            // Honor the server's per-tab status list (live offers all 8,
-            // archived offers only the 5 terminal statuses) while filtering
-            // to known status metadata and preserving server order.
+            var cfg = STATUS_CONFIG;
+            // Honor the server's status list for the page's filter (the jobs
+            // page offers all 8 on Live and only the 5 terminal statuses on
+            // Archived; the history page offers all 8) while filtering to
+            // known status metadata and preserving server order.
             var configuredStatuses = Array.isArray(cfg.allStatuses)
                 ? cfg.allStatuses.filter(function (name, idx, list) {
                     return typeof name === "string"
@@ -542,6 +612,13 @@
                     });
                 },
 
+                get submittedOptions() {
+                    // No selection means no status restriction. Name every
+                    // available status explicitly: /history interprets an
+                    // omitted status parameter as its terminal-only default.
+                    return this.selected.length > 0 ? this.selectedOptions : this.statusOptions;
+                },
+
                 get visibleSelectedOptions() {
                     return this.selectedOptions.slice(0, MAX_INLINE_CHIPS);
                 },
@@ -560,6 +637,21 @@
 
                 toggleOpen: function () { this.open = !this.open; },
                 closeOpen: function () { this.open = false; },
+
+                closeOnEscape: function () {
+                    // Escape closes the dropdown and hands focus back to the
+                    // trigger: the focused checkbox is inside the popup, so
+                    // closing it would otherwise drop focus to document.body
+                    // and strand a keyboard operator mid-filter. A closed
+                    // combobox ignores the key, leaving the page's own Escape
+                    // handling alone.
+                    if (!this.open) return;
+                    this.open = false;
+                    var trigger = this.$refs && this.$refs.trigger;
+                    if (trigger && typeof trigger.focus === "function") {
+                        trigger.focus();
+                    }
+                },
 
                 // The event-carrying handlers: CSP expressions pass no
                 // arguments, so the clicked control's own value is read off

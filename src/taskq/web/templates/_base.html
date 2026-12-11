@@ -1,3 +1,15 @@
+{# The header brand. Under minimal chrome - an error page shown before
+   authentication completed - it is plain text: a link here would point back
+   into a mount that has already refused this caller. The badge renders only
+   when the page defines a mode, so an error page never inherits a "polling
+   mode" badge for a deployment it knows nothing about. #}
+{%- macro header_brand() -%}
+<span class="text-yellow-400 font-bold">⚡</span>
+<h1 class="text-lg font-semibold tracking-tight">TaskQ Admin</h1>
+{% if realtime_mode is defined %}
+<span class="taskq-badge text-xs font-medium px-2 py-0.5 rounded-full" data-mode="{{ realtime_mode }}">{{ mode_label | default('polling mode') }}</span>
+{% endif %}
+{%- endmacro -%}
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -7,21 +19,26 @@
     {# The page's only refresh transport is this meta refresh, so it is
        suppressed only by a page declaring its own (suppress_refresh) -
        never by the badge mode alone. Keying the suppression off
-       realtime_mode left every page without JS machinery (history,
-       workers, actors, batches, schedules, rate-limits, reservations,
-       leader, queue detail) frozen in real-time mode: a healthy Redis
-       suppressed the meta refresh while nothing replaced it. The pages
-       that own their machinery set the flag themselves: /jobs always
-       (admin.js; a paused table is frozen by contract), /queues in
-       real-time mode (the htmx poll is that mode's transport), the job
-       detail page always (realtime.js polls in every mode). #}
+       realtime_mode left every page without JS machinery (workers, actors,
+       batches, schedules, rate-limits, reservations, leader, queue detail)
+       frozen in real-time mode: a healthy Redis suppressed the meta refresh
+       while nothing replaced it. The pages that declare it themselves fall
+       in two groups. Those that own a transport: /jobs always (admin.js; a
+       paused table is frozen by contract), /queues in real-time mode (the
+       htmx poll is that mode's transport), the job detail page always
+       (realtime.js polls in every mode). And the pages that own no
+       transport at all, because a reload would erase operator input: the
+       dead-letter pages, queue detail's capacity editor, and /history
+       (typed filter text plus the open status combobox). #}
     {# The refresh delay is evaluated against the browser's clock, and the
        browser floors the attribute at whole seconds: ``content="0"`` is
        honored as "reload immediately", so a sub-second
        admin_ui_polling_interval_seconds (the setting admits 0.1) would
        render a reload storm. The render clamps the delay to at least one
-       second; ``//`` keeps the default (2000 ms) at 2. #}
-    <meta http-equiv="refresh" content="{{ [poll_interval_ms // 1000, 1] | max }}">
+       second; ``//`` keeps the default (2000 ms) at 2. A page that owns its
+       own retry interval (the branded outage page, whose delay matches its
+       ``Retry-After``) passes ``refresh_seconds`` instead. #}
+    <meta http-equiv="refresh" content="{{ refresh_seconds if refresh_seconds is defined and refresh_seconds is not none else [poll_interval_ms // 1000, 1] | max }}">
     {% endif %}
     {# The status colors' single source (admin/_constants.py), rendered as
        an inert JSON island admin.js and workflows.js parse for their
@@ -78,16 +95,17 @@
 </head>
 <body class="bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 min-h-screen antialiased">
 {% set active_page = active_page|default("") %}
+{% set minimal_chrome = minimal_chrome | default(false) %}
     <header class="bg-slate-900 dark:bg-slate-950 border-b border-slate-700">
         <div class="max-w-7xl mx-auto px-4 py-3 flex items-center justify-between">
-            <a href="{{ base_path }}/" class="flex items-center gap-3 text-white no-underline hover:opacity-85">
-                <span class="text-yellow-400 font-bold">⚡</span>
-                <h1 class="text-lg font-semibold tracking-tight">TaskQ Admin</h1>
-                <span class="taskq-badge text-xs font-medium px-2 py-0.5 rounded-full" data-mode="{{ realtime_mode | default('polling') }}">{{ mode_label | default('polling mode') }}</span>
-            </a>
+            {% if minimal_chrome %}
+            <div class="flex items-center gap-3 text-white">{{ header_brand() }}</div>
+            {% else %}
+            <a href="{{ base_path }}/" class="flex items-center gap-3 text-white no-underline hover:opacity-85">{{ header_brand() }}</a>
+            {% endif %}
             <div class="flex items-center gap-2">
                 {% set _logout_token = sso_logout_token() if sso_logout_token is defined else "" %}
-                {% if _logout_token %}
+                {% if _logout_token and not minimal_chrome %}
                 {# The sso logout contract is POST + a token derived from the live session;
                    a bare link (GET) is the shape the logout hardening removed, and the
                    token is armed per request by the sso auth dependency. #}
@@ -106,6 +124,7 @@
             </div>
         </div>
     </header>
+    {% if not minimal_chrome %}
     <nav class="bg-slate-800 dark:bg-slate-900 border-b border-slate-700">
         <div class="max-w-7xl mx-auto px-4 flex gap-0 overflow-x-auto">
             <a href="{{ base_path }}/queues"
@@ -149,6 +168,7 @@
                       {% if active_page == 'leader' %}text-white border-blue-400{% else %}text-slate-400 border-transparent hover:text-slate-200 hover:border-slate-500{% endif %}">Leader</a>
         </div>
     </nav>
+    {% endif %}
     <main class="max-w-7xl mx-auto px-4 py-6">
 {% block content %}{% endblock %}
     </main>

@@ -263,15 +263,31 @@ the group-overage edge case never comes up.
 ### Optional: group/role allowlist
 
 When configured, the auth dependency additionally checks `IdentityClaims.groups`
-against `allowed_groups`. Empty intersection = 401 (redirect to `/login` for
-browser navigation). Use this for app-side, in-repo-configurable control instead
-of (or in addition to) IdP-side assignment, or with IdPs that lack an
+against `allowed_groups`. Empty intersection = `403 Forbidden` for every client
+(API and browser alike), with no `Location` redirect. The caller has already
+completed SSO, so sending them back to the IdP logs them in again and returns
+the same refusal - a redirect loop with no way out. The admin UI renders that
+`403` as "Access denied". Use this for app-side, in-repo-configurable control
+instead of (or in addition to) IdP-side assignment, or with IdPs that lack an
 app-assignment concept.
 
 **Fail-closed:** if `allowed_groups` is non-empty but group membership cannot be
 determined (the claim/attribute is absent and no `group_resolver` is configured),
 the login is rejected; no session cookie is issued. The user is never silently
 authorized.
+
+### Interaction with `create_router(login_url=..., home_url=...)`
+
+When built-in OIDC or SAML is mounted on `create_router(login_url=..., home_url=...)`:
+
+- **Unauthenticated browser HTML navigations** keep the SSO dependency's own
+  `302` redirect to `login_path` (`Location` passes through untouched).
+- **Unauthenticated `HX-Request: true` polls** (and non-HTML API requests) receive
+  `401` rather than `302`; on page routes, the admin error boundary honors
+  `login_url` via `HX-Redirect` so htmx performs a full-page navigation instead of
+  swapping a login document into the polled table.
+- **Group-mismatch `403` refusals** render the minimal-chrome "Access denied" page
+  with the configured `home_url` escape hatch and never redirect back to the IdP.
 
 ---
 
@@ -511,7 +527,7 @@ cross-replica dependency nor the cookie-less acceptance shape.
 
 The auth dependency re-checks the group allowlist on every request, so changing
 `allowed_groups` takes effect immediately for existing sessions (a user whose
-group no longer intersects the allowlist gets 401 on the next request). Rotating
+group no longer intersects the allowlist gets 403 on the next request). Rotating
 `session_secret` invalidates all sessions at once.
 
 **Long-lived SSE streams** are the one place a per-request check is not
@@ -523,8 +539,9 @@ session invalidated mid-stream -- a session that ages past
 or a rotated `session_secret` -- ends the live stream within one keepalive
 interval (at most 60 seconds, whatever `sse_heartbeat_interval` is set to; a
 larger interval is clamped to that 60 s cap and the clamp is logged at
-startup); the browser's `EventSource` reconnects, is refused with 401, and
-the user logs in again.
+startup); the browser's `EventSource` reconnects, is refused (401 for a missing
+or expired session, 403 once the identity has left `allowed_groups`), and the
+user either logs in again or is told they are not authorized.
 
 What the re-check consults, exactly: the request's cookie bytes and nothing
 else. There is no session store, no database round trip, no IdP call -- one

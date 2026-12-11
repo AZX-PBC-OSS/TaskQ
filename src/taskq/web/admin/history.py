@@ -574,6 +574,9 @@ def register(router: APIRouter) -> None:
         jobs = [dict(r) for r in display_rows]
         realtime_mode, mode_label = realtime_ctx
         html = tmpl.get_template("history.html").render(
+            # A filter-driven page: a meta refresh would wipe filter text the
+            # operator is typing and close the status combobox mid-selection.
+            suppress_refresh=True,
             jobs=jobs,
             statuses=statuses,
             all_statuses=sorted(_ALL_STATUSES),

@@ -12,6 +12,8 @@ fixtures so the exact filter, the metrics bar, the facet and the page turns are
 verified against the UNION of both tables and the real FastAPI router.
 """
 
+import json
+import re
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -46,7 +48,7 @@ from taskq.web.admin.history import (
     _ErrorClassFacetMemo,  # pyright: ignore[reportPrivateUsage]  # Why: the memo's window, key and bound are the behaviours under test.
 )
 
-from . import StubRecord, _StubPool, bounded
+from . import ServedPage, StubRecord, _StubPool, bounded
 from ._fixtures import admin_app, admin_client
 
 # ── Configurable stub pool/connection ───────────────────────────────────
@@ -186,6 +188,115 @@ def test_history_invalid_status_returns_400(
     client = _build_history_app(_StubPool(), monkeypatch)
     response = client.get("/history?status=bogus_status")  # pyright: ignore[reportUnknownMemberType]
     assert response.status_code == 400  # pyright: ignore[reportUnknownMemberType]
+
+
+# ── GET /history: the filter controls ─────────────────────────────────────
+#
+# The status filter is the shared strict-CSP combobox /jobs renders too: one
+# macro, one component. Its options and starting selection are the page's own
+# inert config island (the component's only source), the submitted statuses
+# are the hidden inputs bound to that selection (never the dropdown's
+# checkboxes as well), and a JS-disabled browser keeps a label-bound native
+# multi-select with the server's selection already in place. The page also
+# declares no refresh transport: a meta refresh would wipe typed filter text
+# and close the dropdown mid-selection.
+
+
+def _history_page(make_app: Callable[..., Any], *, query: str = "") -> tuple[str, dict[str, str]]:
+    """The rendered /history page and its inert JSON islands."""
+    response = make_app().get(f"/history{query}")
+    assert response.status_code == 200, response.text[:400]
+    page = ServedPage()
+    page.feed(response.text)
+    page.close()
+    return response.text, page.islands
+
+
+def test_history_serves_the_shared_status_combobox_without_a_meta_refresh(
+    make_app: Callable[..., Any],
+) -> None:
+    """The page renders the shared combobox and its config island, loads the
+    script that drives it, and ships no meta refresh to interrupt it."""
+    html, islands = _history_page(make_app)
+
+    assert 'http-equiv="refresh"' not in html, (
+        "a refresh every poll interval wipes the operator's filter text and "
+        "closes the status dropdown mid-selection"
+    )
+    assert "/static/admin.js" in html, "the combobox needs the script that registers it"
+    assert 'x-data="statusCombobox"' in html
+    assert '@keydown.escape="closeOnEscape"' in html
+    assert 'x-ref="trigger"' in html
+
+    config = json.loads(islands["taskq-status-combobox-config"])
+    assert config["allStatuses"] == sorted(
+        [
+            "abandoned",
+            "cancelled",
+            "crashed",
+            "failed",
+            "pending",
+            "running",
+            "scheduled",
+            "succeeded",
+        ]
+    )
+    # The unfiltered page selects the five terminal statuses it lists.
+    assert config["selectedStatuses"] == [
+        "abandoned",
+        "cancelled",
+        "crashed",
+        "failed",
+        "succeeded",
+    ]
+    assert "taskq-job-config" not in islands, (
+        "/history renders no job table, so it must not carry the jobs page's config"
+    )
+
+
+def test_history_submits_each_selected_status_exactly_once(
+    make_app: Callable[..., Any],
+) -> None:
+    """The enhanced combobox submits through hidden inputs; its checkboxes
+    carry no ``name`` that would double each value. The native select is inside
+    ``noscript``, so it is not a successful control when scripting is on."""
+    html, _ = _history_page(make_app, query="?status=failed&status=running")
+
+    assert '<template x-for="option in submittedOptions" :key="option.name">' in html
+    status_inputs = re.findall(r'<input[^>]*\bname="status"[^>]*>', html)
+    assert status_inputs, "the combobox must submit the operator's selection"
+    for tag in status_inputs:
+        assert 'type="hidden"' in tag, tag
+        assert ':value="option.name"' in tag, tag
+    status_selects = re.findall(r'<select[^>]*\bname="status"[^>]*>', html)
+    assert len(status_selects) == 1, status_selects
+
+
+def test_history_keeps_a_label_bound_native_select_for_a_js_disabled_browser(
+    make_app: Callable[..., Any],
+) -> None:
+    """The no-JS fallback is a real multi-select the status filter can still be
+    used from: a label that owns it by id, every status offered, and the
+    operator's selection already marked."""
+    html, _ = _history_page(make_app, query="?status=failed&status=running")
+
+    assert '<label for="history-filter-status"' in html
+    select = re.search(
+        r'<select id="history-filter-status" name="status" multiple.*?</select>', html, re.S
+    )
+    assert select is not None, "the page must keep a native status filter without JavaScript"
+    options = re.findall(r'<option value="([a-z]+)"( selected)?>', select.group(0))
+    assert [name for name, _ in options] == [
+        "abandoned",
+        "cancelled",
+        "crashed",
+        "failed",
+        "pending",
+        "running",
+        "scheduled",
+        "succeeded",
+    ]
+    assert [name for name, selected in options if selected] == ["failed", "running"]
 
 
 # ── GET /history: actor/queue filters (empty-string normalization) ──────

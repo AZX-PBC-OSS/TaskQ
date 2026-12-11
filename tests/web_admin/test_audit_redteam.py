@@ -298,7 +298,14 @@ def _client_for(pool: Any, **kwargs: Any) -> Any:
 
 
 def _get_csrf_token_from(client: Any) -> str:
-    client.get("/")
+    """The synchronizer token a 200 GET mints.
+
+    The mode probe is the one admin route that answers 200 without a database
+    read, so it also mints for the degraded-pool cases below, where every page
+    is a 503.
+    """
+    response = client.get("/sse/mode")
+    assert response.status_code == 200, response.status_code
     return client.cookies.get("taskq_csrf_token", "")
 
 

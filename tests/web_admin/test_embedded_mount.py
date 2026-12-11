@@ -2,10 +2,18 @@
 
 Covers:
 - Host ``app.state`` isolation (no clobber of ``app.state.settings`` or other host keys)
+- Deferred and TaskQ-client wiring: resources bound at ``setup_admin_state``
+  readiness, a client whose pool/backend/Redis rotate underneath it, and the
+  teardown that releases them
+- Custom CSRF-protected host routes registered on ``bundle.router``
 - Host exception-handler delegation outside the admin mount
 - Backwards-compatible fallback for manual legacy ``app.state`` wiring
 - OpenAPI schema hygiene (``include_in_schema=False`` default across admin, progress, and SSO)
 - Opt-in bare-prefix redirect (``redirect_bare_prefix=True``) ahead of an SPA catch-all
+
+The auth boundary's error surfaces and login hand-offs live in
+``test_auth_rerouting.py``; the one-browser assembled journey in
+``test_assembled_host.py``.
 """
 
 from __future__ import annotations
@@ -2630,6 +2638,7 @@ def test_admin_router_include_in_schema_opt_in(
     paths = set(client.get("/openapi.json").json()["paths"].keys())
     assert "/taskq/queues" in paths
     assert "/taskq/sse/{topic}" in paths
+    assert "/taskq/static/{path}" in paths
     assert "/taskq/jobs/api/job/{job_id}/progress/stream" in paths
 
 

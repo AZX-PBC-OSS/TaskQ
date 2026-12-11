@@ -15,19 +15,21 @@ from collections.abc import Awaitable, Callable, Coroutine, Mapping, MutableMapp
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any, Protocol, cast
+from urllib.parse import quote
 
 import asyncpg
 import structlog
 from fastapi import Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from jinja2 import Environment
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from taskq.web._readiness import AdminPoolUnavailableError
 from taskq.web._routing import HeadForGetRoute
+from taskq.web.admin._auth_redirect import AuthRedirects, request_route_path
 
 logger = structlog.get_logger("taskq.web.admin")
 
@@ -102,11 +104,68 @@ class _ExceptionHandlerInstallation:
     """
 
     base_path: str = ""
+    frame_ancestors: str = "none"
     renderers: dict[Any, _Renderer] = field(default_factory=dict[Any, _Renderer])
     installed: dict[Any, _ExceptionHandler] = field(default_factory=dict[Any, _ExceptionHandler])
     prior_host_handlers: dict[Any, _ExceptionHandler] = field(
         default_factory=dict[Any, _ExceptionHandler]
     )
+
+
+def framing_policy(frame_ancestors: str) -> tuple[str, str]:
+    """The CSP ``frame-ancestors`` and ``X-Frame-Options`` pair for *frame_ancestors*."""
+    return (
+        f"frame-ancestors '{frame_ancestors}'",
+        "DENY" if frame_ancestors == "none" else "SAMEORIGIN",
+    )
+
+
+def apply_framing_headers(response: Response, *, frame_ancestors: str) -> None:
+    """Stamp framing refusal headers onto *response*, preserving any host CSP.
+
+    Idempotent: if *response* already carries a ``frame-ancestors`` directive
+    (for example from a prior pass or a host's own framing policy), no second
+    ``frame-ancestors`` header is appended.
+    """
+    csp, x_frame_options = framing_policy(frame_ancestors)
+    existing_csp = response.headers.getlist("content-security-policy")
+    has_frame_ancestors = any(
+        directive.strip().lower().startswith("frame-ancestors")
+        for policy in existing_csp
+        for subpolicy in policy.split(",")
+        for directive in subpolicy.split(";")
+    )
+    if not has_frame_ancestors:
+        if existing_csp:
+            response.headers.append("Content-Security-Policy", csp)
+        else:
+            response.headers["Content-Security-Policy"] = csp
+    response.headers["X-Frame-Options"] = x_frame_options
+
+
+def apply_dynamic_cache_control(response: Response) -> None:
+    """Ensure dynamic HTML/JSON responses carry a safe revalidation cache policy.
+
+    Preserves an existing ``Cache-Control`` policy only when it is not marked
+    ``public`` and either forbids storage (``no-store``) or restricts caching
+    to private revalidation (``private`` together with ``no-cache``). Any
+    absent or weaker policy (such as ``public, max-age=600`` or
+    ``private, max-age=60``) is replaced with ``no-cache``.
+    """
+    ct = response.headers.get("content-type", "").lower()
+    if "text/html" not in ct and "application/json" not in ct:
+        return
+    directives = {
+        token.strip().lower()
+        for header_val in response.headers.getlist("cache-control")
+        for token in header_val.split(",")
+        if token.strip()
+    }
+    if "public" not in directives and (
+        "no-store" in directives or {"private", "no-cache"} <= directives
+    ):
+        return
+    response.headers["Cache-Control"] = "no-cache"
 
 
 # The Postgres-unreachable family: everything asyncpg raises when the database
@@ -126,14 +185,33 @@ PG_UNAVAILABLE_FAMILY: tuple[type[BaseException], ...] = (
 
 _PG_UNAVAILABLE_DETAIL: str = "postgres_unavailable"
 
-# The 503's Retry-After per surface: the machine envelope's 2 s and the
-# branded page's existing 5 s retry hint.
+# The 503's Retry-After per surface: the machine envelope's 2 s, and the
+# branded page's 5 s - written once and rendered twice on that page, as its
+# ``Retry-After`` header and as the delay of its own meta refresh.
 _RETRY_AFTER_SECS: str = "2"
 _HTML_RETRY_AFTER_SECS: str = "5"
 
+# What a refusal says happened, per status: the operator reads a sentence, not
+# a status code. Anything unlisted keeps the generic heading.
+_REFUSAL_HEADINGS: dict[int, str] = {
+    400: "Bad request",
+    401: "Sign in required",
+    403: "Access denied",
+    404: "Not found",
+    422: "Invalid input",
+}
+
 
 def install_admin_error_handlers(
-    app: HostApplication, *, base_path: str, templates: Environment
+    app: HostApplication,
+    *,
+    base_path: str,
+    templates: Environment,
+    auth_required: bool,
+    login_url: str | None,
+    login_next_param: str | None,
+    home_url: str | None,
+    frame_ancestors: str = "none",
 ) -> None:
     """Install the admin's error surfaces on *app*, scoped to *base_path*.
 
@@ -150,6 +228,19 @@ def install_admin_error_handlers(
     for the exception, with Starlette's own lookup order, and re-raises when
     the host has none so the failure reaches ``ServerErrorMiddleware``.
 
+    *auth_required* says whether the mount authenticates at all - whether the
+    host passed an ``auth_dependency``. An error rendered while authentication
+    is still outstanding answers an anonymous caller, so it carries minimal
+    chrome: no admin navigation, no sign-out control, and no link back into a
+    mount that just refused it.
+
+    *login_url*, *login_next_param* and *home_url* are the host's own routes a
+    refused caller may be handed to. They are the same validated options
+    :func:`~taskq.web.admin._factory.create_router` took, re-validated here so
+    this boundary fails closed on its own rather than trusting its caller:
+    a value that is not a same-origin path can never reach a ``Location``
+    header.
+
     Repeated calls (a host that rebuilds its bundle, or re-runs its lifespan)
     update the active base path and renderers in place: the wrappers already
     installed read them at dispatch time, so nothing is reinstalled and a
@@ -165,7 +256,18 @@ def install_admin_error_handlers(
     """
     installation = _installation_for(app)
     installation.base_path = base_path
-    installation.renderers = _admin_error_handlers(templates=templates, base_path=base_path)
+    installation.frame_ancestors = frame_ancestors
+    installation.renderers = _admin_error_handlers(
+        templates=templates,
+        base_path=base_path,
+        auth_required=auth_required,
+        auth_redirects=AuthRedirects.validated(
+            login_url=login_url,
+            login_next_param=login_next_param,
+            home_url=home_url,
+            base_path=base_path,
+        ),
+    )
     installed_or_reclaimed = False
     for exc_type in installation.renderers:
         # This module's wrapper is still in force at the key when the live
@@ -308,7 +410,7 @@ def _admin_relative_path(path: str, base_path: str) -> str | None:
 
 def _is_admin_request(request: Request, base_path: str) -> bool:
     """True when *request* targets the admin mount at *base_path*."""
-    return _admin_relative_path(request.url.path, base_path) is not None
+    return _admin_relative_path(request_route_path(request), base_path) is not None
 
 
 def _effective_host_handlers(
@@ -417,6 +519,8 @@ def _delegating_handler(
         if _is_admin_request(request, installation.base_path):
             rendered = await render_admin_error(request, exc)
             if rendered is not None:
+                apply_framing_headers(rendered, frame_ancestors=installation.frame_ancestors)
+                apply_dynamic_cache_control(rendered)
                 return rendered
         prior = _host_handler_for(_effective_host_handlers(app, installation), exc)
         if prior is None:
@@ -464,24 +568,113 @@ def _is_async_handler(handler: _ExceptionHandler) -> bool:
     )
 
 
-def _admin_error_handlers(*, templates: Environment, base_path: str) -> dict[Any, _Renderer]:
+def _admin_error_handlers(
+    *,
+    templates: Environment,
+    base_path: str,
+    auth_required: bool,
+    auth_redirects: AuthRedirects,
+) -> dict[Any, _Renderer]:
     """The admin's own error rendering, keyed by the exception each answers."""
 
+    def _is_pre_auth(request: Request) -> bool:
+        """Whether this request reached the error with authentication outstanding.
+
+        Read from the sentinel the router-level principal dependency sets once
+        the auth stage has completed, never inferred from ``principal``, a
+        cookie, or the exception's ``detail``: a host's custom dependency may
+        pass a request through with no principal, and a refusal's detail says
+        nothing about who sent it. A mount with no ``auth_dependency`` at all
+        (the dev posture) authenticates nobody, so nothing is "pre-auth" there.
+        """
+        if not auth_required:
+            return False
+        return not bool(getattr(request.state, "_taskq_auth_passed", False))
+
     def _render_error(
+        request: Request,
         status: int,
         heading: str,
         message: str,
         *,
         retry: bool,
         headers: Mapping[str, str] | None = None,
+        sign_in_url: str | None = None,
+        home_url: str | None = None,
     ) -> HTMLResponse:
         html = templates.get_template("error.html").render(
             status_code=status,
             heading=heading,
             message=message,
             retry=retry,
+            # A settled refusal that reloads itself every poll interval is a
+            # reload loop, not an error page; only the outage page retries,
+            # and it retries at the interval its ``Retry-After`` announces.
+            suppress_refresh=not retry,
+            refresh_seconds=int(_HTML_RETRY_AFTER_SECS) if retry else None,
+            minimal_chrome=_is_pre_auth(request),
+            # The caller's two ways out of a refusal: re-authenticate, or leave
+            # the mount entirely. Both are the host's routes, already validated
+            # same-origin, and ``None`` whenever they would loop or were never
+            # configured.
+            sign_in_url=sign_in_url,
+            home_url=home_url,
         )
         return HTMLResponse(content=html, status_code=status, headers=headers)
+
+    def _refusal_page(
+        request: Request,
+        exc: StarletteHTTPException,
+        *,
+        pre_auth: bool,
+        headers: Mapping[str, str],
+    ) -> Response:
+        """The page - or the hand-off - an operator gets for a settled refusal.
+
+        Only a pre-auth ``401`` is handed to the host's login route, and only
+        as a navigation: a ``403`` means the caller authenticated and is not
+        allowed, so sending them to log in again is the IdP loop this contract
+        exists to remove; a mutating request keeps the page (with a ``Sign in``
+        link) because replaying a POST through an IdP's login redirect loses
+        the operation. A request already for the login route keeps the page
+        too, for the same loop reason.
+        """
+        status = exc.status_code
+        sign_in_url = auth_redirects.sign_in_target(request) if pre_auth and status == 401 else None
+        is_htmx = _is_htmx(request)
+        if sign_in_url is not None and is_htmx:
+            # htmx must navigate rather than swap a refusal into the page: a
+            # 401 login page inside #job-table-container leaves the operator
+            # with an error banner and no way to complete the sign-in.
+            htmx_headers = _without_header(headers, "hx-redirect")
+            # Match RedirectResponse's URL encoding: response headers are
+            # Latin-1, while a same-origin path may contain Unicode.
+            htmx_headers["HX-Redirect"] = quote(sign_in_url, safe=":/%#?=@[]!$&'()*+,;")
+            return Response(status_code=status, headers=htmx_headers)
+        if (
+            is_htmx
+            and sign_in_url is None
+            and pre_auth
+            and status == 401
+            and auth_redirects.login_url is not None
+        ):
+            # The configured target was suppressed as a self-target. A caller's
+            # header must not put that redirect loop back.
+            headers = _without_header(headers, "hx-redirect")
+        if sign_in_url is not None and request.method in ("GET", "HEAD"):
+            return RedirectResponse(
+                url=sign_in_url, status_code=302, headers=_without_header(headers, "location")
+            )
+        return _render_error(
+            request,
+            status,
+            _REFUSAL_HEADINGS.get(status, "Request refused"),
+            str(exc.detail),
+            retry=False,
+            headers=headers,
+            sign_in_url=sign_in_url,
+            home_url=auth_redirects.home_target(request) if pre_auth else None,
+        )
 
     async def _pg_unavailable(request: Request, exc: BaseException) -> Response:
         # Only reached for admin requests (see _delegating_handler): a host
@@ -498,6 +691,7 @@ def _admin_error_handlers(*, templates: Environment, base_path: str) -> dict[Any
                 headers={"Retry-After": _RETRY_AFTER_SECS},
             )
         return _render_error(
+            request,
             503,
             "The queue database is unreachable",
             "The admin pages read their live state from Postgres, and Postgres "
@@ -508,18 +702,24 @@ def _admin_error_handlers(*, templates: Environment, base_path: str) -> dict[Any
         )
 
     async def _http_exception(request: Request, exc: StarletteHTTPException) -> Response:
+        status = exc.status_code
+        if _answers_without_a_body(status):
+            # A redirect, a ``204`` and a ``304`` are already the whole answer:
+            # the caller's headers are the payload (``Location``, validators,
+            # an intentional cache policy), and a rendered refusal over them
+            # would both discard those headers and turn a working redirect
+            # into a page the browser cannot follow.
+            return Response(status_code=status, headers=exc.headers)
+        pre_auth = _is_pre_auth(request)
+        headers: Mapping[str, str] = exc.headers or {}
+        if status == 401 or (status == 403 and pre_auth):
+            # Both are answered per caller ("who are you" / "not you"), so a
+            # shared cache that stored one would replay it to a browser whose
+            # session has since changed.
+            headers = _uncacheable(headers)
         if _error_wants_html(request, base_path):
-            headings = {404: "Not found", 400: "Bad request", 422: "Invalid input"}
-            return _render_error(
-                exc.status_code,
-                headings.get(exc.status_code, "Request refused"),
-                str(exc.detail),
-                retry=False,
-                headers=exc.headers,
-            )
-        return JSONResponse(
-            {"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers
-        )
+            return _refusal_page(request, exc, pre_auth=pre_auth, headers=headers)
+        return JSONResponse({"detail": exc.detail}, status_code=status, headers=headers)
 
     async def _validation_error(request: Request, exc: RequestValidationError) -> Response:
         if _error_wants_html(request, base_path):
@@ -528,6 +728,7 @@ def _admin_error_handlers(*, templates: Environment, base_path: str) -> dict[Any
                 for err in exc.errors()[:8]
             )
             return _render_error(
+                request,
                 422,
                 "Invalid input",
                 f"The request could not be parsed: {summary}",
@@ -547,17 +748,66 @@ def _admin_error_handlers(*, templates: Environment, base_path: str) -> dict[Any
     return handlers
 
 
-def _error_wants_html(request: Request, base_path: str) -> bool:
-    """True when an admin request is an operator (browser) hit on an admin page.
+def _answers_without_a_body(status: int) -> bool:
+    """Whether *status* is already a complete response on its own.
 
-    The API-ish routes the admin surface itself ships (the API and progress
-    bridges, the ``/jobs/count`` feed the header wires to, the SSE endpoints)
-    always answer JSON - a script's error must stay
-    machine-readable. Only admin requests reach this, so the route is
-    classified below the mount prefix: a host prefix such as ``/api/admin``
+    Redirects and the two empty statuses carry their meaning in the status line
+    and headers alone; rendering an error body over one would replace a working
+    redirect (an SSO hand-off, a host's own ``302``) with an HTML refusal.
+    """
+    return 300 <= status < 400 or status in (204, 304)
+
+
+def _uncacheable(headers: Mapping[str, str]) -> dict[str, str]:
+    """*headers* with the refusal marked ``no-store``, replacing any weaker policy.
+
+    ``no-store`` is the only directive that forbids a shared cache writing the
+    response down at all, so it replaces a caller's cache policy rather than
+    joining it - ``private``/``no-cache`` still allow the body to be stored and
+    revalidated for the next caller. The match is case-insensitive so a caller's
+    policy is replaced rather than duplicated under another spelling.
+    """
+    kept = {name: value for name, value in headers.items() if name.lower() != "cache-control"}
+    kept["Cache-Control"] = "no-store"
+    return kept
+
+
+def _without_header(headers: Mapping[str, str], excluded: str) -> dict[str, str]:
+    """*headers* minus *excluded*, compared case-insensitively.
+
+    A host auth dependency may already have named its own hand-off. The
+    mount's validated target is the one that must be followed, so the older
+    field is removed rather than left for header ordering to resolve.
+    """
+    return {name: value for name, value in headers.items() if name.lower() != excluded}
+
+
+def _is_htmx(request: Request) -> bool:
+    """Whether *request* is an htmx partial fetch rather than a navigation."""
+    return request.headers.get("hx-request", "").lower() == "true"
+
+
+def _is_machine_route(request: Request, base_path: str) -> bool:
+    """Whether *request* targets one of the admin's own machine-readable routes.
+
+    The API-ish routes the admin surface ships (the API and progress bridges,
+    the ``/jobs/count`` feed the header wires to, the SSE endpoints) always
+    answer JSON - a script's error must stay machine-readable. The route is
+    classified below the mount prefix, so a host prefix such as ``/api/admin``
     does not turn every page below it into a machine endpoint.
     """
-    path = _admin_relative_path(request.url.path, base_path) or ""
-    if path.startswith(("/api/", "/jobs/api/", "/sse/")) or path == "/jobs/count":
+    path = _admin_relative_path(request_route_path(request), base_path) or ""
+    return path.startswith(("/api/", "/jobs/api/", "/sse/")) or path == "/jobs/count"
+
+
+def _error_wants_html(request: Request, base_path: str) -> bool:
+    """True when an admin refusal should render a page rather than JSON.
+
+    A caller that asked for HTML gets a page, and so does an htmx request to a
+    page route: htmx sends no ``Accept: text/html``, and its poll of a page
+    route is answered with the page's own vocabulary (a full-page redirect via
+    ``HX-Redirect``), never a JSON envelope it would try to swap.
+    """
+    if _is_machine_route(request, base_path):
         return False
-    return "text/html" in request.headers.get("accept", "")
+    return _is_htmx(request) or "text/html" in request.headers.get("accept", "")

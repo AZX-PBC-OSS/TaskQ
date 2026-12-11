@@ -1,10 +1,20 @@
 {% extends "_base.html" %}
 {% set active_page = "" %}
 {# The admin error page: one branded body for every rendered refusal —
-   the Postgres-unreachable 503 (U1) and the HTML-wanting 404/400/422s
-   (U2). `retry` keeps the meta refresh alive (the page retries itself
-   when the database returns); detail pages set suppress_refresh so a
-   settled error does not poll. #}
+   the Postgres-unreachable 503 and the HTML-wanting 4xxs. `retry` keeps the
+   meta refresh alive (the page retries itself when the database returns, at
+   the interval its Retry-After announces); every settled refusal suppresses
+   it, because a page that reloads itself every poll interval is a reload
+   loop, not an error report. `minimal_chrome` is set by the renderer for a
+   refusal shown before authentication completed: no admin navigation, no
+   sign-out control, and no "Back to Queues" link into a mount that has
+   already refused this caller. `sign_in_url` and `home_url` are the host's
+   own escape hatches for that caller — re-authenticate, or leave for the
+   host's home page — and are `None` when the host configured none or the
+   caller is already on that route. #}
+{% set suppress_refresh = suppress_refresh if suppress_refresh is defined else (not retry) %}
+{% set sign_in_url = sign_in_url | default(none) %}
+{% set home_url = home_url | default(none) %}
 
 {% block title %}{{ status_code }} — TaskQ Admin{% endblock %}
 
@@ -15,7 +25,16 @@
     <p class="text-sm text-slate-500 dark:text-slate-400 mt-3">{{ message }}</p>
     {% if retry %}
     <p class="text-xs text-slate-400 mt-6">This page retries automatically — no action needed.</p>
-    {% else %}
+    {% elif sign_in_url or home_url %}
+    <p class="mt-6">
+        {% if sign_in_url %}
+        <a href="{{ sign_in_url }}" class="inline-block px-4 py-1.5 text-sm font-medium bg-blue-600 text-white rounded-md hover:bg-blue-700 focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 transition-colors">Sign in</a>
+        {% endif %}
+        {% if home_url %}
+        <a href="{{ home_url }}" class="inline-block px-4 py-1.5 ml-2 text-sm font-medium bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-slate-600 rounded-md hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors">Return to home</a>
+        {% endif %}
+    </p>
+    {% elif not minimal_chrome %}
     <a href="{{ base_path }}/queues" class="inline-block mt-6 text-sm text-blue-600 dark:text-blue-400 hover:underline">Back to Queues</a>
     {% endif %}
 </div>

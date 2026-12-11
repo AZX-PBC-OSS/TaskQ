@@ -1,5 +1,6 @@
-"""Security response contracts on the admin UI: framing, CSRF-cookie
-``Secure``, and strict host Content-Security-Policy compatibility.
+"""Security response contracts on the admin UI: framing, the CSRF cookie
+(which responses carry it, and its ``Secure`` flag), and strict host
+Content-Security-Policy compatibility.
 
 The framing and cookie gaps matter specifically behind a TLS-terminating
 edge (Azure Application Gateway / App Service): the app sees plain ``http``
@@ -208,6 +209,203 @@ def test_matching_scheme_and_configuration_does_not_warn(
     assert not events, events
 
 
+# ── Which responses carry the synchronizer token ─────────────────────────────
+#
+# The cookie is the CSRF token's second half, so it belongs on the response
+# that renders the form holding the first half, and nowhere else. These host
+# routes are the documented extension point (registered on ``bundle.router``),
+# so they are served by the same route class as all the admin's dynamic routes.
+
+
+def _admin_client_with_response_outcomes(stub_pool: StubPool) -> TestClient:
+    """An admin app with one route per response shape the CSRF class judges."""
+    from fastapi import HTTPException
+    from fastapi.responses import JSONResponse, RedirectResponse
+    from starlette.responses import Response as StarletteResponse
+
+    from taskq.web.admin import create_router, setup_admin_state
+
+    bundle = create_router(stub_pool)
+
+    @bundle.router.get("/responses/found")
+    def response_found() -> dict[str, str]:
+        return {"response": "found"}
+
+    @bundle.router.get("/responses/created", status_code=201)
+    def response_created() -> dict[str, str]:
+        return {"response": "created"}
+
+    @bundle.router.get("/responses/redirect")
+    def response_redirect() -> StarletteResponse:
+        return RedirectResponse(url="/responses/found", status_code=307)
+
+    @bundle.router.get("/responses/no-content")
+    def response_no_content() -> StarletteResponse:
+        return StarletteResponse(status_code=204)
+
+    @bundle.router.get("/responses/refused")
+    def response_refused() -> None:
+        raise HTTPException(status_code=403, detail="refused")
+
+    @bundle.router.get("/responses/outage")
+    def response_outage() -> None:
+        raise HTTPException(status_code=500, detail="outage")
+
+    @bundle.router.get("/responses/uncacheable")
+    def response_uncacheable() -> StarletteResponse:
+        return JSONResponse(
+            {"detail": "sign in"}, status_code=401, headers={"Cache-Control": "no-store"}
+        )
+
+    @bundle.router.get("/responses/public-max-age")
+    def response_public_max_age() -> StarletteResponse:
+        return HTMLResponse(
+            "<html><body>publicly cached</body></html>",
+            headers={"Cache-Control": "public, max-age=600"},
+        )
+
+    @bundle.router.get("/responses/private-max-age")
+    def response_private_max_age() -> StarletteResponse:
+        return HTMLResponse(
+            "<html><body>privately cached</body></html>",
+            headers={"Cache-Control": "private, max-age=60"},
+        )
+
+    @bundle.router.get("/responses/private-no-cache")
+    def response_private_no_cache() -> StarletteResponse:
+        return HTMLResponse(
+            "<html><body>private revalidated</body></html>",
+            headers={"Cache-Control": "private, no-cache"},
+        )
+
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router)
+    return TestClient(app, follow_redirects=False)
+
+
+def _csrf_cookie_lines(response: Response) -> list[str]:
+    """The ``taskq_csrf_token`` ``Set-Cookie`` lines *response* carries."""
+    return [
+        line
+        for line in response.headers.get_list("set-cookie")
+        if line.startswith("taskq_csrf_token=")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_status", "mints_cookie"),
+    [
+        ("/queues", 200, True),
+        ("/responses/found", 200, True),
+        ("/responses/created", 201, True),
+        ("/responses/redirect", 307, False),
+        ("/responses/no-content", 204, False),
+        ("/responses/refused", 403, False),
+        ("/responses/outage", 500, False),
+    ],
+)
+def test_the_csrf_cookie_is_minted_for_2xx_gets_except_204(
+    stub_pool: StubPool, path: str, expected_status: int, mints_cookie: bool
+) -> None:
+    """A redirect, a refusal, an outage, or an empty 204 renders no form, so
+    there is no hidden field for the token to pair with; a token minted there
+    would ride on a response whose own cache directive may forbid storing it.
+    """
+    response = _admin_client_with_response_outcomes(stub_pool).get(path)
+
+    assert response.status_code == expected_status
+    assert bool(_csrf_cookie_lines(response)) is mints_cookie, response.headers.get_list(
+        "set-cookie"
+    )
+
+
+def test_a_dynamic_response_keeps_its_own_cache_directive(stub_pool: StubPool) -> None:
+    """The admin marks its dynamic responses revalidate-only, preserving an
+    explicit non-public storage-forbidding or private-revalidation policy
+    (``no-store``, ``private, no-cache``) while failing closed over permissive
+    ``public`` or ``max-age`` directives even when a CSRF cookie is minted."""
+    client = _admin_client_with_response_outcomes(stub_pool)
+
+    found = client.get("/responses/found")
+    assert found.status_code == 200
+    assert found.headers["cache-control"] == "no-cache"
+
+    uncacheable = client.get("/responses/uncacheable")
+    assert uncacheable.status_code == 401
+    assert uncacheable.headers["cache-control"] == "no-store"
+
+    private_revalidated = client.get("/responses/private-no-cache")
+    assert private_revalidated.status_code == 200
+    assert private_revalidated.headers["cache-control"] == "private, no-cache"
+    assert _csrf_cookie_lines(private_revalidated)
+
+    for permissive_path in ("/responses/public-max-age", "/responses/private-max-age"):
+        overwritten = client.get(permissive_path)
+        assert overwritten.status_code == 200
+        assert _csrf_cookie_lines(overwritten), "the 200 HTML response still mints the CSRF cookie"
+        assert overwritten.headers.get_list("cache-control") == ["no-cache"], (
+            f"{permissive_path} must not remain cacheable with a minted CSRF cookie"
+        )
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "expected_status"),
+    [("GET", "/no-such-page", 404), ("PUT", "/queues", 405)],
+    ids=["router-404", "router-405"],
+)
+def test_router_level_html_errors_carry_framing_and_cache_policy(
+    make_app: Callable[..., TestClient],
+    method: str,
+    path: str,
+    expected_status: int,
+) -> None:
+    """Unmatched-route 404 and method-mismatch 405 HTML responses are rendered
+    by the app-level error handler rather than a route class, so they must
+    still carry the mount's framing headers and revalidation cache policy."""
+    client = make_app()
+    response = client.request(method, path, headers={"Accept": "text/html"})
+
+    assert response.status_code == expected_status
+    assert response.headers["content-type"].startswith("text/html")
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers.get_list("content-security-policy") == ["frame-ancestors 'none'"]
+    assert response.headers["cache-control"] == "no-cache"
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "expected_status"),
+    [("GET", "/no-such-page", 404), ("PUT", "/queues", 405)],
+    ids=["router-404", "router-405"],
+)
+def test_router_level_html_errors_honor_same_origin_framing_and_host_csp(
+    stub_pool: StubPool,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+    expected_status: int,
+) -> None:
+    """Router-level 404/405 responses honor ``TASKQ_ADMIN_UI_FRAME_ANCESTORS=self``
+    and compose cleanly with a host's own ``Content-Security-Policy``."""
+    from taskq.web.admin import create_router, setup_admin_state
+
+    monkeypatch.setenv("TASKQ_ADMIN_UI_FRAME_ANCESTORS", "self")
+    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router)
+    client = TestClient(_AppendHostCsp(app))
+
+    response = client.request(method, path, headers={"Accept": "text/html"})
+
+    assert response.status_code == expected_status
+    assert response.headers["x-frame-options"] == "SAMEORIGIN"
+    assert response.headers["cache-control"] == "no-cache"
+    policies = response.headers.get_list("content-security-policy")
+    assert "frame-ancestors 'self'" in policies
+    assert _HOST_SCRIPT_SRC in policies
+
+
 # ── Strict host Content-Security-Policy (script-src 'self') ───────────────
 #
 # A host mounts the admin router under its own policy. The strict one is
@@ -307,7 +505,12 @@ class _CspResponseAudit(HTMLParser):
 
 
 def _script_violations(
-    client: TestClient, path: str, audit: _CspResponseAudit, assets: dict[str, Response]
+    client: TestClient,
+    path: str,
+    audit: _CspResponseAudit,
+    assets: dict[str, Response],
+    *,
+    static_prefix: str = "/static/",
 ) -> list[str]:
     """Every way one page's scripts can break a ``script-src 'self'`` policy."""
     problems: list[str] = []
@@ -331,8 +534,10 @@ def _script_violations(
         external += 1
         if (script["body"] or "").strip():
             problems.append(f"{path}: <script src={src!r}> also carries an inline body")
-        if not src.startswith("/static/"):
-            problems.append(f"{path}: {src!r} is not a same-origin /static asset")
+        if not src.startswith(static_prefix):
+            problems.append(
+                f"{path}: {src!r} is not a same-origin {static_prefix.rstrip('/')} asset"
+            )
             continue
         if src not in assets:
             assets[src] = client.get(src)
@@ -352,7 +557,12 @@ def _script_violations(
 
 
 def _response_violations(
-    client: TestClient, path: str, response: Response, assets: dict[str, Response]
+    client: TestClient,
+    path: str,
+    response: Response,
+    assets: dict[str, Response],
+    *,
+    static_prefix: str = "/static/",
 ) -> list[str]:
     problems: list[str] = []
     policies = response.headers.get_list("content-security-policy")
@@ -374,7 +584,7 @@ def _response_violations(
         f"{path}: javascript: URL in {name}= on <{tag}> ({value!r})"
         for tag, name, value in audit.javascript_urls
     ]
-    problems += _script_violations(client, path, audit, assets)
+    problems += _script_violations(client, path, audit, assets, static_prefix=static_prefix)
     return problems
 
 
@@ -502,3 +712,126 @@ def test_static_assets_require_revalidation_and_answer_304_on_matching_etag(
     assert revalidated.status_code == 304
     assert revalidated.content == b""
     assert revalidated.headers["cache-control"] == "public, no-cache"
+
+
+@pytest.mark.parametrize("asset_path", ["/static/admin.css", "/static/chrome.js"])
+def test_a_static_asset_is_framed_and_carries_no_csrf_cookie(
+    make_app: Callable[..., TestClient], asset_path: str
+) -> None:
+    """A static asset keeps the framing refusal on every outcome - a ``304``
+    and a ``HEAD`` included - and never mints the synchronizer token: a
+    cookie on a ``Cache-Control: public`` response is a token a shared cache
+    may store and replay to another caller."""
+    client = make_app()
+
+    served = client.get(asset_path)
+    assert served.status_code == 200
+    assert served.headers["x-frame-options"] == "DENY"
+    assert served.headers.get_list("content-security-policy") == ["frame-ancestors 'none'"]
+    assert served.headers.get_list("set-cookie") == []
+
+    revalidated = client.get(asset_path, headers={"If-None-Match": served.headers["etag"]})
+    assert revalidated.status_code == 304
+    assert revalidated.headers["x-frame-options"] == "DENY"
+    assert revalidated.headers.get_list("content-security-policy") == ["frame-ancestors 'none'"]
+    assert revalidated.headers.get_list("set-cookie") == []
+
+    head = client.head(asset_path)
+    assert head.status_code == 200
+    assert head.headers["x-frame-options"] == "DENY"
+    assert head.headers.get_list("set-cookie") == []
+
+
+@pytest.mark.parametrize(
+    "asset_path",
+    [
+        "/static/no-such-asset.css",
+        "/static/%2e%2e/admin/__init__.py",
+        "/static/bad%00name.css",
+    ],
+    ids=["absent", "traversal", "malformed"],
+)
+def test_a_refused_static_asset_is_still_a_framed_admin_response(
+    make_app: Callable[..., TestClient], asset_path: str
+) -> None:
+    """A missing, escaping, or malformed asset answers the same browser that
+    loaded it from the admin's error page, so it carries the mount's framing
+    refusal and the same revalidation policy as a served asset."""
+    response = make_app().get(asset_path)
+
+    assert response.status_code == 404
+    assert response.headers["cache-control"] == "public, no-cache"
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers.get_list("content-security-policy") == ["frame-ancestors 'none'"]
+    assert response.headers.get_list("set-cookie") == []
+
+
+def test_a_refused_static_asset_is_framed_with_legacy_manual_wiring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Manual wiring predates the error-handler installation, but a static
+    refusal must carry the same framing policy as one rendered through it."""
+    from ._fixtures import legacy_wired_admin_app
+
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    app, _bundle = legacy_wired_admin_app(StubPool(), "taskq")
+
+    response = TestClient(app).get("/static/no-such-asset.css")
+
+    assert response.status_code == 404
+    assert response.headers["cache-control"] == "public, no-cache"
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers.get_list("content-security-policy") == ["frame-ancestors 'none'"]
+    assert response.headers.get_list("set-cookie") == []
+
+
+def test_a_host_exception_keeps_its_csp_and_one_framing_policy_with_legacy_wiring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The exception fallback composes with the host's policy and replaces,
+    rather than duplicates, any caller-supplied framing header spelling."""
+    from fastapi import HTTPException
+
+    from ._fixtures import legacy_wired_admin_app
+
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    app, bundle = legacy_wired_admin_app(StubPool(), "taskq")
+
+    @bundle.router.get("/host-refusal")
+    def host_refusal() -> None:  # pyright: ignore[reportUnusedFunction]  # Why: registered through the FastAPI decorator.
+        raise HTTPException(
+            status_code=403,
+            detail="refused",
+            headers={
+                "Content-Security-Policy": "script-src 'self'",
+                "x-frame-options": "SAMEORIGIN",
+                "Cache-Control": "no-store",
+            },
+        )
+
+    response = TestClient(app).get("/host-refusal")
+
+    assert response.status_code == 403
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers.get_list("x-frame-options") == ["DENY"]
+    policies = response.headers.get_list("content-security-policy")
+    assert any("script-src 'self'" in policy for policy in policies)
+    assert any("frame-ancestors 'none'" in policy for policy in policies)
+
+
+def test_static_assets_use_the_configured_same_origin_framing_policy(
+    make_app: Callable[..., TestClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The static route's own class binds the mount's framing configuration."""
+    monkeypatch.setenv("TASKQ_ADMIN_UI_FRAME_ANCESTORS", "self")
+    client = make_app()
+
+    served = client.get("/static/admin.css")
+    assert served.status_code == 200
+    revalidated = client.get("/static/admin.css", headers={"If-None-Match": served.headers["etag"]})
+    missing = client.get("/static/no-such-asset.css")
+
+    assert (revalidated.status_code, missing.status_code) == (304, 404)
+    for response in (served, revalidated, missing):
+        assert response.headers["x-frame-options"] == "SAMEORIGIN"
+        assert response.headers.get_list("content-security-policy") == ["frame-ancestors 'self'"]

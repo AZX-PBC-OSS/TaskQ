@@ -21,6 +21,7 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse, Response
 from jinja2 import Environment, PackageLoader
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware as _GZipMiddleware
 from starlette.types import Receive, Scope, Send
 
@@ -37,6 +38,7 @@ from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
 from taskq.web._settings import resolve_router_settings
 from taskq.web.admin import _static
+from taskq.web.admin._auth_redirect import AuthRedirects
 from taskq.web.admin._constants import (
     BADGE_CHIP_BASE,
     STATUS_CHIP_CLASSES,
@@ -45,6 +47,9 @@ from taskq.web.admin._constants import (
 from taskq.web.admin._error_handling import (
     AdminErrorBoundaryRoute,
     HostApplication,
+    apply_dynamic_cache_control,
+    apply_framing_headers,
+    framing_policy,
     install_admin_error_handlers,
     uninstall_admin_error_handlers,
 )
@@ -708,43 +713,25 @@ async def require_dlq_redrive_enabled(
         raise HTTPException(status_code=403, detail=_DLQ_REDRIVE_DISABLED_DETAIL)
 
 
-class _CsrfRoute(AdminErrorBoundaryRoute):
-    """Custom APIRoute that sets the CSRF cookie and the security headers.
+class _FramingHeadersRoute(AdminErrorBoundaryRoute):
+    """An admin route that refuses to be framed, on every response.
 
     Derives from :class:`AdminErrorBoundaryRoute` so an admin route's failure
     renders the admin's error surface from inside the route, before a host's
     more specific exception handler can claim it.
 
-    Uses the *synchronizer-token* pattern: the cookie is ``HttpOnly`` (JS
-    cannot read it), and the server embeds the same token value in a hidden
-    form field via the ``get_csrf_token`` dependency.  On POST, the server
-    compares the two values using ``validate_csrf``.
-
-    * ``httponly=True`` , prevents XSS-driven token theft
-    * ``secure``        , ``secure_cookies``, a *configured* value; see below
-    * ``samesite=strict``, cookie never sent on cross-site requests
-
-    Why ``secure`` is configured rather than derived from
-    ``request.url.scheme``: behind a TLS-terminating edge (Azure Application
-    Gateway, App Service) TLS ends at the gateway and the app sees plain
-    ``http``, so the derived flag silently evaporated on exactly the
-    deployments that most need it, while the session cookie, which already
-    used a configured flag, kept it. The two cookies disagreeing about the
-    same connection is the bug. Deployments that want the scheme to be
-    observed accurately should run uvicorn with ``--proxy-headers`` so
-    ``X-Forwarded-Proto`` is honoured; the warning below fires when the
-    configured value and the observed scheme disagree.
-
-    Subclass via :func:`_csrf_route_class` to bind the configured values;
-    the class attributes here are the safe defaults.
+    Framing is the policy every response through this route class carries -
+    pages, fragments, JSON envelopes, and the static assets an unauthenticated
+    error page still has to load - so it lives in the base class rather than in
+    the CSRF-aware class the dynamic routes use. Subclass via
+    :func:`_framing_route_class` to bind the configured value; the class
+    attribute here is the safe default.
     """
 
-    secure_cookies: bool = True
     frame_ancestors: str = "none"
-    scheme_mismatch_warned: bool = False
 
     def _apply_framing_headers(self, response: Response) -> None:
-        """Refuse to be framed, on every admin response.
+        """Refuse framing on every response through this route class.
 
         Both headers, deliberately. ``frame-ancestors`` is the current
         standard and obsoletes ``X-Frame-Options``, but OWASP's clickjacking
@@ -774,17 +761,76 @@ class _CsrfRoute(AdminErrorBoundaryRoute):
         without weakening the other. Assigning instead would silently strip
         the host's directives from every admin response.
 
-        Applied to every response, not only ``text/html``: a content-type
-        test is one refactor away from a page that quietly loses the header,
-        and the directive is inert on a JSON or static response.
+        Applied to every response through this route class, not only
+        ``text/html``: a content-type test is one refactor away from a page
+        that quietly loses the header, and the directive is inert on a JSON or
+        static response.
         """
-        ancestors = self.frame_ancestors
-        csp = f"frame-ancestors '{ancestors}'"
-        if "content-security-policy" in response.headers:
-            response.headers.append("Content-Security-Policy", csp)
+        apply_framing_headers(response, frame_ancestors=self.frame_ancestors)
+
+    def _frame_http_exception(self, exc: StarletteHTTPException) -> None:
+        """Carry framing into the host handler when no admin renderer answers."""
+        headers = {
+            name: value
+            for name, value in (exc.headers or {}).items()
+            if name.lower() != "x-frame-options"
+        }
+        csp, x_frame_options = framing_policy(self.frame_ancestors)
+        for name in headers:
+            if name.lower() == "content-security-policy":
+                # A dict cannot hold a second CSP field; comma-joining preserves
+                # both policies just as repeated CSP header fields do.
+                headers[name] = f"{headers[name]}, {csp}"
+                break
         else:
-            response.headers["Content-Security-Policy"] = csp
-        response.headers["X-Frame-Options"] = "DENY" if ancestors == "none" else "SAMEORIGIN"
+            headers["Content-Security-Policy"] = csp
+        headers["X-Frame-Options"] = x_frame_options
+        exc.headers = headers
+
+    def get_route_handler(self) -> Callable[..., Any]:
+        original_handler = super().get_route_handler()
+
+        async def framing_handler(request: Request) -> Response:
+            try:
+                response = await original_handler(request)
+            except StarletteHTTPException as exc:
+                self._frame_http_exception(exc)
+                raise
+            self._apply_framing_headers(response)
+            return response
+
+        return framing_handler
+
+
+class _CsrfRoute(_FramingHeadersRoute):
+    """The route class for the admin's dynamic routes: framing plus a CSRF cookie.
+
+    Uses the *synchronizer-token* pattern: the cookie is ``HttpOnly`` (JS
+    cannot read it), and the server embeds the same token value in a hidden
+    form field via the ``get_csrf_token`` dependency.  On POST, the server
+    compares the two values using ``validate_csrf``.
+
+    * ``httponly=True`` , prevents XSS-driven token theft
+    * ``secure``        , ``secure_cookies``, a *configured* value; see below
+    * ``samesite=strict``, cookie never sent on cross-site requests
+
+    Why ``secure`` is configured rather than derived from
+    ``request.url.scheme``: behind a TLS-terminating edge (Azure Application
+    Gateway, App Service) TLS ends at the gateway and the app sees plain
+    ``http``, so the derived flag silently evaporated on exactly the
+    deployments that most need it, while the session cookie, which already
+    used a configured flag, kept it. The two cookies disagreeing about the
+    same connection is the bug. Deployments that want the scheme to be
+    observed accurately should run uvicorn with ``--proxy-headers`` so
+    ``X-Forwarded-Proto`` is honoured; the warning below fires when the
+    configured value and the observed scheme disagree.
+
+    Subclass via :func:`_csrf_route_class` to bind the configured values;
+    the class attributes here are the safe defaults.
+    """
+
+    secure_cookies: bool = True
+    scheme_mismatch_warned: bool = False
 
     def _warn_on_scheme_mismatch(self, request: Request) -> None:
         """Warn once when the configured cookie policy contradicts the wire.
@@ -819,26 +865,33 @@ class _CsrfRoute(AdminErrorBoundaryRoute):
         )
 
     def get_route_handler(self) -> Callable[..., Any]:
-        original_handler = super().get_route_handler()
+        framing_handler = super().get_route_handler()
 
         async def csrf_aware_handler(request: Request) -> Response:
+            token: str | None = None
             if request.method == "GET":
                 token = getattr(request.state, "_csrf_token", None)
                 if token is None:
                     token = request.cookies.get(_CSRF_COOKIE_NAME) or secrets.token_hex(32)
                     request.state._csrf_token = token
-            response = await original_handler(request)
-            # All admin responses should not be cached by browsers/proxies.
-            # Static files are exempt (served via _static.py with their own headers).
-            ct = response.headers.get("content-type", "")
-            if "text/html" in ct or "application/json" in ct:
-                response.headers["Cache-Control"] = "no-cache"
-            self._apply_framing_headers(response)
+            response = await framing_handler(request)
+            # Dynamic admin responses are revalidated, never reused blind. Only
+            # non-public storage-forbidding or private-revalidation policies
+            # (``no-store``, ``private, no-cache``) survive intact; weaker or
+            # public directives are replaced with ``no-cache`` so a shared cache
+            # cannot store an authenticated response carrying a CSRF cookie.
+            apply_dynamic_cache_control(response)
             self._warn_on_scheme_mismatch(request)
-            if request.method == "GET":
-                token = getattr(request.state, "_csrf_token", None)
-                if token is None:
-                    token = request.cookies.get(_CSRF_COOKIE_NAME) or secrets.token_hex(32)
+            # The cookie is the CSRF token's second half, so it is minted for
+            # the response a form is rendered into, and nothing else: a
+            # redirect, an error page, or an empty 204 carries no form to
+            # submit, and a token minted there would ride along with a cache
+            # directive that forbids storing the response at all.
+            if (
+                token is not None
+                and 200 <= response.status_code < 300
+                and response.status_code != 204
+            ):
                 response.set_cookie(
                     _CSRF_COOKIE_NAME,
                     token,
@@ -849,6 +902,21 @@ class _CsrfRoute(AdminErrorBoundaryRoute):
             return response
 
         return csrf_aware_handler
+
+
+def _framing_route_class(settings: TaskQSettings) -> type[_FramingHeadersRoute]:
+    """Bind the configured framing policy into a route class.
+
+    The same closure-over-settings shape as :func:`_csrf_route_class`, and for
+    the same reason: the admin router is mounted into a *host* application
+    whose state the router does not own, so a security header must not depend
+    on the host remembering to call ``setup_admin_state``.
+    """
+
+    class _ConfiguredFramingRoute(_FramingHeadersRoute):
+        frame_ancestors = settings.admin_ui_frame_ancestors
+
+    return _ConfiguredFramingRoute
 
 
 def _csrf_route_class(settings: TaskQSettings) -> type[_CsrfRoute]:
@@ -901,6 +969,12 @@ class AdminBundle:
     supplied at construction, or ``None`` when they share the primary pool;
     one passed to ``setup_admin_state`` lives only on ``app.state``. TaskQ
     never closes it.
+
+    ``login_url``, ``login_next_param`` and ``home_url`` are the host's own
+    routes a refused caller may be handed to; ``setup_admin_state`` forwards
+    them to the error handlers, which are their only consumer. ``None`` keeps
+    the mount's own refusal page, and all three are meaningless to a mount
+    with no ``auth_dependency`` because nothing is pre-auth there.
     """
 
     router: APIRouter
@@ -945,6 +1019,19 @@ class AdminBundle:
     # when the streams share the primary pool; one passed to setup_admin_state
     # lives only on app.state. TaskQ never closes it: the host owns it.
     stream_pool: asyncpg.Pool | None = None
+    # Whether this mount authenticates at all, derived once at construction from
+    # the presence of an ``auth_dependency``. The error handlers read it to tell
+    # a refusal shown before authentication completed from one shown after: only
+    # the former is answered to an anonymous caller, so only it gets minimal
+    # chrome.
+    auth_required: bool = False
+    # Where a pre-auth refusal sends the caller: the host's login route (with
+    # the caller's own page appended under ``login_next_param``) and the host's
+    # home page. Both are validated same-origin paths, and ``None`` means the
+    # mount renders its own refusal page instead of an escape hatch.
+    login_url: str | None = None
+    login_next_param: str | None = "next"
+    home_url: str | None = None
     # Set once the Redis-absent startup warning was emitted for this bundle,
     # so a repeated setup_admin_state never duplicates it.
     _redis_warning_emitted: bool = False
@@ -1186,7 +1273,10 @@ def setup_admin_state(
     error page instead of a JSON wall, preserving any headers the
     exception carries (``Allow`` on a 405, ``Retry-After`` on a 503). The
     API-ish routes (``/api/*``, ``/jobs/api/*``, ``/jobs/count``,
-    ``/sse/*``) always keep JSON. Those handlers answer only requests
+    ``/sse/*``) always keep JSON. A refusal rendered before the bundle's auth
+    stage completed carries minimal chrome (no admin navigation, no sign-out
+    control, no link back into the mount), and a ``401`` or pre-auth ``403``
+    is answered ``Cache-Control: no-store``. Those handlers answer only requests
     inside the admin base path: outside it the host's own exception
     handlers stay in force - including ones it registers after this call,
     answered with Starlette's own lookup order (a superclass ``OSError``
@@ -1373,7 +1463,16 @@ def setup_admin_state(
     # The read adapter caches the schema it was built for, so it must not
     # outlive the bundle that built it; the next read rebuilds it.
     app.state.taskq_pool_backend = None
-    install_admin_error_handlers(app, base_path=bundle.base_path, templates=bundle.templates)
+    install_admin_error_handlers(
+        app,
+        base_path=bundle.base_path,
+        templates=bundle.templates,
+        auth_required=bundle.auth_required,
+        login_url=bundle.login_url,
+        login_next_param=bundle.login_next_param,
+        home_url=bundle.home_url,
+        frame_ancestors=bundle.settings.admin_ui_frame_ancestors,
+    )
 
 
 def teardown_admin_state(app: HostApplication) -> None:
@@ -1427,12 +1526,20 @@ def _capture_principal_dependency(
     With ``auth_dependency=None`` (dev deployments only; the factory fails
     closed otherwise) the stored principal is ``None``: the audit writer
     resolves that to the explicit ``anonymous`` subject rather than
-    crashing the mutation.
+    crashing the mutation, and the auth stage still counts as completed - a
+    mount with no auth dependency never renders a "pre-auth" page.
+
+    Both branches set ``request.state._taskq_auth_passed`` once the auth stage
+    has finished. That sentinel is the one answer to "did authentication
+    complete?" - a principal can be absent for a host dependency that
+    authenticates out-of-band, and a refusal's detail says nothing about who
+    sent it, so neither is a proxy for it.
     """
     if auth_dependency is None:
 
         async def _capture_anonymous(request: Request) -> None:
             request.state.principal = None
+            request.state._taskq_auth_passed = True
 
         return _capture_anonymous
 
@@ -1441,6 +1548,9 @@ def _capture_principal_dependency(
         claims: Any = Depends(auth_dependency),
     ) -> None:
         request.state.principal = claims
+        # Set only after the dependency returned: an auth failure raises out of
+        # ``Depends`` and this line never runs.
+        request.state._taskq_auth_passed = True
 
     return _capture_authenticated
 
@@ -1503,6 +1613,9 @@ def create_router(
     workflow_app: Any = None,
     include_in_schema: bool = False,
     redirect_bare_prefix: bool = False,
+    login_url: str | None = None,
+    login_next_param: str | None = "next",
+    home_url: str | None = None,
     client: "TaskQ | None" = None,
     stream_pool: asyncpg.Pool | None = None,
     settings: TaskQSettings | Mapping[str, str | None] | None = None,
@@ -1610,6 +1723,17 @@ def create_router(
     answers a 307 redirect to ``{base_path}/`` that preserves the query
     string. Requires ``base_path`` to be set, and the prefix is validated
     (same-origin relative path) before any redirect is built from it.
+
+    ``login_url`` and ``home_url`` are the host's own same-origin routes a
+    refused caller is handed to: an unauthenticated browser navigation is
+    redirected to ``login_url`` (with the caller's page appended under
+    ``login_next_param``, ``None`` to append nothing), and a pre-auth ``403``
+    offers ``home_url`` as its escape hatch. Both are validated at
+    construction — anything but a single-slash same-origin path raises
+    ``ValueError``, as does a ``login_url`` naming the mount root itself (a
+    guaranteed redirect loop) or one whose query already carries
+    ``login_next_param``. Without them the mount renders its own refusal page;
+    they only matter to a mount that authenticates (``auth_dependency``).
     """
     settings_to_resolve = settings
     if isinstance(settings, Mapping) and (schema is not None or client is not None):
@@ -1628,6 +1752,16 @@ def create_router(
         where="create_router",
     )
     _reject_backend_schema_mismatch(backend, resolved_schema, where="create_router")
+    # Refused here, before a request exists: a value that is not a safe
+    # same-origin path is the host's configuration bug, and the error handlers
+    # would otherwise turn it into an open redirect aimed at the host's own
+    # users. The handlers re-validate for their own fail-closed boundary.
+    AuthRedirects.validated(
+        login_url=login_url,
+        login_next_param=login_next_param,
+        home_url=home_url,
+        base_path=base_path,
+    )
 
     normalized_stream_pool = stream_pool
     if (
@@ -1700,7 +1834,7 @@ def create_router(
 
     # Why router-level: the relative-time filter is synchronous and cannot
     # query, so the app-to-database clock offset it needs has to be refreshed
-    # by something that can. Every admin route serves timestamps, so the
+    # by something that can. Admin pages serve timestamps, so the
     # dependency belongs on the router rather than being repeated per page --
     # and repeating it per page is how one page would end up telling a
     # different story about staleness than the next. Read requests reuse each
@@ -1712,19 +1846,34 @@ def create_router(
     #
     # The principal capture sits first (where the bare auth dependency used
     # to be): it wraps that same dependency, keeps it running before every
-    # page, and stores its return value on request.state.principal so the
-    # mutation routes can attribute their audit rows.
+    # dynamic route, and stores its return value on request.state.principal so
+    # the mutation routes can attribute their audit rows. It also marks
+    # ``request.state._taskq_auth_passed`` once the auth stage completes, which
+    # is what the error handlers read to choose minimal chrome for a refusal
+    # shown to a caller who never got through authentication.
     router_dependencies: list[Any] = [
         Depends(_capture_principal_dependency(auth_dependency)),
         Depends(_app_caches_dependency(clock_offset, health_cache)),
     ]
-    router_kwargs: dict[str, Any] = {
-        "route_class": _csrf_route_class(resolved_settings),
-        "dependencies": router_dependencies,
-        "include_in_schema": include_in_schema,
-    }
 
-    router = APIRouter(**router_kwargs)
+    # Built without dependencies on purpose: FastAPI snapshots the router's
+    # dependency list onto each route as it is added, so the static route
+    # registered next keeps none. A static asset is what an unauthenticated
+    # 401/403 error page needs in order to render at all, and it carries no
+    # CSRF token: running the dependencies above on it leaves the error page
+    # unable to load its own stylesheet and mints a cookie beside
+    # ``Cache-Control: public``. Everything registered after the extend below
+    # inherits them, custom host routes included.
+    router = APIRouter(
+        route_class=_csrf_route_class(resolved_settings),
+        include_in_schema=include_in_schema,
+    )
+    _static.register(
+        router,
+        _STATIC_DIR,
+        route_class=_framing_route_class(resolved_settings),
+    )
+    router.dependencies.extend(router_dependencies)
 
     if auth_dependency is None:
         is_dev_env = resolved_settings.is_dev_environment
@@ -1775,8 +1924,6 @@ def create_router(
     @router.get("/")
     async def index() -> RedirectResponse:  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
         return RedirectResponse(url="queues", status_code=302)
-
-    _static.register(router, _STATIC_DIR)
 
     _discover_and_register(router)
 
@@ -1834,6 +1981,10 @@ def create_router(
         workflow_app=workflow_app,
         client=client,
         stream_pool=normalized_stream_pool,
+        auth_required=auth_dependency is not None,
+        login_url=login_url,
+        login_next_param=login_next_param,
+        home_url=home_url,
     )
     # An eager backend can disclose here without touching a client's live
     # resources. Deferred and client backends disclose at readiness instead.
