@@ -23,7 +23,7 @@
 # builder sync to this image's 3.13 interpreter (independent of the repo's
 # .python-version) so `COPY . .` never makes uv download a second
 # interpreter that does not exist in the 3.13 runtime stage.
-FROM ghcr.io/astral-sh/uv:0.13.10-python3.13-trixie-slim AS builder
+FROM ghcr.io/astral-sh/uv:0.13.14-python3.13-trixie-slim AS builder
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
