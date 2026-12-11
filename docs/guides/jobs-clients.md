@@ -335,8 +335,7 @@ from datetime import UTC, datetime
 
 from pydantic import BaseModel
 
-from taskq import JobsClient, actor
-from taskq.testing.clock import FakeClock
+from taskq import FakeClock, JobsClient, actor
 from taskq.testing.in_memory import InMemoryBackend
 
 
@@ -392,9 +391,8 @@ code can annotate `client: TaskQClient` and take either:
 ```python
 from datetime import UTC, datetime
 
-from taskq import JobFilter, JobPage, TaskQClient
+from taskq import FakeClock, JobFilter, JobPage, TaskQClient
 from taskq.client import JobsClient
-from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
 
 
@@ -615,8 +613,8 @@ remaining steps. Later steps only execute when earlier ones did not match or rai
     the winner's row and returns it as the dedup hit. The lock **wait is bounded**: 5 s by
     default, tunable with `TASKQ_UNIQUE_FOR_LOCK_TIMEOUT_MS` (see the `max_pending` paragraph
     below for how pools the `TaskQ` client builds itself deliver a widened budget): the
-    acquire is two-tier (`taskq._advisory.acquire_advisory_xact_lock_bounded`). An uncontended
-    producer pays exactly one `pg_try_advisory_xact_lock` statement; a contended one queues
+    acquire is two-tier: an uncontended producer pays exactly one
+    `pg_try_advisory_xact_lock` statement; a contended one queues
     server-side (Postgres' own lock scheduler hands the lock to the next waiter as each holder's
     transaction ends), with the wait bounded by a `lock_timeout` set inside a savepoint (and
     restored before the savepoint releases, so nothing leaks to the caller's later statements),
@@ -890,7 +888,8 @@ async def main() -> None:
 
     conn = await asyncpg.connect(str(settings.resolved_pg_dsn_direct))
     try:
-        await apply_pending_locked(conn=conn, schema=schema)
+        # phase=None applies every migration phase, matching `taskq migrate up`.
+        await apply_pending_locked(conn=conn, schema=schema, phase=None)
         await conn.execute(
             f'CREATE TABLE IF NOT EXISTS "{schema}".orders (order_id TEXT PRIMARY KEY)'
         )
@@ -1087,12 +1086,12 @@ its own queue-depth query.
 
 **`BatchHandle.status()` vs `wait_for_batch()`.** `BatchHandle.status()` is a one-shot poll:
 call it from client-side code (a request handler, a script, a poll loop) whenever you want a
-snapshot of a batch's completion. `taskq.batch.wait_for_batch(db, batch_id)` is a different,
-**in-actor** helper: call it from *inside* a finalizer actor holding an `asyncpg` connection;
-it raises `Snooze(snooze_interval)` while jobs are still in flight so the actor's own retry/snooze
-loop drives the wait, and returns `BatchCompletionStatus` once all jobs are terminal. Use
-`wait_for_batch()` for the fan-out-then-finalize pattern (see [batch enqueue
-example](#batch-enqueue-example)); use `BatchHandle.status()` everywhere else.
+snapshot of a batch's completion. `taskq.batch.wait_for_batch(db, batch_id)` defaults to the
+**in-actor** form: it raises `Snooze(snooze_interval)` while jobs are still in flight so the
+actor's own retry/snooze loop drives the wait, and returns `BatchCompletionStatus` once all jobs
+are terminal. Client-side code that wants to block instead passes `snooze_via_exception=False`,
+as in the [batch enqueue example](#batch-enqueue-example); use `BatchHandle.status()` when you
+want only the current snapshot.
 
 ---
 
@@ -1264,14 +1263,17 @@ jobs are terminal. The snooze pattern uses `Snooze` exceptions so the actor's
 own retry/snooze loop drives the wait without consuming retry budget:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
-from taskq import wait_for_batch
-from taskq.context import JobContext
+from datetime import timedelta
+
 import asyncpg
+
+from taskq import wait_for_batch
 
 
 @actor(queue="finalizers")
-async def summarize_results(payload: SummarizePayload, ctx: JobContext) -> None:
-    db = ctx.deps.worker_pool  # or acquire from pool
+async def summarize_results(payload: SummarizePayload, *, db: asyncpg.Pool) -> None:
+    # The worker auto-registers an asyncpg.Pool at Scope.LOOP; the batch status
+    # read runs through that pool, no client-side pool needed.
     status = await wait_for_batch(
         db,
         payload.batch_id,
@@ -1803,14 +1805,14 @@ Frozen Pydantic model returned by `cancel()`.
 | `job_id` | `UUID` | The job that was targeted. |
 | `previous_status` | `JobStatus` | Status at the first read (before the cancel write). |
 | `new_status` | `JobStatus` | Status after the cancel write. |
-| `cancellation_initiated` | `bool` | `True` when the cancel write transitioned the job to `"cancelled"`. `False` when the job was already in a terminal state and no transition occurred. |
+| `cancellation_initiated` | `bool` | `True` when the cancel write applied a transition: a pending or scheduled row moved to `cancelled`, or a running row had `cancel_phase` set to `1` (`COOPERATIVE`). `False` when nothing was written, because the row was already terminal or already carrying a cancel request. |
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 result = await client.cancel(handle.job_id, reason="user_requested")
 if result.cancellation_initiated:
-    print(f"job {result.job_id} cancelled (was {result.previous_status})")
+    print(f"cancel request applied to job {result.job_id}; current status: {result.new_status}")
 else:
-    print(f"job already terminal: {result.new_status}")
+    print(f"no new cancel request; current status: {result.new_status}")
 ```
 
 ---
@@ -1914,7 +1916,7 @@ Frozen dataclass. All fields are optional.
 | `batch_id` | `UUID \| None` | `None` | Filter by batch ID. |
 | `tags` | `tuple[str, ...] \| None` | `None` | Filter by tags. Uses `&&` (array overlap) with a GIN index. Returns jobs that match any of the given tags. |
 | `order_by` | `JobSortField \| None` | `None` | Sort order for results. `None` resolves to `JobSortField.SCHEDULED_AT_ASC`; see [JobSortField](#jobsortfield). |
-| `limit` | `int` | `100` | Maximum number of rows to return: one page. `JobsClient.list()` rejects a limit above `10_000` (`taskq.backend._protocol.MAX_JOB_LIST_LIMIT`; a page materialises every row it returns, so a larger result set is paged with `cursor`). Ignored by `cancel_where`. |
+| `limit` | `int` | `100` | Maximum number of rows to return: one page. `JobsClient.list()` rejects a limit above `10_000` (a page materialises every row it returns, so a larger result set is paged with `cursor`). Ignored by `cancel_where`. |
 | `cursor` | `str \| None` | `None` | Opaque keyset-pagination token from `JobPage.next_cursor`. |
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
@@ -2343,7 +2345,6 @@ false-OKs exactly there: 9 pending in the assigned queue + 9 via the
 override read "9 < 10, ok" while the next enqueue is refused at 18 >=
 10. The verdict therefore compares what the cap actually governs (the
 actor's own count), and the queue-local `depth` stays as the ops view.
-Pinned: `test_differential_actor_split_across_queues_is_seen`.
 
 ### The fan-out half: exact `parent_id` accounting
 
@@ -2361,12 +2362,19 @@ contextvar pair that drives tag inheritance, set at worker entry), so an
 actor body needs no arguments:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
+from datetime import timedelta
+
+from taskq import Snooze
+
+
 @actor()
 async def dispatch_orders(payload, ctx) -> None:
     snapshot = await ctx.jobs.backpressure(["order_items"])  # ambient parent = THIS job
     entry = snapshot.queues["order_items"]
     if entry.state == "over":
-        await asyncio.sleep(1)  # shed: our own children are saturating the target
+        # Shed by re-scheduling this attempt: a Snooze returns the slot to the
+        # worker instead of holding it inside an in-actor sleep.
+        raise Snooze(timedelta(seconds=1))
     for order in payload.orders:
         await ctx.jobs.enqueue(enrich_item, order)  # child: parent_id stamped
 ```
@@ -2437,7 +2445,7 @@ not a count question, and the snapshot refuses to fabricate a difference.
 The prune sweep's candidates are TERMINAL rows only (`finished_at`-bounded);
 a pending child — of a live parent or a purged one — is never a purge
 candidate, so a purge pass running mid-workflow cannot strand or corrupt
-pending children. Pinned in tests/test_backpressure_read.py.
+pending children.
 
 ### Advisory semantics
 
@@ -2467,14 +2475,21 @@ by application code. For actor-side usage see [Actor API: Sub-job enqueuing](act
     transaction pool, each job transacts on its own connection, and the actor receives that
     same slot connection by injection: its own writes join the transaction, and concurrent
     slots never share a connection, so the transactional path is correct at any concurrency
-    (the startup event `transactional_consume_per_slot` announces the mode). Two consequences
-    to know: the actor's transactional writes run on the slot connections (fresh direct-DSN
-    connections that never carried the registered LOOP-scope connection's session state
-    (`SET ROLE`, `search_path`, an RLS-driving GUC), so writes that must inherit that state
-    belong on a `TASKQ_MAX_CONCURRENCY=1` worker, where the transaction and the actor's
-    injected connection keep using the registered connection, and the per-slot pool costs
-    `max_concurrency + 1` direct connections, so the single-slot worker is also the
-    minimal-connection-budget shape. Without a LOOP-scope `Connection` (the default worker,
+    (the startup event `transactional_consume_per_slot` announces the mode). The slot
+    connections are fresh direct-DSN connections, but they are not stripped of the
+    registration's session state: before building the pool the worker reads the registered
+    connection's live `search_path` and `role` and opens every slot connection with them as
+    startup settings (logging `slot_pool_inherits_registered_session`), so unqualified table
+    references and RLS-driving roles resolve identically at every concurrency, and a
+    `with_connection_init` / `make_dedicated_conn_factory(setup=...)` registration also
+    replays its per-connection setup (type codecs included). A raw, already-built value
+    (`register_value`) or a factory that does not declare its init hook cannot hand
+    driver-sealed codecs across; the worker logs
+    `slot_pool_registered_setup_not_inherited` at WARN when that boundary is
+    crossed, and a query relying on such a codec sees the driver's default representation.
+    The per-slot pool costs `max_concurrency + 1` direct connections, so a
+    `TASKQ_MAX_CONCURRENCY=1` worker is the minimal-connection-budget shape. Without a
+    LOOP-scope `Connection` (the default worker,
     including a LOOP-scope `asyncpg.Pool` registration, which does not activate the
     transactional path), `ctx.jobs` commits each child immediately through the worker pool
     (autonomous mode; the startup log warns `sub_enqueue_autonomous_fallback`). See
@@ -2596,7 +2611,7 @@ this specific sub-job. `heartbeat_timeout` has no actor-level declaration and is
 call-site-only: it sets this sub-job's holder-liveness promise, enforced by the
 leader's reclaim sweep (a holder silent past it is crash-reclaimed even while the
 global `TASKQ_LOCK_LEASE` is still valid). `schedule_to_close` bounds total
-wall-clock time *including* time snoozed on `wait_for_batch; finalizer-style
+wall-clock time *including* time snoozed on `wait_for_batch`; finalizer-style
 sub-jobs that snooze for long periods should set it generously or not at all.
 
 The per-call `max_pending=` argument is resolved against the operator-owned stored cap and
@@ -2794,7 +2809,8 @@ async def main() -> None:
 
     conn = await asyncpg.connect(str(settings.resolved_pg_dsn_direct))
     try:
-        await apply_pending_locked(conn=conn, schema=str(settings.schema_name))
+        # phase=None applies every migration phase, matching `taskq migrate up`.
+        await apply_pending_locked(conn=conn, schema=str(settings.schema_name), phase=None)
     finally:
         await conn.close()
 
@@ -2876,11 +2892,10 @@ async def send_order_confirmation(client: JobsClient, order_id: str) -> str:
 Enqueue a fan-out of notifications and poll until the whole batch is done:
 
 ```python
-import asyncio
-import asyncpg
 from pydantic import BaseModel
-from taskq import TaskQ, actor, EnqueueItem
-from taskq.exceptions import MaxPendingExceededError
+
+from taskq import EnqueueItem, TaskQ, actor, wait_for_batch
+from taskq.exceptions import BatchMaxPendingExceededError
 
 
 class NotifyPayload(BaseModel):
@@ -2906,22 +2921,22 @@ async def notify_users(tq: TaskQ, user_ids: list[str], message: str) -> None:
 
     try:
         batch = await tq.enqueue_batch(items)
-    except MaxPendingExceededError as exc:
-        print(f"notification queue full ({exc.current_count}/{exc.max_pending})")
+    except BatchMaxPendingExceededError as exc:
+        refusal = exc.refusals[0]
+        print(f"notification queue full ({refusal.current_count}/{refusal.max_pending})")
         return
 
     print(f"enqueued {batch.size} notifications, batch_id={batch.batch_id}")
 
-    # Poll until complete (replace with your preferred polling strategy)
-    pool = await asyncpg.create_pool(dsn="postgresql://user:pass@localhost/taskq")
-    async with pool.acquire() as conn:
-        while True:
-            status = await batch.status(conn)
-            if status.is_complete:
-                break
-            print(f"  {status.pending}/{status.total} pending…")
-            await asyncio.sleep(2.0)
-
+    # wait_for_batch owns the poll cadence (snooze_via_exception=False blocks
+    # until every child is terminal) on the client's own pool: no hand-rolled
+    # loop, no second pool, nothing to leak.
+    status = await wait_for_batch(
+        tq.pg_pool,
+        batch.batch_id,
+        schema=tq.schema,
+        snooze_via_exception=False,
+    )
     print(f"batch done: {status.succeeded} ok, {status.failed} failed")
 ```
 

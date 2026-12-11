@@ -56,9 +56,9 @@ Async-native, Postgres-backed background job library for Python 3.12+.
 - **Cron scheduling**: declarative periodic actors with `cron(...)` /
   `ScheduleHandle` and a leader-elected cron loop.
 - **Batch processing**: `enqueue_batch` / `enqueue_batch_fast` for fan-out.
-  `wait_for_batch(db, batch_id)` is an in-actor finalizer helper (call it from
-  a finalizer actor holding an `asyncpg` connection); client-side code that
-  isn't inside an actor should instead poll `BatchHandle.status(db_connection)`.
+  `wait_for_batch(db, batch_id)` drives an in-actor finalizer by default;
+  client-side code uses `snooze_via_exception=False` to block, or calls
+  `BatchHandle.status(db_connection)` for a one-shot snapshot.
   See [Jobs & Clients](docs/guides/jobs-clients.md#enqueue_batch).
 - **Cancellation**: cooperative cancellation with grace periods and
   force-cancel sweeps; `ctx.check_cancelled()` inside actor bodies; bulk
@@ -201,18 +201,19 @@ registry = [send_email]
 
 ### Enqueue a job
 
-```py
+```python no-exec — fragment: imports the reader's own myapp.actors module
 import asyncio
 
 from taskq import TaskQ
-from taskq.settings import WorkerSettings
+from taskq.settings import TaskQSettings
 
 from myapp.actors import EmailPayload, send_email
 
 
 async def main() -> None:
-    settings = WorkerSettings.load()
-    async with TaskQ(dsn=str(settings.pg_dsn)) as tq:
+    settings = TaskQSettings.load()
+    # resolved_pg_dsn_pooled honours TASKQ_PG_DSN_DIRECT / TASKQ_PG_DSN_POOLED.
+    async with TaskQ(dsn=str(settings.resolved_pg_dsn_pooled)) as tq:
         handle = await tq.enqueue(
             send_email,
             EmailPayload(to="alice@example.com", subject="Hi", body="Hello"),

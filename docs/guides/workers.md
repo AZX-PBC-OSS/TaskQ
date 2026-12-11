@@ -78,14 +78,14 @@ See [cli.md](cli.md) for the full option reference. The `--actors` argument is r
 
 ```python no-exec — not executed: continues the user-local module the guide is building
 from taskq.settings import WorkerSettings
-from taskq.worker.run import worker_main
+from taskq.worker import worker_main
 from myapp.actors import registry
 
 settings = WorkerSettings.load()
 exit_code = worker_main(settings, actor_registry=registry)
 ```
 
-`actor_registry` must be a `Mapping[str, ActorRef]`. Passing `actor_registry=None` runs stub consumers (M0/internal use only). Production code must always pass a registry.
+`actor_registry` must be a `Mapping[str, ActorRef]`. Passing `actor_registry=None` runs stub consumers only; production code must always pass a registry.
 
 `WorkerSettings.load()` reads all `TASKQ_*` environment variables and applies DSN fallback and invariant validation. Always construct settings through `load()` or `load_from_dict()`, never via the constructor directly, because `post_load()` must run.
 
@@ -94,7 +94,7 @@ exit_code = worker_main(settings, actor_registry=registry)
 ```python no-exec — not executed: continues the user-local module the guide is building
 import sys
 from taskq.settings import WorkerSettings
-from taskq.worker.run import worker_main
+from taskq.worker import worker_main
 from myapp.actors import registry
 
 if __name__ == "__main__":
@@ -354,7 +354,7 @@ for the wrong one is the most common configuration mistake in production.
 | **Process** | `TASKQ_MAX_CONCURRENCY` | One worker process | Per-process only | Worker restart |
 | **Queue** | `queues.max_concurrent` (`taskq queues set-max-concurrent`) | Fleet-wide, per queue | **Yes** (leased slots) | Immediately - the queue-control notification re-reads the cap fleet-wide, and the slot rows bind even an unrefreshed worker |
 | **Actor** | `actor_config.max_concurrent` (`taskq actor-config set`) | Fleet-wide, per actor | **No** (best-effort) | Next dispatch cycle |
-| **Resource** | `@actor(reservations=[...])` ([`ConcurrencyReservation`])(rate-limiting.md#concurrencyreservation) | Fleet-wide, per named slot bucket | **Yes** (leased slots) | Worker restart |
+| **Resource** | `@actor(reservations=[...])` ([`ConcurrencyReservation`](rate-limiting.md#concurrencyreservation)) | Fleet-wide, per named slot bucket | **Yes** (leased slots) | Worker restart |
 
 Total fleet concurrency for an actor is bounded by the *lowest* of these that
 applies. Note the process layer multiplies: `TASKQ_MAX_CONCURRENCY=8` across 5
@@ -455,7 +455,7 @@ Each consumer loop iteration follows this sequence:
 
 1. **Dequeue from local queue.** The consumer races `local_queue.get()` against `shutdown_event.wait()`. On shutdown win, the consumer returns cleanly.
 
-2. **Actor lookup.** The job's `actor` field is looked up in `actor_registry`. If not found, logs `dispatch-actor-not-found` and continues to the next job (the row remains `running`; the sweep will reclaim it after `lock_lease` expires).
+2. **Actor lookup.** The job's `actor` field is looked up in `actor_registry`. If not found, logs `dispatch-actor-not-found` and releases the claim with `outcome="released"`, `released_reason="actor-not-found"` and a short (10 s) snooze: the row goes back to `scheduled` **without** consuming an attempt or incrementing `snooze_count`, so a worker whose registry does have the actor can claim it when that delay expires, while the stranded-jobs detector surfaces the misconfiguration. It is not deliberately left `running` waiting for the lease to expire.
 
 3. **Payload validation.** `actor_ref.payload_type.model_validate(job.payload)` validates the raw JSONB dict against the declared Pydantic model. A `PayloadValidationError` is non-retryable and immediately fails the job.
 
@@ -542,7 +542,7 @@ Cancellation is a three-phase protocol coordinated between the API layer (which 
 | Phase | Value | Trigger | Worker action |
 |---|---|---|---|
 | `NONE` | 0 | n/a | Job running normally |
-| `COOPERATIVE` | 1 | Cancel flag written by API | Sets `ctx.cancel_event`; actor may observe and return cooperatively |
+| `COOPERATIVE` | 1 | Cancel flag written by API | Sets `ctx.cancel_event`; the actor calls `ctx.check_cancelled()` (or otherwise raises `CancelledError`) to exit cooperatively |
 | `FORCED` | 2 | `cancellation_grace_period` elapsed | Writes `cancel_phase=2` to Postgres, then calls `task.cancel()` |
 | `ABANDON_PENDING` | 3 | `cleanup_grace_period` elapsed | Queues job for `mark_abandoned` after heartbeat transaction commits |
 
@@ -552,8 +552,9 @@ Cancellation is a three-phase protocol coordinated between the API layer (which 
 @actor
 async def long_running(payload: MyPayload, ctx: JobContext[MyPayload]) -> None:
     for chunk in chunks:
-        if ctx.cancel_event.is_set():
-            return  # cooperative exit; job will be marked cancelled
+        # Raises CancelledError once a cancel is requested, which routes the
+        # attempt to `cancelled`. Returning instead marks the job `succeeded`.
+        ctx.check_cancelled()
         await process(chunk)
 ```
 
@@ -1169,12 +1170,11 @@ own, a terminal ledger writable by both processes). TaskQ installs an
 
 **The fork contract:** every wire resource TaskQ BUILDS records the process
 that created it. In a forked child, the first touch of one of those
-resources raises `taskq._forkguard.ForkedInheritedProcessError` - a typed
-refusal naming what was refused and what to do instead, BEFORE a byte
-reaches the shared socket. The parent keeps running; the worker's loops
-also consume an at-fork stamp and emit `fork-detected-in-worker-process`
-once per fork, so the log carries one honest signal that a fork happened
-and what it put at risk.
+resources raises a `RuntimeError` subclass naming what was refused and what to
+use instead, BEFORE a byte reaches the shared socket. The parent keeps
+running; the worker's loops also consume an at-fork stamp and emit
+`fork-detected-in-worker-process` once per fork, so the log carries one honest
+signal that a fork happened and what it put at risk.
 
 **What is guarded** (the resources TaskQ builds, with the guard riding the
 `connection_class=` TaskQ passes itself):
@@ -1206,16 +1206,11 @@ and what it put at risk.
   sockets, its own event loop).
 - A child that only runs another program keeps `subprocess.Popen`'s default
   `close_fds=True`, which drops the inherited descriptors.
-- An application that pre-builds its own pools in a master process either
-  moves that creation after the fork, or passes the guard explicitly:
-  `connection_class=taskq._forkguard.guarded_connection_class()` for
-  asyncpg (and `guarded_redis_connection_class(redis_url)` for redis
-  clients - pass the URL: the guard picks the TLS class for `rediss://`
-  and the socket class for `unix://`, because redis-py's `from_url` lets a
-  caller-supplied `connection_class=` overwrite its own scheme detection).
-  A caller-supplied class of its own still wins everywhere TaskQ threads
-  `connection_class=` - the guard never silently wraps a class the caller
-  chose.
+- An application that pre-builds its own pools in a master process moves
+  that creation after the fork. The guard rides only the connections TaskQ
+  builds itself and is internal machinery with no public entry point, so
+  there is no supported way to attach it to a pool your application built;
+  a forked child must not use one.
 
 ---
 
@@ -1251,9 +1246,9 @@ them before exiting. Use `--idle-max-runtime` if you don't want to wait for
 far-future scheduled jobs.
 
 **Cron:** `--until-idle` is incompatible with cron-driven workloads, which
-enqueue jobs indefinitely. Do not combine `--until-idle` with `@cron`
-decorators. A startup WARNING is emitted when both `until_idle` and cron
-schedules are active.
+enqueue jobs indefinitely. Do not combine `--until-idle` with active cron
+schedules (declared with `cron(...)`). A startup WARNING is emitted when both
+`until_idle` and cron schedules are active.
 
 **Multi-worker:** If multiple workers consume the same queue, `--until-idle`
 waits for the queue to drain across ALL workers, not just this one. This
@@ -1306,7 +1301,7 @@ All variables use the `TASKQ_` prefix. `WorkerSettings` extends `TaskQSettings`;
 |---|---|---|---|
 | `TASKQ_PG_DSN` † | `PostgresDsn` | `postgresql://taskq:taskq@localhost:5432/taskq` | Direct DSN, used as fallback for both split DSNs |
 | `TASKQ_SCHEMA_NAME` † | `str` | `taskq` | Postgres schema for all TaskQ tables |
-| `TASKQ_REDIS_URL` † | `RedisDsn \| None` | `None` | Redis URL; required for rate-limiting and real-time progress |
+| `TASKQ_REDIS_URL` † | `RedisDsn \| None` | `None` | Optional Redis URL: enables real-time progress fanout, and is what the Redis-backed rate limiters (`backend="redis"`, the `TokenBucket` / `SlidingWindow` constructor default) acquire from. Without it, construct those limiters with `backend="postgres"`. Concurrency reservations never use Redis; they are leased Postgres slot rows. |
 | `TASKQ_ENVIRONMENT` † | `str \| None` | `None` | Deployment environment label |
 | `TASKQ_ADMIN_HOST` † | `str` | `0.0.0.0` | Bind address for `taskq ui serve` |
 | `TASKQ_ADMIN_PORT` † | `int` | `8080` | Bind port for `taskq ui serve` |

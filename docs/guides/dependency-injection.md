@@ -84,8 +84,8 @@ auto-registers `WorkerSettings` and `Clock` at `Scope.PROCESS` and the
     Calling `registry.validate(actors=[...])` before passing the registry to
     the worker raises `MissingProvider` for worker-injected providers
     (`WorkerSettings`, `Clock`, `asyncpg.Pool`) if any actor declares them as
-    dependencies. The worker registers these automatically and then validates
-    and let it own the validate call. After `validate()` the registry is sealed;
+    dependencies. The worker registers these automatically, so let it own the
+    validate call. After `validate()` the registry is sealed;
     further registrations raise `RuntimeError`.
 
 ### `register_value`
@@ -193,8 +193,8 @@ async def send_email(
     mailer: MailerClient,  # scope from registry default
     db: Annotated[asyncpg.Pool, Scope.LOOP],  # explicit scope assertion
 ) -> SendEmailResult:
-    record = await db.fetch_one("SELECT * FROM users WHERE id = $1", payload.recipient_id)
-    await mailer.send(to=record.email, subject=payload.subject)
+    record = await db.fetchrow("SELECT * FROM users WHERE id = $1", payload.recipient_id)
+    await mailer.send(to=record["email"], subject=payload.subject)
     return SendEmailResult(message_id="ok")
 ```
 
@@ -220,8 +220,12 @@ thread. Resolved kwargs are passed through:
 | `TRANSIENT` | Safe if object is thread-safe | Fresh per invocation |
 
 The worker logs a warning at startup validation when a sync actor declares a LOOP-scoped
-dependency parameter. For thread-safe database access, register a sync driver connection
-at `Scope.THREAD` or use `Scope.TRANSIENT`.
+dependency parameter. For thread-safe database access, register a thread-safe **sync** driver
+(for example a `psycopg` connection pool) through a `Scope.PROCESS` generator factory whose
+teardown closes it at worker shutdown; a plain factory's return value gets no automatic close.
+Alternatively, create a fresh per-invocation connection from that driver at `Scope.TRANSIENT`.
+An `asyncpg` pool or connection is event-loop-bound whichever scope it is registered at, so it
+cannot be used from the actor thread.
 
 ---
 

@@ -96,7 +96,7 @@ Services started:
 |---------|------|-------|
 | `postgres` | 5432 | Postgres with `max_connections=200`, `shared_buffers=256MB` |
 | `redis` | 6379 | Redis without persistence (`appendonly no`) |
-| `admin` | 8080 | TaskQ admin UI (runs `taskq ui serve --migrate` on startup) on startup |
+| `admin` | 8080 | TaskQ admin UI (`taskq ui serve --migrate`, so migrations are applied on startup) |
 
 The `admin` service runs `taskq ui serve --migrate` which applies pending migrations before starting the UI. When
 using the full compose stack you do not need to run migrations manually.
@@ -165,6 +165,12 @@ applied and pending migrations without making changes:
 ```bash
 taskq migrate status
 ```
+
+For a service that must gate readiness on the schema itself, call
+`await taskq.migrate.schema_status(conn, schema=...)` from your health or readiness
+endpoint: it reads the ledger and reports whether every discovered migration is
+applied, without writing or taking an advisory lock. See
+[Deployment: programmatic readiness checks](../guides/deployment.md#programmatic-readiness-checks-schema_status).
 
 Alternatively, set `TASKQ_MIGRATE_ON_START=true` to have the admin UI apply migrations
 automatically at startup. Production workers should still run `taskq migrate up` manually

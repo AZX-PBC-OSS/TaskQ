@@ -75,6 +75,8 @@ Enqueue a job from a script using `TaskQ`:
 ```python no-exec — not executed: continues the user-local module the guide is building
 # myapp/enqueue.py
 import asyncio
+from datetime import date
+
 from taskq import TaskQ
 from taskq.settings import TaskQSettings
 from myapp.actors import compile_digest, DigestPayload
@@ -85,7 +87,7 @@ async def main() -> None:
     async with TaskQ(dsn=str(settings.resolved_pg_dsn_pooled)) as tq:
         handle = await tq.enqueue(
             compile_digest,
-            DigestPayload(user_id="u_001", target_date="2026-07-10"),
+            DigestPayload(user_id="u_001", target_date=date(2026, 7, 10)),
         )
         print(f"enqueued job {handle.job_id}")
 
@@ -128,6 +130,8 @@ Update the enqueue script to wait for the typed result:
 ```python no-exec — not executed: continues the user-local module the guide is building
 # myapp/enqueue.py
 import asyncio
+from datetime import date
+
 from taskq import TaskQ
 from taskq.exceptions import JobFailed, ResultUnavailable
 from taskq.settings import TaskQSettings
@@ -139,7 +143,7 @@ async def main() -> None:
     async with TaskQ(dsn=str(settings.resolved_pg_dsn_pooled)) as tq:
         handle = await tq.enqueue(
             compile_digest,
-            DigestPayload(user_id="u_001", target_date="2026-07-10"),
+            DigestPayload(user_id="u_001", target_date=date(2026, 7, 10)),
         )
         try:
             result: DigestResult = await handle.wait(timeout=30.0)
@@ -250,6 +254,8 @@ Enqueue with `identity_key` so `unique_for` can match duplicate requests:
 ```python no-exec — not executed: continues the user-local module the guide is building
 # myapp/enqueue.py
 import asyncio
+from datetime import date
+
 from taskq import TaskQ
 from taskq.settings import TaskQSettings
 from myapp.actors import compile_digest, DigestPayload
@@ -261,12 +267,12 @@ async def main() -> None:
         identity = "u_001:2026-07-10"
         h1 = await tq.enqueue(
             compile_digest,
-            DigestPayload(user_id="u_001", target_date="2026-07-10"),
+            DigestPayload(user_id="u_001", target_date=date(2026, 7, 10)),
             identity_key=identity,
         )
         h2 = await tq.enqueue(
             compile_digest,
-            DigestPayload(user_id="u_001", target_date="2026-07-10"),
+            DigestPayload(user_id="u_001", target_date=date(2026, 7, 10)),
             identity_key=identity,
         )
         print(f"h1: was_existing={h1.was_existing}")
@@ -325,7 +331,7 @@ Create a worker entry point that builds and passes the DI registry:
 # myapp/worker.py
 from taskq.di import ProviderRegistry, Scope
 from taskq.settings import WorkerSettings
-from taskq.worker.run import worker_main
+from taskq.worker import worker_main
 from myapp.actors import SmtpClient, registry
 
 
@@ -375,6 +381,8 @@ Instead of sending one email at a time, fan out individual send jobs using
 `ctx.jobs.enqueue_batch()`. Add a `compile_batch_digest` actor to `actors.py`:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
+from datetime import date
+
 from taskq import EnqueueItem
 from taskq.context import JobContext
 
@@ -426,6 +434,8 @@ Enqueue the batch digest from a script:
 ```python no-exec — not executed: continues the user-local module the guide is building
 # myapp/enqueue_batch.py
 import asyncio
+from datetime import date
+
 from taskq import TaskQ
 from taskq.settings import TaskQSettings
 from myapp.actors import compile_batch_digest, BatchDigestPayload
@@ -436,15 +446,12 @@ async def main() -> None:
     async with TaskQ(dsn=str(settings.resolved_pg_dsn_pooled)) as tq:
         handle = await tq.enqueue(
             compile_batch_digest,
-            BatchDigestPayload(user_ids=["u_001", "u_002", "u_003"], target_date="2026-07-10"),
+            BatchDigestPayload(user_ids=["u_001", "u_002", "u_003"], target_date=date(2026, 7, 10)),
         )
         print(f"batch digest job: {handle.job_id}")
-        while True:
-            row = await handle.refresh()
-            if row.status in ("succeeded", "failed", "cancelled", "crashed", "abandoned"):
-                print(f"finished: {row.status}")
-                break
-            await asyncio.sleep(1.0)
+        # wait() polls until the job is terminal; no sleep loop needed.
+        digest = await handle.wait(timeout=600.0)
+        print(f"finished: {handle.row.status}, batch {digest.batch_id}")
 
 
 asyncio.run(main())
@@ -474,7 +481,7 @@ async def make_batch_payload() -> dict:
 
     return {
         "user_ids": ["u_001", "u_002", "u_003"],
-        "target_date": datetime.now(UTC).date().isoformat(),
+        "target_date": datetime.now(UTC).date(),
     }
 
 
@@ -516,9 +523,9 @@ existing `items` list comprehension:
     total = len(payload.user_ids)
 
     for i, uid in enumerate(payload.user_ids):
-        if ctx.cancellation_requested:
-            ctx.log.info("cancellation requested, stopping", processed=i)
-            break
+        # Raises CancelledError when a cancel has been requested, so the job
+        # lands in `cancelled`. Returning instead would mark it `succeeded`.
+        ctx.check_cancelled()
 
         await ctx.progress(
             step=i + 1,
@@ -536,6 +543,8 @@ Cancel a running job from client code:
 ```python no-exec — not executed: continues the user-local module the guide is building
 # myapp/cancel.py
 import asyncio
+from datetime import date
+
 from taskq import TaskQ
 from taskq.settings import TaskQSettings
 from myapp.actors import compile_batch_digest, BatchDigestPayload
@@ -548,10 +557,15 @@ async def main() -> None:
             compile_batch_digest,
             BatchDigestPayload(
                 user_ids=[f"u_{i:03d}" for i in range(1, 501)],
-                target_date="2026-07-10",
+                target_date=date(2026, 7, 10),
             ),
         )
-        await asyncio.sleep(2.0)
+        # Synchronise on the job's own event stream instead of sleeping:
+        # the first `running` state-change means the worker has claimed it.
+        async with asyncio.timeout(30.0):
+            async for event in handle.progress_stream():
+                if event.status == "running":
+                    break
         result = await handle.cancel(reason="operator cancelled")
         print(f"cancellation_initiated={result.cancellation_initiated}")
 
@@ -580,9 +594,10 @@ The full test-support surface is indexed in the
 
 ```python no-exec — not executed: continues the user-local module the guide is building
 # tests/test_digest.py
-from datetime import UTC, datetime
-from taskq import JobsClient
-from taskq.testing import InMemoryBackend, FakeClock
+from datetime import UTC, date, datetime
+
+from taskq import FakeClock, JobsClient
+from taskq.testing import InMemoryBackend
 from myapp.actors import DigestPayload, DigestResult, compile_digest
 
 
@@ -590,12 +605,15 @@ async def test_compile_digest_returns_result() -> None:
     clock = FakeClock(start=datetime(2026, 7, 10, tzinfo=UTC))
     backend = InMemoryBackend(clock=clock)
     client = JobsClient(backend)
+    # Pass the ActorRef, not the bare name: the ref carries the declared
+    # payload model, so the stub validates payloads against it (a bare name
+    # falls back to the permissive PassthroughPayload and emits a warning).
     backend.register_stub(
-        compile_digest.name,
+        compile_digest,
         lambda p, ctx: {"user_id": p["user_id"], "notification_count": 3, "summary": "3 new"},
     )
     handle = await client.enqueue(
-        compile_digest, DigestPayload(user_id="u_001", target_date="2026-07-10")
+        compile_digest, DigestPayload(user_id="u_001", target_date=date(2026, 7, 10))
     )
     await backend.run_until_drained()
     result = await handle.wait()
@@ -608,18 +626,18 @@ async def test_compile_digest_deduplication() -> None:
     backend = InMemoryBackend(clock=clock)
     client = JobsClient(backend)
     backend.register_stub(
-        compile_digest.name,
+        compile_digest,
         lambda p, ctx: {"user_id": p["user_id"], "notification_count": 0, "summary": ""},
     )
     identity = "u_001:2026-07-10"
     h1 = await client.enqueue(
         compile_digest,
-        DigestPayload(user_id="u_001", target_date="2026-07-10"),
+        DigestPayload(user_id="u_001", target_date=date(2026, 7, 10)),
         identity_key=identity,
     )
     h2 = await client.enqueue(
         compile_digest,
-        DigestPayload(user_id="u_001", target_date="2026-07-10"),
+        DigestPayload(user_id="u_001", target_date=date(2026, 7, 10)),
         identity_key=identity,
     )
     assert h1.was_existing is False
@@ -628,7 +646,7 @@ async def test_compile_digest_deduplication() -> None:
 
 
 async def test_direct_invocation_no_queue() -> None:
-    result = await compile_digest(DigestPayload(user_id="u_001", target_date="2026-07-10"))
+    result = await compile_digest(DigestPayload(user_id="u_001", target_date=date(2026, 7, 10)))
     assert isinstance(result, DigestResult)
     assert result.user_id == "u_001"
 ```
@@ -641,7 +659,7 @@ uv run pytest tests/test_digest.py -v
 |---|---|
 | `InMemoryBackend` | In-process backend simulating the full enqueue-dispatch-execute cycle. |
 | `FakeClock` | Deterministic clock (`advance()` and `move_to()` control time). |
-| `register_stub(name, fn)` | Register `(payload, ctx) -> dict` that `run_until_drained` executes. |
+| `register_stub(actor, fn)` | Register `(payload, ctx) -> dict` that `run_until_drained` executes. Pass the `ActorRef`, not its name, so the stub validates payloads against the actor's declared model. |
 | `run_until_drained()` | Drive the dispatch loop to completion, auto-advancing through snoozes. |
 
 !!! note "Stubs receive payload as `dict`"
@@ -664,7 +682,7 @@ See [Testing](testing.md) for the full toolkit.
 | 5 | Dependency injection | `ProviderRegistry`, `Scope.LOOP`, `worker_main(di_registry=...)` |
 | 6 | Batch fan-out | `EnqueueItem`, `ctx.jobs.enqueue_batch()` |
 | 7 | Cron scheduling | `cron()`, `payload_factory` |
-| 8 | Progress & cancellation | `ctx.progress()`, `ctx.cancellation_requested`, `handle.cancel()` |
+| 8 | Progress & cancellation | `ctx.progress()`, `ctx.check_cancelled()`, `handle.cancel()` |
 | 9 | Testing | `InMemoryBackend`, `FakeClock`, `register_stub`, `run_until_drained` |
 
 Next steps: run the flagship fleet demo (narrated in

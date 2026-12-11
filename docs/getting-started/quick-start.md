@@ -60,7 +60,7 @@ Services started:
 |---------|------|-------|
 | `postgres` | 5432 | Postgres with `max_connections=200`, `shared_buffers=256MB` |
 | `redis` | 6379 | Redis without persistence (`appendonly no`) |
-| `admin` | 8080 | TaskQ admin UI (runs `taskq ui serve --migrate` on startup) on startup |
+| `admin` | 8080 | TaskQ admin UI (`taskq ui serve --migrate`, so migrations are applied on startup) |
 
 The `admin` service runs `taskq ui serve --migrate` which applies pending migrations before starting the UI. When using the full compose stack you do not need to run migrations manually.
 
@@ -215,7 +215,7 @@ To start a worker from Python (e.g., in a process supervisor or test harness):
 
 ```python no-exec — not executed: continues the user-local module the guide is building
 from taskq.settings import WorkerSettings
-from taskq.worker.run import worker_main
+from taskq.worker import worker_main
 from myapp.actors import send_email
 
 settings = WorkerSettings.load()
@@ -284,7 +284,9 @@ async def main() -> None:
     # (`taskq migrate up` does the same from the CLI).
     conn = await asyncpg.connect(str(settings.resolved_pg_dsn_direct))
     try:
-        await apply_pending_locked(conn=conn, schema=str(settings.schema_name))
+        # phase=None applies every migration phase, matching `taskq migrate up`
+        # (the default phase="pre" would silently skip the :post migrations).
+        await apply_pending_locked(conn=conn, schema=str(settings.schema_name), phase=None)
     finally:
         await conn.close()
 
@@ -321,9 +323,8 @@ It is not persistent and holds state in memory only — never for production:
 
 ```python no-exec — not executed: continues the user-local module the guide is building
 from datetime import UTC, datetime
-from taskq import JobsClient
+from taskq import FakeClock, JobsClient
 from taskq.testing.in_memory import InMemoryBackend
-from taskq.testing.clock import FakeClock
 from myapp.actors import send_email, SendEmailPayload
 
 
@@ -418,5 +419,5 @@ See [Admin UI](../guides/admin-ui.md) for the full reference.
 | Going to production: timeouts, sizing, fan-out patterns, footguns | [Operations & Adoption](../guides/ops.md) |
 | CLI command reference | [CLI](../guides/cli.md) |
 | Admin UI | [Admin UI](../guides/admin-ui.md) |
-| Testing with `InMemoryBackend` and pytest fixtures | [Development](../api-reference/testing.md) |
+| Testing with `InMemoryBackend` and pytest fixtures | [Testing](../guides/testing.md) |
 | Architecture internals | [Architecture](../architecture.md) |
