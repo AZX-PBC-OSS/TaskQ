@@ -174,7 +174,7 @@ format: env
 	$(UVRUN) ruff check --fix .
 
 type-check: env
-	$(UVRUN) pyright src/taskq tests
+	$(UVRUN) pyright src/taskq tests examples
 
 # The dead-code gate: vulture's config (paths, confidence floor, the three
 # protocol-signature names) is [tool.vulture] in pyproject.toml, so the target

@@ -120,6 +120,7 @@ nav:
       - Alert Runbooks: guides/runbooks.md
       - Maintenance Sweeps: guides/maintenance-sweeps.md
       - Testing: guides/testing.md
+      - FastAPI Integration: guides/fastapi.md
       - Admin UI: guides/admin-ui.md
       - SSO / SAML: guides/sso.md
       - Configuration: guides/configuration.md

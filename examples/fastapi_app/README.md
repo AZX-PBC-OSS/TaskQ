@@ -1,100 +1,95 @@
 # FastAPI Example App
 
-A minimal FastAPI application demonstrating enqueue, real-time job streaming
-via SSE, and cancellation using only the public `taskq` surface.
+The canonical TaskQ-in-FastAPI assembly, in one runnable app: an app factory
+whose lifespan owns a `TaskQ` client built from `TaskQSettings`, a dedicated
+LISTEN pool for the admin's SSE feeds, the admin UI mounted at `/admin`, and a
+per-job progress bridge at `/progress`. The application's own routes are typed
+against `TaskQClient` and read their client through one `get_tq` dependency,
+so a unit test can swap in an in-memory client with no database.
+
+Full walkthrough: [FastAPI Integration](https://AZX-PBC-OSS.github.io/TaskQ/guides/fastapi/).
 
 ## Running
 
 ```bash
-uv run uvicorn examples.fastapi_app.main:app --reload
+TASKQ_ENVIRONMENT=dev uv run uvicorn examples.fastapi_app.main:create_app --factory --reload
 ```
 
-This app only enqueues jobs — it does not run a worker. The `process_item`
-actor it enqueues is registered in `examples/worker.py`'s `ACTORS` dict, so
-also start a worker in a separate terminal or the demo will hang with jobs
-stuck `pending` (module form: the worker imports `examples.actors`, which
-needs the repo root on the import path):
+`TASKQ_ENVIRONMENT=dev` permits starting without `TASKQ_DEMO_AUTH_TOKEN` for
+local development. Outside `dev`, set `TASKQ_DEMO_AUTH_TOKEN` (in your
+environment or `.env`); otherwise the `/admin` and `/progress` router factories
+refuse startup fail-closed.
+
+The app only enqueues jobs; it does not run a worker. `process_item` is
+registered in `examples/worker.py`'s `ACTORS` dict on the `examples` queue, so
+start a worker in a second terminal or enqueued jobs stay `pending`:
 
 ```bash
 TASKQ_QUEUES=examples uv run python -m examples.worker
 ```
 
-`TASKQ_QUEUES=examples` matters: the worker otherwise consumes the
-`default` queue only, and the `process_item` actor is registered on the
-`examples` queue — without it the demo still hangs with jobs stuck
-`pending`.
+`TASKQ_QUEUES=examples` matters: without it the worker consumes `default`
+only, and `process_item` jobs never run.
 
 ## Environment Variables
 
 | Variable | Required | Description |
 |---|---|---|
-| `TASKQ_PG_DSN` | Yes | Postgres DSN (e.g. `postgresql://user:pw@host/db`) |
-| `TASKQ_REDIS_URL` | No | Redis URL; enables Redis transport for `tq.stream()` |
-| `TASKQ_SCHEMA_NAME` | No | TaskQ schema name (default: `taskq`) |
+| `TASKQ_PG_DSN` | Yes | PostgreSQL DSN. Migrate the schema before first use. |
+| `TASKQ_REDIS_URL` | No | Redis URL; serves live progress SSE and admin live state. Without it the progress stream answers `503` and clients poll `/progress/api/job/{job_id}/state`. |
+| `TASKQ_SCHEMA_NAME` | No | TaskQ schema name (default: `taskq`). |
+| `TASKQ_ENVIRONMENT` | No | Deployment environment label. Setting `dev` or `development` permits unauthenticated `/admin` and `/progress` mounts when `TASKQ_DEMO_AUTH_TOKEN` is unset. |
+| `TASKQ_DEMO_AUTH_TOKEN` | No | Bearer token required by the admin and progress mounts (resolved through TaskQ's `.env` cascade as well as process environment variables). Unset leaves them unauthenticated, which the routers only permit when `TASKQ_ENVIRONMENT` is `dev`/`development` or when `TASKQ_ADMIN_UI_REQUIRE_AUTH=false` / `TASKQ_PROGRESS_REQUIRE_AUTH=false` is explicitly configured. |
+| `TASKQ_ADMIN_ACTIONS_ENABLED` | No | Opt-in to admin mutation actions such as cancel, retry, and run-now (default: `false`; mutations answer `403` until enabled). |
+| `TASKQ_ADMIN_UI_SECURE_COOKIES` | No | Marks the admin CSRF cookie `Secure` (default: `true`). Set to `false` only for plain-HTTP local development (as the Docker Compose stack does). |
 
 ## API
 
-### Enqueue a job
-
 ```bash
-curl -X POST http://localhost:8000/jobs
-# → {"job_id": "a1b2c3d4-..."}
-```
+# Enqueue (body is optional; the demo's tenant is stamped on the job)
+curl -X POST http://localhost:8000/jobs -H 'content-type: application/json' -d '{"name": "widget", "steps": 1}'
+# → 201 {"job_id": "019a…"}
 
-### Stream job events (SSE)
+# Read status and, once terminal, the result
+curl http://localhost:8000/jobs/{job_id}
+# → {"job_id": "019a…", "status": "succeeded", "result": {"name": "widget", "steps_completed": 1}}
 
-```bash
-curl http://localhost:8000/jobs/{job_id}/stream
-# → data: {"job_id":"...","status":"running","progress_state":{...},"progress_seq":1,"terminal":false}
-# → data: {"job_id":"...","status":"succeeded","progress_state":{...},"progress_seq":3,"terminal":true}
-```
-
-**Note:** The SSE endpoint has no authentication — this is out of scope for
-the demo. Production deployments must add auth.
-
-### Cancel a job
-
-```bash
+# Cancel; the answer reports what actually happened
 curl -X DELETE http://localhost:8000/jobs/{job_id}
-# → {"cancelled": true}
+# → {"job_id": "019a…", "previous_status": "pending", "new_status": "cancelled", "cancellation_initiated": true}
 ```
 
-## Embedding the admin UI in production
+The progress bridge is for the app's own users. Both routes are
+`authorize_job`-protected: a job whose `tenant` metadata is not this demo's
+tenant answers `403`.
 
-`main.py` is a demo with no authentication. A production host mounts the admin
-router behind its own auth dependency and tells the mount where its login and
-home routes live, so a refused caller is handed back to the host rather than
-to a dead end:
+```bash
+# Durable poll-state (PostgreSQL only)
+curl http://localhost:8000/progress/api/job/{job_id}/state
 
-```python no-exec — fragment: require_admin and pool are supplied by the host
-from fastapi import FastAPI
-
-from taskq.web.admin import create_router, setup_admin_state
-
-from .auth import require_admin  # your dependency: raise 401/403, return an identity
-
-bundle = create_router(
-    auth_dependency=require_admin,
-    base_path="/admin",
-    login_url="/login",  # same-origin path; the mount appends the caller's page
-    home_url="/",  # same-origin path; offered as "Return to home"
-)
-app = FastAPI()
-setup_admin_state(app, bundle, pg_pool=pool)  # call from your lifespan with its live pool
-app.include_router(bundle.router, prefix="/admin")
+# Live SSE progress (needs Redis; a terminal job's stream carries the
+# terminal frame and closes)
+curl -N http://localhost:8000/progress/api/job/{job_id}/progress/stream
 ```
 
-When `require_admin` raises `401`, an unauthenticated browser navigation to `/admin/queues` becomes
-`302 /login?next=%2Fadmin%2Fqueues`; the htmx and `admin.js` polls get the same
-target as `HX-Redirect` and navigate the whole page; a `403` from your
-dependency is shown as "Access denied" with a `Return to home` link and is
-never redirected back to the IdP. Machine routes (`/admin/api/*`,
-`/admin/jobs/api/*`, `/admin/sse/*`, `/admin/jobs/count`) always answer
-`401 {"detail": ...}` instead, and both surfaces are `Cache-Control: no-store`.
+When `TASKQ_DEMO_AUTH_TOKEN` is set, add
+`-H "Authorization: Bearer $TASKQ_DEMO_AUTH_TOKEN"` to every `/admin` and
+`/progress` request.
 
-Every admin page reads live state from PostgreSQL, so a production mount also
-passes `pg_pool`/`schema` (or `client=`) and a `backend` for the mutation
-buttons - see the admin UI guide's `create_router()` table.
+The demo's job API is unauthenticated on purpose. Before exposing it, add your
+deployment's authentication and object-level authorization to the application
+router. The [FastAPI Integration](https://AZX-PBC-OSS.github.io/TaskQ/guides/fastapi/)
+guide covers the separate `get_tq` client-injection seam and testing tiers.
+
+## Admin UI
+
+The lifespan mounts `taskq.web.admin.create_router(client=tq, settings=…)` at
+`/admin`, binds its resources with `setup_admin_state(app, bundle)`, and calls
+`teardown_admin_state(app)` on shutdown. The bundle serves reads and mutations
+from the app's own client, so the admin always sees the same schema, pool, and
+backend as the job API. See the
+[Admin UI guide](https://AZX-PBC-OSS.github.io/TaskQ/guides/admin-ui/) for the
+full route table and the host-authentication options.
 
 ## Docker Compose
 
@@ -104,5 +99,6 @@ docker compose --profile example up
 
 This starts 7 services: Postgres, Redis, two `examples/worker.py` replicas
 (`worker-1`, `worker-2`), the `examples/app.py` and `examples/admin_app.py`
-demo apps, and the FastAPI app on port 8002. Unlike the standalone `uvicorn`
-command above, this always includes a worker, so enqueued jobs complete.
+demo apps, and this FastAPI app on port 8002. Unlike the standalone `uvicorn`
+command above, the compose stack always includes workers, so enqueued jobs
+complete.
