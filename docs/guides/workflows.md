@@ -20,12 +20,12 @@ default the settings carry):
 
 ```python
 import asyncio
-import os
 
 import asyncpg
 from pydantic import BaseModel
 
 import taskq.migrate
+from taskq.settings import TaskQSettings
 from taskq.workflows import (
     Promise,
     StepContext,
@@ -78,10 +78,11 @@ def doc_pipeline() -> Promise[object]:
 
 
 async def main() -> None:
-    dsn = os.environ["TASKQ_PG_DSN"]
-    schema = os.environ.get("TASKQ_SCHEMA_NAME", "taskq")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="pre")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="post")
+    settings = TaskQSettings.load()
+    dsn = str(settings.resolved_pg_dsn_direct)
+    schema = str(settings.schema_name)
+    # phase=None applies every migration phase, matching `taskq migrate up`.
+    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase=None)
     pool = await asyncpg.create_pool(dsn)
 
     the_corpus = ["doc-1", "doc-2", "doc-3", "doc-4"]
@@ -341,21 +342,20 @@ running until exhaustion. BY DESIGN, not an oversight: over-rejecting
 work is real work the flow may still need.
 
 **`collect`** — child failures do NOT cascade. Each child runs to its own
-terminal; at exhaustion the failure fans in as the typed `FailureInfo`
-item, APPENDED to the join row's `metadata.failures` array, and the join
-FIRES with the typed partial result. `FailureInfo` EMBEDS the estate's
-error envelope — never re-spelled: `ErrorInfo(error_class, error_message,
-error_traceback)` (`taskq.backend._protocol`, its bound constants carried
-as-is), with `attempts` / `node_key` / `map_index` as the workflow-only
-extensions. THE TYPE'S IMPORT FACE: `from taskq.workflows._types import
-FailureInfo` (the wire-spec submodule — the documented path, the same
-discipline the package root's surface law states; `ErrorInfo` is
-`from taskq.backend._protocol import ErrorInfo`). `attempts` carries
-the FULL attempt history (one entry per
-ladder attempt, every error payload). The fan-in + the fire ride the
-terminalizing tx: the fire is strictly AFTER the last ladder attempt
-(the ts-ordered pin). A SKIP fans in with ZERO ledger rows — a skip is
-not an attempt. The workflow SUCCEEDS with the failure report (the
+terminal; at exhaustion the failure fans in as a `FailureInfo` item,
+APPENDED to the join row's `metadata.failures` array, and the join FIRES
+with the typed partial result. The item EMBEDS the estate's error
+envelope — never re-spelled: `error` is
+`ErrorInfo(error_class, error_message, error_traceback)` from
+`taskq.backend` (its bound constants carried as-is), with `attempts` /
+`node_key` / `map_index` / `policy` as the workflow-only extensions.
+The item's public shape is the join row's jsonb (read it back through
+`metadata.failures`); `FailureInfo` itself is the engine's wire model,
+not a consumer import. `attempts` carries the FULL attempt history (one
+entry per ladder attempt, every error payload). The fan-in + the fire
+ride the terminalizing tx: the fire is strictly AFTER the last ladder
+attempt (the ts-ordered pin). A SKIP fans in with ZERO ledger rows — a
+skip is not an attempt. The workflow SUCCEEDS with the failure report (the
 absorbed-failure clause in the status derivation,
 `docs/guides/observability.md`); the failure detail's home is the
 ledger/attempts — the join row's array is the bounded summary (the
@@ -376,10 +376,9 @@ failures array EMPTY. The consumer that wants to survive crash-class
 children today must type the join's union accordingly or decode
 defensively; the crash record's home is the child's own row
 (`status='crashed'`, its attempt rows) — `docs/guides/runbooks.md`'s
-mid-run crash page has the operator path. (The engine fix — the
-crash-class child's failure record riding the same collect fan-in — is
-filed against `engine.py`'s failed-parent resolution, which currently
-routes `outcome == "failed"` only.)
+mid-run crash page has the operator path. (A crash-class child's failure
+record joining the same collect fan-in is not built: the failed-parent
+resolution today covers `outcome == "failed"` only.)
 
 ## The retention coupling
 
@@ -544,12 +543,12 @@ is the opt-in that closes it:
 
 ```python
 import asyncio
-import os
 
 import asyncpg
 from pydantic import BaseModel
 
 import taskq.migrate
+from taskq.settings import TaskQSettings
 from taskq.workflows import (
     Promise,
     StepContext,
@@ -590,10 +589,11 @@ def cache_flow() -> Promise[object]:
 
 
 async def main() -> None:
-    dsn = os.environ["TASKQ_PG_DSN"]
-    schema = os.environ.get("TASKQ_SCHEMA_NAME", "taskq")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="pre")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="post")
+    settings = TaskQSettings.load()
+    dsn = str(settings.resolved_pg_dsn_direct)
+    schema = str(settings.schema_name)
+    # phase=None applies every migration phase, matching `taskq migrate up`.
+    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase=None)
     pool = await asyncpg.create_pool(dsn)
 
     first = await run(app.get("cache_flow"), pool, schema, input=None, key="cache:demo-1")
@@ -687,12 +687,12 @@ per input, the cache caches per value):
 
 ```python
 import asyncio
-import os
 
 import asyncpg
 from pydantic import BaseModel
 
 import taskq.migrate
+from taskq.settings import TaskQSettings
 from taskq.workflows import (
     Promise,
     StepContext,
@@ -738,10 +738,11 @@ def tenant_cache_flow() -> Promise[object]:
 
 
 async def main() -> None:
-    dsn = os.environ["TASKQ_PG_DSN"]
-    schema = os.environ.get("TASKQ_SCHEMA_NAME", "taskq")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="pre")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="post")
+    settings = TaskQSettings.load()
+    dsn = str(settings.resolved_pg_dsn_direct)
+    schema = str(settings.schema_name)
+    # phase=None applies every migration phase, matching `taskq migrate up`.
+    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase=None)
     pool = await asyncpg.create_pool(dsn)
 
     first = await run(
@@ -1140,7 +1141,7 @@ rides the SAME projection the placement rides:
 
 | the term | what it declares |
 | --- | --- |
-| `max_concurrent` | the per-round admission **damper** — NOT a hard fleet-wide cap. The dispatch claim's per-actor arithmetic reads `actor_config.max_concurrent` and admits up to the value per round per producer, so the in-flight count can exceed it under concurrent dispatchers (the over-dispatch bound is `(num_producers - 1) * max_concurrent` per round — the vanilla field's own law, [Actors](actors.md#choosing-a-concurrency-control)). A run's root row (`step_key = '__flow__'`), which stays `running` for the whole run, never counts toward the value **when it is written on `wf`** — every root the engine's own runner writes: only the actor's claimed steps do. These other surfaces still count each live run's root as running on `wf`, so they can show `wf` saturated while dispatch is still admitting its steps: Insights `running`, `saturation` and `unservable_backlog`; the `taskq.jobs.running` gauge; `taskq.jobs.by_status{status="running"}`; the per-queue running columns on the admin queues overview and `taskq queues depth` (`_QUEUE_OVERVIEW_SQL` / `_DEPTH_SQL_TEMPLATE`); and `move_actor_queue`'s `running_jobs_left`. The list is not exhaustive — any reader that counts running rows sees roots unless it subtracts them. **The strict instrument is `reservations`** — declare one when the bound must hold. |
+| `max_concurrent` | the per-round admission **damper** — NOT a hard fleet-wide cap. The dispatch claim's per-actor arithmetic reads `actor_config.max_concurrent` and admits up to the value per round per producer, so the in-flight count can exceed it under concurrent dispatchers (the over-dispatch bound is `(num_producers - 1) * max_concurrent` per round — the vanilla field's own law, [Actors](actors.md#choosing-a-concurrency-control)). A run's root row (`step_key = '__flow__'`), which stays `running` for the whole run, never counts toward the value **when it is written on `wf`** — every root the engine's own runner writes: only the actor's claimed steps do. These other surfaces still count each live run's root as running on `wf`, so they can show `wf` saturated while dispatch is still admitting its steps: Insights `running`, `saturation` and `unservable_backlog`; the `taskq.jobs.running` gauge; `taskq.jobs.by_status{status="running"}`; the per-queue running columns on the admin queues overview and `taskq queues depth`; and `move_actor_queue`'s `running_jobs_left`. The list is not exhaustive — any reader that counts running rows sees roots unless it subtracts them. **The strict instrument is `reservations`** — declare one when the bound must hold. |
 | `reservations` | the STRICT slots: a list of [`ConcurrencyReservation`](rate-limiting.md#concurrencyreservation) objects (`taskq.ratelimit.reservation`) — the dispatch-admission gate the vanilla path enforces via the leased `reservation_slots` rows (the machinery is [Rate limiting](rate-limiting.md)). The boot collects the nodes' declared instances into the worker's resolved registry and materializes their slot rows in the ensure-slots pass — the same pass the vanilla actors' reservations ride (deliberately NOT gated on the vanilla actor registry, so a pure-workflow worker slots its own). |
 | `result_ttl` | the node result's in-DB TTL in seconds — the vanilla result-expiry sweep's own knob, seeded on the stored row. |
 | `capacity_owner` | who owns the STORED capacity columns once the row exists (accepted on `@app.actor(...)` and on the route's `RouteArm(...)`; not a `step()` param). `"operator"` (the default) is the seed-only law: the literal seeds the row once, the operator owns it thereafter, and a later literal change LOGS a mismatch, never writes. `"code"` is the opt-out: the boot sync REWRITES `max_concurrent` and `result_ttl` from the literal on every boot, so a changed literal deploys by code instead of doing nothing after first boot. Because `max_pending` is not on the workflow surface, workflow cohorts project it as omitted (`UNSET`), preserving any stored `max_pending` untouched under both owners (on vanilla `@actor`, explicit `max_pending=N`/`None` converges under `capacity_owner="code"` while omitted `max_pending` preserves stored state). The queue assignment stays operator-owned under both owners. |
@@ -1459,7 +1460,7 @@ sub-second wake, and nothing in this release claims one.
 A workflow that must bound how many of its runs are in flight at once declares
 the bound on the workflow, not on a step:
 
-```python no-exec — not executed: excerpt — the declaration shape; the runnable proof is tests/test_wf_max_active_runs.py
+```python
 from taskq.workflows import Promise, StepContext, WorkflowApp, build, step
 
 app = WorkflowApp()
@@ -1523,7 +1524,7 @@ and completes its node rows instead of returning it empty.
 "At most one run per account per hour" is one declaration on the workflow plus
 the entity key on each create:
 
-```python no-exec — not executed: excerpt — the declaration shape; the runnable proof is tests/test_wf_unique_for.py
+```python no-exec — not executed: excerpt — the declaration shape (the behaviour is covered by the engine's own test suite)
 from datetime import timedelta
 
 from taskq.workflows import Promise, StepContext, WorkflowApp, build, step
@@ -1581,7 +1582,7 @@ ladder burns out. When the application wants one callback per RUN — "post the
 final report", "release the tenant's slot", "page someone if the import
 failed" — the workflow declares `on_terminal`:
 
-```python no-exec — not executed: excerpt — the declaration shape; the runnable proof is tests/test_wf_on_terminal_hook.py and tests/test_wf_producer_admission_and_terminal_hook.py
+```python no-exec — not executed: excerpt — the declaration shape (the behaviour is covered by the engine's own test suite)
 from taskq.workflows import (
     ExecutionPolicy,
     Promise,
@@ -1741,7 +1742,7 @@ service locator) and without module globals (untestable, unswappable).
 The seam: declare a `Deps` dataclass PER APP and bind ONE instance at
 the door; bodies OPT IN by declaring it:
 
-```python no-exec — not executed: excerpt — the deps SEAM's declaration shape (the bodies' names live in the app's own module; the RUNNABLE seam demo is examples/workflows.py's EnrichClient, verified: tests/test_wf_demo_legs.py)
+```python no-exec — not executed: excerpt — the deps SEAM's declaration shape (the bodies' names live in the app's own module; the RUNNABLE seam demo is examples/workflows.py's EnrichClient)
 from dataclasses import dataclass
 
 from taskq.workflows import Promise, StepContext, WorkflowApp, build, map_source, step
@@ -1831,7 +1832,7 @@ ANNOTATION only). The accepted shapes, each shape's ONE teardown owner
 named; every resolved instance has EXACTLY ONE teardown owner and undergoes
 at most one teardown attempt:
 
-```python no-exec — not executed: excerpt — the deps_factory= shapes, each shape's ONE teardown owner named (the runnable proof: tests/test_wf_deps_factory.py — every shape resolved once, released once, against the pg fixtures)
+```python no-exec — not executed: excerpt — the deps_factory= shapes, each shape's ONE teardown owner named (the `deps=` form is the one examples/workflows.py binds)
 from contextlib import asynccontextmanager
 
 from taskq.workflows import WorkflowApp
@@ -2360,9 +2361,9 @@ re-execution safe.
 The wiring's typing story has TWO faces, and both are load-bearing:
 
 1. **The checker face** (static): the plain-function bodies are
-   checker-typed end to end; the negative probes live in
-   `tests/typeprobe/` (pyright 1.1.414 + ty 0.0.85, the CI
-   `type-probes` gate). The checker is ABSENT at runtime — which is
+   checker-typed end to end; the negative type corpus is checked by
+   both pinned checkers (pyright 1.1.414 + ty 0.0.85, the CI
+   static-type gate). The checker is ABSENT at runtime — which is
    exactly why the second face exists.
 2. **The validator face** (runtime, checker-independent): `wf.validate()`
    re-proves the wiring's totality from the compiled graph (the rules
@@ -2371,8 +2372,8 @@ The wiring's typing story has TWO faces, and both are load-bearing:
 
 ### The two faces — what each one owns (the honest boundary)
 
-The mechanism shipped in the verbs is probe-proven (the type-mechanism
-corpus, `wf_generic_step_negative_types.py`, on both pinned checkers):
+The mechanism shipped in the verbs is proven on both pinned checkers
+(the negative type corpus):
 `Promise` is COVARIANT; `step[R]` infers `R` from the body's declared
 return (`step(fetch, params)` wires a `Promise[Report]` when `fetch`
 returns `Report`); `gather[R]` preserves the element type
@@ -2386,7 +2387,7 @@ and neither covers the other's:**
 | the handle flow: an unconsumed data handle passed to `build` as a residual (`Promise[Report]` in the `Promise[Never]` slot) | **The checker, at typing** | `build(...)` call — an error in the IDE and in CI (`reportArgumentType` / `invalid-argument-type`) |
 | the handle flow: a consumer that DECLARES the handle type (`Promise[Config]`) handed the wrong handle (`Promise[Report]`) — the contravariant-consumer rejection | **The checker, at typing** (live because `Promise` is covariant) | the handle-passing call site |
 | the handle flow: `gather`'s element type threaded to a typed join consumer (`Promise[list[Report]]` where `Promise[list[Config]]` is declared) | **The checker, at typing** | the join-consumer call site |
-| the promise-as-data mistake (a promise passed where the DECODED model / list is wanted — the direct unit-call form) | **The checker, at typing** (the corpus's `wf_api_negative_types.py`) | the unit-call site |
+| the promise-as-data mistake (a promise passed where the DECODED model / list is wanted — the direct unit-call form) | **The checker, at typing** (the corpus's API negative types) | the unit-call site |
 | the DECODED-payload compat: a producer's body returns `Report`, a consumer's body declares `Config` | **`validate()`, at build** — `E5-incompatible-consumer` | `compiled.validate()` / worker boot |
 | the DECODED-payload hole: the consumer's param carries NO model annotation (`Any` / a plain dict — the duck-shaped hole) | **`validate()`, at build** — `E5-incompatible-consumer` | `compiled.validate()` / worker boot |
 | a promise nobody consumes, nobody sunk, nobody named terminal (not passed to `build` at all) | **`validate()`, at build** — `E2-produced-never-consumed` | `compiled.validate()` / worker boot |
@@ -2400,9 +2401,9 @@ see a decoded model inside an erased argument list. That is why the
 canonical wrong graph "producer `Report` → consumer wanting `Config`"
 caught at the WIRING SITE (`step(consume, produced_promise)`) is NOT a
 checker error — the wiring call is erased — and IS a validate() refusal
-(`E5`) the moment the graph compiles. The corpus asserts this boundary
-as its own probe (`probe_wiring_site_decoded_payload_is_the_validators_face`):
-the line must stay CLEAN under both checkers, and the gate's
+(`E5`) the moment the graph compiles. The negative type corpus
+asserts this boundary as its own case: the wiring line must stay CLEAN
+under both checkers, and the gate's
 unmarked-error rule fails the corpus if it ever fails. What the IDE
 catches at typing is the HANDLE flow; what `validate()` catches at build
 is the DECODED-payload compat. Read the gate's error as the handle-flow
@@ -2519,12 +2520,12 @@ its children, so no join outlives its flow):
 
 ```python
 import asyncio
-import os
 
 import asyncpg
 from pydantic import BaseModel
 
 import taskq.migrate
+from taskq.settings import TaskQSettings
 from taskq.workflows import (
     ChildCancelled,
     ChildFailed,
@@ -2610,10 +2611,11 @@ def docs_childflow_parent() -> Promise[object]:
 
 
 async def main() -> None:
-    dsn = os.environ["TASKQ_PG_DSN"]
-    schema = os.environ.get("TASKQ_SCHEMA_NAME", "taskq")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="pre")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="post")
+    settings = TaskQSettings.load()
+    dsn = str(settings.resolved_pg_dsn_direct)
+    schema = str(settings.schema_name)
+    # phase=None applies every migration phase, matching `taskq migrate up`.
+    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase=None)
     pool = await asyncpg.create_pool(dsn)
 
     from taskq.workflows import FlowRunner
@@ -2873,7 +2875,7 @@ merely its type. An exception the BODY raised is a BODY failure even
 when it wears a `ConnectionError` face — the loop's typed failure
 (`LoopBodyFailure`, the flow terminalized); a body cannot forge an
 infra fault (the poison-body wedge — 20 crashed rows, a `running` flow
-forever — is the rejected variant `tests/test_wf_loop_pins.py` keeps
+forever — is the rejected variant the loop coverage keeps
 failing). An infra fault raised by the DRIVER'S OWN machinery reclaims:
 the ledger says `crashed`, the ladder does NOT burn, the lease machinery
 re-claims from the ledger, the loop completes on the re-claim.
@@ -2937,8 +2939,7 @@ nothing would ever revive it) or `abandoned` derives the FAILED-class
 terminal, never liveness. The runbook asymmetry: a corpse that reports
 `running` forever is the wedge (the operator must notice forever); an
 honest failed terminal is resumable-by-rerun. The wedged root heals on
-ONE maintenance pass — the pin family
-`tests/test_wf_crashed_terminal_wedge.py` holds the semantics, the
+ONE maintenance pass — the regression pin covers the semantics, the
 mutation pin (the assertion fails on a corpse), and the zombie audit's
 spellings. The LEDGER's `crashed` rows are the ATTEMPT-level reclaim
 receipt (the row re-pends — the real crash recovery), never a terminal.
@@ -2948,7 +2949,7 @@ fire early — the successor hazard is the PREMATURE TERMINAL (the run
 finalizing while work is live), and the fence for it is the shipped
 rows-only derivation itself: the root finalizes only when every row is
 terminal (or resolved-blocked). A derivation cannot fire early because
-it is not a fire at all. The 30-sweep probe (a mid-stream death, then
+it is not a fire at all. The 30-sweep recovery check (a mid-stream death, then
 30 hard sweep passes with NO worker) holds: nothing terminalizes,
 `firable=0`, zero join-wait rows — the join machinery is inert in this
 design.
@@ -3096,11 +3097,11 @@ unless `child_driven=True`); `definitions.validate_fork` enforces both
 only when `fork.join is not None`, so a joinless engine
 `ForkSpec(join=None)` and streaming `chain_source`/`emit_batch` have no
 join counter to exceed (only the resolved `map_index` domain applies). A
-typed `route` (`FlowRunner._route_fork`) validates its join-bearing fork
+typed `route` validates its join-bearing fork
 on the **body path**, before the finalize, and an oversized route fails
 deterministically with `FanInBoundExceededError` before any row is
-written. A `map_source` (`FlowRunner._map_fork`) runs inside
-`_finalize_success` after the identity-domain check: more than
+written. A `map_source` fork runs inside
+the finalize's success path after the identity-domain check: more than
 `ceiling + 1` items fails first with `MapIndexExhaustedError`, and
 `insert_fork` then enforces `validate_fork`'s join bounds with
 `FanInBoundExceededError` before the children are written. On a
@@ -3490,7 +3491,7 @@ carrying the finish-with-what-you-have state — the user not watching
 is a RESULT, typed and named, never a hang and never a failure. A body
 that ignores the arm fails the checker (the fall-through against the
 body's declared return; the bare unwrap against the missing attribute —
-the type-probe corpus holds both markers). `SignalTimeoutError` stays
+the negative type corpus holds both markers). `SignalTimeoutError` stays
 in the vocabulary for the body that WANTS the failure — the escalation
 ladder's own use: raise it yourself off the `Expired` member. (The
 example honors the loop's shape law — ONE wait per iteration; the
@@ -3591,12 +3592,12 @@ RESUMES. The timer's point is the continuation, never the fail-close.
 
 ```python
 import asyncio
-import os
 
 import asyncpg
 from pydantic import BaseModel
 
 import taskq.migrate
+from taskq.settings import TaskQSettings
 from taskq.workflows import (
     Promise,
     StepContext,
@@ -3632,10 +3633,11 @@ async def remind_body(ctx: StepContext, params: FollowUp) -> str:
 
 
 async def main() -> None:
-    dsn = os.environ["TASKQ_PG_DSN"]
-    schema = os.environ.get("TASKQ_SCHEMA_NAME", "taskq")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="pre")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="post")
+    settings = TaskQSettings.load()
+    dsn = str(settings.resolved_pg_dsn_direct)
+    schema = str(settings.schema_name)
+    # phase=None applies every migration phase, matching `taskq migrate up`.
+    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase=None)
     pool = await asyncpg.create_pool(dsn)
     outcome = await run(app.get("reminder_flow"), pool, schema)
     print(f"claim={outcome.claim.kind} outcome={outcome.outcome} result={outcome.result}")
@@ -3763,7 +3765,7 @@ the table. ONE stream, ONE cursor serves both classes — a second
 seq-cursor space would re-create the fleet's SSE-vocabulary
 fragmentation. The projection is additive best-effort writes at the
 claim/finalize seams: the finalize's own transactions are untouched (the
-zero-finalize-changes probe is a shipped pin).
+zero-finalize-changes check is a shipped pin).
 
 **The progress-lie fence (the display law):** the node's STATUS
 derives from the LEDGER; the progress renders INSIDE the terminal state,
@@ -4125,7 +4127,15 @@ mirror, and the per-node truth lives in the rows and the run page.
 
 ## Visualizing workflows: the admin's run explorer
 
-The admin UI's **Workflows** tab is the run explorer: the runs list (the inventory question — newest first, capped at 200), and the run page (`/taskq/workflows/{run_id}`):
+The admin UI's **Workflows** tab is the run explorer: the runs list (the inventory question — newest first, capped at 200), and the run page (`/admin/workflows/{run_id}`):
+
+**Every path below is prefixed by the admin mount's `base_path`.** The
+standalone `taskq ui serve` mounts at `/admin`; a host that mounts the
+admin router under a prefix of its own
+(`include_router(bundle.router, prefix="/ops")`, as `examples/app.py`
+does with `/taskq`) serves the same routes as
+`{base_path}/workflows/{run_id}`, and the bundle's own links and form
+actions follow the `base_path` it was built with.
 
 **Setup**: the admin router mounts with the auth posture configured
 (`TASKQ_ENVIRONMENT=dev` for local, or an `auth_dependency` — the
@@ -4142,7 +4152,7 @@ imported in THAT process to validate and drive the hold's payload.
 - **The runs list's deferral badge** — the same state at the RUN level: a run with a node sitting on a live deferral renders the badge on its runs-list row (the sitting nodes' count, the earliest next fire, the deferral depth) — a pathologically deferring run is visible from the INVENTORY, never only after opening the run. A run with no sitting deferral renders no badge.
 - **The holds & decisions** — the held row's waiting-on state: the gate, the node, the epoch, the deadline, the author's reason/tool/args, the DECLARED payload schema, and a prefilled valid example. The Resolve form delivers through the typed door (the wrong payload answers the named pydantic error inline; the hold survives — and the REFUSAL ITSELF is audited: the trail records the refused attempt with its reason, so probing the door is as visible as using it). Resolved holds render as decisions (the rows-alone audit).
 - **The audit trail** — every operator action on the run (resolve/deliver/cancel) is a ROW here: the principal, the action, the reason. This includes the REFUSED actions — a shape-refused resolve or deliver writes its `refused` row (the refusal is the action). Reads are never audited.
-- **The live transport** — SSE (`/taskq/api/runs/{id}/stream`): every frame is a revisioned FULL snapshot; the seq-cursor drops stale frames; `Last-Event-ID` (EventSource supplies it for free on reconnect) continues the cursor and the next frame carries the whole state — **the reconnect never loses state**. The stream re-checks the admin session every poll — a session revoked MID-STREAM ends the stream at the next tick (the same law `/sse/{topic}` keeps; a verifier error or a hung verifier fails closed). An UNKNOWN run id is a `404` at subscribe (the same subscribe-time refusal `/sse/{topic}` gives an unknown topic) — a run that exists but has no node rows yet still streams. The page sets `suppress_refresh=True` (the meta refresh would destroy the live SVG).
+- **The live transport** — SSE (`/admin/api/runs/{id}/stream`): every frame is a revisioned FULL snapshot; the seq-cursor drops stale frames; `Last-Event-ID` (EventSource supplies it for free on reconnect) continues the cursor and the next frame carries the whole state — **the reconnect never loses state**. The stream re-checks the admin session every poll — a session revoked MID-STREAM ends the stream at the next tick (the same law `/sse/{topic}` keeps; a verifier error or a hung verifier fails closed). An UNKNOWN run id is a `404` at subscribe (the same subscribe-time refusal `/sse/{topic}` gives an unknown topic) — a run that exists but has no node rows yet still streams. The page sets `suppress_refresh=True` (the meta refresh would destroy the live SVG).
 - **The no-JS story, stated honestly**: the no-JS surface is the SERVER-RENDERED INITIAL SNAPSHOT (the state at page load, from the same grouped query the boot JSON carries). No interactive no-JS mode is invented; without JS the page is a snapshot, and says so where the live badge would be.
 
 ## The diagnosis runbook
@@ -4180,7 +4190,7 @@ Every workflow fact is a row in the same database; the CLI and the explorer are 
   the Python kwarg is `flow_id=` (the claim's own `JobId`);
   `HitlClient.list` accepts `run=` (canonical) and `flow_id=`; the CLI
   spells it `run_id` (`taskq flows holds <run_id>`); the admin URL is
-  `/taskq/workflows/{run_id}`. One id — the `jobs` root row — spelled
+  `/admin/workflows/{run_id}`. One id — the `jobs` root row — spelled
   per surface.
 - **"Hold" is the user-facing concept**: a node waiting on a human, a
   deadline, or a typed signal. The implementation names it in places

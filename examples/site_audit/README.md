@@ -39,9 +39,8 @@ AUDIT COMPLETE  planned=9  sensor=5  panel=4  investigations=1  failed=[]  wall=
 
 ## The drills (each face, proved on a live database)
 
-Every drill provisions its OWN schema (`<TASKQ_SCHEMA_NAME>_probe_<slug>`)
-— fresh migrations, no cross-drill state — and prints its receipt plus
-the assertion verdict. The rate-limit drill additionally spawns a worker
+Every drill provisions its OWN schema — fresh migrations, no cross-drill
+state — and prints its receipt plus the assertion verdict. The rate-limit drill additionally spawns a worker
 process (the buckets are honored at the fleet's dispatch claim, which the
 in-process driver does not traverse), and the resume drill sets
 `TASKQ_AUDIT_DELAY_S=1.5` (the arms' per-site latency — the knob that

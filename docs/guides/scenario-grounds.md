@@ -1,6 +1,6 @@
 # The Scenario Grounds — seven behaviors, run and verified
 
-Seven runnable scripts live in [`examples/scenario_grounds/`](https://github.com/AZX-PBC-OSS/TaskQ/tree/main/examples/scenario_grounds), one production behavior each. Every script drives real workflows against a real Postgres (and a real Redis when a worker joins), prints the states it exercised and the rows it verified — one `EVIDENCE {…}` line per check — and ends green only when the rows told the truth it promised. The companion test (`tests/test_scenario_grounds.py`) runs each script and asserts the printed evidence's row-truth.
+Seven runnable scripts live in [`examples/scenario_grounds/`](https://github.com/AZX-PBC-OSS/TaskQ/tree/main/examples/scenario_grounds), one production behavior each. Every script drives real workflows against a real Postgres (and a real Redis when a worker joins), prints the states it exercised and the rows it verified — one `EVIDENCE {…}` line per check — and ends green only when the rows told the truth it promised. A companion test suite runs each script and asserts the printed evidence's row-truth.
 
 Each scenario builds its own schema from scratch (`grounds_s1` … `grounds_s7`), so any of them re-runs cleanly and none sees another's rows. To run one:
 
@@ -26,7 +26,7 @@ The scenarios in one line each; the link on the scenario's name is its script:
 The scripts print two kinds of line: the story in plain English, and
 one machine-readable `EVIDENCE {…}` line per check. The evidence lines
 are the rows' own testimony — statuses, counts, orderings read back
-from the database — and the companion test asserts them, so a scenario
+from the database — and the companion suite asserts them, so a scenario
 that stops telling the truth fails its test rather than printing a
 convincing story.
 

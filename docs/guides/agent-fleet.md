@@ -17,9 +17,9 @@ example files:
 - **`examples/deep_research_web.py`** — the approval board: one
   broadcast listener, per-user SSE streams, the resolve door.
 
-The guide walks them line by line. The files run as written (their
-verification lives in `tests/test_wf_demo_legs.py` and
-`tests/test_wf_hitl_web_demo.py`, run twice for this guide's capture).
+The guide walks them line by line. The files run as written: the demo
+apps are exercised end to end by the repository's integration suite, and
+the fence on this page is executed by the docs harness.
 
 ## The minimal gate, runnable
 
@@ -31,12 +31,12 @@ example runs standalone):
 
 ```python
 import asyncio
-import os
 
 import asyncpg
 from pydantic import BaseModel
 
 import taskq.migrate
+from taskq.settings import TaskQSettings
 from taskq.workflows import (
     Expired,
     FlowRunner,
@@ -78,10 +78,11 @@ def mini_research() -> Promise[object]:
 
 
 async def main() -> None:
-    dsn = os.environ["TASKQ_PG_DSN"]
-    schema = os.environ.get("TASKQ_SCHEMA_NAME", "taskq")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="pre")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="post")
+    settings = TaskQSettings.load()
+    dsn = str(settings.resolved_pg_dsn_direct)
+    schema = str(settings.schema_name)
+    # phase=None applies every migration phase, matching `taskq migrate up`.
+    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase=None)
     pool = await asyncpg.create_pool(dsn)
 
     runner = FlowRunner(app.get("mini_research"), pool, schema)
@@ -138,7 +139,7 @@ Three things to notice, because the whole pattern hangs on them:
 
 ### The gate's payload and the carry
 
-```python no-exec — not executed: verbatim fragment of examples/deep_research.py (verified: tests/test_wf_demo_legs.py drives this file; the capture rides the docs lane's report)
+```python no-exec — not executed: verbatim fragment of examples/deep_research.py (driven end to end by the repository's integration suite)
 class ContinueApproval(BaseModel):
     """THE GATE'S PAYLOAD: the human's answer to "keep researching?"."""
 
@@ -165,7 +166,7 @@ can't be consumed.
 
 ### The iteration: free passes, the gate, the fail-close
 
-```python no-exec — not executed: verbatim fragment of examples/deep_research.py (verified: tests/test_wf_demo_legs.py)
+```python no-exec — not executed: verbatim fragment of examples/deep_research.py (driven end to end by the repository's integration suite)
 async def research_iteration(
     ctx: StepContext, carry: ResearchState
 ) -> Done[ResearchState] | Refine[ResearchState]:
@@ -219,7 +220,7 @@ Read this as three decisions, each typed:
 
 ### The loop declaration and the budget walls
 
-```python no-exec — not executed: verbatim fragment of examples/deep_research.py (verified: tests/test_wf_demo_legs.py)
+```python no-exec — not executed: verbatim fragment of examples/deep_research.py (driven end to end by the repository's integration suite)
 CONTINUE_GATE = GateDecl(
     name="ContinueApproval", payload_models=(ContinueApproval,), timeout_s=APPROVAL_TIMEOUT_S
 )
@@ -277,7 +278,7 @@ the policy is the body's own `match` arm.
 `examples/deep_research_web.py` is the web half — the hosting
 application's own approval UI. Its five load-bearing decisions:
 
-```python no-exec — not executed: verbatim fragment of examples/deep_research_web.py (verified: tests/test_wf_hitl_web_demo.py builds this app over its own pool)
+```python no-exec — not executed: verbatim fragment of examples/deep_research_web.py (built and driven by the repository's test suite)
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
     live_pool = await asyncpg.create_pool(pool) if owned else pool
@@ -297,7 +298,7 @@ single dedicated LISTEN connection is the fan-out's hub. Every watching
 browser is a subscriber to this one listener — do NOT open a LISTEN
 connection per user (the capacity tax lands on the pool).
 
-```python no-exec — not executed: verbatim fragment of examples/deep_research_web.py (verified: tests/test_wf_hitl_web_demo.py)
+```python no-exec — not executed: verbatim fragment of examples/deep_research_web.py (built and driven by the repository's test suite)
 @app.get("/runs/{run_id}/events")
 async def run_events(run_id: str, request: Request) -> StreamingResponse:
     """THE PER-USER SSE STREAM: the fan-out scoped by authz."""
@@ -316,7 +317,7 @@ cannot leak another run's holds even if the endpoint wanted it to. The
 admin's `/sse/holds` topic is the OPS surface (every hold, operator
 session); THIS is the embedding face (one run, its user).
 
-```python no-exec — not executed: verbatim fragment of examples/deep_research_web.py (verified: tests/test_wf_hitl_web_demo.py)
+```python no-exec — not executed: verbatim fragment of examples/deep_research_web.py (built and driven by the repository's test suite)
 async def _render_frame(event: HoldEvent, client: HitlClient) -> str:
     if isinstance(event, HoldCreated):
         # THE ROW READ (leg 3): the pointer event fetches the context
@@ -331,7 +332,7 @@ names the hold; the board reads the context (reason, deadline) from
 the tool args reaches neither the enumeration nor the knock. And the
 union's fourth member exists for the outage window:
 
-```python no-exec — not executed: verbatim fragment of examples/deep_research_web.py (verified: tests/test_wf_hitl_web_demo.py)
+```python no-exec — not executed: verbatim fragment of examples/deep_research_web.py (built and driven by the repository's test suite)
     if isinstance(event, Backfilled):
         # THE RECONCILE (the fourth member): forwarded verbatim — the
         # board drops any card the snapshot disowns.
@@ -410,7 +411,7 @@ derived from the row's own reason.
 
 ## The operator's day
 
-- **The run explorer** — the admin's `/taskq/workflows/{run_id}`: the
+- **The run explorer** — the admin's `/admin/workflows/{run_id}`: the
   graph view with the taken paths, the map's hexagon (its children
   addressed by `?map_index=N`), the held node's amber. The timeline
   reconstructs from rows alone; mid-hold it names the pending tool and
@@ -438,7 +439,7 @@ durability is the database. The concept map and the worked port are in
 
 ## Where the limits are (honest)
 
-- **The agent loop inside a node is yours.** TaskQflow owns the durable
+- **The agent loop inside a node is yours.** TaskQ owns the durable
   DAG around the loop — the fan-out, the joins, the holds, the retries.
   Message accumulation and tool-call turns inside one node are the
   agent framework's job; the two compose by keeping the framework

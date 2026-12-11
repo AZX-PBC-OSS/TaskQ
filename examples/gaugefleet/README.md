@@ -87,7 +87,7 @@ uv run python -m examples.gaugefleet.run_demo --drill all
 
 The harness applies TaskQ's migrations, (re)creates the example's tables,
 starts a real `taskq worker` subprocess per drill, and runs four drills whose
-receipts land in `.measurements/probe-dash/`:
+receipts land under `.measurements/`:
 
 | Drill | What it proves |
 |---|---|

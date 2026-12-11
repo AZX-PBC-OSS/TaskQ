@@ -4,7 +4,7 @@ Seven runnable scenarios, one production behavior each. Every script
 drives real workflows against a real Postgres (and a real Redis when a
 worker joins), prints the states it exercised and the rows it verified,
 and ends green only when the rows told the truth it promised. The
-companion test (`tests/test_scenario_grounds.py`) runs each script and
+companion test suite runs each script and
 asserts the printed evidence's row-truth.
 
 ## Running a scenario

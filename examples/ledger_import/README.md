@@ -48,7 +48,7 @@ the engine is the `taskq-py[flows]` extra's opt-in):
 
 ## Run it
 
-Start Postgres (any instance 15+), then:
+Start Postgres (18.6+), then:
 
 ```bash
 export TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq
@@ -73,7 +73,7 @@ uv run taskq flows status <run_id>
 The whole drill suite runs as one command (it resets the demo tables,
 runs the cold import, the re-import, the cache run, a mid-import
 crash + recovery, and the operator-view captures, writing its receipts
-into `.measurements/probe-import/`):
+under `.measurements/`):
 
 ```bash
 uv run python -m examples.ledger_import.drills "postgresql://postgres:taskq@localhost:5432/taskq"
@@ -101,11 +101,11 @@ uv run python -m examples.ledger_import.drills "postgresql://postgres:taskq@loca
   TERMINAL run's key replays as `existing-terminal` with the recorded
   result.
 - `cache=True` promises the body is DETERMINISTIC for the same input.
-  The example makes the promise honest by feeding the feed's content
-  hash through the run input, so the cache address is content-keyed.
-  A body whose source file cannot be verified (stdin, exec) is not
-  cacheable — the runner logs `step-cache-unaddressable` and caches
-  nothing.
+  The example makes the promise honest by wiring the feed spec,
+  including its content hash, as the cached node's payload, so the
+  cache address is content-keyed. A body whose source cannot be
+  verified (stdin, exec) is refused at wiring with
+  `E20-cache-unverifiable-source`, not silently left uncached.
 - The crash drill injects a hard `os._exit` after the Nth apply-batch
   commits (`LEDGER_CRASH_AT`), which is the crash class where the
   process vanishes with some batches terminal and some in flight.

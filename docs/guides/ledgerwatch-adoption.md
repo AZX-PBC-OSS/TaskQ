@@ -1,6 +1,6 @@
 # LedgerWatch: the adoption story (a worked build-through)
 
-A compliance-monitoring service — **LedgerWatch** — built ON TaskQflow,
+A compliance-monitoring service — **LedgerWatch** — built ON TaskQ,
 the way an adopting team builds: a transaction batch flows ingest →
 enrich (a fan-out over a flaky external API) → branch by risk class →
 HIGH-risk transactions hold for a human approval (the Expired arm
@@ -16,7 +16,6 @@ graphs, drive the run, resolve the human's hold, read the typed report.
 
 ```python
 import asyncio
-import os
 from dataclasses import dataclass
 from typing import Literal
 
@@ -24,6 +23,7 @@ import asyncpg
 from pydantic import BaseModel
 
 import taskq.migrate
+from taskq.settings import TaskQSettings
 from taskq.workflows import (
     Expired,
     FlowRunner,
@@ -149,9 +149,10 @@ async def queue_for_review(
 ) -> PendingReviewTxn:
     # THE HIGH-RISK ARM: open ONE review run for the transaction
     # (idempotent by the run key). THE HOLD LIVES THERE — a hold's
-    # identity is (workflow_id, node_key, signal_name, epoch): map
-    # SIBLINGS of one step share the node key, so holds in map children
-    # collide; the per-txn run gives every hold its own node.
+    # identity is (workflow_id, node_key, signal_name, hold_epoch) plus
+    # the map index, so concurrent holds from map siblings are
+    # individually addressable; the separate review run is a design
+    # choice (the review has its own graph and its own operator page).
     runner = FlowRunner(_APPS["review"].get("txn_review"), pool, SCHEMA)
     claim = await runner.create_flow(
         input=ReviewRequest(txn_id=txn.txn_id), run_key=f"review:{txn.txn_id}"
@@ -248,10 +249,11 @@ _APPROVAL_GATE = GateDecl(
 
 async def main() -> None:
     global SCHEMA
-    dsn = os.environ["TASKQ_PG_DSN"]
-    SCHEMA = os.environ.get("TASKQ_SCHEMA_NAME", "taskq")
-    await taskq.migrate.apply_pending_locked(dsn, schema=SCHEMA, phase="pre")
-    await taskq.migrate.apply_pending_locked(dsn, schema=SCHEMA, phase="post")
+    settings = TaskQSettings.load()
+    dsn = str(settings.resolved_pg_dsn_direct)
+    SCHEMA = str(settings.schema_name)
+    # phase=None applies every migration phase, matching `taskq migrate up`.
+    await taskq.migrate.apply_pending_locked(dsn, schema=SCHEMA, phase=None)
     pool = await asyncpg.create_pool(dsn)
     app = WorkflowApp(deps=pool)  # the deps bound ONCE at the door
     wire(app)
@@ -344,23 +346,30 @@ LEDGERWATCH_TEST_DSN=postgresql://postgres:taskq@localhost:5802/taskq \
 2. **The route attaches to a wired source node** — a map's derived join
    declares no body, so a route cannot hang off `enrich.join` directly;
    the identity pass-through step is the honest spelling.
-3. **A HITL hold needs its own node key.** A hold's identity is
-   `(workflow_id, node_key, signal_name, hold_epoch)` — map SIBLINGS of
-   one step share the node key, so two transactions holding
-   CONCURRENTLY in one map collide on one hold row (one answer wakes one
-   sibling; the other wedges). The product's remedy: ONE review run per
-   transaction — the run id is the hold's address — idempotent by the
-   run-key arbiter under the feed's re-delivery.
-4. **The map item's ladder caps at 3 attempts** regardless of the wired
-   `max_attempts` (the row carries the value; the ladder does not honor
-   it — the always-fail probe's evidence). The deep retry budget for
-   TRANSIENT external errors is the CLIENT's own policy, in the body;
-   the engine's ladder stays for crashes and reclaims.
-5. **The substep's replay-dedup is not free** — a 300-child fan-out's
-   max in-flight dropped 32 → 4 with the call substep-ledgered (the
-   ledger claim serializes concurrent map children). Substep the calls
-   that canNOT tolerate a re-run; let the at-least-once boundary carry
-   the ones that can (a deterministic verdict re-lands the same value).
+3. **A hold's identity includes the node key AND the map index.**
+   `(workflow_id, node_key, signal_name, map_index, hold_epoch)` — map
+   siblings of one step share the node key, and their holds are still
+   distinct rows, individually addressable and resolvable. The product
+   still opens ONE review run per transaction, because the review is
+   its own graph with its own operator page (and the run key keeps the
+   feed's re-delivery and the body's own re-execution on the same run).
+4. **The map item's ladder honours the wired `max_attempts`.**
+   `map_source(..., max_attempts=6)` allows up to six `failed` ledger
+   rows per item; a reclaim (the worker died) re-runs the attempt WITHOUT
+   burning one. The example still keeps a short client-side retry
+   budget in the body for the flaky external API — a performance
+   choice (a flake costs a cheap re-call, not a body re-run), never a
+   compensation for the ladder.
+5. **Substep the calls that cannot tolerate a re-run, and only those.**
+   `ctx.substep` records its memo per node execution plus name — not
+   per attempt — so a replayed body returns the recorded result instead
+   of re-calling. The claim and the terminal write each take their own
+   pool acquisition, so the body holds no connection between them and a
+   hot fan-out is bounded by the workers, not by the pool. The
+   enrichment call here is deliberately NOT substep-ledgered: it
+   tolerates the at-least-once boundary (the verdict is a pure function
+   of the transaction, so a re-run re-calls the API and lands the same
+   value).
 
 ## The durable timer
 

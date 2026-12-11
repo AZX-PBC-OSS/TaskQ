@@ -108,10 +108,10 @@ TASKQ_ADMIN_ACTIONS_ENABLED=true \
    a later boot never overwrites an operator's values.
 5. **The cap's tripwire** — `run_demo`'s tail prints the overlap
    guard's counters: every body that entered the capped stage, and the
-   overlaps (always zero — `max_concurrent=1` and the one-slot
-   reservation keep the not-thread-safe resource single-entry; on a
-   fleet the claim SQL's per-actor arithmetic enforces the same bound
-   the guard screams about).
+   overlaps (always zero in the demo). The one-slot reservation is the
+   strict fleet-wide single-entry guarantee; `max_concurrent=1` is the
+   per-round admission damper, not a hard cap under concurrent
+   dispatchers.
 6. **The reservation's slot rows** — `run_demo` prints the
    `reservation_slots` rows for the demo's bucket: ONE slot, held by
    nobody once the run is terminal (the lease's release face).
@@ -120,8 +120,8 @@ TASKQ_ADMIN_ACTIONS_ENABLED=true \
    arm, against the `wf_signals` hold row under the reserved
    `__timer__` prefix — the clock resolved it, not a sleeping process.
 8. **The retention arms** — `run_demo`'s act 6 fires ONE pass of each
-   arm (the same `taskq.workflows._sweep` functions the leader's
-   sweep loop drives, reading the five settings) against TWO runs:
+   arm (the same sweep functions the leader's sweep loop drives, reading
+   the five settings) against TWO runs:
    the terminal one and a second run parked LIVE at its review hold.
    At the declared 7-day periods nothing is aged out; at a 1µs period
    the TERMINAL run's flow history sweeps (`wf_edge`, `wf_join_fire`,
@@ -155,12 +155,11 @@ in one command.
 ## The smoke test
 
 ```bash
-uv run --no-sync pytest tests/test_wf_flows_demo.py -v
+uv run --no-sync pytest -m examples -k flows_demo -v
 ```
 
-(The `examples` + `integration` markers, the example tests' own
-convention — `tests/test_examples_smoke.py`'s shape. Needs
-testcontainers PG; no Redis.)
+(The `examples` + `integration` markers are the demo tests' convention;
+this demo's cases need testcontainers PG and no Redis.)
 
 ## Notes
 

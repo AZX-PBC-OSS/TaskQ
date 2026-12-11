@@ -13,18 +13,18 @@ production-ready:
    including the failures.
 4. **A failed record's siblings never re-run.**
 
-TaskQflow's answer to each: the emit transaction (the cursor
+TaskQ's answer to each: the emit transaction (the cursor
 checkpoint), the declared in-flight bound (backpressure), the typed
 route (the totality fence), and the per-item retry ladder. The worked
-example is `examples/workflows.py` (verified by
-`tests/test_wf_demo_legs.py`).
+example is `examples/workflows.py` (driven end to end by the
+repository's integration suite).
 
 ## The cursor: page by page, crash-safe
 
 A streaming source is a paged generator. Each yield commits ONE page —
 the children, the edges, and the cursor checkpoint — as one transaction:
 
-```python no-exec — not executed: verbatim fragment of examples/workflows.py (verified: tests/test_wf_demo_legs.py drives this file; the capture rides the docs lane's report)
+```python no-exec — not executed: verbatim fragment of examples/workflows.py (driven end to end by the repository's integration suite)
 async def _screen_source_body(ctx: Any) -> None:
     """The chain source's paged generator: ONE yield = ONE page's emit
     tx (the children + the edges + the cursor checkpoint)."""
@@ -63,12 +63,12 @@ emitted, routed by outcome, every terminal a row:
 ```python
 import asyncio
 import enum
-import os
 
 import asyncpg
 from pydantic import BaseModel
 
 import taskq.migrate
+from taskq.settings import TaskQSettings
 from taskq.workflows import (
     DONE,
     Chain,
@@ -160,10 +160,11 @@ def screen_router() -> Promise[object]:
 
 
 async def main() -> None:
-    dsn = os.environ["TASKQ_PG_DSN"]
-    schema = os.environ.get("TASKQ_SCHEMA_NAME", "taskq")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="pre")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="post")
+    settings = TaskQSettings.load()
+    dsn = str(settings.resolved_pg_dsn_direct)
+    schema = str(settings.schema_name)
+    # phase=None applies every migration phase, matching `taskq migrate up`.
+    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase=None)
     pool = await asyncpg.create_pool(dsn)
 
     runner = FlowRunner(app.get("screen_router"), pool, schema)
@@ -207,7 +208,7 @@ The chain is declared once and instantiated per record. Each step's body
 returns its typed OUTCOME (an enum), and the `Route` sends the record to
 the next step — or `DONE`:
 
-```python no-exec — not executed: verbatim fragment of examples/workflows.py (verified: tests/test_wf_demo_legs.py)
+```python no-exec — not executed: verbatim fragment of examples/workflows.py (driven end to end by the repository's integration suite)
 SCREEN_CHAIN = Chain(
     name="doc-screen-chain",
     start="screen",
@@ -255,7 +256,7 @@ The chain fans records one at a time. For the batch shape — one step
 produces N items, each item runs as its own job, a join collects them —
 the verb is `map_source`:
 
-```python no-exec — not executed: verbatim fragment of examples/workflows.py (verified: tests/test_wf_demo_legs.py)
+```python no-exec — not executed: verbatim fragment of examples/workflows.py (driven end to end by the repository's integration suite)
 @wf_app.workflow("doc_ingest")
 def doc_ingest() -> Promise[object]:
     ingested = step(
@@ -284,7 +285,7 @@ unbounded-materialization failure: 10k items become 10k rows and a
 queue-global throttle is the only brake. The shipped answer is a
 DECLARED per-workflow bound:
 
-```python no-exec — not executed: the wiring face (the bound's declared home is the @app.workflow decorator; verified: the backpressure pins — the captured red shows the unbounded variant blowing the in-flight count 8 > 6)
+```python no-exec — not executed: the wiring face (the bound's declared home is the @app.workflow decorator; a page wider than the bound is refused, and a page that does not fit parks the source)
 @wf_app.workflow("doc_screen_router", max_in_flight=6)  # the DECLARED bound
 def doc_screen_router() -> Promise[object]:
     return build(chain_source(SCREEN_CHAIN, _screen_source_body, key="screen_source"))
@@ -304,7 +305,7 @@ the spot and the source parks — no child row is written. The run
 never lies and never materializes without bound. The stale-payload
 dragon (a dashboard reading a progress row newer than the row it
 describes) dies at the same seam: the terminal-mark's statement carries
-a zero-finalize-changes probe.
+a zero-finalize-changes check.
 
 ## The windows: progress projection + the aggregate read
 
@@ -323,7 +324,7 @@ The map's read-side aggregate is a DECLARED pure function over the
 children's result rows, evaluated at read time — mid-flight, without
 blocking the join:
 
-```python no-exec — not executed: the declared aggregate's shape (verified: the read-side pins drive read_map_aggregate over a declared aggregate)
+```python no-exec — not executed: the declared aggregate's shape (read back through taskq.workflows.read_map_aggregate)
 enriched = map_source(
     ingested,
     enrich_item,
@@ -345,7 +346,7 @@ When one record fails its ladder, the pipeline does not fail the run
 silently, retry the world, or drop the record. The failure fans in as
 part of the COLLECT — and the terminal report derives from it:
 
-```python no-exec — not executed: verbatim fragment of examples/workflows.py (verified: tests/test_wf_demo_legs.py — property 1: doc-doomed fails its first attempt through its ladder; the failure surfaces in the report; the siblings never re-run)
+```python no-exec — not executed: verbatim fragment of examples/workflows.py (property 1: doc-doomed fails its first attempt through its ladder; the failure surfaces in the report; the siblings never re-run)
 class PublishReport(BaseModel):
     """The typed terminal verdict: the failures ride the report, named —
     DERIVED from the run's own collect (the envelope is the truth,

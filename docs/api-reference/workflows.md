@@ -570,9 +570,8 @@ Runs in pytest, CI, and at worker boot; RETURNS the diagnostics — the
 one-pass report as a tuple of validation errors, EMPTY when clean (the
 zero-warning budget a doc example claims is assertable against the
 return); the ERROR-class diagnostics also raise. The THIRTY-ONE rules
-shipped (read
-from `taskq/workflows/api/_validate.py`'s `_run_rules` — E1–E20, E22–E25, W1, the
-two W2 faces, W3, W4, W5, and W6), each classified —
+shipped (each registered in the validator's own rule table — E1–E20,
+E22–E25, W1, the two W2 faces, W3, W4, W5, and W6), each classified —
 **the zero-false-positive doctrine: over-refusing valid graphs is the
 compile's version of over-rejection.**
 
@@ -602,7 +601,7 @@ compile's version of over-rejection.**
 | `E23-run-reservation-overlap` | error | a workflow's `run_reservations` bucket that overlaps one its own nodes, route arms, chain steps or terminal effects acquire — the run holds its run-level buckets for as long as it lives, so the node waits on a bucket its own run holds: a self-deadlock no retry, sweep or operator action can break. Checked as an exact bucket-name collision, as a keyed base name against a concrete bucket under it (`tenant` covers `tenant:foo`, in either direction), and over a finite cohort's own declared keys |
 | `E24-chain-barrier-source` | error | `kind == 'chain_barrier'` exactly when `barrier_source` names a `chain_source` node in this graph. A step carrying a `barrier_source` would consume the source's promise without arming a wait; a barrier with no source (or one naming a non-`chain_source`) would arm a wait nothing resolves. The wiring verbs build both fields together; this rule re-proves them on the compiled graph, which stays publicly mutable |
 | `E25-run-terminal-effect` | error | a workflow's `on_terminal` effect must resolve its own placement from the declaration alone: it is stamped on the run root at `create_flow` and carries no payload, so a payload-keyed rate limit or reservation could never name its bucket and the hook job would be admitted under nothing. The declaration door refuses the same shape with `WorkflowPolicyError`; this rule re-proves it from the compiled graph |
-| `W6-actor-queue-cohort` | warning | THE DERIVED JOIN'S COHORT LAW (the docshelf adoption team's F3): a ROUTE attachment whose derived join (the verb's `queue=`, default `default`) differs from the SOURCE NODE's own queue under the SAME actor splits one actor name over two queues — `actor_config` is keyed by actor (one queue per actor), so a FLEET deployment's boot projection will refuse the graph (or strand its rows) at 3am. This rule reports the conflict AT THE WIRING instead (the W2 precedent's severity: probably wrong, never a refusal — the boot projection's one-queue law stays the refusal door). The remedy for a fleet deployment: DISTINCT actor names per queue (the arm's `RouteArm(actor=..., queue=...)`), or wire the route's `queue=` to the source's own. The plain map's explicit `queue=` (the doc-ingest guide's Shape-4 knob) is an explicit author placement, not the ambush — it stays silent here |
+| `W6-actor-queue-cohort` | warning | THE DERIVED JOIN'S COHORT LAW: a ROUTE attachment whose derived join (the verb's `queue=`, default `default`) differs from the SOURCE NODE's own queue under the SAME actor splits one actor name over two queues — `actor_config` is keyed by actor (one queue per actor), so a FLEET deployment's boot projection will refuse the graph (or strand its rows) at 3am. This rule reports the conflict AT THE WIRING instead (the W2 precedent's severity: probably wrong, never a refusal — the boot projection's one-queue law stays the refusal door). The remedy for a fleet deployment: DISTINCT actor names per queue (the arm's `RouteArm(actor=..., queue=...)`), or wire the route's `queue=` to the source's own. The plain map's explicit `queue=` (the doc-ingest guide's Shape-4 knob) is an explicit author placement, not the ambush — it stays silent here |
 | `W1-eternal-wait` | warning | a gate with no declared timeout — "a workflow that waits forever on a human is a support ticket" |
 | `W2-unknown-queue` | warning | a node projected onto a queue this app cannot see (the actor-not-found parking shape, named at validate) |
 | `W2-join-for-progress` | warning | a join SUNK for display only — the DAG still blocks on it; declare the map's `aggregate=` fn instead |
@@ -612,7 +611,7 @@ compile's version of over-rejection.**
 
 The report is ONE-PASS (tsc-style): every rule's verdict, not the first
 failure alone. The mutation matrix (each mutation flips exactly one
-rule, nothing else) is pinned in `tests/test_wf_validate_pins.py`.
+rule, nothing else) is part of the validator's own test corpus.
 
 ## The Mermaid emission
 
@@ -721,8 +720,8 @@ the test/demo driver:
   max_active_runs_lock_timeout_ms=5000.0, identity_key=None,
   unique_for=None, unique_states=None, unique_for_lock_timeout_ms=5000.0)
   → RunClaim` — the run carries
-  its INPUT on the root row (cut #7: cross-flow data never dies in a
-  Python closure); bodies read `ctx.input`. `root_metadata_extra=` is
+  its INPUT on the root row (cross-flow data never dies in a Python
+  closure); bodies read `ctx.input`. `root_metadata_extra=` is
   extra keys stamped onto the root row's metadata in the SAME create
   transaction (the child flows' provenance pointers land atomically
   with the root — never a post-create UPDATE). `priority=` is the
@@ -752,7 +751,7 @@ the test/demo driver:
   window without an `identity_key` is a documented no-op that warns once per
   runner (`workflow_unique_for_ignored`), exactly as the vanilla enqueue does.
 - `drive(flow_id, *, until="held" | "terminal", tick, max_ticks, execute=True) →
-  str` — the driver (cut #10): no consumer hand-rolls a dispatch-poll
+  str` — the driver: no consumer hand-rolls a dispatch-poll
   loop; the drive is BOUNDED (`max_ticks` — a hang is a defect with no
   stack trace). **The return is the verdict — check it:** `"terminal"`
   (the flow row reached `succeeded`/`failed`/`cancelled`), `"held"`
@@ -770,8 +769,8 @@ the test/demo driver:
   interval: an iteration that runs no node spaces its next poll out (up to
   a bounded ceiling) so a waiting drive is not a 50 Hz query loop, and running
   a node returns it to `tick` immediately.
-- `result(flow_id)` — the terminal node's result, DECODED (cuts
-  #14/#19: never a raw jsonb string). A FAILED run's read raises the
+- `result(flow_id)` — the terminal node's result, DECODED (never a raw
+  jsonb string). A FAILED run's read raises the
   typed `WorkflowRunError` carrying the failing node's error class +
   message — the failure face is AT the read.
 
@@ -825,7 +824,7 @@ ID-ADDRESSED doors that need no `FlowRunner` in hand):
 The dispatch contract: bodies resolve from the REGISTERED DEFINITION
 (the registry is the only body source); the claim is fenced; the
 finalize is the engine's two-tx shape; a body exception ladders
-(attempt failures emit NO terminal — P3 rule 7) with `retry_kind`
+(attempt failures emit NO terminal) with `retry_kind`
 routing (`"permanent"` takes no ladder) and per-node `max_attempts`.
 
 ## The body context's cancellation surface (`StepContext`)
