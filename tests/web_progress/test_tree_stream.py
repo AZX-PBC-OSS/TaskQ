@@ -622,6 +622,32 @@ async def test_tree_stream_delivers_a_queued_descendant_frame_when_drained_at_co
 
 
 @pytest.mark.asyncio
+async def test_tree_stream_skips_subscribe_acks_without_spurious_reconcile() -> None:
+    """Subscribe control acks in the live loop do not trigger a reconciliation read or keepalive."""
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    pool.active_descendants = [False]
+    root_done = _published(job_id=_ROOT, seq=2, status="succeeded", terminal=True)
+    pubsub = _ScriptedPubSub(
+        [
+            {"type": "subscribe", "channel": _root_topic(), "data": 1},
+            {"type": "subscribe", "channel": _tree_topic(), "data": 2},
+            root_done,
+        ]
+    )
+
+    frames = await _frames(await _open_tree(_endpoint(pool, pubsub)), limit=10)
+
+    assert [frame.event for frame in frames] == ["progress", "terminal", "done"]
+    assert json.loads(frames[1].data)["job_id"] == str(_ROOT)
+    assert [entry[0] for entry in pool.log].count("fetchrow") == 1, (
+        "subscribe acks must not trigger a premature PG reconcile"
+    )
+    assert pool.liveness_reads == 1
+    assert pubsub.unsubscribed == [_root_topic(), _tree_topic()]
+    assert pubsub.closed is True
+
+
+@pytest.mark.asyncio
 async def test_tree_stream_delivers_a_queued_descendant_frame_when_reconciliation_drains() -> None:
     """Reconciliation proving rest still drains already-queued descendant frames."""
     pool = _TreePool({_ROOT: _row(status="succeeded", seq=3)})

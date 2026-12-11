@@ -9,14 +9,13 @@ must fail on both checkers.
 
 from __future__ import annotations
 
-from collections.abc import Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Mapping, MutableMapping
 from datetime import datetime, timedelta
 from typing import Any
 from uuid import UUID
 
 import asyncpg
 import structlog
-from fastapi import FastAPI
 
 from taskq import (
     DeadLetterSummary,
@@ -119,10 +118,24 @@ async def query_retention_floors(
     return floor_top, floor_backend, floor_timescale
 
 
-def tear_down_an_embedded_admin(app: FastAPI) -> None:
+class _EmbeddedHostApp:
+    """Minimal structural host app satisfying ``HostApplication`` without optional extras."""
+
+    state: Any
+    exception_handlers: MutableMapping[Any, Callable[..., Any]]
+    middleware_stack: Any
+
+    def add_exception_handler(
+        self, exc_class_or_status_code: int | type[Exception], handler: Callable[..., Any]
+    ) -> None: ...
+
+    def build_middleware_stack(self) -> Any: ...
+
+
+def tear_down_an_embedded_admin(app: _EmbeddedHostApp) -> None:
     """The admin lifecycle pair type-checks from its documented import path: a
-    host's FastAPI app is what the synchronous teardown boundary accepts, and
-    it returns nothing to await."""
+    host application satisfying the structural contract is what the synchronous
+    teardown boundary accepts, and it returns nothing to await."""
     teardown_admin_state(app)
 
 
