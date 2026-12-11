@@ -36,9 +36,19 @@ Prefer `from taskq.clock import FakeClock` (or the shorter
 `from taskq import FakeClock`) in new code; `taskq.testing.clock` exists for
 backcompat and keeps working.
 
+## `JobContext`
+
+`taskq.testing.JobContext` subclasses `taskq.context.JobContext`, so test
+contexts satisfy `isinstance(..., taskq.context.JobContext)` and strict static
+type checks directly. Its constructor preserves its established positional
+parameter order (which differs from `taskq.context.JobContext`), so prefer
+keyword arguments when constructing one directly. Because the testing
+constructor intentionally omits production's private worker-wiring parameters,
+`dataclasses.replace` is not supported on `taskq.testing.JobContext`.
+
 ## Namespace surface
 
-`taskq.testing.__all__` is the package contract: 42 names, each re-exported
+`taskq.testing.__all__` is the package contract: 44 names, each re-exported
 from the module that defines it:
 
 | Home module | Names |
@@ -46,7 +56,7 @@ from the module that defines it:
 | `taskq.testing.in_memory` | `InMemoryBackend` |
 | `taskq.testing.clock` | `FakeClock` (shim; canonical home `taskq.clock`) |
 | `taskq.testing.actor` | `EmptyPayload`, `FakeBackend`, `StubActorConfig`, `as_backend`, `default_actor_config` |
-| `taskq.testing.assertions` | `assert_attempt`, `assert_has_event`, `assert_has_otel_event`, `assert_has_span`, `assert_job_status`, `assert_job_terminal`, `assert_transition_sequence`, `parse_detail`, `pg_now`, `wait_for`, `wait_for_job_status`, `wait_for_leader` |
+| `taskq.testing.assertions` | `assert_attempt`, `assert_has_event`, `assert_has_otel_event`, `assert_has_span`, `assert_job_status`, `assert_job_terminal`, `assert_transition_sequence`, `parse_detail`, `pg_now`, `plain_cli_output`, `wait_for`, `wait_for_condition`, `wait_for_job_status`, `wait_for_leader` |
 | `taskq.testing.health` | `unique_health_sock_path` |
 | `taskq.testing.job_context` | `JobContext` |
 | `taskq.testing.jobs` | `error_info`, `make_enqueue_args`, `make_job_row` |
@@ -56,7 +66,7 @@ from the module that defines it:
 | `taskq.testing.spy` | `WarningSpy` |
 | `taskq.types` | `ArchiveExpiryResult`, `PruneResult` |
 
-All 42 render under the package directive below. Four more surfaces are
+All 44 render under the package directive below. Four more surfaces are
 also **not** in the package `__all__` and have their own sections:
 the pytest fixtures (`taskq.testing.fixtures` — keeps `pytest`/`asyncpg` off
 the package import path), the OTel test utilities (`taskq.testing.otel` —
@@ -76,7 +86,6 @@ them from the defining module:
 | Home module | Names |
 |---|---|
 | `taskq.testing.in_memory` | `BACKEND_PROTOCOL_VERSION`, `PassthroughPayload`, `StubFn`, `decode_batch_cursor`, `decode_cursor`, `encode_batch_cursor`, `encode_cursor`, `wait_for_batch` |
-| `taskq.testing.assertions` | `plain_cli_output` (strip ANSI/collapse whitespace for CLI-output assertions), `wait_for_condition` (poll a predicate with test-failure semantics) |
 | `taskq.testing.jobs` | `enqueue_and_dispatch_memory` (enqueue + dispatch against an `InMemoryBackend`), `enqueue_and_dispatch_pg` (same against a PG backend) |
 | `taskq.testing.pg` | `ROW_VISIT_COUNTER_ROLE` (role the row-visit probe runs as), `SCHEMA_DROP_TIMEOUT_SECS` (command budget for a teardown schema drop), `RowVisitCounter`, `drop_schema_bounded` (drop a schema `CASCADE` on a dedicated connection with a bounded command), `install_row_visit_counter`, `read_row_visits` |
 | `taskq.testing.settings` | `shorten_chaos_settings` (context manager: shorten heartbeat/lease timings for chaos tests) |

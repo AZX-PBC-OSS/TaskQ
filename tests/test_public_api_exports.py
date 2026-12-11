@@ -952,3 +952,22 @@ def test_prune_terminal_jobs_is_public_on_the_testing_surface() -> None:
     assert taskq.testing.prune_terminal_jobs is testing_pg.prune_terminal_jobs
     assert "prune_terminal_jobs" not in taskq.__all__
     assert not hasattr(taskq, "prune_terminal_jobs")
+
+
+# -- Testing assertion-helper surface --
+
+
+def test_testing_reexports_assertion_helpers_unchanged() -> None:
+    """``plain_cli_output`` and ``wait_for_condition`` are part of the
+    ``taskq.testing`` package contract, identical to the objects
+    ``taskq.testing.assertions`` defines, and stay off the top-level
+    ``taskq`` package."""
+    import taskq.testing.assertions as testing_assertions
+
+    for name in ("plain_cli_output", "wait_for_condition"):
+        canonical = getattr(testing_assertions, name)
+        assert name in testing_assertions.__all__, name
+        assert name in taskq.testing.__all__, name
+        assert getattr(taskq.testing, name) is canonical, name
+        assert name not in taskq.__all__, name
+        assert not hasattr(taskq, name), name

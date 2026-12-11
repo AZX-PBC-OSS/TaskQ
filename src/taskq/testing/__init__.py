@@ -12,8 +12,9 @@ Pytest fixtures are not re-exported here, they live in
 :mod:`tests.conftest` directly.  This avoids importing ``pytest`` /
 ``asyncpg`` at the ``taskq.testing`` top level.
 
-``JobContext`` is re-exported for convenience; the eventual public
-``JobContext`` will replace this test-scoped version.
+``JobContext`` is the production :class:`taskq.context.JobContext`
+subclassed with the harness's ``deps`` mapping and recorded progress sink,
+so a context typed against the production class accepts it unchanged.
 
 OTel test utilities (``ListSpanExporter``, ``setup_tracer``, ``setup_meter``)
 are not re-exported here, import them from ``taskq.testing.otel`` directly.
@@ -41,7 +42,9 @@ from taskq.testing.assertions import (
     assert_transition_sequence,
     parse_detail,
     pg_now,
+    plain_cli_output,
     wait_for,
+    wait_for_condition,
     wait_for_job_status,
     wait_for_leader,
 )
@@ -103,6 +106,7 @@ __all__ = [
     "make_job_row",
     "parse_detail",
     "pg_now",
+    "plain_cli_output",
     "prune_terminal_jobs",
     "reset_schema",
     "seed_actors",
@@ -110,6 +114,7 @@ __all__ = [
     "truncate_schema",
     "unique_health_sock_path",
     "wait_for",
+    "wait_for_condition",
     "wait_for_job_status",
     "wait_for_leader",
 ]

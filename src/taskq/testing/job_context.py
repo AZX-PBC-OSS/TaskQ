@@ -1,25 +1,32 @@
-"""Test-only :class:`JobContext` mirror that adds ``deps`` for DI fixtures.
+"""Test-only :class:`JobContext`: the production context plus harness hooks.
 
-The production :class:`JobContext` lives in :mod:`taskq.context` and is
-the contract every actor sees. This mirror adds a ``deps`` mapping
-that the ``actor_runner`` fixture and a small number of compatibility
-tests use to forward injected dependencies before the full DI scope
-hierarchy ships. Tests that don't need ``deps`` should import the
-production class directly.
+:class:`JobContext` subclasses :class:`taskq.context.JobContext`, so a test
+context IS the production contract: an ``isinstance`` check, the DI
+passthrough gate, and a parameter annotated ``JobContext[P]`` all accept it.
+On top of the inherited contract it carries two testing-only dataclass fields:
 
-Why this exists rather than ``deps`` on production: dependency
-resolution in production goes through :func:`solve_dependencies`, which
-operates on the actor's typed parameter list, not a mapping. ``deps``
-on the test fixture gives actor test bodies a simple
-``(payload, ctx, **deps)`` signature for injecting ad-hoc stub
-collaborators until production DI is wired into actor handlers.
+``deps``
+    A mapping the ``actor_runner`` fixture and a small number of
+    compatibility tests use to forward injected stub collaborators.
+``progress_reports``
+    The recorded sink for :meth:`JobContext.progress`; the fixture path has
+    no Redis/Postgres wiring, so reports are recorded rather than published.
+
+It also exposes ``abort_requested``, a harness-only convenience property
+aliasing the inherited ``_abort_requested`` sync-cancel event so both
+cancellation spellings share one event.
+
+Why ``deps`` exists here rather than on production: dependency resolution in
+production goes through :func:`taskq._di.solver.solve_dependencies`, which
+operates on the actor's typed parameter list, not a mapping. ``deps`` gives
+actor test bodies a simple ``(payload, ctx, **deps)`` signature for injecting
+ad-hoc stubs without wiring the production DI scope hierarchy into a unit test.
 """
 
 import asyncio
 import threading
-from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import override
 from uuid import UUID
 
 import structlog
@@ -28,43 +35,37 @@ from pydantic import BaseModel
 
 from taskq.backend._protocol import JobId
 from taskq.client._enqueuer import SubJobEnqueuer
-
-# Why: one for_each loop serves production and this mirror, so the harness cannot drift from the documented contract.
-from taskq.context import CancelOrigin, ItemOutcomes, _for_each
+from taskq.context import (
+    CancelOrigin,
+    _validate_progress_args,  # pyright: ignore[reportPrivateUsage]  # Why: share production's exact scalar progress() validation so the harness cannot certify inputs production rejects.
+)
+from taskq.context import JobContext as _ProductionJobContext
 
 __all__ = ["JobContext"]
 
 
-@dataclass(frozen=True, slots=True)
-class JobContext[P: BaseModel]:
-    """Test-scoped context with ``deps`` for fixture-injected dependencies.
+@dataclass(frozen=True, slots=True, init=False)
+class JobContext[P: BaseModel](_ProductionJobContext[P]):
+    """The production job context plus the harness's ``deps`` and progress sink.
 
-    Field shape mirrors :class:`taskq.context.JobContext` (the production
-    class) and adds ``deps``. The bound on ``P`` matches production ,
-    payload is always a :class:`pydantic.BaseModel`. Tests that pass raw
-    dicts as payload should validate them through a wrapper model
-    (:class:`taskq.testing.in_memory._PassthroughPayload` is the
-    permissive default for ``register_stub`` callers).
+    Every actor-facing member of :class:`taskq.context.JobContext` is
+    inherited unchanged (``cancellation_requested``, ``cancel_origin``,
+    ``cancel_reason``, ``cancel_principal``, ``check_cancelled``,
+    ``should_abort``, ``for_each``, the cancel stamps); only
+    :meth:`progress` is overridden, to validate and record instead of
+    publish. ``deps`` and ``progress_reports`` are the two testing-only
+    dataclass fields, while ``abort_requested`` is a harness-only
+    convenience property aliasing ``_abort_requested``.
+
+    The constructor keeps this class's established positional order, which
+    differs from :class:`taskq.context.JobContext`, so keyword arguments
+    are recommended when constructing directly. It deliberately omits
+    production's private worker-wiring parameters, which also makes
+    ``dataclasses.replace`` unsupported: the generated ``replace`` would try
+    to hand those parameters back to this constructor.
     """
 
-    job_id: JobId
-    actor: str
-    queue: str
-    attempt: int
-    # Mirrors the production context's claim-identity fence (see
-    # taskq.context.JobContext.claim_epoch).
-    claim_epoch: int
-    payload: P
-    cancel_event: asyncio.Event
-    worker_id: UUID
-    jobs: SubJobEnqueuer
-    log: structlog.stdlib.BoundLogger
-    snooze_count: int = 0
-    # The fixture path is uninstrumented, so `span` holds the documented
-    # OTel-disabled value production actors see when no tracer is active.
-    span: Span | None = None
-    deps: dict[str, object] | None = field(default=None)
-    abort_requested: threading.Event = field(default_factory=threading.Event)
+    deps: dict[str, object] | None = None
     # Every progress() call appends one record here, the harness half of
     # the documented progress contract: the report lands observably (the
     # actor or its test inspects this list), with `seq` strictly monotone
@@ -76,55 +77,69 @@ class JobContext[P: BaseModel]:
         default_factory=list[dict[str, object]],
     )
 
-    # Mirrors the production JobContext's origin surface: actors that read
-    # ``ctx.cancel_origin`` to tell a deploy apart from an operator cancel
-    # stay exercisable through the harness (the harness never stamps it ,
-    # construct with an explicit value to test the shutdown branch).
-    cancel_origin: CancelOrigin = CancelOrigin.NONE
-    # Appended so the mirror preserves its established positional constructor.
-    parent_id: JobId | None = None
-    root_job_id: JobId | None = None
-
-    @property
-    def cancellation_requested(self) -> bool:
-        """True when the cancel event has been set."""
-        return self.cancel_event.is_set()
-
-    def check_cancelled(self) -> None:
-        """Raise :class:`asyncio.CancelledError` when cancellation has
-        been requested, the production contract, so actors using the
-        raising style are exercisable through the harness."""
-        if self.cancel_event.is_set():
-            raise asyncio.CancelledError
-
-    def should_abort(self) -> bool:
-        """Synchronous cancellation check for sync actors (thread-safe)."""
-        return self.abort_requested.is_set()
-
-    async def for_each[T](
+    def __init__(
         self,
-        items: Iterable[T],
-        fn: Callable[[T], Awaitable[object]],
-        *,
-        on_error: Literal["collect", "raise"] = "collect",
-        max_failures: int | None = None,
-        abort_on: type[BaseException] | tuple[type[BaseException], ...] = (),
-    ) -> ItemOutcomes[T]:
-        """Run *fn* over *items* with per-item fault isolation.
-
-        Delegates to the production loop, so the harness answers exactly as
-        the documented :meth:`taskq.context.JobContext.for_each` does,
-        including ``abort_on`` and the control-flow signals that always
-        escape."""
-        return await _for_each(
-            items,
-            fn,
-            check_cancelled=self.check_cancelled,
-            on_error=on_error,
-            max_failures=max_failures,
-            abort_on=abort_on,
+        job_id: JobId,
+        actor: str,
+        queue: str,
+        attempt: int,
+        claim_epoch: int,
+        payload: P,
+        cancel_event: asyncio.Event,
+        worker_id: UUID,
+        jobs: SubJobEnqueuer,
+        log: structlog.stdlib.BoundLogger,
+        snooze_count: int = 0,
+        # The fixture path is uninstrumented, so `span` holds the documented
+        # OTel-disabled value production actors see when no tracer is active.
+        span: Span | None = None,
+        deps: dict[str, object] | None = None,
+        abort_requested: threading.Event | None = None,
+        progress_reports: list[dict[str, object]] | None = None,
+        # The harness never stamps a cancel origin; pass one explicitly to
+        # exercise the shutdown branch of `ctx.cancel_origin`.
+        cancel_origin: CancelOrigin = CancelOrigin.NONE,
+        parent_id: JobId | None = None,
+        root_job_id: JobId | None = None,
+    ) -> None:
+        _ProductionJobContext.__init__(
+            self,
+            job_id=job_id,
+            actor=actor,
+            queue=queue,
+            attempt=attempt,
+            claim_epoch=claim_epoch,
+            worker_id=worker_id,
+            payload=payload,
+            jobs=jobs,
+            log=log,
+            snooze_count=snooze_count,
+            span=span,
+            cancel_event=cancel_event,
+            parent_id=parent_id,
+            root_job_id=root_job_id,
+            _abort_requested=(
+                abort_requested if abort_requested is not None else threading.Event()
+            ),
+            _cancel_origin=cancel_origin,
+        )
+        object.__setattr__(self, "deps", deps)
+        object.__setattr__(
+            self, "progress_reports", progress_reports if progress_reports is not None else []
         )
 
+    @property
+    def abort_requested(self) -> threading.Event:
+        """The sync cancellation flag the inherited :meth:`should_abort` polls.
+
+        One :class:`threading.Event`, not a second copy: the cancel
+        controller sets it on the inherited private field, so
+        ``ctx.abort_requested`` and ``ctx.should_abort()`` can never
+        disagree.
+        """
+        return self._abort_requested
+
+    @override
     async def progress(
         self,
         *,
@@ -133,11 +148,12 @@ class JobContext[P: BaseModel]:
         detail: str | None = None,
         data: dict[str, object] | None = None,
     ) -> None:
-        """Record a progress report on the context (see the
-        ``progress_reports`` field). Signature and ``seq`` monotonicity
-        mirror the production :meth:`taskq.context.JobContext.progress`;
-        the harness never blocks on the network because it never
-        publishes."""
+        """Record a progress report on the context (see
+        ``progress_reports``). Signature, scalar argument validation, and
+        ``seq`` monotonicity mirror the production
+        :meth:`taskq.context.JobContext.progress`; the harness never blocks
+        on the network because it never publishes."""
+        _validate_progress_args(step=step, percent=percent, detail=detail)
         self.progress_reports.append(
             {
                 "seq": len(self.progress_reports) + 1,
