@@ -21,6 +21,7 @@ import logging
 import math
 import signal
 import threading
+import time
 from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
 from datetime import datetime, timedelta
 from typing import Any, cast
@@ -3789,9 +3790,11 @@ async def _reload_coordinator_loop(
     * The timer is re-armed whenever the schedule's leases change, not just
       after this loop's own reload: a notify health reconnect or a leader
       connection open records a lease out of band, and a wait already parked
-      on the old interval would let that resource expire. A change re-reads
-      the interval and arms a fresh timer; it is not a reload request - the
-      reconnect already rebuilt its own resource.
+      on the old interval would let that resource expire. A tighter interval
+      pulls the parked deadline in, releasing every active lease disarms the
+      timer, and an already-armed deadline is never postponed (any longer
+      recovered cadence takes effect after the next reload); a change is not
+      a reload request - the reconnect already rebuilt its own resource.
     * The event is cleared *before* each reload and never cleared after,
       so a SIGHUP arriving mid-reload, success or failure, is honored
       by exactly one follow-up reload. (Event coalescing: N signals
@@ -3836,8 +3839,6 @@ async def _reload_coordinator_loop(
             ),
         )
 
-    loop = asyncio.get_running_loop()
-    armed_interval: float | None = None
     timer_deadline: float | None = None
     reset_timer = True
     while not shutdown.is_set():
@@ -3848,30 +3849,20 @@ async def _reload_coordinator_loop(
         # resource) or waiting out an interval the change has superseded.
         with schedule.on_change() as lease_changed:
             interval = schedule.interval
-            fresh_interval = reset_timer or interval != armed_interval
-            if fresh_interval:
-                now = loop.time()
-                if (
-                    not reset_timer
-                    and timer_deadline is not None
-                    and armed_interval is not None
-                    and interval is not None
-                ):
-                    if interval < armed_interval:
-                        # A tighter cadence must not postpone a deadline already due.
-                        timer_deadline = min(timer_deadline, now + interval)
-                    else:
-                        # Count time already waited when relaxing. Restarting the
-                        # full interval could outlive a lease after a transient
-                        # shorter lease appears and then leaves.
-                        timer_deadline += interval - armed_interval
-                else:
-                    timer_deadline = None if interval is None else now + interval
-                armed_interval = interval
+            now = time.monotonic()
+            if reset_timer:
+                timer_deadline = None if interval is None else now + interval
                 reset_timer = False
-            # An unrelated lease change can leave the effective interval
-            # unchanged. Keep its original deadline: restarting the full
-            # interval here would postpone the shortest live pair's rebuild.
+            elif interval is None:
+                timer_deadline = None
+            elif timer_deadline is None:
+                timer_deadline = now + interval
+            else:
+                # Tightening pulls the deadline in; relaxing never postpones an
+                # already-armed deadline so a transient shorter lease cannot
+                # walk the reload past the serving lease's expiry. Any longer
+                # recovered cadence applies after the next reload.
+                timer_deadline = min(timer_deadline, now + interval)
             # Wait for a reload request, the interval timer, a lease change or
             # shutdown.
             reload_wait = asyncio.create_task(deps.reload_event.wait())
@@ -3886,7 +3877,7 @@ async def _reload_coordinator_loop(
             ]
             timer: asyncio.Task[Any] | None = None
             if timer_deadline is not None:
-                seconds = max(0.0, timer_deadline - loop.time())
+                seconds = max(0.0, timer_deadline - now)
                 timer = asyncio.create_task(asyncio.sleep(seconds))
                 waiters.append(timer)
             try:

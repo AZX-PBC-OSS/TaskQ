@@ -17,6 +17,7 @@ import asyncpg
 import pytest
 import structlog.testing
 
+import taskq.worker._bootstrap as bootstrap_mod
 from taskq._di.registry import ProviderRegistry
 from taskq._di.scope import Scope
 from taskq._di.scopes import LoopScope, ProcessScope
@@ -28,6 +29,7 @@ from taskq.worker._bootstrap import _reload_coordinator_loop, _worker_reload_sch
 from taskq.worker.deps import WorkerDeps, open_worker_deps
 from taskq.worker.shutdown import ShutdownPhase
 from tests._lease_provider import LeaseProvider
+from tests._ns_patch import patch_ns
 from tests._pg_capability_stub import pg_capability_checkout
 
 # ── Test helpers ───────────────────────────────────────────────────────
@@ -137,6 +139,45 @@ async def _run_coordinator(
 async def _stop(task: asyncio.Task[None], shutdown: asyncio.Event) -> None:
     shutdown.set()
     await asyncio.wait_for(task, timeout=2.0)
+
+
+class _CoordinatorClock:
+    """Deterministic monotonic clock and sleep driver scoped to ``_bootstrap``."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, start: float = 0.0) -> None:
+        self.now = start
+        self.timers: list[tuple[float, asyncio.Event, asyncio.Event]] = []
+        self.armed: asyncio.Queue[tuple[float, float]] = asyncio.Queue()
+
+        async def controlled_sleep(seconds: float) -> None:
+            deadline = self.now + seconds
+            fired = asyncio.Event()
+            cancelled = asyncio.Event()
+            self.timers.append((deadline, fired, cancelled))
+            self.armed.put_nowait((seconds, deadline))
+            try:
+                await fired.wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        patch_ns(monkeypatch, bootstrap_mod, "time", monotonic=lambda: self.now)
+        patch_ns(monkeypatch, bootstrap_mod, "asyncio", sleep=controlled_sleep)
+
+    async def next_armed(self) -> tuple[float, float]:
+        """Return ``(seconds, deadline)`` for the next armed sleep."""
+        try:
+            return await asyncio.wait_for(self.armed.get(), timeout=5.0)
+        except TimeoutError:
+            raise AssertionError("the coordinator never armed a timer") from None
+
+    def advance_to(self, target: float) -> None:
+        """Move virtual time forward and fire any timers whose deadline arrived."""
+        assert target >= self.now
+        self.now = target
+        for deadline, fired, _cancelled in self.timers:
+            if deadline <= self.now:
+                fired.set()
 
 
 # ── Event-driven reload ────────────────────────────────────────────────
@@ -536,8 +577,9 @@ async def test_coordinator_rearms_when_an_out_of_band_build_tightens_the_lease(
 ) -> None:
     """A notify/leader reconnect can shorten the lease while the coordinator sleeps.
 
-    The coordinator must replace the old wait with the newly tightened interval;
-    otherwise the fresh pair can expire before the previous, longer timer fires.
+    The coordinator must pull the parked deadline in to the newly tightened
+    interval; otherwise the fresh pair can expire before the previous, longer
+    timer fires.
     """
     from taskq.auth import ReloadSchedule, make_pg_pool_factory
 
@@ -552,34 +594,21 @@ async def test_coordinator_rearms_when_an_out_of_band_build_tightens_the_lease(
             settings, connections=_basic_conns(worker_pool_factory=factory)
         ) as deps:
             assert schedule.interval == 3600.0
-            long_timer_armed = asyncio.Event()
-            short_timer_armed = asyncio.Event()
-
-            async def park_timer(seconds: float) -> None:
-                if seconds == pytest.approx(3600.0, abs=0.01):
-                    long_timer_armed.set()
-                if seconds == pytest.approx(60.0, abs=0.01):
-                    short_timer_armed.set()
-                await asyncio.Event().wait()
-
-            monkeypatch.setattr("taskq.worker._bootstrap.asyncio.sleep", park_timer)
+            clock = _CoordinatorClock(monkeypatch)
             shutdown = asyncio.Event()
             task = await _run_coordinator(deps, shutdown)
             try:
-                await asyncio.wait_for(long_timer_armed.wait(), timeout=1.0)
+                assert await clock.next_armed() == (3600.0, 3600.0)
 
                 # A health-check reconnect or leader open records outside the
                 # coordinator's own reload call while its timer is parked.
+                clock.advance_to(10.0)
                 schedule.record(
                     PgCredential(password="pw", username="notify", lease_duration=120),
                     source="notify",
                 )
                 assert schedule.interval == 60.0
-                await wait_for(
-                    short_timer_armed,
-                    timeout=5.0,
-                    description="the coordinator to replace its parked long timer",
-                )
+                assert await clock.next_armed() == (60.0, 70.0)
             finally:
                 await _stop(task, shutdown)
 
@@ -587,20 +616,20 @@ async def test_coordinator_rearms_when_an_out_of_band_build_tightens_the_lease(
 async def test_coordinator_rearms_when_an_out_of_band_release_relaxes_the_lease(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The other direction: a lease that leaves the schedule lengthens the
-    cadence, and a change is not a reload request.
+    """Releasing a short lease keeps the armed deadline monotone, adopts the
+    recovered cadence after the next reload, and disarms when no lease remains.
 
-    A worker that kept firing the old, tighter timer would rebuild pools a
-    reconnect already rebuilt; one that never re-armed would wait out an
-    interval nothing needs.
+    A change is not a reload request, so relaxing does not rebuild immediately
+    and never postpones an already-armed deadline.
     """
-    from taskq.auth import ReloadSchedule, make_pg_pool_factory
+    from taskq.auth import ReloadSchedule, make_pg_pool_factory, release_active_lease
 
     settings = _make_settings()
     provider = LeaseProvider(lease_duration=120)
     schedule = ReloadSchedule(cap_by_lease=True)
     worker_pool = _FakePool("wk-1")
-    with patch.object(asyncpg, "create_pool", _make_pool_factory([worker_pool])):
+    rebuilt_pool = _FakePool("wk-2")
+    with patch.object(asyncpg, "create_pool", _make_pool_factory([worker_pool, rebuilt_pool])):
         factory = make_pg_pool_factory(
             "postgresql://fake:fake@fake:5432/fake", provider, reload_schedule=schedule
         )
@@ -608,38 +637,56 @@ async def test_coordinator_rearms_when_an_out_of_band_release_relaxes_the_lease(
             settings, connections=_basic_conns(worker_pool_factory=factory)
         ) as deps:
             assert schedule.interval == 60.0
-            armed: asyncio.Queue[float] = asyncio.Queue()
-
-            async def park_timer(seconds: float) -> None:
-                armed.put_nowait(seconds)
-                await asyncio.Event().wait()
-
-            async def next_armed() -> float:
-                try:
-                    return await asyncio.wait_for(armed.get(), timeout=5.0)
-                except TimeoutError:
-                    raise AssertionError("the coordinator never armed a timer") from None
-
-            monkeypatch.setattr("taskq.worker._bootstrap.asyncio.sleep", park_timer)
+            clock = _CoordinatorClock(monkeypatch)
             shutdown = asyncio.Event()
             task = await _run_coordinator(deps, shutdown)
             try:
-                assert await next_armed() == pytest.approx(60.0, abs=0.01)
+                assert await clock.next_armed() == (60.0, 60.0)
 
-                # Out of band, a shorter-lived resource appears and then goes
-                # away again while the coordinator sleeps.
+                # Out of band, a shorter-lived resource appears and pulls the
+                # deadline in from t=60 to t=20.
+                clock.advance_to(5.0)
                 schedule.record(
                     PgCredential(password="pw", username="notify", lease_duration=30),
                     source="notify",
                 )
-                assert await next_armed() == pytest.approx(15.0, abs=0.01)
-                schedule.release(source="notify")
-                assert await next_armed() == pytest.approx(60.0, abs=0.01)
+                assert await clock.next_armed() == (15.0, 20.0)
 
-                # A re-arm is not a reload: nothing was rebuilt.
+                # Releasing it relaxes the schedule back to 60s, but the
+                # already-armed deadline at t=20 stays monotone (never postponed).
+                clock.advance_to(10.0)
+                schedule.release(source="notify")
+                assert schedule.interval == 60.0
+                assert await clock.next_armed() == (10.0, 20.0)
+
+                # A re-arm is not a reload: nothing was rebuilt yet.
                 assert (
                     deps.worker_pool is cast(object, worker_pool)
                 )  # Why: pool typed asyncpg.Pool; _FakePool has no type overlap, so plain `is` trips pyright's no-overlap check.
+
+                # Once the armed deadline fires, the reload resets the timer to
+                # the recovered 60s cadence.
+                clock.advance_to(20.0)
+                await wait_for(worker_pool.closed_event, timeout=5.0)
+                assert await clock.next_armed() == (60.0, 80.0)
+
+                # Releasing the final active lease leaves no interval and
+                # disarms the timer completely.
+                last_cancelled = clock.timers[-1][2]
+                release_active_lease(factory)
+                assert schedule.interval is None
+                await wait_for(last_cancelled, timeout=5.0)
+                for _ in range(5):
+                    await asyncio.sleep(0)
+                assert clock.armed.empty()
+
+                # A later lease arms a fresh timer again from the disarmed state.
+                clock.advance_to(100.0)
+                schedule.record(
+                    PgCredential(password="pw", username="notify", lease_duration=90),
+                    source="notify",
+                )
+                assert await clock.next_armed() == (45.0, 145.0)
             finally:
                 await _stop(task, shutdown)
 
@@ -665,27 +712,7 @@ async def test_an_unrelated_lease_change_does_not_postpone_the_current_deadline(
         async with open_worker_deps(
             settings, connections=_basic_conns(worker_pool_factory=factory)
         ) as deps:
-            loop = asyncio.get_running_loop()
-            real_time = loop.time
-            real_sleep = asyncio.sleep
-            started = real_time()
-            offset = 0.0
-
-            def set_time(value: float) -> None:
-                nonlocal offset
-                offset = value - (real_time() - started)
-
-            monkeypatch.setattr(loop, "time", lambda: offset + real_time() - started)
-            timers: list[tuple[float, asyncio.Event]] = []
-            first_timer = asyncio.Event()
-
-            async def controlled_sleep(seconds: float) -> None:
-                fired = asyncio.Event()
-                timers.append((loop.time() + seconds, fired))
-                first_timer.set()
-                await fired.wait()
-
-            monkeypatch.setattr("taskq.worker._bootstrap.asyncio.sleep", controlled_sleep)
+            clock = _CoordinatorClock(monkeypatch)
             reload_called = asyncio.Event()
 
             async def record_reload(
@@ -698,31 +725,19 @@ async def test_an_unrelated_lease_change_does_not_postpone_the_current_deadline(
             shutdown = asyncio.Event()
             task = await _run_coordinator(deps, shutdown)
             try:
-                await asyncio.wait_for(first_timer.wait(), timeout=5.0)
+                assert await clock.next_armed() == (60.0, 60.0)
                 assert schedule.interval == 60.0
 
-                set_time(50.0)
+                clock.advance_to(50.0)
                 schedule.record(
                     PgCredential(password="pw", username="leader", lease_duration=7200),
                     source="leader",
                 )
                 assert schedule.interval == 60.0
-                # Let the coordinator consume the change before crossing the
-                # original deadline. Either implementation may replace the
-                # timer task; only the deadline it chooses is under test.
-                for _ in range(20):
-                    await real_sleep(0)
+                assert await clock.next_armed() == (10.0, 60.0)
 
-                # Cross just after t=60 to include the real clock's
-                # sub-millisecond startup offset, still well before the
-                # defective restarted deadline at t=110.
-                set_time(61.0)
-                for deadline, fired in timers:
-                    if deadline <= loop.time():
-                        fired.set()
-                for _ in range(20):
-                    await real_sleep(0)
-                assert reload_called.is_set(), timers
+                clock.advance_to(60.0)
+                await wait_for(reload_called, timeout=5.0)
             finally:
                 await _stop(task, shutdown)
 
@@ -730,11 +745,12 @@ async def test_an_unrelated_lease_change_does_not_postpone_the_current_deadline(
 async def test_relaxing_a_transient_lease_does_not_outlive_the_remaining_lease(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Re-arming a longer cadence must account for the remaining lease's age.
+    """Re-arming after a transient short lease leaves must never postpone the
+    armed deadline.
 
     A short-lived resource can appear and leave between the live resource's
-    reloads. Restarting the live resource's full interval when that transient
-    entry leaves must not move its next rebuild beyond the original TTL.
+    reloads; keeping the deadline monotone ensures the live resource is still
+    rebuilt at its original deadline before its TTL expires.
     """
     from taskq.auth import ReloadSchedule, make_pg_pool_factory
 
@@ -748,28 +764,7 @@ async def test_relaxing_a_transient_lease_does_not_outlive_the_remaining_lease(
         async with open_worker_deps(
             settings, connections=_basic_conns(worker_pool_factory=factory)
         ) as deps:
-            loop = asyncio.get_running_loop()
-            real_time = loop.time
-            real_sleep = asyncio.sleep
-            started = real_time()
-            offset = 0.0
-
-            def set_time(value: float) -> None:
-                nonlocal offset
-                offset = value - (real_time() - started)
-
-            monkeypatch.setattr(loop, "time", lambda: offset + real_time() - started)
-            timers: list[tuple[float, asyncio.Event]] = []
-            armed: asyncio.Queue[float] = asyncio.Queue()
-
-            async def controlled_sleep(seconds: float) -> None:
-                deadline = loop.time() + seconds
-                fired = asyncio.Event()
-                timers.append((deadline, fired))
-                armed.put_nowait(deadline)
-                await fired.wait()
-
-            monkeypatch.setattr("taskq.worker._bootstrap.asyncio.sleep", controlled_sleep)
+            clock = _CoordinatorClock(monkeypatch)
             reload_called = asyncio.Event()
 
             async def record_reload(
@@ -782,36 +777,84 @@ async def test_relaxing_a_transient_lease_does_not_outlive_the_remaining_lease(
             shutdown = asyncio.Event()
             task = await _run_coordinator(deps, shutdown)
             try:
-                first_deadline = await asyncio.wait_for(armed.get(), timeout=5.0)
+                assert await clock.next_armed() == (50.0, 50.0)
                 assert schedule.interval == 50.0
 
                 # A transient 60-second lease arrives at t=40, then leaves at
-                # t=65. The original 100-second lease still expires at t=100.
-                set_time(40.0)
+                # t=45. Neither event postpones the t=50 rebuild deadline.
+                clock.advance_to(40.0)
                 schedule.record(
                     PgCredential(password="pw", username="transient", lease_duration=60),
                     source="transient",
                 )
-                tightened_deadline = await asyncio.wait_for(armed.get(), timeout=5.0)
-                # controlled_sleep re-reads the real clock while deriving its
-                # recording, so allow sub-millisecond instrumentation drift;
-                # restarting the tightened interval would move this to t=70.
-                assert tightened_deadline == pytest.approx(first_deadline, abs=0.01)
-                set_time(65.0)
+                assert await clock.next_armed() == (10.0, 50.0)
+
+                clock.advance_to(45.0)
                 schedule.release(source="transient")
-                for _ in range(20):
-                    await real_sleep(0)
+                assert await clock.next_armed() == (5.0, 50.0)
 
-                set_time(100.0)
-                for deadline, fired in timers:
-                    if deadline <= loop.time():
-                        fired.set()
-                for _ in range(20):
-                    await real_sleep(0)
+                clock.advance_to(50.0)
+                await wait_for(reload_called, timeout=5.0)
+            finally:
+                await _stop(task, shutdown)
 
-                assert reload_called.is_set(), (
-                    f"the live lease expired at t=100 before its re-armed reload; timers={timers!r}"
-                )
+
+async def test_repeated_transient_leases_do_not_postpone_the_reload_past_the_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated flapping transient leases must never walk an armed deadline
+    forward past the live pinned pair's expiry.
+
+    When a transient short lease arrives close enough to an existing deadline
+    that the deadline stays unchanged, its subsequent release must leave the
+    deadline untouched rather than adding an unabsorbed interval delta.
+    """
+    from taskq.auth import ReloadSchedule, make_pg_pool_factory
+
+    settings = _make_settings()
+    provider = LeaseProvider(lease_duration=100)
+    schedule = ReloadSchedule(cap_by_lease=True)
+    with patch.object(asyncpg, "create_pool", _make_pool_factory([_FakePool("wk-1")])):
+        factory = make_pg_pool_factory(
+            "postgresql://fake:fake@fake:5432/fake", provider, reload_schedule=schedule
+        )
+        async with open_worker_deps(
+            settings, connections=_basic_conns(worker_pool_factory=factory)
+        ) as deps:
+            clock = _CoordinatorClock(monkeypatch)
+            reload_called = asyncio.Event()
+
+            async def record_reload(
+                _deps: WorkerDeps, **_kwargs: object
+            ) -> tuple[list[str], list[str]]:
+                reload_called.set()
+                return [], []
+
+            monkeypatch.setattr("taskq.worker.deps.reload_credentials", record_reload)
+            shutdown = asyncio.Event()
+            task = await _run_coordinator(deps, shutdown)
+            try:
+                assert await clock.next_armed() == (50.0, 50.0)
+                assert schedule.interval == 50.0
+
+                # Three flapping 60-second transient leases arrive and leave
+                # within the final 30 seconds before t=50. Each arrival has
+                # now + 30 > 50, so every arrival and release must keep the
+                # rebuild deadline pinned at t=50 (well before the 100s expiry).
+                for appear_at, leave_at in ((25.0, 28.0), (32.0, 35.0), (40.0, 45.0)):
+                    clock.advance_to(appear_at)
+                    schedule.record(
+                        PgCredential(password="pw", username="transient", lease_duration=60),
+                        source="transient",
+                    )
+                    assert await clock.next_armed() == (50.0 - appear_at, 50.0)
+
+                    clock.advance_to(leave_at)
+                    schedule.release(source="transient")
+                    assert await clock.next_armed() == (50.0 - leave_at, 50.0)
+
+                clock.advance_to(50.0)
+                await wait_for(reload_called, timeout=5.0)
             finally:
                 await _stop(task, shutdown)
 
@@ -821,8 +864,9 @@ async def test_coordinator_rearms_when_a_rejected_rebuild_restores_the_live_leas
 ) -> None:
     """A reconnect can wake the coordinator with its new lease and then fail LISTEN.
 
-    Once the unpublished replacement rolls back, the coordinator must replace the
-    relaxed timer it just armed with the live connection's shorter cadence.
+    The optimistic longer lease must not postpone the armed deadline, and once
+    the unpublished replacement rolls back, the live connection's shorter
+    cadence is restored for subsequent reloads.
     """
     from taskq.auth import (
         ReloadSchedule,
@@ -856,19 +900,16 @@ async def test_coordinator_rearms_when_a_rejected_rebuild_restores_the_live_leas
                 await notify_factory()
             assert schedule.interval == 60.0
 
-            armed: asyncio.Queue[float] = asyncio.Queue()
+            clock = _CoordinatorClock(monkeypatch)
+            reload_called = asyncio.Event()
 
-            async def park_timer(seconds: float) -> None:
-                armed.put_nowait(seconds)
-                await asyncio.Event().wait()
+            async def record_reload(
+                _deps: WorkerDeps, **_kwargs: object
+            ) -> tuple[list[str], list[str]]:
+                reload_called.set()
+                return [], []
 
-            async def next_armed() -> float:
-                try:
-                    return await asyncio.wait_for(armed.get(), timeout=5.0)
-                except TimeoutError:
-                    raise AssertionError("the coordinator never re-armed its timer") from None
-
-            monkeypatch.setattr("taskq.worker._bootstrap.asyncio.sleep", park_timer)
+            monkeypatch.setattr("taskq.worker.deps.reload_credentials", record_reload)
             shutdown = asyncio.Event()
             task = await _run_coordinator(deps, shutdown)
             replacement_built = asyncio.Event()
@@ -883,18 +924,29 @@ async def test_coordinator_rearms_when_a_rejected_rebuild_restores_the_live_leas
 
             refused: asyncio.Task[None] | None = None
             try:
-                assert await next_armed() == pytest.approx(60.0, abs=0.01)
+                assert await clock.next_armed() == (60.0, 60.0)
+
+                clock.advance_to(10.0)
                 notify_provider.lease_duration = 7200
                 refused = asyncio.create_task(build_then_refuse_notify_conn())
                 await asyncio.wait_for(replacement_built.wait(), timeout=5.0)
-                assert await next_armed() == pytest.approx(3600.0, abs=0.01)
+                assert schedule.interval == 3600.0
+                # Monotone: the unpublished 7200s lease never postpones t=60.
+                assert await clock.next_armed() == (50.0, 60.0)
 
+                clock.advance_to(15.0)
                 reject_replacement.set()
                 with pytest.raises(RuntimeError, match="LISTEN failed"):
                     await refused
 
                 assert schedule.interval == 60.0
-                assert await next_armed() == pytest.approx(60.0, abs=0.01)
+                assert await clock.next_armed() == (45.0, 60.0)
+
+                # When t=60 arrives, the reload resets onto the restored 60s
+                # cadence rather than the rejected 3600s lease.
+                clock.advance_to(60.0)
+                await wait_for(reload_called, timeout=5.0)
+                assert await clock.next_armed() == (60.0, 120.0)
             finally:
                 reject_replacement.set()
                 if refused is not None:

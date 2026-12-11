@@ -1547,6 +1547,9 @@ async def test_pool_factory_records_the_granted_lease_on_its_schedule() -> None:
     assert derived[0]["configured_interval"] is None
     assert derived[0]["cap_by_lease"] is False
     assert "no reload interval is configured" in derived[0]["reason"]
+    assert "factory schedule" in derived[0]["reason"]
+    assert "local cadence" in derived[0]["reason"]
+    assert "consumer-level override or composite schedule" in derived[0]["reason"]
 
 
 async def test_pool_factory_built_without_a_schedule_declares_one() -> None:
@@ -1669,6 +1672,9 @@ async def test_capped_pool_factory_reports_a_lease_that_tightens_the_configured_
     assert derived[0]["configured_interval"] == 3600.0
     assert derived[0]["cap_by_lease"] is True
     assert "shorter than the configured reload interval" in derived[0]["reason"]
+    assert "factory schedule" in derived[0]["reason"]
+    assert "local cadence" in derived[0]["reason"]
+    assert "consumer-level override or composite schedule" in derived[0]["reason"]
 
 
 async def test_capped_pool_factory_accurately_explains_a_ttl_above_the_raw_ceiling() -> None:
@@ -2076,6 +2082,109 @@ async def test_releasing_a_closed_resource_stops_it_capping_the_cadence() -> Non
     release_active_lease(factory, "leader")
     assert schedule.interval == 3600.0
     assert schedule.lease_duration == 7200.0
+
+
+async def test_releasing_a_slotted_view_without_an_explicit_slot_releases_that_slot() -> None:
+    """Passing a with_lease_slot() view directly to release_active_lease()
+    inherits the view's own slot so the remaining active slot governs cadence."""
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = _FakePgProvider(password="pw", username="v", lease_duration=120)
+    factory = make_dedicated_conn_factory(
+        "postgresql://user@host:5432/db", provider, reload_schedule=schedule
+    )
+    election = with_lease_slot(factory, "leader")
+    monitor = with_lease_slot(factory, "leader_monitor_conn")
+
+    with patch("asyncpg.connect", new=AsyncMock(return_value=MagicMock())):
+        await election()
+        provider.issue_lease(7200)
+        await monitor()
+    assert schedule.interval == 60.0
+
+    release_active_lease(election)
+    assert schedule.interval == 3600.0
+    assert schedule.lease_duration == 7200.0
+
+
+async def test_lease_lifecycle_helpers_are_safe_no_ops_on_an_opaque_factory() -> None:
+    """Custom factories that declare no schedule or source identity pass
+    through with_lease_slot, rollback_unpublished_lease, and release_active_lease."""
+    calls = 0
+
+    async def opaque_factory() -> str:
+        nonlocal calls
+        calls += 1
+        return "resource"
+
+    slotted = with_lease_slot(opaque_factory, "slot")
+    assert slotted is opaque_factory
+    assert await slotted() == "resource"
+    assert calls == 1
+
+    with rollback_unpublished_lease(opaque_factory):
+        assert await opaque_factory() == "resource"
+    assert calls == 2
+
+    with (
+        pytest.raises(RuntimeError, match="refused"),
+        rollback_unpublished_lease(opaque_factory),
+    ):
+        raise RuntimeError("refused")
+
+    release_active_lease(opaque_factory)
+    release_active_lease(opaque_factory, "slot")
+
+
+def test_sourceless_scheduled_factory_rolls_back_the_whole_tree_and_ignores_release() -> None:
+    """An external factory declaring taskq_reload_schedule without a source
+    identity restores both parent and child active leases on failure, preserves
+    them on normal exit, and treats release_active_lease as a safe no-op."""
+    child = ReloadSchedule(cap_by_lease=True)
+    parent = ReloadSchedule(cap_by_lease=True, sources=(child,))
+    child.record(PgCredential(password="pw", username="c1", lease_duration=200), source="child")
+    parent.record(PgCredential(password="pw", username="p1", lease_duration=400), source="parent")
+    assert parent.interval == 100.0
+
+    class _ExternalFactory:
+        taskq_reload_schedule = parent
+
+    factory = _ExternalFactory()
+
+    # Release on a source-less scheduled factory is a safe no-op that never
+    # disturbs unrelated active entries.
+    release_active_lease(factory)
+    release_active_lease(factory, "slot")
+    assert parent.interval == 100.0
+    assert child.interval == 100.0
+
+    # Exception rolls back both parent and child active leases.
+    with (
+        pytest.raises(RuntimeError, match="rejected"),
+        rollback_unpublished_lease(factory),
+    ):
+        child.record(
+            PgCredential(password="pw", username="c2", lease_duration=7200), source="child"
+        )
+        parent.record(
+            PgCredential(password="pw", username="p2", lease_duration=7200), source="parent"
+        )
+        assert parent.interval == 3600.0
+        raise RuntimeError("rejected")
+
+    assert child.interval == 100.0
+    assert parent.interval == 100.0
+
+    # Normal exit preserves both parent and child updates.
+    with rollback_unpublished_lease(factory):
+        child.record(
+            PgCredential(password="pw", username="c3", lease_duration=1200), source="child"
+        )
+        parent.record(
+            PgCredential(password="pw", username="p3", lease_duration=2400), source="parent"
+        )
+
+    assert child.interval == 600.0
+    assert parent.interval == 600.0
 
 
 async def test_on_change_wakes_a_waiter_for_either_direction_and_its_sources() -> None:

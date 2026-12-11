@@ -1958,15 +1958,39 @@ async def reload_credentials(
 
         # ── Redis ──────────────────────────────────────────────────
         if deps.redis_client_factory is not None:
+            deadline = asyncio.timeout(factory_timeout)
             try:
                 old_redis = deps.redis_client
-                new_redis = await asyncio.wait_for(
-                    deps.redis_client_factory(), timeout=factory_timeout
-                )
+                async with deadline:
+                    new_redis = await deps.redis_client_factory()
                 deps.redis_client = new_redis
                 if old_redis is not None:
                     _drain_old_redis(old_redis, drain_timeout)
                 reloaded.append("redis_client")
+            except TimeoutError as exc:
+                provider = credential_provider_of(deps.redis_client_factory)
+                provider_name = type(provider).__name__ if provider is not None else None
+                if deadline.expired():
+                    source = f" ({provider_name})" if provider_name is not None else ""
+                    logger.warning(
+                        "credential-reload-resource-failed",
+                        kind="credential_reload_resource_failed",
+                        resource="redis_client",
+                        timeout_s=factory_timeout,
+                        provider=provider_name,
+                        error=(
+                            f"redis client factory{source} did not return within {factory_timeout}s"
+                        ),
+                    )
+                else:
+                    logger.warning(
+                        "credential-reload-resource-failed",
+                        kind="credential_reload_resource_failed",
+                        resource="redis_client",
+                        provider=provider_name,
+                        error=repr(exc),
+                    )
+                failed.append("redis_client")
             except Exception as exc:
                 logger.warning(
                     "credential-reload-resource-failed",

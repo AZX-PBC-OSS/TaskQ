@@ -531,12 +531,13 @@ an override:
 
 That is the cadence the schedule itself settles on. A consumer-level
 interval that conflicts with a factory-declared capped schedule —
-`reload_interval=` on `TaskQ`, `TASKQ_RELOAD_INTERVAL` on the worker and on
-`taskq ui serve` — wins instead: the declared schedule is wrapped, its
+`reload_interval=` on `TaskQ` or `TASKQ_RELOAD_INTERVAL` on the worker —
+wins instead: the declared schedule is wrapped, its
 ceiling stops applying, and the consumer warns at construction or arm time
 (`pg-lease-cap-overridden`) naming the discarded ceiling and the cadence in
 force rather than silently rebuilding on an interval the lease may not
-outlive.
+outlive. (`taskq ui serve` uses the default legacy
+`ReloadSchedule(configured=settings.reload_interval)`.)
 
 It is opt-in because it reads leases by what each factory currently holds
 rather than by the shortest lease ever seen; the default schedule keeps the
@@ -558,12 +559,15 @@ pool_factory = make_pg_pool_factory(dsn, provider, reload_schedule=schedule)
 `taskq.auth`, and can be passed to either Postgres factory builder's
 `reload_schedule=` so the consumer and the factories can share one instance.
 
-A replacement a consumer refuses after the factory built it - a pool or
-connection below the required PostgreSQL version, a rebuilt notify connection
-whose `LISTEN` fails - is closed without being published, and the lease it was
-issued does not stand in for the resource still serving. `TaskQ.open()` and
-every `TaskQ.reload_credentials()` apply the same rule; once a replacement is
-published, the drain of the pool it replaced can no longer take its lease back.
+Under `cap_by_lease=True`, a replacement a consumer refuses after the factory
+built it - a pool or connection below the required PostgreSQL version, a rebuilt
+notify connection whose `LISTEN` fails - is closed without being published, and
+its active per-resource lease recording is rolled back so it does not stand in
+for the resource still serving (`TaskQ.open()` and every
+`TaskQ.reload_credentials()` apply the same rule; once a replacement is
+published, the drain of the pool it replaced can no longer take its lease back).
+In default legacy mode (`cap_by_lease=False`), rollback leaves the historical
+shortest lease in place.
 The worker reads the schedules its factories declare as one cadence: when
 several of them are capped it takes the tightest ceiling they declare and still
 follows their active leases, so leases recorded per factory keep bounding the
@@ -584,16 +588,16 @@ behind would hold the whole worker on a dead connection's short cadence. The
 maintenance leader does this when it demotes (closing its monitor and cron
 connections, which are only reopened if it is elected again) and when it
 abandons a won election it cannot finish. Worker and admin-UI final teardown
-also release every factory-backed resource they close, including the worker's
+each releases every factory-backed resource it opened, including the worker's
 conditional slot pool, so a schedule shared with another in-process consumer
 never retains a closed resource's cadence.
 
-A lease recorded while the worker's reload timer is already parked - a notify
-health reconnect, a leader connection open - re-arms that timer at the new
-cadence instead of waiting out the interval the coordinator read before the
-change (`ReloadSchedule.on_change()` is the notification; a lease change is
-not a reload request, so the coordinator re-reads and re-arms without
-rebuilding anything).
+A lease change while the worker's reload timer is already parked - a notify
+health reconnect, a leader connection open, or a lease release - wakes the
+coordinator via `ReloadSchedule.on_change()` without triggering a reload: a
+shorter interval pulls the parked deadline in, releasing every active lease
+disarms the timer, and an already-armed deadline is never postponed (a
+recovered longer cadence applies after the next reload).
 
 All four triggers run the same `reload_credentials` path:
 

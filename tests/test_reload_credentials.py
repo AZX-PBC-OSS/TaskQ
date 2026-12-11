@@ -1018,6 +1018,65 @@ async def test_reload_records_redis_factory_failure() -> None:
         assert deps.redis_client is old_redis
 
 
+async def test_reload_attributes_stalled_redis_provider_timeout() -> None:
+    """When outer factory_timeout and inner acquisition_timeout are equal, a
+    stalled Redis credential provider still logs the provider class and
+    timeout budget while keeping the old Redis client serving."""
+    import structlog.testing
+
+    from taskq.auth import RedisCredential, make_redis_client_factory
+
+    class _BlackHoledRedisProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def get_redis_credential(self) -> RedisCredential:
+            self.calls += 1
+            if self.calls == 1:
+                return RedisCredential(username="default", password="initial-token")
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    settings = _make_settings()
+    provider = _BlackHoledRedisProvider()
+    redis_factory = make_redis_client_factory(
+        "rediss://fake-redis:6379/0",
+        provider,
+        acquisition_timeout=0.05,
+    )
+    conns = WorkerConnections(
+        dispatcher_pool=_FakePool("dp"),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool=_FakePool("wk"),  # type: ignore[arg-type]
+        notify_conn=_FakeConn(),  # type: ignore[arg-type]
+        leader_conn=_FakeConn(),  # type: ignore[arg-type]
+        redis_client_factory=redis_factory,
+    )
+    async with open_worker_deps(settings, connections=conns) as deps:
+        old_redis = deps.redis_client
+        assert old_redis is not None
+        with structlog.testing.capture_logs() as logs:
+            reloaded, failed = await reload_credentials(
+                deps, drain_timeout=0.5, factory_timeout=0.05
+            )
+
+        assert "redis_client" in failed
+        assert "redis_client" not in reloaded
+        assert deps.redis_client is old_redis
+
+    failures = [
+        e
+        for e in logs
+        if e.get("event") == "credential-reload-resource-failed"
+        and e.get("resource") == "redis_client"
+    ]
+    assert len(failures) == 1
+    assert failures[0]["timeout_s"] == 0.05
+    assert failures[0]["provider"] == "_BlackHoledRedisProvider"
+    assert "_BlackHoledRedisProvider" in failures[0]["error"]
+    assert "0.05" in failures[0]["error"]
+
+
 # ── reload_credentials: drain semantics ────────────────────────────────
 
 

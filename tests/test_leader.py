@@ -19,6 +19,7 @@ import pytest
 import structlog.testing
 from dotenvmodel.types import PostgresDsn
 
+import taskq.worker.leader as leader_mod
 from taskq._ids import new_job_id, new_uuid
 from taskq.auth import PgCredential, ReloadSchedule, make_dedicated_conn_factory, with_lease_slot
 from taskq.backend._protocol import CancelPhase, JobId, JobRow
@@ -46,6 +47,7 @@ from taskq.worker.leader import (
     prune_terminal_jobs,
 )
 from tests._lease_provider import LeaseProvider
+from tests._ns_patch import patch_ns
 
 
 def _won_election() -> LeaderElection:
@@ -3691,7 +3693,7 @@ async def test_an_open_timeout_after_driver_success_closes_the_replacement(
         finally:
             raise TimeoutError
 
-    monkeypatch.setattr("taskq.worker.leader.asyncio.timeout", expired_timeout)
+    patch_ns(monkeypatch, leader_mod, "asyncio", timeout=expired_timeout)
     provider.lease_duration = 7200
     with pytest.raises(TimeoutError):
         if slot == "leader":

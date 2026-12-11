@@ -1544,6 +1544,7 @@ property to the fetched row; on return, `row` is the terminal row the result was
 |---|---|
 | `JobFailed` | Terminal status is not `"succeeded"` (`"failed"`, `"cancelled"`, `"crashed"`, `"abandoned"`). The `row` attribute carries the full `JobRow` for inspection. |
 | `ResultUnavailable` | Status is `"succeeded"` but no result is stored (TTL expired, actor returned `None` while `R` is non-`None`). The `row` attribute is available; `reason` distinguishes `"result_ttl_expired"` (the row carries the past `result_expires_at` stamp; the message names the expiry instant and says only that no result is stored, swept after expiry or the actor stored none, the stamp cannot distinguish the two) from `"not_stored"`. |
+| `pydantic.ValidationError` | The stored result does not match `R`. |
 | `TimeoutError` | `timeout` elapsed before a terminal transition was observed. |
 | `ValueError` | `timeout` is a `bool`, non-number, `NaN`, `±inf`, or negative; raised before any backend call. |
 

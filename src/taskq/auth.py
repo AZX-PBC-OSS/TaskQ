@@ -65,10 +65,13 @@ the provider granted (``PgCredential.lease_duration``) at
 full half-life to spare. Every pool builder records the leases it is
 issued on its schedule, and every consumer that rebuilds pools (the
 worker, ``taskq ui serve``, :class:`taskq.TaskQ`, and the workgroup
-supervisor's health pool) reads the interval from it. A consumer that
-builds a replacement and then refuses it rolls that recording back
-(:func:`rollback_unpublished_lease`), so the cadence keeps describing the
-resources actually serving.
+supervisor's health pool) reads the interval from it. Under
+``cap_by_lease=True``, a consumer that builds a replacement and then
+refuses it rolls that active per-resource lease recording back
+(:func:`rollback_unpublished_lease`), so the capped cadence keeps
+describing the resources actually serving; default legacy mode
+(``cap_by_lease=False``) deliberately retains its historical shortest
+lease.
 """
 
 from __future__ import annotations
@@ -824,6 +827,9 @@ _DEFAULT_SOURCE: Final[object] = object()
 _DEFAULT_SLOT: Final[object] = object()
 """The active-lease slot of a factory that serves one resource at a time."""
 
+_UNSET_SLOT: Final[object] = object()
+"""Sentinel indicating the caller omitted *slot* and should inherit any view slot."""
+
 _ActiveLeaseKey = tuple[object, object]
 """``(source, slot)``: the factory that issued a lease and the resource it serves."""
 
@@ -1168,8 +1174,10 @@ def override_reload_schedule(
     """The schedule a consumer runs on when its explicit interval wins.
 
     *override* is the consumer-level interval (``reload_interval=`` on
-    :class:`taskq.TaskQ`, ``TASKQ_RELOAD_INTERVAL`` on the worker and on
-    ``taskq ui serve``). The wrapper's cadence is that interval alone: each
+    :class:`taskq.TaskQ`, ``TASKQ_RELOAD_INTERVAL`` on the worker;
+    ``taskq ui serve`` always uses the default legacy
+    ``ReloadSchedule(configured=settings.reload_interval)``). The wrapper's
+    cadence is that interval alone: each
     declared schedule in *sources* stops contributing its own, so a capped
     declaration loses the ceiling it declared along with the lease
     tightening that ceiling stood for - the pair it pinned is now rebuilt
@@ -1207,7 +1215,7 @@ def override_reload_schedule(
     return ReloadSchedule(configured=override, sources=sources)
 
 
-def release_active_lease(factory: object, slot: object = _DEFAULT_SLOT) -> None:
+def release_active_lease(factory: object, slot: object = _UNSET_SLOT) -> None:
     """Release the active lease *factory* recorded for resource *slot*.
 
     Call this where a consumer closes one of the factory's resources without
@@ -1217,22 +1225,28 @@ def release_active_lease(factory: object, slot: object = _DEFAULT_SLOT) -> None:
     when it is elected again (which may never happen), and holding their leases
     would keep the whole worker rebuilding on their short cadence.
 
+    When *slot* is omitted, a view returned by :func:`with_lease_slot`
+    releases its own slot, and an unslotted factory releases its default slot.
     Release only inside the identity guard that already protects the attribute
     - a close suspended in ``await`` can be overtaken by a reopen of the same
     slot, whose fresh lease the late release would erase. Paired with
     :func:`with_lease_slot`, which names the resource on the recording side.
-    No-op for a factory that declares no schedule: it recorded nothing.
+    No-op for a factory that declares no schedule or source identity: it
+    recorded nothing.
     """
     schedule = reload_schedule_of(factory)
     source = getattr(factory, _RELOAD_SOURCE_ATTR, None)
     if schedule is None or source is None:
         return
-    schedule.release(source=source, slot=slot)
+    resolved_slot = (
+        getattr(factory, _RELOAD_SLOT_ATTR, _DEFAULT_SLOT) if slot is _UNSET_SLOT else slot
+    )
+    schedule.release(source=source, slot=resolved_slot)
 
 
 @contextlib.contextmanager
 def rollback_unpublished_lease(factory: object) -> Generator[None]:
-    """Undo the lease *factory* records unless this block publishes it.
+    """Undo the active per-resource lease *factory* records under ``cap_by_lease=True`` unless published.
 
     A factory records the lease of the credential it was issued as soon as
     the driver hands back a pool or connection, because a build that fails
@@ -1395,16 +1409,17 @@ def _record_issued_credential(
     if schedule.derived:
         if schedule.configured is None:
             reason = (
-                "no reload interval is configured, so the pool is rebuilt on a "
-                f"fresh pair at {LEASE_RELOAD_FRACTION:g} of the shortest lease "
-                "TTL the provider has granted; set TASKQ_RELOAD_INTERVAL to override"
+                "no reload interval is configured on this factory schedule, so its "
+                f"local cadence is {LEASE_RELOAD_FRACTION:g} of the shortest lease "
+                "TTL the provider has granted (unless superseded by a consumer-level "
+                "override or composite schedule); set TASKQ_RELOAD_INTERVAL to override"
             )
         else:
             reason = (
                 "the lease-derived reload interval is shorter than the configured "
-                "reload interval, so the pool is rebuilt on a fresh pair at "
-                f"{LEASE_RELOAD_FRACTION:g} of the shortest active lease TTL before "
-                "the pair is revoked"
+                "reload interval on this factory schedule, so its local cadence is "
+                f"{LEASE_RELOAD_FRACTION:g} of the shortest active lease TTL "
+                "(unless superseded by a consumer-level override or composite schedule)"
             )
         logger.info(
             "pg-lease-reload-derived",
@@ -1960,7 +1975,7 @@ def make_redis_client_factory(
     opened the socket, so this preflight is the earliest point at which
     the response can be checked. It costs one extra
     ``provider.get_redis_credential()`` call per client build (for a
-    dynamic issuer, one extra short-lived lease); the connection still
+    dynamic issuer, one extra lease); the connection still
     fetches its own credential at AUTH time, which is what keeps a
     reconnect on a fresh lease.
 

@@ -106,7 +106,6 @@ from taskq.auth import (
     make_dedicated_conn_factory,
     make_pg_pool_factory,
     make_redis_client_factory,
-    override_reload_schedule,
     release_active_lease,
     reload_schedule_of,
     rollback_unpublished_lease,
@@ -2327,11 +2326,9 @@ async def _ui_credential_rotation(
     The cadence is the operator's ``TASKQ_RELOAD_INTERVAL`` when set,
     otherwise derived from the lease the factory was granted (half the
     TTL, see :class:`taskq.auth.ReloadSchedule`); a factory whose schedule
-    can derive nothing only rotates on SIGHUP, and has already warned. A
-    declared capped schedule is adopted directly when the UI setting does
-    not conflict; a conflicting ``TASKQ_RELOAD_INTERVAL`` wins instead, and
-    the ceiling it discards is warned about
-    (:func:`taskq.auth.override_reload_schedule`).
+    can derive nothing only rotates on SIGHUP, and has already warned.
+    The UI always uses the default legacy schedule
+    (``ReloadSchedule(configured=settings.reload_interval)``).
 
     A rebuild builds the new pool first and swaps it into
     ``app.state.taskq_pg_pool`` only once it exists, so a failed factory call
@@ -2344,18 +2341,10 @@ async def _ui_credential_rotation(
     from taskq._reload_loop import run_reload_schedule
 
     declared = reload_schedule_of(pool_factory)
-    if (
-        declared is not None
-        and declared.cap_by_lease
-        and (settings.reload_interval is None or declared.configured == settings.reload_interval)
-    ):
-        schedule = declared
-    else:
-        schedule = override_reload_schedule(
-            (declared,) if declared is not None else (),
-            settings.reload_interval,
-            role="ui-admin",
-        )
+    schedule = ReloadSchedule(
+        configured=settings.reload_interval,
+        sources=(declared,) if declared is not None else (),
+    )
     trigger = asyncio.Event()
 
     async def _rebuild() -> None:
