@@ -2630,6 +2630,7 @@ def test_admin_router_include_in_schema_opt_in(
     paths = set(client.get("/openapi.json").json()["paths"].keys())
     assert "/taskq/queues" in paths
     assert "/taskq/sse/{topic}" in paths
+    assert "/taskq/static/{path}" in paths
     assert "/taskq/jobs/api/job/{job_id}/progress/stream" in paths
 
 

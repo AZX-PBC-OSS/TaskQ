@@ -51,7 +51,7 @@ The server reads configuration from the standard `TASKQ_` environment variables 
 | `TASKQ_SCHEMA_NAME` | `taskq` | Postgres schema containing TaskQ tables. |
 | `TASKQ_ENVIRONMENT` | _(none)_ | Set to `dev` or `development` to bypass the fail-closed auth check (local development only). |
 | `TASKQ_ADMIN_UI_REQUIRE_AUTH` | `true` | When `true` (the default), `create_router()` raises `RuntimeError` in non-dev environments if no `auth_dependency` is configured. Set to `false` to suppress the error and allow an unauthenticated admin UI behind a reverse proxy (not recommended unless you have an external auth layer). |
-| `TASKQ_ADMIN_ACTIONS_ENABLED` | `false` | When `true`, enables destructive admin actions: job cancel, job retry, schedule run-now, queue pause/resume, and queue concurrency caps. When `false` (the default), these endpoints return `403`. Separate from `auth_dependency`, which controls read access to all admin routes. Note: from the standalone `taskq ui serve`, the three backend-mediated routes answer `503` even when this is `true` (no Backend is configured there) — see the warning at the top of this page. |
+| `TASKQ_ADMIN_ACTIONS_ENABLED` | `false` | When `true`, enables destructive admin actions: job cancel, job retry, schedule run-now, queue pause/resume, and queue concurrency caps. When `false` (the default), these endpoints return `403`. Separate from `auth_dependency`, which controls read access to all dynamic admin routes. Note: from the standalone `taskq ui serve`, the three backend-mediated routes answer `503` even when this is `true` (no Backend is configured there) — see the warning at the top of this page. |
 | `TASKQ_ADMIN_MAX_SSE_CONNECTIONS` | `50` | Global cap on concurrent admin SSE connections across all admin topics and stream endpoints (returns `503` with `Retry-After: 2` when exhausted). Dedicated Postgres `LISTEN` streams are additionally capped at half of the shared primary pool's `max_size`, or at the whole `max_size` of a host-supplied `stream_pool`. |
 | `TASKQ_ADMIN_ACQUIRE_TIMEOUT` | `5.0` | Seconds a request waits for a Postgres pool checkout (including shared SAML callback replay-store checkouts) or a Redis read before answering `503` (`Retry-After: 2`) — or failing closed on SAML callback. A wedged pool or a black-holed broker fails the request visibly instead of hanging it and every request behind it. |
 | `TASKQ_HEALTH_TOKEN` | _(none)_ | Bearer token for machine-to-machine access to `/jobs/health/*` endpoints. When set, must be a non-empty printable ASCII token with no spaces, tabs, or ASCII control characters (`0x00`–`0x1F`, `0x7F`), and health/metrics routes require a matching `Authorization: Bearer <token>` header. Leave empty for unauthenticated cluster-internal access. |
@@ -124,7 +124,8 @@ TASKQ_ENVIRONMENT=development taskq ui serve
 
 When embedding the admin router in your own FastAPI app, pass an
 `auth_dependency` callable. This is applied as a FastAPI `Depends()` to every
-route in the router:
+dynamic route in the router (the `/static/*` assets are exempt, so an
+unauthenticated error page can still load its stylesheet and scripts):
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 from fastapi import Depends, HTTPException, Security
@@ -155,13 +156,23 @@ bundle = create_router(
     pg_pool,
     schema="taskq",
     redis_client=None,
-    auth_dependency=require_token,  # protects all routes
+    auth_dependency=require_token,  # protects all dynamic routes
     base_path="/admin",
 )
 ```
 
 Any FastAPI dependency callable works: `HTTPBearer`, `HTTPBasic`, OAuth2,
 custom session middleware, etc.
+
+Pass it here rather than mounting the router with outer dependencies
+(`app.include_router(bundle.router, dependencies=[Depends(...)])`). An
+`include_router` dependency wraps *every* route the router exposes, `/static/*`
+included, so the stylesheet and scripts an unauthenticated `401`/`403` error
+page loads are refused before they are served, and the page renders unstyled
+and without its chrome. `auth_dependency` reaches the same dynamic routes - the
+admin's own pages and mutations, and any custom route you register on
+`bundle.router` - while leaving the static assets reachable, cacheable, and
+free of the CSRF cookie.
 
 ### Protecting `taskq ui serve` with a reverse proxy
 
@@ -251,7 +262,7 @@ form POST. Resets are logged at `WARNING` level.
 Keep this disabled in production unless operators need fast incident-response
 capability. If enabled, ensure the authentication layer (middleware or reverse
 proxy) covers this endpoint; it is protected by the same `auth_dependency`
-as all other routes.
+as all other dynamic routes.
 
 ### Job cancel and retry endpoints
 
@@ -777,6 +788,13 @@ JSON probe answering `{"realtime": true|false}` from the same per-app cached Red
 
 Serves static assets (CSS, JS, images) from the bundled static directory with `Cache-Control: public, no-cache` and standard `ETag`/`Last-Modified` validators so browsers revalidate cleanly across upgrades (`304 Not Modified` when unchanged) instead of pairing fresh HTML with stale scripts. Path traversal is prevented: requests whose resolved path falls outside the static directory return `404`.
 
+These requests answer before `auth_dependency` and before the router's
+clock/pool refresh, and they mint no `taskq_csrf_token` cookie: they are what
+an unauthenticated `401`/`403` error page needs in order to render at all, and
+a token beside `Cache-Control: public` is a cookie a shared cache may store and
+replay. The framing refusal (`Content-Security-Policy: frame-ancestors` plus
+`X-Frame-Options`) is applied to every outcome, `304` and `404` included.
+
 ### Health routes
 
 `taskq ui serve` mounts lightweight health endpoints at `/jobs/health/`:
@@ -1201,7 +1219,7 @@ bundle = create_router(
     pg_pool,
     schema="taskq",
     redis_client=None,  # pass a redis.asyncio.Redis instance to enable live Redis state
-    auth_dependency=None,  # pass a FastAPI dependency callable to protect all routes
+    auth_dependency=None,  # pass a FastAPI dependency callable to protect all dynamic routes
     base_path="/admin",
     backend=None,  # pass your TaskQ client's backend (tq.backend) to enable the cancel/retry/run-now buttons
     actor_fire_policies={
@@ -1218,7 +1236,7 @@ bundle = create_router(
 | `client` | `TaskQ \| None` | `None` | Serve the admin UI from a `TaskQ` client: its schema is inherited (pass `schema` only to confirm it), its live pool serves admin reads (including `/dead-letters` through the bounded read adapter), its live backend serves mutations through the bounded mutation view, and its live Redis client serves progress and rate-limit state — all honoring `TASKQ_ADMIN_ACQUIRE_TIMEOUT` and following `reload_credentials()`. Construction reads only `client.schema`, so it may run before `TaskQ.open()`; the client must be open by `setup_admin_state()`. Cannot be combined with `pg_pool`, `backend`, or `redis_client` (`ValueError`). |
 | `schema` | `str \| None` | `None` (`client.schema` with a client; otherwise the resolved settings' `schema_name`, default `"taskq"`) | Postgres schema. Must match `[A-Za-z_][A-Za-z0-9_]*`; raises `ValueError` otherwise. With `client`, omit it to inherit the client's schema; a different value raises `ValueError`. |
 | `redis_client` | `redis.asyncio.Redis \| None` | `None` | Optional Redis client. Enables live Redis state on the rate-limits page. |
-| `auth_dependency` | `Callable \| None` | `None` | FastAPI dependency applied to all routes. If `None` and the resolved settings' environment is not `dev`/`development`, `create_router()` raises `RuntimeError` when their `admin_ui_require_auth` is true (the default fail-closed posture). Set `TASKQ_ADMIN_UI_REQUIRE_AUTH=false` in the environment cascade, or `admin_ui_require_auth=false` on injected settings, only to allow unauthenticated access behind a reverse proxy. |
+| `auth_dependency` | `Callable \| None` | `None` | FastAPI dependency applied to every dynamic route (the `/static/*` assets are exempt, so an unauthenticated error page can still load its stylesheet and scripts). If `None` and the resolved settings' environment is not `dev`/`development`, `create_router()` raises `RuntimeError` when their `admin_ui_require_auth` is true (the default fail-closed posture). Set `TASKQ_ADMIN_UI_REQUIRE_AUTH=false` in the environment cascade, or `admin_ui_require_auth=false` on injected settings, only to allow unauthenticated access behind a reverse proxy. |
 | `base_path` | `str` | `""` | Must match the prefix passed to `include_router`. Injected as a Jinja2 global so templates build correct URLs. |
 | `backend` | `Backend \| None` | `None` | Optional pre-built `Backend` to reuse — from a `TaskQ` client, read its read-only `tq.backend` accessor. When `None`, **no Backend is built**: `app.state.taskq_backend` stays `None`, the backend-mediated mutation routes (`jobs/{id}/cancel`, `jobs/{id}/retry`, `schedules/{id}/run`, the dead-letter `dead-letters/...` redrive/discard routes) answer `503`, and the pages hide their buttons (the bundle is what the templates read). Both standalone mounts (`backend=None`) and concrete `PostgresBackend` deployments have the dead-letter read pages (`/dead-letters`, detail, and bulk-mutation re-renders) served through the shared bounded PostgreSQL read adapter over the admin `pg_pool` under the bundle's `schema`, honoring `TASKQ_ADMIN_ACQUIRE_TIMEOUT`; concrete `PostgresBackend` mutations are wrapped so every pool checkout is bounded without mutating the supplied backend (non-PostgreSQL backends such as `InMemoryBackend` pass through verbatim). A concrete `PostgresBackend` whose `backend.schema != schema` raises `ValueError` at `create_router()` construction or `setup_admin_state()` readiness (schema equality is enforced at construction and readiness, not re-checked on a later mid-life `app.state.taskq_backend` swap). Pass an explicit Backend to enable mutations — `create_router` never constructs one from `pg_pool`/`schema`. |
 | `rate_limit_registry` | `RateLimitRegistry \| None` | `None` | Optional owned `RateLimitRegistry` the admin pages read configured primitives from — pass the API-process instance in a multi-process deployment. Default `None` resolves to the module singleton, so same-process behavior is unchanged. |
@@ -1248,7 +1266,7 @@ settings = TaskQSettings.load()
 bundle = create_router(
     schema=settings.schema_name,
     redis_client=None,  # pass a redis.asyncio.Redis instance for live state
-    auth_dependency=None,  # pass a FastAPI dependency to protect all routes
+    auth_dependency=None,  # pass a FastAPI dependency to protect all dynamic routes
     base_path="/admin",
     redirect_bare_prefix=True,  # optional: redirect /admin -> /admin/ ahead of SPA catch-alls
     settings=settings,  # resolve once; the same instance drives the auth gate, schema, and nested progress routes
@@ -1440,11 +1458,11 @@ its CSRF-protected custom forms.
 
 Register custom routes on `bundle.router` **before** `app.include_router(...)`:
 every route registered on the admin router is served through its CSRF route
-class, so the first `GET` issues the synchronizer token — as an `HttpOnly`,
-`Secure` (per `TASKQ_ADMIN_UI_SECURE_COOKIES`), `SameSite=Strict` cookie, and
-the same value to the page through the `get_csrf_token` dependency for the
-hidden form field. The `POST` then declares `validate_csrf` and compares the
-halves:
+class, so the route's first `GET` that answers `2xx` (never an empty `204`)
+issues the synchronizer token — as an `HttpOnly`, `Secure` (per
+`TASKQ_ADMIN_UI_SECURE_COOKIES`), `SameSite=Strict` cookie, and the same value
+to the page through the `get_csrf_token` dependency for the hidden form field.
+The `POST` then declares `validate_csrf` and compares the halves:
 
 ```python no-exec — not executed: needs a live pool and a running server; the behaviour is pinned end-to-end by the embedded-mount tests
 import asyncpg

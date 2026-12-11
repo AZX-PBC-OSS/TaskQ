@@ -300,10 +300,10 @@ def test_poll_interval_ms_custom_value(
 # ── : auth_dependency applied as router-level Depends ──────────────
 
 
-def test_auth_dependency_applied_to_all_routes(
+def test_auth_dependency_protects_dynamic_routes(
     monkeypatch: pytest.MonkeyPatch, make_app: Callable[..., Any]
 ) -> None:
-    """When auth_dependency is provided, routes return 401 when it denies."""
+    """When auth_dependency is provided, dynamic routes return 401 when it denies."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
 
     from fastapi import HTTPException
@@ -324,6 +324,118 @@ def test_no_auth_dependency_routes_are_accessible(
     client = make_app()
     response = client.get("/", follow_redirects=False)  # pyright: ignore[reportUnknownVariableType]  # Why: TestClient.get return type is Any.
     assert response.status_code == 302  # pyright: ignore[reportUnknownVariableType]
+
+
+# ── Router-level dependency scope ───────────────────────────────────────
+#
+# The router's dependencies are attached after the static route is registered,
+# so a static asset answers before the host's auth dependency and the request
+# caches (which is what lets a 401/403 error page load its own stylesheet),
+# while everything registered afterwards - custom host routes included - keeps
+# them.
+
+
+class _CheckoutRecordingPool(_StubPool):
+    """A working pool stub that counts every connection checkout."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.checkouts = 0
+
+    def acquire(self, *, timeout: float | None = None) -> Any:
+        self.checkouts += 1
+        return super().acquire(timeout=timeout)
+
+
+def test_the_router_exposes_the_static_route_directly(stub_pool: _StubPool) -> None:
+    """The static route is a flat member of ``bundle.router.routes``."""
+    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    route_paths = [getattr(r, "path", None) for r in bundle.router.routes]  # pyright: ignore[reportUnknownVariableType]  # Why: APIRouter.routes is not fully typed.
+    assert "/static/{path:path}" in route_paths
+
+
+def test_static_assets_answer_before_auth_and_the_request_caches(
+    make_app: Callable[..., Any],
+) -> None:
+    """A static asset must load on the 401 the error page itself is answering.
+
+    The asset is the proof for both router-level dependencies: the denying auth
+    dependency would answer 401, and the clock/pool refresh would check out a
+    connection. The dynamic route below shows both are live in the same app, so
+    the static result is an exemption rather than an app with nothing wired.
+    """
+    from fastapi import HTTPException
+
+    pool = _CheckoutRecordingPool()
+    auth_calls: list[str] = []
+
+    def deny_auth() -> None:
+        auth_calls.append("auth")
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    client = make_app(pool=pool, auth_dependency=deny_auth)
+
+    for asset_path in ("/static/admin.css", "/static/chrome.js"):
+        served = client.get(asset_path)
+        assert served.status_code == 200, asset_path
+        assert client.head(asset_path).status_code == 200, asset_path
+        validator = {"If-None-Match": served.headers["etag"]}
+        assert client.get(asset_path, headers=validator).status_code == 304
+        assert client.head(asset_path, headers=validator).status_code == 304
+
+    for asset_path in ("/static/no-such-asset.css", "/static/%2e%2e/admin/__init__.py"):
+        assert client.get(asset_path).status_code == 404, asset_path
+        assert client.head(asset_path).status_code == 404, asset_path
+
+    assert pool.checkouts == 0, "a static asset must not check out a connection"
+    assert auth_calls == [], "a static asset must not run the auth dependency"
+
+    # The same dependency and the same recorded pool do serve a dynamic route.
+    assert client.get("/queues").status_code == 401
+    assert auth_calls == ["auth"]
+
+    permitted = make_app(pool=pool)
+    assert permitted.get("/queues").status_code == 200
+    assert pool.checkouts > 0, "the checkout recorder is not vacuous"
+
+
+def test_custom_routes_registered_after_create_router_keep_the_router_policy(
+    stub_pool: _StubPool,
+) -> None:
+    """A host route added to ``bundle.router`` keeps auth, CSRF and framing.
+
+    Registering after ``create_router()`` is the documented extension point,
+    and by then the router's dependencies are attached: a custom route that
+    quietly lost them would be an unauthenticated, unrefreshable hole in a
+    surface the host believed was protected.
+    """
+    auth_calls: list[str] = []
+
+    def allow_auth() -> None:
+        auth_calls.append("auth")
+
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        stub_pool, auth_dependency=allow_auth, base_path="/admin"
+    )
+
+    @bundle.router.get("/host-page")
+    def host_page() -> dict[str, str]:
+        return {"page": "host"}
+
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router, prefix="/admin")
+
+    response = TestClient(app).get("/admin/host-page")
+
+    assert response.status_code == 200
+    assert response.json() == {"page": "host"}
+    assert auth_calls == ["auth"]
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers["cache-control"] == "no-cache"
+    assert any(
+        line.startswith("taskq_csrf_token=") for line in response.headers.get_list("set-cookie")
+    ), response.headers.get_list("set-cookie")
 
 
 # ── : warning when no auth in non-dev environment ──────────────────
@@ -536,19 +648,6 @@ def test_public_surface_actor_fire_policy_like() -> None:
     """from taskq.web.admin import ActorFirePolicyLike works: the
     structural contract legacy host policy objects satisfy."""
     assert ActorFirePolicyLike is not None
-
-
-# ── Auto-discovery mechanism ───────────────────────────────────────────
-
-
-def test_static_route_registered_via_discovery(
-    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
-) -> None:
-    """The static route is registered via _static.register, not hardcoded in _factory."""
-    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
-    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
-    route_paths = [getattr(r, "path", None) for r in bundle.router.routes]  # pyright: ignore[reportUnknownVariableType]  # Why: APIRouter.routes is not fully typed.
-    assert "/static/{path:path}" in route_paths
 
 
 # ── _time_ago filter ────────────────────────────────────────────────────
@@ -1401,6 +1500,8 @@ async def test_two_assembled_admin_apps_keep_their_injected_settings_isolated(
         ):
             alpha_root = await alpha_client.get("/admin/")
             beta_root = await beta_client.get("/admin/")
+            alpha_mode = await alpha_client.get("/admin/sse/mode")
+            beta_mode = await beta_client.get("/admin/sse/mode")
             alpha_state = await alpha_client.get(f"/admin/jobs/api/job/{_PROGRESS_JOB_ID}/state")
             beta_state = await beta_client.get(f"/admin/jobs/api/job/{_PROGRESS_JOB_ID}/state")
             alpha_frames: list[str] = []
@@ -1431,13 +1532,19 @@ async def test_two_assembled_admin_apps_keep_their_injected_settings_isolated(
         # Security headers follow each app's own cookie and framing policy.
         assert alpha_root.status_code == 302
         assert beta_root.status_code == 302
-        alpha_cookie = alpha_root.headers["set-cookie"]
-        beta_cookie = beta_root.headers["set-cookie"]
-        assert "Secure" in alpha_cookie and "Secure" not in beta_cookie
         assert alpha_root.headers["content-security-policy"] == "frame-ancestors 'self'"
         assert beta_root.headers["content-security-policy"] == "frame-ancestors 'none'"
         assert alpha_root.headers["x-frame-options"] == "SAMEORIGIN"
         assert beta_root.headers["x-frame-options"] == "DENY"
+        assert "set-cookie" not in alpha_root.headers, (
+            "a redirect renders no form, so it must not mint the CSRF cookie"
+        )
+        # The cookie is minted on a 200 response; the mode probe is the one
+        # such route here that reads neither Postgres nor the render scripts.
+        assert (alpha_mode.status_code, beta_mode.status_code) == (200, 200)
+        alpha_cookie = alpha_mode.headers["set-cookie"]
+        beta_cookie = beta_mode.headers["set-cookie"]
+        assert "Secure" in alpha_cookie and "Secure" not in beta_cookie
 
         # Progress state and stream answer each app's own schema: the reads
         # are scripted per schema, and each stream subscribed its own channel.
