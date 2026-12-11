@@ -5,6 +5,7 @@ to ensure route registration order (static paths before {job_id}).
 """
 
 import asyncio
+import contextlib
 import uuid
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, replace
@@ -37,6 +38,7 @@ from taskq.web._sse_limit import (
     SlotLease,
     acquire_pool_listen_slot,
     acquire_sse_slot,
+    session_gate,
 )
 from taskq.web.admin._audit import (
     ACTION_JOB_CANCEL,
@@ -67,6 +69,7 @@ from taskq.web.admin._factory import (
     get_principal,
     get_realtime_ctx,
     get_schema,
+    get_session_verifier,
     get_settings,
     get_stream_pool,
     get_templates,
@@ -1198,6 +1201,13 @@ def register(router: APIRouter) -> None:
         mode rotation the LISTEN side stays on the host-owned stream pool and
         only the reads move.
 
+        The session law (the shared ``session_gate``): the admin's
+        ``session_verifier`` re-runs before the LISTEN consumer exists and
+        before the first display read, then once per poll tick inside the
+        generator, so a revoked (or unverifiable) session is refused at the
+        door or ends at the next tick — active or idle — before any further
+        frame or query.
+
         The workflows imports are lazy — this module
         never imports ``taskq.workflows`` at module scope.
         """
@@ -1246,6 +1256,28 @@ def register(router: APIRouter) -> None:
         # a closed client refuses it before any permit is taken, exactly as it
         # refuses the pages, instead of opening a 200 stream that ends at once.
         get_pg_pool(request)
+
+        # The session re-check every admin SSE family keeps, bound once per
+        # stream: it runs before the LISTEN consumer exists and before the
+        # first display read, then once per poll tick inside the generator so a
+        # quiet flow enforces revocation without a wasted query.
+        session_verifier = get_session_verifier(request)
+        session_still_valid = session_gate(
+            (lambda: session_verifier(request)) if session_verifier is not None else None,
+            logger,
+            timeout_warning="flow-progress-session-recheck-timeout",
+            timeout_fields={"flow_id": str(flow_id)},
+        )
+
+        async def _should_continue() -> bool:
+            if await session_still_valid():
+                return True
+            logger.warning(
+                "flow-progress-session-revoked",
+                flow_id=str(flow_id),
+                stream_phase="streaming",
+            )
+            return False
 
         # All admin SSE routes share one global concurrency budget so concurrent
         # streams cannot multiply across endpoints. Every permit below is a
@@ -1318,6 +1350,17 @@ def register(router: APIRouter) -> None:
                             "flow-progress-stream", reason="listener_stopped"
                         )
 
+                if not await session_still_valid():
+                    # Refused at the door: no LISTEN consumer, no display read,
+                    # no frame. The managed response's finalizer hands both
+                    # permits back.
+                    logger.warning(
+                        "flow-progress-session-revoked",
+                        flow_id=str(flow_id),
+                        stream_phase="initial",
+                    )
+                    return
+
                 try:
                     if listen_lease is not None:
                         from taskq.workflows.api._progress_listen import ProgressListener
@@ -1330,18 +1373,22 @@ def register(router: APIRouter) -> None:
                             resolve_pool=lambda: get_stream_pool(request),
                         )
                         await listener.start()
-                    async for frame in progress_stream_generator(
-                        read_pool(),
-                        wsql,
-                        flow_id=JobId(flow_id),
-                        last_event_id=cursor,
-                        listener=listener,
-                        resolve_pool=read_pool,
-                        on_listener_closed=_drop_listener_and_release_lease,
-                    ):
-                        yield ServerSentEvent(
-                            event=frame["event"], id=frame["id"], data=frame["data"]
+                    async with contextlib.aclosing(
+                        progress_stream_generator(
+                            read_pool(),
+                            wsql,
+                            flow_id=JobId(flow_id),
+                            last_event_id=cursor,
+                            listener=listener,
+                            resolve_pool=read_pool,
+                            on_listener_closed=_drop_listener_and_release_lease,
+                            should_continue=_should_continue,
                         )
+                    ) as frames:
+                        async for frame in frames:
+                            yield ServerSentEvent(
+                                event=frame["event"], id=frame["id"], data=frame["data"]
+                            )
                 except HTTPException as exc:
                     if exc.status_code == 503:
                         logger.warning("flow-progress-stream-pool-exhausted", flow_id=str(flow_id))

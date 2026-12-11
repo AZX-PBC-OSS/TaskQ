@@ -30,8 +30,9 @@ def token_auth(
     newlines fail fast instead of booting into permanent ``401`` responses).
 
     Both the FastAPI dependency and its ``session_verifier`` re-check (invoked
-    by long-lived SSE streams on every keepalive tick and before every event)
-    enforce identical constant-time verification and fail closed on duplicate
+    by long-lived SSE streams before the first frame and at each stream's
+    poll/keepalive cadence) enforce identical constant-time verification and
+    fail closed on duplicate
     ``Authorization`` headers.
     """
     validate_bearer_token_value(expected_token, field_name=field_name)

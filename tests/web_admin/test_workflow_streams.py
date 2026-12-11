@@ -10,6 +10,7 @@ and clean termination on database unavailability.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import AsyncGenerator, Callable
 from typing import Any
 
@@ -83,6 +84,53 @@ class _StubWorkflowReadDatabase:
         raise AssertionError(f"unscripted progress read: {query!r}")
 
 
+class _SizedWorkflowReadDatabase(_StubWorkflowReadDatabase):
+    """A stub workflow database that also exposes asyncpg's capacity surface.
+
+    The route's LISTEN budget reads ``get_max_size``/``get_size``/
+    ``get_idle_size`` off the live pool; a stream on a shared pool takes a
+    LISTEN permit only while that pool has headroom."""
+
+    def __init__(
+        self,
+        wsql: Any,
+        *,
+        max_size: int = 2,
+        size: int = 1,
+        idle: int = 1,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(wsql, **kwargs)
+        self._max_size = max_size
+        self._size = size
+        self._idle = idle
+
+    def get_max_size(self) -> int:
+        return self._max_size
+
+    def get_size(self) -> int:
+        return self._size
+
+    def get_idle_size(self) -> int:
+        return self._idle
+
+
+class _RevokingWorkflowReadDatabase(_SizedWorkflowReadDatabase):
+    """A stub database that revokes the stream's session on its first replay
+    read, so the next poll tick deterministically observes the revocation."""
+
+    def __init__(self, wsql: Any, session: dict[str, bool], **kwargs: Any) -> None:
+        super().__init__(wsql, **kwargs)
+        self.wsql = wsql
+        self.session = session
+
+    async def fetch(self, query: Any, *args: Any) -> list[dict[str, Any]]:
+        rows = await super().fetch(query, *args)
+        if query is self.wsql.progress_replay_run:
+            self.session["valid"] = False
+        return rows
+
+
 class _QuietRunPool:
     """A pool whose revision and run-root reads both answer no rows.
 
@@ -152,6 +200,7 @@ def _flow_progress_frames_double(
         listener: Any = None,
         resolve_pool: Any = None,
         on_listener_closed: Any = None,
+        should_continue: Any = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         served["n"] += 1
         if hold_first and served["n"] == 1:
@@ -196,6 +245,7 @@ def _capture_flow_progress_wiring(
         listener: Any = None,
         resolve_pool: Any = None,
         on_listener_closed: Any = None,
+        should_continue: Any = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         generator_calls.append((pool, resolve_pool))
         yield {"event": "progress", "id": "1", "data": "{}"}
@@ -203,6 +253,63 @@ def _capture_flow_progress_wiring(
     monkeypatch.setattr(progress_listen_mod, "ProgressListener", _RecordingListener)
     monkeypatch.setattr(progress_read_mod, "progress_stream_generator", _one_frame)
     return listener_calls, generator_calls
+
+
+def _record_listener_lifecycle(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Replace ``ProgressListener`` with a double recording its lifecycle.
+
+    The real pump has its own coverage; this records ``created``/``started``/
+    ``stopped`` so a test can prove the route never opens a LISTEN consumer for
+    a refused session, and stops the one it did open on every exit.
+    """
+    import taskq.workflows.api._progress_listen as progress_listen_mod
+
+    lifecycle: list[str] = []
+
+    class _RecordingListener:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            lifecycle.append("created")
+            self.closed = False
+
+        async def start(self) -> None:
+            lifecycle.append("started")
+
+        async def wait(self, timeout: float) -> bool:  # noqa: ASYNC109  # Why: mirrors ProgressListener.wait's signature.
+            await asyncio.sleep(timeout)
+            return False
+
+        async def stop(self) -> None:
+            lifecycle.append("stopped")
+
+    monkeypatch.setattr(progress_listen_mod, "ProgressListener", _RecordingListener)
+    return lifecycle
+
+
+def _drive_the_real_generator_at_a_fast_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the real progress generator but shorten its poll cadence.
+
+    The route passes no ``poll_s`` (production's one second); revocation is
+    enforced at the poll tick, so the tests shorten the cadence instead of
+    waiting wall-clock seconds for it."""
+    import taskq.workflows._progress_read as progress_read_mod
+
+    real_generator = progress_read_mod.progress_stream_generator
+
+    def _fast_poll(*args: Any, **kwargs: Any) -> Any:
+        kwargs["poll_s"] = 0.01
+        return real_generator(*args, **kwargs)
+
+    monkeypatch.setattr(progress_read_mod, "progress_stream_generator", _fast_poll)
+
+
+def _assert_flow_stream_permits_released(app: Any) -> None:
+    """Both single-permit budgets must be fully released after teardown."""
+    sse_semaphore = _sse_limit_mod._SEMAPHORES[(_sse_limit_mod.ADMIN_SSE_BUDGET_KEY, 1)]  # pyright: ignore[reportPrivateUsage]  # Why: the budget's permit count is the release the assertion names, and it has no public reader.
+    assert sse_semaphore.locked() is False, "the ended stream leaked its SSE permit"
+    listen_limit, listen_semaphore = app.state.taskq_listen_budget
+    assert (listen_limit, listen_semaphore.locked()) == (1, False), (
+        "the ended stream leaked its LISTEN permit"
+    )
 
 
 # ── Flow progress stream: LISTEN degradation, leases, and poll fallback ──
@@ -329,14 +436,15 @@ async def test_flow_progress_stream_holds_its_listen_slot_for_the_streams_life(
     """The flow progress stream's dedicated LISTEN permit is held for the
     stream's life and handed back exactly when it ends: a second
     concurrent stream degrades to polling while the first is live, and a
-    stream opened after the first ended takes the LISTEN permit again —
-    no second degradation."""
+    client disconnect stops its listener before a following stream reuses
+    the LISTEN permit."""
     import httpx
 
     import taskq.workflows.api._progress_listen as progress_listen_mod
     from tests.web_admin._fixtures import admin_app
 
     served = _flow_progress_frames_double(monkeypatch, hold_first=True)
+    listener_stops = 0
 
     class _IdleProgressListener:
         """A listener double: the pin is the LISTEN permit's lifecycle, not
@@ -349,7 +457,8 @@ async def test_flow_progress_stream_holds_its_listen_slot_for_the_streams_life(
             return None
 
         async def stop(self) -> None:
-            return None
+            nonlocal listener_stops
+            listener_stops += 1
 
     monkeypatch.setattr(progress_listen_mod, "ProgressListener", _IdleProgressListener)
 
@@ -391,6 +500,7 @@ async def test_flow_progress_stream_holds_its_listen_slot_for_the_streams_life(
     finally:
         hold.set()
         assert await asyncio.wait_for(first, timeout=5.0) == 200
+    assert listener_stops == 1, "the client disconnect did not stop the stream's listener"
 
     # The ended stream handed its permit back: the next stream takes the
     # LISTEN budget again instead of degrading a second time.
@@ -401,6 +511,7 @@ async def test_flow_progress_stream_holds_its_listen_slot_for_the_streams_life(
         admitted = await client.get(path)
     assert admitted.status_code == 200
     assert served() == 3
+    assert listener_stops == 2, "the following stream did not stop its listener on completion"
     assert degradations == ["listen_cap"], "the reclaimed LISTEN permit must serve the next stream"
 
 
@@ -427,6 +538,7 @@ async def test_flow_progress_stream_terminates_when_the_bounded_pool_times_out(
         listener: Any = None,
         resolve_pool: Any = None,
         on_listener_closed: Any = None,
+        should_continue: Any = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         raise HTTPException(status_code=503, detail="pool exhausted")
         yield  # pragma: no cover  # Why: the double raises before the first frame; the yield makes it the generator the route awaits.
@@ -507,6 +619,50 @@ async def test_the_progress_stream_resolves_the_pool_for_its_initial_display() -
         replayed = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
         assert (replayed["event"], replayed["id"]) == ("progress", "1")
         assert live.replay_cursors == [0], "the replacement inherited the old pool's cursor"
+    finally:
+        await gen.aclose()
+
+
+async def test_the_progress_stream_checks_liveness_before_resolving_the_poll_pool() -> None:
+    """A revocation observed after the initial display ends the first poll
+    before its pool resolver or replay read runs."""
+    from taskq._ids import new_uuid
+    from taskq.backend._protocol import JobId
+    from taskq.workflows._progress_read import progress_stream_generator
+    from taskq.workflows.engine import render_workflow_sql
+
+    wsql = render_workflow_sql("taskq")
+    database = _StubWorkflowReadDatabase(wsql)
+    resolve_calls = 0
+    liveness_checks = 0
+
+    def _resolve() -> Any:
+        nonlocal resolve_calls
+        resolve_calls += 1
+        return bounded(database)  # pyright: ignore[reportArgumentType]  # Why: the production wrapper around a test duck-type pool.
+
+    async def _revoked() -> bool:
+        nonlocal liveness_checks
+        liveness_checks += 1
+        return False
+
+    gen = progress_stream_generator(
+        bounded(database),  # pyright: ignore[reportArgumentType]  # Why: the production wrapper around a test duck-type pool.
+        wsql,
+        flow_id=JobId(new_uuid()),
+        resolve_pool=_resolve,
+        should_continue=_revoked,
+    )
+    try:
+        first = await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+        assert first["event"] == "display"
+
+        with pytest.raises(StopAsyncIteration):
+            await asyncio.wait_for(gen.__anext__(), timeout=2.0)
+
+        assert liveness_checks == 1
+        assert resolve_calls == 1, "the revoked poll re-resolved its database pool"
+        assert database.replay_cursors == [], "the revoked poll issued a replay read"
     finally:
         await gen.aclose()
 
@@ -628,20 +784,7 @@ async def test_flow_progress_stream_releases_listen_slot_and_keeps_polling_when_
 
     wsql = render_workflow_sql("taskq")
     flow_id = new_uuid()
-    read_db = _StubWorkflowReadDatabase(wsql)
-
-    class _SizedReadPool(_StubWorkflowReadDatabase):
-        def get_max_size(self) -> int:
-            return 2
-
-        def get_size(self) -> int:
-            return 1
-
-        def get_idle_size(self) -> int:
-            return 1
-
-    primary = _SizedReadPool(wsql)
-    primary._events = read_db._events  # pyright: ignore[reportPrivateUsage]  # Why: shared event list injected mid-stream by this test.
+    primary = _SizedWorkflowReadDatabase(wsql)
     dedicated = _SizedPool(max_size=1, size=1, idle=1)
 
     listener_created = 0
@@ -929,6 +1072,7 @@ async def test_the_flow_progress_stream_ends_cleanly_when_the_database_goes_away
         listener: Any = None,
         resolve_pool: Any = None,
         on_listener_closed: Any = None,
+        should_continue: Any = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         raise exc_type("the database is gone")
         yield  # pragma: no cover  # Why: the double raises before the first frame; the yield makes it a generator.
@@ -957,6 +1101,267 @@ async def test_the_flow_progress_stream_ends_cleanly_when_the_database_goes_away
 
     assert any(e["event"] == expected_event for e in logs), (
         f"expected operator event {expected_event!r}, got {[e['event'] for e in logs]!r}"
+    )
+
+
+# ── Flow progress stream: the session re-check ───────────────────────────
+
+
+@pytest.mark.parametrize(
+    "denial",
+    ["denied", "unverifiable", "timeout"],
+    ids=["denied", "verifier-error", "verifier-timeout"],
+)
+async def test_flow_progress_stream_refuses_a_revoked_session_before_opening(
+    monkeypatch: pytest.MonkeyPatch, denial: str
+) -> None:
+    """A session already revoked — or one the verifier cannot answer for — is
+    refused before the stream opens: no frame, no ``ProgressListener``, no
+    progress generator (hence no ``run_display``), and both permits stay in
+    their budgets for the next connection."""
+    import httpx
+    import structlog.testing
+
+    from taskq._ids import new_uuid
+    from tests.web_admin._fixtures import admin_app
+
+    session: dict[str, Any] = {"valid": False, "failure": denial}
+
+    async def _verifier(request: Any) -> bool:
+        if session["failure"] == "unverifiable":
+            raise RuntimeError("the session store is unreachable")
+        if session["failure"] == "timeout":
+            await asyncio.Event().wait()
+        return bool(session["valid"])
+
+    if denial == "timeout":
+        monkeypatch.setattr(_sse_limit_mod, "SESSION_RECHECK_TIMEOUT_SECS", 0.01)
+
+    served = _flow_progress_frames_double(monkeypatch)
+    lifecycle = _record_listener_lifecycle(monkeypatch)
+    degradations: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        _sse_limit_mod,
+        "record_sse_listen_degraded",
+        lambda topic, *, reason: degradations.append((topic, reason)),
+    )
+
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "1")
+    monkeypatch.setattr(_sse_limit_mod, "_SEMAPHORES", {})
+    # A shared pool with headroom for exactly one LISTEN stream: a refusal that
+    # kept its permit would degrade the stream that follows it.
+    app = admin_app(
+        _SizedPool(max_size=2, size=1, idle=1), schema="taskq", session_verifier=_verifier
+    )
+    path = f"/api/flow/{new_uuid()}/progress/stream"
+
+    with structlog.testing.capture_logs() as logs:
+        async with (
+            settled_sse_shutdown_watcher(),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client,
+        ):
+            refused = await client.get(path)
+            assert refused.status_code == 200
+            assert refused.text == "", "a refused session must not receive a frame"
+            assert served() == 0, "the progress generator ran for a refused session"
+            assert lifecycle == [], "a LISTEN consumer was opened for a refused session"
+
+            session.update(valid=True, failure="")
+            admitted = await client.get(path)
+            assert admitted.status_code == 200, (
+                f"the refused stream leaked its SSE permit; the next got {admitted.status_code}"
+            )
+
+    assert served() == 1
+    assert lifecycle == ["created", "started", "stopped"], (
+        f"the admitted stream must open and stop its LISTEN consumer, got {lifecycle}"
+    )
+    assert degradations == [], (
+        f"the refused stream kept its LISTEN permit; the next stream degraded: {degradations}"
+    )
+    revoked = [entry for entry in logs if entry["event"] == "flow-progress-session-revoked"]
+    assert [entry["stream_phase"] for entry in revoked] == ["initial"], (
+        f"the refusal must be named once at the door, got {revoked!r}"
+    )
+    timeouts = [
+        entry for entry in logs if entry["event"] == "flow-progress-session-recheck-timeout"
+    ]
+    assert [entry["stream_phase"] for entry in timeouts] == (
+        ["initial"] if denial == "timeout" else []
+    ), f"the flow stream must name its own verifier timeout, got {timeouts!r}"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["", "error", "timeout"],
+    ids=["revoked", "verifier-error", "verifier-timeout"],
+)
+async def test_flow_progress_stream_ends_when_the_session_is_revoked_mid_stream(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """An active flow stream — frames already delivered — ends at its next poll
+    tick once the session is revoked or cannot be verified, stops its
+    ``ProgressListener`` deterministically, and returns both permits; the
+    client never disconnects it.
+
+    The verifier is wired the way an SSO host wires it: derived from the auth
+    dependency's ``session_verifier`` attribute, published by
+    ``setup_admin_state``, and read back by the route."""
+    import structlog.testing
+    from fastapi import HTTPException
+
+    from taskq._ids import new_uuid
+    from taskq.workflows.engine import render_workflow_sql
+    from tests.web_admin._fixtures import admin_app
+
+    session: dict[str, Any] = {"valid": True, "failure": ""}
+
+    async def _auth_dependency() -> dict[str, str]:
+        if not session["valid"]:
+            raise HTTPException(status_code=401, detail="session revoked")
+        return {"sub": "ops"}
+
+    async def _verifier(request: Any) -> bool:
+        if session["failure"] == "error":
+            raise RuntimeError("the session store is unreachable")
+        if session["failure"] == "timeout":
+            await asyncio.Event().wait()
+        return bool(session["valid"])
+
+    _auth_dependency.session_verifier = _verifier  # pyright: ignore[reportFunctionMemberAccess]  # Why: the attribute create_auth_dependency attaches; an arbitrary host dependency carries it the same way.
+
+    if failure == "timeout":
+        monkeypatch.setattr(_sse_limit_mod, "SESSION_RECHECK_TIMEOUT_SECS", 0.01)
+    _drive_the_real_generator_at_a_fast_poll(monkeypatch)
+    lifecycle = _record_listener_lifecycle(monkeypatch)
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "1")
+    monkeypatch.setattr(_sse_limit_mod, "_SEMAPHORES", {})
+
+    wsql = render_workflow_sql("taskq")
+    flow_id = new_uuid()
+    database = _SizedWorkflowReadDatabase(
+        wsql,
+        nodes=[{"id": "node-1", "status": "running"}],
+        events=[
+            {
+                "seq": seq,
+                "node_id": "node-1",
+                "flow_id": str(flow_id),
+                "class": "user",
+                "kind": "wf.node.progress",
+                "payload": {"pct": 10 * seq},
+                "emitted_at": None,
+            }
+            for seq in (1, 2)
+        ],
+    )
+    app = admin_app(database, schema="taskq", auth_dependency=_auth_dependency)
+    path = f"/api/flow/{flow_id}/progress/stream"
+    frames: list[str] = []
+    hold = asyncio.Event()
+    opened = asyncio.Event()
+    stream = asyncio.create_task(
+        _open_stream_status(app, path, hold_until=hold, opened=opened, frames=frames, timeout=10.0)
+    )
+    with structlog.testing.capture_logs() as logs:
+        try:
+            await asyncio.wait_for(opened.wait(), timeout=5.0)
+            await wait_for_condition(
+                lambda: sum("event: progress" in chunk for chunk in frames) >= 2,
+                description="the active stream delivered its replayed progress frames",
+                timeout=5.0,
+            )
+
+            session.update(valid=False, failure=failure)
+            # The stream ends on its own: the client never disconnects it.
+            assert await asyncio.wait_for(stream, timeout=5.0) == 200
+        finally:
+            hold.set()
+            if not stream.done():
+                stream.cancel()
+                with contextlib.suppress(BaseException):
+                    await stream
+
+    assert lifecycle.count("started") == 1
+    assert lifecycle.count("stopped") == 1, (
+        f"the revoked stream's LISTEN consumer was not stopped deterministically: {lifecycle}"
+    )
+    _assert_flow_stream_permits_released(app)
+    revoked = [entry for entry in logs if entry["event"] == "flow-progress-session-revoked"]
+    assert [entry["stream_phase"] for entry in revoked] == ["streaming"], (
+        f"the mid-stream revocation must be named once, got {revoked!r}"
+    )
+    timeouts = [
+        entry for entry in logs if entry["event"] == "flow-progress-session-recheck-timeout"
+    ]
+    assert [entry["stream_phase"] for entry in timeouts] == (
+        ["streaming"] if failure == "timeout" else []
+    ), f"the active stream must name its own verifier timeout, got {timeouts!r}"
+
+
+async def test_flow_progress_stream_enforces_revocation_on_an_idle_flow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A quiet flow emits no frames, so only the poll tick can enforce a
+    revocation: the tick that observes it issues no further progress read and
+    the stream ends on its own with both permits back."""
+    import structlog.testing
+
+    from taskq._ids import new_uuid
+    from taskq.workflows.engine import render_workflow_sql
+    from tests.web_admin._fixtures import admin_app
+
+    session = {"valid": True}
+
+    async def _verifier(request: Any) -> bool:
+        return bool(session["valid"])
+
+    _drive_the_real_generator_at_a_fast_poll(monkeypatch)
+    lifecycle = _record_listener_lifecycle(monkeypatch)
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "1")
+    monkeypatch.setattr(_sse_limit_mod, "_SEMAPHORES", {})
+
+    wsql = render_workflow_sql("taskq")
+    flow_id = new_uuid()
+    database = _RevokingWorkflowReadDatabase(
+        wsql, session, nodes=[{"id": "node-1", "status": "running"}]
+    )
+    app = admin_app(database, schema="taskq", session_verifier=_verifier)
+    path = f"/api/flow/{flow_id}/progress/stream"
+    frames: list[str] = []
+    hold = asyncio.Event()
+    opened = asyncio.Event()
+    stream = asyncio.create_task(
+        _open_stream_status(app, path, hold_until=hold, opened=opened, frames=frames, timeout=10.0)
+    )
+    with structlog.testing.capture_logs() as logs:
+        try:
+            await asyncio.wait_for(opened.wait(), timeout=5.0)
+            assert await asyncio.wait_for(stream, timeout=5.0) == 200, (
+                "a quiet flow kept its stream open after the session was revoked"
+            )
+        finally:
+            hold.set()
+            if not stream.done():
+                stream.cancel()
+                with contextlib.suppress(BaseException):
+                    await stream
+
+    body = "".join(frames)
+    assert "event: display" in body, "the stream must open with its display frame"
+    assert "event: progress" not in body, f"the idle flow delivered frames: {body!r}"
+    assert database.replay_cursors == [0], (
+        f"a revoking tick was followed by further progress reads: {database.replay_cursors!r}"
+    )
+    assert lifecycle.count("stopped") == 1, (
+        f"the idle stream's LISTEN consumer was not stopped: {lifecycle}"
+    )
+    _assert_flow_stream_permits_released(app)
+    revoked = [entry for entry in logs if entry["event"] == "flow-progress-session-revoked"]
+    assert [entry["stream_phase"] for entry in revoked] == ["streaming"], (
+        f"the idle revocation must be named once, got {revoked!r}"
     )
 
 

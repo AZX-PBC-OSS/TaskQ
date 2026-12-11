@@ -3791,7 +3791,10 @@ would block on a display question).
   rotation under a live stream (the read pool resolving to a replacement
   object) re-emits the `display` frame with the cursor back at 0, because
   the replacement database's seq space says nothing about the old
-  cursor's position.
+  cursor's position. When the admin router has a `session_verifier`, the
+  admin session is re-checked before the first frame and once per poll tick,
+  so a revoked session — active or idle — ends the stream at the next tick
+  without another query or frame.
 - the run display: `run_display(pool, wsql, flow_id)` —
   the ledger-derived states with the progress inside (the explorer's
   data contract); `keyed_display(display)` renders it name-first. Both are

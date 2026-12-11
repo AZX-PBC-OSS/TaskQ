@@ -581,8 +581,8 @@ def get_redis_client(request: Request) -> Any | None:
 def get_session_verifier(request: Request) -> Callable[[Request], Awaitable[bool]] | None:
     """Dependency: the SSE session re-check from ``app.state`` .
 
-    Long-lived SSE streams re-invoke it (before every yielded event, at every
-    keepalive tick) so a session revoked mid-stream stops receiving frames.
+    Long-lived SSE streams re-invoke it before the first frame and at each
+    surface's poll/keepalive cadence so a revoked session stops receiving frames.
     ``getattr`` with a ``None`` default rather than an attribute read: a host
     that mounted the router without calling ``setup_admin_state`` -- the state
     the other page dependencies already require -- gets an unrechecked stream
@@ -1731,9 +1731,10 @@ def create_router(
     dependencies (``create_auth_dependency``, ``token_auth``) attach to the
     callable they return. A host supplying its own ``auth_dependency``
     without that attribute MUST pass ``session_verifier`` explicitly to keep
-    the re-check; otherwise the admin ``/sse/{topic}`` streams authenticate
-    once at subscribe with no mid-stream re-check, and a one-per-router
-    ``admin-sse-no-session-verifier`` warning fires at startup.
+    the re-check; otherwise the admin SSE streams (``/sse/{topic}``, the
+    nested per-job progress stream, the flow progress stream, and the workflow
+    run stream) authenticate once at subscribe with no mid-stream re-check, and
+    a one-per-router ``admin-sse-no-session-verifier`` warning fires at startup.
 
     ``include_in_schema`` (default ``False``) controls whether this router's
     routes appear in the host app's OpenAPI schema. It covers the admin
@@ -1823,8 +1824,8 @@ def create_router(
             "admin-sse-no-session-verifier",
             detail=(
                 "auth_dependency exposes no session_verifier re-check, so the "
-                "admin /sse/{topic} streams authenticate once at subscribe "
-                "and keep delivering frames after a session is revoked. Pass "
+                "admin SSE streams authenticate once at subscribe and keep "
+                "delivering frames after a session is revoked. Pass "
                 "a session_verifier to create_router, or build the "
                 "dependency with taskq's create_auth_dependency/token_auth, "
                 "which attach one."
