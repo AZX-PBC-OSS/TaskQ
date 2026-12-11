@@ -26,6 +26,7 @@ import structlog
 from taskq.testing.template import drop_scratch_db
 from tests._template_db_fixtures import (
     _ROLE_PASSWORD,
+    _assert_session_count,
     _CancellingConnection,
     _create_database,
     _drop_quietly,
@@ -33,6 +34,7 @@ from tests._template_db_fixtures import (
     _DropFailingConnection,
     _execute,
     _fetchval,
+    _quiescent_session_count,
     _scratch_name,
     _session_count,
     _template_prefix,
@@ -520,27 +522,6 @@ async def test_template_unseal_timeout_does_not_report_a_blocked_drop(
     )
 
 
-async def _assert_session_count(
-    pg_dsn: str,
-    expected: int,
-    *,
-    message: str = "",
-    max_wait_s: float = 5.0,
-) -> None:
-    """Wait briefly for PostgreSQL to reap closed backends from pg_stat_activity."""
-    observed = await _session_count(pg_dsn)
-    if observed == expected:
-        return
-    try:
-        async with asyncio.timeout(max_wait_s):
-            while observed != expected:
-                await asyncio.sleep(0.05)
-                observed = await _session_count(pg_dsn)
-    except TimeoutError:
-        pass
-    assert observed == expected, message or f"expected {expected} sessions, observed {observed}"
-
-
 @pytest.mark.parametrize(
     ("diagnostic_failure", "error_type"),
     [
@@ -579,7 +560,7 @@ async def test_failed_diagnostics_keep_the_drop_error_and_the_template_seal(
         )
         return _ReadFailingConnection(conn) if drop_failed else conn
 
-    baseline = await _session_count(pg_dsn)
+    baseline = await _quiescent_session_count(pg_dsn)
     with monkeypatch.context() as scoped:
         scoped.setattr(asyncpg, "connect", _connect)
         with pytest.raises(asyncpg.exceptions.ObjectInUseError) as excinfo:
@@ -667,7 +648,7 @@ async def test_cancelled_diagnostics_propagate_signal_and_preserve_seal_and_clos
             return _CancellingConnection(conn, cancel_on="close")
         return conn
 
-    baseline = await _session_count(pg_dsn)
+    baseline = await _quiescent_session_count(pg_dsn)
     try:
         with monkeypatch.context() as scoped:
             scoped.setattr(asyncpg, "connect", _connect)
@@ -806,7 +787,7 @@ async def test_repeated_blocked_drops_leak_no_diagnostic_sessions(
     structlog_capture: list[structlog.types.EventDict],
 ) -> None:
     """Every blocked drop closes its diagnostic session, run after run."""
-    baseline = await _session_count(pg_dsn)
+    baseline = await _quiescent_session_count(pg_dsn)
     # Why: a counter that can never move would make every later assertion vacuous.
     live_session = await asyncpg.connect(pg_dsn)
     try:
