@@ -529,6 +529,15 @@ an override:
 * A factory that switches to a token credential (static username, rotating
   token) holds no lease any more and stops capping the cadence.
 
+That is the cadence the schedule itself settles on. A consumer-level
+interval that conflicts with a factory-declared capped schedule —
+`reload_interval=` on `TaskQ`, `TASKQ_RELOAD_INTERVAL` on the worker and on
+`taskq ui serve` — wins instead: the declared schedule is wrapped, its
+ceiling stops applying, and the consumer warns at construction or arm time
+(`pg-lease-cap-overridden`) naming the discarded ceiling and the cadence in
+force rather than silently rebuilding on an interval the lease may not
+outlive.
+
 It is opt-in because it reads leases by what each factory currently holds
 rather than by the shortest lease ever seen; the default schedule keeps the
 historical minimum so existing deployments see exactly the cadence they did
@@ -558,7 +567,8 @@ published, the drain of the pool it replaced can no longer take its lease back.
 The worker reads the schedules its factories declare as one cadence: when
 several of them are capped it takes the tightest ceiling they declare and still
 follows their active leases, so leases recorded per factory keep bounding the
-rebuild of all of them.
+rebuild of all of them — unless `TASKQ_RELOAD_INTERVAL` is set, which wins over
+every declaration and warns for each capped one it wraps.
 
 A factory's entry stands for the resource it built, which is what a rebuild
 replaces. A consumer that keeps several resources open from one factory at
@@ -573,7 +583,10 @@ once the connection is gone it is no longer in service, and a lease it left
 behind would hold the whole worker on a dead connection's short cadence. The
 maintenance leader does this when it demotes (closing its monitor and cron
 connections, which are only reopened if it is elected again) and when it
-abandons a won election it cannot finish.
+abandons a won election it cannot finish. Worker and admin-UI final teardown
+also release every factory-backed resource they close, including the worker's
+conditional slot pool, so a schedule shared with another in-process consumer
+never retains a closed resource's cadence.
 
 A lease recorded while the worker's reload timer is already parked - a notify
 health reconnect, a leader connection open - re-arms that timer at the new
@@ -1269,8 +1282,10 @@ tq = TaskQ(
   and every rebuild's lease is what the client's timer reads from then on. It
   carries its own `configured` interval, so it is mutually exclusive with
   `reload_interval=`. An opaque `pool_factory=` declares its own schedule,
-  which the client adopts, so `reload_schedule=` is accepted only with
-  `pg_provider=`.
+  which the client adopts only while `reload_interval=` is absent or equal to
+  the declared `configured` (a conflicting interval wins and discards a
+  declared ceiling, with a warning), so `reload_schedule=` is accepted only
+  with `pg_provider=`.
 * `lifecycle_kwargs=` is the factory's per-build lifecycle hook
   (`taskq.connections.pool_lifecycle_kwargs`), called once per pool so each
   replacement redraws the idle-lifetime jitter instead of reusing the one draw

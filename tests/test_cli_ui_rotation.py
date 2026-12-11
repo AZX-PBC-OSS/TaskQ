@@ -202,6 +202,38 @@ async def test_ui_preserves_a_capped_factory_schedule(
     assert armed[0]["lease_duration"] == lease_duration
 
 
+async def test_a_conflicting_ui_interval_warns_over_the_declared_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A TASKQ_RELOAD_INTERVAL that conflicts with the factory's declared
+    capped schedule wins, and the UI says so: the armed cadence is the
+    setting alone and the lease the factory recorded no longer tightens it."""
+    monkeypatch.setenv("TASKQ_RELOAD_INTERVAL", "300")
+    provider = _LeaseProvider(lease_duration=120)
+    factory = make_pg_pool_factory(
+        "postgresql://u:p@h:5432/db",
+        provider,
+        reload_schedule=ReloadSchedule(configured=600.0, cap_by_lease=True),
+    )
+    _built, create_pool = _pools()
+    app = _capture_ui_app(monkeypatch, factory)
+
+    with patch("asyncpg.create_pool", new=create_pool), structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(10):
+            async with app.router.lifespan_context(app):
+                pass
+
+    overridden = [e for e in logs if e["event"] == "pg-lease-cap-overridden"]
+    assert len(overridden) == 1
+    assert overridden[0]["role"] == "ui-admin"
+    assert overridden[0]["reload_interval"] == 300.0
+    assert overridden[0]["configured_interval"] == 600.0
+    armed = [e for e in logs if e["event"] == "ui-credential-rotation-armed"]
+    assert len(armed) == 1
+    assert armed[0]["reload_interval"] == 300.0
+    assert armed[0]["derived_from_lease"] is False
+
+
 async def test_an_explicit_interval_overrides_the_lease(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -312,6 +344,26 @@ async def test_a_rejected_rebuild_preserves_the_live_pools_active_lease(
 
                 assert app.state.taskq_pg_pool is built[0]
                 assert schedule.interval == 60.0
+
+
+async def test_ui_shutdown_releases_the_closed_pools_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A closed admin pool must not keep capping a schedule shared by embedders."""
+    provider = _LeaseProvider(lease_duration=120)
+    schedule = ReloadSchedule(cap_by_lease=True)
+    factory = make_pg_pool_factory("postgresql://u:p@h/db", provider, reload_schedule=schedule)
+    built, create_pool = _pools()
+    app = _capture_ui_app(monkeypatch, factory)
+
+    with patch("asyncpg.create_pool", new=create_pool):
+        async with asyncio.timeout(10):
+            async with app.router.lifespan_context(app):
+                assert schedule.interval == 60.0
+
+    assert built[0].closed.is_set()
+    assert schedule.interval is None
+    assert schedule.pins_pair is False
 
 
 async def test_admin_routes_read_the_rotated_pool_through_state(

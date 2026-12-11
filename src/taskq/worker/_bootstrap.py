@@ -51,6 +51,7 @@ from taskq.auth import (
     ReloadSchedule,
     credential_provider_of,
     make_pg_pool_factory,
+    override_reload_schedule,
     reload_schedule_of,
 )
 from taskq.backend._protocol import Backend, JobRow, ScheduleCreateArgs, ScheduleRecord
@@ -3727,7 +3728,9 @@ def _worker_reload_schedule(deps: WorkerDeps) -> ReloadSchedule:
     lease it is serving rather than being wrapped into a legacy parent that
     would arm no timer at all. Schedules that are all legacy compose exactly
     as before, and an explicit ``settings.reload_interval`` stays the
-    operator's override.
+    operator's override: it wraps every declaration, so a capped one stops
+    capping and each discarded ceiling is warned about
+    (:func:`taskq.auth.override_reload_schedule`).
     """
     declared: dict[int, ReloadSchedule] = {}
     for factory in (
@@ -3755,7 +3758,7 @@ def _worker_reload_schedule(deps: WorkerDeps) -> ReloadSchedule:
             sources=schedules,
             cap_by_lease=True,
         )
-    return ReloadSchedule(configured=override, sources=schedules)
+    return override_reload_schedule(schedules, override, role="worker")
 
 
 async def _reload_coordinator_loop(

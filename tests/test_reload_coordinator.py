@@ -397,14 +397,14 @@ async def test_coordinator_preserves_a_shared_capped_schedule(
             settings, connections=_basic_conns(worker_pool_factory=factory)
         ) as deps:
             schedule = _worker_reload_schedule(deps)
+            assert schedule.interval == expected_interval
+            assert schedule.derived is derived
+            assert schedule.lease_duration == lease_duration
             with structlog.testing.capture_logs() as logs:
                 shutdown = asyncio.Event()
                 task = await _run_coordinator(deps, shutdown)
                 await _stop(task, shutdown)
 
-    assert schedule.interval == expected_interval
-    assert schedule.derived is derived
-    assert schedule.lease_duration == lease_duration
     startup_events = [e for e in logs if e["event"] == "reload-interval-derived-from-lease"]
     if not derived:
         assert startup_events == []
@@ -413,6 +413,43 @@ async def test_coordinator_preserves_a_shared_capped_schedule(
     assert startup_events[0]["configured_interval"] == 600.0
     assert startup_events[0]["cap_by_lease"] is True
     assert "TASKQ_RELOAD_INTERVAL is unset" not in startup_events[0]["reason"]
+
+
+async def test_a_worker_interval_that_conflicts_warns_over_the_declared_ceiling() -> None:
+    """A fleet-wide TASKQ_RELOAD_INTERVAL wins over a shared capped schedule,
+    and the worker says so: the composed cadence is the setting alone - the
+    lease the factory recorded no longer tightens it - instead of the
+    wrapping silently dropping the ceiling the embedder declared."""
+    from taskq.auth import ReloadSchedule, make_pg_pool_factory
+
+    settings = _make_settings(TASKQ_RELOAD_INTERVAL="600")
+    provider = LeaseProvider(lease_duration=120)
+    declared = ReloadSchedule(configured=3600.0, cap_by_lease=True)
+    fakes = [_FakePool("wk-1")]
+    with patch.object(asyncpg, "create_pool", _make_pool_factory(fakes)):
+        factory = make_pg_pool_factory(
+            "postgresql://fake:fake@fake:5432/fake",
+            provider,
+            reload_schedule=declared,
+        )
+        async with open_worker_deps(
+            settings, connections=_basic_conns(worker_pool_factory=factory)
+        ) as deps:
+            with structlog.testing.capture_logs() as logs:
+                schedule = _worker_reload_schedule(deps)
+            # While the pool is live its declared ledger tightens to the lease;
+            # the composed cadence the worker arms on does not.
+            assert declared.interval == 60.0
+
+    assert schedule.configured == 600.0
+    assert schedule.cap_by_lease is False
+    assert schedule.sources == (declared,)
+    assert schedule.interval == 600.0
+    overridden = [e for e in logs if e["event"] == "pg-lease-cap-overridden"]
+    assert len(overridden) == 1
+    assert overridden[0]["role"] == "worker"
+    assert overridden[0]["reload_interval"] == 600.0
+    assert overridden[0]["configured_interval"] == 3600.0
 
 
 async def test_coordinator_preserves_capped_ceilings_across_factory_schedules() -> None:
@@ -490,9 +527,8 @@ async def test_coordinator_composes_several_capped_declarations(
             ),
         ) as deps:
             schedule = _worker_reload_schedule(deps)
-
-    assert schedule.interval == expected_interval
-    assert schedule.derived is derived
+            assert schedule.interval == expected_interval
+            assert schedule.derived is derived
 
 
 async def test_coordinator_rearms_when_an_out_of_band_build_tightens_the_lease(
@@ -757,7 +793,10 @@ async def test_relaxing_a_transient_lease_does_not_outlive_the_remaining_lease(
                     source="transient",
                 )
                 tightened_deadline = await asyncio.wait_for(armed.get(), timeout=5.0)
-                assert tightened_deadline <= first_deadline
+                # controlled_sleep re-reads the real clock while deriving its
+                # recording, so allow sub-millisecond instrumentation drift;
+                # restarting the tightened interval would move this to t=70.
+                assert tightened_deadline == pytest.approx(first_deadline, abs=0.01)
                 set_time(65.0)
                 schedule.release(source="transient")
                 for _ in range(20):

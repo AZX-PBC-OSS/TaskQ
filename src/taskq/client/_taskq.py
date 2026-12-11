@@ -979,11 +979,14 @@ class TaskQ:
         factory records each issued credential on, shared verbatim: the
         client reads that exact instance for its rotation cadence instead
         of wrapping it in a second schedule. Requires ``pg_provider`` - an
-        opaque ``pool_factory`` declares its own schedule, which the client
-        adopts (see :func:`taskq.auth.reload_schedule_of`) - and is mutually
-        exclusive with ``reload_interval``, because the schedule carries its
-        own ``configured`` interval. A ``TypeError`` at construction for
-        anything that is not a ``ReloadSchedule``.
+        opaque ``pool_factory`` declares its own schedule (see
+        :func:`taskq.auth.reload_schedule_of`) - and is mutually exclusive with
+        ``reload_interval``, because the schedule carries its own ``configured``
+        interval. The declaration is adopted when ``reload_interval`` is absent
+        or matches its ``configured`` value; a conflicting interval wins and
+        warns when it discards a capped ceiling.
+        A ``TypeError`` at construction for anything that is not a
+        ``ReloadSchedule``.
     lifecycle_kwargs:
         A zero-arg callable returning the pool lifecycle kwargs
         (:func:`taskq.connections.pool_lifecycle_kwargs`), forwarded to the
@@ -1296,20 +1299,22 @@ class TaskQ:
         ``ReloadSchedule(configured=reload_interval)`` (or the caller's
         ``reload_schedule=``), so one object serves both ends and no second
         schedule wraps it. An explicit ``reload_interval`` the declared
-        schedule does not already carry still wins, layered over whatever
-        lease the declared one reports.
+        schedule does not already carry wins outright instead: the wrapper's
+        cadence is that interval alone, so a declared ``cap_by_lease``
+        ceiling stops applying - :func:`taskq.auth.override_reload_schedule`
+        warns for each discarded ceiling.
         """
         if pool_factory is None:
             return None
-        from taskq.auth import ReloadSchedule, reload_schedule_of
+        from taskq.auth import override_reload_schedule, reload_schedule_of
 
         declared = reload_schedule_of(pool_factory)
         if declared is not None and (
             reload_interval is None or declared.configured == reload_interval
         ):
             return declared
-        return ReloadSchedule(
-            configured=reload_interval, sources=(declared,) if declared is not None else ()
+        return override_reload_schedule(
+            (declared,) if declared is not None else (), reload_interval, role="client"
         )
 
     # ── Lifecycle ──────────────────────────────────────────────────────────

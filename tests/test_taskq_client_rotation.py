@@ -239,6 +239,41 @@ async def test_an_explicit_reload_interval_is_not_wrapped_in_a_second_schedule()
         assert tq._reload_schedule is declared  # pyright: ignore[reportPrivateUsage]  # Why: the identity of the cadence the client runs on is the contract.
 
 
+async def test_a_conflicting_reload_interval_discards_a_declared_ceiling_and_warns() -> None:
+    """An explicit ``reload_interval`` wins over a factory-declared capped
+    schedule, and the client says so at construction: the wrapper runs on the
+    interval alone - the lease the factory records no longer tightens it -
+    while adopting the declared schedule without the conflict stays silent."""
+    provider = _LeaseProvider(lease_duration=120.0)
+    declared = ReloadSchedule(configured=3600.0, cap_by_lease=True)
+    factory = make_pg_pool_factory("postgresql://u:p@h/db", provider, reload_schedule=declared)
+    _built, create_pool = _pools()
+    with patch("asyncpg.create_pool", new=create_pool), structlog.testing.capture_logs() as logs:
+        async with TaskQ(pool_factory=factory, schema="taskq", reload_interval=600.0) as tq:
+            runs_on = tq._reload_schedule  # pyright: ignore[reportPrivateUsage]  # Why: the cadence the client arms on is the contract.
+            # The factory recorded its 120s lease: the declared schedule
+            # still tightens to it, the client's wrapper does not.
+            assert declared.interval == 60.0
+    assert runs_on is not None
+    assert runs_on is not declared
+    assert runs_on.configured == 600.0
+    assert runs_on.cap_by_lease is False
+    assert runs_on.sources == (declared,)
+    assert runs_on.interval == 600.0
+    overridden = [e for e in logs if e["event"] == "pg-lease-cap-overridden"]
+    assert len(overridden) == 1
+    assert overridden[0]["role"] == "client"
+    assert overridden[0]["reload_interval"] == 600.0
+    assert overridden[0]["configured_interval"] == 3600.0
+    armed = [e for e in logs if e["event"] == "client-credential-rotation-armed"]
+    assert armed[0]["reload_interval"] == 600.0
+    assert armed[0]["derived_from_lease"] is False
+    # Without the conflict the declared schedule is adopted and nothing warns.
+    with structlog.testing.capture_logs() as adopted:
+        TaskQ(pool_factory=factory, schema="taskq")
+    assert [e for e in adopted if e["event"] == "pg-lease-cap-overridden"] == []
+
+
 async def test_caller_lifecycle_kwargs_are_invoked_once_per_pool_build() -> None:
     """A caller-supplied ``lifecycle_kwargs=`` reaches every build, so the
     idle-lifetime jitter is drawn per replacement pool instead of being frozen

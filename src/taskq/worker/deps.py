@@ -946,6 +946,31 @@ async def open_worker_deps(
             base_stack.push_async_callback(
                 close_provider_bounded, _provider, "worker", CLOSE_TIMEOUT_SECS
             )
+
+        deps: WorkerDeps | None = None
+
+        def _release_factory_leases() -> None:
+            for factory in (
+                conns.dispatcher_pool_factory,
+                conns.heartbeat_pool_factory,
+                conns.worker_pool_factory,
+                conns.notify_conn_factory,
+            ):
+                if factory is not None:
+                    release_active_lease(factory)
+            if conns.leader_conn_factory is not None:
+                release_active_lease(conns.leader_conn_factory, "leader")
+            # The conditional per-slot pool is opened after the deps shell is
+            # built. Read its current factory here, once, at owner teardown;
+            # per-generation close callbacks must not release a replacement's lease.
+            if deps is not None and deps.slot_pool_factory is not None:
+                release_active_lease(deps.slot_pool_factory)
+
+        # Factory-built resources stop contributing their leases when this
+        # context closes them, whether startup failed or a live worker stopped.
+        # A schedule shared with another consumer must not retain a closed pool
+        # or connection's cadence. This runs after the resource close callbacks.
+        base_stack.callback(_release_factory_leases)
         # DSN-fallback factories, built inline with explicit kwargs so pyright
         # can trace types through ``asyncpg.create_pool`` (a ``**dict`` splat
         # would erase them; the two TypedDict splats below are traced, since

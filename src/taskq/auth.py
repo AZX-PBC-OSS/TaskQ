@@ -150,6 +150,7 @@ __all__ = [
     "make_dedicated_conn_factory",
     "make_pg_pool_factory",
     "make_redis_client_factory",
+    "override_reload_schedule",
     "release_active_lease",
     "reload_schedule_of",
     "resolve_pg_credential_provider",
@@ -1159,6 +1160,51 @@ def reload_schedule_of(factory: object) -> ReloadSchedule | None:
     """
     schedule = getattr(factory, _RELOAD_SCHEDULE_ATTR, None)
     return schedule if isinstance(schedule, ReloadSchedule) else None
+
+
+def override_reload_schedule(
+    sources: tuple[ReloadSchedule, ...], override: float | None, *, role: str
+) -> ReloadSchedule:
+    """The schedule a consumer runs on when its explicit interval wins.
+
+    *override* is the consumer-level interval (``reload_interval=`` on
+    :class:`taskq.TaskQ`, ``TASKQ_RELOAD_INTERVAL`` on the worker and on
+    ``taskq ui serve``). The wrapper's cadence is that interval alone: each
+    declared schedule in *sources* stops contributing its own, so a capped
+    declaration loses the ceiling it declared along with the lease
+    tightening that ceiling stood for - the pair it pinned is now rebuilt
+    only as often as *override* says, which is why every ceiling the wrap
+    discards is warned about here instead of passing silently. A consumer with
+    no *override* adopts a capped declaration directly (or composes several as
+    capped) rather than wrapping it in a legacy parent that would ignore the
+    cap.
+
+    *role* names the consumer whose interval is doing the overriding.
+    """
+    if override is not None:
+        for schedule in sources:
+            if not schedule.cap_by_lease:
+                continue
+            logger.warning(
+                "pg-lease-cap-overridden",
+                role=role,
+                reload_interval=override,
+                configured_interval=schedule.configured,
+                reason=(
+                    "the explicit reload interval wins over the ceiling this "
+                    "factory's schedule declared, so the cadence no longer "
+                    "tightens to the active lease: a lease granted shorter "
+                    "than the interval revokes the pinned pair before the "
+                    "next rebuild, and every reconnect in between fails "
+                    "authentication"
+                ),
+                remedy=(
+                    "remove the explicit interval so the declared schedule "
+                    "governs the cadence, or set it at or below half the "
+                    "shortest lease the issuer grants"
+                ),
+            )
+    return ReloadSchedule(configured=override, sources=sources)
 
 
 def release_active_lease(factory: object, slot: object = _DEFAULT_SLOT) -> None:

@@ -106,6 +106,8 @@ from taskq.auth import (
     make_dedicated_conn_factory,
     make_pg_pool_factory,
     make_redis_client_factory,
+    override_reload_schedule,
+    release_active_lease,
     reload_schedule_of,
     rollback_unpublished_lease,
 )
@@ -2327,7 +2329,9 @@ async def _ui_credential_rotation(
     TTL, see :class:`taskq.auth.ReloadSchedule`); a factory whose schedule
     can derive nothing only rotates on SIGHUP, and has already warned. A
     declared capped schedule is adopted directly when the UI setting does
-    not conflict, so wrapping it cannot discard its configured ceiling.
+    not conflict; a conflicting ``TASKQ_RELOAD_INTERVAL`` wins instead, and
+    the ceiling it discards is warned about
+    (:func:`taskq.auth.override_reload_schedule`).
 
     A rebuild builds the new pool first and swaps it into
     ``app.state.taskq_pg_pool`` only once it exists, so a failed factory call
@@ -2347,9 +2351,10 @@ async def _ui_credential_rotation(
     ):
         schedule = declared
     else:
-        schedule = ReloadSchedule(
-            configured=settings.reload_interval,
-            sources=(declared,) if declared is not None else (),
+        schedule = override_reload_schedule(
+            (declared,) if declared is not None else (),
+            settings.reload_interval,
+            role="ui-admin",
         )
     trigger = asyncio.Event()
 
@@ -2670,9 +2675,15 @@ def _ui_serve(
                 # observation and timeout-shrink seams (same convention as
                 # taskq.worker.deps). Read off app.state, not the local: a
                 # rotation may have replaced the pool built above.
-                await close_pool_bounded(
-                    application.state.taskq_pg_pool, "ui-admin", CLOSE_TIMEOUT_SECS
-                )
+                try:
+                    await close_pool_bounded(
+                        application.state.taskq_pg_pool, "ui-admin", CLOSE_TIMEOUT_SECS
+                    )
+                finally:
+                    # The schedule can be shared with other in-process consumers;
+                    # the pool closed by final teardown no longer caps their cadence.
+                    if pool_factory is not None:
+                        release_active_lease(pool_factory)
 
             # Why a pushed callback instead of stack.enter_async_context(pool):
             # Pool.__aexit__ closes unbounded, a dead PG would wedge UI

@@ -447,6 +447,81 @@ async def test_reload_continues_past_one_failed_pool_factory() -> None:
     assert old_heartbeat.closed
 
 
+async def test_a_failed_bootstrap_listen_releases_the_unpublished_lease() -> None:
+    """A notify connection refused during worker startup leaves no active lease.
+
+    The factory records after connecting, but the initial LISTEN can still fail.
+    An embedder that retries startup with the same factory must not inherit a
+    cadence from the connection that startup already closed.
+    """
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = LeaseProvider(lease_duration=120)
+    factory = make_dedicated_conn_factory(
+        "postgresql://fake:fake@fake:5432/fake", provider, reload_schedule=schedule
+    )
+    rejected = _FakeConn()
+    rejected.execute = AsyncMock(side_effect=RuntimeError("LISTEN failed"))  # type: ignore[method-assign]
+    conns = WorkerConnections(
+        dispatcher_pool=_FakePool("dp"),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool=_FakePool("wk"),  # type: ignore[arg-type]
+        notify_conn_factory=factory,
+        leader_conn=_FakeConn(),  # type: ignore[arg-type]
+    )
+
+    with (
+        patch.object(asyncpg, "connect", AsyncMock(return_value=rejected)),
+        pytest.raises(RuntimeError, match="LISTEN failed"),
+    ):
+        async with open_worker_deps(_make_settings(TASKQ_NOTIFY_ENABLED="true"), connections=conns):
+            pass
+
+    assert rejected.closed
+    assert schedule.interval is None
+    assert schedule.pins_pair is False
+
+
+async def test_worker_teardown_releases_all_factory_leases() -> None:
+    """Closed worker resources must not cap another consumer of their schedule.
+
+    The schedule can outlive this ``open_worker_deps`` context when an embedder
+    shares it with another client. Normal teardown releases the role pools and
+    the conditional slot pool just as failed startup releases rejected resources.
+    """
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = LeaseProvider(lease_duration=120)
+    factory = make_pg_pool_factory(
+        "postgresql://fake:fake@fake:5432/fake", provider, reload_schedule=schedule
+    )
+    slot_factory = make_pg_pool_factory(
+        "postgresql://fake:fake@fake:5432/fake", provider, reload_schedule=schedule
+    )
+    pool = _FakePool("worker")
+    slot_pool = _FakePool("slot")
+    conns = WorkerConnections(
+        dispatcher_pool=_FakePool("dp"),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool_factory=factory,
+        notify_conn=_FakeConn(),  # type: ignore[arg-type]
+        leader_conn=_FakeConn(),  # type: ignore[arg-type]
+    )
+
+    with patch.object(asyncpg, "create_pool", AsyncMock(side_effect=[pool, slot_pool])):
+        async with open_worker_deps(_make_settings(), connections=conns) as deps:
+            # The slot pool is conditional on DI activation; assigning its factory
+            # and owner close here isolates the teardown contract from that policy.
+            deps.slot_pool = slot_pool  # type: ignore[assignment]
+            deps.slot_pool_factory = slot_factory
+            assert deps._exit_stack is not None  # pyright: ignore[reportPrivateUsage]
+            deps._exit_stack.push_async_callback(slot_pool.close)  # pyright: ignore[reportPrivateUsage]
+            assert await slot_factory() is slot_pool
+            assert schedule.interval == 60.0
+
+    assert pool.closed and slot_pool.closed
+    assert schedule.interval is None
+    assert schedule.pins_pair is False
+
+
 async def test_a_rejected_pool_replacement_leaves_the_live_lease_in_place() -> None:
     """A replacement the capability probe refuses is closed without being
     published, so the capped cadence keeps describing the pool still serving.
