@@ -1,5 +1,6 @@
 {% extends "_base.html" %}
 {% set active_page = "jobs" %}
+{% from "_partials/status_combobox.html" import status_combobox %}
 
 {% block title %}Jobs — TaskQ Admin{% endblock %}
 
@@ -74,10 +75,13 @@
               hx-push-url="true"
               class="space-y-3">
 
-            <input type="hidden" name="tab" :value="tab">
-            <input type="hidden" name="live" :value="liveInputValue">
+            <input type="hidden" name="tab" value="{{ tab }}" :value="tab">
+            <input type="hidden" name="live" value="{{ live }}" :value="liveInputValue">
 
-            <div class="flex flex-wrap gap-2 items-end">
+            {# items-start, not items-end: the status combobox's chips expand
+               below its trigger, and bottom-aligning the row would drag every
+               sibling control down with them. #}
+            <div class="flex flex-wrap gap-2 items-start">
                 <div class="flex-1 min-w-[140px]">
                     <label for="job-filter-actor" class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Actor</label>
                     <input type="text" id="job-filter-actor" name="actor" value="{{ actor_filter }}"
@@ -101,49 +105,9 @@
                            class="w-full px-2.5 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none">
                 </div>
 
-                {# Status combobox #}
-                <div class="relative" x-data="statusCombobox">
-                    {# A span, not a label: the custom combobox's control is
-                       the button below, which carries its own
-                       aria-label - an orphaned <label> here would announce
-                       itself as a form control name nothing owns. #}
-                    <span class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Status</span>
-                    <button type="button" x-ref="trigger" @click="toggleOpen"
-                            :aria-expanded="open" aria-haspopup="listbox" aria-label="Filter by status"
-                            class="flex items-center gap-1.5 min-w-[140px] px-2.5 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 hover:border-slate-400 focus:ring-2 focus:ring-blue-500 outline-none">
-                        <span class="flex-1 text-left truncate" x-text="displayText"></span>
-                        <i data-lucide="chevrons-up-down" class="w-3.5 h-3.5 text-slate-400 shrink-0"></i>
-                    </button>
-                    <div x-show="open" x-cloak @click.outside="closeOpen"
-                         class="absolute z-50 mt-1 w-56 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-600 rounded-lg shadow-lg py-1 max-h-64 overflow-y-auto">
-                        <template x-for="option in statusOptions" :key="option.name">
-                            <label class="flex items-center gap-2 px-3 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer text-sm">
-                                <input type="checkbox" :value="option.name" name="status"
-                                       :checked="option.selected"
-                                       @change="toggleFromEvent"
-                                       class="rounded border-slate-300 text-blue-600 focus:ring-blue-500">
-                                <span x-text="option.name" class="capitalize" :class="option.textClass"></span>
-                            </label>
-                        </template>
-                        <div class="border-t border-slate-200 dark:border-slate-600 mt-1 pt-1 px-2 flex gap-1 flex-wrap">
-                            <button type="button" @click="selectAll" class="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600">All</button>
-                            <button type="button" @click="selectActive" class="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600">Active</button>
-                            <button type="button" @click="selectTerminal" class="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600">Terminal</button>
-                            <button type="button" @click="selectNone" class="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600">Clear</button>
-                        </div>
-                    </div>
-                    <div x-ref="chips" class="flex flex-wrap items-center gap-1 mt-1" x-show="showSelectedChips">
-                        <template x-for="option in visibleSelectedOptions" :key="option.name">
-                            <span class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-xs font-medium"
-                                  :class="option.chipClass">
-                                <span x-text="option.name"></span>
-                                <button type="button" data-status-chip-remove @click="removeFromEvent" :data-status="option.name"
-                                        class="hover:opacity-70"><span class="sr-only" x-text="option.removeLabel"></span><span aria-hidden="true">&times;</span></button>
-                            </span>
-                        </template>
-                        <span x-show="showOverflowBadge" class="text-xs text-slate-500 dark:text-slate-400" x-text="overflowBadgeText"></span>
-                    </div>
-                </div>
+                {# Status combobox: the shared macro /history renders too, so
+                   both pages' filter is one component and one markup. #}
+                {{ status_combobox(all_statuses, statuses, "job-filter-status") }}
 
                 <div class="min-w-[100px]">
                     <label for="job-filter-time-range" class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Time</label>

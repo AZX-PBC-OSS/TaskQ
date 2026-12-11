@@ -186,6 +186,26 @@ def test_history_page_renders_uuid_row_ids_from_real_rows(
     assert str(job_id)[:8] in html
 
 
+def test_history_filter_bar_top_aligns_so_expanding_chips_move_nothing(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: StubPool
+) -> None:
+    """The status combobox grows downward (chips and an overflow badge under its
+    trigger). Bottom-aligning the filter row dragged every sibling control down
+    with them the moment a status was selected; the row top-aligns instead, and
+    the action buttons carry the label offset so they still line up with the
+    inputs beside them."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    client = _make_prefixed_app(stub_pool)
+    html = client.get(f"{_PREFIX}/history").text
+    form = re.search(r'<form method="GET" action="[^"]*/history"[^>]*>', html)
+    assert form is not None
+    assert "items-start" in form.group(0), form.group(0)
+    assert "items-end" not in form.group(0), form.group(0)
+    # The label-less action buttons take the other cells' label line as margin
+    # plus padding (1rem + 4px), so they sit on the inputs' line.
+    assert '<div class="flex gap-2 mt-4 pt-1">' in html
+
+
 def test_history_page_empty_state_is_styled_and_contrast_pinned(
     monkeypatch: pytest.MonkeyPatch, stub_pool: StubPool
 ) -> None:

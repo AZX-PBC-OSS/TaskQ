@@ -19,14 +19,17 @@
     {# The page's only refresh transport is this meta refresh, so it is
        suppressed only by a page declaring its own (suppress_refresh) -
        never by the badge mode alone. Keying the suppression off
-       realtime_mode left every page without JS machinery (history,
-       workers, actors, batches, schedules, rate-limits, reservations,
-       leader, queue detail) frozen in real-time mode: a healthy Redis
-       suppressed the meta refresh while nothing replaced it. The pages
-       that own their machinery set the flag themselves: /jobs always
-       (admin.js; a paused table is frozen by contract), /queues in
-       real-time mode (the htmx poll is that mode's transport), the job
-       detail page always (realtime.js polls in every mode). #}
+       realtime_mode left every page without JS machinery (workers, actors,
+       batches, schedules, rate-limits, reservations, leader, queue detail)
+       frozen in real-time mode: a healthy Redis suppressed the meta refresh
+       while nothing replaced it. The pages that declare it themselves fall
+       in two groups. Those that own a transport: /jobs always (admin.js; a
+       paused table is frozen by contract), /queues in real-time mode (the
+       htmx poll is that mode's transport), the job detail page always
+       (realtime.js polls in every mode). And the pages that own no
+       transport at all, because a reload would erase operator input: the
+       dead-letter pages, queue detail's capacity editor, and /history
+       (typed filter text plus the open status combobox). #}
     {# The refresh delay is evaluated against the browser's clock, and the
        browser floors the attribute at whole seconds: ``content="0"`` is
        honored as "reload immediately", so a sub-second

@@ -1,0 +1,115 @@
+{# One status filter for every page that filters jobs by status (/jobs and
+   /history).
+
+   The markup is driven by the strict-CSP Alpine build (@alpinejs/csp): every
+   directive is a dot path resolved against the `statusCombobox` component in
+   static/admin.js, so the page needs neither 'unsafe-inline' nor
+   'unsafe-eval'. Two shapes render from here: the enhanced combobox, hidden by
+   x-cloak until Alpine boots (which also keeps an inert widget off a no-JS
+   page), and the <noscript> native multi-select a JS-disabled browser keeps.
+
+   The enhanced checkboxes carry no name="status" of their own: the selected
+   statuses are submitted by the hidden inputs bound to the same selection, so
+   a form never carries the same value twice.
+
+   The config island is its own macro because admin.js parses it while the
+   document is still being parsed: the page renders it in {% block head %}
+   immediately before the admin.js <script>, while this markup lands in the
+   body.
+#}
+
+{% macro status_combobox_config(all_statuses, selected_statuses) %}
+{# Inert JSON, never an inline script. | tojson is the script-safe encoding (it
+   escapes <, >, & and quotes) as well as the right one: a browser decodes no
+   HTML entities inside a <script> element, so an escaped status name would
+   reach the component corrupted. #}
+<script id="taskq-status-combobox-config" type="application/json">{{ {
+    "allStatuses": all_statuses,
+    "selectedStatuses": selected_statuses
+} | tojson }}</script>
+{% endmacro %}
+
+{% macro status_combobox(all_statuses, selected_statuses, native_select_id) %}
+    {# One cell of the filter row, two shapes: the enhanced combobox and the
+       no-JS fallback. Both live in one wrapper so the <noscript> element cannot
+       become a flex item of its own and add a gap beside the trigger - with
+       scripting on it is empty, with scripting off it carries the native select
+       in the same cell. #}
+    <div>
+        <div class="relative" x-data="statusCombobox" x-cloak @keydown.escape="closeOnEscape">
+            {# A span, not a label: the custom combobox's control is the button
+               below, and an orphaned <label> here would announce itself as a
+               form control name nothing owns. It does name the button and the
+               popup through aria-labelledby, so the caption an operator reads
+               is also the one a screen reader hears. #}
+            <span id="{{ native_select_id }}-label" class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Status</span>
+            {# The button's name is the visible caption plus the visible
+               selection summary ("Status 5 selected"), never an aria-label:
+               an invisible name would override - and so disagree with - the
+               text on screen, and the current selection would never reach a
+               screen reader. aria-controls names the popup it discloses.
+               No aria-haspopup: the popup is a labelled group of checkboxes,
+               not a listbox or a menu. #}
+            <button type="button" x-ref="trigger" @click="toggleOpen"
+                    :aria-expanded="open" aria-controls="{{ native_select_id }}-options"
+                    aria-labelledby="{{ native_select_id }}-label {{ native_select_id }}-summary"
+                    class="flex items-center gap-1.5 min-w-[140px] px-2.5 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 hover:border-slate-400 focus:ring-2 focus:ring-blue-500 outline-none">
+                <span id="{{ native_select_id }}-summary" class="flex-1 text-left truncate" x-text="displayText"></span>
+                <i data-lucide="chevrons-up-down" class="w-3.5 h-3.5 text-slate-400 shrink-0"></i>
+            </button>
+            <div id="{{ native_select_id }}-options" role="group"
+                 aria-labelledby="{{ native_select_id }}-label"
+                 x-show="open" x-cloak @click.outside="closeOpen"
+                 class="absolute z-50 mt-1 w-56 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-600 rounded-lg shadow-lg py-1 max-h-64 overflow-y-auto">
+                <template x-for="option in statusOptions" :key="option.name">
+                    <label class="flex items-center gap-2 px-3 py-1.5 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer text-sm">
+                        <input type="checkbox" :value="option.name"
+                               :checked="option.selected"
+                               @change="toggleFromEvent"
+                               class="rounded border-slate-300 text-blue-600 focus:ring-blue-500">
+                        <span x-text="option.name" class="capitalize" :class="option.textClass"></span>
+                    </label>
+                </template>
+                <div class="border-t border-slate-200 dark:border-slate-600 mt-1 pt-1 px-2 flex gap-1 flex-wrap">
+                    <button type="button" @click="selectAll" class="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600">All</button>
+                    <button type="button" @click="selectActive" class="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600">Active</button>
+                    <button type="button" @click="selectTerminal" class="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600">Terminal</button>
+                    <button type="button" @click="selectNone" class="text-xs px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 dark:hover:bg-slate-600">Clear</button>
+                </div>
+            </div>
+            <div x-ref="chips" class="flex flex-wrap items-center gap-1 mt-1" x-show="showSelectedChips">
+                <template x-for="option in visibleSelectedOptions" :key="option.name">
+                    <span class="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-xs font-medium"
+                          :class="option.chipClass">
+                        <span x-text="option.name"></span>
+                        <button type="button" data-status-chip-remove @click="removeFromEvent" :data-status="option.name"
+                                class="hover:opacity-70"><span class="sr-only" x-text="option.removeLabel"></span><span aria-hidden="true">&times;</span></button>
+                    </span>
+                </template>
+                <span x-show="showOverflowBadge" class="text-xs text-slate-500 dark:text-slate-400" x-text="overflowBadgeText"></span>
+            </div>
+            {# One input per submitted status. An empty selection means no
+               restriction, so submittedOptions names every available status
+               instead of letting /history restore its terminal-only default. #}
+            <template x-for="option in submittedOptions" :key="option.name">
+                <input type="hidden" name="status" :value="option.name">
+            </template>
+        </div>
+        <noscript>
+            {# A JS-disabled browser keeps a full multi-select: the label owns
+               the select by id, and the server-selected options mean the
+               control arrives already showing the operator's filter instead of
+               an empty list. #}
+            <div class="min-w-[140px]">
+                <label for="{{ native_select_id }}" class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Status</label>
+                <select id="{{ native_select_id }}" name="status" multiple
+                        size="{{ 4 if all_statuses | length > 4 else all_statuses | length }}"
+                        class="w-full px-2.5 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none">
+                    {% for s in all_statuses %}
+                    <option value="{{ s }}"{% if s in selected_statuses %} selected{% endif %}>{{ s }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+        </noscript>
+    </div>
+{% endmacro %}

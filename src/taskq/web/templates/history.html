@@ -2,6 +2,7 @@
 {% set active_page = "history" %}
 {% from "_partials/table.html" import styled_table, table_header, table_body, table_row %}
 {% from "_partials/job_card.html" import status_badge, duration_fmt, attempt_budget, timestamp_cell %}
+{% from "_partials/status_combobox.html" import status_combobox, status_combobox_config %}
 
 {# Every page turn carries the same filter state; one definition so a filter
    added to the page cannot be dropped by one of the two links. A cursor keys
@@ -12,6 +13,16 @@
 {% macro filter_qs() %}{% for s in statuses %}&status={{ s | urlencode }}{% endfor %}{% if actor_filter %}&actor={{ actor_filter | urlencode }}{% endif %}{% if queue_filter %}&queue={{ queue_filter | urlencode }}{% endif %}{% if error_class_filter %}&error_class={{ error_class_filter | urlencode }}{% endif %}{% endmacro %}
 
 {% block title %}History — TaskQ Admin{% endblock %}
+
+{% block head %}
+{# The page's status combobox reads its options and starting selection from
+   this island; it must render before admin.js parses it, and admin.js runs
+   from this block. The page suppresses the meta refresh (see
+   taskq/web/admin/history.py), so nothing reloads the document under the
+   operator while they type a filter or hold the status dropdown open. #}
+{{ status_combobox_config(all_statuses, statuses) }}
+<script src="{{ base_path }}/static/admin.js"></script>
+{% endblock %}
 
 {% block content %}
 <div class="space-y-4">
@@ -44,16 +55,12 @@
 
     {# Filter bar #}
     <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-3">
-        <form method="GET" action="{{ base_path }}/history" class="flex flex-wrap gap-2 items-end">
-            <div class="min-w-[140px]">
-                <label for="history-filter-status" class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Status</label>
-                <select id="history-filter-status" name="status" multiple size="{{ 4 if all_statuses | length > 4 else all_statuses | length }}"
-                        class="w-full px-2.5 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none">
-                    {% for s in all_statuses %}
-                    <option value="{{ s }}"{% if s in statuses %} selected{% endif %}>{{ s }}</option>
-                    {% endfor %}
-                </select>
-            </div>
+        {# items-start, not items-end: the status combobox's chips expand below
+           its trigger, and bottom-aligning the row would move every sibling
+           control with them. The action buttons carry the same offset the
+           field labels take, so they still line up with the inputs. #}
+        <form method="GET" action="{{ base_path }}/history" class="flex flex-wrap gap-2 items-start">
+            {{ status_combobox(all_statuses, statuses, "history-filter-status") }}
             <div class="flex-1 min-w-[140px]">
                 <label for="history-filter-actor" class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Actor</label>
                 <input type="text" id="history-filter-actor" name="actor" value="{{ actor_filter or '' }}" placeholder="e.g. send_email"
@@ -78,7 +85,12 @@
                     {% for cls in error_class_facet | default([]) %}<option value="{{ cls }}"></option>{% endfor %}
                 </datalist>
             </div>
-            <div class="flex gap-2">
+            {# Every other cell starts with a label line: text-xs (1rem) plus the
+               mb-1 gap (4px). The buttons carry no label, so they take the same
+               20px as margin + padding from utilities the committed stylesheet
+               already defines (mt-4 + pt-1): a utility added for this one call
+               site would mean regenerating the committed CSS build. #}
+            <div class="flex gap-2 mt-4 pt-1">
                 <button type="submit"
                         class="px-4 py-1.5 text-sm font-medium bg-blue-600 text-white rounded-md hover:bg-blue-700 focus:ring-2 focus:ring-blue-500 focus:ring-offset-2 transition-colors">
                     Filter

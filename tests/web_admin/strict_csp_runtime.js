@@ -17,7 +17,7 @@
  *   node --disallow-code-generation-from-strings strict_csp_runtime.js \
  *        <scenario> '<payload-json>'
  *
- * Scenarios: chrome, alpine, realtime, workflows.
+ * Scenarios: chrome, alpine, realtime, workflows, no-config.
  */
 
 const path = require("path");
@@ -382,8 +382,15 @@ function alpineScenario() {
 
     const islands = {
         "taskq-status-classes": { textContent: PAYLOAD.statusClasses },
-        "taskq-job-config": { textContent: PAYLOAD.jobConfig },
     };
+    // Each page renders the island it owns: /jobs its full job config,
+    // /history the shared status-combobox config (never both).
+    if (PAYLOAD.jobConfig) {
+        islands["taskq-job-config"] = { textContent: PAYLOAD.jobConfig };
+    }
+    if (PAYLOAD.statusConfig) {
+        islands["taskq-status-combobox-config"] = { textContent: PAYLOAD.statusConfig };
+    }
     const dom = makeDom({ getElementById: (id) => islands[id] || null });
     installGlobals(dom, makeWindow(dom.document, { htmx: undefined }));
 
@@ -413,7 +420,8 @@ function alpineScenario() {
     // Every directive the served page carries, evaluated by the real CSP
     // evaluator: it resolves a dot path through the scopes and logs an error
     // (returning undefined) for anything it cannot interpret.
-    const dataStack = [instances.statusCombobox, instances.jobsPage];
+    const dataStack = [instances.statusCombobox];
+    if (instances.jobsPage) dataStack.push(instances.jobsPage);
     // x-data's value resolves against the registered components (Alpine's own
     // x-data directive evaluates with exactly this kind of scope).
     const dataScope = Object.assign({}, registrations);
@@ -515,26 +523,30 @@ function alpineScenario() {
 
     const page = instances.jobsPage;
     const combobox = instances.statusCombobox;
-    const pageReport = {
+    // The jobs-only controls, reported only where the component registered:
+    // /history renders no job config and must not register jobsPage.
+    const pageReport = page ? {
         tabBefore: page.tab,
         isLiveTabBefore: page.isLiveTab,
         liveTabClassWhileLive: page.liveTabClass,
         rangeText: page.rangeText,
-    };
-    fire("switchToArchived", { type: "click" });
-    pageReport.tabAfterArchive = page.tab;
-    pageReport.isLiveTabAfterArchive = page.isLiveTab;
-    pageReport.archivedTabClass = page.archivedTabClass;
-    fire("switchToLive", { type: "click" });
-    pageReport.tabAfterLive = page.tab;
-    pageReport.liveLabelWhileLive = page.liveLabelText;
-    pageReport.liveToggleClassWhileLive = page.liveToggleClass;
-    pageReport.eventSources = eventSources.slice();
-    pageReport.intervalDelays = intervals.map((entry) => entry.ms);
-    fire("toggleLive", { type: "click" });
-    pageReport.pausedLabel = page.liveLabelText;
-    pageReport.isPaused = page.isPaused;
-    pageReport.liveInputWhilePaused = page.liveInputValue;
+    } : null;
+    if (page) {
+        fire("switchToArchived", { type: "click" });
+        pageReport.tabAfterArchive = page.tab;
+        pageReport.isLiveTabAfterArchive = page.isLiveTab;
+        pageReport.archivedTabClass = page.archivedTabClass;
+        fire("switchToLive", { type: "click" });
+        pageReport.tabAfterLive = page.tab;
+        pageReport.liveLabelWhileLive = page.liveLabelText;
+        pageReport.liveToggleClassWhileLive = page.liveToggleClass;
+        pageReport.eventSources = eventSources.slice();
+        pageReport.intervalDelays = intervals.map((entry) => entry.ms);
+        fire("toggleLive", { type: "click" });
+        pageReport.pausedLabel = page.liveLabelText;
+        pageReport.isPaused = page.isPaused;
+        pageReport.liveInputWhilePaused = page.liveInputValue;
+    }
 
     const selection = {
         allStatuses: combobox.allStatuses.slice(),
@@ -544,9 +556,10 @@ function alpineScenario() {
         showOverflowBadgeBefore: combobox.showOverflowBadge,
         overflowBadgeTextBefore: combobox.overflowBadgeText,
     };
-    // The served /jobs page seeds the filter with the tab's statuses, so start
-    // the selection from a known empty state before toggling. Pick "succeeded"
-    // before "failed" so operator pick order differs from server order.
+    // The served page seeds the filter with the statuses the operator's query
+    // selected, so start the selection from a known empty state before
+    // toggling. Pick "succeeded" before "failed" so operator pick order
+    // differs from server order.
     combobox.selectNone();
     fire("toggleFromEvent", { currentTarget: { value: "succeeded" } });
     fire("toggleFromEvent", { currentTarget: { value: "failed" } });
@@ -572,6 +585,21 @@ function alpineScenario() {
     combobox.selectNone();
     selection.noneText = combobox.displayText;
     selection.showSelectedChipsAfterNone = combobox.showSelectedChips;
+    selection.submittedAfterNone = combobox.submittedOptions.map(function (option) {
+        return option.name;
+    });
+
+    // The directive sweep above proves closeOnEscape resolves through the CSP
+    // evaluator. Exercise its behaviour against the public $refs component
+    // contract, without reaching into Alpine's private ref cache.
+    const focusTrail = [];
+    combobox.$refs = { trigger: { focus() { focusTrail.push("trigger"); } } };
+    combobox.open = true;
+    combobox.closeOnEscape();
+    const escape = { openAfter: combobox.open, focusAfterOpen: focusTrail.slice() };
+    focusTrail.length = 0;
+    combobox.closeOnEscape();
+    escape.focusAfterClosed = focusTrail.slice();
 
     return {
         version: Alpine.version,
@@ -579,6 +607,7 @@ function alpineScenario() {
         directives: { evaluated, unresolved, handlersNotFunctions },
         page: pageReport,
         selection,
+        escape,
     };
 }
 
@@ -668,11 +697,30 @@ function workflowsScenario() {
     };
 }
 
+// ── admin.js: the page that carries no config island ────────────────────
+
+function noConfigScenario() {
+    // Both admin.js pages render exactly one config island. A page that
+    // rendered neither is broken: the load must throw naming what is missing
+    // rather than register components on defaults that hide the fault.
+    const islands = { "taskq-status-classes": { textContent: PAYLOAD.statusClasses } };
+    const dom = makeDom({ getElementById: (id) => islands[id] || null });
+    installGlobals(dom, makeWindow(dom.document, { htmx: undefined }));
+    let thrown = null;
+    try {
+        loadFresh("admin.js");
+    } catch (err) {
+        thrown = String((err && err.message) || err);
+    }
+    return { thrown };
+}
+
 const scenarios = {
     chrome: chromeScenario,
     alpine: alpineScenario,
     realtime: realtimeScenario,
     workflows: workflowsScenario,
+    "no-config": noConfigScenario,
 };
 
 const scenario = scenarios[SCENARIO];

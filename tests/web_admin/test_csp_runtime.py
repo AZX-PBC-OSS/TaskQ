@@ -129,6 +129,19 @@ def _jobs(
     return page, _report("alpine", json.dumps(payload))["result"]
 
 
+def _history(
+    strict_csp_admin_app: FastAPI, *, url: str = "/history"
+) -> tuple[ServedPage, dict[str, Any]]:
+    """The served history page and its scenario report (one harness run shared)."""
+    page = _served_url(strict_csp_admin_app, url)
+    payload = {
+        "statusClasses": page.island("taskq-status-classes"),
+        "statusConfig": page.island("taskq-status-combobox-config"),
+        "directives": _directive_payload(page),
+    }
+    return page, _report("alpine", json.dumps(payload))["result"]
+
+
 # ── chrome.js ────────────────────────────────────────────────────────────
 
 
@@ -179,6 +192,144 @@ def test_every_served_jobs_directive_resolves_under_the_csp_evaluator(
     assert evaluated["evaluated"] == len(valued), (
         f"{evaluated['evaluated']} of {len(valued)} expression-bearing directives were evaluated"
     )
+
+
+def test_the_history_page_registers_only_the_combobox_it_renders(
+    strict_csp_admin_app: FastAPI,
+) -> None:
+    """``/history`` renders the shared status combobox and no job table, so the
+    load must register ``statusCombobox`` alone: a registered ``jobsPage``
+    there would poll a table the page does not have and open an SSE stream for
+    it."""
+    _, history = _history(strict_csp_admin_app)
+    assert history["version"] == "3.14.9"
+    assert history["components"] == ["statusCombobox"]
+    assert history["page"] is None
+
+
+def test_every_served_history_directive_resolves_under_the_csp_evaluator(
+    strict_csp_admin_app: FastAPI,
+) -> None:
+    """The shared combobox macro's directives resolve through the same CSP
+    evaluator on the page that renders it without a job config."""
+    page, history = _history(strict_csp_admin_app)
+    directive_names = {name for name, _ in page.directives}
+    assert {"x-data", "x-for", "@click", "x-text", "@keydown.escape"} <= directive_names, sorted(
+        directive_names
+    )
+
+    evaluated = history["directives"]
+    assert evaluated["unresolved"] == []
+    assert evaluated["handlersNotFunctions"] == []
+    valued = [(name, value) for name, value in page.directives if value]
+    assert evaluated["evaluated"] == len(valued), (
+        f"{evaluated['evaluated']} of {len(valued)} expression-bearing directives were evaluated"
+    )
+
+
+def test_the_history_combobox_starts_from_the_selection_its_island_names(
+    strict_csp_admin_app: FastAPI,
+) -> None:
+    """The history combobox's options and starting selection come from the
+    page's own config island - the server's render is the only source."""
+    page, history = _history(strict_csp_admin_app)
+    config = json.loads(page.island("taskq-status-combobox-config"))
+    selection = history["selection"]
+
+    assert config["allStatuses"] == sorted(
+        [
+            "abandoned",
+            "cancelled",
+            "crashed",
+            "failed",
+            "pending",
+            "running",
+            "scheduled",
+            "succeeded",
+        ]
+    )
+    # The unfiltered page selects the five terminal statuses: three render as
+    # chips, the badge counts the rest.
+    assert config["selectedStatuses"] == [
+        "abandoned",
+        "cancelled",
+        "crashed",
+        "failed",
+        "succeeded",
+    ]
+    assert selection["allStatuses"] == config["allStatuses"]
+    assert selection["displayBefore"] == "5 selected"
+    assert selection["visibleChipCountBefore"] == 3
+    assert selection["overflowBadgeTextBefore"] == "+2 more"
+    # The operator's selection drives the presets exactly as on /jobs.
+    assert selection["activeCount"] == 3
+    assert selection["terminalCount"] == 5
+    assert selection["terminalText"] == "5 selected"
+    assert selection["noneText"] == "All statuses"
+
+
+def test_the_history_combobox_selection_follows_the_operators_query(
+    strict_csp_admin_app: FastAPI,
+) -> None:
+    """A deep-linked status filter reaches the component as the island's
+    selected list, so the page opens showing the operator's rows and chips."""
+    page, history = _history(strict_csp_admin_app, url="/history?status=failed&status=running")
+    config = json.loads(page.island("taskq-status-combobox-config"))
+    selection = history["selection"]
+
+    assert config["selectedStatuses"] == ["failed", "running"]
+    assert selection["displayBefore"] == "failed, running"
+    assert selection["visibleChipCountBefore"] == 2
+    assert selection["showOverflowBadgeBefore"] is False
+
+
+def test_history_clear_round_trips_as_all_statuses(
+    strict_csp_admin_app: FastAPI,
+) -> None:
+    """Clear means no status restriction on history too: submitting that
+    selection must not omit ``status`` and thereby restore the route's
+    terminal-only default."""
+    _, history = _history(strict_csp_admin_app)
+    submitted = history["selection"]["submittedAfterNone"]
+
+    response = TestClient(strict_csp_admin_app).get(
+        "/history", params=[("status", status) for status in submitted]
+    )
+    assert response.status_code == 200, response.text[:400]
+    page = ServedPage()
+    page.feed(response.text)
+    page.close()
+    config = json.loads(page.island("taskq-status-combobox-config"))
+    assert config["selectedStatuses"] == history["selection"]["allStatuses"]
+
+
+def test_escape_closes_the_combobox_and_restores_focus_to_its_trigger(
+    strict_csp_admin_app: FastAPI,
+) -> None:
+    """The popup's checkboxes leave the DOM with the popup, so Escape must hand
+    focus back to the trigger rather than let it fall to document.body - and a
+    closed combobox must leave the key to the page."""
+    _, jobs = _jobs(strict_csp_admin_app)
+    _, history = _history(strict_csp_admin_app)
+    for report in (jobs, history):
+        escape = report["escape"]
+        assert escape["openAfter"] is False
+        assert escape["focusAfterOpen"] == ["trigger"]
+        assert escape["focusAfterClosed"] == [], (
+            "a closed combobox must not steal Escape from the page"
+        )
+
+
+def test_admin_js_refuses_a_page_that_rendered_neither_config_island(
+    strict_csp_admin_app: FastAPI,
+) -> None:
+    """Neither admin.js page may fall back to defaults: a load on a page that
+    rendered no config island names both islands it looked for."""
+    status_classes = _served_url(strict_csp_admin_app, "/jobs").island("taskq-status-classes")
+    thrown = _report("no-config", json.dumps({"statusClasses": status_classes}))["result"]["thrown"]
+    assert thrown is not None, "admin.js loaded on a page with no config island"
+    assert "taskq-status-combobox-config" in thrown
+    assert "taskq-job-config" in thrown
 
 
 def test_the_jobs_tab_and_live_controls_work_under_the_no_codegen_ban(

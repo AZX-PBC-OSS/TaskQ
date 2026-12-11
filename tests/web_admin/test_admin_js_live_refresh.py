@@ -125,7 +125,10 @@ global.document = {
         if (id === "job-table-container") return currentTableContainer;
         if (id === "taskq-status-classes") return statusIsland;
         if (id === "taskq-job-config") return jobConfigIsland;
-        return filterForm;
+        if (id === "job-filters") return filterForm;
+        // /jobs renders no shared status island; a page element that is not
+        // scripted here is absent, exactly as admin.js's own lookups expect.
+        return null;
     },
     querySelector(selector) {
         if (selector === "#job-table-container tbody") {

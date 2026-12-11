@@ -1,7 +1,11 @@
 /**
  * TaskQ Admin — Alpine.js components.
- * Uses Alpine.data() registrations; the jobs page's configuration is read
- * from the inert #taskq-job-config JSON island.
+ * Uses Alpine.data() registrations. Both /jobs and /history load this file:
+ * /jobs renders #taskq-job-config (the jobsPage configuration, which also
+ * carries the combobox's statuses) and /history renders only
+ * #taskq-status-combobox-config. A page that rendered neither is broken, and
+ * the load throws instead of letting the components run on defaults that
+ * would hide it.
  */
 (function () {
     "use strict";
@@ -29,13 +33,26 @@
         document.getElementById("taskq-status-classes").textContent
     );
 
-    // The page's own configuration, from the inert island jobs.html renders
-    // (this file is loaded by that page alone). A missing island throws here
-    // instead of letting the components run on defaults: a page that lost
-    // its config is broken, and live-polling defaults would hide it.
-    var JOB_CONFIG = JSON.parse(
-        document.getElementById("taskq-job-config").textContent
+    // The page's own configuration, from the inert islands the templates
+    // render. Both pages load this file: /jobs renders #taskq-job-config (the
+    // full jobsPage configuration, whose allStatuses/selectedStatuses are also
+    // the combobox's), /history renders #taskq-status-combobox-config alone.
+    // A page that rendered neither is broken, and throwing here names it
+    // instead of letting the components run on defaults.
+    var JOB_CONFIG_ISLAND = document.getElementById("taskq-job-config");
+    var STATUS_CONFIG_ISLAND = document.getElementById("taskq-status-combobox-config");
+    if (!JOB_CONFIG_ISLAND && !STATUS_CONFIG_ISLAND) {
+        throw new Error(
+            "admin.js: the page rendered neither #taskq-status-combobox-config "
+            + "nor #taskq-job-config"
+        );
+    }
+    var STATUS_CONFIG = JSON.parse(
+        (STATUS_CONFIG_ISLAND || JOB_CONFIG_ISLAND).textContent
     );
+    var JOB_CONFIG = JOB_CONFIG_ISLAND
+        ? JSON.parse(JOB_CONFIG_ISLAND.textContent)
+        : null;
 
     var STATUS_COLORS = {};
     var CHIP_COLORS = {};
@@ -49,7 +66,10 @@
     document.addEventListener("alpine:init", function () {
 
         // ── jobsPage component ──────────────────────────────────────────
-        Alpine.data("jobsPage", function () {
+        // Configured by #taskq-job-config, which only /jobs renders: the
+        // factory is registered below only on that page, so /history never
+        // starts a poll or opens a stream for a table it does not have.
+        var jobsPageComponent = function () {
             var cfg = JOB_CONFIG;
             return {
                 tab: cfg.tab || "live",
@@ -501,14 +521,19 @@
                     }
                 }
             };
-        });
+        };
+
+        if (JOB_CONFIG) {
+            Alpine.data("jobsPage", jobsPageComponent);
+        }
 
         // ── statusCombobox component ────────────────────────────────────
         Alpine.data("statusCombobox", function () {
-            var cfg = JOB_CONFIG;
-            // Honor the server's per-tab status list (live offers all 8,
-            // archived offers only the 5 terminal statuses) while filtering
-            // to known status metadata and preserving server order.
+            var cfg = STATUS_CONFIG;
+            // Honor the server's status list for the page's filter (the jobs
+            // page offers all 8 on Live and only the 5 terminal statuses on
+            // Archived; the history page offers all 8) while filtering to
+            // known status metadata and preserving server order.
             var configuredStatuses = Array.isArray(cfg.allStatuses)
                 ? cfg.allStatuses.filter(function (name, idx, list) {
                     return typeof name === "string"
@@ -560,6 +585,13 @@
                     });
                 },
 
+                get submittedOptions() {
+                    // No selection means no status restriction. Name every
+                    // available status explicitly: /history interprets an
+                    // omitted status parameter as its terminal-only default.
+                    return this.selected.length > 0 ? this.selectedOptions : this.statusOptions;
+                },
+
                 get visibleSelectedOptions() {
                     return this.selectedOptions.slice(0, MAX_INLINE_CHIPS);
                 },
@@ -578,6 +610,21 @@
 
                 toggleOpen: function () { this.open = !this.open; },
                 closeOpen: function () { this.open = false; },
+
+                closeOnEscape: function () {
+                    // Escape closes the dropdown and hands focus back to the
+                    // trigger: the focused checkbox is inside the popup, so
+                    // closing it would otherwise drop focus to document.body
+                    // and strand a keyboard operator mid-filter. A closed
+                    // combobox ignores the key, leaving the page's own Escape
+                    // handling alone.
+                    if (!this.open) return;
+                    this.open = false;
+                    var trigger = this.$refs && this.$refs.trigger;
+                    if (trigger && typeof trigger.focus === "function") {
+                        trigger.focus();
+                    }
+                },
 
                 // The event-carrying handlers: CSP expressions pass no
                 // arguments, so the clicked control's own value is read off

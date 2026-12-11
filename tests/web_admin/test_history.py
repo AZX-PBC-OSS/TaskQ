@@ -1,5 +1,7 @@
 """Tests for jobs page routes and template in taskq.web.admin."""
 
+import json
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -10,7 +12,7 @@ pytest.importorskip("jinja2")
 
 from taskq.web.admin import create_router
 
-from . import _StubPool
+from . import ServedPage, _StubPool
 
 # ── Route discovery ────────────────────────────────────────────────────
 
@@ -369,3 +371,99 @@ def test_base_template_contains_jobs_nav_link(
     assert env.loader is not None
     source = env.loader.get_source(env, "_base.html")[0]
     assert "/jobs" in source
+
+
+# ── The status filter ────────────────────────────────────────────────────
+
+
+def test_jobs_page_renders_the_shared_status_combobox(
+    make_app: Callable[..., Any],
+) -> None:
+    """The jobs filter renders the same strict-CSP combobox macro /history uses.
+
+    Its options and starting selection come from the page's own #taskq-job-config
+    island (which the jobs machinery also parses), never the shared
+    status-combobox island: one page, one config source. The submitted statuses
+    are the hidden inputs bound to the selection, so the dropdown's checkboxes
+    carry no name="status" of their own.
+    """
+    response = make_app().get("/jobs")
+    assert response.status_code == 200, response.text[:400]
+    html = response.text
+    page = ServedPage()
+    page.feed(html)
+    page.close()
+
+    assert 'x-data="statusCombobox"' in html
+    assert '@keydown.escape="closeOnEscape"' in html
+    assert "taskq-job-config" in page.islands
+    assert "taskq-status-combobox-config" not in page.islands
+
+    config = json.loads(page.island("taskq-job-config"))
+    assert config["allStatuses"], "the combobox is configured from the page's island"
+    assert isinstance(config["selectedStatuses"], list)
+
+    status_inputs = re.findall(r'<input[^>]*\bname="status"[^>]*>', html)
+    assert status_inputs, "the combobox must submit the operator's selection"
+    for tag in status_inputs:
+        assert 'type="hidden"' in tag, tag
+    status_selects = re.findall(r'<select[^>]*\bname="status"[^>]*>', html)
+    assert len(status_selects) == 1, status_selects
+    assert 'id="job-filter-status"' in status_selects[0], status_selects[0]
+
+
+def test_archived_jobs_native_filter_submission_preserves_tab_and_live_state(
+    make_app: Callable[..., Any],
+) -> None:
+    """Without Alpine, the native status select still submits the other form state.
+
+    The tab and live-toggle inputs need server-rendered values as well as their
+    enhanced bindings; otherwise filtering an archived, paused page silently
+    returns the operator to the live tab.
+    """
+    client = make_app()
+    response = client.get("/jobs?tab=archived&live=off&status=failed")
+    assert response.status_code == 200, response.text[:400]
+
+    controls: dict[str, str] = {}
+    for name in ("tab", "live"):
+        control = re.search(
+            rf'<input\b(?=[^>]*\btype="hidden")(?=[^>]*\bname="{name}")[^>]*>',
+            response.text,
+        )
+        assert control is not None, f"the jobs form must carry {name}"
+        value = re.search(r'(?:^|\s)value="([^"]*)"', control.group(0))
+        assert value is not None, f"{name} needs a value before Alpine boots"
+        controls[name] = value.group(1)
+    controls["status"] = "failed"
+
+    submitted = client.get("/jobs", params=controls)
+    assert submitted.status_code == 200, submitted.text[:400]
+    page = ServedPage()
+    page.feed(submitted.text)
+    page.close()
+    config = json.loads(page.island("taskq-job-config"))
+    assert config["tab"] == "archived"
+    assert config["liveOn"] is False
+    assert config["selectedStatuses"] == ["failed"]
+
+
+def test_archived_jobs_page_confines_the_combobox_to_terminal_statuses(
+    make_app: Callable[..., Any],
+) -> None:
+    """The Archived tab offers only the terminal statuses, in the enhanced list
+    and the no-JS fallback alike: a live status there is an impossible filter."""
+    response = make_app().get("/jobs?tab=archived")
+    assert response.status_code == 200, response.text[:400]
+    html = response.text
+    page = ServedPage()
+    page.feed(html)
+    page.close()
+
+    terminal = ["abandoned", "cancelled", "crashed", "failed", "succeeded"]
+    assert json.loads(page.island("taskq-job-config"))["allStatuses"] == terminal
+    select = re.search(
+        r'<select id="job-filter-status" name="status" multiple.*?</select>', html, re.S
+    )
+    assert select is not None
+    assert re.findall(r'<option value="([a-z]+)"', select.group(0)) == terminal

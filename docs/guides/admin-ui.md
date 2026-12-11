@@ -560,6 +560,8 @@ The **Error** column carries the job's `error_class` as a monospace badge (`—`
 
 Returns `400` if a `status` value is not one of the eight job statuses, if the three cursor parameters are not all provided together, if a non-empty cursor timestamp does not parse as ISO 8601 (whitespace-only values included), or if any query parameter the page does not declare is present — a filter the page does not declare is refused, never silently ignored. Empty cursor parameters retain their clearing behaviour; whitespace-only timestamps in a complete cursor never fall back to page 1.
 
+The **Status** filter is the same shared strict-CSP combobox the jobs page renders (one Jinja macro, `_partials/status_combobox.html`, one `statusCombobox` component): selected statuses show as chips (three inline, the rest counted by a `+N more` badge), Escape closes the dropdown and returns focus to its trigger, and a JS-disabled browser keeps a label-bound native multi-select preloaded with the server's selection. The page ships no meta refresh and no poll: a reload would wipe the actor/queue/error-class text an operator is typing and close the dropdown mid-selection. Press **Filter** to re-run the query.
+
 Archived rows (from `jobs_archive`) are shown with an "archived" badge in the Source column. Still-live terminal rows (not yet pruned from `jobs`) are shown as "live".
 
 ### `GET /admin/jobs`
@@ -903,8 +905,9 @@ taskq ui serve
 ## How pages refresh
 
 Most pages refresh by **polling Postgres**; that is the source of truth in every
-configuration. The dead-letter pages are the exception: they do not poll, because polling would
-erase unsubmitted filter/discard input and one-shot bulk summaries. Two things sit on top of the
+configuration. The operator-input pages are the exception: the dead-letter pages, queue detail,
+and `/history` do not poll, because polling would erase unsubmitted filter/discard/capacity input
+(and, on `/history`, close the status combobox mid-selection). Two things sit on top of the
 polling pages, and neither replaces Postgres:
 
 * **The jobs page's SSE accelerator.** With the *Live refresh* toggle on, the jobs
@@ -923,7 +926,10 @@ polling pages, and neither replaces Postgres:
   `GET /admin/jobs/api/job/{job_id}/state`.
 
 The polling cadence is `TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS` (default `2.0` s,
-minimum `0.1` s) on every page that polls.
+minimum `0.1` s) on every page that polls. A page declares whether it refreshes at all:
+`/jobs`, `/queues` (real-time mode) and the job detail page own a JS transport and suppress the
+meta refresh, while `/history`, queue detail, and the dead-letter pages suppress it with no
+transport at all because their filter or capacity-editor state belongs to the operator.
 
 ### The mode badge
 
@@ -1106,7 +1112,7 @@ Configuration is passed from the Jinja2 template through the inert JSON island
 blocks inline scripts, and no HTML entity decodes inside a `<script>` element).
 
 The vendored `alpine.min.js` is the official `@alpinejs/csp@3.14.9` build (`45,328` bytes, SHA-256 `820bc9503874024057da244dc30c21301548329eb9a00e7937e91c4d3908b273`, verified in the render-hardening test suite). Its evaluator resolves dot paths only: it compiles no expression strings, so it needs no `'unsafe-eval'`. Newer Alpine 3.17.x security fixes for attribute binding (`x-bind="object"`) and the newer CSP expression parser do not affect `@alpinejs/csp@3.14.9` or TaskQ's templates (which use neither `x-bind="object"` nor `x-html`); upgrading to a newer Alpine series is handled through a dedicated dependency refresh.
-Every expression-bearing directive in `jobs.html` must therefore be a plain
+Every expression-bearing directive on `/jobs` and `/history` must therefore be a plain
 property path (`x-text="rangeText"`, `:class="liveTabClass"`,
 `@click="switchToLive"`) or an `x-for="item in collection"`, backed by a getter
 or a zero-argument handler on the component; presence-only directives such as
@@ -1148,10 +1154,23 @@ Key features:
   announces; operator-initiated HTMX swaps (pagination, sort) move focus to
   the swapped container and update the polite `role="status"` region once.
 
-**`statusCombobox`** (`admin.js`): a reactive multi-select dropdown for
-job status filtering. Supports Select All, Active, Terminal, and Clear presets.
-Statuses are rendered with color-coded classes from `STATUS_COLORS` and `CHIP_COLORS`
-lookup maps.
+**`statusCombobox`** (`admin.js`): a reactive multi-select dropdown for job
+status filtering, rendered on both `/jobs` and `/history` from the shared
+`_partials/status_combobox.html` macro. Supports Select All, Active, Terminal,
+and Clear presets. Statuses are rendered with color-coded classes from
+`STATUS_COLORS` and `CHIP_COLORS` lookup maps, and the selection is submitted
+by hidden `status` inputs bound to it (the dropdown's checkboxes carry no name
+of their own, so a form never submits a value twice). Clear submits every
+available status explicitly, so it means no status restriction even on
+`/history`, where omitting `status` restores the terminal-only default. Escape
+closes the dropdown and returns focus to its trigger; removing a chip moves focus to the
+next surviving chip, or back to the trigger when it was the last. The
+component reads its options and starting selection from the page's inert JSON
+island: `/jobs` uses `#taskq-job-config` (the same island `jobsPage` parses),
+`/history` uses `#taskq-status-combobox-config`. A page that renders neither
+island fails the script load loudly instead of running on defaults; `jobsPage`
+is registered only where `#taskq-job-config` exists, so `/history` starts no
+poll and opens no stream.
 
 ### Partial templates
 
@@ -1161,6 +1180,7 @@ Reusable Jinja2 partials live in `src/taskq/web/templates/_partials/`:
 |---|---|
 | `job_table.html` | Full job listing table with sortable headers, pagination, status badges, progress bars, and tag chips. Included via `{% include %}` from `jobs.html`. |
 | `job_card.html` | `status_badge`, `duration_fmt`, and `timestamp_cell` macros shared by `job_table.html` and `job_detail.html`. |
+| `status_combobox.html` | The `status_combobox` macro (the enhanced strict-CSP combobox plus its `<noscript>` native multi-select) and `status_combobox_config` (the inert JSON island `/history` configures it from). Rendered by `jobs.html` and `history.html`. |
 | `table.html` | Generic `styled_table` macro with `table_header`, `table_body`, `table_row`, and `table_cell` call blocks. Used by `workers.html`, `queues.html`, and other list pages for consistent styling. |
 | `error.html` | The rendered error page (the branded 503 when Postgres is unreachable; the HTML-wanting 404/400/422s). See [Error pages](#error-pages). |
 

@@ -199,10 +199,11 @@ def _force_realtime(modules: list[Any], monkeypatch: pytest.MonkeyPatch) -> None
 # all: a frozen page under a "real-time mode" badge - the healthier the
 # deployment, the deader the page. The contract is per-page: the meta
 # refresh is suppressed only where a page declares its own transport
-# (suppress_refresh), never by the badge mode alone.
+# (suppress_refresh), never by the badge mode alone. /history is one of the
+# pages that suppress it without owning a poll: its filter is operator-typed
+# state a reload would erase (pinned by its own suite below).
 
 _NO_TRANSPORT_PAGES = [
-    "/history",
     "/workers",
     "/actors",
     "/batches",
@@ -222,12 +223,11 @@ async def test_pages_without_a_js_transport_keep_the_meta_refresh_in_realtime_mo
     the badge mode alone never suppresses the page's only liveness."""
     import taskq.web.admin.actors as actors_module
     import taskq.web.admin.batches as batches_module
-    import taskq.web.admin.history as history_module
     import taskq.web.admin.ops as ops_module
     import taskq.web.admin.workers as workers_module
 
     _force_realtime(
-        [actors_module, batches_module, history_module, ops_module, workers_module],
+        [actors_module, batches_module, ops_module, workers_module],
         monkeypatch,
     )
     schema = module_pg_schema.schema_name
@@ -238,6 +238,27 @@ async def test_pages_without_a_js_transport_keep_the_meta_refresh_in_realtime_mo
             f"{page} has no JS transport, so the meta refresh is its only "
             "liveness - real-time mode must not take it away"
         )
+
+
+async def test_history_never_reloads_out_from_under_the_operator(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The history filter is interactive state - typed actor/queue/error-class
+    text and an open status combobox - so the page declares no refresh
+    transport in any mode: a meta refresh every poll interval wiped the text
+    and closed the dropdown mid-selection (the dead-letter pages' rule, pinned
+    per mode by the hardening suite). admin.js is what the page loads
+    instead; it drives the combobox."""
+    schema = module_pg_schema.schema_name
+    for page in ("/history", "/history?status=failed&actor=send_email"):
+        response = await _get(module_pg_pool, schema, page)
+        assert response.status_code == 200, page
+        assert 'http-equiv="refresh"' not in response.text, (
+            f"{page} must not reload: a refresh wipes typed filter text and "
+            "closes the status combobox"
+        )
+        assert "/static/admin.js" in response.text, f"{page} must load the combobox script"
 
 
 async def test_job_detail_runs_exactly_one_refresh_transport_per_mode(

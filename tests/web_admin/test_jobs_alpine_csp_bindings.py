@@ -1,4 +1,4 @@
-"""The directive-syntax contract on the rendered jobs page.
+"""The directive-syntax contract on the rendered pages Alpine drives.
 
 ``alpine.min.js`` is the CSP build of Alpine 3.14.9: its evaluator resolves a
 dot path through the component scope and never compiles an expression string,
@@ -7,9 +7,10 @@ Any directive holding a ternary, comparison, call with arguments, or
 assignment is rejected by the CSP evaluator at runtime.
 
 This module pins the fast, zero-subprocess syntax half against the real
-served ``/jobs`` response (every expression-bearing directive is a dot path,
-``x-for`` iteration binding, static ``x-ref`` identifier, or presence-only
-directive). End-to-end member resolution through the real vendored
+served responses (every expression-bearing directive is a dot path, ``x-for``
+iteration binding, static ``x-ref`` identifier, or presence-only directive).
+Both pages load the same ``admin.js`` and share the status combobox macro, so
+both are held to it. End-to-end member resolution through the real vendored
 ``@alpinejs/csp`` evaluator lives in ``test_csp_runtime.py``.
 """
 
@@ -34,8 +35,8 @@ _FOR_EXPRESSION = re.compile(r"^([A-Za-z_$][\w$]*) in ([A-Za-z_$][\w$]*(?:\.[A-Z
 _VALUE_LESS_DIRECTIVES = ("x-cloak", "x-ignore", "x-transition")
 
 
-def _jobs_page(make_app: Callable[..., Any]) -> ServedPage:
-    response = make_app().get("/jobs")
+def _served_page(make_app: Callable[..., Any], url: str) -> ServedPage:
+    response = make_app().get(url)
     assert response.status_code == 200, response.text[:400]
     page = ServedPage()
     page.feed(response.text)
@@ -43,13 +44,14 @@ def _jobs_page(make_app: Callable[..., Any]) -> ServedPage:
     return page
 
 
-def test_every_jobs_directive_is_a_csp_dot_path(make_app: Callable[..., Any]) -> None:
+@pytest.mark.parametrize("url", ["/jobs", "/history"])
+def test_every_served_directive_is_a_csp_dot_path(make_app: Callable[..., Any], url: str) -> None:
     """A directive the CSP evaluator cannot resolve leaves its control inert.
     Alpine logs the expression and element, but the server render and
     component-only checks still pass. The pinned contract is the documented
     CSP form - a dot path, a static ``x-ref`` name, or an
     ``x-for="item in collection"`` whose collection is a dot path."""
-    attributes = _jobs_page(make_app).directives
+    attributes = _served_page(make_app, url).directives
 
     # Non-vacuity: the extractor must actually see the page's directives.
     names = {name for name, _ in attributes}
