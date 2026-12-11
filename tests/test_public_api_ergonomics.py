@@ -282,7 +282,7 @@ async def test_progress_stream_redis_missed_terminal_message_is_bounded() -> Non
 
 
 def test_every_export_imports_via_from_import() -> None:
-    """``from taskq import X`` works for all 123 ``__all__`` names.
+    """``from taskq import X`` works for every ``__all__`` name.
 
     Confusion prevented: ``__all__`` is the documented surface; a name
     listed there but not bound on the package (renamed upstream, import

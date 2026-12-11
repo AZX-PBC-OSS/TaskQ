@@ -107,7 +107,7 @@ this table consolidates the constructor surface in one place.
 | `dsn` | `str \| None` | `None` | Explicit Postgres DSN string. Mutually exclusive with `pool` and `pool_factory`. When all three are omitted, a supplied `settings` object or mapping must configure a DSN; construction refuses the implicit localhost default otherwise. |
 | `pool` | `asyncpg.Pool \| None` | `None` | An already-open pool. Caller-owned: `close()` will not close it. |
 | `pool_factory` | `PoolFactory \| None` | `None` | Zero-arg async factory returning an `asyncpg.Pool`, invoked and **owned** by TaskQ at `open()`; `reload_credentials()` re-invokes it to rotate the pool in place. Pair with `taskq.auth.make_pg_pool_factory` for rotating-credential deployments. |
-| `pg_provider` | `PgCredentialProvider \| None` | `None` | Sugar for `pool_factory=make_pg_pool_factory(dsn, pg_provider, init_size=..., max_size=...)` — requires an explicit `dsn` or a DSN resolved from supplied `settings`, and is mutually exclusive with `pool_factory`. |
+| `pg_provider` | `PgCredentialProvider \| None` | `None` | Sugar for `pool_factory=make_pg_pool_factory(dsn, pg_provider, init_size=..., max_size=..., reload_schedule=..., lifecycle_kwargs=...)` — requires an explicit `dsn` or a DSN resolved from supplied `settings`, and is mutually exclusive with `pool_factory`. |
 | `schema` | `str \| None` | `None` | TaskQ schema name. An explicit value wins; otherwise supplied `settings.schema_name` applies. With `settings=None`, the client resolves `TASKQ_SCHEMA_NAME` from the environment / `.env` cascade, with final default `"taskq"`. |
 | `min_pool_size` | `int` | `1` | Initial connection count; with `TASKQ_POOL_MIN_SIZE=auto`, static-DSN pools maintain `min_size=1` while provider-backed pools keep `min_size=0` so idle connections can expire. Used for every pool TaskQ builds itself — from an explicit `dsn`, a DSN supplied `settings` resolve, or the `pg_provider` sugar; a caller-owned `pool`/`pool_factory` is used as-is. |
 | `max_pool_size` | `int` | `5` | Maximum pool connections. Same scope as `min_pool_size`: every pool TaskQ builds itself, never a caller-owned `pool`/`pool_factory`. |
@@ -116,7 +116,9 @@ this table consolidates the constructor surface in one place.
 | `redis_protocol` | `Literal[2, 3] \| None` | `None` | RESP protocol for the TaskQ-built Redis client. Requires an explicit `redis_url` or one from supplied `settings`, cannot be combined with caller-owned `redis_client`, and overrides the settings' protocol when supplied. An explicit `?protocol=` query parameter on the winning Redis URL retains redis-py's URL precedence. |
 | `pg_conn_factory` | `ConnFactory \| None` | `None` | Zero-arg async factory returning an `asyncpg.Connection` for the LISTEN/NOTIFY transport behind `watch_reclaims()`. For deployments with no DSN (e.g. AAD-managed-identity auth) that still want the reclaim wake-up. Mutually exclusive with `listen_conn`. |
 | `listen_conn` | `asyncpg.Connection \| None` | `None` | A pre-constructed LISTEN connection. Caller-owned; TaskQ does not close it. Share one across callers. |
-| `reload_interval` | `float \| None` | `None` | Seconds between automatic credential-reload rebuilds of a factory-built pool. This is an explicit constructor argument: `settings.reload_interval` is not honoured on `TaskQ(...)`. `None` derives the cadence from the credential's lease (a leaseless factory is never rebuilt automatically). Requires `pool_factory`/`pg_provider` and a positive value — a `ValueError` at construction otherwise, never a silent ignore. |
+| `reload_interval` | `float \| None` | `None` | Seconds between automatic credential-reload rebuilds of a factory-built pool. This is an explicit constructor argument: `settings.reload_interval` is not honoured on `TaskQ(...)`. `None` derives the cadence from the credential's lease (a leaseless factory is never rebuilt automatically). Requires `pool_factory`/`pg_provider` and a finite positive value — a `ValueError` at construction otherwise, never a silent ignore. Mutually exclusive with `reload_schedule`. |
+| `reload_schedule` | `ReloadSchedule \| None` | `None` | The `taskq.auth.ReloadSchedule` the `pg_provider` sugar's factory records each issued credential on, shared **verbatim** — the client reads that exact instance for its rotation cadence instead of wrapping it in a second schedule, so a `ReloadSchedule(cap_by_lease=True)` keeps capping. Requires `pg_provider`; an opaque `pool_factory` declares its own schedule, which the client adopts only when `reload_interval` is absent or equals the declared `configured` — a conflicting `reload_interval` wins instead, and the declared `cap_by_lease=True` ceiling no longer applies (a warning at construction names the discarded ceiling and the cadence in force). A `TypeError` for anything that is not a `ReloadSchedule`. |
+| `lifecycle_kwargs` | `Callable[[], PoolLifecycleKwargs] \| None` | `None` | A zero-arg callable returning the pool lifecycle kwargs (`taskq.connections.pool_lifecycle_kwargs`), forwarded to the `pg_provider` sugar's factory and invoked **per pool build** so the idle-lifetime jitter is drawn for each replacement rather than frozen at construction. Defaults to the settings-derived bounds. Requires `pg_provider`; a `TypeError` when it is not callable. |
 | `poll_timeout` | `float` | `30.0` | Maximum seconds between transport wakeups before re-fetching job state. On Postgres alone, `stream()` has no wakeups and polls every `min(poll_timeout, 0.5)` seconds (never below 0.1 s, jittered ±20%). |
 | `reclaim_event_visibility_delay` | `timedelta \| None` | `None` (`taskq.constants.RECLAIM_EVENT_VISIBILITY_DELAY`, 2 s) | The margin `watch_reclaims()` and `watch_events()` assume between a `job_events` writer's INSERT and its COMMIT. Must match the worker fleet's margin: the correctness depends on writer transaction duration, not reader preference. |
 | `settings` | `TaskQSettings \| Mapping[str, str \| None] \| None` | `None` | Programmatic configuration for embedders that must not configure themselves through process-global environment variables. See [Programmatic settings injection](#programmatic-settings-injection). |
@@ -266,9 +268,10 @@ clients built from one settings instance stay isolated from each other.
 
 `settings.reload_interval` is deliberately **not** honoured on `TaskQ(...)` —
 the credential-reload cadence stays a constructor/factory-driven argument
-(`reload_interval=`), which also raises `ValueError` where there is nothing to
-rebuild (`dsn=` / `pool=`). A mapping that names `reload_interval` is refused
-as a non-client field, per the fail-fast rules above.
+(`reload_interval=`, or a `reload_schedule=` carrying its own `configured`),
+which also raises `ValueError` where there is nothing to rebuild (`dsn=` /
+`pool=`). A mapping that names `reload_interval` is refused as a non-client
+field, per the fail-fast rules above.
 
 ---
 
@@ -1514,7 +1517,7 @@ handle: JobHandle[OrderResult] = await client.enqueue(process_order, payload)
 | `job_id` | `JobId` (UUID) | The job's unique identifier. |
 | `actor_name` | `str` | The actor this job targets. |
 | `queue` | `str` | The queue the job was enqueued on. |
-| `row` | `JobRow` | The last row this handle observed: seeded at construction by the row `enqueue()`/`get()` fetched, advanced by every row fetch through the handle (`refresh()`, `status()`, `wait()`), and free to read (no backend round trip). `progress_stream()` does not advance it; see [`progress_stream()`](#progress_stream). Read-only; assignment raises `AttributeError`. |
+| `row` | `JobRow` | The last row this handle observed: seeded at construction by the row `enqueue()`/`get()` fetched, advanced by every row fetch through the handle (`refresh()`, `status()`, `poll_result()`, `wait()`), and free to read (no backend round trip). `progress_stream()` does not advance it; see [`progress_stream()`](#progress_stream). Read-only; assignment raises `AttributeError`. |
 | `was_existing` | `bool` | `True` when the handle wraps a deduplicated (existing) job rather than a fresh insert. |
 
 ### Methods
@@ -1531,7 +1534,7 @@ property to the fetched row; on return, `row` is the terminal row the result was
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `timeout` | `float \| None` | `None` | Maximum seconds to wait. `None` means wait indefinitely. |
+| `timeout` | `float \| None` | `None` | Maximum seconds to wait. `None` means wait indefinitely. Otherwise this must be a finite non-negative number; invalid values raise `ValueError` before any backend call. Zero raises `TimeoutError` immediately. |
 
 **Returns:** `R`: the actor's validated return value. Never `R | None`.
 
@@ -1541,7 +1544,50 @@ property to the fetched row; on return, `row` is the terminal row the result was
 |---|---|
 | `JobFailed` | Terminal status is not `"succeeded"` (`"failed"`, `"cancelled"`, `"crashed"`, `"abandoned"`). The `row` attribute carries the full `JobRow` for inspection. |
 | `ResultUnavailable` | Status is `"succeeded"` but no result is stored (TTL expired, actor returned `None` while `R` is non-`None`). The `row` attribute is available; `reason` distinguishes `"result_ttl_expired"` (the row carries the past `result_expires_at` stamp; the message names the expiry instant and says only that no result is stored, swept after expiry or the actor stored none, the stamp cannot distinguish the two) from `"not_stored"`. |
+| `pydantic.ValidationError` | The stored result does not match `R`. |
 | `TimeoutError` | `timeout` elapsed before a terminal transition was observed. |
+| `ValueError` | `timeout` is a `bool`, non-number, `NaN`, `±inf`, or negative; raised before any backend call. |
+
+#### `poll_result()`
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+async def poll_result(self, *, read_timeout: float | None = None) -> R | NotFinished: ...
+```
+
+One bounded backend read: at most one `backend.get`, never a poll or a sleep. Use it when the
+caller owns the poll cadence — an HTTP polling endpoint, a non-blocking orchestrator checking for
+a terminal result, or a `ctx.jobs` sub-handle. It works identically on client-backed and
+backend-only handles, and advances the handle's `row` property (and `archived`) to the row it
+read, exactly as `wait()` does.
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `read_timeout` | `float \| None` | `None` | Maximum seconds for the single backend read. `None` leaves it unbounded. Must be a finite positive number; anything else raises `ValueError` before the backend is touched. |
+
+**Returns:** `NotFinished(status=...)` when the job is not terminal (`pending`, `scheduled`, or
+`running`), otherwise the validated `R`. For `JobHandle[None]`, a terminal success returns
+`None`, which is distinct from `NotFinished`. `NotFinished` is a frozen, slotted dataclass
+exported from both `taskq` and `taskq.client`.
+
+**Raises:**
+
+| Exception | When |
+|---|---|
+| `JobFailed` | Terminal status is not `"succeeded"`; `row` carries the full terminal row. |
+| `ResultUnavailable` | Status is `"succeeded"` but no usable result is stored. |
+| `pydantic.ValidationError` | The stored result does not match `R`. |
+| `KeyError` | The job exists in neither `jobs` nor `jobs_archive`; the handle keeps its last observed row. |
+| `TimeoutError` | `read_timeout` elapsed before the read returned. A timeout raised by the driver propagates as itself. |
+| `ValueError` | `read_timeout` is a `bool`, non-number, `NaN`, `±inf`, or `<= 0`; raised before any backend call. |
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+from taskq import NotFinished
+
+outcome = await handle.poll_result(read_timeout=2.0)
+if isinstance(outcome, NotFinished):
+    return {"status": outcome.status}
+return {"status": "succeeded", "result": outcome}
+```
 
 #### `status()`
 
@@ -2439,8 +2485,9 @@ by application code. For actor-side usage see [Actor API: Sub-job enqueuing](act
 
 Handles returned by `ctx.jobs.enqueue()` and `ctx.jobs.enqueue_batch()` do **not** have a client
 bound to them. Calling `.status()`, `.refresh()`, `.attempts()`, or `.cancel()` on these handles
-raises `RuntimeError`. `.wait()` works because it reads through the backend directly. To poll a
-sub-job's result from outside the actor body, pass its `job_id` to a full `JobsClient` instance:
+raises `RuntimeError`. `.wait()` and `.poll_result()` work because they read through the backend
+directly. To re-read a sub-job from application code, pass its `job_id` to a full `JobsClient`
+instance:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 sub_handle = await ctx.jobs.enqueue(process_item, ItemPayload(item_id=item_id))
@@ -2671,8 +2718,8 @@ from taskq.exceptions import (
 | `BatchMaxPendingExceededError` | A bulk enqueue (`enqueue_batch()` / `enqueue_batch_fast()` / the chunked arm of `enqueue_batch_streaming()`) partitioned admission per actor and refused some: the within-cap actors' items were inserted first, then this raises. Fields: `refusals` (list of `MaxPendingExceededError`, one per over-cap actor), `refused_indices` (actor -> indices into the caller's items), `admitted_count` (int). Not a `MaxPendingExceededError` subclass: part of the batch is already stored; retry only the refused items or rely on idempotency keys. An `except BackpressureError` handler catches this too and must consult `admitted_count` / `refused_indices` before any whole-batch retry. |
 | `SingletonCollisionError` | `enqueue()` called for a singleton actor that already has an active job. Fields: `actor` (str), `blocking_job_id` (UUID or None), `retry_after` (timedelta or None). |
 | `PayloadValidationError` | Pydantic validation of the payload fails at enqueue time or at dispatch time. Non-retryable regardless of retry policy. Fields: `actor`, `payload_schema_ver`, `validation_errors`, `item_index`. |
-| `JobFailed` | `JobHandle.wait()` observed a non-success terminal status. Field: `row` (JobRow) with `status`, `error_class`, `error_message`, `error_traceback`. |
-| `ResultUnavailable` | `JobHandle.wait()` observed `"succeeded"` but no usable result is stored (TTL expired, `None` returned where `R` is non-`None`). Fields: `row` (JobRow), `reason` (`"result_ttl_expired"` | `"not_stored"`; the past stamp in the `"result_ttl_expired"` case proves the TTL elapsed, not whether a sweep removed the result). |
+| `JobFailed` | `JobHandle.wait()` or `JobHandle.poll_result()` observed a non-success terminal status. Field: `row` (JobRow) with `status`, `error_class`, `error_message`, `error_traceback`. |
+| `ResultUnavailable` | `JobHandle.wait()` or `JobHandle.poll_result()` observed `"succeeded"` but no usable result is stored (TTL expired, `None` returned where `R` is non-`None`). Fields: `row` (JobRow), `reason` (`"result_ttl_expired"` | `"not_stored"`; the past stamp in the `"result_ttl_expired"` case proves the TTL elapsed, not whether a sweep removed the result). |
 
 **Catching backpressure generically.** `MaxPendingExceededError`, `SingletonCollisionError`, and
 `BatchMaxPendingExceededError` all subclass `BackpressureError`, so `except BackpressureError` is a

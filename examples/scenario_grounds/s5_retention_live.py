@@ -143,6 +143,15 @@ async def main() -> None:
     say(f"The live run's history survived untouched: {surviving} rows still there.")
     ev(check="live_run_untouched", surviving_rows=surviving)
 
+    async def all_arms_logged() -> bool:
+        return len(prune_records(worker)) == len(TABLES)
+
+    await wait_until(
+        all_arms_logged,
+        timeout=15,
+        what="all five retention sweep arms to record their pruned rows in the worker log",
+    )
+
     pruned = prune_records(worker)
     say("")
     say("The sweep's own prune record (the leader's event log, per arm):")

@@ -11,18 +11,25 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import asyncpg
 import pytest
 
+from taskq._ids import new_uuid
+from taskq.auth import ReloadSchedule, make_dedicated_conn_factory, make_pg_pool_factory
 from taskq.connections import WorkerConnections
 from taskq.obs import set_slot_pool_occupancy_source
 from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for
+from taskq.testing.clock import FakeClock
+from taskq.testing.in_memory import InMemoryBackend
 from taskq.worker.deps import WorkerDeps, open_worker_deps, reload_credentials
-from tests._pg_capability_stub import pg_capability_checkout
+from taskq.worker.leader import MaintenanceLeader
+from tests._lease_provider import LeaseProvider
+from tests._pg_capability_stub import SUITE_PG_SERVER_VERSION_NUM, pg_capability_checkout
 
 
 @pytest.fixture(autouse=True)
@@ -54,8 +61,11 @@ def _make_settings(**overrides: str) -> WorkerSettings:
 class _FakePool:
     """Fake asyncpg.Pool that tracks close()/terminate() calls."""
 
-    def __init__(self, name: str = "") -> None:
+    def __init__(
+        self, name: str = "", server_version_num: int = SUITE_PG_SERVER_VERSION_NUM
+    ) -> None:
         self.name = name
+        self.server_version_num = server_version_num
         self.closed = False
         self.terminated = False
         self.close_calls = 0
@@ -71,7 +81,7 @@ class _FakePool:
     def acquire(self, timeout: float | None = None) -> Any:
         # The startup capability probe's one checkout (see
         # tests/_pg_capability_stub).
-        return pg_capability_checkout()
+        return pg_capability_checkout(self.server_version_num)
 
     async def close(self) -> None:
         self.close_calls += 1
@@ -110,6 +120,9 @@ class _FakeConn:
         # test that needs "closed" can await this instead of sleeping a
         # fixed interval that races the drain under load.
         self.closed_event = asyncio.Event()
+
+    def get_server_version(self) -> asyncpg.types.ServerVersion:
+        return asyncpg.types.ServerVersion(18, 0, 6, "final", 0)
 
     async def execute(self, sql: str, *_args: object) -> str:
         self.executed.append(sql)
@@ -434,6 +447,120 @@ async def test_reload_continues_past_one_failed_pool_factory() -> None:
     assert old_heartbeat.closed
 
 
+async def test_a_failed_bootstrap_listen_releases_the_unpublished_lease() -> None:
+    """A notify connection refused during worker startup leaves no active lease.
+
+    The factory records after connecting, but the initial LISTEN can still fail.
+    An embedder that retries startup with the same factory must not inherit a
+    cadence from the connection that startup already closed.
+    """
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = LeaseProvider(lease_duration=120)
+    factory = make_dedicated_conn_factory(
+        "postgresql://fake:fake@fake:5432/fake", provider, reload_schedule=schedule
+    )
+    rejected = _FakeConn()
+    rejected.execute = AsyncMock(side_effect=RuntimeError("LISTEN failed"))  # type: ignore[method-assign]
+    conns = WorkerConnections(
+        dispatcher_pool=_FakePool("dp"),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool=_FakePool("wk"),  # type: ignore[arg-type]
+        notify_conn_factory=factory,
+        leader_conn=_FakeConn(),  # type: ignore[arg-type]
+    )
+
+    with (
+        patch.object(asyncpg, "connect", AsyncMock(return_value=rejected)),
+        pytest.raises(RuntimeError, match="LISTEN failed"),
+    ):
+        async with open_worker_deps(_make_settings(TASKQ_NOTIFY_ENABLED="true"), connections=conns):
+            pass
+
+    assert rejected.closed
+    assert schedule.interval is None
+    assert schedule.pins_pair is False
+
+
+async def test_worker_teardown_releases_all_factory_leases() -> None:
+    """Closed worker resources must not cap another consumer of their schedule.
+
+    The schedule can outlive this ``open_worker_deps`` context when an embedder
+    shares it with another client. Normal teardown releases the role pools and
+    the conditional slot pool just as failed startup releases rejected resources.
+    """
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = LeaseProvider(lease_duration=120)
+    factory = make_pg_pool_factory(
+        "postgresql://fake:fake@fake:5432/fake", provider, reload_schedule=schedule
+    )
+    slot_factory = make_pg_pool_factory(
+        "postgresql://fake:fake@fake:5432/fake", provider, reload_schedule=schedule
+    )
+    pool = _FakePool("worker")
+    slot_pool = _FakePool("slot")
+    conns = WorkerConnections(
+        dispatcher_pool=_FakePool("dp"),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool_factory=factory,
+        notify_conn=_FakeConn(),  # type: ignore[arg-type]
+        leader_conn=_FakeConn(),  # type: ignore[arg-type]
+    )
+
+    with patch.object(asyncpg, "create_pool", AsyncMock(side_effect=[pool, slot_pool])):
+        async with open_worker_deps(_make_settings(), connections=conns) as deps:
+            # The slot pool is conditional on DI activation; assigning its factory
+            # and owner close here isolates the teardown contract from that policy.
+            deps.slot_pool = slot_pool  # type: ignore[assignment]
+            deps.slot_pool_factory = slot_factory
+            assert deps._exit_stack is not None  # pyright: ignore[reportPrivateUsage]
+            deps._exit_stack.push_async_callback(slot_pool.close)  # pyright: ignore[reportPrivateUsage]
+            assert await slot_factory() is slot_pool
+            assert schedule.interval == 60.0
+
+    assert pool.closed and slot_pool.closed
+    assert schedule.interval is None
+    assert schedule.pins_pair is False
+
+
+async def test_a_rejected_pool_replacement_leaves_the_live_lease_in_place() -> None:
+    """A replacement the capability probe refuses is closed without being
+    published, so the capped cadence keeps describing the pool still serving.
+
+    A failover onto a below-floor server is exactly when a live pair is also
+    closest to expiry: recording the refused pool's lease would move the next
+    scheduled rebuild past the lease of the pool still taking traffic.
+    """
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = LeaseProvider(lease_duration=120)
+    live = _FakePool("live-dispatcher")
+    below_floor = _FakePool("below-floor-dispatcher", server_version_num=170005)
+    factory = make_pg_pool_factory(
+        "postgresql://fake:fake@fake:5432/fake", provider, reload_schedule=schedule
+    )
+    conns = WorkerConnections(
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool=_FakePool("wk"),  # type: ignore[arg-type]
+        dispatcher_pool_factory=factory,
+        notify_conn=_FakeConn(),  # type: ignore[arg-type]
+        leader_conn=_FakeConn(),  # type: ignore[arg-type]
+    )
+
+    with patch.object(asyncpg, "create_pool", AsyncMock(return_value=live)):
+        async with open_worker_deps(_make_settings(), connections=conns) as deps:
+            assert deps.dispatcher_pool is live
+            assert schedule.interval == 60.0
+
+            provider.lease_duration = 7200
+            with patch.object(asyncpg, "create_pool", AsyncMock(return_value=below_floor)):
+                reloaded, failed = await reload_credentials(deps, drain_timeout=0.05)
+
+            assert failed == ["dispatcher"]
+            assert "dispatcher" not in reloaded
+            assert deps.dispatcher_pool is live
+            assert below_floor.closed is True
+            assert schedule.interval == 60.0
+
+
 # ── reload_credentials: notify_conn ────────────────────────────────────
 
 
@@ -491,6 +618,71 @@ async def test_reload_closes_leader_conn_for_watchdog_reopen() -> None:
 
     # Old leader conn was drained
     assert old_leader.closed
+
+
+async def test_leader_reconnect_replaces_the_bootstrap_connections_lease() -> None:
+    """Bootstrap and the election loop must record the same leader slot.
+
+    Otherwise the closed bootstrap connection's short lease remains active
+    beside every replacement and the capped cadence can never recover.
+    """
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = LeaseProvider(lease_duration=120)
+    factory = make_dedicated_conn_factory(
+        "postgresql://fake:fake@fake:5432/fake", provider, reload_schedule=schedule
+    )
+    conns = WorkerConnections(
+        dispatcher_pool=_FakePool("dp"),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool=_FakePool("wk"),  # type: ignore[arg-type]
+        notify_conn=_FakeConn(),  # type: ignore[arg-type]
+        leader_conn_factory=factory,
+    )
+
+    with patch.object(asyncpg, "connect", AsyncMock(side_effect=lambda **_: _FakeConn())):
+        async with open_worker_deps(_make_settings(), connections=conns) as deps:
+            assert schedule.interval == 60.0
+            bootstrap_conn = deps.leader_conn
+            assert bootstrap_conn is not None
+            await bootstrap_conn.close()
+
+            provider.lease_duration = 7200
+            clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+            leader = MaintenanceLeader(deps, new_uuid(), InMemoryBackend(clock=clock), clock=clock)
+            deps.leader_conn = await leader._open_leader_conn()  # pyright: ignore[reportPrivateUsage]  # Why: drive the election loop's real reconnect seam after the real bootstrap open.
+
+            assert schedule.interval == 3600.0
+            assert schedule.lease_duration == 7200
+
+
+async def test_leader_reload_releases_the_closed_connections_lease() -> None:
+    """Closing the election connection for reconnect must not leave its lease active.
+
+    If the later reconnect cannot open a replacement, no election connection is in
+    service to justify the old cadence.
+    """
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = LeaseProvider(lease_duration=120)
+    factory = make_dedicated_conn_factory(
+        "postgresql://fake:fake@fake:5432/fake", provider, reload_schedule=schedule
+    )
+    conns = WorkerConnections(
+        dispatcher_pool=_FakePool("dp"),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool=_FakePool("wk"),  # type: ignore[arg-type]
+        notify_conn=_FakeConn(),  # type: ignore[arg-type]
+        leader_conn_factory=factory,
+    )
+
+    with patch.object(asyncpg, "connect", AsyncMock(return_value=_FakeConn())):
+        async with open_worker_deps(_make_settings(), connections=conns) as deps:
+            assert schedule.interval == 60.0
+
+            await reload_credentials(deps, drain_timeout=0.05)
+
+            assert deps.leader_conn is None
+            assert schedule.interval is None
+            assert schedule.pins_pair is False
 
 
 # ── reload_credentials: Redis ──────────────────────────────────────────
@@ -824,6 +1016,65 @@ async def test_reload_records_redis_factory_failure() -> None:
         assert "redis_client" in failed
         assert "redis_client" not in reloaded
         assert deps.redis_client is old_redis
+
+
+async def test_reload_attributes_stalled_redis_provider_timeout() -> None:
+    """When outer factory_timeout and inner acquisition_timeout are equal, a
+    stalled Redis credential provider still logs the provider class and
+    timeout budget while keeping the old Redis client serving."""
+    import structlog.testing
+
+    from taskq.auth import RedisCredential, make_redis_client_factory
+
+    class _BlackHoledRedisProvider:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def get_redis_credential(self) -> RedisCredential:
+            self.calls += 1
+            if self.calls == 1:
+                return RedisCredential(username="default", password="initial-token")
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
+
+    settings = _make_settings()
+    provider = _BlackHoledRedisProvider()
+    redis_factory = make_redis_client_factory(
+        "rediss://fake-redis:6379/0",
+        provider,
+        acquisition_timeout=0.05,
+    )
+    conns = WorkerConnections(
+        dispatcher_pool=_FakePool("dp"),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool=_FakePool("wk"),  # type: ignore[arg-type]
+        notify_conn=_FakeConn(),  # type: ignore[arg-type]
+        leader_conn=_FakeConn(),  # type: ignore[arg-type]
+        redis_client_factory=redis_factory,
+    )
+    async with open_worker_deps(settings, connections=conns) as deps:
+        old_redis = deps.redis_client
+        assert old_redis is not None
+        with structlog.testing.capture_logs() as logs:
+            reloaded, failed = await reload_credentials(
+                deps, drain_timeout=0.5, factory_timeout=0.05
+            )
+
+        assert "redis_client" in failed
+        assert "redis_client" not in reloaded
+        assert deps.redis_client is old_redis
+
+    failures = [
+        e
+        for e in logs
+        if e.get("event") == "credential-reload-resource-failed"
+        and e.get("resource") == "redis_client"
+    ]
+    assert len(failures) == 1
+    assert failures[0]["timeout_s"] == 0.05
+    assert failures[0]["provider"] == "_BlackHoledRedisProvider"
+    assert "_BlackHoledRedisProvider" in failures[0]["error"]
+    assert "0.05" in failures[0]["error"]
 
 
 # ── reload_credentials: drain semantics ────────────────────────────────

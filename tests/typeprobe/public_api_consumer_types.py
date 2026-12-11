@@ -16,24 +16,28 @@ from uuid import UUID
 
 import asyncpg
 import structlog
+from pydantic import BaseModel
 
 from taskq import (
     DeadLetterSummary,
     JobHandle,
     JobRow,
     JobsClient,
+    JobStatus,
+    NotFinished,
     PgCredential,
     ProgressEvent,
     ProgressTreeTooLargeError,
     QueueDepthSummary,
     QueueSummary,
+    ReloadSchedule,
     TaskQ,
     WorkerFleetSummary,
     WorkerInfo,
     WorkerSettings,
     retention_policy_floor,
 )
-from taskq.auth import RedisCredentialProvider, make_redis_client_factory
+from taskq.auth import PgCredentialProvider, RedisCredentialProvider, make_redis_client_factory
 from taskq.backend import (
     DeadLetterSummary as BackendDeadLetterSummary,
 )
@@ -58,7 +62,8 @@ from taskq.backend import (
 from taskq.backend import (
     retention_policy_floor as backend_retention_policy_floor,
 )
-from taskq.connections import RedisFactory
+from taskq.client import NotFinished as ClientNotFinished
+from taskq.connections import PoolLifecycleKwargs, RedisFactory, pool_lifecycle_kwargs
 from taskq.obs import (
     ExcInfoSafeBoundLogger,
     events_level_filter,
@@ -434,3 +439,123 @@ def prune_results_are_one_class_on_every_import_path(
     expire_before: datetime = expired.expire_before
     assert identical is authoritative
     return authoritative, expire_before
+
+
+# -- Bounded single-read result polling (``poll_result``) --
+
+
+class _OrderResult(BaseModel):
+    order_id: str
+
+
+def poll_outcome_resolves_to_one_type(outcome: ClientNotFinished) -> NotFinished:
+    """``taskq.client.NotFinished`` and ``taskq.NotFinished`` are one type."""
+    return outcome
+
+
+async def poll_result_narrows_a_typed_handle(handle: JobHandle[_OrderResult]) -> str | None:
+    """Matching ``NotFinished`` narrows ``R | NotFinished`` to the validated model."""
+    outcome = await handle.poll_result(read_timeout=2.0)
+    if isinstance(outcome, NotFinished):
+        return None
+    return outcome.order_id
+
+
+async def poll_result_narrows_a_none_handle(handle: JobHandle[None]) -> JobStatus | None:
+    """After matching ``NotFinished``, the terminal arm is exactly ``None``."""
+    outcome = await handle.poll_result()
+    if isinstance(outcome, NotFinished):
+        return outcome.status
+    return outcome
+
+
+async def poll_result_narrows_a_generic_handle[R: BaseModel | None](
+    handle: JobHandle[R],
+) -> R | JobStatus:
+    """Matching ``NotFinished`` also narrows a generic terminal arm to ``R``."""
+    outcome = await handle.poll_result()
+    if isinstance(outcome, NotFinished):
+        return outcome.status
+    return outcome
+
+
+async def poll_result_reports_the_non_terminal_status(
+    handle: JobHandle[_OrderResult],
+) -> JobStatus | None:
+    """An HTTP poll endpoint reads the live status off the outcome."""
+    outcome = await handle.poll_result()
+    return outcome.status if isinstance(outcome, NotFinished) else None
+
+
+async def pass_poll_result_read_timeout_positionally(handle: JobHandle[None]) -> None:
+    """``read_timeout`` is keyword-only: a positional bound must red."""
+    await handle.poll_result(
+        2.0
+    )  # MUST_ERROR(reportCallIssue, too-many-positional-arguments): read_timeout is keyword-only
+
+
+async def pass_poll_result_read_timeout_as_text(handle: JobHandle[None]) -> None:
+    """A text budget is not a delay: the checker refuses it before runtime validation."""
+    await handle.poll_result(
+        read_timeout="2.0"
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): read_timeout is float | None
+
+
+async def use_poll_result_without_narrowing(handle: JobHandle[_OrderResult]) -> str:
+    """Reading the result field off the outcome union without narrowing must red."""
+    outcome = await handle.poll_result()
+    return outcome.order_id  # MUST_ERROR(reportAttributeAccessIssue, missing-union-attribute): NotFinished has no order_id
+
+
+# -- Lease-capped reload scheduling on the client --
+
+
+def build_a_lease_driven_reload_schedule() -> ReloadSchedule:
+    """The lease-driven schedule is constructible from the top-level export."""
+    return ReloadSchedule()
+
+
+def read_a_capped_reload_schedule() -> tuple[float | None, bool]:
+    """The opt-in ceiling and its public cadence reads type through the export."""
+    schedule = ReloadSchedule(configured=3600.0, cap_by_lease=True)
+    return schedule.configured, schedule.derived
+
+
+def share_a_capped_reload_schedule(
+    provider: PgCredentialProvider,
+    settings: TaskQSettings,
+) -> TaskQ:
+    """The schedule and the pool lifecycle reach the sugar's factory unchanged.
+
+    ``TaskQ``'s ``reload_schedule`` / ``lifecycle_kwargs`` doors take the same
+    shapes ``make_pg_pool_factory`` does.
+    """
+    schedule = ReloadSchedule(configured=3600.0, cap_by_lease=True)
+
+    def lifecycle() -> PoolLifecycleKwargs:
+        return pool_lifecycle_kwargs(settings)
+
+    return TaskQ(
+        dsn="postgresql://taskq@localhost/taskq",
+        pg_provider=provider,
+        reload_schedule=schedule,
+        lifecycle_kwargs=lifecycle,
+    )
+
+
+def reject_a_number_as_the_reload_schedule(provider: PgCredentialProvider) -> None:
+    """The schedule door is typed: an interval number is not a schedule."""
+    TaskQ(
+        dsn="postgresql://taskq@localhost/taskq",
+        pg_provider=provider,
+        reload_schedule=3600.0,
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): reload_schedule is ReloadSchedule | None
+
+
+def reject_a_mapping_as_the_lifecycle_hooks(provider: PgCredentialProvider) -> None:
+    """The lifecycle door is typed: only a zero-arg callable is a factory hook."""
+    TaskQ(
+        dsn="postgresql://taskq@localhost/taskq",
+        pg_provider=provider,
+        lifecycle_kwargs={"max_queries": 10},
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): lifecycle_kwargs is Callable[[], PoolLifecycleKwargs] | None

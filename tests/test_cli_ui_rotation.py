@@ -246,6 +246,54 @@ async def test_a_below_floor_rebuild_is_closed_and_never_published(
     assert entry["error_type"] == "UnsupportedPostgresVersionError"
 
 
+async def test_a_rejected_rebuild_preserves_the_live_pools_active_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refused replacement must not relax the cadence of the pool still serving."""
+    provider = _LeaseProvider(lease_duration=120)
+    schedule = ReloadSchedule(configured=10_000.0, cap_by_lease=True)
+    factory = make_pg_pool_factory("postgresql://u:p@h:5432/db", provider, reload_schedule=schedule)
+    built, create_pool = _pools()
+    app = _capture_ui_app(monkeypatch, factory)
+
+    with patch("asyncpg.create_pool", new=create_pool):
+        async with asyncio.timeout(10):
+            async with app.router.lifespan_context(app):
+                assert schedule.interval == 60.0
+                provider.lease_duration = 7200
+                replacement = _FakePool("below-floor", server_version_num=170005)
+
+                async def _below_floor(**_: Any) -> _FakePool:
+                    return replacement
+
+                create_pool.side_effect = _below_floor
+                os.kill(os.getpid(), signal.SIGHUP)
+                await wait_for(replacement.closed, timeout=5.0)
+
+                assert app.state.taskq_pg_pool is built[0]
+                assert schedule.interval == 60.0
+
+
+async def test_ui_shutdown_releases_the_closed_pools_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A closed admin pool must not keep capping a schedule shared by embedders."""
+    provider = _LeaseProvider(lease_duration=120)
+    schedule = ReloadSchedule(cap_by_lease=True)
+    factory = make_pg_pool_factory("postgresql://u:p@h/db", provider, reload_schedule=schedule)
+    built, create_pool = _pools()
+    app = _capture_ui_app(monkeypatch, factory)
+
+    with patch("asyncpg.create_pool", new=create_pool):
+        async with asyncio.timeout(10):
+            async with app.router.lifespan_context(app):
+                assert schedule.interval == 60.0
+
+    assert built[0].closed.is_set()
+    assert schedule.interval is None
+    assert schedule.pins_pair is False
+
+
 async def test_admin_routes_read_the_rotated_pool_through_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

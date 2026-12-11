@@ -58,23 +58,30 @@ username per credential (Vault dynamic database credentials) therefore
 pin the pair for the pool's life - the callable hands asyncpg the pair's
 password - and rotate on the pool rebuild that ``SIGHUP`` /
 ``TASKQ_RELOAD_INTERVAL`` / ``taskq.worker.deps.reload_credentials``
-performs. The rebuild cadence is a :class:`ReloadSchedule`: the
-operator's explicit interval when one is set, otherwise derived from the
-lease the provider granted (``PgCredential.lease_duration``) at
+performs. The rebuild cadence is a :class:`ReloadSchedule`: by default the
+operator's explicit interval wins, otherwise it is derived from the lease
+the provider granted (``PgCredential.lease_duration``) at
 :data:`LEASE_RELOAD_FRACTION` of the TTL, so a pair is replaced with a
 full half-life to spare. Every pool builder records the leases it is
 issued on its schedule, and every consumer that rebuilds pools (the
 worker, ``taskq ui serve``, :class:`taskq.TaskQ`, and the workgroup
-supervisor's health pool) reads the interval from it.
+supervisor's health pool) reads the interval from it. Under
+``cap_by_lease=True``, a consumer that builds a replacement and then
+refuses it rolls that active per-resource lease recording back
+(:func:`rollback_unpublished_lease`), so the capped cadence keeps
+describing the resources actually serving; default legacy mode
+(``cap_by_lease=False``) deliberately retains its historical shortest
+lease.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import math
 import warnings
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator
 from dataclasses import dataclass, field
 from types import CoroutineType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, runtime_checkable
@@ -146,9 +153,13 @@ __all__ = [
     "make_dedicated_conn_factory",
     "make_pg_pool_factory",
     "make_redis_client_factory",
+    "override_reload_schedule",
+    "release_active_lease",
     "reload_schedule_of",
     "resolve_pg_credential_provider",
     "resolve_redis_credential_provider",
+    "rollback_unpublished_lease",
+    "with_lease_slot",
 ]
 
 
@@ -175,6 +186,39 @@ def _validate_lease_duration(lease_duration: float | None) -> None:
         raise ValueError(
             f"lease_duration must be a finite positive number of seconds, got {lease_duration!r}"
         )
+
+
+def _validate_reload_interval(interval: object) -> None:
+    """Validate an explicit rebuild interval, fail-closed.
+
+    A ``bool``, a non-number, a non-finite value or a non-positive one is a
+    misconfiguration, not a cadence: accepting it would silently rebuild
+    constantly (``0``, tiny values) or never (``inf``), and ``nan`` compares
+    false against every bound so the timer would never fire either.
+    """
+    if interval is None:
+        return
+    if (
+        isinstance(interval, bool)
+        or not isinstance(interval, (int, float))
+        or not math.isfinite(interval)
+        or interval <= 0
+    ):
+        raise ValueError(
+            f"configured reload interval must be a finite positive number of seconds, "
+            f"got {interval!r}"
+        )
+
+
+def _validate_non_empty_password(password: object, *, credential_type: str) -> None:
+    """Reject a non-string or empty provider-issued password, fail-closed.
+
+    The message never interpolates the value, not even via repr: a malformed
+    provider response must not leak secret material into the error. Opaque
+    non-empty strings - whitespace included - are secrets and pass verbatim.
+    """
+    if not isinstance(password, str) or password == "":
+        raise ValueError(f"{credential_type}.password must be a non-empty string")
 
 
 # --- Credential data carriers ---
@@ -228,6 +272,7 @@ class PgCredential:
     override_dsn_username: bool = True
 
     def __post_init__(self) -> None:
+        _validate_non_empty_password(self.password, credential_type="PgCredential")
         _validate_lease_duration(self.lease_duration)
         if self.static_username and self.username is None:
             raise ValueError("static_username=True requires a non-None username")
@@ -263,6 +308,7 @@ class RedisCredential:
     lease_duration: float | None = None
 
     def __post_init__(self) -> None:
+        _validate_non_empty_password(self.password, credential_type="RedisCredential")
         _validate_lease_duration(self.lease_duration)
 
 
@@ -297,8 +343,10 @@ class RedisCredentialProvider(Protocol):
     """Provides rotating Redis credentials on demand.
 
     Implementations fetch a fresh (username, token/password) each call.
-    Called by :func:`make_redis_client_factory` on every reconnect via
-    the redis-py ``CredentialProvider`` adapter.
+    Called by :func:`make_redis_client_factory` once when it builds a
+    client - to validate the response before any connection is attempted -
+    and again on every reconnect via the redis-py ``CredentialProvider``
+    adapter, which is what a connection authenticates with.
     """
 
     async def get_redis_credential(self) -> RedisCredential:
@@ -764,7 +812,58 @@ secret stores apply to their own renewals."""
 
 _RELOAD_SCHEDULE_ATTR: Final[str] = "taskq_reload_schedule"
 
+_RELOAD_SOURCE_ATTR: Final[str] = "taskq_reload_source"
+
+_RELOAD_SLOT_ATTR: Final[str] = "taskq_reload_slot"
+
+_SLOTTED_BASE_ATTR: Final[str] = "_taskq_slotted_base"
+"""The factory a :func:`with_lease_slot` view wraps, so view-of-view re-slots."""
+
 _PROVIDER_ATTR: Final[str] = "taskq_credential_provider"
+
+_DEFAULT_SOURCE: Final[object] = object()
+"""The source a direct :meth:`ReloadSchedule.record` call records under."""
+
+_DEFAULT_SLOT: Final[object] = object()
+"""The active-lease slot of a factory that serves one resource at a time."""
+
+_UNSET_SLOT: Final[object] = object()
+"""Sentinel indicating the caller omitted *slot* and should inherit any view slot."""
+
+_ActiveLeaseKey = tuple[object, object]
+"""``(source, slot)``: the factory that issued a lease and the resource it serves."""
+
+
+@dataclass(frozen=True, slots=True)
+class _ActiveLeaseState:
+    """A copy of the active leases a schedule accounts for.
+
+    Taken before a consumer invokes one of its factories: the factory
+    records the lease it was issued as soon as the driver hands back a pool
+    or connection, and a consumer that then refuses the replacement must put
+    the lease of the resource still serving back (see
+    :func:`rollback_unpublished_lease`). Full snapshots are recursive because
+    a composed schedule's leases live on its sources; a scoped snapshot covers
+    one factory's resource slots and protects every other entry from one
+    rejected build's rollback.
+    """
+
+    active_leases: dict[_ActiveLeaseKey, tuple[float | None, bool]]
+    sources: tuple[_ActiveLeaseState, ...] = ()
+    scope: tuple[object, object | None] | None = None
+    """``(source, slot)`` this snapshot covers; ``None`` covers the whole tree."""
+
+
+def _in_scope(key: _ActiveLeaseKey, scope: tuple[object, object | None]) -> bool:
+    """Whether an active lease *key* falls inside a snapshot *scope*.
+
+    A scope names a factory and, when the consumer declared one, the resource
+    slot inside it; a ``None`` slot covers every resource of that factory.
+    Source tokens use identity, while resource labels use the same equality
+    semantics as the active-lease dictionary keys.
+    """
+    source, slot = scope
+    return key[0] is source and (slot is None or key[1] == slot)
 
 
 @dataclass(slots=True, eq=False)
@@ -778,7 +877,8 @@ class ReloadSchedule:
 
     * ``configured`` is the operator's explicit interval
       (``TASKQ_RELOAD_INTERVAL`` on the worker and ``taskq ui serve``,
-      ``reload_interval=`` on :class:`taskq.TaskQ`). It always wins.
+      ``reload_interval=`` on :class:`taskq.TaskQ`). By default it always
+      wins.
     * Otherwise the interval is **derived from the granted lease**: the
       pool builders record ``PgCredential.lease_duration`` here as each
       credential is issued, and :attr:`interval` is the shortest lease
@@ -790,6 +890,19 @@ class ReloadSchedule:
       a lease - there is nothing to schedule, and a dynamic lease pair
       built against such a schedule warns at build time
       (``pg-lease-pair-pinned-without-reload``).
+
+    ``cap_by_lease=True`` turns ``configured`` into a **ceiling** instead of
+    an override: the cadence is the shorter of ``configured`` and the
+    lease-derived interval of the pairs **currently in service**, so a lease
+    granted shorter than the configured interval tightens the cadence and a
+    later, longer grant relaxes it back up. Opt-in, because it reads leases
+    by what each factory currently holds rather than by the shortest lease
+    ever seen: a transiently short grant no longer shortens the cadence for
+    the life of the process, and a factory that switches to a token
+    credential stops contributing a cap at all. What it holds is per
+    resource: a factory that serves several resources at once tracks each
+    one's lease separately once the consumer names them
+    (:func:`with_lease_slot`).
 
     ``sources`` composes schedules: a consumer that rebuilds several
     factories (the worker's role pools and dedicated connections) reads
@@ -805,21 +918,45 @@ class ReloadSchedule:
 
     configured: float | None = None
     sources: tuple[ReloadSchedule, ...] = ()
+    cap_by_lease: bool = False
     _lease_duration: float | None = field(default=None, init=False)
     _pins_pair: bool = field(default=False, init=False)
+    _active_leases: dict[_ActiveLeaseKey, tuple[float | None, bool]] = field(
+        default_factory=dict[_ActiveLeaseKey, tuple[float | None, bool]], init=False
+    )
+    _change_listeners: list[Callable[[], None]] = field(
+        default_factory=list[Callable[[], None]], init=False
+    )
 
     def __post_init__(self) -> None:
-        if self.configured is not None and (
-            not math.isfinite(self.configured) or self.configured <= 0
-        ):
-            raise ValueError(
-                f"configured reload interval must be a finite positive number of seconds, "
-                f"got {self.configured!r}"
-            )
+        _validate_reload_interval(self.configured)
 
-    def record(self, credential: PgCredential) -> None:
-        """Note a credential a factory on this schedule was just issued."""
-        if _pins_username_pair(credential):
+    def record(
+        self,
+        credential: PgCredential,
+        *,
+        source: object = _DEFAULT_SOURCE,
+        slot: object = _DEFAULT_SLOT,
+    ) -> None:
+        """Note a credential a factory on this schedule was just issued.
+
+        *source* identifies the factory that was issued it and *slot* the
+        resource that factory built, so a schedule shared by several factories
+        - or by one factory serving several resources at once - can tell their
+        leases apart: each ``(source, slot)`` entry is replaced by its next
+        credential, while the others keep the lease their pool / connection is
+        still serving. A consumer that keeps several resources open from one
+        factory gives each its own slot (see :func:`with_lease_slot`); the
+        entry stands for a resource in service, so a consumer that builds and
+        then refuses the replacement rolls the recording back
+        (:func:`rollback_unpublished_lease`).
+        """
+        pins_pair = _pins_username_pair(credential)
+        self._active_leases[(source, slot)] = (
+            credential.lease_duration if pins_pair else None,
+            pins_pair,
+        )
+        if pins_pair:
             self._pins_pair = True
         if credential.lease_duration is not None:
             self._lease_duration = (
@@ -827,34 +964,194 @@ class ReloadSchedule:
                 if self._lease_duration is None
                 else min(self._lease_duration, credential.lease_duration)
             )
+        self._notify_change()
+
+    def release(self, *, source: object = _DEFAULT_SOURCE, slot: object = _DEFAULT_SLOT) -> None:
+        """Forget the active lease of a resource that has been closed.
+
+        The active entries describe the resources in service, so a consumer
+        that closes one without building a replacement - the maintenance
+        leader dropping its monitor and cron connections on demotion - releases
+        its entry instead of leaving a closed connection capping the cadence.
+        Keyed exactly like :meth:`record`, so it releases the resource the
+        consumer names and no other. A slot the schedule never recorded is a
+        no-op: nothing was capping the cadence.
+        """
+        if self._active_leases.pop((source, slot), None) is not None:
+            self._notify_change()
+
+    @contextlib.contextmanager
+    def on_change(self) -> Generator[asyncio.Event]:
+        """An event that is set whenever this schedule's active leases change.
+
+        :meth:`record`, :meth:`release` and a rollback of unpublished state set
+        it, including when the change lands on a composed source, so a consumer
+        parked on :attr:`interval` can re-arm its timer at the new cadence
+        instead of waiting out the
+        interval it read before the change. The worker's reload coordinator
+        does exactly that for the leases a notify reconnect or leader open
+        records while it sleeps.
+
+        A change is not a reload request: the waiting consumer re-reads
+        :attr:`interval` and re-arms. Each use gets its own event, so the next
+        wait is edge-triggered and a change already acted on never re-fires.
+        Use it from the event loop that owns the schedule: a listener sets an
+        :class:`asyncio.Event`, and every factory build records from that loop.
+        """
+        event = asyncio.Event()
+        watched = list(self._watched_schedules())
+        for schedule in watched:
+            schedule._change_listeners.append(event.set)
+        try:
+            yield event
+        finally:
+            for schedule in watched:
+                schedule._change_listeners.remove(event.set)
+
+    def _watched_schedules(self) -> Iterator[ReloadSchedule]:
+        """This schedule and every composed source, recursively."""
+        yield self
+        for source in self.sources:
+            yield from source._watched_schedules()
+
+    def _notify_change(self) -> None:
+        """Wake everyone watching this schedule for a lease change."""
+        for listener in self._change_listeners:
+            listener()
+
+    def _snapshot_active_state(
+        self, *, source: object | None = None, slot: object | None = None
+    ) -> _ActiveLeaseState:
+        """Copy active leases, recursively or for one factory's *source*.
+
+        The legacy historical minimum (:attr:`_lease_duration`) is not part
+        of it: that field deliberately keeps the shortest lease ever issued,
+        while the active leases are what each factory's resource is serving
+        right now. A scoped snapshot - one factory, or one factory's *slot* -
+        lets a rejected replacement roll back without overwriting siblings
+        published concurrently.
+        """
+        if source is not None:
+            scope = (source, slot)
+            return _ActiveLeaseState(
+                active_leases={
+                    key: entry
+                    for key, entry in self._active_leases.items()
+                    if _in_scope(key, scope)
+                },
+                scope=scope,
+            )
+        return _ActiveLeaseState(
+            active_leases=dict(self._active_leases),
+            sources=tuple(child._snapshot_active_state() for child in self.sources),
+        )
+
+    def _restore_active_state(self, state: _ActiveLeaseState) -> None:
+        """Put active leases back to what *state* captured."""
+        if state.scope is not None:
+            changed = False
+            for key in {
+                key
+                for key in (*self._active_leases, *state.active_leases)
+                if _in_scope(key, state.scope)
+            }:
+                previous = state.active_leases.get(key)
+                if self._active_leases.get(key) == previous:
+                    continue
+                changed = True
+                if previous is None:
+                    self._active_leases.pop(key, None)
+                else:
+                    self._active_leases[key] = previous
+            if changed:
+                self._notify_change()
+            return
+        changed = self._active_leases != state.active_leases
+        self._active_leases = dict(state.active_leases)
+        if changed:
+            self._notify_change()
+        for child, child_state in zip(self.sources, state.sources, strict=True):
+            child._restore_active_state(child_state)
+
+    def _active_entries(self) -> Iterator[tuple[float | None, bool]]:
+        """Each resource's active lease and whether it pins a pair, recursively."""
+        yield from self._active_leases.values()
+        for source in self.sources:
+            yield from source._active_entries()
+
+    def _active_pair_lease(self) -> float | None:
+        """Shortest lease among the pinned pairs currently in service."""
+        leases = [
+            lease for lease, pins_pair in self._active_entries() if pins_pair and lease is not None
+        ]
+        return min(leases) if leases else None
+
+    def _lease_interval(self) -> float | None:
+        """The cadence the accounted-for lease implies on its own, or ``None``."""
+        lease = self.lease_duration
+        return None if lease is None else lease * LEASE_RELOAD_FRACTION
 
     @property
     def lease_duration(self) -> float | None:
-        """Shortest lease TTL recorded here or on any source, in seconds."""
+        """Shortest lease TTL this schedule accounts for, in seconds.
+
+        In capped mode this is the shortest lease among the pinned pairs
+        currently in service, so a recovered lease is reported at its new,
+        longer TTL; otherwise it is the shortest lease ever recorded.
+        """
+        if self.cap_by_lease:
+            return self._active_pair_lease()
         leases = [self._lease_duration, *(source.lease_duration for source in self.sources)]
         known = [lease for lease in leases if lease is not None]
         return min(known) if known else None
 
     @property
     def pins_pair(self) -> bool:
-        """Whether a dynamic username+password lease pair was issued through
-        this schedule or any source - i.e. whether anything needs the rebuild."""
+        """Whether a dynamic username+password pair needs a rebuild.
+
+        Legacy mode retains any pair ever issued here or through a source.
+        Capped mode counts only current entries, so a source that moved to a
+        token credential stops reporting a pin.
+        """
+        if self.cap_by_lease:
+            return any(pins_pair for _, pins_pair in self._active_entries())
         return self._pins_pair or any(source.pins_pair for source in self.sources)
 
     @property
     def interval(self) -> float | None:
-        """Seconds between rebuilds: ``configured``, else the derived
-        lease-based interval, else ``None``."""
-        if self.configured is not None:
+        """Seconds between rebuilds.
+
+        ``configured``, else the lease-derived interval, else ``None``. In
+        capped mode, the shorter of ``configured`` and the lease-derived
+        interval, so an active lease granted shorter than the configured
+        interval tightens the cadence and a recovered one relaxes it.
+        """
+        if not self.cap_by_lease:
+            if self.configured is not None:
+                return self.configured
+            return self._lease_interval()
+        lease_interval = self._lease_interval()
+        if self.configured is None:
+            return lease_interval
+        if lease_interval is None:
             return self.configured
-        lease = self.lease_duration
-        return None if lease is None else lease * LEASE_RELOAD_FRACTION
+        return min(self.configured, lease_interval)
 
     @property
     def derived(self) -> bool:
         """True when :attr:`interval` comes from a granted lease rather
-        than an explicit setting."""
-        return self.configured is None and self.lease_duration is not None
+        than an explicit setting.
+
+        In capped mode that includes a lease short enough to tighten a
+        configured interval, which is still a cadence the operator did not
+        ask for.
+        """
+        if not self.cap_by_lease:
+            return self.configured is None and self.lease_duration is not None
+        lease_interval = self._lease_interval()
+        return lease_interval is not None and (
+            self.configured is None or lease_interval < self.configured
+        )
 
 
 def reload_schedule_of(factory: object) -> ReloadSchedule | None:
@@ -869,6 +1166,167 @@ def reload_schedule_of(factory: object) -> ReloadSchedule | None:
     """
     schedule = getattr(factory, _RELOAD_SCHEDULE_ATTR, None)
     return schedule if isinstance(schedule, ReloadSchedule) else None
+
+
+def override_reload_schedule(
+    sources: tuple[ReloadSchedule, ...], override: float | None, *, role: str
+) -> ReloadSchedule:
+    """The schedule a consumer runs on when its explicit interval wins.
+
+    *override* is the consumer-level interval (``reload_interval=`` on
+    :class:`taskq.TaskQ`, ``TASKQ_RELOAD_INTERVAL`` on the worker;
+    ``taskq ui serve`` always uses the default legacy
+    ``ReloadSchedule(configured=settings.reload_interval)``). The wrapper's
+    cadence is that interval alone: each
+    declared schedule in *sources* stops contributing its own, so a capped
+    declaration loses the ceiling it declared along with the lease
+    tightening that ceiling stood for - the pair it pinned is now rebuilt
+    only as often as *override* says, which is why every ceiling the wrap
+    discards is warned about here instead of passing silently. A consumer with
+    no *override* adopts a capped declaration directly (or composes several as
+    capped) rather than wrapping it in a legacy parent that would ignore the
+    cap.
+
+    *role* names the consumer whose interval is doing the overriding.
+    """
+    if override is not None:
+        for schedule in sources:
+            if not schedule.cap_by_lease:
+                continue
+            logger.warning(
+                "pg-lease-cap-overridden",
+                role=role,
+                reload_interval=override,
+                configured_interval=schedule.configured,
+                reason=(
+                    "the explicit reload interval wins over the ceiling this "
+                    "factory's schedule declared, so the cadence no longer "
+                    "tightens to the active lease: a lease granted shorter "
+                    "than the interval revokes the pinned pair before the "
+                    "next rebuild, and every reconnect in between fails "
+                    "authentication"
+                ),
+                remedy=(
+                    "remove the explicit interval so the declared schedule "
+                    "governs the cadence, or set it at or below half the "
+                    "shortest lease the issuer grants"
+                ),
+            )
+    return ReloadSchedule(configured=override, sources=sources)
+
+
+def release_active_lease(factory: object, slot: object = _UNSET_SLOT) -> None:
+    """Release the active lease *factory* recorded for resource *slot*.
+
+    Call this where a consumer closes one of the factory's resources without
+    building a replacement. The active entries describe what is in service, so
+    a closed connection must stop capping the cadence: the maintenance leader
+    closes its monitor and cron connections on demotion and only reopens them
+    when it is elected again (which may never happen), and holding their leases
+    would keep the whole worker rebuilding on their short cadence.
+
+    When *slot* is omitted, a view returned by :func:`with_lease_slot`
+    releases its own slot, and an unslotted factory releases its default slot.
+    Release only inside the identity guard that already protects the attribute
+    - a close suspended in ``await`` can be overtaken by a reopen of the same
+    slot, whose fresh lease the late release would erase. Paired with
+    :func:`with_lease_slot`, which names the resource on the recording side.
+    No-op for a factory that declares no schedule or source identity: it
+    recorded nothing.
+    """
+    schedule = reload_schedule_of(factory)
+    source = getattr(factory, _RELOAD_SOURCE_ATTR, None)
+    if schedule is None or source is None:
+        return
+    resolved_slot = (
+        getattr(factory, _RELOAD_SLOT_ATTR, _DEFAULT_SLOT) if slot is _UNSET_SLOT else slot
+    )
+    schedule.release(source=source, slot=resolved_slot)
+
+
+@contextlib.contextmanager
+def rollback_unpublished_lease(factory: object) -> Generator[None]:
+    """Undo the active per-resource lease *factory* records under ``cap_by_lease=True`` unless published.
+
+    A factory records the lease of the credential it was issued as soon as
+    the driver hands back a pool or connection, because a build that fails
+    there must not touch the live resource's lease at all. A consumer that
+    still has fallible work to do before the replacement is published (the
+    PostgreSQL floor probe on the replacement, re-issuing ``LISTEN`` on a
+    rebuilt notify connection) can still refuse it afterwards, and might be
+    cancelled doing so; that recording then belongs to a resource nothing
+    serves. Under ``cap_by_lease`` leaving it in place would relax the
+    cadence of the pair still serving past its own expiry.
+
+    Snapshot before the build, publish inside the block, and the recorded
+    active lease is discarded on any ``BaseException`` before publication -
+    including cancellation - while a published one is kept, because the block
+    has already returned normally by then. Rollback covers the active
+    per-resource entries only: legacy mode deliberately retains its historical
+    shortest lease and pair pin. TaskQ's factories declare their source
+    identity too, so rollback restores only that factory's entries - or only
+    the slot a :func:`with_lease_slot` view serves - and cannot overwrite a
+    sibling's concurrent publication. The companion of
+    :func:`reload_schedule_of` for a consumer that owns its factories'
+    lifecycle: a factory that declares no schedule recorded nothing, so the
+    block publishes without any state to roll back.
+    """
+    schedule = reload_schedule_of(factory)
+    if schedule is None:
+        yield
+        return
+    source = getattr(factory, _RELOAD_SOURCE_ATTR, None)
+    slot = getattr(factory, _RELOAD_SLOT_ATTR, None)
+    # Outside factories can declare a schedule without a source identity;
+    # retain their conservative recursive rollback. TaskQ's own factories
+    # snapshot only their entries, preserving siblings' concurrent
+    # publications down to the resource slot.
+    snapshot = schedule._snapshot_active_state  # pyright: ignore[reportPrivateUsage]  # Why: the rollback is this class's own mechanism - this function is the one place every consumer reaches it through.
+    state = snapshot(source=source, slot=slot) if source is not None else snapshot()
+    try:
+        yield
+    except BaseException:
+        schedule._restore_active_state(state)  # pyright: ignore[reportPrivateUsage]  # Why: the restore half of the same mechanism as the snapshot above.
+        raise
+
+
+def with_lease_slot[R](
+    factory: Callable[[], Awaitable[R]], slot: object
+) -> Callable[[], Awaitable[R]]:
+    """A view of *factory* whose leases are recorded under resource *slot*.
+
+    A factory's active-lease entry stands for the resource it built, which is
+    what a rebuild replaces. A consumer that keeps several resources open from
+    one factory at once - the maintenance leader's election, monitor and cron
+    connections - names each one, so every live resource keeps its own entry
+    and the capped cadence follows the shortest of them instead of whichever
+    was built last. Pass the view to :func:`rollback_unpublished_lease` too: a
+    refused build then rolls back that resource alone.
+
+    The slot is part of the factory's call, because the factory is what
+    records the lease. A factory TaskQ's builders did not build declares no
+    source and records nothing, so it is returned unwrapped - there is no
+    entry to slot. Slotting an existing view re-slots it (the newest slot
+    wins) rather than wrapping one slot inside another.
+    """
+    base = getattr(factory, _SLOTTED_BASE_ATTR, factory)
+    if getattr(base, _RELOAD_SOURCE_ATTR, None) is None:
+        return factory
+    # Why: the builders' factories take the slot as a keyword; the zero-argument
+    # callable type a consumer holds (``ConnFactory``, ``PoolFactory``) does not
+    # say so, and widening that public alias would change every fake and hand-
+    # written factory in the ecosystem.
+    builder = cast("Callable[..., Awaitable[R]]", base)
+
+    async def slotted() -> R:
+        return await builder(slot=slot)
+
+    for name, value in vars(base).items():
+        if name.startswith("taskq_"):
+            setattr(slotted, name, value)
+    setattr(slotted, _RELOAD_SLOT_ATTR, slot)
+    setattr(slotted, _SLOTTED_BASE_ATTR, base)
+    return slotted
 
 
 def credential_provider_of(
@@ -893,8 +1351,11 @@ def credential_provider_of(
     return None
 
 
-def _declare_reload_schedule[F: Callable[..., Any]](factory: F, schedule: ReloadSchedule) -> F:
+def _declare_reload_schedule[F: Callable[..., Any]](
+    factory: F, schedule: ReloadSchedule, *, source: object
+) -> F:
     setattr(factory, _RELOAD_SCHEDULE_ATTR, schedule)
+    setattr(factory, _RELOAD_SOURCE_ATTR, source)
     return factory
 
 
@@ -909,6 +1370,8 @@ def _record_issued_credential(
     schedule: ReloadSchedule,
     credential: PgCredential,
     *,
+    source: object,
+    slot: object = _DEFAULT_SLOT,
     role: str,
     warn_without_schedule: bool,
 ) -> None:
@@ -922,38 +1385,53 @@ def _record_issued_credential(
     the pair is never replaced, so reconnects fail authentication once the
     lease expires. Three outcomes, all visible to the operator:
 
-    * an explicit interval is configured - nothing to say, the operator
-      owns the cadence;
-    * the issuer reported a lease and no interval is configured - the
-      rebuild cadence is derived from it and logged
-      (``pg-lease-reload-derived``) so the 3am reader can see when the
-      next rebuild is due and what TTL it was derived from;
-    * neither - the pair is pinned with nothing to rebuild it, and the
-      build warns (``pg-lease-pair-pinned-without-reload``) naming
+    * an interval is configured and it wins (no interval cap, or a
+      lease-derived interval at or above the cap) - nothing to say, the
+      operator owns the cadence;
+    * the cadence comes from the granted lease - the lease is logged as
+      derived (``pg-lease-reload-derived``) with the TTL and the effective
+      interval, so the 3am reader can see when the next rebuild is due and
+      why;
+    * the pair is pinned with nothing to rebuild it - the build warns
+      (``pg-lease-pair-pinned-without-reload``) naming
       ``TASKQ_RELOAD_INTERVAL``. A warning, never a refusal: the operator
       may rotate the lease externally.
 
+    *source* identifies the factory the credential was issued to, so a
+    schedule shared by several factories tracks each one's lease separately.
     *warn_without_schedule* is False for a factory whose caller owns the
     resulting connection's whole life (a one-shot migration connection):
     there is no long-lived pool to rotate, so nothing to warn about.
     """
-    schedule.record(credential)
-    if not _pins_username_pair(credential) or schedule.configured is not None:
+    schedule.record(credential, source=source, slot=slot)
+    if not _pins_username_pair(credential):
         return
     if schedule.derived:
+        if schedule.configured is None:
+            reason = (
+                "no reload interval is configured on this factory schedule, so its "
+                f"local cadence is {LEASE_RELOAD_FRACTION:g} of the shortest lease "
+                "TTL the provider has granted (unless superseded by a consumer-level "
+                "override or composite schedule); set TASKQ_RELOAD_INTERVAL to override"
+            )
+        else:
+            reason = (
+                "the lease-derived reload interval is shorter than the configured "
+                "reload interval on this factory schedule, so its local cadence is "
+                f"{LEASE_RELOAD_FRACTION:g} of the shortest active lease TTL "
+                "(unless superseded by a consumer-level override or composite schedule)"
+            )
         logger.info(
             "pg-lease-reload-derived",
             role=role,
             lease_duration=schedule.lease_duration,
             reload_interval=schedule.interval,
-            reason=(
-                "no reload interval is configured, so the pool is rebuilt on a "
-                f"fresh pair at {LEASE_RELOAD_FRACTION:g} of the shortest lease "
-                "TTL the provider has granted; set TASKQ_RELOAD_INTERVAL to override"
-            ),
+            configured_interval=schedule.configured,
+            cap_by_lease=schedule.cap_by_lease,
+            reason=reason,
         )
         return
-    if not warn_without_schedule:
+    if schedule.interval is not None or not warn_without_schedule:
         return
     logger.warning(
         "pg-lease-pair-pinned-without-reload",
@@ -1190,15 +1668,19 @@ def make_pg_pool_factory(
     the synchronized burst the jitter exists to prevent.
 
     *reload_schedule* is the :class:`ReloadSchedule` this pool is rebuilt
-    on. Each build records the credential it was issued there - its
-    ``lease_duration`` when the issuer reports one - so a consumer with no
-    explicit interval rebuilds at :data:`LEASE_RELOAD_FRACTION` of the
-    granted TTL. Pass one schedule to every factory a consumer rebuilds
-    together (:func:`build_worker_connections` does) so they share the
-    shortest lease; omitted, the factory declares a schedule of its own,
-    readable with :func:`reload_schedule_of`. A dynamic lease-pair
-    credential built against a schedule that can derive nothing (no
-    configured interval, no reported lease) logs
+    on. Each successful build records the credential it was issued there -
+    its ``lease_duration`` when the issuer reports one - so a consumer with
+    no explicit interval rebuilds at :data:`LEASE_RELOAD_FRACTION` of the
+    granted TTL. The record lands only after ``asyncpg.create_pool``
+    returns, under this factory's own source identity: a build that fails
+    on the provider or the connection never replaces the active lease of
+    the pool still serving, and a schedule shared by several factories
+    tracks each one's lease separately. Pass one schedule to every factory a
+    consumer rebuilds together (:func:`build_worker_connections` does) so
+    they share the shortest lease; omitted, the factory declares a schedule
+    of its own, readable with :func:`reload_schedule_of`. A dynamic
+    lease-pair credential built against a schedule that can derive nothing
+    (no configured interval, no reported lease) logs
     ``pg-lease-pair-pinned-without-reload`` naming
     ``TASKQ_RELOAD_INTERVAL``, because reconnects will fail authentication
     once the lease expires and nothing here can prevent it. It is a
@@ -1208,6 +1690,9 @@ def make_pg_pool_factory(
     import asyncpg  # Why: deferred so this module is import-safe without asyncpg at module load.
 
     schedule = reload_schedule if reload_schedule is not None else ReloadSchedule()
+    # This factory's identity on the schedule: each build replaces this
+    # factory's active lease without disturbing a sibling factory's.
+    source = object()
     init_size = _resolve_init_size(init_size, min_size)
     if init is not None and init_factory is not None:
         raise ValueError("make_pg_pool_factory accepts 'init' or 'init_factory', not both")
@@ -1223,14 +1708,13 @@ def make_pg_pool_factory(
     # paths refused the same configuration.
     tls_kwargs = direct_tls_kwargs(direct_tls, dsn=dsn)
 
-    async def factory() -> asyncpg.Pool:
+    async def factory(*, slot: object = _DEFAULT_SLOT) -> asyncpg.Pool:
         # Fetched once here to resolve `user=` (not callable in asyncpg) and to
         # fail fast at pool construction on a broken provider, rather than
         # deferring the first failure to the first connection attempt. The
         # password goes in as a callable: re-fetched per physical connection
         # for a token credential, the pair's own for a username-bearing one.
         credential = await provider.get_pg_credential()
-        _record_issued_credential(schedule, credential, role="pool", warn_without_schedule=True)
         # Decides who the pool authenticates as, once per build: asyncpg takes
         # `user=` as a plain value, so it cannot refresh per connection.
         effective_user = _resolve_effective_pg_username(dsn, credential, role="pool")
@@ -1277,9 +1761,21 @@ def make_pg_pool_factory(
             kwargs["connection_class"] = guarded_or_own_connection_class(None)
         pool = await asyncpg.create_pool(**kwargs)
         assert pool is not None  # asyncpg returns None only for record_class paths
+        # Recorded only once the pool exists, with no await in between: a
+        # build that fails (provider, authentication, connect) leaves the
+        # active lease of the pool still serving untouched, and a cancelled
+        # one records nothing at all.
+        _record_issued_credential(
+            schedule,
+            credential,
+            source=source,
+            slot=slot,
+            role="pool",
+            warn_without_schedule=True,
+        )
         return pool
 
-    return _declare_provider(_declare_reload_schedule(factory, schedule), provider)
+    return _declare_provider(_declare_reload_schedule(factory, schedule, source=source), provider)
 
 
 def make_dedicated_conn_factory(
@@ -1366,27 +1862,32 @@ def make_dedicated_conn_factory(
     rebuilt on, exactly as for :func:`make_pg_pool_factory`: pass the
     consumer's shared schedule for a connection that lives as long as the
     process (the worker's ``notify_conn`` / ``leader_conn``), so the lease
-    it is issued counts toward the derived cadence. Omitted, the factory
-    is taken to be one-shot - a migration connection the caller opens,
-    uses and closes - and records its lease on a schedule of its own
+    it is issued counts toward the derived cadence, recorded once
+    ``asyncpg.connect`` and the *setup* hook have both succeeded. A caller
+    that keeps several connections open from one factory at once (the
+    worker's election, monitor and cron connections) gives each its own
+    :func:`with_lease_slot` view, so every live connection keeps its own
+    active lease. Omitted,
+    the factory is taken to be one-shot - a migration connection the caller
+    opens, uses and closes - and records its lease on a schedule of its own
     without the pinned-pair warning, since there is no long-lived
     connection to rotate.
     """
     import asyncpg
 
     schedule = reload_schedule if reload_schedule is not None else ReloadSchedule()
+    # This factory's identity on the schedule, exactly as in
+    # make_pg_pool_factory.
+    source = object()
     long_lived = reload_schedule is not None
     # Same ordering rule as make_pg_pool_factory: validate the caller's own
     # DSN before ensure_sslmode_require rewrites it, so a bare DSN is
     # refused rather than silently upgraded to unverified STARTTLS-grade TLS.
     tls_kwargs = direct_tls_kwargs(direct_tls, dsn=dsn)
 
-    async def factory() -> asyncpg.Connection:
+    async def factory(*, slot: object = _DEFAULT_SLOT) -> asyncpg.Connection:
         # Fetched once to resolve `user=` and fail fast; see make_pg_pool_factory.
         credential = await provider.get_pg_credential()
-        _record_issued_credential(
-            schedule, credential, role="dedicated_conn", warn_without_schedule=long_lived
-        )
         effective_user = _resolve_effective_pg_username(dsn, credential, role="dedicated_conn")
         kwargs: dict[str, Any] = {
             "dsn": ensure_sslmode_require(dsn),
@@ -1429,6 +1930,17 @@ def make_dedicated_conn_factory(
             except BaseException:
                 conn.terminate()
                 raise
+        # Recorded only once the connection is fully set up, so neither a
+        # connect failure nor a setup failure replaces the active lease of a
+        # connection still serving.
+        _record_issued_credential(
+            schedule,
+            credential,
+            source=source,
+            slot=slot,
+            role="dedicated_conn",
+            warn_without_schedule=long_lived,
+        )
         return conn
 
     if setup is not None:
@@ -1436,7 +1948,7 @@ def make_dedicated_conn_factory(
         # lifecycle position as a pool's init - so it is declared as the
         # inheritable init hook verbatim.
         setattr(factory, _CONNECTION_INIT_HOOK_ATTR, setup)
-    return _declare_provider(_declare_reload_schedule(factory, schedule), provider)
+    return _declare_provider(_declare_reload_schedule(factory, schedule, source=source), provider)
 
 
 def make_redis_client_factory(
@@ -1455,6 +1967,18 @@ def make_redis_client_factory(
     (TLS) URL - with a plain ``redis://`` URL the bearer token is sent
     unencrypted, and the factory logs a warning.
 
+    Every call acquires and validates one credential **before** it builds
+    the client, so a provider that issues a malformed one (an empty or
+    non-``str`` password, rejected by :class:`RedisCredential`) fails
+    closed with that carrier's secret-safe :class:`ValueError` and no
+    connection attempt. redis-py asks the provider only after it has
+    opened the socket, so this preflight is the earliest point at which
+    the response can be checked. It costs one extra
+    ``provider.get_redis_credential()`` call per client build (for a
+    dynamic issuer, one extra lease); the connection still
+    fetches its own credential at AUTH time, which is what keeps a
+    reconnect on a fresh lease.
+
     ``protocol`` optionally pins the Redis RESP wire protocol (``2`` for
     RESP2, ``3`` for RESP3, or ``None`` to leave URL ``?protocol=`` /
     redis-py defaults untouched). Invalid values are rejected eagerly with
@@ -1462,9 +1986,9 @@ def make_redis_client_factory(
     ``None``.
 
     ``acquisition_timeout`` bounds each ``provider.get_redis_credential()``
-    call made on Redis connect/reconnect (default
-    :data:`DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS`) so a stalled
-    custom provider cannot hang reconnects indefinitely.
+    call - the build-time preflight and every Redis connect/reconnect
+    (default :data:`DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS`) - so a
+    stalled custom provider cannot hang a build or a reconnect indefinitely.
 
     Each invocation starts from TaskQ's shared resilience defaults
     (:func:`taskq._redis_client.build_redis_resilience_kwargs`:
@@ -1550,6 +2074,12 @@ def make_redis_client_factory(
                     "unencrypted; use rediss:// (TLS) instead."
                 ),
             )
+        # Why here: redis-py requests the credential only in
+        # AbstractConnection.on_connect_check_health, after _connect() has
+        # opened the socket, so a broken provider would reach the wire first.
+        # This is not the client's credential - the connection fetches its
+        # own at AUTH time, which is what keeps a reconnect fresh.
+        await adapter.get_credentials_async()
         # Fresh kwargs per call, never mutating client_kwargs: this factory
         # runs on initial open and every credential reload, so each reload
         # gets a fresh Retry instance and identical caller overrides.

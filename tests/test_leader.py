@@ -11,6 +11,7 @@ from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import asyncpg
@@ -18,7 +19,9 @@ import pytest
 import structlog.testing
 from dotenvmodel.types import PostgresDsn
 
+import taskq.worker.leader as leader_mod
 from taskq._ids import new_job_id, new_uuid
+from taskq.auth import PgCredential, ReloadSchedule, make_dedicated_conn_factory, with_lease_slot
 from taskq.backend._protocol import CancelPhase, JobId, JobRow
 from taskq.backend._sweeps import SweepBatchSizer
 from taskq.cron import CronScheduleSpec
@@ -43,6 +46,8 @@ from taskq.worker.leader import (
     build_leader_lease_sql,
     prune_terminal_jobs,
 )
+from tests._lease_provider import LeaseProvider
+from tests._ns_patch import patch_ns
 
 
 def _won_election() -> LeaderElection:
@@ -3459,6 +3464,321 @@ async def test_open_leader_conn_fails_fast_without_factory_or_dsn(monkeypatch: A
 
     with pytest.raises(RuntimeError, match="cannot rebuild leader connection"):
         await leader._open_leader_conn()
+
+
+async def test_leader_connections_keep_their_independent_active_leases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The leader, monitor, and cron connections are live together and can
+    hold different dynamically issued pairs. One factory-wide active entry
+    must not let the last-opened connection hide a shorter lease on another."""
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(monkeypatch=monkeypatch)
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = LeaseProvider(lease_duration=120)
+    deps.leader_conn_factory = make_dedicated_conn_factory(
+        "postgresql://u:p@h:5432/db", provider, reload_schedule=schedule
+    )
+    monkeypatch.setattr(asyncpg, "connect", AsyncMock(side_effect=lambda **_: FakeConn()))
+
+    deps.leader_conn = await leader._open_leader_conn()
+    provider.lease_duration = 7200
+    leader._leader_monitor_conn = await leader._open_dedicated_conn("leader_monitor_conn")
+    leader._cron_conn = await leader._open_dedicated_conn("cron_conn")
+
+    assert len({id(deps.leader_conn), id(leader._leader_monitor_conn), id(leader._cron_conn)}) == 3
+    assert schedule.interval == 60.0
+    assert schedule.lease_duration == 120
+
+
+async def test_closed_leader_connections_stop_capping_the_active_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Demotion closes the monitor and cron connections without replacing them.
+
+    Their leases must leave the active set; retaining them keeps the whole worker
+    on a closed connection's short cadence after the election pair recovers.
+    """
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(monkeypatch=monkeypatch)
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = LeaseProvider(lease_duration=120)
+    deps.leader_conn_factory = make_dedicated_conn_factory(
+        "postgresql://u:p@h:5432/db", provider, reload_schedule=schedule
+    )
+    monkeypatch.setattr(asyncpg, "connect", AsyncMock(side_effect=lambda **_: FakeConn()))
+
+    deps.leader_conn = await leader._open_leader_conn()
+    leader._leader_monitor_conn = await leader._open_dedicated_conn("leader_monitor_conn")
+    leader._cron_conn = await leader._open_dedicated_conn("cron_conn")
+    assert schedule.interval == 60.0
+
+    await leader._close_leader_owned_conns()
+    provider.lease_duration = 7200
+    deps.leader_conn = await leader._open_leader_conn()
+
+    assert leader._leader_monitor_conn is None
+    assert leader._cron_conn is None
+    assert schedule.interval == 3600.0
+
+
+async def test_an_aborted_leadership_assumption_releases_the_conns_it_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Winning the row but failing to open the cron connection closes the
+    monitor connection and drops the election connection again. Neither is in
+    service, so neither may keep capping the cadence."""
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(monkeypatch=monkeypatch)
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = LeaseProvider(lease_duration=7200)
+    deps.leader_conn_factory = make_dedicated_conn_factory(
+        "postgresql://u:p@h:5432/db", provider, reload_schedule=schedule
+    )
+    opens = 0
+
+    async def connect(**_: object) -> FakeConn:
+        nonlocal opens
+        opens += 1
+        if opens <= 2:
+            return FakeConn()  # the election connection, then the monitor conn
+        raise OSError("cron connection unavailable")
+
+    monkeypatch.setattr(asyncpg, "connect", connect)
+
+    deps.leader_conn = await leader._open_leader_conn()
+    assert schedule.interval == 3600.0
+
+    provider.lease_duration = 120
+    assert await leader._assume_leadership(_won_election(), 0.0) is False
+
+    assert leader._leader_monitor_conn is None
+    assert deps.leader_conn is None
+    assert schedule.interval is None
+
+
+@pytest.mark.parametrize("slot", ["leader", "cron_conn"], ids=["election", "cron"])
+async def test_close_and_reopen_preserve_the_replacement_lease(
+    monkeypatch: pytest.MonkeyPatch, slot: str
+) -> None:
+    """A reopen waits for the old close, then records and publishes its lease.
+
+    Serializing the two operations lets the close release the old connection's
+    entry without erasing the replacement's fresh lease.
+    """
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(monkeypatch=monkeypatch)
+    deps.owns_leader_conn = True
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = LeaseProvider(lease_duration=120)
+    factory = make_dedicated_conn_factory(
+        "postgresql://u:p@h:5432/db", provider, reload_schedule=schedule
+    )
+    deps.leader_conn_factory = factory
+    stale = _CloseEntryConn()
+    replacement = FakeConn()
+    monkeypatch.setattr(asyncpg, "connect", AsyncMock(side_effect=[stale, replacement]))
+
+    stale_conn = await with_lease_slot(factory, slot)()
+    if slot == "leader":
+        deps.leader_conn = stale_conn
+    else:
+        leader._cron_conn = stale_conn  # type: ignore[assignment]  # Why: the real factory returns this module's asyncpg connection double.
+    stale.close_wait.clear()
+    close_task = asyncio.create_task(
+        leader._drop_leader_conn(reason="test")
+        if slot == "leader"
+        else leader._close_leader_owned_conns()
+    )
+    await wait_for(stale.close_entered)
+
+    provider.lease_duration = 7200
+    open_task = asyncio.create_task(
+        leader._open_leader_conn() if slot == "leader" else leader._open_dedicated_conn(slot)
+    )
+    try:
+        # Let the reopen reach its driver boundary. It must wait for the old
+        # close rather than recording a lease that close can then release.
+        for _ in range(20):
+            await asyncio.sleep(0)
+        stale.close_wait.set()
+        await open_task
+        await close_task
+    finally:
+        stale.close_wait.set()
+        if not open_task.done():
+            open_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await open_task
+        await close_task
+    assert schedule.interval == 3600.0
+    assert schedule.lease_duration == 7200
+
+
+@pytest.mark.parametrize("slot", ["leader", "cron_conn"], ids=["election", "cron"])
+async def test_cancelling_an_open_rolls_back_its_unpublished_lease(
+    monkeypatch: pytest.MonkeyPatch, slot: str
+) -> None:
+    """A leader-owned open cancelled at the factory boundary never published.
+
+    Its newly recorded lease must roll back to the connection still serving,
+    exactly as a refused election-connection probe does.
+    """
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(monkeypatch=monkeypatch)
+    open_task: asyncio.Task[asyncpg.Connection] | None = None
+
+    class RecordingSchedule(ReloadSchedule):
+        def record(self, credential: PgCredential, **kwargs: Any) -> None:
+            super().record(credential, **kwargs)
+            if credential.lease_duration == 7200 and open_task is not None:
+                # Cancellation lands after the driver handed the replacement
+                # back but before the outer factory wait can publish it.
+                open_task.cancel()
+
+    schedule = RecordingSchedule(cap_by_lease=True)
+    provider = LeaseProvider(lease_duration=120)
+    factory = make_dedicated_conn_factory(
+        "postgresql://u:p@h:5432/db", provider, reload_schedule=schedule
+    )
+    deps.leader_conn_factory = factory
+    stale = FakeConn()
+    replacement = FakeConn()
+    monkeypatch.setattr(asyncpg, "connect", AsyncMock(side_effect=[stale, replacement]))
+    stale_conn = await with_lease_slot(factory, slot)()
+    if slot == "leader":
+        deps.leader_conn = stale_conn
+    else:
+        leader._cron_conn = stale_conn  # type: ignore[assignment]  # Why: the real factory returns this module's asyncpg connection double.
+    assert schedule.interval == 60.0
+
+    provider.lease_duration = 7200
+    open_task = asyncio.create_task(
+        leader._open_leader_conn() if slot == "leader" else leader._open_dedicated_conn(slot)
+    )
+    with pytest.raises(asyncio.CancelledError):
+        await open_task
+
+    if slot == "leader":
+        assert deps.leader_conn is stale
+    else:
+        assert leader._cron_conn is stale
+    assert replacement.is_closed()
+    assert not stale.is_closed()
+    assert schedule.interval == 60.0
+    assert schedule.lease_duration == 120
+
+
+@pytest.mark.parametrize("slot", ["leader", "cron_conn"], ids=["election", "cron"])
+async def test_an_open_timeout_after_driver_success_closes_the_replacement(
+    monkeypatch: pytest.MonkeyPatch, slot: str
+) -> None:
+    """A deadline can be reported on timeout-scope exit after the driver succeeded."""
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(monkeypatch=monkeypatch)
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = LeaseProvider(lease_duration=120)
+    factory = make_dedicated_conn_factory(
+        "postgresql://u:p@h:5432/db", provider, reload_schedule=schedule
+    )
+    deps.leader_conn_factory = factory
+    stale = FakeConn()
+    replacement = FakeConn()
+    monkeypatch.setattr(asyncpg, "connect", AsyncMock(side_effect=[stale, replacement]))
+    stale_conn = await with_lease_slot(factory, slot)()
+    if slot == "leader":
+        deps.leader_conn = stale_conn
+    else:
+        leader._cron_conn = stale_conn  # type: ignore[assignment]  # Why: the real factory returns this module's asyncpg connection double.
+    assert schedule.interval == 60.0
+
+    @asynccontextmanager
+    async def expired_timeout(_seconds: float) -> AsyncGenerator[None]:
+        try:
+            yield
+        finally:
+            raise TimeoutError
+
+    patch_ns(monkeypatch, leader_mod, "asyncio", timeout=expired_timeout)
+    provider.lease_duration = 7200
+    with pytest.raises(TimeoutError):
+        if slot == "leader":
+            await leader._open_leader_conn()
+        else:
+            await leader._open_dedicated_conn(slot)
+
+    if slot == "leader":
+        assert deps.leader_conn is stale
+    else:
+        assert leader._cron_conn is stale
+    assert replacement.is_closed()
+    assert not stale.is_closed()
+    assert schedule.interval == 60.0
+    assert schedule.lease_duration == 120
+
+
+async def test_cancelling_a_leader_close_preserves_the_connection_and_its_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation before the close completes leaves the old resource owned.
+
+    The connection can still be closed by teardown, so neither its reference nor
+    its active lease may be discarded with the interrupted attempt.
+    """
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(monkeypatch=monkeypatch)
+    deps.owns_leader_conn = True
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = LeaseProvider(lease_duration=120)
+    factory = make_dedicated_conn_factory(
+        "postgresql://u:p@h:5432/db", provider, reload_schedule=schedule
+    )
+    deps.leader_conn_factory = factory
+    stale = _CloseEntryConn()
+    monkeypatch.setattr(asyncpg, "connect", AsyncMock(return_value=stale))
+    deps.leader_conn = await with_lease_slot(factory, "leader")()
+    stale.close_wait.clear()
+
+    close_task = asyncio.create_task(leader._drop_leader_conn(reason="test"))
+    await wait_for(stale.close_entered)
+    close_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await close_task
+
+    assert deps.leader_conn is stale
+    assert schedule.interval == 60.0
+
+    stale.close_wait.set()
+    await leader._drop_leader_conn(reason="teardown")
+    assert deps.leader_conn is None
+    assert schedule.interval is None
+
+
+async def test_a_rejected_leader_connection_leaves_the_live_lease_in_place(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A leader connection refused below the floor is closed without being
+    published, so a capped schedule keeps describing the connection that still
+    holds the lease row - a failover must not postpone its renewal."""
+    from taskq.exceptions import UnsupportedPostgresVersionError
+
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(monkeypatch=monkeypatch)
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = LeaseProvider(lease_duration=120)
+    factory = make_dedicated_conn_factory(
+        "postgresql://u:p@h:5432/db", provider, reload_schedule=schedule
+    )
+    deps.leader_conn_factory = factory
+
+    class _BelowFloorConn(FakeConn):
+        def get_server_version(self) -> asyncpg.types.ServerVersion:
+            return asyncpg.types.ServerVersion(17, 0, 5, "final", 0)
+
+    rejected = _BelowFloorConn()
+    monkeypatch.setattr(asyncpg, "connect", AsyncMock(return_value=FakeConn()))
+    deps.leader_conn = await leader._open_leader_conn()
+    assert schedule.interval == 60.0
+
+    provider.lease_duration = 7200
+    monkeypatch.setattr(asyncpg, "connect", AsyncMock(return_value=rejected))
+    with pytest.raises(UnsupportedPostgresVersionError):
+        await leader._open_leader_conn()
+
+    assert rejected.is_closed() is True
+    assert schedule.interval == 60.0
 
 
 async def test_open_dedicated_conn_fails_fast_without_factory_or_dsn(monkeypatch: Any) -> None:  # type: ignore[reportUnknownParameterType]

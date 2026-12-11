@@ -63,6 +63,7 @@ from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
 from taskq._dsn import dsn_host
 from taskq._forkguard import assert_own_process
 from taskq._json import loads as json_loads
+from taskq.auth import rollback_unpublished_lease
 from taskq.backend._dispatch import (
     invalidate_queue_state_caches,  # pyright: ignore[reportPrivateUsage]  # Why: the operator seams reach the caches the same way; a listener holding no backend reference still has to empty every live one.
 )
@@ -532,54 +533,61 @@ async def reconnect_notify_conn(
         # (deps.reload_credentials), not a second mechanism, and its
         # exhaustion here behaves like any factory failure: the retry
         # loop logs the attempt, backs off, and retries.
-        try:
-            factory_coro = factory()
-            new_conn = await asyncio.wait_for(
-                factory_coro,
-                timeout=float(deps.settings.reload_factory_timeout),
-            )
-        except SystemExit as exc:
-            raise SystemExitCarrierError(exc, source="notify connection factory") from exc
-        # The DSN path gets TCP keepalive via open_dedicated_conn; a conn
-        # rebuilt through the factory must get the same policy - the worker
-        # owns this policy, not the user's factory. Safe on fakes (returns
-        # False when no socket is available).
-        if deps.settings.pg_tcp_keepalive:
-            apply_keepalive_to_conn(new_conn, label="notify")
-        try:
-            for entry in channels:
-                channel, on_notify = entry.channel, entry.callback
-                # Why bounded: a rebuilt conn can complete the factory
-                # handshake and still black-hole on the LISTEN execute ,
-                # the same black-hole shape the health-check query bound
-                # closes, parking
-                # the reconnect loop (and notify_reconnect_lock) past
-                # every other bound. The same
-                # notify_listener_setup_timeout that bounds the
-                # add_listener beside it applies here (not a second
-                # mechanism); exhaustion is the retry loop's ordinary
-                # failure path: logged as a reconnect attempt, backoff,
-                # retry.
-                await asyncio.wait_for(
-                    new_conn.execute(f'LISTEN "{channel}"'),
-                    timeout=float(deps.settings.notify_listener_setup_timeout),
+        #
+        # The lease the factory records stands only while this replacement is
+        # published: a listener setup that fails (or is cancelled) below
+        # leaves ``deps.notify_conn`` on the connection still serving, and the
+        # recording must go back with it or a capped schedule would schedule
+        # the live connection's renewal off a lease nothing is using.
+        with rollback_unpublished_lease(factory):
+            try:
+                factory_coro = factory()
+                new_conn = await asyncio.wait_for(
+                    factory_coro,
+                    timeout=float(deps.settings.reload_factory_timeout),
                 )
-                await asyncio.wait_for(
-                    new_conn.add_listener(channel, on_notify),  # pyright: ignore[reportArgumentType]  # Why: stubs over-narrow callback type; runtime asyncpg accepts sync callbacks per asyncpg/connection.py:_process_notification
-                    timeout=float(deps.settings.notify_listener_setup_timeout),
-                )
-        except BaseException:
-            # BaseException: CancelledError (e.g. reload's factory_timeout
-            # firing mid-LISTEN-setup) must also close the freshly-built
-            # conn - otherwise it leaks until GC with a ResourceWarning.
-            # Why bounded: the conn being closed here failed LISTEN setup,
-            # so it may already be half-dead; an unbounded close could
-            # stall the reconnect loop. The helper never raises
-            # (except CancelledError, which must propagate), so the
-            # original exception is always re-raised below.
-            await close_conn_bounded(new_conn, "notify", CLOSE_TIMEOUT_SECS, family="mid_run")
-            raise
-        deps.notify_conn = new_conn
+            except SystemExit as exc:
+                raise SystemExitCarrierError(exc, source="notify connection factory") from exc
+            # The DSN path gets TCP keepalive via open_dedicated_conn; a conn
+            # rebuilt through the factory must get the same policy - the worker
+            # owns this policy, not the user's factory. Safe on fakes (returns
+            # False when no socket is available).
+            if deps.settings.pg_tcp_keepalive:
+                apply_keepalive_to_conn(new_conn, label="notify")
+            try:
+                for entry in channels:
+                    channel, on_notify = entry.channel, entry.callback
+                    # Why bounded: a rebuilt conn can complete the factory
+                    # handshake and still black-hole on the LISTEN execute ,
+                    # the same black-hole shape the health-check query bound
+                    # closes, parking
+                    # the reconnect loop (and notify_reconnect_lock) past
+                    # every other bound. The same
+                    # notify_listener_setup_timeout that bounds the
+                    # add_listener beside it applies here (not a second
+                    # mechanism); exhaustion is the retry loop's ordinary
+                    # failure path: logged as a reconnect attempt, backoff,
+                    # retry.
+                    await asyncio.wait_for(
+                        new_conn.execute(f'LISTEN "{channel}"'),
+                        timeout=float(deps.settings.notify_listener_setup_timeout),
+                    )
+                    await asyncio.wait_for(
+                        new_conn.add_listener(channel, on_notify),  # pyright: ignore[reportArgumentType]  # Why: stubs over-narrow callback type; runtime asyncpg accepts sync callbacks per asyncpg/connection.py:_process_notification
+                        timeout=float(deps.settings.notify_listener_setup_timeout),
+                    )
+            except BaseException:
+                # BaseException: CancelledError (e.g. reload's factory_timeout
+                # firing mid-LISTEN-setup) must also close the freshly-built
+                # conn - otherwise it leaks until GC with a ResourceWarning.
+                # Why bounded: the conn being closed here failed LISTEN setup,
+                # so it may already be half-dead; an unbounded close could
+                # stall the reconnect loop. The helper never raises
+                # (except CancelledError, which must propagate), so the
+                # original exception is always re-raised below.
+                await close_conn_bounded(new_conn, "notify", CLOSE_TIMEOUT_SECS, family="mid_run")
+                raise
+            deps.notify_conn = new_conn
         # Reconnect correction: EVERY registered reconnect-backfill hook is
         # offered one simulated wake, using that entry's OWN channel and
         # callback, after ALL LISTEN/add_listener calls succeeded and before

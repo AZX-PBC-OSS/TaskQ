@@ -76,6 +76,7 @@ from taskq.auth import (
     RedisCredential,
     RedisCredentialProvider,
     _validate_acquisition_timeout,  # pyright: ignore[reportPrivateUsage]  # Why: shared internal acquisition-timeout validator owned by taskq.auth.
+    _validate_non_empty_password,  # pyright: ignore[reportPrivateUsage]  # Why: shared internal secret-safe password validator owned by taskq.auth.
 )
 from taskq.obs import get_logger
 
@@ -213,6 +214,7 @@ async def _get_token(
     credential: AadCredential,
     scope: str,
     *,
+    credential_type: str,
     timeout: float = DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS,  # noqa: ASYNC109  # Why: explicit per-call deadline passed into asyncio.timeout() around token acquisition.
 ) -> str:
     """Call ``credential.get_token(scope)`` under a deadline and return ``.token``.
@@ -221,6 +223,10 @@ async def _get_token(
     Sync credentials (:mod:`azure.identity`) perform blocking HTTP
     (requests/MSAL), so they are offloaded to a thread, running them
     inline would stall the worker's event loop (heartbeat starvation).
+    *credential_type* names the carrier the token becomes the password of
+    (``PgCredential`` / ``RedisCredential``), so a malformed token fails
+    closed with the same secret-safe :class:`ValueError` the carriers
+    raise, before any JWT decoding or driver call can see it.
     """
     resolved_timeout = _validate_acquisition_timeout(timeout)
     get_token = credential.get_token
@@ -260,6 +266,7 @@ async def _get_token(
             error_type=type(exc).__name__,
         )
         raise
+    _validate_non_empty_password(result.token, credential_type=credential_type)
     return result.token
 
 
@@ -276,13 +283,22 @@ async def fetch_pg_access_token(
     session); pass your own (sync or async) to reuse a process-wide
     credential and its token cache. ``timeout`` bounds the acquisition in
     seconds (default :data:`~taskq.auth.DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS`).
+
+    A malformed token - empty, ``None``, or non-``str`` - raises
+    :class:`ValueError` naming ``PgCredential.password``, the slot the token
+    fills, rather than reaching a driver as a malformed password. The
+    message never echoes the token.
     """
     resolved_timeout = _validate_acquisition_timeout(timeout)
     if credential is not None:
-        return await _get_token(credential, PG_TOKEN_SCOPE, timeout=resolved_timeout)
+        return await _get_token(
+            credential, PG_TOKEN_SCOPE, credential_type="PgCredential", timeout=resolved_timeout
+        )
     default = _default_credential()
     try:
-        return await _get_token(default, PG_TOKEN_SCOPE, timeout=resolved_timeout)
+        return await _get_token(
+            default, PG_TOKEN_SCOPE, credential_type="PgCredential", timeout=resolved_timeout
+        )
     finally:
         await _close_credential(default)
 
@@ -300,15 +316,31 @@ async def fetch_redis_credentials(
     is passed explicitly (recommended in production: pass the object ID to
     avoid relying on JWT shape). ``timeout`` bounds the acquisition in
     seconds (default :data:`~taskq.auth.DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS`).
+
+    A malformed token - empty, ``None``, or non-``str`` - raises
+    :class:`ValueError` naming ``RedisCredential.password`` before the
+    ``oid`` claim is decoded, and a well-formed token whose ``oid`` cannot
+    be decoded raises :class:`ValueError` asking for an explicit
+    ``username=``. Neither message echoes the token.
     """
     resolved_timeout = _validate_acquisition_timeout(timeout)
     resolved_username = _validate_optional_username(username, name="username")
     if credential is not None:
-        token = await _get_token(credential, REDIS_TOKEN_SCOPE, timeout=resolved_timeout)
+        token = await _get_token(
+            credential,
+            REDIS_TOKEN_SCOPE,
+            credential_type="RedisCredential",
+            timeout=resolved_timeout,
+        )
     else:
         default = _default_credential()
         try:
-            token = await _get_token(default, REDIS_TOKEN_SCOPE, timeout=resolved_timeout)
+            token = await _get_token(
+                default,
+                REDIS_TOKEN_SCOPE,
+                credential_type="RedisCredential",
+                timeout=resolved_timeout,
+            )
         finally:
             await _close_credential(default)
     if resolved_username is not None:
@@ -322,8 +354,14 @@ async def fetch_redis_credentials(
     return oid, token
 
 
-def _decode_jwt_claim(jwt: str, claim: str) -> object:
-    """Decode a JWT payload and return *claim*, or ``None`` if absent or malformed."""
+def _decode_jwt_claim(jwt: object, claim: str) -> object:
+    """Decode a JWT payload and return *claim*, or ``None`` if absent or malformed.
+
+    A non-string *jwt* (a malformed token that slipped past a fetch) is
+    malformed by definition and returns ``None`` instead of raising.
+    """
+    if not isinstance(jwt, str):
+        return None
     parts = jwt.split(".")
     if len(parts) < 2:
         return None

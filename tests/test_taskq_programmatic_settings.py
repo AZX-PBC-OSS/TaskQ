@@ -28,8 +28,9 @@ from dotenvmodel import ValidationError
 from pydantic import BaseModel
 
 from taskq.actor import ActorRef
-from taskq.auth import PgCredential
+from taskq.auth import PgCredential, ReloadSchedule
 from taskq.client._taskq import TaskQ
+from taskq.connections import PoolLifecycleKwargs
 from taskq.retry import RetryPolicy
 from taskq.settings import CallerOwnedPoolSettings, TaskQSettings, WorkerSettings
 from tests._pg_capability_stub import SUITE_PG_SERVER_VERSION_NUM, server_version_metadata
@@ -867,6 +868,49 @@ def test_pg_provider_derives_its_dsn_and_topology_from_the_settings(
     assert recorded_kwargs["max_cached_statement_lifetime"] == 0
     assert recorded_kwargs["command_timeout"] == 25.0
     assert recorded_kwargs["pool_min_size"] == 0
+    # No explicit interval, so the sugar declares the lease-driven schedule the
+    # client adopts: one instance, nothing wrapped around it.
+    declared = recorded_kwargs["reload_schedule"]
+    assert isinstance(declared, ReloadSchedule)
+    assert declared.configured is None
+    assert declared.sources == ()
+    assert callable(recorded_kwargs["lifecycle_kwargs"])
+
+
+def test_pg_provider_forwards_a_caller_supplied_schedule_and_lifecycle_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The provider sugar hands the caller's own ``reload_schedule=`` and
+    ``lifecycle_kwargs=`` to the factory it builds instead of the
+    settings-derived defaults: the caller's lease ledger and pool lifecycle are
+    what the client runs on."""
+    recorded_kwargs: dict[str, Any] = {}
+
+    def _recording_factory(*_args: Any, **kwargs: Any) -> Any:
+        recorded_kwargs.update(kwargs)
+
+        async def _open_pool() -> _FakePool:
+            return _FakePool()
+
+        return _open_pool
+
+    def lifecycle() -> PoolLifecycleKwargs:
+        return PoolLifecycleKwargs(
+            max_inactive_connection_lifetime=42.0, max_queries=7, timeout=3.0
+        )
+
+    monkeypatch.setattr("taskq.auth.make_pg_pool_factory", _recording_factory)
+    schedule = ReloadSchedule(configured=600.0, cap_by_lease=True)
+
+    TaskQ(
+        settings=_mapping(),
+        pg_provider=_Provider(),
+        reload_schedule=schedule,
+        lifecycle_kwargs=lifecycle,
+    )
+
+    assert recorded_kwargs["reload_schedule"] is schedule
+    assert recorded_kwargs["lifecycle_kwargs"] is lifecycle
 
 
 async def test_a_caller_owned_pool_skips_endpoint_validation(

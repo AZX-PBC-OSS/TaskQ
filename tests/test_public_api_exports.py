@@ -47,6 +47,7 @@ _NEW_EXPORTS = [
     "JobPage",
     "JobRow",
     "JobStatus",
+    "NotFinished",
     "OIDCSettings",
     "ProgressTreeTooLargeError",
     "QueueDepthSummary",
@@ -55,6 +56,7 @@ _NEW_EXPORTS = [
     "RedriveBatchResult",
     "RedriveOutcome",
     "RedriveStatus",
+    "ReloadSchedule",
     "ReservationSlotShapeError",
     "ReservationSlotShapeViolation",
     "SAMLSettings",
@@ -145,6 +147,20 @@ def test_worker_boot_policy_and_refusal_hierarchy_share_one_definition() -> None
 
 
 # -- Structural verification --
+
+
+def test_reload_schedule_is_one_public_surface() -> None:
+    """``taskq.ReloadSchedule`` resolves to ``taskq.auth.ReloadSchedule``.
+
+    An embedder that builds a capped schedule from the top-level package must
+    hand the factory builders the class they accept, or the schedule it
+    configured would never be the one recording leases.
+    """
+    import taskq.auth as auth_mod
+
+    assert taskq.ReloadSchedule is auth_mod.ReloadSchedule
+    assert "ReloadSchedule" in auth_mod.__all__
+    assert "ReloadSchedule" in taskq.__all__
 
 
 def test_verify_reservation_slots_is_one_public_surface() -> None:
@@ -509,6 +525,30 @@ def test_set_parent_tags_stays_private() -> None:
     assert "set_parent_tags" not in taskq.__all__
     assert "set_parent_tags" not in taskq.client.__all__
     assert "set_parent_tags" not in taskq.testing.__all__
+
+
+# -- NotFinished outcome type --
+
+
+def test_not_finished_is_one_frozen_slotted_outcome_type() -> None:
+    """``NotFinished`` is one immutable outcome on both documented import paths.
+
+    A caller matching ``isinstance(outcome, NotFinished)`` must narrow against
+    the exact type ``poll_result()`` returns whichever path it imported, and
+    the outcome is a value: mutating it would desynchronise a poll loop's view
+    of the status it reported.
+    """
+    assert taskq.NotFinished is taskq.client.NotFinished
+    assert "NotFinished" in taskq.__all__
+    assert "NotFinished" in taskq.client.__all__
+
+    outcome = taskq.NotFinished(status="running")
+    assert outcome.status == "running"
+    assert outcome == taskq.client.NotFinished(status="running")
+    assert not hasattr(outcome, "__dict__"), "the outcome is slotted"
+    field_name = "status"
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        setattr(outcome, field_name, "succeeded")
 
 
 # -- TaskQClient structural client type --

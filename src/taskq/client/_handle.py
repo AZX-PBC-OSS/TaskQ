@@ -2,19 +2,23 @@
 
 Carries a :class:`pydantic.TypeAdapter` for the actor's return type
 ``R``, which is the mechanism that prevents ``R`` from being a phantom
-type parameter. The single blocking accessor :meth:`wait` returns ``R``
-(never ``R | None``); it raises on missing / failed / timeout.
+type parameter. The blocking accessor :meth:`wait` returns ``R`` (never
+``R | None``) and raises on missing / failed / timeout; the bounded
+single-read :meth:`poll_result` returns ``R | NotFinished`` for callers
+that poll the backend themselves.
 
 The handle reads the backend through ``self._backend`` for
-:meth:`wait`; read-back operations (:meth:`status`, :meth:`refresh`,
-:meth:`attempts`, :meth:`cancel`) require a :class:`JobsClient` and
-raise :class:`RuntimeError` when the handle was constructed without
-one.
+:meth:`wait` and :meth:`poll_result`; read-back operations
+(:meth:`status`, :meth:`refresh`, :meth:`attempts`, :meth:`cancel`)
+require a :class:`JobsClient` and raise :class:`RuntimeError` when the
+handle was constructed without one.
 """
 
 import asyncio
 import contextlib
+import math
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
@@ -32,7 +36,7 @@ if TYPE_CHECKING:
     from taskq.client._jobs import JobsClient
     from taskq.settings import TaskQSettings
 
-__all__ = ["JobHandle"]
+__all__ = ["JobHandle", "NotFinished"]
 
 _WAIT_POLL_INTERVAL: float = 0.5
 """Cadence :meth:`JobHandle.wait` re-reads a non-terminal row at.
@@ -41,6 +45,40 @@ Distinct from the progress transport's own Postgres cadence
 (``_transport.PROGRESS_STREAM_PG_POLL_INTERVAL_SECS``): waiting for a result
 and streaming progress are different observations, and each bounds its own
 poll."""
+
+
+def _validated_timeout(value: object, *, name: str, allow_zero: bool) -> float:
+    """Validate a caller-supplied timeout bound before any backend I/O.
+
+    ``bool`` is rejected even though it subclasses ``int`` (``True`` as a
+    budget is an accident, not a delay), as are non-numeric values,
+    ``nan``/``inf``, and out-of-range values. Failing here rather than after
+    the read keeps a mistyped bound from parking a caller — ``nan`` in
+    particular compares false against every deadline.
+    """
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or (value < 0 if allow_zero else value <= 0)
+    ):
+        bound = "non-negative" if allow_zero else "positive"
+        raise ValueError(f"{name} must be a finite, {bound} number of seconds, got {value!r}")
+    return float(value)
+
+
+@dataclass(frozen=True, slots=True)
+class NotFinished:
+    """The :meth:`JobHandle.poll_result` outcome for a non-terminal job.
+
+    ``status`` is the status the single read observed (``pending``,
+    ``scheduled``, or ``running``), so a poll endpoint can answer with the live
+    state without a second read. A terminal job never returns this: it returns
+    the validated result ``R`` or raises exactly as :meth:`JobHandle.wait`
+    does.
+    """
+
+    status: JobStatus
 
 
 class JobHandle[R: BaseModel | None]:
@@ -59,7 +97,8 @@ class JobHandle[R: BaseModel | None]:
     read-back methods (:meth:`status`, :meth:`refresh`,
     :meth:`attempts`, :meth:`cancel`) raise :class:`RuntimeError`
     because they require the client's higher-level coordination.
-    :meth:`wait` always works (it reads through ``_backend`` directly).
+    :meth:`wait` and :meth:`poll_result` always work (they read through
+    ``_backend`` directly).
 
     Why ``result_adapter: TypeAdapter[R]`` is a constructor arg: pyright
     only infers ``R`` for a generic class when the type parameter
@@ -132,8 +171,8 @@ class JobHandle[R: BaseModel | None]:
         :attr:`row`'s ``archived`` flag, so it is ``True`` exactly when
         the job's row now lives in ``jobs_archive`` (the hot row was
         pruned), and it advances with every :meth:`refresh` /
-        :meth:`status` / :meth:`wait` fetch like the row itself.
-        Constructing from an enqueue always starts ``False``.
+        :meth:`status` / :meth:`wait` / :meth:`poll_result` fetch like the
+        row itself. Constructing from an enqueue always starts ``False``.
         """
         return self._row.archived
 
@@ -152,13 +191,13 @@ class JobHandle[R: BaseModel | None]:
         """The last :class:`JobRow` this handle observed.
 
         Seeded at construction with the row the creating call fetched,
-        and advanced by every successful row fetch through the handle ,
-        :meth:`refresh`, :meth:`status`, and :meth:`wait`'s polling loop
-        each record the row they just read. :meth:`progress_stream`
-        does not advance it, its transport reads are not recorded on the
-        handle, and advancing only on the PG fallback would make the
-        semantics backend-dependent. Reading the property costs no backend round
-        trip: ``handle = await tq.get(id)`` followed by ``handle.row``
+        and advanced by every successful row fetch through the handle:
+        :meth:`refresh`, :meth:`status`, :meth:`wait`'s polling loop, and
+        :meth:`poll_result` each record the row they just read.
+        :meth:`progress_stream` does not advance it, its transport reads are
+        not recorded on the handle, and advancing only on the PG fallback
+        would make the semantics backend-dependent. Reading the property costs
+        no backend round trip: ``handle = await tq.get(id)`` followed by ``handle.row``
         is the single-read pattern for full row state, and a
         long-lived handle's ``row`` stays current as its owner
         refreshes or waits.
@@ -290,7 +329,51 @@ class JobHandle[R: BaseModel | None]:
             )
         return await self._client.cancel(self.job_id, reason)
 
-    # ── Wait ───────────────────────────────────────────────────────────
+    # ── Read result ────────────────────────────────────────────────────
+
+    async def poll_result(self, *, read_timeout: float | None = None) -> R | NotFinished:
+        """Read the job once and return ``R`` only if it has finished.
+
+        Performs at most one ``backend.get`` and never polls or sleeps, so a
+        caller that owns the poll cadence (an HTTP endpoint, an orchestrator
+        checking terminal results, a backend-only handle) can read the current
+        outcome without blocking. Works identically on client-backed and
+        backend-only handles. Advances :attr:`row` (and :attr:`archived`) to
+        the fetched row, exactly as :meth:`wait` does.
+
+        Args:
+            read_timeout: Maximum seconds for the single backend read. ``None``
+                leaves the read unbounded, as :meth:`wait` without a timeout
+                does. Must be a finite positive number when given.
+
+        Returns:
+            ``NotFinished(status=...)`` when the job is not terminal, else the
+            validated result. A terminal ``JobHandle[None]`` returns ``None``,
+            unambiguously distinct from ``NotFinished``.
+
+        Raises:
+            ValueError: ``read_timeout`` is not a finite positive number. Raised
+                before the backend is touched.
+            KeyError: the job exists in neither ``jobs`` nor ``jobs_archive``.
+                :attr:`row` keeps the last row this handle observed.
+            JobFailed: the job ended in a non-success terminal state.
+            ResultUnavailable: the job succeeded but no usable result is stored.
+            pydantic.ValidationError: the stored result does not match ``R``.
+            TimeoutError: ``read_timeout`` elapsed before the read returned.
+        """
+        bounded_read = (
+            None
+            if read_timeout is None
+            else _validated_timeout(read_timeout, name="read_timeout", allow_zero=False)
+        )
+        async with asyncio.timeout(bounded_read):
+            row = await self._backend.get(self.job_id)
+        if row is None:
+            raise KeyError(self.job_id)
+        self._observe(row)
+        if row.status not in TERMINAL_STATUSES:
+            return NotFinished(status=row.status)
+        return self._extract_result(row)
 
     async def wait(self, *, timeout: float | None = None) -> R:  # noqa: ASYNC109  # Why: timeout is part of the public API contract; asyncio.timeout() context-manager doesn't fit a polling loop
         """Block until the job reaches a terminal status, then return ``R``.
@@ -315,10 +398,13 @@ class JobHandle[R: BaseModel | None]:
                 ``jobs_archive``.
             TimeoutError: ``timeout`` elapsed before any terminal
                 transition was observed.
+            ValueError: ``timeout`` is not a finite non-negative number.
+                Raised before the backend is touched.
         """
         deadline: float | None = None
         if timeout is not None:
-            deadline = asyncio.get_running_loop().time() + timeout
+            bounded_wait = _validated_timeout(timeout, name="timeout", allow_zero=True)
+            deadline = asyncio.get_running_loop().time() + bounded_wait
 
         while True:
             row = await self._fetch_row_bounded_by(deadline)
