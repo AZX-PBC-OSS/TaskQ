@@ -918,8 +918,9 @@ operational constraints:
   session-scoped);
 - it holds **one pool slot for the stream's life** — size the pool for the streams you run;
 - asyncpg is fork-unsafe, so **start the listener in each worker after the fork**;
-- its **run-scoped backfill is bounded by that run's node count**, so one listener per run is
-  the shape (the scope the SSE route itself uses), never one per browser tab beyond that.
+- its **run-scoped backfill is bounded by that run's node count**. Each open admin stream
+  creates at most one listener when the stream pool has safe headroom; otherwise the stream
+  uses the bounded polling fallback without holding a LISTEN connection.
 
 ```python no-exec — not executed: a long-running LISTEN listener, the shape the SSE route itself holds
 from taskq.workflows import ProgressBackfilled, ProgressListener, ProgressUpdated

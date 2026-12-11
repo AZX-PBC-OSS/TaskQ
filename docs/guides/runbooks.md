@@ -1138,7 +1138,7 @@ The warning's `frame` field is `file:line:function` of the deepest non-taskq fra
   - `'flow_dead'` — the run's root terminalized while this join still waited: the flow is dead, so the fire can never happen. Same alert-visible consequence as `'failed_parent'` (a retained `pending` row), with no parent left to retry. A `flow_dead` CHAIN BARRIER is the exception a retry can repair — see **How to remediate**.
   - `'chain_barrier'` — an ARMED chain barrier: it waits for its chain source to finish emitting and for every emitted record's branch to reach a terminal state. Healthy while the chain drains; a candidate that stops moving is a stalled chain (the source stalled, or a chain branch is stuck mid-ladder). Read `taskq.workflows.chain_barriers_armed` beside `taskq.workflows.oldest_armed_barrier_age_seconds` for the fleet view, and the barrier's own `metadata.wf_barrier_source` / `wf_barrier_steps` for the chain it drains.
   - A join over a CANCELLED parent is not a retained block: the sweep terminalizes it (`status='cancelled'`, `error_class='CancelledByCancelledParent'`, the parent named in `metadata.cancelled_parent`). Once other live work finishes, the run converges to `cancelled` unless an unabsorbed failure takes precedence and makes it `failed`. Find those rows with the same query — `status = 'cancelled' AND error_class = 'CancelledByCancelledParent'` — and note that the retained `blocking_reason='join'` on them is the joined-row family marker, not a wait. The same marker also lands on the converged `__flow__` run root (with a message naming the graph origin), so add `step_key != '__flow__'` when you want the join rows only.
-  - `'body_unavailable'` — the join FIRED but its reducer body resolved NOWHERE: the delivery continued, the record is loud, and the row is **not** `state="blocked"` (it derives `state="pending"`, unless the same row is also held — then the hold is the block). **This is a deployment defect**: the workflow's definitions are not imported in every worker process — the fire arm resolves bodies from the REGISTERED definition (D1); make every worker carry the same definitions.
+  - `'body_unavailable'` — the join FIRED but its reducer body resolved NOWHERE: the delivery continued, the record is loud, and the row is **not** `state="blocked"` (it derives `state="pending"`, unless the same row is also held — then the hold is the block). **This is a deployment defect**: the workflow's definitions are not imported in every worker process — the fire arm resolves bodies from the REGISTERED definition; make every worker carry the same definitions.
 - If a run's rows are blocked but its flow root is `running` with NO live nodes, the sweep's maintenance leg will resolve the root at its next tick; a root still `running` past a tick or two is the sweep's own health (see [TaskQPromotionStalled](#taskqpromotionstalled) — the same signature, different sweep).
 
 **What not to do.** Do not hand-flip `deps_pending` to 0: the counter is a CACHE of the edge ledger's truth, and a hand-zeroed join fires over a partial record. Resolve the parents while the run is still non-terminal (or, for an already-terminal **failed** root, use `taskq flows retry` on the failed parent; a cancelled root refuses retry) and let the re-derivation do the write: a cancel terminalises rows only while the root is still non-terminal — on a terminal root it is an idempotent no-op that does not clear a retained fenced join.
@@ -1147,7 +1147,7 @@ The warning's `frame` field is `file:line:function` of the deepest non-taskq fra
 
 - CLI: `taskq flows status <run_id>` — every stuck node names its waiting-on state + its remedy (the held rows name the gate + the hold id + the deadline; the join-waits name the deps counter; the failures name the claim headroom, `attempt` vs `max_attempts`, which the CLI labels "ladder headroom").
 - CLI: `taskq flows holds <run_id>` — the pending HITL holds. A hold past its `expires_at` is the expiry sweep's input (the sweep resolves it `expired` per the gate's `on_timeout`).
-- Admin: the run page (`/taskq/workflows/<id>`) renders the same derivation + the audit trail (who resolved what, when).
+- Admin: the run page (`/admin/workflows/{run_id}`) renders the same derivation + the audit trail (who resolved what, when).
 
 **How to remediate.**
 
@@ -1294,9 +1294,9 @@ Things that trip operators:
   in bounded batches while it is still nullable. Then add and validate the
   constraint. `NOT VALID` skips the initial scan, not enforcement on later
   writes: adding it early makes even an unrelated status update fail on every
-  row still waiting for its backfill (pinned on live PG 18 in
-  `tests/test_pg18_storage_and_skip_scan.py`). Validating before the backfill
-  likewise fails with the offending rows, which is the constraint doing its job.
+  row still waiting for its backfill (measured on live PG 18). Validating
+  before the backfill likewise fails with the offending rows, which is the
+  constraint doing its job.
 - **Hypertables propagate, chunk by chunk.** Measured on
   `timescale/timescaledb:2.32.1-pg18`: the `NOT VALID` constraint lands on
   every existing chunk, `VALIDATE CONSTRAINT` on the parent validates the
@@ -1461,16 +1461,3 @@ put their own read path on a replica alongside TaskQ's tables.
 - [Configuration](configuration.md): `TASKQ_EVENT_WRITER_*`,
   `TASKQ_SWEEP_*` and `TASKQ_CRON_TICK_LIMIT` knobs referenced above.
 - [Troubleshooting](troubleshooting.md): symptom-first diagnosis paths.
-
----
-
-*The workflow rows' alert anchoring (the F-R3 discipline): every
-`## TaskQ…` heading in this file's alert rows names a rule SHIPPED in
-BOTH `src/taskq/contrib/prometheus/rules.yaml` and
-`src/taskq/contrib/kubernetes/prometheus_rule.yaml` — a runbook row an
-alert cannot fire is a page that lies (the pinned cross-check:
-`tests/test_prometheus_metrics_review.py`'s runbook-anchor pin). The
-former `TaskQWfRunStuck` / `TaskQWfHoldExpired` rows had no shipped
-rule to fire — their operational content (the stuck-run walk-through, the
-hold-expiry face) lives in `TaskQWorkflowBlockedStuck`'s row, the alert
-that actually measures the blocked/held shape.*

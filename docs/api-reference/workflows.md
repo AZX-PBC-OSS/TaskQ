@@ -525,8 +525,7 @@ ancestor, or a non-ancestor slot holder are ordinary contention instead.
 The redact hook
 **post-composes on the default chain's
 output** (chain → hook, unconditional): it can only redact MORE, never
-less — a hook that returns raw fixture text still lands a MASKED row
-(the pin: an un-redacted canary never reaches a row).
+less — a hook that returns raw fixture text still lands a MASKED row.
 
 `@app.actor` is a DIFFERENT decorator from `taskq.actor` but projects
 into the SAME registry/config-sync surface (the config-drift machinery,
@@ -610,8 +609,7 @@ compile's version of over-rejection.**
 | `W5-loop-wait-shape` | warning | the loop's shape law, NAMED (never prose): a LOOP body whose `wait_signal` sits in a conditional interior mis-indexes the answer cursor (the row's iteration counter IS the cursor — an iteration that does not wait drifts the sequence). The unconditional wait is the shape kept — a plain STEP's conditional wait is the claim-scoped cursor's honest replay |
 
 The report is ONE-PASS (tsc-style): every rule's verdict, not the first
-failure alone. The mutation matrix (each mutation flips exactly one
-rule, nothing else) is part of the validator's own test corpus.
+failure alone.
 
 ## The Mermaid emission
 
@@ -620,9 +618,8 @@ golden-testable. Node shapes by kind: stadium `([])` = map source,
 hexagon `{{}}` = the collapsed map's join, rectangle `[]` = plain actor,
 `[[...]]` = the gather join, `([(...)])` = the HITL hold nodes (rendered
 with their gate name + timeout policy — the hold gate consumes the same
-declaration). Edge labels = the promise types. The diagram-lies property
-is pinned: every compiled node/edge appears in the emission, nothing
-else does.
+declaration). Edge labels = the promise types. Every compiled node/edge
+appears in the emission, and nothing else does.
 
 
 ## Authored terminal effects

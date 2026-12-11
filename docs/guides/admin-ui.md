@@ -398,7 +398,7 @@ Semantics worth knowing:
   runs with **no** auth dependency (dev deployments only; startup fails
   closed everywhere else), the explicit subject `anonymous` is recorded, so
   a dev-system row is never mistaken for an attributed one. The subject's
-  shape is pinned at the audit boundary, not trusted: control characters
+  shape is constrained at the audit boundary, not trusted: control characters
   (NUL, newlines, ESC) are escaped, and the recorded subject is capped at
   512 characters. A buggy or hostile auth dependency therefore cannot write
   an unbounded row, forge a log/page structure, or break the text bind -
@@ -406,8 +406,8 @@ Semantics worth knowing:
 - **Same transaction where possible.** The schedule mutations, actor
   deregistration, the queue pause/resume routes, and the queue cap route write their mutation and
   audit row in one transaction: an
-  audit insert that fails rolls the mutation back (pinned against real
-  PostgreSQL, including a COMMIT that fails after both statements
+  audit insert that fails rolls the mutation back (including a COMMIT
+  that fails after both statements
   succeeded - both roll back). The job cancel/retry
   mutations go through the backend, which commits its own transaction, so
   the audit row is written immediately after the backend call reports
@@ -1120,7 +1120,7 @@ Configuration is passed from the Jinja2 template through the inert JSON island
 `{% block head %}`, which `admin.js` parses (a strict host `script-src 'self'`
 blocks inline scripts, and no HTML entity decodes inside a `<script>` element).
 
-The vendored `alpine.min.js` is the official `@alpinejs/csp@3.14.9` build (`45,328` bytes, SHA-256 `820bc9503874024057da244dc30c21301548329eb9a00e7937e91c4d3908b273`, verified in the render-hardening test suite). Its evaluator resolves dot paths only: it compiles no expression strings, so it needs no `'unsafe-eval'`. Newer Alpine 3.17.x security fixes for attribute binding (`x-bind="object"`) and the newer CSP expression parser do not affect `@alpinejs/csp@3.14.9` or TaskQ's templates (which use neither `x-bind="object"` nor `x-html`); upgrading to a newer Alpine series is handled through a dedicated dependency refresh.
+The vendored `alpine.min.js` is the official `@alpinejs/csp@3.14.9` build (`45,328` bytes, SHA-256 `820bc9503874024057da244dc30c21301548329eb9a00e7937e91c4d3908b273`). Its evaluator resolves dot paths only: it compiles no expression strings, so it needs no `'unsafe-eval'`. Newer Alpine 3.17.x security fixes for attribute binding (`x-bind="object"`) and the newer CSP expression parser do not affect `@alpinejs/csp@3.14.9` or TaskQ's templates (which use neither `x-bind="object"` nor `x-html`); upgrading to a newer Alpine series is handled through a dedicated dependency refresh.
 Every expression-bearing directive on `/jobs` and `/history` must therefore be a plain
 property path (`x-text="rangeText"`, `:class="liveTabClass"`,
 `@click="switchToLive"`) or an `x-for="item in collection"`, backed by a getter

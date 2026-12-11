@@ -319,8 +319,9 @@ What the deploy does with it:
 Run the enabling deploy in a maintenance window when no worker archives: between a table's primary-key drop and its unique add, a duplicate insert lands unguarded and wedges every later deploy until the duplicates are removed by hand. The window is two adjacent statements — tiny and bounded, but not zero. And note bounded runs convert anyway: `migrate up --phase pre`, `--target`, and `--max-steps` all run the full hypertable work and re-register the policies when the flag is on; do not aim a bounded run at a fleet's schema casually.
 
 !!! tip "Local dev: the Compose service"
-    The suite pins `timescale/timescaledb:2.32.1-pg18` (the newest tagged
-    release matching the suite's Postgres 18 image). Swap it in for the
+    The documented behaviour is verified against
+    `timescale/timescaledb:2.32.1-pg18` (the newest tagged release on the
+    Postgres 18 line). Swap it in for the
     dev Compose file's `postgres` service — the image preloads the
     extension (`shared_preload_libraries=timescaledb`), and the explicit
     `command` flag keeps that requirement visible in the file:

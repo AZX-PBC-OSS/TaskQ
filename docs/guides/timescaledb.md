@@ -130,10 +130,9 @@ the server is what `TimescaleDBUnavailableError` names.
 
 ## Local development
 
-Any Postgres with the extension works. The suite pins
-`timescale/timescaledb:2.32.1-pg18` (the newest tagged release matching the
-suite's Postgres 18 image); the tests read `TASKQ_TEST_TIMESCALEDB_IMAGE` when
-set, so CI and local runs can point at their own tag:
+Any Postgres with the extension works. The documented behaviour on this page
+is verified against `timescale/timescaledb:2.32.1-pg18` (the newest tagged
+release on the Postgres 18 line):
 
 ```sh
 docker run -d --name taskq-timescale -p 5432:5432 \
@@ -176,7 +175,7 @@ The details that matter:
   in the archive write: a job id that already holds an archive row is never
   archived again. The same guard runs on vanilla Postgres, so the prune's
   ghost semantics (fold an already-archived id, never wedge, never duplicate)
-  are identical in both modes and pinned by the same tests. One stated edge:
+  are identical in both modes. One stated edge:
   the guard's promise is keyed to the archive row's existence, and a chunk
   drop can remove that witness. When the ghost's archive chunk is gone, a
   retried job's re-prune re-archives — fresh `archived_at`/`expire_at`
@@ -230,8 +229,8 @@ The details that matter:
   `--max-steps` all still run the conversion and re-register the policies
   when the flag is on: the deploy step's flag check is independent of which
   migrations a bounded run applies. A run intended to apply one unrelated
-  migration does the full hypertable work too — pinned as current behavior
-  by `tests/test_timescale_deploy_e2e.py::test_bounded_run_still_converts`.
+  migration does the full hypertable work too: there is no bounded-run
+  shortcut past the conversion.
 * **The first policy run drops the whole aged tail at once.** With policies
   armed, every chunk older than the retention interval is drop-eligible
   immediately: the first registration makes the entire historical backlog
@@ -301,8 +300,7 @@ and `job_events` need no census: both partition columns are NOT NULL in
 the bundled schema, so the NULL shape is structurally impossible there.
 Once converted, the NOT NULL partition column enforces the shape at DML
 time: the same insert vanilla accepts is rejected with
-`NotNullViolationError` on the converted schema (pinned in
-`tests/web_admin/test_admin_on_hypertables.py`), and the admin history
+`NotNullViolationError` on the converted schema, and the admin history
 walk's NULL-sentinel cursor range is unreachable — harmless — on
 hypertable mode.
 
@@ -430,8 +428,8 @@ describes the `timescale-tsl` mode.
 One honest exception: policies registered under the
 full TSL license SURVIVE a later downgrade to `timescale-apache` (the
 license cannot remove them — every removal API refuses too), and under the
-downgraded license they fail on every background run. (Both halves are the
-pinned suite's behaviour on `2.32.1-pg18`.) The compound effect
+downgraded license they fail on every background run. (Both halves hold on
+`2.32.1-pg18`.) The compound effect
 strands rows: the sweeps defer the aged end to the policies' floor (see
 below), the policies cannot run, so rows older than the dead policies'
 horizon are deleted by nobody. The doctor's storage-mode family names this
@@ -478,8 +476,7 @@ fully passed its retention. Two consequences to know:
   The ownership claim requires the policy to actually RUN: a PAUSED job
   (`alter_job(job_id, scheduled => FALSE)`) is registered but never
   executes, so it reads as "no floor" — the sweep resumes full-range on
-  the aged end rather than deferring to a policy that will never take it
-  (pinned by the interplay module's paused-policy test).
+  the aged end rather than deferring to a policy that will never take it.
   Newer than the floor the sweep owns deletion row-exactly: the event TTL sweep
   honors the reclaim-outbox carve-out there, and the archive expiry sweep
   honors `expire_at` exactly inside chunk lifetime (the policy's clock is
@@ -614,8 +611,7 @@ The deploy step's conversion is forward-only, like the migrations. Setting
 `TASKQ_TIMESCALEDB_HYPERTABLES=false` after enabling stops the deploy step
 from issuing any hypertable SQL, but does not convert the tables back and does
 not remove the registered policies: a previously converted schema keeps its
-chunk retention at the last-registered intervals (pinned by
-`tests/test_timescale_deploy_e2e.py::test_flag_off_after_enable_changes_nothing`).
+chunk retention at the last-registered intervals.
 
 The explicit way back is `taskq migrate disable-hypertables` — the CLI
 wiring of `disable_hypertables` in `src/taskq/timescale.py`, the mirror of
@@ -642,11 +638,8 @@ against both copies, with only then the trash and the heap dropped. The
 traded-away behaviors come back: the bare primary keys reject duplicates
 again, the `job_attempts_archive → jobs_archive` foreign key cascades again,
 and the event id sequence continues from the restored maximum. It is
-idempotent (re-runs converge) and pinned end to end by the disable legs in
-`tests/test_timescaledb_hypertables.py` and
-`tests/test_timescale_deploy_e2e.py` (the latter runs the real CLI
-subprocess). The in-memory twins need nothing: vanilla semantics are the
-default — there is nothing to disable but the schema.
+idempotent: re-runs converge. The in-memory twins need nothing: vanilla
+semantics are the default — there is nothing to disable but the schema.
 
 Two windows to know about, both bounded, both documented honestly:
 
@@ -682,75 +675,5 @@ before any `DROP SCHEMA CASCADE` — finishes every crashed table's move
 under the same count/twin verification (`_converge_crashed_swaps`): a
 stranded trash renames back, stranded copies are twin-absorbed into the
 live table, and nothing holding a row whose live twin is missing is ever
-dropped. Pinned by the crash matrix in
-`tests/test_timescaledb_hypertables.py::test_disable_crash_at_every_swap_stage_converges`
-(every stage × re-run → the full vanilla shape with every row).
-
-## Test coverage
-
-`tests/test_timescaledb_hypertables.py` pins all of this: the flag-off path
-issues zero statements (a stub connection that raises on first use); opting in
-on a vanilla server raises `TimescaleDBUnavailableError` naming the setting;
-the conversion's catalog shape (hypertables, widened uniqueness, surviving and
-dropped foreign keys, registered policy intervals); re-enable convergence; a
-real policy run dropping aged chunks while fresh rows survive; the sweeps'
-young-chunk behavior; the differential prune script agreeing between vanilla
-Postgres and the hypertable mode; and chunk pruning in a windowed
-`job_events` query's plan. The container legs skip with a reason when Docker
-is unreachable. `tests/test_timescale_deploy_e2e.py` runs the real
-`taskq migrate up` subprocess against TimescaleDB (conversion with data,
-preservation, the capability refusal, roll-forward-only, and the bounded-run
-interaction), and `tests/test_timescale_retention_interplay.py` pins the
-policy/sweep composition edges named above: the carve-out defeated by chunk
-drops, the watermark not advancing on a policy drop, the re-archive
-witness a chunk drop removes — and the retention-policy floor itself:
-the below-floor range deleted-count going to zero (with the pre-fix
-counterfactual), the inside-window rows still deleting row-exactly and
-watermark-visibly, the floor-or-not end-state parity, the vanilla probe
-failing open to full-range sweeps, and the policy-less hypertable owning
-no aged end at all. The columnstore adoption is pinned by
-`test_compression_adopted_on_archives_only` (the per-column settings via
-`timescaledb_information.compression_settings`, the registered
-`policy_compression` jobs, `job_events` staying rowstore, the hot page
-read, and re-run convergence) and
-`test_decompression_guc_warning_fires_at_default_and_quiets_when_raised`
-(the loud GUC warning at the 100000 default, quiet at a raised budget).
-The disable mirror is pinned by the disable legs: the vanilla shape
-byte-equal to a fresh migration's with every row counted
-(`test_disable_restores_vanilla_shape_and_every_row`), the restored
-behaviors — duplicate rejected by the bare PK, orphan attempts rejected
-by the restored FK, the sequence continuing
-(`test_disable_restores_vanilla_behaviors`), idempotence
-(`test_disable_is_idempotent`), the full
-enable→disable→enable round trip
-(`test_enable_disable_enable_round_trip`), the deploy-path disable
-end to end (`test_disable_after_deploy_restores_vanilla`) plus the real
-`taskq migrate disable-hypertables` subprocess
-(`test_disable_hypertables_cli_subprocess_end_to_end`), the crash matrix
-(killed at every swap stage, converging on the re-run with every row —
-`test_disable_crash_at_every_swap_stage_converges`), and the loud refusal
-of rows the restored table's primary key could not hold
-(`test_disable_refuses_vanilla_key_collisions_loudly`), and the
-serialization pin on the absorb's one drop rule: a real concurrent
-writer fired into the trash the moment the absorb's
-`LOCK TABLE ... IN EXCLUSIVE MODE` statement arrives — the writer
-either commits before the lock and is absorbed by the twin-guard, or
-queues behind it and wakes to the relation gone — either way the trash
-is gone and every row is accounted
-(`test_absorb_lock_holds_the_drop_window_shut_against_a_live_writer`).
-
-The three-mode work has its own pins: `tests/test_storage_mode_detection.py`
-pins the detection verdict arm by arm (extension absent → `vanilla` even
-when the server offers the extension; the license GUC's three spellings —
-`timescale`, `tsl`, `apache` — each classified; the GUC-absent fallback to
-the compression machinery's presence), `tests/test_cli_doctor.py` pins the
-doctor's first finding family (each mode's one-glance rendering, the
-flag-on-vanilla drift arm, the read-only property preserved with the
-family in place), and
-`tests/test_timescale_three_mode_lifecycle.py` runs the FULL lifecycle —
-`taskq migrate up` (real subprocess), operate, the disable round-trip,
-the retention drain — against all three configurations on real containers:
-`timescale/timescaledb:2.32.1-pg18` for `timescale-tsl`, the same image
-started with `-c timescaledb.license=apache` for `timescale-apache`, and
-plain `postgres:18` for `vanilla`, asserting each mode's documented
-matrix cell.
+dropped. Kill the disable at any swap stage and re-run it: the result is
+the full vanilla shape with every row.

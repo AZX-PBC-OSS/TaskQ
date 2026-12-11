@@ -533,7 +533,7 @@ from datetime import timedelta
 
 from taskq.retry import RetryOverride, apply_jitter, rate_limit_aware_classifier
 
-_spread_rng = random.Random(0)
+_spread_rng = random.Random()
 
 
 def spread_rate_limit_hint(exc: BaseException, attempt: int) -> RetryOverride | None:
@@ -691,7 +691,7 @@ assert taxonomy(ConnectTimeout(), 1) == RetryOverride(kind="transient")
 assert taxonomy(ReadTimeout(), 1) is None
 ```
 
-Precedence, pinned by tests: `exclude_names` → transient signals (connection class,
+Precedence: `exclude_names` → transient signals (connection class,
 TimeoutError `isinstance`, name include-set, the opt-in suffix inference,
 `transient_status`) → `non_retryable_status` → `None`. `exclude_names` outranks
 everything, the suffix flag included. A status present in both sets is transient

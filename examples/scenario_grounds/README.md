@@ -107,8 +107,8 @@ backoff it applied, its own instant, and the due instant, all from one
 clock read, written in the re-pend's own statement. The scenario reads
 that stamp once after the run and reports the applied backoff per
 attempt (due minus at). No sampling, no wall-clock reconstruction —
-the applied value itself is the evidence, so a flattened curve stamps
-its flat value and the pin reds on it. The run ends succeeded with its
+the applied value itself is the evidence, so a flattened curve is visible
+in the stamped value. The run ends succeeded with its
 decoded result.
 
 ### 7. The degraded faces — `s7_degraded_faces.py`

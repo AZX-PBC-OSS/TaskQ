@@ -204,9 +204,8 @@ factory is used for a dispatcher, do not raise that cap without installing the
 same plan protection; `build_worker_connections` is the role-aware alternative.
 
 > **Resilience defaults are shared automatically by `make_redis_client_factory`.**
-> Both `taskq._redis_client.build_redis_client` (used for `TASKQ_REDIS_URL`)
-> and `make_redis_client_factory` apply the same shared resilience defaults via
-> `taskq._redis_client.build_redis_resilience_kwargs`:
+> Both TaskQ's built-in `TASKQ_REDIS_URL` client construction and
+> `make_redis_client_factory` apply the same shared resilience defaults:
 > `health_check_interval=30`, TCP `socket_keepalive=True` (omitted on
 > `unix://` URLs), 5 s `socket_timeout` and `socket_connect_timeout` (pinned to
 > redis-py 8.x's asyncio defaults — the bounds the fail-closed wall stands on),

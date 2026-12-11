@@ -1758,7 +1758,7 @@ The workflow-run surface: **one question, one command** — each verb answers ex
 
 **The output contract.** Every report renders an honest degraded state: an unknown run id is `no run <id>` + the remedy (exit 1); a run with no holds prints the healthy-zero line (a blank section never reads as a healthy zero); a stuck finding always names its remedy. When a provider is selected, the copy-pasteable remedies rendered by `flows status` and `flows holds` (`flows retry`/`resolve`/`cancel`/`status`/`list`/`holds`, and the running face's `job show`/`job events`) repeat the active `--pg-credential-provider`, so pasting them authenticates the same way. Missing-workflow-table remedies likewise name `taskq migrate up` with the active provider flag. Exit codes: 0 = the answer rendered (a no-op resolve is 0 — the idempotence), 1 = the refusal or the failure.
 
-**Read-only.** `list`, `status`, `holds` issue only reads (pinned by a test that walks the fetchers' source) — safe to run against production mid-incident.
+**Read-only.** `list`, `status`, `holds` issue only reads — safe to run against production mid-incident.
 
 **The running face.** A node whose body hangs (a long wait inside the step's own code) is never a stuck finding — the row is `running`, which no why-stuck arm names. So `flows status` gives running rows their own face: every running row older than a minute prints its running AGE (since `started_at`, source-named) and the lease-check remedy that CAN distinguish stuck from slow:
 

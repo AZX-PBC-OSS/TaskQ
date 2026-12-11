@@ -1716,7 +1716,7 @@ TaskQ's core concepts and their operational equivalents for teams moving from ba
 | Time budget for entire job lifetime | `retry.time_budget` → `schedule_to_close` (`time_budget` requires `kind="indefinite"`) | interval from enqueue, server clock |
 | Deduplication of reruns | `idempotency_key` (+ scope) | DB-enforced; duplicates return the existing job; mind the key-discipline rules in [§5](#5-fan-out-at-scale-chunks-cursors-idempotency) |
 | Job dependency chains (many-to-one) | batch `finalizer` + `wait_for_batch`, or app-level run accounting | [§5 Patterns B/C](#5-fan-out-at-scale-chunks-cursors-idempotency) |
-| Job workflows (chaining) | `ctx.jobs.enqueue(...)` from the actor body | transactional on a LOOP-scope conn (per-slot connections make it safe at any `max_concurrency`; session-state inheritance still needs a single-slot worker), autonomous otherwise; see [§5](#5-fan-out-at-scale-chunks-cursors-idempotency) |
+| Job workflows (chaining) | `ctx.jobs.enqueue(...)` from the actor body | transactional on a LOOP-scope conn (per-slot connections make it safe at any `max_concurrency` and inherit the registered connection's `role` / `search_path` plus any declared init hook; a raw value registration cannot transfer its driver-sealed codecs), autonomous otherwise; see [§5](#5-fan-out-at-scale-chunks-cursors-idempotency) |
 | Task routing | `@actor(queue=...)` + worker `TASKQ_QUEUES` | routing is by queue, not by broker exchange |
 | Job priority | `@actor(priority=...)` / `enqueue(priority=...)` | higher dispatches first; stamped at enqueue; see [§3](#starvation-priority-and-fairness) |
 | Per-tenant fairness | `round_robin` mode + `fairness_key` | the mode must be set explicitly; see [§3](#starvation-priority-and-fairness) |
@@ -2116,9 +2116,9 @@ Roll-forward semantics hold on both paths: the flag-off deploy issues zero state
 previously converted schema keeps its chunk retention at the last-registered intervals until a
 disable run actually executes — nothing between the flip and the disable degrades a live fleet.
 
-See [timescaledb.md](timescaledb.md) for the conversion DDL, the retention-interplay rules, and
-the test coverage pinning all of it; [configuration.md](configuration.md#archive-retention-and-expiry-schedule)
-for the retention settings the chunk intervals and policies derive from.
+See [timescaledb.md](timescaledb.md) for the conversion DDL and the retention-interplay
+rules; [configuration.md](configuration.md#archive-retention-and-expiry-schedule) for the
+retention settings the chunk intervals and policies derive from.
 
 ---
 

@@ -172,7 +172,7 @@ duration rather than removing the bound.
   (own evaluation instant + (ordinal − 1) µs) because a bare volatile
   `clock_timestamp()` collapses tens of rows in one statement onto the same
   microsecond, destroying the per-row distinctness and ordering the watermark
-  reads. Both choices are pinned by tests; operators do not tune them, but
+  reads. Both choices are fixed; operators do not tune them, but
   they are why the sweeps' SQL looks the way it does.
 
 ---

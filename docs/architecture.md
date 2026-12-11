@@ -2410,7 +2410,7 @@ nothing is in `public`.
 | `wf_emit_capacity`, `wf_emit_intent_rotation` | One row per bounded run carrying its immutable bound plus wake/handled promotion-intent generations, and the singleton fairness-rotation cursor. Neither stores capacity totals or executable work. | workflow creation, emit-capacity drain |
 | `wf_rootless_sweep_state` | The persisted cursors of the rootless flow-history walks, one row per arm. | workflow recovery sweeps |
 | `schema_migrations` | The applied-migration ledger: `version` (`{version}:{phase}`) → the SHA-256 checksum recorded when it ran. | the migration runner |
-| `admin_audit` | Audit trail of admin-UI operator mutations: principal, action, target, reason, extras. No FK to `jobs` (it must outlive pruned targets). | admin UI mutations |
+| `admin_audit` | Audit trail of administrative and workflow-operator mutations: principal, action, target, reason, extras. No FK to `jobs` (it must outlive pruned targets). | Admin UI, administrative CLI commands, workflow API mutations |
 | `saml_replay_store` | Cross-replica single-use store for SAML assertion IDs and answered AuthnRequest IDs, each with an expiry. | SAML admin auth |
 
 ### `jobs` (the hot table)

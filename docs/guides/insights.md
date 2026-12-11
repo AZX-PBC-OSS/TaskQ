@@ -80,14 +80,14 @@ chunk-pruning keys).
 partial) and its archive twin anchor the finished-at arms, the dispatch
 and scheduled-wake partial indexes anchor the depth arms,
 `job_attempts`' `started_at` index and the hypertable chunking anchor the
-busy arms, and the metadata GIN anchors the per-schedule cron seeks. The
-EXPLAIN pins in `tests/test_insights.py` hold against a seeded ~6k-row
-corpus on both modes. Two documented exceptions where no serving index
-exists and the population is retention-bounded: the cron ledger's archive
-arm (the archive has a tags GIN, not a metadata GIN — its implied
-`finished_at` bound is the anchor) and the busy-ratio statement's
-`job_attempts_archive` arm on vanilla PG (no `started_at` index there;
-on hypertables chunk pruning bounds it).
+busy arms, and the metadata GIN anchors the per-schedule cron seeks.
+Every plan was measured against a seeded ~6k-row corpus on both modes:
+no hot path falls back to a sequential scan. Two documented exceptions
+where no serving index exists and the population is retention-bounded:
+the cron ledger's archive arm (the archive has a tags GIN, not a metadata
+GIN — its implied `finished_at` bound is the anchor) and the busy-ratio
+statement's `job_attempts_archive` arm on vanilla PG (no `started_at`
+index there; on hypertables chunk pruning bounds it).
 
 ## 1. Wait distributions — `fetch_wait_distribution`
 
@@ -224,7 +224,7 @@ emails    depth=12  terminalisations=11  has_traffic=True   eta_seconds≈3927
 reports   depth=50  terminalisations=0   has_traffic=False  eta_seconds=None
 ```
 
-The **confidence caveat, pinned by test**: when the window carried no
+The **confidence caveat**: when the window carried no
 traffic, `eta_seconds` is NULL and `has_traffic` is false — never zero,
 which would read as "already drained". Widen the window (up to the
 archive retention floor) before trusting anything else. `eta_seconds` is
@@ -345,7 +345,7 @@ per-worker gauges are sampled unconditionally by every worker.
 
 The honest absences an operator must not paper over:
 
-- **Cron lag is not merged** (#563): there is NO per-schedule
+- **Cron lag is not exposed**: there is NO per-schedule
   schedule-vs-fire lag gauge. The stand-ins are the two cron counters
   above and `fetch_cron_ledger`'s `outstanding` / `runaway_trending`
   (§5). Until a lag series exists, cron fan-out is a *feed-the-schedule*
@@ -463,21 +463,16 @@ guarantee, not an implementation choice:
   queues' own series first, so never alert on the utilization `_other_`
   series; treat it as "more queues exist than the cap shows".
 
-These bounds are **pinned**: `tests/test_obs_scaling_operator_contract.py`
-asserts the cap constants, the capped-dimension overflow behaviour, and
-the per-queue leader gauges' ≤ cap + 1 series partition;
-`tests/test_obs_metric_cardinality.py` asserts identity values never mint
-series. A future label addition that breaks the cardinality bounds reds
-there before it reaches a scraper.
+These bounds are part of the shipped contract, not a tuning knob: a
+label addition that breaks the cap + 1 partition is a contract break,
+not a configuration choice.
 
 ### The SQL contract is versioned
 
 `taskq.insights.INSIGHTS_CONTRACT_VERSION` (currently **1**) versions the
 in-database surface the `fetch_*` functions expose: the function set,
 each function's keyword-only parameter names and defaults, and every
-statement's return-row column names and Postgres types.
-`tests/test_insights_contract.py` pins all three against a real migrated
-schema, so a refactor that breaks operator queries reds there. An
+statement's return-row column names and Postgres types. An
 additive change (a new function; a new column appended at the END of a
 row) ships without a breaking bump; a column removed, renamed, retyped or
 reordered is breaking and bumps the version. The both-modes guarantee
@@ -508,17 +503,6 @@ balance rows are marked, and the cron verdict names the runaway trend.
 See [cli.md: taskq insights](cli.md#taskq-insights) for the full column
 reference.
 
-## Testing
-
-`tests/test_insights.py` runs the same scenario bodies — a balanced
-fleet, a starved queue, an overprovisioned queue, a runaway schedule, a
-deferred job's excluded wait, an archived job's UNION inclusion — against
-a plain PostgreSQL 18 container **and** a TimescaleDB container with the
-retention tables converted, and pins every statement's EXPLAIN plan on
-both modes (no Seq Scan on the hot paths). Every number quoted above is
-from those seeded runs.
-
-
 ---
 
 ## The workflow-debug SQL recipes
@@ -531,7 +515,7 @@ names exactly). The representation, stated once: the flow_id linkage is
 the uuid STRING in `metadata.flow_id`; the reads cast it to uuid. The
 status panel
 and the `taskq.wf_progress_nodes_total` gauge share the grouped read (one
-query per status read — the query-count pin).
+query per status read).
 
 **The grouped status rollup (the run's status panel — the
 derivation's input):**

@@ -2,7 +2,7 @@
 
 > **START HERE, newcomer:** the five-minute path is the next section —
 > wire a DAG, run it, read the result, one fence. After it, this page is
-> the engine's REFERENCE — it explains the machinery and pins every
+> the engine's REFERENCE — it explains the machinery and states every
 > invariant. If you want the thirty-second tour of how to AUTHOR a flow
 > (the verbs, the wiring, the hold), read **the API reference first**
 > (`docs/api-reference/workflows.md`,
@@ -1250,7 +1250,7 @@ a term absent from a verb's signature is not accepted there, by design):
 the one stored form (the timedelta normalizes at the wiring face).
 `start_to_close=` is the exception and stays a `timedelta`-only
 declaration (the vanilla `@actor`'s own law: a bare number is refused,
-never silently coerced — the pin keeps the refusal honest).
+never silently coerced).
 
 The non-negative-int law is the vanilla one, enforced at the declaration
 site: a negative or non-int `max_concurrent` on
@@ -1524,7 +1524,7 @@ and completes its node rows instead of returning it empty.
 "At most one run per account per hour" is one declaration on the workflow plus
 the entity key on each create:
 
-```python no-exec — not executed: excerpt — the declaration shape (the behaviour is covered by the engine's own test suite)
+```python no-exec — not executed: excerpt — the declaration shape
 from datetime import timedelta
 
 from taskq.workflows import Promise, StepContext, WorkflowApp, build, step
@@ -1582,7 +1582,7 @@ ladder burns out. When the application wants one callback per RUN — "post the
 final report", "release the tenant's slot", "page someone if the import
 failed" — the workflow declares `on_terminal`:
 
-```python no-exec — not executed: excerpt — the declaration shape (the behaviour is covered by the engine's own test suite)
+```python no-exec — not executed: excerpt — the declaration shape
 from taskq.workflows import (
     ExecutionPolicy,
     Promise,
@@ -2661,7 +2661,7 @@ natural fan-out spelling — take K DISTINCT slots and mint K DISTINCT
 children, each carrying its own input. A cursor read/write race would
 adopt the same slot for all K spawns, mint ONE
 child, and hand every caller tenant-0's verdict wearing K labels —
-silent fabricated results, zero errors, green pins. A SAME-key
+silent fabricated results and no error. A SAME-key
 concurrent spawn ADOPTS the same child (the arbiter's run-key CAS) and
 every caller receives THAT child's handle — the shared face.
 A deferral's re-run (`Snooze`, `RetryAfter(consume_budget=False)`) keeps
@@ -2819,7 +2819,7 @@ CONTROL UNION:
 iteration — in the ADVANCE STATEMENT, one atomic write shared with THE
 CAP GUARD (a refused advance IS the exhaustion). A carry advanced at
 hold/retry time is the optimistic-apply defect (double-apply /
-lost-apply) — the pin keeps the safe shape honest. Crash recovery: a resume
+lost-apply). Crash recovery: a resume
 reads the iteration's LEDGER row (the memo) — the body is not
 re-consulted mid-iteration without the at-least-once boundary being
 stated.
@@ -2833,9 +2833,7 @@ stated.
   to the budget sweep even when its deadline is forced into the past.
   THE CONSUME-BUDGET DEFECT (the consume alternative — the arm reads
   the budget instead of pausing) killed a held loop mid-hold and
-  refused the operator's later approval: work silently lost. The
-  mutation pin keeps the pausing shape honest (removing the pause arm
-  makes the pin fail).
+  refused the operator's later approval: work silently lost.
   (The operator's OWN latency between two holds, though — that time the
   budget DOES consume once the pause lifts: the wall measures the loop's
   working time including the gaps, never the holds themselves.)
@@ -2845,7 +2843,7 @@ terminates the loop into the `iteration_cap_exhausted` /
 `budget_exhausted` state — and THE FLOW TERMINALIZES IN THE SAME
 TRANSACTION (STRANDED-FLOW: an exhausted loop that never
 terminalized left the flow `running` forever — the worker ticks
-forever, the admin shows a live run; the pin exercises it).
+forever, with the admin showing a live run).
 
 **The exhaustion policy is read by the driver and the sweep:**
 `on_exhausted="escalate"` enqueues the escalation
@@ -2885,7 +2883,7 @@ closure returning a coroutine object is TRUTHY — a verification that
 never awaits it proves nothing. The predicate is awaited by the
 driver, per iteration.
 
-**NAIVE-MEMO IS AUTHOR GUIDANCE, PINNED**: the
+**NAIVE-MEMO IS AUTHOR GUIDANCE**: the
 durable memo — one model invocation per iteration, never one per
 resume — is the ONE-TX shape (read + write inside one transaction; the
 ledger's claim statements ARE that shape). The engine gives you the
@@ -2927,10 +2925,9 @@ ANY statement window — including *after* the cursor write but *before*
 the commit — rolls the whole batch back; the REAL reclaim
 (`sweep_expired_locks`) + the promotion sweep re-pend the source (it
 never finalized), and the re-claim re-emits exactly the lost page. The
-cursor is never advanced outside the emit tx. The pins kill the emit at
-every window with a real `pg_terminate_backend` and count: zero
-re-emitted children, zero lost children, the cursor == the last
-committed page.
+cursor is never advanced outside the emit tx. A kill at any statement
+window leaves zero re-emitted children and zero lost children, with the
+cursor at the last committed page.
 
 **The terminal-crash class is terminal-for-real** (the no-zombie
 promise's crashed-terminal wedge fix): a node row in `crashed`
@@ -2939,9 +2936,7 @@ nothing would ever revive it) or `abandoned` derives the FAILED-class
 terminal, never liveness. The runbook asymmetry: a corpse that reports
 `running` forever is the wedge (the operator must notice forever); an
 honest failed terminal is resumable-by-rerun. The wedged root heals on
-ONE maintenance pass — the regression pin covers the semantics, the
-mutation pin (the assertion fails on a corpse), and the zombie audit's
-spellings. The LEDGER's `crashed` rows are the ATTEMPT-level reclaim
+ONE maintenance pass. The LEDGER's `crashed` rows are the ATTEMPT-level reclaim
 receipt (the row re-pends — the real crash recovery), never a terminal.
 
 **The fence needs nothing new**: with no fan-in there is no join to
@@ -3680,8 +3675,8 @@ The machinery, and the laws each piece carries:
   nothing — the hold row's expiry arms the reclaim, the successor's
   sweep fires the wake, the body resumes from the top (the
   re-execution doctrine: pre-timer side effects are
-  `ctx.substep`-ledgered and replay). The pin drops the arming driver
-  and lets a fresh runner's sweep complete the flow.
+  `ctx.substep`-ledgered and replay). A fresh runner's sweep can complete
+  the flow after the original driver disappears.
 - **The at-least face** (the expiry's own precision law, restated):
   the fire lands at the FIRST sweep pass at-or-after the deadline —
   never early, never at a precise wall time. `TimerWake.lateness_s`
@@ -3764,8 +3759,7 @@ validated at emit AND by the storage CHECK), and ONE seq generator backs
 the table. ONE stream, ONE cursor serves both classes — a second
 seq-cursor space would re-create the fleet's SSE-vocabulary
 fragmentation. The projection is additive best-effort writes at the
-claim/finalize seams: the finalize's own transactions are untouched (the
-zero-finalize-changes check is a shipped pin).
+claim/finalize seams: the finalize's own transactions are untouched.
 
 **The progress-lie fence (the display law):** the node's STATUS
 derives from the LEDGER; the progress renders INSIDE the terminal state,
@@ -3871,7 +3865,7 @@ cannot be HELD on old code — the adoption is the contract, the
 cancel-restart is the escape.
 
 **The edge cases** (each re-enters the NEW body through the
-same claim-time resolution — the pin covers the second):
+same claim-time resolution):
 
 - **A run mid-LOOP**: the iteration's body re-resolves at the resume —
   the next iteration (and the resumed one) runs the NEW code. If the body
@@ -3928,7 +3922,7 @@ the new one.
 
 ## The context contract (what a body asserts on)
 
-The body's `ctx` is the observability primitive: every field the contract names is on the LIVE surface (a body asserting on ctx is a pin, not a mock):
+The body's `ctx` is the observability primitive: every field the contract names is on the LIVE surface:
 
 | Field | What it is |
 |-------|-----------|
@@ -4050,7 +4044,7 @@ the durable dispositions.
 
 ### How fast a body sees it (the observation latency guarantee)
 
-Cancellation is COOPERATIVE and BEST-EFFORT by contract: nothing pre-empts a body's code at the signal itself. A body that never reads the surface is interrupted by the operator ladder after `cancellation_grace_period`, or by the shutdown orchestration's forcing phase after its own grace. The per-attempt `start_to_close` deadline is independent machinery, not the cancel escalation setting. For an operator cancel, the wake chain is: the cancel commits and posts `pg_notify` → the worker's notify listener wakes the heartbeat loop ahead of its next tick → the cancel-poll tick stamps the live carrier → `ctx.cancel_event` sets. SHUTDOWN is stamped locally by the worker's shutdown orchestration. In the normal fleet both channels are SUB-SECOND from the request to the body's wake (the suite's bound is `<= 1.0 s`, measured over the real production paths). A lost operator NOTIFY degrades to the heartbeat poll backstop (the loop reads the cancel flags on every tick — `heartbeat_interval`, default 10 s): the observation is delayed, never lost. The DATABASE FENCES stay authoritative either way — the dispatch fence (a pending child of a cancelled flow is unclaimable), the finalize CAS, and the release's claim-epoch fence are checked in-statement regardless of what any body observed — so a body that misses the signal cannot commit a competing node verdict or fork new database work past the fence: the rows decide.
+Cancellation is COOPERATIVE and BEST-EFFORT by contract: nothing pre-empts a body's code at the signal itself. A body that never reads the surface is interrupted by the operator ladder after `cancellation_grace_period`, or by the shutdown orchestration's forcing phase after its own grace. The per-attempt `start_to_close` deadline is independent machinery, not the cancel escalation setting. For an operator cancel, the wake chain is: the cancel commits and posts `pg_notify` → the worker's notify listener wakes the heartbeat loop ahead of its next tick → the cancel-poll tick stamps the live carrier → `ctx.cancel_event` sets. SHUTDOWN is stamped locally by the worker's shutdown orchestration. In the normal fleet both channels are SUB-SECOND from the request to the body's wake (the documented bound is `<= 1.0 s`, measured over the real production paths). A lost operator NOTIFY degrades to the heartbeat poll backstop (the loop reads the cancel flags on every tick — `heartbeat_interval`, default 10 s): the observation is delayed, never lost. The DATABASE FENCES stay authoritative either way — the dispatch fence (a pending child of a cancelled flow is unclaimable), the finalize CAS, and the release's claim-epoch fence are checked in-statement regardless of what any body observed — so a body that misses the signal cannot commit a competing node verdict or fork new database work past the fence: the rows decide.
 
 ## The observability contract (the workflow spans)
 
