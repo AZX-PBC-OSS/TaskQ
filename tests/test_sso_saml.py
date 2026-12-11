@@ -309,7 +309,7 @@ def test_group_attribute_user_in_allowed_group_passes() -> None:
     assert resp.json()["groups"] == ["admins", "viewers"]
 
 
-def test_group_attribute_user_not_in_allowed_group_401() -> None:
+def test_group_attribute_user_not_in_allowed_group_403() -> None:
     config = _config(group_attribute="groups", allowed_groups=frozenset({"admins"}))
     app = _make_app(config)
     client = _client(app)
@@ -322,12 +322,12 @@ def test_group_attribute_user_not_in_allowed_group_401() -> None:
     )
     resp = _post_saml_response(client, saml_response)
     assert "error=authentication+failed" not in resp.headers.get("location", ""), (
-        "callback must accept the assertion - the 401 under test is the "
+        "callback must accept the assertion - the 403 under test is the "
         "dependency's group gate, not a rejected login"
     )
 
     resp = client.get("/admin/protected", headers={"accept": "application/json"})
-    assert resp.status_code == 401
+    assert resp.status_code == 403
 
 
 def test_group_attribute_absent_with_allowlist_fails_closed() -> None:
