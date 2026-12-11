@@ -24,9 +24,10 @@ from taskq.auth import PgCredential
 from taskq.connections import WorkerConnections
 from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for, wait_for_condition
-from taskq.worker._bootstrap import _reload_coordinator_loop
+from taskq.worker._bootstrap import _reload_coordinator_loop, _worker_reload_schedule
 from taskq.worker.deps import WorkerDeps, open_worker_deps
 from taskq.worker.shutdown import ShutdownPhase
+from tests._lease_provider import LeaseProvider
 from tests._pg_capability_stub import pg_capability_checkout
 
 # ── Test helpers ───────────────────────────────────────────────────────
@@ -329,23 +330,6 @@ async def test_coordinator_interval_triggers_reload_without_signal(
         await _stop(task, shutdown)
 
 
-class _LeaseProvider:
-    """A provider issuing a fresh username-bearing pair per call, with the
-    lease TTL a Vault dynamic role would report."""
-
-    def __init__(self, lease_duration: float | None) -> None:
-        self.calls = 0
-        self.lease_duration = lease_duration
-
-    async def get_pg_credential(self) -> PgCredential:
-        self.calls += 1
-        return PgCredential(
-            password=f"pw-{self.calls}",
-            username=f"v-{self.calls}",
-            lease_duration=self.lease_duration,
-        )
-
-
 async def test_coordinator_derives_its_timer_from_the_granted_lease(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -356,7 +340,7 @@ async def test_coordinator_derives_its_timer_from_the_granted_lease(
     from taskq.auth import ReloadSchedule, make_pg_pool_factory
 
     settings = _make_settings()
-    provider = _LeaseProvider(lease_duration=0.2)
+    provider = LeaseProvider(lease_duration=0.2)
     fakes = [_FakePool("wk-1"), _FakePool("wk-2"), _FakePool("wk-3")]
     monkeypatch.setattr(asyncpg, "create_pool", _make_pool_factory(fakes))
     factory = make_pg_pool_factory(
@@ -367,17 +351,431 @@ async def test_coordinator_derives_its_timer_from_the_granted_lease(
     conns = _basic_conns(worker_pool_factory=factory)
     with structlog.testing.capture_logs() as logs:
         async with open_worker_deps(settings, connections=conns) as deps:
-            assert provider.calls == 1
+            assert provider.fetch_calls == 1
             shutdown = asyncio.Event()
             task = await _run_coordinator(deps, shutdown)
             await wait_for(fakes[0].closed_event, timeout=5.0)
-            assert provider.calls >= 2
+            assert provider.fetch_calls >= 2
             assert deps.worker_pool is not cast(object, fakes[0])
             await _stop(task, shutdown)
     derived = [e for e in logs if e["event"] == "reload-interval-derived-from-lease"]
     assert len(derived) == 1
     assert derived[0]["reload_interval"] == pytest.approx(0.1)
     assert derived[0]["lease_duration"] == pytest.approx(0.2)
+
+
+@pytest.mark.parametrize(
+    ("worker_interval", "declared_interval", "lease_duration", "expected_interval", "derived"),
+    [
+        pytest.param(None, 600.0, 3600, 600.0, False, id="declared_ceiling"),
+        pytest.param("600", 600.0, 120, 60.0, True, id="matching_interval"),
+    ],
+)
+async def test_coordinator_preserves_a_shared_capped_schedule(
+    worker_interval: str | None,
+    declared_interval: float | None,
+    lease_duration: float,
+    expected_interval: float,
+    derived: bool,
+) -> None:
+    """The worker adopts a shared capped schedule without an override or
+    with a matching interval, rather than wrapping away the active-lease cap."""
+    from taskq.auth import ReloadSchedule, make_pg_pool_factory
+
+    settings = _make_settings(
+        **({} if worker_interval is None else {"TASKQ_RELOAD_INTERVAL": worker_interval})
+    )
+    provider = LeaseProvider(lease_duration=lease_duration)
+    fakes = [_FakePool("wk-1")]
+    with patch.object(asyncpg, "create_pool", _make_pool_factory(fakes)):
+        factory = make_pg_pool_factory(
+            "postgresql://fake:fake@fake:5432/fake",
+            provider,
+            reload_schedule=ReloadSchedule(configured=declared_interval, cap_by_lease=True),
+        )
+        async with open_worker_deps(
+            settings, connections=_basic_conns(worker_pool_factory=factory)
+        ) as deps:
+            schedule = _worker_reload_schedule(deps)
+            with structlog.testing.capture_logs() as logs:
+                shutdown = asyncio.Event()
+                task = await _run_coordinator(deps, shutdown)
+                await _stop(task, shutdown)
+
+    assert schedule.interval == expected_interval
+    assert schedule.derived is derived
+    assert schedule.lease_duration == lease_duration
+    startup_events = [e for e in logs if e["event"] == "reload-interval-derived-from-lease"]
+    if not derived:
+        assert startup_events == []
+        return
+    assert len(startup_events) == 1
+    assert startup_events[0]["configured_interval"] == 600.0
+    assert startup_events[0]["cap_by_lease"] is True
+    assert "TASKQ_RELOAD_INTERVAL is unset" not in startup_events[0]["reason"]
+
+
+async def test_coordinator_preserves_capped_ceilings_across_factory_schedules() -> None:
+    """Composing factories must not discard the ceilings their capped schedules declare."""
+    from taskq.auth import ReloadSchedule, make_pg_pool_factory
+
+    settings = _make_settings()
+    provider = LeaseProvider(lease_duration=None)
+    capped = ReloadSchedule(configured=600.0, cap_by_lease=True)
+    fakes = [_FakePool("dp-1"), _FakePool("hb-1"), _FakePool("wk-1")]
+    with patch.object(asyncpg, "create_pool", _make_pool_factory(fakes)):
+        dispatcher_factory = make_pg_pool_factory("postgresql://fake:fake@fake:5432/fake", provider)
+        worker_factory = make_pg_pool_factory(
+            "postgresql://fake:fake@fake:5432/fake", provider, reload_schedule=capped
+        )
+        heartbeat_factory = make_pg_pool_factory(
+            "postgresql://fake:fake@fake:5432/fake", provider, reload_schedule=capped
+        )
+        async with open_worker_deps(
+            settings,
+            connections=_basic_conns(
+                dispatcher_pool_factory=dispatcher_factory,
+                worker_pool_factory=worker_factory,
+                heartbeat_pool_factory=heartbeat_factory,
+            ),
+        ) as deps:
+            schedule = _worker_reload_schedule(deps)
+
+    assert schedule.interval == 600.0
+    assert schedule.derived is False
+
+
+@pytest.mark.parametrize(
+    ("dispatcher_ceiling", "worker_ceiling", "lease_duration", "expected_interval", "derived"),
+    [
+        pytest.param(300.0, 600.0, None, 300.0, False, id="tightest_ceiling"),
+        pytest.param(None, 600.0, None, 600.0, False, id="one_declares_a_ceiling"),
+        pytest.param(None, None, None, None, False, id="no_ceiling_declared"),
+        pytest.param(600.0, 600.0, 120, 60.0, True, id="active_lease_under_the_ceiling"),
+    ],
+)
+async def test_coordinator_composes_several_capped_declarations(
+    dispatcher_ceiling: float | None,
+    worker_ceiling: float | None,
+    lease_duration: float | None,
+    expected_interval: float | None,
+    derived: bool,
+) -> None:
+    """Every capped factory keeps overriding its own ceiling with the lease it
+    is serving, so a composite of several takes the tightest ceiling they
+    declare and still follows an active lease below it. A capped declaration
+    without a ceiling contributes none, and a set with none leaves the timer
+    off rather than inventing a cadence."""
+    from taskq.auth import ReloadSchedule, make_pg_pool_factory
+
+    settings = _make_settings()
+    provider = LeaseProvider(lease_duration=lease_duration)
+    fakes = [_FakePool("dp-1"), _FakePool("wk-1")]
+    with patch.object(asyncpg, "create_pool", _make_pool_factory(fakes)):
+        dispatcher_factory = make_pg_pool_factory(
+            "postgresql://fake:fake@fake:5432/fake",
+            provider,
+            reload_schedule=ReloadSchedule(configured=dispatcher_ceiling, cap_by_lease=True),
+        )
+        worker_factory = make_pg_pool_factory(
+            "postgresql://fake:fake@fake:5432/fake",
+            provider,
+            reload_schedule=ReloadSchedule(configured=worker_ceiling, cap_by_lease=True),
+        )
+        async with open_worker_deps(
+            settings,
+            connections=_basic_conns(
+                dispatcher_pool_factory=dispatcher_factory,
+                worker_pool_factory=worker_factory,
+            ),
+        ) as deps:
+            schedule = _worker_reload_schedule(deps)
+
+    assert schedule.interval == expected_interval
+    assert schedule.derived is derived
+
+
+async def test_coordinator_rearms_when_an_out_of_band_build_tightens_the_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A notify/leader reconnect can shorten the lease while the coordinator sleeps.
+
+    The coordinator must replace the old wait with the newly tightened interval;
+    otherwise the fresh pair can expire before the previous, longer timer fires.
+    """
+    from taskq.auth import ReloadSchedule, make_pg_pool_factory
+
+    settings = _make_settings()
+    provider = LeaseProvider(lease_duration=7200)
+    schedule = ReloadSchedule(cap_by_lease=True)
+    with patch.object(asyncpg, "create_pool", _make_pool_factory([_FakePool("wk-1")])):
+        factory = make_pg_pool_factory(
+            "postgresql://fake:fake@fake:5432/fake", provider, reload_schedule=schedule
+        )
+        async with open_worker_deps(
+            settings, connections=_basic_conns(worker_pool_factory=factory)
+        ) as deps:
+            assert schedule.interval == 3600.0
+            long_timer_armed = asyncio.Event()
+            short_timer_armed = asyncio.Event()
+
+            async def park_timer(seconds: float) -> None:
+                if seconds == 3600.0:
+                    long_timer_armed.set()
+                if seconds == 60.0:
+                    short_timer_armed.set()
+                await asyncio.Event().wait()
+
+            monkeypatch.setattr("taskq.worker._bootstrap.asyncio.sleep", park_timer)
+            shutdown = asyncio.Event()
+            task = await _run_coordinator(deps, shutdown)
+            try:
+                await asyncio.wait_for(long_timer_armed.wait(), timeout=1.0)
+
+                # A health-check reconnect or leader open records outside the
+                # coordinator's own reload call while its timer is parked.
+                schedule.record(
+                    PgCredential(password="pw", username="notify", lease_duration=120),
+                    source="notify",
+                )
+                assert schedule.interval == 60.0
+                await wait_for(
+                    short_timer_armed,
+                    timeout=5.0,
+                    description="the coordinator to replace its parked long timer",
+                )
+            finally:
+                await _stop(task, shutdown)
+
+
+async def test_coordinator_rearms_when_an_out_of_band_release_relaxes_the_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The other direction: a lease that leaves the schedule lengthens the
+    cadence, and a change is not a reload request.
+
+    A worker that kept firing the old, tighter timer would rebuild pools a
+    reconnect already rebuilt; one that never re-armed would wait out an
+    interval nothing needs.
+    """
+    from taskq.auth import ReloadSchedule, make_pg_pool_factory
+
+    settings = _make_settings()
+    provider = LeaseProvider(lease_duration=120)
+    schedule = ReloadSchedule(cap_by_lease=True)
+    worker_pool = _FakePool("wk-1")
+    with patch.object(asyncpg, "create_pool", _make_pool_factory([worker_pool])):
+        factory = make_pg_pool_factory(
+            "postgresql://fake:fake@fake:5432/fake", provider, reload_schedule=schedule
+        )
+        async with open_worker_deps(
+            settings, connections=_basic_conns(worker_pool_factory=factory)
+        ) as deps:
+            assert schedule.interval == 60.0
+            armed: asyncio.Queue[float] = asyncio.Queue()
+
+            async def park_timer(seconds: float) -> None:
+                armed.put_nowait(seconds)
+                await asyncio.Event().wait()
+
+            async def next_armed() -> float:
+                try:
+                    return await asyncio.wait_for(armed.get(), timeout=5.0)
+                except TimeoutError:
+                    raise AssertionError("the coordinator never armed a timer") from None
+
+            monkeypatch.setattr("taskq.worker._bootstrap.asyncio.sleep", park_timer)
+            shutdown = asyncio.Event()
+            task = await _run_coordinator(deps, shutdown)
+            try:
+                assert await next_armed() == 60.0
+
+                # Out of band, a shorter-lived resource appears and then goes
+                # away again while the coordinator sleeps.
+                schedule.record(
+                    PgCredential(password="pw", username="notify", lease_duration=30),
+                    source="notify",
+                )
+                assert await next_armed() == 15.0
+                schedule.release(source="notify")
+                assert await next_armed() == 60.0
+
+                # A re-arm is not a reload: nothing was rebuilt.
+                assert (
+                    deps.worker_pool is cast(object, worker_pool)
+                )  # Why: pool typed asyncpg.Pool; _FakePool has no type overlap, so plain `is` trips pyright's no-overlap check.
+            finally:
+                await _stop(task, shutdown)
+
+
+async def test_an_unrelated_lease_change_does_not_postpone_the_current_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A longer lease on another resource must not restart the short pair's timer.
+
+    The effective interval is still 60 seconds, so the rebuild already due at t=60
+    must remain due there. Restarting that interval at t=50 moves it to t=110;
+    repeated unrelated reconnects could then postpone the short pair past its TTL.
+    """
+    from taskq.auth import ReloadSchedule, make_pg_pool_factory
+
+    settings = _make_settings()
+    provider = LeaseProvider(lease_duration=120)
+    schedule = ReloadSchedule(cap_by_lease=True)
+    with patch.object(asyncpg, "create_pool", _make_pool_factory([_FakePool("wk-1")])):
+        factory = make_pg_pool_factory(
+            "postgresql://fake:fake@fake:5432/fake", provider, reload_schedule=schedule
+        )
+        async with open_worker_deps(
+            settings, connections=_basic_conns(worker_pool_factory=factory)
+        ) as deps:
+            loop = asyncio.get_running_loop()
+            real_time = loop.time
+            real_sleep = asyncio.sleep
+            started = real_time()
+            offset = 0.0
+
+            def set_time(value: float) -> None:
+                nonlocal offset
+                offset = value - (real_time() - started)
+
+            monkeypatch.setattr(loop, "time", lambda: offset + real_time() - started)
+            timers: list[tuple[float, asyncio.Event]] = []
+            first_timer = asyncio.Event()
+
+            async def controlled_sleep(seconds: float) -> None:
+                fired = asyncio.Event()
+                timers.append((loop.time() + seconds, fired))
+                first_timer.set()
+                await fired.wait()
+
+            monkeypatch.setattr("taskq.worker._bootstrap.asyncio.sleep", controlled_sleep)
+            reload_called = asyncio.Event()
+
+            async def record_reload(
+                _deps: WorkerDeps, **_kwargs: object
+            ) -> tuple[list[str], list[str]]:
+                reload_called.set()
+                return [], []
+
+            monkeypatch.setattr("taskq.worker.deps.reload_credentials", record_reload)
+            shutdown = asyncio.Event()
+            task = await _run_coordinator(deps, shutdown)
+            try:
+                await asyncio.wait_for(first_timer.wait(), timeout=5.0)
+                assert schedule.interval == 60.0
+
+                set_time(50.0)
+                schedule.record(
+                    PgCredential(password="pw", username="leader", lease_duration=7200),
+                    source="leader",
+                )
+                assert schedule.interval == 60.0
+                # Let the coordinator consume the change before crossing the
+                # original deadline. Either implementation may replace the
+                # timer task; only the deadline it chooses is under test.
+                for _ in range(20):
+                    await real_sleep(0)
+
+                # Cross just after t=60 to include the real clock's
+                # sub-millisecond startup offset, still well before the
+                # defective restarted deadline at t=110.
+                set_time(61.0)
+                for deadline, fired in timers:
+                    if deadline <= loop.time():
+                        fired.set()
+                for _ in range(20):
+                    await real_sleep(0)
+                assert reload_called.is_set(), timers
+            finally:
+                await _stop(task, shutdown)
+
+
+async def test_coordinator_rearms_when_a_rejected_rebuild_restores_the_live_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reconnect can wake the coordinator with its new lease and then fail LISTEN.
+
+    Once the unpublished replacement rolls back, the coordinator must replace the
+    relaxed timer it just armed with the live connection's shorter cadence.
+    """
+    from taskq.auth import (
+        ReloadSchedule,
+        make_dedicated_conn_factory,
+        make_pg_pool_factory,
+        rollback_unpublished_lease,
+    )
+
+    settings = _make_settings()
+    schedule = ReloadSchedule(cap_by_lease=True)
+    pool_provider = LeaseProvider(lease_duration=7200)
+    notify_provider = LeaseProvider(lease_duration=120)
+    with (
+        patch.object(asyncpg, "create_pool", _make_pool_factory([_FakePool("wk-1")])),
+        patch.object(asyncpg, "connect", AsyncMock(return_value=_FakeConn())),
+    ):
+        pool_factory = make_pg_pool_factory(
+            "postgresql://fake:fake@fake:5432/fake",
+            pool_provider,
+            reload_schedule=schedule,
+        )
+        notify_factory = make_dedicated_conn_factory(
+            "postgresql://fake:fake@fake:5432/fake",
+            notify_provider,
+            reload_schedule=schedule,
+        )
+        async with open_worker_deps(
+            settings, connections=_basic_conns(worker_pool_factory=pool_factory)
+        ) as deps:
+            with rollback_unpublished_lease(notify_factory):
+                await notify_factory()
+            assert schedule.interval == 60.0
+
+            armed: asyncio.Queue[float] = asyncio.Queue()
+
+            async def park_timer(seconds: float) -> None:
+                armed.put_nowait(seconds)
+                await asyncio.Event().wait()
+
+            async def next_armed() -> float:
+                try:
+                    return await asyncio.wait_for(armed.get(), timeout=5.0)
+                except TimeoutError:
+                    raise AssertionError("the coordinator never re-armed its timer") from None
+
+            monkeypatch.setattr("taskq.worker._bootstrap.asyncio.sleep", park_timer)
+            shutdown = asyncio.Event()
+            task = await _run_coordinator(deps, shutdown)
+            replacement_built = asyncio.Event()
+            reject_replacement = asyncio.Event()
+
+            async def build_then_refuse_notify_conn() -> None:
+                with rollback_unpublished_lease(notify_factory):
+                    await notify_factory()
+                    replacement_built.set()
+                    await reject_replacement.wait()
+                    raise RuntimeError("LISTEN failed")
+
+            refused: asyncio.Task[None] | None = None
+            try:
+                assert await next_armed() == 60.0
+                notify_provider.lease_duration = 7200
+                refused = asyncio.create_task(build_then_refuse_notify_conn())
+                await asyncio.wait_for(replacement_built.wait(), timeout=5.0)
+                assert await next_armed() == 3600.0
+
+                reject_replacement.set()
+                with pytest.raises(RuntimeError, match="LISTEN failed"):
+                    await refused
+
+                assert schedule.interval == 60.0
+                assert await next_armed() == 60.0
+            finally:
+                reject_replacement.set()
+                if refused is not None:
+                    with pytest.raises(RuntimeError, match="LISTEN failed"):
+                        await refused
+                await _stop(task, shutdown)
 
 
 async def test_coordinator_has_no_timer_when_no_lease_and_no_interval() -> None:
@@ -387,7 +785,7 @@ async def test_coordinator_has_no_timer_when_no_lease_and_no_interval() -> None:
     from taskq.auth import ReloadSchedule, make_pg_pool_factory
 
     settings = _make_settings()
-    provider = _LeaseProvider(lease_duration=None)
+    provider = LeaseProvider(lease_duration=None)
     fakes = [_FakePool("wk-1"), _FakePool("wk-2")]
     with patch.object(asyncpg, "create_pool", _make_pool_factory(fakes)):
         factory = make_pg_pool_factory(
@@ -402,7 +800,7 @@ async def test_coordinator_has_no_timer_when_no_lease_and_no_interval() -> None:
                 shutdown = asyncio.Event()
                 task = await _run_coordinator(deps, shutdown)
                 await asyncio.sleep(0.1)
-                assert provider.calls == 1
+                assert provider.fetch_calls == 1
                 assert not fakes[0].closed
                 await _stop(task, shutdown)
     assert any(e["event"] == "pg-lease-pair-pinned-without-reload" for e in logs)

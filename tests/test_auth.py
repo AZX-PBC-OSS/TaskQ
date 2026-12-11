@@ -22,6 +22,7 @@ import ssl as ssl_module
 import subprocess
 import sys
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -52,9 +53,12 @@ from taskq.auth import (
     make_dedicated_conn_factory,
     make_pg_pool_factory,
     make_redis_client_factory,
+    release_active_lease,
     reload_schedule_of,
     resolve_pg_credential_provider,
     resolve_redis_credential_provider,
+    rollback_unpublished_lease,
+    with_lease_slot,
 )
 from taskq.connections import (
     DEFAULT_MAX_CACHED_STATEMENT_LIFETIME,
@@ -126,6 +130,10 @@ class _FakePgProvider:
         self._static_username = static_username
         self._override_dsn_username = override_dsn_username
         self.calls = 0
+
+    def issue_lease(self, lease_duration: float | None) -> None:
+        """Change the lease the next credential is issued with."""
+        self._lease_duration = lease_duration
 
     async def get_pg_credential(self) -> PgCredential:
         self.calls += 1
@@ -1293,10 +1301,22 @@ def test_reload_schedule_is_empty_until_something_is_configured_or_issued() -> N
     assert schedule.derived is False
 
 
-@pytest.mark.parametrize("interval", [0, -1, float("nan"), float("inf"), float("-inf")])
-def test_reload_schedule_rejects_an_invalid_configured_interval(interval: float) -> None:
+@pytest.mark.parametrize(
+    "interval",
+    [
+        0,
+        -1,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+        "600",
+    ],
+)
+def test_reload_schedule_rejects_an_invalid_configured_interval(interval: object) -> None:
     with pytest.raises(ValueError, match="configured reload interval"):
-        ReloadSchedule(configured=interval)
+        ReloadSchedule(configured=interval)  # type: ignore[arg-type]  # Why: deliberately malformed interval is the behaviour under test.
 
 
 def test_reload_schedule_derives_the_interval_from_the_granted_lease() -> None:
@@ -1355,7 +1375,126 @@ def test_token_credentials_never_pin_and_never_schedule() -> None:
     assert schedule.interval is None
 
 
-# ---- make_pg_pool_factory - the lease it is issued and the pinned-pair warning ----------------------------------
+def test_legacy_reload_schedule_keeps_historical_state_after_a_token_replacement() -> None:
+    """Only capped mode clears active pair state; the default remains historical."""
+    schedule = ReloadSchedule()
+    source = object()
+    schedule.record(
+        PgCredential(password="pw", username="dynamic", lease_duration=120), source=source
+    )
+
+    schedule.record(PgCredential(password="tok"), source=source)
+
+    assert schedule.pins_pair is True
+    assert schedule.lease_duration == 120
+    assert schedule.interval == 60.0
+
+
+def test_capped_reload_schedule_treats_the_configured_interval_as_a_ceiling() -> None:
+    """With ``cap_by_lease``, a lease long enough to sit above the configured
+    interval leaves the operator's cadence alone."""
+    schedule = ReloadSchedule(configured=1800.0, cap_by_lease=True)
+    schedule.record(PgCredential(password="pw", username="a", lease_duration=7200))
+    assert schedule.interval == 1800.0
+    assert schedule.derived is False
+
+
+def test_capped_reload_schedule_tightens_when_the_lease_is_below_the_ceiling() -> None:
+    schedule = ReloadSchedule(configured=3600.0, cap_by_lease=True)
+    schedule.record(PgCredential(password="pw", username="a", lease_duration=1200))
+    assert schedule.lease_duration == 1200
+    assert schedule.interval == 600.0
+    assert schedule.derived is True
+
+
+def test_capped_reload_schedule_relaxes_as_the_lease_recovers() -> None:
+    """The active lease, not the shortest ever seen: a recovered grant
+    relaxes the cadence back up, and the configured interval caps it."""
+    schedule = ReloadSchedule(configured=7200.0, cap_by_lease=True)
+    schedule.record(PgCredential(password="pw", username="a", lease_duration=1200))
+    assert schedule.interval == 600.0
+    schedule.record(PgCredential(password="pw", username="a", lease_duration=8000))
+    assert schedule.lease_duration == 8000
+    assert schedule.interval == 4000.0
+    schedule.record(PgCredential(password="pw", username="a", lease_duration=20000))
+    assert schedule.interval == 7200.0
+    assert schedule.derived is False
+
+
+def test_capped_reload_schedule_without_a_configuration_or_lease_schedules_nothing() -> None:
+    schedule = ReloadSchedule(cap_by_lease=True)
+    assert schedule.interval is None
+    assert schedule.derived is False
+    assert schedule.pins_pair is False
+
+    schedule.record(PgCredential(password="pw", username="a", lease_duration=120))
+    assert schedule.interval == 60.0
+
+    # A replacement pair that reports no TTL still pins, but its unknown lease
+    # must not leave the previous pair's short cap behind.
+    schedule.record(PgCredential(password="pw", username="b"))
+    assert schedule.lease_duration is None
+    assert schedule.interval is None
+    assert schedule.derived is False
+    assert schedule.pins_pair is True
+
+
+def test_capped_reload_schedule_clears_a_stale_cap_when_a_source_switches_to_a_token() -> None:
+    """A source that rebuilds with a static-username token credential holds
+    no lease any more, so its short pinned-pair lease stops capping the
+    cadence - the token refreshes per physical connection. A token lifetime
+    reported as a lease duration must not become a new pair cap either."""
+    schedule = ReloadSchedule(configured=3600.0, cap_by_lease=True)
+    schedule.record(PgCredential(password="pw", username="a", lease_duration=120), source="pool")
+    assert schedule.interval == 60.0
+    schedule.record(
+        PgCredential(password="tok", username="a", static_username=True, lease_duration=30),
+        source="pool",
+    )
+    assert schedule.lease_duration is None
+    assert schedule.interval == 3600.0
+    assert schedule.derived is False
+    assert schedule.pins_pair is False
+
+
+def test_capped_reload_schedule_reads_the_shortest_active_lease_across_sources() -> None:
+    """A composed capped schedule follows the shortest lease its sources
+    currently hold, so tightening or recovering one source alone moves it."""
+    pool_schedule = ReloadSchedule()
+    conn_schedule = ReloadSchedule()
+    composite = ReloadSchedule(cap_by_lease=True, sources=(pool_schedule, conn_schedule))
+    pool_schedule.record(
+        PgCredential(password="pw", username="p", lease_duration=3600), source="pool"
+    )
+    assert composite.interval == 1800.0
+    conn_schedule.record(
+        PgCredential(password="pw", username="c", lease_duration=900), source="conn"
+    )
+    assert composite.interval == 450.0
+    pool_schedule.record(
+        PgCredential(password="pw", username="p", lease_duration=20000), source="pool"
+    )
+    assert composite.interval == 450.0, "the other source's lease still binds"
+    conn_schedule.record(
+        PgCredential(password="pw", username="c", lease_duration=4000), source="conn"
+    )
+    assert composite.interval == 2000.0
+
+
+def test_capped_reload_schedule_follows_a_sources_recovered_lease() -> None:
+    """A capped composite reads its sources' active leases, so a source that
+    recovered keeps its own legacy historical minimum while the composite
+    relaxes back up."""
+    source = ReloadSchedule()
+    source.record(PgCredential(password="pw", username="a", lease_duration=600))
+    composite = ReloadSchedule(cap_by_lease=True, sources=(source,))
+    assert composite.interval == 300.0
+    source.record(PgCredential(password="pw", username="a", lease_duration=3600))
+    assert source.lease_duration == 600
+    assert composite.interval == 1800.0
+
+
+# ---- The lease a factory is issued, and the pinned-pair warning -------------------------------------------------
 
 
 def _lease_events(captured: list[Any]) -> tuple[list[Any], list[Any]]:
@@ -1374,6 +1513,12 @@ async def _run_pool_factory(
     ):
         await factory()
     return _lease_events(captured)
+
+
+_FACTORY_BUILDERS = (
+    pytest.param(make_pg_pool_factory, "create_pool", id="pool"),
+    pytest.param(make_dedicated_conn_factory, "connect", id="dedicated_conn"),
+)
 
 
 async def test_pool_factory_records_the_granted_lease_on_its_schedule() -> None:
@@ -1399,6 +1544,9 @@ async def test_pool_factory_records_the_granted_lease_on_its_schedule() -> None:
     assert derived[0]["lease_duration"] == 3600
     assert derived[0]["reload_interval"] == 1800.0
     assert derived[0]["role"] == "pool"
+    assert derived[0]["configured_interval"] is None
+    assert derived[0]["cap_by_lease"] is False
+    assert "no reload interval is configured" in derived[0]["reason"]
 
 
 async def test_pool_factory_built_without_a_schedule_declares_one() -> None:
@@ -1495,6 +1643,563 @@ async def test_one_shot_dedicated_conn_factory_records_but_never_warns() -> None
     assert warnings == []
     declared = reload_schedule_of(factory)
     assert declared is not None and declared.pins_pair is True
+
+
+_LEASE_SCHEDULES = (
+    pytest.param(ReloadSchedule, id="legacy"),
+    pytest.param(lambda: ReloadSchedule(configured=3600.0, cap_by_lease=True), id="capped"),
+)
+
+
+async def test_capped_pool_factory_reports_a_lease_that_tightens_the_configured_interval() -> None:
+    """A lease shorter than the configured ceiling tightens the cadence and
+    says so, naming the configured interval, the lease it was derived from
+    and why - an operator seeing an earlier rebuild than the one they asked
+    for needs to know the lease did it, not a bug."""
+    schedule = ReloadSchedule(configured=3600.0, cap_by_lease=True)
+    warnings, derived = await _run_pool_factory(
+        _FakePgProvider(password="pw", username="v", lease_duration=1200),
+        reload_schedule=schedule,
+    )
+    assert schedule.interval == 600.0
+    assert warnings == []
+    assert len(derived) == 1
+    assert derived[0]["lease_duration"] == 1200
+    assert derived[0]["reload_interval"] == 600.0
+    assert derived[0]["configured_interval"] == 3600.0
+    assert derived[0]["cap_by_lease"] is True
+    assert "shorter than the configured reload interval" in derived[0]["reason"]
+
+
+async def test_capped_pool_factory_accurately_explains_a_ttl_above_the_raw_ceiling() -> None:
+    """The lease-derived interval, not the raw TTL, is compared with the ceiling.
+
+    A 1000-second TTL with a 600-second ceiling still tightens the cadence to
+    500 seconds; saying the TTL itself is below 600 would misdiagnose why.
+    """
+    _warnings, derived = await _run_pool_factory(
+        _FakePgProvider(password="pw", username="v", lease_duration=1000),
+        reload_schedule=ReloadSchedule(configured=600.0, cap_by_lease=True),
+    )
+
+    assert len(derived) == 1
+    assert derived[0]["lease_duration"] == 1000
+    assert derived[0]["reload_interval"] == 500.0
+    assert (
+        "the lease-derived reload interval is shorter than the configured reload interval"
+        in derived[0]["reason"]
+    )
+
+
+@pytest.mark.parametrize(
+    "lease_duration",
+    [1200.0, 3600.0, None],
+    ids=["at_ceiling", "above_ceiling", "no_lease"],
+)
+async def test_capped_pool_factory_stays_silent_when_the_configured_interval_wins(
+    lease_duration: float | None,
+) -> None:
+    """A lease-derived interval at or above the ceiling leaves the operator's
+    interval in charge. With no reported lease the configured interval supplies a cadence,
+    so neither case emits a derived line or a missing-cadence warning."""
+    schedule = ReloadSchedule(configured=600.0, cap_by_lease=True)
+    warnings, derived = await _run_pool_factory(
+        _FakePgProvider(password="pw", username="v", lease_duration=lease_duration),
+        reload_schedule=schedule,
+    )
+    assert schedule.interval == 600.0
+    assert schedule.derived is False
+    assert warnings == []
+    assert derived == []
+
+
+@pytest.mark.parametrize(
+    "second_builder",
+    [
+        pytest.param(make_pg_pool_factory, id="two_pools"),
+        pytest.param(make_dedicated_conn_factory, id="pool_and_dedicated_connection"),
+    ],
+)
+async def test_two_factories_on_one_capped_schedule_track_their_leases_independently(
+    second_builder: Any,
+) -> None:
+    """Each factory records under its own source identity, so one factory's
+    build cannot stand in for another's: the short lease a sibling's resource
+    still holds keeps binding until that resource is rebuilt too."""
+    schedule = ReloadSchedule(cap_by_lease=True)
+    pool_provider = _FakePgProvider(password="pw", username="p", lease_duration=3600)
+    second_provider = _FakePgProvider(password="pw", username="c", lease_duration=900)
+    pool_factory = make_pg_pool_factory(
+        "postgresql://user@host:5432/db", pool_provider, reload_schedule=schedule
+    )
+    second_factory = second_builder(
+        "postgresql://user@host:5432/db", second_provider, reload_schedule=schedule
+    )
+
+    with (
+        patch("asyncpg.create_pool", new=AsyncMock(return_value=MagicMock())),
+        patch("asyncpg.connect", new=AsyncMock(return_value=MagicMock())),
+    ):
+        await pool_factory()
+        await second_factory()
+        assert schedule.interval == 450.0
+
+        pool_provider.issue_lease(20000)
+        await pool_factory()
+        assert schedule.interval == 450.0, "the second factory's lease still binds"
+
+        second_provider.issue_lease(4000)
+        await second_factory()
+        assert schedule.interval == 2000.0
+
+
+@pytest.mark.parametrize(("builder", "target"), _FACTORY_BUILDERS)
+@pytest.mark.parametrize("make_schedule", _LEASE_SCHEDULES)
+async def test_a_failed_build_never_replaces_the_live_lease(
+    builder: Any, target: str, make_schedule: Callable[[], ReloadSchedule]
+) -> None:
+    """Neither a failed connect nor a provider outage may record the
+    credential a build half-fetched: the lease on the schedule has to keep
+    describing the resource still serving. Otherwise a rejected build
+    tightens a capped cadence - or, in legacy mode, drags the historical
+    minimum down for the life of the process."""
+    schedule = make_schedule()
+    provider = _FakePgProvider(password="pw", username="v", lease_duration=3600)
+    factory = builder("postgresql://user@host:5432/db", provider, reload_schedule=schedule)
+    with patch(f"asyncpg.{target}", new=AsyncMock(return_value=MagicMock())):
+        await factory()
+    assert schedule.interval == 1800.0
+
+    provider.issue_lease(120)
+    with (
+        structlog.testing.capture_logs() as captured,
+        patch(f"asyncpg.{target}", new=AsyncMock(side_effect=OSError("connection refused"))),
+        pytest.raises(OSError, match="connection refused"),
+    ):
+        await factory()
+    assert schedule.interval == 1800.0
+    assert schedule.lease_duration == 3600
+    assert _lease_events(captured) == ([], [])
+
+    provider.issue_lease(60)
+    with (
+        patch.object(
+            provider,
+            "get_pg_credential",
+            new=AsyncMock(side_effect=TimeoutError("token endpoint unreachable")),
+        ),
+        pytest.raises(TimeoutError, match="token endpoint unreachable"),
+    ):
+        await factory()
+    assert schedule.interval == 1800.0
+    assert schedule.lease_duration == 3600
+
+
+@pytest.mark.parametrize(("builder", "target"), _FACTORY_BUILDERS)
+@pytest.mark.parametrize("make_schedule", _LEASE_SCHEDULES)
+async def test_cancelling_a_build_before_the_driver_returns_preserves_the_live_lease(
+    builder: Any, target: str, make_schedule: Callable[[], ReloadSchedule]
+) -> None:
+    """Cancellation during the driver await is not a successful build and
+    must not replace either the capped active lease or the legacy minimum."""
+    schedule = make_schedule()
+    provider = _FakePgProvider(password="pw", username="v", lease_duration=3600)
+    factory = builder("postgresql://user@host:5432/db", provider, reload_schedule=schedule)
+    with patch(f"asyncpg.{target}", new=AsyncMock(return_value=MagicMock())):
+        await factory()
+    assert schedule.interval == 1800.0
+
+    provider.issue_lease(120)
+    driver_started = asyncio.Event()
+
+    async def wait_for_cancellation(**_kwargs: Any) -> None:
+        driver_started.set()
+        await asyncio.Event().wait()
+
+    with patch(f"asyncpg.{target}", new=AsyncMock(side_effect=wait_for_cancellation)):
+        build = asyncio.create_task(factory())
+        await asyncio.wait_for(driver_started.wait(), timeout=5.0)
+        build.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await build
+
+    assert schedule.interval == 1800.0
+    assert schedule.lease_duration == 3600
+
+
+@pytest.mark.parametrize("make_schedule", _LEASE_SCHEDULES)
+async def test_dedicated_conn_setup_failure_leaves_the_live_lease_in_place(
+    make_schedule: Callable[[], ReloadSchedule],
+) -> None:
+    """A setup hook that fails terminates the connection, so the build
+    produced nothing: the lease of the connection still serving stays."""
+    schedule = make_schedule()
+    provider = _FakePgProvider(password="pw", username="v", lease_duration=3600)
+    applied = 0
+
+    async def setup(conn: Any) -> None:
+        nonlocal applied
+        applied += 1
+        if applied == 2:
+            raise RuntimeError("register_vector failed")
+
+    factory = make_dedicated_conn_factory(
+        "postgresql://user@host:5432/db", provider, setup=setup, reload_schedule=schedule
+    )
+    fake_conn = MagicMock()
+    with patch("asyncpg.connect", new=AsyncMock(return_value=fake_conn)):
+        await factory()
+        assert schedule.interval == 1800.0
+        provider.issue_lease(120)
+        with pytest.raises(RuntimeError, match="register_vector failed"):
+            await factory()
+
+    assert schedule.interval == 1800.0
+    fake_conn.terminate.assert_called_once()
+
+
+async def test_a_build_the_consumer_never_publishes_leaves_the_live_lease_in_place() -> None:
+    """A replacement the driver handed back and the consumer then refused
+    (a below-floor probe, a failed LISTEN) was never published: the lease on
+    the schedule has to keep describing the resource still serving, which
+    under ``cap_by_lease`` is what keeps its renewal inside its own TTL."""
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = _FakePgProvider(password="pw", username="v", lease_duration=120)
+    factory = make_pg_pool_factory(
+        "postgresql://user@host:5432/db", provider, reload_schedule=schedule
+    )
+    with patch("asyncpg.create_pool", new=AsyncMock(return_value=MagicMock())):
+        await factory()
+        assert schedule.interval == 60.0
+
+        provider.issue_lease(7200)
+        with (
+            pytest.raises(RuntimeError, match="below the floor"),
+            rollback_unpublished_lease(factory),
+        ):
+            await factory()
+            raise RuntimeError("the replacement is below the floor")
+
+    assert schedule.interval == 60.0
+    assert schedule.lease_duration == 120
+
+
+async def test_rejecting_the_first_build_leaves_the_schedule_empty() -> None:
+    """An unpublished initial resource must not arm a lease timer or pair pin."""
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = _FakePgProvider(password="pw", username="v", lease_duration=120)
+    factory = make_pg_pool_factory(
+        "postgresql://user@host:5432/db", provider, reload_schedule=schedule
+    )
+
+    with (
+        patch("asyncpg.create_pool", new=AsyncMock(return_value=MagicMock())),
+        pytest.raises(RuntimeError, match="below the floor"),
+        rollback_unpublished_lease(factory),
+    ):
+        await factory()
+        raise RuntimeError("below the floor")
+
+    assert schedule.interval is None
+    assert schedule.lease_duration is None
+    assert schedule.pins_pair is False
+
+
+async def test_a_published_build_replaces_the_live_lease() -> None:
+    """The other half of the rollback contract: a block that returns has
+    published its resource, so its lease stays in effect."""
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = _FakePgProvider(password="pw", username="v", lease_duration=120)
+    factory = make_pg_pool_factory(
+        "postgresql://user@host:5432/db", provider, reload_schedule=schedule
+    )
+    with patch("asyncpg.create_pool", new=AsyncMock(return_value=MagicMock())):
+        await factory()
+        assert schedule.interval == 60.0
+        provider.issue_lease(7200)
+        with rollback_unpublished_lease(factory):
+            await factory()
+
+    assert schedule.interval == 3600.0
+    assert schedule.lease_duration == 7200
+
+
+async def test_a_build_cancelled_before_publication_leaves_the_live_lease_in_place() -> None:
+    """Cancellation is refused-work too: a rebuild interrupted between the
+    driver returning and publication must not outlive itself on the schedule."""
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = _FakePgProvider(password="pw", username="v", lease_duration=120)
+    factory = make_pg_pool_factory(
+        "postgresql://user@host:5432/db", provider, reload_schedule=schedule
+    )
+    built = asyncio.Event()
+
+    async def build_and_never_publish() -> None:
+        with rollback_unpublished_lease(factory):
+            await factory()
+            built.set()
+            await asyncio.Event().wait()
+
+    with patch("asyncpg.create_pool", new=AsyncMock(return_value=MagicMock())):
+        await factory()
+        assert schedule.interval == 60.0
+
+        provider.issue_lease(7200)
+        unpublished = asyncio.create_task(build_and_never_publish())
+        await asyncio.wait_for(built.wait(), timeout=5.0)
+        assert schedule.interval == 3600.0
+        unpublished.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await unpublished
+
+    assert schedule.interval == 60.0
+
+
+async def test_a_rejected_build_preserves_a_siblings_concurrent_publication() -> None:
+    """A refused pool probe can overlap a notify or leader reconnect on the
+    same capped schedule. Rolling back the pool must not restore the sibling's
+    old lease over the connection that reconnect just published."""
+    schedule = ReloadSchedule(cap_by_lease=True)
+    pool_provider = _FakePgProvider(password="pw", username="pool", lease_duration=120)
+    notify_provider = _FakePgProvider(password="pw", username="notify", lease_duration=600)
+    pool_factory = make_pg_pool_factory(
+        "postgresql://user@host:5432/db", pool_provider, reload_schedule=schedule
+    )
+    notify_factory = make_dedicated_conn_factory(
+        "postgresql://user@host:5432/db", notify_provider, reload_schedule=schedule
+    )
+    replacement_built = asyncio.Event()
+    reject_replacement = asyncio.Event()
+
+    async def build_then_refuse_pool() -> None:
+        with rollback_unpublished_lease(pool_factory):
+            await pool_factory()
+            replacement_built.set()
+            await reject_replacement.wait()
+            raise RuntimeError("below the floor")
+
+    with (
+        patch("asyncpg.create_pool", new=AsyncMock(return_value=MagicMock())),
+        patch("asyncpg.connect", new=AsyncMock(return_value=MagicMock())),
+    ):
+        await pool_factory()
+        await notify_factory()
+        assert schedule.interval == 60.0
+
+        pool_provider.issue_lease(7200)
+        refused_pool = asyncio.create_task(build_then_refuse_pool())
+        await asyncio.wait_for(replacement_built.wait(), timeout=5.0)
+
+        try:
+            notify_provider.issue_lease(60)
+            with rollback_unpublished_lease(notify_factory):
+                await notify_factory()
+            assert schedule.interval == 30.0
+        finally:
+            reject_replacement.set()
+            with pytest.raises(RuntimeError, match="below the floor"):
+                await refused_pool
+
+    assert schedule.interval == 30.0
+    assert schedule.lease_duration == 60
+
+
+async def test_a_slotted_factory_keeps_one_live_lease_per_resource() -> None:
+    """A consumer that keeps several resources open from one factory (the
+    maintenance leader's election, monitor and cron connections) names each
+    one, so the schedule follows the shortest lease among them rather than
+    whichever was built last."""
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = _FakePgProvider(password="pw", username="v", lease_duration=120)
+    factory = make_dedicated_conn_factory(
+        "postgresql://user@host:5432/db", provider, reload_schedule=schedule
+    )
+    election = with_lease_slot(factory, "leader")
+    monitor = with_lease_slot(factory, "leader_monitor_conn")
+    assert reload_schedule_of(election) is schedule
+
+    with patch("asyncpg.connect", new=AsyncMock(return_value=MagicMock())):
+        await election()
+        assert schedule.interval == 60.0
+
+        provider.issue_lease(7200)
+        await monitor()
+
+    assert schedule.interval == 60.0
+    assert schedule.lease_duration == 120
+
+
+async def test_re_slotting_a_view_moves_it_to_the_new_slot() -> None:
+    """Slotting an existing view re-slots it instead of nesting one slot in
+    another, so the slot it came from keeps the lease it was issued."""
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = _FakePgProvider(password="pw", username="v", lease_duration=7200)
+    factory = make_dedicated_conn_factory(
+        "postgresql://user@host:5432/db", provider, reload_schedule=schedule
+    )
+    cron = with_lease_slot(factory, "cron_conn")
+    re_slotted = with_lease_slot(cron, "cron_conn_retry")
+
+    with patch("asyncpg.connect", new=AsyncMock(return_value=MagicMock())):
+        provider.issue_lease(60)
+        await cron()
+        assert schedule.interval == 30.0
+
+        provider.issue_lease(7200)
+        await re_slotted()
+
+    # A nested view would have re-recorded the cron slot at 7200 s.
+    assert schedule.interval == 30.0
+
+
+async def test_releasing_a_closed_resource_stops_it_capping_the_cadence() -> None:
+    """A consumer that closes one of a factory's resources without building a
+    replacement releases its lease, so the cadence describes what is still in
+    service - the maintenance leader closes its monitor and cron connections on
+    demotion."""
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = _FakePgProvider(password="pw", username="v", lease_duration=120)
+    factory = make_dedicated_conn_factory(
+        "postgresql://user@host:5432/db", provider, reload_schedule=schedule
+    )
+
+    with patch("asyncpg.connect", new=AsyncMock(return_value=MagicMock())):
+        await with_lease_slot(factory, "leader")()
+        provider.issue_lease(7200)
+        await with_lease_slot(factory, "leader_monitor_conn")()
+    assert schedule.interval == 60.0
+
+    release_active_lease(factory, "leader")
+    assert schedule.interval == 3600.0
+
+    # Releasing a slot nothing recorded is a no-op, not a KeyError.
+    release_active_lease(factory, "leader")
+    assert schedule.interval == 3600.0
+    assert schedule.lease_duration == 7200.0
+
+
+async def test_on_change_wakes_a_waiter_for_either_direction_and_its_sources() -> None:
+    """A consumer parked on the schedule is woken by a record and by a release,
+    including when the change lands on a composed source, and the listener is
+    gone once the wait ends."""
+    child = ReloadSchedule(cap_by_lease=True)
+    composite = ReloadSchedule(sources=(child,))
+    credential = PgCredential(password="pw", username="v", lease_duration=120)
+
+    with composite.on_change() as recorded:
+        child.record(credential, source="worker")
+        assert recorded.is_set()
+        assert composite.interval == 60.0
+
+    assert not composite._change_listeners  # pyright: ignore[reportPrivateUsage]  # Why: a listener outliving its wait would fire into a cancelled task; ownership of both is this module's.
+    assert not child._change_listeners  # pyright: ignore[reportPrivateUsage]  # Why: the leak this asserts is the composed source's own list.
+
+    with composite.on_change() as released:
+        assert not released.is_set()
+        child.release(source="worker")
+        assert released.is_set()
+        assert composite.interval is None
+
+
+async def test_a_rejected_build_preserves_a_sibling_slots_concurrent_publication() -> None:
+    """One factory, two live resources: when the election connection's rebuild
+    is refused, the monitor's lease published while it was in flight stays - a
+    whole-factory rollback would restore the lease that reconnect replaced."""
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = _FakePgProvider(password="pw", username="v", lease_duration=120)
+    factory = make_dedicated_conn_factory(
+        "postgresql://user@host:5432/db", provider, reload_schedule=schedule
+    )
+    election = with_lease_slot(factory, "leader")
+    monitor = with_lease_slot(factory, "leader_monitor_conn")
+    replacement_built = asyncio.Event()
+    reject_replacement = asyncio.Event()
+
+    async def build_then_refuse_election_conn() -> None:
+        with rollback_unpublished_lease(election):
+            await election()
+            replacement_built.set()
+            await reject_replacement.wait()
+            raise RuntimeError("below the floor")
+
+    with patch("asyncpg.connect", new=AsyncMock(return_value=MagicMock())):
+        await election()
+        await monitor()
+        assert schedule.interval == 60.0
+
+        provider.issue_lease(7200)
+        refused = asyncio.create_task(build_then_refuse_election_conn())
+        await asyncio.wait_for(replacement_built.wait(), timeout=5.0)
+
+        try:
+            provider.issue_lease(60)
+            with rollback_unpublished_lease(monitor):
+                await monitor()
+            assert schedule.interval == 30.0
+        finally:
+            reject_replacement.set()
+            with pytest.raises(RuntimeError, match="below the floor"):
+                await refused
+
+    assert schedule.interval == 30.0
+    assert schedule.lease_duration == 60
+
+
+async def test_a_rollback_matches_equal_labels_across_slot_views() -> None:
+    """Equal resource labels denote one slot even when they are distinct objects.
+
+    Recording uses dictionary-key equality, so rollback must find that same entry
+    when a later view was built with an equal dynamically constructed label.
+    """
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = _FakePgProvider(password="pw", username="v", lease_duration=120)
+    factory = make_dedicated_conn_factory(
+        "postgresql://user@host:5432/db", provider, reload_schedule=schedule
+    )
+    initial_slot = "".join(("leader", "_monitor_conn"))
+    replacement_slot = "".join(("leader_monitor", "_conn"))
+    assert initial_slot == replacement_slot and initial_slot is not replacement_slot
+    initial = with_lease_slot(factory, initial_slot)
+    replacement = with_lease_slot(factory, replacement_slot)
+
+    with patch("asyncpg.connect", new=AsyncMock(return_value=MagicMock())):
+        await initial()
+        assert schedule.interval == 60.0
+
+        provider.issue_lease(7200)
+        with (
+            pytest.raises(RuntimeError, match="below the floor"),
+            rollback_unpublished_lease(replacement),
+        ):
+            await replacement()
+            raise RuntimeError("below the floor")
+
+    assert schedule.interval == 60.0
+    assert schedule.lease_duration == 120
+
+
+async def test_a_rollback_reaches_the_live_leases_of_a_composed_schedule() -> None:
+    """A consumer's schedule is often a composite over its factories' own, so
+    the rollback has to reach the sources the leases are actually recorded on."""
+    source = ReloadSchedule(cap_by_lease=True)
+    composite = ReloadSchedule(cap_by_lease=True, sources=(source,))
+    provider = _FakePgProvider(password="pw", username="v", lease_duration=120)
+    factory = make_pg_pool_factory(
+        "postgresql://user@host:5432/db", provider, reload_schedule=source
+    )
+    with patch("asyncpg.create_pool", new=AsyncMock(return_value=MagicMock())):
+        await factory()
+        assert composite.interval == 60.0
+
+        provider.issue_lease(7200)
+        with (
+            pytest.raises(RuntimeError, match="below the floor"),
+            rollback_unpublished_lease(factory),
+        ):
+            await factory()
+            raise RuntimeError("the replacement is below the floor")
+
+    assert composite.interval == 60.0
 
 
 # ---- make_dedicated_conn_factory ------------------------------------------------------------------------------
@@ -1728,11 +2433,6 @@ async def test_make_dedicated_conn_factory_with_username_override() -> None:
 # replacing the PostgreSQL role the DSN declares - a deployment that
 # authenticates with a managed-identity token while connecting as a distinct
 # group role connected as the identity name instead.
-
-_FACTORY_BUILDERS = (
-    pytest.param(make_pg_pool_factory, "create_pool", id="pool"),
-    pytest.param(make_dedicated_conn_factory, "connect", id="dedicated_conn"),
-)
 
 
 def _derived_username_provider() -> _FakePgProvider:

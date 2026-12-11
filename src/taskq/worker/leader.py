@@ -113,6 +113,7 @@ from opentelemetry.metrics import CallbackOptions, Observation
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
 from taskq._json import dumps_str
 from taskq._reaper import reap_cancelled_child
+from taskq.auth import release_active_lease, rollback_unpublished_lease, with_lease_slot
 from taskq.backend._pg_capabilities import probe_pg_capabilities, require_supported_pg
 from taskq.backend._protocol import Backend
 from taskq.backend._sql import WAKE_NOTIFY_SQL
@@ -853,29 +854,33 @@ class MaintenanceLeader:
         timeout.
         """
         self._demote()
-        for attr in ("_cron_conn", "_leader_monitor_conn"):
-            conn = getattr(self, attr)
-            if conn is not None and not conn.is_closed():
-                # Why bounded: a dead PG can block conn.close() indefinitely,
-                # which stalled the election/watchdog/cron paths that call
-                # this. The helper never raises - a superset of the
-                # previous suppress(PostgresConnectionError, OSError) - and
-                # terminates the conn on timeout. Labels match the keepalive
-                # labels ("cron_conn" / "leader_monitor_conn").
-                await close_conn_bounded(
-                    conn,
-                    attr.removeprefix("_"),
-                    CLOSE_TIMEOUT_SECS,
-                    family="mid_run" if mid_run else "teardown",
-                )
-            # Identity guard: the await above suspends, and the election loop
-            # can run a full cycle during that suspension, creating fresh
-            # conns and re-setting is_leader. Unconditionally nulling would
-            # orphan the fresh conn, leaving is_leader set with no cron/monitor
-            # conn (a CPU busy-spin until the next leader_conn death). Only
-            # null if the attribute still points to the same conn we closed.
-            if getattr(self, attr) is conn:
-                setattr(self, attr, None)
+        async with self._deps.leader_conn_lock:
+            for attr in ("_cron_conn", "_leader_monitor_conn"):
+                conn = getattr(self, attr)
+                if conn is not None and not conn.is_closed():
+                    # Why bounded: a dead PG can block conn.close() indefinitely,
+                    # which stalled the election/watchdog/cron paths that call
+                    # this. The helper never raises - a superset of the
+                    # previous suppress(PostgresConnectionError, OSError) - and
+                    # terminates the conn on timeout. Labels match the keepalive
+                    # labels ("cron_conn" / "leader_monitor_conn").
+                    await close_conn_bounded(
+                        conn,
+                        attr.removeprefix("_"),
+                        CLOSE_TIMEOUT_SECS,
+                        family="mid_run" if mid_run else "teardown",
+                    )
+                # Only null and release if the attribute still points at the
+                # connection this close removed.
+                if conn is not None and getattr(self, attr) is conn:
+                    setattr(self, attr, None)
+                    self._release_conn_lease(attr.removeprefix("_"))
+
+    def _release_conn_lease(self, slot: str) -> None:
+        """Stop a closed leader-owned connection from capping the cadence."""
+        factory = self._deps.leader_conn_factory
+        if factory is not None:
+            release_active_lease(factory, slot)
 
     async def _drop_leader_conn(self, *, reason: str) -> None:
         """Null ``deps.leader_conn``, closing it only when TaskQ-owned.
@@ -886,28 +891,34 @@ class MaintenanceLeader:
         therefore abandoned: our reference is dropped so the election loop
         rebuilds via ``leader_conn_factory`` / ``pg_dsn_direct``, and the
         caller's own handle is left for them to dispose of.
+
+        Dropping it also releases the lease of the resource it served: the
+        next open records a fresh one, and until then the schedule must not
+        count a connection the worker no longer holds.
         """
-        conn = self._deps.leader_conn
-        if conn is None:
-            return
-        if self._deps.owns_leader_conn:
-            if not conn.is_closed():
-                # Why bounded: same dead-PG stall risk on the watchdog/
-                # election drop path. The helper never raises, so
-                # leader_conn is always nulled below and the loop can
-                # rebuild even on a wedged conn.
-                await close_conn_bounded(conn, "leader", CLOSE_TIMEOUT_SECS, family="mid_run")
-        else:
-            log.warning(
-                "leader-conn-abandoned-caller-owned",
-                kind="leader_conn_abandoned_caller_owned",
-                worker_id=str(self._worker_id),
-                reason=reason,
-            )
-        self._deps.leader_conn = None
+        async with self._deps.leader_conn_lock:
+            conn = self._deps.leader_conn
+            if conn is None:
+                return
+            if self._deps.owns_leader_conn:
+                if not conn.is_closed():
+                    # Why bounded: same dead-PG stall risk on the watchdog/
+                    # election drop path. The helper never raises, so
+                    # leader_conn is always nulled below and the loop can
+                    # rebuild even on a wedged conn.
+                    await close_conn_bounded(conn, "leader", CLOSE_TIMEOUT_SECS, family="mid_run")
+            else:
+                log.warning(
+                    "leader-conn-abandoned-caller-owned",
+                    kind="leader_conn_abandoned_caller_owned",
+                    worker_id=str(self._worker_id),
+                    reason=reason,
+                )
+            self._deps.leader_conn = None
+            self._release_conn_lease("leader")
 
     async def _open_leader_conn(self) -> asyncpg.Connection:
-        """Open or reopen the leader advisory-lock connection.
+        """Open, validate and publish the leader advisory-lock connection.
 
          Uses ``deps.leader_conn_factory`` when set (credential-provider-
          backed deployments - AAD/AWS/Vault), so reconnection after a drop
@@ -924,51 +935,83 @@ class MaintenanceLeader:
          exhaustion IS the loop's ordinary factory-failure path (logged,
          heartbeat-interval backoff, retry).
         """
-        factory = self._deps.leader_conn_factory
-        if factory is not None:
-            conn = await asyncio.wait_for(
-                factory(),
-                timeout=float(self._deps.settings.reload_factory_timeout),
-            )
-            # Why: the factory path bypasses open_dedicated_conn, so the
-            # worker's keepalive policy must be applied here - the factory
-            # owns the credential, TaskQ owns the socket policy.
-            if self._deps.settings.pg_tcp_keepalive:
-                apply_keepalive_to_conn(conn, label="leader")
-        else:
-            dsn = self._deps.settings.pg_dsn_direct
-            if dsn is None:
-                # Why: open_worker_deps validates this at startup, so None here
-                # means deps were built by hand - fail fast instead of letting
-                # asyncpg.connect(str(None)) dns-retry the host "None" forever.
-                raise RuntimeError(
-                    "no leader_conn_factory and pg_dsn_direct is None - "
-                    "cannot rebuild leader connection"
-                )
-            conn = await open_dedicated_conn(
-                str(dsn),
-                label="leader",
-                apply_keepalive=self._deps.settings.pg_tcp_keepalive,
-                command_timeout=self._deps.settings.dispatcher_command_timeout,
-                connect_timeout=self._deps.settings.pg_connect_timeout,
-                direct_tls=self._deps.settings.pg_direct_tls,
-            )
+        await self._deps.leader_conn_lock.acquire()
         try:
-            async with asyncio.timeout(self._deps.settings.pg_connect_timeout):
-                require_supported_pg(
-                    await probe_pg_capabilities(
-                        conn,
-                        prefer_sql=role_reaches_pooler(self._deps.settings, direct_role=True),
-                    ),
-                    context="during leader connection open",
-                )
-        except BaseException:
-            await close_conn_bounded(conn, "leader-rejected", CLOSE_TIMEOUT_SECS)
-            raise
-        return conn
+            declared = self._deps.leader_conn_factory
+            # This open serves the election connection. The monitor and cron opens
+            # serve their own slots, so one factory accounts for all three live
+            # leases instead of only the one it built last.
+            factory = None if declared is None else with_lease_slot(declared, "leader")
+            # The lease the factory records counts from publication, not from the
+            # build: a connection this open refuses below the floor (or abandons to
+            # the timeout) must leave the live leader connection's lease in place.
+            with rollback_unpublished_lease(factory):
+                if factory is not None:
+                    conn: asyncpg.Connection | None = None
+                    try:
+                        async with asyncio.timeout(
+                            float(self._deps.settings.reload_factory_timeout)
+                        ):
+                            conn = await factory()
+                    except BaseException:
+                        if conn is not None:
+                            conn.terminate()
+                        raise
+                    assert conn is not None
+                    # Why: the factory path bypasses open_dedicated_conn, so the
+                    # worker's keepalive policy must be applied here - the factory
+                    # owns the credential, TaskQ owns the socket policy.
+                    if self._deps.settings.pg_tcp_keepalive:
+                        apply_keepalive_to_conn(conn, label="leader")
+                else:
+                    dsn = self._deps.settings.pg_dsn_direct
+                    if dsn is None:
+                        # Why: open_worker_deps validates this at startup, so None here
+                        # means deps were built by hand - fail fast instead of letting
+                        # asyncpg.connect(str(None)) dns-retry the host "None" forever.
+                        raise RuntimeError(
+                            "no leader_conn_factory and pg_dsn_direct is None - "
+                            "cannot rebuild leader connection"
+                        )
+                    conn = await open_dedicated_conn(
+                        str(dsn),
+                        label="leader",
+                        apply_keepalive=self._deps.settings.pg_tcp_keepalive,
+                        command_timeout=self._deps.settings.dispatcher_command_timeout,
+                        connect_timeout=self._deps.settings.pg_connect_timeout,
+                        direct_tls=self._deps.settings.pg_direct_tls,
+                    )
+                try:
+                    async with asyncio.timeout(self._deps.settings.pg_connect_timeout):
+                        require_supported_pg(
+                            await probe_pg_capabilities(
+                                conn,
+                                prefer_sql=role_reaches_pooler(
+                                    self._deps.settings, direct_role=True
+                                ),
+                            ),
+                            context="during leader connection open",
+                        )
+                except asyncio.CancelledError:
+                    conn.terminate()
+                    raise
+                except BaseException:
+                    await close_conn_bounded(conn, "leader-rejected", CLOSE_TIMEOUT_SECS)
+                    raise
+                # Cancellation can be reported to the awaiter only after this
+                # coroutine returns. Honor a pending request before publication,
+                # while the rollback still owns the freshly recorded lease.
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    conn.terminate()
+                    raise asyncio.CancelledError
+                self._deps.leader_conn = conn
+                return conn
+        finally:
+            self._deps.leader_conn_lock.release()
 
     async def _open_dedicated_conn(self, label: str) -> asyncpg.Connection:
-        """Open a leader-owned dedicated connection (monitor / cron).
+        """Open and publish a leader-owned dedicated connection (monitor / cron).
 
         Uses ``deps.leader_conn_factory`` when set so the same credential
         source is used for all leader connections. Falls back to
@@ -979,30 +1022,57 @@ class MaintenanceLeader:
         callers already treat any factory failure (including this
         TimeoutError) as retry-with-backoff, never a crash.
         """
-        factory = self._deps.leader_conn_factory
-        if factory is not None:
-            conn = await asyncio.wait_for(
-                factory(),
-                timeout=float(self._deps.settings.reload_factory_timeout),
-            )
-            if self._deps.settings.pg_tcp_keepalive:
-                apply_keepalive_to_conn(conn, label=label)
-            return conn
-        dsn = self._deps.settings.pg_dsn_direct
-        if dsn is None:
-            # Why: same fail-fast as _open_leader_conn - never connect to
-            # the literal host "None".
-            raise RuntimeError(
-                f"no leader_conn_factory and pg_dsn_direct is None - cannot rebuild {label}"
-            )
-        return await open_dedicated_conn(
-            str(dsn),
-            label=label,
-            apply_keepalive=self._deps.settings.pg_tcp_keepalive,
-            command_timeout=self._deps.settings.dispatcher_command_timeout,
-            connect_timeout=self._deps.settings.pg_connect_timeout,
-            direct_tls=self._deps.settings.pg_direct_tls,
-        )
+        await self._deps.leader_conn_lock.acquire()
+        try:
+            declared = self._deps.leader_conn_factory
+            # Each leader-owned connection gets its own active-lease slot, so the
+            # shared schedule follows the shortest lease among the three instead of
+            # whichever was opened last.
+            factory = None if declared is None else with_lease_slot(declared, label)
+            with rollback_unpublished_lease(factory):
+                if factory is not None:
+                    conn: asyncpg.Connection | None = None
+                    try:
+                        async with asyncio.timeout(
+                            float(self._deps.settings.reload_factory_timeout)
+                        ):
+                            conn = await factory()
+                    except BaseException:
+                        if conn is not None:
+                            conn.terminate()
+                        raise
+                    assert conn is not None
+                    if self._deps.settings.pg_tcp_keepalive:
+                        apply_keepalive_to_conn(conn, label=label)
+                else:
+                    dsn = self._deps.settings.pg_dsn_direct
+                    if dsn is None:
+                        # Why: same fail-fast as _open_leader_conn - never connect to
+                        # the literal host "None".
+                        raise RuntimeError(
+                            f"no leader_conn_factory and pg_dsn_direct is None - cannot rebuild {label}"
+                        )
+                    conn = await open_dedicated_conn(
+                        str(dsn),
+                        label=label,
+                        apply_keepalive=self._deps.settings.pg_tcp_keepalive,
+                        command_timeout=self._deps.settings.dispatcher_command_timeout,
+                        connect_timeout=self._deps.settings.pg_connect_timeout,
+                        direct_tls=self._deps.settings.pg_direct_tls,
+                    )
+                # Same publication boundary as the election open: a pending
+                # cancellation must roll back rather than publish after return.
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    conn.terminate()
+                    raise asyncio.CancelledError
+                if label == "leader_monitor_conn":
+                    self._leader_monitor_conn = conn
+                elif label == "cron_conn":
+                    self._cron_conn = conn
+                return conn
+        finally:
+            self._deps.leader_conn_lock.release()
 
     async def run(self, shutdown: asyncio.Event) -> None:
         with _active_leaders_lock:
@@ -1899,8 +1969,8 @@ class MaintenanceLeader:
                 worker_id=str(self._worker_id),
             )
         try:
-            self._leader_monitor_conn = await self._open_dedicated_conn("leader_monitor_conn")
-            self._cron_conn = await self._open_dedicated_conn("cron_conn")
+            await self._open_dedicated_conn("leader_monitor_conn")
+            await self._open_dedicated_conn("cron_conn")
         except Exception as exc:
             # Why: ``except Exception`` is deliberate here for the same reason
             # as the leader_conn reopen path above, factory-built conns
@@ -2588,15 +2658,16 @@ class MaintenanceLeader:
                     # cancelled cron loop happens only while run()'s
                     # TaskGroup unwinds, so an ordinary shutdown must not
                     # page as a mid-run close.
-                    await close_conn_bounded(
-                        conn, "cron_conn", CLOSE_TIMEOUT_SECS, family="teardown"
-                    )
-                    # Identity guard (the helper's own rule): the await
-                    # above suspends, and only null if the attribute still
-                    # points at the conn we closed - run()'s teardown then
-                    # finds either a live conn to close or nothing to do.
-                    if self._cron_conn is conn:
-                        self._cron_conn = None
+                    async with self._deps.leader_conn_lock:
+                        await close_conn_bounded(
+                            conn, "cron_conn", CLOSE_TIMEOUT_SECS, family="teardown"
+                        )
+                        # Only null if the attribute still points at the conn we
+                        # closed - run()'s teardown then finds either a live conn
+                        # to close or nothing to do.
+                        if self._cron_conn is conn:
+                            self._cron_conn = None
+                            self._release_conn_lease("cron_conn")
                 raise
             finally:
                 # fired is bound only when tick_cron returned; a timed-out

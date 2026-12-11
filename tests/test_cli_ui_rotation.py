@@ -162,6 +162,46 @@ async def test_rotation_cadence_is_derived_from_the_granted_lease(
     assert armed[0]["lease_duration"] == pytest.approx(0.2)
 
 
+@pytest.mark.parametrize(
+    ("ui_interval", "declared_interval", "lease_duration", "expected_interval", "derived"),
+    [
+        pytest.param(None, 600.0, 3600, 600.0, False, id="declared_ceiling"),
+        pytest.param("600", 600.0, 120, 60.0, True, id="matching_interval"),
+    ],
+)
+async def test_ui_preserves_a_capped_factory_schedule(
+    monkeypatch: pytest.MonkeyPatch,
+    ui_interval: str | None,
+    declared_interval: float | None,
+    lease_duration: float,
+    expected_interval: float,
+    derived: bool,
+) -> None:
+    """The UI adopts a declared capped schedule when it has no override
+    or its interval matches, rather than wrapping away the active-lease cap."""
+    if ui_interval is not None:
+        monkeypatch.setenv("TASKQ_RELOAD_INTERVAL", ui_interval)
+    provider = _LeaseProvider(lease_duration=lease_duration)
+    factory = make_pg_pool_factory(
+        "postgresql://u:p@h:5432/db",
+        provider,
+        reload_schedule=ReloadSchedule(configured=declared_interval, cap_by_lease=True),
+    )
+    _built, create_pool = _pools()
+    app = _capture_ui_app(monkeypatch, factory)
+
+    with patch("asyncpg.create_pool", new=create_pool), structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(10):
+            async with app.router.lifespan_context(app):
+                pass
+
+    armed = [e for e in logs if e["event"] == "ui-credential-rotation-armed"]
+    assert len(armed) == 1
+    assert armed[0]["reload_interval"] == expected_interval
+    assert armed[0]["derived_from_lease"] is derived
+    assert armed[0]["lease_duration"] == lease_duration
+
+
 async def test_an_explicit_interval_overrides_the_lease(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -244,6 +284,34 @@ async def test_a_below_floor_rebuild_is_closed_and_never_published(
 
     entry = next(e for e in logs if e["event"] == "credentials-reload-failed")
     assert entry["error_type"] == "UnsupportedPostgresVersionError"
+
+
+async def test_a_rejected_rebuild_preserves_the_live_pools_active_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refused replacement must not relax the cadence of the pool still serving."""
+    provider = _LeaseProvider(lease_duration=120)
+    schedule = ReloadSchedule(configured=10_000.0, cap_by_lease=True)
+    factory = make_pg_pool_factory("postgresql://u:p@h:5432/db", provider, reload_schedule=schedule)
+    built, create_pool = _pools()
+    app = _capture_ui_app(monkeypatch, factory)
+
+    with patch("asyncpg.create_pool", new=create_pool):
+        async with asyncio.timeout(10):
+            async with app.router.lifespan_context(app):
+                assert schedule.interval == 60.0
+                provider.lease_duration = 7200
+                replacement = _FakePool("below-floor", server_version_num=170005)
+
+                async def _below_floor(**_: Any) -> _FakePool:
+                    return replacement
+
+                create_pool.side_effect = _below_floor
+                os.kill(os.getpid(), signal.SIGHUP)
+                await wait_for(replacement.closed, timeout=5.0)
+
+                assert app.state.taskq_pg_pool is built[0]
+                assert schedule.interval == 60.0
 
 
 async def test_admin_routes_read_the_rotated_pool_through_state(

@@ -465,9 +465,17 @@ async def test_reload_trigger_publishes_the_replacement_and_closes_the_displaced
         first = recorder.pools[0]
         with structlog.testing.capture_logs() as captured:
             health_pool.request_reload()
+            # The rotation's report lands after the pool is published and the
+            # displaced one is closed, so the report is part of the settle
+            # condition - asserting it straight after the pool swap races the
+            # loop's own next step.
             await wait_for_condition(
-                lambda: len(recorder.pools) == 2 and first.closed,
-                description="the rotation to publish its replacement pool",
+                lambda: (
+                    len(recorder.pools) == 2
+                    and first.closed
+                    and any(e["event"] == "credentials-reloaded" for e in captured)
+                ),
+                description="the rotation to publish and report its replacement pool",
             )
 
         assert health_pool.pool is recorder.pools[1]
@@ -527,6 +535,32 @@ async def test_rotation_drain_emits_drain_lifecycle_events_distinct_from_teardow
     finally:
         for pool in recorder.pools:
             pool.close_wait.set()
+        await health_pool.aclose()
+
+
+@pytest.mark.asyncio
+async def test_rotations_replace_one_active_schedule_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every rotation replaces the health factory's existing lease entry;
+    rebuilding the factory itself would accumulate one dead entry per tick."""
+    health_pool, recorder = await _open_health_pool(monkeypatch, provider_ref=_SUPERVISOR_REF)
+    # The private map is the resource being measured: its size must return to
+    # one after every generation, not grow with the number of rotations.
+    active_leases = health_pool._schedule._active_leases  # pyright: ignore[reportPrivateUsage]
+    try:
+        assert len(active_leases) == 1
+        for generation in (2, 3):
+            displaced = recorder.pools[-1]
+            health_pool.request_reload()
+            await wait_for_condition(
+                lambda generation=generation, displaced=displaced: (
+                    len(recorder.pools) == generation and displaced.closed
+                ),
+                description=f"health-pool generation {generation} to finish rotating",
+            )
+            assert len(active_leases) == 1
+    finally:
         await health_pool.aclose()
 
 

@@ -31,7 +31,13 @@ from taskq._close import (
 )
 from taskq._dsn import dsn_host as _dsn_host
 from taskq._forkguard import guarded_connection_class
-from taskq.auth import credential_provider_of, dedup_providers_by_identity
+from taskq.auth import (
+    credential_provider_of,
+    dedup_providers_by_identity,
+    release_active_lease,
+    rollback_unpublished_lease,
+    with_lease_slot,
+)
 from taskq.backend._pg_capabilities import (
     PgCapabilities,
     probe_pg_capabilities,
@@ -688,6 +694,13 @@ class WorkerDeps:
     :func:`reload_credentials` (via ``notify_reconnect_fn``) can both trigger
     a reconnect; without mutual exclusion both build a new conn and the
     loser's LISTEN-registered conn leaks."""
+    leader_conn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    """Serializes leader-owned connection opens, probes, drops and closes.
+
+    A close and a reopen must not interleave their active-lease record,
+    capability probe, rollback and publication: the entry has to describe the
+    connection that survives the lifecycle operation.
+    """
     drain_failures: int = 0
     """Count of jobs that reached a non-success terminal state during
     until-idle drain mode. Incremented by di_consumer_loop when
@@ -1293,7 +1306,7 @@ async def open_worker_deps(
                 # open_dedicated_conn applies asyncpg's own connect timeout.
                 try:
                     leader_conn = await asyncio.wait_for(
-                        resolved_leader_factory(),
+                        with_lease_slot(resolved_leader_factory, "leader")(),
                         timeout=float(settings.reload_factory_timeout),
                     )
                 except TimeoutError as exc:
@@ -1749,45 +1762,51 @@ async def reload_credentials(
             published = False
             try:
                 old_pool: asyncpg.Pool = getattr(deps, pool_attr)
-                new_pool = await asyncio.wait_for(factory(), timeout=factory_timeout)
-                # A rotation can land on another server (a failover target, or
-                # a cluster rolled back a major), and this replacement is what
-                # every checkout of this role will run against. Probe it BEFORE
-                # publishing: a server below the floor must be refused while the
-                # healthy pool keeps serving, not after it has taken the old
-                # pool's place and that pool is draining. Every role is probed,
-                # not just the worker pool: a partial rotation that swapped only
-                # the dispatcher's pool must not leave that role's checkouts
-                # answered by the previous server.
-                capabilities = await _probe_pool_capabilities(
-                    new_pool,
-                    deps.settings,
-                    prefer_sql=role_reaches_pooler(deps.settings, direct_role=label != "worker"),
-                    context=f"before accepting the rotated {label} pool",
-                )
+                # Until the pool above (see `published`) is in place, the lease
+                # the factory just recorded belongs to a replacement that can
+                # still be refused by the probe or abandoned to cancellation.
+                with rollback_unpublished_lease(factory):
+                    new_pool = await asyncio.wait_for(factory(), timeout=factory_timeout)
+                    # A rotation can land on another server (a failover target, or
+                    # a cluster rolled back a major), and this replacement is what
+                    # every checkout of this role will run against. Probe it BEFORE
+                    # publishing: a server below the floor must be refused while the
+                    # healthy pool keeps serving, not after it has taken the old
+                    # pool's place and that pool is draining. Every role is probed,
+                    # not just the worker pool: a partial rotation that swapped only
+                    # the dispatcher's pool must not leave that role's checkouts
+                    # answered by the previous server.
+                    capabilities = await _probe_pool_capabilities(
+                        new_pool,
+                        deps.settings,
+                        prefer_sql=role_reaches_pooler(
+                            deps.settings, direct_role=label != "worker"
+                        ),
+                        context=f"before accepting the rotated {label} pool",
+                    )
 
-                async def _close_pool(p: asyncpg.Pool = new_pool, lbl: str = label) -> None:
-                    # Why default-arg binding: this closure is defined inside
-                    # the pool loop, a late-bound capture of new_pool/label
-                    # would close the last iteration's pool N times and leak
-                    # the rest.
-                    if lbl == "slot":
-                        clear_slot_pool_occupancy_source(p)
+                    async def _close_pool(p: asyncpg.Pool = new_pool, lbl: str = label) -> None:
+                        # Why default-arg binding: this closure is defined inside
+                        # the pool loop, a late-bound capture of new_pool/label
+                        # would close the last iteration's pool N times and leak
+                        # the rest.
+                        if lbl == "slot":
+                            clear_slot_pool_occupancy_source(p)
+                        else:
+                            clear_pool_occupancy_source(lbl, p)
+                        await close_pool_bounded(p, lbl, CLOSE_TIMEOUT_SECS)
+
+                    # Same bounded-teardown contract as _resolve_pool: never an
+                    # unbounded enter_async_context close.
+                    stack.push_async_callback(_close_pool)
+                    setattr(deps, pool_attr, new_pool)
+                    if label == "slot":
+                        set_slot_pool_occupancy_source(new_pool)
                     else:
-                        clear_pool_occupancy_source(lbl, p)
-                    await close_pool_bounded(p, lbl, CLOSE_TIMEOUT_SECS)
-
-                # Same bounded-teardown contract as _resolve_pool: never an
-                # unbounded enter_async_context close.
-                stack.push_async_callback(_close_pool)
-                setattr(deps, pool_attr, new_pool)
-                if label == "slot":
-                    set_slot_pool_occupancy_source(new_pool)
-                else:
-                    set_pool_occupancy_source(label, new_pool)
-                if label == "worker":
-                    deps.pg_capabilities = capabilities
-                published = True
+                        set_pool_occupancy_source(label, new_pool)
+                    if label == "worker":
+                        deps.pg_capabilities = capabilities
+                    published = True
                 _drain_old_pool(old_pool, label, drain_timeout, gate=deps.reload_gate)
                 reloaded.append(label)
             except asyncio.CancelledError:
@@ -1827,26 +1846,31 @@ async def reload_credentials(
                     reloaded.append("notify_conn")
                 else:
                     # Listener not started yet (or already stopped), swap directly.
+                    notify_factory = deps.notify_conn_factory
                     old_notify = deps.notify_conn
-                    new_notify = await asyncio.wait_for(
-                        deps.notify_conn_factory(), timeout=factory_timeout
-                    )
-                    if deps.settings.pg_tcp_keepalive:
-                        apply_keepalive_to_conn(new_notify, label="notify")
-                    channel = wake_channel(deps.settings.schema_name)
-                    # Why bounded: a freshly built conn can complete the
-                    # factory handshake and still black-hole on the LISTEN
-                    # execute. notify_listener_setup_timeout is the same
-                    # bound the bootstrap open and the reconnect loop apply
-                    # to the identical execute, not a second mechanism;
-                    # exhaustion follows this path's failure style: the
-                    # resource is logged and marked failed, the reload
-                    # continues.
-                    await asyncio.wait_for(
-                        new_notify.execute(f'LISTEN "{channel}"'),
-                        timeout=float(deps.settings.notify_listener_setup_timeout),
-                    )
-                    deps.notify_conn = new_notify
+                    # Until `deps.notify_conn` names it, the lease the factory
+                    # recorded belongs to a connection the LISTEN below can
+                    # still refuse.
+                    with rollback_unpublished_lease(notify_factory):
+                        new_notify = await asyncio.wait_for(
+                            notify_factory(), timeout=factory_timeout
+                        )
+                        if deps.settings.pg_tcp_keepalive:
+                            apply_keepalive_to_conn(new_notify, label="notify")
+                        channel = wake_channel(deps.settings.schema_name)
+                        # Why bounded: a freshly built conn can complete the
+                        # factory handshake and still black-hole on the LISTEN
+                        # execute. notify_listener_setup_timeout is the same
+                        # bound the bootstrap open and the reconnect loop apply
+                        # to the identical execute, not a second mechanism;
+                        # exhaustion follows this path's failure style: the
+                        # resource is logged and marked failed, the reload
+                        # continues.
+                        await asyncio.wait_for(
+                            new_notify.execute(f'LISTEN "{channel}"'),
+                            timeout=float(deps.settings.notify_listener_setup_timeout),
+                        )
+                        deps.notify_conn = new_notify
                     if old_notify is not None and old_notify is not new_notify:
                         _drain_old_conn(old_notify, "notify", drain_timeout)
                     reloaded.append("notify_conn")
@@ -1891,20 +1915,20 @@ async def reload_credentials(
         # just leader_conn, even though this function never touches
         # _leader_monitor_conn/_cron_conn directly.
         if deps.leader_conn_factory is not None and deps.leader_conn is not None:
-            old_leader = deps.leader_conn
-            try:
-                await asyncio.wait_for(old_leader.close(), timeout=drain_timeout)
-            except TimeoutError:
-                logger.warning("conn-drain-timeout", label="leader", drain_timeout=drain_timeout)
-                _terminate_conn_background(old_leader)
-            except Exception as exc:
-                logger.warning("conn-drain-error", label="leader", error=repr(exc))
-            # Identity-guard: the close above suspends, and the election
-            # watchdog may already have reopened leader_conn via the factory.
-            # Nulling unconditionally would orphan the fresh (possibly
-            # lock-holding) conn until GC.
-            if deps.leader_conn is old_leader:
-                deps.leader_conn = None
+            async with deps.leader_conn_lock:
+                old_leader = deps.leader_conn
+                try:
+                    await asyncio.wait_for(old_leader.close(), timeout=drain_timeout)
+                except TimeoutError:
+                    logger.warning(
+                        "conn-drain-timeout", label="leader", drain_timeout=drain_timeout
+                    )
+                    _terminate_conn_background(old_leader)
+                except Exception as exc:
+                    logger.warning("conn-drain-error", label="leader", error=repr(exc))
+                if deps.leader_conn is old_leader:
+                    deps.leader_conn = None
+                    release_active_lease(deps.leader_conn_factory, "leader")
             reloaded.append("leader_conn")
 
         # ── Redis ──────────────────────────────────────────────────

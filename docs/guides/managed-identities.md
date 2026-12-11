@@ -482,10 +482,18 @@ Two things per-connection refresh cannot do, for which the
 connection built by `make_pg_pool_factory` / `make_dedicated_conn_factory`
 records the credential it is issued on a `taskq.auth.ReloadSchedule`, and
 every consumer that rebuilds pools: the worker, `taskq ui serve`,
-`TaskQ`: reads its interval from that schedule:
+`TaskQ`: reads its interval from that schedule. The credential is recorded
+only once the pool or connection exists, under that factory's own identity:
+a build that fails on the provider, the connection, or a dedicated
+connection's setup hook leaves the lease of the resource still serving in
+place, and a schedule shared by several factories tracks each one
+separately.
 
-* `TASKQ_RELOAD_INTERVAL` (or `TaskQ(reload_interval=...)`) set: that
-  interval, always.
+* An explicit interval (`TASKQ_RELOAD_INTERVAL`, or
+  `TaskQ(reload_interval=...)`) wins by default. A programmatically supplied
+  `ReloadSchedule(cap_by_lease=True)` instead treats its own `configured`
+  interval as a **ceiling**. See
+  [Capping the configured interval by the active lease](#capping-the-configured-interval-by-the-active-lease).
 * Unset, and the provider reports a lease (`PgCredential.lease_duration`
   , `VaultDynamicDbProvider` reports the TTL Vault granted): **half the
   shortest lease seen so far** (`taskq.auth.LEASE_RELOAD_FRACTION`), so a
@@ -501,6 +509,76 @@ every consumer that rebuilds pools: the worker, `taskq ui serve`,
   authentication once the lease expires; SIGHUP / `deps.request_reload()`
   / `tq.reload_credentials()` still rotate it. Token providers never warn
   and never need a timer for ordinary per-connection refresh.
+
+#### Capping the configured interval by the active lease
+
+A single interval has to serve every lease a deployment is granted, and a
+lease can be shorter than the cadence an operator picked: Vault caps a
+lease at the issuing token's remaining TTL, so the same role can hand out
+an hour one minute and two minutes the next. `ReloadSchedule(configured=...,
+cap_by_lease=True)` makes the configured interval a **maximum** rather than
+an override:
+
+* The cadence is the shorter of `configured` and half the shortest lease the
+  pinned pairs **currently in service** hold, so a lease granted below the
+  configured interval tightens the rebuild and the pair is still replaced
+  before it is revoked.
+* When a later build is granted a longer lease, that factory's entry is
+  replaced and the cadence relaxes back up to `min(configured, lease/2)` -
+  up to `configured` once the lease is long enough.
+* A factory that switches to a token credential (static username, rotating
+  token) holds no lease any more and stops capping the cadence.
+
+It is opt-in because it reads leases by what each factory currently holds
+rather than by the shortest lease ever seen; the default schedule keeps the
+historical minimum so existing deployments see exactly the cadence they did
+before. Each tighten is logged as `pg-lease-reload-derived` with
+`configured_interval`, `cap_by_lease: true`, the `lease_duration` it was
+derived from and a `reason` distinguishing a lease-derived interval below the
+ceiling from a schedule that has no interval configured. A lease-derived
+interval at or above the ceiling logs nothing, exactly as before.
+
+```python no-exec — not executed: fragment, `dsn` and `provider` are the deployment's own
+from taskq import ReloadSchedule, make_pg_pool_factory
+
+schedule = ReloadSchedule(configured=3600.0, cap_by_lease=True)
+pool_factory = make_pg_pool_factory(dsn, provider, reload_schedule=schedule)
+```
+
+`ReloadSchedule` is importable from the top-level package as well as from
+`taskq.auth`, and can be passed to either Postgres factory builder's
+`reload_schedule=` so the consumer and the factories can share one instance.
+
+A replacement a consumer refuses after the factory built it - a pool or
+connection below the required PostgreSQL version, a rebuilt notify connection
+whose `LISTEN` fails - is closed without being published, and the lease it was
+issued does not stand in for the resource still serving. The worker reads the
+schedules its factories declare as one cadence: when several of them are
+capped it takes the tightest ceiling they declare and still follows their
+active leases, so leases recorded per factory keep bounding the rebuild of
+all of them.
+
+A factory's entry stands for the resource it built, which is what a rebuild
+replaces. A consumer that keeps several resources open from one factory at
+once - the maintenance leader's election, monitor and cron connections - names
+each with `taskq.auth.with_lease_slot(factory, label)`, so all three leases
+count toward the cadence instead of only the one built last, and a refused
+rebuild rolls back that resource alone.
+
+A consumer that closes one of those resources without building a replacement
+releases its entry with `taskq.auth.release_active_lease(factory, label)`:
+once the connection is gone it is no longer in service, and a lease it left
+behind would hold the whole worker on a dead connection's short cadence. The
+maintenance leader does this when it demotes (closing its monitor and cron
+connections, which are only reopened if it is elected again) and when it
+abandons a won election it cannot finish.
+
+A lease recorded while the worker's reload timer is already parked - a notify
+health reconnect, a leader connection open - re-arms that timer at the new
+cadence instead of waiting out the interval the coordinator read before the
+change (`ReloadSchedule.on_change()` is the notification; a lease change is
+not a reload request, so the coordinator re-reads and re-arms without
+rebuilding anything).
 
 All four triggers run the same `reload_credentials` path:
 

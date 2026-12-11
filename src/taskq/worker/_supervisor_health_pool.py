@@ -367,6 +367,7 @@ class SupervisorHealthPool:
         self.schema = schema
         """The schema the health query reads (``health_pg_schema`` or the setting)."""
         self._factory_builder = factory_builder
+        self._factory: PoolFactory | None = None
         self._probe = probe
         self._schedule = schedule
         self._provider = provider
@@ -396,17 +397,23 @@ class SupervisorHealthPool:
     async def _build_pool(self) -> asyncpg.Pool:
         """Open and probe one replacement pool, refusing to leak a failed one.
 
-        The factory is built per attempt so an endpoint the pool configuration
-        refuses (a direct-TLS/sslmode conflict, a pinned pool floor) fails
-        inside this acquisition path - which releases the provider - instead of
-        somewhere only the success path covers. The open is bounded by
+        The factory is built lazily on the first attempt so an endpoint the
+        pool configuration refuses (a direct-TLS/sslmode conflict, a pinned
+        pool floor) fails inside this acquisition path - which releases the
+        provider - instead of somewhere only the success path covers. It is
+        reused thereafter, keeping one active schedule source across rotations;
+        its per-build init and lifecycle hooks still run on every attempt.
+        The open is bounded by
         ``TASKQ_PG_CONNECT_TIMEOUT``: the credential fetch runs inside the
         factory, before asyncpg parses the DSN, so it is the only bound
         covering a hung token endpoint. A pool that opens but fails the floor
         probe is closed before the failure propagates, so a refused
         replacement never outlives the attempt.
         """
-        factory = self._factory_builder()
+        factory = self._factory
+        if factory is None:
+            factory = self._factory_builder()
+            self._factory = factory
         pool = await open_within_connect_budget(factory(), budget=self._connect_timeout)
         try:
             await self._probe(pool)

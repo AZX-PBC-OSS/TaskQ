@@ -3719,6 +3719,15 @@ def _worker_reload_schedule(deps: WorkerDeps) -> ReloadSchedule:
     one per factory, so the schedules are composed and the shortest lease
     across them wins. Live: a lease recorded on a later rebuild is seen
     through the composite.
+
+    A capped declaration survives the composition: one schedule is adopted
+    directly when the worker setting does not conflict, and several compose
+    into a capped composite whose ``configured`` is the tightest ceiling they
+    declare, so a capped factory keeps overriding its own cadence with the
+    lease it is serving rather than being wrapped into a legacy parent that
+    would arm no timer at all. Schedules that are all legacy compose exactly
+    as before, and an explicit ``settings.reload_interval`` stays the
+    operator's override.
     """
     declared: dict[int, ReloadSchedule] = {}
     for factory in (
@@ -3732,9 +3741,21 @@ def _worker_reload_schedule(deps: WorkerDeps) -> ReloadSchedule:
         schedule = reload_schedule_of(factory) if factory is not None else None
         if schedule is not None:
             declared.setdefault(id(schedule), schedule)
-    return ReloadSchedule(
-        configured=deps.settings.reload_interval, sources=tuple(declared.values())
-    )
+    schedules = tuple(declared.values())
+    override = deps.settings.reload_interval
+    if len(schedules) == 1 and schedules[0].cap_by_lease:
+        schedule = schedules[0]
+        if override is None or schedule.configured == override:
+            return schedule
+    capped = [schedule for schedule in schedules if schedule.cap_by_lease]
+    if override is None and capped:
+        ceilings = [schedule.configured for schedule in capped if schedule.configured is not None]
+        return ReloadSchedule(
+            configured=min(ceilings) if ceilings else None,
+            sources=schedules,
+            cap_by_lease=True,
+        )
+    return ReloadSchedule(configured=override, sources=schedules)
 
 
 async def _reload_coordinator_loop(
@@ -3762,6 +3783,12 @@ async def _reload_coordinator_loop(
 
     Semantics:
 
+    * The timer is re-armed whenever the schedule's leases change, not just
+      after this loop's own reload: a notify health reconnect or a leader
+      connection open records a lease out of band, and a wait already parked
+      on the old interval would let that resource expire. A change re-reads
+      the interval and arms a fresh timer; it is not a reload request - the
+      reconnect already rebuilt its own resource.
     * The event is cleared *before* each reload and never cleared after,
       so a SIGHUP arriving mid-reload, success or failure, is honored
       by exactly one follow-up reload. (Event coalescing: N signals
@@ -3794,49 +3821,100 @@ async def _reload_coordinator_loop(
             "reload-interval-derived-from-lease",
             reload_interval=schedule.interval,
             lease_duration=schedule.lease_duration,
-            reason="TASKQ_RELOAD_INTERVAL is unset; pools pinned to an issued lease pair "
-            "are rebuilt at half the shortest lease TTL the provider granted",
+            configured_interval=schedule.configured,
+            cap_by_lease=schedule.cap_by_lease,
+            reason=(
+                "TASKQ_RELOAD_INTERVAL is unset; pools pinned to an issued lease pair "
+                "are rebuilt at half the shortest lease TTL the provider granted"
+                if schedule.configured is None
+                else "the lease-derived interval is below the configured reload interval; "
+                "pools pinned to an issued lease pair are rebuilt at half the shortest "
+                "active lease TTL"
+            ),
         )
 
+    loop = asyncio.get_running_loop()
+    armed_interval: float | None = None
+    timer_deadline: float | None = None
+    reset_timer = True
     while not shutdown.is_set():
-        # Re-read per wait: a lease granted shorter on a rebuild tightens
-        # the cadence from the next wait on.
-        interval = schedule.interval
-        # Wait for a reload request, the interval timer, or shutdown.
-        waiters: list[
-            asyncio.Task[Any]
-        ] = [  # Why: heterogeneous task results (Event.wait → bool, sleep → None); results are never read, only completion matters.
-            asyncio.create_task(deps.reload_event.wait()),
-            asyncio.create_task(shutdown.wait()),
-        ]
-        if interval is not None:
-            waiters.append(asyncio.create_task(asyncio.sleep(interval)))
-        try:
-            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            # cancel all the pending waiters first, then reap each through the
-            # reaper helper. The one-per-lap cancel + bare suppress(await) let
-            # the reaper's own concurrent cancellation die inside the suppress
-            # (the F-DEMO-2's exact shape) and orphan the remaining waiters —
-            # the two leaked Event.wait tasks the guard caught. Our own cancel
-            # propagates: after the bounded reap completes, never swallowed.
-            pending = [t for t in waiters if not t.done()]
-            for task in pending:
-                task.cancel()
-            own: asyncio.CancelledError | None = None
-            for task in pending:
-                try:
-                    await reap_cancelled_child(task)
-                except asyncio.CancelledError as exc:
-                    # the reaper re-raised our cancel: noted — the
-                    # remaining children are reaped first.
-                    own = exc
-            if own is not None:
-                raise own
+        # Re-read per wait: a lease granted shorter on a rebuild tightens the
+        # cadence from the next wait on, and a notify reconnect or leader open
+        # that records a lease out of band sets the change event below, which
+        # re-arms this lap instead of reloading (it already rebuilt its own
+        # resource) or waiting out an interval the change has superseded.
+        with schedule.on_change() as lease_changed:
+            interval = schedule.interval
+            fresh_interval = reset_timer or interval != armed_interval
+            if fresh_interval:
+                armed_interval = interval
+                timer_deadline = None if interval is None else loop.time() + interval
+                reset_timer = False
+            # An unrelated lease change can leave the effective interval
+            # unchanged. Keep its original deadline: restarting the full
+            # interval here would postpone the shortest live pair's rebuild.
+            # Wait for a reload request, the interval timer, a lease change or
+            # shutdown.
+            reload_wait = asyncio.create_task(deps.reload_event.wait())
+            shutdown_wait = asyncio.create_task(shutdown.wait())
+            change_wait = asyncio.create_task(lease_changed.wait())
+            waiters: list[
+                asyncio.Task[Any]
+            ] = [  # Why: heterogeneous task results (Event.wait → bool, sleep → None); results are never read, only completion matters.
+                reload_wait,
+                shutdown_wait,
+                change_wait,
+            ]
+            timer: asyncio.Task[Any] | None = None
+            if timer_deadline is not None:
+                seconds = (
+                    interval
+                    if fresh_interval and interval is not None
+                    else max(0.0, timer_deadline - loop.time())
+                )
+                timer = asyncio.create_task(asyncio.sleep(seconds))
+                waiters.append(timer)
+            try:
+                done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                # cancel all the pending waiters first, then reap each through the
+                # reaper helper. The one-per-lap cancel + bare suppress(await) let
+                # the reaper's own concurrent cancellation die inside the suppress,
+                # orphaning the remaining waiters —
+                # the two leaked Event.wait tasks the guard caught. Our own cancel
+                # propagates: after the bounded reap completes, never swallowed.
+                pending = [t for t in waiters if not t.done()]
+                for task in pending:
+                    task.cancel()
+                own: asyncio.CancelledError | None = None
+                for task in pending:
+                    try:
+                        await reap_cancelled_child(task)
+                    except asyncio.CancelledError as exc:
+                        # the reaper re-raised our cancel: noted — the
+                        # remaining children are reaped first.
+                        own = exc
+                if own is not None:
+                    raise own
 
-        if shutdown.is_set():
-            return
+            if shutdown.is_set():
+                return
 
+            # A timer or a reload request reloads. The change event alone is a
+            # re-arm only, so this lap re-reads the interval and waits again.
+            reload_triggered = (
+                reload_wait in done
+                or deps.reload_event.is_set()
+                or (timer is not None and timer in done)
+            )
+            if not reload_triggered:
+                # A SIGHUP that raced the change leaves reload_event set and is
+                # honored by the next lap; nothing is rebuilt here.
+                continue
+
+        # A reload starts a fresh cadence when it finishes. A change-only lap
+        # with the same interval instead keeps the deadline armed above.
+        reset_timer = True
         deps.reload_event.clear()
 
         if deps.shutdown_phase is not ShutdownPhase.NONE:

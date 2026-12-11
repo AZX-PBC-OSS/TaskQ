@@ -107,6 +107,7 @@ from taskq.auth import (
     make_pg_pool_factory,
     make_redis_client_factory,
     reload_schedule_of,
+    rollback_unpublished_lease,
 )
 from taskq.backend._filter_sql import (
     build_filter_conditions,  # pyright: ignore[reportPrivateUsage]  # Why: the one filter-to-WHERE builder shared by the client's list and cancel_where; the cancel-where dry-run must preview the exact predicate set the write will apply, so re-deriving the conditions in the CLI would let the two drift.
@@ -2324,7 +2325,9 @@ async def _ui_credential_rotation(
     The cadence is the operator's ``TASKQ_RELOAD_INTERVAL`` when set,
     otherwise derived from the lease the factory was granted (half the
     TTL, see :class:`taskq.auth.ReloadSchedule`); a factory whose schedule
-    can derive nothing only rotates on SIGHUP, and has already warned.
+    can derive nothing only rotates on SIGHUP, and has already warned. A
+    declared capped schedule is adopted directly when the UI setting does
+    not conflict, so wrapping it cannot discard its configured ceiling.
 
     A rebuild builds the new pool first and swaps it into
     ``app.state.taskq_pg_pool`` only once it exists, so a failed factory call
@@ -2337,25 +2340,37 @@ async def _ui_credential_rotation(
     from taskq._reload_loop import run_reload_schedule
 
     declared = reload_schedule_of(pool_factory)
-    schedule = ReloadSchedule(
-        configured=settings.reload_interval,
-        sources=(declared,) if declared is not None else (),
-    )
+    if (
+        declared is not None
+        and declared.cap_by_lease
+        and (settings.reload_interval is None or declared.configured == settings.reload_interval)
+    ):
+        schedule = declared
+    else:
+        schedule = ReloadSchedule(
+            configured=settings.reload_interval,
+            sources=(declared,) if declared is not None else (),
+        )
     trigger = asyncio.Event()
 
     async def _rebuild() -> None:
-        new_pool = await _build_ui_pool(pool_factory)
-        # The replacement may reach a different server (a failover target, a
-        # cluster rolled back a major). Probe it BEFORE publishing: a
-        # below-floor server is refused while the live pool keeps serving, and
-        # the refused replacement is closed rather than leaked.
-        try:
-            await _probe_pg_floor(new_pool, settings)
-        except BaseException:
-            await close_pool_bounded(new_pool, "ui-admin-reload", CLOSE_TIMEOUT_SECS)
-            raise
-        old_pool = _ui_live_pool(application)
-        application.state.taskq_pg_pool = new_pool
+        # Until the replacement is published, the lease the factory recorded
+        # belongs to a pool that may still be refused (below the floor) or
+        # abandoned to cancellation: roll it back rather than letting it
+        # replace the live pool's active lease.
+        with rollback_unpublished_lease(pool_factory):
+            new_pool = await _build_ui_pool(pool_factory)
+            # The replacement may reach a different server (a failover target, a
+            # cluster rolled back a major). Probe it BEFORE publishing: a
+            # below-floor server is refused while the live pool keeps serving, and
+            # the refused replacement is closed rather than leaked.
+            try:
+                await _probe_pg_floor(new_pool, settings)
+            except BaseException:
+                await close_pool_bounded(new_pool, "ui-admin-reload", CLOSE_TIMEOUT_SECS)
+                raise
+            old_pool = _ui_live_pool(application)
+            application.state.taskq_pg_pool = new_pool
         await close_pool_bounded(old_pool, "ui-admin-reload", CLOSE_TIMEOUT_SECS)
 
     loop = asyncio.get_running_loop()

@@ -23,6 +23,7 @@ import asyncpg
 import pytest
 
 from taskq._json import dumps_str
+from taskq.auth import ReloadSchedule, make_dedicated_conn_factory
 from taskq.backend.clock import Clock
 from taskq.backend.postgres import PostgresBackend
 from taskq.constants import (
@@ -46,6 +47,7 @@ from taskq.worker.notify import (
     notify_listener_loop,
     reconnect_notify_conn,
 )
+from tests._lease_provider import LeaseProvider
 from tests._ns_patch import module_ns_proxy
 
 # ---- Helpers ----------------------------------------------------------------------------------------------------------------------
@@ -365,11 +367,19 @@ class TestReconnectPath:
                 await _health_check_loop(deps, backend, shutdown, channels)
 
             task = asyncio.create_task(_runner())
-            await asyncio.sleep(0.05)
-
-            shutdown.set()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            try:
+                # The loop probes after one health-check interval and the
+                # reconnect itself does bounded work, so waiting for the swap is
+                # what the assertions below need; sleeping a fixed span raced it
+                # under parallel load.
+                await wait_for_condition(
+                    lambda: deps.notify_conn is new_conn,
+                    description="the health check to reconnect the notify connection",
+                )
+            finally:
+                shutdown.set()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
 
             assert old_conn.remove_listener.called
             assert old_conn.close.called
@@ -805,6 +815,41 @@ class TestShutdownTeardownRace:
 
 
 class TestReconnectInternal:
+    async def test_a_rejected_connection_leaves_the_live_connections_lease_in_place(
+        self,
+    ) -> None:
+        """A rebuilt connection whose LISTEN setup fails is closed, never
+        published: the lease the factory recorded belongs to the connection
+        still serving, so the capped cadence must not follow it."""
+        schedule = ReloadSchedule(cap_by_lease=True)
+        provider = LeaseProvider(lease_duration=120)
+        factory = make_dedicated_conn_factory(
+            "postgresql://user@host:5432/db", provider, reload_schedule=schedule
+        )
+        live = _mock_conn()
+        rejected = _mock_conn()
+        rejected.execute = AsyncMock(side_effect=RuntimeError("LISTEN failed"))
+        deps = _make_mock_deps()
+        deps.notify_conn = live
+        deps.notify_conn_factory = factory
+        backend = _make_backend()
+
+        import taskq.worker.notify as notify_mod
+
+        with pytest.MonkeyPatch().context() as monkeypatch:
+            monkeypatch.setattr(notify_mod, "logger", Mock())
+            monkeypatch.setattr(asyncpg, "connect", AsyncMock(return_value=live))
+            await factory()
+            assert schedule.interval == 60.0
+
+            provider.lease_duration = 7200
+            monkeypatch.setattr(asyncpg, "connect", AsyncMock(return_value=rejected))
+            with pytest.raises(RuntimeError, match="LISTEN failed"):
+                await reconnect_notify_conn(deps, backend, _make_channels(backend))
+
+        assert deps.notify_conn is live
+        assert schedule.interval == 60.0
+
     async def test_reconnect_assigns_new_connection_to_deps(self) -> None:
         """reconnect_notify_conn opens a new connection, assigns it to deps.notify_conn,
         and calls add_listener for each channel.

@@ -56,6 +56,7 @@ _NEW_EXPORTS = [
     "RedriveBatchResult",
     "RedriveOutcome",
     "RedriveStatus",
+    "ReloadSchedule",
     "ReservationSlotShapeError",
     "ReservationSlotShapeViolation",
     "SAMLSettings",
@@ -146,6 +147,20 @@ def test_worker_boot_policy_and_refusal_hierarchy_share_one_definition() -> None
 
 
 # -- Structural verification --
+
+
+def test_reload_schedule_is_one_public_surface() -> None:
+    """``taskq.ReloadSchedule`` resolves to ``taskq.auth.ReloadSchedule``.
+
+    An embedder that builds a capped schedule from the top-level package must
+    hand the factory builders the class they accept, or the schedule it
+    configured would never be the one recording leases.
+    """
+    import taskq.auth as auth_mod
+
+    assert taskq.ReloadSchedule is auth_mod.ReloadSchedule
+    assert "ReloadSchedule" in auth_mod.__all__
+    assert "ReloadSchedule" in taskq.__all__
 
 
 def test_verify_reservation_slots_is_one_public_surface() -> None:
