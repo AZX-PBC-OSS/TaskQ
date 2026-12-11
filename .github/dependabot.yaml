@@ -28,12 +28,20 @@ updates:
       interval: weekly
     open-pull-requests-limit: 5
 
-  # examples/Dockerfile pins `python:3.12-slim` (tracked by the `docker`
-  # ecosystem); examples/docker-compose.yml and the root docker-compose.yml
-  # pin service images (e.g. postgres:18.4) — those are tracked by the
-  # `docker-compose` ecosystem, not `docker`. `docker` requires a Dockerfile
-  # or Kubernetes manifest and fails with `dependency_file_not_found` on a
-  # compose-only directory, which is what the root is.
+  # The root Dockerfile pins its uv builder and Python runtime base images,
+  # tracked by the `docker` ecosystem. Root docker-compose.yml and
+  # examples/docker-compose.yml pin service images (e.g. postgres, redis),
+  # tracked by the `docker-compose` ecosystem, not `docker`:
+  # `docker-compose` reads compose files only, while `docker` requires a
+  # Dockerfile or Kubernetes manifest and fails with
+  # `dependency_file_not_found` on a compose-only directory. Directories
+  # with both file kinds (root, examples) therefore carry one entry of each.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+
   - package-ecosystem: docker-compose
     directory: /
     schedule:

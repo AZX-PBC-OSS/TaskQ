@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, wave2-integration, perf/production-readiness-sweep]
+    branches: [main, wave2-integration]
   pull_request:
     branches: [main, wave2-integration]
 
