@@ -375,7 +375,7 @@ def _heartbeat_deps(conn: _RecordingConn, *, disowned: set[UUID]) -> WorkerDeps:
             "TASKQ_LOCK_LEASE": "3.0",
             "TASKQ_WATCHDOG_LOOP_LAG_BUDGET": "1.2",
             "TASKQ_WATCHDOG_LOOP_LAG_WARN_BUDGET": "0.5",
-            "TASKQ_WATCHDOG_CHECK_INTERVAL": "0.25",  # the lag lattice: check < warn (the F6 storm refusal)
+            "TASKQ_WATCHDOG_CHECK_INTERVAL": "0.25",  # check interval must stay below the lag warn budget
             "TASKQ_CANCELLATION_GRACE_PERIOD": "0.0",
             "TASKQ_CLEANUP_GRACE_PERIOD": "0.0",
         }
@@ -659,7 +659,7 @@ async def test_producer_reowns_a_disowned_job_it_claims_again() -> None:
             count=lambda: 0,
             intent_count=lambda: 0,
             mark_enqueued=ActiveJobRegistry().mark_enqueued,
-            queued_ids=lambda: [],
+            queued_ids=list,
         ),
     )
     local_queue: asyncio.Queue[JobRow] = asyncio.Queue(maxsize=1)

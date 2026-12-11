@@ -1,6 +1,6 @@
 """Smoke tests for the example apps' entry points.
 
-``test_actor_imports`` is a pure import test (no containers needed).
+Pure import and ledger feed/validation checks need no containers.
 ``test_trigger_app_enqueue`` drives ``examples.app`` through ``TestClient``
 against testcontainers PG + Redis to verify the trigger app can enqueue a job
 and redirect to the admin sidecar. The FastAPI example's own assembly is
@@ -9,6 +9,7 @@ exercised in ``tests/test_fastapi_app.py``.
 
 import asyncio
 import re
+from pathlib import Path
 from types import ModuleType
 
 import asyncpg
@@ -85,6 +86,60 @@ def test_ticker_cron_auto_registered() -> None:
     assert spec.cron_expr == "* * * * * */30"
     assert spec.name == "ticker"
     assert spec.enabled is True
+
+
+# ── Ledger feed producer/consumer smoke ───────────────────────────────
+
+
+def test_ledger_feed_validation_produces_expected_quarantine_reasons(
+    tmp_path: Path,
+) -> None:
+    """Every generated invalid class is refused with its documented reason."""
+    from collections import Counter
+
+    from examples.ledger_import.feed import (
+        expected_invalid_reason_counts,
+        generate_feed,
+        read_feed,
+    )
+    from examples.ledger_import.workflow import validation_reasons
+
+    feed_path = tmp_path / "ledger.jsonl"
+    generate_feed(str(feed_path), rows=66)
+
+    actual = Counter(
+        reason for row in read_feed(str(feed_path)) for reason in validation_reasons(row)
+    )
+
+    assert dict(actual) == expected_invalid_reason_counts(66)
+
+
+def test_ledger_validation_posting_date_horizon_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Posting dates on the pinned local calendar day are accepted; the next day is refused."""
+    from datetime import date, timedelta
+
+    import examples.ledger_import.models as ledger_models
+    import examples.ledger_import.workflow as ledger_workflow
+
+    pinned_today = date(2026, 6, 15)
+    monkeypatch.setattr(ledger_models, "posting_date_today", lambda: pinned_today)
+    monkeypatch.setattr(ledger_workflow, "posting_date_today", lambda: pinned_today)
+
+    base_row: dict[str, object] = {
+        "entry_id": "e_boundary",
+        "account": "AC000001",
+        "amount": 100.0,
+        "currency": "USD",
+        "memo": "boundary check",
+    }
+
+    today_row = {**base_row, "posted_at": pinned_today.isoformat()}
+    tomorrow_row = {**base_row, "posted_at": (pinned_today + timedelta(days=1)).isoformat()}
+
+    assert ledger_workflow.validation_reasons(today_row) == []
+    assert ledger_workflow.validation_reasons(tomorrow_row) == ["posted_at_not_in_future"]
 
 
 # ── Trigger app enqueue smoke ──────────────────────────────────

@@ -692,7 +692,7 @@ def test_prefix_walk_covers_every_url_bearing_attribute(
                 f"{page} emits the relative URL {url!r}: relative URLs "
                 "resolve against the page's own path, not the prefix"
             )
-            assert url.startswith(base_path) or url.startswith(external_prefix), (
+            assert url.startswith((base_path, external_prefix)), (
                 f"{page} emits {url!r} without the external prefix"
             )
             checked += 1

@@ -195,6 +195,8 @@ uv run --no-sync ruff format .
 uv run --no-sync ruff format --check .
 ```
 
+The Admin UI's first-party JavaScript under `src/taskq/web/static` is linted by `oxlint`, pinned in `package.json`'s `devDependencies` and configured in `.oxlintrc.json` (which ignores vendored `*.min.js` bundles). `make lint-js` runs the same command CI runs (`npm ci` then `npm run lint:js`), so any new first-party Admin JS file in `src/taskq/web/static` is checked automatically.
+
 ### Running All Quality Checks
 
 Before submitting a PR, run all quality checks:
@@ -203,6 +205,7 @@ Before submitting a PR, run all quality checks:
 make test          # tests with the parallel runner
 make type-check    # pyright src/taskq tests
 make lint          # ruff check . + ruff format --check .
+make lint-js       # oxlint over the first-party Admin UI JavaScript
 make dead-code     # vulture dead-code gate
 ```
 
@@ -244,6 +247,7 @@ make dead-code     # vulture dead-code gate
    make test-fast   # non-integration tests only
    make type-check  # pyright src/taskq tests
    make lint        # ruff check . + ruff format --check .
+   make lint-js     # oxlint over the first-party Admin UI JavaScript
    make dead-code   # vulture dead-code gate
    ```
 

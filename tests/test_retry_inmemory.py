@@ -48,8 +48,6 @@ _START = datetime(2025, 1, 1, tzinfo=UTC)
 class _TestPayload(BaseModel):
     """Minimal payload model for @actor type-inference in tests."""
 
-    pass
-
 
 # ── (in-memory variant): hook fires exactly once after exhaustion ──
 

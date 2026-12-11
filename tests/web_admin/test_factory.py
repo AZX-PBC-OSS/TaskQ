@@ -791,7 +791,7 @@ def test_time_ago_naive_datetime_adds_utc() -> None:
     """_time_ago handles naive datetimes by adding UTC."""
     from datetime import datetime
 
-    past = datetime(2020, 1, 1)
+    past = datetime(2020, 1, 1)  # noqa: DTZ001  # Why: a naive datetime is the input _time_ago must treat as UTC.
     result = _render_time_ago(past)
     assert isinstance(result, str)
     assert result != "—"

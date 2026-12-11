@@ -662,7 +662,7 @@ def _tap_workflow_deps_teardown(monkeypatch: pytest.MonkeyPatch, lifecycle: list
     import taskq.workflows._worker_execution as wf_execution
 
     monkeypatch.setattr(wf_execution, "workflow_execution_capable", lambda: True)
-    monkeypatch.setattr(wf_execution, "project_workflow_actor_configs", lambda: [])
+    monkeypatch.setattr(wf_execution, "project_workflow_actor_configs", list)
     monkeypatch.setattr(wf_execution, "collect_workflow_rate_limits", lambda registry: ([], []))
     monkeypatch.setattr(wf_execution, "collect_workflow_reservations", lambda registry: ([], []))
     monkeypatch.setattr(wf_execution, "workflow_deps_factory_count", lambda: 0)
@@ -1003,7 +1003,7 @@ async def test_register_worker_metadata_carries_workflow_execution_stamp(
     """The capable boot's stamp: `workflow_execution=True` rides the
     workers row's metadata — the claim fence's execution leg reads it as
     data (one pkey probe per round), so a flow row is claimable only by a
-    worker whose boot ran the F3 projection (the definitions imported)."""
+    worker whose boot projected its workflow actor definitions."""
     mock_conn = AsyncMock()
     mock_pool = MagicMock()
     mock_pool.acquire.return_value.__aenter__ = AsyncMock(return_value=mock_conn)
@@ -1063,7 +1063,7 @@ async def test_main_records_the_workflow_capability_on_deps(
     # subject; empty stubs keep this file's DB-free harness intact) and a
     # vanilla boot must land on deps as the value register_worker saw.
     monkeypatch.setattr(_wf_exec, "workflow_execution_capable", lambda: True)
-    monkeypatch.setattr(_wf_exec, "project_workflow_actor_configs", lambda: [])
+    monkeypatch.setattr(_wf_exec, "project_workflow_actor_configs", list)
     monkeypatch.setattr(_wf_exec, "collect_workflow_rate_limits", lambda registry: ([], []))
     monkeypatch.setattr(_wf_exec, "collect_workflow_reservations", lambda registry: ([], []))
     with _use_test_harness(settings) as h:

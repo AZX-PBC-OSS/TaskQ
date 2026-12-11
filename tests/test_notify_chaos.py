@@ -18,10 +18,11 @@ import asyncio
 from collections.abc import Iterator
 from datetime import timedelta
 from enum import Enum, auto
+from unittest.mock import Mock
 
 import asyncpg
 import pytest
-from hypothesis import given
+from hypothesis import given, settings
 from hypothesis import strategies as st
 from testcontainers.community.postgres import PostgresContainer
 
@@ -545,6 +546,9 @@ def _op_strategy() -> st.SearchStrategy[list[_Op]]:
 
 
 @given(ops=_op_strategy())
+# Event-loop scheduling under xdist is not a behavioural bound;
+# pytest-timeout remains the stall guard.
+@settings(deadline=None)
 def test_tp1_property_concurrent_enter_exit_notify(ops: list[_Op]) -> None:
     """Property test - concurrent enter/exit/notify on the registry.
     Generates sequences of enter/exit/notify operations. A model list
@@ -552,8 +556,6 @@ def test_tp1_property_concurrent_enter_exit_notify(ops: list[_Op]) -> None:
     the model's open-set must have ``is_set() == True`` in the SUT.
     Events that have been exited are not in ``_wake_subscribers``.
     """
-    from unittest.mock import Mock
-
     mock_deps = Mock()
     mock_deps.settings.schema_name = "taskq_test"
     mock_deps.worker_pool = Mock()
@@ -590,7 +592,7 @@ def test_tp1_property_concurrent_enter_exit_notify(ops: list[_Op]) -> None:
                         backend._wake_subscribers.discard(event)
             elif op is _Op.NOTIFY:
                 cb(Mock(), 0, "taskq_wake_taskq_test", "")
-                for _, e in list(open_set):
+                for _, e in open_set:
                     assert e.is_set(), "notify should set every open event"
 
         if open_set:

@@ -86,7 +86,7 @@ def _refuse_terminal_batch_members(self: "InMemoryBackend", args_list: list[Enqu
         # that can name one.
         with suppress(ValueError):
             seen[str(raw)] = UUID(str(raw))
-    for _batch_id_str, batch_id in seen.items():
+    for batch_id in seen.values():
         row = self._batches.get(batch_id)
         if row is not None and row.status != "active":
             raise BatchIdExistsError(batch_id, reason="terminal")

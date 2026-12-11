@@ -17,11 +17,11 @@
     // access throws when the browser has it disabled, which must cost the
     // persisted preference only — not the icon boot and confirms below.
     function storedTheme() {
-        try { return localStorage.theme || null; } catch (e) { return null; }
+        try { return localStorage.theme || null; } catch { return null; }
     }
 
     function persistTheme(theme) {
-        try { localStorage.theme = theme; } catch (e) { /* preference only */ }
+        try { localStorage.theme = theme; } catch { /* preference only */ }
     }
 
     function systemPrefersDark() {

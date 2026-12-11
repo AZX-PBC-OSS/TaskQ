@@ -19,7 +19,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import Any, Final, cast
 from uuid import UUID
 
 import asyncpg
@@ -68,9 +68,6 @@ from taskq.queue_capacity import (
 )
 from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.ratelimit.reservation import SlotSyncTarget, sync_slots_with_conn
-
-if TYPE_CHECKING:
-    import asyncpg
 
 logger = get_logger(__name__)
 

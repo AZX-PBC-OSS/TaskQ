@@ -1,0 +1,17 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "ignorePatterns": ["**/*.min.js"],
+  "env": {
+    "browser": true
+  },
+  "globals": {
+    "Alpine": "readonly",
+    "lucide": "readonly"
+  },
+  "categories": {
+    "correctness": "error"
+  },
+  "rules": {
+    "no-undef": "error"
+  }
+}

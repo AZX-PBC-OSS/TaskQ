@@ -1488,7 +1488,7 @@ def test_migrate_status_uses_dotenv_provider(
     monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
     monkeypatch.setattr("taskq.migrate.list_applied", AsyncMock(return_value=set()))
     monkeypatch.setattr("taskq.migrate.checksum_drifts", AsyncMock(return_value={}))
-    monkeypatch.setattr("taskq.migrate.discover", lambda: [])
+    monkeypatch.setattr("taskq.migrate.discover", list)
 
     result = runner.invoke(app, ["migrate", "status"])
     assert result.exit_code == 0, f"stderr: {result.stderr}"

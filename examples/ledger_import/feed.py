@@ -13,7 +13,7 @@ import random
 from datetime import UTC, date, timedelta
 from pathlib import Path
 
-from examples.ledger_import.models import CURRENCIES, MEMO_MAX_CHARS
+from examples.ledger_import.models import CURRENCIES, MEMO_MAX_CHARS, posting_date_today
 
 # Every nth row is invalid; the classes cycle in a fixed order so each
 # intake rule gets its share of the quarantine.
@@ -99,7 +99,7 @@ def generate_feed(path: str, rows: int, seed: int = 7) -> str:
     are genuinely in the future when the import validates them.
     """
     rng = random.Random(seed)  # noqa: S311 — deterministic feed, not crypto
-    today = date.today()
+    today = posting_date_today()
     digest = hashlib.sha256()
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     with Path(path).open("w", encoding="utf-8") as fh:

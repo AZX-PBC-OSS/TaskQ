@@ -79,7 +79,7 @@ class _ProgressBuffer:
     # it (against statement doubles that ignore the bound values).
     attempt: int = 0
     pending_seq_delta: int = 0
-    pending_state: dict[str, object] = field(default_factory=lambda: {})
+    pending_state: dict[str, object] = field(default_factory=dict[str, object])
     encoded_data: _EncodedProgressData | None = None
     dirty: bool = False
     last_flush_at: float = 0.0

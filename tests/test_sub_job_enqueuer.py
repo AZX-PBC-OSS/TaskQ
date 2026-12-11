@@ -110,8 +110,6 @@ def _make_enqueuer(
 class _StubConn:
     """Minimal asyncpg.Connection stand-in for LOOP-scope resolved dict."""
 
-    pass
-
 
 # ── Sub-enqueue uses loop-scope conn when available ──────────────
 
@@ -772,7 +770,7 @@ async def test_enqueue_batch_injects_batch_id_buffered() -> None:
 
     await enqueuer.flush_buffer()
 
-    for _job_id, row in backend._jobs.items():
+    for row in backend._jobs.values():
         assert "batch_id" in row.metadata
 
     flushed_batch_ids: set[str] = set()

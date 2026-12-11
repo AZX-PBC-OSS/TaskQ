@@ -34,8 +34,6 @@ from taskq.retry import (
 )
 from taskq.testing.actor import StubActorConfig
 
-_NOW = datetime(2026, 1, 1)
-
 
 def _job_state(
     *,
@@ -413,7 +411,9 @@ def test_rate_limit_classifier_recognizes_signals_at_any_attempt() -> None:
 
 
 @given(status=st.integers(min_value=100, max_value=599))
-@settings(max_examples=200)
+# Wall-clock scheduling is not part of this pure-function property;
+# pytest-timeout remains the stall guard.
+@settings(max_examples=200, deadline=None)
 def test_property_http_status_shape_recognition(status: int) -> None:
     """Property: the httpx-shaped duck-type recognizes exactly 429 and
     passes through every other status the declared policy's way."""
@@ -433,7 +433,9 @@ def test_property_http_status_shape_recognition(status: int) -> None:
         st.none(),
     )
 )
-@settings(max_examples=100)
+# Wall-clock scheduling is not part of this pure-function property;
+# pytest-timeout remains the stall guard.
+@settings(max_examples=100, deadline=None)
 def test_property_unrelated_exception_shapes_compose_to_none(payload: object) -> None:
     """Property: classifiers that return None for arbitrary payloads compose
     to None, whatever the exception payload; the declared policy governs."""

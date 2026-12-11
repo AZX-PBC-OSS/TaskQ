@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, wave2-integration, perf/production-readiness-sweep]
+    branches: [main, wave2-integration]
   pull_request:
     branches: [main, wave2-integration]
 
@@ -79,6 +79,12 @@ jobs:
     # contract a lockfile check uses. Coverage stops at the files
     # tailwind.css registers with @source: a class in a NEW Admin UI
     # source compiles to nothing and this job stays green, so register it.
+    #
+    # The first-party Admin JavaScript is linted here too: oxlint
+    # (.oxlintrc.json, pinned in devDependencies) is the only linter
+    # the first-party browser files get, and this job already pays the Node
+    # install and the one-minute billing floor, so a second job would only
+    # add a runner spin-up and a lane to keep in step.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -88,10 +94,21 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Install the pinned Node dependencies
+        run: npm ci
+
+      # `lint:js` in package.json is the gate's single definition: it runs
+      # oxlint across src/taskq/web/static (ignoring vendored *.min.js via
+      # .oxlintrc.json), so any new first-party Admin JS file is checked
+      # automatically.
+      - name: Lint the first-party Admin JavaScript
+        run: |
+          set -euo pipefail
+          npm run lint:js
+
       - name: Recompile admin.css and refuse a dirty tree
         run: |
           set -euo pipefail
-          npm ci
           npm run build
           git diff --exit-code -- src/taskq/web/static/admin.css
 

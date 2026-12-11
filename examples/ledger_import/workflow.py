@@ -16,7 +16,6 @@ the typed completion receipt.
 import hashlib
 import os
 import re
-from datetime import date
 from typing import Any, cast
 
 from pydantic import ValidationError
@@ -36,6 +35,7 @@ from examples.ledger_import.models import (
     TransformedRow,
     ValidBatch,
     ValidRow,
+    posting_date_today,
 )
 from taskq.workflows import (
     Promise,
@@ -103,7 +103,7 @@ def validation_reasons(raw: dict[str, Any]) -> list[str]:
         reasons.append("account_code_format")
     if len(record.memo) > MEMO_MAX_CHARS:
         reasons.append("memo_too_long")
-    if record.posted_at > date.today():
+    if record.posted_at > posting_date_today():
         reasons.append("posted_at_not_in_future")
     return reasons
 

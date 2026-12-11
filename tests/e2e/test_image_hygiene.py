@@ -310,7 +310,7 @@ def test_manual_cleanup_removes_legacy_artifacts_without_touching_live_owner(
     unrelated = tmp_path / "dist-e2e-notes"
     unrelated.mkdir()
 
-    client = SimpleNamespace(images=SimpleNamespace(list=lambda: []))
+    client = SimpleNamespace(images=SimpleNamespace(list=list))
     monkeypatch.setattr(hygiene, "_REPO_ROOT", tmp_path)
     monkeypatch.setattr(hygiene, "LEGACY_WHEEL_CACHE_DIR", cache)
     monkeypatch.setattr(hygiene, "cleanup_stale_testcontainers", lambda: None)
@@ -422,7 +422,7 @@ def test_clean_e2e_command_returns_nonzero_when_legacy_cleanup_fails(
     cache = tmp_path / "dist-e2e-wheels"
     cache.mkdir()
     (cache / "cached.whl").write_bytes(b"old wheel")
-    client = SimpleNamespace(images=SimpleNamespace(list=lambda: []))
+    client = SimpleNamespace(images=SimpleNamespace(list=list))
     monkeypatch.setattr(hygiene, "_REPO_ROOT", tmp_path)
     monkeypatch.setattr(hygiene, "LEGACY_WHEEL_CACHE_DIR", cache)
     monkeypatch.setattr(hygiene, "cleanup_stale_testcontainers", lambda: None)
@@ -449,7 +449,7 @@ def test_clean_e2e_command_returns_nonzero_when_scratch_dir_inspection_fails(
 
     dead_scratch = tmp_path / f"dist-e2e-{_dead_pid()}"
     dead_scratch.mkdir()
-    client = SimpleNamespace(images=SimpleNamespace(list=lambda: []))
+    client = SimpleNamespace(images=SimpleNamespace(list=list))
     monkeypatch.setattr(hygiene, "_REPO_ROOT", tmp_path)
     monkeypatch.setattr(hygiene, "LEGACY_WHEEL_CACHE_DIR", tmp_path / "dist-e2e-wheels")
     monkeypatch.setattr(hygiene, "cleanup_stale_testcontainers", lambda: None)
@@ -476,7 +476,7 @@ def test_clean_e2e_command_returns_nonzero_when_scratch_dir_removal_fails(
 
     dead_scratch = tmp_path / f"dist-e2e-{_dead_pid()}"
     dead_scratch.mkdir()
-    client = SimpleNamespace(images=SimpleNamespace(list=lambda: []))
+    client = SimpleNamespace(images=SimpleNamespace(list=list))
     monkeypatch.setattr(hygiene, "_REPO_ROOT", tmp_path)
     monkeypatch.setattr(hygiene, "LEGACY_WHEEL_CACHE_DIR", tmp_path / "dist-e2e-wheels")
     monkeypatch.setattr(hygiene, "cleanup_stale_testcontainers", lambda: None)

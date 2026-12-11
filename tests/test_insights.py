@@ -455,8 +455,7 @@ def _seq_scan_relations(root: dict[str, Any]) -> set[str]:
         node = stack.pop()
         if node.get("Node Type") == "Seq Scan" and "Relation Name" in node:
             found.add(node["Relation Name"])
-        for child in node.get("Plans", []):
-            stack.append(child)
+        stack.extend(node.get("Plans", []))
     return found
 
 

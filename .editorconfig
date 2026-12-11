@@ -1,0 +1,39 @@
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.{py,toml}]
+indent_style = space
+indent_size = 4
+
+[*.{yml,yaml,json,css}]
+indent_style = space
+indent_size = 2
+
+[*.{js,html}]
+indent_style = space
+indent_size = 4
+
+[src/taskq/web/static/workflows.js]
+indent_style = space
+indent_size = 2
+
+[Makefile]
+indent_style = tab
+
+# Trailing double spaces are significant in Markdown (hard line breaks).
+[*.md]
+trim_trailing_whitespace = false
+
+# Compiled Tailwind output and vendored minified bundles must not be rewritten on save.
+[src/taskq/web/static/admin.css]
+insert_final_newline = unset
+trim_trailing_whitespace = unset
+
+[*.min.js]
+insert_final_newline = unset
+trim_trailing_whitespace = unset

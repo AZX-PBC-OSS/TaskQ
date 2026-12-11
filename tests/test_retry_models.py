@@ -1,6 +1,6 @@
 """Unit tests for retry data models (no PG required)."""
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import pydantic
 import pytest
@@ -104,7 +104,7 @@ def test_smallest_positive_base_is_valid() -> None:
 
 def test_job_retry_state_projection() -> None:
     """JobRetryState projects from a JobRow-shaped tuple with all five fields."""
-    now = datetime(2026, 1, 1)
+    now = datetime(2026, 1, 1, tzinfo=UTC)
     state = JobRetryState(
         attempt=3,
         max_attempts=5,

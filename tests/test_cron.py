@@ -148,7 +148,7 @@ def testcompute_next_fire_after_naive_candidate_gets_localized(
     def fake_get_next(
         self: croniter, ret_type: object = None, *args: object, **kwargs: object
     ) -> datetime:
-        return datetime(2025, 6, 15, 10, 30, 0)
+        return datetime(2025, 6, 15, 10, 30, 0)  # noqa: DTZ001  # Why: the naive candidate is the input the localization branch handles.
 
     monkeypatch.setattr(croniter, "get_next", fake_get_next)
     after = datetime(2025, 6, 15, 8, 0, 0, tzinfo=UTC)
@@ -265,9 +265,9 @@ def testcompute_next_fire_after_gap_naive_next_valid_gets_localized(
     ) -> datetime:
         calls["n"] += 1
         if calls["n"] == 1:
-            return datetime(2025, 3, 9, 2, 30, 0)
+            return datetime(2025, 3, 9, 2, 30, 0)  # noqa: DTZ001  # Why: a naive wall-clock candidate is what the gap-day localization handles.
         if calls["n"] == 2:
-            return datetime(2025, 3, 10, 2, 30, 0)
+            return datetime(2025, 3, 10, 2, 30, 0)  # noqa: DTZ001  # Why: same naive candidate shape on the second, post-gap call.
         raise AssertionError("unexpected third croniter.get_next call")
 
     monkeypatch.setattr(croniter, "get_next", fake_get_next)
@@ -436,7 +436,7 @@ def test_check_gap_advances_naive_gap_datetime_to_valid_time() -> None:
     """_check_gap localizes a naive datetime and advances minute-by-minute
     out of a DST gap until the wall-clock time round-trips through UTC."""
     tz = ZoneInfo("America/New_York")
-    gap_dt = datetime(2025, 3, 9, 2, 15, 0)
+    gap_dt = datetime(2025, 3, 9, 2, 15, 0)  # noqa: DTZ001  # Why: a naive gap position is the input _check_gap must localize.
     result = _check_gap(gap_dt, tz)
     assert result == datetime(2025, 3, 9, 3, 0, 0, tzinfo=tz)
 
@@ -444,7 +444,7 @@ def test_check_gap_advances_naive_gap_datetime_to_valid_time() -> None:
 def test_check_gap_returns_unchanged_when_already_valid() -> None:
     """_check_gap returns *dt* unchanged when it is not in a DST gap."""
     tz = ZoneInfo("America/New_York")
-    valid_dt = datetime(2025, 6, 15, 10, 0, 0)
+    valid_dt = datetime(2025, 6, 15, 10, 0, 0)  # noqa: DTZ001  # Why: a naive non-gap position is the input _check_gap must localize unchanged.
     result = _check_gap(valid_dt, tz)
     assert result == datetime(2025, 6, 15, 10, 0, 0, tzinfo=tz)
 

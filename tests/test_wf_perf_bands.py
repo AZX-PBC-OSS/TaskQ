@@ -433,7 +433,9 @@ async def test_pin_5_dispatch_claim_band(jobs_app: Any) -> None:
     red_samples = await measure(
         1,
         5,
-        **{"enable_indexscan": "off", "enable_bitmapscan": "off", "enable_indexonlyscan": "off"},
+        enable_indexscan="off",
+        enable_bitmapscan="off",
+        enable_indexonlyscan="off",
     )
     red_p50 = _percentile(red_samples, 50)
 
@@ -550,8 +552,8 @@ async def test_edge_join_scale_curve_across_the_bound(
     module_pg_pool: asyncpg.Pool,
     wf_sql: Any,
 ) -> None:
-    """The scale curve, measured across the bound's boundary (the refit
-    procedure, run on the LANDED implementation — F7's restated rule): the
+    """The scale curve, measured across the join fan-in boundary (the refit
+    procedure run on the landed implementation): the
     three fan-in points inside/at/past the declared-edge band, the refit
     from the endpoints, the outlier named, the per-edge marginal checked
     against the BASE-DOMINATED argument, and the plan asserted

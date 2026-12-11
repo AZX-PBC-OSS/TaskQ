@@ -299,7 +299,7 @@ async def test_the_shutdown_drain_statement_re_pends_a_claim_and_spares_a_cancel
 
     deps = SimpleNamespace(
         settings=SimpleNamespace(schema_name=wf_schema),
-        active_jobs=SimpleNamespace(held_claims=lambda: []),
+        active_jobs=SimpleNamespace(held_claims=list),
         disowned_jobs=set(),
         dispatcher_pool=wf_pool,
     )

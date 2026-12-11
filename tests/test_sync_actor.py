@@ -510,7 +510,7 @@ async def test_sync_and_async_actors_concurrent() -> None:
     results = await asyncio.gather(
         async_one(SimplePayload(x=1)),
         async_one(SimplePayload(x=2)),
-        asyncio.to_thread(sync_one.fn, **{"payload": SimplePayload(x=3)}),
-        asyncio.to_thread(sync_one.fn, **{"payload": SimplePayload(x=4)}),
+        asyncio.to_thread(sync_one.fn, payload=SimplePayload(x=3)),
+        asyncio.to_thread(sync_one.fn, payload=SimplePayload(x=4)),
     )
     assert len(results) == 4
