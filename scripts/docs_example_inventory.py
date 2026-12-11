@@ -3,7 +3,9 @@
 Emits one JSON record per fence (source path, line range, first line of code)
 plus a naive classification the inventory uses to bucket examples. The pytest
 harness's extraction lives in :mod:`tests._docs_examples`; this script mirrors
-it for the one-off count and for tagging fences by hand.
+it for the one-off count and for tagging fences by hand, and takes its corpus
+from the harness's published-markdown walker so the two can never disagree
+about which files count.
 """
 
 from __future__ import annotations
@@ -13,7 +15,9 @@ import re
 import sys
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from tests._docs_examples import REPO_ROOT, public_markdown_files
 
 FENCE_RE = re.compile(r"^(?P<indent> *)```(?P<info>.*)$")
 
@@ -46,7 +50,7 @@ def extract(path: Path) -> list[dict[str, object]]:
         shell = bool(re.search(r"^\s*(\$|>>>|\.\.\.)\s", code, re.M))
         out.append(
             {
-                "path": str(path.relative_to(REPO)),
+                "path": str(path.relative_to(REPO_ROOT)),
                 "open_line": start + 1,
                 "close_line": close_line + 1,
                 "info": m.group("info").strip(),
@@ -60,7 +64,7 @@ def extract(path: Path) -> list[dict[str, object]]:
 
 
 def main() -> None:
-    targets = sorted([*REPO.glob("docs/**/*.md"), REPO / "README.md"])
+    targets = [*public_markdown_files(REPO_ROOT / "docs"), REPO_ROOT / "README.md"]
     records: list[dict[str, object]] = []
     for t in targets:
         if not t.exists():

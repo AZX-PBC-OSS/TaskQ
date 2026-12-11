@@ -128,7 +128,8 @@ lesson: a 500-doc batch chunks to ~2300 chunks, and a join over more
 than 1000 parents is refused (`FanInBoundExceededError`; a
 runtime-cardinality map fails at its fork) — `map_source` over the
 documents fans 500 children and the per-chunk mock calls run INSIDE
-each item, with successful extractions memoized through `ctx.substep`.
+each item. The full example memoizes successful extractions through
+`ctx.substep`; the miniature above calls the mock directly.
 
 ## The shapes, and where each one earned its keep
 

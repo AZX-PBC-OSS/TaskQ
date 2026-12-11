@@ -30,7 +30,7 @@ a worker death mid-tick cannot kill the chain: the clock holds the door, and
 the successor wakes the fleet. A fresh key dimension per successor (the docs'
 rule for self-continuation) keeps dedup from eating the chain.
 
-> Why not `@cron`? The cron face is the alternative periodic trigger
+> Why not `cron(...)`? The cron face is the alternative periodic trigger
 > (`examples/actors/ticker.py`, `guides/cron.md`); the chained form is shown
 > here because the successor's payload is the natural place to carry the
 > cycle's own state, and because a chain makes the timer face (a held

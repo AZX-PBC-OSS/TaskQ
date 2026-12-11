@@ -4123,13 +4123,11 @@ mirror, and the per-node truth lives in the rows and the run page.
 
 The admin UI's **Workflows** tab is the run explorer: the runs list (the inventory question — newest first, capped at 200), and the run page (`/admin/workflows/{run_id}`):
 
-**Every path below is prefixed by the admin mount's `base_path`.** The
-standalone `taskq ui serve` mounts at `/admin`; a host that mounts the
-admin router under a prefix of its own
-(`include_router(bundle.router, prefix="/ops")`, as `examples/app.py`
-does with `/taskq`) serves the same routes as
-`{base_path}/workflows/{run_id}`, and the bundle's own links and form
-actions follow the `base_path` it was built with.
+**The paths below show the standalone `/admin` mount.** An embedded host
+replaces `/admin` with its configured `base_path`:
+`include_router(bundle.router, prefix="/ops")` serves the run page at
+`/ops/workflows/{run_id}`. The bundle's own links and form actions follow
+the `base_path` it was built with (`examples/app.py` uses `/taskq`).
 
 **Setup**: the admin router mounts with the auth posture configured
 (`TASKQ_ENVIRONMENT=dev` for local, or an `auth_dependency` — the

@@ -1292,9 +1292,11 @@ terminal, it returns `BatchCompletionStatus`.
     A snooze whose `now + delay` would land past `schedule_to_close` fails the job with
     `DeadlineExceeded` instead of rescheduling. A finalizer gating on a long-running batch needs
     either no deadline or (on a `kind="indefinite"` actor; `time_budget` is inert on any other
-    kind) a `retry.time_budget` well above the batch's expected duration plus retries. A
-    default-kind (`transient`) finalizer that snoozes has neither a deadline nor an attempt
-    ceiling, since snooze bumps `max_attempts` instead of consuming it.
+    kind) a `retry.time_budget` well above the batch's expected duration plus retries.
+    Repeated snoozes refund the claim's attempt increment rather than consuming
+    `max_attempts`, and a default-kind (`transient`) finalizer gets no deadline from
+    `retry.time_budget`; without an explicit `schedule_to_close`, an indefinitely waiting
+    batch has no terminal bound.
 
 Pattern guidance (when to use a finalizer vs a cursor chain vs recursive fan-out, and how to
 key chunk jobs for idempotency) is in [ops.md: Fan-out at

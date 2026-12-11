@@ -288,6 +288,10 @@ def test_retry_spread_example_varies_delay_across_workers(
     for _ in range(2):
         namespace: dict[str, object] = {}
         exec(example.code, namespace)  # noqa: S102  # trusted repo example; the harness runs it too
+        assert "spread" in namespace, (
+            "retries.md spread example no longer binds 'spread'; "
+            "update this test's subject to the example's new binding"
+        )
         spreads.append(namespace["spread"])
 
     assert spreads[0] != spreads[1]
