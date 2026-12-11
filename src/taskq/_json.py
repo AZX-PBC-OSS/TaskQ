@@ -351,7 +351,7 @@ def decode_result_bytes(data: bytes, /) -> Any:
         return loads(data)
     except ValueError as exc:
         raise ValueError(
-            "result_bytes must be valid orjson output (taskq._json.dumps); "
+            "result_bytes must be valid JSON output (taskq._json.dumps); "
             f"the bytes are not decodable JSON ({exc})"
         ) from exc
 

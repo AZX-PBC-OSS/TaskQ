@@ -1,4 +1,7 @@
-"""The orjson-backed JSON response type the web surfaces render through.
+"""The meteorjson-backed JSON response type the web surfaces render through.
+
+The public factory name :func:`orjson_response_class` is retained for backwards
+compatibility; serialization runs through :func:`taskq._json.dumps`.
 
 Shared by the client's stream helpers, the standalone progress router, and the
 admin pages, because it is an HTTP concern rather than a client one: every
@@ -26,7 +29,7 @@ __all__ = ["orjson_response_class"]
 
 @lru_cache(maxsize=1)
 def orjson_response_class() -> "type[JSONResponse]":
-    """Return the orjson-backed :class:`starlette.responses.JSONResponse`.
+    """Return the meteorjson-backed :class:`starlette.responses.JSONResponse`.
 
     Drop-in replacement for starlette's stdlib-json ``JSONResponse`` (same
     constructor, same ``application/json`` media type, byte-identical bodies

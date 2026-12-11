@@ -379,7 +379,7 @@ async def _mark_succeeded_on_conn(
             # into the same write forever.  Same ValueError class the
             # in-memory/testing mirrors raise for the same input.
             raise ValueError(
-                "result_bytes must be non-empty orjson output (taskq._json.dumps); "
+                "result_bytes must be non-empty JSON output (taskq._json.dumps); "
                 "pass result for the dict form or omit both for a NULL result"
             )
         if _encoded_has_nul(result_bytes):

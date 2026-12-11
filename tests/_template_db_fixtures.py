@@ -46,6 +46,7 @@ __all__ = [
     "_CancellingConnection",
     "_DropFailingConnection",
     "_TemplateHarness",
+    "_assert_session_count",
     "_bundled_keys",
     "_clone_scratch",
     "_connection_identity",
@@ -58,6 +59,7 @@ __all__ = [
     "_fetchval",
     "_install_failing_clone_connection",
     "_migration_keys",
+    "_quiescent_session_count",
     "_run_token",
     "_scratch_name",
     "_session_count",
@@ -215,17 +217,55 @@ async def _fetchval(admin_dsn: str, query: str, *args: object) -> Any:
 
 
 async def _session_count(dsn: str) -> int:
-    """Sessions attached to ``dsn``'s own database, including this query's."""
+    """Client sessions attached to ``dsn``'s own database, including this query's."""
     conn = await asyncpg.connect(dsn)
     try:
         return int(
             await conn.fetchval(
                 "SELECT count(*) FROM pg_catalog.pg_stat_activity "
-                "WHERE datname = current_database()"
+                "WHERE datname = current_database() "
+                "AND backend_type = 'client backend'"
             )
         )
     finally:
         await conn.close()
+
+
+async def _assert_session_count(
+    dsn: str,
+    expected: int,
+    *,
+    message: str = "",
+    max_wait_s: float = 5.0,
+) -> None:
+    """Wait briefly for PostgreSQL to reap closed or terminated backends."""
+    observed = await _session_count(dsn)
+    if observed == expected:
+        return
+    try:
+        async with asyncio.timeout(max_wait_s):
+            while observed != expected:
+                await asyncio.sleep(0.05)
+                observed = await _session_count(dsn)
+    except TimeoutError:
+        pass
+    assert observed == expected, message or f"expected {expected} sessions, observed {observed}"
+
+
+async def _quiescent_session_count(
+    dsn: str,
+    *,
+    expected: int = 1,
+    max_wait_s: float = 5.0,
+) -> int:
+    """Wait for prior tests' terminated backends to exit before sampling a baseline."""
+    await _assert_session_count(
+        dsn,
+        expected,
+        message=f"expected quiescent baseline of {expected} session(s) on the module database",
+        max_wait_s=max_wait_s,
+    )
+    return expected
 
 
 async def _template_state(admin_dsn: str, db_name: str) -> asyncpg.Record | None:

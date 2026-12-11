@@ -578,11 +578,12 @@ async def test_tree_stream_stays_open_until_real_descendants_finish(
         progress_state={"step": 1},
         metadata={"root_job_id": str(root_id)},
     )
-    app = _make_app(pool, redis_client, sse_heartbeat_interval=timedelta(seconds=1))
+    app = _make_app(pool, redis_client, sse_heartbeat_interval=timedelta(seconds=5))
     root_channel = progress_channel(SCHEMA_LABEL, root_id)
     tree_channel = progress_root_channel(SCHEMA_LABEL, root_id)
     response_started = asyncio.Event()
     root_terminal_seen = asyncio.Event()
+    post_root_child_progress_seen = asyncio.Event()
     disconnect = asyncio.Event()
     request_delivered = False
     messages: list[dict[str, Any]] = []
@@ -604,6 +605,12 @@ async def test_tree_stream_stays_open_until_real_descendants_finish(
             body = message.get("body", b"")
             if b"event: terminal" in body and str(root_id).encode() in body:
                 root_terminal_seen.set()
+            if (
+                b"event: progress" in body
+                and str(child_id).encode() in body
+                and b'"step":3' in body
+            ):
+                post_root_child_progress_seen.set()
 
     async def _publish() -> None:
         # Response headers follow subscription and the opening snapshot, so
@@ -622,17 +629,31 @@ async def test_tree_stream_stays_open_until_real_descendants_finish(
                 exclude_none=True
             ),
         )
-        # The client has observed the root terminal frame while this child is
-        # still running; only now may the descendant finish.
+        # Wait for the root terminal frame, then send one more non-terminal
+        # descendant progress frame and wait for it to be delivered. Observing
+        # that frame proves the generator completed its post-root-terminal
+        # ``_tree_drained`` check while the descendant was still running and
+        # kept the stream open, eliminating any race with the child's terminal
+        # database update below.
         await wait_for(
             root_terminal_seen,
             description="root terminal frame observed with a live descendant",
         )
-        await _update_progress(pool, child_id, progress_seq=3, status="succeeded")
+        await redis_client.publish(
+            tree_channel,
+            _progress_event(job_id=child_id, seq=3, step=3, root_job_id=root_id).model_dump_json(
+                exclude_none=True
+            ),
+        )
+        await wait_for(
+            post_root_child_progress_seen,
+            description="descendant progress delivered after root terminal",
+        )
+        await _update_progress(pool, child_id, progress_seq=4, status="succeeded")
         await redis_client.publish(
             tree_channel,
             _progress_event(
-                job_id=child_id, seq=3, terminal=True, root_job_id=root_id
+                job_id=child_id, seq=4, terminal=True, root_job_id=root_id
             ).model_dump_json(exclude_none=True),
         )
 

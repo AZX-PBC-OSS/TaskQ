@@ -19,23 +19,22 @@ import asyncio
 import time
 from typing import Any
 
+import meteorjson
 import pytest
 import structlog
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from pydantic import BaseModel
 
-meteorjson = pytest.importorskip("meteorjson")
-
-import taskq.obs as obs_mod  # noqa: E402  # Why: importorskip guard must precede.
-import taskq.obs._otel as otel_mod  # noqa: E402
-from taskq.actor import actor  # noqa: E402
-from taskq.testing.otel import counter_data_points  # noqa: E402
-from taskq.worker._stall_tally import (  # noqa: E402
+import taskq.obs as obs_mod
+import taskq.obs._otel as otel_mod
+from taskq.actor import actor
+from taskq.testing.otel import counter_data_points
+from taskq.worker._stall_tally import (
     STALL_TALLY_UNATTRIBUTED,
     LoopIdleWindow,
     StallAttributionTally,
 )
-from taskq.worker._watchdog import (  # noqa: E402
+from taskq.worker._watchdog import (
     LoopLagWatchdog,
     LoopLiveness,
     build_actor_code_names,

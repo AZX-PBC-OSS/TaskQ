@@ -406,7 +406,7 @@ async def test_in_memory_result_bytes_invalid_json_raises_value_error() -> None:
     backend = InMemoryBackend(clock=FakeClock(_START))
     job_id, worker_id = await _in_memory_running_job(backend)
 
-    with pytest.raises(ValueError, match="valid orjson output"):
+    with pytest.raises(ValueError, match="valid JSON output"):
         await backend.mark_succeeded(job_id, worker_id, result_bytes=b"not json")
 
     row = await backend.get(job_id)

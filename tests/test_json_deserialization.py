@@ -460,14 +460,32 @@ class TestJsonBackendSecurityInvariants:
     def test_loads_rejects_excessive_nesting_depth_with_value_error(self) -> None:
         """Deeply nested documents fail with ValueError rather than overflowing the stack."""
         deep = "[" * 2000 + "]" * 2000
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="depth limit exceeded"):
             loads(deep)
 
     def test_importing_taskq_does_not_load_orjson(self) -> None:
-        """TaskQ's JSON boundary binds to meteorjson and never loads the orjson package."""
-        import taskq
-        import taskq._json
+        """Fresh interpreter import and distribution metadata exclude orjson."""
+        import importlib.metadata
+        import re
+        import subprocess
 
-        assert taskq._json.loads(taskq._json.dumps({"ok": True})) == {"ok": True}
-        assert taskq.__name__ == "taskq"
-        assert "orjson" not in sys.modules
+        requires = importlib.metadata.requires("taskq-py") or []
+        dep_names = {re.split(r"[\s\[<>=!~;]", req, maxsplit=1)[0].lower() for req in requires}
+        assert "meteorjson" in dep_names
+        assert "orjson" not in dep_names
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys, taskq, taskq._json; "
+                    "assert taskq._json.loads(taskq._json.dumps({'ok': True})) == {'ok': True}; "
+                    "assert 'orjson' not in sys.modules"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr

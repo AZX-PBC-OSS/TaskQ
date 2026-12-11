@@ -19,6 +19,7 @@ import structlog
 
 from taskq.testing.template import clone_scratch_db
 from tests._template_db_fixtures import (
+    _assert_session_count,
     _CancellingConnection,
     _create_database,
     _create_database_attempts,
@@ -27,6 +28,7 @@ from tests._template_db_fixtures import (
     _execute,
     _fetchval,
     _install_failing_clone_connection,
+    _quiescent_session_count,
     _run_token,
     _scratch_name,
     _session_count,
@@ -309,7 +311,7 @@ async def test_cancelled_cleanup_propagates_signal_and_closes_sessions(
     expected_signal: type[BaseException] = (
         asyncio.CancelledError if signal_case == "cancelled" else KeyboardInterrupt
     )
-    baseline = await _session_count(pg_dsn)
+    baseline = await _quiescent_session_count(pg_dsn)
     try:
         with monkeypatch.context() as scoped:
             scoped.setattr(asyncpg, "connect", _connect_interrupting_cleanup)
@@ -340,7 +342,7 @@ async def test_cancelled_cleanup_propagates_signal_and_closes_sessions(
         assert all(conn.is_closed() for conn in connections), (
             "both the clone session and any opened cleanup session must close deterministically"
         )
-        assert await _session_count(pg_dsn) == baseline
+        await _assert_session_count(pg_dsn, baseline)
         assert not any(
             event["event"] == "scratch-db-setup-cleanup-failed" for event in structlog_capture
         ), "external cancellation or interrupt must not be logged as a cleanup failure"
@@ -430,7 +432,7 @@ async def test_cleanup_timeout_keeps_the_setup_error_and_closes_sessions(
     async def _failing_setup(conn: asyncpg.Connection, db_name: str) -> None:
         raise setup_failure
 
-    baseline = await _session_count(pg_dsn)
+    baseline = await _quiescent_session_count(pg_dsn)
     try:
         with monkeypatch.context() as scoped:
             scoped.setattr(asyncpg, "connect", _connect_hanging_drop)
@@ -458,7 +460,7 @@ async def test_cleanup_timeout_keeps_the_setup_error_and_closes_sessions(
         assert events[0]["error_type"] == "TimeoutError"
         assert len(connections) == 2
         assert all(conn.is_closed() for conn in connections)
-        assert await _session_count(pg_dsn) == baseline
+        await _assert_session_count(pg_dsn, baseline)
         assert await _template_state(pg_dsn, scratch_name) is not None, (
             "positive control: the interrupted cleanup did not drop the scratch database"
         )
@@ -473,21 +475,23 @@ async def test_clone_and_its_failure_paths_leak_no_postgresql_sessions(
 ) -> None:
     params: dict[str, Any] = {"schema": "tq_clone_sessions", "extra_fingerprint": "clone-sessions"}
     tpl_db = await templates.ensure(**params)
-    baseline = await _session_count(pg_dsn)
+    baseline = await _quiescent_session_count(pg_dsn)
     # Why: a counter that can never move would make every later assertion vacuous.
     live_session = await asyncpg.connect(pg_dsn)
     try:
         assert await _session_count(pg_dsn) == baseline + 1
     finally:
         await live_session.close()
-    assert await _session_count(pg_dsn) == baseline
+    await _assert_session_count(pg_dsn, baseline)
 
     for index in range(3):
         scratch_name = _scratch_name(f"sessions_ok_{index}")
         await templates.clone_from_template(scratch_name, template_db=tpl_db)
         await templates.drop_scratch(scratch_name)
-        assert await _session_count(pg_dsn) == baseline, (
-            "a successful clone must close every session it opened"
+        await _assert_session_count(
+            pg_dsn,
+            baseline,
+            message="a successful clone must close every session it opened",
         )
 
     async def _failing_setup(conn: asyncpg.Connection, db_name: str) -> None:
@@ -505,8 +509,10 @@ async def test_clone_and_its_failure_paths_leak_no_postgresql_sessions(
                     post_clone_setup=_failing_setup,
                 )
             assert await _template_state(pg_dsn, scratch_name) is None
-            assert await _session_count(pg_dsn) == baseline, (
-                "the post_clone_setup error path must close its sessions and cleanup session"
+            await _assert_session_count(
+                pg_dsn,
+                baseline,
+                message="the post_clone_setup error path must close its sessions and cleanup session",
             )
         finally:
             await _drop_quietly(pg_dsn, scratch_name)
@@ -532,8 +538,10 @@ async def test_clone_and_its_failure_paths_leak_no_postgresql_sessions(
             with pytest.raises(asyncio.CancelledError):
                 await clone
             assert await _template_state(pg_dsn, scratch_name) is None
-            assert await _session_count(pg_dsn) == baseline, (
-                "the cancellation path must close its sessions and cleanup session"
+            await _assert_session_count(
+                pg_dsn,
+                baseline,
+                message="the cancellation path must close its sessions and cleanup session",
             )
         finally:
             await _drop_quietly(pg_dsn, scratch_name)
