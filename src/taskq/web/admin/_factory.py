@@ -4,6 +4,7 @@ Importing this module requires the ``taskq[fastapi]`` optional extra.
 """
 
 import asyncio
+import hashlib
 import importlib
 import pkgutil
 import secrets
@@ -975,6 +976,12 @@ class AdminBundle:
     them to the error handlers, which are their only consumer. ``None`` keeps
     the mount's own refusal page, and all three are meaningless to a mount
     with no ``auth_dependency`` because nothing is pre-auth there.
+
+    ``index_route_name`` is the name of this router's own ``"/"`` route, stable
+    for its browser-visible mount. The error handlers resolve the router's
+    app-internal mount prefix from it, so ``parent.mount("/admin", sub_app)`` and
+    ``app.include_router(bundle.router, prefix="/admin")`` classify and render
+    admin requests identically.
     """
 
     router: APIRouter
@@ -984,6 +991,12 @@ class AdminBundle:
     redis_client: Any | None
     settings: TaskQSettings
     base_path: str
+    # The mount-stable name of this router's own "/" index route. The error
+    # boundary resolves where the router is mounted *inside* its app from it
+    # (see ``resolve_app_mount_prefix``). The name is namespaced away from a
+    # host's conventional ``index`` route and stable across a bundle rebuild,
+    # whose already-mounted router must remain resolvable.
+    index_route_name: str
     # The bundle's per-app UI caches. The Jinja `time_ago` filter renders
     # against `db_clock_offset`, and the mode badge's 5 s Redis verdict lives
     # in `redis_health_cache`; both are scoped to this bundle so two admin
@@ -1472,6 +1485,7 @@ def setup_admin_state(
         login_next_param=bundle.login_next_param,
         home_url=bundle.home_url,
         frame_ancestors=bundle.settings.admin_ui_frame_ancestors,
+        index_route_name=bundle.index_route_name,
     )
 
 
@@ -1651,9 +1665,25 @@ def create_router(
     and TaskQ never closes it — it belongs to the host. Passing the primary
     pool itself (``stream_pool is pg_pool``) normalizes to shared mode.
 
-    ``base_path`` must match the prefix passed to ``include_router`` (e.g.
-    ``"/admin"``).  It is injected as a Jinja2 global so templates can build
-    prefix-safe URLs with ``{{ base_path }}/queues`` etc.
+    ``base_path`` is the browser-visible prefix the admin is served under
+    (``"/admin"``). It is injected as a Jinja2 global so templates can build
+    prefix-safe URLs with ``{{ base_path }}/queues`` etc., and it is the prefix
+    a reverse proxy exposes, which is not always the prefix the router is
+    mounted at inside this app. Two topologies are supported:
+
+    - ``app.include_router(bundle.router, prefix=base_path)`` embeds the
+      router in the host app; pass the same ``base_path``.
+    - a dedicated sub-application, ``sub_app.include_router(bundle.router)``
+      then ``parent.mount(base_path, sub_app)``. Call
+      ``setup_admin_state(sub_app, bundle)``: the admin routes resolve their
+      resources from the app they are served by, and a mounted app's lifespan
+      does not run, so the host's lifespan performs the setup. ``base_path``
+      stays the browser-visible prefix.
+
+    Either way a reverse proxy may expose the mount under one more prefix; the
+    request's ASGI ``root_path`` carries that, and the admin derives the
+    router's app-internal mount prefix from its own route table rather than
+    assuming ``base_path``.
 
     ``settings`` is where this router's configuration comes from: a loaded
     :class:`~taskq.settings.TaskQSettings` (used as given, with no
@@ -1921,7 +1951,15 @@ def create_router(
                 target = f"{target}?{query}"
             return RedirectResponse(url=target, status_code=307)
 
-    @router.get("/")
+    # Why a mount-stable name rather than the function's own: a host route
+    # named "index" (the conventional name for "/") would otherwise answer
+    # ``url_path_for`` first. Rebuilding a bundle for the same mount keeps the
+    # name, so its already-mounted router remains the resolution source. Route
+    # names are app-scoped, so equal base paths in separate apps do not collide.
+    mount_digest = hashlib.sha256(base_path.encode("utf-8")).hexdigest()[:16]
+    index_route_name = f"taskq_admin_index_{mount_digest}"
+
+    @router.get("/", name=index_route_name)
     async def index() -> RedirectResponse:  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
         return RedirectResponse(url="queues", status_code=302)
 
@@ -1972,6 +2010,7 @@ def create_router(
         redis_client=redis_client,
         settings=resolved_settings,
         base_path=base_path,
+        index_route_name=index_route_name,
         db_clock_offset=clock_offset,
         redis_health_cache=health_cache,
         backend=backend,

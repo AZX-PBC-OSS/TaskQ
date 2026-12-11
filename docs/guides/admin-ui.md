@@ -204,9 +204,9 @@ What the mount does with them on pre-auth `401`/`403` refusals, and nothing else
 | Refused request | Answer |
 |---|---|
 | A machine route (`/api/*`, `/jobs/api/*`, `/sse/*`, `/jobs/count`) or a non-HTML `Accept` | `401 {"detail": ...}` with `Cache-Control: no-store`; never a redirect |
-| An htmx request (`HX-Request: true`) on a page route | when `login_url` is configured and not self-targeting, `401` with `HX-Redirect: <login target>`, so htmx navigates the whole page instead of swapping a login page into the table it polled (`GET`/`HEAD` carry the requested page+query in `login_next_param`; non-`GET`/`HEAD` mutations carry the mount landing page `<base_path>/`) |
+| An htmx request (`HX-Request: true`) on a page route | when `login_url` is configured and not self-targeting, `401` with `HX-Redirect: <login target>`, so htmx navigates the whole page instead of swapping a login page into the table it polled (`GET`/`HEAD` carry the requested page+query in `login_next_param`; non-`GET`/`HEAD` mutations carry the mount landing page — `root_path` plus the router's mount prefix, `<base_path>/` for a plain `include_router` mount) |
 | A browser `GET`/`HEAD` on a page route | `302` to `login_url` with the page it asked for appended as `login_next_param=<path?query>`, plus `Cache-Control: no-store`; the exception's other headers (`Set-Cookie`, `WWW-Authenticate`) survive the hand-off |
-| A browser `POST`/`PUT`/... | the `401` error page with a `Sign in` button pointing to `login_url` with `login_next_param=<base_path>/` (the mount landing page) so signing in lands on a valid `GET` page rather than `405` or an unintended detail route — a mutating request is never replayed through a login redirect |
+| A browser `POST`/`PUT`/... | the `401` error page with a `Sign in` button pointing to `login_url` with `login_next_param=<mount landing page>` so signing in lands on a valid `GET` page rather than `405` or an unintended detail route — a mutating request is never replayed through a login redirect |
 | A pre-auth `403` | the `403` error page ("Access denied") with `Return to home`; never the login route, because the caller already authenticated |
 | A post-auth `401`/`403` | the ordinary authenticated error page, with the admin chrome and `Back to Queues`; no login redirect |
 
@@ -222,7 +222,11 @@ For `GET`/`HEAD` requests, the return path is derived from the ASGI scope (`root
 own path and query), never from `Host`, `Referer`, `X-Forwarded-Host`, or
 `HX-Current-URL`: those are caller-supplied, so trusting one would turn your
 login route into an open redirect. For non-`GET`/`HEAD` requests, the return
-path is the mount landing page (`<root_path><base_path>/`). A return path longer than 2048 characters,
+path is the mount landing page: the browser-visible URL of the mount root —
+the ASGI `root_path` plus the prefix the router is mounted at inside its own
+app. That is `/admin/` for a host mount, `/edge/admin/` behind
+`--root-path /edge`, and `/edge/admin/` for a stripping proxy that configured
+`base_path="/edge/admin"` with no `root_path`. A return path longer than 2048 characters,
 or one that is not a safe same-origin path, is dropped rather than reflected -
 the hand-off still happens, just without a `next`. A request whose path is
 already the login (or home) route keeps the error page instead, because
@@ -1269,7 +1273,7 @@ at all never renders a pre-auth page.
 
 The API-ish routes (`/api/*`, `/jobs/api/*`, `/jobs/count`, `/sse/*`) always keep JSON.
 
-Those handlers answer only requests inside the admin base path. Outside it — including a
+Those handlers answer only requests inside the app's admin mount. Outside it — including a
 sibling path such as `/administrator` when the admin is mounted at `/admin` — the host's
 own exception handling stays in force: its handlers for the exact exception type or a
 superclass (`OSError` for a `TimeoutError`), sync or async, still answer, as does its
@@ -1343,7 +1347,7 @@ bundle = create_router(
 | `schema` | `str \| None` | `None` (`client.schema` with a client; otherwise the resolved settings' `schema_name`, default `"taskq"`) | Postgres schema. Must match `[A-Za-z_][A-Za-z0-9_]*`; raises `ValueError` otherwise. With `client`, omit it to inherit the client's schema; a different value raises `ValueError`. |
 | `redis_client` | `redis.asyncio.Redis \| None` | `None` | Optional Redis client. Enables live Redis state on the rate-limits page. |
 | `auth_dependency` | `Callable \| None` | `None` | FastAPI dependency applied to every dynamic route (the `/static/*` assets are exempt, so an unauthenticated error page can still load its stylesheet and scripts). If `None` and the resolved settings' environment is not `dev`/`development`, `create_router()` raises `RuntimeError` when their `admin_ui_require_auth` is true (the default fail-closed posture). Set `TASKQ_ADMIN_UI_REQUIRE_AUTH=false` in the environment cascade, or `admin_ui_require_auth=false` on injected settings, only to allow unauthenticated access behind a reverse proxy. |
-| `base_path` | `str` | `""` | Must match the prefix passed to `include_router`. Injected as a Jinja2 global so templates build correct URLs. |
+| `base_path` | `str` | `""` | The browser-visible prefix the admin is served under, injected as a Jinja2 global so templates build correct URLs. Pass the same value you mount it at with `app.include_router(bundle.router, prefix=base_path)`. For a [dedicated sub-application](#mounting-as-a-dedicated-sub-application) (`parent.mount("/admin", sub_app)`) it is still the browser-visible mount prefix (`"/admin"`), even though the router sits at the sub-app's root. Behind a proxy that adds a prefix, keep `base_path` as the path the browser sees and let the ASGI `root_path` carry the proxy's prefix. |
 | `backend` | `Backend \| None` | `None` | Optional pre-built `Backend` to reuse — from a `TaskQ` client, read its read-only `tq.backend` accessor. When `None`, **no Backend is built**: `app.state.taskq_backend` stays `None`, the backend-mediated mutation routes (`jobs/{id}/cancel`, `jobs/{id}/retry`, `schedules/{id}/run`, the dead-letter `dead-letters/...` redrive/discard routes) answer `503`, and the pages hide their buttons (the bundle is what the templates read). Both standalone mounts (`backend=None`) and concrete `PostgresBackend` deployments have the dead-letter read pages (`/dead-letters`, detail, and bulk-mutation re-renders) served through the shared bounded PostgreSQL read adapter over the admin `pg_pool` under the bundle's `schema`, honoring `TASKQ_ADMIN_ACQUIRE_TIMEOUT`; concrete `PostgresBackend` mutations are wrapped so every pool checkout is bounded without mutating the supplied backend (non-PostgreSQL backends such as `InMemoryBackend` pass through verbatim). A concrete `PostgresBackend` whose `backend.schema != schema` raises `ValueError` at `create_router()` construction or `setup_admin_state()` readiness (schema equality is enforced at construction and readiness, not re-checked on a later mid-life `app.state.taskq_backend` swap). Pass an explicit Backend to enable mutations — `create_router` never constructs one from `pg_pool`/`schema`. |
 | `rate_limit_registry` | `RateLimitRegistry \| None` | `None` | Optional owned `RateLimitRegistry` the admin pages read configured primitives from — pass the API-process instance in a multi-process deployment. Default `None` resolves to the module singleton, so same-process behavior is unchanged. |
 | `actor_fire_policies` | `Mapping[str, object] \| None` | `None` | Optional mapping from actor name to that actor's declared fire defaults — `singleton`, `max_pending`, `priority`, `start_to_close`, and `schedule_to_close_interval` (the `kind="indefinite"` `retry.time_budget`; [`time_budget_as_interval`](../api-reference/retry.md) renders it from a declaration). Build it with [`project_actor_fire_policy`](../api-reference/taskq.md): `{name: project_actor_fire_policy(ref) for name, ref in actors.items()}` produces a full [`ActorFirePolicy`](../api-reference/taskq.md) per declared actor. This is the same mapping the worker bootstrap hands the cron tick. Wired: run-now fires carry those declared values, stamp the `singleton` flag, and apply the registry `max_pending` fallback, exactly like a cron fire. `None` (default): the run-now fire uses the stored `actor_config` row alone — the registry-less residual described on the run-now endpoint above; on a backend-enabled router that gap is announced at startup by the `admin-ui-no-actor-fire-policies` warning, and a router with no Backend never serves run-now at all. |
@@ -1402,6 +1406,42 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 app = FastAPI(lifespan=lifespan)
 app.include_router(bundle.router, prefix="/admin")
 ```
+
+### Mounting as a dedicated sub-application
+
+A host that wants the admin isolated can mount it as its own `FastAPI` app
+instead of including the router in its own route table:
+
+```python no-exec — fragment: uses the same bundle lifecycle shown above
+admin_app = FastAPI()
+admin_app.include_router(bundle.router)
+
+
+@asynccontextmanager
+async def lifespan(host: FastAPI) -> AsyncGenerator[None, None]:
+    pool = await asyncpg.create_pool(str(settings.resolved_pg_dsn_direct))
+    try:
+        # A mounted app's lifespan does not run, so the host's lifespan readies
+        # the app the admin's routes are actually served by.
+        setup_admin_state(admin_app, bundle, pg_pool=pool)
+        yield
+    finally:
+        try:
+            await pool.close()
+        finally:
+            teardown_admin_state(admin_app)
+
+
+host = FastAPI(lifespan=lifespan)
+host.mount("/admin", admin_app)
+```
+
+`base_path` stays the browser-visible prefix in both shapes (`"/admin"`). The
+router sits at the sub-app's root here and at that prefix in the
+`include_router` shape; the error boundary resolves the difference from the
+router's own index route, so admin error pages, the machine-route JSON
+classification, and the login return path behave identically under either
+mount — with or without a reverse proxy's `root_path` in front.
 
 ### Public FastAPI dependencies
 
@@ -1498,7 +1538,8 @@ stores its own `app.state.settings`, `app.state.templates`, `app.state.pg_pool`,
 or `app.state.backend` can call `setup_admin_state(app, bundle)` directly
 without clobbering any host attributes. `taskq_exception_handlers` is internal
 bookkeeping, not a supported host configuration surface: the error-handler
-installation's record (the active admin base path and renderers, the wrappers
+installation's record (the active admin base path, its index route name, its
+renderers, the wrappers
 this module installed, and the pre-setup host handlers the admin's slots
 displaced; post-setup host registrations are resolved live from
 `app.exception_handlers` and retained if a later setup shadows their slots —

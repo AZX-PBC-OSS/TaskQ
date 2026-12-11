@@ -80,9 +80,13 @@ from taskq.web.progress import create_router as create_progress_router
 
 from . import StubBackend, _StubPool
 from ._fixtures import (
+    ADMIN_MOUNT_TOPOLOGIES,
+    ADMIN_MOUNT_TOPOLOGY_IDS,
+    MountedAdminTopology,
     UnreachablePgPool,
     legacy_wired_admin_app,
     live_lifespan,
+    mounted_admin_client,
 )
 
 pytestmark = [pytest.mark.fastapi]
@@ -1884,6 +1888,136 @@ def test_queue_named_sse_keeps_the_html_error_surface(
     assert response.headers["content-type"].startswith("text/html")
     assert "TaskQ Admin" in response.text
     assert response.headers["retry-after"] == "5"
+
+
+@pytest.mark.parametrize(
+    "topology",
+    ADMIN_MOUNT_TOPOLOGIES,
+    ids=ADMIN_MOUNT_TOPOLOGY_IDS,
+)
+def test_admin_request_classification_holds_in_every_embedding_topology(
+    topology: MountedAdminTopology,
+) -> None:
+    """Inside every mounting shape, an admin failure is the admin's to render.
+
+    The router's app-internal mount prefix - not the browser-visible
+    ``base_path`` - is what tells an admin request from a host request: a
+    dedicated sub-application leaves the router at the sub-app's root, while
+    ``include_router(prefix=...)`` carries the prefix in the host's route
+    table. A silent misclassification replaces the branded 503 with a plain
+    500 and the machine envelope with an HTML page, so each surface is
+    asserted independently.
+    """
+    client = mounted_admin_client(UnreachablePgPool(), topology)
+
+    page = client.get(f"{topology.request_prefix}/queues", headers={"Accept": "text/html"})
+    assert page.status_code == 503, page.text[:200]
+    assert page.headers["content-type"].startswith("text/html")
+    assert "TaskQ Admin" in page.text
+    assert page.headers["retry-after"] == "5"
+
+    machine = client.get(f"{topology.request_prefix}/jobs/count", headers={"Accept": "text/html"})
+    assert machine.status_code == 503
+    assert machine.json() == {"detail": "postgres_unavailable"}
+    assert machine.headers["retry-after"] == "2"
+
+    missing = client.get(f"{topology.request_prefix}/no-such-page", headers={"Accept": "text/html"})
+    assert missing.status_code == 404
+    assert missing.headers["content-type"].startswith("text/html")
+    assert "TaskQ Admin" in missing.text
+
+
+def test_rebuilt_bundle_keeps_a_root_mounted_sub_app_behind_a_proxy_root() -> None:
+    """Replacing a bundle does not require replacing its already-mounted router.
+
+    The existing routes keep serving from the rebuilt bundle's state. Behind a
+    proxy root, the installation must still resolve that original router's
+    root-mounted position rather than mistaking the sub-app's mount for an
+    app-internal router prefix.
+    """
+    sub_app = FastAPI()
+    original = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        UnreachablePgPool(), base_path="/admin"
+    )
+    sub_app.include_router(original.router)
+    setup_admin_state(sub_app, original)
+    app = FastAPI()
+    app.mount("/admin", sub_app)
+
+    rebuilt = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        UnreachablePgPool(), base_path="/admin"
+    )
+    setup_admin_state(sub_app, rebuilt)
+    client = TestClient(app, root_path="/edge", raise_server_exceptions=False)
+
+    page = client.get("/edge/admin/queues", headers={"Accept": "text/html"})
+    assert page.status_code == 503, page.text[:200]
+    assert "TaskQ Admin" in page.text
+
+    machine = client.get("/edge/admin/jobs/count", headers={"Accept": "text/html"})
+    assert machine.status_code == 503
+    assert machine.json() == {"detail": "postgres_unavailable"}
+
+
+def test_a_root_path_matching_the_base_path_does_not_hijack_host_routes() -> None:
+    """``--root-path /admin`` next to an admin included at ``/admin`` doubles
+    the prefix: the host's ``/foo`` route is the browser's ``/admin/foo``, and
+    is outside the admin mount the router itself sits under. It must keep its
+    own plain 500 rather than being answered by the admin's 503 surface, while
+    a genuine admin request under the doubled path still classifies as one.
+    """
+    app = FastAPI()
+
+    @app.get("/foo")
+    async def host_failure() -> None:
+        raise OSError("host route failed")
+
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        UnreachablePgPool(), base_path="/admin"
+    )
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router, prefix="/admin")
+    client = TestClient(app, root_path="/admin", raise_server_exceptions=False)
+
+    host_route = client.get("/admin/foo")
+    assert host_route.status_code == 500, host_route.text[:200]
+    assert "TaskQ Admin" not in host_route.text
+
+    admin_page = client.get("/admin/admin/queues", headers={"Accept": "text/html"})
+    assert admin_page.status_code == 503, admin_page.text[:200]
+    assert "TaskQ Admin" in admin_page.text
+
+    admin_machine = client.get("/admin/admin/jobs/count")
+    assert admin_machine.status_code == 503
+    assert admin_machine.json() == {"detail": "postgres_unavailable"}
+
+
+def test_a_host_index_route_cannot_stand_in_for_the_admin_mount() -> None:
+    """The admin's mount prefix comes from its own index route, not from a
+    route named like one a host may already own. A host ``/`` route (the
+    conventional ``index`` name) must keep its own failure surface, and the
+    admin's own pages must keep theirs.
+    """
+    app = FastAPI()
+
+    @app.get("/", name="index")
+    async def host_home() -> None:
+        raise OSError("host home failed")
+
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        UnreachablePgPool(), base_path="/admin"
+    )
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router, prefix="/admin")
+    client = TestClient(app, raise_server_exceptions=False)
+
+    host_home_response = client.get("/")
+    assert host_home_response.status_code == 500, host_home_response.text[:200]
+    assert "TaskQ Admin" not in host_home_response.text
+
+    admin_page = client.get("/admin/queues", headers={"Accept": "text/html"})
+    assert admin_page.status_code == 503, admin_page.text[:200]
+    assert "TaskQ Admin" in admin_page.text
 
 
 @pytest.mark.parametrize(

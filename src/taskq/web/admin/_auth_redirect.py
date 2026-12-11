@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 from fastapi import Request
+from starlette.routing import NoMatchFound
 
 #: A return-to value longer than this is dropped rather than echoed. A page URL
 #: is a request line, not a document: past this length it is far more likely to
@@ -84,13 +85,16 @@ class AuthRedirects:
     redirect on the first refusal. ``login_next_param`` names the query
     parameter the caller's own page rides in on the sign-in URL; ``None``
     disables that propagation for a login endpoint that takes no such
-    parameter.
+    parameter. ``base_path`` is the browser-visible prefix, and
+    ``index_route_name`` locates the router inside its own app so a refusal's
+    mount landing page is built from where the router really sits.
     """
 
     login_url: str | None = None
     login_next_param: str | None = "next"
     home_url: str | None = None
     base_path: str = ""
+    index_route_name: str | None = None
 
     @classmethod
     def validated(
@@ -100,6 +104,7 @@ class AuthRedirects:
         login_next_param: str | None,
         home_url: str | None,
         base_path: str,
+        index_route_name: str | None = None,
     ) -> "AuthRedirects":
         """Validate the host's routing options, refusing an unsafe one.
 
@@ -147,6 +152,7 @@ class AuthRedirects:
             login_next_param=next_param,
             home_url=home,
             base_path=base_path.rstrip("/"),
+            index_route_name=index_route_name,
         )
 
     def sign_in_target(self, request: Request) -> str | None:
@@ -163,7 +169,7 @@ class AuthRedirects:
         return _with_return_to(
             self.login_url,
             self.login_next_param,
-            _return_to(request, base_path=self.base_path),
+            _return_to(request, base_path=self.base_path, index_route_name=self.index_route_name),
         )
 
     def home_target(self, request: Request) -> str | None:
@@ -192,6 +198,39 @@ def request_route_path(request: Request) -> str:
     return path
 
 
+def resolve_app_mount_prefix(
+    request: Request, *, base_path: str, index_route_name: str | None = None
+) -> str:
+    """The prefix the admin router is mounted under *inside* its own app.
+
+    ``base_path`` is the browser-visible prefix, which is not the same thing:
+    a host that mounts the admin as a dedicated sub-application
+    (``parent.mount("/admin", sub_app)``) leaves the router itself at the
+    sub-app's root, while a host that includes the router in its own app
+    (``app.include_router(bundle.router, prefix="/admin")``) carries the
+    prefix in the route table. Starlette routes on the app-internal path, so
+    this is the prefix every admin classification has to compare against.
+
+    The admin's own index route answers it from the route table - the one
+    source that already knows where the router sits - rather than by guessing
+    from strings. ``index_route_name`` is that route's mount-stable name. When
+    the request carries no app to ask, or the route is not registered there
+    (the router mounted some other way), the fallback strips the ASGI root from
+    ``base_path`` on a segment boundary: behind a proxy that does not strip its
+    prefix, ``base_path`` carries the root and the app's own routes do not.
+    """
+    root_path = str(request.scope.get("root_path") or "").rstrip("/")
+    url_path_for = getattr(request.scope.get("app"), "url_path_for", None)
+    if index_route_name is not None and callable(url_path_for):
+        try:
+            return str(url_path_for(index_route_name)).rstrip("/")
+        except NoMatchFound:
+            pass
+    if root_path and (base_path == root_path or base_path.startswith(f"{root_path}/")):
+        return base_path[len(root_path) :].rstrip("/")
+    return base_path.rstrip("/")
+
+
 def _request_path(request: Request) -> str:
     """The request's path as the browser sees it, from the scope alone.
 
@@ -217,7 +256,9 @@ def _targets_request_path(request: Request, target: str) -> bool:
     return request_path == target_path
 
 
-def _return_to(request: Request, *, base_path: str = "") -> str | None:
+def _return_to(
+    request: Request, *, base_path: str = "", index_route_name: str | None = None
+) -> str | None:
     """A safe GET-able return destination for *request*, or ``None`` if unsafe.
 
     ``GET`` and ``HEAD`` carry the page and query the caller asked for; any
@@ -231,7 +272,15 @@ def _return_to(request: Request, *, base_path: str = "") -> str | None:
         candidate = f"{path}?{query}" if query else path
     else:
         root_path = str(request.scope.get("root_path") or "").rstrip("/")
-        candidate = f"{root_path}{base_path.rstrip('/')}/"
+        if root_path:
+            mount_prefix = resolve_app_mount_prefix(
+                request, base_path=base_path, index_route_name=index_route_name
+            )
+            candidate = f"{root_path}{mount_prefix}/"
+        else:
+            # A stripping proxy without ``--root-path``: the app never sees the
+            # proxy's prefix, so the configured external one is the whole path.
+            candidate = f"{base_path.rstrip('/')}/"
     if len(candidate) > _MAX_RETURN_TO_LENGTH:
         return None
     try:

@@ -29,7 +29,11 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from taskq.web._readiness import AdminPoolUnavailableError
 from taskq.web._routing import HeadForGetRoute
-from taskq.web.admin._auth_redirect import AuthRedirects, request_route_path
+from taskq.web.admin._auth_redirect import (
+    AuthRedirects,
+    request_route_path,
+    resolve_app_mount_prefix,
+)
 
 logger = structlog.get_logger("taskq.web.admin")
 
@@ -85,10 +89,11 @@ class HostApplication(Protocol):
 class _ExceptionHandlerInstallation:
     """One host app's admin error-handler installation record.
 
-    ``base_path`` and ``renderers`` are the active admin mount and its
-    renderers: the installed wrappers read them at dispatch time, so a
-    repeated ``setup_admin_state`` moves the mount and swaps the templates in
-    place, without reinstalling anything. ``installed`` identifies the
+    ``base_path``, ``index_route_name`` and ``renderers`` are the active admin
+    mount, the route name that tells the boundary where the router sits inside
+    its app, and its renderers: the installed wrappers read them at dispatch
+    time, so a repeated ``setup_admin_state`` moves the mount and swaps the
+    templates in place, without reinstalling anything. ``installed`` identifies the
     wrappers this module placed into ``app.exception_handlers``, so live
     lookup excludes them and repeated installation leaves in-force wrappers
     in place rather than delegating through them. ``prior_host_handlers``
@@ -104,6 +109,7 @@ class _ExceptionHandlerInstallation:
     """
 
     base_path: str = ""
+    index_route_name: str | None = None
     frame_ancestors: str = "none"
     renderers: dict[Any, _Renderer] = field(default_factory=dict[Any, _Renderer])
     installed: dict[Any, _ExceptionHandler] = field(default_factory=dict[Any, _ExceptionHandler])
@@ -212,6 +218,7 @@ def install_admin_error_handlers(
     login_next_param: str | None,
     home_url: str | None,
     frame_ancestors: str = "none",
+    index_route_name: str | None = None,
 ) -> None:
     """Install the admin's error surfaces on *app*, scoped to *base_path*.
 
@@ -233,6 +240,13 @@ def install_admin_error_handlers(
     is still outstanding answers an anonymous caller, so it carries minimal
     chrome: no admin navigation, no sign-out control, and no link back into a
     mount that just refused it.
+
+    *base_path* is the browser-visible prefix. The prefix the router is mounted
+    under inside its own app is resolved per request by
+    :func:`~taskq.web.admin._auth_redirect.resolve_app_mount_prefix` from
+    *index_route_name*, the mount-stable name of the admin's own index route: it
+    is ``""`` when the host mounts the admin as a dedicated sub-application
+    and ``"/admin"`` when the host includes the router at that prefix.
 
     *login_url*, *login_next_param* and *home_url* are the host's own routes a
     refused caller may be handed to. They are the same validated options
@@ -256,16 +270,19 @@ def install_admin_error_handlers(
     """
     installation = _installation_for(app)
     installation.base_path = base_path
+    installation.index_route_name = index_route_name
     installation.frame_ancestors = frame_ancestors
     installation.renderers = _admin_error_handlers(
         templates=templates,
         base_path=base_path,
+        index_route_name=index_route_name,
         auth_required=auth_required,
         auth_redirects=AuthRedirects.validated(
             login_url=login_url,
             login_next_param=login_next_param,
             home_url=home_url,
             base_path=base_path,
+            index_route_name=index_route_name,
         ),
     )
     installed_or_reclaimed = False
@@ -391,26 +408,34 @@ def _host_exception_handlers(
     }
 
 
-def _admin_relative_path(path: str, base_path: str) -> str | None:
-    """The request path relative to the admin mount at *base_path*.
+def _admin_relative_path(path: str, mount_prefix: str) -> str | None:
+    """The request path relative to the app-internal admin mount at *mount_prefix*.
 
     ``None`` when the path is outside the mount, ``""`` for the bare mount
     itself. A path-segment prefix, not a string prefix: mounted at
     ``/admin``, the host's sibling ``/administrator`` route is outside it.
-    An empty base path is a root mount, where every request is the admin's.
+    An empty prefix is a root mount, where every request is the admin's.
     """
-    if not base_path:
+    if not mount_prefix:
         return path
-    if path == base_path:
+    if path == mount_prefix:
         return ""
-    if path.startswith(f"{base_path}/"):
-        return path[len(base_path) :]
+    if path.startswith(f"{mount_prefix}/"):
+        return path[len(mount_prefix) :]
     return None
 
 
-def _is_admin_request(request: Request, base_path: str) -> bool:
-    """True when *request* targets the admin mount at *base_path*."""
-    return _admin_relative_path(request_route_path(request), base_path) is not None
+def _is_admin_request(request: Request, base_path: str, index_route_name: str | None) -> bool:
+    """True when *request* targets the admin mount at *base_path*.
+
+    Compared against the router's app-internal mount prefix, not the
+    browser-visible ``base_path``: those differ under a dedicated sub-app
+    mount and behind a non-stripping proxy.
+    """
+    mount_prefix = resolve_app_mount_prefix(
+        request, base_path=base_path, index_route_name=index_route_name
+    )
+    return _admin_relative_path(request_route_path(request), mount_prefix) is not None
 
 
 def _effective_host_handlers(
@@ -462,7 +487,7 @@ async def render_admin_error(request: Request, exc: BaseException) -> Response |
     installation: Any = getattr(request.app.state, _ERROR_HANDLER_STATE_ATTR, None)
     if not isinstance(installation, _ExceptionHandlerInstallation):
         return None
-    if not _is_admin_request(request, installation.base_path):
+    if not _is_admin_request(request, installation.base_path, installation.index_route_name):
         return None
     renderer = _renderer_for(installation, exc)
     if renderer is None:
@@ -517,7 +542,7 @@ def _delegating_handler(
     """
 
     async def handler(request: Request, exc: Exception) -> Response:
-        if _is_admin_request(request, installation.base_path):
+        if _is_admin_request(request, installation.base_path, installation.index_route_name):
             rendered = await render_admin_error(request, exc)
             if rendered is not None:
                 apply_framing_headers(rendered, frame_ancestors=installation.frame_ancestors)
@@ -573,6 +598,7 @@ def _admin_error_handlers(
     *,
     templates: Environment,
     base_path: str,
+    index_route_name: str | None,
     auth_required: bool,
     auth_redirects: AuthRedirects,
 ) -> dict[Any, _Renderer]:
@@ -685,7 +711,7 @@ def _admin_error_handlers(
             error_type=type(exc).__name__,
             error=str(exc)[:200],
         )
-        if not _error_wants_html(request, base_path):
+        if not _error_wants_html(request, base_path, index_route_name):
             return JSONResponse(
                 {"detail": _PG_UNAVAILABLE_DETAIL},
                 status_code=503,
@@ -718,12 +744,12 @@ def _admin_error_handlers(
             # shared cache that stored one would replay it to a browser whose
             # session has since changed.
             headers = _uncacheable(headers)
-        if _error_wants_html(request, base_path):
+        if _error_wants_html(request, base_path, index_route_name):
             return _refusal_page(request, exc, pre_auth=pre_auth, headers=headers)
         return JSONResponse({"detail": exc.detail}, status_code=status, headers=headers)
 
     async def _validation_error(request: Request, exc: RequestValidationError) -> Response:
-        if _error_wants_html(request, base_path):
+        if _error_wants_html(request, base_path, index_route_name):
             summary = "; ".join(
                 f"{'.'.join(str(loc) for loc in err.get('loc', []))}: {err.get('msg', 'invalid')}"
                 for err in exc.errors()[:8]
@@ -788,7 +814,7 @@ def _is_htmx(request: Request) -> bool:
     return request.headers.get("hx-request", "").lower() == "true"
 
 
-def _is_machine_route(request: Request, base_path: str) -> bool:
+def _is_machine_route(request: Request, base_path: str, index_route_name: str | None) -> bool:
     """Whether *request* targets one of the admin's own machine-readable routes.
 
     The API-ish routes the admin surface ships (the API and progress bridges,
@@ -797,11 +823,14 @@ def _is_machine_route(request: Request, base_path: str) -> bool:
     classified below the mount prefix, so a host prefix such as ``/api/admin``
     does not turn every page below it into a machine endpoint.
     """
-    path = _admin_relative_path(request_route_path(request), base_path) or ""
+    mount_prefix = resolve_app_mount_prefix(
+        request, base_path=base_path, index_route_name=index_route_name
+    )
+    path = _admin_relative_path(request_route_path(request), mount_prefix) or ""
     return path.startswith(("/api/", "/jobs/api/", "/sse/")) or path == "/jobs/count"
 
 
-def _error_wants_html(request: Request, base_path: str) -> bool:
+def _error_wants_html(request: Request, base_path: str, index_route_name: str | None) -> bool:
     """True when an admin refusal should render a page rather than JSON.
 
     A caller that asked for HTML gets a page, and so does an htmx request to a
@@ -809,6 +838,6 @@ def _error_wants_html(request: Request, base_path: str) -> bool:
     route is answered with the page's own vocabulary (a full-page redirect via
     ``HX-Redirect``), never a JSON envelope it would try to swap.
     """
-    if _is_machine_route(request, base_path):
+    if _is_machine_route(request, base_path, index_route_name):
         return False
     return _is_htmx(request) or "text/html" in request.headers.get("accept", "")
