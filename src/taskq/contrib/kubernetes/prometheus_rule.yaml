@@ -525,8 +525,9 @@ spec:
               (join-wait, a blocked-with-reason stamp, or held) for 30
               minutes with no transition — the join that never fires, the
               hold nobody released, or the fail-closed block nobody
-              cleaned up. The gauge is sampled by the maintenance leader on
-              the admin's surface (taskq.wf_progress_nodes_total,
+              cleaned up. The gauge is sampled by the maintenance leader in
+              the worker process and served on that worker's
+              TASKQ_METRICS_PORT listener (taskq.wf_progress_nodes_total,
               dimensioned by the DECLARED workflow — `_other_` carries the
               unregistered collapse). The per-run truth: the admin's run
               page reads the per-node rollup (blocked-by, join-latency SQL

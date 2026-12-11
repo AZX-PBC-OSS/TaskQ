@@ -11,7 +11,9 @@ Three pieces the review suites need and no other test provides:
   ``worker._main``) against real Postgres, drive real jobs / cron / a real
   transient-Postgres failure, and dump the exposition served by both real
   scrape paths (the ``/jobs/health/metrics`` bridge router and the
-  ``TASKQ_METRICS_PORT`` pull listener).
+  ``TASKQ_METRICS_PORT`` pull listener). The worker probe also registers
+  ``PROBE_WORKFLOW`` and seeds its node view, so the leader's sampler
+  publishes the workflow-progress family on that worker's own scrape.
 - :func:`run_promtool_rule_tests`: the alert-rule evaluator. Writes
   a ``promtool test rules`` unit-test file whose input series carry the
   metric names and label sets captured from the real probe's exposition,
@@ -37,6 +39,12 @@ REPO_ROOT = Path(__file__).parent.parent
 
 PROMTOOL_IMAGE = "prom/prometheus:v3.7.2"
 
+#: The workflow the worker probe registers and seeds a node view for, so the
+#: leader's sampler publishes the ``taskq.wf_progress_nodes_total`` family on
+#: the worker's own scrape. The alert-rule cases feed the same name; the
+#: harness-binding pin ties the two together.
+PROBE_WORKFLOW = "probe_wf"
+
 #: Scrubbed from the probe subprocess environment: an ambient OTEL_* or
 #: TASKQ_* variable would change which exporter wiring branch runs (the
 #: documented quick-start sets neither; the probe sets its own TASKQ_*).
@@ -51,7 +59,7 @@ _PROM_PORT_BASE = 30000
 _PROM_PORT_STRIDE = 100
 
 
-def _free_tcp_port() -> int:
+def free_tcp_port() -> int:
     """Reserve an ephemeral port by binding once and closing; the probe
     subprocess re-binds it moments later. The old hard-coded 19464/19465
     collided whenever pytest-xdist split the review module across two
@@ -190,9 +198,10 @@ _WORKER_PROBE = '''
 """Real worker probe: the shipped worker bootstrap against real Postgres,
 real jobs (success / terminal failure / retryable failure / timeout /
 backpressure refusal / unserved queue / missing actor_config), a real
-failing cron schedule (three-strike auto-disable), then a dump of the
-exposition served by both real scrape paths while RUNNING and after a
-clean SIGTERM shutdown."""
+failing cron schedule (three-strike auto-disable), the leader's workflow
+node-view sampler over a seeded blocked join-wait and a completed sibling
+node, then a dump of the exposition served by both real scrape paths while
+RUNNING and after a clean SIGTERM shutdown."""
 
 import asyncio
 import os
@@ -224,6 +233,23 @@ from pydantic import BaseModel
 from taskq import JobContext, RetryPolicy, TaskQ, actor
 from taskq.cron import cron
 from taskq.ratelimit import TokenBucket
+from taskq.workflows import Promise, StepContext, WorkflowApp, build, step
+
+#: The workflow this probe registers, so the leader's node-view sampler keeps
+#: its name instead of collapsing it onto ``_other_``. Its rows are seeded by
+#: the parent probe; the registration is all the sampler reads.
+PROBE_WORKFLOW = os.environ["PROBE_WORKFLOW"]
+
+_probe_app = WorkflowApp()
+
+
+async def _probe_body(ctx: StepContext) -> None:
+    return None
+
+
+@_probe_app.workflow(PROBE_WORKFLOW)
+def _probe_flow() -> Promise[None]:
+    return build(step(_probe_body, key="join_wait"))
 
 
 class P(BaseModel):
@@ -853,6 +879,41 @@ def once_per_invocation(
         lock_fh.close()
 
 
+def _seed_workflow_node_view(pg_dsn: str, schema: str) -> None:
+    """Seed the rows the leader's node-view sampler reads: a blocked
+    join-wait node and a completed sibling node under the probe's registered
+    workflow (``PROBE_WORKFLOW``).
+
+    The sample reads both derived states back out of the worker's own scrape,
+    so the alert-rule cases' fed ``workflow``/``state`` label values are bound
+    to what a real leader served rather than to a hand-driven cache.
+
+    ``run_worker_probe`` is the sync fixture body, so this is the harness's
+    one async step; it must not gain an async caller.
+    """
+    import asyncio
+
+    import asyncpg
+
+    from tests._wf_fixtures import seed_flow, seed_join, seed_running_node
+
+    async def _seed() -> None:
+        conn = await asyncpg.connect(pg_dsn)
+        try:
+            root = await seed_flow(conn, schema, workflow=PROBE_WORKFLOW)
+            await seed_join(conn, schema, root, step_key="join_wait", deps=1)
+            completed = await seed_running_node(conn, schema, root, step_key="completed")
+            await conn.execute(
+                f'UPDATE "{schema}".jobs SET status = $2 WHERE id = $1',  # noqa: S608  # Why: the only interpolation is the fixture's validated schema identifier; the values are binds.
+                completed,
+                "succeeded",
+            )
+        finally:
+            await conn.close()
+
+    asyncio.run(_seed())
+
+
 def run_worker_probe(
     pg_dsn: str,
     schema: str,
@@ -861,11 +922,16 @@ def run_worker_probe(
     worker_secs: int = 80,
 ) -> dict[str, str]:
     """Run the real worker probe; return {tag: exposition_text} keyed
-    ``LIVE``/``FINAL``, each the bridge router's served text."""
+    ``LIVE``/``FINAL``, each the bridge router's served text.
+
+    Seeds ``PROBE_WORKFLOW``'s node view before boot (a blocked join-wait and
+    a completed sibling node), so the leader's sampler publishes the
+    workflow-progress family on the worker's own scrape."""
     _write_probe_scripts(workdir)
     _migrate_schema(pg_dsn, schema)
-    metrics_port = _free_tcp_port()
-    follower_port = _free_tcp_port()
+    _seed_workflow_node_view(pg_dsn, schema)
+    metrics_port = free_tcp_port()
+    follower_port = free_tcp_port()
     env = probe_env(
         PROBE_PG_DSN=pg_dsn,
         PROBE_SCHEMA=schema,
@@ -874,9 +940,11 @@ def run_worker_probe(
         PROBE_FOLLOWER_METRICS_PORT=str(follower_port),
         PROBE_SCRAPE_PATH=str(workdir / "scrape.txt"),
         PROBE_WORKER_SECS=str(worker_secs),
+        PROBE_WORKFLOW=PROBE_WORKFLOW,
         TASKQ_PG_DSN=pg_dsn,
         TASKQ_SCHEMA_NAME=schema,
         TASKQ_QUEUES="probe_queue,bp_queue",
+        TASKQ_WORKFLOWS_ENABLED="true",
         TASKQ_HEARTBEAT_INTERVAL="1",
         TASKQ_SWEEP_INTERVAL="1",
         TASKQ_QUEUE_DEPTH_INTERVAL="1",
@@ -940,7 +1008,7 @@ def run_hostile_probe(
     (mid_chaos_scrape, post_recovery_scrape)."""
     _write_probe_scripts(workdir)
     _migrate_schema(pg_dsn, schema)
-    hostile_port = _free_tcp_port()
+    hostile_port = free_tcp_port()
     env = probe_env(
         PROBE_PG_DSN=pg_dsn,
         PROBE_SCHEMA=schema,
@@ -993,12 +1061,18 @@ with the worker's own retry ladder), the cron skipped-slots counter
 (no live run reaches it: the 1-hour default catch-up window swallows the
 probes' staged 2-minute backlog), the queue-paused pair (an observable
 gauge the MAINTENANCE LEADER samples from the ``queues`` table, so a
-worker probe with no paused row never carries it), and the wf-progress
-gauge (an observable gauge the MAINTENANCE LEADER samples on the admin's
-surface - the worker probes scrape the worker exposition, which never
-carries it; the emission path is the real public update_wf_progress_cache
-API the leader's sampler calls) - families whose emission paths are real
-public API - and dumps the exposition their series actually serve."""
+worker probe with no paused row never carries it), the dead-letter gauges
+(the leader samples an episode population no probe run produces), the
+lease-renewal skip counter (its SKIP LOCKED winner set needs a concurrent
+transaction no probe run stages), and the claim-health ratio (its 5-minute
+baseline warm-up cannot be staged in a probe run) - families whose emission
+paths are real public API - and dumps the exposition their series actually
+serve.
+
+The wf-progress gauge is deliberately absent: its producer is the
+maintenance leader, which runs inside a WORKER process, so the worker probe
+carries it (the seeded node view under ``PROBE_WORKFLOW``) and the review
+binds to that real worker scrape instead of a hand-driven cache here."""
 
 import asyncio
 import os
@@ -1025,7 +1099,6 @@ from taskq.obs import (  # noqa: E402
     update_dead_letter_cache,
     update_queue_paused_age_cache,
     update_queue_paused_cache,
-    update_wf_progress_cache,
 )
 from taskq.obs import _otel as otel_mod  # noqa: E402
 
@@ -1050,21 +1123,6 @@ update_queue_paused_age_cache({"probe_paused_queue": 600.0})
 # (depth, oldest-age) pair the observable gauges read out. The promtool
 # cases feed the same names; this is what binds them to a real emitter.
 update_dead_letter_cache(7, 120.0)
-# the leader's sampler's own write to the wf-progress gauge (the typed node view) - the
-# (workflow, state)-keyed cache the observable gauge reads out. The fed
-# values are the promtool cases' fed label values' source of truth.
-update_wf_progress_cache(
-    {
-        ("probe_wf", "blocked"): 3,
-        ("probe_wf", "running"): 7,
-        # A completed-node bucket: WORKFLOW_PROGRESS_SQL classifies a terminal
-        # node `complete`, and the promtool cases feed it (bound to this served
-        # label value) to prove a sibling run's completions do not mute the
-        # blocked-stuck alert.
-        ("probe_wf", "complete"): 12,
-        ("_other_", "pending"): 11,
-    }
-)
 
 # The claim-health family: the degradation ratio's 5-minute baseline
 # warm-up cannot be staged in a live worker probe (a probe run is

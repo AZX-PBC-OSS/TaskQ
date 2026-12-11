@@ -2760,9 +2760,11 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                                 exc,
                             )
                     # The workflow node view: the maintenance leader is the
-                    # PG-rollup reader, the admin's health/metrics surface the
-                    # reading plane (never a worker scrape, never the worker
-                    # metrics port). One grouped read (the same read class the
+                    # PG-rollup reader, and the WORKER process it runs in is
+                    # the reading plane — this worker's own TASKQ_METRICS_PORT
+                    # pull listener serves the gauge (an admin-only scrape
+                    # never does: no admin process runs a leader).
+                    # One grouped read (the same read class the
                     # admin's status panel uses — one query per status read),
                     # index-driven (jobs_wf_flow_nodes_idx, 01.00.26_02 — the
                     # uuid-cast expression, the workflow-rows-only partial).

@@ -1,39 +1,40 @@
 """The wf-progress alert path, joined end to end: real rows -> the production
-leader sampler -> the gauge cache -> a real ``/metrics`` exposition ->
-promtool evaluating the SHIPPED rule file.
+leader sampler inside a real WORKER -> that worker's own
+``TASKQ_METRICS_PORT`` scrape -> promtool evaluating the SHIPPED rule file.
 
 Every other pin proves one half. ``test_wf_progress_sampler_emits_derived_node_states``
 stops at the OTel observation callback; ``test_leg3_the_live_wf_gauge_scrape``
 stops at the exposition text, with the sampler read and the ``_other_``
 collapse re-run inside the test; ``tests/_prom_review.py``'s promtool harness
-starts from series it types by hand (``update_wf_progress_cache({("probe_wf",
-"blocked"): 3, ...})``) and binds back to a real producer exposition on the
-series NAME and on both label VALUES — ``workflow`` and ``state``, the one
-label the alert filters by.
+starts from series its own probes typed.
 
-So nothing ever ran the shipped ``TaskQWorkflowBlockedStuck`` rule against a
-series the sampler produced, which is the seam the alert's original defect hid
-in: the rule evaluated green against a ``state="blocked"`` series the gauge
-could not emit. Nothing exercised the sampler's ``_other_`` collapse on the
-production path either, and nothing showed the blocked series being REMOVED
-once the row clears — the other half of an alert's contract.
+The two halves ship in one process, and only a real worker proves it: the
+producer is the maintenance leader, elected among WORKER pods, and the series
+is served by the Prometheus pull listener that same process binds from
+``TASKQ_METRICS_PORT``. An admin-only scrape never carries it — ``taskq ui
+serve`` runs no leader. So the alert pin here boots the shipped worker
+bootstrap (``WorkerSettings.load`` -> ``configure_exporters`` ->
+``worker._main``) against real Postgres, seeds the rows a workflow's blocked
+node derives from, and reads the series back off the worker's own HTTP
+endpoint — no hand-fed cache, no hand-typed label set.
 
-These pins cross all three. The rows are the project's own seeded flows, the
-read is ``_queue_depth_loop``'s own tick, the expositions are the real
-``/jobs/health/metrics`` responses over a real ``PrometheusMetricReader`` (in a
-subprocess, the shipped boot order), and the promtool ``input_series`` are
-built from THOSE expositions' own label sets and values — nothing about the
-series shape is typed by this file.
+The alert's other half is resolution: the blocked series must LEAVE the
+scrape once the row clears, which it can only do because the sampler REBINDS
+the whole cache each tick. The collapse pin keeps driving ``_queue_depth_loop``
+in process for the ``_other_`` bucket, whose whole subject is a workflow name
+no process registers.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
-import os
 import re
 import subprocess
 import sys
+import urllib.request
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -42,10 +43,15 @@ import pytest
 import yaml
 
 from taskq._ids import new_uuid
-from tests._prom_review import docker_available, run_promtool_rule_tests
+from tests._prom_review import (
+    docker_available,
+    free_tcp_port,
+    parse_exposition,
+    probe_env,
+    run_promtool_rule_tests,
+)
 from tests._wf_fixtures import seed_flow, seed_join
 
-pytest.importorskip("fastapi")
 pytest.importorskip("opentelemetry.exporter.prometheus")
 
 pytestmark = [pytest.mark.integration, pytest.mark.otel, pytest.mark.prometheus]
@@ -56,45 +62,219 @@ RULES_PATH = (
 
 _ALERT = "TaskQWorkflowBlockedStuck"
 
-#: The scrape leg: the real endpoint, over a real Prometheus reader, with the
-#: provider wired BEFORE the first ``taskq.obs`` import (the shipped serve
-#: path's boot order — a real-provider meter never rebinds, so a provider
-#: installed after the import strands the gauge on the pre-provider proxy).
-_SCRAPE_SCRIPT = """
-import json
+#: The worker boot order is the shipped one (``cli.py``): settings, exporter
+#: wiring, then ``worker._main``. ``PROBE_WORKFLOW``'s registration is what
+#: keeps the seeded run's series under its own name instead of the ``_other_``
+#: collapse, and the ready file is written at the boundary ``ready_event``
+#: marks — after every startup step, before the live loops take over — so the
+#: parent never guesses how long a boot takes.
+_WORKER_SCRIPT = """
+import asyncio
 import os
 
-from fastapi import FastAPI
-from fastapi.testclient import TestClient
-from opentelemetry import metrics as otel_metrics
-from opentelemetry.exporter.prometheus import PrometheusMetricReader
-from opentelemetry.sdk.metrics import MeterProvider
-from prometheus_client import CollectorRegistry
+from pydantic import BaseModel
 
-registry = CollectorRegistry()
-otel_metrics.set_meter_provider(
-    MeterProvider(metric_readers=[PrometheusMetricReader(registry=registry)])
-)
+from taskq import JobContext, actor
+from taskq.workflows import Promise, StepContext, WorkflowApp, build, step
 
-from taskq.obs import update_wf_progress_cache  # noqa: E402  # Why: the import ORDER is the pinned boot order.
+WORKFLOW_NAME = os.environ["PROBE_WORKFLOW"]
+READY_PATH = os.environ["PROBE_READY_PATH"]
 
-update_wf_progress_cache(
-    {(workflow, state): count for workflow, state, count in json.loads(os.environ["_SAMPLE_WF_CACHE"])}
-)
 
-from taskq.contrib.prometheus import create_metrics_router  # noqa: E402  # Why: as above.
+class P(BaseModel):
+    value: int = 1
 
-app = FastAPI()
-app.include_router(create_metrics_router(None, registry=registry), prefix="/jobs/health")
-with TestClient(app) as client:
-    response = client.get("/jobs/health/metrics")
-assert response.status_code == 200, response.status_code
-print("SCRAPE_BEGIN")
-print(response.text, end="")
+
+@actor(name="wf_progress_probe_actor", queue="wf_progress_probe")
+async def probe_actor(payload: P, ctx: JobContext[P]) -> None:
+    return None
+
+
+_probe_app = WorkflowApp()
+
+
+async def _body(ctx: StepContext) -> None:
+    return None
+
+
+@_probe_app.workflow(WORKFLOW_NAME)
+def _flow() -> Promise[None]:
+    return build(step(_body, key="join_wait"))
+
+
+async def main() -> None:
+    from taskq.obs import configure_exporters
+    from taskq.settings import WorkerSettings
+    from taskq.worker.run import _main
+
+    settings = WorkerSettings.load()
+    configure_exporters(settings)
+    ready = asyncio.Event()
+    worker = asyncio.create_task(
+        _main(
+            settings,
+            actor_registry={probe_actor.name: probe_actor},
+            ready_event=ready,
+        )
+    )
+    ready_waiter = asyncio.create_task(ready.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {worker, ready_waiter}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if worker in done:
+            await worker
+            raise RuntimeError("the worker exited before signalling readiness")
+        with open(READY_PATH, "w") as fh:
+            fh.write("ready\\n")
+        await worker
+    finally:
+        ready_waiter.cancel()
+        try:
+            await ready_waiter
+        except asyncio.CancelledError:
+            pass
+
+
+asyncio.run(main())
 """
 
 
-# ── the production loop, started and stopped on demand ──────────────
+# ── the real worker, scraped over its own metrics port ─────────────
+
+
+@dataclass(frozen=True)
+class _Worker:
+    """A live worker process plus the two things a failure needs: its scrape
+    port and the run-log its boot wrote."""
+
+    port: int
+    log_path: Path
+    proc: asyncio.subprocess.Process
+
+    async def scrape(self) -> str:
+        def _fetch() -> str:
+            with urllib.request.urlopen(  # Why: the worker's own loopback metrics listener.
+                f"http://127.0.0.1:{self.port}/metrics", timeout=10
+            ) as response:
+                return bytes(response.read()).decode()
+
+        # Off the loop: the test's other work (seeding, curing a row) must not
+        # wait behind a blocking socket read.
+        return await asyncio.to_thread(_fetch)
+
+    def died(self, what: str) -> AssertionError:
+        return AssertionError(f"{what}: the worker exited before it:\n{self._log()}")
+
+    def _log(self) -> str:
+        return self.log_path.read_text(encoding="utf-8", errors="replace")[-4000:]
+
+
+async def _await_true(
+    worker: _Worker,
+    condition: Callable[[], Awaitable[bool]],
+    description: str,
+    *,
+    timeout: float = 90.0,  # noqa: ASYNC109  # Why: the repo's wait-helper shape; callers pass per-call deadlines.
+) -> None:
+    """Bounded wait on a worker-process observable.
+
+    A condition that never becomes true fails naming what never happened; a
+    worker that exits first fails with its boot log, because the alternative
+    (a timeout on a dead process) sends the reader hunting for a timing bug
+    that is actually a startup defect.
+    """
+    from taskq.testing.assertions import wait_for_condition
+
+    async def _checked() -> bool:
+        if worker.proc.returncode is not None:
+            raise worker.died(description)
+        return await condition()
+
+    await wait_for_condition(_checked, description=description, timeout=timeout, poll_interval=0.2)
+
+
+async def _ready_file_exists(path: Path) -> bool:
+    return await asyncio.to_thread(path.exists)
+
+
+@asynccontextmanager
+async def _running_worker(
+    pg_dsn: str, schema: str, workflow: str, workdir: Path
+) -> AsyncGenerator[_Worker]:
+    """A real worker serving its own metrics port, torn down on every exit."""
+    port = free_tcp_port()
+    ready_path = workdir / "worker.ready"
+    log_path = workdir / "worker.log"
+    env = probe_env(
+        PROBE_WORKFLOW=workflow,
+        PROBE_READY_PATH=str(ready_path),
+        TASKQ_PG_DSN=pg_dsn,
+        TASKQ_SCHEMA_NAME=schema,
+        # The seeded rows live on ``default``; serving only this queue keeps
+        # the worker from dispatching them, so the row states the sampler
+        # reads stay exactly what the test seeded.
+        TASKQ_QUEUES="wf_progress_probe",
+        TASKQ_WORKFLOWS_ENABLED="true",
+        TASKQ_QUEUE_DEPTH_INTERVAL="1",
+        TASKQ_METRICS_PORT=str(port),
+        OTEL_EXPORTER_PROMETHEUS_PORT=str(port),
+        TASKQ_LOG_LEVEL="WARNING",
+    )
+    with log_path.open("w", encoding="utf-8") as log_file:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            _WORKER_SCRIPT,
+            cwd=str(workdir),
+            env=env,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            worker = _Worker(port=port, log_path=log_path, proc=proc)
+            await _await_true(
+                worker,
+                lambda: _ready_file_exists(ready_path),
+                "the worker to reach its live loop",
+            )
+            yield worker
+        finally:
+            if proc.returncode is None:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=30)
+                except TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+
+
+def _node_view_counts(exposition: str, workflow: str) -> dict[str, float]:
+    """The scrape's own derived node-state counts for one workflow.
+
+    Filtering by workflow is test isolation — the schema is shared with the
+    module's sibling pins — never a re-derivation of the series shape: every
+    label and value promtool is fed below comes off the exposition.
+    """
+    return {
+        sample.labels["state"]: sample.value
+        for sample in parse_exposition(exposition).series("taskq_wf_progress_nodes_total")
+        if sample.labels.get("workflow") == workflow
+    }
+
+
+def _wf_series_lines(exposition: str, workflow: str) -> list[str]:
+    """The scrape's raw exposition lines for one workflow's wf-progress
+    series, fed to promtool verbatim."""
+    wanted = f'workflow="{workflow}"'
+    return [
+        line
+        for line in exposition.splitlines()
+        if line.startswith("taskq_wf_progress_nodes_total{") and wanted in line
+    ]
+
+
+# ── the in-process production loop (the collapse pin) ──────────────
 
 
 async def _stream_one_tick(
@@ -151,9 +331,8 @@ def _make_sweep_ctx(pg_dsn: str, wf_schema: str, wf_pool: asyncpg.Pool) -> Any:
 
 
 async def _delete_seeded_flow(wf_pool: asyncpg.Pool, wf_schema: str, flow_id: Any) -> None:
-    """Remove a pin's committed rows after the production loop's own pool
-    connections have read them (a committed seed has no rollback; the
-    cleanup is the isolation)."""
+    """Remove a pin's committed rows after the producers that read them are
+    gone (a committed seed has no rollback; the cleanup is the isolation)."""
     async with wf_pool.acquire() as cleanup:
         await cleanup.execute(
             f'DELETE FROM "{wf_schema}".jobs '  # noqa: S608  # Why: the only interpolation is the fixture's validated schema identifier; the row id is a bind parameter.
@@ -162,7 +341,18 @@ async def _delete_seeded_flow(wf_pool: asyncpg.Pool, wf_schema: str, flow_id: An
         )
 
 
-# ── the exposition leg ─────────────────────────────────────────────
+async def _clear_join_dependency(wf_pool: asyncpg.Pool, wf_schema: str, flow_id: Any) -> None:
+    """Resolve the join's dependency: the row keeps its 'join' stamp and
+    derives ``pending`` instead of ``blocked`` — the recovery leg."""
+    async with wf_pool.acquire() as cure_conn:
+        await cure_conn.execute(
+            f'UPDATE "{wf_schema}".jobs SET deps_pending = 0 '  # noqa: S608  # Why: the only interpolation is the fixture's own schema identifier, which SQL cannot parameterise; the row is a bind parameter.
+            "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'join_wait'",
+            flow_id,
+        )
+
+
+# ── the promtool leg ───────────────────────────────────────────────
 
 
 def _humanize(value: float) -> str:
@@ -172,38 +362,6 @@ def _humanize(value: float) -> str:
 def _expand_annotation(text: str, labels: dict[str, str], value: float) -> str:
     text = re.sub(r"{{\s*\$labels\.(\w+)\s*}}", lambda m: labels.get(m.group(1), ""), text)
     return re.sub(r"{{\s*\$value\s*}}", _humanize(value), text)
-
-
-def _scrape_wf_series(cache: dict[tuple[str, str], int], workflow: str) -> list[str]:
-    """The real endpoint's own lines for one workflow's wf-progress series.
-
-    Filtered to *workflow*: the exposition carries every workflow the cache
-    holds, and this pin reads back only the series it seeded. Filtering is
-    test isolation, not a re-derivation of the series shape — every label and
-    value fed to promtool below comes from the exposition.
-    """
-    env = {
-        key: value for key, value in os.environ.items() if not key.startswith(("OTEL_", "TASKQ_"))
-    }
-    env["_SAMPLE_WF_CACHE"] = json.dumps(
-        [[wf, state, count] for (wf, state), count in cache.items() if wf == workflow]
-    )
-    result = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell.
-        [sys.executable, "-c", _SCRAPE_SCRIPT],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert result.returncode == 0, f"scrape leg failed:\n{result.stdout}\n{result.stderr}"
-    exposition = result.stdout.split("SCRAPE_BEGIN\n", 1)[1]
-    lines = [
-        line
-        for line in exposition.splitlines()
-        if line.startswith("taskq_wf_progress_nodes_total{")
-    ]
-    assert lines, f"the exposition carried no wf-progress series:\n{exposition[:2000]}"
-    return lines
 
 
 def _input_series(series_lines: list[str]) -> list[dict[str, str]]:
@@ -247,7 +405,7 @@ def _firing_case(series_lines: list[str], workflow: str) -> dict[str, Any]:
         if 'state="blocked"' in entry["series"] and f'workflow="{workflow}"' in entry["series"]
     ]
     assert matches, (
-        "the sampler's own scrape carried no "
+        "the worker's own scrape carried no "
         f'state="blocked" series for {workflow}: {[e["series"] for e in inputs]} — '
         f"{_ALERT} selects exactly that series, so the alert is dead again"
     )
@@ -279,16 +437,12 @@ def _firing_case(series_lines: list[str], workflow: str) -> dict[str, Any]:
 
 def _silent_case(series_lines: list[str]) -> dict[str, Any]:
     """The alert stays silent at the same 32m bound on the post-recovery
-    exposition — the false-page half, fed from the real scrape."""
+    scrape — the false-page half, fed from the same real endpoint."""
     return {
         "interval": "1m",
         "input_series": _input_series(series_lines),
         "alert_rule_test": [{"eval_time": "32m", "alertname": _ALERT, "exp_alerts": []}],
     }
-
-
-def _own_keys(cache: dict[tuple[str, str], int], workflow: str) -> dict[tuple[str, str], int]:
-    return {key: count for key, count in cache.items() if key[0] == workflow}
 
 
 # ── the pins ───────────────────────────────────────────────────────
@@ -298,15 +452,15 @@ def _own_keys(cache: dict[tuple[str, str], int], workflow: str) -> dict[tuple[st
     not docker_available(),
     reason="promtool runs in the prom/prometheus container; Docker unreachable",
 )
-async def test_the_shipped_blocked_rule_fires_and_resolves_on_the_samplers_own_scrapes(
+async def test_the_shipped_blocked_rule_fires_and_resolves_on_a_real_workers_own_scrape(
     wf_schema: str,
     wf_pool: asyncpg.Pool,
     pg_dsn: str,
-    tmp_path: Any,
+    tmp_path: Path,
 ) -> None:
     """``TaskQWorkflowBlockedStuck`` fires while a row is blocked and resolves
-    once it clears — both on series the production sampler produced, with no
-    hand-fed cache and no hand-typed label set.
+    once it clears — both read from a real worker's own metrics scrape, with
+    no hand-fed cache and no hand-typed label set.
 
     The resolution leg is not decoration. The alert can only resolve because
     ``update_wf_progress_cache`` REBINDS the whole cache each tick, so the
@@ -314,86 +468,82 @@ async def test_the_shipped_blocked_rule_fires_and_resolves_on_the_samplers_own_s
     blocked. A merge-instead-of-rebind refactor would pin the count at its last
     non-zero value forever — the alert would hold firing over a condition that
     had cleared — and nothing else in the suite would notice.
+
+    The surface is the other half: this is the series on the worker's own
+    ``TASKQ_METRICS_PORT`` listener, the one an operator's Prometheus scrapes.
+    A family served only on an admin process's bridge would be invisible to
+    every deployment that scrapes workers.
     """
-    from taskq.obs import (
-        _otel as otel_mod,  # pyright: ignore[reportPrivateUsage]  # Why: the loop's only publication surface is the cache.
-    )
-    from taskq.workflows import Promise, StepContext, WorkflowApp, build, step
-
-    workflow_name = f"wf_alert_path_{new_uuid().hex[:8]}"
-    app = WorkflowApp()
-
-    async def body(ctx: StepContext) -> None:
-        return None
-
-    @app.workflow(workflow_name)
-    def alert_path_flow() -> Promise[None]:
-        return build(step(body, key="join_wait"))
-
-    app.get(workflow_name)
-
+    workflow_name = f"wf_worker_scrape_{new_uuid().hex[:8]}"
     root: Any = None
     try:
-        # The production loop reads through its own pool connections: the seed
-        # is committed on purpose (clean_pg_conn does not roll back — its
-        # isolation is the setup-time truncate) so those connections can see
-        # the rows. The finally below removes them for sibling loop pins.
+        # The worker reads through its own connections: the seed is committed
+        # on purpose, and the finally below removes it for the module's
+        # sibling pins.
         async with wf_pool.acquire() as seed_conn:
             root = await seed_flow(seed_conn, wf_schema, workflow=workflow_name)
-            # A join-wait: pending with an unresolved dependency behind a 'join'
-            # stamp — the blocked representation the alert exists for.
+            # A join-wait: pending with an unresolved dependency behind a
+            # 'join' stamp — the blocked representation the alert exists for.
             await seed_join(seed_conn, wf_schema, root, step_key="join_wait", deps=1)
 
-        ctx = _make_sweep_ctx(pg_dsn, wf_schema, wf_pool)
+        async with _running_worker(pg_dsn, wf_schema, workflow_name, tmp_path) as worker:
 
-        await _stream_one_tick(
-            ctx,
-            lambda: otel_mod._wf_progress_cache.get((workflow_name, "blocked")) == 1,  # pyright: ignore[reportPrivateUsage]  # Why: as above.
-            "the production leader loop to publish the join-wait row",
-        )
-        blocked_cache = _own_keys(otel_mod._wf_progress_cache, workflow_name)  # pyright: ignore[reportPrivateUsage]
+            async def _blocked_published() -> bool:
+                try:
+                    exposition = await worker.scrape()
+                except OSError:
+                    return False  # the listener is up before its first tick
+                return _node_view_counts(exposition, workflow_name).get("blocked") == 1.0
 
-        # Recovery: the join's dependency resolves. The row keeps its 'join'
-        # stamp — the fired-join shape the derivation reads as pending.
-        async with wf_pool.acquire() as cure_conn:
-            await cure_conn.execute(
-                f'UPDATE "{wf_schema}".jobs SET deps_pending = 0 '  # noqa: S608  # Why: the only interpolation is the fixture's own schema identifier, which SQL cannot parameterise; the row is a bind parameter.
-                "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'join_wait'",
-                root,
+            await _await_true(
+                worker,
+                _blocked_published,
+                "the worker's scrape to publish the seeded blocked node count",
+            )
+            blocked_exposition = await worker.scrape()
+            blocked_counts = _node_view_counts(blocked_exposition, workflow_name)
+            assert blocked_counts == {"blocked": 1.0}, (
+                f"the worker's own scrape reads {blocked_counts} for {workflow_name}; the "
+                "seeded join-wait row must derive exactly one blocked node"
             )
 
-        await _stream_one_tick(
-            ctx,
-            lambda: (workflow_name, "blocked") not in otel_mod._wf_progress_cache,  # pyright: ignore[reportPrivateUsage]
-            "the loop to drop the resolved row's blocked key",
-        )
-        resolved_cache = _own_keys(otel_mod._wf_progress_cache, workflow_name)  # pyright: ignore[reportPrivateUsage]
+            await _clear_join_dependency(wf_pool, wf_schema, root)
 
-        assert blocked_cache == {(workflow_name, "blocked"): 1}, blocked_cache
-        assert (workflow_name, "blocked") not in resolved_cache, (
-            f'the resolved row\'s state="blocked" series survived the next successful '
-            f"tick: {resolved_cache} — the cache is merging instead of rebinding, so the "
-            "gauge pins its last non-zero count and the alert never resolves"
-        )
-        # Not vacuous: the row is still there, now deriving the fired-join's pending.
-        assert resolved_cache == {(workflow_name, "pending"): 1}, resolved_cache
+            async def _blocked_cleared() -> bool:
+                try:
+                    exposition = await worker.scrape()
+                except OSError:
+                    return False
+                return "blocked" not in _node_view_counts(exposition, workflow_name)
 
-        blocked_series = _scrape_wf_series(blocked_cache, workflow_name)
-        resolved_series = _scrape_wf_series(resolved_cache, workflow_name)
-        assert not any('state="blocked"' in line for line in resolved_series), (
-            f'the post-recovery exposition still carries state="blocked": {resolved_series}'
-        )
+            await _await_true(
+                worker,
+                _blocked_cleared,
+                "the worker's scrape to drop the resolved row's blocked count",
+            )
+            resolved_exposition = await worker.scrape()
+            resolved_series = _wf_series_lines(resolved_exposition, workflow_name)
+            resolved_counts = _node_view_counts(resolved_exposition, workflow_name)
+            # Not vacuous: the row is still there, now deriving the fired
+            # join's pending. A rebind that never ran would keep `blocked`.
+            assert resolved_counts == {"pending": 1.0}, (
+                f"after the dependency cleared the scrape reads {resolved_counts} for "
+                f"{workflow_name}; the sampler is merging instead of rebinding, so the "
+                "gauge pins its last non-zero count and the alert never resolves"
+            )
 
-        test_doc = {
-            "rule_files": ["/work/rules.yaml"],
-            "evaluation_interval": "1m",
-            "tests": [
-                _firing_case(blocked_series, workflow_name),
-                _silent_case(resolved_series),
-            ],
-        }
-        out = run_promtool_rule_tests(RULES_PATH, yaml.safe_dump(test_doc), Path(tmp_path))
-        assert "SUCCESS" in out, out
+            test_doc = {
+                "rule_files": ["/work/rules.yaml"],
+                "evaluation_interval": "1m",
+                "tests": [
+                    _firing_case(
+                        _wf_series_lines(blocked_exposition, workflow_name), workflow_name
+                    ),
+                    _silent_case(resolved_series),
+                ],
+            }
+            out = run_promtool_rule_tests(RULES_PATH, yaml.safe_dump(test_doc), tmp_path)
+            assert "SUCCESS" in out, out
     finally:
         if root is not None:
             await _delete_seeded_flow(wf_pool, wf_schema, root)
@@ -410,7 +560,7 @@ async def test_the_sampler_collapses_an_unregistered_workflow_onto_the_other_buc
     itself.
 
     Nothing else crosses this on the real path. ``test_leg3_the_live_wf_gauge_scrape``
-    re-implements the collapse inside the test, and the leader-loop pin only
+    re-implements the collapse inside the test, and the worker-scrape pin only
     seeds a REGISTERED workflow — which keeps its name under the correct
     collapse and under no collapse at all. So deleting the collapse reds
     nothing, and the cardinality law the ``_other_`` bucket exists to enforce

@@ -4183,7 +4183,8 @@ nothing was lost, the move is documented here).
   G7 always-on reported==reconstructed assertion in every workflow
   integration test, the `taskq.wf_progress_nodes_total{workflow, state}`
   gauge (the declared-workflow dimension, the `_other_` collapse, sampled
-  by the maintenance leader on the admin surface), the
+  by the maintenance leader in the worker process and served on that
+  worker's `TASKQ_METRICS_PORT` listener), the
   `TaskQWorkflowBlockedStuck` alert in both rule files, the runbook row,
   the insights SQL recipes, the hypothesis totality property, the
   (state, event) totality table (64 cells, zero undefined), one-run-one-
