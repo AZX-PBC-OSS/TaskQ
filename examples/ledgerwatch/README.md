@@ -1,14 +1,14 @@
 # LedgerWatch
 
-A compliance-monitoring service built ON TaskQflow — the ADOPTION
-SIMULATION's shipped product: a transaction batch flows **ingest →
+A compliance-monitoring service built ON TaskQ — a worked adoption:
+a transaction batch flows **ingest →
 enrich** (a fan-out over a flaky external API) → **branch by risk
 class** → **HIGH-risk transactions hold for a human approval** (the
 Expired arm escalates to a compliance queue) → **the rest auto-clear** →
 a typed completion report; a scheduled **reconciliation pass** runs on a
 durable timer.
 
-The product is REAL TaskQflow machinery end to end: real Postgres rows,
+The product is REAL TaskQ machinery end to end: real Postgres rows,
 real `taskq worker` subprocesses, the framework's retry ladders, holds,
 sweeps and run-key arbiter. The MOCKS are only the EXTERNALS (the
 enrichment API, the feed) — and the mocks carry the adverse world:

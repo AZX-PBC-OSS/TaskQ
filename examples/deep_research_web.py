@@ -38,10 +38,9 @@ sees only their run's cards:
 
 Runnable: ``TASKQ_HITL_DEMO=1 uv run uvicorn examples.deep_research_web:app
 --port 8088`` (the DSN from ``TASKQ_PG_DSN``, the schema from
-``TASKQ_WF_SCHEMA``). The verification lives at
-``tests/test_wf_hitl_web_demo.py`` (it builds the app over its fixture
-pool through :func:`build_app` — the module-level ``app`` below stays
-import-inert without the demo switch).
+``TASKQ_WF_SCHEMA``). Programmatic callers can construct the FastAPI app
+directly over an existing pool via :func:`build_app` — the module-level
+``app`` below stays import-inert without ``TASKQ_HITL_DEMO=1``.
 """
 
 from __future__ import annotations

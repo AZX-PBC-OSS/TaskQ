@@ -20,12 +20,12 @@ the middle, run end to end in one call:
 
 ```python
 import asyncio
-import os
 
 import asyncpg
 from pydantic import BaseModel
 
 import taskq.migrate
+from taskq.settings import TaskQSettings
 from taskq.workflows import (
     Promise,
     StepContext,
@@ -73,10 +73,11 @@ def doc_pipeline() -> Promise[object]:
 
 
 async def main() -> None:
-    dsn = os.environ["TASKQ_PG_DSN"]
-    schema = os.environ.get("TASKQ_SCHEMA_NAME", "taskq")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="pre")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="post")
+    settings = TaskQSettings.load()
+    dsn = str(settings.resolved_pg_dsn_direct)
+    schema = str(settings.schema_name)
+    # phase=None applies every migration phase, matching `taskq migrate up`.
+    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase=None)
     pool = await asyncpg.create_pool(dsn)
 
     compiled = app.get("doc_pipeline")
@@ -112,7 +113,7 @@ the wrong shapes. The promise you pass to a
 `step` is the edge; pass two promises and the step has two parents (the
 AND-join):
 
-```python no-exec — not executed: verbatim fragment of examples/workflows.py (verified: tests/test_wf_demo_legs.py drives this file)
+```python no-exec — not executed: verbatim fragment of examples/workflows.py (driven end to end by the repository's integration suite)
 barrier = gather([summaries, entities], on_failure="fail_closed")
 collected_labels = gather([labels], on_failure="collect")
 sink(routed)
@@ -161,7 +162,7 @@ ALONE — its siblings and every succeeded item never re-run — because
 the step ledger's claim arbiter discriminates children by
 `map_index` (a map child's outcome can never overwrite its sibling's).
 
-```python no-exec — not executed: verbatim fragment of examples/workflows.py (verified: tests/test_wf_demo_legs.py — property 1: the armed child fails attempt 1, the ladder re-runs it ALONE)
+```python no-exec — not executed: verbatim fragment of examples/workflows.py (driven end to end by the repository's integration suite: the armed child fails attempt 1, so the ladder re-runs it ALONE)
 async def enrich_item(ctx: Any, doc_id: str, deps: EnrichClient) -> Summary | Unreadable:
     # THE FAILING CHILD (property 1): armed on the FIRST attempt only —
     # the ladder re-runs it ALONE (the siblings and the succeeded items
@@ -199,7 +200,7 @@ the founding bug class this design refuses:
   is an upsert: a re-submission — after a crash, after terminal — does
   not double the work.
 
-```python no-exec — not executed: the trigger face (verified shape: examples/workflows.py's trigger_run + the run-key pins)
+```python no-exec — not executed: the trigger face (the shape examples/workflows.py's trigger_run uses)
 async def trigger_run(pool: asyncpg.Pool, schema: str, run_key: str | None = None) -> RunClaim:
     runner = FlowRunner(wf_app.get("doc_ingest"), pool, schema)
     return await runner.create_flow(input=IngestBatch(doc_ids=list(DEMO_DOCS)), run_key=run_key)
@@ -211,8 +212,11 @@ The claim's three kinds carry the whole API-contract story:
 run's key is never silently re-fired, the prior run's id + status ride
 the envelope, and the re-run is the caller's documented choice of a NEW
 key. The step level carries the same discipline: `ctx.substep("name", fn)`
-records one ledger row per (flow, step, map index, attempt) — the
-replayed body's side effects dedup against the ledger, ON by default.
+keys its memo on the calling node execution (its job row, plus the loop
+iteration when there is one) and the name — deliberately NOT on the
+attempt: a replay after a crash or a hold resume finds the earlier
+attempt's `succeeded` record and returns it instead of running `fn`
+again. The ledger is ON by default; `idempotent=False` opts a call out.
 
 ## The human gate in the middle
 
@@ -221,7 +225,7 @@ slot releases, the budget pauses, and the resume is one typed resolve —
 the deep-dive is [Agent fleets](agent-fleet.md) §the worked example.
 The stack-specific face:
 
-```python no-exec — not executed: verbatim fragment of examples/workflows.py (verified: tests/test_wf_demo_legs.py — property 2: the hold inside the loop pauses the budget; the Resolve form delivers the typed payload)
+```python no-exec — not executed: verbatim fragment of examples/workflows.py (property 2: the hold inside the loop pauses the budget; the Resolve form delivers the typed payload)
 async def review_iteration(ctx: StepContext, carry: int) -> Done[str] | Refine[int]:
     outcome = await ctx.wait_signal(
         (ReviewDecision,), timeout_s=7 * 24 * 3600.0, reason="editorial review (the demo)"
@@ -257,17 +261,19 @@ remedy — `taskq flows resolve <hold_id> '<json>' --app yourapp.workflows:app`,
 rows (who did this is a row, principal `cli:<user>`); the read verbs
 are read-only, safe mid-incident.
 
-**The run explorer** — the admin's `/taskq/workflows/{run_id}`: the
+**The run explorer** — the admin's `/admin/workflows/{run_id}`: the
 graph view with the taken paths, the failure badge, the held node's
 amber, the map's children addressed by `?map_index=N` (a child's
 attempt ledger is reachable, never step-key-arbitrary). The timeline
 reconstructs from rows alone — after the run it tells the whole story.
 
 **The queue levers** — `taskq queues depth/list/set-mode/
-set-max-concurrent` (the damper the rate-limit path honors on
-workflow rows too), `taskq job cancel-where` (the bounded bulk
-stop), `taskq doctor` (the named-refusal diagnostics), and the SQL
-insights surface for the questions the verbs don't ask.
+set-max-concurrent` (a queue's strict, fleet-wide leased-slot cap: the
+write commits the cap and its slot bucket in one transaction, and a
+shrink marks the surplus slots `draining` so a worker that has not yet
+re-read the cap still cannot serve them), `taskq job cancel-where` (the
+bounded bulk stop), `taskq doctor` (the named-refusal diagnostics), and
+the SQL insights surface for the questions the verbs don't ask.
 
 **The pager** — the shipped alert rows cover the stack's real failure
 classes: `TaskQQueueDepthHigh` (a misrouted or starved queue's pile),
@@ -279,9 +285,12 @@ the confirm-SQL and the under-provisioned-vs-stalled distinction —
 
 ## Where the limits are (honest)
 
-- **Subflows are not typed.** Calling `FlowRunner.create_flow` inside a
-  body works and is idempotent via the run key, but the child edge is
-  invisible to `validate()` and the graph view.
+- **Subflows are typed.** `await ctx.spawn_flow(name, input=...,
+  result=ChildResult)` returns a `ChildHandle[ChildResult]` and
+  `await handle.wait()` joins the child's decoded result, failure,
+  cancellation, or expiry. Calling `FlowRunner.create_flow` inside a
+  body still works and is idempotent via the run key; it just records
+  no parent↔child lineage unless the caller stamps it.
 - **The saga surface is not built** — compensation steps are
   hand-rolled; the ledger and the cancel cascade's reverse-edge walk are
   the engine precedent ([Patterns](patterns.md) §saga).

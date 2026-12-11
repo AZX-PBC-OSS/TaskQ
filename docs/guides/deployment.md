@@ -16,7 +16,7 @@ TaskQ is an async-native, Postgres-backed background job library for Python 3.12
 - [ ] **Postgres**: dedicated database or schema with `taskq migrate up` applied
 - [ ] **Storage engine**: plain Postgres (the default) or TimescaleDB hypertables, a deliberate per-environment opt-in via `TASKQ_TIMESCALEDB_HYPERTABLES`; if enabled, verify the conversion landed after the first deploy — three hypertables, and (on a `timescale-tsl` server only) three retention policies plus one chunk; a `timescale-apache` server converts the hypertables but registers nothing (see [Storage engine](#storage-engine-plain-postgres-or-timescaledb))
 - [ ] **Direct DSN**: `TASKQ_PG_DSN` (or `TASKQ_PG_DSN_DIRECT`) points at Postgres directly, **not** a transaction-mode PgBouncer
-- [ ] **Migrations**: `taskq migrate up` run before workers start (or `TASKQ_MIGRATE_ON_START=true` for the admin UI)
+- [ ] **Migrations**: `taskq migrate up --phase pre` run before workers start (or `TASKQ_MIGRATE_ON_START=true` for the admin UI, which applies **`pre`-phase migrations only**), followed by `taskq migrate up --phase post` once the rollout completes—or a bare `taskq migrate up` on a fresh install—so `SchemaStatus.is_current` converges (pending `post` migrations do not fail `SchemaStatus.is_ready`)
 - [ ] **Worker supervisor**: systemd unit, Docker container, or Kubernetes Deployment
 - [ ] **Health probes**: `taskq health live` / `taskq health ready` as exec probes, or `httpGet`/`tcpSocket` probes against the optional TCP listener (`TASKQ_HEALTH_PORT`) on platforms without exec probes; see [Listener deployment recipes](#listener-deployment-recipes)
 - [ ] **Shutdown budget**: `termination_grace_period` > `cancellation_grace_period + cleanup_grace_period + 5`, and the platform stop grace (Kubernetes `terminationGracePeriodSeconds`, Compose `stop_grace_period`, systemd `TimeoutStopSec`) above the worker's whole worst case, not just this setting: see the [grace warning](#health-probes)
@@ -232,7 +232,7 @@ You do not need to duplicate `TASKQ_PG_DSN` when both `TASKQ_PG_DSN_DIRECT` and 
 
 ### Enterprise DSN surfaces: multi-host, TLS, IPv6, Unix sockets
 
-Every DSN form below rides the same pipeline: an env var parses into pydantic's `PostgresDsn`, `post_load` applies the direct/pooled fallback, `str()` serializes it, and the string goes to asyncpg's own connection resolver (the pool factories add no rewriting of their own — only the credential-injecting paths in `taskq.auth` touch the string, via `ensure_sslmode_require` / `enrich_pg_dsn`). Each surface's behaviour here is pinned by `tests/test_enterprise_dsn_surfaces.py`, and the latency numbers ops quotes ride `benchmarks/latency_ladder.py`.
+Every DSN form below rides the same pipeline: an env var parses into pydantic's `PostgresDsn`, `post_load` applies the direct/pooled fallback, `str()` serializes it, and the string goes to asyncpg's own connection resolver (the pool factories add no rewriting of their own — only the credential-injecting paths in `taskq.auth` touch the string, via `ensure_sslmode_require` / `enrich_pg_dsn`). The latency numbers ops quotes ride `benchmarks/latency_ladder.py`.
 
 **Multi-host DSNs work end to end.** The libpq multi-host form is accepted natively by asyncpg and passes through TaskQ's whole pipeline un-mangled — settings roundtrip, the `pg_dsn_direct`/`pg_dsn_pooled` fallback, the rewriters, and the pool factories:
 
@@ -243,8 +243,8 @@ TASKQ_PG_DSN=postgresql://taskq:secret@pg1.internal:5432,pg2.internal:5432/taskq
 
 `target_session_attrs=read-write` rides the query string untouched and asyncpg enforces it per host: a pool built from this DSN lands on a read-write session or fails to connect. The splitting of direct and pooled DSNs is per-DSN, not global — one side can name a multi-host failover pair while the other points at PgBouncer. Two caveats, both pinned as deliberate:
 
-- The `pool-release-failed` / connection log lines name the DSN's first host only (`taskq._dsn.dsn_host` is a logging helper; the query-carried Unix-socket form logs `unknown`). No routing decision reads it.
-- **AWS IAM auth (`taskq.aws.RdsIamProvider`) parses multi-host DSNs.** The token is signed for the FIRST hostspec (the one libpq tries first) and rides the DSN's shared userinfo password slot — i.e. every hostspec's — through `enrich_pg_dsn`, with hosts, ports and `sslmode` intact (pinned, including a live connect whose failure is the server's own auth error, proving the rewritten DSN reaches Postgres well-formed). A failover to a later host re-signs on the next pool rebuild (`SIGHUP` / `TASKQ_RELOAD_INTERVAL`).
+- The `pool-release-failed` / connection log lines name the DSN's first host only (the query-carried Unix-socket form logs `unknown`). No routing decision reads it.
+- **AWS IAM auth (`taskq.aws.RdsIamProvider`) parses multi-host DSNs.** The token is signed for the FIRST hostspec (the one libpq tries first) and rides the DSN's shared userinfo password slot — i.e. every hostspec's — through `enrich_pg_dsn`, with hosts, ports and `sslmode` intact (a live connect reaches Postgres well-formed and fails only on the server's own auth answer). A failover to a later host re-signs on the next pool rebuild (`SIGHUP` / `TASKQ_RELOAD_INTERVAL`).
 
 **TLS is opt-in per DSN, and the failure is honest.** The plain DSN path adds no `sslmode` — asyncpg's own `prefer` default governs, so a DSN without one connects to a non-TLS dev container happily. `sslmode=require` (or stronger) in the DSN is honored by every pool TaskQ builds, because the DSN string reaches `asyncpg.create_pool` verbatim:
 
@@ -307,7 +307,7 @@ What the deploy does with it:
 - **Flag off (the default):** zero new statements — no probe, no extension query, no DDL. Behavior is identical to plain Postgres.
 - **Flag on:** the conversion runs inside the migration advisory lock, after pending migrations apply, and refuses loudly with `TimescaleDBUnavailableError` when the server cannot honor the feature (no extension offered, no privilege to create it, or the extension installed but absent from `shared_preload_libraries`). It is idempotent converging DDL, re-run on every deploy, not a migration in the checksummed ledger — already-converted tables are skipped, changed retention settings are honored on the next deploy. The detected mode decides what "honored" means: on a `timescale-tsl` server the deploy registers the retention and compression policies; on a `timescale-apache` server (the license set to `apache`, whether by build or by configuration) it converts the hypertables and registers **nothing** — the policies and the columnstore are Timescale-license features the server refuses — and reports the skip in `HypertableReport.policies_skipped` while logging `hypertable-policy-registration-skipped`.
 
-**Mid-life license flips** (both directions are the pinned suite's behaviour on
+**Mid-life license flips** (both directions are verified against
 `timescale/timescaledb:2.32.1-pg18`). *Upgrading* `apache` → `timescale` needs nothing special: the schema converted under apache is a plain rowstore hypertable set, and the next `taskq migrate up` under the restored license adopts the full policy set — the schema is not stuck bare. *Downgrading* `timescale` → `apache` is the hazardous direction: the conversion-era policies SURVIVE the downgrade (the license cannot remove them — every policy removal API refuses under apache too) and then fail on every background run, while the row-level sweeps defer the aged end to them — so rows older than the dead policies' horizon strand, silently. The doctor names that state as storage-mode drift with the license-restore remedy, and `taskq migrate disable-hypertables` refuses it loudly rather than swapping tables under a live policy: restore the timescale license (`ALTER SYSTEM SET timescaledb.license = 'timescale'` and reload), re-run `taskq migrate up` to converge, then flip and disable properly.
 
 **Fresh vs mid-life.** A fresh or young schema converts in seconds. On a populated schema the same deploy rewrites what is already there, and the enabling deploy window has three parts to size (the full worksheet is [ops.md §13, "Planning the enabling deploy"](ops.md#planning-the-enabling-deploy)):
@@ -319,8 +319,9 @@ What the deploy does with it:
 Run the enabling deploy in a maintenance window when no worker archives: between a table's primary-key drop and its unique add, a duplicate insert lands unguarded and wedges every later deploy until the duplicates are removed by hand. The window is two adjacent statements — tiny and bounded, but not zero. And note bounded runs convert anyway: `migrate up --phase pre`, `--target`, and `--max-steps` all run the full hypertable work and re-register the policies when the flag is on; do not aim a bounded run at a fleet's schema casually.
 
 !!! tip "Local dev: the Compose service"
-    The suite pins `timescale/timescaledb:2.32.1-pg18` (the newest tagged
-    release matching the suite's Postgres 18 image). Swap it in for the
+    The documented behaviour is verified against
+    `timescale/timescaledb:2.32.1-pg18` (the newest tagged release on the
+    Postgres 18 line). Swap it in for the
     dev Compose file's `postgres` service — the image preloads the
     extension (`shared_preload_libraries=timescaledb`), and the explicit
     `command` flag keeps that requirement visible in the file:
@@ -436,7 +437,7 @@ naming the missing migrations; a pending `post`-phase migration never blocks boo
 middle state is the rollout window by design.
 
 **Deployment order:** (1) apply migrations as a pre-deploy job or init container, with
-`--phase pre` on anything that rolls, (2) start workers: they call `sync_actor_config` at startup and fail with `ActorConfigDriftList` if a registered actor's **structural** config (`metadata`) differs from the stored row (a differing `queue` literal is the rolling-deploy window of `taskq actor-config move-queue`: it logs `actor-config-queue-override` and boots). That drift check does **not** detect a stale *schema*: it compares config rows, never a schema version, but a stale schema is caught anyway: a worker whose schema has a pending `pre`-phase migration **refuses to boot**, naming the missing migrations (see above), (3) start the admin UI (optionally with `TASKQ_MIGRATE_ON_START=true`), (4) once the rollout is confirmed everywhere, apply `--phase post` as described above.
+`--phase pre` on anything that rolls, (2) start workers: they call `sync_actor_config` at startup and fail with `ActorConfigDriftList` if a registered actor's **structural** config (`metadata`) differs from the stored row (a differing `queue` literal is the rolling-deploy window of `taskq actor-config move-queue`: it logs `actor-config-queue-override` and boots). That drift check does **not** detect a stale *schema*: it compares config rows, never a schema version, but a stale schema is caught anyway: a worker whose schema has a pending `pre`-phase migration **refuses to boot**, naming the missing migrations (see above), (3) start the admin UI (optionally with `TASKQ_MIGRATE_ON_START=true`, which applies `pre`-phase migrations only), (4) once the rollout is confirmed everywhere, apply `--phase post` as described above so `SchemaStatus.is_current` converges.
 
 For rolling deploys where actor config changes, deploy the first pod with `TASKQ_FORCE_UPDATE_ACTOR_CONFIG=true` to overwrite stored config, then deploy the rest without it. See [workers.md: ActorConfig sync](workers.md#actorconfig-sync).
 
@@ -1047,7 +1048,7 @@ TASKQ_METRICS_PORT=9464
 - **Loopback bind + reverse proxy** (the default posture): set `TASKQ_HEALTH_HOST=127.0.0.1` and front the worker with nginx, which terminates the ALB target-group health check on `http://127.0.0.1:8600/ready` and can require-scrape `/metrics`. Nothing outside the host can reach either listener.
 - **Security-group-scoped `0.0.0.0`**: leave `TASKQ_HEALTH_HOST` at its default and restrict the security group so only the scraper (or ALB) security group may reach 8600 and 9464. The scrape endpoint is unauthenticated, so the SG is the only thing standing between it and the VPC.
 
-Either way the metrics listener still refuses startup on a bind failure (exit 1), and a health-port collision is a WARN plus failed probes, so give each instance on a shared host its own port.
+Either way the metrics listener still refuses startup on a bind failure (exit 1), and a health-port collision is fatal too: the worker logs `health-http-bind-failed` (ERROR) and exits with `HealthTcpBindError` rather than serve a probe port that answers for someone else's process. Give each instance on a shared host its own port.
 
 #### docker / docker-compose
 
@@ -1227,7 +1228,7 @@ Use `TASKQ_LOG_FORMAT=json` (the default) in production. Every log line includes
 
 ### Horizontal scaling
 
-Adding worker processes is the primary scaling lever. Multiple workers against the same database are fully supported: dispatch uses `FOR UPDATE SKIP LOCKED`, so concurrent workers never pick up the same job. Only one worker per schema holds the maintenance leader advisory lock (the lock name is schema-qualified, so each schema in a shared database elects its own leader); if the leader dies, another worker wins the next election. Scale by increasing replica count (`kubectl scale deployment taskq-worker --replicas=10`).
+Adding worker processes is the primary scaling lever. Multiple workers against the same database are fully supported: dispatch uses `FOR UPDATE SKIP LOCKED`, so concurrent workers never pick up the same job. Only one worker per schema holds maintenance leadership, a row lease on `{schema}.maintenance_leader` (the advisory lock `taskq:maintenance_leader:<schema>` is taken afterwards as a roll-protection courtesy, so each schema in a shared database elects its own leader); if the leader dies, another worker claims the row once the lease lapses. Scale by increasing replica count (`kubectl scale deployment taskq-worker --replicas=10`).
 
 ### Queue partitioning
 

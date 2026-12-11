@@ -253,9 +253,9 @@ step; rows applied before the column existed read `true`.
 
 Shipped migrations `01.00.00` through `01.00.52` remain byte-identical for
 ledger checksum stability (only the four shipped `DROP INDEX CONCURRENTLY`
-migrations in that history carry `-- taskq:no-transaction`, pinned in
-`tests/test_migrations_unit.py`). Note that historical header comments inside
-those four frozen drop files (`01.00.44_02_pre_drop_redundant_indexes.sql`,
+migrations in that history carry `-- taskq:no-transaction`). Note that
+historical header comments inside those four frozen drop files
+(`01.00.44_02_pre_drop_redundant_indexes.sql`,
 `01.00.44_10_pre_drop_redundant_pk_subset_indexes.sql`,
 `01.00.51_04_pre_drop_job_attempts_worker_id_index.sql`, and
 `01.00.52_05_post_drop_dead_letter_closed_prune_index.sql`) state that no
@@ -288,9 +288,9 @@ per event):
 2026-12-09T09:14:02.123456Z [info     ] migration-starting             [taskq.migrate] filename=01.00.53_01_pre_dead_letter_isolated_poison_classes.sql key=01.00.53_01:pre phase=pre schema=taskq transactional=True
 ```
 
-The event fires for every migration that enters execution — transactional,
-non-transactional, and the private scratch/template seams alike — and never for
-migrations that are already applied or excluded by `--phase`, `--target`, or
+The event fires for every migration that enters execution — transactional and
+non-transactional alike — and never for migrations that are already applied
+or excluded by `--phase`, `--target`, or
 `--max-steps`, nor for a file refused by a pre-execution guard (for example,
 checksum drift, an open caller transaction, or a malformed no-transaction
 header). Because `migration-starting` emits before `on_migration_start` is
@@ -1541,9 +1541,9 @@ from taskq.actor_config_ops import (
 `assert_valid_transition`) are re-exported from the public
 `taskq.backend` package. The defining module,
 `taskq.backend.statemachine`, is an internal layout detail: `taskq.backend`
-is the covered surface: `tests/test_backend_init_coverage.py` pins that
-every `taskq.backend.__all__` entry resolves and that each re-export is
-identical to its submodule source, so that is the path that stays stable.
+is the covered surface: every `taskq.backend.__all__` entry resolves and
+each re-export is identical to its submodule source, so that is the path
+that stays stable.
 
 **Old (internal defining module; works today, not the covered surface):**
 
@@ -1568,10 +1568,9 @@ for "is this job done" checks and `JobStatus` annotations:
 from taskq import TERMINAL_STATUSES, JobStatus
 ```
 
-Both paths are the same objects: `tests/test_public_api_exports.py`
-pins that the top-level `TERMINAL_STATUSES` **is** (identical to, not
-merely equal to) the `taskq.backend` one, so the two import paths can
-never diverge.
+Both paths are the same objects: the top-level `TERMINAL_STATUSES` **is**
+(identical to, not merely equal to) the `taskq.backend` one, so the two
+import paths can never diverge.
 
 ---
 
@@ -2185,7 +2184,7 @@ a status the statements cannot emit — raises (`AssertionError` naming
 the branch) instead of falling through an unhandled SQL arm and
 returning a row that was never written. Nothing migrates: correct
 deployments never see it, and the in-memory twins share the same typed
-branches so the differential corpus holds. Related, and visible on the
+branches. Related, and visible on the
 happy path: the snoozed deadline exit's state-change event persists
 `denial_reason`, so a denial-keyed row's terminal event names the
 denial class the caller reported and an operator can see which
@@ -2699,7 +2698,7 @@ raises, so nothing points you at the call site; audit for them explicitly.
   `@>`, not `?`), so on a HITL-heavy queue with deep standing untimed holds
   both dispatch statements' row work grows linearly with the held rows ahead
   of the first routable one, on every round, for as long as those holds
-  stand (pinned by `tests/test_dispatch_fence_hold_backlog_depth.py`). The old
+  stand. The old
   depth-flat contract still holds for vanilla and routable rows.
   **The trade-off:** a queue whose pending population is mostly parked on
   human holds now pays a proportional read at the dispatch poll cadence.
@@ -2842,7 +2841,7 @@ or tests driving the `taskq.testing` in-memory twin) must handle the
 raised error. Application code enqueues and awaits through
 `JobsClient`/`JobHandle` and never touches a terminal write; the worker's
 own drift handling is unchanged. The Postgres backend and the in-memory
-twin enforce the same contract, pinned by the terminal-drift guard tests.
+twin enforce the same contract.
 
 ### A crash reclaim honours an in-flight cancel: the row ends `cancelled`, not `pending`
 
@@ -3202,7 +3201,7 @@ pre-build `CONCURRENTLY` by hand are in each migration file's OPS NOTE
 (the migration then no-ops via `IF NOT EXISTS`). The wait for each lock
 is bounded by `ddl_lock_timeout` as everywhere else.
 
-Two more changes land with the same round (the probe-index removal and the checksum-ledger cleanup):
+Two additional migration cleanups ship alongside these indexes (the probe-index removal and the checksum-ledger cleanup):
 
 - The dead probe index pair is gone. The unreleased stack built
   `jobs_repended_probe_idx` (`01.00.11_01`) and dropped it again two
@@ -3485,10 +3484,9 @@ message now names only the ref, matching the sanitization contract
 - `starlette` and `prometheus_client` are declared as direct dependencies
   (they were transitive-reliance).
 - Dependency ranges in `pyproject.toml` use lower bounds without speculative
-  upper caps; reproducibility and supply-chain verification are enforced by
-  `uv.lock` + `uv sync --locked` and CI dependency audits.
-- Stale `[web]` extra references in the README and CI were replaced with
-  `[fastapi]`; there is no `[web]` extra.
+  upper caps; reproducibility is enforced by `uv.lock` + `uv sync --locked`.
+- There is no `[web]` extra: the admin UI and FastAPI integration install with
+  `taskq-py[fastapi]`.
 - Docs corrected: `configuration.md` claimed `TASKQ_ENVIRONMENT` selects
   `.env.{env}` files; `ENV` does; `TASKQ_ENVIRONMENT` is a deployment label
   that gates the unauthenticated-admin warning.
@@ -4067,25 +4065,20 @@ winning PostgreSQL role from the DSN.
 
 ## Unreleased features
 
-The features and notes below land with the next release. The canonical
-release notes for every release are generated by release-please from the
-repository's conventional commits (`CHANGELOG.md` is generator-owned, and a
-hand-written block there is invisible to the release-notes pipeline),
-is why the pending notes live in this guide. At release time the generated
-changelog becomes the authoritative record and these notes age out.
+The features and notes below land with the next release. These pending notes
+live in this guide until release time, when the generated changelog becomes
+the authoritative record and these notes age out.
 
 ### Workflows (the DAG engine)
 
-The workflow round's pending notes, moved here from hand-written
-`CHANGELOG.md` blocks (the generator owns that file — these entries were
-invisible to the release-notes pipeline there; CERT2 F-CERT2-1's resolution —
-nothing was lost, the move is documented here).
+Pending release notes for the workflow DAG engine live here until the next
+release is cut and the generated `CHANGELOG.md` takes over.
 
 
 ### Added
 
 * **Admin: the workflow-run explorer** — the runs list + the run
-  page (`/taskq/workflows/{id}`): the rows-alone Mermaid graph (the
+  page (`/admin/workflows/{run_id}`): the rows-alone Mermaid graph (the
   collapsed map = one hexagon + the done/total counter), the node detail
   panel (the attempts, the trace id, the captured error, one upstream
   hop, the attempt ledger), the holds & decisions panel (the waiting-on
@@ -4108,24 +4101,22 @@ nothing was lost, the move is documented here).
   draws — the shared status derivation + the why-stuck arm); the typed door
   validates the shell's JSON against the bound gates (the named pydantic
   refusal; the hold survives); the write verbs ride the engine's audit rows
-  with the `cli:<user>` principal; the read verbs are read-only (pinned).
+  with the `cli:<user>` principal; the read verbs are read-only.
 * **Examples: the doc-ingest pipeline** — the nine shapes
   (heterogeneous fork, batch collect with the partial failures, the
   typed HITL hold inside the budget-capped loop, the worked duality of
   the edge policies, the union routing with `assert_never`, the typed
   terminal verdict, the cron-slot run key) in ONE flow, shipped
-  abstract, executed in CI (the fast-tier smoke + the Mermaid golden +
-  the examples lane: the join fires exactly once across 3 rounds; the
-  cron slot's idempotency live). The grep gate: zero case-study strings
-  in the shipped tree.
+  abstract and runnable end to end: the join fires exactly once across
+  3 rounds, and the cron slot's idempotency is live.
 * **Demo: the doc_ingest graph LIVE** — `examples/workflows.py` +
-  the app's trigger route (the F3 envelope) + the mounted WorkflowApp +
-  the in-process drive loop; the admin's run explorer renders the
-  demo's runs live.
+  the app's trigger route (the shared enqueue envelope) + the mounted
+  WorkflowApp + the in-process drive loop; the admin's run explorer
+  renders the demo's runs live.
 * **The context contract** — the body's ctx carries the runtime info:
   the flow name, the queue, the claim timestamp, the loop's
   budget_remaining_ms, the consumed hold's epoch (the observability
-  primitive for body authors; the pins are surface-driven).
+  primitive for body authors).
 * **loop(gates=...)** — the mid-loop hold's gate is declared at wiring
   (the typed door's compile visibility).
 
@@ -4164,14 +4155,13 @@ nothing was lost, the move is documented here).
   `failure_policy`: `fail_closed` (the default) blocks the join (the record
   names the failed parent), peer-cancels the running siblings
   (`CancelledByPeerFailure` + `metadata.peer_cancel`) and fails the flow;
-  `collect` fans the failure in as a typed `FailureInfo` item (the estate's
-  `ErrorInfo` envelope, the full attempt history) and fires the join with
-  the partial result. A skip fans in with zero ledger rows.
+  `collect` fans the failure in as a typed `FailureInfo` item (the full
+  attempt history) and fires the join with the partial result. A skip fans
+  in with zero ledger rows.
 * **Workflows:** the declared maximum fan-in per join (1000) refused
   at validate with the child-driven alternative named; the child-driven
   escape (`JoinSpec(child_driven=True)`) counts terminal children from the
-  edge ledger; the `maybe` edge policy (absorbed + SURFACED); the scale
-  curve pinned across the boundary (the refit + the 100k-edge plan assert).
+  edge ledger; the `maybe` edge policy (absorbed + SURFACED).
 * **Workflows:** the status + progress rollup — the status derivation
   table (the absorbed-failure clause stated first), the rows-only
   reconstruction (the current jobs rows are the current-node record; the
@@ -4180,15 +4170,12 @@ nothing was lost, the move is documented here).
   replay data, never a status source; a node terminal and its own ledger
   terminal commit in one transaction, so a live row beside ledger
   history is a deliberate live shape, never a partial commit), the
-  G7 always-on reported==reconstructed assertion in every workflow
-  integration test, the `taskq.wf_progress_nodes_total{workflow, state}`
+  `taskq.wf_progress_nodes_total{workflow, state}`
   gauge (the declared-workflow dimension, the `_other_` collapse, sampled
   by the maintenance leader in the worker process and served on that
   worker's `TASKQ_METRICS_PORT` listener), the
   `TaskQWorkflowBlockedStuck` alert in both rule files, the runbook row,
-  the insights SQL recipes, the hypothesis totality property, the
-  (state, event) totality table (64 cells, zero undefined), one-run-one-
-  trace ×10 concurrent, the index-driven rollup cost gate
+  the insights SQL recipes, and the index-driven rollup
   (`jobs_wf_flow_nodes_idx`, migration 01.00.26_02).
 
 ### Jobs and batches
@@ -4492,7 +4479,7 @@ nothing was lost, the move is documented here).
   recovers a NULL-marked row carrying that write's fingerprint
   (`consecutive_failures` at or past the threshold, `last_fire_error` set) --
   without the fix, such a row matched nothing and the schedule stayed
-  disabled until a human re-enabled it (issue #460). Fresh installs get the
+  disabled until a human re-enabled it. Fresh installs get the
   column from the migration chain.
   The boot is not the only moment the old write can land: during the roll
   the previous release can hold (or win) leadership after every new pod has
@@ -4567,17 +4554,6 @@ nothing was lost, the move is documented here).
 - `worker/_leader_sweeps.py` logs a warning on invalid schema and includes
   error detail in exception handlers.
 - `worker/notify.py` logs debug on NOTIFY payload parse failures.
-- Test containers are shared singletons: one Postgres and one Dragonfly
-  container per pytest invocation, shared across all xdist workers (filelock
-  refcount, stale-leftover sweep) with per-module database and per-test
-  schema isolation preserved; full suite ~152 s vs the ~226-240 s baseline.
-- Docker/testcontainers calls in tests run off the event loop
-  (`asyncio.to_thread`), so docker-py's blocking HTTP round-trips no longer
-  stall the event loop mid-test.
-- Behavioral timing tests assert in a single clock domain (one statement
-  reads the server clock and the row together), so application/database
-  clock divergence cannot corrupt an assertion; liveness freshness is
-  bounded by the missed-at-most-one-tick contract.
 
 ### Workflow steps default to the `default` queue
 
@@ -4646,7 +4622,7 @@ warning.
 > list under-counts by one.
 
 The admin's `GET /admin/sse/{topic}` endpoint validates `topic` against
-a closed vocabulary; the workflow round added **`holds`** (the
+a closed vocabulary; workflow support adds **`holds`** (the
 hold/decision stream the run explorer's holds panel rides) alongside the
 existing `jobs`, `workers`, `queues` and `history`. Anything that
 enumerates the topic list to size its own resources — a semaphore keyed
@@ -4872,8 +4848,7 @@ loading with the new message naming the command-timeout term: raise
 
 The worker bootstrap's per-reservation ensure pass called
 `ConcurrencyReservation.ensure_slots` with no bound; under dispatcher-pool
-starvation the bare `pool.acquire` waited forever, observed
-once as a 300 s CI hang). The pass now carries the same
+starvation the bare `pool.acquire` waited forever. The pass now carries the same
 `dispatcher_command_timeout` budget every sibling bootstrap await has, and
 an acquire lapse logs the typed `ensure_slots_timeout` event (distinct from
 the generic `ensure_slots_failed`) and continues booting, the next restart
@@ -4958,7 +4933,7 @@ subsequent reschedule before this column existed — so there is **no backfill**
 a backfill would fabricate data the ledger never recorded. Consumers reading
 attempt history should treat `due_at IS NULL` as "wait span unknown", never as
 "zero wait". The in-memory testing backend stamps the same semantics (the
-pre-write row's `scheduled_at`) so the differential tier exercises the column.
+pre-write row's `scheduled_at`).
 
 
 ### Migration `01.00.17_01` holds `ACCESS EXCLUSIVE` on `jobs` for the whole index rebuild

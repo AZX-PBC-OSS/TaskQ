@@ -15,7 +15,7 @@
 | conditional edges / `Command(goto=...)` | **typed arms** — a body returns a union; the consumer `match`es it (`case _: assert_never(it)`) | [Event pipelines](event-pipeline.md) §the typed route |
 | `interrupt()` + `Command(resume=...)` | **the HOLD** — `ctx.wait_signal(...)`; the resume is ONE `HitlClient.resolve(hold_id, decision)`, idempotent, typed at both ends | [Agent fleets](agent-fleet.md) §the minimal gate (verified fence) |
 | `MemorySaver` / the in-process checkpointer | **DELETED** — the step ledger + the node rows are the persistence; crash-safe, queryable, nothing dies with the pod | [Patterns](patterns.md) §the headline (one row, five mechanisms) |
-| thread replay / resume-from-checkpoint | the body replays from the top; the ledger memo returns the SAME results — side effects once across attempts, delivered answers in epoch order | the checkpoint-replay pins |
+| thread replay / resume-from-checkpoint | the body replays from the top; the ledger memo returns the SAME results — side effects once across attempts, delivered answers in epoch order | [Agent fleets](agent-fleet.md) §the kill storm |
 | `Send` (dynamic map-reduce) | **`map_source`** — runtime-cardinality fork, the exactly-once join | [Event pipelines](event-pipeline.md) §fan-out with a join |
 | time-travel / the visual debugger | **the run explorer** (the admin) — the timeline reconstructs from rows alone | [Task stacks](task-stacks.md) §the operator's day |
 | deterministic replay | **not the model here** — rows-only re-derivation: bodies may use `random`, wall-clock, threads (no determinism contract) | [Patterns](patterns.md) §the rest of the parity table |
@@ -28,12 +28,12 @@ fence runs as-is under the docs-example harness:
 
 ```python
 import asyncio
-import os
 
 import asyncpg
 from pydantic import BaseModel
 
 import taskq.migrate
+from taskq.settings import TaskQSettings
 from taskq.workflows import (
     FlowRunner,
     HitlClient,
@@ -76,10 +76,11 @@ def doc_ingest() -> Promise[object]:
 
 
 async def main() -> None:
-    dsn = os.environ["TASKQ_PG_DSN"]
-    schema = os.environ.get("TASKQ_SCHEMA_NAME", "taskq")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="pre")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="post")
+    settings = TaskQSettings.load()
+    dsn = str(settings.resolved_pg_dsn_direct)
+    schema = str(settings.schema_name)
+    # phase=None applies every migration phase, matching `taskq migrate up`.
+    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase=None)
     pool = await asyncpg.create_pool(dsn)
 
     runner = FlowRunner(app.get("doc_ingest"), pool, schema)
@@ -119,7 +120,7 @@ cardinality, join-once, and `run_key` arbiter semantics.
 |---|---|---|
 | Multi-key state channels (per-key reducer fns) | the loop **carry**: a single-channel reducer, frozen at spawn, advanced exactly once per iteration | **the known gap** — the carry covers the common case; multi-key merges are author-owned one-TX memos for now |
 | streaming token-level output mid-step | the progress/stream channels + the SSE faces; a token stream is the embedding app's own | composes today; no first-class token channel |
-| the agent loop INSIDE a node (message turns, tool calls) | keep your agent-loop runtime inside a step — TaskQflow owns the durable DAG AROUND the loop | the documented boundary; the two layers compose |
+| the agent loop INSIDE a node (message turns, tool calls) | keep your agent-loop runtime inside a step — TaskQ owns the durable DAG AROUND the loop | the documented boundary; the two layers compose |
 | arbitrary mid-graph `goto` | the loop's `Done`/`Refine` typed control union | deliberate — an unchecked cycle is the failure mode this design declines |
 
 ## 4. Why the checkpoint layer deletes (the problem, stated plainly)

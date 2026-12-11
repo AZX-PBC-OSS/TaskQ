@@ -398,7 +398,7 @@ Semantics worth knowing:
   runs with **no** auth dependency (dev deployments only; startup fails
   closed everywhere else), the explicit subject `anonymous` is recorded, so
   a dev-system row is never mistaken for an attributed one. The subject's
-  shape is pinned at the audit boundary, not trusted: control characters
+  shape is constrained at the audit boundary, not trusted: control characters
   (NUL, newlines, ESC) are escaped, and the recorded subject is capped at
   512 characters. A buggy or hostile auth dependency therefore cannot write
   an unbounded row, forge a log/page structure, or break the text bind -
@@ -406,8 +406,8 @@ Semantics worth knowing:
 - **Same transaction where possible.** The schedule mutations, actor
   deregistration, the queue pause/resume routes, and the queue cap route write their mutation and
   audit row in one transaction: an
-  audit insert that fails rolls the mutation back (pinned against real
-  PostgreSQL, including a COMMIT that fails after both statements
+  audit insert that fails rolls the mutation back (including a COMMIT
+  that fails after both statements
   succeeded - both roll back). The job cancel/retry
   mutations go through the backend, which commits its own transaction, so
   the audit row is written immediately after the backend call reports
@@ -469,7 +469,7 @@ bound, archive and truncate the table deliberately on your own schedule.
 
 All `GET` routes are read-only HTML pages. Admin-action `POST` routes (queue pause/resume, cancel, retry, schedule management, rate-limit reset, dead-letter redrive/discard) are CSRF-protected write operations. Every page is reachable from the top navigation bar (Queues, Jobs, History, Insights, Workers, Actors, Batches, Workflows, Schedules, Rate Limits, Reservations, Leader, Dead Letters); the job detail page is linked from any job ID in the lists. Hosts adding their own form routes to the embedded admin register them on `bundle.router` and protect them with the public `validate_csrf` — see [Adding your own CSRF-protected form routes](#adding-your-own-csrf-protected-form-routes).
 
-Every route checks its database connection out with a bound (including workflow-action routes): a checkout that does not arrive within `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (default 5 s; the pool is exhausted or Postgres is not answering) is answered with `503` and `Retry-After: 2`, and logged as `pool-acquire-timeout` with the pool's occupancy. The query itself is bounded by the pool's `command_timeout` (`taskq ui serve` sets one). Contributors auditing raw pool checkouts, `Depends(get_pg_pool)` injections, or `.pool` unwraps under `src/taskq/web/` can run the repeatable `rg` audit command and review the accepted exclusion list in `tests/web_admin/test_bounded_pool.py`.
+Every route checks its database connection out with a bound (including workflow-action routes): a checkout that does not arrive within `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (default 5 s; the pool is exhausted or Postgres is not answering) is answered with `503` and `Retry-After: 2`, and logged as `pool-acquire-timeout` with the pool's occupancy. The query itself is bounded by the pool's `command_timeout` (`taskq ui serve` sets one).
 
 ### `GET /admin/`
 
@@ -882,7 +882,7 @@ intended for machine-to-machine access (Prometheus scrapers, kubelet probes, CI
 scripts) where an interactive OIDC/SAML login flow isn't practical:
 
 ```sh
-export TASKQ_HEALTH_TOKEN='$(python -c "import secrets; print(secrets.token_urlsafe(32))")'
+export TASKQ_HEALTH_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 taskq ui serve
 ```
 
@@ -1120,7 +1120,7 @@ Configuration is passed from the Jinja2 template through the inert JSON island
 `{% block head %}`, which `admin.js` parses (a strict host `script-src 'self'`
 blocks inline scripts, and no HTML entity decodes inside a `<script>` element).
 
-The vendored `alpine.min.js` is the official `@alpinejs/csp@3.14.9` build (`45,328` bytes, SHA-256 `820bc9503874024057da244dc30c21301548329eb9a00e7937e91c4d3908b273`, verified in the render-hardening test suite). Its evaluator resolves dot paths only: it compiles no expression strings, so it needs no `'unsafe-eval'`. Newer Alpine 3.17.x security fixes for attribute binding (`x-bind="object"`) and the newer CSP expression parser do not affect `@alpinejs/csp@3.14.9` or TaskQ's templates (which use neither `x-bind="object"` nor `x-html`); upgrading to a newer Alpine series is handled through a dedicated dependency refresh.
+The vendored `alpine.min.js` is the official `@alpinejs/csp@3.14.9` build (`45,328` bytes, SHA-256 `820bc9503874024057da244dc30c21301548329eb9a00e7937e91c4d3908b273`). Its evaluator resolves dot paths only: it compiles no expression strings, so it needs no `'unsafe-eval'`. Newer Alpine 3.17.x security fixes for attribute binding (`x-bind="object"`) and the newer CSP expression parser do not affect `@alpinejs/csp@3.14.9` or TaskQ's templates (which use neither `x-bind="object"` nor `x-html`); upgrading to a newer Alpine series is handled through a dedicated dependency refresh.
 Every expression-bearing directive on `/jobs` and `/history` must therefore be a plain
 property path (`x-text="rangeText"`, `:class="liveTabClass"`,
 `@click="switchToLive"`) or an `x-for="item in collection"`, backed by a getter
@@ -1359,7 +1359,7 @@ bundle = create_router(
 
 `create_router()` returns an `AdminBundle` containing the router and all values needed for `app.state`. Call it before the first request and populate `app.state` via `setup_admin_state()`; when the pool or client only exists inside your lifespan, build the router with no pool and bind it in `setup_admin_state(app, bundle, pg_pool=...)` (or pass `client=` to `create_router()`), which is the readiness boundary that fails fast if nothing is bound. Then mount the router once, and pair the setup call with [`teardown_admin_state()`](#teardown_admin_state-lifespan-shutdown) in the lifespan:
 
-```python no-exec — module-scope create_router() requires auth_dependency in non-dev environments (fail-closed) and the lifespan needs a live PostgreSQL pool; the lifecycle is pinned end to end by the embedded-mount tests
+```python no-exec — module-scope create_router() requires auth_dependency in non-dev environments (fail-closed) and the lifespan needs a live PostgreSQL pool
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
@@ -1402,6 +1402,28 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 app = FastAPI(lifespan=lifespan)
 app.include_router(bundle.router, prefix="/admin")
 ```
+
+### Public FastAPI dependencies
+
+`taskq.web.admin` exports the dependency callables its own routes resolve, so a
+host adding routes to `bundle.router` reads the same live resources instead of
+reaching into `app.state` or a private module. Every one resolves per request,
+so a pool or client rebound by a later `setup_admin_state()` (or rotated by
+`TaskQ.reload_credentials()`) is the one serving:
+
+| Dependency | Returns | Notes |
+|---|---|---|
+| `get_pg_pool` | `asyncpg.Pool` | The live primary pool. Raw, for callers that manage their own checkouts; the route helpers use a checkout-bounded wrapper instead. Raises `AdminPoolUnavailableError` when no pool is bound or the client is closed, which the error boundary renders as `503 postgres_unavailable`. |
+| `get_stream_pool` | `asyncpg.Pool` | The pool a LISTEN stream should take its dedicated connection from: the host's dedicated `stream_pool` when one was wired, otherwise the live primary pool. Raises `AdminPoolUnavailableError` when no pool is live. |
+| `get_schema` | `str` | The TaskQ schema name, re-validated against the identifier grammar on every read so a runtime `app.state` mutation cannot reach SQL interpolation. |
+| `get_settings` | `TaskQSettings` | The resolved settings the bundle serves from (the injected instance, or the environment cascade). Raises `AttributeError` when nothing is bound, naming `setup_admin_state`. |
+| `get_redis_client` | `redis.asyncio.Redis \| None` | The live Redis client, or `None` when none is configured. A `TaskQ` client answers with whichever handle it holds. |
+| `get_templates` | `jinja2.Environment` | The bundle's template environment, for host-rendered partials. |
+| `get_base_path` | `str` | The mount prefix the bundle was built with, for building links from your own routes. |
+| `get_principal` | `object \| None` | The principal this request's `auth_dependency` returned (an `IdentityClaims` for the shipped SSO dependencies), or `None` on a no-auth path. |
+| `get_workflow_app` | `object \| None` | The host's `WorkflowApp` when one is mounted, else `None`. |
+| `get_csrf_token` | `str` | The CSRF token for the current request, minted by the admin route class and stored on `request.state` so the form field and the cookie always match. |
+| `validate_csrf` | `None` | Validating dependency for `POST` handlers: compares the `taskq_csrf_token` cookie against the submitted `csrf_token` form field and refuses a missing or mismatched pair. CSRF protection only — it is not authentication. |
 
 ### Programmatic settings injection
 
@@ -1573,7 +1595,7 @@ issues the synchronizer token — as an `HttpOnly`, `Secure` (per
 to the page through the `get_csrf_token` dependency for the hidden form field.
 The `POST` then declares `validate_csrf` and compares the halves:
 
-```python no-exec — not executed: needs a live pool and a running server; the behaviour is pinned end-to-end by the embedded-mount tests
+```python no-exec — not executed: needs a live pool and a running server
 import asyncpg
 import uvicorn
 from contextlib import asynccontextmanager

@@ -220,7 +220,7 @@
 
         const data = await resp.json().catch(() => ({}));
 
-        // The ONE envelope (F3): {"job_id", "url"} on 201/202; errors are
+        // The enqueue envelope: {"job_id", "url"} on 201/202; errors are
         // {"detail": "..."} on every 4xx.
         if (resp.status === 409) {
           showToast(data.detail || 'Enqueue blocked', 'error');

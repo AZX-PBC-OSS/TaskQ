@@ -1,6 +1,6 @@
 # The Fleet Demo — TaskQ's flagship surfaces, end to end
 
-One script, seven acts, real containers. Everything you see is the engine
+One script, eight acts, real containers. Everything you see is the engine
 running on Postgres 18 + Redis: no mocks, no stubs, no web framework. The
 worker's own structlog events are the proof at every step.
 
@@ -167,8 +167,8 @@ SCREEN step's typed outcome routes — `READABLE → enrich`,
 `ReviewDecision` until the act resolves it (`HitlClient.resolve` — the
 operator's stand-in).
 
-The workflow definitions ride the module's import (the D1 registry); the
-worker's boot projection declares the workflow cohort's queue
+The workflow definitions ride the module's import (the definition
+registry); the worker's boot projection declares the workflow cohort's queue
 (`fleetwf`) — the same worker, one more subscription.
 
 ## What this demo does NOT cover

@@ -35,17 +35,15 @@ services:
   # runs on ITS worker (demo-classify is the gpu-ish cohort; watch its
   # rows run on worker-2 alone). The vanilla actors' queue (`examples`)
   # stays on both. The workflow definitions ride the worker's import of
-  # `examples.workflows` (worker.py) — the D1 registry + the boot
-  # projection's cohorts — so a queue-routed claim can resolve its body.
+  # `examples.workflows` (worker.py) — populating the definition registry
+  # and boot-projection cohorts — so a queue-routed claim can resolve its body.
   worker-1:
     # TASKQ_EXAMPLE_IMAGE pins a pre-built, content-hashed image (see
     # benchmarks/example_image_spec.py): when set and present locally, compose
     # skips the docker build entirely — set TASKQ_EXAMPLE_PULL_POLICY=missing
     # with it (the README's fast path does). Unset, the pull policy defaults
-    # to `build`: every `up` REBUILDS the image, so a cold start can never
-    # silently serve another tree's stale `taskq-example:dev` (the attack-4
-    # finding: the worktree-GLOBAL tag reused an image built elsewhere — the
-    # demo's routes were yesterday's).
+    # to `build`: every `up` rebuilds the image so a cold start never
+    # silently serves a stale `taskq-example:dev` tag built from another tree.
     pull_policy: ${TASKQ_EXAMPLE_PULL_POLICY:-build}
     image: ${TASKQ_EXAMPLE_IMAGE:-taskq-example:dev}
     build:

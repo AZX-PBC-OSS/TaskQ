@@ -144,6 +144,8 @@ applied: 1
 
 A `✔` marker indicates the migration has been applied. An empty marker indicates it is pending. Migrations are discovered from the built-in migration directory in the package.
 
+For a readiness probe inside an application, do not shell out to this command: `taskq.migrate.schema_status(conn, schema=...)` answers the same question read-only, with no advisory lock and at most two `SELECT`s. See [Deployment: programmatic readiness checks](deployment.md#programmatic-readiness-checks-schema_status).
+
 **Exit codes:**
 
 | Code | Meaning |
@@ -1595,7 +1597,7 @@ taskq ui serve [OPTIONS]
 | `--redis-url` | `str` | `TASKQ_REDIS_URL` | `None` | Redis URL for real-time SSE progress |
 | `--host` | `str` | `TASKQ_ADMIN_HOST` | `0.0.0.0` | Bind address |
 | `--port` | `int` | `TASKQ_ADMIN_PORT` | `8080` | Bind port |
-| `--migrate` | `bool` | `TASKQ_MIGRATE_ON_START` | `false` | Apply pending migrations before starting. Aborts startup if migrations fail. |
+| `--migrate` | `bool` | `TASKQ_MIGRATE_ON_START` | `false` | Apply pending `pre`-phase migrations only before starting (leaves `post`-phase migrations behind an explicit `taskq migrate up` / `taskq migrate up --phase post`, so `SchemaStatus.is_ready` can pass while `SchemaStatus.is_current` stays `False` until `post` converges). Aborts startup if migrations fail. |
 | `--pg-credential-provider` | `str` | `None` | `TASKQ_PG_CREDENTIAL_PROVIDER` | `module:attr` reference to a `PgCredentialProvider` for the admin UI's Postgres pool. `taskq.auth:USE_STATIC_CREDENTIALS` selects the static DSN deliberately. See [Managed identities](managed-identities.md). |
 | `--redis-credential-provider` | `str` | `None` | `TASKQ_REDIS_CREDENTIAL_PROVIDER` | `module:attr` reference to a `RedisCredentialProvider`. Requires `TASKQ_REDIS_URL` unless the ref resolves to `taskq.auth:USE_STATIC_CREDENTIALS`, directly or from a factory. |
 
@@ -1756,7 +1758,7 @@ The workflow-run surface: **one question, one command** — each verb answers ex
 
 **The output contract.** Every report renders an honest degraded state: an unknown run id is `no run <id>` + the remedy (exit 1); a run with no holds prints the healthy-zero line (a blank section never reads as a healthy zero); a stuck finding always names its remedy. When a provider is selected, the copy-pasteable remedies rendered by `flows status` and `flows holds` (`flows retry`/`resolve`/`cancel`/`status`/`list`/`holds`, and the running face's `job show`/`job events`) repeat the active `--pg-credential-provider`, so pasting them authenticates the same way. Missing-workflow-table remedies likewise name `taskq migrate up` with the active provider flag. Exit codes: 0 = the answer rendered (a no-op resolve is 0 — the idempotence), 1 = the refusal or the failure.
 
-**Read-only.** `list`, `status`, `holds` issue only reads (pinned by a test that walks the fetchers' source) — safe to run against production mid-incident.
+**Read-only.** `list`, `status`, `holds` issue only reads — safe to run against production mid-incident.
 
 **The running face.** A node whose body hangs (a long wait inside the step's own code) is never a stuck finding — the row is `running`, which no why-stuck arm names. So `flows status` gives running rows their own face: every running row older than a minute prints its running AGE (since `started_at`, source-named) and the lease-check remedy that CAN distinguish stuck from slow:
 

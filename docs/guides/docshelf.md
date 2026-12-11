@@ -19,8 +19,8 @@ runs 5 iterations) passes against real workers; the measurements
 evidence runs.
 
 This page is the BUILD-THROUGH: the shapes an adopting team needs, in
-the order the team reached for them, with the frictions the adoption
-hit — filed with file:line, never patched around in the library.
+the order the team reached for them, with the constraints that bite
+stated where they bite.
 
 ## The five-minute tour (runnable)
 
@@ -30,7 +30,6 @@ against a real Postgres (the same env vars every docs fence reads):
 
 ```python
 import asyncio
-import os
 
 import asyncpg
 
@@ -39,6 +38,7 @@ from examples.docshelf.mockapi import MockExtractionAPI, chunk_count
 from examples.docshelf.config import AdverseDynamics
 from examples.docshelf.models import ChunkRef, DocPayload, ExtractedChunk
 from pydantic import BaseModel
+from taskq.settings import TaskQSettings
 from taskq.workflows import (
     Promise,
     StepContext,
@@ -103,10 +103,11 @@ def docshelf_mini() -> Promise[object]:
 
 
 async def main() -> None:
-    dsn = os.environ["TASKQ_PG_DSN"]
-    schema = os.environ.get("TASKQ_SCHEMA_NAME", "taskq")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="pre")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="post")
+    settings = TaskQSettings.load()
+    dsn = str(settings.resolved_pg_dsn_direct)
+    schema = str(settings.schema_name)
+    # phase=None applies every migration phase, matching `taskq migrate up`.
+    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase=None)
     pool = await asyncpg.create_pool(dsn)
     outcome = await run(app.get("docshelf_mini"), pool, schema)
     print(f"{outcome.outcome}: {outcome.result}")
@@ -122,11 +123,13 @@ Verified output (this guide's capture, on a fresh schema):
 terminal: {'tokens': 846, 'extracted': 18}
 ```
 
-The map's item is the DOCUMENT — not the chunk. That is the adoption's
-first scale lesson (F4/F6 below): a 500-doc batch chunks to ~2300
-chunks, and the engine refuses fan-ins past 1000 declared parents —
-`map_source` over the documents fans 500 children and the per-chunk
-mock calls run INSIDE each item, exactly-once through `ctx.substep`.
+The map's item is the DOCUMENT — not the chunk. That is the first scale
+lesson: a 500-doc batch chunks to ~2300 chunks, and a join over more
+than 1000 parents is refused (`FanInBoundExceededError`; a
+runtime-cardinality map fails at its fork) — `map_source` over the
+documents fans 500 children and the per-chunk mock calls run INSIDE
+each item. The full example memoizes successful extractions through
+`ctx.substep`; the miniature above calls the mock directly.
 
 ## The shapes, and where each one earned its keep
 
@@ -138,7 +141,7 @@ mock calls run INSIDE each item, exactly-once through `ctx.substep`.
 | the child flow | `run_sub_analyses` spawns `docshelf_sub_analysis` per large doc via `FlowRunner.create_flow` + waits on ONE typed batch hold | the child scenario: the slot law MEASURED on a one-slot worker |
 | the slot law | the hold is a row: the parent's slot releases while the children run | the child scenario's overlap: the children's 1-3 s executions INSIDE the parent's hold window |
 | the collect | the sub flow's `map_source(..., on_failure="collect")` — the poison's failure fans in as the typed `FailureInfo` | the child scenario: the child's terminal failure DELIVERED into the parent's typed failure arm |
-| the exactly-once ledger | `ctx.substep(f"chunk:{idx}", ...)` — the SIGKILL's re-run REPLAYS the recorded extractions | the crash scenarios: zero double-extraction across a SIGKILL |
+| the substep replay ledger | `ctx.substep(f"chunk:{idx}", ...)` — the SIGKILL's re-run REPLAYS the recorded extractions | the crash scenarios: zero double-extraction across a SIGKILL |
 | the cross-run cache | `step(reprocess_doc, ..., cache=True)` | the cache scenario: the producing run's receipt on the hit's node row; the API never re-called |
 | the durable timer | `cron(...)` + the tick actor | the timer scenario: the fire no earlier than `next_fire_at` |
 | the durable cursor | `advance_cursor`'s GREATEST update | the timer scenario: only the increment re-processed; the cursor never rewinds |
@@ -146,23 +149,30 @@ mock calls run INSIDE each item, exactly-once through `ctx.substep`.
 
 ## The child-flow face: spawn + join, in full
 
-Subflows are NOT typed (the pattern catalog's recorded backlog): the
-child edge is invisible to `validate()` and to the graph view. DocShelf
-adopts the pattern with the ENGINE'S OWN primitives and makes the join
-exact:
+Subflows are TYPED: `await ctx.spawn_flow(name, input=..., result=ChildResult)`
+returns a `ChildHandle[ChildResult]`, and `await handle.wait()` returns the
+closed union — `ChildOk(result=...)` (decoded into the declared model),
+`ChildFailed`, `ChildCancelled`, or `Expired`. The child is a REAL flow
+(its own run rows, visible on the run explorer and operable from the
+CLI), and the spawn's run key makes it idempotent: a resumed body's
+re-spawn ADOPTS the same child. The run-key arbiter and the cancellation
+cascade cover it exactly as they cover a top-level run.
 
-1. **The spawn** — the parent body calls `FlowRunner(child).create_flow(input=..., run_key=...)`. The run key (`docshelf:sub:{parent}:{doc}`) makes the spawn idempotent: a resumed body's re-create returns the SAME run.
+DocShelf's child face is the BATCH variant — N children joined through
+ONE hold — because the parent consumes one batch answer across the whole
+fan-out:
+
+1. **The spawn** — the parent body calls `FlowRunner(child).create_flow(input=..., run_key=...)`. The run key (`docshelf:sub:{parent}:{doc}`) makes the spawn idempotent: a resumed body's re-create returns the SAME run. (`ctx.spawn_flow(...)` is the typed per-child alternative: it also creates a real child run idempotently, and returns a `ChildHandle` for the join.)
 2. **The wait** — the parent waits ONCE on a typed hold (`ctx.wait_signal((SubBatchDone,), timeout_s=..., reason=...)`). The hold is a row: the worker's slot releases while the children run.
 3. **The delivery** — the child flow's TAIL records its typed outcome durably (an app table, idempotent by child run); the LAST tail to record assembles the batch and DELIVERS it into the parent's hold (`HitlClient.resolve`) — the resolve's CAS makes it exactly-once ('no-op' for the loser).
 4. **The failure arm** — the child's absorbed failure (the collect's `FailureInfo` on the join row) rides the SAME delivery as the typed `SubFailed`: the parent's digest NAMES the failed child — never silent. A lost child (the hold expired) is the typed `Expired` arm — also named.
-5. **The link** — the parent↔child link is a ROW (`docshelf_child_runs`): the operator's join between a run and its sub-analysis children.
+5. **The link** — a raw `create_flow` child gets no lineage unless the caller stamps it (`root_metadata_extra=`), so DocShelf records the parent↔child link in its own table (`docshelf_child_runs`) for the operator's join. `ctx.spawn_flow` stamps both directions for you: the parent node's `metadata.child_flows` receipt and the child root's `parent_flow_id` / `parent_node_id` / `parent_step_key`, both rendered on the run explorer.
 
-THE SHAPE LAW the adoption measured (F5 — since FIXED, see the
-frictions): the hold's identity CARRIES THE MAP INDEX now — concurrent per-item holds on ONE node key
-are addressable and individually resolvable, so a wait-per-child no
-longer collides. The example keeps ONE batch hold + ONE resume because
-the parent consumes ONE batch answer (the last-assembler's CAS delivery
-is exactly-once) — the design, not the dodge.
+**The hold's identity carries the map index.** Concurrent per-item holds
+on ONE node key are addressable and individually resolvable, so a
+wait-per-child is safe. The example keeps ONE batch hold and ONE resume
+because the parent consumes ONE batch answer (the last-assembler's CAS
+delivery is exactly-once).
 
 ## The scenarios
 
@@ -215,33 +225,33 @@ documents — 15/15 green):
   variance: the walls ran 10-65 s, the injected flakes 25-59 and the
   timeouts 6-17 per iteration, zero re-extractions.
 
-## The frictions (the adoption's findings, filed — never patched)
+## Where the limits are (honest)
 
-| # | friction | evidence |
-| --- | --- | --- |
-| F1 | **The workflow seam's retry ladder exhausts at a hard 3** — regardless of the wiring's `max_attempts=` (the row is STAMPED with 8 and the ladder stops at 3), regardless of `@app.actor(..., max_attempts=9)`, regardless of a manual `actor_config.max_attempts` UPDATE. **FIXED** (the ladder-inheritance fix): the map item ladders to the STAMPED budget — pinned green (`tests/test_wf_holdmap_cures_pins.py::test_map_item_ladder_honors_the_stamped_max_attempts`). The app's inner retry budget stays as the cheap in-attempt absorber (a flake costs a re-call, never a body re-run) — a performance choice now, not a compensation. | the ladder probes + the failed row: attempt=3, max_attempts=8, status=failed · the fix's pin |
-| F2 | **The boot projection never projects the TYPED ROUTE's arm cohorts** — the arms fork at RUNTIME (not compiled nodes), so `actor_config` rows for the arms' queues never exist and the arm rows strand (`stranded_jobs_no_actor_config`). **FIXED**: the boot projection walks the arms' EFFECTIVE placements (`arm.actor or node.actor, arm.queue or node.map_queue` — one vocabulary with the runner's `_route_fork`), pinned green (`tests/test_wf_docshelf_cures_pins.py`); the deployment's manual provisioning (`provision.py`) is DROPPED — the import IS the registration, the arms' cohorts project at boot. | the flake scenario's stranded warnings; the projection's blind face · the fix's pins |
-| F3 | **`route()`'s derived join defaults to queue `'default'` while inheriting the source's ACTOR** — a cohort conflict (one actor, two queues) surfaced ONLY at worker boot as `workflow-projection-skipped` (the whole workflow's cohorts dropped; the rows strand). **FIXED**: the conflict is rejected AT THE WIRING — the validate rule reports the actor, both queues, and the distinct-actor remedy (the W2 precedent's severity: probably wrong, never a refusal); passing `queue=` to `route()` remains the honest spelling (`examples/docshelf/app.py`). | the boot log's WorkflowActorQueueConflictError · the fix's pins |
-| F4 | **A multi-parent consumer of a ROUTE join can dispatch before the join's terminal** — the engine's own assertion names it: "the parent 'classify.join' has no result yet — the arg resolution ran before the edge's terminal (a dispatch bug)". Deterministic solo at ~160-200 classified elements; at 100-element pages under multi-page concurrency it races. **PARTIALLY FIXED** (the honest residual stays named): the in-process face is clean since the re-probe (3 rounds x 200 elements, all green) and the connection-hold fix landed (a substep no longer pins the pool connection across the body); the FLEET face was never re-observed and never disproven — the route join's single-consumer shape + the feed's SEQUENTIAL page delivery stay (`examples/docshelf/app.py`: the single-parent `publish_digest`, the paging `deliver_batch`). | the fire-race probes (100/150 OK; 160/180/200 failed) + the flake scenario's failed pages · the re-probe's greens |
-| F5 | **A hold's identity is per NODE KEY, not per map child** — concurrent map children of one node key collide on the hold epoch (the measured `UniqueViolationError`), and a wait-per-child burns an attempt row per hold. **FIXED** (the map-index identity; the migration `01.00.34_02`): concurrent per-item holds on ONE node key are addressable and individually resolvable — pinned green (`tests/test_wf_holdmap_cures_pins.py::test_map_sibling_holds_are_addressable_and_resolvable_individually`). The example's ONE-batch-hold join remains as the DESIGN (the parent consumes ONE batch answer; the last-assembler's CAS delivery is exactly-once), no longer a collision dodge. | the child scenario's restructure evidence · the fix's pin |
-| F6 | **The 1000-parent fan-in bound is a REAL wall for chunk-level maps** — `FanInBoundExceededError` at 2335 children; the escape was not exposed on `map_source`. **FIXED**: `child_driven=` is exposed on `map_source`/`route` (one machinery, threaded to the fork's JoinSpec), pinned green (`tests/test_wf_docshelf_cures_pins.py`); the docs' guidance (partition the map) stays right, and DocShelf still partitions by document. | the flake scenario's first run: the fork refused · the fix's pins |
-| F7 | **The in-process driver mishandles concurrent map-child holds** — `drive(until="held")` stops at the FIRST hold while sibling map children are mid-flight, leaving a stale claimed row the next drive cannot resolve (the max_ticks wedge). Fleet mode (real workers) is the clean path. | the adoption's first probe |
-| F8 | **The admin's runs-list/run-explorer paths live under the router mount only** (`/admin/workflows/{run_id}`, `/admin/api/runs/{run_id}/stream`) — the docs' `/taskq/...` spelling is the standalone `taskq ui serve`'s base. And the parent↔child links of a subflow shape are NOT rendered (the recorded backlog; F-docs): the operator's join is the app's own rows (`docshelf_child_runs`) + the run-key convention. | the faces scenario |
-| F9 | **The multi-parent join's body receives RAW jsonb parents (dicts), not the declared models** — the decode-once law held at single-parent joins but the digest's `routed`/`verdicts` params arrived as dicts. **RE-PROBED HONEST**: the decode was ALREADY honest at both join faces (the route barrier + the multi-parent fan-in decode the declared models; the raw-dict face was not reproducible through the shared tail with resolvable annotations) — the pins HOLD the honesty permanently (`tests/test_wf_docshelf_cures_pins.py`); the body's re-validation block stays as the typed boundary (a defensible app choice, documented). | `publish_digest`'s re-validation block · the fix's pins |
-| F10 | **The substep's replay is the crash-recovery hero and deserves the docs' headline** — the SIGKILL's re-run replays the recorded chunk extractions at zero cost (the ledger's "attempt is NOT in that key" clause); the adoption's zero-double-extraction invariant is ASSERTABLE only through it. | the crash scenarios' records: zero re-extracted chunks |
+- **Subflows are typed, and DocShelf still joins one batch hold.**
+  `ctx.spawn_flow(..., result=Model)` is the per-child typed join; the
+  batch shape this page builds — N `create_flow` children waited on by
+  ONE typed hold — is the design for a parent that consumes ONE answer
+  across its whole fan-out.
+- **`drive(until="held")` stops at the first hold.** The in-process
+  driver returns as soon as ANY node holds, while sibling map children
+  may still be mid-flight; a scenario that needs every concurrent
+  child's hold driven individually runs real worker processes, the
+  fleet mode the crash scenarios use.
+- **The route join has one consumer, and the feed pages sequentially.**
+  `publish_digest` is the route join's single consumer, and `deliver_batch`
+  pages large deliveries (100 documents per page) and waits for each page's
+  run to reach terminal before launching the next. While the in-process
+  driver handles large route fans cleanly, concurrent multi-page route joins
+  under a multi-worker fleet have not been proven free of a dispatch-before-
+  terminal ordering race when a downstream consumer resolves join arguments;
+  keeping sequential page delivery is a deliberate fleet-ordering safeguard
+  rather than casual ceremony.
+- **The 1000-parent fan-in bound is real for chunk-level maps.**
+  `map_source`'s children are the documents, never the chunks;
+  `child_driven=True` lifts the bound when one join genuinely needs
+  more parents (the fire counts terminal children from the edge
+  ledger), and partitioning the map stays the preferred shape.
 
-## The verdict (the adopting team's own, after the scenarios)
-
-See the adoption report's verdict section — the short form: the core
-durability story is REAL (the crash scenarios' resume is flawless; the
-exactly-once ledger is honest; the route's totality fence has teeth).
-The adoption-blocking findings are FIXED at the framework since the
-adoption ran: F1 (the ladder's hard 3) by the ladder-inheritance,
-F2 (the unprojected arm cohorts) by the boot projection, F5 (the hold
-collision) by the map-index identity, F3/F6/F9 in the engine. The example
-carries the fixed shapes: the app-level workarounds the fixes made
-unnecessary are dropped (the manual cohort provisioning), and what
-stays (the inner retry budget, the one-batch-hold join, the sequential
-page discipline) stays as a NAMED DESIGN CHOICE, never as compensation
-for a framework defect — F4's fleet face is the one honestly-open
-residual (named at F4 above).
+The durability story is the point: the crash scenarios' resume is
+clean, the substep ledger makes a replayed body's extractions free, and
+the route's totality fence refuses a non-total graph at compile time.

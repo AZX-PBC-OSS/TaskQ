@@ -43,6 +43,7 @@ server-to-client via:
 8. [Poll-state fallback](#poll-state-fallback)
 9. [Gotchas & best practices](#gotchas-best-practices)
 10. [Configuration](#configuration)
+11. [Workflow node progress](#workflow-node-progress)
 
 ---
 
@@ -442,8 +443,8 @@ Serving without auth in *any* environment (dev included) logs the
 subscription and an asyncio task for as long as the client stays connected.
 
 **Under `taskq ui serve` / the admin UI.** `create_router()` in `taskq.web.admin` mounts this
-same progress router internally at `/jobs` (`src/taskq/web/admin/_factory.py`), and the admin
-router is itself mounted at `/admin` (`taskq ui serve` / `docs/guides/admin-ui.md`). The
+same progress router internally at `/jobs`, and the admin router is itself mounted at `/admin`
+by `taskq ui serve` (see [Admin UI](admin-ui.md)). The
 resulting paths are `GET /admin/jobs/api/job/{job_id}/progress/stream` and
 `GET /admin/jobs/api/job/{job_id}/state`, not the bare `/api/job/...` or `/jobs/api/job/...`
 paths shown above, which only apply when you mount `taskq.web.progress.create_router()`
@@ -768,46 +769,72 @@ Without the `redis` extra:
 
 ## Workflow node progress
 
-ACTOR progress (above) is the JOB's surface. WORKFLOW nodes have their
-own, per-NODE — the two-channel persistence:
+Actor progress (above) reports on a job. A workflow node reports on itself: each node calls
+`await ctx.progress(pct, message, data)`, and the run's progress surface reads those
+emissions back. The emission op's own contract — `pct` bounded to 0..100, `message`
+chars-capped, `data` bounded JSON with a truncation marker, and a best-effort flush that
+never blocks the node — is documented in
+[Progress: the nodes report](workflows.md#progress-the-nodes-report). This section covers
+where the emissions are stored and how to read them back.
 
-- **the STATE channel** (`wf_node_progress`): one row per
-  `(node_id, channel)`, upserted latest-wins + the occurrence counter —
-  the row count is nodes × channels, CONSTANT whatever the emission
-  rate. Keeps NO history: the "at 14:32" question is answered by the
-  STREAM channel only where the author streams to it.
-- **the STREAM channel** (`wf_node_stream`): append rows in a bounded
-  per-node ring (64, drop-oldest, the dropped count on the record; the
-  retention sweep's prune arm is the backstop). THE seq is the ONE
-  cursor space: the body's emissions (`class='user'`) and the engine's
-  node-start/terminal projections (`class='auto'`) interleave in one
-  range — one cursor serves both classes.
+### The two channels
 
-The body calls `await ctx.progress(pct, message, data)` (the emission
-op — typed, bounded, best-effort; the coalesce + the asymmetry are the
-workflows guide's progress-op contract). The faces: the admin's
-`/api/flow/{flow_id}/progress/stream` SSE (the seq-cursor replay + the
-named partial mode on a pruned window), and
-`taskq.workflows.run_display` (the ledger-derived display — the progress
-is ADVISORY: a node that reported 99% and failed shows **failed with
-pct=99 inside**, never 99%-running).
+Node progress is persisted in two channels with different jobs. Both are bounded by
+construction.
 
-### The display's identity + the keyed view
+| Channel | Table | Shape | Bound |
+|---|---|---|---|
+| State | `wf_node_progress` | one row per `(node_id, channel)`, upserted latest-wins, plus `occurrences` (emissions coalesced into the row) and `dropped` (stream rows evicted for the node) | nodes × channels — constant at any emission rate |
+| Stream | `wf_node_stream` | append-only rows in a per-node ring, drop-oldest, with the dropped count recorded on the node's state row | the ring bound (64 rows per node); the retention sweep's prune is the backstop |
 
-Every entry of the display carries the node's OWN identity — `step_key`
-+ `map_index` read off the LEDGER, not the row UUID. The uuid-keyed
-shape is unchanged (the run explorer's fold needs it); the CONSUMER's
-render is the KEYED VIEW — the step_key'd dict, no out-of-band join.
-This fence runs as-is under the docs-example harness:
+- **The state channel** answers "where is this node now". It keeps no history, so it can
+  never grow with the emission rate — a superseded value is overwritten.
+- **The stream channel** answers "what did it report along the way". `seq` is a single
+  cursor space for both writers: the body's emissions (`class='user'`) and the engine's
+  node-started / node-terminal events (`class='auto'`) interleave in one sequence, so one
+  cursor replays both. `seq` is a position, not an identity.
+- "What did this node report at 14:32?" is answerable only from the stream channel, and
+  only where the author streamed it.
+
+Both read faces are views over these rows: the admin UI's
+`GET /api/flow/{flow_id}/progress/stream` SSE endpoint — the seq-cursor replay, with a named
+partial mode when the ring has pruned past a reconnecting cursor (see
+[The push transport](#the-push-transport-the-sse-streams-primary-leg)) — and
+`taskq.workflows.run_display` for your own UI.
+
+Progress is **advisory**: the node's status always comes from the run's ledger. A node that
+reported 99% and then failed renders as **failed**, with `pct=99` inside — never as
+99%-running.
+
+### The display and the keyed view
+
+`run_display(pool, wsql, flow_id)` returns a dict keyed by node UUID. Each entry carries the
+node's ledger identity (`step_key`, `map_index`), its status, and its latest `pct` and
+`message`. `wsql` is the runner's statement bag (`runner.wsql`). The uuid keying is what the
+run explorer's fold consumes.
+
+`keyed_display(display)` re-keys the same dict by node name — the shape a consumer renders,
+with no separate ledger join and no second model: the values are the very entry dicts the
+uuid view holds.
+
+Two rules govern the keys:
+
+- **A map's children share the source's `step_key`** (`<source>.item`), so the keyed view
+  appends the child's `map_index`: `ocr_source.item[3]`. Keying the children bare would
+  collapse the siblings last-wins; the keyed view never does.
+- **An entry the ledger has not named yet is omitted**, never invented — it is still present
+  in the uuid view, and it appears under its name as soon as the ledger row lands.
+
+The example below builds and runs a flow end to end:
 
 ```python
 import asyncio
-import os
 
 import asyncpg
 from pydantic import BaseModel
 
 import taskq.migrate
+from taskq.settings import TaskQSettings
 from taskq.workflows import (
     FlowRunner,
     Promise,
@@ -843,56 +870,60 @@ def demo() -> Promise[object]:
 
 
 async def main() -> None:
-    dsn = os.environ["TASKQ_PG_DSN"]
-    schema = os.environ.get("TASKQ_SCHEMA_NAME", "taskq")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="pre")
-    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase="post")
+    settings = TaskQSettings.load()
+    dsn = str(settings.resolved_pg_dsn_direct)
+    schema = str(settings.schema_name)
+    # phase=None applies the :pre and :post migration phases, like `taskq migrate up`.
+    await taskq.migrate.apply_pending_locked(dsn, schema=schema, phase=None)
     pool = await asyncpg.create_pool(dsn)
-    runner = FlowRunner(app.get("progress_identity_demo"), pool, schema)
-    flow_id = (await runner.create_flow()).flow_id
-    await runner.drive(flow_id, until="terminal")
-    display = await run_display(pool, runner.wsql, flow_id)
-    keyed = keyed_display(display)
-    # keyed["ocr_source"]["status"] == "succeeded" — the node BY NAME;
-    # the map's children render as "ocr_source.item[0]", "ocr_source.item[1]", ...
-    print(sorted(keyed))
-    print(keyed["ocr_source"]["status"], keyed["ocr_source.item[0]"]["pct"])
-    await pool.close()
+    try:
+        runner = FlowRunner(app.get("progress_identity_demo"), pool, schema)
+        flow_id = (await runner.create_flow()).flow_id
+        await runner.drive(flow_id, until="terminal")
+        display = await run_display(pool, runner.wsql, flow_id)
+        keyed = keyed_display(display)
+        # keyed["ocr_source"]["status"] == "succeeded" — the node by name;
+        # the map's children render as "ocr_source.item[0]", "ocr_source.item[1]", ...
+        print(sorted(keyed))
+        print(keyed["ocr_source"]["status"], keyed["ocr_source.item[0]"]["pct"])
+    finally:
+        await pool.close()
 
 
 asyncio.run(main())
 ```
 
-Two laws to know:
-
-- **A map's children share one `step_key`** (`<source>.item`), so a
-  child's keyed entry carries its `map_index`:
-  `ocr_item[3]`. Keying bare would silently collapse the siblings
-  last-wins — the keyed view never does that.
-- **An entry the ledger has not named yet** (a state-channel ghost) is
-  omitted from the keyed view, never invented — and the LEDGER-WINS
-  pass stamps its identity the moment the ledger row lands.
-
 ### The push transport (the SSE stream's primary leg)
 
-The workflow progress SSE is a PUSH stream: the write's own
-`pg_notify` (the `taskq_wf_progress` channel — the SAME LISTEN/NOTIFY
-transport the approval broadcast rides) wakes the seq-cursor replay,
-and the frames flow at write latency, not at the poll's round trip.
-The knock is the POINTER only — schema, flow, node, seq — the ROW is
-the truth (a consumer that misses every knock still converges by the
-`Last-Event-ID` replay; the push buys latency, never correctness).
-The 1s poll stays as the FALLBACK BELT: a missed knock (a PgBouncer
-transaction-pooling port silently breaking LISTEN — the approval
-guide's documented failure mode) costs one poll interval, never correctness.
+The workflow progress stream is push-first. Every write fires `pg_notify` on the global
+`taskq_wf_progress` channel (the schema travels in the payload) — the same LISTEN/NOTIFY
+machinery the HITL approval feed uses. The knock wakes the stream's seq-cursor read, so
+frames arrive at write latency rather than at the poll's round trip.
 
-The listener is the approval listener's sibling — same discipline, same
-four operational landmines (a DIRECT connection bypassing PgBouncer,
-one pool slot for the stream's life, fork safety, and the run-scoped
-backfill's bound):
+**The knock is a pointer, not the payload.** It names the schema, the run, the node, and the
+seq — never the progress content. A `ProgressUpdated` delivered from a NOTIFY therefore
+carries `pct=None` and `message=None`; read the state or stream rows for the values. The
+backfill arm (`source="backfill"`) is the exception: it has already paid the row read, so it
+carries the `pct` and `message` it witnessed.
+
+The row is the truth, so a consumer that misses every knock still converges: the
+`Last-Event-ID` replay covers the gap and the stream's 1 s poll stays on as the fallback
+belt. A missed knock — a PgBouncer transaction-pooling port silently breaking LISTEN, for
+example — costs one poll interval, never correctness.
+
+`taskq.workflows.ProgressListener` is the approval listener's sibling and inherits its
+operational constraints:
+
+- it connects **directly**, bypassing a PgBouncer pooler in transaction mode (LISTEN is
+  session-scoped);
+- it holds **one pool slot for the stream's life** — size the pool for the streams you run;
+- asyncpg is fork-unsafe, so **start the listener in each worker after the fork**;
+- its **run-scoped backfill is bounded by that run's node count**. Each open admin stream
+  creates at most one listener when the stream pool has safe headroom; otherwise the stream
+  uses the bounded polling fallback without holding a LISTEN connection.
 
 ```python no-exec — not executed: a long-running LISTEN listener, the shape the SSE route itself holds
-from taskq.workflows import ProgressListener, ProgressUpdated
+from taskq.workflows import ProgressBackfilled, ProgressListener, ProgressUpdated
 
 listener = ProgressListener(pool, schema, flow_id=flow_id)
 async with listener:
@@ -903,43 +934,28 @@ async with listener:
                 # state/stream rows for the payload
                 ...
             case ProgressBackfilled():
-                # the reconcile snapshot: node → last_seq as the rows
-                # witness them NOW; drop cards it has moved past
+                # the reconcile snapshot: node → last_seq as the rows see
+                # them right now; drop cards it has moved past
                 ...
 ```
 
-The zero-window construction is inherited from the approval listener:
-LISTEN first, THEN the backfill snapshot — an emission written before
-the listener started is announced by the BACKFILL
-(`source="backfill"`), and its own queued knock is deduped against the
-snapshot (one emission, ONE event). The fan-out is per-subscriber
-queues (two consumers each see every event), and the coalesce order is
-the backpressure law: the bounded queues drop the OLDEST event on
-overflow — the writer never blocks, the newest survives, observability
-degrades FIRST, correctness never.
+**No window between connect and the first write.** The listener LISTENs first and then takes
+its backfill snapshot. An emission written before the listener started is announced by the
+backfill, and its own queued knock is deduped against the snapshot's `last_seq`, so one
+emission is one event — never zero, never two.
 
-**The push is a pointer, not a payload** — both event models, one law.
-`ProgressUpdated` (the workflow listener's push) and the vanilla
-`ProgressEvent` push (§"the wire vs the rows", above) carry the
-event's IDENTITY, never its content: on every NOTIFY-arm push `pct`
-and `message` arrive `None` — the knock is the pointer, a consumer
-that reads the fields reads nothing. The one exception is the
-listener's BACKFILL arm (`source="backfill"`): those events already
-paid the row read and DO carry the `pct`/`message` they witnessed
-(match on `source` if the distinction matters). The payload's home is
-the DURABLE rows: the state-channel snapshot / the per-node
-`wf_node_progress` rows (the snapshot-join face). The model invites
-exactly one reader: "something moved at seq N — fetch the rows". A
-consumer that wants content wires the row read into the handler; the
-`None`-on-notify fields are shape parity with the backfill arm, not a
-promise of content.
+**Fan-out, not a partition.** Every subscriber gets its own bounded queue and sees every
+event. On overflow a queue drops its **oldest** event: the writer never blocks, the newest
+state survives, and a slow consumer degrades observability first, never correctness.
 
-**The migration shims** (the fleet's two SSE vocabularies → the ONE
-vocabulary): each old vocabulary is a documented MAPPING over the one
-stream's rows — vocabulary A
-(`{"type": "progress", "job", "pct", "note"}`) reads the
-`class='user'/kind='progress'` rows; vocabulary B
-(`{"event": "update"|"lifecycle", "id", "percent", "detail", "phase"}`)
-reads the same rows for updates and the auto-terminal rows for
-lifecycles. The mapping is a pure function per old vocabulary — the shim
-is a MAPPING, not a state conversion; no old stream is re-state'd.
+### Reading an older SSE vocabulary
+
+Two older SSE vocabularies remain in service. Each is a pure mapping over the single
+stream's rows — not a converted copy — so no existing event is rewritten and no third
+vocabulary can appear:
+
+| Older vocabulary A | Rows read | Older vocabulary B |
+|---|---|---|
+| `{"type": "progress", "job": …, "pct": …, "note": …}` | `class='user'`, `kind='progress'` | `{"event": "update", "id": …, "percent": …, "detail": …}` |
+| — | `class='auto'`, `kind='wf.node.started'` | `{"event": "lifecycle", "id": …, "phase": "started"}` |
+| — | `class='auto'`, `kind='wf.node.terminal'` | `{"event": "lifecycle", "id": …, "phase": "done"}` |

@@ -4,9 +4,9 @@ Every scenario follows the same shape: it points at a real Postgres (and
 a real Redis when a worker joins), builds its own schema from scratch,
 runs the story, and prints its evidence. The evidence lines are the
 machine-readable half (``EVIDENCE {…}`` — one JSON object per check);
-the surrounding lines are the same facts in plain English. The companion
-test (``tests/test_scenario_grounds.py``) runs each script and asserts
-the row-truth of the printed evidence.
+the surrounding lines are the same facts in plain English. Automated
+runners can execute each script and validate the printed ``EVIDENCE``
+records directly against the database rows.
 
 Configuration, all from the environment:
 

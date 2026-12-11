@@ -34,7 +34,7 @@ Async-native, Postgres-backed background job library for Python 3.12+.
 - **Actors**: decorate plain `async def` (or sync) functions with `@actor`;
   payloads are validated with Pydantic models and dispatched as typed
   `ActorRef` handles.
-- **Postgres-backed**: durable jobs, `SKIP LOCKED` dispatch, advisory-lock
+- **Postgres-backed**: durable jobs, `SKIP LOCKED` dispatch, row-lease
   leader election, and a forward-only SQL migration runner. No external
   broker required.
 - **Async-native**: built on `asyncio` and `asyncpg` from the ground up; no
@@ -56,9 +56,9 @@ Async-native, Postgres-backed background job library for Python 3.12+.
 - **Cron scheduling**: declarative periodic actors with `cron(...)` /
   `ScheduleHandle` and a leader-elected cron loop.
 - **Batch processing**: `enqueue_batch` / `enqueue_batch_fast` for fan-out.
-  `wait_for_batch(db, batch_id)` is an in-actor finalizer helper (call it from
-  a finalizer actor holding an `asyncpg` connection); client-side code that
-  isn't inside an actor should instead poll `BatchHandle.status(db_connection)`.
+  `wait_for_batch(db, batch_id)` drives an in-actor finalizer by default;
+  client-side code uses `snooze_via_exception=False` to block, or calls
+  `BatchHandle.status(db_connection)` for a one-shot snapshot.
   See [Jobs & Clients](docs/guides/jobs-clients.md#enqueue_batch).
 - **Cancellation**: cooperative cancellation with grace periods and
   force-cancel sweeps; `ctx.check_cancelled()` inside actor bodies; bulk
@@ -201,18 +201,19 @@ registry = [send_email]
 
 ### Enqueue a job
 
-```py
+```python no-exec — fragment: imports the reader's own myapp.actors module
 import asyncio
 
 from taskq import TaskQ
-from taskq.settings import WorkerSettings
+from taskq.settings import TaskQSettings
 
 from myapp.actors import EmailPayload, send_email
 
 
 async def main() -> None:
-    settings = WorkerSettings.load()
-    async with TaskQ(dsn=str(settings.pg_dsn)) as tq:
+    settings = TaskQSettings.load()
+    # resolved_pg_dsn_pooled honours TASKQ_PG_DSN_DIRECT / TASKQ_PG_DSN_POOLED.
+    async with TaskQ(dsn=str(settings.resolved_pg_dsn_pooled)) as tq:
         handle = await tq.enqueue(
             send_email,
             EmailPayload(to="alice@example.com", subject="Hi", body="Hello"),
@@ -231,7 +232,9 @@ asyncio.run(main())
 uv run taskq worker --actors myapp.actors:registry --queues default
 ```
 
-The worker elects a leader via Postgres advisory locks and consumes jobs with
+The worker elects a leader by claiming a row lease in `maintenance_leader`
+(after winning it takes a schema-qualified advisory lock as a courtesy to
+older releases, never as the election authority) and consumes jobs with
 `SKIP LOCKED` dispatch. It does **not** apply migrations:
 `TASKQ_MIGRATE_ON_START` is honoured only by `taskq ui serve`, and the worker
 warns if you set it. Run migrations from a pre-deploy job or init container
@@ -240,8 +243,9 @@ warns if you set it. Run migrations from a pre-deploy job or init container
 ### The flagship demo
 
 **The fleet demo** (`examples/fleet_demo/`) is the end-to-end showcase —
-seven acts (enqueue, rate limiting, operator cancel, cron catch-up,
-SIGTERM, `taskq doctor`, `taskq insights`) on real containers, one
+eight acts (enqueue, rate limiting, operator cancel, cron catch-up,
+SIGTERM, `taskq doctor`, `taskq insights`, and a workflow that holds for
+a human decision) on real containers, one
 command: `uv run python -m examples.fleet_demo.run_demo`. It manages its
 OWN isolated stack (compose project `taskq-fleet-demo`, Postgres on
 :5433, Redis on :6380) — **none of the quick-start steps above are

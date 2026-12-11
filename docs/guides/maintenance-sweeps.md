@@ -172,7 +172,7 @@ duration rather than removing the bound.
   (own evaluation instant + (ordinal − 1) µs) because a bare volatile
   `clock_timestamp()` collapses tens of rows in one statement onto the same
   microsecond, destroying the per-row distinctness and ordering the watermark
-  reads. Both choices are pinned by tests; operators do not tune them, but
+  reads. Both choices are fixed; operators do not tune them, but
   they are why the sweeps' SQL looks the way it does.
 
 ---
@@ -343,7 +343,7 @@ the schema name, and it is now enforced on **both** stores.
 | Namespace | Format | Example |
 |---|---|---|
 | Advisory locks | `taskq:{purpose}:{schema}` | `taskq:maintenance_leader:taskq`, `taskq:cron:taskq`, `taskq:prune:taskq`, `taskq:archive_expiry:taskq`, `taskq:migrate:taskq` |
-| NOTIFY channels | `taskq_wake_{tag}`, `taskq_events_{tag}`, `taskq_worker_{tag}_{worker_id}`, where `{tag}` is the first 10 hex digits of `sha224(schema)` (channels are 63-byte identifiers; the schema name alone may be that long) | `taskq_wake_124a200651` for schema `taskq` |
+| NOTIFY channels | `taskq_wake_{tag}`, `taskq_events_{tag}`, `taskq_worker_{tag}_{worker_id}`, `taskq_leader_wake_{tag}`, `taskq_qctrl_{tag}`, `taskq_wf_emit_capacity_{tag}`, where `{tag}` is the first 10 hex digits of `sha224(schema)` (channels are 63-byte identifiers; the schema name alone may be that long) | `taskq_wake_124a200651` for schema `taskq` |
 | Tables | every table lives inside the schema | `taskq.jobs`, `staging.jobs` |
 | Keyed PG locks | schema-qualified like their Redis twins | `taskq:{schema}:sw:{name}` (sliding-window PG fallback), `taskq:unique_for:{schema}:{actor}:{identity_key}` (enqueue single-flight) |
 
@@ -517,14 +517,6 @@ see [configuration.md](configuration.md#timing-and-liveness)); the
 
 ---
 
-**See also:**
-- [configuration.md](configuration.md#leader-sweep-intervals): the knob rows (types, defaults, ranges).
-- [runbooks.md](runbooks.md): the alerts that page on sweep timeouts, degradation and promotion stalls, with confirm/remediate steps.
-- [observability.md](observability.md#sweep-samples-rows-and-duration-are-different-populations): the sweep metrics and their sample-population rule.
-- [workers.md](workers.md#leader-election), which loop runs which sweep, and the leader's loop inventory.
-- [architecture.md](../architecture.md#which-component-drives-each-transition): the trailing-watermark derivation the batch bounds enforce.
-- [upgrading.md](upgrading.md): adopt-by-restart for the lock rename and the migration 01.00.06_01 maintenance-window note.
-
 ## 7. The workflow-liveness guard
 
 The retention and result-expiry arms are WORKFLOW-AWARE: two WHERE-class
@@ -535,9 +527,9 @@ preserved — the guards never touch reclaim-owned rows):
   `result_expires_at` may not fire while its join is UN-FIRED — while a
   joined node in join-wait (`pending` + `deps_pending > 0`) counts the row
   as a parent. The expiry passes the row by; after the join fires, the
-  subtree ages together. This is **Oban-Pro's `preserve_workflows`
-  lesson** (`PROPOSAL §2.2-3`, verbatim: "A lost *parent row* (retention
-  pruning) is the actual hazard → the pruner must be workflow-aware"): the
+  subtree ages together. This is the **`preserve_workflows` lesson** from
+  Oban Pro's workflow-aware pruner: "A lost *parent row* (retention
+  pruning) is the actual hazard → the pruner must be workflow-aware". The
   failure mode the guard prevents is the reduce's batch read seeing
   NULLs/holes — **the record showing a silent partial while every health
   probe stays green**.
@@ -615,7 +607,17 @@ configured was the leader's death before the tolerance). The fallback is
 per batch, never a permanent reassignment: the unguarded statement rides
 a local, so the drain resumes GUARDED the moment the tables exist.
 
-**The clock mechanism, named (for the test reader):** the guards' clock is
-the DATABASE's own `statement_timestamp()` — a test forces the expiry by
+**The clock mechanism, named:** the guards' clock is the DATABASE's own
+`statement_timestamp()` — a test or an operator forces the expiry by
 SHORTENING `result_expires_at` on the rows (an UPDATE), because a
 FakeClock advance moves nothing the expiry sweep reads.
+
+---
+
+**See also:**
+- [configuration.md](configuration.md#leader-sweep-intervals): the knob rows (types, defaults, ranges).
+- [runbooks.md](runbooks.md): the alerts that page on sweep timeouts, degradation and promotion stalls, with confirm/remediate steps.
+- [observability.md](observability.md#sweep-samples-rows-and-duration-are-different-populations): the sweep metrics and their sample-population rule.
+- [workers.md](workers.md#leader-election), which loop runs which sweep, and the leader's loop inventory.
+- [architecture.md](../architecture.md#which-component-drives-each-transition): the trailing-watermark derivation the batch bounds enforce.
+- [upgrading.md](upgrading.md): adopt-by-restart for the lock rename and the migration 01.00.06_01 maintenance-window note.

@@ -3687,13 +3687,13 @@ def clear_leader_lease_expires_in_seconds() -> None:
 
 
 def record_lock_contention(lock_name: str) -> None:
-    """Count an advisory-lock acquisition lost to another session.
+    """Count a maintenance contention event on the losing side.
 
-    Recorded by the LOSING side at every maintenance acquisition point
-    (leader election, prune, archive-expiry). Contention is the signal that
-    would have exposed two schemas in one database silently sharing one
-    lock, and a sustained rate equal to the attempt rate means the loser
-    never wins at all. Cron's contention stays on its own dedicated
+    Recorded for deduplicated lost leader-lease elections (once per distinct
+    observed holder in ``{schema}.maintenance_leader`` or when the lease row
+    cannot be read; the courtesy advisory lock is never required or waited on)
+    and for advisory-lock acquisitions lost during ``prune`` and
+    ``archive_expiry`` sweeps. Cron's contention stays on its own dedicated
     counter (``taskq.cron.lock_contention``).
     Respects ``_otel_enabled``, no-op when False.
     """
@@ -3705,8 +3705,10 @@ def record_lock_contention(lock_name: str) -> None:
 _lock_contention = get_meter().create_counter(
     "taskq.leader.lock_contention",
     description=(
-        "Advisory-lock acquisitions lost to another session, labeled by "
-        "lock name. Recorded by the losing side."
+        "Maintenance contention events recorded by the losing side, labeled "
+        "by lock name: deduplicated lost leader-lease elections (holder "
+        "transitions or unreadable lease rows) and advisory-lock acquisitions "
+        "lost during prune or archive-expiry sweeps."
     ),
     unit="1",
 )

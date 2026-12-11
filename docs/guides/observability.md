@@ -586,10 +586,9 @@ approximation is bounded, not magic: `histogram_quantile` interpolates
 linearly inside the bucket whose cumulative count contains the rank, so the
 served quantile's error against the true quantile is bounded by the WIDTH of
 that containing bucket - never zero, and largest when the distribution's mass
-piles up against a boundary. The review suite
-(`tests/test_prometheus_quantile_honesty.py`) pins the bound per histogram
-against synthetic distributions with known order statistics, served through
-the real bridge; the measured shape of the error:
+piles up against a boundary. Measured against synthetic distributions with
+known order statistics served through the Prometheus bridge, the
+approximation error stays within the containing bucket's width:
 
 | Read | True p99 | Served p99 | Error | Bounded by |
 |---|---|---|---|---|
@@ -1584,10 +1583,9 @@ in [testing.md, Isolating logging state](testing.md#isolating-logging-state).
 
 ### Verifying trace context propagation
 
-The integration tests in `tests/test_otel_integration.py` show the full
-end-to-end pattern: enqueue, manually advance the job to `running`, call
-`dispatch_one_job`, then assert that the consumer span carries a link whose
-`trace_id` and `span_id` match the producer span:
+To verify trace propagation end to end in a test, enqueue a job, advance it
+to `running`, call `dispatch_one_job`, and assert that the consumer span
+carries a link whose `trace_id` and `span_id` match the producer span:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 producer = exporter.span_named("enqueue _integration_test_actor")

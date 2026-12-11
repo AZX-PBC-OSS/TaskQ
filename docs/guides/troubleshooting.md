@@ -16,7 +16,10 @@ Jobs show `status = 'pending'` but no worker picks them up. The pending count gr
 |---|---|
 | No worker running | No `taskq worker` process is consuming the queue. |
 | Wrong queue name | The actor declares `@actor(queue="email")` but the worker's `TASKQ_QUEUES` does not include `email`. |
-| Actor not in registry | The job's `actor` field matches no `ActorRef.name` in the registry. The consumer logs `dispatch-actor-not-found` and leaves the row in `running` until the lock expires. |
+| Actor not in registry | The job's `actor` field matches no `ActorRef.name` in the registry. The consumer logs `dispatch-actor-not-found` and releases the claim: the row goes back to `scheduled` on a short backoff with `metadata.released_reason = 'actor-not-found'`, the attempt increment refunded. A worker whose registry does have the actor picks it up. |
+| Queue paused | An operator pause (`queues.paused_at` set) stops **new claims** only: running jobs finish and cron keeps producing, so a paused queue's pending depth climbs by design. |
+| Queue cap reached | `queues.max_concurrent` is saturated by in-flight jobs from that queue. |
+| Static reservation exhausted | Every slot of a `ConcurrencyReservation` the actor declares is held by other running jobs. |
 | Stranded jobs | The actor was removed from the registry but jobs still reference it: no `actor_config` row exists. |
 | `max_concurrent` saturated | All dispatch slots for the actor are occupied by in-flight jobs. |
 
@@ -28,11 +31,22 @@ FROM {schema}.jobs WHERE status = 'pending'
 GROUP BY queue, actor ORDER BY cnt DESC;
 ```
 
-Check actor config, stranded jobs, and whether any worker is consuming:
+Check actor config, queue caps and pauses, reservation occupancy, stranded jobs, and whether any
+worker is consuming:
 
 ```sql
 SELECT ac.actor, ac.queue, ac.max_concurrent, ac.max_pending
 FROM {schema}.actor_config ac ORDER BY ac.actor;
+
+SELECT name, mode, max_concurrent, paused_at FROM {schema}.queues ORDER BY name;
+
+SELECT bucket_name,
+       count(*) FILTER (WHERE NOT draining) AS usable,
+       count(*) FILTER (
+           WHERE NOT draining AND job_id IS NOT NULL AND held_by_worker_id IS NOT NULL
+             AND (lease_expires_at IS NULL OR lease_expires_at >= clock_timestamp())
+       ) AS live_held
+FROM {schema}.reservation_slots GROUP BY bucket_name ORDER BY bucket_name;
 
 SELECT j.actor, count(*) AS stranded FROM {schema}.jobs j
 WHERE j.status IN ('pending','scheduled')
@@ -51,6 +65,9 @@ Check worker logs for `dispatch-actor-not-found` or `stranded-jobs-no-actor-conf
 - **Actor not in registry:** ensure the actor is decorated with `@actor` and exported from the registry module. Verify the `module:attr` string resolves to a `Mapping[str, ActorRef]` or `Iterable[ActorRef]` at import time.
 - **Stranded jobs:** re-add the actor to the registry and restart, or cancel the orphaned jobs via `JobsClient.cancel()`. The detector only warns; it does not delete or reassign.
 - **`max_concurrent` saturated:** run `taskq actor-config set <actor> --max-concurrent N`; takes effect on the next dispatch cycle, no restart. See [workers.md](workers.md#actorconfig-sync).
+- **Queue paused:** resume it with `taskq queues resume <queue>`, or inspect the pause first with `taskq queues list` (see [ops.md: Pausing a queue](ops.md#pausing-a-queue)).
+- **Queue cap reached:** `taskq queues set-max-concurrent <queue> --max-concurrent N` raises the cap; the effect on a shrink is a set of `draining` slots that retire as they finish. See [rate-limiting.md: queue-level concurrency cap](rate-limiting.md#queue-level-concurrency-cap).
+- **Static reservation exhausted:** the holds are real running jobs, so this is contention, not a fault: either wait, or raise the declared `slots` and call `sync_slots` again ([rate-limiting.md](rate-limiting.md)). Keyed reservations are enforced only at the post-claim acquire, so a saturated tenant parks its own jobs budget-free (see [ops.md §3](ops.md#a-saturated-reservation-does-not-tax-its-neighbours)).
 - **Generator registry:** if the registry attribute is a generator, the CLI iterates it twice and silently builds an empty registry. Use a `list`, `tuple`, or `dict` instead.
 
 ---
@@ -67,9 +84,9 @@ The `scheduled_to_pending` sweep (Sweep 3) runs every 1 second **on the leader o
 
 | Cause | Detail |
 |---|---|
-| No leader elected | No worker holds the `taskq:maintenance_leader:<schema>` advisory lock. |
-| Leader process died | Watchdog released the lock but no other worker has won election. |
-| PgBouncer in transaction mode | `leader_conn` drops the session-scoped advisory lock between transactions. |
+| No leader elected | No worker holds the `maintenance_leader` row lease (a candidate claims it whenever the lease has lapsed and the holder has been quiet for four heartbeat intervals). |
+| Leader process died | The watchdog stopped the lease renewals and no other worker has claimed the row yet. |
+| Leader cannot reach or write `maintenance_leader` | Surviving pods log `election-attempt-failed` due to database connectivity, missing `INSERT`/`UPDATE`/`DELETE` grants on `{schema}.maintenance_leader`, or a misconfigured direct DSN. `leader_conn` still requires a direct Postgres DSN (`TASKQ_PG_DSN_DIRECT` / `TASKQ_PG_DSN`) for session-scoped features (such as `LISTEN/NOTIFY`, sweep advisory locks, and the courtesy roll-protection advisory lock), and pooled-only configs fail worker startup validation; losing the courtesy advisory lock alone does not prevent row-lease election or job promotion. |
 | Sweep batches keep timing out | A leader **is** healthy, but the database cannot finish bounded batches inside the batch `statement_timeout`; promotion still progresses batch by batch, but slower than jobs arrive. See the warning below and [TaskQSweepTimeouts](runbooks.md#taskqsweeptimeouts). |
 
 !!! danger "A growing `scheduled` backlog with a healthy leader means promotion is not keeping up"
@@ -204,7 +221,7 @@ shows the same verdict.
 - **PgBouncer:** set `TASKQ_PG_DSN_DIRECT` to bypass PgBouncer. See [PgBouncer compatibility](workers.md#pgbouncer-compatibility).
 - **Lapsed lease nobody takes:** the surviving pods cannot reach or write `{schema}.maintenance_leader`. Check their logs for `election-attempt-failed`, and check that the application role still holds `INSERT`/`UPDATE`/`DELETE` on that table. Nothing else is needed to recover the role: no privilege over other sessions, and no manual intervention in the database.
 - **`leader-resigned-unassumable` in the logs:** that pod won elections but could not open the dedicated leader connections (connection-count pressure, a credential-factory outage), and the WARN means the hand-back **landed**: the lease row was actually deleted, so a peer takes over on its next election cycle (bounded by `leader_lease + heartbeat_interval` plus one failing cycle's connection attempts, each capped by `TASKQ_RELOAD_FACTORY_TIMEOUT`, roughly 80s at defaults, since a slow-failing factory open stretches the horizon past the flat 50s). If the WARN keeps repeating on one pod, that pod's connection budget or credential factory is the fault to fix: the fleet is leading from elsewhere. The shape to tell apart: repeated `leader-dedicated-conn-failed` **without** `leader-resigned-unassumable` (often with `leader-resign-failed`) means the hand-back could not reach the database; the row is still that pod's, it goes back on the next won cycle whose resign can land, and if the pod stops re-winning the row lapses as the backstop (sub-lease re-wins keep refreshing `expires_at`, so the lapse alone cannot fire while it keeps winning).
-- **`leader-advisory-lock-refused` in the logs:** a managed Postgres that restricts advisory-lock functions to admin/superuser roles refuses the election winner's courtesy `pg_try_advisory_lock` probe. The WARN names the refused function and logs once per refusal streak; leadership proceeds on the lease row alone, and election, watchdog, cron, sweep, and prune all keep running. The one exposure is a version roll alongside a release that predates the lease design and knows only the advisory lock, could lead beside the lease holder beside the lease holder. Grant `EXECUTE` on `pg_try_advisory_lock` to the application role to restore the roll protection, or schedule the cutover so old and new releases never run together.
+- **`leader-advisory-lock-refused` in the logs:** a managed Postgres that restricts advisory-lock functions to admin/superuser roles refuses the election winner's courtesy `pg_try_advisory_lock` probe. The WARN names the refused function and logs once per refusal streak; leadership proceeds on the lease row alone, and election, watchdog, cron, sweep, and prune all keep running. The one exposure is a version roll alongside a release that predates the lease design and knows only the advisory lock, could lead beside the lease holder. Grant `EXECUTE` on `pg_try_advisory_lock` to the application role to restore the roll protection, or schedule the cutover so old and new releases never run together.
 - **A lease that never lapses while nothing runs:** the holder is alive and renewing but its leader-gated loops are not progressing. That is a different fault; see [`TaskQPromotionStalled`](runbooks.md).
 
 ---
@@ -222,7 +239,7 @@ Jobs appear with `status = 'crashed'` and `error_class = 'WorkerCrashed'` or `er
 | `WorkerCrashed` | Reclaim sweep (Sweep 1) | Worker died (OOM, SIGKILL, eviction). `lock_expires_at` passed; the sweep reclaimed the job. |
 | `HeartbeatLost` | `isolate_self` | Heartbeat failed > `max_heartbeat_failures` times. Worker self-isolated and shut down. |
 
-Both transition `running → crashed` only when the job is **non-retryable** (`retry_kind = 'non_retryable'` or `attempt >= max_attempts`). Retryable jobs are re-pended with `scheduled_at = clock_timestamp() + 5s`.
+Both transition `running → crashed` only when the job is **non-retryable** (`retry_kind = 'non_retryable'`, or `retry_kind = 'transient'` with `attempt >= max_attempts`; an `indefinite` job does not exhaust its attempt counter). A retryable job is re-pended on the job's own stamped `RetryPolicy` curve: `base`, `cap`, `backoff` kind and `jitter` evaluated for the current attempt, the same band the actor's own failure retries use, with the jitter fraction derived deterministically from `(job_id, attempt)` so a sweep replay or the heartbeat isolate stamps the same instant. A fleet-wide event that expires many leases at once therefore hands the cohort back spread across the band instead of at one synchronised instant. The default policy (5 s base, exponential, ±20%) puts the first reclaim about 5 s out and later ones further; the delay is floored at `MIN_DEFERRAL_INTERVAL` (1 s) and bounded by `min(policy.cap, TASKQ_MAX_RETRY_BACKOFF)`.
 
 ### Diagnosis
 
@@ -245,6 +262,7 @@ Check container/OS logs for OOM kills or SIGKILL on the worker host.
 - **OOM kills:** increase the container memory limit or reduce `TASKQ_MAX_CONCURRENCY`.
 - **Retry crashed jobs:** use `taskq job retry`, the embedded admin UI's Retry button (`TASKQ_ADMIN_ACTIONS_ENABLED=true`; the standalone `taskq ui serve`'s button answers 503 — no Backend there), or `backend.retry_job()`. A workflow graph node or `__flow__` root is not this verb's: it raises `WorkflowRetryRequiredError`. A crashed node is not re-armable (`taskq flows retry` / `retry_workflow_node` accepts only `failed` nodes), so start a new run; a root requires a new run too.
 - **Prevent recurrence:** set `retry_kind="transient"` with appropriate `max_attempts` so the sweep re-pends instead of crashing. The reclaim sweep is **leader-only** (it runs in the leader's sweep loop, every `TASKQ_SWEEP_INTERVAL`); its SQL keeps `FOR UPDATE SKIP LOCKED` so it stays row-safe if a sweep is ever run concurrently, e.g. two leaders of the same schema during a rolling deploy across the advisory-lock rename.
+- **Formal dead-letter triage:** every transition into terminal `failed` or `crashed` (except a workflow run's `__flow__` root) opens an episode in `{schema}.dead_letter_entries`. Work the backlog with `taskq dlq list` (open episodes, with the source job's id, attempt and structural `dlq_reason`) and close it with `taskq dlq redrive <id>` (a fresh clone of the source) or `taskq dlq discard <id>`; the same verbs are on `/dead-letters` in the Admin UI and on `JobsClient` / `TaskQ`. A source that leaves `failed`/`crashed` closes its episode automatically as `source_reopened`, so the queue and the row cannot disagree. See [cli.md: `taskq dlq`](cli.md#taskq-dlq).
 
 ---
 
@@ -300,8 +318,9 @@ SELECT id, status, attempt, interrupt_count FROM {schema}.jobs WHERE id = $1;
 
 A job whose `interrupt_count` climbs without ever finishing is too long for your deploy cadence:
 it is re-run from scratch on every deploy. Bound it with `schedule_to_close` (the deadline fails
-it terminally instead of releasing it forever), or checkpoint through `ctx.progress(),
-released row carries the last checkpoint, and resume on re-claim.
+it terminally instead of releasing it forever), or checkpoint through `ctx.progress()`: the released
+row carries the last checkpoint, and the re-run reads it back from its own job row and resumes from
+there.
 
 ---
 
@@ -408,7 +427,7 @@ Worker logs `heartbeat-tick-failure` with increasing `consecutive_failures`, the
 
 ### Cause
 
-The heartbeat loop ticks every `heartbeat_interval` (default 10s). If a tick fails with a transient error (`TimeoutError`, `PostgresConnectionError`, `QueryCanceledError`, `OSError`) or with any other unexpected, non-transient error (a revoked `UPDATE` grant, a driver contract violation), `heartbeat_failures` increments: both arms share one threshold, one gauge, and one reset-on-success rule, so a persistent refusal isolates the worker instead of looping forever on a green `/ready`. When `heartbeat_failures > max_heartbeat_failures` (default 3), `isolate_self` is called: it opens a fresh direct connection, transitions running jobs (retryable → `pending` with 5s delay, non-retryable → `crashed`), writes attempts with `error_class='HeartbeatLost'`, and exits. An early warning fires at `max_heartbeat_failures // 2`.
+The heartbeat loop ticks every `heartbeat_interval` (default 10s). If a tick fails with a transient error (`TimeoutError`, `PostgresConnectionError`, `QueryCanceledError`, `OSError`) or with any other unexpected, non-transient error (a revoked `UPDATE` grant, a driver contract violation), `heartbeat_failures` increments: both arms share one threshold, one gauge, and one reset-on-success rule, so a persistent refusal isolates the worker instead of looping forever on a green `/ready`. When `heartbeat_failures > max_heartbeat_failures` (default 3), `isolate_self` is called: it opens a fresh direct connection, transitions running jobs (retryable → re-pended on the job's stamped `RetryPolicy` curve, the same hand-back the reclaim sweep applies; non-retryable → `crashed`), writes attempts with `error_class='HeartbeatLost'`, and exits. An early warning fires at `max_heartbeat_failures // 2`.
 
 ### Diagnosis
 
@@ -425,7 +444,7 @@ A healthy worker's `stale_for` should be under `heartbeat_interval` (default 10s
 - **Connection issues:** verify `TASKQ_PG_DSN_DIRECT` resolves to a reachable Postgres. Check `heartbeat_pool_size` (default 4) is sufficient.
 - **Increase tolerance:** set `TASKQ_MAX_HEARTBEAT_FAILURES` higher (e.g. `5`) to absorb transient blips. Keep `lock_lease >= max(heartbeat_interval, heartbeat_command_timeout) + (max_heartbeat_failures + 1) * (heartbeat_interval + heartbeat_command_timeout)`, raising `TASKQ_MAX_HEARTBEAT_FAILURES` or `TASKQ_HEARTBEAT_COMMAND_TIMEOUT` raises the floor with it.
 - **Pool exhaustion:** if `heartbeat_pool.acquire()` times out, increase `TASKQ_HEARTBEAT_POOL_SIZE`.
-- **After self-isolation:** restart the worker via your process supervisor. Its running jobs were already transitioned: retryable jobs are re-pended with a 5s delay. `HeartbeatLost` is intentionally distinct from `WorkerCrashed` (Sweep 1): a heartbeat-lost worker may still be alive but partitioned.
+- **After self-isolation:** restart the worker via your process supervisor. Its running jobs were already transitioned: retryable jobs are re-pended on their own retry curve (the first retry lands about 5 s out under the default policy). `HeartbeatLost` is intentionally distinct from `WorkerCrashed` (Sweep 1): a heartbeat-lost worker may still be alive but partitioned.
 
 ---
 
@@ -441,7 +460,7 @@ No leader is elected, maintenance sweeps do not run, or `/admin/leader` shows no
 |---|---|
 | No leader elected | `maintenance_leader` table is empty; no worker has won the row's lease. |
 | Lapsed lease nobody takes | The holder went silent and its `expires_at` has passed, but no surviving pod can reach or write the row. |
-| PgBouncer interference | `leader_conn` routes through transaction-mode pooling, which the election, renewal, and resign statements all require a direct session for. |
+| Direct DSN misconfigured (PgBouncer) | `leader_conn` requires a direct Postgres DSN (`TASKQ_PG_DSN_DIRECT` / `TASKQ_PG_DSN`) for session-scoped roles (`LISTEN/NOTIFY`, sweep advisory locks, and the courtesy roll-protection lock). Pooled-only configs are rejected at worker startup, and pointing a direct DSN at a transaction-mode pooler without declaring pooling breaks prepared-statement caches and session-scoped locks (the `maintenance_leader` lease SQL itself is row-based). |
 
 ### Diagnosis
 

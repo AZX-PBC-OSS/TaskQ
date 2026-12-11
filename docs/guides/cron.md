@@ -26,9 +26,8 @@ loop, sweep loops, and prune/archive loops. It ticks once a second inside a shor
 transaction, and a tick opens with **one** statement: the schema's cron advisory try-lock
 (a materialized CTE, so it is taken exactly once and before the read), the planning clock,
 and the due read gated on the lock verdict; the idle tick, by far the commonest, costs
-`BEGIN`, that statement, `COMMIT` (`tests/test_round_trip_budgets.py` and
-`tests/test_rt_cron_lock_handover.py` pin the shape; `tests/test_index_audit.py` pins that
-the due bound stays an index condition). A leader that loses the try-lock during a handover
+`BEGIN`, that statement, `COMMIT` (one data statement; the due bound stays an index
+condition). A leader that loses the try-lock during a handover
 reads nothing and records `taskq.cron.lock_contention`.
 
 ---
@@ -291,7 +290,8 @@ cron("30 2 * * *", "dst_aware_job", timezone="Europe/Amsterdam", dst_strategy="a
 ## Per-property schedules
 
 By default, each actor has at most one cron schedule: the `cron_schedules`
-table enforces a unique constraint on `actor`. The `name` and `identity_key`
+table's uniqueness key is `(actor, name)`, so with `name` left at its `""` default a
+second schedule for the same actor collides. The `name` and `identity_key`
 parameters extend this to support **multiple schedules per actor**, each
 targeting a different logical entity (a "property").
 
@@ -481,7 +481,7 @@ in [Schedule ownership](#schedule-ownership)):
 | `"code"` | `"operator"` | Converges stored definition (`converge_schedule`); never reverts `enabled` or `disabled_by` |
 | `"operator"` | `"operator"` | Create-only (`create_schedule`) with drift warning; never reverts `enabled` or `disabled_by` |
 
-Note: `owner="operator"` rows in the matrix above are registered via `CronScheduleSpec(..., owner="operator")` + `register_cron()`, since `@cron` always declares `owner="code"`.
+Note: `owner="operator"` rows in the matrix above are registered via `CronScheduleSpec(..., owner="operator")` + `register_cron()`, since `cron(...)` always declares `owner="code"`.
 
 When `definition_owner="code"`:
 
@@ -735,7 +735,7 @@ disabled need opposite treatment at worker restart:
 
 | `disabled_by` | Meaning | At the next worker restart |
 |---|---|---|
-| `'auto'` | The cron loop's failure-count auto-disable (see [Failure handling](#failure-handling)), or bulk lane teardown via `disable_schedules_for_actors` | **Reverted** for code-owned, code-enabled specs (`owner="code", enabled=True`): the boot or leader takeover is proof the `@cron` declaration is live again, so the disable is recovered automatically (dynamic/undeclared schedules stay disabled until `recover_auto_disabled_schedules`) |
+| `'auto'` | The cron loop's failure-count auto-disable (see [Failure handling](#failure-handling)), or bulk lane teardown via `disable_schedules_for_actors` | **Reverted** for code-owned, code-enabled specs (`owner="code", enabled=True`): the boot or leader takeover is proof the `cron(...)` declaration is live again, so the disable is recovered automatically (dynamic/undeclared schedules stay disabled until `recover_auto_disabled_schedules`) |
 | `'operator'` | A deliberate disable: schedule handle `disable()`, the CLI, the admin UI, actor deregistration, or a disabled-at-birth operator schedule (`owner="operator", enabled=False`) | **Never reverted**, whatever owns the spec |
 | NULL | Enabled, a code-owned disabled-at-birth row (`owner="code", enabled=False` or `CronScheduleSpec(enabled=False)`), or a row an old pod wrote during a mixed-version deploy (the backfill migration `01.00.19_05` stamped every disabled row that predates it `'operator'`) | Reverted **only** when the row also carries the old failure arm's fingerprint (`consecutive_failures` at or past the threshold, `last_fire_error` set): that is an old pod's auto-disable from the deploy window. Without the fingerprint (either a code-owned disabled-at-birth row or an old pod's operator disable), the row stays disabled; if a booting worker declares `enabled=True` for it, startup emits a `cron-schedule-disabled-unowned` warning naming the schedule and the explicit `update_schedule(schedule_id, enabled=True)` remedy |
 
@@ -780,8 +780,7 @@ assumption, it only matches a row that
 is `enabled = false AND disabled_by = 'auto'`, or a NULL-marked row carrying
 the old failure arm's fingerprint (`consecutive_failures` at or past the
 threshold, `last_fire_error` set -- an old pod's auto-disable from a
-mixed-version deploy, whose failure UPDATE cannot name the marker; issue
-#460), and it resets
+mixed-version deploy, whose failure UPDATE cannot name the marker), and it resets
 `consecutive_failures` to 0, so re-disabling requires three fresh failing
 fires after every revert. A worker that is crash-looping therefore bounds the
 `TaskQCronScheduleDisabled` alert (a gauge, not a counter) to at most one
@@ -791,7 +790,7 @@ itself is the defect to alert on, not the revert.
 
 `CronScheduleSpec(owner=...)` declares who owns the lifecycle:
 
-* `"code"` (default): the schedule is declared by a `@cron` decorator, and the
+* `"code"` (default): the schedule is declared by a `cron(...)` call, and the
   registration pass owns the enable state at startup in the narrow sense above.
 * `"operator"`: the schedule is managed by an operator (for example created
   through `JobsClient.create_schedule`). The registration pass never re-enables

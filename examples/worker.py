@@ -14,11 +14,11 @@ import asyncio
 import sys
 from typing import Any
 
-# the workflow definitions ride the worker's process: the import registers the
-# app (the boot projection's cohort read) and populates the D1 registry the
+# Importing examples.workflows registers the WorkflowApp (for the boot
+# projection's cohort read) and populates the definition registry the
 # fleet-claimed execution door resolves step bodies from. Without it, a
 # queue-routed claim of a workflow node is a foreign step key.
-import examples.workflows  # noqa: F401  # pyright: ignore[reportUnusedImport]  # Why: the import is the registration (D1 + the cohorts' projection); nothing here calls it — a queue-routed claim must resolve its body.
+import examples.workflows  # noqa: F401  # pyright: ignore[reportUnusedImport]  # Why: the import registers workflow definitions and cohort projections; nothing here calls it directly, yet queue-routed claims must resolve step bodies.
 from examples.actors import (
     batch_counter,
     batch_finalizer,

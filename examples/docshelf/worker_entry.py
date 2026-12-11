@@ -2,8 +2,8 @@
 loads (``--actors examples.docshelf.worker_entry:ACTORS``).
 
 Importing :mod:`examples.docshelf.app`
-compiles the workflow definitions into THIS process (the D1 registry the
-fleet's execution door resolves bodies from) and projects the workflows'
+compiles the workflow definitions into this process's definition registry
+(so fleet-claimed rows resolve their step bodies) and projects the workflows'
 FULL cohort surface into ``actor_config`` (the boot projection) — the
 wired nodes, the map attachments, the chains, and the route arms'
 effective placements (the projection resolves the arms'

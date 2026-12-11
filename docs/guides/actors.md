@@ -52,7 +52,7 @@ async def process_order(payload: OrderPayload) -> OrderResult: ...
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `name` | `str \| None` | `fn.__qualname__` | Actor name stored in the `actor_config` table and on every job row. Override when the qualified name would be unstable across refactors. |
-| `queue` | `str` | `"default"` | Queue this actor is dispatched on. Must match `[A-Za-z0-9_][A-Za-z0-9_.-]*` (note `:` is excluded; it separates segments in the `taskq:global:queue:` concurrency-cap namespace. Can be overridden per-enqueue. |
+| `queue` | `str` | `"default"` | Queue this actor is dispatched on. Must match `[A-Za-z0-9_][A-Za-z0-9_.-]*` (note `:` is excluded; it separates segments in the `taskq:global:queue:` concurrency-cap namespace). Can be overridden per-enqueue. |
 | `retry` | `RetryPolicy \| None` | `RetryPolicy()` | Retry policy; see [Retry policy](#retry-policy). `None` resolves to the default `RetryPolicy()`. |
 | `result_ttl` | `timedelta \| None` | `None` | How long the result JSONB is retained after a job succeeds. `None` means retain indefinitely. Only the *seed* value under the default `capacity_owner="operator"`: once a worker has synced this actor once, the stored `actor_config.result_ttl` is authoritative and this literal is ignored; see [ActorConfig sync](workers.md#actorconfig-sync). The opt-out `capacity_owner="code"` hands this field to the declaration — the boot sync rewrites the stored value from this literal on every boot. |
 | `singleton` | `bool` | `False` | Enforce at most one active job of this actor fleet-wide; see [Singleton actors](#singleton-actors). |
@@ -268,20 +268,20 @@ async def resize_image(payload: ResizePayload) -> ResizeResult:
 ### Payload and context
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
-from taskq import Snooze, actor
+from taskq import actor
 from taskq.context import JobContext
 
 
 @actor
 async def resize_image(payload: ResizePayload, ctx: JobContext[ResizePayload]) -> ResizeResult:
-    if ctx.cancellation_requested:
-        raise Snooze(timedelta(minutes=1))
+    ctx.check_cancelled()
     return ResizeResult(url=f"https://cdn.example.com/{payload.image_id}")
 ```
 
 ### Payload and DI dependencies
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
+import asyncpg
 from taskq import actor
 
 
@@ -289,10 +289,10 @@ from taskq import actor
 async def resize_image(
     payload: ResizePayload,
     *,
-    db: DbSession,
+    db: asyncpg.Pool,
     http: HttpClient,
 ) -> ResizeResult:
-    row = await db.fetch_one("SELECT * FROM images WHERE id = $1", payload.image_id)
+    row = await db.fetchrow("SELECT * FROM images WHERE id = $1", payload.image_id)
     ...
 ```
 
@@ -312,7 +312,7 @@ async def resize_image(
     payload: ResizePayload,
     ctx: JobContext[ResizePayload],
     *,
-    db: DbSession,
+    db: asyncpg.Pool,
 ) -> ResizeResult:
     ctx.log.info("starting", attempt=ctx.attempt)
     ...
@@ -443,7 +443,7 @@ DI resolution happens in the event loop **before** the sync function is dispatch
 | LOOP | **NOT safe** | `asyncpg.Connection`, `redis.asyncio.Redis` are not thread-safe |
 | TRANSIENT | Safe if object is thread-safe | Fresh per invocation |
 
-The worker logs a WARNING when a sync actor declares a LOOP-scoped dependency parameter. For thread-safe database access, register a sync driver connection at `Scope.THREAD` or use `Scope.TRANSIENT`.
+The worker logs a WARNING when a sync actor declares a LOOP-scoped dependency parameter. For thread-safe database access, register a sync driver through a `Scope.PROCESS` generator factory that closes it at worker shutdown, or create a fresh connection at `Scope.TRANSIENT`.
 
 ### Rate limiting and sub-jobs
 
@@ -653,8 +653,7 @@ Returns `True` when `cancel_event` is set, meaning a cancellation request has re
 @actor
 async def long_job(payload: LongPayload, ctx: JobContext[LongPayload]) -> None:
     for item in payload.items:
-        if ctx.cancellation_requested:
-            raise Snooze(timedelta(minutes=5))
+        ctx.check_cancelled()
         await process(item)
 ```
 
@@ -1033,9 +1032,9 @@ Actors declare DI dependencies as keyword-only parameters. The worker resolves t
 
 ### Registering providers
 
-Create a `ProviderRegistry`, register your providers, validate it, then pass it to the worker. See
-[Dependency Injection](dependency-injection.md) for the full
-wiring. The three registration methods are:
+Create a `ProviderRegistry`, register your providers, then pass it to the worker. The worker
+validates it internally as part of its bootstrap sequence (see
+[Dependency Injection](dependency-injection.md)). The three registration methods are:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 from taskq.di import ProviderRegistry, Scope
@@ -1063,11 +1062,12 @@ registry.register_factory(HttpClient, Scope.LOOP, create_http_client)
 # methods (aclose, close) automatically.
 registry.register_class(MyService, Scope.LOOP)
 
-# Validate and seal before starting the worker.
-registry.validate(actors=[my_actor])
+# Pass the registry to the worker: do NOT call validate() yourself. The worker
+# auto-registers WorkerSettings, Clock, and the asyncpg pool, then validates.
 ```
 
-After `validate()` the registry is sealed; further registrations raise `RuntimeError`.
+Pass the registry to `worker_main(di_registry=registry)`. The worker seals it once it validates;
+further registrations then raise `RuntimeError`.
 
 ### Scope lifetimes
 
@@ -1181,13 +1181,17 @@ transactional consume is silently disabled, not enabled.
     At `max_concurrency > 1` each job (actor writes, terminal write, and transactional
     sub-enqueues alike) transacts on its own per-slot connection, so the transactional path
     is correct at any concurrency. The registered LOOP-scope connection is that mode's
-    activation signal; the slot connections are fresh direct-DSN connections that never
-    carried its session state. If your writes depend on session state (`SET ROLE`,
-    `search_path`, an RLS-driving GUC) set up on the registered connection, run the
-    transactional actor on a `TASKQ_MAX_CONCURRENCY=1` worker, where the transaction and
-    the actor's injected connection keep using the registered connection; that is also the
-    minimal-connection-budget shape (no `max_concurrency + 1` slot pool). See
-    [Jobs & Clients: SubJobEnqueuer](jobs-clients.md#subjobenqueuer).
+    activation signal; the slot connections are fresh direct-DSN connections. Before it
+    builds the per-slot pool the worker reads the registered connection's live
+    `search_path` and `role` and opens every slot connection with them as startup settings,
+    so unqualified table references and RLS-driving roles resolve identically at every
+    concurrency; a `with_connection_init` / `make_dedicated_conn_factory(setup=...)`
+    registration also replays its per-connection setup (type codecs included) onto every
+    slot connection. A raw, already-built value (`register_value`) or a factory that
+    does not declare its init hook cannot hand driver-sealed codecs across; the worker
+    logs `slot_pool_registered_setup_not_inherited` at WARN when that boundary is crossed; see
+    [Workers: session state on slot connections](workers.md#session-state-on-slot-connections)
+    and [Jobs & Clients: SubJobEnqueuer](jobs-clients.md#subjobenqueuer).
 
 ### Handle limitations
 
@@ -1286,10 +1290,9 @@ namespace; see the [Testing API reference](../api-reference/testing.md) for its 
 import pytest
 from datetime import datetime, timezone
 from pydantic import BaseModel
-from taskq import actor
+from taskq import FakeClock, actor
 from taskq.client import JobsClient
 from taskq.testing.in_memory import InMemoryBackend
-from taskq.testing.clock import FakeClock
 
 
 class MyPayload(BaseModel):
@@ -1316,7 +1319,7 @@ async def test_double_value():
     # falls back to the permissive PassthroughPayload and emits a warning).
     backend.register_stub(
         double_value,
-        lambda payload, ctx: {"doubled": payload.value * 2},
+        lambda payload, ctx: {"doubled": payload["value"] * 2},
     )
 
     handle = await client.enqueue(double_value, MyPayload(value=21))
@@ -1355,7 +1358,7 @@ from datetime import timedelta
 from pydantic import BaseModel
 from taskq import actor
 from taskq.context import JobContext
-from taskq.exceptions import RetryAfter, Snooze
+from taskq.exceptions import RetryAfter
 from taskq.retry import RetryPolicy
 
 # --- Models ---
@@ -1400,8 +1403,7 @@ async def process_order(
 ) -> OrderResult:
     ctx.log.info("charging", order_id=payload.order_id, attempt=ctx.attempt)
 
-    if ctx.cancellation_requested:
-        raise Snooze(timedelta(minutes=1))
+    ctx.check_cancelled()
 
     current_status = await gateway.status(payload.order_id)
     if current_status == "already_charged":

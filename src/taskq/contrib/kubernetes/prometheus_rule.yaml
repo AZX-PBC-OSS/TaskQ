@@ -366,17 +366,22 @@ spec:
           labels:
             severity: warning
           annotations:
-            summary: "TaskQ maintenance-lock contention is leaving the fleet with no leader"
+            summary: "TaskQ maintenance contention is leaving the fleet with no leader"
             description: >-
-              Maintenance-lock acquisitions are being lost AND no worker holds
-              leadership. The second condition is what makes this alertable: a
-              healthy multi-worker fleet has exactly one winner per election
-              round and every other worker records a loss, so a lost-acquire
-              rate above zero is the NORMAL steady state of any fleet larger
-              than one worker — alerting on it alone pages on health. Losses
-              while the leader count has fallen below one is the genuine
-              signature: a second schema sharing the lock, or a stuck holder,
-              so that no worker ever wins. Both operands are summed to
+              Maintenance contention events are being recorded AND no worker
+              holds leadership. The counter records deduplicated lost
+              leader-lease elections (once per distinct observed holder in
+              maintenance_leader, or whenever a pod cannot read the lease row)
+              as well as advisory-lock losses on prune and archive-expiry
+              sweeps, labeled by lock. Leadership is conferred by the
+              maintenance_leader lease row — the courtesy advisory lock is
+              never required or waited on — so a stable fleet settles with
+              zero ongoing election contention, and brief handover bursts are
+              normal while sum(taskq_maintenance_leader_is_leader) == 1.
+              Sustained contention while the leader count stays below one
+              means no worker is keeping leadership (handover churn, an
+              unreadable or unwritable maintenance_leader row, or repeated
+              election/renewal failures). Both operands are summed to
               fleet-wide scalars so the vector join pairs — an `and` between
               series carrying different label sets never matches, and
               Prometheus reports that as an empty result rather than an error.

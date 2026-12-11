@@ -21,7 +21,7 @@ idempotency keys.
 
 ## Run it
 
-You need a Postgres (15+) and the `taskq` CLI on your `PATH`.
+You need a Postgres (18.6+) and the `taskq` CLI on your `PATH`.
 
 ```bash
 export TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq

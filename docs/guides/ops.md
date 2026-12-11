@@ -241,9 +241,9 @@ another. See [workers.md: Queue selection](workers.md#queue-selection), and a qu
 with a deep `strict_fifo` backlog starves *everything behind it*, which is a
 [priority problem](#starvation-priority-and-fairness), not only a partitioning problem.
 
-**One leader per schema.** A schema-qualified advisory lock elects one worker to run the maintenance loops: sweeps
+**One leader per schema.** A row lease on `{schema}.maintenance_leader` elects one worker to run the maintenance loops: sweeps
 (crash reclaim, deadline enforcement), scheduled-job promotion, cron. If the leader dies, another
-worker takes over at the next election. Nothing needs a dedicated process.
+worker claims the row once the lease lapses. Nothing needs a dedicated process.
 
 **The database clock is the only arbiter.** Every lease, deadline, and `scheduled_at` comparison
 uses Postgres `clock_timestamp()`. Worker clocks never decide anything, which is why absolute
@@ -257,10 +257,12 @@ idempotent; use the dedup tools in [§5](#5-fan-out-at-scale-chunks-cursors-idem
 `messaging.consumer.group.name` span attribute and nothing else. It does not partition queues and
 carries no concurrency semantics. A "workgroup" in the deployment sense is the *workgroup
 supervisor*: a process orchestrator that spawns N child workers from one TOML file
-([workgroups.md](workgroups.md)). Note for managed-identity deployments: the stock supervisor
-spawns plain `taskq worker` subprocesses and cannot carry a `--pg-credential-provider` flag, so
-dual-auth-mode (DSN *or* Entra) deployments run their own supervisor, see
-[managed-identities.md](managed-identities.md).
+([workgroups.md](workgroups.md)). Managed-identity deployments are served by the stock
+supervisor: `[[workers]].pg_credential_provider` / `redis_credential_provider` / `di_registry`
+are forwarded to each child as the matching CLI flag (a `[defaults]`-level value applies to every
+worker that does not override it), and `[supervisor].health_pg_credential_provider`
+authenticates the supervisor's own health-check pool. See [workgroups.md](workgroups.md) for the
+TOML shape and [managed-identities.md](managed-identities.md) for the provider contract.
 
 ---
 
@@ -322,6 +324,11 @@ async def reindex_bucket(payload: Payload) -> None: ...
   running to completion, including its side effects. Poll `ctx.should_abort()` in sync actors
   ([actors.md: Sync actors](actors.md#sync-actors)). The same applies to subprocess-spawning
   actors: a `SIGKILL`'d or force-exited worker leaves the child running: reap your own children.
+  `@actor(isolate=True)` is the exception that buys the hard kill: a `def` actor so declared runs
+  in the worker's spawned child process pool, so `start_to_close` expiry and cancellation end it
+  with `SIGTERM` and then `SIGKILL` of its whole process group after `TASKQ_ISOLATE_KILL_GRACE`
+  (2 s at the default). It requires a top-level importable `def handler(payload)`, and rejects
+  `async def`, `JobContext`, DI dependencies and closures with `ValueError`.
 - **`schedule_to_close` never kills a running attempt.** It gates *future* dispatches: expired
   pending jobs are never dispatched, retries/snoozes that would land past the deadline fail with
   `DeadlineExceeded`, and a leader sweep fails expired queued jobs. A running attempt that finishes
@@ -631,7 +638,7 @@ A worker holds **up to four pools plus dedicated connections**:
 | `worker_pool` | `int(max_concurrency * 1.5)` | **pooled** (may traverse PgBouncer) | terminal writes, sub-enqueues, PG-backed rate limits, workflow step execution |
 | slot pool (conditional) | `max_concurrency + 1` | **direct** | per-slot transaction pool: only when a LOOP-scope `asyncpg.Connection` is registered **and** `max_concurrency > 1`; carries every per-job transaction (the actor's own writes via its injected slot connection, the terminal write, transactional sub-enqueues), one connection per consumer slot + one for the readiness probe, fully warmed at boot |
 | `notify_conn` | 1 | **direct** | LISTEN (session-scoped; cannot pool) |
-| `leader_conn` | 1 | **direct** | advisory-lock election (every worker) |
+| `leader_conn` | 1 | **direct** | the `maintenance_leader` row-lease claim/renew/resign (every worker) |
 | leader-only monitor + cron | +2 | **direct** | only on the elected leader |
 
 - Warm-up and idle expiry: the dispatcher, heartbeat, and worker pools open one warm connection
@@ -802,8 +809,8 @@ disabled, or no lifetime cap.
 `TASKQ_MAX_CACHEABLE_STATEMENT_SIZE` (bytes, default 128 KiB) is asyncpg's cap on the statement
 text it will prepare; its own default is 15 KiB, which is below the rendered dispatch claim
 (~20 KB comment-stripped; the reclaim sweep is ~5 KB), so the claim was re-parsed and re-planned on
-every round no matter what the cache size said. Those sizes are measured and pinned by
-`tests/test_sql_comment_strip.py`, not estimated. TaskQ's role-aware builders pass the raised cap explicitly. The
+every round no matter what the cache size said. Those sizes are measured against the shipped SQL,
+not estimated. TaskQ's role-aware builders pass the raised cap explicitly. The
 standalone `make_pg_pool_factory` intentionally retains asyncpg's 15 KiB default because it has no
 role/topology argument: a standalone dispatcher must not cache that claim without the custom-plan
 guard. What the raised cap allows is bounded by
@@ -815,8 +822,8 @@ at connect and again in the same batch as each release reset (no startup-packet 
 extra statement or round trip in the claim round). Behind a prepared-statement-capable transaction pooler the
 dispatcher instead keeps asyncpg's 15 KiB cacheable cap for the claim, so it remains an unnamed,
 custom-planned statement rather than depending on session state across a server remap. The round's
-row work is also bounded structurally under `force_generic_plan`
-(`tests/test_dispatch_fleet_scope_bound.py`). These knobs apply **only to pools TaskQ builds**: bring-your-own
+row work is also bounded structurally under `force_generic_plan`.
+These knobs apply **only to pools TaskQ builds**: bring-your-own
 pools (`WorkerConnections` factories, a caller-supplied `pool=`) must set the same three
 `create_pool` kwargs themselves: TaskQ cannot resize a pool it did not build. A standalone
 `make_pg_pool_factory` caller raising the cacheable cap for a dispatcher must also install the
@@ -881,8 +888,8 @@ Order it around the backfill: deploy writers that populate the column, add the c
 (metadata-only, no rewrite without a `DEFAULT`), backfill in bounded batches **while it is still
 nullable**, then add and validate the constraint. Do not add the constraint before the backfill:
 `NOT VALID` skips the initial validation scan but still enforces on every later insert and update,
-so even an ordinary status transition on an existing NULL row fails (pinned on live PG 18 in
-`tests/test_pg18_storage_and_skip_scan.py`). A plain `ALTER COLUMN ... SET NOT NULL` instead takes
+so even an ordinary status transition on an existing NULL row fails (observed on live
+PostgreSQL 18). A plain `ALTER COLUMN ... SET NOT NULL` instead takes
 `AccessExclusiveLock` and scans the whole table under it — on a 10M-row `jobs` that is a write
 outage for as long as the scan takes.
 
@@ -1229,11 +1236,16 @@ TaskQ has **no exception subclass that marks "permanent"**. You classify by conf
 this order (first match wins):
 
 1. `non_retryable_exceptions=(MyError,)` on the actor: isinstance match, subclasses included.
-2. Auto-fail classes: `PayloadValidationError`, `ResultTooLarge`, pydantic `ValidationError`
-   (a re-run reproduces the same problem).
-3. The actor's `RetryPolicy.kind`: `non_retryable` → fail; `transient` → retry while
-   `attempt < max_attempts`; `indefinite` → retry until `schedule_to_close`.
-4. Per-instance refinement: a `retry_classifier` hook returning `RetryOverride(kind=..., delay=...)`.
+2. `BUILTIN_NON_RETRYABLE_EXCEPTIONS`, always terminal and never offered to the hook:
+   `PayloadValidationError`, pydantic `ValidationError`, `ResultTooLarge`, `UnencodableValue`,
+   `IsolatedPayloadTooLargeError`, `IsolatedResultValidationError`, and `RateLimitCostError`
+   (with its `RateLimitCostExceededError` subclass). A re-run reproduces every one of them.
+3. Per-instance refinement: a `retry_classifier` hook returning
+   `RetryOverride(kind=..., delay=...)`. It runs **before** the declared policy, and its `kind`
+   (when set) governs; steps 1 and 2 short-circuit it.
+4. The actor's `RetryPolicy.kind`, for whatever the override left alone: `non_retryable` → fail;
+   `transient` → retry while `attempt < max_attempts`; `indefinite` → retry until
+   `schedule_to_close`.
 
 Doctrine: put each failure class where it belongs:
 
@@ -1446,12 +1458,17 @@ What you observe instead:
   intact: no retry budget spent, no per-denial rows, `rate_limit_blocked_count` bumped.
 
 Because the gate derives pressure from holder state (`reservation_slots.job_id` → the holding
-job's actor) rather than from actor declarations, it covers static reservations, keyed
-reservations, and the per-queue concurrency cap (`queues.max_concurrent`) alike. Two boundaries to
-know: a bucket shared across *different* actors gates only the actors currently holding it (a
-co-declarant with nothing running is discovered by the ordinary post-claim denial path), and
-token-bucket / sliding-window *rate limits* are not read by the gate at all (their denials are
-discovered post-claim and snoozed at the limiter's retry hint, the behaviour described above).
+job's actor) rather than from actor declarations, it covers static reservations and the per-queue
+concurrency cap (`queues.max_concurrent`) alike. Three boundaries to know: **keyed reservations
+are deliberately excluded** (`reservation_slots.keyed = false` is a predicate of the fold) because
+a keyed bucket's concrete name is payload-derived per job, so the claim cannot know which tenant's
+bucket a pending row will need and folding one in would let a single saturated tenant gate every
+other tenant's claims: a keyed cap is enforced only at the post-claim `acquire_for_actor`, which
+is the admission authority; a bucket shared across *different* actors gates only the actors
+currently holding it (a co-declarant with nothing running is discovered by the ordinary
+post-claim denial path); and token-bucket / sliding-window *rate limits* are not read by the gate
+at all (their denials are discovered post-claim and snoozed at the limiter's retry hint, the
+behaviour described above).
 
 !!! warning "A drained fixed-quota bucket repolls every 5 s, forever"
     A `TokenBucket` with `refill_per_second=0` never refills and returns `retry_after=None`, so
@@ -1481,8 +1498,15 @@ exception class and **is** clamped by `max_retry_backoff`; `RetryAfter`'s delay 
 
 ### Honoring `Retry-After` (and `x-retry-after`) headers
 
-TaskQ does **not** automatically honor any HTTP header; there is no setting or integration that
-does this. The supported pattern is to read the header yourself and translate it into a signal:
+No header sniffing happens unless you compose a built-in classifier that does it. TaskQ never
+imports an HTTP client, so the header can only be read duck-typed off an exception you raise:
+`rate_limit_aware_classifier` (and its factory `make_rate_limit_aware_classifier`) does exactly
+that for a claimed 429 signal, by default returning `RetryOverride(kind="indefinite", delay=<hint>)` with
+the parsed `retry-after` / `x-retry-after` value taken as the delay (the `max_retry_backoff`
+ceiling still clamps it, and the deferral floor still applies). Composing it is opt-in
+(`retry_classifier=rate_limit_aware_classifier`, or after your domain-specific classifiers in
+`compose_retry_classifiers(...)`); nothing registers it for you. The other supported pattern is
+to read the header yourself and translate it into a control-flow signal:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 from taskq import RetryAfter, RetryPolicy, actor
@@ -1682,7 +1706,7 @@ TaskQ's core concepts and their operational equivalents for teams moving from ba
 |---|---|---|
 | Concurrency model | `TASKQ_MAX_CONCURRENCY` | asyncio coroutines, not processes; CPU-bound work must move to threads/executors |
 | Soft timeout per attempt | `start_to_close` | cooperative cancellation of the attempt |
-| Hard process kill per job | n/a | no per-job process kill; see the sync-actor caveat in [§2](#2-timeouts-start_to_close-and-schedule_to_close) |
+| Hard process kill per job | `@actor(isolate=True)` (sync `def` actors only) | runs the attempt in a spawned child process group, so `start_to_close` expiry and cancellation `SIGTERM` then `SIGKILL` it after `TASKQ_ISOLATE_KILL_GRACE` (2 s default); plain `def` actors run via `asyncio.to_thread` and are not stoppable, see [§2](#2-timeouts-start_to_close-and-schedule_to_close) |
 | Visibility timeout for dead workers | `lock_lease` (60 s) + leader sweep | worker death → reclaim → retry |
 | At-least-once delivery | default behavior | lease reclaim on worker loss |
 | Backoff algorithm | `RetryPolicy(max_attempts, backoff, base, cap, jitter)` | jitter is ±20% multiplicative, not full jitter, and it does not decorrelate synchronized cohorts (see [§6](#6-classifying-failures-terminal-retryable-transient)) |
@@ -1692,12 +1716,12 @@ TaskQ's core concepts and their operational equivalents for teams moving from ba
 | Time budget for entire job lifetime | `retry.time_budget` → `schedule_to_close` (`time_budget` requires `kind="indefinite"`) | interval from enqueue, server clock |
 | Deduplication of reruns | `idempotency_key` (+ scope) | DB-enforced; duplicates return the existing job; mind the key-discipline rules in [§5](#5-fan-out-at-scale-chunks-cursors-idempotency) |
 | Job dependency chains (many-to-one) | batch `finalizer` + `wait_for_batch`, or app-level run accounting | [§5 Patterns B/C](#5-fan-out-at-scale-chunks-cursors-idempotency) |
-| Job workflows (chaining) | `ctx.jobs.enqueue(...)` from the actor body | transactional on a LOOP-scope conn (per-slot connections make it safe at any `max_concurrency`; session-state inheritance still needs a single-slot worker), autonomous otherwise; see [§5](#5-fan-out-at-scale-chunks-cursors-idempotency) |
+| Job workflows (chaining) | `ctx.jobs.enqueue(...)` from the actor body | transactional on a LOOP-scope conn (per-slot connections make it safe at any `max_concurrency` and inherit the registered connection's `role` / `search_path` plus any declared init hook; a raw value registration cannot transfer its driver-sealed codecs), autonomous otherwise; see [§5](#5-fan-out-at-scale-chunks-cursors-idempotency) |
 | Task routing | `@actor(queue=...)` + worker `TASKQ_QUEUES` | routing is by queue, not by broker exchange |
 | Job priority | `@actor(priority=...)` / `enqueue(priority=...)` | higher dispatches first; stamped at enqueue; see [§3](#starvation-priority-and-fairness) |
 | Per-tenant fairness | `round_robin` mode + `fairness_key` | the mode must be set explicitly; see [§3](#starvation-priority-and-fairness) |
 | Worker labeling | `worker_label` (+ `worker_group` OTel label) | labels only; no routing semantics |
-| Scheduled job execution (cron) | `@cron(...)` | fires on schedule regardless of the previous fire; overlap suppression has traps; see [§5: Cron](#cron-and-scheduled-workloads) |
+| Scheduled job execution (cron) | `cron(...)` | fires on schedule regardless of the previous fire; overlap suppression has traps; see [§5: Cron](#cron-and-scheduled-workloads) |
 | Dead-letter queue | `dead_letter_entries` episodes, worked with `taskq dlq`, `/dead-letters`, or `JobsClient` / `TaskQ` | every terminal `failed`/`crashed` except a workflow `__flow__` root opens an episode; redrive clones the source; workflow-owned and batch-member rows refuse and name the verb that owns them ([§6](#6-classifying-failures-terminal-retryable-transient)) |
 
 ---
@@ -1718,7 +1742,7 @@ The condensed "know this before your first incident" list. Each row links to the
 | `taskq queues set-max-concurrent` changed, jobs still run above the new cap | the stored cap is right; the holders were already running | a shrink or clear marks the surplus slots `draining`: they are jobs that started before the change and are never replaced as they finish (`/admin/queues` shows the draining count per queue). Only a raw `UPDATE queues SET max_concurrent = ...` bypasses the setter's bucket reconcile, and the leader's `leader.queue_caps` backstop converges it on a later pass |
 | `@actor(max_concurrent=...)` added in code, no effect | `actor-config-capacity-override` log | under default `capacity_owner="operator"`, stored `actor_config` wins (`NULL` = uncapped); audit with `taskq actor-config diff` / `list`, tune with `taskq actor-config set`, or opt into `capacity_owner="code"` ([§3](#capacity-ownership-the-seed-only-trap)) |
 | Actor's `metadata` changed after first registration | worker refuses to boot (`ActorConfigDriftList`) | one-boot `TASKQ_FORCE_UPDATE_ACTOR_CONFIG` ([§3](#capacity-ownership-the-seed-only-trap)); a `queue` change is a move, not drift; `taskq actor-config move-queue` |
-| `.env` files expected to lose to (or beat) process env | config resolves "backwards" | dotenvmodel 1.x: **process env beats `.env`** unless `DOTENV_OVERRIDE=true` ([configuration.md](configuration.md); and mind the loading CWD |
+| `.env` files expected to lose to (or beat) process env | config resolves "backwards" | dotenvmodel 1.x: **process env beats `.env`** unless `DOTENV_OVERRIDE=true` ([configuration.md](configuration.md); and mind the loading CWD) |
 | Actor registry passed as a generator (or generated actors missing from it) | zero/n actors registered | pass a mapping; test that every actor name is in the registry; see [workers.md: Actor registry](workers.md#actor-registry) |
 
 **Timeouts & retries**
@@ -2092,9 +2116,9 @@ Roll-forward semantics hold on both paths: the flag-off deploy issues zero state
 previously converted schema keeps its chunk retention at the last-registered intervals until a
 disable run actually executes — nothing between the flip and the disable degrades a live fleet.
 
-See [timescaledb.md](timescaledb.md) for the conversion DDL, the retention-interplay rules, and
-the test coverage pinning all of it; [configuration.md](configuration.md#archive-retention-and-expiry-schedule)
-for the retention settings the chunk intervals and policies derive from.
+See [timescaledb.md](timescaledb.md) for the conversion DDL and the retention-interplay
+rules; [configuration.md](configuration.md#archive-retention-and-expiry-schedule) for the
+retention settings the chunk intervals and policies derive from.
 
 ---
 

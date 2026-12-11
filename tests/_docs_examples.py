@@ -1,9 +1,10 @@
 """Mechanical extraction of Python example fences from the documentation.
 
 Shared by the pytest harness (``tests/test_docs_examples.py``) and the
-one-off inventory script (``scripts/docs_example_inventory.py``). Every
-``​```python fence in ``docs/**/*.md`` and ``README.md`` is an example; its
-fence info string decides how the harness treats it:
+doc-contract pins; the one-off inventory script
+(``scripts/docs_example_inventory.py``) mirrors the extraction. Every
+published ``​```python fence in ``docs/**/*.md`` and ``README.md`` is an
+example; its fence info string decides how the harness treats it:
 
 - ``​```python`` — executed. The example must run standalone: it may not
   reference names bound by an earlier fence, may not block indefinitely,
@@ -27,6 +28,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 #: Documentation sources scanned for example fences.
 DOC_ROOTS: tuple[str, ...] = ("docs", "README.md")
+
+#: Local workflow scratch markdown (``docs/superpowers/`` in ``.gitignore``):
+#: never published, so published-corpus walks skip it. Matched as a path
+#: segment; a file merely named ``superpowers.md`` is still a published page.
+_SCRATCH_MARKDOWN_DIR = "superpowers"
 
 _FENCE_OPEN = re.compile(r"^(?P<indent> *)```(?P<info>.*)$")
 _EXEC = "exec"
@@ -55,6 +61,21 @@ class DocsExample:
         return _tag(self.info) == _EXEC
 
 
+def public_markdown_files(root: Path) -> list[Path]:
+    """Every published ``*.md`` under *root*, sorted, scratch directories skipped.
+
+    The corpus is what mkdocs publishes and the doc-contract pins verify. It
+    is derived from the tree alone (never from git), skipping the gitignored
+    ``docs/superpowers/`` scratch tree by path segment so a local planning
+    note can neither red collection nor be anchor-swept as if it shipped.
+    """
+    return sorted(
+        path
+        for path in root.rglob("*.md")
+        if _SCRATCH_MARKDOWN_DIR not in path.relative_to(root).parts
+    )
+
+
 def _tag(info: str) -> str:
     """Parse a fence info string into its execution tag.
 
@@ -80,7 +101,7 @@ def iter_examples(repo_root: Path = REPO_ROOT) -> list[DocsExample]:
     for entry in DOC_ROOTS:
         root = repo_root / entry
         if root.is_dir():
-            paths.extend(sorted(root.rglob("*.md")))
+            paths.extend(public_markdown_files(root))
         elif root.exists():
             paths.append(root)
 

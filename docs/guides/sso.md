@@ -32,7 +32,7 @@ export TASKQ_OIDC_ISSUER='https://login.microsoftonline.com/{tenant}/v2.0'
 export TASKQ_OIDC_CLIENT_ID='your-client-id'
 export TASKQ_OIDC_CLIENT_SECRET='your-client-secret'
 export TASKQ_OIDC_REDIRECT_URI='https://admin.example.com/admin/callback'
-export TASKQ_OIDC_SESSION_SECRET='$(python -c "import secrets; print(secrets.token_urlsafe(32))")'
+export TASKQ_OIDC_SESSION_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
 
 taskq ui serve
 ```
@@ -131,14 +131,17 @@ async def graph_group_resolver(ctx: OIDCTokenContext) -> frozenset[str]:
     headers = {"Authorization": f"Bearer {ctx.access_token}"}
     groups: set[str] = set()
     url = "https://graph.microsoft.com/v1.0/me/memberOf?$select=id"
-    while url:
-        resp = await httpx2.AsyncClient().get(url, headers=headers)
-        resp.raise_for_status()
-        data = resp.json()
-        for g in data.get("value", []):
-            if g.get("@odata.type", "").endswith("group"):
-                groups.add(g["id"])
-        url = data.get("@odata.nextLink")
+    # One client for the whole page walk reuses its connection pool instead
+    # of paying connection setup again for every page.
+    async with httpx2.AsyncClient() as client:
+        while url:
+            resp = await client.get(url, headers=headers)
+            resp.raise_for_status()
+            data = resp.json()
+            for g in data.get("value", []):
+                if g.get("@odata.type", "").endswith("group"):
+                    groups.add(g["id"])
+            url = data.get("@odata.nextLink")
     return frozenset(groups)
 
 
@@ -605,15 +608,17 @@ kubelet probes, CI scripts) an interactive OIDC/SAML redirect isn't practical.
 dependencies:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
+from taskq.web.admin import create_router, setup_admin_state
 from taskq.web.admin.auth import token_auth
 
 health_dependency = token_auth("your-secret-token")
 
-# Use as auth_dependency on specific routes or the whole router:
-app.include_router(
-    create_router(pool, auth_dependency=health_dependency, base_path="/admin"),
-    prefix="/admin",
-)
+bundle = create_router(pool, auth_dependency=health_dependency, base_path="/admin")
+
+# setup_admin_state() publishes the bundle's app.state.* values; the router is
+# mounted separately. create_router() returns an AdminBundle, not a router.
+setup_admin_state(app, bundle)
+app.include_router(bundle.router, prefix="/admin")
 ```
 
 The dependency uses `hmac.compare_digest` for timing-safe comparison and

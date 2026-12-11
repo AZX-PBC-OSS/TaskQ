@@ -53,10 +53,10 @@ export TASKQ_QUEUES=enrich,cpu,io,classify
 # the budget is assertable: `assert compiled.validate() == ()`.
 ```
 
-Without `TASKQ_PG_DSN` the fence stops at the named error, not a bare
-`KeyError` — every variable the code reads is documented HERE, at the
-top, because the first hour should never start with an interpreter
-traceback.
+Without a configured Postgres DSN the fence stops at the named error,
+not with an interpreter traceback — every variable the code reads is
+documented HERE, at the top, because the first hour should never start
+that way.
 
 The example demonstrates the nine load-bearing shapes of the flow API:
 
@@ -82,11 +82,11 @@ The example demonstrates the nine load-bearing shapes of the flow API:
 
 ```python
 import asyncio
-import os
 from typing import assert_never
 
 from pydantic import BaseModel
 
+from taskq.settings import TaskQSettings
 from taskq.workflows import (
     Done,
     FlowRunner,
@@ -152,7 +152,7 @@ _BATCH = sorted(_DOC_SOURCE) + ["doc-999"]
 
 
 async def ingest_body(ctx: StepContext, params: IngestBatch | None = None) -> list[str]:
-    """The run's OWN input is the truth (cut #7): `create_flow(input=…)`
+    """The run's OWN input is the truth: `create_flow(input=…)`
     carries the batch and the body reads `ctx.input`. The wiring's
     declared batch below is the DEFAULT (a bare `create_flow()` still
     runs the demonstration corpus) — the caller's input is never
@@ -368,17 +368,18 @@ async def main() -> None:
 
     from taskq.migrate import apply_pending
 
-    # The prerequisites (the block at the top of this page): the DSN is
-    # REQUIRED — the named error, never a bare KeyError traceback; the
-    # schema is OPTIONAL — the same "taskq" default .env.example
-    # documents.
-    schema = os.environ.get("TASKQ_SCHEMA_NAME", "taskq")
-    dsn = os.environ.get("TASKQ_PG_DSN", "")
-    if not dsn:
+    # The prerequisites (the block at the top of this page): a Postgres DSN
+    # is REQUIRED — answered with a named error, never a bare traceback;
+    # the schema is OPTIONAL — the "taskq" default .env.example documents.
+    settings = TaskQSettings.load()
+    if not settings.is_dsn_configured():
         raise SystemExit(
-            "TASKQ_PG_DSN is not set — the fence drives a real Postgres "
-            "(see the prerequisites block at the top of this page)"
+            "no Postgres DSN configured — set TASKQ_PG_DSN (or the split "
+            "TASKQ_PG_DSN_DIRECT / TASKQ_PG_DSN_POOLED); the fence drives a "
+            "real Postgres (see the prerequisites block at the top of this page)"
         )
+    dsn = str(settings.resolved_pg_dsn_direct)
+    schema = str(settings.schema_name)
     conn = await asyncpg.connect(dsn)
     await apply_pending(conn, schema=schema)
     await conn.close()
@@ -453,16 +454,16 @@ Mermaid is byte-pinned.
 
 ## The four demonstrations (the capabilities, live)
 
-Each leg is a RUNNABLE path in the demo (`tests/test_wf_demo_legs.py` —
-the evidence-matrix's demo work order; every run's output is captured
-by the leg's own test):
+Each leg is a RUNNABLE path in the demo — trigger the run, watch it,
+recover it, read its rows — with the capability and the observation it
+leaves behind:
 
-| # | Capability | The runnable path | The captured evidence |
+| # | Capability | The runnable path | The evidence it leaves |
 |---|-----------|-------------------|-----------------------|
-| 1 | **Cancellation mid-flight** | trigger → the run holds mid-flight → `taskq flows cancel <run_id> --reason ...` → the explorer shows the story: the root `cancelled`, the nodes' named states (the held signal resolved, the downstream cancelled), the derived status `cancelled`, the audit ROW (the principal + the reason) | the leg test's recorded output |
-| 2 | **Resumability (the kill-and-resume)** | a PRODUCTION worker (`taskq worker --actors examples.workflows:ACTORS`) claims a node mid-run → **SIGKILL** → a fresh worker's lease-expiry + reclaim re-runs the killed node → **the run COMPLETES** (the ledger records the reclaim; nothing is lost — the killed attempt's rows are the record) | the leg test's recorded output |
-| 3 | **Observability (gauge rendering)** | a real run driven to its hold → `WORKFLOW_PROGRESS_SQL` + registered-name collapse run in-process → `taskq_wf_progress_nodes_total{workflow,state}` rendered through `create_metrics_router` verbatim (for the live maintenance-leader scrape on a worker's `TASKQ_METRICS_PORT` listener, see [the observability guide](../guides/observability.md#serving-the-metrics-the-prometheus-endpoint)) | the leg test's recorded output |
-| 4 | **The conditional router (the chain)** | the demo's `doc_screen_router` run: the chain's SCREEN step routes each record — READABLE → `index`, UNREADABLE → `dead_letter`; the totals are the FENCE (a non-total route refused at declaration; a body outcome with no arm = the loud `RouterNotTotal`) | the leg test's recorded output |
+| 1 | **Cancellation mid-flight** | trigger → the run holds mid-flight → `taskq flows cancel <run_id> --reason ...` → the explorer shows the story: the root `cancelled`, the nodes' named states (the held signal resolved, the downstream cancelled), the derived status `cancelled`, the audit ROW (the principal + the reason) | the audit row and the derived status, readable after the cancel |
+| 2 | **Resumability (the kill-and-resume)** | a PRODUCTION worker (`taskq worker --actors examples.workflows:ACTORS`) claims a node mid-run → **SIGKILL** → a fresh worker's lease-expiry + reclaim re-runs the killed node → **the run COMPLETES** (the ledger records the reclaim; nothing is lost — the killed attempt's rows are the record) | the attempt rows and the terminal run |
+| 3 | **Observability (gauge rendering)** | a real run driven to its hold → `WORKFLOW_PROGRESS_SQL` + registered-name collapse run in-process → `taskq_wf_progress_nodes_total{workflow,state}` rendered through `create_metrics_router` verbatim (for the live maintenance-leader scrape on a worker's `TASKQ_METRICS_PORT` listener, see [the observability guide](../guides/observability.md#serving-the-metrics-the-prometheus-endpoint)) | the metrics endpoint's response |
+| 4 | **The conditional router (the chain)** | the demo's `doc_screen_router` run: the chain's SCREEN step routes each record — READABLE → `index`, UNREADABLE → `dead_letter`; the totals are the FENCE (a non-total route refused at declaration; a body outcome with no arm = the loud `RouterNotTotal`) | each record's terminal outcome, read off the rows |
 
 **The two doors' contracts differ — stated AT the example (the pick:
 document, don't shim):** the `step(...)` door COERCES — the example's
@@ -484,7 +485,7 @@ to the workflow cohorts' queues — per worker, per the placement
 (`worker-1` carries `demo-enrich,demo-cpu,demo-publish`; `worker-2`
 carries `demo-io,demo-classify,demo-screen`; each cohort lands on
 exactly ONE worker of the stack, so a queue's node runs on ITS worker —
-the pin lives in `tests/test_wf_demo_legs.py`). A worker subscribes
+the demo's worker layout is built that way). A worker subscribes
 with `TASKQ_QUEUES=demo-screen,demo-cpu,...` — the boot projection
 declares the cohorts in `actor_config` (the worker's import of
 `examples.workflows` populates the definition registry the bodies resolve

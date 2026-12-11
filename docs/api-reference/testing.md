@@ -16,7 +16,7 @@ and the rendered reference for the core surfaces.
 ## `FakeClock`: one class, four import paths
 
 `FakeClock`'s canonical home is `taskq.clock` — a production module that
-imports only `datetime`. That placement (issue #625) is what lets
+imports only `datetime`. That placement is what lets
 `import taskq` re-export `FakeClock` without pulling in the test-double
 backend under `taskq.testing`. `taskq.testing.clock` is a backcompat shim
 re-exporting the same class object, and the `taskq` package and the
