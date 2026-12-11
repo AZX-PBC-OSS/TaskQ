@@ -296,7 +296,7 @@ set, and one that assigns `Content-Security-Policy` replaces TaskQ's
 `X-Frame-Options` half of the defence. A middleware that owns the header
 must append it (`response.headers.append("Content-Security-Policy", ...)`) to
 keep both — and a global policy of its own then applies to the admin pages
-too, whose templates need the inline styles described below.
+too, whose style needs are described below.
 
 TaskQ deliberately emits no `script-src`/`style-src` policy of its own; the
 content policy is the host's to own. The admin UI is built to live under a
@@ -308,9 +308,17 @@ strict one:
   parses. No page needs `'unsafe-eval'` either: the vendored
   `@alpinejs/csp` build's evaluator resolves dot paths and never compiles an
   expression string.
-- **`style-src` still needs `'unsafe-inline'`.** Progress-bar widths, the base
-  template's `<style>` block, the HTMX indicators, and Mermaid's inline SVG
-  styles are inline styles.
+- **Non-workflow pages: `style-src 'self'` plus `style-src-attr
+  'unsafe-inline'`.** No server-rendered admin page carries a `<style>` element:
+  the chrome's rules ship in the compiled `/static/admin.css`, and the base layout's
+  `<meta name="htmx-config">` stops HTMX injecting its indicator styles at
+  runtime. The only inline styles left are the progress bars'
+  `style="width: ...%"` attributes, which `style-src-attr 'unsafe-inline'`
+  covers.
+- **Workflow detail pages (Mermaid) additionally need `style-src-elem 'self'
+  'unsafe-inline'`.** Mermaid draws its diagrams with inline `<style>`
+  elements; keep `'self'` in the list so the `<link rel="stylesheet">` that
+  loads the admin chrome still applies.
 
 ### Rate-limit reset endpoint
 

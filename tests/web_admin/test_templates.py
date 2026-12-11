@@ -1,6 +1,7 @@
 """Tests for base template rendering and static file serving, including the
 static path-traversal refusal."""
 
+import json
 import re
 from collections.abc import Callable
 from typing import Any
@@ -149,11 +150,15 @@ def test_served_page_extracts_all_alpine_directive_forms(
 
 
 def test_base_template_theme_toggle_is_a_native_button_with_frame_zero_icons(
-    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+    monkeypatch: pytest.MonkeyPatch,
+    stub_pool: _StubPool,
+    make_app: Callable[..., Any],
 ) -> None:
     """The toggle stays a keyboard-operable button with an accessible name,
     and both icon states are plain CSS visibility so the correct one shows on
-    frame 0 without waiting for a script."""
+    frame 0 without waiting for a script. The rules live in the compiled
+    stylesheet the page links — not an inline <style> block, which a strict
+    host style-src 'self' blocks."""
     html = _render_base(monkeypatch=monkeypatch, pool=stub_pool)
     button = re.search(r"<button[^>]*data-theme-toggle[^>]*>(.*?)</button>", html, re.S)
     assert button is not None, "the theme toggle must be a button carrying the data hook"
@@ -168,16 +173,91 @@ def test_base_template_theme_toggle_is_a_native_button_with_frame_zero_icons(
     assert '<span class="theme-toggle-sun">☀</span>' in button.group(1)
     assert '<span class="theme-toggle-moon">☾</span>' in button.group(1)
 
-    style = re.search(r"<style>(.*?)</style>", html, re.S)
-    assert style is not None, "the chrome must style the toggle's two icon states"
-    css = style.group(1)
+    # Judge the rules where the browser gets them: the served stylesheet the
+    # rendered page links. The minifier may merge selectors sharing a block
+    # (e.g. `.theme-toggle-moon,.dark .theme-toggle-sun`), so the selector is
+    # matched only up to the rule's opening brace.
+    link = re.search(r'<link rel="stylesheet" href="([^"]+)">', html)
+    assert link is not None, "the chrome must link the compiled stylesheet"
+    stylesheet = make_app().get(link.group(1))
+    assert stylesheet.status_code == 200
     for rule in (
-        r"\.theme-toggle-sun\s*\{\s*display:\s*inline;?\s*\}",
-        r"\.theme-toggle-moon\s*\{\s*display:\s*none;?\s*\}",
-        r"\.dark\s+\.theme-toggle-sun\s*\{\s*display:\s*none;?\s*\}",
-        r"\.dark\s+\.theme-toggle-moon\s*\{\s*display:\s*inline;?\s*\}",
+        r"\.theme-toggle-sun[^{]*\{\s*display:\s*inline\b",
+        r"\.theme-toggle-moon[^{]*\{\s*display:\s*none\b",
+        r"\.dark\s+\.theme-toggle-sun[^{]*\{\s*display:\s*none\b",
+        r"\.dark\s+\.theme-toggle-moon[^{]*\{\s*display:\s*inline\b",
     ):
-        assert re.search(rule, css), f"the toggle's frame-0 rule is missing: {rule}"
+        assert re.search(rule, stylesheet.text), f"the toggle's frame-0 rule is missing: {rule}"
+
+
+def test_compiled_stylesheet_preserves_the_base_chrome_behaviour_rules(
+    make_app: Callable[..., Any],
+) -> None:
+    """Moving the base rules to CSS must not drop their observable behaviour.
+
+    These are served bytes rather than source text, so a failed build or an
+    omitted rule fails here even when the template still links the stylesheet.
+    """
+    stylesheet = make_app().get("/static/admin.css")
+    assert stylesheet.status_code == 200
+    rules = {
+        "cloaked content stays hidden": r"\[x-cloak\]\s*\{\s*display:\s*none\s*!important",
+        "idle HTMX indicators stay hidden and transition": (
+            r"\.htmx-indicator\s*\{[^}]*\bopacity:\s*0\b[^}]*"
+            r"\btransition:\s*opacity\s+(?:200ms|0?\.2s)\s+ease-in"
+        ),
+        "active HTMX indicators become visible": (
+            r"\.htmx-request(?:\s+\.htmx-indicator|\.htmx-indicator)[^{]*"
+            r"\{\s*opacity:\s*1\b"
+        ),
+        "job rows transition their highlight": (
+            r"\.job-row\s*\{[^}]*\btransition:\s*background-color\s+0?\.3s\b"
+        ),
+        "new job rows carry the original highlight colour": (
+            r"\.job-row\.new-row\s*\{[^}]*\bbackground-color:\s*"
+            r"(?:rgba\(\s*59\s*,\s*130\s*,\s*246\s*,\s*0?\.08\s*\)|#3b82f614)(?=[;}])"
+        ),
+        "slide-down keyframes retain both endpoints": (
+            r"@keyframes\s+slide-down\s*\{.*?opacity:\s*0\b.*?"
+            r"translateY\(-8px\).*?opacity:\s*1\b.*?translateY\(0\)"
+        ),
+        "slide-down animation references those keyframes": (
+            r"\.animate-slide-down\s*\{[^}]*\banimation:\s*0?\.3s\s+ease-out\s+slide-down"
+        ),
+        "progress bars transition their width": (
+            r"\.progress-bar\s*\{\s*transition:\s*width\s+0?\.4s\b"
+        ),
+    }
+    for behaviour, pattern in rules.items():
+        assert re.search(pattern, stylesheet.text, re.S), (
+            f"the compiled stylesheet no longer ensures {behaviour}"
+        )
+
+
+def test_base_template_renders_no_inline_style_element(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """The chrome's rules ship in the compiled stylesheet: an inline <style>
+    element in the base layout would break a strict host style-src 'self' on
+    every admin page, so none is rendered."""
+    html = _render_base(monkeypatch=monkeypatch, pool=stub_pool)
+    assert "<style" not in html, html[html.index("<style") : html.index("<style") + 120]
+
+
+def test_base_template_htmx_config_disables_indicator_style_injection(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """HTMX injects an inline <style> for its indicators at ready time unless
+    the page hands it a config that switches that off, and a strict host
+    style-src 'self' blocks the injected block. Judged by the config value the
+    vendored build reads, not by the meta's spelling: reformatting the tag is
+    not a regression."""
+    html = _render_base(monkeypatch=monkeypatch, pool=stub_pool)
+    page = ServedPage()
+    page.feed(html)
+    page.close()
+    assert page.htmx_config is not None, "the base layout must configure HTMX"
+    assert json.loads(page.htmx_config)["includeIndicatorStyles"] is False
 
 
 def test_meta_refresh_delay_is_floored_at_one_second(

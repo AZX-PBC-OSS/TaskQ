@@ -1927,6 +1927,30 @@ def test_admin_request_classification_holds_in_every_embedding_topology(
     assert "TaskQ Admin" in missing.text
 
 
+def test_admin_request_classification_supports_a_non_ascii_mount() -> None:
+    """A legal internationalized mount keeps the admin's error surfaces.
+
+    The mount prefix comes from URL generation while request routing uses the
+    decoded ASGI path; those representations must not make the whole mount look
+    like host routes.
+    """
+    app = FastAPI()
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        UnreachablePgPool(), base_path="/tâskq"
+    )
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router, prefix=bundle.base_path)
+    client = TestClient(app, raise_server_exceptions=False)
+
+    page = client.get("/tâskq/queues", headers={"Accept": "text/html"})
+    assert page.status_code == 503, page.text[:200]
+    assert "TaskQ Admin" in page.text
+
+    machine = client.get("/tâskq/jobs/count", headers={"Accept": "text/html"})
+    assert machine.status_code == 503
+    assert machine.json() == {"detail": "postgres_unavailable"}
+
+
 def test_rebuilt_bundle_keeps_a_root_mounted_sub_app_behind_a_proxy_root() -> None:
     """Replacing a bundle does not require replacing its already-mounted router.
 

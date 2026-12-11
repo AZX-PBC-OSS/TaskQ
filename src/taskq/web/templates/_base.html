@@ -73,24 +73,11 @@
        is guarded, so the page survives; the decoration does not). The
        shipped file is unpkg's lucide v0.544.0 umd build, pinned. #}
     <script src="{{ base_path }}/static/lucide.min.js"></script>
+    {# HTMX injects an inline <style> for its indicators on DOMContentLoaded
+       by default, which a strict host style-src 'self' blocks; the same rules
+       ship in the compiled stylesheet, so the injection is switched off here. #}
+    <meta name="htmx-config" content='{"includeIndicatorStyles": false}'>
     <script src="{{ base_path }}/static/htmx.min.js"></script>
-    <style>
-        [x-cloak] { display: none !important; }
-        /* The theme toggle's frame-0 state: the light-mode sun and the
-           dark-mode moon. Plain rules rather than `dark:` utilities so the
-           committed admin.css build needs no churn for a two-state icon. */
-        .theme-toggle-sun { display: inline; }
-        .theme-toggle-moon { display: none; }
-        .dark .theme-toggle-sun { display: none; }
-        .dark .theme-toggle-moon { display: inline; }
-        .htmx-indicator { opacity: 0; transition: opacity 200ms ease-in; }
-        .htmx-request .htmx-indicator, .htmx-request.htmx-indicator { opacity: 1; }
-        .job-row { transition: background-color 0.3s ease; }
-        .job-row.new-row { background-color: rgba(59, 130, 246, 0.08); }
-        @keyframes slide-down { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: translateY(0); } }
-        .animate-slide-down { animation: slide-down 0.3s ease-out; }
-        .progress-bar { transition: width 0.4s ease; }
-    </style>
     {% block head %}{% endblock %}
 </head>
 <body class="bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 min-h-screen antialiased">

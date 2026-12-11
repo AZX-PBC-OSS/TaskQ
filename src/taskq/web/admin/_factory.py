@@ -746,10 +746,16 @@ class _FramingHeadersRoute(AdminErrorBoundaryRoute):
         live under a strict one. Every executable script loads from the served
         ``/static`` directory and the vendored Alpine build is the CSP variant,
         so a host ``script-src 'self'`` — no ``'unsafe-inline'``, no
-        ``'unsafe-eval'`` — runs the pages unchanged. A host ``style-src``
-        still needs ``'unsafe-inline'``: progress-bar widths, the base
-        template's ``<style>`` block, the HTMX indicators, and Mermaid's inline
-        SVG styles are inline styles.
+        ``'unsafe-eval'`` — runs the pages unchanged. No server-rendered page
+        carries a ``<style>`` element either: the chrome's rules ship in the
+        compiled ``/static/admin.css`` and the base layout's ``htmx-config`` meta stops
+        HTMX injecting its indicator styles at runtime. Non-workflow pages
+        therefore run under ``style-src 'self'`` with
+        ``style-src-attr 'unsafe-inline'`` for the progress bars' inline
+        ``style="width: ..."`` attributes. Workflow detail pages that render
+        Mermaid additionally need ``style-src-elem 'self' 'unsafe-inline'`` —
+        Mermaid draws with inline ``<style>`` elements, and keeping ``'self'``
+        in the list is what lets the ``<link rel="stylesheet">`` load.
 
         When a host application already put a ``Content-Security-Policy`` on
         the response (a custom route on ``bundle.router`` returning its own
