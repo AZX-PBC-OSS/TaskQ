@@ -436,11 +436,7 @@ def actor_runner() -> ActorRunnerCallable:
         payload_arg: object = cast("object", ctx_payload if ref_like else payload)
         with parent_tags((), job_id=jid, root_job_id=lineage.children_root_job_id):
             if wants_ctx:
-                # Why the ignore: an ActorRef's __call__ declares
-                # JobContext[Any] for the ctx parameter and that generic is
-                # invariant, so the fixture's JobContext[BaseModel] cannot be
-                # proven assignable even though the runtime contract is exact.
-                result: object = actor_fn(payload_arg, ctx, **call_deps)  # type: ignore[arg-type]  # Why: see comment above.
+                result: object = actor_fn(payload_arg, ctx, **call_deps)
             else:
                 result = actor_fn(payload_arg, **call_deps)
             if isinstance(result, Awaitable):

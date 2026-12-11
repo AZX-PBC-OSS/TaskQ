@@ -126,6 +126,11 @@ _CORPUS: tuple[str, ...] = (
     # invalid ``abort_on`` shapes, and generic item/outcome mismatches red on
     # both checkers.
     "context_for_each_negative_types.py",
+    # the testing ``JobContext``'s production assignability: a testing context
+    # fills a ``taskq.context.JobContext[P]`` parameter and a direct
+    # ``ActorRef`` invocation cleanly, while a testing context for another
+    # payload model reds the invariant generic on both checkers.
+    "testing_job_context_negative_types.py",
     # Promoted public API exports (JobRow, retention_policy_floor,
     # clear_timescaledb_availability_cache, ExcInfoSafeBoundLogger,
     # events_level_filter, install_events_level_filter, safe_exception_parts,
