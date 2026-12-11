@@ -276,6 +276,19 @@ determined (the claim/attribute is absent and no `group_resolver` is configured)
 the login is rejected; no session cookie is issued. The user is never silently
 authorized.
 
+### Interaction with `create_router(login_url=..., home_url=...)`
+
+When built-in OIDC or SAML is mounted on `create_router(login_url=..., home_url=...)`:
+
+- **Unauthenticated browser HTML navigations** keep the SSO dependency's own
+  `302` redirect to `login_path` (`Location` passes through untouched).
+- **Unauthenticated `HX-Request: true` polls** (and non-HTML API requests) receive
+  `401` rather than `302`; on page routes, the admin error boundary honors
+  `login_url` via `HX-Redirect` so htmx performs a full-page navigation instead of
+  swapping a login document into the polled table.
+- **Group-mismatch `403` refusals** render the minimal-chrome "Access denied" page
+  with the configured `home_url` escape hatch and never redirect back to the IdP.
+
 ---
 
 ## Entra ID app-registration walkthrough

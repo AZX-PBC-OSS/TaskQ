@@ -104,11 +104,68 @@ class _ExceptionHandlerInstallation:
     """
 
     base_path: str = ""
+    frame_ancestors: str = "none"
     renderers: dict[Any, _Renderer] = field(default_factory=dict[Any, _Renderer])
     installed: dict[Any, _ExceptionHandler] = field(default_factory=dict[Any, _ExceptionHandler])
     prior_host_handlers: dict[Any, _ExceptionHandler] = field(
         default_factory=dict[Any, _ExceptionHandler]
     )
+
+
+def framing_policy(frame_ancestors: str) -> tuple[str, str]:
+    """The CSP ``frame-ancestors`` and ``X-Frame-Options`` pair for *frame_ancestors*."""
+    return (
+        f"frame-ancestors '{frame_ancestors}'",
+        "DENY" if frame_ancestors == "none" else "SAMEORIGIN",
+    )
+
+
+def apply_framing_headers(response: Response, *, frame_ancestors: str) -> None:
+    """Stamp framing refusal headers onto *response*, preserving any host CSP.
+
+    Idempotent: if *response* already carries a ``frame-ancestors`` directive
+    (for example from a prior pass or a host's own framing policy), no second
+    ``frame-ancestors`` header is appended.
+    """
+    csp, x_frame_options = framing_policy(frame_ancestors)
+    existing_csp = response.headers.getlist("content-security-policy")
+    has_frame_ancestors = any(
+        directive.strip().lower().startswith("frame-ancestors")
+        for policy in existing_csp
+        for subpolicy in policy.split(",")
+        for directive in subpolicy.split(";")
+    )
+    if not has_frame_ancestors:
+        if existing_csp:
+            response.headers.append("Content-Security-Policy", csp)
+        else:
+            response.headers["Content-Security-Policy"] = csp
+    response.headers["X-Frame-Options"] = x_frame_options
+
+
+def apply_dynamic_cache_control(response: Response) -> None:
+    """Ensure dynamic HTML/JSON responses carry a safe revalidation cache policy.
+
+    Preserves an existing ``Cache-Control`` policy only when it is not marked
+    ``public`` and either forbids storage (``no-store``) or restricts caching
+    to private revalidation (``private`` together with ``no-cache``). Any
+    absent or weaker policy (such as ``public, max-age=600`` or
+    ``private, max-age=60``) is replaced with ``no-cache``.
+    """
+    ct = response.headers.get("content-type", "").lower()
+    if "text/html" not in ct and "application/json" not in ct:
+        return
+    directives = {
+        token.strip().lower()
+        for header_val in response.headers.getlist("cache-control")
+        for token in header_val.split(",")
+        if token.strip()
+    }
+    if "public" not in directives and (
+        "no-store" in directives or {"private", "no-cache"} <= directives
+    ):
+        return
+    response.headers["Cache-Control"] = "no-cache"
 
 
 # The Postgres-unreachable family: everything asyncpg raises when the database
@@ -154,6 +211,7 @@ def install_admin_error_handlers(
     login_url: str | None,
     login_next_param: str | None,
     home_url: str | None,
+    frame_ancestors: str = "none",
 ) -> None:
     """Install the admin's error surfaces on *app*, scoped to *base_path*.
 
@@ -198,6 +256,7 @@ def install_admin_error_handlers(
     """
     installation = _installation_for(app)
     installation.base_path = base_path
+    installation.frame_ancestors = frame_ancestors
     installation.renderers = _admin_error_handlers(
         templates=templates,
         base_path=base_path,
@@ -460,6 +519,8 @@ def _delegating_handler(
         if _is_admin_request(request, installation.base_path):
             rendered = await render_admin_error(request, exc)
             if rendered is not None:
+                apply_framing_headers(rendered, frame_ancestors=installation.frame_ancestors)
+                apply_dynamic_cache_control(rendered)
                 return rendered
         prior = _host_handler_for(_effective_host_handlers(app, installation), exc)
         if prior is None:

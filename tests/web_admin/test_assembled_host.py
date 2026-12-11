@@ -18,7 +18,6 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-import httpx
 import pytest
 
 pytest.importorskip("fastapi")
@@ -36,7 +35,7 @@ from taskq.web.admin._state import (  # pyright: ignore[reportPrivateUsage]  # W
 
 from . import ServedPage, StubAcquireContext, _StubPool
 from ._fixtures import assert_branded_minimal_chrome
-from .test_security_headers import _AppendHostCsp, _CspResponseAudit
+from .test_security_headers import _AppendHostCsp, _response_violations
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -132,46 +131,6 @@ def _assembled_embedded_host(
     return _AssembledHost(app=app, host_handlers=host_handlers)
 
 
-def _mounted_page_csp_violations(path: str, page: httpx.Response) -> list[str]:
-    """Every way one mounted page breaks the host's ``script-src 'self'``.
-
-    ``test_security_headers`` owns the full per-page audit at the unprefixed
-    mount; this judges the same parsed shapes at the assembled host's prefix,
-    where every script must come from the mount's own ``/admin/static``
-    directory and the host's policy must ride the response beside TaskQ's
-    framing policy.
-    """
-    policies = page.headers.get_list("content-security-policy")
-    problems: list[str] = []
-    if policies.count("script-src 'self'") != 1:
-        problems.append(f"{path}: the host script-src policy is missing or duplicated: {policies}")
-    if "frame-ancestors 'none'" not in policies:
-        problems.append(
-            f"{path}: the admin's framing policy did not survive the host's: {policies}"
-        )
-    audit = _CspResponseAudit()
-    audit.feed(page.text)
-    audit.close()
-    problems += [
-        f"{path}: inline event handler {name}= on <{tag}>" for tag, name in audit.inline_handlers
-    ]
-    problems += [
-        f"{path}: javascript: URL in {name}= on <{tag}>" for tag, name, _ in audit.javascript_urls
-    ]
-    for script in audit.scripts:
-        src = script["src"]
-        if src is None:
-            if script["type"] != "application/json":
-                problems.append(
-                    f"{path}: inline executable <script type={script['type'] or ''}>, "
-                    "which a strict host policy blocks"
-                )
-            continue
-        if not src.startswith("/admin/static/"):
-            problems.append(f"{path}: {src!r} is not a mount-relative /admin/static asset")
-    return problems
-
-
 def test_one_browser_through_the_assembled_host_end_to_end() -> None:
     """One browser's whole journey through one mounted FastAPI host.
 
@@ -214,8 +173,7 @@ def test_one_browser_through_the_assembled_host_end_to_end() -> None:
     assert '<meta http-equiv="refresh"' not in refused.text
     assert "data-mode" not in refused.text, "the refusal carries no realtime badge"
     assert "polling mode" not in refused.text
-    assert "<nav" not in refused.text, "the admin navigation leads only to pages that refuse it"
-    assert "Back to Queues" not in refused.text
+    assert_branded_minimal_chrome(refused.text, base_path="/admin")
     referenced_assets = sorted(
         set(re.findall(r'(?:href|src)="(/admin/static/(?:admin\.css|chrome\.js))"', refused.text))
     )
@@ -262,8 +220,15 @@ def test_one_browser_through_the_assembled_host_end_to_end() -> None:
     assert 'id="history-filter-status"' in noscript.group(1)
     assert 'name="status" multiple' in noscript.group(1)
 
-    violations = _mounted_page_csp_violations("/admin/history", page)
+    checkouts_after_page = pool.checkouts
+    assert checkouts_after_page > 0, "the signed-in dynamic page must check out from the pool"
+    violations = _response_violations(
+        client, "/admin/history", page, {}, static_prefix="/admin/static/"
+    )
     assert violations == [], "\n".join(violations)
+    assert pool.checkouts == checkouts_after_page, (
+        "fetching every /admin/static/* script must never check out from the pool"
+    )
 
     # The session expires underneath a poll of the jobs page.
     auth.verdict = "deny"
@@ -346,7 +311,7 @@ def test_the_built_in_sso_allowlist_refuses_inside_the_mounted_router(
     assert "Access denied" in refused.text
     assert "Return to home" in refused.text
     assert 'href="/home"' in refused.text
-    assert_branded_minimal_chrome(refused.text)
+    assert_branded_minimal_chrome(refused.text, base_path="/admin")
 
 
 def test_teardown_restores_the_assembled_host_after_serving(

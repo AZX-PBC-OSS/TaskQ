@@ -109,6 +109,9 @@
                 // navigation supersedes a poll already in flight. A late
                 // poll must not restore older rows or an older total.
                 tableRequestSerial: 0,
+                // Set when a live poll is refused (401 without a same-origin
+                // redirect, or 403); cleared when a subsequent refresh lands.
+                pollError: "",
                 eventSource: null,
                 pollTimer: null,
                 // The page the operator is on. A full render seeds a
@@ -180,6 +183,14 @@
 
                 get liveLabelText() {
                     return this.liveOn ? "\u25cf Live" : "\u25cb Paused";
+                },
+
+                get hasPollError() {
+                    return this.pollError !== "";
+                },
+
+                reloadPage: function () {
+                    window.location.reload();
                 },
 
                 switchToLive: function () {
@@ -314,6 +325,7 @@
                             self.pendingTableLocation = null;
                         }
                         var liveContainer = document.getElementById("job-table-container");
+                        self.pollError = "";
                         self.syncPageRows();
                         self.syncTotalFromContainer(liveContainer);
                         self.statusAnnouncement = "Showing " + self.rangeText + " results";
@@ -463,20 +475,32 @@
                     }
                     fetch(this.basePath + "/jobs?" + params.toString(), { headers: { "HX-Request": "true" } })
                         .then(function (r) {
-                            // A live poll cannot complete the sign-in itself, and
-                            // swapping a login page into #job-table-container
-                            // would leave the operator staring at an error
-                            // banner. The server names the sign-in URL in
-                            // HX-Redirect; only a same-origin path is followed
-                            // (a protocol-relative or absolute URL would be a
-                            // cross-origin navigation), and the poll stops
-                            // touching the table once it navigates.
-                            if (r.status === 401 && requestSerial === self.tableRequestSerial) {
+                            if (requestSerial !== self.tableRequestSerial) return null;
+                            // A live poll cannot complete sign-in itself, and
+                            // swapping a refusal into #job-table-container
+                            // leaves the operator stranded. When the server
+                            // names a sign-in path in HX-Redirect, perform a
+                            // defence-in-depth same-origin check (the server
+                            // already validates it) before navigating; when no
+                            // redirect is available, surface a visible notice
+                            // so stale rows never look live.
+                            if (r.status === 401) {
                                 var target = r.headers.get("HX-Redirect");
-                                if (target && target.indexOf("/") === 0 && target.indexOf("//") !== 0) {
+                                if (
+                                    target
+                                    && target.indexOf("/") === 0
+                                    && target.indexOf("//") !== 0
+                                    && target.indexOf("\\") === -1
+                                ) {
                                     window.location.assign(target);
                                     return null;
                                 }
+                                self.pollError = "Live refresh refused (401): authentication required. Displayed jobs may be stale \u2014 reload the page to sign in again.";
+                                return null;
+                            }
+                            if (r.status === 403) {
+                                self.pollError = "Live refresh refused (403): access denied. Displayed jobs may be stale.";
+                                return null;
                             }
                             return r.text();
                         })
@@ -491,7 +515,10 @@
                             var tmp = document.createElement("div");
                             tmp.innerHTML = html;
                             var el = tmp.querySelector("#job-table-container");
-                            if (el) { container.outerHTML = el.outerHTML; }
+                            if (el) {
+                                container.outerHTML = el.outerHTML;
+                                self.pollError = "";
+                            }
                             if (window.lucide) lucide.createIcons();
                             // The range follows the table the operator is
                             // actually reading, and the filtered total comes

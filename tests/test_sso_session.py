@@ -147,6 +147,50 @@ def test_no_cookie_redirects_for_browser() -> None:
     )
 
 
+def test_no_cookie_returns_401_for_htmx_even_when_accepting_html() -> None:
+    """An htmx partial request must receive 401 rather than 302 so htmx does
+    not transparently follow a redirect and swap a login page into the container."""
+    manager = SessionManager(secret="test-secret-key-32bytes-long!!", max_age_seconds=3600)
+    app = _make_app(manager, frozenset(), login_path="/login")
+    client = TestClient(app)
+    resp = client.get(
+        "/protected",
+        headers={"accept": "text/html", "hx-request": "true"},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 401
+    assert "location" not in resp.headers
+    assert resp.json() == {"detail": "not authenticated"}
+
+
+@pytest.mark.parametrize(
+    "bad_login_path",
+    [
+        "https://evil.example/login",
+        "//evil.example/login",
+        r"/\evil.example/login",
+        "/login\r\nX-Injected: 1",
+        "/admin/../login",
+        "login",
+        "",
+    ],
+    ids=[
+        "absolute-url",
+        "protocol-relative",
+        "backslash",
+        "control-chars",
+        "dot-dot",
+        "relative-no-slash",
+        "empty",
+    ],
+)
+def test_create_auth_dependency_rejects_unsafe_login_path(bad_login_path: str) -> None:
+    """``login_path`` is validated as a same-origin path at construction time."""
+    manager = SessionManager(secret="test-secret-key-32bytes-long!!", max_age_seconds=3600)
+    with pytest.raises(ValueError, match="login_path"):
+        create_auth_dependency(manager, frozenset(), login_path=bad_login_path)
+
+
 def test_valid_session_passes_with_no_allowlist() -> None:
     manager = SessionManager(secret="test-secret-key-32bytes-long!!", max_age_seconds=3600)
     app = _make_app(manager, frozenset())

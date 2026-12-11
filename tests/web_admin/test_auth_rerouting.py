@@ -20,6 +20,7 @@ Covers:
 
 from __future__ import annotations
 
+import re
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -609,7 +610,7 @@ def test_a_login_url_on_the_requested_path_does_not_redirect_to_itself(
     assert 'href="/admin/login' not in response.text, (
         "the page must not offer the route that refused it"
     )
-    assert_branded_minimal_chrome(response.text)
+    assert_branded_minimal_chrome(response.text, base_path="/admin")
 
 
 def test_a_self_targeting_login_url_suppresses_a_caller_htmx_redirect(
@@ -644,7 +645,7 @@ def test_a_self_targeting_login_url_suppresses_a_caller_htmx_redirect(
         "htmx follows HX-Redirect on a 401 too; leaving the self-target in place "
         "would restart the refusal instead of showing the honest page"
     )
-    assert_branded_minimal_chrome(response.text)
+    assert_branded_minimal_chrome(response.text, base_path="/admin")
 
 
 def test_a_trailing_slash_makes_the_login_target_a_different_path() -> None:
@@ -740,22 +741,85 @@ def test_a_pre_auth_401_mutation_renders_the_sign_in_page(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Replaying a POST through an IdP redirect loses the operation, so a
-    mutating request keeps its page and links to the login route instead."""
-    response = _client_authenticated_by(
-        _unauthorized_with_a_live_session,
+    mutating request keeps its page and links to the login route with a safe
+    GET-able mount landing target instead of the POST-only mutation path."""
+    authenticated = False
+
+    async def toggleable_auth(_request: Request) -> str:
+        if not authenticated:
+            raise HTTPException(status_code=401, detail="invalid admin token")
+        return "operator@example.com"
+
+    client = _client_authenticated_by(
+        toggleable_auth,
         monkeypatch,
         login_url="/login",
         home_url="/home",
-    ).post("/queues/default/pause", headers={"Accept": "text/html"})
+    )
+    response = client.post("/queues/default/pause", headers={"Accept": "text/html"})
 
     assert response.status_code == 401
     assert "location" not in response.headers
     assert response.headers["cache-control"] == "no-store"
     assert "Sign in required" in response.text
-    assert 'href="/login?next=%2Fqueues%2Fdefault%2Fpause"' in response.text
+    assert 'href="/login?next=%2F"' in response.text
     assert 'href="/home"' in response.text, "the host home page is the second way out"
     assert "Return to home" in response.text
     assert_branded_minimal_chrome(response.text)
+
+    match = re.search(r'href="(/login\?[^"]+)"', response.text)
+    assert match is not None
+    next_target = parse_qs(urlsplit(match.group(1)).query)["next"][0]
+    authenticated = True
+    landed = client.get(next_target, follow_redirects=True)
+    assert landed.status_code == 200
+    assert landed.url.path == "/queues"
+
+
+def test_a_prefixed_mount_pre_auth_401_mutation_targets_the_mount_landing_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refused mutation on a prefixed mount carries ``<base_path>/`` as its
+    return target on both browser HTML pages and htmx ``HX-Redirect`` headers,
+    so signing in lands on ``/admin/queues`` rather than a POST-only ``405``."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    authenticated = False
+
+    async def toggleable_auth(_request: Request) -> str:
+        if not authenticated:
+            raise HTTPException(status_code=401, detail="invalid admin token")
+        return "operator@example.com"
+
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        _StubPool(),
+        auth_dependency=toggleable_auth,
+        base_path="/admin",
+        login_url="/login",
+        home_url="/home",
+    )
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router, prefix="/admin")
+    client = TestClient(app, follow_redirects=False)
+
+    mutation_path = "/admin/jobs/0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e/cancel"
+    html_refusal = client.post(mutation_path, headers={"Accept": "text/html"})
+    assert html_refusal.status_code == 401
+    assert 'href="/login?next=%2Fadmin%2F"' in html_refusal.text
+    assert_branded_minimal_chrome(html_refusal.text, base_path="/admin")
+
+    htmx_refusal = client.post(mutation_path, headers={"HX-Request": "true"})
+    assert htmx_refusal.status_code == 401
+    assert htmx_refusal.headers["hx-redirect"] == "/login?next=%2Fadmin%2F"
+    assert htmx_refusal.headers["cache-control"] == "no-store"
+
+    match = re.search(r'href="(/login\?[^"]+)"', html_refusal.text)
+    assert match is not None
+    next_target = parse_qs(urlsplit(match.group(1)).query)["next"][0]
+    authenticated = True
+    landed = client.get(next_target, follow_redirects=True)
+    assert landed.status_code == 200
+    assert landed.url.path == "/admin/queues"
 
 
 def test_a_pre_auth_403_offers_the_host_home_page_and_never_the_login(
@@ -838,3 +902,77 @@ def test_a_machine_401_ignores_the_configured_login_url(
     assert "location" not in response.headers
     assert "hx-redirect" not in response.headers
     assert response.json() == {"detail": "invalid admin token"}
+
+
+def test_built_in_sso_browser_redirect_takes_precedence_while_htmx_honors_login_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Built-in SSO keeps its own ``302`` to ``login_path`` on browser HTML
+    navigations, while ``HX-Request: true`` polls receive ``401`` and honor the
+    mount's ``login_url`` via ``HX-Redirect``."""
+    pytest.importorskip("itsdangerous")
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    session_manager = _sso_session.SessionManager(
+        secret="sso-precedence-test-secret-32bytes", secure_cookie=False
+    )
+    sso_auth = _sso_session.create_auth_dependency(
+        session_manager,
+        allowed_groups=frozenset({"ops"}),
+        login_path="/admin/login",
+    )
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        _StubPool(),
+        auth_dependency=sso_auth,
+        base_path="/admin",
+        login_url="/host-login",
+        home_url="/home",
+    )
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router, prefix="/admin")
+    client = TestClient(app, follow_redirects=False)
+
+    browser = client.get("/admin/queues", headers={"Accept": "text/html"})
+    assert browser.status_code == 302
+    assert browser.headers["location"] == "/admin/login"
+    assert browser.headers["cache-control"] == "no-store"
+    assert browser.content == b""
+
+    htmx_poll = client.get(
+        "/admin/queues",
+        headers={"Accept": "text/html", "HX-Request": "true"},
+    )
+    assert htmx_poll.status_code == 401
+    assert htmx_poll.headers["hx-redirect"] == "/host-login?next=%2Fadmin%2Fqueues"
+    assert htmx_poll.headers["cache-control"] == "no-store"
+    assert "location" not in htmx_poll.headers
+
+
+def test_a_custom_dependency_raising_302_on_htmx_passes_through_untouched(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Any dependency raising its own ``3xx`` passes through unrendered with
+    its own ``Location`` and no ``HX-Redirect``, even on htmx requests."""
+    response = _client_authenticated_by(
+        _handed_to_login,
+        monkeypatch,
+        login_url="/host-login",
+    ).get("/queues", headers={"HX-Request": "true"})
+
+    assert response.status_code == 302
+    assert response.headers["location"] == "/login?next=%2Fadmin%2Fqueues"
+    assert "hx-redirect" not in response.headers
+    assert response.content == b""
+
+
+def test_minimal_chrome_helper_rejects_a_prefixed_brand_link() -> None:
+    """The shared minimal-chrome assertion must catch a prefixed mount's brand
+    link (``href="/admin/"``), not only the root mount's ``href="/"``."""
+    leaked_brand_html = (
+        '<link href="/admin/static/admin.css">'
+        '<script src="/admin/static/chrome.js"></script>'
+        "<button data-theme-toggle></button>"
+        '<a href="/admin/">TaskQ Admin</a>'
+    )
+    with pytest.raises(AssertionError, match="brand must not link back"):
+        assert_branded_minimal_chrome(leaked_brand_html, base_path="/admin")

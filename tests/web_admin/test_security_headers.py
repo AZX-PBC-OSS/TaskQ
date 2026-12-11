@@ -257,6 +257,27 @@ def _admin_client_with_response_outcomes(stub_pool: StubPool) -> TestClient:
             {"detail": "sign in"}, status_code=401, headers={"Cache-Control": "no-store"}
         )
 
+    @bundle.router.get("/responses/public-max-age")
+    def response_public_max_age() -> StarletteResponse:
+        return HTMLResponse(
+            "<html><body>publicly cached</body></html>",
+            headers={"Cache-Control": "public, max-age=600"},
+        )
+
+    @bundle.router.get("/responses/private-max-age")
+    def response_private_max_age() -> StarletteResponse:
+        return HTMLResponse(
+            "<html><body>privately cached</body></html>",
+            headers={"Cache-Control": "private, max-age=60"},
+        )
+
+    @bundle.router.get("/responses/private-no-cache")
+    def response_private_no_cache() -> StarletteResponse:
+        return HTMLResponse(
+            "<html><body>private revalidated</body></html>",
+            headers={"Cache-Control": "private, no-cache"},
+        )
+
     app = FastAPI()
     setup_admin_state(app, bundle)
     app.include_router(bundle.router)
@@ -300,9 +321,10 @@ def test_the_csrf_cookie_is_minted_for_2xx_gets_except_204(
 
 
 def test_a_dynamic_response_keeps_its_own_cache_directive(stub_pool: StubPool) -> None:
-    """The admin marks its dynamic responses revalidate-only, but never over a
-    decision the response already made: overwriting an explicit ``no-store``
-    would leave a refused request's body storable by a shared cache."""
+    """The admin marks its dynamic responses revalidate-only, preserving an
+    explicit non-public storage-forbidding or private-revalidation policy
+    (``no-store``, ``private, no-cache``) while failing closed over permissive
+    ``public`` or ``max-age`` directives even when a CSRF cookie is minted."""
     client = _admin_client_with_response_outcomes(stub_pool)
 
     found = client.get("/responses/found")
@@ -312,6 +334,76 @@ def test_a_dynamic_response_keeps_its_own_cache_directive(stub_pool: StubPool) -
     uncacheable = client.get("/responses/uncacheable")
     assert uncacheable.status_code == 401
     assert uncacheable.headers["cache-control"] == "no-store"
+
+    private_revalidated = client.get("/responses/private-no-cache")
+    assert private_revalidated.status_code == 200
+    assert private_revalidated.headers["cache-control"] == "private, no-cache"
+    assert _csrf_cookie_lines(private_revalidated)
+
+    for permissive_path in ("/responses/public-max-age", "/responses/private-max-age"):
+        overwritten = client.get(permissive_path)
+        assert overwritten.status_code == 200
+        assert _csrf_cookie_lines(overwritten), "the 200 HTML response still mints the CSRF cookie"
+        assert overwritten.headers.get_list("cache-control") == ["no-cache"], (
+            f"{permissive_path} must not remain cacheable with a minted CSRF cookie"
+        )
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "expected_status"),
+    [("GET", "/no-such-page", 404), ("PUT", "/queues", 405)],
+    ids=["router-404", "router-405"],
+)
+def test_router_level_html_errors_carry_framing_and_cache_policy(
+    make_app: Callable[..., TestClient],
+    method: str,
+    path: str,
+    expected_status: int,
+) -> None:
+    """Unmatched-route 404 and method-mismatch 405 HTML responses are rendered
+    by the app-level error handler rather than a route class, so they must
+    still carry the mount's framing headers and revalidation cache policy."""
+    client = make_app()
+    response = client.request(method, path, headers={"Accept": "text/html"})
+
+    assert response.status_code == expected_status
+    assert response.headers["content-type"].startswith("text/html")
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers.get_list("content-security-policy") == ["frame-ancestors 'none'"]
+    assert response.headers["cache-control"] == "no-cache"
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "expected_status"),
+    [("GET", "/no-such-page", 404), ("PUT", "/queues", 405)],
+    ids=["router-404", "router-405"],
+)
+def test_router_level_html_errors_honor_same_origin_framing_and_host_csp(
+    stub_pool: StubPool,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+    expected_status: int,
+) -> None:
+    """Router-level 404/405 responses honor ``TASKQ_ADMIN_UI_FRAME_ANCESTORS=self``
+    and compose cleanly with a host's own ``Content-Security-Policy``."""
+    from taskq.web.admin import create_router, setup_admin_state
+
+    monkeypatch.setenv("TASKQ_ADMIN_UI_FRAME_ANCESTORS", "self")
+    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router)
+    client = TestClient(_AppendHostCsp(app))
+
+    response = client.request(method, path, headers={"Accept": "text/html"})
+
+    assert response.status_code == expected_status
+    assert response.headers["x-frame-options"] == "SAMEORIGIN"
+    assert response.headers["cache-control"] == "no-cache"
+    policies = response.headers.get_list("content-security-policy")
+    assert "frame-ancestors 'self'" in policies
+    assert _HOST_SCRIPT_SRC in policies
 
 
 # ── Strict host Content-Security-Policy (script-src 'self') ───────────────
@@ -413,7 +505,12 @@ class _CspResponseAudit(HTMLParser):
 
 
 def _script_violations(
-    client: TestClient, path: str, audit: _CspResponseAudit, assets: dict[str, Response]
+    client: TestClient,
+    path: str,
+    audit: _CspResponseAudit,
+    assets: dict[str, Response],
+    *,
+    static_prefix: str = "/static/",
 ) -> list[str]:
     """Every way one page's scripts can break a ``script-src 'self'`` policy."""
     problems: list[str] = []
@@ -437,8 +534,10 @@ def _script_violations(
         external += 1
         if (script["body"] or "").strip():
             problems.append(f"{path}: <script src={src!r}> also carries an inline body")
-        if not src.startswith("/static/"):
-            problems.append(f"{path}: {src!r} is not a same-origin /static asset")
+        if not src.startswith(static_prefix):
+            problems.append(
+                f"{path}: {src!r} is not a same-origin {static_prefix.rstrip('/')} asset"
+            )
             continue
         if src not in assets:
             assets[src] = client.get(src)
@@ -458,7 +557,12 @@ def _script_violations(
 
 
 def _response_violations(
-    client: TestClient, path: str, response: Response, assets: dict[str, Response]
+    client: TestClient,
+    path: str,
+    response: Response,
+    assets: dict[str, Response],
+    *,
+    static_prefix: str = "/static/",
 ) -> list[str]:
     problems: list[str] = []
     policies = response.headers.get_list("content-security-policy")
@@ -480,7 +584,7 @@ def _response_violations(
         f"{path}: javascript: URL in {name}= on <{tag}> ({value!r})"
         for tag, name, value in audit.javascript_urls
     ]
-    problems += _script_violations(client, path, audit, assets)
+    problems += _script_violations(client, path, audit, assets, static_prefix=static_prefix)
     return problems
 
 

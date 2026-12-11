@@ -178,6 +178,20 @@
         </form>
     </div>
 
+    {# Live-poll refusal notice: surfaces 401 (without redirect) or 403 so
+       stale rows never look live. Uses bare dot paths for @alpinejs/csp. #}
+    <div x-show="hasPollError"
+         x-cloak
+         role="alert"
+         class="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg p-3 text-sm text-red-700 dark:text-red-300 flex items-center justify-between gap-3">
+        <span x-text="pollError"></span>
+        <button type="button"
+                @click="reloadPage"
+                class="shrink-0 px-2.5 py-1 text-xs font-medium border border-red-300 dark:border-red-700 text-red-700 dark:text-red-300 rounded hover:bg-red-100 dark:hover:bg-red-900/40 transition-colors">
+            Reload page
+        </button>
+    </div>
+
     {# Table container #}
     {# The container id lives on the table fragment's own root (the partial
        both htmx and the poll's fetch receive) — not on this wrapper: a

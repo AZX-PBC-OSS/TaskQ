@@ -715,12 +715,15 @@ async def render_queues_page(app: FastAPI) -> str:
 # carries nothing that would lead a refused caller back into the mount.
 
 
-def assert_branded_minimal_chrome(html: str) -> None:
+def assert_branded_minimal_chrome(html: str, *, base_path: str = "") -> None:
     """The refusal still reads as the portal, without the authenticated chrome."""
-    assert "/static/admin.css" in html, "a minimal page still needs the portal's stylesheet"
-    assert "/static/chrome.js" in html, "the theme boot is not authenticated chrome"
+    prefix = base_path.rstrip("/")
+    assert f"{prefix}/static/admin.css" in html, (
+        "a minimal page still needs the portal's stylesheet"
+    )
+    assert f"{prefix}/static/chrome.js" in html, "the theme boot is not authenticated chrome"
     assert "data-theme-toggle" in html, "the dark-mode toggle stays available"
     assert "<nav" not in html, "the admin navigation leads only to pages that refuse this caller"
-    assert 'href="/"' not in html, "the brand must not link back into a refusing mount"
+    assert f'href="{prefix}/"' not in html, "the brand must not link back into a refusing mount"
     assert "Sign out" not in html, "a signed-out caller has no session to end"
     assert "Back to Queues" not in html, "the dead-end CTA is hidden along with the nav"

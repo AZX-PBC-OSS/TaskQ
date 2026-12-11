@@ -84,7 +84,7 @@ setup_admin_state(app, bundle, pg_pool=pool)  # call from your lifespan with its
 app.include_router(bundle.router, prefix="/admin")
 ```
 
-An unauthenticated browser navigation to `/admin/queues` becomes
+When `require_admin` raises `401`, an unauthenticated browser navigation to `/admin/queues` becomes
 `302 /login?next=%2Fadmin%2Fqueues`; the htmx and `admin.js` polls get the same
 target as `HX-Redirect` and navigate the whole page; a `403` from your
 dependency is shown as "Access denied" with a `Return to home` link and is

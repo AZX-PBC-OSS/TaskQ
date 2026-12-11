@@ -31,7 +31,7 @@ _MAX_RETURN_TO_LENGTH: int = 2048
 _LOGIN_NEXT_PARAM_RE: re.Pattern[str] = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}")
 
 
-def _validate_same_origin_path(url: str, *, param_name: str) -> str:
+def validate_same_origin_path(url: str, *, param_name: str) -> str:
     """Validate *url* as a same-origin absolute path and return it unchanged.
 
     Accepts an absolute path with an optional query string (``/login?tenant=x``)
@@ -90,6 +90,7 @@ class AuthRedirects:
     login_url: str | None = None
     login_next_param: str | None = "next"
     home_url: str | None = None
+    base_path: str = ""
 
     @classmethod
     def validated(
@@ -109,12 +110,10 @@ class AuthRedirects:
         login = (
             None
             if login_url is None
-            else _validate_same_origin_path(login_url, param_name="login_url")
+            else validate_same_origin_path(login_url, param_name="login_url")
         )
         home = (
-            None
-            if home_url is None
-            else _validate_same_origin_path(home_url, param_name="home_url")
+            None if home_url is None else validate_same_origin_path(home_url, param_name="home_url")
         )
         next_param = (
             None if login_next_param is None else _validate_login_next_param(login_next_param)
@@ -143,7 +142,12 @@ class AuthRedirects:
                     "the caller's own page to; choose another login_next_param "
                     "or set it to None"
                 )
-        return cls(login_url=login, login_next_param=next_param, home_url=home)
+        return cls(
+            login_url=login,
+            login_next_param=next_param,
+            home_url=home,
+            base_path=base_path.rstrip("/"),
+        )
 
     def sign_in_target(self, request: Request) -> str | None:
         """The sign-in URL for *request*, carrying the caller's own page, if any.
@@ -156,7 +160,11 @@ class AuthRedirects:
             return None
         if _targets_request_path(request, self.login_url):
             return None
-        return _with_return_to(self.login_url, self.login_next_param, _return_to(request))
+        return _with_return_to(
+            self.login_url,
+            self.login_next_param,
+            _return_to(request, base_path=self.base_path),
+        )
 
     def home_target(self, request: Request) -> str | None:
         """The configured home URL, unless *request* is already for it."""
@@ -209,15 +217,25 @@ def _targets_request_path(request: Request, target: str) -> bool:
     return request_path == target_path
 
 
-def _return_to(request: Request) -> str | None:
-    """The caller's own path and query, or ``None`` when it is not safe to echo."""
-    path = _request_path(request)
-    query = request.url.query
-    candidate = f"{path}?{query}" if query else path
+def _return_to(request: Request, *, base_path: str = "") -> str | None:
+    """A safe GET-able return destination for *request*, or ``None`` if unsafe.
+
+    ``GET`` and ``HEAD`` carry the page and query the caller asked for; any
+    mutating method (``POST``/``PUT``/``PATCH``/``DELETE``) lands on the mount
+    root instead so signing in does not navigate back to a POST-only endpoint
+    (``405``) or an unintended catch-all detail route.
+    """
+    if request.method in ("GET", "HEAD"):
+        path = _request_path(request)
+        query = request.url.query
+        candidate = f"{path}?{query}" if query else path
+    else:
+        root_path = str(request.scope.get("root_path") or "").rstrip("/")
+        candidate = f"{root_path}{base_path.rstrip('/')}/"
     if len(candidate) > _MAX_RETURN_TO_LENGTH:
         return None
     try:
-        return _validate_same_origin_path(candidate, param_name="return_to")
+        return validate_same_origin_path(candidate, param_name="return_to")
     except ValueError:
         return None
 

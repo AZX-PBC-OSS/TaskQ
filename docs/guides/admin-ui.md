@@ -199,21 +199,30 @@ mount root (a guaranteed redirect loop) or one whose query already carries
 `login_next_param`. `login_next_param=None` sends the caller to the bare login
 URL, for a login endpoint that reads no return path.
 
-What the mount does with them, and nothing else:
+What the mount does with them on pre-auth `401`/`403` refusals, and nothing else:
 
 | Refused request | Answer |
 |---|---|
 | A machine route (`/api/*`, `/jobs/api/*`, `/sse/*`, `/jobs/count`) or a non-HTML `Accept` | `401 {"detail": ...}` with `Cache-Control: no-store`; never a redirect |
-| An htmx request on a page route | when `login_url` is configured and not self-targeting, `401` with `HX-Redirect: <login target>`, so htmx navigates the whole page instead of swapping a login page into the table it polled |
+| An htmx request (`HX-Request: true`) on a page route | when `login_url` is configured and not self-targeting, `401` with `HX-Redirect: <login target>`, so htmx navigates the whole page instead of swapping a login page into the table it polled (`GET`/`HEAD` carry the requested page+query in `login_next_param`; non-`GET`/`HEAD` mutations carry the mount landing page `<base_path>/`) |
 | A browser `GET`/`HEAD` on a page route | `302` to `login_url` with the page it asked for appended as `login_next_param=<path?query>`, plus `Cache-Control: no-store`; the exception's other headers (`Set-Cookie`, `WWW-Authenticate`) survive the hand-off |
-| A browser `POST`/`PUT`/... | the `401` error page with a `Sign in` button - a mutating request is never replayed through a login redirect, which would lose the operation |
+| A browser `POST`/`PUT`/... | the `401` error page with a `Sign in` button pointing to `login_url` with `login_next_param=<base_path>/` (the mount landing page) so signing in lands on a valid `GET` page rather than `405` or an unintended detail route — a mutating request is never replayed through a login redirect |
 | A pre-auth `403` | the `403` error page ("Access denied") with `Return to home`; never the login route, because the caller already authenticated |
 | A post-auth `401`/`403` | the ordinary authenticated error page, with the admin chrome and `Back to Queues`; no login redirect |
 
-The return path is derived from the ASGI scope (`root_path` plus the request's
+`login_url`, `login_next_param`, and `HX-Redirect` govern pre-auth `401` refusals.
+A dependency that raises its own `3xx` redirect — including TaskQ's built-in
+OIDC/SAML `create_auth_dependency()` on browser HTML navigations — passes through
+untouched with its own `Location` taking precedence. Custom redirect-based
+dependencies should raise `401` (not `302`) for non-HTML and `HX-Request: true`
+requests so htmx does not transparently follow `302` and swap a login page into
+the polled container (TaskQ's built-in SSO dependency already does this).
+
+For `GET`/`HEAD` requests, the return path is derived from the ASGI scope (`root_path` plus the request's
 own path and query), never from `Host`, `Referer`, `X-Forwarded-Host`, or
 `HX-Current-URL`: those are caller-supplied, so trusting one would turn your
-login route into an open redirect. A return path longer than 2048 characters,
+login route into an open redirect. For non-`GET`/`HEAD` requests, the return
+path is the mount landing page (`<root_path><base_path>/`). A return path longer than 2048 characters,
 or one that is not a safe same-origin path, is dropped rather than reflected -
 the hand-off still happens, just without a `next`. A request whose path is
 already the login (or home) route keeps the error page instead, because

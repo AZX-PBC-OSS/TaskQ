@@ -29,6 +29,7 @@ from fastapi import HTTPException, Request
 from fastapi.responses import RedirectResponse, Response
 
 from taskq._token_auth import ascii_tokens_match
+from taskq.web.admin._auth_redirect import validate_same_origin_path
 
 __all__ = [
     "SESSION_COOKIE_NAME",
@@ -315,13 +316,15 @@ def _accepts_html(request: Request) -> bool:
 
 
 def _unauthorized(request: Request, login_path: str) -> NoReturn:
-    """Raise 401 (API) or redirect to *login_path* (browser navigation).
+    """Raise 401 (API or htmx request) or redirect to *login_path* (browser navigation).
 
     The redirect is uncacheable: it is answered per caller, and a shared cache
     that stored it would replay the hand-off to a browser whose session has
-    since changed.
+    since changed. ``HX-Request: true`` requests always get ``401`` even when
+    ``Accept: text/html`` is present, so htmx does not transparently follow a
+    ``302`` and swap a login page into the polled container.
     """
-    if _accepts_html(request):
+    if _accepts_html(request) and request.headers.get("hx-request", "").lower() != "true":
         raise HTTPException(
             status_code=302,
             headers={"location": login_path, "cache-control": "no-store"},
@@ -393,7 +396,11 @@ def create_auth_dependency(
     returns them to the same refusal - a redirect loop with no way out. 403 is
     the honest answer, and the deployment's admin UI surface renders it as
     "Access denied".
+
+    *login_path* must be a same-origin absolute path (raises ``ValueError``
+    otherwise).
     """
+    login_path = validate_same_origin_path(login_path, param_name="login_path")
 
     async def _dependency(request: Request) -> IdentityClaims:
         cookie = request.cookies.get(session_manager.cookie_name)

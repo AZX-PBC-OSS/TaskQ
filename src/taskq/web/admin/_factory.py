@@ -47,6 +47,9 @@ from taskq.web.admin._constants import (
 from taskq.web.admin._error_handling import (
     AdminErrorBoundaryRoute,
     HostApplication,
+    apply_dynamic_cache_control,
+    apply_framing_headers,
+    framing_policy,
     install_admin_error_handlers,
     uninstall_admin_error_handlers,
 )
@@ -727,13 +730,6 @@ class _FramingHeadersRoute(AdminErrorBoundaryRoute):
 
     frame_ancestors: str = "none"
 
-    def _framing_policy(self) -> tuple[str, str]:
-        ancestors = self.frame_ancestors
-        return (
-            f"frame-ancestors '{ancestors}'",
-            "DENY" if ancestors == "none" else "SAMEORIGIN",
-        )
-
     def _apply_framing_headers(self, response: Response) -> None:
         """Refuse framing on every response through this route class.
 
@@ -770,12 +766,7 @@ class _FramingHeadersRoute(AdminErrorBoundaryRoute):
         that quietly loses the header, and the directive is inert on a JSON or
         static response.
         """
-        csp, x_frame_options = self._framing_policy()
-        if "content-security-policy" in response.headers:
-            response.headers.append("Content-Security-Policy", csp)
-        else:
-            response.headers["Content-Security-Policy"] = csp
-        response.headers["X-Frame-Options"] = x_frame_options
+        apply_framing_headers(response, frame_ancestors=self.frame_ancestors)
 
     def _frame_http_exception(self, exc: StarletteHTTPException) -> None:
         """Carry framing into the host handler when no admin renderer answers."""
@@ -784,7 +775,7 @@ class _FramingHeadersRoute(AdminErrorBoundaryRoute):
             for name, value in (exc.headers or {}).items()
             if name.lower() != "x-frame-options"
         }
-        csp, x_frame_options = self._framing_policy()
+        csp, x_frame_options = framing_policy(self.frame_ancestors)
         for name in headers:
             if name.lower() == "content-security-policy":
                 # A dict cannot hold a second CSP field; comma-joining preserves
@@ -884,13 +875,12 @@ class _CsrfRoute(_FramingHeadersRoute):
                     token = request.cookies.get(_CSRF_COOKIE_NAME) or secrets.token_hex(32)
                     request.state._csrf_token = token
             response = await framing_handler(request)
-            # Dynamic admin responses are revalidated, never reused blind. The
-            # `setdefault` is what keeps whatever cache decision the response
-            # already carries - a host route's explicit `no-store`, a redirect's
-            # own policy - from being overwritten into a fleet-cacheable one.
-            ct = response.headers.get("content-type", "")
-            if "text/html" in ct or "application/json" in ct:
-                response.headers.setdefault("Cache-Control", "no-cache")
+            # Dynamic admin responses are revalidated, never reused blind. Only
+            # non-public storage-forbidding or private-revalidation policies
+            # (``no-store``, ``private, no-cache``) survive intact; weaker or
+            # public directives are replaced with ``no-cache`` so a shared cache
+            # cannot store an authenticated response carrying a CSRF cookie.
+            apply_dynamic_cache_control(response)
             self._warn_on_scheme_mismatch(request)
             # The cookie is the CSRF token's second half, so it is minted for
             # the response a form is rendered into, and nothing else: a
@@ -1481,6 +1471,7 @@ def setup_admin_state(
         login_url=bundle.login_url,
         login_next_param=bundle.login_next_param,
         home_url=bundle.home_url,
+        frame_ancestors=bundle.settings.admin_ui_frame_ancestors,
     )
 
 
