@@ -566,8 +566,8 @@ async def test_the_node_panel_bounds_the_error_fields_it_serves(
             "reached the node panel"
         )
         # the panel's own '[truncated: +N characters stay in the row]' suffix
-        # (Q5's fix), or the estate's older '... (N more characters)' shape — a
-        # silent cut reads as the whole value.
+        # or the estate's older '... (N more characters)' shape — a silent cut
+        # reads as the whole value.
         assert (
             "[truncated:" in value or "more characters" in value or value.endswith(("...", "…"))
         ), (

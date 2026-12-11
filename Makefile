@@ -206,8 +206,8 @@ css:
 # The first-party Admin JavaScript static gate. `npm ci`, not `npm install`:
 # the lock exactly as CI installs it, so a stale package-lock.json fails here
 # instead of on the runner. `lint:js` in package.json is the gate's single
-# definition (oxlint scoped to the four first-party files), and .oxlintrc.json
-# holds the browser environment, the Alpine/lucide globals and the severities.
+# definition (oxlint over src/taskq/web/static), and .oxlintrc.json holds
+# the browser environment, Alpine/lucide globals, *.min.js ignore, and severities.
 lint-js:
 	npm ci
 	npm run lint:js

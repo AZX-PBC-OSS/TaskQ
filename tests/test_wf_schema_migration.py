@@ -1,11 +1,11 @@
-"""The workflow schema round's structural + measured pins (the enqueue-latency band's own section, §16.4).
+"""The workflow schema round's structural and measured pins for the enqueue-latency band.
 
 Structural (the lock-scope family's form): the three-file single-lock-class
 split, the seam-only id generation in the DDL, the phase-obligations
 header, the additive-only rule (every file is a ``pre_`` file — no
 workflow ``post_`` ever ships for v1), and the dispatch-claim exclusion
-clause's presence at every claimable-row site. The IMPORT pin (§16.1's
-law) runs on the AST harness (``tests/_import_discipline.py``) + a fresh
+clause's presence at every claimable-row site. The lazy-import check
+runs on the AST harness (``tests/_import_discipline.py``) + a fresh
 interpreter, with the mutated-``__init__`` red scenario.
 
 Measured (PG): pin 1 — both table shapes built, 10k seeded rows, the
@@ -170,7 +170,7 @@ def test_dispatch_claim_carries_the_join_wait_exclusion() -> None:
     assert "AND j.deps_pending = 0" in dispatch
 
 
-# ── Pin 3: the import pin (the §16.1 law, on the AST harness) ────────────
+# ── Pin 3: lazy workflows import discipline (AST harness + subprocess) ──
 
 
 def test_import_law_taskq_never_imports_workflows() -> None:
@@ -183,7 +183,7 @@ def test_import_law_taskq_never_imports_workflows() -> None:
     offenders = _import_discipline.couples_to_at_import_time(taskq, "taskq.workflows")
     assert not offenders, (
         f"taskq/__init__.py imports taskq.workflows at module scope: {offenders} "
-        "(the §16.1 import law: import taskq never imports the package)"
+        "(importing taskq must never import taskq.workflows)"
     )
 
     out = subprocess.run(  # Why: the fresh-interpreter probe runs the same venv's interpreter with a fixed argv.
@@ -201,7 +201,7 @@ def test_import_law_taskq_never_imports_workflows() -> None:
     assert '"violates": false' in out, out
 
 
-#: §16.1's boot surfaces (the widening): every process entry the
+#: Boot surfaces that must keep taskq.workflows unloaded: every process entry the
 #: package ships — the library root, the worker's boot entry (the
 #: intercept seam), the CLI, the web assembly, and the admin's workflow
 #: pages module. The pin's old probe checked only ``taskq/__init__``, so
@@ -221,12 +221,11 @@ _IMPORT_LAW_SURFACES = (
 
 @pytest.mark.parametrize("surface", _IMPORT_LAW_SURFACES)
 def test_import_law_every_boot_surface_never_imports_workflows(surface: str) -> None:
-    """The §16.1 law, widened : importing any boot surface must
-    leave ``taskq.workflows`` unloaded — a module-scope workflows import
-    anywhere in the surface's transitive tree is rejected. The admin's
-    page modules are the proven violator (lazy-discovery loads them only
-    when the pages render; their seams import lazily — the
-    ``_wf_actions`` pattern)."""
+    """Importing any core boot surface must leave ``taskq.workflows`` unloaded —
+    a module-scope workflows import anywhere in the surface's transitive tree
+    is rejected. The admin's page modules are the proven violator
+    (lazy-discovery loads them only when the pages render; their seams import
+    lazily — the ``_wf_actions`` pattern)."""
     out = subprocess.run(  # noqa: S603 # Why: the fresh-interpreter probe runs the same venv's interpreter with a fixed argv; the surface strings are the pin module's own constant tuple, never user input.
         [
             sys.executable,

@@ -5,7 +5,7 @@
   "scripts": {
     "build": "tailwindcss -i src/taskq/web/static/tailwind.css -o src/taskq/web/static/admin.css --minify",
     "watch": "tailwindcss -i src/taskq/web/static/tailwind.css -o src/taskq/web/static/admin.css --watch",
-    "lint:js": "oxlint --deny-warnings src/taskq/web/static/admin.js src/taskq/web/static/chrome.js src/taskq/web/static/realtime.js src/taskq/web/static/workflows.js"
+    "lint:js": "oxlint --deny-warnings src/taskq/web/static"
   },
   "dependencies": {
     "@tailwindcss/cli": "^4.3.5",

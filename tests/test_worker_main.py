@@ -1003,7 +1003,7 @@ async def test_register_worker_metadata_carries_workflow_execution_stamp(
     """The capable boot's stamp: `workflow_execution=True` rides the
     workers row's metadata — the claim fence's execution leg reads it as
     data (one pkey probe per round), so a flow row is claimable only by a
-    worker whose boot ran the F3 projection (the definitions imported)."""
+    worker whose boot projected its workflow actor definitions."""
     mock_conn = AsyncMock()
     mock_pool = MagicMock()
     mock_pool.acquire.return_value.__aenter__ = AsyncMock(return_value=mock_conn)

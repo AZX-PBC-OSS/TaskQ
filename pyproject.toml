@@ -365,9 +365,7 @@ ignore = [
 "tests/test_wf_loop_pins.py" = ["S608"]
 # The HITL pin file: the SAME shape — the f-strings' ONLY
 # interpolation is the module fixture's schema identifier (wf_schema /
-# module_pg_schema), values all $N-bound. The probe modules run directly
-# (pytest node ids, not import surfaces): tests/conftest.py's
-# collect_ignore_glob keeps them out of the default collection.
+# module_pg_schema), values all $N-bound.
 "tests/test_wf_hitl_pins.py" = ["S608"]
 # The hold/map and timer pin files: the same shape — the f-strings' ONLY
 # interpolation is the module fixture's schema identifier (wf_schema /
@@ -393,6 +391,8 @@ ignore = [
 # interpolation, values all $N-bound).
 "tests/test_wf_retention_arms.py" = ["S608"]
 "tests/test_wf_phase3_cure_pins.py" = ["S608"]
+# The probe modules run directly (pytest node ids, not import surfaces):
+# tests/conftest.py's collect_ignore_glob keeps them out of default collection.
 "tests/probes_hold_identity.py" = ["S608"]
 "tests/probes_loop_machinery.py" = ["S608"]
 # Same rationale as tests/e2e and migrate.py: only the schema identifier is
@@ -949,7 +949,7 @@ markers = [
 #       --gremlins --gremlin-executor=subprocess --gremlin-report=console,json
 # (the pins file holds the door raises).
 #
-# 3. The retry-sniffing surface (PR #656): the Retry-After header
+# 3. The retry-header and failure-taxonomy surface: the Retry-After header
 #    sniffing (_extract_http_status / _header_lookup /
 #    _extract_retry_after_header / _parse_retry_after) and the
 #    failure-taxonomy classifier (failure_taxonomy_classifier + its
@@ -1002,8 +1002,8 @@ paths = [
     "src/taskq/workflows/_worker_execution.py",
     "src/taskq/worker/_wf_seam.py",
     "src/taskq/workflows/api/_sql_loop.py",
-    # 5. The phase-2 guard statements' surfaces: the fail-closed cascade's
-    #    block/peers/flow
+    # 5. The workflow propagation, status, sweep, and pruner guard statements:
+    #    the fail-closed cascade's block/peers/flow
     #    arms + the absorbed decrement's policy filter + the fan-in cap's
     #    three arms (_sql_finalize), the rederive's blocked_required +
     #    flow-fenced + cancelled_parent (+ cancelled_parent_events /
@@ -1039,12 +1039,10 @@ branch = true
 omit = ["tests/*", "**/__pycache__/*"]
 
 [tool.coverage.report]
-# exclude_also extends coverage's own anchored defaults (pragma: no cover,
-# standalone and single-line `...` stubs, `if TYPE_CHECKING:`) rather than
-# replacing them. A hand-written exclude_lines used to list an unanchored
-# `...`, which substring-matches every signature carrying a variadic
-# annotation (tuple[str, ...], Callable[..., T]) and silently dropped those
-# whole function bodies from measurement.
+# Extend coverage's anchored defaults (pragma: no cover, standalone `...`
+# stubs, `if TYPE_CHECKING:`) rather than overriding `exclude_lines`; an
+# unanchored `...` pattern would match variadic annotations such as
+# `tuple[str, ...]` or `Callable[..., T]` and drop their bodies from coverage.
 exclude_also = [
     "raise NotImplementedError",
     "def __repr__",

@@ -195,7 +195,7 @@ uv run --no-sync ruff format .
 uv run --no-sync ruff format --check .
 ```
 
-The Admin UI's first-party JavaScript (`src/taskq/web/static/admin.js`, `chrome.js`, `realtime.js`, `workflows.js`) is linted by `oxlint`, pinned in `package.json`'s `devDependencies` and configured in `.oxlintrc.json`. `make lint-js` runs exactly the command CI runs (`npm ci` then `npm run lint:js`); the vendored `*.min.js` bundles are outside the checked set by construction, so a new first-party Admin JS file has to be named in the `lint:js` script to be checked.
+The Admin UI's first-party JavaScript under `src/taskq/web/static` is linted by `oxlint`, pinned in `package.json`'s `devDependencies` and configured in `.oxlintrc.json` (which ignores vendored `*.min.js` bundles). `make lint-js` runs the same command CI runs (`npm ci` then `npm run lint:js`), so any new first-party Admin JS file in `src/taskq/web/static` is checked automatically.
 
 ### Running All Quality Checks
 

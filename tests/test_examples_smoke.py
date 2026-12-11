@@ -114,6 +114,34 @@ def test_ledger_feed_validation_produces_expected_quarantine_reasons(
     assert dict(actual) == expected_invalid_reason_counts(66)
 
 
+def test_ledger_validation_posting_date_horizon_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Posting dates on the pinned local calendar day are accepted; the next day is refused."""
+    from datetime import date, timedelta
+
+    import examples.ledger_import.models as ledger_models
+    import examples.ledger_import.workflow as ledger_workflow
+
+    pinned_today = date(2026, 6, 15)
+    monkeypatch.setattr(ledger_models, "posting_date_today", lambda: pinned_today)
+    monkeypatch.setattr(ledger_workflow, "posting_date_today", lambda: pinned_today)
+
+    base_row: dict[str, object] = {
+        "entry_id": "e_boundary",
+        "account": "AC000001",
+        "amount": 100.0,
+        "currency": "USD",
+        "memo": "boundary check",
+    }
+
+    today_row = {**base_row, "posted_at": pinned_today.isoformat()}
+    tomorrow_row = {**base_row, "posted_at": (pinned_today + timedelta(days=1)).isoformat()}
+
+    assert ledger_workflow.validation_reasons(today_row) == []
+    assert ledger_workflow.validation_reasons(tomorrow_row) == ["posted_at_not_in_future"]
+
+
 # ── Trigger app enqueue smoke ──────────────────────────────────
 
 

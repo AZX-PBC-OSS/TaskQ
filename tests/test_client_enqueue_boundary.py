@@ -78,7 +78,7 @@ def _next_line() -> int:
     return sys._getframe(1).f_lineno + 1
 
 
-# ── D2: the deprecation warning blames the user's call line ──────────────
+# ── Deprecation warning blames the caller's enqueue line ────────────────
 
 
 async def test_schedule_to_close_warning_blames_jobs_client_caller() -> None:
@@ -125,7 +125,7 @@ async def test_schedule_to_close_warning_blames_taskq_facade_caller() -> None:
     )
 
 
-# ── D3: naive datetimes and negative intervals are rejected ──────────────
+# ── Naive datetimes and negative intervals are rejected ─────────────────
 
 
 async def test_naive_scheduled_at_rejected() -> None:

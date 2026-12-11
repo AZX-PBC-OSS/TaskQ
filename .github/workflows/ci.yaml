@@ -82,7 +82,7 @@ jobs:
     #
     # The first-party Admin JavaScript is linted here too: oxlint
     # (.oxlintrc.json, pinned in devDependencies) is the only linter
-    # those four browser files get, and this job already pays the Node
+    # the first-party browser files get, and this job already pays the Node
     # install and the one-minute billing floor, so a second job would only
     # add a runner spin-up and a lane to keep in step.
     runs-on: ubuntu-latest
@@ -97,9 +97,10 @@ jobs:
       - name: Install the pinned Node dependencies
         run: npm ci
 
-      # `lint:js` in package.json is the gate's single definition: it scopes
-      # oxlint to the four first-party files, so the vendored *.min.js bundles
-      # are excluded by construction rather than by an ignore glob.
+      # `lint:js` in package.json is the gate's single definition: it runs
+      # oxlint across src/taskq/web/static (ignoring vendored *.min.js via
+      # .oxlintrc.json), so any new first-party Admin JS file is checked
+      # automatically.
       - name: Lint the first-party Admin JavaScript
         run: |
           set -euo pipefail
