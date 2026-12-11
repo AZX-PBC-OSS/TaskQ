@@ -200,6 +200,57 @@ async def _for_each[T](
     return ItemOutcomes(total=total, succeeded=succeeded, failed=failed)
 
 
+def _validate_progress_args(
+    *,
+    step: int | None,
+    percent: float | None,
+    detail: str | None,
+) -> None:
+    """Validate scalar ``progress()`` arguments before any buffer or sink mutation.
+
+    Shared between :meth:`JobContext.progress` and the testing subclass so
+    the harness rejects the exact same malformed inputs as production.
+    """
+    # Numeric type-and-finiteness gates first, before any serialization
+    # or buffer mutation (the established no-mutation-on-raise contract
+    # this call's other guards hold): the buffer's retire protocol keys
+    # on ``==`` equality between the pending state and the flushed
+    # snapshot, and ``nan != nan`` is True in Python, so a single
+    # ``percent=float("nan")`` call would never retire its pending
+    # entry - the buffer stays dirty forever and the flush loop
+    # re-writes the row every tick for the job's remaining lifetime
+    # (unbounded work a one-line actor bug produces). The same gate
+    # keeps the wire honest: meteorjson and pydantic both silently
+    # serialize a non-finite float as ``null``, so an inf percent would
+    # be stored as a null it never declared, and a str percent ("half")
+    # coerces onto the Redis event but stores as a string in the row -
+    # the two progress surfaces diverging. Rejected at the trust
+    # boundary instead, the settings.py ``_finite_float`` hook's rule
+    # (finiteness only; no range: a percent of 150.0 stays legal, range
+    # is the actor's semantics) applied at the runtime gate.
+    if percent is not None:
+        # The isinstance checks look unnecessary to a type checker
+        # because the annotations say float | None - actor code is
+        # under no such discipline at runtime, and the confused types
+        # are exactly what this gate exists for (see the tests that
+        # feed a str percent through the real path).
+        if isinstance(percent, bool) or not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance]
+            percent, (int, float)
+        ):
+            raise TypeError(f"percent must be a number, got {type(percent).__name__}")
+        if not math.isfinite(percent):
+            raise ValueError(f"percent must be a finite number, got {percent!r}")
+    if step is not None and (isinstance(step, bool) or not isinstance(step, int)):  # pyright: ignore[reportUnnecessaryIsInstance]
+        # An int on the wire (``ProgressEvent.step: int | None``); a
+        # non-int step would pass the buffer and then fail the
+        # publish's pydantic validation downstream (the event silently
+        # dropped, a progress-publish-failure logged per call) while
+        # the flush still stores the junk - refused here instead.
+        raise TypeError(f"step must be an int, got {type(step).__name__}")
+    if detail is not None and not isinstance(detail, str):  # pyright: ignore[reportUnnecessaryIsInstance]
+        raise TypeError(f"detail must be a str, got {type(detail).__name__}")
+
+
 _log: structlog.stdlib.BoundLogger = structlog.get_logger(__name__)
 
 
@@ -610,44 +661,7 @@ class JobContext[P: BaseModel]:
         :func:`taskq.progress._publish._publish_progress_event_coalesced`
         for the full residual.
         """
-        # Numeric type-and-finiteness gates first, before any serialization
-        # or buffer mutation (the established no-mutation-on-raise contract
-        # this call's other guards hold): the buffer's retire protocol keys
-        # on ``==`` equality between the pending state and the flushed
-        # snapshot, and ``nan != nan`` is True in Python, so a single
-        # ``percent=float("nan")`` call would never retire its pending
-        # entry - the buffer stays dirty forever and the flush loop
-        # re-writes the row every tick for the job's remaining lifetime
-        # (unbounded work a one-line actor bug produces). The same gate
-        # keeps the wire honest: orjson and pydantic both silently
-        # serialize a non-finite float as ``null``, so today's inf percent
-        # is stored as a null it never declared, and a str percent ("half")
-        # coerces onto the Redis event but stores as a string in the row -
-        # the two progress surfaces diverging. Rejected at the trust
-        # boundary instead, the settings.py ``_finite_float`` hook's rule
-        # (finiteness only; no range: a percent of 150.0 stays legal, range
-        # is the actor's semantics) applied at the runtime gate.
-        if percent is not None:
-            # The isinstance checks look unnecessary to a type checker
-            # because the annotations say float | None - actor code is
-            # under no such discipline at runtime, and the confused types
-            # are exactly what this gate exists for (see the tests that
-            # feed a str percent through the real path).
-            if isinstance(percent, bool) or not isinstance(  # pyright: ignore[reportUnnecessaryIsInstance]
-                percent, (int, float)
-            ):
-                raise TypeError(f"percent must be a number, got {type(percent).__name__}")
-            if not math.isfinite(percent):
-                raise ValueError(f"percent must be a finite number, got {percent!r}")
-        if step is not None and (isinstance(step, bool) or not isinstance(step, int)):  # pyright: ignore[reportUnnecessaryIsInstance]
-            # An int on the wire (``ProgressEvent.step: int | None``); a
-            # non-int step passes the buffer today and then fails the
-            # publish's pydantic validation downstream (the event silently
-            # dropped, a progress-publish-failure logged per call) while
-            # the flush still stores the junk - refused here instead.
-            raise TypeError(f"step must be an int, got {type(step).__name__}")
-        if detail is not None and not isinstance(detail, str):  # pyright: ignore[reportUnnecessaryIsInstance]
-            raise TypeError(f"detail must be a str, got {type(detail).__name__}")
+        _validate_progress_args(step=step, percent=percent, detail=detail)
 
         data_json: bytes | None = None
         if (data is not None or detail is not None) and self._worker_settings is not None:

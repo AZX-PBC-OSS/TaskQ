@@ -101,6 +101,52 @@ async def test_documented_method_surface_is_exercisable_through_the_mirror(
     )
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "expected_exc", "match"),
+    [
+        ({"percent": float("nan")}, ValueError, "percent must be a finite number"),
+        ({"percent": float("inf")}, ValueError, "percent must be a finite number"),
+        ({"percent": True}, TypeError, "percent must be a number"),
+        ({"percent": "half"}, TypeError, "percent must be a number"),
+        ({"step": True}, TypeError, "step must be an int"),
+        ({"step": "1"}, TypeError, "step must be an int"),
+        ({"detail": 123}, TypeError, "detail must be a str"),
+    ],
+    ids=[
+        "percent_nan",
+        "percent_inf",
+        "percent_bool",
+        "percent_str",
+        "step_bool",
+        "step_str",
+        "detail_int",
+    ],
+)
+async def test_progress_rejects_invalid_scalar_arguments_without_recording(
+    actor_runner: ActorRunnerCallable,
+    memory_jobs: InMemoryBackend,
+    kwargs: dict[str, object],
+    expected_exc: type[Exception],
+    match: str,
+) -> None:
+    """Invalid scalar arguments to ``ctx.progress(...)`` fail through
+    ``actor_runner`` with the same error type and message as production,
+    leaving ``ctx.progress_reports`` unchanged."""
+    contexts: list[JobContext[BaseModel]] = []
+    baseline = {"seq": 1, "step": 1, "percent": 25.0, "detail": None, "data": None}
+
+    async def reporter(payload: object, ctx: JobContext[BaseModel]) -> object:
+        contexts.append(ctx)
+        await ctx.progress(step=1, percent=25.0)
+        await ctx.progress(**kwargs)  # pyright: ignore[reportArgumentType]  # Why: parametrize table exercises malformed runtime arguments against the scalar validation gate.
+        return {"ok": True}
+
+    with pytest.raises(expected_exc, match=match):
+        await actor_runner(reporter, {}, backend=memory_jobs)
+
+    assert contexts[0].progress_reports == [baseline]
+
+
 async def test_mirror_context_check_cancelled_raises_on_a_cancelled_dispatch(
     actor_runner: ActorRunnerCallable,
     memory_jobs: InMemoryBackend,

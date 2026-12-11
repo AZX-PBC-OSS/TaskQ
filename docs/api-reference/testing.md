@@ -36,6 +36,16 @@ Prefer `from taskq.clock import FakeClock` (or the shorter
 `from taskq import FakeClock`) in new code; `taskq.testing.clock` exists for
 backcompat and keeps working.
 
+## `JobContext`
+
+`taskq.testing.JobContext` subclasses `taskq.context.JobContext`, so test
+contexts satisfy `isinstance(..., taskq.context.JobContext)` and strict static
+type checks directly. Its constructor preserves its established positional
+parameter order (which differs from `taskq.context.JobContext`), so prefer
+keyword arguments when constructing one directly. Because the testing
+constructor intentionally omits production's private worker-wiring parameters,
+`dataclasses.replace` is not supported on `taskq.testing.JobContext`.
+
 ## Namespace surface
 
 `taskq.testing.__all__` is the package contract: 44 names, each re-exported

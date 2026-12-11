@@ -3,7 +3,7 @@
 :class:`JobContext` subclasses :class:`taskq.context.JobContext`, so a test
 context IS the production contract: an ``isinstance`` check, the DI
 passthrough gate, and a parameter annotated ``JobContext[P]`` all accept it.
-On top of the inherited contract it carries two testing-only members:
+On top of the inherited contract it carries two testing-only dataclass fields:
 
 ``deps``
     A mapping the ``actor_runner`` fixture and a small number of
@@ -12,8 +12,9 @@ On top of the inherited contract it carries two testing-only members:
     The recorded sink for :meth:`JobContext.progress`; the fixture path has
     no Redis/Postgres wiring, so reports are recorded rather than published.
 
-It also exposes ``abort_requested``, the public spelling of the inherited
-sync-cancel flag, so the two cancellation spellings share one event.
+It also exposes ``abort_requested``, a harness-only convenience property
+aliasing the inherited ``_abort_requested`` sync-cancel event so both
+cancellation spellings share one event.
 
 Why ``deps`` exists here rather than on production: dependency resolution in
 production goes through :func:`taskq._di.solver.solve_dependencies`, which
@@ -34,7 +35,10 @@ from pydantic import BaseModel
 
 from taskq.backend._protocol import JobId
 from taskq.client._enqueuer import SubJobEnqueuer
-from taskq.context import CancelOrigin
+from taskq.context import (
+    CancelOrigin,
+    _validate_progress_args,  # pyright: ignore[reportPrivateUsage]  # Why: share production's exact scalar progress() validation so the harness cannot certify inputs production rejects.
+)
 from taskq.context import JobContext as _ProductionJobContext
 
 __all__ = ["JobContext"]
@@ -48,11 +52,14 @@ class JobContext[P: BaseModel](_ProductionJobContext[P]):
     inherited unchanged (``cancellation_requested``, ``cancel_origin``,
     ``cancel_reason``, ``cancel_principal``, ``check_cancelled``,
     ``should_abort``, ``for_each``, the cancel stamps); only
-    :meth:`progress` is overridden, to record instead of publish, and
-    ``abort_requested`` surfaces the inherited sync-cancel flag.
+    :meth:`progress` is overridden, to validate and record instead of
+    publish. ``deps`` and ``progress_reports`` are the two testing-only
+    dataclass fields, while ``abort_requested`` is a harness-only
+    convenience property aliasing ``_abort_requested``.
 
-    The constructor keeps this class's established positional order, so
-    existing positional callers are unaffected. It deliberately omits
+    The constructor keeps this class's established positional order, which
+    differs from :class:`taskq.context.JobContext`, so keyword arguments
+    are recommended when constructing directly. It deliberately omits
     production's private worker-wiring parameters, which also makes
     ``dataclasses.replace`` unsupported: the generated ``replace`` would try
     to hand those parameters back to this constructor.
@@ -142,9 +149,11 @@ class JobContext[P: BaseModel](_ProductionJobContext[P]):
         data: dict[str, object] | None = None,
     ) -> None:
         """Record a progress report on the context (see
-        ``progress_reports``). Signature and ``seq`` monotonicity mirror the
-        production :meth:`taskq.context.JobContext.progress`; the harness
-        never blocks on the network because it never publishes."""
+        ``progress_reports``). Signature, scalar argument validation, and
+        ``seq`` monotonicity mirror the production
+        :meth:`taskq.context.JobContext.progress`; the harness never blocks
+        on the network because it never publishes."""
+        _validate_progress_args(step=step, percent=percent, detail=detail)
         self.progress_reports.append(
             {
                 "seq": len(self.progress_reports) + 1,
