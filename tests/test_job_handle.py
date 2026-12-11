@@ -29,6 +29,7 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
+from taskq._ids import new_uuid
 from taskq.backend._protocol import Backend, EnqueueArgs, JobId, JobRow, JobStatus
 from taskq.client import CancelResult, JobHandle, JobsClient, NotFinished
 from taskq.client import _handle as handle_module
@@ -36,6 +37,7 @@ from taskq.exceptions import JobFailed, ResultUnavailable
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend, PassthroughPayload
 from taskq.testing.jobs import make_enqueue_args, make_job_row
+from taskq.testing.pg import create_worker
 from tests._ns_patch import patch_ns
 
 # ── Helpers ────────────────────────────────────────────────────────────
@@ -262,6 +264,47 @@ class TestPollResult:
 
         assert isinstance(outcome, _OrderResult)
         assert outcome.order_id == "ord_1"
+
+    @pytest.mark.integration
+    async def test_poll_result_has_the_same_outcome_on_each_backend(
+        self, backend_pair: Backend
+    ) -> None:
+        """The public polling contract holds through both real backend
+        implementations, including the row transition between reads."""
+        row = await backend_pair.enqueue(make_enqueue_args(scheduled_at=_START))
+        handle = JobHandle(
+            backend=backend_pair,
+            row=row,
+            result_adapter=TypeAdapter(_OrderResult),
+            was_existing=False,
+        )
+
+        assert await handle.poll_result() == NotFinished(status="pending")
+
+        worker_id = new_uuid()
+        if not isinstance(backend_pair, InMemoryBackend):
+            async with backend_pair._worker_pool.acquire() as conn:  # pyright: ignore[reportAttributeAccessIssue]  # Why: the real PG backend's pool is the fixture's worker-registration seam.
+                await create_worker(conn, backend_pair._schema_name, worker_id)  # pyright: ignore[reportAttributeAccessIssue]  # Why: the row's schema is fixture-owned.
+
+        claimed = await backend_pair.dispatch_batch(
+            worker_id=worker_id,
+            queues=[row.queue],
+            limit=1,
+            lock_lease=timedelta(seconds=60),
+        )
+        assert len(claimed) == 1
+        assert await handle.poll_result() == NotFinished(status="running")
+
+        assert await backend_pair.mark_succeeded(
+            row.id,
+            worker_id,
+            {"order_id": "ord-shared"},
+            attempt=claimed[0].attempt,
+            claim_epoch=claimed[0].claim_epoch,
+        )
+
+        assert await handle.poll_result(read_timeout=2.0) == _OrderResult(order_id="ord-shared")
+        assert handle.row.status == "succeeded"
 
     async def test_poll_result_returns_none_for_a_finished_none_returning_actor(self) -> None:
         """``JobHandle[None]`` terminal success is ``None``, unambiguously

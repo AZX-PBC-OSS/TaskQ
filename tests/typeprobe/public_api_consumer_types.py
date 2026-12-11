@@ -30,13 +30,14 @@ from taskq import (
     ProgressTreeTooLargeError,
     QueueDepthSummary,
     QueueSummary,
+    ReloadSchedule,
     TaskQ,
     WorkerFleetSummary,
     WorkerInfo,
     WorkerSettings,
     retention_policy_floor,
 )
-from taskq.auth import RedisCredentialProvider, make_redis_client_factory
+from taskq.auth import PgCredentialProvider, RedisCredentialProvider, make_redis_client_factory
 from taskq.backend import (
     DeadLetterSummary as BackendDeadLetterSummary,
 )
@@ -62,7 +63,7 @@ from taskq.backend import (
     retention_policy_floor as backend_retention_policy_floor,
 )
 from taskq.client import NotFinished as ClientNotFinished
-from taskq.connections import RedisFactory
+from taskq.connections import PoolLifecycleKwargs, RedisFactory, pool_lifecycle_kwargs
 from taskq.obs import (
     ExcInfoSafeBoundLogger,
     events_level_filter,
@@ -504,3 +505,57 @@ async def use_poll_result_without_narrowing(handle: JobHandle[_OrderResult]) -> 
     """Reading the result field off the outcome union without narrowing must red."""
     outcome = await handle.poll_result()
     return outcome.order_id  # MUST_ERROR(reportAttributeAccessIssue, missing-union-attribute): NotFinished has no order_id
+
+
+# -- Lease-capped reload scheduling on the client --
+
+
+def build_a_lease_driven_reload_schedule() -> ReloadSchedule:
+    """The lease-driven schedule is constructible from the top-level export."""
+    return ReloadSchedule()
+
+
+def read_a_capped_reload_schedule() -> tuple[float | None, bool]:
+    """The opt-in ceiling and its public cadence reads type through the export."""
+    schedule = ReloadSchedule(configured=3600.0, cap_by_lease=True)
+    return schedule.configured, schedule.derived
+
+
+def share_a_capped_reload_schedule(
+    provider: PgCredentialProvider,
+    settings: TaskQSettings,
+) -> TaskQ:
+    """The schedule and the pool lifecycle reach the sugar's factory unchanged.
+
+    ``TaskQ``'s ``reload_schedule`` / ``lifecycle_kwargs`` doors take the same
+    shapes ``make_pg_pool_factory`` does.
+    """
+    schedule = ReloadSchedule(configured=3600.0, cap_by_lease=True)
+
+    def lifecycle() -> PoolLifecycleKwargs:
+        return pool_lifecycle_kwargs(settings)
+
+    return TaskQ(
+        dsn="postgresql://taskq@localhost/taskq",
+        pg_provider=provider,
+        reload_schedule=schedule,
+        lifecycle_kwargs=lifecycle,
+    )
+
+
+def reject_a_number_as_the_reload_schedule(provider: PgCredentialProvider) -> None:
+    """The schedule door is typed: an interval number is not a schedule."""
+    TaskQ(
+        dsn="postgresql://taskq@localhost/taskq",
+        pg_provider=provider,
+        reload_schedule=3600.0,
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): reload_schedule is ReloadSchedule | None
+
+
+def reject_a_mapping_as_the_lifecycle_hooks(provider: PgCredentialProvider) -> None:
+    """The lifecycle door is typed: only a zero-arg callable is a factory hook."""
+    TaskQ(
+        dsn="postgresql://taskq@localhost/taskq",
+        pg_provider=provider,
+        lifecycle_kwargs={"max_queries": 10},
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): lifecycle_kwargs is Callable[[], PoolLifecycleKwargs] | None

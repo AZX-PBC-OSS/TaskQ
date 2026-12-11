@@ -3553,14 +3553,13 @@ async def test_an_aborted_leadership_assumption_releases_the_conns_it_closed(
 
 
 @pytest.mark.parametrize("slot", ["leader", "cron_conn"], ids=["election", "cron"])
-async def test_close_preserves_a_replacement_lease_recorded_before_publication(
+async def test_close_and_reopen_preserve_the_replacement_lease(
     monkeypatch: pytest.MonkeyPatch, slot: str
 ) -> None:
-    """An old connection's close can finish after its replacement recorded.
+    """A reopen waits for the old close, then records and publishes its lease.
 
-    The replacement is not assigned to its public attribute yet, so the close's
-    identity guard still sees the old connection. Its cleanup must not release
-    the fresh lease that the replacement will publish a loop turn later.
+    Serializing the two operations lets the close release the old connection's
+    entry without erasing the replacement's fresh lease.
     """
     leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(monkeypatch=monkeypatch)
     deps.owns_leader_conn = True
@@ -3597,7 +3596,7 @@ async def test_close_preserves_a_replacement_lease_recorded_before_publication(
         for _ in range(20):
             await asyncio.sleep(0)
         stale.close_wait.set()
-        fresh_conn = await open_task
+        await open_task
         await close_task
     finally:
         stale.close_wait.set()
@@ -3606,11 +3605,6 @@ async def test_close_preserves_a_replacement_lease_recorded_before_publication(
         with contextlib.suppress(asyncio.CancelledError):
             await open_task
         await close_task
-    if slot == "leader":
-        deps.leader_conn = fresh_conn
-    else:
-        leader._cron_conn = fresh_conn  # type: ignore[assignment]  # Why: publish the replacement only after the old close completes.
-
     assert schedule.interval == 3600.0
     assert schedule.lease_duration == 7200
 

@@ -3847,8 +3847,24 @@ async def _reload_coordinator_loop(
             interval = schedule.interval
             fresh_interval = reset_timer or interval != armed_interval
             if fresh_interval:
+                now = loop.time()
+                if (
+                    not reset_timer
+                    and timer_deadline is not None
+                    and armed_interval is not None
+                    and interval is not None
+                ):
+                    if interval < armed_interval:
+                        # A tighter cadence must not postpone a deadline already due.
+                        timer_deadline = min(timer_deadline, now + interval)
+                    else:
+                        # Count time already waited when relaxing. Restarting the
+                        # full interval could outlive a lease after a transient
+                        # shorter lease appears and then leaves.
+                        timer_deadline += interval - armed_interval
+                else:
+                    timer_deadline = None if interval is None else now + interval
                 armed_interval = interval
-                timer_deadline = None if interval is None else loop.time() + interval
                 reset_timer = False
             # An unrelated lease change can leave the effective interval
             # unchanged. Keep its original deadline: restarting the full
@@ -3867,11 +3883,7 @@ async def _reload_coordinator_loop(
             ]
             timer: asyncio.Task[Any] | None = None
             if timer_deadline is not None:
-                seconds = (
-                    interval
-                    if fresh_interval and interval is not None
-                    else max(0.0, timer_deadline - loop.time())
-                )
+                seconds = max(0.0, timer_deadline - loop.time())
                 timer = asyncio.create_task(asyncio.sleep(seconds))
                 waiters.append(timer)
             try:

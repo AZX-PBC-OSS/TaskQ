@@ -107,7 +107,7 @@ this table consolidates the constructor surface in one place.
 | `dsn` | `str \| None` | `None` | Explicit Postgres DSN string. Mutually exclusive with `pool` and `pool_factory`. When all three are omitted, a supplied `settings` object or mapping must configure a DSN; construction refuses the implicit localhost default otherwise. |
 | `pool` | `asyncpg.Pool \| None` | `None` | An already-open pool. Caller-owned: `close()` will not close it. |
 | `pool_factory` | `PoolFactory \| None` | `None` | Zero-arg async factory returning an `asyncpg.Pool`, invoked and **owned** by TaskQ at `open()`; `reload_credentials()` re-invokes it to rotate the pool in place. Pair with `taskq.auth.make_pg_pool_factory` for rotating-credential deployments. |
-| `pg_provider` | `PgCredentialProvider \| None` | `None` | Sugar for `pool_factory=make_pg_pool_factory(dsn, pg_provider, init_size=..., max_size=...)` — requires an explicit `dsn` or a DSN resolved from supplied `settings`, and is mutually exclusive with `pool_factory`. |
+| `pg_provider` | `PgCredentialProvider \| None` | `None` | Sugar for `pool_factory=make_pg_pool_factory(dsn, pg_provider, init_size=..., max_size=..., reload_schedule=..., lifecycle_kwargs=...)` — requires an explicit `dsn` or a DSN resolved from supplied `settings`, and is mutually exclusive with `pool_factory`. |
 | `schema` | `str \| None` | `None` | TaskQ schema name. An explicit value wins; otherwise supplied `settings.schema_name` applies. With `settings=None`, the client resolves `TASKQ_SCHEMA_NAME` from the environment / `.env` cascade, with final default `"taskq"`. |
 | `min_pool_size` | `int` | `1` | Initial connection count; with `TASKQ_POOL_MIN_SIZE=auto`, static-DSN pools maintain `min_size=1` while provider-backed pools keep `min_size=0` so idle connections can expire. Used for every pool TaskQ builds itself — from an explicit `dsn`, a DSN supplied `settings` resolve, or the `pg_provider` sugar; a caller-owned `pool`/`pool_factory` is used as-is. |
 | `max_pool_size` | `int` | `5` | Maximum pool connections. Same scope as `min_pool_size`: every pool TaskQ builds itself, never a caller-owned `pool`/`pool_factory`. |
@@ -116,7 +116,9 @@ this table consolidates the constructor surface in one place.
 | `redis_protocol` | `Literal[2, 3] \| None` | `None` | RESP protocol for the TaskQ-built Redis client. Requires an explicit `redis_url` or one from supplied `settings`, cannot be combined with caller-owned `redis_client`, and overrides the settings' protocol when supplied. An explicit `?protocol=` query parameter on the winning Redis URL retains redis-py's URL precedence. |
 | `pg_conn_factory` | `ConnFactory \| None` | `None` | Zero-arg async factory returning an `asyncpg.Connection` for the LISTEN/NOTIFY transport behind `watch_reclaims()`. For deployments with no DSN (e.g. AAD-managed-identity auth) that still want the reclaim wake-up. Mutually exclusive with `listen_conn`. |
 | `listen_conn` | `asyncpg.Connection \| None` | `None` | A pre-constructed LISTEN connection. Caller-owned; TaskQ does not close it. Share one across callers. |
-| `reload_interval` | `float \| None` | `None` | Seconds between automatic credential-reload rebuilds of a factory-built pool. This is an explicit constructor argument: `settings.reload_interval` is not honoured on `TaskQ(...)`. `None` derives the cadence from the credential's lease (a leaseless factory is never rebuilt automatically). Requires `pool_factory`/`pg_provider` and a positive value — a `ValueError` at construction otherwise, never a silent ignore. |
+| `reload_interval` | `float \| None` | `None` | Seconds between automatic credential-reload rebuilds of a factory-built pool. This is an explicit constructor argument: `settings.reload_interval` is not honoured on `TaskQ(...)`. `None` derives the cadence from the credential's lease (a leaseless factory is never rebuilt automatically). Requires `pool_factory`/`pg_provider` and a finite positive value — a `ValueError` at construction otherwise, never a silent ignore. Mutually exclusive with `reload_schedule`. |
+| `reload_schedule` | `ReloadSchedule \| None` | `None` | The `taskq.auth.ReloadSchedule` the `pg_provider` sugar's factory records each issued credential on, shared **verbatim** — the client reads that exact instance for its rotation cadence instead of wrapping it in a second schedule, so a `ReloadSchedule(cap_by_lease=True)` keeps capping. Requires `pg_provider`; an opaque `pool_factory` declares its own schedule (the client adopts it). A `TypeError` for anything that is not a `ReloadSchedule`. |
+| `lifecycle_kwargs` | `Callable[[], PoolLifecycleKwargs] \| None` | `None` | A zero-arg callable returning the pool lifecycle kwargs (`taskq.connections.pool_lifecycle_kwargs`), forwarded to the `pg_provider` sugar's factory and invoked **per pool build** so the idle-lifetime jitter is drawn for each replacement rather than frozen at construction. Defaults to the settings-derived bounds. Requires `pg_provider`; a `TypeError` when it is not callable. |
 | `poll_timeout` | `float` | `30.0` | Maximum seconds between transport wakeups before re-fetching job state. On Postgres alone, `stream()` has no wakeups and polls every `min(poll_timeout, 0.5)` seconds (never below 0.1 s, jittered ±20%). |
 | `reclaim_event_visibility_delay` | `timedelta \| None` | `None` (`taskq.constants.RECLAIM_EVENT_VISIBILITY_DELAY`, 2 s) | The margin `watch_reclaims()` and `watch_events()` assume between a `job_events` writer's INSERT and its COMMIT. Must match the worker fleet's margin: the correctness depends on writer transaction duration, not reader preference. |
 | `settings` | `TaskQSettings \| Mapping[str, str \| None] \| None` | `None` | Programmatic configuration for embedders that must not configure themselves through process-global environment variables. See [Programmatic settings injection](#programmatic-settings-injection). |
@@ -266,9 +268,10 @@ clients built from one settings instance stay isolated from each other.
 
 `settings.reload_interval` is deliberately **not** honoured on `TaskQ(...)` —
 the credential-reload cadence stays a constructor/factory-driven argument
-(`reload_interval=`), which also raises `ValueError` where there is nothing to
-rebuild (`dsn=` / `pool=`). A mapping that names `reload_interval` is refused
-as a non-client field, per the fail-fast rules above.
+(`reload_interval=`, or a `reload_schedule=` carrying its own `configured`),
+which also raises `ValueError` where there is nothing to rebuild (`dsn=` /
+`pool=`). A mapping that names `reload_interval` is refused as a non-client
+field, per the fail-fast rules above.
 
 ---
 

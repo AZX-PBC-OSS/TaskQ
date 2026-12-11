@@ -6,12 +6,20 @@ pinned to that pair, so the client rebuilds it - at ``reload_interval``
 when given, otherwise at half the lease TTL the provider granted - as a
 background task owned by the client. A token provider's pool has no lease
 and is never rebuilt automatically.
+
+The constructor is the sugar's other half: ``reload_schedule=`` is the exact
+schedule its factory records leases on, and ``lifecycle_kwargs=`` is the
+factory's per-build pool lifecycle hook. A build the client refuses (a floor
+probe, Redis setup, a cancelled rotation) gives its lease back, and an explicit
+``reload_credentials()`` that changes the cadence re-arms the timer.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import math
+from collections.abc import AsyncGenerator
 from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
@@ -19,10 +27,16 @@ import pytest
 import structlog.testing
 
 from taskq import TaskQ
-from taskq.auth import PgCredential, make_pg_pool_factory
-from taskq.exceptions import ClientNotOpenError
+from taskq.auth import (
+    PgCredential,
+    ReloadSchedule,
+    make_pg_pool_factory,
+    reload_schedule_of,
+)
+from taskq.connections import PoolLifecycleKwargs
+from taskq.exceptions import ClientNotOpenError, UnsupportedPostgresVersionError
 from taskq.testing.assertions import wait_for
-from tests._pg_capability_stub import pg_capability_checkout
+from tests._pg_capability_stub import SUITE_PG_SERVER_VERSION_NUM, pg_capability_checkout
 
 
 class _LeaseProvider:
@@ -41,13 +55,15 @@ class _LeaseProvider:
 
 
 class _FakePool:
-    def __init__(self) -> None:
+    def __init__(self, *, server_version_num: int = SUITE_PG_SERVER_VERSION_NUM) -> None:
         self.closed = asyncio.Event()
+        # The server this pool stands in front of, as the capability probe sees it.
+        self.server_version_num = server_version_num
 
     def acquire(self, timeout: float | None = None) -> Any:
         # The open-time capability probe's one checkout (see
         # tests/_pg_capability_stub); no query runs on these pools.
-        return pg_capability_checkout()
+        return pg_capability_checkout(self.server_version_num)
 
     async def close(self) -> None:
         self.closed.set()
@@ -56,15 +72,50 @@ class _FakePool:
         self.closed.set()
 
 
-def _pools() -> tuple[list[_FakePool], AsyncMock]:
+def _pools(
+    *,
+    server_version_num: int = SUITE_PG_SERVER_VERSION_NUM,
+    build_kwargs: list[dict[str, Any]] | None = None,
+) -> tuple[list[_FakePool], AsyncMock]:
+    """``asyncpg.create_pool`` stand-in, one fake pool per build.
+
+    *server_version_num* below the supported floor makes every build stand in
+    front of a server the client must refuse; *build_kwargs*, when given,
+    collects each call's keyword arguments.
+    """
     built: list[_FakePool] = []
 
-    async def _create_pool(**_: Any) -> _FakePool:
-        pool = _FakePool()
+    async def _create_pool(**kwargs: Any) -> _FakePool:
+        if build_kwargs is not None:
+            build_kwargs.append(kwargs)
+        pool = _FakePool(server_version_num=server_version_num)
         built.append(pool)
         return pool
 
     return built, AsyncMock(side_effect=_create_pool)
+
+
+class _ParkedProbePool(_FakePool):
+    """A pool whose one capability checkout parks until the caller is cancelled.
+
+    Signals *probe_entered* and then never returns, so a test can cut the
+    open or the rotation while the floor probe is in flight.
+    """
+
+    def __init__(self, probe_entered: asyncio.Event) -> None:
+        super().__init__()
+        self._probe_entered = probe_entered
+
+    def acquire(self, timeout: float | None = None) -> Any:
+        entered = self._probe_entered
+
+        @contextlib.asynccontextmanager
+        async def _checkout() -> AsyncGenerator[Any]:
+            entered.set()
+            await asyncio.Event().wait()  # parked until the caller is cancelled
+            yield pg_capability_checkout()
+
+        return _checkout()
 
 
 async def test_pg_provider_pool_is_rebuilt_at_half_the_granted_lease() -> None:
@@ -130,6 +181,568 @@ async def test_a_token_provider_is_never_rebuilt_automatically() -> None:
             assert tq._reload_task is None  # pyright: ignore[reportPrivateUsage]  # Why: the absence of the task is the contract.
             await asyncio.sleep(0.05)
             assert provider.calls == 1
+
+
+# ── Constructor wiring: the factory's schedule and lifecycle hooks ─
+#
+# ``TaskQ(pg_provider=...)`` is sugar over make_pg_pool_factory, so the
+# client's cadence and the factory's lease ledger are ONE object: whatever
+# the factory records is what the client reads, and the caller's own
+# schedule and lifecycle hooks reach the factory verbatim.
+
+
+def _declared_schedule(tq: TaskQ) -> ReloadSchedule | None:
+    """The schedule the client's own factory declares."""
+    return reload_schedule_of(tq._pool_factory)  # pyright: ignore[reportPrivateUsage]  # Why: the factory is what records leases; its declared schedule is the seam `taskq.auth.reload_schedule_of` reads by design.
+
+
+async def test_a_caller_supplied_schedule_is_the_one_its_factory_records_on() -> None:
+    """``reload_schedule=`` is shared with the factory rather than copied: a
+    capped schedule stays capped, and the client's cadence reads the exact
+    instance the factory records each lease on."""
+    provider = _LeaseProvider(lease_duration=30.0)
+    schedule = ReloadSchedule(configured=3600.0, cap_by_lease=True)
+    _built, create_pool = _pools()
+    with patch("asyncpg.create_pool", new=create_pool), structlog.testing.capture_logs() as logs:
+        async with TaskQ(
+            dsn="postgresql://u:p@h/db",
+            pg_provider=provider,
+            schema="taskq",
+            reload_schedule=schedule,
+        ) as tq:
+            assert _declared_schedule(tq) is schedule
+            # Half the granted lease, below the ceiling: only the shared
+            # instance can report this cadence.
+            assert schedule.interval == 15.0
+            assert schedule.derived is True
+    armed = [e for e in logs if e["event"] == "client-credential-rotation-armed"]
+    assert armed[0]["reload_interval"] == 15.0
+
+
+async def test_an_explicit_reload_interval_is_not_wrapped_in_a_second_schedule() -> None:
+    """``reload_interval=`` builds one schedule on the factory and the client
+    runs on it as-is: no composite schedule wrapping a second one for the same
+    cadence."""
+    provider = _LeaseProvider(lease_duration=3600.0)
+    _built, create_pool = _pools()
+    with patch("asyncpg.create_pool", new=create_pool):
+        tq = TaskQ(
+            dsn="postgresql://u:p@h/db",
+            pg_provider=provider,
+            schema="taskq",
+            reload_interval=60.0,
+        )
+        declared = _declared_schedule(tq)
+        assert declared is not None
+        assert declared.configured == 60.0
+        assert declared.sources == ()
+        assert tq._reload_schedule is declared  # pyright: ignore[reportPrivateUsage]  # Why: the identity of the cadence the client runs on is the contract.
+
+
+async def test_caller_lifecycle_kwargs_are_invoked_once_per_pool_build() -> None:
+    """A caller-supplied ``lifecycle_kwargs=`` reaches every build, so the
+    idle-lifetime jitter is drawn per replacement pool instead of being frozen
+    at construction."""
+    provider = _LeaseProvider(lease_duration=None, username=False)
+    build_kwargs: list[dict[str, Any]] = []
+    _built, create_pool = _pools(build_kwargs=build_kwargs)
+    draws: list[int] = []
+
+    def lifecycle() -> PoolLifecycleKwargs:
+        draws.append(len(draws))
+        return PoolLifecycleKwargs(
+            max_inactive_connection_lifetime=30.0 + draws[-1],
+            max_queries=1000 + draws[-1],
+            timeout=5.0,
+        )
+
+    with patch("asyncpg.create_pool", new=create_pool):
+        async with TaskQ(
+            dsn="postgresql://u:p@h/db",
+            pg_provider=provider,
+            schema="taskq",
+            lifecycle_kwargs=lifecycle,
+        ) as tq:
+            await tq.reload_credentials()
+
+    assert draws == [0, 1]
+    assert [kwargs["max_inactive_connection_lifetime"] for kwargs in build_kwargs] == [30.0, 31.0]
+    assert [kwargs["max_queries"] for kwargs in build_kwargs] == [1000, 1001]
+    assert [kwargs["timeout"] for kwargs in build_kwargs] == [5.0, 5.0]
+
+
+# ── A build the client refuses keeps the serving pool's lease ────────
+
+
+async def test_open_rolls_back_the_lease_of_a_pool_the_floor_probe_refuses() -> None:
+    """A pool open() must close carries no lease afterwards: the cadence it
+    recorded describes a pool nothing serves, and a retried open would inherit
+    it."""
+    provider = _LeaseProvider(lease_duration=0.2)
+    schedule = ReloadSchedule(cap_by_lease=True)
+    built, create_pool = _pools(server_version_num=160000)
+    tq = TaskQ(
+        dsn="postgresql://u:p@h/db",
+        pg_provider=provider,
+        schema="taskq",
+        reload_schedule=schedule,
+    )
+    with (
+        patch("asyncpg.create_pool", new=create_pool),
+        pytest.raises(UnsupportedPostgresVersionError),
+    ):
+        await tq.open()
+
+    assert built[0].closed.is_set()
+    assert schedule.lease_duration is None
+    assert schedule.interval is None
+    assert schedule.pins_pair is False
+
+
+async def test_open_rolls_back_the_lease_when_redis_setup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Redis setup is the last fallible step before the client is published; a
+    pool it abandons must not leave its lease capping the cadence."""
+    pytest.importorskip("redis")
+    import redis.asyncio as redis_async
+
+    class _FailingRedis:
+        async def initialize(self) -> None:
+            raise RuntimeError("broker down")
+
+        async def aclose(self) -> None:
+            return None
+
+    monkeypatch.setattr(redis_async, "from_url", lambda *_args, **_kwargs: _FailingRedis())
+    provider = _LeaseProvider(lease_duration=0.2)
+    schedule = ReloadSchedule(cap_by_lease=True)
+    built, create_pool = _pools()
+    tq = TaskQ(
+        dsn="postgresql://u:p@h/db",
+        pg_provider=provider,
+        redis_url="redis://localhost:6379/0",
+        schema="taskq",
+        reload_schedule=schedule,
+    )
+    with (
+        patch("asyncpg.create_pool", new=create_pool),
+        pytest.raises(RuntimeError, match="broker down"),
+    ):
+        await tq.open()
+
+    assert built[0].closed.is_set()
+    assert schedule.interval is None
+
+
+async def test_a_cancelled_open_rolls_back_the_lease_it_recorded() -> None:
+    """Cancelling the open while the floor probe runs leaves nothing published:
+    the built pool is closed and its lease is not left on the schedule."""
+    probe_entered = asyncio.Event()
+    provider = _LeaseProvider(lease_duration=0.2)
+    schedule = ReloadSchedule(cap_by_lease=True)
+    built: list[_FakePool] = []
+
+    async def _create_pool(**_: Any) -> _FakePool:
+        built.append(_ParkedProbePool(probe_entered))
+        return built[-1]
+
+    tq = TaskQ(
+        dsn="postgresql://u:p@h/db",
+        pg_provider=provider,
+        schema="taskq",
+        reload_schedule=schedule,
+    )
+    with patch("asyncpg.create_pool", new=AsyncMock(side_effect=_create_pool)):
+        open_task = asyncio.create_task(tq.open())
+        await asyncio.wait_for(probe_entered.wait(), timeout=5.0)
+        open_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await open_task
+
+    assert built[0].closed.is_set()
+    assert schedule.interval is None
+    with pytest.raises(ClientNotOpenError):
+        _ = tq.pg_pool
+
+
+async def test_a_replacement_the_floor_probe_refuses_keeps_the_serving_lease() -> None:
+    """A rotation whose replacement is refused (a failover target below the
+    PostgreSQL floor) leaves the live pool serving AND its lease in effect: the
+    refused pool's shorter grant must not tighten the cadence."""
+    provider = _LeaseProvider(lease_duration=30.0)
+    schedule = ReloadSchedule(configured=3600.0, cap_by_lease=True)
+    server_versions = iter([SUITE_PG_SERVER_VERSION_NUM, 160000])
+    built: list[_FakePool] = []
+
+    async def _create_pool(**_: Any) -> _FakePool:
+        pool = _FakePool(server_version_num=next(server_versions))
+        built.append(pool)
+        return pool
+
+    with patch("asyncpg.create_pool", new=AsyncMock(side_effect=_create_pool)):
+        tq = TaskQ(
+            dsn="postgresql://u:p@h/db",
+            pg_provider=provider,
+            schema="taskq",
+            reload_schedule=schedule,
+        )
+        await tq.open()
+        try:
+            assert schedule.interval == 15.0
+            provider.lease_duration = 3.0
+            with pytest.raises(UnsupportedPostgresVersionError):
+                await tq.reload_credentials()
+
+            assert built[1].closed.is_set()
+            assert not built[0].closed.is_set()
+            assert tq.pg_pool is built[0]
+            assert schedule.interval == 15.0
+        finally:
+            await tq.close()
+
+
+async def test_a_reload_cancelled_before_publication_keeps_the_serving_lease() -> None:
+    """A rotation abandoned while its replacement is being probed publishes
+    nothing: the replacement is closed, its lease is rolled back, and the live
+    pool keeps serving on its own cadence."""
+    provider = _LeaseProvider(lease_duration=30.0)
+    schedule = ReloadSchedule(configured=3600.0, cap_by_lease=True)
+    probe_entered = asyncio.Event()
+    built: list[_FakePool] = []
+
+    async def _create_pool(**_: Any) -> _FakePool:
+        built.append(_ParkedProbePool(probe_entered) if built else _FakePool())
+        return built[-1]
+
+    with patch("asyncpg.create_pool", new=AsyncMock(side_effect=_create_pool)):
+        tq = TaskQ(
+            dsn="postgresql://u:p@h/db",
+            pg_provider=provider,
+            schema="taskq",
+            reload_schedule=schedule,
+        )
+        await tq.open()
+        reload_task: asyncio.Task[None] | None = None
+        try:
+            provider.lease_duration = 3.0
+            reload_task = asyncio.create_task(tq.reload_credentials())
+            await asyncio.wait_for(probe_entered.wait(), timeout=5.0)
+            reload_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await reload_task
+
+            assert built[1].closed.is_set()
+            assert not built[0].closed.is_set()
+            assert tq.pg_pool is built[0]
+            assert schedule.interval == 15.0
+        finally:
+            if reload_task is not None:
+                await asyncio.gather(reload_task, return_exceptions=True)
+            await tq.close()
+
+
+async def test_cancelling_the_old_pool_drain_keeps_the_published_lease() -> None:
+    """Publication ends the rollback window: a rotation cancelled while the
+    replaced pool drains keeps the replacement live and its lease in effect."""
+    provider = _LeaseProvider(lease_duration=30.0)
+    schedule = ReloadSchedule(configured=3600.0, cap_by_lease=True)
+    drain_started = asyncio.Event()
+    finish_drain = asyncio.Event()
+
+    class _SlowClosePool(_FakePool):
+        async def close(self) -> None:
+            drain_started.set()
+            await finish_drain.wait()
+            self.closed.set()
+
+    built: list[_FakePool] = []
+
+    async def _create_pool(**_: Any) -> _FakePool:
+        pool = _SlowClosePool() if not built else _FakePool()
+        built.append(pool)
+        return pool
+
+    with patch("asyncpg.create_pool", new=AsyncMock(side_effect=_create_pool)):
+        tq = TaskQ(
+            dsn="postgresql://u:p@h/db",
+            pg_provider=provider,
+            schema="taskq",
+            reload_schedule=schedule,
+        )
+        await tq.open()
+        reload_task: asyncio.Task[None] | None = None
+        try:
+            provider.lease_duration = 4.0
+            reload_task = asyncio.create_task(tq.reload_credentials())
+            await asyncio.wait_for(drain_started.wait(), timeout=5.0)
+            reload_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await reload_task
+
+            assert tq.pg_pool is built[1]
+            assert not built[1].closed.is_set()
+            assert schedule.interval == 2.0
+        finally:
+            finish_drain.set()
+            if reload_task is not None:
+                await asyncio.gather(reload_task, return_exceptions=True)
+            await tq.close()
+
+
+async def test_closing_a_client_releases_its_lease_from_a_shared_schedule() -> None:
+    """A closed pool no longer bounds the cadence of other clients using its
+    schedule: its entry is released, while the surviving pool's entry remains."""
+    schedule = ReloadSchedule(cap_by_lease=True)
+    first_provider = _LeaseProvider(lease_duration=30.0)
+    second_provider = _LeaseProvider(lease_duration=60.0)
+    _built, create_pool = _pools()
+    with patch("asyncpg.create_pool", new=create_pool):
+        first = TaskQ(
+            dsn="postgresql://u:p@h/db",
+            pg_provider=first_provider,
+            schema="taskq",
+            reload_schedule=schedule,
+        )
+        second = TaskQ(
+            dsn="postgresql://u:p@h/db",
+            pg_provider=second_provider,
+            schema="taskq",
+            reload_schedule=schedule,
+        )
+        await first.open()
+        await second.open()
+        try:
+            assert schedule.interval == 15.0
+
+            await first.close()
+
+            assert schedule.interval == 30.0
+            assert second._reload_task is not None  # pyright: ignore[reportPrivateUsage]  # Why: the surviving client's rotation must remain armed.
+        finally:
+            await first.close()
+            await second.close()
+
+    assert schedule.interval is None
+
+
+# ── Explicit reload: the rotation timer follows the new cadence ──────
+
+
+async def test_an_explicit_reload_rearms_the_timer_at_a_tightened_lease() -> None:
+    """A pool rebuilt on demand with a shorter lease must not wait out the
+    interval the timer read before it: the next rebuild is due on the new one."""
+    provider = _LeaseProvider(lease_duration=3600.0)
+    schedule = ReloadSchedule(configured=3600.0, cap_by_lease=True)
+    built, create_pool = _pools()
+    with patch("asyncpg.create_pool", new=create_pool):
+        tq = TaskQ(
+            dsn="postgresql://u:p@h/db",
+            pg_provider=provider,
+            schema="taskq",
+            reload_schedule=schedule,
+        )
+        await tq.open()
+        try:
+            assert schedule.interval == 1800.0
+            armed = tq._reload_task  # pyright: ignore[reportPrivateUsage]  # Why: the timer that must be replaced is the contract.
+            assert armed is not None
+
+            provider.lease_duration = 0.2
+            await tq.reload_credentials()
+
+            assert schedule.interval == pytest.approx(0.1)
+            assert tq._reload_task is not armed  # pyright: ignore[reportPrivateUsage]  # Why: the superseded timer is replaced, not left sleeping.
+            assert armed.cancelled()
+            # The replacement is rebuilt on the new cadence.
+            await wait_for(built[1].closed, timeout=5.0)
+        finally:
+            await tq.close()
+    calls_at_close = provider.calls
+    await asyncio.sleep(0.25)
+    assert provider.calls == calls_at_close
+
+
+async def test_an_explicit_reload_relaxes_the_timer_at_a_recovered_lease() -> None:
+    """A recovered (longer) lease relaxes the cadence: after an explicit
+    rebuild the timer no longer fires on the superseded short interval."""
+    provider = _LeaseProvider(lease_duration=0.2)
+    schedule = ReloadSchedule(configured=3600.0, cap_by_lease=True)
+    built, create_pool = _pools()
+    with patch("asyncpg.create_pool", new=create_pool):
+        async with TaskQ(
+            dsn="postgresql://u:p@h/db",
+            pg_provider=provider,
+            schema="taskq",
+            reload_schedule=schedule,
+        ) as tq:
+            assert schedule.interval == pytest.approx(0.1)
+            await wait_for(built[0].closed, timeout=5.0)
+
+            provider.lease_duration = 3600.0
+            await tq.reload_credentials()
+
+            assert schedule.interval == 1800.0
+            settled = len(built)
+            await asyncio.sleep(0.3)
+            assert len(built) == settled
+
+
+async def test_an_explicit_reload_arms_the_timer_when_a_lease_appears() -> None:
+    """A token-credential pool has no cadence to run; once an explicit rebuild
+    is granted a lease, the rotation starts on it."""
+    provider = _LeaseProvider(lease_duration=None, username=False)
+    schedule = ReloadSchedule(cap_by_lease=True)
+    built, create_pool = _pools()
+    with patch("asyncpg.create_pool", new=create_pool):
+        async with TaskQ(
+            dsn="postgresql://u:p@h/db",
+            pg_provider=provider,
+            schema="taskq",
+            reload_schedule=schedule,
+        ) as tq:
+            assert tq._reload_task is None  # pyright: ignore[reportPrivateUsage]  # Why: no lease, so no timer.
+
+            provider.username = True
+            provider.lease_duration = 0.2
+            await tq.reload_credentials()
+
+            assert schedule.interval == pytest.approx(0.1)
+            assert tq._reload_task is not None  # pyright: ignore[reportPrivateUsage]  # Why: the activated cadence must have a timer.
+            await wait_for(built[1].closed, timeout=5.0)
+
+
+async def test_an_explicit_reload_stops_the_timer_when_the_lease_clears() -> None:
+    """A rebuild that moves its factory onto a token credential clears the
+    cadence: the armed timer is stopped rather than left firing on a lease the
+    pool no longer serves."""
+    provider = _LeaseProvider(lease_duration=0.2)
+    schedule = ReloadSchedule(cap_by_lease=True)
+    built, create_pool = _pools()
+    with patch("asyncpg.create_pool", new=create_pool):
+        async with TaskQ(
+            dsn="postgresql://u:p@h/db",
+            pg_provider=provider,
+            schema="taskq",
+            reload_schedule=schedule,
+        ) as tq:
+            await wait_for(built[0].closed, timeout=5.0)
+
+            provider.username = False
+            provider.lease_duration = None
+            await tq.reload_credentials()
+
+            assert schedule.interval is None
+            assert tq._reload_task is None  # pyright: ignore[reportPrivateUsage]  # Why: a cleared cadence leaves no timer behind.
+            settled = len(built)
+            await asyncio.sleep(0.3)
+            assert len(built) == settled
+
+
+async def test_cancelling_an_explicit_reload_during_rearm_keeps_the_new_timer() -> None:
+    """Cancellation after publication must not strand the live replacement
+    without rotation: the old timer is superseded, and the new one still arms."""
+    provider = _LeaseProvider(lease_duration=3600.0)
+    schedule = ReloadSchedule(configured=7200.0, cap_by_lease=True)
+    built, create_pool = _pools()
+
+    with patch("asyncpg.create_pool", new=create_pool):
+        tq = TaskQ(
+            dsn="postgresql://u:p@h/db",
+            pg_provider=provider,
+            schema="taskq",
+            reload_schedule=schedule,
+        )
+        await tq.open()
+        previous_timer = tq._reload_task  # pyright: ignore[reportPrivateUsage]  # Why: replacement of the superseded timer is the lifecycle contract.
+        assert previous_timer is not None
+        provider.lease_duration = 60.0
+        reload_task = asyncio.create_task(tq.reload_credentials())
+
+        def _cancel_reloader(_task: asyncio.Task[None]) -> None:
+            # The old timer has finished; the reloader is now suspended
+            # reaping it after publishing the replacement.
+            reload_task.cancel()
+
+        previous_timer.add_done_callback(_cancel_reloader)
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await reload_task
+
+            assert tq.pg_pool is built[1]
+            assert schedule.interval == 30.0
+            replacement_timer = tq._reload_task  # pyright: ignore[reportPrivateUsage]  # Why: the published pool must retain a live timer after its caller is cancelled.
+            assert replacement_timer is not None
+            assert replacement_timer is not previous_timer
+            assert not replacement_timer.done()
+        finally:
+            previous_timer.remove_done_callback(_cancel_reloader)
+            await asyncio.gather(reload_task, previous_timer, return_exceptions=True)
+            await tq.close()
+
+
+async def test_a_scheduled_rebuild_keeps_the_rotation_running() -> None:
+    """The rotation's own rebuild re-reads the cadence on its next wait; it
+    must neither cancel nor replace itself while doing so."""
+    provider = _LeaseProvider(lease_duration=0.2)
+    built, create_pool = _pools()
+    with patch("asyncpg.create_pool", new=create_pool):
+        tq = TaskQ(dsn="postgresql://u:p@h/db", pg_provider=provider, schema="taskq")
+        await tq.open()
+        try:
+            armed = tq._reload_task  # pyright: ignore[reportPrivateUsage]  # Why: the loop's own timer is the contract.
+            assert armed is not None
+            provider.lease_duration = 0.05
+            await wait_for(built[0].closed, timeout=5.0)
+            await wait_for(built[1].closed, timeout=5.0)
+            assert tq._reload_task is armed  # pyright: ignore[reportPrivateUsage]  # Why: a self-cancelling timer would have stopped rotating here.
+            assert not armed.done()
+        finally:
+            await tq.close()
+
+
+async def test_close_stops_a_rotation_a_waiting_reload_rearmed() -> None:
+    """``close()`` sweeps the timer before it takes the reload lock, so a reload
+    already inside can re-arm it afterwards; the sweep under the lock must still
+    leave no timer, because a leaked one retries a closed client forever."""
+    provider = _LeaseProvider(lease_duration=30.0)
+    schedule = ReloadSchedule(configured=3600.0, cap_by_lease=True)
+    build_started = asyncio.Event()
+    finish_build = asyncio.Event()
+    built: list[_FakePool] = []
+
+    async def _create_pool(**_: Any) -> _FakePool:
+        built.append(_FakePool())
+        if len(built) == 2:
+            build_started.set()
+            await finish_build.wait()
+        return built[-1]
+
+    with (
+        patch("asyncpg.create_pool", new=AsyncMock(side_effect=_create_pool)),
+        structlog.testing.capture_logs() as logs,
+    ):
+        tq = TaskQ(
+            dsn="postgresql://u:p@h/db",
+            pg_provider=provider,
+            schema="taskq",
+            reload_schedule=schedule,
+        )
+        await tq.open()
+        # The replacement the in-flight reload publishes tightens the cadence,
+        # so it re-arms the timer close() has already swept.
+        provider.lease_duration = 0.2
+        reload_task = asyncio.create_task(tq.reload_credentials())
+        await asyncio.wait_for(build_started.wait(), timeout=5.0)
+        close_task = asyncio.create_task(tq.close())
+        await asyncio.sleep(0)
+        finish_build.set()
+        await asyncio.gather(reload_task, close_task)
+
+        assert tq._reload_task is None  # pyright: ignore[reportPrivateUsage]  # Why: a closed client owns no timer.
+        await asyncio.sleep(0.3)
+        assert tq._reload_task is None  # pyright: ignore[reportPrivateUsage]  # Why: same, after the re-armed interval would have fired.
+    assert [e for e in logs if e["event"] == "credentials-reload-failed"] == []
 
 
 async def test_scheduled_and_explicit_reloads_are_serialized() -> None:
@@ -480,13 +1093,97 @@ def test_reload_interval_requires_a_factory() -> None:
         TaskQ(pool=object(), schema="taskq", reload_interval=60)  # type: ignore[arg-type]  # Why: any object stands in for a caller-owned pool at construction.
 
 
-def test_reload_interval_must_be_positive() -> None:
-    with pytest.raises(ValueError, match="positive"):
+@pytest.mark.parametrize(
+    "interval",
+    [True, False, math.nan, math.inf, -math.inf, 0, -1.0, "60", object()],
+    ids=["true", "false", "nan", "inf", "-inf", "zero", "negative", "string", "object"],
+)
+def test_reload_interval_must_be_a_finite_positive_number(interval: object) -> None:
+    """A cadence that cannot bound a timer is refused at the argument boundary,
+    before any pool factory is built."""
+    factory = AsyncMock()
+    with (
+        patch("taskq.auth.make_pg_pool_factory", new=factory),
+        pytest.raises(ValueError, match="finite positive"),
+    ):
         TaskQ(
             dsn="postgresql://u:p@h/db",
             pg_provider=_LeaseProvider(None),
             schema="taskq",
-            reload_interval=0,
+            reload_interval=cast(Any, interval),
+        )
+    factory.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        {"dsn": "postgresql://u:p@h/db"},
+        {"pool": object()},
+        {"pool_factory": make_pg_pool_factory("postgresql://u:p@h/db", _LeaseProvider(None))},
+    ],
+    ids=["dsn", "pool", "pool_factory"],
+)
+def test_a_reload_schedule_requires_the_provider_sugar(source: dict[str, Any]) -> None:
+    """An opaque factory declares its own schedule; only the sugar builds a
+    factory this client could hand a schedule to."""
+    with pytest.raises(ValueError, match="'reload_schedule' requires 'pg_provider'"):
+        TaskQ(schema="taskq", reload_schedule=ReloadSchedule(configured=60.0), **source)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        {"dsn": "postgresql://u:p@h/db"},
+        {"pool": object()},
+        {"pool_factory": make_pg_pool_factory("postgresql://u:p@h/db", _LeaseProvider(None))},
+    ],
+    ids=["dsn", "pool", "pool_factory"],
+)
+def test_lifecycle_kwargs_requires_the_provider_sugar(source: dict[str, Any]) -> None:
+    """An opaque factory owns its pool lifecycle knobs too."""
+    with pytest.raises(ValueError, match="'lifecycle_kwargs' requires 'pg_provider'"):
+        TaskQ(
+            schema="taskq",
+            lifecycle_kwargs=lambda: PoolLifecycleKwargs(
+                max_inactive_connection_lifetime=30.0, max_queries=100, timeout=5.0
+            ),
+            **source,
+        )
+
+
+@pytest.mark.parametrize("not_a_schedule", [60.0, object(), True], ids=["float", "object", "bool"])
+def test_a_reload_schedule_must_be_a_reload_schedule(not_a_schedule: object) -> None:
+    with pytest.raises(TypeError, match=r"must be a taskq\.auth\.ReloadSchedule"):
+        TaskQ(
+            dsn="postgresql://u:p@h/db",
+            pg_provider=_LeaseProvider(None),
+            schema="taskq",
+            reload_schedule=cast(Any, not_a_schedule),
+        )
+
+
+@pytest.mark.parametrize("not_callable", [{}, 60, "lifecycle"], ids=["mapping", "int", "str"])
+def test_lifecycle_kwargs_must_be_a_callable(not_callable: object) -> None:
+    with pytest.raises(TypeError, match="must be a zero-arg callable"):
+        TaskQ(
+            dsn="postgresql://u:p@h/db",
+            pg_provider=_LeaseProvider(None),
+            schema="taskq",
+            lifecycle_kwargs=cast(Any, not_callable),
+        )
+
+
+def test_reload_interval_and_reload_schedule_are_mutually_exclusive() -> None:
+    """The schedule carries its own configured interval; stating both leaves the
+    effective cadence ambiguous."""
+    with pytest.raises(ValueError, match="not both"):
+        TaskQ(
+            dsn="postgresql://u:p@h/db",
+            pg_provider=_LeaseProvider(None),
+            schema="taskq",
+            reload_interval=60.0,
+            reload_schedule=ReloadSchedule(configured=60.0),
         )
 
 

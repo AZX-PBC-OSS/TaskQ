@@ -43,6 +43,7 @@ import asyncio
 import builtins  # Why: the ``list()`` method below would otherwise shadow the builtin in Python 3.14 annotation scope.
 import contextlib
 import copy
+import math
 from collections.abc import (
     AsyncGenerator,
     AsyncIterator,
@@ -115,6 +116,7 @@ from taskq.client._redis_health import ping_redis_bounded
 from taskq.client._transport import progress_event_stream
 from taskq.connections import (
     DEFAULT_PG_CONNECT_TIMEOUT,
+    PoolLifecycleKwargs,
     _bounded_checkout,  # pyright: ignore[reportPrivateUsage] # Why: the one implementation of the bounded pool checkout (release carries _POOL_RELEASE_RESET_TIMEOUT_SECS and never raises); a local copy would drift from the discipline it documents.
     bounded_lock_budget_ms,
     direct_tls_kwargs,
@@ -651,6 +653,72 @@ def _client_settings_with_overrides(
     )
 
 
+def _validate_credential_rotation(
+    *,
+    reload_interval: object,
+    reload_schedule: object,
+    lifecycle_kwargs: object,
+    has_provider: bool,
+    has_factory: bool,
+) -> None:
+    """Refuse a rotation configuration this client could not honour.
+
+    Runs at the argument boundary, before any settings resolution or pool
+    factory construction: a cadence that cannot bound a timer, a schedule or
+    lifecycle hook nothing would read, or an explicit interval with no factory
+    to rebuild from is a misconfiguration, and building half a client around it
+    would surface it later as a rotation that never fires or never stops.
+
+    *reload_schedule* and *lifecycle_kwargs* are the ``pg_provider`` sugar's
+    own doors because they are handed straight to the factory it builds; an
+    opaque ``pool_factory`` already closed over both, and declares its own
+    schedule for this client to adopt (:func:`taskq.auth.reload_schedule_of`).
+    """
+    from taskq.auth import ReloadSchedule
+
+    if reload_interval is not None and (
+        isinstance(reload_interval, bool)
+        or not isinstance(reload_interval, (int, float))
+        or not math.isfinite(reload_interval)
+        or reload_interval <= 0
+    ):
+        raise ValueError(
+            "TaskQ 'reload_interval' must be a finite positive number of seconds, "
+            f"got {reload_interval!r}"
+        )
+    if reload_schedule is not None and not isinstance(reload_schedule, ReloadSchedule):
+        raise TypeError(
+            "TaskQ 'reload_schedule' must be a taskq.auth.ReloadSchedule or None, got "
+            f"{type(reload_schedule).__name__}"
+        )
+    if reload_schedule is not None and reload_interval is not None:
+        raise ValueError(
+            "TaskQ accepts 'reload_interval' or 'reload_schedule', not both: the "
+            "schedule carries its own configured interval"
+        )
+    if reload_schedule is not None and not has_provider:
+        raise ValueError(
+            "TaskQ 'reload_schedule' requires 'pg_provider': an opaque 'pool_factory' "
+            "declares its own schedule, which the client adopts - pass it to "
+            "make_pg_pool_factory instead"
+        )
+    if lifecycle_kwargs is not None and not callable(lifecycle_kwargs):
+        raise TypeError(
+            "TaskQ 'lifecycle_kwargs' must be a zero-arg callable returning the pool's "
+            f"lifecycle kwargs, got {type(lifecycle_kwargs).__name__}"
+        )
+    if lifecycle_kwargs is not None and not has_provider:
+        raise ValueError(
+            "TaskQ 'lifecycle_kwargs' requires 'pg_provider': an opaque 'pool_factory' "
+            "owns its own pool lifecycle knobs"
+        )
+    if reload_interval is not None and not has_factory:
+        raise ValueError(
+            "TaskQ 'reload_interval' requires 'pool_factory' (or 'pg_provider'): a "
+            "pool built from 'dsn' or passed as 'pool=' has no factory to rebuild from"
+        )
+
+
 def _client_pool_command_timeout_secs(settings: "TaskQSettings") -> float:
     """Derive the client pool's query bound from its validated settings.
 
@@ -833,8 +901,9 @@ class TaskQ:
         direct_tls=<TASKQ_PG_DIRECT_TLS>)`` - it is exactly that call and
         nothing more, so the two paths share one mechanism.
         Requires an endpoint: the explicit ``dsn`` or the DSN a supplied
-        ``settings`` object resolves. Use ``pool_factory`` directly when you
-        need the factory's other hooks (``init``, ``server_settings``,
+        ``settings`` object resolves. ``reload_schedule`` and
+        ``lifecycle_kwargs`` reach this factory call; use ``pool_factory``
+        directly when you need its other hooks (``init``, ``server_settings``,
         ``command_timeout``).
     schema:
         TaskQ schema name. When omitted, resolved the way the worker and
@@ -904,6 +973,26 @@ class TaskQ:
         on the next tick. **Rejected** for ``dsn=`` and ``pool=`` (a
         ``ValueError`` at construction), which have nothing to rebuild
         from — it is not silently ignored, the docstring's earlier claim.
+        Mutually exclusive with ``reload_schedule``.
+    reload_schedule:
+        The :class:`~taskq.auth.ReloadSchedule` the ``pg_provider`` sugar's
+        factory records each issued credential on, shared verbatim: the
+        client reads that exact instance for its rotation cadence instead
+        of wrapping it in a second schedule. Requires ``pg_provider`` - an
+        opaque ``pool_factory`` declares its own schedule, which the client
+        adopts (see :func:`taskq.auth.reload_schedule_of`) - and is mutually
+        exclusive with ``reload_interval``, because the schedule carries its
+        own ``configured`` interval. A ``TypeError`` at construction for
+        anything that is not a ``ReloadSchedule``.
+    lifecycle_kwargs:
+        A zero-arg callable returning the pool lifecycle kwargs
+        (:func:`taskq.connections.pool_lifecycle_kwargs`), forwarded to the
+        ``pg_provider`` sugar's factory and invoked per pool build, so the
+        idle-lifetime jitter spreads reloaded replacements instead of
+        reusing one draw. Defaults to the settings-derived lifecycle bounds.
+        Requires ``pg_provider`` (a ``ValueError`` otherwise) - an opaque
+        ``pool_factory`` owns its own pool knobs - and a ``TypeError`` at
+        construction when it is not callable.
     reclaim_event_visibility_delay:
         Overrides the margin :meth:`watch_reclaims` and
         :meth:`watch_events` assume between a ``job_events`` writer's
@@ -963,8 +1052,17 @@ class TaskQ:
         poll_timeout: float = 30.0,
         reclaim_event_visibility_delay: timedelta | None = None,
         reload_interval: float | None = None,
+        reload_schedule: "ReloadSchedule | None" = None,
+        lifecycle_kwargs: "Callable[[], PoolLifecycleKwargs] | None" = None,
         settings: "TaskQSettings | Mapping[str, str | None] | None" = None,
     ) -> None:
+        _validate_credential_rotation(
+            reload_interval=reload_interval,
+            reload_schedule=reload_schedule,
+            lifecycle_kwargs=lifecycle_kwargs,
+            has_provider=pg_provider is not None,
+            has_factory=pool_factory is not None or pg_provider is not None,
+        )
         if pg_provider is not None and pool_factory is not None:
             raise ValueError("TaskQ accepts 'pg_provider' or 'pool_factory', not both")
         if pg_conn_factory is not None and listen_conn is not None:
@@ -1056,6 +1154,16 @@ class TaskQ:
                     caller_owned_connections=False,
                 ).settings
             stmt_kwargs = statement_cache_kwargs(overlay_settings)
+            # The client's rotation cadence and the factory's lease ledger are
+            # ONE object: whatever the factory records, this client reads. The
+            # caller's schedule (or the explicit interval) is passed down
+            # verbatim rather than wrapped afterwards, so a capped schedule
+            # keeps capping and a re-armed timer reads the same instance.
+            declared_schedule = (
+                reload_schedule
+                if reload_schedule is not None
+                else ReloadSchedule(configured=reload_interval)
+            )
             pool_factory = make_pg_pool_factory(
                 effective_dsn,
                 pg_provider,
@@ -1076,14 +1184,18 @@ class TaskQ:
                 statement_cache_size=stmt_kwargs["statement_cache_size"],
                 max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
                 max_cacheable_statement_size=stmt_kwargs["max_cacheable_statement_size"],
-                lifecycle_kwargs=lambda: pool_lifecycle_kwargs(overlay_settings),
+                lifecycle_kwargs=(
+                    lifecycle_kwargs
+                    if lifecycle_kwargs is not None
+                    else lambda: pool_lifecycle_kwargs(overlay_settings)
+                ),
                 init=pool_connection_init(
                     label="client",
                     keepalive=overlay_settings.pg_tcp_keepalive,
                     pooler=overlay_settings.pg_is_pooled,
                     probe_timeout=overlay_settings.pg_connect_timeout,
                 ),
-                reload_schedule=ReloadSchedule(configured=reload_interval),
+                reload_schedule=declared_schedule,
             )
             effective_dsn = None
 
@@ -1160,16 +1272,6 @@ class TaskQ:
         # Held so reload_credentials can swap the pool into the live backend
         # without reaching through the JobsClient into PostgresBackend._deps.
         self._deps: _ClientDeps | None = None
-        if reload_interval is not None and reload_interval <= 0:
-            raise ValueError(
-                f"TaskQ 'reload_interval' must be a positive number of seconds, "
-                f"got {reload_interval!r}"
-            )
-        if reload_interval is not None and pool_factory is None:
-            raise ValueError(
-                "TaskQ 'reload_interval' requires 'pool_factory' (or 'pg_provider'): a "
-                "pool built from 'dsn' or passed as 'pool=' has no factory to rebuild from"
-            )
         self._reload_schedule = self._make_reload_schedule(pool_factory, reload_interval)
         self._reload_task: asyncio.Task[None] | None = None
         # Old pools closing behind a reload stay owned until their bounded
@@ -1187,17 +1289,24 @@ class TaskQ:
         """The cadence the factory-built pool is rebuilt on, or ``None``
         when there is no factory to rebuild from.
 
-        An explicit ``reload_interval`` wins; otherwise the factory's own
-        declared schedule (:func:`taskq.auth.reload_schedule_of`) supplies
-        the lease it was granted, so an opaque ``pool_factory=`` built with
-        :func:`taskq.auth.make_pg_pool_factory` rotates on its lease too.
+        The factory's declared schedule (:func:`taskq.auth.reload_schedule_of`)
+        is the factory's own lease ledger, so the client adopts that exact
+        instance whenever it already carries this client's cadence - the
+        ``pg_provider`` sugar builds its factory on
+        ``ReloadSchedule(configured=reload_interval)`` (or the caller's
+        ``reload_schedule=``), so one object serves both ends and no second
+        schedule wraps it. An explicit ``reload_interval`` the declared
+        schedule does not already carry still wins, layered over whatever
+        lease the declared one reports.
         """
         if pool_factory is None:
             return None
         from taskq.auth import ReloadSchedule, reload_schedule_of
 
         declared = reload_schedule_of(pool_factory)
-        if declared is not None and reload_interval is None:
+        if declared is not None and (
+            reload_interval is None or declared.configured == reload_interval
+        ):
             return declared
         return ReloadSchedule(
             configured=reload_interval, sources=(declared,) if declared is not None else ()
@@ -1223,10 +1332,10 @@ class TaskQ:
         # refusal. Idempotent; a no-op on platforms without fork.
         install_fork_guard()
 
-        # Lazy imports keep asyncpg out of the module-level import graph so
-        # taskq.testing can be imported without pulling in asyncpg.
-        import asyncpg
-
+        # Lazy imports keep the driver and backend plumbing out of the
+        # module-level import graph so taskq.testing can be imported without
+        # pulling in asyncpg.
+        from taskq.auth import rollback_unpublished_lease
         from taskq.backend.clock import SystemClock
         from taskq.backend.postgres import PostgresBackend
 
@@ -1270,137 +1379,156 @@ class TaskQ:
             _client_pool_command_timeout_secs(settings) if self._pool_bound_is_ours else None
         )
 
-        if self._pool is None:
-            if self._pool_factory is not None:
-                # Why bounded: this open runs before anything else exists
-                # , no pool, no watchdog, so an unbounded factory call
-                # (the aad first token fetch lives inside it) wedges the
-                # client process forever with no signal.
-                # _RELOAD_FACTORY_TIMEOUT_SECS is the same bound the
-                # worker applies to its bootstrap factory calls
-                # (worker/deps.py), not a second mechanism.
-                try:
-                    self._pool = await asyncio.wait_for(
-                        self._pool_factory(), timeout=_RELOAD_FACTORY_TIMEOUT_SECS
-                    )
-                except TimeoutError as exc:
-                    raise TimeoutError(
-                        f"TaskQ.open(): pool_factory did not return within "
-                        f"{_RELOAD_FACTORY_TIMEOUT_SECS}s, the credential "
-                        "provider behind it (e.g. a token endpoint) is "
-                        "black-holed. The open fails loudly; nothing was "
-                        "built."
-                    ) from exc
-            else:
-                stmt_kwargs = statement_cache_kwargs(settings)
-                created = await asyncpg.create_pool(
-                    dsn=self._dsn,
-                    command_timeout=pool_command_timeout,
-                    statement_cache_size=stmt_kwargs["statement_cache_size"],
-                    max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
-                    max_cacheable_statement_size=stmt_kwargs["max_cacheable_statement_size"],
-                    init=pool_connection_init(
-                        label="client",
-                        keepalive=settings.pg_tcp_keepalive,
-                        pooler=settings.pg_is_pooled,
-                        probe_timeout=settings.pg_connect_timeout,
-                    ),
-                    connection_class=guarded_connection_class(),
-                    **pool_lifecycle_kwargs(settings),
-                    **pool_size_kwargs(
-                        self._min_pool_size,
-                        self._max_pool_size,
-                        min_size=resolve_pool_min_size(
-                            settings.pool_min_size, provider_backed=False
-                        ),
-                    ),
-                    **direct_tls_kwargs(settings.pg_direct_tls, dsn=self._dsn),
+        # A pool built here is provisional until ``self._client`` is set below:
+        # the open can still refuse it over the PostgreSQL floor, fail on Redis
+        # setup, or be cancelled in between. The rejected pool is closed, and the
+        # lease its factory recorded is rolled back with it, so a retried open
+        # does not inherit a cadence from a pool nothing serves. Nothing is rolled
+        # back after publication: the live pool's lease is the one in service.
+        with rollback_unpublished_lease(self._pool_factory):
+            try:
+                pool = await self._build_opening_pool(
+                    settings=settings, pool_command_timeout=pool_command_timeout
                 )
-                assert created is not None  # asyncpg returns None only for record_class paths
-                self._pool = created
+                # The PostgreSQL floor, refused before anything is built on the
+                # pool: the client's own statements assume PG 18+ SQL, so an older
+                # server must fail the open as the version problem it is, naming
+                # the upgrade path, not as the first enqueue's syntax error. The
+                # probe costs no round-trip against a direct connection; a pooler
+                # either strips the version metadata (costing the fallback one) or,
+                # when the operator declared one, is asked outright. It is
+                # nevertheless a bounded startup wait, including for a saturated
+                # caller-owned pool.
+                probe_timeout = (
+                    pool_command_timeout
+                    if pool_command_timeout is not None
+                    else _CLIENT_POOL_COMMAND_TIMEOUT_SECS
+                )
+                self._pool_command_timeout = pool_command_timeout
+                pg_capabilities = await self._probe_pg_floor(
+                    pool,
+                    prefer_sql=settings.pg_is_pooled,
+                    probe_timeout=probe_timeout,
+                    operation="open",
+                )
+                deps = _ClientDeps(
+                    settings=_ClientSettings(
+                        schema_name=self._schema,
+                        # Clamped against the pool's own per-query bound: a budget
+                        # the connection will not wait out cannot produce the typed
+                        # refusal it exists for (see bounded_lock_budget_ms). The
+                        # bound above was derived from these same budgets, so the
+                        # clamp is the safety net that keeps the server-side
+                        # lock_timeout first, not a silent cap on a widened budget.
+                        # Pools the caller supplies keep their own timeouts, so
+                        # their budgets stand as configured.
+                        max_pending_lock_timeout_ms=bounded_lock_budget_ms(
+                            settings.max_pending_lock_timeout_ms, pool_command_timeout
+                        ),
+                        unique_for_lock_timeout_ms=bounded_lock_budget_ms(
+                            settings.unique_for_lock_timeout_ms, pool_command_timeout
+                        ),
+                        idempotency_lock_timeout_ms=bounded_lock_budget_ms(
+                            settings.idempotency_lock_timeout_ms, pool_command_timeout
+                        ),
+                        schedule_drain_statement_timeout_ms=(
+                            settings.schedule_drain_statement_timeout_ms
+                        ),
+                        pg_is_pooled=settings.pg_is_pooled,
+                    ),
+                    worker_pool=pool,
+                    heartbeat_pool=pool,
+                    pg_capabilities=pg_capabilities,
+                )
+                self._deps = deps
+                backend = PostgresBackend(
+                    deps,
+                    clock=SystemClock(),
+                    cancellation_grace_period=timedelta(seconds=30),
+                    cleanup_grace_period=timedelta(seconds=10),
+                    reclaim_event_visibility_delay=(
+                        self._reclaim_event_visibility_delay
+                        if self._reclaim_event_visibility_delay is not None
+                        else RECLAIM_EVENT_VISIBILITY_DELAY
+                    ),
+                )
+                self._client = JobsClient(backend, settings=settings)
+                self._actors_client = ActorsClient(pool, schema=self._schema)
+                if self._redis_client is not None:
+                    self._client._redis_client = self._redis_client  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ owns the JobsClient lifecycle; assigning the caller-owned redis_client directly bypasses _open_redis so the client is not entered on the exit stack, TaskQ.close() must not close a caller-owned client.
+                elif self._redis_url is not None:
+                    await self._client._open_redis(settings)  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ owns the JobsClient lifecycle; _open_redis is the canonical hook for the owner to call after construction.
+                self._start_credential_rotation()
+            except BaseException:
+                # __aexit__ never runs when __aenter__ fails here. Release what
+                # this open built - and only that: close() deliberately leaves a
+                # caller-owned pool and Redis client alone.
+                await self.close()
+                raise
 
-        pool = self._pool
-        assert pool is not None
-        # The PostgreSQL floor, refused before anything is built on the
-        # pool: the client's own statements assume PG 18+ SQL, so an older
-        # server must fail the open as the version problem it is, naming
-        # the upgrade path, not as the first enqueue's syntax error. The
-        # probe costs no round-trip against a direct connection; a pooler
-        # either strips the version metadata (costing the fallback one) or,
-        # when the operator declared one, is asked outright. It is
-        # nevertheless a bounded startup wait, including for a saturated
-        # caller-owned pool.
-        probe_timeout = (
-            pool_command_timeout
-            if pool_command_timeout is not None
-            else _CLIENT_POOL_COMMAND_TIMEOUT_SECS
-        )
-        self._pool_command_timeout = pool_command_timeout
-        try:
-            pg_capabilities = await self._probe_pg_floor(
-                pool,
-                prefer_sql=settings.pg_is_pooled,
-                probe_timeout=probe_timeout,
-                operation="open",
-            )
-        except BaseException:
-            # __aexit__ never runs when __aenter__ fails here. Release an
-            # owned pool now; close() deliberately leaves caller pools alone.
-            await self.close()
-            raise
-        deps = _ClientDeps(
-            settings=_ClientSettings(
-                schema_name=self._schema,
-                # Clamped against the pool's own per-query bound: a budget
-                # the connection will not wait out cannot produce the typed
-                # refusal it exists for (see bounded_lock_budget_ms). The
-                # bound above was derived from these same budgets, so the
-                # clamp is the safety net that keeps the server-side
-                # lock_timeout first, not a silent cap on a widened budget.
-                # Pools the caller supplies keep their own timeouts, so
-                # their budgets stand as configured.
-                max_pending_lock_timeout_ms=bounded_lock_budget_ms(
-                    settings.max_pending_lock_timeout_ms, pool_command_timeout
-                ),
-                unique_for_lock_timeout_ms=bounded_lock_budget_ms(
-                    settings.unique_for_lock_timeout_ms, pool_command_timeout
-                ),
-                idempotency_lock_timeout_ms=bounded_lock_budget_ms(
-                    settings.idempotency_lock_timeout_ms, pool_command_timeout
-                ),
-                schedule_drain_statement_timeout_ms=settings.schedule_drain_statement_timeout_ms,
-                pg_is_pooled=settings.pg_is_pooled,
+    async def _build_opening_pool(
+        self, *, settings: "TaskQSettings", pool_command_timeout: float | None
+    ) -> "asyncpg.Pool":
+        """The pool :meth:`open` serves from: the factory's, or one from the DSN.
+
+        Stored on ``self`` before the steps that can still refuse it, so a
+        failure between here and publication releases it through :meth:`close`
+        (which only closes pools TaskQ owns).
+        """
+        if self._pool is not None:
+            return self._pool
+
+        # Lazy import keeps asyncpg out of the module-level import graph so
+        # taskq.testing can be imported without pulling in asyncpg.
+        import asyncpg
+
+        if self._pool_factory is not None:
+            # Why bounded: this open runs before anything else exists
+            # , no pool, no watchdog, so an unbounded factory call
+            # (the aad first token fetch lives inside it) wedges the
+            # client process forever with no signal.
+            # _RELOAD_FACTORY_TIMEOUT_SECS is the same bound the
+            # worker applies to its bootstrap factory calls
+            # (worker/deps.py), not a second mechanism.
+            try:
+                self._pool = await asyncio.wait_for(
+                    self._pool_factory(), timeout=_RELOAD_FACTORY_TIMEOUT_SECS
+                )
+            except TimeoutError as exc:
+                raise TimeoutError(
+                    f"TaskQ.open(): pool_factory did not return within "
+                    f"{_RELOAD_FACTORY_TIMEOUT_SECS}s, the credential "
+                    "provider behind it (e.g. a token endpoint) is "
+                    "black-holed. The open fails loudly; nothing was "
+                    "built."
+                ) from exc
+            return self._pool
+
+        stmt_kwargs = statement_cache_kwargs(settings)
+        created = await asyncpg.create_pool(
+            dsn=self._dsn,
+            command_timeout=pool_command_timeout,
+            statement_cache_size=stmt_kwargs["statement_cache_size"],
+            max_cached_statement_lifetime=stmt_kwargs["max_cached_statement_lifetime"],
+            max_cacheable_statement_size=stmt_kwargs["max_cacheable_statement_size"],
+            init=pool_connection_init(
+                label="client",
+                keepalive=settings.pg_tcp_keepalive,
+                pooler=settings.pg_is_pooled,
+                probe_timeout=settings.pg_connect_timeout,
             ),
-            worker_pool=pool,
-            heartbeat_pool=pool,
-            pg_capabilities=pg_capabilities,
-        )
-        self._deps = deps
-        backend = PostgresBackend(
-            deps,
-            clock=SystemClock(),
-            cancellation_grace_period=timedelta(seconds=30),
-            cleanup_grace_period=timedelta(seconds=10),
-            reclaim_event_visibility_delay=(
-                self._reclaim_event_visibility_delay
-                if self._reclaim_event_visibility_delay is not None
-                else RECLAIM_EVENT_VISIBILITY_DELAY
+            connection_class=guarded_connection_class(),
+            **pool_lifecycle_kwargs(settings),
+            **pool_size_kwargs(
+                self._min_pool_size,
+                self._max_pool_size,
+                min_size=resolve_pool_min_size(settings.pool_min_size, provider_backed=False),
             ),
+            **direct_tls_kwargs(settings.pg_direct_tls, dsn=self._dsn),
         )
-        self._client = JobsClient(backend, settings=settings)
-        self._actors_client = ActorsClient(pool, schema=self._schema)
-        try:
-            if self._redis_client is not None:
-                self._client._redis_client = self._redis_client  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ owns the JobsClient lifecycle; assigning the caller-owned redis_client directly bypasses _open_redis so the client is not entered on the exit stack, TaskQ.close() must not close a caller-owned client.
-            elif self._redis_url is not None:
-                await self._client._open_redis(settings)  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ owns the JobsClient lifecycle; _open_redis is the canonical hook for the owner to call after construction.
-            self._start_credential_rotation()
-        except BaseException:
-            # The client is published before Redis setup so close() can unwind
-            # its exit stack; a failed open must not leave resources or an
-            # apparently open client behind.
-            await self.close()
-            raise
+        assert created is not None  # asyncpg returns None only for record_class paths
+        self._pool = created
+        return created
 
     def _start_credential_rotation(self) -> None:
         """Run :meth:`reload_credentials` on the pool's :class:`ReloadSchedule`.
@@ -1410,7 +1538,10 @@ class TaskQ:
         lease the factory was just granted in :meth:`open`. A token
         provider's pool has neither and rotates only when
         :meth:`reload_credentials` is called. The task is owned by the
-        client and cancelled in :meth:`close`.
+        client, cancelled in :meth:`close`, and replaced by
+        :meth:`_rearm_credential_rotation` when an explicit rotation changes
+        the cadence. Every caller stops an armed timer first, so one client
+        never owns two.
         """
         schedule = self._reload_schedule
         if schedule is None or schedule.interval is None:
@@ -1430,27 +1561,63 @@ class TaskQ:
             name="taskq.client.credential_rotation",
         )
 
-    async def close(self) -> None:
-        """Close the client and release the pool if owned.
+    async def _stop_credential_rotation(self) -> None:
+        """Cancel and reap the scheduled rotation, leaving no timer behind.
 
-        Called automatically by ``__aexit__``. Safe to call explicitly.
-        No-op if already closed. Detaches live handles before awaiting
-        teardown so cancellation mid-close leaves a coherent closed state
-        and a subsequent :meth:`open` cleanly rebuilds owned resources.
+        A no-op when nothing is armed, so the rotation's owner can call it on
+        every path that ends or re-arms the cadence: :meth:`close` and
+        :meth:`_rearm_credential_rotation`.
         """
         reload_task = self._reload_task
         self._reload_task = None
         if reload_task is not None:
             reload_task.cancel()
             await reap_cancelled_child(reload_task)
-        # An explicit reload is not the scheduled task cancelled above. Share
-        # its lock so close cannot clear the client while a rebuild is halfway
-        # through publishing its replacement pool.
+
+    async def _rearm_credential_rotation(self, previous_interval: float | None) -> None:
+        """Restart the rotation timer when a rebuild changed the cadence.
+
+        The scheduled loop re-reads :attr:`taskq.auth.ReloadSchedule.interval`
+        for every wait, so its own rebuild needs nothing here. An explicit
+        :meth:`reload_credentials` can install a pool whose lease tightens,
+        relaxes, activates or clears the cadence while the loop is already
+        parked on the superseded interval; restarting it is what makes the
+        next rebuild due on the new one. Called under ``self._reload_lock``,
+        so no other rotation can arm in between.
+        """
+        schedule = self._reload_schedule
+        if schedule is None or schedule.interval == previous_interval:
+            return
+        try:
+            await self._stop_credential_rotation()
+        finally:
+            # Publication already happened. If this caller is cancelled while
+            # the old timer reaps, the live replacement still needs its timer.
+            self._start_credential_rotation()
+
+    async def close(self) -> None:
+        """Close the client and release the pool if owned.
+
+        Called automatically by ``__aexit__``. Safe to call explicitly.
+        No-op if already closed. Detaches live handles before awaiting
+        teardown so cancellation mid-close leaves a coherent closed state
+        and a subsequent :meth:`open` cleanly rebuilds owned resources. A
+        factory-built pool's active lease is released too, so a schedule shared
+        with other clients stops accounting for the closed pool.
+        """
+        # Cancel the rotation before taking the lock, so a scheduled rebuild
+        # already inside reload_credentials is cut instead of holding the lock
+        # against this teardown.
+        await self._stop_credential_rotation()
         async with self._reload_lock:
             client = self._client
             self._client = None
             self._actors_client = None
             self._deps = None
+            # A reload that was in flight when the sweep above ran can have
+            # re-armed the rotation after publishing its replacement; it is
+            # stopped here, under the lock that guards arming.
+            await self._stop_credential_rotation()
             pool = self._pool if self._owns_pool else None
             if self._owns_pool:
                 self._pool = None
@@ -1459,9 +1626,16 @@ class TaskQ:
                     await client.close()
             finally:
                 if pool is not None:
-                    # Why bounded: an enqueue in flight at close time can stall
-                    # Pool.close() indefinitely against a dead PG.
-                    await close_pool_bounded(pool, "client", CLOSE_TIMEOUT_SECS)
+                    try:
+                        # Why bounded: an enqueue in flight at close time can stall
+                        # Pool.close() indefinitely against a dead PG.
+                        await close_pool_bounded(pool, "client", CLOSE_TIMEOUT_SECS)
+                    finally:
+                        # A caller-supplied schedule can outlive this client and
+                        # serve others; a closed pool no longer caps their cadence.
+                        from taskq.auth import release_active_lease
+
+                        release_active_lease(self._pool_factory)
         while pending := tuple(task for task in self._pool_drain_tasks if not task.done()):
             # A cancelled reload leaves its old-pool close running by design.
             # Shield each tracked drain while joining so cancelling close()
@@ -1502,8 +1676,18 @@ class TaskQ:
         server below TaskQ's PostgreSQL floor, the exception propagates and
         the **current pool is left untouched and serving**: a transient
         token-endpoint outage, or a failover target the schema migrations
-        cannot run on, must not turn into a client outage.
+        cannot run on, must not turn into a client outage. The refused
+        replacement's credential is not counted either - the cadence stays
+        the one the serving pool was granted.
+
+        An explicit call that installs a pool with a different cadence - the
+        granted lease tightened, recovered, appeared or went away - re-arms
+        the background rotation immediately, so the next scheduled rebuild is
+        due on the new interval rather than the one the timer read before the
+        replacement arrived.
         """
+        from taskq.auth import rollback_unpublished_lease
+
         async with self._reload_lock:
             # close() may have won the lock while this call waited. Do not build
             # a replacement for a client that is no longer open.
@@ -1517,47 +1701,62 @@ class TaskQ:
                     "a pool passed as 'pool=' is caller-owned and must be rotated by its owner."
                 )
             old_pool = self._pool
-            # Built before anything is swapped, so a factory failure leaves the
-            # live pool in place, see the docstring. Why bounded: a hung token
-            # endpoint must fail the rotation loudly (the live pool keeps
-            # serving), never wedge the client, the same bound the worker's
-            # reload_credentials applies to its identical factory calls.
-            try:
-                new_pool = await asyncio.wait_for(
-                    self._pool_factory(), timeout=_RELOAD_FACTORY_TIMEOUT_SECS
-                )
-            except TimeoutError as exc:
-                raise TimeoutError(
-                    f"TaskQ.reload_credentials(): pool_factory did not return "
-                    f"within {_RELOAD_FACTORY_TIMEOUT_SECS}s, the live pool is "
-                    "untouched and still serving. Check the credential provider "
-                    "behind TaskQ 'pool_factory'."
-                ) from exc
+            schedule = self._reload_schedule
+            interval_before = schedule.interval if schedule is not None else None
+            # Everything the factory records from here until the replacement is
+            # published belongs to a pool that may still be refused (the
+            # PostgreSQL floor probe) or abandoned (cancellation): roll it back
+            # with that pool, so the serving pool's lease stands. Publication
+            # ends the block - a drain of the old pool that is then cancelled
+            # must keep the new pool's lease in effect.
+            with rollback_unpublished_lease(self._pool_factory):
+                # Built before anything is swapped, so a factory failure leaves the
+                # live pool in place, see the docstring. Why bounded: a hung token
+                # endpoint must fail the rotation loudly (the live pool keeps
+                # serving), never wedge the client, the same bound the worker's
+                # reload_credentials applies to its identical factory calls.
+                try:
+                    new_pool = await asyncio.wait_for(
+                        self._pool_factory(), timeout=_RELOAD_FACTORY_TIMEOUT_SECS
+                    )
+                except TimeoutError as exc:
+                    raise TimeoutError(
+                        f"TaskQ.reload_credentials(): pool_factory did not return "
+                        f"within {_RELOAD_FACTORY_TIMEOUT_SECS}s, the live pool is "
+                        "untouched and still serving. Check the credential provider "
+                        "behind TaskQ 'pool_factory'."
+                    ) from exc
 
-            # The rotated pool may reach a different server (a failover
-            # target, a cluster rolled back a major), so its capabilities
-            # are re-probed before it is published: the client's statements
-            # assume PG 18+ SQL, and the old answer describes the server the
-            # OLD pool reached. A refused replacement is closed here rather
-            # than leaked; the live pool keeps serving.
-            try:
-                capabilities = await self._probe_pg_floor(
-                    new_pool,
-                    prefer_sql=self._deps.settings.pg_is_pooled,
-                    probe_timeout=self._capability_probe_timeout(),
-                    operation="reload_credentials",
-                )
-            except BaseException:
-                await close_pool_bounded(new_pool, "client-reload", CLOSE_TIMEOUT_SECS)
-                raise
+                # The rotated pool may reach a different server (a failover
+                # target, a cluster rolled back a major), so its capabilities
+                # are re-probed before it is published: the client's statements
+                # assume PG 18+ SQL, and the old answer describes the server the
+                # OLD pool reached. A refused replacement is closed here rather
+                # than leaked; the live pool keeps serving.
+                try:
+                    capabilities = await self._probe_pg_floor(
+                        new_pool,
+                        prefer_sql=self._deps.settings.pg_is_pooled,
+                        probe_timeout=self._capability_probe_timeout(),
+                        operation="reload_credentials",
+                    )
+                except BaseException:
+                    await close_pool_bounded(new_pool, "client-reload", CLOSE_TIMEOUT_SECS)
+                    raise
 
-            self._pool = new_pool
-            self._deps.worker_pool = new_pool
-            self._deps.heartbeat_pool = new_pool
-            self._deps.pg_capabilities = capabilities
-            # Rebuilt rather than mutated: ActorsClient takes its pool at
-            # construction and is a cheap, stateless facade over it.
-            self._actors_client = ActorsClient(new_pool, schema=self._schema)
+                self._pool = new_pool
+                self._deps.worker_pool = new_pool
+                self._deps.heartbeat_pool = new_pool
+                self._deps.pg_capabilities = capabilities
+                # Rebuilt rather than mutated: ActorsClient takes its pool at
+                # construction and is a cheap, stateless facade over it.
+                self._actors_client = ActorsClient(new_pool, schema=self._schema)
+
+            # A rotation this client's own timer started re-reads the cadence on
+            # its next wait; only an explicit call has to restart a loop parked
+            # on the interval it read before the replacement's lease arrived.
+            if asyncio.current_task() is not self._reload_task:
+                await self._rearm_credential_rotation(interval_before)
 
             if old_pool is not None:
                 # Why bounded: an enqueue in flight on the old pool can stall

@@ -552,11 +552,13 @@ pool_factory = make_pg_pool_factory(dsn, provider, reload_schedule=schedule)
 A replacement a consumer refuses after the factory built it - a pool or
 connection below the required PostgreSQL version, a rebuilt notify connection
 whose `LISTEN` fails - is closed without being published, and the lease it was
-issued does not stand in for the resource still serving. The worker reads the
-schedules its factories declare as one cadence: when several of them are
-capped it takes the tightest ceiling they declare and still follows their
-active leases, so leases recorded per factory keep bounding the rebuild of
-all of them.
+issued does not stand in for the resource still serving. `TaskQ.open()` and
+every `TaskQ.reload_credentials()` apply the same rule; once a replacement is
+published, the drain of the pool it replaced can no longer take its lease back.
+The worker reads the schedules its factories declare as one cadence: when
+several of them are capped it takes the tightest ceiling they declare and still
+follows their active leases, so leases recorded per factory keep bounding the
+rebuild of all of them.
 
 A factory's entry stands for the resource it built, which is what a rebuild
 replaces. A consumer that keeps several resources open from one factory at
@@ -1242,6 +1244,52 @@ from taskq import make_pg_pool_factory
 
 tq = TaskQ(pool_factory=make_pg_pool_factory(dsn, provider, max_size=5, init=register_vector))
 ```
+
+The sugar also takes the two rotation hooks its factory builder takes, so a
+deployment that needs a capped cadence or its own pool lifecycle does not have
+to hand-wire `make_pg_pool_factory`:
+
+```python no-exec — not executed: fragment, `dsn`, `provider` and `settings` are the deployment's own
+from taskq import ReloadSchedule, TaskQ
+from taskq.connections import pool_lifecycle_kwargs
+
+tq = TaskQ(
+    dsn=dsn,
+    pg_provider=provider,
+    reload_schedule=ReloadSchedule(configured=3600.0, cap_by_lease=True),
+    lifecycle_kwargs=lambda: pool_lifecycle_kwargs(settings),
+)
+```
+
+* `reload_schedule=` is the schedule the sugar's factory records every issued
+  credential on, shared **verbatim**: the client reads that exact instance for
+  its cadence, so `cap_by_lease=True` keeps capping the interval downward from
+  the active lease (see
+  [Capping the configured interval by the active lease](#capping-the-configured-interval-by-the-active-lease)),
+  and every rebuild's lease is what the client's timer reads from then on. It
+  carries its own `configured` interval, so it is mutually exclusive with
+  `reload_interval=`. An opaque `pool_factory=` declares its own schedule,
+  which the client adopts, so `reload_schedule=` is accepted only with
+  `pg_provider=`.
+* `lifecycle_kwargs=` is the factory's per-build lifecycle hook
+  (`taskq.connections.pool_lifecycle_kwargs`), called once per pool so each
+  replacement redraws the idle-lifetime jitter instead of reusing the one draw
+  a hand-wired factory would freeze at construction. It is accepted only with
+  `pg_provider=`: a hand-wired factory closed over its own lifecycle knobs.
+* Every one of those arguments fails closed at construction, before any pool
+  factory is built: a non-`ReloadSchedule`, a non-callable hook,
+  `reload_schedule` together with `reload_interval`, either argument without
+  `pg_provider`, and a `reload_interval` that is not a finite positive number.
+
+An explicit `await tq.reload_credentials()` that installs a pool with a
+different cadence - the granted lease tightened, recovered, appeared or went
+away - re-arms the background rotation immediately, so the next scheduled
+rebuild is due on the new interval rather than the one the timer read before
+the replacement arrived. A rotation the timer itself started needs no
+re-arming: the loop re-reads `ReloadSchedule.interval` on its next wait.
+`tq.close()` still stops every scheduled rebuild and releases the closed pool's
+active lease from a caller-supplied schedule, so it cannot keep capping other
+clients that share that schedule.
 
 `dsn=`, `pool=` and `pool_factory=` are mutually exclusive, and `pg_provider=`
 requires `dsn=`. Ownership follows the rule above: a pool TaskQ built (from a
