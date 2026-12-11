@@ -24,6 +24,7 @@ import asyncpg
 import pytest
 
 from taskq._ids import new_uuid
+from taskq.backend.postgres import PostgresBackend
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.clock import FakeClock
 from taskq.worker import _leader_sweeps
@@ -446,6 +447,87 @@ async def test_sweep_loop_keeps_the_pg_only_rows_off_an_in_memory_backend(
         "deadline_exceeded",
         "dlq_prune",
     ]
+
+
+async def test_sweep_loop_admits_each_row_from_the_real_backends_own_markers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The capability gates read the shipped backend classes, not a stand-in.
+
+    Every other test here declares the markers on a double, so a marker that
+    vanishes from ``PostgresBackend`` (or appears on ``InMemoryBackend``)
+    silently moves a whole arm: ``_sweep_loop``'s ``hasattr`` gate skips the
+    row with no log, no metric, and no failure. Driving the production table
+    against both real classes makes each backend's own declarations the
+    assertion - the real Postgres backend admits every gated maintenance arm,
+    and the in-memory backend admits none of them.
+    """
+    deps = _make_deps(is_leader=True, sweep_interval=60.0)
+    # The five flow-history arms default to a zero period (off); enable them
+    # so the only admission decision left is the capability gate under test.
+    for period_setting in (
+        "workflow_edge_retention_period",
+        "workflow_join_fire_retention_period",
+        "workflow_step_ledger_retention_period",
+        "workflow_signals_retention_period",
+        "workflow_node_progress_retention_period",
+    ):
+        setattr(deps.settings, period_setting, timedelta(days=1))
+
+    postgres_events = _record_sweep_stream(monkeypatch)
+    _scripted_specs(monkeypatch, dict.fromkeys(_LEGACY_SWEEPS, (0,)), postgres_events)
+    postgres_backend = PostgresBackend(
+        deps, FakeClock(datetime(2025, 1, 1, tzinfo=UTC)), timedelta(0), timedelta(0)
+    )
+    expected = [*_LEGACY_SWEEPS, *_WORKFLOW_SWEEP_ARMS, *_FLOW_HISTORY_RETENTION_ARMS]
+    # The loop's own sleep is the deterministic end-of-tick marker: waiting for
+    # it means a missing arm is caught by the equality assertion below with its
+    # diagnosis, not by a condition timeout.
+    outer_sleeps: list[float] = []
+    real_sleep_interruptible = _leader_sweeps._sleep_interruptible  # pyright: ignore[reportPrivateUsage]  # Why: the loop's one sleep per outer pass is the boundary that distinguishes a finished tick from a partial one.
+
+    async def _record_outer_sleep(stop: asyncio.Event, interval: float) -> None:
+        outer_sleeps.append(interval)
+        await real_sleep_interruptible(stop, interval)
+
+    monkeypatch.setattr(_leader_sweeps, "_sleep_interruptible", _record_outer_sleep)
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(
+        _leader_sweeps._sweep_loop(_sweep_context(deps, postgres_backend), shutdown)
+    )
+    try:
+        await wait_for_condition(
+            lambda: bool(outer_sleeps),
+            description="the Postgres backend's sweep tick must complete",
+        )
+    finally:
+        await _stop_loop(task, shutdown, delay=0.0)
+
+    assert _calls(postgres_events) == expected, (
+        "PostgresBackend no longer satisfies a capability marker the sweep table "
+        "gates on: the rows missing above are skipped silently by the hasattr gate "
+        f"(no log, no metric, no failure); observed {_calls(postgres_events)}"
+    )
+
+    in_memory_events = _record_sweep_stream(monkeypatch)
+    _scripted_specs(monkeypatch, dict.fromkeys(_LEGACY_SWEEPS, (0,)), in_memory_events)
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(
+        _leader_sweeps._sweep_loop(_sweep_context(deps, _mem_backend()), shutdown)
+    )
+    try:
+        await wait_for_condition(
+            lambda: len(outer_sleeps) >= 2,
+            description="the in-memory backend's sweep tick must complete",
+        )
+    finally:
+        await _stop_loop(task, shutdown, delay=0.0)
+
+    assert _calls(in_memory_events) == ["expired_locks", "deadline_exceeded", "dlq_prune"], (
+        "InMemoryBackend now carries a capability marker the sweep table gates on, "
+        "so those maintenance arms would run against the in-memory twin; "
+        f"observed {_calls(in_memory_events)}"
+    )
 
 
 async def test_sweep_loop_zero_period_disables_the_period_gated_rows(

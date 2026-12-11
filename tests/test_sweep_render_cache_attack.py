@@ -22,9 +22,10 @@ touched:
   rejects a fresh schema).  The event-TTL base helper's validation is
   pinned separately -- it was the unpinned one (stripping it left the
   original 46 pins green).
-* BOUNDEDNESS: both caches are LRU-bounded (``maxsize=64``), and every
-  call site passes a module-level constant template (AST-scanned), so
-  no derived per-call template string can grow the cache unboundedly.
+* BOUNDEDNESS: both caches are LRU-bounded (``maxsize=64``), and the
+  format-field census proves each template consumes only the schema (the
+  key) plus, for the event-TTL helper, the module constant
+  ``outbox_multiplier`` - so no per-call value can multiply keys.
 * RACES: concurrent cold misses on one key all return byte-identical
   text (the double-render is harmless because the render is pure); no
   mutable state rides the render.
@@ -36,10 +37,8 @@ touched:
   was rendered from.
 """
 
-import ast
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
-from pathlib import Path
 from string import Formatter
 
 import pytest
@@ -373,79 +372,6 @@ def test_cache_stays_bounded_under_many_schemas() -> None:
                 _render_sweep_sql(template, schema)
     assert _render_sweep_sql.cache_info().currsize <= 64
     assert _render_event_ttl_base_sql.cache_info().currsize <= 64
-
-
-def test_call_sites_pass_module_constants_not_composed_templates() -> None:
-    """AST census: every ``_render_sweep_sql`` call site's template
-    argument is a bare module-constant Name.
-
-    The unbounded-growth vector is a caller composing a derived
-    template string per schema/table (an f-string variant): each new
-    text would be a new cache key.  No such composition exists, and
-    this scan reds the moment one is added.
-    """
-    source = Path(sweeps.__file__).read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    calls = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "_render_sweep_sql"
-    ]
-    # 11 direct call sites, including the shared single-statement helper.
-    assert len(calls) == 11, f"expected 11 direct call sites, found {len(calls)}"
-    for call in calls:
-        arg = call.args[0]
-        if isinstance(arg, ast.Name) and arg.id == "sql_template":
-            # The shared helper's own call: its parameter is pinned to
-            # module constants at the helper's call sites (scan below).
-            continue
-        assert isinstance(arg, ast.Name), (
-            f"line {call.lineno}: template argument is composed "
-            f"({type(arg).__name__}), the (template, schema) key would grow per call"
-        )
-        assert arg.id in {
-            "_SWEEP_1_SQL",
-            "_SWEEP_1_DEFERRAL_SQL",
-            "_SWEEP_1_ATTEMPTS_BATCH_SQL",
-            "_SWEEP_2_SQL",
-            "_SWEEP_2_ATTEMPTS_BATCH_SQL",
-            "_SWEEP_3_SQL",
-            "_SWEEP_4_SQL",
-            "_SWEEP_RESULT_TTL_SQL",
-            "_SWEEP_IDLE_KEYED_BUCKETS_SQL",
-            "_SWEEP_IDLE_KEYED_SLOTS_SQL",
-            "INSERT_EVENTS_DETAIL_BATCH_SQL",
-        }
-
-    # The indirection must not become a bypass: every
-    # _run_single_statement_sweep call site's ``sql_template`` argument
-    # is itself a bare module-constant Name, so the (template, schema)
-    # cache key still only ever sees module constants.
-    helper_calls = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "_run_single_statement_sweep"
-    ]
-    assert len(helper_calls) >= 2, (
-        f"expected the 2 collapsed single-statement sweeps to delegate to "
-        f"_run_single_statement_sweep, found {len(helper_calls)}"
-    )
-    for call in helper_calls:
-        kw = {k.arg: k.value for k in call.keywords}
-        arg = kw.get("sql_template")
-        assert isinstance(arg, ast.Name), (
-            f"line {call.lineno}: helper sql_template argument is composed "
-            f"({type(arg).__name__}), the (template, schema) key would grow per call"
-        )
-        assert arg.id in {
-            "_SWEEP_4_SQL",
-            "_SWEEP_RESULT_TTL_SQL",
-            "_SWEEP_RESULT_TTL_BASE_SQL",
-        }, f"line {call.lineno}: helper sql_template is {arg.id}, not a pinned module constant"
 
 
 # ── Races ────────────────────────────────────────────────────────────

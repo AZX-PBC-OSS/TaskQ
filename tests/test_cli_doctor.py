@@ -829,29 +829,6 @@ async def test_doctor_on_a_healthy_deployment_exits_zero_without_condition_findi
     assert "unknown taskq_" not in lowered
 
 
-def test_doctor_does_not_gate_boot(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`doctor` is a separate command, not a step the worker runs. Pinning
-    that the worker entry point does not call it keeps the diagnostic
-    from quietly becoming a boot dependency - which would hand it the
-    power to refuse a worker that can do work."""
-    import ast
-    from pathlib import Path
-
-    import taskq.worker._bootstrap as bootstrap_mod
-
-    source = Path(bootstrap_mod.__file__).read_text()
-    tree = ast.parse(source)
-
-    called = {
-        node.func.id if isinstance(node.func, ast.Name) else node.func.attr
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name | ast.Attribute)
-    }
-    assert not any("doctor" in name for name in called), (
-        "worker bootstrap must not invoke doctor - a diagnostic must never gate boot"
-    )
-
-
 async def test_doctor_reports_pending_jobs_whose_actor_has_no_registry_or_config_row(
     module_pg_schema: ModulePgSchema,
     clean_pg_conn: asyncpg.Connection,

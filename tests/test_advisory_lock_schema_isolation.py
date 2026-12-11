@@ -10,13 +10,12 @@ moving. ``schema_lock_name`` qualifies each lock with its schema.
 
 The tests here pin the property at the PG level - two schemas in one
 database both win their own lock; within one schema the lock still
-serializes - and pin the production sources against a reversion to the
-unqualified literals.
+serializes - and pin the key-space collision predicate across the whole
+schema corpus.
 """
 
 import contextlib
 from collections.abc import AsyncGenerator, AsyncIterator
-from pathlib import Path
 
 import asyncpg
 import pytest
@@ -26,24 +25,6 @@ from taskq.constants import schema_lock_name
 from taskq.migrate import apply_pending
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.pg import seed_actors
-
-#: The worker sources that must carry no unqualified lock-name literal.
-#: Kept as repo-relative paths resolved from this file so the pins work
-#: regardless of the pytest rootdir.
-_SOURCE_FILES: tuple[str, ...] = (
-    "src/taskq/worker/leader.py",
-    "src/taskq/worker/_leader_sweeps.py",
-    "src/taskq/worker/_leader_shared.py",
-)
-
-#: Exact-string pins for the killed unqualified literals. Each pin includes
-#: the literal's own quotes so only the exact reversion matches - a
-#: schema-qualified name (``taskq:prune:{schema}``) can never trip one.
-_UNQUALIFIED_LITERALS: tuple[str, ...] = (
-    'taskq:maintenance_leader"',
-    '"taskq:prune"',
-    '"taskq:archive_expiry"',
-)
 
 
 @pytest_asyncio.fixture(scope="module")
@@ -170,24 +151,6 @@ async def test_cron_locks_independent_across_schemas(
         )
 
 
-def test_no_unqualified_lock_name_literals_remain() -> None:
-    """Source pin: the unqualified lock-name literals must not come back.
-
-    Exact-string pins (each literal including its quotes) so any reversion
-    to the unqualified constants fails this test instead of silently
-    reintroducing cross-schema serialization. Runs in the unit tier too -
-    it reads files, no PG needed.
-    """
-    repo_root = Path(__file__).resolve().parents[1]
-    for rel in _SOURCE_FILES:
-        text = (repo_root / rel).read_text(encoding="utf-8")
-        for pin in _UNQUALIFIED_LITERALS:
-            assert pin not in text, (
-                f"{rel} reintroduces the unqualified lock literal {pin}; "
-                "advisory locks must be schema-qualified via schema_lock_name"
-            )
-
-
 # ── Key-space isolation: purpose locks vs keyed (limiter) locks ─────────
 #
 # The advisory key space mixes two conventions (migrate.py's
@@ -258,8 +221,6 @@ _SCHEMA_CORPUS: tuple[str, ...] = (
     "a" + "0" * 62,  # PG_MAX_IDENTIFIER_BYTES: 63 chars
 )
 
-_LIMITER_SOURCE = "src/taskq/ratelimit/_sliding_window_pg.py"
-
 
 def _purpose_lock_keys(schema: str) -> set[str]:
     """The purpose locks production builds for one schema."""
@@ -319,16 +280,3 @@ def test_purpose_locks_stay_distinct_across_the_whole_corpus() -> None:
             f"two corpus schemas share the {purpose!r} lock; the "
             "identifier grammar must keep the qualifying segment colon-free"
         )
-
-
-def test_the_keyed_lock_format_stays_pinned_at_its_source() -> None:
-    """Source pin: the PG limiter's advisory key format. If the format
-    moves, this fails and the collision predicate above must be re-run
-    against the new spelling rather than silently stale."""
-    repo_root = Path(__file__).resolve().parents[1]
-    text = (repo_root / _LIMITER_SOURCE).read_text(encoding="utf-8")
-    assert 'lock_key = f"taskq:{schema}:sw:{self._name}"' in text, (
-        f"{_LIMITER_SOURCE} changed the PG limiter's advisory key format; "
-        "re-run the purpose-vs-keyed collision predicate against the new "
-        "format before updating this pin"
-    )

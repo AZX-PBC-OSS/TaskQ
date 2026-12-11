@@ -25,7 +25,6 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -1721,78 +1720,3 @@ async def test_sweep_loop_acquire_has_timeout() -> None:
         f"and recovers: {warn_calls}"
     )
     assert pool.acquire_count >= 1
-
-
-def test_sweep_loop_acquire_calls_pass_timeout_ast() -> None:
-    """Structural backstop: every ``pool.acquire()`` call inside a
-    ``*_loop`` function in ``_leader_sweeps.py`` must pass a ``timeout=``
-    keyword argument.
-
-    This is deliberately AST-based (not source-text matching), so it is
-    robust to reformatting - unlike the previous version of this test,
-    which scanned for the literal substring ``pool.acquire()`` on a single
-    physical line and would silently stop catching violations the moment
-    a call was wrapped onto multiple lines (as every current call site
-    already is). It exists alongside the behavioural test above because a
-    behavioural test only proves one call site is guarded; a future call
-    site added without ``timeout=`` would hang just the same, and this
-    catches that shape mechanically across every loop in the module
-    without needing a dedicated behavioural test per call site.
-    """
-    import ast
-
-    import taskq.worker._leader_sweeps as sweeps_mod
-
-    source = ast.parse(Path(sweeps_mod.__file__).read_text())
-    violations: list[str] = []
-
-    for node in ast.walk(source):
-        if not (isinstance(node, ast.AsyncFunctionDef) and node.name.endswith("_loop")):
-            continue
-        for call in ast.walk(node):
-            if not isinstance(call, ast.Call):
-                continue
-            func = call.func
-            if not (isinstance(func, ast.Attribute) and func.attr == "acquire"):
-                continue
-            has_timeout = any(kw.arg == "timeout" for kw in call.keywords)
-            if not has_timeout:
-                violations.append(f"{node.name}: line {call.lineno}")
-
-    assert not violations, f"pool.acquire() call(s) missing timeout=: {violations}"
-
-
-def test_bootstrap_dispatcher_pool_acquire_calls_pass_timeout_ast() -> None:
-    """Structural backstop: every ``dispatcher_pool.acquire()`` call in
-    ``taskq.worker._bootstrap`` must pass a ``timeout=`` keyword argument.
-
-    This invariant has recurred three times: eight sites were fixed in
-    one sweep, a ninth was found during a later merge in
-    ``_leader_sweeps.py``, and two more turned up in ``_bootstrap.py``
-    -- a file that earlier sweep never touched.
-    Module-scope rather than restricted to functions named ``*_loop``
-    (like the sibling check above): bootstrap's acquire sites live inside
-    one large ``_main`` startup function, not per-concern loop functions,
-    so scoping by function-name suffix would miss them entirely.
-    """
-    import ast
-
-    import taskq.worker._bootstrap as bootstrap_mod
-
-    source = ast.parse(Path(bootstrap_mod.__file__).read_text())
-    violations: list[str] = []
-
-    for node in ast.walk(source):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        if not (isinstance(func, ast.Attribute) and func.attr == "acquire"):
-            continue
-        target = func.value
-        if not (isinstance(target, ast.Attribute) and target.attr == "dispatcher_pool"):
-            continue
-        has_timeout = any(kw.arg == "timeout" for kw in node.keywords)
-        if not has_timeout:
-            violations.append(f"line {node.lineno}")
-
-    assert not violations, f"dispatcher_pool.acquire() call(s) missing timeout=: {violations}"

@@ -370,6 +370,111 @@ async def test_progress_flush_receives_the_worker_dirty_signal(settings: WorkerS
         assert captured_events == [h.deps.progress_dirty_event]
 
 
+async def test_main_emits_actor_capacity_lines_from_the_post_sync_read(
+    settings: WorkerSettings,
+) -> None:
+    """The capacity lines resolve from the read that follows ``sync_actor_config``.
+
+    The stored ``actor_config`` row is operator-owned, and only the read-back
+    after the sync is guaranteed to see it. The read fake answers with the row
+    only once the sync has run, so an emission moved before the sync (or a
+    startup path that dropped the sync) reports ``no-stored-row`` and fails
+    here rather than shipping a boot log that misnames every actor's capacity.
+    """
+    from pydantic import BaseModel
+
+    from taskq import actor
+    from taskq.actor_config_ops import ActorConfigRow
+
+    class _Payload(BaseModel):
+        value: str = "ok"
+
+    @actor(name="bootstrap_capacity_child", max_concurrent=2)
+    async def _child(payload: _Payload) -> None:
+        del payload
+
+    stored_row = ActorConfigRow(
+        actor=_child.name,
+        max_concurrent=2,
+        max_pending=None,
+        queue=_child.queue,
+        result_ttl=None,
+        metadata={},
+        updated_at="2026-01-01 00:00:00+00",
+    )
+    sync_calls: list[str] = []
+
+    async def _record_sync(*_args: object, **_kwargs: object) -> None:
+        sync_calls.append(_child.name)
+
+    async def _read_actor_rows(*_args: object, **_kwargs: object) -> list[ActorConfigRow]:
+        return [stored_row] if sync_calls else []
+
+    with (
+        _use_test_harness(settings),
+        patch("taskq.worker._bootstrap.sync_actor_config", new=_record_sync),
+        patch("taskq.worker._bootstrap.list_actor_configs", new=_read_actor_rows),
+        structlog.testing.capture_logs() as logs,
+    ):
+        result = await _main(settings, actor_registry={_child.name: _child})
+
+    assert result == 0
+    assert sync_calls == [_child.name]
+    capacity_lines = [entry for entry in logs if entry["event"] == "actor-resolved-capacity"]
+    assert [entry["actor"] for entry in capacity_lines] == [_child.name], (
+        f"the boot log must carry one resolved-capacity line per registered actor: {logs}"
+    )
+    line = capacity_lines[0]
+    assert line["binding"] == "actor", line
+    assert line["resolved"] == 2, line
+    assert line["actor_cap"] == 2, line
+
+
+async def test_main_suppresses_the_progress_fanout_warning_for_a_resolved_client(
+    settings: WorkerSettings,
+) -> None:
+    """A resolved Redis client reaches the fanout-warning emitter, which stays quiet.
+
+    The publish block keys on ``WorkerDeps.redis_client``, so a boot that
+    resolved one must not warn about a fanout gap it does not have.
+    """
+    import redis.asyncio as redis_async
+
+    resolved_client = redis_async.Redis(host="127.0.0.1", port=6379)
+    try:
+        with _use_test_harness(settings) as h:
+            assert h.deps is not None
+            h.deps.redis_client = resolved_client
+            with structlog.testing.capture_logs() as logs:
+                result = await _main(settings)
+    finally:
+        await resolved_client.aclose()
+
+    assert result == 0
+    assert [entry for entry in logs if entry["event"] == "progress-fanout-unconfigured"] == []
+
+
+async def test_main_warns_once_when_no_progress_fanout_client_is_resolved(
+    settings: WorkerSettings,
+) -> None:
+    """Without a resolved client the boot says so exactly once.
+
+    With ``WorkerDeps.redis_client`` ``None`` the per-call publish is skipped
+    silently and consumers fall back to polling, so the worker has to be the
+    one place that names the gap - once per boot, never per loop.
+    """
+    with _use_test_harness(settings) as h:
+        assert h.deps is not None
+        assert h.deps.redis_client is None
+        with structlog.testing.capture_logs() as logs:
+            result = await _main(settings)
+
+    assert result == 0
+    warnings = [entry for entry in logs if entry["event"] == "progress-fanout-unconfigured"]
+    assert len(warnings) == 1, f"exactly one fanout warning expected: {logs}"
+    assert warnings[0]["log_level"] == "warning"
+
+
 async def test_maintenance_leader_unconditionally_started_regardless_of_settings() -> None:
     """MaintenanceLeader.run is always started inside _main's TaskGroup -
     there is no settings flag that gates it.  This test varies several

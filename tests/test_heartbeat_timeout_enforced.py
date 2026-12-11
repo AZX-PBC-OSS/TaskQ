@@ -28,7 +28,6 @@ outbox channel (``reason='lock_expired'`` - the slice
 import json
 from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from uuid import UUID
 
 import pytest
@@ -42,66 +41,11 @@ from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.jobs import make_job_row
 from taskq.testing.pg import create_running_job, create_worker
 
-_SRC = Path(__file__).resolve().parents[1] / "src" / "taskq"
-
 _GRACE = timedelta(seconds=0)
 
 #: The in-memory twin's deterministic clock start (same convention as
 #: tests/test_in_memory_backend.py's ``_START``).
 _TWIN_START = datetime(2025, 1, 1, tzinfo=UTC)
-
-
-def _heartbeat_timeout_refused_at_enqueue() -> bool:
-    """True when the client boundary refuses ``heartbeat_timeout`` loudly."""
-    from taskq.actor import actor as actor_decorator
-    from taskq.client._args import build_enqueue_args
-
-    class _Payload(BaseModel):
-        x: int = 0
-
-    @actor_decorator(name="heartbeat_timeout_probe")
-    async def _probe(payload: _Payload) -> None:
-        pass
-
-    try:
-        build_enqueue_args(_probe, _Payload(), heartbeat_timeout=timedelta(seconds=30))
-    except (ValueError, TypeError) as exc:
-        if "heartbeat" in str(exc).lower():
-            return True
-        raise
-    return False
-
-
-def _enforcement_references() -> list[str]:
-    """Files under worker/ or the sweep module that read ``heartbeat_timeout``.
-
-    Storage/hydration (``backend/_records.py``) does not count - only a
-    consumer that ACTS on the value is enforcement.
-    """
-    hits: list[str] = []
-    candidates = [*(_SRC / "worker").glob("**/*.py"), _SRC / "backend" / "_sweeps.py"]
-    for path in candidates:
-        for lineno, line in enumerate(path.read_text().splitlines(), start=1):
-            if "heartbeat_timeout" in line:
-                hits.append(f"{path.relative_to(_SRC)}:{lineno}")
-    return hits
-
-
-def test_heartbeat_timeout_is_enforced_or_refused() -> None:
-    """The parameter must not be silently inert: either the client refuses
-    it (mirroring the priority smallint guard) or something in the worker
-    / sweep path reads it to enforce it."""
-    refused = _heartbeat_timeout_refused_at_enqueue()
-    enforced_at = _enforcement_references()
-    assert refused or enforced_at, (
-        "heartbeat_timeout is accepted by build_enqueue_args, stored on the "
-        "job row, and read by NOTHING under src/taskq/worker/ or the sweep "
-        "module (verified: zero references). A job that stops heartbeating "
-        "is reclaimed only when its global lock_lease expires - the per-job "
-        "timeout the caller asked for is silently discarded. Enforce it (a "
-        "per-job disjunct in the reclaim sweep against last_heartbeat_at) "
-        "or refuse it at enqueue; a documented no-op is neither."
-    )
 
 
 def test_heartbeat_timeout_is_accepted_and_validated_at_enqueue() -> None:

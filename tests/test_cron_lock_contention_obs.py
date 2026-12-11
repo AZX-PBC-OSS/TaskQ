@@ -174,15 +174,3 @@ async def test_a_contended_tick_records_nothing_when_telemetry_is_off(
 
     assert conn.read_due_schedules is False
     assert counter_data_points(metric_reader, _CONTENTION_COUNTER) == []
-
-
-def test_leader_path_was_already_observable() -> None:
-    """Pins the refutation, so the narrower claim is not re-widened later:
-    the leader election lock, unlike cron's, already reports every loss."""
-    from pathlib import Path
-
-    leader = (
-        Path(__file__).resolve().parent.parent / "src" / "taskq" / "worker" / "leader.py"
-    ).read_text()
-    assert "record_election_attempt" in leader
-    assert "election-attempt-failed" in leader

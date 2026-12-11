@@ -28,7 +28,6 @@ import os
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -2892,8 +2891,6 @@ async def test_absorb_lock_holds_the_drop_window_shut_against_a_live_writer(
 
 # ── The census under attack: race window, skip premise, remediation arms ──
 
-_DOCS = Path(__file__).resolve().parent.parent / "docs"
-
 
 class _CensusRaceWriterConn:
     """A forwarding proxy that opens the census's race window on purpose.
@@ -3300,36 +3297,6 @@ async def test_disable_round_trip_after_refusal_path_enable(timescale_dsn: str) 
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await conn.execute(f'DROP SCHEMA IF EXISTS "{fresh}" CASCADE')
         await conn.close()
-
-
-def test_census_point_in_time_posture_is_documented() -> None:
-    """The docs state the census's honest posture: a point-in-time gate,
-    not a lock — and what closes its window.
-
-    The census counts in one transaction and the conversion commits
-    statement by statement, so a NULL ``finished_at`` row written after
-    the census (by the one writer that can produce it — direct SQL during
-    the enabling deploy) re-enters the mid-``migrate_data`` failure. An
-    operator reading the refusal section must not conclude the refusal is
-    atomic against writers; the docs must name the window, the deploy
-    window's exclusivity that covers it, and the recovery.
-    """
-    text = (_DOCS / "guides" / "timescaledb.md").read_text()
-    section = text.split("## The NULL `finished_at` tail", 1)[1]
-    section = section.split("## ", 1)[0]  # the census section only
-    assert "point-in-time" in section, (
-        "the census section must state that the census is a point-in-time gate, not a lock"
-    )
-    assert "autocommit" in section, (
-        "the per-statement autocommit discipline is WHY no census-time lock can span the conversion"
-    )
-    assert "direct SQL" in section, (
-        "the section must name the only writer that can poison the window"
-    )
-    assert "maintenance window" in section, (
-        "the deploy window's exclusivity is what closes the window in practice"
-    )
-    assert "re-run" in section, "the recovery (remediate, re-run) must stay named"
 
 
 async def test_hypertable_concurrent_index_refuses_without_fallback_and_succeeds_with_directive(

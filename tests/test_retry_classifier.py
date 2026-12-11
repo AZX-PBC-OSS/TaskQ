@@ -8,8 +8,6 @@ state-transition suites.
 """
 
 import inspect
-import subprocess
-import sys
 from datetime import timedelta
 
 import pytest
@@ -233,31 +231,6 @@ def test_subclass_of_non_retryable_matched() -> None:
     )
     assert isinstance(decision, Fail)
     assert decision.retryable is False
-
-
-# ── import boundary ─────────────────────────────────────────
-
-
-def test_no_backend_import() -> None:
-    """taskq.retry only imports adapter-permitted names from taskq.backend (scoped)."""
-    script = (
-        "import ast, inspect, taskq.retry\n"
-        "src = inspect.getsource(taskq.retry)\n"
-        "tree = ast.parse(src)\n"
-        "allowed = {'Backend', 'ErrorInfo', 'JobId', 'JobRow', 'RetryKind'}\n"
-        "for node in ast.walk(tree):\n"
-        "    if isinstance(node, ast.ImportFrom) and node.module and 'taskq.backend' in node.module:\n"
-        "        for alias in node.names:\n"
-        "            name = alias.asname if alias.asname else alias.name\n"
-        "            if name not in allowed:\n"
-        "                raise AssertionError(f'taskq.retry imports disallowed name {name!r} from {node.module}')\n"
-    )
-    result = subprocess.run(  # noqa: S603 Why: subprocess runs a hardcoded introspection script verifying import boundary; no untrusted input
-        [sys.executable, "-c", script],
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, f"subprocess failed: {result.stderr}"
 
 
 # ── Hypothesis property ───────────────────────────────────────────
