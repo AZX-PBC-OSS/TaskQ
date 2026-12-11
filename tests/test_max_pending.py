@@ -372,7 +372,11 @@ def _max_pending_operations(draw: st.DrawFn) -> tuple[int, list[str]]:
 
 
 @given(scenario=_max_pending_operations())
-@hyp_settings(max_examples=300)
+# deadline=None: examples run up to ~80 awaited backend ops each, so under
+# pytest-xdist co-tenant load a single example can exceed hypothesis's 200ms
+# default deadline (and its replay) without any behavioural change - comparable
+# async in-memory property tests disable the deadline for the same reason.
+@hyp_settings(max_examples=300, deadline=None)
 async def test_max_pending_invariant(scenario: tuple[int, list[str]]) -> None:
     """max_pending invariant. For any max_pending=N, every enqueue
     succeeds when pending+scheduled < N and raises when >= N."""

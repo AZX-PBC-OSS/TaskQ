@@ -1002,15 +1002,18 @@ async def test_flush_loop_failing_statement_leaves_both_buffers_dirty_and_surviv
     good_id = UUID("600d0000-0000-0000-0000-000000000000")
 
     statement_calls = 0
-    first_failure_seen = asyncio.Event()
+    retry_started = asyncio.Event()
+    retry_allowed = asyncio.Event()
     conn = AsyncMock()
 
     async def _fetch(*args: object) -> list[dict[str, object]]:
         nonlocal statement_calls
         statement_calls += 1
         if statement_calls == 1:
-            first_failure_seen.set()
             raise asyncpg.PostgresError("simulated batched flush UPDATE failure")
+        if statement_calls == 2:
+            retry_started.set()
+            await retry_allowed.wait()
         job_ids = args[1] if len(args) > 1 else None
         if not isinstance(job_ids, list):
             return []
@@ -1053,22 +1056,23 @@ async def test_flush_loop_failing_statement_leaves_both_buffers_dirty_and_surviv
     try:
         try:
             async with asyncio.timeout(2.0):
-                await first_failure_seen.wait()
+                await retry_started.wait()
         except TimeoutError:
-            pytest.fail("the tick never issued its batched statement (fetch was not called)")
-        # Let the failure handler finish; the buffers must be untouched by it.
-        for _ in range(4):
-            await asyncio.sleep(0)
+            pytest.fail("the loop never retried its failed batched statement")
+        # The retry is parked at the statement boundary, so these assertions
+        # observe the failed tick rather than a retry that already succeeded.
         assert bad_buf.dirty is True, "a failed batch must leave every dirty buffer dirty"
         assert bad_buf.pending_seq_delta == 1, "the failed batch must not retire any delta"
         assert bad_buf.pending_state == {"step": 1}
         assert good_buf.dirty is True
         assert good_buf.pending_seq_delta == 1
         assert good_buf.pending_state == {"step": 1}
+        retry_allowed.set()
         async with asyncio.timeout(2.0):
             while bad_buf.dirty or good_buf.dirty:  # noqa: ASYNC110  # Why: polling observable mock-DB state (buffer.dirty) that carries no event to await; bounded by the surrounding asyncio.timeout.
                 await asyncio.sleep(0.005)
     finally:
+        retry_allowed.set()
         shutdown.set()
         try:
             await asyncio.wait_for(asyncio.shield(task), timeout=1.0)

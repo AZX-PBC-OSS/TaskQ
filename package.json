@@ -1,7 +1,7 @@
 {
   "name": "taskq-admin-css",
   "private": true,
-  "description": "Build and lint the Admin UI static assets. Run 'npm install && npm run build' to regenerate admin.css, and 'npm run lint:js' to lint the first-party Admin JavaScript.",
+  "description": "Build and lint the Admin UI static assets. Run 'npm ci && npm run build' to regenerate admin.css, and 'npm run lint:js' to lint the first-party Admin JavaScript.",
   "scripts": {
     "build": "tailwindcss -i src/taskq/web/static/tailwind.css -o src/taskq/web/static/admin.css --minify",
     "watch": "tailwindcss -i src/taskq/web/static/tailwind.css -o src/taskq/web/static/admin.css --watch",

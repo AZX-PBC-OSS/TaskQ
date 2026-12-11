@@ -200,7 +200,7 @@ build: clean
 	uv build
 
 css:
-	npm install
+	npm ci
 	npm run build
 
 # The first-party Admin JavaScript static gate. `npm ci`, not `npm install`:
