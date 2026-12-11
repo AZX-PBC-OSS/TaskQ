@@ -3,6 +3,8 @@
 Covers:
 - Host ``app.state`` isolation (no clobber of ``app.state.settings`` or other host keys)
 - Host exception-handler delegation outside the admin mount
+- The admin's error surfaces: HTTP pass-through, and the chrome a refusal carries
+  before and after authentication completed
 - Backwards-compatible fallback for manual legacy ``app.state`` wiring
 - OpenAPI schema hygiene (``include_in_schema=False`` default across admin, progress, and SSO)
 - Opt-in bare-prefix redirect (``redirect_bare_prefix=True``) ahead of an SPA catch-all
@@ -67,6 +69,9 @@ from taskq.web.admin._state import (  # pyright: ignore[reportPrivateUsage]  # W
     _ADMIN_STATE_ATTRS,
     AdminPoolUnavailableError,
     resolve_live_backend,
+)
+from taskq.web.admin.auth import (  # pyright: ignore[reportPrivateUsage]  # Why: a real auth dependency arms this per-request logout token, so a test dependency arms it the same way to keep the sign-out assertions non-vacuous.
+    _session as _sso_session,
 )
 from taskq.web.progress import create_router as create_progress_router
 
@@ -2287,6 +2292,300 @@ def test_host_delegation_survives_the_server_boot_order(
     assert app.state.lifespan_pool == "closed", (
         "the lifespan must run its teardown when the client context exits"
     )
+
+
+# ── Error surfaces on the auth boundary ──────────────────────────────────
+#
+# A bodiless status (a redirect, ``204``, ``304``) is already a complete
+# response, and who asked decides how much chrome a rendered refusal carries: a
+# caller that never got through authentication is shown the portal's brand and
+# styling, and nothing that would send it back into the mount that just refused
+# it, while an authenticated caller (or a deployment mounted without auth at
+# all) keeps the full chrome. The answer to "did authentication complete?" is
+# ``request.state._taskq_auth_passed``, set by the router-level principal
+# dependency - never inferred from the principal or the refusal's detail.
+
+
+async def _handed_to_login(_request: Request) -> None:
+    """An embedded host's auth dependency redirecting a browser to its login route."""
+    raise HTTPException(
+        status_code=302,
+        headers={"Location": "/login?next=%2Fadmin%2Fqueues", "Cache-Control": "no-store"},
+    )
+
+
+async def _unauthorized_with_a_live_session(_request: Request) -> None:
+    """An SSO-style dependency that arms its logout token, then refuses.
+
+    A real SSO dependency arms the logout token before it decides. Arming it
+    here is what keeps the "no sign-out control" assertion honest: without
+    minimal chrome an armed token renders the form.
+    """
+    _sso_session._sso_logout_token.set("session-bound-logout-token")
+    raise HTTPException(
+        status_code=401,
+        detail="invalid admin token",
+        headers={
+            "cache-control": "public, max-age=3600",
+            "WWW-Authenticate": 'Bearer realm="admin"',
+        },
+    )
+
+
+async def _forbidden_with_a_live_session(_request: Request) -> None:
+    _sso_session._sso_logout_token.set("session-bound-logout-token")
+    raise HTTPException(
+        status_code=403,
+        detail="not authorized",
+        headers={"Cache-Control": "private, max-age=60"},
+    )
+
+
+async def _authenticated_with_a_live_session(_request: Request) -> str:
+    _sso_session._sso_logout_token.set("session-bound-logout-token")
+    return "operator@example.com"
+
+
+async def _authenticated_without_a_principal(_request: Request) -> None:
+    """An out-of-band authenticator has no principal object to return."""
+    _sso_session._sso_logout_token.set("session-bound-logout-token")
+
+
+def _client_authenticated_by(auth_dependency: Any, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    """An admin app whose mount authenticates through *auth_dependency*."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    bundle = create_router(_StubPool(), auth_dependency=auth_dependency)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router)
+    return TestClient(app, follow_redirects=False)
+
+
+def _assert_branded_minimal_chrome(html: str) -> None:
+    """The refusal still reads as the portal, without the authenticated chrome."""
+    assert "/static/admin.css" in html, "a minimal page still needs the portal's stylesheet"
+    assert "/static/chrome.js" in html, "the theme boot is not authenticated chrome"
+    assert "data-theme-toggle" in html, "the dark-mode toggle stays available"
+    assert "<nav" not in html, "the admin navigation leads only to pages that refuse this caller"
+    assert 'href="/"' not in html, "the brand must not link back into a refusing mount"
+    assert "Sign out" not in html, "a signed-out caller has no session to end"
+    assert "Back to Queues" not in html, "the dead-end CTA is hidden along with the nav"
+
+
+def _assert_full_admin_chrome(html: str) -> None:
+    assert "<nav" in html
+    assert '<a href="/"' in html
+    assert "Back to Queues" in html
+
+
+def _caller_headers_for(status: int) -> dict[str, str]:
+    """The headers a caller of *status* attached, all of which must survive."""
+    headers = {"Cache-Control": "public, max-age=3600"}
+    if 300 <= status < 400:
+        headers["Location"] = "/admin/sso/login?next=%2Fadmin%2Fqueues"
+    if status == 304:
+        headers["ETag"] = '"asset-v1"'
+    return headers
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308, 204, 304])
+def test_a_bodiless_status_inside_the_mount_passes_through_unrendered(
+    status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A redirect, a ``204`` or a ``304`` raised inside the mount is the whole
+    answer: the caller's status and headers reach the browser untouched, and no
+    HTML refusal is painted over them.
+
+    A host route's own redirect (and a host auth dependency's SSO hand-off, the
+    case below) are the real producers; an HTML body here makes a redirect
+    unfollowable and discards the validators and cache policy a ``304`` exists
+    to carry.
+    """
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    caller_headers = _caller_headers_for(status)
+    bundle = create_router(_StubPool())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+    @bundle.router.get("/bodiless")
+    def bodiless() -> None:  # pyright: ignore[reportUnusedFunction]  # Why: registered through the FastAPI decorator, which pyright cannot see.
+        raise HTTPException(status_code=status, headers=caller_headers)
+
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router)
+
+    response = TestClient(app, follow_redirects=False).get(
+        "/bodiless", headers={"Accept": "text/html"}
+    )
+
+    assert response.status_code == status
+    assert response.content == b"", "a bodiless status must carry no rendered body"
+    assert "content-type" not in response.headers, "an empty response announces no media type"
+    assert "Request refused" not in response.text
+    assert "set-cookie" not in response.headers, "a bodiless response renders no form to protect"
+    for name, value in caller_headers.items():
+        assert response.headers[name] == value, f"{name} must reach the caller unmodified"
+
+
+def test_an_auth_dependency_redirect_keeps_its_location(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The redirect an unauthenticated browser navigation most often meets is
+    its host's auth dependency handing it to the login route."""
+    response = _client_authenticated_by(_handed_to_login, monkeypatch).get(
+        "/queues", headers={"Accept": "text/html"}
+    )
+
+    assert response.status_code == 302
+    assert response.headers["location"] == "/login?next=%2Fadmin%2Fqueues"
+    assert response.headers["cache-control"] == "no-store"
+    assert response.content == b""
+    assert "set-cookie" not in response.headers
+
+
+def test_a_pre_auth_401_renders_branded_minimal_chrome(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The caller who never authenticated sees the portal, not its admin."""
+    response = _client_authenticated_by(_unauthorized_with_a_live_session, monkeypatch).get(
+        "/queues", headers={"Accept": "text/html"}
+    )
+
+    assert response.status_code == 401
+    assert response.headers["content-type"].startswith("text/html")
+    assert response.headers["cache-control"] == "no-store"
+    assert '<meta http-equiv="refresh"' not in response.text, (
+        "a refusal must not reload itself every poll interval"
+    )
+    _assert_branded_minimal_chrome(response.text)
+
+
+def test_a_pre_auth_403_renders_branded_minimal_chrome(monkeypatch: pytest.MonkeyPatch) -> None:
+    response = _client_authenticated_by(_forbidden_with_a_live_session, monkeypatch).get(
+        "/queues", headers={"Accept": "text/html"}
+    )
+
+    assert response.status_code == 403
+    assert response.headers["cache-control"] == "no-store"
+    assert '<meta http-equiv="refresh"' not in response.text
+    _assert_branded_minimal_chrome(response.text)
+
+
+def test_a_machine_401_and_pre_auth_403_are_uncacheable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The machine envelope carries the same cache refusal as the page: a shared
+    cache that stored it would replay "sign in" to a signed-in caller."""
+    unauthorized = _client_authenticated_by(_unauthorized_with_a_live_session, monkeypatch).get(
+        "/jobs/count"
+    )
+    forbidden = _client_authenticated_by(_forbidden_with_a_live_session, monkeypatch).get("/queues")
+
+    assert (unauthorized.status_code, forbidden.status_code) == (401, 403)
+    assert unauthorized.json() == {"detail": "invalid admin token"}
+    assert forbidden.json() == {"detail": "not authorized"}
+    assert unauthorized.headers.get_list("cache-control") == ["no-store"]
+    assert forbidden.headers.get_list("cache-control") == ["no-store"]
+    assert unauthorized.headers["www-authenticate"] == 'Bearer realm="admin"'
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("get", "/no-such-page"), ("put", "/queues")],
+    ids=["router-404", "router-405"],
+)
+def test_a_router_refusal_before_auth_renders_branded_minimal_chrome(
+    method: str, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The router's own 404/405 run no auth dependency at all - no route matched -
+    so the page cannot know who is asking and errs to minimal chrome. A refusal
+    raised *inside* a matched route is answered after authentication and keeps
+    the full chrome (the case below)."""
+    client = _client_authenticated_by(_authenticated_with_a_live_session, monkeypatch)
+
+    response = client.request(method.upper(), path, headers={"Accept": "text/html"})
+
+    assert response.status_code in (404, 405)
+    assert '<meta http-equiv="refresh"' not in response.text
+    _assert_branded_minimal_chrome(response.text)
+
+
+def test_a_post_auth_refusal_keeps_the_full_admin_chrome(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An authenticated caller keeps the chrome: every link in it works for them,
+    and their refusal is revalidated rather than forbidden from being cached."""
+    monkeypatch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "false")
+    client = _client_authenticated_by(_authenticated_with_a_live_session, monkeypatch)
+
+    response = client.post("/queues/default/pause", headers={"Accept": "text/html"})
+
+    assert response.status_code == 403
+    assert "Actions are disabled" in response.text, "the actionable detail still renders"
+    assert "Sign out" in response.text, "an authenticated caller can still end their session"
+    assert response.headers["cache-control"] == "no-cache", (
+        "no-store belongs to a caller whose identity is in question"
+    )
+    assert '<meta http-equiv="refresh"' not in response.text
+    _assert_full_admin_chrome(response.text)
+
+
+def test_a_successful_auth_without_a_principal_keeps_full_chrome_on_401(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Completing auth, not returning a principal object, selects full chrome.
+
+    The route can still require re-authentication for one operation. That
+    post-auth ``401`` stays uncacheable without being mistaken for an
+    anonymous refusal merely because the host auth dependency returns ``None``.
+    """
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        _StubPool(), auth_dependency=_authenticated_without_a_principal
+    )
+
+    @bundle.router.get("/reauthenticate")
+    def reauthenticate() -> None:  # pyright: ignore[reportUnusedFunction]  # Why: registered through the FastAPI decorator.
+        raise HTTPException(status_code=401, detail="reauthentication required")
+
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router)
+
+    response = TestClient(app).get("/reauthenticate", headers={"Accept": "text/html"})
+
+    assert response.status_code == 401
+    assert response.headers["cache-control"] == "no-store"
+    assert "Sign out" in response.text
+    assert '<meta http-equiv="refresh"' not in response.text
+    _assert_full_admin_chrome(response.text)
+
+
+def test_a_refusal_raised_inside_an_authenticated_route_keeps_the_full_chrome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A missing dead letter or an unparseable job id is refused from inside the
+    route, after the auth dependency has run, so the caller keeps the chrome
+    every link in it actually works for."""
+    client = _client_authenticated_by(_authenticated_with_a_live_session, monkeypatch)
+
+    missing = client.get(
+        "/dead-letters/00000000-0000-0000-0000-0000000000ff", headers={"Accept": "text/html"}
+    )
+    unparseable = client.get("/jobs/not-a-uuid", headers={"Accept": "text/html"})
+
+    assert (missing.status_code, unparseable.status_code) == (404, 422)
+    for response in (missing, unparseable):
+        assert '<meta http-equiv="refresh"' not in response.text
+        _assert_full_admin_chrome(response.text)
+
+
+def test_a_mount_without_auth_dependency_keeps_the_full_admin_chrome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A deployment that authenticates nobody never renders a "pre-auth" page:
+    the sentinel is about authentication having completed, not about a principal."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    bundle = create_router(_StubPool())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router)
+
+    response = TestClient(app).get("/no-such-page", headers={"Accept": "text/html"})
+
+    assert response.status_code == 404
+    _assert_full_admin_chrome(response.text)
 
 
 # ── Two embedded hosts in one process, end to end ────────────────────────

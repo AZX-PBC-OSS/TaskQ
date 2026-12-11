@@ -21,6 +21,7 @@ import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse, Response
 from jinja2 import Environment, PackageLoader
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware as _GZipMiddleware
 from starlette.types import Receive, Scope, Send
 
@@ -725,6 +726,13 @@ class _FramingHeadersRoute(AdminErrorBoundaryRoute):
 
     frame_ancestors: str = "none"
 
+    def _framing_policy(self) -> tuple[str, str]:
+        ancestors = self.frame_ancestors
+        return (
+            f"frame-ancestors '{ancestors}'",
+            "DENY" if ancestors == "none" else "SAMEORIGIN",
+        )
+
     def _apply_framing_headers(self, response: Response) -> None:
         """Refuse framing on every response through this route class.
 
@@ -761,19 +769,41 @@ class _FramingHeadersRoute(AdminErrorBoundaryRoute):
         that quietly loses the header, and the directive is inert on a JSON or
         static response.
         """
-        ancestors = self.frame_ancestors
-        csp = f"frame-ancestors '{ancestors}'"
+        csp, x_frame_options = self._framing_policy()
         if "content-security-policy" in response.headers:
             response.headers.append("Content-Security-Policy", csp)
         else:
             response.headers["Content-Security-Policy"] = csp
-        response.headers["X-Frame-Options"] = "DENY" if ancestors == "none" else "SAMEORIGIN"
+        response.headers["X-Frame-Options"] = x_frame_options
+
+    def _frame_http_exception(self, exc: StarletteHTTPException) -> None:
+        """Carry framing into the host handler when no admin renderer answers."""
+        headers = {
+            name: value
+            for name, value in (exc.headers or {}).items()
+            if name.lower() != "x-frame-options"
+        }
+        csp, x_frame_options = self._framing_policy()
+        for name in headers:
+            if name.lower() == "content-security-policy":
+                # A dict cannot hold a second CSP field; comma-joining preserves
+                # both policies just as repeated CSP header fields do.
+                headers[name] = f"{headers[name]}, {csp}"
+                break
+        else:
+            headers["Content-Security-Policy"] = csp
+        headers["X-Frame-Options"] = x_frame_options
+        exc.headers = headers
 
     def get_route_handler(self) -> Callable[..., Any]:
         original_handler = super().get_route_handler()
 
         async def framing_handler(request: Request) -> Response:
-            response = await original_handler(request)
+            try:
+                response = await original_handler(request)
+            except StarletteHTTPException as exc:
+                self._frame_http_exception(exc)
+                raise
             self._apply_framing_headers(response)
             return response
 
@@ -992,6 +1022,12 @@ class AdminBundle:
     # when the streams share the primary pool; one passed to setup_admin_state
     # lives only on app.state. TaskQ never closes it: the host owns it.
     stream_pool: asyncpg.Pool | None = None
+    # Whether this mount authenticates at all, derived once at construction from
+    # the presence of an ``auth_dependency``. The error handlers read it to tell
+    # a refusal shown before authentication completed from one shown after: only
+    # the former is answered to an anonymous caller, so only it gets minimal
+    # chrome.
+    auth_required: bool = False
     # Set once the Redis-absent startup warning was emitted for this bundle,
     # so a repeated setup_admin_state never duplicates it.
     _redis_warning_emitted: bool = False
@@ -1233,7 +1269,10 @@ def setup_admin_state(
     error page instead of a JSON wall, preserving any headers the
     exception carries (``Allow`` on a 405, ``Retry-After`` on a 503). The
     API-ish routes (``/api/*``, ``/jobs/api/*``, ``/jobs/count``,
-    ``/sse/*``) always keep JSON. Those handlers answer only requests
+    ``/sse/*``) always keep JSON. A refusal rendered before the bundle's auth
+    stage completed carries minimal chrome (no admin navigation, no sign-out
+    control, no link back into the mount), and a ``401`` or pre-auth ``403``
+    is answered ``Cache-Control: no-store``. Those handlers answer only requests
     inside the admin base path: outside it the host's own exception
     handlers stay in force - including ones it registers after this call,
     answered with Starlette's own lookup order (a superclass ``OSError``
@@ -1420,7 +1459,12 @@ def setup_admin_state(
     # The read adapter caches the schema it was built for, so it must not
     # outlive the bundle that built it; the next read rebuilds it.
     app.state.taskq_pool_backend = None
-    install_admin_error_handlers(app, base_path=bundle.base_path, templates=bundle.templates)
+    install_admin_error_handlers(
+        app,
+        base_path=bundle.base_path,
+        templates=bundle.templates,
+        auth_required=bundle.auth_required,
+    )
 
 
 def teardown_admin_state(app: HostApplication) -> None:
@@ -1474,12 +1518,20 @@ def _capture_principal_dependency(
     With ``auth_dependency=None`` (dev deployments only; the factory fails
     closed otherwise) the stored principal is ``None``: the audit writer
     resolves that to the explicit ``anonymous`` subject rather than
-    crashing the mutation.
+    crashing the mutation, and the auth stage still counts as completed - a
+    mount with no auth dependency never renders a "pre-auth" page.
+
+    Both branches set ``request.state._taskq_auth_passed`` once the auth stage
+    has finished. That sentinel is the one answer to "did authentication
+    complete?" - a principal can be absent for a host dependency that
+    authenticates out-of-band, and a refusal's detail says nothing about who
+    sent it, so neither is a proxy for it.
     """
     if auth_dependency is None:
 
         async def _capture_anonymous(request: Request) -> None:
             request.state.principal = None
+            request.state._taskq_auth_passed = True
 
         return _capture_anonymous
 
@@ -1488,6 +1540,9 @@ def _capture_principal_dependency(
         claims: Any = Depends(auth_dependency),
     ) -> None:
         request.state.principal = claims
+        # Set only after the dependency returned: an auth failure raises out of
+        # ``Depends`` and this line never runs.
+        request.state._taskq_auth_passed = True
 
     return _capture_authenticated
 
@@ -1760,7 +1815,10 @@ def create_router(
     # The principal capture sits first (where the bare auth dependency used
     # to be): it wraps that same dependency, keeps it running before every
     # dynamic route, and stores its return value on request.state.principal so
-    # the mutation routes can attribute their audit rows.
+    # the mutation routes can attribute their audit rows. It also marks
+    # ``request.state._taskq_auth_passed`` once the auth stage completes, which
+    # is what the error handlers read to choose minimal chrome for a refusal
+    # shown to a caller who never got through authentication.
     router_dependencies: list[Any] = [
         Depends(_capture_principal_dependency(auth_dependency)),
         Depends(_app_caches_dependency(clock_offset, health_cache)),
@@ -1891,6 +1949,7 @@ def create_router(
         workflow_app=workflow_app,
         client=client,
         stream_pool=normalized_stream_pool,
+        auth_required=auth_dependency is not None,
     )
     # An eager backend can disclose here without touching a client's live
     # resources. Deferred and client backends disclose at readiness instead.

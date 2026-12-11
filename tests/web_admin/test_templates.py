@@ -16,6 +16,7 @@ from jinja2 import nodes as jinja2_nodes
 from taskq.web.admin import create_router
 
 from . import ServedPage, _StubPool
+from ._fixtures import UnreachablePgPool
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -197,6 +198,38 @@ def test_meta_refresh_delay_floors_millisecond_remainder(
     never rounds up past what the operator configured."""
     html = _render_base_with_poll_interval(monkeypatch, stub_pool, poll_interval_ms=1500)
     assert '<meta http-equiv="refresh" content="1">' in html, html
+
+
+# ── the error pages' refresh transport ───────────────────────────────────
+#
+# The meta refresh is a page's liveness, but a refusal is a settled answer:
+# reloading a 4xx every poll interval turned an error report into an infinite
+# reload loop. Only the branded outage page retries, because the database may
+# come back - and it retries at the interval its ``Retry-After`` announces, so
+# the browser and a script are told the same thing.
+
+
+def test_a_settled_refusal_renders_no_meta_refresh(make_app: Callable[..., Any]) -> None:
+    """Rendered 4xx pages never reload themselves."""
+    client = make_app()
+
+    refused_filter = client.get(
+        "/jobs", params={"status": "pendng"}, headers={"Accept": "text/html"}
+    )
+    missing = client.get("/no-such-page", headers={"Accept": "text/html"})
+
+    assert (refused_filter.status_code, missing.status_code) == (400, 404)
+    for response in (refused_filter, missing):
+        assert '<meta http-equiv="refresh"' not in response.text, response.text[:400]
+
+
+def test_the_outage_page_refreshes_at_its_retry_after(make_app: Callable[..., Any]) -> None:
+    """The branded 503 retries at the delay its ``Retry-After`` announces."""
+    response = make_app(pool=UnreachablePgPool()).get("/queues", headers={"Accept": "text/html"})
+
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "5"
+    assert '<meta http-equiv="refresh" content="5">' in response.text, response.text[:400]
 
 
 # ── the sso logout control is a POST form carrying the session-bound token ─

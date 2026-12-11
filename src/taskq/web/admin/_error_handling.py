@@ -126,14 +126,15 @@ PG_UNAVAILABLE_FAMILY: tuple[type[BaseException], ...] = (
 
 _PG_UNAVAILABLE_DETAIL: str = "postgres_unavailable"
 
-# The 503's Retry-After per surface: the machine envelope's 2 s and the
-# branded page's existing 5 s retry hint.
+# The 503's Retry-After per surface: the machine envelope's 2 s, and the
+# branded page's 5 s - written once and rendered twice on that page, as its
+# ``Retry-After`` header and as the delay of its own meta refresh.
 _RETRY_AFTER_SECS: str = "2"
 _HTML_RETRY_AFTER_SECS: str = "5"
 
 
 def install_admin_error_handlers(
-    app: HostApplication, *, base_path: str, templates: Environment
+    app: HostApplication, *, base_path: str, templates: Environment, auth_required: bool
 ) -> None:
     """Install the admin's error surfaces on *app*, scoped to *base_path*.
 
@@ -150,6 +151,12 @@ def install_admin_error_handlers(
     for the exception, with Starlette's own lookup order, and re-raises when
     the host has none so the failure reaches ``ServerErrorMiddleware``.
 
+    *auth_required* says whether the mount authenticates at all - whether the
+    host passed an ``auth_dependency``. An error rendered while authentication
+    is still outstanding answers an anonymous caller, so it carries minimal
+    chrome: no admin navigation, no sign-out control, and no link back into a
+    mount that just refused it.
+
     Repeated calls (a host that rebuilds its bundle, or re-runs its lifespan)
     update the active base path and renderers in place: the wrappers already
     installed read them at dispatch time, so nothing is reinstalled and a
@@ -165,7 +172,9 @@ def install_admin_error_handlers(
     """
     installation = _installation_for(app)
     installation.base_path = base_path
-    installation.renderers = _admin_error_handlers(templates=templates, base_path=base_path)
+    installation.renderers = _admin_error_handlers(
+        templates=templates, base_path=base_path, auth_required=auth_required
+    )
     installed_or_reclaimed = False
     for exc_type in installation.renderers:
         # This module's wrapper is still in force at the key when the live
@@ -464,10 +473,27 @@ def _is_async_handler(handler: _ExceptionHandler) -> bool:
     )
 
 
-def _admin_error_handlers(*, templates: Environment, base_path: str) -> dict[Any, _Renderer]:
+def _admin_error_handlers(
+    *, templates: Environment, base_path: str, auth_required: bool
+) -> dict[Any, _Renderer]:
     """The admin's own error rendering, keyed by the exception each answers."""
 
+    def _is_pre_auth(request: Request) -> bool:
+        """Whether this request reached the error with authentication outstanding.
+
+        Read from the sentinel the router-level principal dependency sets once
+        the auth stage has completed, never inferred from ``principal``, a
+        cookie, or the exception's ``detail``: a host's custom dependency may
+        pass a request through with no principal, and a refusal's detail says
+        nothing about who sent it. A mount with no ``auth_dependency`` at all
+        (the dev posture) authenticates nobody, so nothing is "pre-auth" there.
+        """
+        if not auth_required:
+            return False
+        return not bool(getattr(request.state, "_taskq_auth_passed", False))
+
     def _render_error(
+        request: Request,
         status: int,
         heading: str,
         message: str,
@@ -480,6 +506,12 @@ def _admin_error_handlers(*, templates: Environment, base_path: str) -> dict[Any
             heading=heading,
             message=message,
             retry=retry,
+            # A settled refusal that reloads itself every poll interval is a
+            # reload loop, not an error page; only the outage page retries,
+            # and it retries at the interval its ``Retry-After`` announces.
+            suppress_refresh=not retry,
+            refresh_seconds=int(_HTML_RETRY_AFTER_SECS) if retry else None,
+            minimal_chrome=_is_pre_auth(request),
         )
         return HTMLResponse(content=html, status_code=status, headers=headers)
 
@@ -498,6 +530,7 @@ def _admin_error_handlers(*, templates: Environment, base_path: str) -> dict[Any
                 headers={"Retry-After": _RETRY_AFTER_SECS},
             )
         return _render_error(
+            request,
             503,
             "The queue database is unreachable",
             "The admin pages read their live state from Postgres, and Postgres "
@@ -508,18 +541,31 @@ def _admin_error_handlers(*, templates: Environment, base_path: str) -> dict[Any
         )
 
     async def _http_exception(request: Request, exc: StarletteHTTPException) -> Response:
+        status = exc.status_code
+        if _answers_without_a_body(status):
+            # A redirect, a ``204`` and a ``304`` are already the whole answer:
+            # the caller's headers are the payload (``Location``, validators,
+            # an intentional cache policy), and a rendered refusal over them
+            # would both discard those headers and turn a working redirect
+            # into a page the browser cannot follow.
+            return Response(status_code=status, headers=exc.headers)
+        headers: Mapping[str, str] | None = exc.headers
+        if status == 401 or (status == 403 and _is_pre_auth(request)):
+            # Both are answered per caller ("who are you" / "not you"), so a
+            # shared cache that stored one would replay it to a browser whose
+            # session has since changed.
+            headers = _uncacheable(exc.headers)
         if _error_wants_html(request, base_path):
             headings = {404: "Not found", 400: "Bad request", 422: "Invalid input"}
             return _render_error(
-                exc.status_code,
-                headings.get(exc.status_code, "Request refused"),
+                request,
+                status,
+                headings.get(status, "Request refused"),
                 str(exc.detail),
                 retry=False,
-                headers=exc.headers,
+                headers=headers,
             )
-        return JSONResponse(
-            {"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers
-        )
+        return JSONResponse({"detail": exc.detail}, status_code=status, headers=headers)
 
     async def _validation_error(request: Request, exc: RequestValidationError) -> Response:
         if _error_wants_html(request, base_path):
@@ -528,6 +574,7 @@ def _admin_error_handlers(*, templates: Environment, base_path: str) -> dict[Any
                 for err in exc.errors()[:8]
             )
             return _render_error(
+                request,
                 422,
                 "Invalid input",
                 f"The request could not be parsed: {summary}",
@@ -545,6 +592,32 @@ def _admin_error_handlers(*, templates: Environment, base_path: str) -> dict[Any
     handlers[StarletteHTTPException] = _http_exception
     handlers[RequestValidationError] = _validation_error
     return handlers
+
+
+def _answers_without_a_body(status: int) -> bool:
+    """Whether *status* is already a complete response on its own.
+
+    Redirects and the two empty statuses carry their meaning in the status line
+    and headers alone; rendering an error body over one would replace a working
+    redirect (an SSO hand-off, a host's own ``302``) with an HTML refusal.
+    """
+    return 300 <= status < 400 or status in (204, 304)
+
+
+def _uncacheable(headers: Mapping[str, str] | None) -> dict[str, str]:
+    """*headers* with the refusal marked ``no-store``, replacing any weaker policy.
+
+    ``no-store`` is the only directive that forbids a shared cache writing the
+    response down at all, so it replaces a caller's cache policy rather than
+    joining it - ``private``/``no-cache`` still allow the body to be stored and
+    revalidated for the next caller. The match is case-insensitive so a caller's
+    policy is replaced rather than duplicated under another spelling.
+    """
+    kept = {
+        name: value for name, value in (headers or {}).items() if name.lower() != "cache-control"
+    }
+    kept["Cache-Control"] = "no-store"
+    return kept
 
 
 def _error_wants_html(request: Request, base_path: str) -> bool:

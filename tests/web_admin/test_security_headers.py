@@ -662,6 +662,59 @@ def test_a_refused_static_asset_is_still_a_framed_admin_response(
     assert response.headers.get_list("set-cookie") == []
 
 
+def test_a_refused_static_asset_is_framed_with_legacy_manual_wiring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Manual wiring predates the error-handler installation, but a static
+    refusal must carry the same framing policy as one rendered through it."""
+    from ._fixtures import legacy_wired_admin_app
+
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    app, _bundle = legacy_wired_admin_app(StubPool(), "taskq")
+
+    response = TestClient(app).get("/static/no-such-asset.css")
+
+    assert response.status_code == 404
+    assert response.headers["cache-control"] == "public, no-cache"
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers.get_list("content-security-policy") == ["frame-ancestors 'none'"]
+    assert response.headers.get_list("set-cookie") == []
+
+
+def test_a_host_exception_keeps_its_csp_and_one_framing_policy_with_legacy_wiring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The exception fallback composes with the host's policy and replaces,
+    rather than duplicates, any caller-supplied framing header spelling."""
+    from fastapi import HTTPException
+
+    from ._fixtures import legacy_wired_admin_app
+
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    app, bundle = legacy_wired_admin_app(StubPool(), "taskq")
+
+    @bundle.router.get("/host-refusal")
+    def host_refusal() -> None:  # pyright: ignore[reportUnusedFunction]  # Why: registered through the FastAPI decorator.
+        raise HTTPException(
+            status_code=403,
+            detail="refused",
+            headers={
+                "Content-Security-Policy": "script-src 'self'",
+                "x-frame-options": "SAMEORIGIN",
+                "Cache-Control": "no-store",
+            },
+        )
+
+    response = TestClient(app).get("/host-refusal")
+
+    assert response.status_code == 403
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers.get_list("x-frame-options") == ["DENY"]
+    policies = response.headers.get_list("content-security-policy")
+    assert any("script-src 'self'" in policy for policy in policies)
+    assert any("frame-ancestors 'none'" in policy for policy in policies)
+
+
 def test_static_assets_use_the_configured_same_origin_framing_policy(
     make_app: Callable[..., TestClient], monkeypatch: pytest.MonkeyPatch
 ) -> None:

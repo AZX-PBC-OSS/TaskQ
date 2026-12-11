@@ -1153,13 +1153,34 @@ bundle's state:
 - **Postgres unreachable** (the connection-failure family: `PostgresConnectionError`,
   `CannotConnectNowError`, `TooManyConnectionsError`, `InterfaceError`, and the
   socket-level shapes): an operator route renders the branded 503 page — "the queue
-  database is unreachable" — with the meta refresh retained, so the page retries itself
-  when the database returns; a machine route answers `503 {"detail":
-  "postgres_unavailable"}` with `Retry-After`. SQL-level errors are NOT in the family: a
-  bad query is a bug (500), not an outage.
+  database is unreachable" — which retries itself at the interval its `Retry-After: 5`
+  announces, so the page comes back on its own when the database does; a machine route
+  answers `503 {"detail": "postgres_unavailable"}` with `Retry-After`. SQL-level errors
+  are NOT in the family: a bad query is a bug (500), not an outage.
 - **The HTML-wanting 4xxs**: a missing job's `404`, a refused filter's `400` (the detail
   names the accepted set), an unparseable parameter's `422` — each renders the error
-  page for a request that wants `text/html`.
+  page for a request that wants `text/html`. A refusal is a settled answer, so these
+  pages carry no meta refresh: reloading one every poll interval would be a reload
+  loop, not an error report.
+- **A redirect, a `204` or a `304`** raised inside the mount is passed through as an
+  empty response with the caller's status and headers (`Location`, validators, cache
+  policy) intact. Rendering a page over one would make an SSO hand-off unfollowable and
+  discard a `304`'s validators.
+
+Who asked decides how much chrome a rendered refusal carries. The router marks a request
+`_taskq_auth_passed` once its auth stage completes, and a page rendered before that point
+— a pre-auth `401` or `403` — drops the admin navigation, the sign-out control, the brand
+link, and the `Back to Queues` CTA, all of which lead back into a mount that has already
+refused the caller. Such a page keeps its branding (the stylesheet, `chrome.js`, the
+dark-mode toggle), and a `401` or pre-auth `403` is answered `Cache-Control: no-store` in
+both the HTML and the JSON envelope so a shared cache cannot replay "sign in" to a caller
+whose session has since changed.
+
+The router's own `404`/`405` also renders minimal chrome whenever the mount has an
+`auth_dependency`, even for an operator with a valid session: no route matched, so the auth
+dependency could not mark the request. A refusal raised inside a matched route runs after
+authentication and keeps the full chrome. A deployment mounted with no `auth_dependency`
+at all never renders a pre-auth page.
 
 The API-ish routes (`/api/*`, `/jobs/api/*`, `/jobs/count`, `/sse/*`) always keep JSON.
 

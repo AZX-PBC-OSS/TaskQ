@@ -1,5 +1,8 @@
-"""Unit tests for the three-state real-time badge and Redis health cache in the admin UI."""
+"""Behavioural tests for the real-time badge, its Redis health cache, and the
+admin UI's independent per-page meta-refresh contract."""
 
+from collections.abc import Callable
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
@@ -176,7 +179,7 @@ def test_poll_interval_ms_in_template(
 
 
 # ---------------------------------------------------------------------------
-# meta refresh present/absent based on realtime_mode
+# meta refresh present/absent per page (suppress_refresh), never by badge mode
 # ---------------------------------------------------------------------------
 
 
@@ -236,3 +239,42 @@ def test_meta_refresh_present_in_polling_degraded_mode(
         mode_label="polling mode (Redis unavailable)",
     )
     assert '<meta http-equiv="refresh"' in html
+
+
+# ── the badge is measured, never defaulted ───────────────────────────────
+#
+# The badge used to render unconditionally with a "polling mode" default, so
+# every error page told the operator of a healthy real-time deployment that the
+# portal was in polling mode - a claim the page never measured.
+
+
+def test_a_render_without_a_mode_renders_no_badge(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """A render that defines no mode renders no badge and no mode claim."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    env = create_router(stub_pool).templates  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+    html = env.get_template("_base.html").render(suppress_refresh=True)
+
+    assert "taskq-badge" not in html
+    assert "data-mode=" not in html
+    assert "polling mode" not in html
+
+
+def test_an_error_page_renders_no_badge_while_a_served_page_keeps_its_own(
+    make_app: Callable[..., Any],
+) -> None:
+    """The error surface carries no mode claim; a page that measures one still
+    renders it, so the omission is scoped to the pages with nothing to say."""
+    client = make_app()
+
+    error_page = client.get("/no-such-page", headers={"Accept": "text/html"})
+    served = client.get("/queues")
+
+    assert error_page.status_code == 404
+    assert "taskq-badge" not in error_page.text
+    assert "polling mode" not in error_page.text
+    assert served.status_code == 200
+    assert "taskq-badge" in served.text, "an ordinary page still renders its measured mode"
+    assert "polling mode" in served.text
