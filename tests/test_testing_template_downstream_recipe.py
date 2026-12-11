@@ -67,6 +67,7 @@ import pytest_asyncio
 
 from taskq.testing._shared_containers import (
     creator_labels,
+    remove_container_with_volumes,
     skip_test_without_docker,
     with_ephemeral_data,
 )
@@ -355,19 +356,139 @@ async def test_pre_migrate_grants_reach_the_reader_and_post_clone_setup_limits_c
 
 #: The fast-integration project's second module. Two independent module scopes
 #: give concurrent xdist workers (which each own session-scoped containers and
-#: templates) real work without sharing a database.
+#: templates) real work without sharing a database. This module also pins two
+#: contracts the guide's own compact round-trip module does not repeat:
+#:
+#: * both session containers actually carry ``taskq.test.run-token=<RUN_TOKEN>``
+#:   (a positive control so the parent's empty-list leak gates cannot pass
+#:   vacuously if the label contract drifts);
+#: * repeated ``live_worker`` acquisitions across consecutive tests each finish
+#:   teardown (task done, database connections closed) strictly before the next
+#:   test's ``reset_schema`` runs.
 _FAST_INTEGRATION_SECOND_MODULE = """\
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from typing import Any
+from uuid import UUID
 
 import asyncpg
+import docker
+import pytest
+import pytest_asyncio
+from pydantic import BaseModel
 
+from taskq import ActorRef, TaskQ, actor
 from taskq.migrate import discover
+from taskq.testing import wait_for_condition
 from taskq.testing.fixtures import ModulePgSchema
 
 RUN_TOKEN = hashlib.sha256(os.environ["TASKQ_TEST_RUN_TOKEN"].encode()).hexdigest()[:12]
+
+
+class EchoPayload(BaseModel):
+    message: str
+
+
+class EchoResult(BaseModel):
+    echoed: str
+
+
+@actor(name="echo")
+async def echo(payload: EchoPayload) -> EchoResult:
+    return EchoResult(echoed=payload.message)
+
+
+@dataclass
+class _WorkerLifecycleState:
+    workers: list[asyncio.Task[int]] = field(default_factory=list)
+    last_job_ids: list[UUID] = field(default_factory=list)
+
+
+@pytest.fixture(scope="module")
+def actor_registry() -> dict[str, ActorRef[Any, Any]]:
+    return {echo.name: echo}
+
+
+@pytest.fixture(scope="module")
+def worker_lifecycle_state() -> Iterator[_WorkerLifecycleState]:
+    state = _WorkerLifecycleState()
+    yield state
+    for worker in state.workers:
+        assert worker.done(), "live_worker task outlived its test teardown"
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def assert_prior_worker_stopped_before_reset(
+    module_pg_schema: ModulePgSchema,
+    worker_lifecycle_state: _WorkerLifecycleState,
+) -> None:
+    \"\"\"Verify any earlier test's live worker stopped before clean_pg_conn resets.\"\"\"
+    if not worker_lifecycle_state.workers:
+        return
+    for prior in worker_lifecycle_state.workers:
+        assert prior.done(), (
+            "previous live_worker task is still running before the next test's reset_schema"
+        )
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        if worker_lifecycle_state.last_job_ids:
+            prior_job_id = worker_lifecycle_state.last_job_ids.pop()
+            # Observing the previous test's row proves this check ran strictly
+            # before clean_pg_conn's reset_schema truncated the table.
+            assert (
+                await conn.fetchval('SELECT count(*) FROM "taskq".jobs WHERE id = $1', prior_job_id)
+                == 1
+            ), "expected pre-reset check to run before clean_pg_conn truncated prior job rows"
+
+        async def _no_other_backends() -> bool:
+            other = await conn.fetchval(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND pid <> pg_backend_pid()"
+            )
+            return int(other) == 0
+
+        await wait_for_condition(
+            _no_other_backends,
+            description="previous live_worker closed all database connections before reset",
+            timeout=2.0,
+        )
+    finally:
+        await conn.close()
+
+
+async def test_session_containers_carry_the_run_token_label(
+    pg_container: Any,
+    redis_container: Any,
+) -> None:
+    expected_ids: set[str] = set()
+    for container in (pg_container, redis_container):
+        wrapped = container.get_wrapped_container()
+        wrapped.reload()
+        assert wrapped.labels.get("taskq.test.run-token") == RUN_TOKEN, (
+            f"expected container {wrapped.id} to carry label taskq.test.run-token={RUN_TOKEN!r}, "
+            f"got {wrapped.labels!r}"
+        )
+        expected_ids.add(str(wrapped.id))
+
+    client = docker.from_env()
+    try:
+        matched_ids = {
+            str(c.id)
+            for c in client.containers.list(
+                all=True, filters={"label": f"taskq.test.run-token={RUN_TOKEN}"}
+            )
+        }
+    finally:
+        client.close()
+    assert expected_ids <= matched_ids, (
+        f"Docker label filter for taskq.test.run-token={RUN_TOKEN!r} missed session containers: "
+        f"expected {expected_ids}, matched {matched_ids}"
+    )
 
 
 async def test_a_second_module_gets_its_own_migrated_clone(
@@ -383,6 +504,28 @@ async def test_a_second_module_gets_its_own_migrated_clone(
         'SELECT count(*) FROM "taskq".schema_migrations'
     ) == len(discover())
     assert await conn.fetchval('SELECT count(*) FROM "taskq".jobs') == 0
+
+
+@pytest.mark.parametrize("message", ["first", "second"])
+async def test_consecutive_live_workers_stop_before_the_next_reset(
+    module_pg_schema: ModulePgSchema,
+    live_worker: asyncio.Task[int],
+    worker_lifecycle_state: _WorkerLifecycleState,
+    message: str,
+) -> None:
+    assert not live_worker.done()
+    assert live_worker not in worker_lifecycle_state.workers
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        assert await conn.fetchval('SELECT count(*) FROM "taskq".jobs') == 0
+    finally:
+        await conn.close()
+    async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=module_pg_schema.schema_name) as client:
+        handle = await client.enqueue(echo, EchoPayload(message=message))
+        result = await handle.wait(timeout=60.0)
+    assert result == EchoResult(echoed=message)
+    worker_lifecycle_state.workers.append(live_worker)
+    worker_lifecycle_state.last_job_ids.append(handle.job_id)
 """
 
 
@@ -500,7 +643,7 @@ def _token_containers(label_value: str) -> list[str]:
 
 
 def _remove_token_containers(label_value: str) -> None:
-    """Best-effort removal of containers a failed run left behind."""
+    """Best-effort removal of containers (and anonymous volumes) a failed run left behind."""
     import docker
 
     client = docker.from_env()
@@ -509,7 +652,7 @@ def _remove_token_containers(label_value: str) -> None:
             all=True, filters={"label": f"taskq.test.run-token={label_value}"}
         ):
             with contextlib.suppress(Exception):
-                container.remove(force=True)
+                remove_container_with_volumes(container)
     finally:
         client.close()
 
@@ -866,7 +1009,7 @@ async def test_downstream_fast_integration_composition_runs_a_live_worker(
             root,
             _fast_integration_environment(run_token),
             pytest_args,
-            expected_tests=4,
+            expected_tests=7,
         )
         remaining = _token_containers(container_token)
         assert remaining == [], (
@@ -915,7 +1058,18 @@ def test_downstream_fast_integration_composition_cleans_up_after_test_failure(
     failing_module = _replace_first(
         test_module,
         '    assert result == GreetResult(greeting="hello Ada")\n',
-        '    raise RuntimeError("the test failed after the worker completed its job")\n',
+        (
+            "    import docker, hashlib, os\n"
+            '    _tok = hashlib.sha256(os.environ["TASKQ_TEST_RUN_TOKEN"].encode()).hexdigest()[:12]\n'
+            "    _client = docker.from_env()\n"
+            "    try:\n"
+            "        assert len(_client.containers.list(\n"
+            '            all=True, filters={"label": f"taskq.test.run-token={_tok}"}\n'
+            "        )) >= 2\n"
+            "    finally:\n"
+            "        _client.close()\n"
+            '    raise RuntimeError("the test failed after the worker completed its job")\n'
+        ),
     )
     root = _new_downstream_root(tmp_path)
     write_downstream_project(

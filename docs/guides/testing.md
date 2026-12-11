@@ -152,7 +152,7 @@ match the actor's configured behaviour.
 For actors with no DI dependencies, call the `ActorRef` directly to bypass
 the queue entirely:
 
-```python
+```python no-exec — not executed: fragment, names bound by an earlier fence
 async def test_actor_direct() -> None:
     result = await double_value(MyPayload(value=21))
     assert result.doubled == 42
@@ -286,8 +286,8 @@ deliberately has none:
 | Surface | How the clock reaches it | Notes |
 |---|---|---|
 | `InMemoryBackend` | `InMemoryBackend(clock=clock)` | Required constructor argument. The fake backend's timestamps, backoff, grace periods, and drain auto-advance all read it. |
-| `JobsClient` | `JobsClient(backend, clock=clock)` | Defaults to `SystemClock()`. It stamps client-created batch rows and is the clock the client forwards to its backend, so pass yours when either must be deterministic. |
-| `TokenBucket` / `SlidingWindow` (memory backend) | `await bucket.acquire(clock=clock)` | Per-call, not constructor: the primitive is stateless between calls on the memory backend. |
+| `JobsClient` | `JobsClient(backend, clock=clock)` | Defaults to `SystemClock()`. It stamps client-created batch rows and serves only as a fallback for schedule seeding when a pool-less backend exposes no clock; it does not forward its clock to backend construction or calls (pass the same clock to `InMemoryBackend(clock=clock)` separately). |
+| `TokenBucket` / `SlidingWindow` (memory backend) | `await bucket.acquire(clock=clock)` | Per-call, not constructor: only the clock argument is supplied per call — the memory primitives still retain admission state across calls (tokens/timestamp for `TokenBucket`, timestamp deque and/or TAT for `SlidingWindow`). |
 | `ConcurrencyReservation` (memory backend) | `ConcurrencyReservation(name, slots, lease, clock=clock)` | A constructor `clock` selects the in-memory slot table; lease expiry follows it. |
 | `RateLimitRegistry` | `registry.acquire(name, ..., clock=clock)`, `registry.peek(name, ..., clock=clock)` | Forwards the one clock to every primitive the call composes. |
 | A real worker | `di.register_value(Clock, Scope.PROCESS, clock)` | The worker reads `Clock` from `ProcessScope` and builds its backend with it. Any other scope is refused at bootstrap. |
@@ -853,9 +853,12 @@ set a path, so two co-located CLI workers do not collide.
 
 An in-process worker built from a settings object does not go through that CLI
 step, so it binds whatever the object says — the shared static path by default.
-Two such workers in one process race it: the loser gets `EADDRINUSE` (a warning,
-boot continues) or silently steals the socket from the live winner. Mint a
-unique path per worker and pass it at settings construction time:
+Two such workers sharing one path collide at bind time: startup's stale-socket
+check leaves a live connectable socket intact rather than stealing it, so the
+loser gets `EADDRINUSE`, logs a `health-server-unavailable` warning, and
+continues boot without the Unix health listener (while any independently
+configured TCP health listener remains unaffected). Mint a unique path per
+worker and pass it at settings construction time:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 from taskq.testing.health import unique_health_sock_path
@@ -1196,8 +1199,9 @@ works correctly when `ChaosException` propagates through
 `acquire()`. Point one of the pool fields on the `WorkerDeps` handle at it:
 the backend reads `deps.worker_pool`, `deps.heartbeat_pool`, and
 `deps.dispatcher_pool` dynamically on every access, so a swap takes effect
-without rebuilding the backend (and a credential reload sees the swap the same
-way). Choose the pool the method under test actually checks out:
+without rebuilding the backend (for static pools; a credential reload on a
+factory-backed pool replaces the field with a newly built pool). Choose the
+pool the method under test actually checks out:
 
 * `deps.worker_pool` — enqueue, terminal writes, reads, sweeps, most methods;
 * `deps.dispatcher_pool` — `dispatch_batch` and the other claim-path reads;
@@ -1265,10 +1269,20 @@ _LOCK_LEASE = timedelta(seconds=60)
 
 @settings(max_examples=200, deadline=None)
 @given(
-    delay_seconds=st.floats(min_value=1, max_value=3600, allow_nan=False),
+    delay_seconds=st.floats(
+        min_value=1,
+        max_value=3600,
+        allow_nan=False,
+        allow_infinity=False,
+    ),
     deadline_offset=st.one_of(
         st.none(),
-        st.floats(min_value=0, max_value=7200, allow_nan=False),
+        st.floats(
+            min_value=0,
+            max_value=7200,
+            allow_nan=False,
+            allow_infinity=False,
+        ),
     ),
 )
 async def test_snooze_deterministic_outcome(
@@ -1276,6 +1290,7 @@ async def test_snooze_deterministic_outcome(
     deadline_offset: float | None,
 ) -> None:
     backend = InMemoryBackend(clock=FakeClock(_START))
+    backend.register_actor_config(actor="test_actor")
     delay = timedelta(seconds=delay_seconds)
     schedule_to_close = (
         None if deadline_offset is None else _START + timedelta(seconds=deadline_offset)
@@ -1297,8 +1312,15 @@ async def test_snooze_deterministic_outcome(
     wid = new_uuid()
     dispatched = await backend.dispatch_batch(wid, ["default"], limit=1, lock_lease=_LOCK_LEASE)
     assert len(dispatched) == 1
+    row = dispatched[0]
 
-    result = await backend.mark_snoozed(args.id, wid, delay)
+    result = await backend.mark_snoozed(
+        args.id,
+        wid,
+        delay,
+        attempt=row.attempt,
+        claim_epoch=row.claim_epoch,
+    )
     deadline_exceeded = schedule_to_close is not None and _START + delay > schedule_to_close
 
     if deadline_exceeded:
@@ -1400,7 +1422,9 @@ Redis container per xdist worker, one sealed template per worker, one cloned
 database per module, a `reset_schema` per test (through `clean_pg_conn`), and
 a real worker per test that requests one, started after the reset and stopped
 before the next one. The composition owns its containers, so it needs no
-external DSN or ambient environment configuration. Each process mints a run token by default.
+external DSN or ambient environment configuration (configure `asyncio_mode = "auto"`
+and the `module` loop scopes in `pyproject.toml` / `pytest.ini` as shown under
+[Pytest fixtures](#pytest-fixtures)). Each process mints a run token by default.
 Set `TASKQ_TEST_RUN_TOKEN` to a fresh, invocation-unique value inherited by
 every xdist worker when external cleanup tooling needs one common label; the
 recipe accepts arbitrary text because it hashes the value.

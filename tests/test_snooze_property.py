@@ -16,7 +16,9 @@ anchors: (snooze), (state machine),
 """
 
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
+import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
@@ -24,6 +26,13 @@ from taskq._ids import new_job_id
 from taskq.backend import EnqueueArgs
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
+from tests._docs_examples import iter_examples
+from tests._downstream_pytest import (
+    DOWNSTREAM_PYTEST_INI,
+    assert_downstream_session,
+    inherited_environment,
+    write_downstream_project,
+)
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
 _LOCK_LEASE = timedelta(seconds=60)
@@ -154,3 +163,46 @@ async def test_snooze_deterministic_outcome_and_attempt_round_trip(
         assert row.attempt == 1, (
             f"round-trip attempt invariant violated: expected 1, got {row.attempt}"
         )
+
+
+# ── the published recipe, executed downstream ─────────────────
+
+
+@pytest.fixture(scope="session")
+def published_snooze_property_recipe() -> str:
+    """The Testing guide's Hypothesis snooze property test, verbatim.
+
+    Selected directly from ``docs/guides/testing.md`` so the published recipe's
+    test body is executed by pytest rather than only syntax-checked at module
+    import time.
+    """
+    recipes = [
+        example
+        for example in iter_examples()
+        if example.path == "docs/guides/testing.md"
+        and example.executed
+        and "def test_snooze_deterministic_outcome" in example.code
+    ]
+    assert len(recipes) == 1, (
+        "expected exactly one executable test_snooze_deterministic_outcome fence in "
+        f"docs/guides/testing.md, found {len(recipes)}"
+    )
+    return recipes[0].code + "\n"
+
+
+def test_published_snooze_property_recipe_passes_downstream(
+    tmp_path: Path,
+    published_snooze_property_recipe: str,
+) -> None:
+    """The published Hypothesis snooze recipe executes end to end in isolation."""
+    root = tmp_path / "downstream"
+    root.mkdir()
+    write_downstream_project(
+        root,
+        {
+            "pytest.ini": DOWNSTREAM_PYTEST_INI,
+            "test_snooze_property_recipe.py": published_snooze_property_recipe,
+        },
+    )
+
+    assert_downstream_session(root, inherited_environment(), (), expected_tests=1)
