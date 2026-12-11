@@ -15,17 +15,14 @@ from typing import Any
 import asyncpg
 import pytest
 import structlog.testing
-from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
 import taskq.obs._otel as otel_mod
-from taskq import CronScheduleSpec, TaskQ
+from taskq import CronScheduleSpec, FakeClock, TaskQ
 from taskq.backend import _schedules as schedules_mod
 from taskq.backend._protocol import Backend, ScheduleCreateArgs, ScheduleRecord
 from taskq.backend._schedules import ScheduleSql
 from taskq.backend.postgres import PostgresBackend
 from taskq.client import JobsClient
-from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
 
 from ._cron_helpers import (
@@ -494,8 +491,10 @@ class TestPruneBoundedDrain:
             record.id for record in await backend.list_schedules(actor="locked_lane")
         } - set(ordered_ids)
 
-        reader = InMemoryMetricReader()
-        meter = MeterProvider(metric_readers=[reader]).get_meter("taskq-orphan-prune")
+        otel_metrics = pytest.importorskip("opentelemetry.sdk.metrics")
+        otel_export = pytest.importorskip("opentelemetry.sdk.metrics.export")
+        reader = otel_export.InMemoryMetricReader()
+        meter = otel_metrics.MeterProvider(metric_readers=[reader]).get_meter("taskq-orphan-prune")
         monkeypatch.setattr(otel_mod, "get_meter", lambda: meter)
         monkeypatch.setattr(otel_mod, "_otel_enabled", True)
         monkeypatch.setattr(
