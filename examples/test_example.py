@@ -11,15 +11,14 @@ Run with::
 No Docker, no Postgres, no Redis required - everything runs in-process.
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from pydantic import BaseModel
 
-from taskq import JobContext, RetryPolicy, actor
+from taskq import FakeClock, JobContext, RetryPolicy, actor
 from taskq.client import JobsClient
-from taskq.testing.clock import FakeClock
-from taskq.testing.in_memory import InMemoryBackend
+from taskq.testing import InMemoryBackend
 
 # ── Actors under test ──────────────────────────────────────────────────────
 
@@ -41,7 +40,7 @@ class RetryPayload(BaseModel):
     fail_until_attempt: int
 
 
-@actor(retry=RetryPolicy(max_attempts=5, base=__import__("datetime").timedelta(seconds=1)))
+@actor(retry=RetryPolicy(max_attempts=5, base=timedelta(seconds=1)))
 async def flaky_actor(payload: RetryPayload, ctx: JobContext[RetryPayload]) -> None:
     if ctx.attempt <= payload.fail_until_attempt:
         raise ValueError(f"intentional failure on attempt {ctx.attempt}")
@@ -58,7 +57,7 @@ async def test_enqueue_and_wait() -> None:
     client = JobsClient(backend)
 
     backend.register_stub(
-        double_value.name,
+        double_value,
         lambda payload, ctx: {"doubled": payload["value"] * 2},
     )
 
@@ -93,7 +92,7 @@ async def test_retry_succeeds_after_failures() -> None:
         if call_count <= fail_until:
             raise ValueError("intentional failure")
 
-    backend.register_stub(flaky_actor.name, stub)
+    backend.register_stub(flaky_actor, stub)
 
     handle = await client.enqueue(flaky_actor, RetryPayload(fail_until_attempt=2))
     await backend.run_until_drained()
@@ -113,7 +112,7 @@ async def test_dedup_via_idempotency_key() -> None:
     client = JobsClient(backend)
 
     backend.register_stub(
-        double_value.name,
+        double_value,
         lambda payload, ctx: {"doubled": payload["value"] * 2},
     )
 
@@ -140,7 +139,7 @@ async def test_cancellation_sets_cancelled_status() -> None:
     backend = InMemoryBackend(clock=clock)
     client = JobsClient(backend)
 
-    backend.register_stub(double_value.name, lambda payload, ctx: {"doubled": payload["value"] * 2})
+    backend.register_stub(double_value, lambda payload, ctx: {"doubled": payload["value"] * 2})
 
     handle = await client.enqueue(double_value, DoublePayload(value=1))
     await client.cancel(handle.job_id, reason="test_cancel")

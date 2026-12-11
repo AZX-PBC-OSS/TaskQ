@@ -179,9 +179,11 @@ class ChaosPool:
      ``acquire()``.
 
      Used to inject a ``ChaosConnection`` into backend methods that acquire
-     connections from ``self._worker_pool``.  Temporarily replace
-     ``backend._worker_pool`` with a ``ChaosPool`` to test mid-transaction
-     failures.
+     connections from the worker's pools.  Point the relevant field on the
+     ``WorkerDeps`` handle (``worker_pool``, ``dispatcher_pool``, or
+     ``heartbeat_pool``) at a ``ChaosPool`` to test mid-transaction failures:
+     the backend reads those fields dynamically on every access, so the swap
+     needs no rebuild.
 
      *acquire_delay* simulates a pool with no free connection: ``acquire()``
      waits that many seconds before yielding.  Combined with the caller's
