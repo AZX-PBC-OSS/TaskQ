@@ -393,7 +393,9 @@
                     var es = new EventSource(this.basePath + "/sse/jobs");
                     this.eventSource = es;
                     es.addEventListener("state_change", function (evt) {
-                        try { self.handleStateChange(JSON.parse(evt.data)); } catch (e) {}
+                        // A frame that cannot be parsed or applied costs this
+                        // one push only: polling stays the source of truth.
+                        try { self.handleStateChange(JSON.parse(evt.data)); } catch {}
                     });
                     // An error is left to EventSource itself, which reconnects
                     // with the server's retry interval: closing it here made a

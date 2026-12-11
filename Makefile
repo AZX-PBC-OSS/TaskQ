@@ -1,4 +1,4 @@
-.PHONY: help install env test test-fast test-e2e test-system test-otel clean-e2e test-cov lint format type-check dead-code clean build css security docs docs-serve bench bench-save bench-check bench-profile bench-matrix bench-stall test-contended soak-contended
+.PHONY: help install env test test-fast test-e2e test-system test-otel clean-e2e test-cov lint format type-check dead-code clean build css lint-js security docs docs-serve bench bench-save bench-check bench-profile bench-matrix bench-stall test-contended soak-contended
 
 help:
 	@echo "Available commands:"
@@ -16,6 +16,7 @@ help:
 	@echo "  make clean        - Clean build artifacts"
 	@echo "  make build        - Clean and build package"
 	@echo "  make css          - Rebuild admin UI CSS from Tailwind source"
+	@echo "  make lint-js      - Lint the first-party Admin UI JavaScript (oxlint)"
 	@echo "  make security     - Run pip-audit vulnerability scan"
 	@echo "  make docs         - Build docs with mkdocs (--strict)"
 	@echo "  make docs-serve   - Serve docs locally for preview"
@@ -201,6 +202,15 @@ build: clean
 css:
 	npm install
 	npm run build
+
+# The first-party Admin JavaScript static gate. `npm ci`, not `npm install`:
+# the lock exactly as CI installs it, so a stale package-lock.json fails here
+# instead of on the runner. `lint:js` in package.json is the gate's single
+# definition (oxlint scoped to the four first-party files), and .oxlintrc.json
+# holds the browser environment, the Alpine/lucide globals and the severities.
+lint-js:
+	npm ci
+	npm run lint:js
 
 # pip-audit is already declared in the `dev` group and therefore resolved by
 # uv.lock; `--with pip-audit` would inject a second, separately resolved copy

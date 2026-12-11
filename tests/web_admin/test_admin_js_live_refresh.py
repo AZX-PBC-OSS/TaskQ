@@ -370,6 +370,9 @@ if (scenario === "poll-while-sse-connected") {
 } else if (scenario === "sse-error-keeps-polling") {
     global.lastEventSource.handlers["error"]();
     advance(2000);
+} else if (scenario === "sse-malformed-frame-keeps-polling") {
+    global.lastEventSource.handlers["state_change"]({ data: "{not-json" });
+    advance(2000);
 } else if (scenario === "paused-freezes-the-table") {
     page.toggleLive();
     advance(3000);
@@ -757,6 +760,16 @@ def test_sse_error_leaves_the_stream_to_reconnect_and_keeps_polling() -> None:
     log = _drive("sse-error-keeps-polling")
     assert "sse-close" not in log
     assert log.count("sse-open:/admin/sse/jobs") == 1
+    assert log.count("fetch:/admin/jobs") == 2, log
+    assert log[-1] == "polling:true sse:true"
+
+
+@requires_node
+def test_malformed_sse_frame_does_not_stop_live_polling() -> None:
+    """A malformed frame costs that push alone: its parse failure must not
+    close the stream, trigger a misleading refresh, or stop the next polls."""
+    log = _drive("sse-malformed-frame-keeps-polling")
+    assert "sse-close" not in log
     assert log.count("fetch:/admin/jobs") == 2, log
     assert log[-1] == "polling:true sse:true"
 

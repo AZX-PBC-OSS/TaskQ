@@ -5,6 +5,7 @@
 @source "../templates";
 @source "../admin/_constants.py";
 @source "./admin.js";
+@source "./chrome.js";
 @source "./realtime.js";
 @source "./workflows.js";
 
