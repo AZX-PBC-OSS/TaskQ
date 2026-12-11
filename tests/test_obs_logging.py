@@ -1,4 +1,4 @@
-"""Unit tests for structlog configuration: setup_logging, get_logger, _otel_span_processor."""
+"""Unit tests for structlog configuration: setup_logging, get_logger, otel_span_processor."""
 
 import io
 import json
@@ -443,7 +443,7 @@ def test_get_logger_after_setup_returns_bound_logger() -> None:
     log.info("type_check")
 
 
-# ── _otel_span_processor: injects trace_id and span_id ───────────────────
+# ── otel_span_processor: injects trace_id and span_id ───────────────────
 
 
 def test_otel_span_processor_injects_trace_and_span_id() -> None:
@@ -453,17 +453,17 @@ def test_otel_span_processor_injects_trace_and_span_id() -> None:
     with tracer.start_as_current_span("test.span") as span:
         ctx = span.get_span_context()
         event_dict: structlog.types.EventDict = {"event": "test"}
-        result = structlog_mod._otel_span_processor(None, "info", event_dict)
+        result = structlog_mod.otel_span_processor(None, "info", event_dict)
         assert result["trace_id"] == format(ctx.trace_id, "032x")
         assert result["span_id"] == format(ctx.span_id, "016x")
 
 
-# ── _otel_span_processor: no injection when no active span ───────────────
+# ── otel_span_processor: no injection when no active span ───────────────
 
 
 def test_otel_span_processor_no_injection_without_span() -> None:
     event_dict: structlog.types.EventDict = {"event": "test"}
-    result = structlog_mod._otel_span_processor(None, "info", event_dict)
+    result = structlog_mod.otel_span_processor(None, "info", event_dict)
     assert "trace_id" not in result
     assert "span_id" not in result
 
@@ -515,7 +515,7 @@ def test_otel_span_processor_in_rendered_json_output() -> None:
 
 def test_otel_span_processor_exception_caught_by_wrapper() -> None:
     event_dict: structlog.types.EventDict = {"event": "test"}
-    wrapped = structlog_mod._safe_processor_wrapper(structlog_mod._otel_span_processor)
+    wrapped = structlog_mod._safe_processor_wrapper(structlog_mod.otel_span_processor)
     result = wrapped(None, "info", event_dict)
     assert isinstance(result, dict)
 

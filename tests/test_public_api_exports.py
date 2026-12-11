@@ -353,12 +353,21 @@ def test_obs_logging_exports_and_identities() -> None:
         "get_events_level",
         "install_events_level_filter",
         "is_logging_configured",
+        "otel_span_processor",
         "set_events_level",
     )
     for name in expected:
         assert name in obs_mod.__all__, f"taskq.obs.{name} missing from __all__"
         assert name in obs_structlog.__all__, f"taskq.obs._structlog.{name} missing from __all__"
         assert getattr(obs_mod, name) is getattr(obs_structlog, name)
+
+    # The span-context processor is defined under its public name (not a public
+    # alias of a private function) and is deliberately package-level only: a
+    # host adds it to its own chain; nothing on the top-level ``taskq`` surface
+    # needs it.
+    assert obs_mod.otel_span_processor.__name__ == "otel_span_processor"
+    assert not hasattr(obs_structlog, "_otel_span_processor")
+    assert "otel_span_processor" not in taskq.__all__
 
     # The exc_info-safe wrapper: exported on both the package and its
     # defining submodule, the same class object.

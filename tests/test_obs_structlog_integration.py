@@ -491,7 +491,7 @@ async def test_processor_raises_swallowed() -> None:
     ) -> structlog.types.EventDict:
         raise RuntimeError("simulated OTel processor failure")
 
-    original_processor = structlog_mod._otel_span_processor  # type: ignore[reportPrivateUsage] # Why: test directly accesses private module function to wrap it in a raising wrapper for verification
+    original_processor = structlog_mod.otel_span_processor
 
     structlog.configure(
         processors=[

@@ -66,6 +66,7 @@ from taskq.obs import (
     get_events_level,
     install_events_level_filter,
     is_logging_configured,
+    otel_span_processor,
     safe_exception_parts,
     set_events_level,
 )
@@ -139,6 +140,7 @@ def configure_embedded_host_logging() -> tuple[str, bool, bool]:
     processors: list[structlog.types.Processor] = [
         structlog.stdlib.filter_by_level,
         events_level_filter,
+        otel_span_processor,
         render_exc_info,
         structlog.processors.JSONRenderer(),
     ]

@@ -1099,9 +1099,11 @@ The structlog processor chain applied to every log call (in order):
 5. `add_logger_name`
 6. `StackInfoRenderer`
 7. `TimeStamper(fmt="iso", utc=True)`: ISO 8601 UTC timestamp in `timestamp` field
-8. `_otel_span_processor`: injects `trace_id` and `span_id` from the active OTel span, if any
+8. `otel_span_processor`: injects `trace_id` and `span_id` from the active OTel span, if any (a no-op when no span — or an invalid span context — is active). Exported from `taskq.obs` for host-owned chains (see below)
 9. `EventRenamer("event")`: ensures the event key is always `event`
-10. `JSONRenderer` (production) or `ConsoleRenderer` (development)
+10. `_scrub_exception_fields`: scrubs the known exception-bearing field names (`error`, `error_message`, `error_traceback`, `exc`, `stderr_tail`, and the terminal-write `job_error_*`/`infra_error_*` names) so raw `str(exc)` text never reaches the JSON line
+11. `_render_exc_info_safe`: pops `exc_info` and replaces it with the scrubbed `exception.*` keys (via `safe_exception_parts`) before the record reaches any root handler
+12. `JSONRenderer` (production) or `ConsoleRenderer` (development)
 
 The two filters (1 and 2) are deliberately NOT wrapped in the no-raise
 safety wrapper: `DropEvent` is a `BaseException` the wrapper would let
@@ -1140,6 +1142,13 @@ handlers before starting a worker, pass `configure_logging=False` to
     (idempotent). Requires `processors` to be a mutable `list`; non-list
     iterables such as a `tuple` raise `TypeError` instead of silently replacing
     the list behind cached loggers.
+- **Span-context correlation in the host chain:** include
+  `taskq.obs.otel_span_processor` in `structlog.configure(processors=[...])` to
+  get TaskQ's `trace_id`/`span_id` injection on host-owned configuration. Place
+  it after the context/timestamp processors and before the renderer (TaskQ's
+  own chain puts it immediately before `EventRenamer`); it re-reads the current
+  span on every log call, so nested sub-spans within a job are reflected in
+  `span_id`, and it is a no-op when no span is active.
 - **Both wiring preconditions matter:** the filter must be in the chain, AND
   TaskQ's logger names (`"taskq"` / `"taskq.*"`) must resolve before it runs.
   `structlog.stdlib.LoggerFactory()` loggers carry `.name`; structlog's
