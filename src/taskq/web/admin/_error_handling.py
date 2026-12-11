@@ -580,7 +580,8 @@ def _admin_error_handlers(
         """
         status = exc.status_code
         sign_in_url = auth_redirects.sign_in_target(request) if pre_auth and status == 401 else None
-        if sign_in_url is not None and _is_htmx(request):
+        is_htmx = _is_htmx(request)
+        if sign_in_url is not None and is_htmx:
             # htmx must navigate rather than swap a refusal into the page: a
             # 401 login page inside #job-table-container leaves the operator
             # with an error banner and no way to complete the sign-in.
@@ -589,6 +590,16 @@ def _admin_error_handlers(
             # Latin-1, while a same-origin path may contain Unicode.
             htmx_headers["HX-Redirect"] = quote(sign_in_url, safe=":/%#?=@[]!$&'()*+,;")
             return Response(status_code=status, headers=htmx_headers)
+        if (
+            is_htmx
+            and sign_in_url is None
+            and pre_auth
+            and status == 401
+            and auth_redirects.login_url is not None
+        ):
+            # The configured target was suppressed as a self-target. A caller's
+            # header must not put that redirect loop back.
+            headers = _without_header(headers, "hx-redirect")
         if sign_in_url is not None and request.method in ("GET", "HEAD"):
             return RedirectResponse(
                 url=sign_in_url, status_code=302, headers=_without_header(headers, "location")

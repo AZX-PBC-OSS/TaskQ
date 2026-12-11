@@ -204,7 +204,7 @@ What the mount does with them, and nothing else:
 | Refused request | Answer |
 |---|---|
 | A machine route (`/api/*`, `/jobs/api/*`, `/sse/*`, `/jobs/count`) or a non-HTML `Accept` | `401 {"detail": ...}` with `Cache-Control: no-store`; never a redirect |
-| An htmx request on a page route | `401` with `HX-Redirect: <login target>`, so htmx navigates the whole page instead of swapping a login page into the table it polled |
+| An htmx request on a page route | when `login_url` is configured and not self-targeting, `401` with `HX-Redirect: <login target>`, so htmx navigates the whole page instead of swapping a login page into the table it polled |
 | A browser `GET`/`HEAD` on a page route | `302` to `login_url` with the page it asked for appended as `login_next_param=<path?query>`, plus `Cache-Control: no-store`; the exception's other headers (`Set-Cookie`, `WWW-Authenticate`) survive the hand-off |
 | A browser `POST`/`PUT`/... | the `401` error page with a `Sign in` button - a mutating request is never replayed through a login redirect, which would lose the operation |
 | A pre-auth `403` | the `403` error page ("Access denied") with `Return to home`; never the login route, because the caller already authenticated |

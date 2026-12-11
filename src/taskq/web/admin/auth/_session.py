@@ -159,7 +159,7 @@ def warn_if_no_group_allowlist(backend: str, allowed_groups: frozenset[str]) -> 
             "a failure. Set allowed_groups (together with group_claim / "
             "group_attribute so the claim is actually read) to restrict the UI "
             "to an operations group; an identity outside it then gets 403 "
-            "Forbidden rather than a session."
+            "Forbidden on every admin request."
         ),
     )
 
