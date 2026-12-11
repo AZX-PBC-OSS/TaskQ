@@ -34,8 +34,6 @@ from taskq.retry import (
 )
 from taskq.testing.actor import StubActorConfig
 
-_NOW = datetime(2026, 1, 1)
-
 
 def _job_state(
     *,

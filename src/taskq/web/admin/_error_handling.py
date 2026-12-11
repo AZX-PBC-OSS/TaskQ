@@ -424,11 +424,12 @@ def _effective_host_handlers(
     answers its own routes, exactly as Starlette would have dispatched had
     the admin never installed anything.
     """
-    effective: dict[Any, _ExceptionHandler] = dict(installation.prior_host_handlers)
-    for key, handler in app.exception_handlers.items():
-        if _is_host_owned_handler(installation, key, handler):
-            effective[key] = handler
-    return effective
+    live_host_handlers: dict[Any, _ExceptionHandler] = {
+        key: handler
+        for key, handler in app.exception_handlers.items()
+        if _is_host_owned_handler(installation, key, handler)
+    }
+    return {**installation.prior_host_handlers, **live_host_handlers}
 
 
 def _first_handler_for[T](handlers: Mapping[Any, T], exc: BaseException) -> T | None:

@@ -116,7 +116,7 @@ class _CountingConn:
 
     def _tally(self, sql: str) -> None:
         head = sql.lstrip().upper()
-        if head.startswith("INSERT INTO") or head.startswith("WITH"):
+        if head.startswith(("INSERT INTO", "WITH")):
             if ".job_attempts" in sql:
                 self.attempt_inserts += 1
                 return

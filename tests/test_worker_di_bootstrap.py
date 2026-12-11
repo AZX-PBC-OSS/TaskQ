@@ -88,8 +88,7 @@ def _settings(redis_url: str | None = None, **overrides: object) -> WorkerSettin
     }
     if redis_url is not None:
         config["TASKQ_REDIS_URL"] = redis_url
-    for key, value in overrides.items():
-        config[key] = value
+    config.update(overrides)
     return WorkerSettings.load_from_dict(config)
 
 
@@ -1752,12 +1751,7 @@ async def test_health_tcp_bind_failure_refuses_startup() -> None:
         probe.bind(("127.0.0.1", 0))
         probe.listen(1)
         taken = probe.getsockname()[1]
-        settings = _settings(
-            **{
-                "TASKQ_HEALTH_PORT": taken,
-                "TASKQ_HEALTH_HOST": "127.0.0.1",
-            }
-        )
+        settings = _settings(TASKQ_HEALTH_PORT=taken, TASKQ_HEALTH_HOST="127.0.0.1")
         with pytest.raises(HealthTcpBindError):
             await _run_main_with_mocked_deps(settings)
 
@@ -1778,7 +1772,7 @@ async def test_health_socket_collision_warns_and_boots() -> None:
     peer_path = unique_health_sock_path("health_collision_peer")
     peer = await asyncio.start_unix_server(_peer_serve, path=peer_path)
     try:
-        settings = _settings(**{"TASKQ_HEALTH_SOCKET_PATH": peer_path})
+        settings = _settings(TASKQ_HEALTH_SOCKET_PATH=peer_path)
         with structlog.testing.capture_logs() as logs:
             await _run_main_with_mocked_deps(settings)
         unavailable = [e for e in logs if e.get("event") == "health-server-unavailable"]

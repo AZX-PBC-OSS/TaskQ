@@ -16,7 +16,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Final
+from typing import Final
 from uuid import UUID
 
 import asyncpg
@@ -59,9 +59,6 @@ from taskq.constants import (
     validate_positive,
 )
 from taskq.obs import get_logger
-
-if TYPE_CHECKING:
-    import asyncpg
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 

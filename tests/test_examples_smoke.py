@@ -1,6 +1,6 @@
 """Smoke tests for the example apps' entry points.
 
-``test_actor_imports`` is a pure import test (no containers needed).
+Pure import and ledger feed/validation checks need no containers.
 ``test_trigger_app_enqueue`` drives ``examples.app`` through ``TestClient``
 against testcontainers PG + Redis to verify the trigger app can enqueue a job
 and redirect to the admin sidecar. The FastAPI example's own assembly is
@@ -9,6 +9,7 @@ exercised in ``tests/test_fastapi_app.py``.
 
 import asyncio
 import re
+from pathlib import Path
 from types import ModuleType
 
 import asyncpg
@@ -85,6 +86,32 @@ def test_ticker_cron_auto_registered() -> None:
     assert spec.cron_expr == "* * * * * */30"
     assert spec.name == "ticker"
     assert spec.enabled is True
+
+
+# ── Ledger feed producer/consumer smoke ───────────────────────────────
+
+
+def test_ledger_feed_validation_produces_expected_quarantine_reasons(
+    tmp_path: Path,
+) -> None:
+    """Every generated invalid class is refused with its documented reason."""
+    from collections import Counter
+
+    from examples.ledger_import.feed import (
+        expected_invalid_reason_counts,
+        generate_feed,
+        read_feed,
+    )
+    from examples.ledger_import.workflow import validation_reasons
+
+    feed_path = tmp_path / "ledger.jsonl"
+    generate_feed(str(feed_path), rows=66)
+
+    actual = Counter(
+        reason for row in read_feed(str(feed_path)) for reason in validation_reasons(row)
+    )
+
+    assert dict(actual) == expected_invalid_reason_counts(66)
 
 
 # ── Trigger app enqueue smoke ──────────────────────────────────

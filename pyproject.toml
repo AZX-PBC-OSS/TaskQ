@@ -261,6 +261,18 @@ select = [
     "SIM",   # simplify
     "TID",   # flake8-tidy-imports (TID251 enforces the UUIDv7 invariant below)
     "RUF",   # ruff-specific
+    # High-signal correctness and hygiene rules: naive datetime construction,
+    # dead TYPE_CHECKING imports, message-less pytest.warns(DeprecationWarning)
+    # assertions, and avoidable allocation/iterator idioms.
+    "DTZ",      # flake8-datetimez (naive datetime construction, calendar reads)
+    "PIE",      # flake8-pie (dead code and avoidable idioms)
+    "PERF101",  # flake8-perf (list cast before iterating)
+    "PERF102",  # flake8-perf (.values() where .items() discards the key)
+    "PERF402",  # flake8-perf (manual list copy)
+    "PERF403",  # flake8-perf (manual dict comprehension)
+    "TC004",    # flake8-type-checking (runtime import inside TYPE_CHECKING)
+    "TC005",    # flake8-type-checking (empty TYPE_CHECKING block)
+    "PT030",    # flake8-pytest-style (pytest.warns must match the message)
 ]
 ignore = [
     # S101 stays global because production modules under src/taskq still

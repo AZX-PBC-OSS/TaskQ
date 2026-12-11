@@ -18,6 +18,18 @@ ACCOUNT_PATTERN = r"^[A-Z]{2}\d{6}$"
 MEMO_MAX_CHARS = 140
 
 
+def posting_date_today() -> date:
+    """The intake horizon: today on the ledger's local calendar.
+
+    ``posted_at`` is a calendar day, not an instant, so there is no
+    timezone to normalise it to; the day boundary that decides "not in
+    the future" is the operator's local one. The feed generator anchors
+    its rows to this same horizon, so a row it mints for today can never
+    be refused as future-dated by the validator.
+    """
+    return date.today()  # noqa: DTZ011  # Why: a posting date is a calendar day, so the local day is the domain horizon; normalising through UTC would move that boundary.
+
+
 class RunInput(BaseModel):
     """The run's input: which feed, keyed by its content hash.
 

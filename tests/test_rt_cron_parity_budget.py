@@ -232,7 +232,7 @@ class TestBoundedTickWithPolicies:
         expected_advance = {
             name: slot + timedelta(minutes=10)
             for _, name, slot in rows
-            if name.endswith("-late") or name.endswith("-capped")
+            if name.endswith(("-late", "-capped"))
         }
         assert len(suppressed_rows) == 25
         assert {r["name"] for r in suppressed_rows} == set(expected_advance), (

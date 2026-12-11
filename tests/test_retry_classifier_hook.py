@@ -3,7 +3,7 @@ RetryOverride, RetryClassifier.classify(override=...), and the
 decide_after_failure adapter's hook-invocation/failure-isolation wiring.
 """
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 import structlog
@@ -30,7 +30,7 @@ from taskq.testing.actor import StubActorConfig
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
 
-_NOW = datetime(2026, 1, 1)
+_NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 def _job_state(

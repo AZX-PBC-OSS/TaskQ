@@ -590,7 +590,7 @@ def test_tp1_property_concurrent_enter_exit_notify(ops: list[_Op]) -> None:
                         backend._wake_subscribers.discard(event)
             elif op is _Op.NOTIFY:
                 cb(Mock(), 0, "taskq_wake_taskq_test", "")
-                for _, e in list(open_set):
+                for _, e in open_set:
                     assert e.is_set(), "notify should set every open event"
 
         if open_set:

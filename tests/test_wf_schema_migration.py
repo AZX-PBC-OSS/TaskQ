@@ -91,7 +91,7 @@ def _statement_kinds(sql: str) -> list[str]:
     kinds: list[str] = []
     for body in _statement_bodies(sql):
         collapsed = " ".join(body.split()).upper().replace('"', "")
-        if collapsed.startswith("CREATE UNIQUE INDEX") or collapsed.startswith("CREATE INDEX"):
+        if collapsed.startswith(("CREATE UNIQUE INDEX", "CREATE INDEX")):
             kinds.append("CREATE INDEX")
         elif collapsed.startswith("CREATE TABLE"):
             kinds.append("CREATE TABLE")

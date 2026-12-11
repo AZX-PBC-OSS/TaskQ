@@ -659,7 +659,7 @@ async def test_producer_reowns_a_disowned_job_it_claims_again() -> None:
             count=lambda: 0,
             intent_count=lambda: 0,
             mark_enqueued=ActiveJobRegistry().mark_enqueued,
-            queued_ids=lambda: [],
+            queued_ids=list,
         ),
     )
     local_queue: asyncio.Queue[JobRow] = asyncio.Queue(maxsize=1)

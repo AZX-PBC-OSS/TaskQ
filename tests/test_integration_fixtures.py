@@ -634,7 +634,7 @@ class TestCreateWorkerOptions:
     @pytest.mark.parametrize(
         "naive",
         [
-            datetime(2026, 1, 1, 12, 0),
+            datetime(2026, 1, 1, 12, 0),  # noqa: DTZ001  # Why: the naive value IS the input the guard must refuse.
             datetime(2026, 1, 1, 12, 0, tzinfo=_TzinfoWithoutOffset()),
         ],
         ids=["tzinfo-none", "tzinfo-no-offset"],
@@ -663,7 +663,7 @@ class TestCreateWorkerValidation:
         ("schema", "last_seen_at", "message"),
         [
             ("not-valid", None, "invalid schema"),
-            ("taskq", datetime(2026, 1, 1, 12, 0), "timezone-aware"),
+            ("taskq", datetime(2026, 1, 1, 12, 0), "timezone-aware"),  # noqa: DTZ001  # Why: the naive value IS the input the guard must refuse.
         ],
         ids=["schema", "naive-last-seen"],
     )

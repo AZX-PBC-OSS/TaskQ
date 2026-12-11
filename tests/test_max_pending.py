@@ -418,7 +418,7 @@ async def test_max_pending_invariant(scenario: tuple[int, list[str]]) -> None:
 
 async def test_max_pending_invariant_exhaustive() -> None:
     """Exhaustive sanity check for the invariant across small fixed values."""
-    for max_pending in range(0, 6):
+    for max_pending in range(6):
         backend = InMemoryBackend(clock=FakeClock(_START))
         actor = "exhaust_actor"
 

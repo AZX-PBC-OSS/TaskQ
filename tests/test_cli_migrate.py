@@ -143,7 +143,7 @@ def test_migrate_status_forwards_direct_tls_to_its_connection(monkeypatch: Any) 
     monkeypatch.setenv("TASKQ_PG_DIRECT_TLS", "true")
     monkeypatch.setenv("TASKQ_PG_DSN", "postgresql://u:p@h/db?sslmode=require")
     monkeypatch.setattr(cli_mod.migrate_mod, "list_applied", AsyncMock(return_value=set()))
-    monkeypatch.setattr(cli_mod.migrate_mod, "discover", lambda: [])
+    monkeypatch.setattr(cli_mod.migrate_mod, "discover", list)
 
     result = runner.invoke(app, ["migrate", "status"])
 
@@ -161,7 +161,7 @@ def test_migrate_status_closes_connection(monkeypatch: Any) -> None:
     """
     fake_conn = _patch_connect(monkeypatch)
     monkeypatch.setattr(cli_mod.migrate_mod, "list_applied", AsyncMock(return_value=set()))
-    monkeypatch.setattr(cli_mod.migrate_mod, "discover", lambda: [])
+    monkeypatch.setattr(cli_mod.migrate_mod, "discover", list)
 
     result = runner.invoke(app, ["migrate", "status"])
     assert result.exit_code == 0, f"stderr: {result.stderr}"
@@ -176,7 +176,7 @@ async def test_migrate_status_terminates_hung_conn_close(monkeypatch: Any) -> No
     fake_conn = _patch_connect(monkeypatch)
     fake_conn.close_wait.clear()  # close() blocks forever from now on
     monkeypatch.setattr(cli_mod.migrate_mod, "list_applied", AsyncMock(return_value=set()))
-    monkeypatch.setattr(cli_mod.migrate_mod, "discover", lambda: [])
+    monkeypatch.setattr(cli_mod.migrate_mod, "discover", list)
     monkeypatch.setattr(cli_common_mod, "CLOSE_TIMEOUT_SECS", 0.05)
 
     # Why the outer timeout: unguarded, _status awaits conn.close() unbounded,
@@ -264,7 +264,7 @@ def test_migrate_status_surfaces_invalid_indexes(monkeypatch: Any) -> None:
     and exits non-zero (1) after printing the full diagnostic summary."""
     _patch_connect(monkeypatch)
     monkeypatch.setattr(cli_mod.migrate_mod, "list_applied", AsyncMock(return_value=set()))
-    monkeypatch.setattr(cli_mod.migrate_mod, "discover", lambda: [])
+    monkeypatch.setattr(cli_mod.migrate_mod, "discover", list)
     monkeypatch.setattr(
         cli_mod.migrate_mod,
         "list_invalid_indexes",
@@ -1599,7 +1599,7 @@ def test_migrate_cli_preserves_host_structlog_processor_chain(
     monkeypatch.setattr(cli_mod.migrate_mod, "list_applied", AsyncMock(return_value=set()))
     monkeypatch.setattr(cli_mod.migrate_mod, "checksum_drifts", AsyncMock(return_value={}))
     monkeypatch.setattr(cli_mod.migrate_mod, "list_invalid_indexes", AsyncMock(return_value=[]))
-    monkeypatch.setattr(cli_mod.migrate_mod, "discover", lambda: [])
+    monkeypatch.setattr(cli_mod.migrate_mod, "discover", list)
     monkeypatch.setattr(cli_mod.migrate_mod, "apply_pending", AsyncMock(return_value=[]))
     monkeypatch.setattr(cli_mod, "disable_hypertables", AsyncMock(return_value=HypertableReport()))
 

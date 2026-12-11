@@ -55,7 +55,7 @@ def test_uuid_datetime_and_astral_pairs_round_trip() -> None:
     non-ASCII unicode survive dumps -> loads with their JSON-safe forms."""
     ref = UUID("12345678123456781234567812345678")
     utc = datetime(2026, 1, 1, 12, 30, 45, tzinfo=UTC)
-    naive = datetime(2026, 6, 1, 8, 0, 0)
+    naive = datetime(2026, 6, 1, 8, 0, 0)  # noqa: DTZ001  # Why: a naive datetime is one of the legal values the codec must round-trip.
     value = {
         "ref": ref,
         "utc": utc,

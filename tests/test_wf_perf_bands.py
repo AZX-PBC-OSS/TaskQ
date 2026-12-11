@@ -433,7 +433,9 @@ async def test_pin_5_dispatch_claim_band(jobs_app: Any) -> None:
     red_samples = await measure(
         1,
         5,
-        **{"enable_indexscan": "off", "enable_bitmapscan": "off", "enable_indexonlyscan": "off"},
+        enable_indexscan="off",
+        enable_bitmapscan="off",
+        enable_indexonlyscan="off",
     )
     red_p50 = _percentile(red_samples, 50)
 

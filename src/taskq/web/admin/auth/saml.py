@@ -614,10 +614,9 @@ def create_saml_auth(
             replay_store = _replay_store_for(request, in_process_replay_store)
 
             form = await request.form()
-            post_data: dict[str, str] = {}
-            for key, value in form.multi_items():
-                if isinstance(value, str):
-                    post_data[key] = value
+            post_data: dict[str, str] = {
+                key: value for key, value in form.multi_items() if isinstance(value, str)
+            }
             auth = OneLogin_Saml2_Auth(_request_data(request, post_data=post_data), settings_dict)
             auth.process_response(request_id=request_id)
             if auth.get_errors():

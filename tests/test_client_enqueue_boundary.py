@@ -86,7 +86,9 @@ async def test_schedule_to_close_warning_blames_jobs_client_caller() -> None:
     build_enqueue_args → warn), the warning's reported location must be the
     USER's enqueue line - 3 frames up - not taskq/client/_jobs.py."""
     client = _make_client()
-    with pytest.warns(DeprecationWarning) as record:
+    with pytest.warns(
+        DeprecationWarning, match=r"schedule_to_close \(absolute datetime\) is deprecated"
+    ) as record:
         expected_line = _next_line()  # the enqueue call below is the blamed frame
         await client.enqueue(_boundary_actor, _Payload(), schedule_to_close=_FUTURE_DEADLINE)
     assert len(record) == 1
@@ -108,7 +110,9 @@ async def test_schedule_to_close_warning_blames_taskq_facade_caller() -> None:
     tq = TaskQ.__new__(TaskQ)  # Why: facade-only wiring; no pool is opened or used.
     tq._client = _make_client()  # pyright: ignore[reportPrivateUsage]  # Why: inject the real JobsClient so the genuine facade path runs.
 
-    with pytest.warns(DeprecationWarning) as record:
+    with pytest.warns(
+        DeprecationWarning, match=r"schedule_to_close \(absolute datetime\) is deprecated"
+    ) as record:
         expected_line = _next_line()  # the enqueue call below is the blamed frame
         await tq.enqueue(_boundary_actor, _Payload(), schedule_to_close=_FUTURE_DEADLINE)
     assert len(record) == 1
@@ -129,7 +133,11 @@ async def test_naive_scheduled_at_rejected() -> None:
     boundary - docs already claim naive datetimes are not accepted."""
     client = _make_client()
     with pytest.raises(ValueError, match=r"scheduled_at.*timezone-aware"):
-        await client.enqueue(_boundary_actor, _Payload(), scheduled_at=datetime(2025, 1, 2))
+        await client.enqueue(
+            _boundary_actor,
+            _Payload(),
+            scheduled_at=datetime(2025, 1, 2),  # noqa: DTZ001  # Why: the naive input IS the boundary contract under test.
+        )
 
 
 async def test_naive_schedule_to_close_rejected() -> None:
@@ -144,7 +152,7 @@ async def test_naive_schedule_to_close_rejected() -> None:
         await client.enqueue(
             _boundary_actor,
             _Payload(),
-            schedule_to_close=datetime(2025, 1, 2),
+            schedule_to_close=datetime(2025, 1, 2),  # noqa: DTZ001  # Why: the naive input IS the boundary contract under test.
         )
 
 

@@ -973,7 +973,7 @@ def test_scheduled_backlog_growing_and_operands_have_compatible_labels(
 
     def _label_keys_for(metric_name: str) -> set[str]:
         for line in text.splitlines():
-            if line.startswith(f"{metric_name}{{") or line.startswith(f"{metric_name} "):
+            if line.startswith((f"{metric_name}{{", f"{metric_name} ")):
                 m = re.match(rf"^{re.escape(metric_name)}(\{{([^}}]*)\}})?", line)
                 assert m
                 labels_blob = m.group(2) or ""

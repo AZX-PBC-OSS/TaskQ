@@ -228,7 +228,7 @@ async def test_pin_sse_seq_total_order_under_10k_flood() -> None:
     # The initial snapshot (seq 0), then every flood event 1..n in order
     # (every replay dropped by the cursor gate), then the terminal's
     # seq n+1; the trailing done event carries no id.
-    assert seen_seqs == [*range(0, n + 2), -1], (
+    assert seen_seqs == [*range(n + 2), -1], (
         "the flood must yield the snapshot then every event exactly once, "
         f"strictly increasing, replays dropped, then done; got "
         f"{len(seen_seqs)} yields, first 5 {seen_seqs[:5]}, last 5 "

@@ -143,7 +143,6 @@ class DigestPayload(BaseModel):
 @actor(name="cron_digest", queue="fleet")
 async def cron_digest(payload: DigestPayload) -> None:
     """The schedule the catch-up acts drive: every 15s via a payload factory."""
-    pass
 
 
 async def digest_payload_factory() -> DigestPayload:
