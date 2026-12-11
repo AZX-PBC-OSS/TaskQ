@@ -5,6 +5,9 @@ Covers:
 - Host exception-handler delegation outside the admin mount
 - The admin's error surfaces: HTTP pass-through, and the chrome a refusal carries
   before and after authentication completed
+- Embedded-host auth rerouting: a pre-auth ``401`` hand-off to the host's login
+  route (or its ``HX-Redirect``), the ``403``/home escape hatch, and the
+  return-to path the mount derives from the request itself
 - Backwards-compatible fallback for manual legacy ``app.state`` wiring
 - OpenAPI schema hygiene (``include_in_schema=False`` default across admin, progress, and SSO)
 - Opt-in bare-prefix redirect (``redirect_bare_prefix=True``) ahead of an SPA catch-all
@@ -22,6 +25,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from html import escape
 from typing import Annotated, Any
+from urllib.parse import parse_qs, urlsplit
 
 import asyncpg
 import httpx
@@ -61,6 +65,7 @@ from taskq.web.admin import (
     teardown_admin_state,
     validate_csrf,
 )
+from taskq.web.admin._auth_redirect import AuthRedirects
 from taskq.web.admin._factory import (  # pyright: ignore[reportPrivateUsage]  # Why: this module owns the legacy app.state dependency fallback contract and the backend dependency.
     get_actor_fire_policies,
     get_backend,
@@ -2351,10 +2356,39 @@ async def _authenticated_without_a_principal(_request: Request) -> None:
     _sso_session._sso_logout_token.set("session-bound-logout-token")
 
 
-def _client_authenticated_by(auth_dependency: Any, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+async def _unauthorized_with_a_cookie(_request: Request) -> None:
+    """A dependency that starts a pre-login session and names its own login
+    page on the refusal it raises (the host before it configured ``login_url``)."""
+    raise HTTPException(
+        status_code=401,
+        detail="invalid admin token",
+        headers={
+            "Set-Cookie": "taskq_pre_login=1; Path=/",
+            "Location": "/host-login",
+            "Cache-Control": "private",
+        },
+    )
+
+
+async def _unauthorized_with_an_htmx_redirect(_request: Request) -> None:
+    """A dependency with its own htmx hand-off before the mount configured one."""
+    raise HTTPException(
+        status_code=401,
+        detail="invalid admin token",
+        headers={"hx-redirect": "/session-expired"},
+    )
+
+
+def _client_authenticated_by(
+    auth_dependency: Any, monkeypatch: pytest.MonkeyPatch, **router_options: Any
+) -> TestClient:
     """An admin app whose mount authenticates through *auth_dependency*."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
-    bundle = create_router(_StubPool(), auth_dependency=auth_dependency)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    bundle = create_router(
+        _StubPool(),  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        auth_dependency=auth_dependency,
+        **router_options,
+    )
     app = FastAPI()
     setup_admin_state(app, bundle)
     app.include_router(bundle.router)
@@ -2586,6 +2620,455 @@ def test_a_mount_without_auth_dependency_keeps_the_full_admin_chrome(
 
     assert response.status_code == 404
     _assert_full_admin_chrome(response.text)
+
+
+# ── Embedded-host auth rerouting ────────────────────────────────────────
+#
+# A host that embeds the admin UI owns the login route and the home page, so
+# a refusal offers those two destinations instead of the mount that just
+# refused the caller. What the caller's own page is, the mount knows: it is
+# derived from the ASGI scope, never from a caller-supplied header, and it
+# rides to the login route as one query parameter.
+
+
+def _location_query(response: httpx.Response) -> dict[str, list[str]]:
+    """The query parameters of a redirect's ``Location``, as the browser parses them."""
+    return parse_qs(urlsplit(response.headers["location"]).query, keep_blank_values=True)
+
+
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+def test_a_pre_auth_401_navigation_hands_the_caller_to_the_host_login(
+    method: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A browser navigation refused before authentication is redirected to the
+    host's login route, carrying the page it asked for."""
+    response = _client_authenticated_by(
+        _unauthorized_with_a_live_session,
+        monkeypatch,
+        login_url="/login",
+        home_url="/home",
+    ).request(method, "/queues?status=failed", headers={"Accept": "text/html"})
+
+    assert response.status_code == 302
+    assert response.content == b""
+    location = urlsplit(response.headers["location"])
+    assert location.path == "/login"
+    assert parse_qs(location.query) == {"next": ["/queues?status=failed"]}
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["www-authenticate"] == 'Bearer realm="admin"', (
+        "a safe caller header survives the hand-off"
+    )
+
+
+def test_the_login_hand_off_keeps_the_cookie_and_never_duplicates_the_location(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The refusal's own ``Location`` loses to the mount's validated target, its
+    pre-login cookie survives, and its cache policy becomes ``no-store``."""
+    response = _client_authenticated_by(
+        _unauthorized_with_a_cookie, monkeypatch, login_url="/login"
+    ).get("/queues", headers={"Accept": "text/html"})
+
+    assert response.status_code == 302
+    assert response.headers.get_list("location") == ["/login?next=%2Fqueues"], (
+        "exactly one Location, and it is the mount's"
+    )
+    assert response.headers["set-cookie"] == "taskq_pre_login=1; Path=/"
+    assert response.headers.get_list("cache-control") == ["no-store"]
+
+
+def test_the_return_path_comes_from_the_request_not_from_headers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``Host``, ``Referer``, ``X-Forwarded-Host`` and ``HX-Current-URL`` are
+    caller-supplied: trusting one would let a request aim the login route's
+    return-to at another origin."""
+    response = _client_authenticated_by(
+        _unauthorized_with_a_live_session, monkeypatch, login_url="/login"
+    ).get(
+        "/queues?status=failed",
+        headers={
+            "Accept": "text/html",
+            "Host": "evil.example",
+            "Referer": "https://evil.example/queues?status=failed",
+            "X-Forwarded-Host": "evil.example",
+            "HX-Current-URL": "https://evil.example/queues?status=failed",
+        },
+    )
+
+    assert response.status_code == 302
+    assert _location_query(response) == {"next": ["/queues?status=failed"]}
+
+
+@pytest.mark.parametrize(
+    "request_path",
+    ["/admin/queues", "/edge/admin/queues"],
+    ids=["root-only-in-scope", "root-already-in-url"],
+)
+def test_the_return_path_keeps_the_asgi_root_path(
+    request_path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host mounted behind ``root_path`` serves pages the browser addresses
+    one prefix higher; the login route must return the caller there. Both ASGI
+    scope shapes must reach the admin error boundary, not only build the right
+    target when its helper is called directly."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        _StubPool(),
+        auth_dependency=_unauthorized_with_a_live_session,
+        base_path="/admin",
+        login_url="/login",
+    )
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router, prefix="/admin")
+    client = TestClient(app, root_path="/edge", follow_redirects=False)
+
+    response = client.get(request_path, headers={"Accept": "text/html"})
+
+    assert response.status_code == 302
+    assert _location_query(response) == {"next": ["/edge/admin/queues"]}
+
+    machine = client.get(
+        request_path.replace("/queues", "/jobs/count"), headers={"Accept": "text/html"}
+    )
+    assert machine.status_code == 401
+    assert machine.json() == {"detail": "invalid admin token"}
+    assert "location" not in machine.headers
+
+
+def test_the_return_path_does_not_double_a_root_path_already_in_the_url() -> None:
+    """ASGI servers differ on whether the request path already carries
+    ``root_path``; either scope shape describes the same browser URL."""
+    redirects = AuthRedirects.validated(
+        login_url="/login", login_next_param="next", home_url=None, base_path="/admin"
+    )
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/edge/admin/queues",
+            "root_path": "/edge",
+            "headers": [],
+            "query_string": b"",
+        }
+    )
+
+    target = redirects.sign_in_target(request)
+
+    assert target is not None
+    assert parse_qs(urlsplit(target).query) == {"next": ["/edge/admin/queues"]}
+
+
+def test_a_root_path_match_respects_the_path_segment_boundary() -> None:
+    """A sibling path that merely starts with the root's characters has not
+    already incorporated that root, so the external path still needs it."""
+    redirects = AuthRedirects.validated(
+        login_url="/login", login_next_param="next", home_url=None, base_path="/admin"
+    )
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/edgeology/admin/queues",
+            "root_path": "/edge",
+            "headers": [],
+            "query_string": b"",
+        }
+    )
+
+    target = redirects.sign_in_target(request)
+
+    assert target is not None
+    assert parse_qs(urlsplit(target).query) == {"next": ["/edge/edgeology/admin/queues"]}
+
+
+def test_the_return_param_name_is_configurable_and_can_be_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A login endpoint that reads another parameter name gets that name, and
+    ``None`` means it accepts no return-to at all."""
+    renamed = _client_authenticated_by(
+        _unauthorized_with_a_live_session,
+        monkeypatch,
+        login_url="/login",
+        login_next_param="redirect_to",
+    ).get("/queues", headers={"Accept": "text/html"})
+    disabled = _client_authenticated_by(
+        _unauthorized_with_a_live_session,
+        monkeypatch,
+        login_url="/login",
+        login_next_param=None,
+    ).get("/queues", headers={"Accept": "text/html"})
+
+    assert _location_query(renamed) == {"redirect_to": ["/queues"]}
+    assert disabled.headers["location"] == "/login"
+
+
+def test_the_login_hand_off_preserves_an_existing_non_colliding_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host login route's own query parameters survive alongside the
+    caller's return path."""
+    response = _client_authenticated_by(
+        _unauthorized_with_a_live_session,
+        monkeypatch,
+        login_url="/login?tenant=acme",
+    ).get("/queues", headers={"Accept": "text/html"})
+
+    assert response.status_code == 302
+    assert _location_query(response) == {"tenant": ["acme"], "next": ["/queues"]}
+
+
+@pytest.mark.parametrize(
+    ("query_payload_length", "keeps_return_path"),
+    [(2038, True), (2039, False)],
+    ids=["exactly-2048", "2049-drops-return-path"],
+)
+def test_the_return_path_length_bound_is_inclusive(
+    query_payload_length: int, keeps_return_path: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A 2048-character path and query is preserved; one character more is
+    dropped rather than handed to the login endpoint."""
+    query = "q=" + "a" * query_payload_length
+
+    response = _client_authenticated_by(
+        _unauthorized_with_a_live_session, monkeypatch, login_url="/login"
+    ).get(f"/queues?{query}", headers={"Accept": "text/html"})
+
+    assert response.status_code == 302
+    if keeps_return_path:
+        assert _location_query(response) == {"next": [f"/queues?{query}"]}
+    else:
+        assert response.headers["location"] == "/login"
+
+
+@pytest.mark.parametrize("login_url", ["/admin/login", "/%61dmin/login"])
+def test_a_login_url_on_the_requested_path_does_not_redirect_to_itself(
+    login_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host that mounts its login route under the admin prefix and refuses it
+    there (an expired session) would be redirected to the very path it is on:
+    the guard answers with the refusal page instead, including when the
+    configured path percent-encodes characters the server decodes."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        _StubPool(),
+        auth_dependency=_unauthorized_with_a_live_session,
+        base_path="/admin",
+        login_url=login_url,
+    )
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router, prefix="/admin")
+
+    @app.get("/admin/login")
+    def host_login() -> None:  # pyright: ignore[reportUnusedFunction]  # Why: registered through the FastAPI decorator, which pyright cannot see.
+        raise HTTPException(status_code=401, detail="session required")
+
+    response = TestClient(app, follow_redirects=False).get(
+        "/admin/login", headers={"Accept": "text/html"}
+    )
+
+    assert response.status_code == 401
+    assert "location" not in response.headers
+    assert 'href="/admin/login' not in response.text, (
+        "the page must not offer the route that refused it"
+    )
+    _assert_branded_minimal_chrome(response.text)
+
+
+def test_a_trailing_slash_makes_the_login_target_a_different_path() -> None:
+    """Dot-segment normalization must not conflate distinct host routes."""
+    redirects = AuthRedirects.validated(
+        login_url="/admin/login/", login_next_param="next", home_url=None, base_path="/admin"
+    )
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/admin/login",
+            "root_path": "",
+            "headers": [],
+            "query_string": b"",
+        }
+    )
+
+    assert redirects.sign_in_target(request) == "/admin/login/?next=%2Fadmin%2Flogin"
+
+
+def test_a_pre_auth_401_navigation_without_a_login_url_offers_the_host_home(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no login route to hand off to, the refusal page is the answer - and
+    the host's home page is the caller's one way out of it."""
+    response = _client_authenticated_by(
+        _unauthorized_with_a_live_session, monkeypatch, home_url="/home"
+    ).get("/queues", headers={"Accept": "text/html"})
+
+    assert response.status_code == 401
+    assert "location" not in response.headers
+    assert response.headers["cache-control"] == "no-store"
+    assert "Sign in required" in response.text
+    assert 'href="/home"' in response.text
+    _assert_branded_minimal_chrome(response.text)
+
+
+def test_an_htmx_poll_is_answered_with_a_full_page_redirect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """htmx sends no ``Accept: text/html``; without ``HX-Redirect`` it would
+    swap a login page into the table it was polling."""
+    response = _client_authenticated_by(
+        _unauthorized_with_a_live_session, monkeypatch, login_url="/login"
+    ).get("/queues?tab=live", headers={"HX-Request": "true"})
+
+    assert response.status_code == 401
+    assert response.headers["hx-redirect"] == "/login?next=%2Fqueues%3Ftab%3Dlive"
+    assert response.headers["cache-control"] == "no-store"
+    assert response.content == b"", "the navigation carries no body to swap"
+
+
+def test_the_htmx_hand_off_replaces_a_caller_redirect_without_duplicating_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Header names are case-insensitive: the mount's validated target must be
+    the only HX-Redirect even when the refusal used a different spelling."""
+    response = _client_authenticated_by(
+        _unauthorized_with_an_htmx_redirect, monkeypatch, login_url="/login"
+    ).get("/queues", headers={"HX-Request": "true"})
+
+    assert response.status_code == 401
+    assert response.headers.get_list("hx-redirect") == ["/login?next=%2Fqueues"]
+
+
+def test_the_htmx_hand_off_percent_encodes_a_non_ascii_login_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A valid internationalized path must not turn the refusal into a 500:
+    ASGI response headers are Latin-1, so the target travels as a URL."""
+    response = _client_authenticated_by(
+        _unauthorized_with_a_live_session, monkeypatch, login_url="/登录"
+    ).get("/queues", headers={"HX-Request": "true"})
+
+    assert response.status_code == 401
+    assert response.headers["hx-redirect"] == "/%E7%99%BB%E5%BD%95?next=%2Fqueues"
+
+
+def test_an_htmx_poll_of_a_machine_route_stays_json(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The header's live-count poll has no page to navigate to; a scripted
+    caller keeps the machine envelope even when it looks like htmx."""
+    response = _client_authenticated_by(
+        _unauthorized_with_a_live_session, monkeypatch, login_url="/login"
+    ).get("/jobs/count", headers={"HX-Request": "true"})
+
+    assert response.status_code == 401
+    assert "hx-redirect" not in response.headers
+    assert response.json() == {"detail": "invalid admin token"}
+
+
+def test_a_pre_auth_401_mutation_renders_the_sign_in_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replaying a POST through an IdP redirect loses the operation, so a
+    mutating request keeps its page and links to the login route instead."""
+    response = _client_authenticated_by(
+        _unauthorized_with_a_live_session,
+        monkeypatch,
+        login_url="/login",
+        home_url="/home",
+    ).post("/queues/default/pause", headers={"Accept": "text/html"})
+
+    assert response.status_code == 401
+    assert "location" not in response.headers
+    assert response.headers["cache-control"] == "no-store"
+    assert "Sign in required" in response.text
+    assert 'href="/login?next=%2Fqueues%2Fdefault%2Fpause"' in response.text
+    assert 'href="/home"' in response.text, "the host home page is the second way out"
+    assert "Return to home" in response.text
+    _assert_branded_minimal_chrome(response.text)
+
+
+def test_a_pre_auth_403_offers_the_host_home_page_and_never_the_login(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller who authenticated but is not allowed is told so: sending them
+    back through the IdP logs them in again and returns the same refusal."""
+    client = _client_authenticated_by(
+        _forbidden_with_a_live_session, monkeypatch, login_url="/login", home_url="/home"
+    )
+
+    response = client.get("/queues", headers={"Accept": "text/html"})
+
+    assert response.status_code == 403
+    assert "location" not in response.headers, "a 403 must never hand the caller to the login route"
+    assert response.headers["cache-control"] == "no-store"
+    assert "Access denied" in response.text
+    assert "Return to home" in response.text
+    assert 'href="/home"' in response.text
+    assert "Sign in" not in response.text
+    _assert_branded_minimal_chrome(response.text)
+
+
+@pytest.mark.parametrize("home_url", ["/queues", "/%71ueues"])
+def test_a_self_targeting_home_url_is_not_offered_as_a_way_out(
+    home_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A host that nominates the refused page itself as home would loop; the
+    page offers no home CTA rather than one that shrugs and stays put."""
+    response = _client_authenticated_by(
+        _forbidden_with_a_live_session, monkeypatch, home_url=home_url
+    ).get("/queues", headers={"Accept": "text/html"})
+
+    assert response.status_code == 403
+    assert "Return to home" not in response.text
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_post_auth_refusal_never_hands_an_authenticated_caller_to_the_login(
+    status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Authentication completed, so the escape hatch is closed: the refusal is
+    answered with the chrome every link on it actually works for."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        _StubPool(),
+        auth_dependency=_authenticated_with_a_live_session,
+        login_url="/login",
+        home_url="/home",
+    )
+
+    @bundle.router.get("/refused")
+    def refused() -> None:  # pyright: ignore[reportUnusedFunction]  # Why: registered through the FastAPI decorator, which pyright cannot see.
+        raise HTTPException(status_code=status, detail="refused after auth")
+
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router)
+
+    response = TestClient(app, follow_redirects=False).get(
+        "/refused", headers={"Accept": "text/html"}
+    )
+
+    assert response.status_code == status
+    assert "location" not in response.headers
+    assert 'href="/login' not in response.text, "the escape hatch is closed after auth"
+    assert 'href="/home"' not in response.text
+    _assert_full_admin_chrome(response.text)
+
+
+def test_a_machine_401_ignores_the_configured_login_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A script's refusal stays machine-readable: no redirect, no htmx header."""
+    response = _client_authenticated_by(
+        _unauthorized_with_a_live_session, monkeypatch, login_url="/login"
+    ).get("/queues", headers={"Accept": "application/json"})
+
+    assert response.status_code == 401
+    assert "location" not in response.headers
+    assert "hx-redirect" not in response.headers
+    assert response.json() == {"detail": "invalid admin token"}
 
 
 # ── Two embedded hosts in one process, end to end ────────────────────────

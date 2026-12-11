@@ -442,8 +442,26 @@
                         params.set("cursor_dir", cursor.dir);
                     }
                     fetch(this.basePath + "/jobs?" + params.toString(), { headers: { "HX-Request": "true" } })
-                        .then(function (r) { return r.text(); })
+                        .then(function (r) {
+                            // A live poll cannot complete the sign-in itself, and
+                            // swapping a login page into #job-table-container
+                            // would leave the operator staring at an error
+                            // banner. The server names the sign-in URL in
+                            // HX-Redirect; only a same-origin path is followed
+                            // (a protocol-relative or absolute URL would be a
+                            // cross-origin navigation), and the poll stops
+                            // touching the table once it navigates.
+                            if (r.status === 401 && requestSerial === self.tableRequestSerial) {
+                                var target = r.headers.get("HX-Redirect");
+                                if (target && target.indexOf("/") === 0 && target.indexOf("//") !== 0) {
+                                    window.location.assign(target);
+                                    return null;
+                                }
+                            }
+                            return r.text();
+                        })
                         .then(function (html) {
+                            if (html === null) return;
                             if (requestSerial !== self.tableRequestSerial) return;
                             // The operator's HTMX swap may have landed while
                             // this read was in flight. Its captured container

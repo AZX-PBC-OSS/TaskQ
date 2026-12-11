@@ -76,6 +76,7 @@ function makeContainer(total) {
         get outerHTML() { return this._outerHTML; },
         set outerHTML(html) {
             this._outerHTML = html;
+            log.push("table-replaced:" + this.getAttribute("data-total"));
             // Assigning outerHTML replaces a connected element in the DOM.
             if (currentTableContainer === this) {
                 const match = html.match(/data-total="(\d+)"/);
@@ -104,7 +105,7 @@ const filterForm = {
 
 const statusIsland = { textContent: JSON.stringify({ chip: {}, text: {}, badgeBase: "" }) };
 
-global.window = { htmx: {} };
+global.window = { htmx: {}, location: { assign(url) { log.push("navigate:" + url); } } };
 // The page's config island, seeded from the same 13 fields jobs.html
 // renders - the components' only configuration source.
 const jobConfig = {
@@ -174,6 +175,20 @@ global.clearInterval = (id) => { timers = timers.filter((t) => t.id !== id); };
 global.fetch = (url) => {
     log.push("fetch:" + url.split("?")[0]);
     log.push("qs:" + (url.split("?")[1] || ""));
+    if (scenario.indexOf("live-poll-401") === 0) {
+        // The server refuses the poll before authentication; HX-Redirect is
+        // the full-page sign-in URL, when it sends one at all.
+        const redirectTarget = {
+            "live-poll-401-same-origin-redirect": "/login?next=%2Fadmin%2Fjobs",
+            "live-poll-401-cross-origin-redirect": "https://idp.example/login",
+            "live-poll-401-protocol-relative-redirect": "//idp.example/login",
+        }[scenario] || null;
+        return Promise.resolve({
+            status: 401,
+            headers: { get(name) { return name.toLowerCase() === "hx-redirect" ? redirectTarget : null; } },
+            text: () => Promise.resolve(""),
+        });
+    }
     if (scenario === "focus-on-user-swaps-not-live-poll") {
         return Promise.resolve({
             text: () => Promise.resolve('<div id="job-table-container" tabindex="-1" data-total="3"></div>'),
@@ -182,10 +197,17 @@ global.fetch = (url) => {
     if (
         scenario === "stale-poll-after-user-swap"
         || scenario === "out-of-order-table-polls"
+        || scenario === "stale-live-poll-401"
     ) {
         const responseTotal = scenario === "out-of-order-table-polls" && pollResolvers.length === 1 ? 7 : 3;
         return new Promise((resolve) => {
             pollResolvers.push(() => resolve({
+                status: scenario === "stale-live-poll-401" ? 401 : 200,
+                headers: { get(name) {
+                    return scenario === "stale-live-poll-401" && name.toLowerCase() === "hx-redirect"
+                        ? "/login?next=%2Fadmin%2Fjobs"
+                        : null;
+                } },
                 text: () => Promise.resolve(`<div id="job-table-container" tabindex="-1" data-total="${responseTotal}"></div>`),
             }));
         });
@@ -406,6 +428,16 @@ if (scenario === "poll-while-sse-connected") {
     // arrives afterwards and must be discarded.
     pollResolvers[1]();
     pollResolvers[0]();
+} else if (scenario === "stale-live-poll-401") {
+    page.refreshTable();
+    const nextLink = makeTableLink("pagination");
+    htmxRequest({ cursor_at: "2026-09-16T12:00:00", cursor_id: "j9", cursor_dir: "next" }, nextLink);
+    htmxTableSwap(7, nextLink);
+    // The operator's newer navigation has already landed when the older
+    // poll's refusal arrives.
+    pollResolvers[0]();
+} else if (scenario.indexOf("live-poll-401") === 0) {
+    page.refreshTable();
 }
 function finish() {
     log.push("pageRows:" + page.pageRows);
@@ -421,6 +453,8 @@ if (
     || scenario === "poll-during-user-request"
     || scenario === "poll-before-user-swap"
     || scenario === "out-of-order-table-polls"
+    || scenario === "stale-live-poll-401"
+    || scenario.indexOf("live-poll-401") === 0
 ) {
     setImmediate(() => setImmediate(finish));
 } else {
@@ -831,6 +865,59 @@ def test_an_older_poll_response_cannot_overwrite_a_newer_poll_total() -> None:
     its filtered total."""
     log = _drive("out-of-order-table-polls")
     assert "totalCount:7" in log, log
+
+
+# ── A live poll refused before authentication ──────────────────────────
+#
+# The poll runs on a timer with no operator watching it, so a refused poll
+# cannot show its own error: it either takes the whole page to the host's
+# sign-in route, or leaves the visible table exactly as it was.
+
+
+@requires_node
+def test_a_stale_refused_poll_cannot_navigate_after_a_newer_table_swap() -> None:
+    """Latest-request-wins covers authentication too: an old 401 arriving after
+    the operator's newer navigation must not send the settled page to login."""
+    log = _drive("stale-live-poll-401")
+
+    assert not [entry for entry in log if entry.startswith("navigate:")], log
+    assert "totalCount:7" in log, log
+
+
+@requires_node
+def test_a_refused_live_poll_navigates_to_the_sign_in_page() -> None:
+    """The server's ``HX-Redirect`` is a full-page sign-in hand-off, not a
+    fragment: swapping a login page into #job-table-container would leave the
+    operator with an error banner and no way to authenticate."""
+    log = _drive("live-poll-401-same-origin-redirect")
+
+    assert "navigate:/login?next=%2Fadmin%2Fjobs" in log, log
+    assert not [entry for entry in log if entry.startswith("table-replaced:")], log
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["live-poll-401-cross-origin-redirect", "live-poll-401-protocol-relative-redirect"],
+)
+@requires_node
+def test_a_refused_live_poll_ignores_a_redirect_off_this_origin(scenario: str) -> None:
+    """Only a same-origin path is followed: an absolute or protocol-relative
+    value would send an authenticated browser to another origin."""
+    log = _drive(scenario)
+
+    assert not [entry for entry in log if entry.startswith("navigate:")], log
+    assert not [entry for entry in log if entry.startswith("table-replaced:")], log
+    assert log[-1] == "polling:true sse:true", log
+
+
+@requires_node
+def test_a_refused_live_poll_without_a_sign_in_url_leaves_the_table_alone() -> None:
+    """A mount whose host configured no login route has nowhere to send the
+    caller, and a 401 body is not a table fragment either."""
+    log = _drive("live-poll-401-without-redirect")
+
+    assert not [entry for entry in log if entry.startswith("navigate:")], log
+    assert not [entry for entry in log if entry.startswith("table-replaced:")], log
 
 
 @requires_node

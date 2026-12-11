@@ -174,6 +174,53 @@ admin's own pages and mutations, and any custom route you register on
 `bundle.router` - while leaving the static assets reachable, cacheable, and
 free of the CSRF cookie.
 
+### Handing a refused caller back to your app
+
+An embedded admin mount does not own your login route or your home page, so
+tell it where they are:
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+bundle = create_router(
+    pg_pool,
+    schema="taskq",
+    auth_dependency=require_admin,
+    base_path="/admin",
+    login_url="/login",  # the host's own login route
+    login_next_param="next",  # the query parameter it reads the return path from
+    home_url="/",  # the host's own home page
+)
+```
+
+Both URLs are same-origin absolute paths (`/login`, `/?from=admin`). A scheme, a
+host, a `//host` prefix, a fragment, a backslash, a control or whitespace
+character, or a `..` segment raises `ValueError` when `create_router()` is
+called - before the app serves a request - as does a `login_url` on the admin
+mount root (a guaranteed redirect loop) or one whose query already carries
+`login_next_param`. `login_next_param=None` sends the caller to the bare login
+URL, for a login endpoint that reads no return path.
+
+What the mount does with them, and nothing else:
+
+| Refused request | Answer |
+|---|---|
+| A machine route (`/api/*`, `/jobs/api/*`, `/sse/*`, `/jobs/count`) or a non-HTML `Accept` | `401 {"detail": ...}` with `Cache-Control: no-store`; never a redirect |
+| An htmx request on a page route | `401` with `HX-Redirect: <login target>`, so htmx navigates the whole page instead of swapping a login page into the table it polled |
+| A browser `GET`/`HEAD` on a page route | `302` to `login_url` with the page it asked for appended as `login_next_param=<path?query>`, plus `Cache-Control: no-store`; the exception's other headers (`Set-Cookie`, `WWW-Authenticate`) survive the hand-off |
+| A browser `POST`/`PUT`/... | the `401` error page with a `Sign in` button - a mutating request is never replayed through a login redirect, which would lose the operation |
+| A pre-auth `403` | the `403` error page ("Access denied") with `Return to home`; never the login route, because the caller already authenticated |
+| A post-auth `401`/`403` | the ordinary authenticated error page, with the admin chrome and `Back to Queues`; no login redirect |
+
+The return path is derived from the ASGI scope (`root_path` plus the request's
+own path and query), never from `Host`, `Referer`, `X-Forwarded-Host`, or
+`HX-Current-URL`: those are caller-supplied, so trusting one would turn your
+login route into an open redirect. A return path longer than 2048 characters,
+or one that is not a safe same-origin path, is dropped rather than reflected -
+the hand-off still happens, just without a `next`. A request whose path is
+already the login (or home) route keeps the error page instead, because
+redirecting it there would loop. The options matter only to a mount with an
+`auth_dependency`: the `403` and the CTAs are pre-auth surfaces, so a mount
+that authenticates nobody never renders them.
+
 ### Protecting `taskq ui serve` with a reverse proxy
 
 When running `taskq ui serve` as a standalone process (no custom FastAPI
@@ -880,8 +927,9 @@ minimum `0.1` s) on every page that polls.
 
 ### The mode badge
 
-Every page shows a badge in the top-right corner. It reports the Redis health
-check that gates the **progress stream**; it says nothing about the jobs page's
+Ordinary admin pages show a badge in the top-right corner; error pages omit it
+because they do not measure a mode. The badge reports the Redis health check
+that gates the **progress stream**; it says nothing about the jobs page's
 `LISTEN` accelerator, which needs no Redis.
 
 | Badge label | `data-mode` value | Meaning |
@@ -1118,9 +1166,10 @@ Reusable Jinja2 partials live in `src/taskq/web/templates/_partials/`:
 
 ### Real-time mode badge
 
-Every page displays a mode badge in the top-right corner of the header (set in
-`_base.html`). The badge's `data-mode` attribute and label are driven by
-`realtime_mode` and `mode_label` template variables injected by route handlers.
+Ordinary admin pages display a mode badge in the top-right corner of the header
+(set in `_base.html`); error pages do not. The badge's `data-mode` attribute and
+label are driven by `realtime_mode` and `mode_label` template variables injected
+by route handlers.
 
 | Badge label | `data-mode` | Meaning |
 |---|---|---|
@@ -1175,6 +1224,13 @@ refused the caller. Such a page keeps its branding (the stylesheet, `chrome.js`,
 dark-mode toggle), and a `401` or pre-auth `403` is answered `Cache-Control: no-store` in
 both the HTML and the JSON envelope so a shared cache cannot replay "sign in" to a caller
 whose session has since changed.
+
+A host that configured `login_url` / `home_url` replaces that dead end with its own
+escape hatches: an unauthenticated navigation is redirected to the login route, a
+mutating `401` page offers `Sign in` (and `Return to home` when configured), and a
+pre-auth `403` page offers `Return to home`. See
+[Handing a refused caller back to your app](#handing-a-refused-caller-back-to-your-app)
+for the full request matrix.
 
 The router's own `404`/`405` also renders minimal chrome whenever the mount has an
 `auth_dependency`, even for an operator with a valid session: no route matched, so the auth
@@ -1268,6 +1324,9 @@ bundle = create_router(
 | `settings` | `TaskQSettings \| Mapping[str, str \| None] \| None` | `None` | Where this router's configuration comes from. See [Programmatic settings injection](#programmatic-settings-injection). |
 | `include_in_schema` | `bool` | `False` | Controls whether admin HTML, SSE, and nested progress routes appear in the host app's `/openapi.json`. Defaults to `False` so embedding the admin UI does not pollute host API specs or generated API clients. Pass `True` to opt in. |
 | `redirect_bare_prefix` | `bool` | `False` | When `True` and `base_path` is a non-empty relative path (for example `"/taskq"`), registers a bare-prefix `GET`/`HEAD` route that redirects `{base_path}` to `{base_path}/` (`307`, preserving query strings). Useful when the host app mounts an SPA catch-all (`/{full_path:path}`) after the admin router, which would otherwise swallow requests to `{base_path}` without a trailing slash. Ignored for root mounts (`base_path=""`); raises `ValueError` if `base_path` is not a safe relative same-origin path. |
+| `login_url` | `str \| None` | `None` | The host's own login route (for example `"/login"`), as a same-origin absolute path. A pre-auth browser navigation is redirected there with the caller's page appended under `login_next_param`; htmx requests get it as `HX-Redirect`. Raises `ValueError` for anything but a safe same-origin path, for a URL on the admin mount root, or for one whose query already carries `login_next_param`. See [Handing a refused caller back to your app](#handing-a-refused-caller-back-to-your-app). |
+| `login_next_param` | `str \| None` | `"next"` | The query parameter on `login_url` that receives the caller's own page. Must match `^[A-Za-z_][A-Za-z0-9_.-]{0,63}$`; `None` appends nothing, for a login endpoint that reads no return path. |
+| `home_url` | `str \| None` | `None` | The host's own home page (for example `"/"`), as a same-origin absolute path. A pre-auth refusal offers it as the `Return to home` CTA, so a caller who cannot enter the mount is not stranded on the error page. Validated exactly like `login_url`. |
 
 `create_router()` returns an `AdminBundle` containing the router and all values needed for `app.state`. Call it before the first request and populate `app.state` via `setup_admin_state()`; when the pool or client only exists inside your lifespan, build the router with no pool and bind it in `setup_admin_state(app, bundle, pg_pool=...)` (or pass `client=` to `create_router()`), which is the readiness boundary that fails fast if nothing is bound. Then mount the router once, and pair the setup call with [`teardown_admin_state()`](#teardown_admin_state-lifespan-shutdown) in the lifespan:
 

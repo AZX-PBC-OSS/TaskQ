@@ -154,11 +154,12 @@ def warn_if_no_group_allowlist(backend: str, allowed_groups: frozenset[str]) -> 
         backend=backend,
         detail=(
             "allowed_groups is empty, so every identity that completes SSO "
-            "against this IdP gets admin read access to the TaskQ UI - no "
-            "particular group membership is required. This is the documented "
-            "default, not a failure. Set allowed_groups (together with "
-            "group_claim / group_attribute so the claim is actually read) to "
-            "restrict the UI to an operations group."
+            "against this IdP can read and act on the TaskQ UI - no particular "
+            "group membership is required. This is the documented default, not "
+            "a failure. Set allowed_groups (together with group_claim / "
+            "group_attribute so the claim is actually read) to restrict the UI "
+            "to an operations group; an identity outside it then gets 403 "
+            "Forbidden rather than a session."
         ),
     )
 
@@ -314,11 +315,16 @@ def _accepts_html(request: Request) -> bool:
 
 
 def _unauthorized(request: Request, login_path: str) -> NoReturn:
-    """Raise 401 (API) or redirect to *login_path* (browser navigation)."""
+    """Raise 401 (API) or redirect to *login_path* (browser navigation).
+
+    The redirect is uncacheable: it is answered per caller, and a shared cache
+    that stored it would replay the hand-off to a browser whose session has
+    since changed.
+    """
     if _accepts_html(request):
         raise HTTPException(
             status_code=302,
-            headers={"location": login_path},
+            headers={"location": login_path, "cache-control": "no-store"},
         )
     raise HTTPException(status_code=401, detail="not authenticated")
 
@@ -377,8 +383,16 @@ def create_auth_dependency(
 
     Reads the session cookie, verifies signature + expiry, re-checks the group
     allowlist (in case ``allowed_groups`` changed since the cookie was issued),
-    and raises ``HTTPException``, redirecting to *login_path* for browser
-    navigation (``Accept: text/html``) or 401 for API clients, if invalid.
+    and refuses with ``HTTPException`` if invalid: a browser navigation without
+    a session is redirected to *login_path*, an API client without a session
+    gets 401, and an authenticated identity outside ``allowed_groups`` gets 403
+    for every client.
+
+    The group mismatch is deliberately not a redirect: the caller has already
+    completed SSO, so sending them back to the IdP logs them in again and
+    returns them to the same refusal - a redirect loop with no way out. 403 is
+    the honest answer, and the deployment's admin UI surface renders it as
+    "Access denied".
     """
 
     async def _dependency(request: Request) -> IdentityClaims:
@@ -389,7 +403,7 @@ def create_auth_dependency(
         if claims is None:
             _unauthorized(request, login_path)
         if allowed_groups and allowed_groups.isdisjoint(claims.groups):
-            _unauthorized(request, login_path)
+            raise HTTPException(status_code=403, detail="not authorized")
         # Arm the admin chrome's Sign out control for this request: the token
         # is derived from the live session cookie value, so it ends with the
         # session and cannot be computed by any origin that cannot read the

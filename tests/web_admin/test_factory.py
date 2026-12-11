@@ -224,6 +224,98 @@ def test_invalid_schema_raises_value_error(stub_pool: _StubPool) -> None:
         create_router(stub_pool, schema="; DROP TABLE jobs--")  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
 
 
+# ── Embedded-host auth rerouting options ────────────────────────────────
+#
+# ``login_url`` and ``home_url`` are what a refusal sends the caller to, so a
+# value that is not a same-origin path is an open redirect aimed at the host's
+# own users. Both are refused at construction time, before a request exists.
+
+
+@pytest.mark.parametrize(
+    ("option", "value"),
+    [
+        ("login_url", ""),
+        ("login_url", "login"),
+        ("login_url", "//idp.example/login"),
+        ("login_url", "https://idp.example/login"),
+        ("login_url", "/login?a=1#fragment"),
+        ("login_url", "/lo\\gin"),
+        ("login_url", "/log\nin"),
+        ("login_url", "/log\x7fin"),
+        ("login_url", "/../login"),
+        ("login_url", "/admin/%2e%2e/login"),
+        ("home_url", ""),
+        ("home_url", "/%2e%2e/home"),
+        ("home_url", "//idp.example/"),
+        ("home_url", "http://idp.example/"),
+        ("login_next_param", ""),
+        ("login_next_param", "1next"),
+        ("login_next_param", "next param"),
+        ("login_next_param", "n" * 65),
+    ],
+)
+def test_create_router_refuses_an_unsafe_auth_redirect_option(
+    option: str, value: str, stub_pool: _StubPool
+) -> None:
+    """Every option but a single-slash same-origin path fails the host's startup."""
+    with pytest.raises(ValueError, match=rf"invalid {option}"):
+        create_router(stub_pool, **{option: value})  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool; the keyword is the parametrized option name.
+
+
+@pytest.mark.parametrize(
+    "login_url",
+    ["/admin", "/admin/", "/%61dmin", "/admin/.", "/admin/%2e"],
+)
+def test_create_router_refuses_a_login_url_on_the_mount_root(
+    login_url: str, stub_pool: _StubPool
+) -> None:
+    """A caller refused by the mount and sent to the mount is refused forever."""
+    with pytest.raises(ValueError, match="targets the admin mount root"):
+        create_router(stub_pool, base_path="/admin", login_url=login_url)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+
+def test_create_router_refuses_a_root_mounted_login_url(stub_pool: _StubPool) -> None:
+    """A root mount owns ``/``, so that is its root too."""
+    with pytest.raises(ValueError, match="targets the admin mount root"):
+        create_router(stub_pool, login_url="/")  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+
+def test_create_router_refuses_a_login_url_that_already_carries_the_return_param(
+    stub_pool: _StubPool,
+) -> None:
+    """Two ``next`` values would leave the login endpoint to pick one."""
+    with pytest.raises(ValueError, match="already carries a 'next' query parameter"):
+        create_router(stub_pool, login_url="/login?next=/&tenant=acme")  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+
+def test_create_router_accepts_same_origin_auth_redirect_options(
+    stub_pool: _StubPool,
+) -> None:
+    """Valid paths - query strings, the host's own login route under the mount
+    prefix, a custom return-to parameter - reach the bundle unchanged."""
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        stub_pool,
+        base_path="/admin",
+        login_url="/admin/login?tenant=acme",
+        login_next_param="redirect_to",
+        home_url="/",
+    )
+
+    assert bundle.login_url == "/admin/login?tenant=acme"
+    assert bundle.login_next_param == "redirect_to"
+    assert bundle.home_url == "/"
+
+
+def test_auth_redirect_options_default_to_none_with_the_standard_return_param(
+    stub_pool: _StubPool,
+) -> None:
+    """Defaulting to no escape hatch keeps a standalone mount rendering its own
+    refusal page; the return-to parameter is named ``next``."""
+    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+    assert (bundle.login_url, bundle.login_next_param, bundle.home_url) == (None, "next", None)
+
+
 # ── : GET / redirects to /queues with 302 ─────────────────────────
 
 

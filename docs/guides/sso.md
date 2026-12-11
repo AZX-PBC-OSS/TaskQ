@@ -263,9 +263,12 @@ the group-overage edge case never comes up.
 ### Optional: group/role allowlist
 
 When configured, the auth dependency additionally checks `IdentityClaims.groups`
-against `allowed_groups`. Empty intersection = 401 (redirect to `/login` for
-browser navigation). Use this for app-side, in-repo-configurable control instead
-of (or in addition to) IdP-side assignment, or with IdPs that lack an
+against `allowed_groups`. Empty intersection = `403 Forbidden` for every client
+(API and browser alike), with no `Location` redirect. The caller has already
+completed SSO, so sending them back to the IdP logs them in again and returns
+the same refusal - a redirect loop with no way out. The admin UI renders that
+`403` as "Access denied". Use this for app-side, in-repo-configurable control
+instead of (or in addition to) IdP-side assignment, or with IdPs that lack an
 app-assignment concept.
 
 **Fail-closed:** if `allowed_groups` is non-empty but group membership cannot be
@@ -511,7 +514,7 @@ cross-replica dependency nor the cookie-less acceptance shape.
 
 The auth dependency re-checks the group allowlist on every request, so changing
 `allowed_groups` takes effect immediately for existing sessions (a user whose
-group no longer intersects the allowlist gets 401 on the next request). Rotating
+group no longer intersects the allowlist gets 403 on the next request). Rotating
 `session_secret` invalidates all sessions at once.
 
 **Long-lived SSE streams** are the one place a per-request check is not
@@ -523,8 +526,9 @@ session invalidated mid-stream -- a session that ages past
 or a rotated `session_secret` -- ends the live stream within one keepalive
 interval (at most 60 seconds, whatever `sse_heartbeat_interval` is set to; a
 larger interval is clamped to that 60 s cap and the clamp is logged at
-startup); the browser's `EventSource` reconnects, is refused with 401, and
-the user logs in again.
+startup); the browser's `EventSource` reconnects, is refused (401 for a missing
+or expired session, 403 once the identity has left `allowed_groups`), and the
+user either logs in again or is told they are not authorized.
 
 What the re-check consults, exactly: the request's cookie bytes and nothing
 else. There is no session store, no database round trip, no IdP call -- one

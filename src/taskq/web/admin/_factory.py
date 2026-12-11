@@ -38,6 +38,7 @@ from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
 from taskq.web._settings import resolve_router_settings
 from taskq.web.admin import _static
+from taskq.web.admin._auth_redirect import AuthRedirects
 from taskq.web.admin._constants import (
     BADGE_CHIP_BASE,
     STATUS_CHIP_CLASSES,
@@ -978,6 +979,12 @@ class AdminBundle:
     supplied at construction, or ``None`` when they share the primary pool;
     one passed to ``setup_admin_state`` lives only on ``app.state``. TaskQ
     never closes it.
+
+    ``login_url``, ``login_next_param`` and ``home_url`` are the host's own
+    routes a refused caller may be handed to; ``setup_admin_state`` forwards
+    them to the error handlers, which are their only consumer. ``None`` keeps
+    the mount's own refusal page, and all three are meaningless to a mount
+    with no ``auth_dependency`` because nothing is pre-auth there.
     """
 
     router: APIRouter
@@ -1028,6 +1035,13 @@ class AdminBundle:
     # the former is answered to an anonymous caller, so only it gets minimal
     # chrome.
     auth_required: bool = False
+    # Where a pre-auth refusal sends the caller: the host's login route (with
+    # the caller's own page appended under ``login_next_param``) and the host's
+    # home page. Both are validated same-origin paths, and ``None`` means the
+    # mount renders its own refusal page instead of an escape hatch.
+    login_url: str | None = None
+    login_next_param: str | None = "next"
+    home_url: str | None = None
     # Set once the Redis-absent startup warning was emitted for this bundle,
     # so a repeated setup_admin_state never duplicates it.
     _redis_warning_emitted: bool = False
@@ -1464,6 +1478,9 @@ def setup_admin_state(
         base_path=bundle.base_path,
         templates=bundle.templates,
         auth_required=bundle.auth_required,
+        login_url=bundle.login_url,
+        login_next_param=bundle.login_next_param,
+        home_url=bundle.home_url,
     )
 
 
@@ -1605,6 +1622,9 @@ def create_router(
     workflow_app: Any = None,
     include_in_schema: bool = False,
     redirect_bare_prefix: bool = False,
+    login_url: str | None = None,
+    login_next_param: str | None = "next",
+    home_url: str | None = None,
     client: "TaskQ | None" = None,
     stream_pool: asyncpg.Pool | None = None,
     settings: TaskQSettings | Mapping[str, str | None] | None = None,
@@ -1712,6 +1732,17 @@ def create_router(
     answers a 307 redirect to ``{base_path}/`` that preserves the query
     string. Requires ``base_path`` to be set, and the prefix is validated
     (same-origin relative path) before any redirect is built from it.
+
+    ``login_url`` and ``home_url`` are the host's own same-origin routes a
+    refused caller is handed to: an unauthenticated browser navigation is
+    redirected to ``login_url`` (with the caller's page appended under
+    ``login_next_param``, ``None`` to append nothing), and a pre-auth ``403``
+    offers ``home_url`` as its escape hatch. Both are validated at
+    construction — anything but a single-slash same-origin path raises
+    ``ValueError``, as does a ``login_url`` naming the mount root itself (a
+    guaranteed redirect loop) or one whose query already carries
+    ``login_next_param``. Without them the mount renders its own refusal page;
+    they only matter to a mount that authenticates (``auth_dependency``).
     """
     settings_to_resolve = settings
     if isinstance(settings, Mapping) and (schema is not None or client is not None):
@@ -1730,6 +1761,16 @@ def create_router(
         where="create_router",
     )
     _reject_backend_schema_mismatch(backend, resolved_schema, where="create_router")
+    # Refused here, before a request exists: a value that is not a safe
+    # same-origin path is the host's configuration bug, and the error handlers
+    # would otherwise turn it into an open redirect aimed at the host's own
+    # users. The handlers re-validate for their own fail-closed boundary.
+    AuthRedirects.validated(
+        login_url=login_url,
+        login_next_param=login_next_param,
+        home_url=home_url,
+        base_path=base_path,
+    )
 
     normalized_stream_pool = stream_pool
     if (
@@ -1950,6 +1991,9 @@ def create_router(
         client=client,
         stream_pool=normalized_stream_pool,
         auth_required=auth_dependency is not None,
+        login_url=login_url,
+        login_next_param=login_next_param,
+        home_url=home_url,
     )
     # An eager backend can disclose here without touching a client's live
     # resources. Deferred and client backends disclose at readiness instead.
