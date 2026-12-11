@@ -620,6 +620,39 @@ async def test_ui_serve_lifespan_fast_pool_close_not_terminated(
     assert pool.terminated is False
 
 
+async def test_ui_serve_lifespan_tears_down_admin_state_after_closing_the_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The standalone UI leaves no admin wiring behind at shutdown, and the
+    bounded pool close still sees the live pool: teardown runs after it, so a
+    shutdown close is never the thing that hits a deleted state key."""
+    from fastapi import FastAPI
+
+    from taskq.web.admin._state import _ADMIN_STATE_ATTRS  # pyright: ignore[reportPrivateUsage]  # Why: the key inventory is what the teardown contract sweeps.
+
+    pool = _FakePool()
+    served_pools: list[object] = []
+    app = _capture_app_for_lifespan(monkeypatch, pool)
+    assert isinstance(app, FastAPI)
+    original_close = pool.close
+
+    async def _close_recording_the_live_pool() -> None:
+        served_pools.append(getattr(app.state, "taskq_pg_pool", None))
+        await original_close()
+
+    pool.close = _close_recording_the_live_pool  # type: ignore[method-assign]  # Why: observe what the shutdown close still sees on app.state.
+
+    async with asyncio.timeout(5):
+        async with app.router.lifespan_context(app):
+            assert app.state.taskq_pg_pool is pool
+            assert app.state.taskq_exception_handlers is not None
+
+    assert served_pools and all(served is pool for served in served_pools), (
+        "the pool close must run while the pool is still published on app.state"
+    )
+    assert not [attr for attr in _ADMIN_STATE_ATTRS if hasattr(app.state, attr)]
+
+
 async def test_ui_without_migrate_refuses_a_below_floor_pool_and_closes_it(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -649,6 +682,9 @@ async def test_ui_without_migrate_refuses_a_below_floor_pool_and_closes_it(
     assert exc_info.value.exit_code == 1
     assert "PostgreSQL 18.6 or newer" in capsys.readouterr().err
     assert pool.close_calls == 1
+    assert not hasattr(app.state, "taskq_pg_pool"), (
+        "the failed startup must not leave its half-wired pool binding behind"
+    )
 
 
 async def test_ui_without_migrate_refuses_a_failed_capability_probe_and_closes_pool(

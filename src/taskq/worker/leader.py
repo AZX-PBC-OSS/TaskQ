@@ -150,11 +150,10 @@ from taskq.obs import (  # pyright: ignore[reportPrivateUsage]  # Why: the sweep
     update_stranded_jobs_cache,
 )
 from taskq.ratelimit.registry import RateLimitRegistry
+from taskq.types import ArchiveExpiryResult, PruneResult
 from taskq.worker._cron_recovery import revert_stale_auto_disables
 from taskq.worker._leader_shared import (
     _EK1,
-    ArchiveExpiryResult,
-    PruneResult,
     SweepContext,
     _build_retention_per_status,
     _dbg,

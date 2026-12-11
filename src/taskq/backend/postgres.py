@@ -190,6 +190,9 @@ from taskq.backend._schedules import (
     list_schedules as _list_schedules,
 )
 from taskq.backend._schedules import (
+    prune_orphan_schedules as _prune_orphan_schedules,
+)
+from taskq.backend._schedules import (
     recover_auto_disabled_schedules as _recover_auto_disabled_schedules,
 )
 from taskq.backend._schedules import (
@@ -2277,6 +2280,25 @@ class PostgresBackend:
             self._schedule_sql,
             actors,
             names=names,
+            batch_size=batch_size,
+            statement_timeout_ms=self._schedule_drain_statement_timeout_ms(),
+            acquire_timeout=self._deps.settings.dispatcher_command_timeout,
+        )
+
+    async def prune_orphan_schedules(
+        self,
+        declared: Collection[tuple[str, str]],
+        *,
+        owned_actors: Collection[str] = (),
+        removed_actors: Collection[str] = (),
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    ) -> int:
+        return await _prune_orphan_schedules(
+            self._worker_pool,
+            self._schedule_sql,
+            declared,
+            owned_actors=owned_actors,
+            removed_actors=removed_actors,
             batch_size=batch_size,
             statement_timeout_ms=self._schedule_drain_statement_timeout_ms(),
             acquire_timeout=self._deps.settings.dispatcher_command_timeout,

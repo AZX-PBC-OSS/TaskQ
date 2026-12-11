@@ -1129,7 +1129,7 @@ and `workflows.js` derive their class maps from.
 ## Error pages
 
 The admin surface renders its errors; it does not answer a browser with a bare wall.
-`setup_admin_state()` installs the handlers on the host app when it copies the
+`setup_admin_state()` installs the handlers on the host app when it publishes the
 bundle's state:
 
 - **Postgres unreachable** (the connection-failure family: `PostgresConnectionError`,
@@ -1176,13 +1176,16 @@ every host middleware, which would discard a stateful middleware instance's accu
 state. When re-running `setup_admin_state(app, bundle)` for the already-active bundle with
 no replacement resource arguments after a live swap on `app.state` (`taskq_pg_pool`,
 `taskq_stream_pool`, `taskq_redis_client`, or `taskq_backend`), the live handles already
-published on `app.state` are preserved and adopted onto the bundle rather than overwritten
+published on `app.state` are preserved and adopted rather than overwritten
 with retired handles. The stack is rebuilt only when a handler slot must be installed for the first time
 after the stack is already built, or reclaimed after the host overwrote one of the admin's
 exception keys. Calling `setup_admin_state()` while constructing the app, before the
 server enters its lifespan, sidesteps even that. The in-lifespan wiring shown below
 instead performs the first-install rebuild, because Starlette has already built the
-stack for the lifespan scope.
+stack for the lifespan scope. Calling `teardown_admin_state()` at shutdown reverses the
+installation: the handlers setup displaced come back, a handler the host registered
+after setup keeps its slot, and `app.middleware_stack` is dropped so the next request
+rebuilds it without the admin's wrappers.
 
 Every GET route answers `HEAD` as well: a monitor's `HEAD` check against a serving page
 or endpoint reads 200, never 405.
@@ -1211,7 +1214,7 @@ bundle = create_router(
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `pg_pool` | `asyncpg.Pool \| None` | `None` | Asyncpg connection pool for the read pages. Required unless `client` supplies its own; a bundle built before the pool exists binds it in `setup_admin_state()`. |
+| `pg_pool` | `asyncpg.Pool \| None` | `None` | Asyncpg connection pool for the read pages. Required unless `client` supplies its own; a bundle built before the pool exists binds the live one in `setup_admin_state()` for that lifespan, without rewriting the bundle. |
 | `client` | `TaskQ \| None` | `None` | Serve the admin UI from a `TaskQ` client: its schema is inherited (pass `schema` only to confirm it), its live pool serves admin reads (including `/dead-letters` through the bounded read adapter), its live backend serves mutations through the bounded mutation view, and its live Redis client serves progress and rate-limit state — all honoring `TASKQ_ADMIN_ACQUIRE_TIMEOUT` and following `reload_credentials()`. Construction reads only `client.schema`, so it may run before `TaskQ.open()`; the client must be open by `setup_admin_state()`. Cannot be combined with `pg_pool`, `backend`, or `redis_client` (`ValueError`). |
 | `schema` | `str \| None` | `None` (`client.schema` with a client; otherwise the resolved settings' `schema_name`, default `"taskq"`) | Postgres schema. Must match `[A-Za-z_][A-Za-z0-9_]*`; raises `ValueError` otherwise. With `client`, omit it to inherit the client's schema; a different value raises `ValueError`. |
 | `redis_client` | `redis.asyncio.Redis \| None` | `None` | Optional Redis client. Enables live Redis state on the rate-limits page. |
@@ -1227,38 +1230,50 @@ bundle = create_router(
 | `include_in_schema` | `bool` | `False` | Controls whether admin HTML, SSE, and nested progress routes appear in the host app's `/openapi.json`. Defaults to `False` so embedding the admin UI does not pollute host API specs or generated API clients. Pass `True` to opt in. |
 | `redirect_bare_prefix` | `bool` | `False` | When `True` and `base_path` is a non-empty relative path (for example `"/taskq"`), registers a bare-prefix `GET`/`HEAD` route that redirects `{base_path}` to `{base_path}/` (`307`, preserving query strings). Useful when the host app mounts an SPA catch-all (`/{full_path:path}`) after the admin router, which would otherwise swallow requests to `{base_path}` without a trailing slash. Ignored for root mounts (`base_path=""`); raises `ValueError` if `base_path` is not a safe relative same-origin path. |
 
-`create_router()` returns an `AdminBundle` containing the router and all values needed for `app.state`. Call it before the first request and populate `app.state` via `setup_admin_state()`; when the pool or client only exists inside your lifespan, build the router with no pool and bind it in `setup_admin_state(app, bundle, pg_pool=...)` (or pass `client=` to `create_router()`), which is the readiness boundary that fails fast if nothing is bound. Then mount the router:
+`create_router()` returns an `AdminBundle` containing the router and all values needed for `app.state`. Call it before the first request and populate `app.state` via `setup_admin_state()`; when the pool or client only exists inside your lifespan, build the router with no pool and bind it in `setup_admin_state(app, bundle, pg_pool=...)` (or pass `client=` to `create_router()`), which is the readiness boundary that fails fast if nothing is bound. Then mount the router once, and pair the setup call with [`teardown_admin_state()`](#teardown_admin_state-lifespan-shutdown) in the lifespan:
 
-```python
+```python no-exec — module-scope create_router() requires auth_dependency in non-dev environments (fail-closed) and the lifespan needs a live PostgreSQL pool; the lifecycle is pinned end to end by the embedded-mount tests
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+
 import asyncpg
 from fastapi import FastAPI
+
 from taskq.settings import TaskQSettings
-from taskq.web.admin import create_router, setup_admin_state
+from taskq.web.admin import create_router, setup_admin_state, teardown_admin_state
+
+settings = TaskQSettings.load()
+# Built once, without a pool: the lifespan's readiness boundary binds the live
+# one, so the same bundle serves every lifespan the app runs.
+bundle = create_router(
+    schema=settings.schema_name,
+    redis_client=None,  # pass a redis.asyncio.Redis instance for live state
+    auth_dependency=None,  # pass a FastAPI dependency to protect all routes
+    base_path="/admin",
+    redirect_bare_prefix=True,  # optional: redirect /admin -> /admin/ ahead of SPA catch-alls
+    settings=settings,  # resolve once; the same instance drives the auth gate, schema, and nested progress routes
+)
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    settings = TaskQSettings.load()
+async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     pool = await asyncpg.create_pool(str(settings.resolved_pg_dsn_direct))
     try:
-        bundle = create_router(
-            pool,
-            schema=settings.schema_name,
-            redis_client=None,  # pass a redis.asyncio.Redis instance for live state
-            auth_dependency=None,  # pass a FastAPI dependency to protect all routes
-            base_path="/admin",
-            redirect_bare_prefix=True,  # optional: redirect /admin -> /admin/ ahead of SPA catch-alls
-            settings=settings,  # resolve once; the same instance drives the auth gate, schema, and nested progress routes
-        )
-        setup_admin_state(app, bundle)  # populates app.state.taskq_* attributes
-        app.include_router(bundle.router, prefix="/admin")
+        setup_admin_state(app, bundle, pg_pool=pool)  # publishes app.state.taskq_*
         yield
     finally:
-        await pool.close()
+        # Order matters: teardown deletes the admin's app.state keys, so finish
+        # your own shutdown work (anything that resolves app.state.taskq_*) and
+        # close the pool before tearing the admin state down. The nested finally
+        # still releases the admin references if closing the pool fails.
+        try:
+            await pool.close()
+        finally:
+            teardown_admin_state(app)
 
 
 app = FastAPI(lifespan=lifespan)
+app.include_router(bundle.router, prefix="/admin")
 ```
 
 ### Programmatic settings injection
@@ -1318,14 +1333,18 @@ programmatic instance overrides. Programmatic SSO configuration constructs
 
 ### Host `app.state` isolation and OpenAPI hygiene
 
-`setup_admin_state()` stores all TaskQ admin state under TaskQ-namespaced
-attributes on `app.state`: `taskq_pg_pool`, `taskq_stream_pool` (the host's
-dedicated LISTEN pool, or `None` in shared mode), `taskq_schema`,
-`taskq_redis_client`, `taskq_client` (the `TaskQ` client when the router was
-wired with `client=`, otherwise `None`), `taskq_templates`, `taskq_settings`,
-`taskq_base_path`, `taskq_backend`, `taskq_rate_limit_registry`,
+`setup_admin_state()` stores each lifespan's resource bindings under
+TaskQ-namespaced attributes on `app.state`, never written back onto the bundle.
+The complete inventory of keys the admin wiring uses is: `taskq_pg_pool`,
+`taskq_stream_pool` (the host's dedicated LISTEN pool, or `None` in shared mode),
+`taskq_schema`, `taskq_redis_client`, `taskq_client` (the `TaskQ` client when the
+router was wired with `client=`, otherwise `None`), `taskq_templates`,
+`taskq_settings`, `taskq_base_path`, `taskq_backend`, `taskq_rate_limit_registry`,
 `taskq_actor_fire_policies`, `taskq_session_verifier`, `taskq_workflow_app`,
-`taskq_db_clock_offset`, and `taskq_redis_health_cache`. A host application that
+`taskq_pool_backend` (the bounded read adapter, rebuilt on demand),
+`taskq_db_clock_offset`, `taskq_redis_health_cache`, and `taskq_listen_budget`
+(the per-app LISTEN semaphore, created by the first stream).
+A host application that
 stores its own `app.state.settings`, `app.state.templates`, `app.state.pg_pool`,
 or `app.state.backend` can call `setup_admin_state(app, bundle)` directly
 without clobbering any host attributes. `taskq_exception_handlers` is internal
@@ -1335,6 +1354,26 @@ this module installed, and the pre-setup host handlers the admin's slots
 displaced; post-setup host registrations are resolved live from
 `app.exception_handlers` and retained if a later setup shadows their slots —
 see [Error pages](#error-pages)).
+
+### `teardown_admin_state()`: lifespan shutdown
+
+The lifecycle is symmetric. `teardown_admin_state(app)` is the shutdown half of
+`setup_admin_state()`: it deletes every attribute in that inventory that is
+present, invalidates the per-app clock and Redis caches first, and uninstalls the
+error handlers, leaving host-owned state intact and restoring exception
+dispatch. It is synchronous, and safe to call twice, on an app that never ran
+setup, and after a setup that refused to start.
+
+It never closes a pool, client, backend, or Redis handle: those belong to the
+host, so close them yourself first and tear the admin state down last — a
+pending credential rotation and the pool close both resolve the pool from
+`app.state`. This is what makes a bundle built once at module scope safe to set
+up and tear down across repeated lifespans: the bindings live on `app.state` for
+the life of one lifespan, never written back onto the bundle, so the next
+lifespan binds its own pool without reading as a rebinding of the previous one.
+
+`taskq ui serve` runs the same pair: its lifespan sets the admin state up after
+opening the pool and tears it down after the bounded pool close.
 
 `taskq_db_clock_offset` and `taskq_redis_health_cache` are the active bundle's
 live per-app caches themselves, not copies: the app-to-database clock offset its
@@ -1387,8 +1426,8 @@ falling through to the SPA 404.
 
 The admin's CSRF machinery is public: `validate_csrf` and `get_csrf_token` are
 exported from `taskq.web.admin` alongside `create_router`, `setup_admin_state`,
-and `get_stream_pool`, so a host's custom form routes never import from a
-private module.
+`teardown_admin_state`, and `get_stream_pool`, so a host's custom form routes
+never import from a private module.
 
 **`validate_csrf` is CSRF protection only.** It compares the `taskq_csrf_token`
 cookie against the submitted `csrf_token` form field and refuses a missing or
@@ -1420,6 +1459,7 @@ from taskq.web.admin import (
     create_router,
     get_csrf_token,
     setup_admin_state,
+    teardown_admin_state,
     validate_csrf,
 )
 
@@ -1452,15 +1492,18 @@ async def lifespan(app: FastAPI):
     pool = await asyncpg.create_pool("postgresql://user:pass@localhost:5432/taskq")
     try:
         setup_admin_state(app, bundle, pg_pool=pool)
-        # Included only after the custom routes above are registered, so the
-        # admin's CSRF route class serves them.
-        app.include_router(bundle.router, prefix="/admin")
         yield
     finally:
-        await pool.close()
+        try:
+            await pool.close()
+        finally:
+            teardown_admin_state(app)
 
 
 app = FastAPI(lifespan=lifespan)
+# Mounted after the custom routes above were registered on the router, so the
+# admin's CSRF route class serves them.
+app.include_router(bundle.router, prefix="/admin")
 
 if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=8090)

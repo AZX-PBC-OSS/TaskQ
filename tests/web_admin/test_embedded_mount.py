@@ -34,6 +34,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.testclient import TestClient
 from jinja2 import DictLoader, Environment
+from starlette.datastructures import State
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from taskq import TaskQ
@@ -42,6 +43,7 @@ from taskq._ids import new_job_id, new_uuid
 from taskq.backend.postgres import PostgresMutationView
 from taskq.dlq import DeadLetterEntry
 from taskq.settings import TaskQSettings
+from taskq.web._sse_limit import acquire_pool_listen_slot
 from taskq.web.admin import (
     AdminBundle,
     create_router,
@@ -54,6 +56,7 @@ from taskq.web.admin import (
     get_stream_pool,
     get_templates,
     setup_admin_state,
+    teardown_admin_state,
     validate_csrf,
 )
 from taskq.web.admin._factory import (  # pyright: ignore[reportPrivateUsage]  # Why: this module owns the legacy app.state dependency fallback contract and the backend dependency.
@@ -61,6 +64,7 @@ from taskq.web.admin._factory import (  # pyright: ignore[reportPrivateUsage]  #
     get_backend,
 )
 from taskq.web.admin._state import (  # pyright: ignore[reportPrivateUsage]  # Why: the live-resolution leaf is the contract these tests pin; it is not a public surface.
+    _ADMIN_STATE_ATTRS,
     AdminPoolUnavailableError,
     resolve_live_backend,
 )
@@ -328,7 +332,7 @@ def _ledger_entries_backend(entered_at: datetime) -> StubBackend:
 
 
 class _RedisProbe:
-    """Redis-client double whose verdict (and ping count) the test owns.
+    """Redis-client double whose verdict (and lifecycle calls) the test owns.
 
     Speaks the two lifecycle calls a TaskQ client makes on a caller-supplied
     or URL-opened handle: nothing for a probe-only use, ``initialize()`` at
@@ -338,6 +342,7 @@ class _RedisProbe:
     def __init__(self, *, reachable: bool) -> None:
         self._reachable = reachable
         self.ping_calls = 0
+        self.aclose_calls = 0
 
     async def ping(self) -> bool:
         self.ping_calls += 1
@@ -351,6 +356,7 @@ class _RedisProbe:
 
     async def aclose(self) -> None:
         """Teardown hook ``close_redis_bounded`` calls."""
+        self.aclose_calls += 1
 
 
 async def _read(client: httpx.AsyncClient, url: str) -> str:
@@ -487,14 +493,15 @@ def test_setup_publishes_a_dedicated_stream_pool_and_normalizes_the_primary(
 ) -> None:
     """A dedicated ``stream_pool`` reaches ``app.state.taskq_stream_pool`` (the
     LISTEN consumers' normalized input); passing the live primary pool itself
-    is shared mode and publishes ``None``."""
+    is shared mode and publishes ``None``. The bundle is a construction-time
+    input and is never rewritten by readiness."""
     dedicated = _StubPool()
     app = FastAPI()
     bundle = _deferred_bundle()
 
     setup_admin_state(app, bundle, pg_pool=stub_pool, stream_pool=dedicated)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pools.
     assert app.state.taskq_stream_pool is dedicated
-    assert bundle.stream_pool is dedicated
+    assert bundle.stream_pool is None, "readiness must not write bindings back onto the bundle"
 
     shared_app = FastAPI()
     shared_bundle = _deferred_bundle()
@@ -523,7 +530,7 @@ def test_repeated_setup_retains_the_bound_stream_pool_and_refuses_a_different_on
 
 def test_repeated_setup_retains_the_bound_resources(stub_pool: _StubPool) -> None:
     """A second ``setup_admin_state(app, bundle)`` with no arguments keeps
-    serving every resource binding the first call persisted on the bundle."""
+    serving every resource binding the first call published on ``app.state``."""
     app = FastAPI()
     bundle = _deferred_bundle()
     backend = StubBackend()
@@ -540,17 +547,19 @@ def test_repeated_setup_retains_the_bound_resources(stub_pool: _StubPool) -> Non
     assert app.state.taskq_pg_pool is stub_pool
     assert app.state.taskq_backend is backend
     assert app.state.taskq_redis_client is redis_client
-    assert bundle.pg_pool is stub_pool
-    assert bundle.backend is backend
-    assert bundle.redis_client is redis_client
+    # The per-lifespan bindings live on app.state only: a deferred bundle that
+    # accumulated them could not be set up again by the app's next lifespan.
+    assert bundle.pg_pool is None
+    assert bundle.backend is None
+    assert bundle.redis_client is None
 
 
 async def test_repeated_setup_preserves_live_swapped_resources_on_app_state() -> None:
     """A host that rotates ``app.state.taskq_pg_pool`` (or swaps
     ``taskq_stream_pool``, ``taskq_redis_client``, or ``taskq_backend``) and
     later re-runs ``setup_admin_state(app, bundle)`` keeps serving the live
-    replacement handles rather than restoring retired handles cached on the
-    bundle."""
+    replacement handles rather than resolving them from construction-time
+    bundle fields."""
     retired_pool = _ClosableStubPool(progress_seq=1)
     rotated_pool = _ClosableStubPool(progress_seq=2)
     initial_stream = _StubPool()
@@ -580,17 +589,19 @@ async def test_repeated_setup_preserves_live_swapped_resources_on_app_state() ->
     await retired_pool.close()
 
     # Re-running setup_admin_state for the active bundle with no replacement args
-    # must adopt the live swapped resources instead of restoring retired_pool.
+    # must keep the live swaps, not resolve from construction-time bundle fields.
     setup_admin_state(app, bundle)
 
     assert app.state.taskq_pg_pool is rotated_pool
     assert app.state.taskq_stream_pool is rotated_stream
     assert app.state.taskq_backend is rotated_backend
     assert app.state.taskq_redis_client is rotated_redis
-    assert bundle.pg_pool is rotated_pool
-    assert bundle.stream_pool is rotated_stream
-    assert bundle.backend is rotated_backend
-    assert bundle.redis_client is rotated_redis
+    # Only app.state moved: the bundle keeps the construction-time bindings it
+    # was built with, so the next lifespan can bind its own resources.
+    assert bundle.pg_pool is None
+    assert bundle.stream_pool is None
+    assert bundle.backend is None
+    assert bundle.redis_client is None
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -603,17 +614,280 @@ async def test_repeated_setup_preserves_live_swapped_resources_on_app_state() ->
         assert progress.json()["progress_seq"] == 2
 
 
+def test_setup_publishes_exactly_the_canonical_state_inventory(
+    stub_pool: _StubPool,
+) -> None:
+    """Readiness publishes the canonical inventory and nothing else.
+
+    ``_ADMIN_STATE_ATTRS`` is what teardown sweeps, so a key the wiring
+    publishes without joining it would survive into the next lifespan.
+    ``taskq_listen_budget`` is the one key a live LISTEN stream creates.
+    """
+
+    class _RecordingState(State):
+        def __init__(self) -> None:
+            super().__init__()
+            self.admin_writes: set[str] = set()
+
+        def __setattr__(self, name: str, value: Any) -> None:
+            super().__setattr__(name, value)
+            if name.startswith("taskq_"):
+                self.admin_writes.add(name)
+
+    app = FastAPI()
+    app.state = _RecordingState()
+    setup_admin_state(app, _deferred_bundle(), pg_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+    assert app.state.admin_writes == set(_ADMIN_STATE_ATTRS) - {"taskq_listen_budget"}
+
+
+async def test_teardown_removes_every_state_binding_and_invalidates_the_caches(
+    stub_pool: _StubPool,
+) -> None:
+    """Teardown is the symmetric half of readiness: every key in the canonical
+    inventory goes (the LISTEN budget a live stream created included), the
+    per-app caches are invalidated first so a surviving reference cannot serve
+    a measurement from the lifespan that ended, and neither host state nor
+    host-owned resources are touched."""
+    app = FastAPI()
+    pool = _ClosableStubPool(progress_seq=1)
+    redis_client = _RedisProbe(reachable=True)
+    app.state.host_setting = "host"
+    app.state.settings = _HostSettings()  # the legacy name, a foreign type
+    setup_admin_state(app, _deferred_bundle(), pg_pool=pool, redis_client=redis_client)
+
+    # The only producer of the budget key is a live LISTEN stream.
+    lease = await acquire_pool_listen_slot(app.state, pool, topic="queues")
+    assert lease is not None
+    assert hasattr(app.state, "taskq_listen_budget")
+
+    published_offset = app.state.taskq_db_clock_offset
+    published_health = app.state.taskq_redis_health_cache
+    published_offset.seconds, published_offset.expires_at = 12.5, 1e9
+    published_health.ok, published_health.expires_at = True, 1e9
+
+    teardown_admin_state(app)
+
+    assert not [attr for attr in _ADMIN_STATE_ATTRS if hasattr(app.state, attr)]
+    assert (published_offset.seconds, published_offset.expires_at) == (0.0, 0.0)
+    assert (published_health.ok, published_health.expires_at) == (False, 0.0)
+    assert app.state.host_setting == "host"
+    assert isinstance(app.state.settings, _HostSettings)
+    assert pool.closed is False, "teardown must never close a host-owned pool"
+    assert redis_client.aclose_calls == 0, "teardown must never close a host-owned client"
+    lease.release()
+
+
+def test_teardown_is_idempotent_and_safe_without_a_completed_setup(
+    stub_pool: _StubPool,
+) -> None:
+    """Teardown deletes only keys that are present, so it is safe twice over,
+    on an app that never ran setup, and after a setup that refused to start."""
+    app = FastAPI()
+    teardown_admin_state(app)
+    teardown_admin_state(app)
+    assert not [attr for attr in _ADMIN_STATE_ATTRS if hasattr(app.state, attr)]
+
+    with pytest.raises(RuntimeError, match="no PostgreSQL pool"):
+        setup_admin_state(app, _deferred_bundle())
+    teardown_admin_state(app)
+    assert not [attr for attr in _ADMIN_STATE_ATTRS if hasattr(app.state, attr)]
+
+    setup_admin_state(app, _deferred_bundle(), pg_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    assert app.state.taskq_pg_pool is stub_pool
+
+
+def test_teardown_restores_the_host_handlers_the_admin_displaced(
+    stub_pool: _StubPool,
+) -> None:
+    """Uninstall is identity-checked, so the app's dispatch table comes back
+    exactly as the host had it: the handlers setup displaced return, a handler
+    the host registered afterwards keeps its slot, and the dropped middleware
+    stack rebuilds on the next request."""
+
+    def host_http_handler(request: Request, exc: Exception) -> PlainTextResponse:
+        status = getattr(exc, "status_code", 500)
+        return PlainTextResponse("host http", status_code=status)
+
+    def host_validation_handler(request: Request, exc: Exception) -> PlainTextResponse:
+        return PlainTextResponse("host validation", status_code=422)
+
+    app = FastAPI()
+    app.add_exception_handler(StarletteHTTPException, host_http_handler)
+    app.add_exception_handler(TimeoutError, host_http_handler)
+    host_handlers = dict(app.exception_handlers)
+
+    bundle = _deferred_bundle()
+    setup_admin_state(app, bundle, pg_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    app.include_router(bundle.router, prefix="/admin")
+    # Registered after setup: this slot is the host's from now on.
+    app.add_exception_handler(RequestValidationError, host_validation_handler)
+
+    @app.get("/host-teapot")
+    def host_teapot() -> None:  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
+        raise StarletteHTTPException(status_code=418, detail="teapot")
+
+    client = TestClient(app)
+    assert client.get("/admin/queues").status_code == 200
+    assert app.middleware_stack is not None
+    # The installation is in force: it displaced the host's slot and claimed
+    # keys the host had none for. Without this the equality below would hold
+    # just as well if setup had installed nothing.
+    assert app.exception_handlers[StarletteHTTPException] is not host_http_handler
+    assert AdminPoolUnavailableError in app.exception_handlers
+
+    teardown_admin_state(app)
+
+    assert app.exception_handlers == {
+        **host_handlers,
+        RequestValidationError: host_validation_handler,
+    }
+    assert app.middleware_stack is None, "the stack that snapshotted the wrappers is dropped"
+    teapot = client.get("/host-teapot")
+    assert teapot.status_code == 418
+    assert teapot.text == "host http", "the rebuilt stack must dispatch to the host's own handler"
+
+
+def test_teardown_drops_the_live_stack_when_host_replaces_every_admin_handler(
+    stub_pool: _StubPool,
+) -> None:
+    """A host may take over every exception slot after the admin is mounted.
+
+    Uninstall still removes a live installation and must drop the middleware
+    stack that snapshotted its wrappers, even though no slot needs restoring.
+    """
+    app = FastAPI()
+    bundle = _deferred_bundle()
+    setup_admin_state(app, bundle, pg_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    app.include_router(bundle.router, prefix="/admin")
+    client = TestClient(app)
+    assert client.get("/admin/queues").status_code == 200
+    assert app.middleware_stack is not None
+
+    def host_handler(_request: Request, _exc: Exception) -> PlainTextResponse:
+        return PlainTextResponse("host", status_code=500)
+
+    installed_keys = tuple(app.state.taskq_exception_handlers.installed)
+    assert installed_keys
+    for exc_type in installed_keys:
+        app.add_exception_handler(exc_type, host_handler)
+
+    teardown_admin_state(app)
+
+    assert all(app.exception_handlers[key] is host_handler for key in installed_keys)
+    assert not hasattr(app.state, "taskq_exception_handlers")
+    assert app.middleware_stack is None
+
+
+def test_a_deferred_bundle_serves_repeated_lifespans_over_fresh_pools() -> None:
+    """The embedded shape the guide documents - one bundle built before any
+    pool exists, mounted once, set up and torn down by each lifespan - runs two
+    consecutive lifespans over fresh pools.
+
+    The first lifespan's bindings must not read as a rebinding of the bundle,
+    nothing from it (admin state, exception-handler installation, LISTEN
+    budget) may reach the second, and neither lifespan's pool is closed here.
+    """
+    app = FastAPI()
+    bundle = _deferred_bundle()
+    app.include_router(bundle.router, prefix="/admin")
+    pools = [_ClosableStubPool(progress_seq=1), _ClosableStubPool(progress_seq=2)]
+    started: list[int] = []
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
+        index = len(started)
+        setup_admin_state(application, bundle, pg_pool=pools[index])  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        started.append(index)
+        assert not hasattr(application.state, "taskq_listen_budget"), (
+            "this lifespan must start with a clean LISTEN budget, not the "
+            "semaphore the previous lifespan's event loop bound"
+        )
+        lease = await acquire_pool_listen_slot(application.state, pools[index], topic="queues")
+        assert lease is not None
+        lease.release()
+        try:
+            yield
+        finally:
+            teardown_admin_state(application)
+
+    app.router.lifespan_context = lifespan
+    host_handlers = dict(app.exception_handlers)
+
+    for index, pool in enumerate(pools):
+        with TestClient(app) as client:
+            assert app.state.taskq_pg_pool is pool
+            # The admin's own installation is in force this lifespan, so the
+            # restored table asserted below is a real restoration.
+            assert app.state.taskq_exception_handlers is not None
+            assert (
+                app.exception_handlers[StarletteHTTPException]
+                is not host_handlers[StarletteHTTPException]
+            )
+            page = client.get("/admin/queues")
+            assert page.status_code == 200, page.text[:200]
+            progress = client.get(f"/admin/jobs/api/job/{new_uuid()}/state")
+            assert progress.status_code == 200, progress.text[:200]
+            assert progress.json()["progress_seq"] == index + 1
+
+        assert started == list(range(index + 1))
+        assert app.exception_handlers == host_handlers
+        assert not [attr for attr in _ADMIN_STATE_ATTRS if hasattr(app.state, attr)]
+        assert pool.closed is False, "teardown must never close a host-owned pool"
+
+
+async def test_a_deferred_bundle_rebinds_to_a_fresh_client_after_teardown() -> None:
+    """Readiness-time client bindings are per lifespan too: teardown releases
+    the app's reference without closing the client, so the same deferred bundle
+    accepts a fresh client and serves from its pool on the next setup."""
+    app = FastAPI()
+    bundle = _deferred_bundle()
+    app.include_router(bundle.router, prefix="/admin")
+    pools = [_ClosableStubPool(progress_seq=1), _ClosableStubPool(progress_seq=2)]
+    clients = [TaskQ(pool=pool, schema="taskq") for pool in pools]  # type: ignore[arg-type]  # Why: caller-owned test pools.
+    for client in clients:
+        await client.open()
+
+    try:
+        for index, client in enumerate(clients):
+            setup_admin_state(app, bundle, client=client)
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as http_client:
+                progress = await http_client.get(f"/admin/jobs/api/job/{new_uuid()}/state")
+            assert progress.status_code == 200, progress.text[:200]
+            assert progress.json()["progress_seq"] == index + 1
+
+            teardown_admin_state(app)
+
+            assert bundle.client is None
+            assert not hasattr(app.state, "taskq_client")
+            assert client.pg_pool is pools[index], "teardown must not close the host's client"
+    finally:
+        teardown_admin_state(app)
+        for client in clients:
+            await client.close()
+
+
 @pytest.mark.parametrize("supplied", ["pg_pool", "client"], ids=["pool", "client"])
+@pytest.mark.parametrize(
+    "bind_at_readiness", [False, True], ids=["construction-time", "readiness-time"]
+)
 async def test_rebinding_a_bound_bundle_to_another_resource_is_refused(
-    supplied: str, stub_pool: _StubPool
+    supplied: str, bind_at_readiness: bool, stub_pool: _StubPool
 ) -> None:
     """A bundle already bound to a pool (or a client) cannot be rebound to a
     different one: the router would be split between two live resources.
-    Repeating the same object is the supported no-op."""
+    Repeating the same object is the supported no-op, whether the original
+    binding came from construction or the active lifespan's readiness call."""
     app = FastAPI()
     if supplied == "pg_pool":
-        bundle = _deferred_bundle(pg_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
-        setup_admin_state(app, bundle)
+        bundle = _deferred_bundle(pg_pool=None if bind_at_readiness else stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        setup_admin_state(
+            app,
+            bundle,
+            pg_pool=stub_pool if bind_at_readiness else None,
+        )
         setup_admin_state(app, bundle, pg_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # same object: allowed
         with pytest.raises(ValueError, match="already bound to a PostgreSQL pool"):
             setup_admin_state(app, bundle, pg_pool=_StubPool())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
@@ -624,8 +898,8 @@ async def test_rebinding_a_bound_bundle_to_another_resource_is_refused(
     await tq.open()
     await other.open()
     try:
-        bundle = _deferred_bundle(client=tq)
-        setup_admin_state(app, bundle)
+        bundle = _deferred_bundle(client=None if bind_at_readiness else tq)
+        setup_admin_state(app, bundle, client=tq if bind_at_readiness else None)
         setup_admin_state(app, bundle, client=tq)
         with pytest.raises(ValueError, match="already serves from a TaskQ client"):
             setup_admin_state(app, bundle, client=other)
@@ -679,7 +953,11 @@ def test_setup_refuses_a_client_on_another_schema(stub_pool: _StubPool) -> None:
 
 
 class _ClosableStubPool(_StubPool):
-    """A render-capable pool that refuses checkouts after its owner closes it."""
+    """A render-capable pool that refuses checkouts after its owner closes it.
+
+    It also answers asyncpg's size accessors, so a LISTEN-slot acquisition can
+    price its budget against it (a real pool always can).
+    """
 
     def __init__(self, *, progress_seq: int) -> None:
         super().__init__()
@@ -691,6 +969,15 @@ class _ClosableStubPool(_StubPool):
                 "status": "running",
             }
         ]
+
+    def get_max_size(self) -> int:
+        return 4
+
+    def get_size(self) -> int:
+        return 1
+
+    def get_idle_size(self) -> int:
+        return 1
 
     def acquire(self, *, timeout: float | None = None) -> Any:
         if self.closed:

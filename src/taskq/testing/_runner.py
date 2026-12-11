@@ -45,6 +45,7 @@ from taskq.exceptions import PayloadValidationError, Snooze
 from taskq.obs import bind_job_context, render_exception, safe_str
 from taskq.retry import OnCancel, OnRetryExhausted, OnSuccess, RetryClassifierHook, RetryPolicy
 from taskq.testing._reads import _event_read_copy, _read_copy
+from taskq.types import ArchiveExpiryResult, PruneResult
 from taskq.worker._cancel_delivery import deliver_first_cancel
 
 if TYPE_CHECKING:
@@ -55,7 +56,6 @@ if TYPE_CHECKING:
     from taskq.actor import ActorRef
     from taskq.client._enqueuer import SubJobEnqueuer
     from taskq.testing.in_memory import InMemoryBackend
-    from taskq.worker.leader import ArchiveExpiryResult, PruneResult
 
 __all__ = [
     "PassthroughPayload",
@@ -687,7 +687,7 @@ def archive_terminal_jobs(
     archive_retention: timedelta,
     *,
     statuses: frozenset[str] | None = None,
-) -> "PruneResult":
+) -> PruneResult:
     """Move terminal jobs older than *retention* to the archive.
 
     Simulates the PG archive-move CTE for unit tests.  Identifies
@@ -710,8 +710,6 @@ def archive_terminal_jobs(
     not on the Backend Protocol, the leader calls this as a
     concrete method.
     """
-    from taskq.worker.leader import PruneResult
-
     now = backend._clock.now()  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
     cutoff = now - retention
     by_actor: dict[str, int] = {}
@@ -798,7 +796,7 @@ def archive_terminal_jobs(
     )
 
 
-def expire_archived_jobs(backend: "InMemoryBackend") -> "ArchiveExpiryResult":
+def expire_archived_jobs(backend: "InMemoryBackend") -> ArchiveExpiryResult:
     """Hard-delete archived rows where ``expire_at < clock.now()``.
 
     Simulates the PG archive expiry CTE for unit tests.  Removes
@@ -808,8 +806,6 @@ def expire_archived_jobs(backend: "InMemoryBackend") -> "ArchiveExpiryResult":
     not on the Backend Protocol, the leader calls this as a
     concrete method.
     """
-    from taskq.worker.leader import ArchiveExpiryResult
-
     now = backend._clock.now()  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
     by_status: dict[str, int] = {}
     total = 0

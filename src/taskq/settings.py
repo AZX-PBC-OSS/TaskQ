@@ -63,6 +63,7 @@ from taskq.connections import (
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining
     DEFAULT_ADMIN_ACQUIRE_TIMEOUT,
+    DEFAULT_ARCHIVE_RETENTION,
     DEFAULT_CLAIM_LEASE,
     DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
     DEFAULT_EVENT_RETENTION_BATCH_SIZE,
@@ -738,8 +739,8 @@ class TaskQSettings(DotEnvConfig):
         le=86_400_000.0,
         description="TASKQ_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS (milliseconds). "
         "Server-side statement_timeout applied via SET LOCAL to each batch of "
-        "foreground schedule bulk drains (disable_schedules_for_actors and "
-        "recover_auto_disabled_schedules). Decoupled from "
+        "foreground schedule bulk drains (disable_schedules_for_actors, "
+        "recover_auto_disabled_schedules, and prune_orphan_schedules). Decoupled from "
         "event_writer_statement_timeout_ms because schedule drains never write "
         "job_events and are not bounded by reclaim_event_visibility_delay.",
         validator=_finite_float,
@@ -3336,7 +3337,7 @@ class WorkerSettings(TaskQSettings):
 
     # -- Archive retention & expiry schedule ----------------------
     archive_retention_period: timedelta = Field(
-        default=timedelta(days=365),
+        default=DEFAULT_ARCHIVE_RETENTION,
         validator=_non_negative_timedelta,
         description="TASKQ_ARCHIVE_RETENTION_PERIOD. How long archived jobs are "
         "retained in jobs_archive before hard-deletion. Default 1 year. "

@@ -353,12 +353,21 @@ def test_obs_logging_exports_and_identities() -> None:
         "get_events_level",
         "install_events_level_filter",
         "is_logging_configured",
+        "otel_span_processor",
         "set_events_level",
     )
     for name in expected:
         assert name in obs_mod.__all__, f"taskq.obs.{name} missing from __all__"
         assert name in obs_structlog.__all__, f"taskq.obs._structlog.{name} missing from __all__"
         assert getattr(obs_mod, name) is getattr(obs_structlog, name)
+
+    # The span-context processor is defined under its public name (not a public
+    # alias of a private function) and is deliberately package-level only: a
+    # host adds it to its own chain; nothing on the top-level ``taskq`` surface
+    # needs it.
+    assert obs_mod.otel_span_processor.__name__ == "otel_span_processor"
+    assert not hasattr(obs_structlog, "_otel_span_processor")
+    assert "otel_span_processor" not in taskq.__all__
 
     # The exc_info-safe wrapper: exported on both the package and its
     # defining submodule, the same class object.
@@ -533,6 +542,7 @@ _TASKQ_CLIENT_SURFACE = frozenset(
         "list_schedules",
         "list_workers",
         "ping_redis",
+        "prune_orphan_schedules",
         "queue_summary",
         "recover_auto_disabled_schedules",
         "redis_configured",
@@ -849,3 +859,56 @@ def test_migration_start_callback_error_is_public_on_the_migrate_module_only() -
     assert error.migration.filename == "01.00.00_01_pre_public_surface.sql"
     assert not hasattr(taskq, "MigrationStartCallbackError")
     assert "MigrationStartCallbackError" not in taskq.__all__
+
+
+def test_admin_lifecycle_pair_is_public_on_the_admin_module_only() -> None:
+    """``teardown_admin_state`` is exported beside ``setup_admin_state`` from
+    ``taskq.web.admin``, the module a host embedding the admin UI imports, and
+    stays off the top-level package: the admin surface needs the optional
+    ``taskq[fastapi]`` extra."""
+    pytest.importorskip("fastapi")
+    pytest.importorskip("jinja2")
+
+    import taskq.web.admin as admin_mod
+    from taskq.web.admin._factory import (  # pyright: ignore[reportPrivateUsage]  # Why: identity is what the export promises, and the definition lives in the private factory module.
+        teardown_admin_state as defined_teardown_admin_state,
+    )
+
+    assert "teardown_admin_state" in admin_mod.__all__
+    assert admin_mod.teardown_admin_state is defined_teardown_admin_state
+    assert not hasattr(taskq, "teardown_admin_state")
+    assert "teardown_admin_state" not in taskq.__all__
+
+
+# -- Testing terminal-job prune surface --
+
+
+def test_prune_result_types_are_one_class_on_every_public_path() -> None:
+    """``PruneResult`` and ``ArchiveExpiryResult`` live in the driver-free
+    ``taskq.types`` and every worker/testing re-export resolves to that same
+    class object, so a test asserting on a prune result never compares two
+    look-alike classes and importing them never pulls the driver."""
+    import taskq.testing.pg as testing_pg
+    import taskq.types as types_mod
+    import taskq.worker._leader_shared as leader_shared
+    import taskq.worker.leader as leader_mod
+
+    for name in ("ArchiveExpiryResult", "PruneResult"):
+        canonical = getattr(types_mod, name)
+        assert name in types_mod.__all__
+        for module in (leader_shared, leader_mod, testing_pg, taskq.testing):
+            assert getattr(module, name) is canonical, f"{module.__name__}.{name}"
+            assert name in module.__all__, f"{module.__name__}.__all__ is missing {name}"
+
+
+def test_prune_terminal_jobs_is_public_on_the_testing_surface() -> None:
+    """``taskq.testing.pg.prune_terminal_jobs`` is re-exported unchanged from
+    ``taskq.testing`` and stays off the top-level package: it is a
+    test-support helper, not a production client operation."""
+    import taskq.testing.pg as testing_pg
+
+    assert "prune_terminal_jobs" in testing_pg.__all__
+    assert "prune_terminal_jobs" in taskq.testing.__all__
+    assert taskq.testing.prune_terminal_jobs is testing_pg.prune_terminal_jobs
+    assert "prune_terminal_jobs" not in taskq.__all__
+    assert not hasattr(taskq, "prune_terminal_jobs")

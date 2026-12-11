@@ -143,7 +143,7 @@ from taskq.constants import (
     progress_channel,
     wake_channel,
 )
-from taskq.cron import ScheduleHandle
+from taskq.cron import CronScheduleSpec, ScheduleHandle
 from taskq.dlq import (
     DeadLetterEntry,
     DeadLetterFilter,
@@ -2342,6 +2342,34 @@ class TaskQ:
         """
         return await self._require_open().recover_auto_disabled_schedules(
             actors, names=names, batch_size=batch_size
+        )
+
+    async def prune_orphan_schedules(
+        self,
+        specs: Collection[CronScheduleSpec | tuple[str, str]],
+        *,
+        owned_actors: Collection[str] = (),
+        removed_actors: Collection[str] = (),
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    ) -> int:
+        """Delete stored cron schedules outside the *specs* keep-set, scoped by actor.
+
+        The explicit post-rollout operation for code-declared schedules: a
+        renamed or removed declaration leaves its row behind, and pruning it at
+        worker boot would race a rolling deploy. Keep-set membership
+        ``(actor, name)`` is authoritative for *owned_actors* (any stored row
+        on those actors not in *specs*, including ad-hoc operator-created rows,
+        is deleted); *removed_actors* lose every stored row. Only
+        ``(actor, name)`` is read from each :class:`~taskq.cron.CronScheduleSpec`.
+        Returns the deleted count. Delegates to
+        :meth:`JobsClient.prune_orphan_schedules` for the full fail-closed
+        semantics.
+        """
+        return await self._require_open().prune_orphan_schedules(
+            specs,
+            owned_actors=owned_actors,
+            removed_actors=removed_actors,
+            batch_size=batch_size,
         )
 
     # ── Streaming ──────────────────────────────────────────────────────────

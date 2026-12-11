@@ -604,6 +604,79 @@ The three recovery paths remain deliberately distinct:
    is re-enabled and deployed) plus the mixed-version unmarked failure
    fingerprint described in [Schedule ownership](#schedule-ownership).
 
+### Pruning orphaned schedules after a rename or actor retirement
+
+Registration converges the schedules your code declares; it never deletes the
+row of a schedule you renamed or removed, or of an actor you retired. The tick
+fires straight from `cron_schedules`, so that row keeps enqueuing jobs through
+its stored `payload_factory` (or, once the factory is gone, keeps erroring into
+`disabled_by='auto'`) and keeps appearing in `list_schedules`. Deleting it at
+worker boot would be unsafe during a rolling deploy — an old pod restarting
+mid-roll would delete a schedule the new release just added — so pruning is an
+explicit operation you run **after** the rollout completes.
+
+```python no-exec — not executed: fragment, `client` is bound by an earlier fence
+# Deployment pipeline, after all workers are on the new code:
+from taskq import CronScheduleSpec
+
+# The complete set of schedules this deploy still keeps (or pass get_registered_crons()).
+declared = [
+    CronScheduleSpec(actor="sync_tenant", cron_expr="*/15 * * * *"),
+    CronScheduleSpec(
+        actor="daily_report",
+        name="nightly",
+        cron_expr="0 3 * * *",
+    ),
+]
+
+deleted = await client.prune_orphan_schedules(
+    declared,
+    owned_actors=["sync_tenant", "daily_report"],  # lose only their undeclared rows
+    removed_actors=["legacy_sync"],  # retired actor: lose every row
+)
+```
+
+Semantics:
+
+- `specs` is your **complete current keep-set**, not a delta. Each entry is a
+  `CronScheduleSpec` or an `(actor, name)` tuple; `name=""` is the canonical
+  default schedule name and is a valid keep key. Only `(actor, name)` is read
+  from each `CronScheduleSpec` — both default `definition_owner="operator"`
+  specs (including the output of `get_registered_crons()`) and
+  `definition_owner="code"` specs work identically. Definition convergence is
+  separate and happens at worker boot for `definition_owner="code"`.
+- **Keep-set membership is authoritative for `owned_actors`:** any stored
+  schedule on an actor in `owned_actors` whose `(actor, name)` is not in
+  `specs` — including ad-hoc operator-created rows on that actor — is deleted.
+  `removed_actors` are retired actors; every stored row for them is deleted,
+  `name=""` included. Rows of actors in neither collection are never
+  candidates. To protect ad-hoc operator-created rows on an actor, either omit
+  that actor from `owned_actors` or include their `(actor, name)` pairs in
+  `specs`.
+- **Anti-empty-registry guard:** every `owned_actors` entry must have at least
+  one declared `(actor, name)` pair. A forgotten or empty `specs` therefore
+  fails with `ValueError` instead of wiping the actor — if you do want to delete
+  everything for an actor, name it in `removed_actors`.
+- Every `removed_actors` entry must declare nothing (`ValueError` otherwise):
+  retiring an actor your code still declares would delete a live schedule.
+  `owned_actors` and `removed_actors` must not overlap.
+- Backend callers (`PostgresBackend` / `InMemoryBackend`) take
+  `prune_orphan_schedules(declared: Collection[tuple[str, str]], *, owned_actors=(), removed_actors=(), batch_size=200)`
+  directly. Actor names must be non-blank, schedule names NUL-free and either
+  `""` or non-blank; a bare `str`/`bytes` collection raises `TypeError`.
+- Returns the exact count of deleted rows. Deletion drains in bounded
+  keyset-ordered batches of at most `batch_size` rows, one transaction per
+  batch: on a mid-drain failure or timeout the completed batches stay
+  committed, so re-running the same call converges idempotently.
+
+Observability: a successful client prune emits the `cron-orphan-schedules-pruned`
+INFO event carrying `deleted_count`, `owned_actors`, and `removed_actors` (it
+is classified as a happy-path event, so `TASKQ_LOG_EVENTS_LEVEL=warning` or
+`off` drops it). A batch aborted by a deadline increments
+`taskq.schedule.bulk_drain_timeouts{operation="prune_orphan_schedules"}` and
+logs `schedule-bulk-drain-aborted` with the committed row count; see
+[Schedule Bulk-Drain Timeouts](runbooks.md#schedule-bulk-drain-timeouts).
+
 ---
 
 ## Failure handling

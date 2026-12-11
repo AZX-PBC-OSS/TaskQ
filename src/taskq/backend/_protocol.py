@@ -57,6 +57,7 @@ from taskq.constants import (
     DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     check_max_attempts_domain,
     check_priority_domain,
+    validate_positive,
 )
 from taskq.dlq import (
     DeadLetterEntry,
@@ -109,6 +110,7 @@ __all__ = [
     "JobSortField",
     "JobStatus",
     "LongRunningJobEventsWriter",
+    "OrphanSchedulePruneScope",
     "QueueDepthSummary",
     "QueueMode",
     "QueueName",
@@ -127,6 +129,7 @@ __all__ = [
     "initial_schedule_disabled_by",
     "normalize_event_job_id_filter",
     "normalize_event_string_filter",
+    "normalize_orphan_schedule_prune_scope",
     "normalize_schedule_text_collection",
     "parse_batch_status",
     "parse_cancel_phase",
@@ -305,6 +308,10 @@ __all__ = [
 #     liveness read. A pre-v3 implementation lacks the method, so a caller
 #     raises AttributeError (loud, not silent) instead of reading a fabricated
 #     "tree at rest" and closing a stream while descendants are still live.
+#     prune_orphan_schedules added (required), the explicit actor-scoped
+#     orphan-schedule prune. A pre-v3 implementation lacks the method and
+#     raises AttributeError when called (loud, not silent), so this is an
+#     additive fold into the unreleased v3 contract.
 BACKEND_PROTOCOL_VERSION: Final[int] = 3
 
 # ── Type aliases (PEP 695) ─────────────────────────────────────────────
@@ -1912,6 +1919,162 @@ def normalize_schedule_text_collection(
     return deduped
 
 
+def _require_actor_name(value: object, *, what: str) -> str:
+    """Validate one prune-scope actor name: a non-blank, NUL-free ``str``."""
+    if not isinstance(value, str):
+        raise TypeError(f"{what} must be str, got {type(value).__name__}")
+    check_no_nul_str(value, what=what)
+    if not value.strip():
+        raise ValueError(f"{what} must be non-blank, got {value!r}")
+    return value
+
+
+def _require_schedule_name(value: object, *, what: str) -> str:
+    """Validate one schedule name: a NUL-free ``str`` where ``""`` is legal.
+
+    ``""`` is the canonical default schedule key (matching
+    ``CronScheduleSpec.name`` / ``ScheduleCreateArgs.name``), so an empty name
+    is a name and must survive validation; a *whitespace-only* name is a typo'd
+    name and selects nothing a caller meant.
+    """
+    if not isinstance(value, str):
+        raise TypeError(f"{what} must be str, got {type(value).__name__}")
+    check_no_nul_str(value, what=what)
+    if value and not value.strip():
+        raise ValueError(f"{what} must be '' or a non-blank name, got {value!r}")
+    return value
+
+
+def _normalize_prune_actors(values: Collection[str], *, what: str) -> list[str]:
+    """Validate and deduplicate the actors an orphan-schedule prune targets.
+
+    Blank actor names are rejected: no actor is ever named ``""``, so a blank
+    entry would select nothing while the call reported a successful scope.
+    """
+    actors = normalize_schedule_text_collection(values, what=what)
+    for actor in actors:
+        if not actor.strip():
+            raise ValueError(f"{what} elements must be non-blank, got {actor!r}")
+    return actors
+
+
+def _unpack_declared_schedule_pair(entry: object) -> tuple[str, str]:
+    """Validate one declared ``(actor, name)`` pair into its ``str`` key.
+
+    ``isinstance`` only narrows to an untyped tuple, so the length and element
+    gates below are the real contract check (the cast just names that shape).
+    """
+    if not isinstance(entry, tuple):
+        raise TypeError(
+            f"declared elements must be (actor, name) 2-tuples, got {type(entry).__name__}"
+        )
+    items = cast("tuple[object, ...]", entry)
+    if len(items) != 2:
+        raise TypeError(
+            f"declared elements must be (actor, name) 2-tuples, got a {len(items)}-element tuple"
+        )
+    actor = _require_actor_name(items[0], what="declared actor names")
+    return actor, _require_schedule_name(items[1], what="declared schedule names")
+
+
+def _normalize_declared_schedule_pairs(
+    declared: Collection[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Validate and deduplicate the ``(actor, name)`` keep-set of a prune."""
+    if isinstance(declared, (str, bytes, bytearray)):
+        raise TypeError(
+            "declared must be a collection of (actor, name) pairs, "
+            f"not a bare {type(declared).__name__}"
+        )
+    pairs: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for entry in declared:
+        pair = _unpack_declared_schedule_pair(entry)
+        if pair not in seen:
+            seen.add(pair)
+            pairs.append(pair)
+    return pairs
+
+
+@dataclass(frozen=True, slots=True)
+class OrphanSchedulePruneScope:
+    """A validated actor-scoped orphan-schedule prune request.
+
+    ``declared`` is the keep-set of ``(actor, name)`` keys; ``owned_actors``
+    are actors that still carry code declarations, so only their *undeclared*
+    rows are orphans; ``removed_actors`` are retired actors whose every stored
+    row is an orphan.
+    """
+
+    declared: tuple[tuple[str, str], ...]
+    owned_actors: tuple[str, ...]
+    removed_actors: tuple[str, ...]
+    batch_size: int
+
+    @property
+    def candidate_actors(self) -> tuple[str, ...]:
+        """The actors whose stored rows the prune may delete."""
+        return self.owned_actors + self.removed_actors
+
+
+def normalize_orphan_schedule_prune_scope(
+    declared: Collection[tuple[str, str]],
+    *,
+    owned_actors: Collection[str],
+    removed_actors: Collection[str],
+    batch_size: int,
+) -> OrphanSchedulePruneScope:
+    """Validate an actor-scoped orphan-schedule prune, fail-closed and pre-SQL.
+
+    An orphan prune deletes rows, so every input that would widen it beyond
+    what the caller declared is refused rather than interpreted:
+
+    - ``batch_size`` must be a positive non-``bool`` int (a zero or negative
+      ``LIMIT`` is a drain that silently never converges).
+    - ``declared``/``owned_actors``/``removed_actors`` must be collections
+      (not bare ``str``/``bytes``), with non-blank, NUL-free actor names and
+      NUL-free schedule names (``""`` is the default name and stays legal,
+      whitespace-only names do not).
+    - ``owned_actors`` and ``removed_actors`` must not overlap: an actor is
+      either still declared or retired, and a contradictory scope could only
+      be resolved by guessing which instruction won.
+    - Every owned actor must declare at least one pair (the anti-empty-registry
+      guard: a forgotten or empty registry would otherwise wipe every row for
+      the actor), and every removed actor must declare none (retiring an actor
+      still declared in code would silently delete a live schedule).
+    """
+    validate_positive("batch_size", batch_size)
+    pairs = _normalize_declared_schedule_pairs(declared)
+    owned = _normalize_prune_actors(owned_actors, what="owned_actors")
+    removed = _normalize_prune_actors(removed_actors, what="removed_actors")
+    overlap = sorted(set(owned) & set(removed))
+    if overlap:
+        raise ValueError(
+            "owned_actors and removed_actors must not overlap: an actor is "
+            f"either still declared or retired, not both: {overlap}"
+        )
+    declared_actors = {actor for actor, _ in pairs}
+    owned_without_declarations = [actor for actor in owned if actor not in declared_actors]
+    if owned_without_declarations:
+        raise ValueError(
+            "every owned actor must declare at least one (actor, name) pair; "
+            "pass an actor with no declarations in removed_actors to delete all "
+            f"of its schedules: {owned_without_declarations}"
+        )
+    removed_still_declared = [actor for actor in removed if actor in declared_actors]
+    if removed_still_declared:
+        raise ValueError(
+            "removed actors must have no declared (actor, name) pairs; retire "
+            f"the declaration first: {removed_still_declared}"
+        )
+    return OrphanSchedulePruneScope(
+        declared=tuple(pairs),
+        owned_actors=tuple(owned),
+        removed_actors=tuple(removed),
+        batch_size=batch_size,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ScheduleCreateArgs:
     """Input struct for :meth:`Backend.create_schedule` and :meth:`Backend.converge_schedule`.
@@ -2395,8 +2558,9 @@ class BackendSettings(Protocol):
     # transaction; default DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS.
     event_writer_statement_timeout_ms: float
     # Server-side statement_timeout (ms) for one foreground schedule bulk-drain
-    # batch (disable_schedules_for_actors, recover_auto_disabled_schedules);
-    # default DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS.
+    # batch (disable_schedules_for_actors, recover_auto_disabled_schedules,
+    # prune_orphan_schedules); default
+    # DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS.
     schedule_drain_statement_timeout_ms: float
     # Degradation-tier divisor for the sweep batch breaker; default 4.
     event_writer_reduced_batch_divisor: int
@@ -3837,6 +4001,50 @@ class Backend(Protocol):
         rejecting ``bool``) or if any actor/name contains a NUL byte, and
         :class:`TypeError` if *actors* or *names* is a bare ``str``/``bytes``
         or contains non-string entries.
+        """
+        ...
+
+    async def prune_orphan_schedules(
+        self,
+        declared: Collection[tuple[str, str]],
+        *,
+        owned_actors: Collection[str] = (),
+        removed_actors: Collection[str] = (),
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    ) -> int:
+        """Delete stored schedules outside the *declared* keep-set, scoped by actor.
+
+        An explicit post-rollout operation for deployments whose code declares
+        its cron schedules: a renamed or removed ``(actor, name)`` declaration
+        leaves its row behind, and deleting it at worker boot would race a
+        rolling deploy (an old pod restarting would delete a schedule the new
+        release just added). Call this after the rollout completes.
+
+        *declared* is the caller's complete keep-set of ``(actor, name)`` keys
+        for the in-scope actors: the current registry, not a delta. Keep-set
+        membership ``(actor, name)`` is authoritative for *owned_actors*: any
+        stored schedule on an actor in *owned_actors* whose ``(actor, name)``
+        is not in *declared* (including ad-hoc operator-created rows on that
+        actor) is deleted, and every stored schedule on *removed_actors* is
+        deleted. Scoping by actor is the safety boundary: rows of any actor
+        outside both collections are never candidates. To protect ad-hoc
+        operator-created rows on an actor, either omit that actor from
+        *owned_actors* or include their ``(actor, name)`` pairs in *declared*.
+
+        Returns the exact count of deleted rows. Drained in bounded per-batch
+        transactions of at most *batch_size* rows in one forward-only keyset
+        pass over ``id``, so a mid-drain failure or timeout leaves earlier
+        batches durably committed and re-running converges idempotently.
+
+        Raises :class:`ValueError` when ``owned_actors`` and ``removed_actors``
+        overlap, when an actor name is blank, when a schedule name is
+        whitespace-only, when *batch_size* is not a positive integer (``>= 1``,
+        rejecting ``bool``), when an owned actor declares no pair (the
+        anti-empty-registry guard against wiping an actor from a forgotten
+        registry), or when a removed actor still declares one; and
+        :class:`TypeError` when a name is not a ``str`` or a collection is a
+        bare ``str``/``bytes``/``bytearray``. An empty scope returns ``0``
+        without issuing SQL.
         """
         ...
 

@@ -25,6 +25,7 @@ __all__ = [
     "CANCEL_ORIGIN_UNREQUESTED",
     "DEAD_LETTER_DEPTH_SAMPLE_CAP",
     "DEFAULT_ADMIN_ACQUIRE_TIMEOUT",
+    "DEFAULT_ARCHIVE_RETENTION",
     "DEFAULT_CHUNK_SIZE",
     "DEFAULT_CLAIM_LEASE",
     "DEFAULT_DISPATCHER_COMMAND_TIMEOUT",
@@ -553,15 +554,17 @@ never asked for.
 
 DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE: Final[int] = 200
 """Default per-transaction row cap for bounded foreground schedule bulk drains
-(``disable_schedules_for_actors`` and ``recover_auto_disabled_schedules``)."""
+(``disable_schedules_for_actors``, ``recover_auto_disabled_schedules``, and
+``prune_orphan_schedules``)."""
 
 DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS: Final[int] = 4000
 """Server-side ``statement_timeout`` (ms) for one foreground schedule bulk-drain batch.
 
 Independent of :data:`DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS` (1750 ms):
-``disable_schedules_for_actors`` and ``recover_auto_disabled_schedules`` write
-only ``cron_schedules`` rows and never insert ``job_events``, so they are not
-constrained by the 2 s :data:`RECLAIM_EVENT_VISIBILITY_DELAY` watermark. Sized
+``disable_schedules_for_actors``, ``recover_auto_disabled_schedules``, and
+``prune_orphan_schedules`` write only ``cron_schedules`` rows and never insert
+``job_events``, so they are not constrained by the 2 s
+:data:`RECLAIM_EVENT_VISIBILITY_DELAY` watermark. Sized
 at 80% of :data:`DEFAULT_DISPATCHER_COMMAND_TIMEOUT` (5.0 s), matching
 :data:`DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS`, so an overloaded database or
 contended row lock aborts cleanly server-side (SQLSTATE 57014) before the
@@ -603,6 +606,14 @@ without a matching setting is retained rather than pruned immediately.
 (``WorkerSettings.prune_retention_period``, the global-fallback field,
 is currently INERT - the per-status fields cover every terminal status,
 see its own description.)
+"""
+
+DEFAULT_ARCHIVE_RETENTION: Final[timedelta] = timedelta(days=365)
+"""Default retention window for rows archived to ``jobs_archive`` before hard-deletion.
+
+Single source of truth shared by ``WorkerSettings.archive_retention_period`` and
+:func:`taskq.testing.pg.prune_terminal_jobs`. Each archived row's ``expire_at``
+is stamped as ``archived_at + archive_retention``.
 """
 
 DEFAULT_EVENT_RETENTION_PERIOD: Final[timedelta] = timedelta(days=7)

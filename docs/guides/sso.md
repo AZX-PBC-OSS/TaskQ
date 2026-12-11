@@ -320,50 +320,59 @@ authorized.
 
 Instead of `taskq ui serve`, embed the admin router and SSO router together:
 
-```python
+```python no-exec — requires TASKQ_OIDC_* settings (including a non-empty session secret) and a live PostgreSQL pool
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+
 import asyncpg
 from fastapi import FastAPI
+
 from taskq.settings import TaskQSettings
-from taskq.web.admin import create_router, setup_admin_state
+from taskq.web.admin import create_router, setup_admin_state, teardown_admin_state
 from taskq.web.admin.auth import OIDCAuthConfig, create_oidc_auth
+
+settings = TaskQSettings.load()
+oidc = settings.oidc
+sso_config = OIDCAuthConfig(
+    issuer=oidc.issuer,
+    client_id=oidc.client_id,
+    # Settings secret fields are SecretStr (masked in any repr or error);
+    # unwrap at the boundary where the runtime auth config needs the
+    # plain string.
+    client_secret=oidc.client_secret.get_secret_value(),
+    redirect_uri=oidc.redirect_uri,
+    session_secret=oidc.session_secret.get_secret_value(),
+    group_claim=oidc.group_claim,
+    allowed_groups=oidc.allowed_groups_set,
+)
+sso_bundle = create_oidc_auth(sso_config, base_path="/admin")
+
+# Built once without a pool: the lifespan binds the per-lifespan pool at
+# readiness, so repeated lifespans never re-register routes.
+bundle = create_router(
+    schema=settings.schema_name,
+    auth_dependency=sso_bundle.dependency,
+    base_path="/admin",
+    settings=settings,
+)
 
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    settings = TaskQSettings.load()
+async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     pool = await asyncpg.create_pool(str(settings.resolved_pg_dsn_direct))
-
-    oidc = settings.oidc
-    sso_config = OIDCAuthConfig(
-        issuer=oidc.issuer,
-        client_id=oidc.client_id,
-        # Settings secret fields are SecretStr (masked in any repr or error);
-        # unwrap at the boundary where the runtime auth config needs the
-        # plain string.
-        client_secret=oidc.client_secret.get_secret_value(),
-        redirect_uri=oidc.redirect_uri,
-        session_secret=oidc.session_secret.get_secret_value(),
-        group_claim=oidc.group_claim,
-        allowed_groups=oidc.allowed_groups_set,
-    )
-    sso_bundle = create_oidc_auth(sso_config, base_path="/admin")
-
-    bundle = create_router(
-        pool,
-        schema=settings.schema_name,
-        auth_dependency=sso_bundle.dependency,
-        base_path="/admin",
-        settings=settings,
-    )
-    setup_admin_state(app, bundle)
-    app.include_router(sso_bundle.router, prefix="/admin")
-    app.include_router(bundle.router, prefix="/admin")
-    yield
-    await pool.close()
+    try:
+        setup_admin_state(app, bundle, pg_pool=pool)
+        yield
+    finally:
+        try:
+            await pool.close()
+        finally:
+            teardown_admin_state(app)
 
 
 app = FastAPI(lifespan=lifespan)
+app.include_router(sso_bundle.router, prefix="/admin")
+app.include_router(bundle.router, prefix="/admin")
 ```
 
 The SAML equivalent uses `SAMLAuthConfig` and `create_saml_auth`; the wiring is

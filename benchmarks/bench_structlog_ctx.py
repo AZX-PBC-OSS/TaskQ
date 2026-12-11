@@ -1,16 +1,18 @@
 """structlog contextvars / span-context injection cost per log line.
 
 Job 6 of the observability-cost hunt. Measures, on the production
-processor chain from ``setup_logging`` (obs/_structlog.py:166-187):
+processor chain from ``setup_logging`` (``_shared_processors()`` in
+obs/_structlog.py):
 
   - ``merge_contextvars`` per line (worker_id is bound once at bootstrap,
-    _bootstrap.py:1003 - typically 1 live contextvar)
-  - ``_otel_span_processor`` per line: the
+    ``bind_contextvars`` in worker/_bootstrap.py - typically 1 live
+    contextvar)
+  - ``otel_span_processor`` per line: the
     ``trace.get_current_span().get_span_context()`` read, invalid (no span)
     and valid (recording span) variants
   - the full chain render per line via a bound logger (I/O excluded:
     root handler stream pointed at devnull)
-  - ``bind_job_context`` per job (obs/_structlog.py:257-289) - the per-job
+  - ``bind_job_context`` per job (obs/_structlog.py) - the per-job
     BoundLogger allocation
 
 Materiality is reported at 1k lines/sec: per-line µs x 1000 = ms of CPU
@@ -39,7 +41,7 @@ sys.path.insert(0, _BENCH_DIR)
 import bench_hotspots as bh  # noqa: E402  # Why: house A/B harness resolved via the sys.path.insert above.
 import structlog  # noqa: E402
 
-from taskq.obs._structlog import _otel_span_processor, bind_job_context, setup_logging  # noqa: E402
+from taskq.obs._structlog import bind_job_context, otel_span_processor, setup_logging  # noqa: E402
 
 
 def solo_ns(fn, batch: int, batches: int = 7) -> float:  # type: ignore[no-untyped-def]
@@ -82,10 +84,10 @@ def main() -> None:
         d = dict(event_dict)
         return structlog.contextvars.merge_contextvars(None, "info", d)
 
-    # _otel_span_processor solo, no span (is_valid=False path).
+    # otel_span_processor solo, no span (is_valid=False path).
     def _otel_proc_invalid() -> dict[str, object]:
         d = dict(event_dict)
-        return _otel_span_processor(None, "info", d)
+        return otel_span_processor(None, "info", d)
 
     rows: list[tuple[str, float, str]] = []
     rows.append(
@@ -97,9 +99,9 @@ def main() -> None:
     )
     rows.append(
         (
-            "_otel_span_processor, no span (invalid ctx)",
+            "otel_span_processor, no span (invalid ctx)",
             solo_ns(_otel_proc_invalid, 500),
-            "obs/_structlog.py:48-49 short-circuit",
+            "otel_span_processor is_valid short-circuit",
         )
     )
     rows.append(
@@ -119,7 +121,7 @@ def main() -> None:
                 ),
                 500,
             ),
-            "obs/_structlog.py:257-289 - one per dispatch + one per handler",
+            "bind_job_context - one per dispatch + one per handler",
         )
     )
 
@@ -161,7 +163,7 @@ def main() -> None:
     with tracer.start_as_current_span("process actor_0"):
         rows.append(
             (
-                "_otel_span_processor, recording span (valid ctx)",
+                "otel_span_processor, recording span (valid ctx)",
                 solo_ns(_otel_proc_invalid, 500),
                 "two format() calls: trace_id 032x + span_id 016x",
             )

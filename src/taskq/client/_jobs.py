@@ -51,6 +51,7 @@ from taskq.backend._protocol import (
     ScheduleConvergenceResult,
     ScheduleCreateArgs,
     ScheduleUpdateArgs,
+    normalize_orphan_schedule_prune_scope,
     validate_schedule_definition_fields,
 )
 from taskq.backend._records import (
@@ -86,6 +87,7 @@ from taskq.constants import (
     DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     MAX_IDEMPOTENCY_KEY_BYTES,
 )
+from taskq.cron import CronScheduleSpec
 from taskq.dlq import (
     DeadLetterEntry,
     DeadLetterFilter,
@@ -289,6 +291,50 @@ def _remap_chunk_item_error(
         if isinstance(exc, error_type):
             remap(exc, chunk_items, chunk_args, chunk_offset)
     raise exc
+
+
+def _schedule_pair_from_spec(spec: object) -> tuple[str, str]:
+    """Return the ``(actor, name)`` keep-set key for one declared spec.
+
+    Only ``(actor, name)`` is read from a :class:`CronScheduleSpec`;
+    definition ownership is orthogonal and governs boot-time convergence, not
+    prune keep-set membership. ``isinstance`` only narrows a tuple to an
+    untyped one, so the element pair is re-checked here; the shared
+    prune-scope normalizer then applies the actor and schedule-name contract
+    to the returned key.
+    """
+    if isinstance(spec, CronScheduleSpec):
+        return (spec.actor, spec.name)
+    if isinstance(spec, tuple):
+        items = cast("tuple[object, ...]", spec)
+        if len(items) != 2:
+            raise TypeError(
+                "specs elements must be CronScheduleSpec or (actor, name) 2-tuples, "
+                f"got a {len(items)}-element tuple"
+            )
+        actor, name = items
+        if isinstance(actor, str) and isinstance(name, str):
+            return (actor, name)
+        raise TypeError(
+            "specs elements must declare (actor, name) as strings, "
+            f"got ({type(actor).__name__}, {type(name).__name__})"
+        )
+    raise TypeError(
+        "specs elements must be CronScheduleSpec or (actor, name) 2-tuples, "
+        f"got {type(spec).__name__}"
+    )
+
+
+def _declared_schedule_pairs(
+    specs: Collection[CronScheduleSpec | tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Extract the ``(actor, name)`` keep-set keys from *specs*."""
+    if isinstance(specs, (str, bytes, bytearray)):
+        raise TypeError(
+            "specs must be a collection of CronScheduleSpec or (actor, name) pairs, "
+            f"not a bare {type(specs).__name__}"
+        )
+    return [_schedule_pair_from_spec(spec) for spec in specs]
 
 
 class JobsClient:
@@ -2553,3 +2599,66 @@ class JobsClient:
         return await self._backend.recover_auto_disabled_schedules(
             actors, names=names, batch_size=batch_size
         )
+
+    async def prune_orphan_schedules(
+        self,
+        specs: Collection[CronScheduleSpec | tuple[str, str]],
+        *,
+        owned_actors: Collection[str] = (),
+        removed_actors: Collection[str] = (),
+        batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    ) -> int:
+        """Delete stored cron schedules outside the *specs* keep-set, scoped by actor.
+
+        The explicit post-rollout operation for deployments whose code declares
+        its cron schedules. A renamed or removed ``(actor, name)`` declaration
+        leaves its row behind, and deleting it at worker boot would race a
+        rolling deploy (an old pod restarting would delete a schedule the new
+        release just added), so call this after the rollout completes.
+
+        *specs* is the caller's complete current keep-set, not a delta: each
+        entry is a :class:`~taskq.cron.CronScheduleSpec` or an ``(actor, name)``
+        tuple. Only ``(actor, name)`` is consumed from each
+        :class:`~taskq.cron.CronScheduleSpec`; definition convergence is
+        separate and occurs at worker boot for ``definition_owner="code"``.
+
+        Keep-set membership ``(actor, name)`` is authoritative for
+        *owned_actors*: any stored schedule on an actor in *owned_actors*
+        whose ``(actor, name)`` is not in *specs* (including ad-hoc
+        operator-created rows on that actor) is deleted, and every stored
+        schedule on *removed_actors* is deleted. Rows of actors outside both
+        collections are never candidates. To protect ad-hoc operator-created
+        rows on an actor, either omit that actor from *owned_actors* or
+        include their ``(actor, name)`` pairs in *specs*.
+
+        Deletion is drained in bounded per-batch transactions of at most
+        *batch_size* rows, so a mid-drain failure leaves earlier batches
+        durably committed and re-running converges idempotently. Returns the
+        exact count of deleted rows; the ``cron-orphan-schedules-pruned`` info
+        event records the count and the scoped actors. Raises
+        :class:`ValueError` for an overlapping scope, a blank actor name, a
+        whitespace-only schedule name, a non-positive or ``bool`` *batch_size*,
+        an owned actor with no declared pair, or a removed actor that is still
+        declared; and :class:`TypeError` for a non-``str`` name, an invalid
+        spec entry, or a bare string collection.
+        """
+        declared = _declared_schedule_pairs(specs)
+        scope = normalize_orphan_schedule_prune_scope(
+            declared,
+            owned_actors=owned_actors,
+            removed_actors=removed_actors,
+            batch_size=batch_size,
+        )
+        deleted = await self._backend.prune_orphan_schedules(
+            scope.declared,
+            owned_actors=scope.owned_actors,
+            removed_actors=scope.removed_actors,
+            batch_size=scope.batch_size,
+        )
+        logger.info(
+            "cron-orphan-schedules-pruned",
+            deleted_count=deleted,
+            owned_actors=list(scope.owned_actors),
+            removed_actors=list(scope.removed_actors),
+        )
+        return deleted

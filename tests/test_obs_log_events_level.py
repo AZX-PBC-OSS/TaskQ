@@ -61,6 +61,7 @@ _HAPPY_REPRESENTATIVES = (
     "producer-loop-exit",
     "cron-schedule-registered",
     "cron-schedule-converged",
+    "cron-orphan-schedules-pruned",
     "stale-batches-completed",
     "migration-concurrent-index-completed",
     "isolated-pool-opened",

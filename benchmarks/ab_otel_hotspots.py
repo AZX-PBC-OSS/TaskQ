@@ -244,12 +244,13 @@ def bench_span_tax_no_provider() -> list[tuple[str, float, str]]:
         )
     )
 
-    # The structlog processor's contextvar read, no provider (obs/_structlog.py:48)
+    # The structlog processor's contextvar read, no provider
+    # (otel_span_processor in obs/_structlog.py)
     rows.append(
         (
             "trace.get_current_span().get_span_context() (no provider)",
             solo_ns(lambda: trace.get_current_span().get_span_context(), 500),
-            "per LOG LINE, _otel_span_processor - is_valid=False path",
+            "per LOG LINE, otel_span_processor - is_valid=False path",
         )
     )
 

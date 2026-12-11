@@ -117,6 +117,7 @@ preserved``,
 ``cron-schedule-registered``,
 ``cron-schedule-converged``,
 ``cron-schedule-already-registered``,
+``cron-orphan-schedules-pruned``,
 ``health-http-server-started``,
 ``workgroup-health-http-server-started``,
 ``workgroup-health-ready-recovered``,
@@ -228,7 +229,6 @@ preserved``,
 ``scoped-idempotency-migration-``
 ``pending-batch``,
 ``notify-payload-parse-failed``,
-``heartbeat-post-tx-failure``,
 ``migration-advisory-unlock-failed``,
 ``migration-advisory-lock-waiting``,
 ``migration-lock-timeout-reset-failed``,
@@ -337,6 +337,7 @@ __all__ = [
     "is_logging_configured",
     "log_cancel_phase_change",
     "log_state_change",
+    "otel_span_processor",
     "redact_payload",
     "set_events_level",
     "setup_logging",
@@ -417,6 +418,7 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         "cron-schedule-registered",
         "cron-schedule-converged",
         "cron-schedule-already-registered",
+        "cron-orphan-schedules-pruned",
         # Migration lifecycle completion line. ``migration-starting`` and
         # ``migration-concurrent-index-started`` are intentionally left
         # unclassified (fail-open) so a migration's start, and multi-hour
@@ -770,13 +772,17 @@ def install_events_level_filter() -> bool:
         return True
 
 
-def _otel_span_processor(
+def otel_span_processor(
     logger: object, method: str, event_dict: structlog.types.EventDict
 ) -> structlog.types.EventDict:
     """Inject ``trace_id`` and ``span_id`` from the active OTel span context.
 
-    Reads ``opentelemetry.trace.get_current_span().get_span_context()`` on every
-    log call so nested sub-spans within a job are reflected in ``span_id``.
+    Public so hosts that own their structlog configuration
+    (``configure_logging=False``) can include it in their own processor
+    chain instead of reaching into this module's internals. Reads
+    ``opentelemetry.trace.get_current_span().get_span_context()`` on every
+    log call so nested sub-spans within a job are reflected in ``span_id``;
+    a no-op when no span (or an invalid span context) is active.
     ``opentelemetry-api`` is a hard dep, no conditional import guard needed.
     """
     ctx = trace.get_current_span().get_span_context()
@@ -900,7 +906,7 @@ def _shared_processors() -> list[structlog.types.Processor]:
     can never drift on what a record carries.
 
     Built per call: the chain closes over the module-global processors
-    (``_otel_span_processor``), and the level-filter pin
+    (``otel_span_processor``), and the level-filter pin
     (``tests/test_obs_structlog.py``) monkeypatches that global before
     calling :func:`setup_logging`, so a module-level constant would
     freeze the spy out.
@@ -925,7 +931,7 @@ def _shared_processors() -> list[structlog.types.Processor]:
         _safe_processor_wrapper(structlog.stdlib.add_logger_name),
         _safe_processor_wrapper(structlog.processors.StackInfoRenderer()),
         _safe_processor_wrapper(structlog.processors.TimeStamper(fmt="iso", utc=True)),
-        _safe_processor_wrapper(_otel_span_processor),
+        _safe_processor_wrapper(otel_span_processor),
         _safe_processor_wrapper(structlog.processors.EventRenamer("event")),
         # Last before the formatter handoff: final scrub of exception-bearing
         # fields so both renderers (and any future one) see scrubbed values.

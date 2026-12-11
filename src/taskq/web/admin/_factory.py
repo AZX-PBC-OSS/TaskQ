@@ -46,6 +46,7 @@ from taskq.web.admin._error_handling import (
     AdminErrorBoundaryRoute,
     HostApplication,
     install_admin_error_handlers,
+    uninstall_admin_error_handlers,
 )
 from taskq.web.admin._pool_backend import (
     AdminMutationBackend,
@@ -53,6 +54,7 @@ from taskq.web.admin._pool_backend import (
     read_backend_over_pool,
 )
 from taskq.web.admin._state import (
+    _ADMIN_STATE_ATTRS,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical key inventory this module's setup/teardown pair writes and deletes.
     admin_pool_ready,
     dedicated_stream_pool,
     resolve_live_admin_acquire_timeout,
@@ -122,6 +124,11 @@ class _DbClockOffset:
 
     seconds: float = 0.0
     expires_at: float = 0.0
+
+    def invalidate(self) -> None:
+        """Forget the measurement, so the next read re-probes the database."""
+        self.seconds = 0.0
+        self.expires_at = 0.0
 
 
 async def refresh_db_clock_offset(offset: _DbClockOffset, pool: BoundedPool) -> None:
@@ -197,7 +204,7 @@ def _time_ago(ts: Any, offset: _DbClockOffset) -> str:
 
         return humanize.naturaltime(_db_now(offset) - dt)
     except Exception:
-        return str(ts) if ts else ","
+        return str(ts) if ts else "—"
 
 
 def _iso_attr(ts: Any) -> str:
@@ -231,6 +238,11 @@ class _RedisHealthCache:
 
     ok: bool = False
     expires_at: float = 0.0
+
+    def invalidate(self) -> None:
+        """Forget the verdict, so the next read re-pings Redis."""
+        self.ok = False
+        self.expires_at = 0.0
 
 
 async def get_realtime_mode(
@@ -871,10 +883,13 @@ class AdminBundle:
     so a host can inspect the live state; while this is the app's active
     bundle, its routes render from those same objects, never copies.
 
-    ``pg_pool`` is ``None`` on a bundle constructed before its lifespan (the
-    deferred shape) and is filled in by ``setup_admin_state``. When the host
-    wired a :class:`TaskQ` client, ``client`` is that client and the live
-    pool, backend, and Redis client are read from it on every request.
+    ``pg_pool`` is the pool the bundle was constructed with, when it had one;
+    a bundle built before its lifespan (the deferred shape) keeps ``None``, and
+    ``setup_admin_state`` publishes the live resources on ``app.state``
+    without writing them back here. When the host wired a :class:`TaskQ`
+    client at construction, ``client`` is that client; one passed to
+    ``setup_admin_state`` lives only on ``app.state``. In either shape the
+    live pool, backend, and Redis client are read from it on every request.
 
     ``settings`` is the resolved :class:`~taskq.settings.TaskQSettings` this
     bundle serves from: the instance the host injected, or the environment
@@ -882,9 +897,10 @@ class AdminBundle:
     ``app.state.taskq_settings``, and the nested progress router mounted
     inside ``router`` enforces the same instance.
 
-    ``stream_pool`` is the host's dedicated pool for long-lived LISTEN
-    streams, or ``None`` when they share the primary pool. TaskQ never closes
-    it.
+    ``stream_pool`` is the dedicated pool for long-lived LISTEN streams
+    supplied at construction, or ``None`` when they share the primary pool;
+    one passed to ``setup_admin_state`` lives only on ``app.state``. TaskQ
+    never closes it.
     """
 
     router: APIRouter
@@ -917,15 +933,17 @@ class AdminBundle:
     # deliver surface ships), never a silent untyped write.
     workflow_app: Any = None
     # The SSE session re-check , derived from auth_dependency when the
-    # factory was not given one explicitly; setup_admin_state copies it onto
+    # factory was not given one explicitly; setup_admin_state publishes it on
     # app.state where the /sse/{topic} endpoint resolves it per request.
     session_verifier: Callable[[Request], Awaitable[bool]] | None = None
-    # The TaskQ client this bundle serves from, when the host wired one. Its
-    # live pool, backend, and Redis client are resolved per request, so the
-    # client's credential rotation needs no re-wiring here.
+    # The TaskQ client this bundle was built with, when the host wired one at
+    # construction; a client passed to setup_admin_state lives only on
+    # app.state. Its live pool, backend, and Redis client are resolved per
+    # request, so the client's credential rotation needs no re-wiring here.
     client: "TaskQ | None" = None
-    # The host's dedicated pool for LISTEN streams, or None when the streams
-    # share the primary pool. TaskQ never closes it: the host owns it.
+    # The dedicated pool for LISTEN streams this bundle was built with, or None
+    # when the streams share the primary pool; one passed to setup_admin_state
+    # lives only on app.state. TaskQ never closes it: the host owns it.
     stream_pool: asyncpg.Pool | None = None
     # Set once the Redis-absent startup warning was emitted for this bundle,
     # so a repeated setup_admin_state never duplicates it.
@@ -1121,14 +1139,16 @@ def setup_admin_state(
 
     This is the readiness boundary: a bundle constructed before its host's
     lifespan (``create_router()`` with no pool) binds its live resources here,
-    and the bindings persist on the bundle, so a repeated
-    ``setup_admin_state(app, bundle)`` with no arguments keeps serving them.
+    and the bindings live on ``app.state`` alone - never written back onto
+    *bundle* - so the same bundle can be set up again by the app's next
+    lifespan. A repeated ``setup_admin_state(app, bundle)`` for the bundle the
+    app is already serving with no arguments keeps serving the live bindings.
     When a host rotates live handles directly on ``app.state``
     (``taskq_pg_pool``, ``taskq_stream_pool``, ``taskq_redis_client``, or
     ``taskq_backend``) and later re-runs ``setup_admin_state(app, bundle)``
     with no replacement arguments for the same active bundle, the live handles
-    already published on ``app.state`` are preserved and adopted onto *bundle*
-    rather than overwritten with retired handles. ``client=`` wiring serves
+    already published on ``app.state`` are preserved and adopted rather than
+    overwritten with retired handles. ``client=`` wiring serves
     from a :class:`TaskQ` client (its own pool, backend, and Redis client,
     resolved live on every request); the client must be open. A bundle that
     still has no PostgreSQL pool when this returns refuses to start rather
@@ -1136,6 +1156,9 @@ def setup_admin_state(
     Rebinding an already-bound bundle to a *different* pool or client is a
     wiring bug and raises ``ValueError``; installing a different, rebuilt
     bundle replaces the app's state outright.
+
+    Pair this with :func:`teardown_admin_state` in the lifespan's shutdown
+    half when the same app may run another lifespan.
 
     ``stream_pool`` publishes ``app.state.taskq_stream_pool``: the host's
     dedicated pool for the long-lived LISTEN connections behind the admin SSE
@@ -1185,29 +1208,52 @@ def setup_admin_state(
     renderers, installed wrappers, and the host handlers those slots
     displaced), not a supported host configuration surface.
     """
-    resolved_client = client if client is not None else bundle.client
-    if bundle.client is not None and client is not None and client is not bundle.client:
+    same_bundle = getattr(app.state, "taskq_db_clock_offset", None) is bundle.db_clock_offset
+    # What this app is already serving from. For the active bundle the live
+    # handles on app.state outrank the construction-time ones, so a repeated
+    # setup with no arguments - or after the host swapped a handle there, a
+    # credential rotation included - keeps serving them; a bundle the app has
+    # not set up yet (the deferred shape) has only what it was built with.
+    existing_client: TaskQ | None = (
+        getattr(app.state, "taskq_client", None) if same_bundle else None
+    )
+    if existing_client is None:
+        existing_client = bundle.client
+    existing_pool: asyncpg.Pool | None = (
+        getattr(app.state, "taskq_pg_pool", None) if same_bundle else None
+    )
+    if existing_pool is None:
+        existing_pool = bundle.pg_pool
+    # A live ``None`` is a value here, not an absence: a host that set
+    # ``taskq_stream_pool`` to ``None`` moved its LISTEN streams into shared
+    # mode, and re-running setup must not resurrect the retired dedicated pool.
+    existing_stream_pool: asyncpg.Pool | None = bundle.stream_pool
+    if same_bundle and hasattr(app.state, "taskq_stream_pool"):
+        existing_stream_pool = app.state.taskq_stream_pool
+
+    if existing_client is not None and client is not None and client is not existing_client:
         raise ValueError(
             "setup_admin_state: this bundle already serves from a TaskQ client; "
             "rebinding it to a different client would leave the router split "
             "between two clients - build a new bundle instead"
         )
-    if bundle.pg_pool is not None and pg_pool is not None and pg_pool is not bundle.pg_pool:
+    if existing_pool is not None and pg_pool is not None and pg_pool is not existing_pool:
         raise ValueError(
             "setup_admin_state: this bundle is already bound to a PostgreSQL pool; "
             "rebinding it to a different pool would leave the router split between "
             "two pools - build a new bundle instead"
         )
     if (
-        bundle.stream_pool is not None
+        existing_stream_pool is not None
         and stream_pool is not None
-        and stream_pool is not bundle.stream_pool
+        and stream_pool is not existing_stream_pool
     ):
         raise ValueError(
             "setup_admin_state: this bundle is already bound to a stream pool; "
             "rebinding it to a different one would leave the LISTEN streams split "
             "between two pools - build a new bundle instead"
         )
+    resolved_client = client if client is not None else existing_client
     if resolved_client is not None and resolved_client.schema != bundle.schema:
         # The bundle's SQL, templates, and app.state schema are fixed at
         # construction; serving them from a client on another schema would read
@@ -1219,13 +1265,12 @@ def setup_admin_state(
         )
     _reject_client_resource_conflicts(
         client=resolved_client,
-        pg_pool=pg_pool if pg_pool is not None else bundle.pg_pool,
+        pg_pool=pg_pool if pg_pool is not None else existing_pool,
         backend=backend if backend is not None else bundle.backend,
         redis_client=redis_client if redis_client is not None else bundle.redis_client,
         where="setup_admin_state",
     )
 
-    same_bundle = getattr(app.state, "taskq_db_clock_offset", None) is bundle.db_clock_offset
     bound_pool: asyncpg.Pool | None
     bound_backend: Backend | None
     bound_redis_client: Any | None
@@ -1241,16 +1286,13 @@ def setup_admin_state(
         bound_backend = None
         bound_redis_client = None
     else:
-        # When re-running setup for the already-active bundle with no explicit
-        # replacement argument, adopt any live resource swapped onto app.state
-        # (for example, after credential rotation) instead of restoring a
-        # retired handle cached on the bundle.
+        # Re-running setup for the already-active bundle with no replacement
+        # argument keeps the live binding resolved above (a credential
+        # rotation's replacement included) instead of a retired handle.
         if pg_pool is not None:
             resolved_pool: asyncpg.Pool | None = pg_pool
-        elif same_bundle and getattr(app.state, "taskq_pg_pool", None) is not None:
-            resolved_pool = app.state.taskq_pg_pool
         else:
-            resolved_pool = bundle.pg_pool
+            resolved_pool = existing_pool
         if resolved_pool is None:
             raise RuntimeError(
                 "setup_admin_state: this bundle has no PostgreSQL pool. Pass "
@@ -1275,27 +1317,22 @@ def setup_admin_state(
         bound_pool = resolved_pool
         bound_redis_client = resolved_redis_client
 
-    bundle.client = resolved_client
-    bundle.pg_pool = bound_pool
-    bundle.backend = bound_backend
-    bundle.redis_client = bound_redis_client
-
     # Shared mode is the absence of a dedicated pool, however it was spelled:
     # the same object as the live primary pool is not a second pool, and the
     # LISTEN budget (plus every consumer's dedicated flag) reads one value.
-    if stream_pool is not None:
-        resolved_stream_pool: asyncpg.Pool | None = stream_pool
-    elif same_bundle and hasattr(app.state, "taskq_stream_pool"):
-        resolved_stream_pool = app.state.taskq_stream_pool
-    else:
-        resolved_stream_pool = bundle.stream_pool
+    resolved_stream_pool: asyncpg.Pool | None = (
+        stream_pool if stream_pool is not None else existing_stream_pool
+    )
     if resolved_stream_pool is live_pg_pool:
         resolved_stream_pool = None
-    bundle.stream_pool = resolved_stream_pool
 
-    # One write per key, so switching wiring modes (a rebuilt bundle from raw
-    # to client, or back) never leaves a stale resource from the other mode for
-    # a route to read.
+    # Why app.state is the only store: a bundle built before its lifespan is
+    # typically built once, at module scope, and set up again by every
+    # lifespan of that app (a host that runs two ASGI lifespans, a test client
+    # entered twice). Writing this lifespan's resources back onto the bundle
+    # would make the second lifespan's fresh pool look like a rebinding of an
+    # already-bound bundle and refuse to start. The bindings are per lifespan,
+    # so the app's state is where they live - and where teardown removes them.
     app.state.taskq_client = resolved_client
     app.state.taskq_pg_pool = bound_pool
     app.state.taskq_stream_pool = resolved_stream_pool
@@ -1337,6 +1374,41 @@ def setup_admin_state(
     # outlive the bundle that built it; the next read rebuilds it.
     app.state.taskq_pool_backend = None
     install_admin_error_handlers(app, base_path=bundle.base_path, templates=bundle.templates)
+
+
+def teardown_admin_state(app: HostApplication) -> None:
+    """Remove the admin wiring *app* carries, leaving the host's own intact.
+
+    The shutdown-boundary counterpart of :func:`setup_admin_state`: every
+    present attribute in the admin's canonical ``app.state`` inventory is
+    deleted, the per-app clock and Redis caches are invalidated first (so a
+    request or a bundle still holding one cannot serve a measurement from the
+    lifespan that just ended), and the admin's exception handlers are
+    uninstalled, restoring the host's own dispatch table. Un-namespaced
+    ``app.state`` attributes are never touched.
+
+    It never closes a pool, client, backend, or Redis handle: those belong to
+    the host, which closes them itself (``taskq ui serve`` closes its pool and
+    Redis client first, then calls this, because both its shutdown close and a
+    pending credential rotation resolve them from ``app.state``).
+
+    Idempotent and safe after a partial or failed setup: only inventory keys
+    that are present are deleted, so calling it twice, or on an app that never
+    ran ``setup_admin_state``, does nothing. A sync function on purpose - it is
+    bookkeeping on ``app.state`` with no I/O to await.
+    """
+    clock_offset: Any = getattr(app.state, "taskq_db_clock_offset", None)
+    if isinstance(clock_offset, _DbClockOffset):
+        clock_offset.invalidate()
+    health_cache: Any = getattr(app.state, "taskq_redis_health_cache", None)
+    if isinstance(health_cache, _RedisHealthCache):
+        health_cache.invalidate()
+    # Before deleting the record it needs: uninstall reads the installation
+    # from app.state to know which slots it may restore.
+    uninstall_admin_error_handlers(app)
+    for attr in _ADMIN_STATE_ATTRS:
+        if hasattr(app.state, attr):
+            delattr(app.state, attr)
 
 
 def _capture_principal_dependency(

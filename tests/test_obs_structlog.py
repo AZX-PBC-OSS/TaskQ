@@ -6,7 +6,7 @@ Validates the obs._structlog functions in isolation using
 The ``_logging_configured_guard`` autouse fixture (imported into
 conftest.py from ``taskq.testing.otel``) snapshots and restores structlog
 global state between tests, handling the ``cache_logger_on_first_use`` +
-``capture_logs()`` interaction (research.md G-4).
+``capture_logs()`` interaction.
 """
 
 import asyncio
@@ -19,6 +19,7 @@ from typing import cast
 import jsonschema
 import pytest
 import structlog
+from opentelemetry import trace
 from opentelemetry.sdk.trace import TracerProvider
 
 import taskq.obs as obs_mod
@@ -332,13 +333,13 @@ def test_otel_span_processor_injects_trace_id_and_span_id() -> None:
             ],
         )
     )
-    test_logger = logging.getLogger("_test_tu7_otel")
+    test_logger = logging.getLogger("_test_otel_span")
     test_logger.handlers.clear()
     test_logger.addHandler(handler)
     test_logger.setLevel(logging.DEBUG)
 
     with tracer.start_as_current_span("test.span") as span:
-        log = obs_mod.get_logger("_test_tu7_otel")
+        log = obs_mod.get_logger("_test_otel_span")
         log.info("otel_test")
         ctx = span.get_span_context()
 
@@ -371,6 +372,41 @@ def test_trace_id_empty_when_no_active_span() -> None:
     assert len(captured) == 1
     assert captured[0]["trace_id"] == ""
     assert "span_id" not in captured[0]
+
+
+# ── otel_span_processor: span-context edge cases ─────────────────
+
+
+def test_otel_span_processor_no_injection_for_invalid_span_context() -> None:
+    """A current span whose context is invalid (e.g. the INVALID_SPAN
+    placeholder) injects nothing, like no span at all."""
+    from taskq.obs import _structlog as structlog_mod
+
+    with trace.use_span(trace.INVALID_SPAN):
+        event_dict: structlog.types.EventDict = {"event": "test"}
+        result = structlog_mod.otel_span_processor(None, "info", event_dict)
+    assert "trace_id" not in result
+    assert "span_id" not in result
+
+
+def test_otel_span_processor_nested_sub_span_overwrites_span_id() -> None:
+    """A nested sub-span within the same trace overwrites ``span_id`` while
+    ``trace_id`` stays on the enclosing trace."""
+    from taskq.obs import _structlog as structlog_mod
+
+    provider = TracerProvider()
+    tracer = provider.get_tracer("test")
+    with tracer.start_as_current_span("outer") as outer:
+        outer_event: structlog.types.EventDict = {"event": "outer"}
+        outer_result = structlog_mod.otel_span_processor(None, "info", outer_event)
+        with tracer.start_as_current_span("inner") as inner:
+            inner_event: structlog.types.EventDict = {"event": "inner"}
+            inner_result = structlog_mod.otel_span_processor(None, "info", inner_event)
+
+    assert outer_result["span_id"] == format(outer.get_span_context().span_id, "016x")
+    assert inner_result["span_id"] == format(inner.get_span_context().span_id, "016x")
+    assert outer_result["span_id"] != inner_result["span_id"]
+    assert outer_result["trace_id"] == inner_result["trace_id"]
 
 
 # ── setup_logging idempotency ─────────────────────────────────────
@@ -566,11 +602,17 @@ def test_debug_below_configured_level_skips_processor_chain(
     """A ``debug()`` call at the default INFO level must not run the
     processors at all: per-job DEBUG sites otherwise pay the whole chain
     (contextvars merge, timestamp, OTel span lookup, scrub) for a line
-    stdlib then drops."""
+    stdlib then drops.
+
+    The spy is installed on the module global ``otel_span_processor``, so the
+    ``calls`` assertions also pin that ``_shared_processors()`` rebuilds the
+    chain from that global rather than freezing it at import: a frozen
+    reference would leave the spy uncalled and fail here.
+    """
     from taskq.obs import _structlog as structlog_mod
 
     calls: list[str] = []
-    real_span_processor = structlog_mod._otel_span_processor  # type: ignore[reportPrivateUsage]  # Why: the spy must wrap the module attribute the chain is built from.
+    real_span_processor = structlog_mod.otel_span_processor
 
     def spy(
         logger: object, method: str, event_dict: structlog.types.EventDict
@@ -578,7 +620,7 @@ def test_debug_below_configured_level_skips_processor_chain(
         calls.append(method)
         return real_span_processor(logger, method, event_dict)
 
-    monkeypatch.setattr(structlog_mod, "_otel_span_processor", spy)
+    monkeypatch.setattr(structlog_mod, "otel_span_processor", spy)
     obs_mod.setup_logging(level="INFO")
 
     log = obs_mod.get_logger("_test_level_filter")

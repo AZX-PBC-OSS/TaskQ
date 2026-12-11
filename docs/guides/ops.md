@@ -1184,8 +1184,9 @@ every trigger, not just one.
   worker boot while preserving `enabled`, `disabled_by`, and failure counters). A *removed*
   decorator never deletes an existing row. Manage live schedules with `client.update_schedule`
   (including `timezone` and `dst_strategy`), `client.converge_schedule`,
-  `client.disable_schedules_for_actors`, `client.recover_auto_disabled_schedules`, or
-  `client.delete_schedule`.
+  `client.disable_schedules_for_actors`, `client.recover_auto_disabled_schedules`,
+  `client.delete_schedule`, or the explicit post-rollout
+  `client.prune_orphan_schedules(...)` for rows your code no longer declares.
 - **Disabled schedules stay off until re-enabled**: alert on `taskq.cron.failure_disabled_schedules`
   (failure-count auto-disables, driving `TaskQCronScheduleDisabled`), monitor
   `taskq.cron.disabled_schedules` for total disabled fleet inventory (failure auto-disables,

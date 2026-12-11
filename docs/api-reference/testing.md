@@ -38,7 +38,7 @@ backcompat and keeps working.
 
 ## Namespace surface
 
-`taskq.testing.__all__` is the package contract: 39 names, each re-exported
+`taskq.testing.__all__` is the package contract: 42 names, each re-exported
 from the module that defines it:
 
 | Home module | Names |
@@ -51,11 +51,12 @@ from the module that defines it:
 | `taskq.testing.job_context` | `JobContext` |
 | `taskq.testing.jobs` | `error_info`, `make_enqueue_args`, `make_job_row` |
 | `taskq.testing.logging` | `isolated_logging_state` |
-| `taskq.testing.pg` | `DEFAULT_ACTORS`, `JobTriple`, `create_pending_job`, `create_running_job`, `create_worker`, `create_workered_running_job`, `get_job_triple`, `reset_schema`, `seed_actors`, `setup_running_job`, `truncate_schema` |
+| `taskq.testing.pg` | `DEFAULT_ACTORS`, `JobTriple`, `create_pending_job`, `create_running_job`, `create_worker`, `create_workered_running_job`, `get_job_triple`, `prune_terminal_jobs`, `reset_schema`, `seed_actors`, `setup_running_job`, `truncate_schema` |
 | `taskq.testing.settings` | `make_integration_settings`, `make_integration_settings_dict` |
 | `taskq.testing.spy` | `WarningSpy` |
+| `taskq.types` | `ArchiveExpiryResult`, `PruneResult` |
 
-All 39 render under the package directive below. Four more surfaces are
+All 42 render under the package directive below. Four more surfaces are
 also **not** in the package `__all__` and have their own sections:
 the pytest fixtures (`taskq.testing.fixtures` — keeps `pytest`/`asyncpg` off
 the package import path), the OTel test utilities (`taskq.testing.otel` —

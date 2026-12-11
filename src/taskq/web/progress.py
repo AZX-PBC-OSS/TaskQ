@@ -697,6 +697,9 @@ def _pool_readiness_gate(
     return _pool_still_ready
 
 
+_MAX_CONTROL_ACKS_PER_READ: Final[int] = 16
+
+
 async def _read_broker_message(
     pubsub: Any,
     heartbeat_secs: float,
@@ -708,24 +711,44 @@ async def _read_broker_message(
 
     The delegated ``timeout=`` bounds only the read itself, while a reconnect
     inside redis-py's ``parse_response`` (broker dropped mid-read) is bounded by
-    nothing, so the app wraps every read in ``asyncio.wait_for``. A read that
-    outlives the deadline ends the stream (the browser ``EventSource``
+    nothing, so the app wraps the entire read in ``asyncio.timeout``. A read
+    that outlives the deadline ends the stream (the browser ``EventSource``
     reconnects) rather than silently retrying into another unbounded wait; the
     generator's ``finally`` releases the subscription and the SSE slot.
+
+    When ``ignore_subscribe_messages`` is ``True``, this helper reads with
+    ``ignore_subscribe_messages=False`` and explicitly skips broker control
+    acks (``subscribe``, ``unsubscribe``, etc.) within the same deadline.
+    Passing ``ignore_subscribe_messages=True`` directly to redis-py returns
+    ``None`` immediately on each control ack, which would falsely look like a
+    heartbeat timeout right after subscribe and trigger spurious reconciliation
+    reads and keepalives.
     """
+    read_bound_secs = heartbeat_secs + _BROKER_READ_GRACE_SECS
     try:
-        return await asyncio.wait_for(
-            pubsub.get_message(
-                ignore_subscribe_messages=ignore_subscribe_messages,
-                timeout=heartbeat_secs,
-            ),
-            timeout=heartbeat_secs + _BROKER_READ_GRACE_SECS,
-        )
+        async with asyncio.timeout(read_bound_secs):
+            if not ignore_subscribe_messages:
+                return await pubsub.get_message(
+                    ignore_subscribe_messages=False,
+                    timeout=heartbeat_secs,
+                )
+            deadline = _monotonic_clock() + heartbeat_secs
+            for _ in range(_MAX_CONTROL_ACKS_PER_READ + 1):
+                remaining = max(0.0, deadline - _monotonic_clock())
+                raw_msg = await pubsub.get_message(
+                    ignore_subscribe_messages=False,
+                    timeout=remaining,
+                )
+                if raw_msg is None or _is_publish_message(raw_msg):
+                    return raw_msg
+                if _monotonic_clock() >= deadline:
+                    return None
+            return None
     except TimeoutError:
         logger.warning(
             "sse-redis-read-timeout",
             **log_fields,
-            read_bound_secs=heartbeat_secs + _BROKER_READ_GRACE_SECS,
+            read_bound_secs=read_bound_secs,
         )
         raise
 

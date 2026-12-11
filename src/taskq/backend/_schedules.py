@@ -28,6 +28,7 @@ from taskq.backend._protocol import (
     ScheduleRecord,
     ScheduleUpdateArgs,
     initial_schedule_disabled_by,
+    normalize_orphan_schedule_prune_scope,
     normalize_schedule_text_collection,
 )
 from taskq.backend._records import jsonb_param
@@ -60,6 +61,7 @@ __all__ = [
     "delete_schedule",
     "disable_schedules_for_actors",
     "list_schedules",
+    "prune_orphan_schedules",
     "recover_auto_disabled_schedules",
     "schedule_record_from_record",
     "update_schedule",
@@ -252,6 +254,36 @@ SELECT
     (SELECT id FROM batch ORDER BY id DESC LIMIT 1) AS last_id,
     (SELECT count(*) FROM recovered) AS affected_count"""
 
+# The keep-set is a plain unnest (not MATERIALIZED) so the planner can turn the
+# NOT EXISTS into a hash anti-join instead of re-scanning the declared keys per
+# candidate row: a per-tenant registry can carry thousands of pairs.
+_SCHEDULE_PRUNE_ORPHANS_BATCH_SQL = """\
+WITH keep_keys AS (
+    SELECT t.actor, t.name
+    FROM unnest($4::text[], $5::text[]) AS t(actor, name)
+),
+batch AS MATERIALIZED (
+    SELECT s.id
+    FROM "{schema}".cron_schedules AS s
+    WHERE s.actor = ANY($1::text[])
+      AND NOT EXISTS (
+          SELECT 1 FROM keep_keys AS k WHERE k.actor = s.actor AND k.name = s.name
+      )
+      AND s.id > $2::uuid
+    ORDER BY s.id
+    LIMIT $3
+    FOR UPDATE
+),
+deleted AS (
+    DELETE FROM "{schema}".cron_schedules AS s
+    WHERE s.id IN (SELECT id FROM batch)
+    RETURNING s.id
+)
+SELECT
+    (SELECT count(*) FROM batch) AS matched_count,
+    (SELECT id FROM batch ORDER BY id DESC LIMIT 1) AS last_id,
+    (SELECT count(*) FROM deleted) AS affected_count"""
+
 
 @dataclass(frozen=True, slots=True)
 class ScheduleSql:
@@ -269,6 +301,7 @@ class ScheduleSql:
     select_for_update: str
     disable_for_actors_batch: str
     recover_batch: str
+    prune_orphans_batch: str
 
     @staticmethod
     def build(schema: str) -> "ScheduleSql":
@@ -285,6 +318,7 @@ class ScheduleSql:
             select_for_update=_SCHEDULE_SELECT_FOR_UPDATE_SQL.format(schema=schema),
             disable_for_actors_batch=_SCHEDULE_DISABLE_BATCH_SQL.format(schema=schema),
             recover_batch=_SCHEDULE_RECOVER_BATCH_SQL.format(schema=schema),
+            prune_orphans_batch=_SCHEDULE_PRUNE_ORPHANS_BATCH_SQL.format(schema=schema),
         )
 
 
@@ -839,6 +873,60 @@ async def recover_auto_disabled_schedules(
         names=name_list,
         extra_params=(name_list,),
         batch_size=batch_size,
+        statement_timeout_ms=statement_timeout_ms,
+        acquire_timeout=acquire_timeout,
+    )
+
+
+async def prune_orphan_schedules(
+    pool: "asyncpg.Pool",
+    sql: ScheduleSql,
+    declared: Collection[tuple[str, str]],
+    *,
+    owned_actors: Collection[str] = (),
+    removed_actors: Collection[str] = (),
+    batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    statement_timeout_ms: int = DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS,
+    acquire_timeout: float = DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
+) -> int:
+    """Delete stored schedules outside the *declared* keep-set for scoped actors.
+
+    The explicit post-rollout counterpart to schedule registration: a renamed
+    or removed code declaration leaves its row behind, and deleting it at boot
+    would race a rolling deploy, so the operator calls this once the rollout
+    completes. *declared* is the current code registry's ``(actor, name)``
+    keep-set; *owned_actors* keep every declared row and lose only their
+    undeclared ones; *removed_actors* lose every row. Actors outside both
+    collections are never candidates.
+
+    Shares :func:`_drain_schedule_batch`'s bounded keyset contract (``LIMIT``
+    inside the windowing CTE, ``FOR UPDATE`` in ``id`` order, per-batch
+    ``SET LOCAL statement_timeout``, 3-attempt deadlock retry, per-batch
+    commit), so earlier batches survive a mid-drain failure and re-running
+    converges idempotently. See :meth:`Backend.prune_orphan_schedules` for the
+    full fail-closed input contract.
+    """
+    scope = normalize_orphan_schedule_prune_scope(
+        declared,
+        owned_actors=owned_actors,
+        removed_actors=removed_actors,
+        batch_size=batch_size,
+    )
+    validate_positive("statement_timeout_ms", statement_timeout_ms)
+    _validate_acquire_timeout(acquire_timeout)
+    actor_list = list(scope.candidate_actors)
+    if not actor_list:
+        return 0
+    return await _drain_schedule_batch(
+        pool,
+        sql.prune_orphans_batch,
+        "prune_orphan_schedules",
+        actor_list,
+        extra_params=(
+            [actor for actor, _ in scope.declared],
+            [name for _, name in scope.declared],
+        ),
+        batch_size=scope.batch_size,
         statement_timeout_ms=statement_timeout_ms,
         acquire_timeout=acquire_timeout,
     )

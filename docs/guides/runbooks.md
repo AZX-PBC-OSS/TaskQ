@@ -212,7 +212,8 @@ Extra workers consume `pending` jobs faster but promote nothing.
    already latched to reduced batches and the database problem is still there.
 
 **Note on foreground schedule bulk drains:** Foreground client bulk operations
-(`disable_schedules_for_actors` and `recover_auto_disabled_schedules`) are
+(`disable_schedules_for_actors`, `recover_auto_disabled_schedules`, and
+`prune_orphan_schedules`) are
 deliberately excluded from `taskq.maintenance_leader.sweep_timeouts` so
 retryable client drains never page `TaskQSweepTimeouts`. See
 [Schedule Bulk-Drain Timeouts](#schedule-bulk-drain-timeouts).
@@ -221,7 +222,7 @@ retryable client drains never page `TaskQSweepTimeouts`. See
 
 ## Schedule Bulk-Drain Timeouts
 
-**What happened.** `taskq_schedule_bulk_drain_timeouts_total` (OTel: `taskq.schedule.bulk_drain_timeouts`, labeled by `operation`: `disable_schedules_for_actors` or `recover_auto_disabled_schedules`) incremented: a bounded keyset batch in a foreground client schedule drain hit a client, statement, or transaction deadline (`TimeoutError`, PostgreSQL `57014` / `QueryCanceledError`, or transaction timeout). Caller task cancellation (`asyncio.CancelledError`) is deliberately excluded from this counter and logs `timeout=false` without incrementing it.
+**What happened.** `taskq_schedule_bulk_drain_timeouts_total` (OTel: `taskq.schedule.bulk_drain_timeouts`, labeled by `operation`: `disable_schedules_for_actors`, `recover_auto_disabled_schedules`, or `prune_orphan_schedules`) incremented: a bounded keyset batch in a foreground client schedule drain hit a client, statement, or transaction deadline (`TimeoutError`, PostgreSQL `57014` / `QueryCanceledError`, or transaction timeout). Caller task cancellation (`asyncio.CancelledError`) is deliberately excluded from this counter and logs `timeout=false` without incrementing it.
 
 **How to confirm.**
 
@@ -242,7 +243,7 @@ retryable client drains never page `TaskQSweepTimeouts`. See
 **How to remediate.**
 
 1. Earlier batches already committed durably (`committed_affected` in the abort log); clear any long-held lock on `cron_schedules` (`pg_blocking_pids()`) or wait for transient contention to pass.
-2. Re-run the client call (`disable_schedules_for_actors(...)` or `recover_auto_disabled_schedules(...)`) to converge idempotently over any remaining rows.
+2. Re-run the client call (`disable_schedules_for_actors(...)`, `recover_auto_disabled_schedules(...)`, or `prune_orphan_schedules(...)`) to converge idempotently over any remaining rows.
 3. If `cron_schedules` is legitimately slow for the default batch size, pass a smaller `batch_size`, raise `TASKQ_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS` (default `4000` ms, valid range `50.0`–`86400000.0` ms; see [configuration.md](configuration.md)), or check table bloat.
 
 ---

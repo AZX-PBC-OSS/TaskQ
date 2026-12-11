@@ -302,6 +302,14 @@ class Backend(Protocol):
         names: Collection[str] | None = None,
         batch_size: int = 200,
     ) -> int: ...
+    async def prune_orphan_schedules(
+        self,
+        declared: Collection[tuple[str, str]],
+        *,
+        owned_actors: Collection[str] = (),
+        removed_actors: Collection[str] = (),
+        batch_size: int = 200,
+    ) -> int: ...
 
     # Batch operations
     async def enqueue_batch_atomic(
@@ -429,8 +437,9 @@ project `JobRow.claimed_routing_queue` so worker occupancy accounting charges
 the dispatching queue, and a mid-round failure after earlier per-queue claims
 already committed must raise `BudgetedDispatchError` carrying those committed
 rows so the producer can register or hand them back instead of orphaning them.
-`converge_schedule`, `disable_schedules_for_actors`, and
-`recover_auto_disabled_schedules` were added as required members for atomic
+`converge_schedule`, `disable_schedules_for_actors`,
+`recover_auto_disabled_schedules`, and `prune_orphan_schedules` were added as
+required members for atomic
 schedule definition convergence and bounded bulk lane-lifecycle drains (a pre-v3
 implementation lacks them and raises `AttributeError`), with explicit protocol
 obligations:
@@ -448,6 +457,12 @@ obligations:
   of rows changed (not merely matched); on mid-drain failure, timeout, or
   cancellation, earlier batches remain committed and re-running converges
   idempotently.
+- `prune_orphan_schedules` deletes only the rows of the caller's scoped actors
+  that no declared `(actor, name)` key owns, drains in bounded batches of at
+  most `batch_size` rows with the same mid-drain and re-run contract, and
+  refuses any scope that would widen coverage beyond the caller's declaration
+  (overlapping `owned_actors`/`removed_actors`, an owned actor with no declared
+  pair, or a removed actor that is still declared).
 - `update_schedule` gained the atomic timing-recompute and same-value-phase
   contract: when `ScheduleUpdateArgs.next_fire_at` is `None` and at least one
   of `cron_expr`, `timezone`, or `dst_strategy` is provided, the backend must
