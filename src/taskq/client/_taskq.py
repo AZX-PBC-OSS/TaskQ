@@ -1752,23 +1752,28 @@ class TaskQ:
                 # construction and is a cheap, stateless facade over it.
                 self._actors_client = ActorsClient(new_pool, schema=self._schema)
 
-            # A rotation this client's own timer started re-reads the cadence on
-            # its next wait; only an explicit call has to restart a loop parked
-            # on the interval it read before the replacement's lease arrived.
-            if asyncio.current_task() is not self._reload_task:
-                await self._rearm_credential_rotation(interval_before)
-
+            drain: asyncio.Task[None] | None = None
             if old_pool is not None:
-                # Why bounded: an enqueue in flight on the old pool can stall
-                # Pool.close() indefinitely against a dead PG. Shield the
-                # tracked task so cancelling the reload cannot orphan the
-                # close; close() joins any drain still outstanding.
+                # Start the tracked drain before re-arming: cancellation while
+                # the old timer reaps must not strand the replaced pool open.
                 drain = asyncio.create_task(
                     close_pool_bounded(old_pool, "client-reload", CLOSE_TIMEOUT_SECS),
                     name="taskq.client.pool_drain",
                 )
                 self._pool_drain_tasks.add(drain)
                 drain.add_done_callback(self._pool_drain_tasks.discard)
+
+            # A rotation this client's own timer started re-reads the cadence on
+            # its next wait; only an explicit call has to restart a loop parked
+            # on the interval it read before the replacement's lease arrived.
+            if asyncio.current_task() is not self._reload_task:
+                await self._rearm_credential_rotation(interval_before)
+
+            if drain is not None:
+                # Why bounded: an enqueue in flight on the old pool can stall
+                # Pool.close() indefinitely against a dead PG. Shield the
+                # tracked task so cancelling the reload cannot orphan the
+                # close; close() joins any drain still outstanding.
                 await asyncio.shield(drain)
 
     async def __aenter__(self) -> "TaskQ":

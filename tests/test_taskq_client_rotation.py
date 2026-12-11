@@ -675,6 +675,9 @@ async def test_cancelling_an_explicit_reload_during_rearm_keeps_the_new_timer() 
             assert replacement_timer is not None
             assert replacement_timer is not previous_timer
             assert not replacement_timer.done()
+            assert built[0].closed.is_set(), (
+                "cancelling re-arm must not strand the replaced pool before its drain starts"
+            )
         finally:
             previous_timer.remove_done_callback(_cancel_reloader)
             await asyncio.gather(reload_task, previous_timer, return_exceptions=True)

@@ -18,13 +18,15 @@ from datetime import UTC, datetime, timedelta
 
 import asyncpg
 import pytest
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
 
 from taskq._ids import new_job_id, new_uuid
+from taskq._json import dumps_str
 from taskq.backend._protocol import JobId, JobRow
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.client._handle import JobHandle
 from taskq.client._jobs import JobsClient
+from taskq.exceptions import JobFailed, ResultUnavailable
 from taskq.settings import TaskQSettings
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
 from taskq.testing.settings import make_integration_settings_dict
@@ -32,7 +34,17 @@ from taskq.worker._leader_shared import prune_terminal_jobs
 
 pytestmark = pytest.mark.integration
 
+
+class _OrderResult(BaseModel):
+    order_id: str
+
+
+_ORDER_ADAPTER: TypeAdapter[_OrderResult] = TypeAdapter(_OrderResult)
 _NONE_ADAPTER = TypeAdapter(type(None))
+
+_POLL_READ_TIMEOUT = 5.0
+"""A single real read must finish in milliseconds; the bound keeps a wedged
+connection from parking the suite."""
 
 
 async def _seed_terminal_job(
@@ -42,6 +54,7 @@ async def _seed_terminal_job(
     status: str = "succeeded",
     job_id: JobId | None = None,
     attempt: int = 0,
+    result: dict[str, object] | None = None,
 ) -> JobId:
     """One terminal job already past any retention, ready for the prune."""
     jid = job_id if job_id is not None else new_job_id()
@@ -50,11 +63,11 @@ async def _seed_terminal_job(
         f"""INSERT INTO {schema}.jobs (
             id, actor, queue, payload, max_attempts, retry_kind,
             status, priority, scheduled_at, schedule_to_close,
-            finished_at, metadata, payload_schema_ver, attempt
+            finished_at, metadata, payload_schema_ver, attempt, result
         ) VALUES (
             $1, 'test_actor', 'default', '{{"v": 1}}'::jsonb, 3, 'transient',
             $2::{schema}.job_status, 0, $3, $4,
-            $5, '{{}}'::jsonb, 1, $6
+            $5, '{{}}'::jsonb, 1, $6, $7::jsonb
         )""",  # noqa: S608  # Why: schema is fixture-derived; every value is $N-bound
         jid,
         status,
@@ -62,6 +75,7 @@ async def _seed_terminal_job(
         now + timedelta(hours=1),
         now - timedelta(minutes=5),
         attempt,
+        None if result is None else dumps_str(result),
     )
     return jid
 
@@ -186,6 +200,98 @@ async def test_archived_handle_wait_returns_without_key_error(
     handle = await client.get(job_id)
     assert handle is not None
     assert await handle.wait() is None
+
+
+@pytest.mark.integration
+async def test_poll_result_returns_the_archived_result_and_marks_the_handle(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+    client_settings: TaskQSettings,
+) -> None:
+    """``poll_result()`` answers from ``jobs_archive`` after a real prune.
+
+    A caller holding a handle taken before the prune polls an id that no
+    longer exists in the hot table: the single read falls through to the
+    archive tier, the handle records the archived row, and the validated
+    result comes back exactly as ``wait()`` returns it.
+    """
+    _deps, backend = clean_jobs_app
+    client = JobsClient(backend, settings=client_settings)
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        job_id = await _seed_terminal_job(
+            conn,
+            module_pg_schema.schema_name,
+            result={"order_id": "ord-archived"},
+        )
+    finally:
+        await conn.close()
+
+    handle = await client.get(job_id, result_adapter=_ORDER_ADAPTER)
+    assert handle is not None
+    assert handle.archived is False, "the row is still hot before the prune"
+
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        await _prune_into_archive(conn, module_pg_schema.schema_name, job_id)
+    finally:
+        await conn.close()
+
+    outcome = await handle.poll_result(read_timeout=_POLL_READ_TIMEOUT)
+
+    assert outcome == _OrderResult(order_id="ord-archived")
+    assert handle.archived is True
+    assert handle.row.status == "succeeded"
+
+
+@pytest.mark.parametrize(
+    ("status", "expected_exception", "reason"),
+    [
+        pytest.param("cancelled", JobFailed, None, id="cancelled"),
+        pytest.param("succeeded", ResultUnavailable, "not_stored", id="succeeded-without-result"),
+    ],
+)
+@pytest.mark.integration
+async def test_poll_result_reports_an_archived_failure_exactly_as_wait_does(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+    client_settings: TaskQSettings,
+    status: str,
+    expected_exception: type[JobFailed] | type[ResultUnavailable],
+    reason: str | None,
+) -> None:
+    """An archived terminal failure keeps ``wait()``'s contract either way.
+
+    The archive tier answers a succeeded row whose result the retention sweep
+    never stored, and a non-success terminal row: ``poll_result()`` must raise
+    the same exception with the same reason as ``wait()``, carrying the
+    archived row, rather than reading the archived job as a clean result.
+    """
+    _deps, backend = clean_jobs_app
+    client = JobsClient(backend, settings=client_settings)
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        job_id = await _seed_terminal_job(conn, module_pg_schema.schema_name, status=status)
+        await _prune_into_archive(conn, module_pg_schema.schema_name, job_id)
+    finally:
+        await conn.close()
+
+    poll_handle = await client.get(job_id, result_adapter=_ORDER_ADAPTER)
+    wait_handle = await client.get(job_id, result_adapter=_ORDER_ADAPTER)
+    assert poll_handle is not None and wait_handle is not None
+
+    with pytest.raises(expected_exception) as poll_exc:
+        await poll_handle.poll_result(read_timeout=_POLL_READ_TIMEOUT)
+    with pytest.raises(expected_exception) as wait_exc:
+        await wait_handle.wait()
+
+    assert poll_exc.value.row.id == job_id
+    assert poll_exc.value.row.archived is True
+    assert wait_exc.value.row.archived is True
+    if reason is not None:
+        assert isinstance(poll_exc.value, ResultUnavailable)
+        assert isinstance(wait_exc.value, ResultUnavailable)
+        assert poll_exc.value.reason == wait_exc.value.reason == reason
 
 
 @pytest.mark.integration
