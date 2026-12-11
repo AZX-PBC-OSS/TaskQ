@@ -169,9 +169,7 @@ preserved``,
                                                    classified — no rename
                                                    dropped it, the gap is
                                                    just as old as the table;
-                                                   pinned by tests/test_obs_
-                                                   pg_write_failure_
-                                                   classification.py).
+                                                   pinned by tests/test_obs_log_events_level.py).
 ``pool-release-failed``,               ANOMALY     Pool/conn anomalies
 ``pool-conn-dead-on-acquire``,                     (WARNING/ERROR: survive
 ``slot-pool-acquire-failed``,                      everywhere by the stdlib

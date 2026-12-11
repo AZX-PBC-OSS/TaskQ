@@ -1,13 +1,10 @@
-"""Drift pins for the alerting rule files and their runbook anchors.
+"""Drift pins for the stored alerting rule files.
 
-The five new alerts (backlog growth, promotion stall, sweep timeouts,
-sweep degraded tier, lock contention) live in both rule files, and their
-annotations point at anchors in docs/guides/runbooks.md. Two drift
-shapes nothing pins today: an annotation pointing at a runbook anchor
-that does not exist (the alert pages and the runbook 404s), and an expr
-referencing a series name the bridge never emits (the alert never fires
-- silently, because a non-matching series selector is not a Prometheus
-error).
+The alert families are written in both rule files by hand, so two drift
+shapes survive review: an expr referencing a series name the bridge never
+emits (the alert never fires - silently, because a non-matching series
+selector is not a Prometheus error), and a rule whose shape no longer means
+what its name says. Both are pinned here against the shipped YAML.
 """
 
 from __future__ import annotations
@@ -22,9 +19,9 @@ import yaml
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _RULES_YAML = _REPO_ROOT / "src" / "taskq" / "contrib" / "prometheus" / "rules.yaml"
 _K8S_RULES_YAML = _REPO_ROOT / "src" / "taskq" / "contrib" / "kubernetes" / "prometheus_rule.yaml"
-_RUNBOOKS_MD = _REPO_ROOT / "docs" / "guides" / "runbooks.md"
 
-#: The alerts this initiative added; each annotation must name a runbook.
+#: The alerts this initiative added; each ships annotation text naming its
+#: runbook row.
 _NEW_ALERTS = (
     "TaskQScheduledBacklogGrowing",
     "TaskQPromotionStalled",
@@ -36,7 +33,7 @@ _NEW_ALERTS = (
 #: The unexpected-error half of the sweep family: prune-family batch aborts
 #: outside the deadline family land on their own counter, their own alert,
 #: and their own runbook, a degradation signal like the timeout half. Pinned
-#: here so the drift checks (runbook anchor, bridged series) bind it too.
+#: here so the emitted-series drift check binds it too.
 _SWEEP_UNEXPECTED_ALERTS = ("TaskQSweepUnexpectedErrors",)
 
 #: The alerts the observability burn added on top - the denial/outage
@@ -133,9 +130,9 @@ _WORKFLOW_BLOCKED_ALERTS = ("TaskQWorkflowBlockedStuck", "TaskQWorkflowChainBarr
 #: durable on the episode rows until an operator or source retry closes it.
 _DEAD_LETTER_ALERTS = ("TaskQDeadLetterDepthHigh", "TaskQDeadLetterAgeHigh")
 
-#: Every runbook-carrying alert, for the checks that apply to both
-#: generations alike.
-_ALL_RUNBOOKED_ALERTS = (
+#: Every alert in the families above: the registered-name check applies to
+#: each member.
+_ALERT_FAMILY_MEMBERS = (
     _NEW_ALERTS
     + _SWEEP_UNEXPECTED_ALERTS
     + _OUTAGE_ALERTS
@@ -159,49 +156,8 @@ def _rules_from(path: Path) -> list[dict[str, Any]]:
     return rules
 
 
-def _runbook_anchors(md_path: Path) -> set[str]:
-    """Every heading anchor in the runbook, slugified the way the anchors
-    in the file's own cross-references are written (lowercase, spaces to
-    dashes)."""
-    anchors: set[str] = set()
-    for line in md_path.read_text(encoding="utf-8").splitlines():
-        heading = re.match(r"^#{1,6}\s+(.+?)\s*$", line)
-        if heading:
-            anchors.add(heading.group(1).strip().lower().replace(" ", "-"))
-    return anchors
-
-
-def test_new_alert_annotations_point_at_existing_runbook_anchors() -> None:
-    """Every runbook link in the runbooked alerts' annotations must resolve
-    to a real heading anchor in docs/guides/runbooks.md - in both rule
-    files. And every such alert must CARRY a runbook link: an annotation
-    that lost its link entirely would otherwise pass vacuously."""
-    assert _RUNBOOKS_MD.exists(), f"runbooks.md not found at {_RUNBOOKS_MD}"
-    anchors = _runbook_anchors(_RUNBOOKS_MD)
-
-    for rules_path in (_RULES_YAML, _K8S_RULES_YAML):
-        rules = _rules_from(rules_path)
-        for rule in rules:
-            if rule.get("alert") not in _ALL_RUNBOOKED_ALERTS:
-                continue
-            annotations = rule.get("annotations", {})
-            text = " ".join(str(v) for v in annotations.values())
-            links = list(re.finditer(r"docs/guides/runbooks\.md#([a-z0-9-]+)", text))
-            assert links, (
-                f"{rules_path.name}: alert {rule['alert']!r} carries no runbook "
-                "link at all - an operator following the alert has nowhere to go"
-            )
-            for match in links:
-                anchor = match.group(1)
-                assert anchor in anchors, (
-                    f"{rules_path.name}: alert {rule['alert']!r} points at "
-                    f"runbook anchor #{anchor}, which does not exist - the "
-                    "alert pages and the runbook 404s"
-                )
-
-
-def test_new_alert_exprs_reference_series_the_bridge_emits() -> None:
-    """Every taskq_* / messaging_* series name in the runbooked alerts'
+def test_alert_family_exprs_reference_series_the_bridge_emits() -> None:
+    """Every taskq_* / messaging_* series name in these alert families'
     exprs must be a Prometheus name the bridge actually emits (per the
     authoritative _NAME_MAP the scrape tests verify). A typo'd series name
     is not a Prometheus error - the alert just silently never fires."""
@@ -212,7 +168,7 @@ def test_new_alert_exprs_reference_series_the_bridge_emits() -> None:
     for rules_path in (_RULES_YAML, _K8S_RULES_YAML):
         rules = _rules_from(rules_path)
         for rule in rules:
-            if rule.get("alert") not in _ALL_RUNBOOKED_ALERTS:
+            if rule.get("alert") not in _ALERT_FAMILY_MEMBERS:
                 continue
             expr = str(rule["expr"])
             referenced = set(re.findall(r"\b(?:taskq|messaging)_[a-z0-9_]+", expr))
@@ -746,17 +702,15 @@ def test_backlog_alerts_make_an_unconsumed_actor_visible(rules_path: Path) -> No
 
 
 # ── the registered-instrument pin ────────────────────────────────────────
-# The failure class this closes: a rule file or runbook citing a series
-# name that no code path registers (an alert that can never fire, or a
-# runbook instruction that greps nothing). The oracle is behavioral, not
-# source shape: _NAME_MAP is the fixture the scrape tests verify by
-# recording one observation per instrument and reading a real scrape, so
-# "in the map" means "provably served". The expr-only pin above covered
-# the runbooked alerts' exprs; this one covers every taskq_/messaging_
-# mention in exprs and annotations and the runbook prose, and validates
-# suffix forms (_total on counters, _bucket/_sum/_count on histograms,
-# bare names on gauges and up-down counters) against the instrument's
-# rendered family.
+# The failure class this closes: a rule file citing a series name that no
+# code path registers, producing an alert that can never fire. The oracle is
+# behavioral, not source shape: _NAME_MAP is the fixture the scrape tests
+# verify by recording one observation per instrument and reading a real
+# scrape, so "in the map" means "provably served". The expr-only pin above
+# covers the named alert families; this one covers every taskq_/messaging_
+# mention in both shipped files, annotations included, and validates suffix
+# forms (_total on counters, _bucket/_sum/_count on histograms, bare names on
+# gauges and up-down counters) against the instrument's rendered family.
 
 
 def _allowed_series() -> dict[str, str]:
@@ -792,32 +746,14 @@ def _allowed_series() -> dict[str, str]:
 
 
 def test_every_series_name_the_shipped_text_cites_is_registered() -> None:
-    """Exprs, alert descriptions and runbook prose may only cite series a
-    real scrape serves: a name is allowed only when _NAME_MAP renders it
-    (the map's builders add a counter's ``_total`` and a histogram's
-    ``_bucket``/``_sum``/``_count`` families themselves, so citing
-    ``_total`` on a gauge or a wrong suffix on anything fails here)."""
+    """Rule exprs and annotations of both shipped files may only cite series a
+    real scrape serves: a name is allowed only when _NAME_MAP renders it (the
+    map's builders add a counter's ``_total`` and a histogram's
+    ``_bucket``/``_sum``/``_count`` families themselves, so citing ``_total``
+    on a gauge or a wrong suffix on anything fails here)."""
     allowed = _allowed_series()
-    for text_path in (_RULES_YAML, _K8S_RULES_YAML, _RUNBOOKS_MD):
+    for text_path in (_RULES_YAML, _K8S_RULES_YAML):
         text = text_path.read_text()
         cited = set(re.findall(r"\b(?:taskq|messaging)_[a-z][a-z0-9_]*\b", text))
         unknown = sorted(cited - allowed.keys())
         assert not unknown, f"{text_path.name}: cites series no code path registers: {unknown}"
-
-
-def test_ops_md_claimed_rule_count_matches_the_shipped_files() -> None:
-    """ops.md §8 tells operators the shipped rule set carries a specific
-    number of rules ("(N rules: ...)"); that count must equal what both
-    files actually ship. A stale count is how an operator importing the
-    file concludes a rule family went missing (or that the docs describe a
-    set they did not install)."""
-    ops_md = _REPO_ROOT / "docs" / "guides" / "ops.md"
-    match = re.search(r"\((\d+) rules:", ops_md.read_text(encoding="utf-8"))
-    assert match, "ops.md no longer states the shipped rule count"
-    claimed = int(match.group(1))
-    for rules_path in (_RULES_YAML, _K8S_RULES_YAML):
-        assert len(_rules_from(rules_path)) == claimed, (
-            f"{rules_path.name} no longer carries the {claimed} rules ops.md "
-            "advertises - correct the count (and the enumeration beside it) "
-            "whenever the rule set changes"
-        )

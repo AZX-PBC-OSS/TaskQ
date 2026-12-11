@@ -1,14 +1,13 @@
 """The two shipped rule files stay in lockstep on the fields an operator reads.
 
 ``contrib/prometheus/rules.yaml`` and ``contrib/kubernetes/prometheus_rule.yaml``
-exist so the same rules ship as a plain file or as a PrometheusRule CRD. Two
-gates already cover them, and both stop short of the annotation text:
+exist so the same rules ship as a plain file or as a PrometheusRule CRD. One gate
+already covers them, and it stops short of the annotation text:
 
-- ``test_alert_rules_match_across_plain_and_k8s_files`` compares each alert's
-  ``expr`` / ``for`` / ``severity`` — ``_alerts_from_groups`` returns
-  ``dict[str, tuple[str, str, str]]``, a shape that cannot carry annotations;
-- ``test_every_runbook_alert_row_names_a_rule_shipped_in_both_files`` compares
-  the alert NAME SETS only.
+- ``test_alert_rules_match_across_plain_and_k8s_files`` compares the alert name
+  sets and each alert's ``expr`` / ``for`` / ``severity`` — ``_alerts_from_groups``
+  returns ``dict[str, tuple[str, str, str]]``, a shape that cannot carry
+  annotations.
 
 So the ``summary`` and ``description`` annotations — the text the operator
 actually reads when paged, and the only part of these files whose prose is
