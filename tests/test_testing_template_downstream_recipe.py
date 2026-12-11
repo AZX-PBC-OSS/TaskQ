@@ -39,6 +39,14 @@ real PostgreSQL, that it ran against the databases the recipe built:
 * the assembled project carries two test modules, so the nested ``-n 2`` run
   gives concurrent workers their own worker-qualified template prefixes.
 
+The fast-integration composition is the full fast-integration stack: its own
+Postgres and Redis containers, a session-sealed template, a clone per module,
+the published per-test reset, and a per-test live-worker fixture that executes
+a job end to end. Its containers are disposable and carry the run token as a label,
+so the test also proves the session left no container (and therefore no
+database) behind; the two cluster-backed recipes above own the
+zero-database-leak assertion on a persistent cluster.
+
 The assembled recipe creates cluster-level roles for its least-privilege
 build, so it runs against a dedicated disposable PostgreSQL container instead
 of mutating roles on the shared session cluster.
@@ -48,14 +56,10 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
-import os
-import subprocess
-import sys
 from collections.abc import AsyncIterator, Iterator, Mapping
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
-from xml.etree import ElementTree
 
 import asyncpg
 import pytest
@@ -63,31 +67,23 @@ import pytest_asyncio
 
 from taskq.testing._shared_containers import (
     creator_labels,
+    remove_container_with_volumes,
     skip_test_without_docker,
     with_ephemeral_data,
 )
 from taskq.testing.template import drop_scratch_db, drop_template_db, template_db_name
 from tests._docs_examples import iter_examples
+from tests._downstream_pytest import (
+    DOWNSTREAM_PYTEST_INI,
+    assert_downstream_session,
+    inherited_environment,
+    run_downstream_pytest,
+    write_downstream_project,
+)
 
 pytestmark = pytest.mark.integration
 
-#: The downstream projects are separate pytest processes; bound each one below
-#: the suite-wide ``--timeout=300`` so a wedged build fails here with this
-#: harness's message and the child's captured output, not the plugin's.
-_DOWNSTREAM_RUN_TIMEOUT_SECS = 240
-
-#: JUnit report each downstream session writes, so the outer test can prove how
-#: many tests actually ran instead of trusting an exit code alone.
-_DOWNSTREAM_REPORT_NAME = "downstream-report.xml"
-
 _POSTGRES_IMAGE = "postgres:18-alpine"
-
-_DOWNSTREAM_PYTEST_INI = """\
-[pytest]
-asyncio_mode = auto
-asyncio_default_fixture_loop_scope = module
-asyncio_default_test_loop_scope = module
-"""
 
 #: The minimal suite's assertions. They read the database the recipe produced,
 #: not the recipe's implementation.
@@ -358,10 +354,185 @@ async def test_pre_migrate_grants_reach_the_reader_and_post_clone_setup_limits_c
 """
 
 
+#: The fast-integration project's second module. Two independent module scopes
+#: give concurrent xdist workers (which each own session-scoped containers and
+#: templates) real work without sharing a database. This module also pins two
+#: contracts the guide's own compact round-trip module does not repeat:
+#:
+#: * both session containers actually carry ``taskq.test.run-token=<RUN_TOKEN>``
+#:   (a positive control so the parent's empty-list leak gates cannot pass
+#:   vacuously if the label contract drifts);
+#: * repeated ``live_worker`` acquisitions across consecutive tests each finish
+#:   teardown (task done, database connections closed) strictly before the next
+#:   test's ``reset_schema`` runs.
+_FAST_INTEGRATION_SECOND_MODULE = """\
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from typing import Any
+from uuid import UUID
+
+import asyncpg
+import docker
+import pytest
+import pytest_asyncio
+from pydantic import BaseModel
+
+from taskq import ActorRef, TaskQ, actor
+from taskq.migrate import discover
+from taskq.testing import wait_for_condition
+from taskq.testing.fixtures import ModulePgSchema
+
+RUN_TOKEN = hashlib.sha256(os.environ["TASKQ_TEST_RUN_TOKEN"].encode()).hexdigest()[:12]
+
+
+class EchoPayload(BaseModel):
+    message: str
+
+
+class EchoResult(BaseModel):
+    echoed: str
+
+
+@actor(name="echo")
+async def echo(payload: EchoPayload) -> EchoResult:
+    return EchoResult(echoed=payload.message)
+
+
+@dataclass
+class _WorkerLifecycleState:
+    workers: list[asyncio.Task[int]] = field(default_factory=list)
+    last_job_ids: list[UUID] = field(default_factory=list)
+
+
+@pytest.fixture(scope="module")
+def actor_registry() -> dict[str, ActorRef[Any, Any]]:
+    return {echo.name: echo}
+
+
+@pytest.fixture(scope="module")
+def worker_lifecycle_state() -> Iterator[_WorkerLifecycleState]:
+    state = _WorkerLifecycleState()
+    yield state
+    for worker in state.workers:
+        assert worker.done(), "live_worker task outlived its test teardown"
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def assert_prior_worker_stopped_before_reset(
+    module_pg_schema: ModulePgSchema,
+    worker_lifecycle_state: _WorkerLifecycleState,
+) -> None:
+    \"\"\"Verify any earlier test's live worker stopped before clean_pg_conn resets.\"\"\"
+    if not worker_lifecycle_state.workers:
+        return
+    for prior in worker_lifecycle_state.workers:
+        assert prior.done(), (
+            "previous live_worker task is still running before the next test's reset_schema"
+        )
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        if worker_lifecycle_state.last_job_ids:
+            prior_job_id = worker_lifecycle_state.last_job_ids.pop()
+            # Observing the previous test's row proves this check ran strictly
+            # before clean_pg_conn's reset_schema truncated the table.
+            assert (
+                await conn.fetchval('SELECT count(*) FROM "taskq".jobs WHERE id = $1', prior_job_id)
+                == 1
+            ), "expected pre-reset check to run before clean_pg_conn truncated prior job rows"
+
+        async def _no_other_backends() -> bool:
+            other = await conn.fetchval(
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND pid <> pg_backend_pid()"
+            )
+            return int(other) == 0
+
+        await wait_for_condition(
+            _no_other_backends,
+            description="previous live_worker closed all database connections before reset",
+            timeout=2.0,
+        )
+    finally:
+        await conn.close()
+
+
+async def test_session_containers_carry_the_run_token_label(
+    pg_container: Any,
+    redis_container: Any,
+) -> None:
+    expected_ids: set[str] = set()
+    for container in (pg_container, redis_container):
+        wrapped = container.get_wrapped_container()
+        wrapped.reload()
+        assert wrapped.labels.get("taskq.test.run-token") == RUN_TOKEN, (
+            f"expected container {wrapped.id} to carry label taskq.test.run-token={RUN_TOKEN!r}, "
+            f"got {wrapped.labels!r}"
+        )
+        expected_ids.add(str(wrapped.id))
+
+    client = docker.from_env()
+    try:
+        matched_ids = {
+            str(c.id)
+            for c in client.containers.list(
+                all=True, filters={"label": f"taskq.test.run-token={RUN_TOKEN}"}
+            )
+        }
+    finally:
+        client.close()
+    assert expected_ids <= matched_ids, (
+        f"Docker label filter for taskq.test.run-token={RUN_TOKEN!r} missed session containers: "
+        f"expected {expected_ids}, matched {matched_ids}"
+    )
+
+
+async def test_a_second_module_gets_its_own_migrated_clone(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    conn = clean_pg_conn
+    database = str(await conn.fetchval("SELECT current_database()"))
+    # This module's own scratch clone, not the sealed template.
+    assert database.startswith("tq_sc_") and RUN_TOKEN in database
+    # It carries the template's complete migration ledger and starts empty.
+    assert await conn.fetchval(
+        'SELECT count(*) FROM "taskq".schema_migrations'
+    ) == len(discover())
+    assert await conn.fetchval('SELECT count(*) FROM "taskq".jobs') == 0
+
+
+@pytest.mark.parametrize("message", ["first", "second"])
+async def test_consecutive_live_workers_stop_before_the_next_reset(
+    module_pg_schema: ModulePgSchema,
+    live_worker: asyncio.Task[int],
+    worker_lifecycle_state: _WorkerLifecycleState,
+    message: str,
+) -> None:
+    assert not live_worker.done()
+    assert live_worker not in worker_lifecycle_state.workers
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        assert await conn.fetchval('SELECT count(*) FROM "taskq".jobs') == 0
+    finally:
+        await conn.close()
+    async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=module_pg_schema.schema_name) as client:
+        handle = await client.enqueue(echo, EchoPayload(message=message))
+        result = await handle.wait(timeout=60.0)
+    assert result == EchoResult(echoed=message)
+    worker_lifecycle_state.workers.append(live_worker)
+    worker_lifecycle_state.last_job_ids.append(handle.job_id)
+"""
+
+
 def _minimal_project(conftest: str) -> Mapping[str, str]:
     """The minimal downstream project: the published conftest plus its tests."""
     return {
-        "pytest.ini": _DOWNSTREAM_PYTEST_INI,
+        "pytest.ini": DOWNSTREAM_PYTEST_INI,
         "conftest.py": conftest,
         "test_template_clone.py": _MINIMAL_TESTS,
     }
@@ -370,7 +541,7 @@ def _minimal_project(conftest: str) -> Mapping[str, str]:
 def _assembled_project(conftest: str) -> Mapping[str, str]:
     """The assembled downstream project: the published conftest plus its tests."""
     return {
-        "pytest.ini": _DOWNSTREAM_PYTEST_INI,
+        "pytest.ini": DOWNSTREAM_PYTEST_INI,
         "conftest.py": conftest,
         "test_template_chain.py": _ASSEMBLED_TESTS,
         "test_template_chain_grants.py": _ASSEMBLED_GRANT_TESTS,
@@ -397,20 +568,9 @@ _READER_ROLE = "tq_recipe_reader"
 _ROLE_PASSWORD = "tq-recipe-role"
 
 
-def _write_downstream_project(root: Path, files: Mapping[str, str]) -> None:
-    """Write a downstream pytest project exactly as the guide publishes it."""
-    for name, content in files.items():
-        (root / name).write_text(content, encoding="utf-8")
-
-
 def _downstream_environment(pg_dsn: str, run_token: str) -> dict[str, str]:
-    """Environment for the minimal downstream pytest process.
-
-    Inherited ``PYTEST_*`` variables are dropped so this suite's own xdist,
-    addopts, and current-test state cannot reach the nested run - the
-    downstream project must stand on the composition it documents.
-    """
-    env = {name: value for name, value in os.environ.items() if not name.startswith("PYTEST_")}
+    """Environment for the minimal downstream pytest process."""
+    env = inherited_environment()
     env.update(
         {
             "TASKQ_TEST_PG_DSN": pg_dsn,
@@ -435,77 +595,11 @@ def _assembled_environment(admin_dsn: str, migrate_dsn: str, run_token: str) -> 
     return env
 
 
-def _run_downstream_pytest(
-    root: Path, env: dict[str, str], *extra_args: str
-) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(  # noqa: S603  # Why: fixed interpreter and pytest entry point, test-owned paths; no shell.
-        [
-            sys.executable,
-            "-m",
-            "pytest",
-            str(root),
-            "-c",
-            str(root / "pytest.ini"),
-            f"--confcutdir={root}",
-            f"--junitxml={root / _DOWNSTREAM_REPORT_NAME}",
-            "-p",
-            "no:cacheprovider",
-            "-q",
-            *extra_args,
-        ],
-        cwd=root,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=_DOWNSTREAM_RUN_TIMEOUT_SECS,
-        check=False,
-    )
-
-
-def _junit_totals(report: Path) -> dict[str, int]:
-    """Test/failure/error/skip totals from the downstream pytest report."""
-    attributes = ("tests", "failures", "errors", "skipped")
-    root = ElementTree.parse(report).getroot()  # noqa: S314  # Why: the report is written by this test's own pytest subprocess into tmp_path, not untrusted input.
-    suites = [root] if root.tag == "testsuite" else root.findall("testsuite")
-    return {
-        attribute: sum(int(suite.get(attribute, "0")) for suite in suites)
-        for attribute in attributes
-    }
-
-
-def _assert_downstream_session(
-    root: Path, env: dict[str, str], pytest_args: tuple[str, ...], *, expected_tests: int
-) -> None:
-    """Run one downstream project and prove its tests really executed."""
-    try:
-        result = _run_downstream_pytest(root, env, *pytest_args)
-    except subprocess.TimeoutExpired as exc:
-        captured = "\n".join(part for part in (exc.stdout, exc.stderr) if isinstance(part, str))
-        pytest.fail(
-            f"the downstream pytest session did not finish within "
-            f"{_DOWNSTREAM_RUN_TIMEOUT_SECS}s:\n{captured}"
-        )
-    assert result.returncode == 0, (
-        f"the downstream session failed (exit {result.returncode}):\n"
-        f"--- stdout ---\n{result.stdout}\n--- stderr ---\n{result.stderr}"
-    )
-    # An exit code alone would also accept a session that skipped every async
-    # test (a missing pytest-asyncio leaves async defs unexecuted), and the
-    # cleanup assertion would then pass on an unexercised recipe. The runner's
-    # own report pins how many tests ran.
-    report = root / _DOWNSTREAM_REPORT_NAME
-    assert report.exists(), (
-        f"the downstream session wrote no JUnit report at {report}; --- stdout ---\n{result.stdout}"
-    )
-    totals = _junit_totals(report)
-    assert totals == {
-        "tests": expected_tests,
-        "failures": 0,
-        "errors": 0,
-        "skipped": 0,
-    }, (
-        f"the downstream session must run {expected_tests} real-PostgreSQL tests: {totals}; --- stdout ---\n{result.stdout}"
-    )
+def _fast_integration_environment(run_token: str) -> dict[str, str]:
+    """Environment for the fast-integration project: it owns its containers."""
+    env = inherited_environment()
+    env["TASKQ_TEST_RUN_TOKEN"] = run_token
+    return env
 
 
 async def _databases_carrying(admin_dsn: str, database_token: str) -> list[str]:
@@ -532,6 +626,35 @@ async def _drop_token_databases(admin_dsn: str, database_token: str) -> None:
                 )
             else:
                 await drop_scratch_db(admin_dsn, name)
+
+
+def _token_containers(label_value: str) -> list[str]:
+    """IDs of containers the fast-integration recipe labelled with this run's token."""
+    import docker
+
+    client = docker.from_env()
+    try:
+        containers = client.containers.list(
+            all=True, filters={"label": f"taskq.test.run-token={label_value}"}
+        )
+    finally:
+        client.close()
+    return sorted(str(container.id) for container in containers)
+
+
+def _remove_token_containers(label_value: str) -> None:
+    """Best-effort removal of containers (and anonymous volumes) a failed run left behind."""
+    import docker
+
+    client = docker.from_env()
+    try:
+        for container in client.containers.list(
+            all=True, filters={"label": f"taskq.test.run-token={label_value}"}
+        ):
+            with contextlib.suppress(Exception):
+                remove_container_with_volumes(container)
+    finally:
+        client.close()
 
 
 def _new_downstream_root(tmp_path: Path) -> Path:
@@ -652,10 +775,10 @@ async def test_downstream_conftest_recipe_clones_and_cleans_up(
     database_token = _database_token(run_token)
     root = _new_downstream_root(tmp_path)
     minimal_conftest, _ = published_conftests
-    _write_downstream_project(root, _minimal_project(minimal_conftest))
+    write_downstream_project(root, _minimal_project(minimal_conftest))
 
     try:
-        _assert_downstream_session(
+        assert_downstream_session(
             root,
             _downstream_environment(pg_dsn, run_token),
             pytest_args,
@@ -686,10 +809,10 @@ async def test_downstream_assembled_recipe_chains_roles_and_cleans_up(
     database_token = _database_token(run_token)
     root = _new_downstream_root(tmp_path)
     _, assembled_conftest = published_conftests
-    _write_downstream_project(root, _assembled_project(assembled_conftest))
+    write_downstream_project(root, _assembled_project(assembled_conftest))
 
     try:
-        _assert_downstream_session(
+        assert_downstream_session(
             root,
             _assembled_environment(assembled_admin_dsn, assembled_migrate_dsn, run_token),
             pytest_args,
@@ -721,17 +844,17 @@ async def test_downstream_assembled_recipe_attempts_base_when_child_teardown_fai
         "        await drop_template_db(ADMIN_DSN, post_template, expected_prefix=template_prefix)\n",
         '        raise RuntimeError("post-phase template teardown failed")\n',
     )
-    _write_downstream_project(
+    write_downstream_project(
         root,
         {
-            "pytest.ini": _DOWNSTREAM_PYTEST_INI,
+            "pytest.ini": DOWNSTREAM_PYTEST_INI,
             "conftest.py": conftest,
             "test_template_chain.py": _ASSEMBLED_TESTS,
         },
     )
 
     try:
-        result = _run_downstream_pytest(
+        result = run_downstream_pytest(
             root,
             _assembled_environment(assembled_admin_dsn, assembled_migrate_dsn, run_token),
         )
@@ -793,17 +916,17 @@ async def _fail_post_phase_template(conn: asyncpg.Connection, schema: str) -> No
         "extra_setup=_mark_post_phase_template,",
         "extra_setup=_fail_post_phase_template,",
     )
-    _write_downstream_project(
+    write_downstream_project(
         root,
         {
-            "pytest.ini": _DOWNSTREAM_PYTEST_INI,
+            "pytest.ini": DOWNSTREAM_PYTEST_INI,
             "conftest.py": conftest,
             "test_template_chain.py": _ASSEMBLED_TESTS,
         },
     )
 
     try:
-        result = _run_downstream_pytest(
+        result = run_downstream_pytest(
             root,
             _assembled_environment(assembled_admin_dsn, assembled_migrate_dsn, run_token),
         )
@@ -815,3 +938,161 @@ async def _fail_post_phase_template(conn: asyncpg.Connection, schema: str) -> No
         )
     finally:
         await _drop_token_databases(assembled_admin_dsn, database_token)
+
+
+@pytest.fixture(scope="session")
+def fast_integration_recipe() -> tuple[str, str]:
+    """The guide's fast-integration conftest and companion test module, verbatim.
+
+    Selected by the fence markers the guide publishes for them, so a reworded
+    or reordered fence fails this extraction loudly instead of silently
+    testing a private copy. The companion module is the only ``complete test
+    module`` fence that consumes ``live_worker``; the ``actor_runner`` recipe
+    shares the marker but has its own extraction in
+    ``tests/test_actor_runner.py``.
+    """
+    examples = [example for example in iter_examples() if example.path == "docs/guides/testing.md"]
+    conftests = [
+        example
+        for example in examples
+        if "fast integration conftest using testcontainers" in example.info
+    ]
+    assert len(conftests) == 1, (
+        "expected exactly one fast-integration conftest fence in docs/guides/testing.md, "
+        f"found {len(conftests)}"
+    )
+    modules = [
+        example
+        for example in examples
+        if "extracted and run as an isolated downstream project" in example.info
+        and "live_worker" in example.code
+    ]
+    assert len(modules) == 1, (
+        "expected exactly one fast-integration test-module fence in docs/guides/testing.md, "
+        f"found {len(modules)}"
+    )
+    return conftests[0].code + "\n", modules[0].code + "\n"
+
+
+@pytest.mark.parametrize(
+    "pytest_args",
+    [pytest.param((), id="serial"), pytest.param(("-n", "2"), id="xdist")],
+)
+async def test_downstream_fast_integration_composition_runs_a_live_worker(
+    tmp_path: Path,
+    pytest_args: tuple[str, ...],
+    fast_integration_recipe: tuple[str, str],
+) -> None:
+    """The published stack boots, executes a job, resets per test, and cleans up.
+
+    The recipe creates its own containers, so the leak assertion is about
+    containers rather than databases on a shared cluster: every container it
+    starts carries the run token as a label, and none may outlive the session.
+    """
+    skip_test_without_docker()
+    run_token = str(tmp_path)
+    container_token = _database_token(run_token)
+    conftest, test_module = fast_integration_recipe
+    root = _new_downstream_root(tmp_path)
+    write_downstream_project(
+        root,
+        {
+            "pytest.ini": DOWNSTREAM_PYTEST_INI,
+            "conftest.py": conftest,
+            "test_round_trip.py": test_module,
+            "test_schema_clone.py": _FAST_INTEGRATION_SECOND_MODULE,
+        },
+    )
+
+    try:
+        assert_downstream_session(
+            root,
+            _fast_integration_environment(run_token),
+            pytest_args,
+            expected_tests=7,
+        )
+        remaining = _token_containers(container_token)
+        assert remaining == [], (
+            "the fast-integration composition left containers behind: "
+            f"{remaining}; its container context managers must remove them"
+        )
+    finally:
+        _remove_token_containers(container_token)
+
+
+def test_fast_integration_recipe_collects_without_environment_configuration(
+    tmp_path: Path,
+    fast_integration_recipe: tuple[str, str],
+) -> None:
+    """The self-contained container recipe needs no ambient run token."""
+    conftest, test_module = fast_integration_recipe
+    root = _new_downstream_root(tmp_path)
+    write_downstream_project(
+        root,
+        {
+            "pytest.ini": DOWNSTREAM_PYTEST_INI,
+            "conftest.py": conftest,
+            "test_round_trip.py": test_module,
+        },
+    )
+    env = inherited_environment()
+    env.pop("TASKQ_TEST_RUN_TOKEN", None)
+
+    result = run_downstream_pytest(root, env, "--collect-only")
+
+    assert result.returncode == 0, (
+        f"the standalone recipe failed to collect:\n{result.stdout}\n{result.stderr}"
+    )
+    assert "3 tests collected" in result.stdout, result.stdout
+
+
+def test_downstream_fast_integration_composition_cleans_up_after_test_failure(
+    tmp_path: Path,
+    fast_integration_recipe: tuple[str, str],
+) -> None:
+    """A failed live-worker test still removes its Postgres and Redis containers."""
+    skip_test_without_docker()
+    run_token = str(tmp_path)
+    container_token = _database_token(run_token)
+    conftest, test_module = fast_integration_recipe
+    failing_module = _replace_first(
+        test_module,
+        '    assert result == GreetResult(greeting="hello Ada")\n',
+        (
+            "    import docker, hashlib, os\n"
+            '    _tok = hashlib.sha256(os.environ["TASKQ_TEST_RUN_TOKEN"].encode()).hexdigest()[:12]\n'
+            "    _client = docker.from_env()\n"
+            "    try:\n"
+            "        assert len(_client.containers.list(\n"
+            '            all=True, filters={"label": f"taskq.test.run-token={_tok}"}\n'
+            "        )) >= 2\n"
+            "    finally:\n"
+            "        _client.close()\n"
+            '    raise RuntimeError("the test failed after the worker completed its job")\n'
+        ),
+    )
+    root = _new_downstream_root(tmp_path)
+    write_downstream_project(
+        root,
+        {
+            "pytest.ini": DOWNSTREAM_PYTEST_INI,
+            "conftest.py": conftest,
+            "test_round_trip.py": failing_module,
+        },
+    )
+
+    try:
+        result = run_downstream_pytest(
+            root,
+            _fast_integration_environment(run_token),
+            "-k",
+            "test_the_live_worker_executes_a_job_end_to_end",
+        )
+
+        assert result.returncode != 0, "the injected test failure must fail the session"
+        assert "the test failed after the worker completed its job" in result.stdout + result.stderr
+        assert _token_containers(container_token) == [], (
+            "a failed live-worker test must still remove its Postgres and Redis containers"
+        )
+    finally:
+        _remove_token_containers(container_token)

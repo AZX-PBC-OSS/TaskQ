@@ -1,16 +1,17 @@
-"""Tests for the ``actor_runner`` fixture.
+"""The ``actor_runner`` fixture's dispatch contract, and its published recipe.
 
-part 1: actor_runner calls a simple actor function returning a
-value; assert the returned value is correct.
+The fixture mirrors production dispatch: it omits ``ctx`` for handlers that do
+not declare one, injects only the DI parameters a handler declares, and
+derives the simulated lineage through the production ``resolve_job_lineage``.
+The tests here pin each of those decisions and the context a handler observes.
 
-part 2: pass a pre-fired cancel_event kwarg; assert
-ctx.cancellation_requested == True.
-
-Sanity: passing additional kwargs (e.g. http_client=mock_http) reaches the
-actor via ctx.deps["http_client"].
+The last test runs the guide's published ``actor_runner`` recipe as an
+isolated downstream pytest project, so the documented example is executed
+exactly as a consumer receives it rather than copied into a private test.
 """
 
 import asyncio
+from pathlib import Path
 
 import pytest
 from pydantic import BaseModel
@@ -25,15 +26,22 @@ from taskq.context import (
 from taskq.testing.fixtures import ActorRunnerCallable
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.job_context import JobContext
+from tests._docs_examples import iter_examples
+from tests._downstream_pytest import (
+    DOWNSTREAM_PYTEST_INI,
+    assert_downstream_session,
+    inherited_environment,
+    write_downstream_project,
+)
 
-# ── part 1: simple actor returns value ─────────────────────────
+# ── return values ──────────────────────────────────────────────
 
 
 async def test_actor_runner_simple_actor(
     actor_runner: ActorRunnerCallable,
     memory_jobs: InMemoryBackend,
 ) -> None:
-    """part 1: actor_runner calls a simple actor returning a value."""
+    """A synchronous handler's return value reaches the caller."""
 
     def my_actor(payload: object, ctx: JobContext[BaseModel]) -> str:
         return "hello"
@@ -46,7 +54,7 @@ async def test_actor_runner_async_actor(
     actor_runner: ActorRunnerCallable,
     memory_jobs: InMemoryBackend,
 ) -> None:
-    """part 1: actor_runner calls an async actor returning a value."""
+    """An async handler's return value reaches the caller."""
 
     async def my_async_actor(payload: object, ctx: JobContext[BaseModel]) -> int:
         return 42
@@ -55,16 +63,14 @@ async def test_actor_runner_async_actor(
     assert result == 42
 
 
-# ── part 2: pre-fired cancel_event ─────────────────────────────
+# ── cancellation ───────────────────────────────────────────────
 
 
 async def test_actor_runner_prefired_cancel_event(
     actor_runner: ActorRunnerCallable,
     memory_jobs: InMemoryBackend,
 ) -> None:
-    """part 2: passing a pre-fired cancel_event makes
-    ctx.cancellation_requested == True inside the actor.
-    """
+    """A pre-fired ``cancel_event`` makes ``ctx.cancellation_requested`` true."""
     evt = asyncio.Event()
     evt.set()
 
@@ -78,16 +84,14 @@ async def test_actor_runner_prefired_cancel_event(
     assert observed is True
 
 
-# ── Sanity: **deps kwargs reach actor via ctx.deps ────────────────────
+# ── dependency injection ──────────────────────────────────────────────
 
 
 async def test_actor_runner_deps_forwarded(
     actor_runner: ActorRunnerCallable,
     memory_jobs: InMemoryBackend,
 ) -> None:
-    """Sanity: passing additional kwargs reaches the actor via
-    ctx.deps["http_client"].
-    """
+    """Declared dependency kwargs reach the actor through ``ctx.deps``."""
 
     class MockHttp:
         pass
@@ -104,14 +108,14 @@ async def test_actor_runner_deps_forwarded(
     assert observed_dep is mock_http
 
 
-# ── Sanity: job_id and attempt are passed through ─────────────────────
+# ── job identity ───────────────────────────────────────────────────────
 
 
 async def test_actor_runner_custom_job_id(
     actor_runner: ActorRunnerCallable,
     memory_jobs: InMemoryBackend,
 ) -> None:
-    """Sanity: custom job_id and attempt are passed through to JobContext."""
+    """A caller-chosen ``job_id`` and ``attempt`` reach the context."""
     custom_id = new_uuid()
     observed_id: object | None = None
     observed_attempt: int | None = None
@@ -132,7 +136,7 @@ async def test_actor_runner_custom_job_id(
     assert observed_attempt == 3
 
 
-# ── part 4: deferral-cycle contract through the harness ────────
+# ── deferral cycles ────────────────────────────────────────────
 
 
 async def test_actor_runner_snooze_count_parameter_reaches_the_context(
@@ -142,12 +146,8 @@ async def test_actor_runner_snooze_count_parameter_reaches_the_context(
     """The ``snooze_count`` parameter exercises a deferral-cycled actor
     beyond first dispatch.
 
-    Without the parameter the harness silently defaulting to 0 would let
-    a snooze-N-then-succeed actor test pass while only ever exercising
-    first-dispatch behaviour - false confidence, the exact silent-gap
-    shape the issue tracks. The actor below is the documented contract
-    (keyed off ``ctx.snooze_count``, as the PG e2e pins): it must observe
-    the value the caller supplied.
+    The actor must observe the supplied deferral count rather than the
+    fixture's default of zero.
     """
     observed: list[int] = []
 
@@ -379,3 +379,54 @@ async def test_actor_runner_accepts_actor_ref_with_ctx(
     result = await actor_runner(ref_ctx_actor, CtxPayload(value=1), backend=memory_jobs)
     assert isinstance(result, str)
     assert result.startswith("ctx-")
+
+
+# ── the published recipe, executed downstream ─────────────────
+
+
+@pytest.fixture(scope="session")
+def published_actor_runner_recipe() -> str:
+    """The guide's complete ``actor_runner`` test module, verbatim.
+
+    Selected by the marker the guide publishes for downstream-executed test
+    modules plus the fixture the recipe consumes; a reworded or reordered
+    fence fails this extraction loudly instead of silently selecting nothing.
+    """
+    recipes = [
+        example
+        for example in iter_examples()
+        if example.path == "docs/guides/testing.md"
+        and "extracted and run as an isolated downstream project" in example.info
+        and "actor_runner" in example.code
+    ]
+    assert len(recipes) == 1, (
+        "expected exactly one actor_runner recipe fence in docs/guides/testing.md, "
+        f"found {len(recipes)}"
+    )
+    return recipes[0].code + "\n"
+
+
+def test_published_actor_runner_recipe_passes_downstream(
+    tmp_path: Path,
+    published_actor_runner_recipe: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The recipe runs standalone and imports this checkout, not an ambient one."""
+    root = tmp_path / "downstream"
+    root.mkdir()
+    write_downstream_project(
+        root,
+        {
+            "pytest.ini": DOWNSTREAM_PYTEST_INI,
+            "test_actor_runner_recipe.py": published_actor_runner_recipe,
+        },
+    )
+    wrong_checkout = tmp_path / "wrong-checkout"
+    (wrong_checkout / "taskq").mkdir(parents=True)
+    (wrong_checkout / "taskq" / "__init__.py").write_text(
+        'raise RuntimeError("the downstream project imported the wrong checkout")\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PYTHONPATH", str(wrong_checkout))
+
+    assert_downstream_session(root, inherited_environment(), (), expected_tests=4)

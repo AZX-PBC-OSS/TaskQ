@@ -15,22 +15,45 @@ application code never pulls in test-only helpers.
 
 ---
 
+## TL;DR: pick the cheapest tier that can fail
+
+| Tier | Use it for | Stack | Per-test cost | Isolation |
+|---|---|---|---|---|
+| **Unit** | Actor logic, payload shapes, retry/snooze decisions, cancellation, rate-limit arithmetic, anything the in-memory backend models | `InMemoryBackend(clock=FakeClock(...))` + `JobsClient` or `actor_runner`; stubs registered with `register_stub` | Milliseconds; a 100-test module finishes in well under a second | Process-local. Every test builds its own backend; nothing to clean up |
+| **Fast PG integration** | SQL the in-memory mirror cannot prove: migrations, transactions, constraint and CRUD conflicts, sweeps, archive/prune, workflow rows | `testcontainers` Postgres + a session-sealed template database (`taskq.testing.template`; clones use `CREATE DATABASE ... TEMPLATE` with `STRATEGY = WAL_LOG`) cloned per module, `reset_schema` per test, optionally a real Redis container | About 4 s for the first test of a session (containers plus template build), then roughly 50–150 ms per test for the clone and the per-test reset | One database per module (cloned from the template), truncated and re-seeded per test; one template and clone namespace per xdist worker |
+| **End-to-end** | The worker's own loop is the behaviour: bootstrap, dispatch → execute → terminal write, heartbeat/lease, ready signalling, graceful shutdown | The fast PG stack plus `worker_main_async(..., ready_event=...)` and a real broker | The fast PG cost plus a sub-second worker boot per test and about 0.5 s for a full enqueue → execute → assert cycle | One worker per test, booted after the per-test reset on that module's cloned database |
+
+Start at the unit tier. Move down only when the behaviour you are proving
+lives in a component the faster tier replaces with a fake: SQL semantics are
+the usual reason, the worker loop is the next. Never push an integration risk
+(queries, serialization, wiring) into a unit test by mocking the database —
+that is the one thing the faster tier cannot prove.
+
+Latency figures are wall-clock observations on a current developer laptop with
+the container images already pulled; treat them as orders of magnitude, not
+contracts. The dominant cost at every container tier is the first fixture in
+the session, which is why the recipes below seal one template per session and
+clone it rather than migrating per module.
+
+---
+
 ## Contents
 
-1. [InMemoryBackend](#inmemorybackend)
-2. [FakeClock](#fakeclock)
-3. [run_until_drained](#run_until_drained)
-4. [Testing workflows (the real-PG face)](#testing-workflows-the-real-pg-face)
-5. [Testing cancellation](#testing-cancellation)
-6. [Pytest fixtures](#pytest-fixtures)
-7. [Isolating logging state](#isolating-logging-state)
-8. [OTel test utilities](#otel-test-utilities)
-9. [Assertions](#assertions)
-10. [Job-row builders](#job-row-builders)
-11. [Chaos testing](#chaos-testing)
-12. [Property-based testing](#property-based-testing)
-13. [Integration tests](#integration-tests)
-14. [PostgreSQL template databases](#postgresql-template-databases)
+1. [TL;DR: pick the cheapest tier that can fail](#tldr-pick-the-cheapest-tier-that-can-fail)
+2. [InMemoryBackend](#inmemorybackend)
+3. [FakeClock](#fakeclock)
+4. [run_until_drained](#run_until_drained)
+5. [Testing workflows (the real-PG face)](#testing-workflows-the-real-pg-face)
+6. [Testing cancellation](#testing-cancellation)
+7. [Pytest fixtures](#pytest-fixtures)
+8. [Isolating logging state](#isolating-logging-state)
+9. [OTel test utilities](#otel-test-utilities)
+10. [Assertions](#assertions)
+11. [Job-row builders](#job-row-builders)
+12. [Chaos testing](#chaos-testing)
+13. [Property-based testing](#property-based-testing)
+14. [Integration tests](#integration-tests)
+15. [PostgreSQL template databases](#postgresql-template-databases)
 
 ---
 
@@ -43,11 +66,12 @@ terminal-write cycle including `unique_for` dedup, singleton enforcement,
 schedule CRUD, and archive/expiry simulation.
 
 ```python
-from datetime import datetime, timezone
-from taskq.testing.in_memory import InMemoryBackend
-from taskq.testing.clock import FakeClock
+from datetime import UTC, datetime
 
-clock = FakeClock(start=datetime.now(timezone.utc))
+from taskq import FakeClock
+from taskq.testing import InMemoryBackend
+
+clock = FakeClock(start=datetime.now(UTC))
 backend = InMemoryBackend(clock=clock)
 ```
 
@@ -62,13 +86,14 @@ real actor handlers. A stub is a callable that receives `(payload: dict, ctx)`
 and returns a result dict (or raises a control-flow exception):
 
 ```python
+from datetime import UTC, datetime
+
 import pytest
-from datetime import datetime, timezone
 from pydantic import BaseModel
-from taskq import actor
+
+from taskq import FakeClock, actor
 from taskq.client import JobsClient
-from taskq.testing.in_memory import InMemoryBackend
-from taskq.testing.clock import FakeClock
+from taskq.testing import InMemoryBackend
 
 
 class MyPayload(BaseModel):
@@ -85,7 +110,7 @@ async def double_value(payload: MyPayload) -> MyResult:
 
 
 async def test_double_value() -> None:
-    clock = FakeClock(start=datetime.now(timezone.utc))
+    clock = FakeClock(start=datetime.now(UTC))
     backend = InMemoryBackend(clock=clock)
     client = JobsClient(backend)
 
@@ -127,7 +152,7 @@ match the actor's configured behaviour.
 For actors with no DI dependencies, call the `ActorRef` directly to bypass
 the queue entirely:
 
-```python
+```python no-exec — not executed: fragment, names bound by an earlier fence
 async def test_actor_direct() -> None:
     result = await double_value(MyPayload(value=21))
     assert result.doubled == 42
@@ -203,10 +228,9 @@ the in-memory client in unit tests and the production facade unchanged:
 ```python
 from datetime import UTC, datetime
 
-from taskq import JobFilter, JobPage, TaskQClient
+from taskq import FakeClock, JobFilter, JobPage, TaskQClient
 from taskq.client import JobsClient
-from taskq.testing.clock import FakeClock
-from taskq.testing.in_memory import InMemoryBackend
+from taskq.testing import InMemoryBackend
 
 
 async def pending_jobs(client: TaskQClient) -> JobPage:
@@ -238,7 +262,8 @@ the same class object — see
 
 ```python
 from datetime import UTC, datetime, timedelta
-from taskq.testing.clock import FakeClock
+
+from taskq import FakeClock
 
 clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
 
@@ -253,9 +278,46 @@ absolute instant. Backward steps are safe; elapsed-time guards clamp to zero.
 `monotonic()` returns elapsed seconds from a fixed epoch so duration guards
 see a plausible non-zero starting value.
 
-Inject `FakeClock` anywhere a `Clock` is accepted: `InMemoryBackend`,
-`JobsClient`, rate-limit primitives with `backend="memory"`, and
-`ConcurrencyReservation(clock=clock)`.
+### Clock control matrix
+
+The clock is not a global. Each surface takes one explicitly, and one surface
+deliberately has none:
+
+| Surface | How the clock reaches it | Notes |
+|---|---|---|
+| `InMemoryBackend` | `InMemoryBackend(clock=clock)` | Required constructor argument. The fake backend's timestamps, backoff, grace periods, and drain auto-advance all read it. |
+| `JobsClient` | `JobsClient(backend, clock=clock)` | Defaults to `SystemClock()`. It stamps client-created batch rows and serves only as a fallback for schedule seeding when a pool-less backend exposes no clock; it does not forward its clock to backend construction or calls (pass the same clock to `InMemoryBackend(clock=clock)` separately). |
+| `TokenBucket` / `SlidingWindow` (memory backend) | `await bucket.acquire(clock=clock)` | Per-call, not constructor: only the clock argument is supplied per call — the memory primitives still retain admission state across calls (tokens/timestamp for `TokenBucket`, timestamp deque and/or TAT for `SlidingWindow`). |
+| `ConcurrencyReservation` (memory backend) | `ConcurrencyReservation(name, slots, lease, clock=clock)` | A constructor `clock` selects the in-memory slot table; lease expiry follows it. |
+| `RateLimitRegistry` | `registry.acquire(name, ..., clock=clock)`, `registry.peek(name, ..., clock=clock)` | Forwards the one clock to every primitive the call composes. |
+| A real worker | `di.register_value(Clock, Scope.PROCESS, clock)` | The worker reads `Clock` from `ProcessScope` and builds its backend with it. Any other scope is refused at bootstrap. |
+| PostgreSQL SQL | none — the database's own clock | `clock_timestamp()` / `statement_timestamp()` decide row times. `TaskQ(...)` intentionally takes no `clock=`. Use `pg_now(conn)` when a test computes a cutoff to compare against SQL-written rows. |
+
+Leading the worker with a fake clock is a DI registration, not a settings key:
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+from taskq.backend.clock import Clock
+from taskq.di import ProviderRegistry, Scope
+
+di = ProviderRegistry()
+di.register_value(Clock, Scope.PROCESS, clock)
+```
+
+Register the clock once at `Scope.PROCESS` and hand `di` to
+`worker_main_async(..., di_registry=di)`; the backend the worker builds, and
+every clock injection the dispatcher and boss loops perform, then follow it.
+The bootstrap refuses a `Clock` registered at any other scope rather than
+silently falling back to `SystemClock`.
+
+`FakeClock` satisfies the `Clock` protocol (`now()` and `monotonic()`), so it
+is accepted anywhere `taskq.backend.clock.Clock` is, including
+`ConcurrencyReservation(clock=clock)` and the rate-limit primitives above.
+
+The PostgreSQL boundary is hard, not a limitation of the fake: rows are
+stamped and compared by the server, so a Python-side fake cannot move them.
+Advance Postgres time by writing the timestamps you need into the rows (the
+`make_job_row` and `make_enqueue_args` builders accept them), or assert
+against `pg_now(conn)` instead of `datetime.now(UTC)`.
 
 ---
 
@@ -420,46 +482,41 @@ and the job ends terminal `cancelled` in-memory.
 import asyncio
 from datetime import UTC, datetime
 
-from taskq._ids import new_job_id
-from taskq.backend import EnqueueArgs
-from taskq.testing.clock import FakeClock
-from taskq.testing.in_memory import InMemoryBackend
+from taskq import FakeClock
+from taskq.testing import (
+    EmptyPayload,
+    InMemoryBackend,
+    JobContext,
+    make_enqueue_args,
+    wait_for_job_status,
+)
 
 
 async def test_cancel_mid_drain() -> None:
     clock = FakeClock(start=datetime(2025, 1, 1, tzinfo=UTC))
     backend = InMemoryBackend(clock=clock)
 
-    async def victim(payload, ctx):
+    async def victim_stub(payload: dict[str, object], ctx: JobContext[EmptyPayload]) -> None:
         await ctx.cancel_event.wait()  # park until the poller fires it
         ctx.check_cancelled()  # documented cooperative exit
 
-    backend.register_stub("victim", victim)
+    # Approximating the actor by name: pass its payload model explicitly so the
+    # runner still validates payloads against the real schema.
+    backend.register_stub("victim", victim_stub, payload_type=EmptyPayload)
 
-    job_id = new_job_id()
-    backend.register_cancel_event(job_id, asyncio.Event())
-    await backend.enqueue(
-        EnqueueArgs(
-            id=job_id,
-            actor="victim",
-            queue="default",
-            payload={},
-            max_attempts=3,
-            retry_kind="transient",
-            scheduled_at=clock.now(),
-        )
-    )
+    args = make_enqueue_args(actor="victim", payload={}, scheduled_at=clock.now())
+    backend.register_cancel_event(args.id, asyncio.Event())
+    await backend.enqueue(args)
 
     drain = asyncio.create_task(backend.run_until_drained(cancel_polling=True))
 
-    # Cancel mid-drain: wait until the job is running, then request the
-    # cancel the same way JobsClient.cancel() would.
-    while (await backend.get(job_id)).status != "running":
-        await asyncio.sleep(0.01)
-    await backend.write_cancel_request(job_id, None)
+    # Cancel mid-drain: wait until the running row is visible, then request
+    # the cancel the same way JobsClient.cancel() does.
+    await wait_for_job_status(backend, args.id, "running")
+    await backend.write_cancel_request(args.id, None)
 
     await drain
-    row = await backend.get(job_id)
+    row = await backend.get(args.id)
     assert row.status == "cancelled"
 ```
 
@@ -508,10 +565,10 @@ asyncio_default_fixture_loop_scope = "module"
 asyncio_default_test_loop_scope = "module"
 ```
 
-Pytest fixtures live in `taskq.testing.fixtures` and are imported into
-`tests/conftest.py` so they are available to all test modules. They are **not**
-re-exported from `taskq.testing.__init__` to avoid importing `pytest` and
-`asyncpg` at the top level.
+Pytest fixtures live in `taskq.testing.fixtures`; import them into your
+suite's `conftest.py` (or straight into a test module) so pytest can see them.
+They are **not** re-exported from `taskq.testing.__init__` to avoid importing
+`pytest` and `asyncpg` at the top level.
 
 ### Unit-test fixtures (no containers)
 
@@ -527,10 +584,159 @@ async def test_with_memory_jobs(memory_jobs: InMemoryBackend) -> None:
     ...
 ```
 
-(A bare-name stub like this still runs, but emits `StubPayloadTypeWarning`
-because the runner cannot see a declared payload model for it: pass the
-`ActorRef` or `payload_type=` as described in "Registering actor stubs" to
-validate payloads for real.)
+Passing the `ActorRef` lets the runner resolve the actor's declared payload
+model, so every payload is validated against the real schema before the stub
+runs. Registering by bare name cannot: the runner falls back to the permissive
+`PassthroughPayload` and emits `StubPayloadTypeWarning`, because a green
+test over that default would accept payload shapes a production worker
+rejects. Register by name only when you pass `payload_type=` explicitly (or
+`payload_type=PassthroughPayload` to opt into the permissive default
+deliberately).
+
+### The `actor_runner` recipe
+
+`actor_runner` builds the synthetic context and calls the handler directly, so
+it needs no backend drain and no containers. It mirrors production dispatch in
+the three decisions a handler can depend on: whether `ctx` is passed at all
+(the handler's own signature, or the `ActorRef`'s `wants_ctx`), which DI
+parameters are injected (only those the handler declares, drawn from the
+`**deps` you pass and also exposed as `ctx.deps`), and which job state the
+context reports (`job_id`, `attempt`, `snooze_count`, `parent_id`,
+`root_job_id`, `cancel_event`).
+
+A complete module, extracted and run as an isolated downstream project so the
+recipe is verified exactly as published:
+
+```python no-exec — complete test module; extracted and run as an isolated downstream project
+from __future__ import annotations
+
+import asyncio
+
+from pydantic import BaseModel
+
+from taskq import JobContext as ProductionJobContext
+from taskq import actor, new_uuid
+from taskq.testing import JobContext
+from taskq.testing.fixtures import (  # noqa: F401  # pytest fixtures
+    ActorRunnerCallable,
+    actor_runner,
+    memory_jobs,
+)
+
+
+class ChargePayload(BaseModel):
+    order_id: str
+
+
+class HttpClient:
+    """Any collaborator an actor declares; the fixture injects it by name."""
+
+    async def post(self, path: str) -> str:
+        return f"receipt:{path}"
+
+
+@actor(name="charge_order")
+async def charge_order(
+    payload: ChargePayload,
+    # The decorator recognises the production context class as the ctx
+    # parameter; the fixture passes its subclass, so this annotation is what a
+    # real worker sees and it accepts the test context unchanged.
+    ctx: ProductionJobContext[ChargePayload],
+    http_client: HttpClient,
+) -> str:
+    return await http_client.post(payload.order_id)
+
+
+async def test_the_context_reports_the_simulated_job(
+    actor_runner: ActorRunnerCallable,
+    memory_jobs,
+) -> None:
+    observed: dict[str, object] = {}
+
+    async def handler(payload: ChargePayload, ctx: JobContext[ChargePayload]) -> None:
+        observed["job_id"] = ctx.job_id
+        observed["attempt"] = ctx.attempt
+        observed["parent_id"] = ctx.parent_id
+        observed["root_job_id"] = ctx.root_job_id
+
+    job_id, parent_id, root_id = new_uuid(), new_uuid(), new_uuid()
+    await actor_runner(
+        handler,
+        ChargePayload(order_id="ord-1"),
+        backend=memory_jobs,
+        job_id=job_id,
+        attempt=2,
+        parent_id=parent_id,
+        root_job_id=root_id,
+    )
+
+    assert observed == {
+        "job_id": job_id,
+        "attempt": 2,
+        "parent_id": parent_id,
+        "root_job_id": root_id,
+    }
+
+
+async def test_a_prefired_cancel_event_is_visible(
+    actor_runner: ActorRunnerCallable,
+    memory_jobs,
+) -> None:
+    cancel_event = asyncio.Event()
+    cancel_event.set()
+    observed: list[bool] = []
+
+    async def handler(payload: ChargePayload, ctx: JobContext[ChargePayload]) -> None:
+        observed.append(ctx.cancellation_requested)
+
+    await actor_runner(
+        handler,
+        ChargePayload(order_id="ord-1"),
+        backend=memory_jobs,
+        cancel_event=cancel_event,
+    )
+
+    assert observed == [True]
+
+
+async def test_declared_dependencies_are_injected(
+    actor_runner: ActorRunnerCallable,
+    memory_jobs,
+) -> None:
+    http_client = HttpClient()
+
+    result = await actor_runner(
+        charge_order,
+        ChargePayload(order_id="/charges/7"),
+        backend=memory_jobs,
+        http_client=http_client,
+    )
+
+    assert result == "receipt:/charges/7"
+
+
+async def test_the_testing_context_is_a_production_context(
+    actor_runner: ActorRunnerCallable,
+    memory_jobs,
+) -> None:
+    observed: list[ProductionJobContext[ChargePayload]] = []
+
+    async def handler(payload: ChargePayload, ctx: ProductionJobContext[ChargePayload]) -> None:
+        observed.append(ctx)
+
+    await actor_runner(handler, ChargePayload(order_id="ord-1"), backend=memory_jobs)
+
+    # A handler typed against the production class accepts the fixture's
+    # context unchanged (the testing class is a subclass), so the same handler
+    # body runs under a worker and under the fixture without a cast.
+    assert isinstance(observed[0], JobContext)
+```
+
+The typings line up in both directions: `taskq.testing.JobContext` is a
+subclass of `taskq.context.JobContext`, so a handler annotated with the
+production class accepts what the fixture passes under strict `pyright` and
+`ty`, and a handler annotated with the testing class gets the extra assertion
+surface (`deps`, `progress_reports`, `abort_requested`) without a cast.
 
 ### Integration fixtures (Postgres + Redis containers)
 
@@ -543,7 +749,7 @@ use them):
 | `module_pg_schema` | module | `ModulePgSchema` | Per-file schema (worker-qualified hashed name). Migrates + seeds once. |
 | `module_pg_pool` | module | `asyncpg.Pool` | Shared pool on the module schema. |
 | `module_jobs_app` | module | `JobsApp` | Shared `WorkerDeps` + `PostgresBackend`. |
-| `clean_pg_conn` | function | `asyncpg.Connection` | Truncates + re-seeds within the module schema. |
+| `clean_pg_conn` | function | `asyncpg.Connection` | Runs `reset_schema(conn, schema)` before yielding: `truncate_schema` plus the default-actor seed. |
 | `clean_jobs_app` | function | `JobsApp` | Truncate + re-seed, then open `WorkerDeps` + backend. |
 | `worker_with_running_job` | function | `(worker_id, job_id, conn)` | Pre-created worker + running job on `clean_pg_conn`. |
 | `redis_container` | session | `RedisContainer` | Dragonfly v2.0.0 (Redis-compatible wire protocol), started with `--dbnum 1024 --proactor_threads 2 --maxmemory 512mb`. |
@@ -556,6 +762,33 @@ use them):
 
 `redis_url_for(container, db)` is a published helper (not a fixture) that
 builds a `redis://host:port/{db}` URL for any container.
+
+#### The per-test reset chain
+
+The reset is three layers, each useful on its own; `clean_pg_conn` is the
+convenience wrapper over the other two, not a fourth mechanism:
+
+1. `truncate_schema(conn, schema)` truncates every TaskQ table with
+   `TRUNCATE ... CASCADE`, resets their triggers, and restores the workflow
+   emit-intent rotation singleton. `schema_migrations` is deliberately left
+   intact: the database is still migrated, it is just empty.
+2. `reset_schema(conn, schema)` is `truncate_schema` followed by
+   `seed_actors(conn, schema)`, which re-inserts the default `actor_config`
+   rows.
+3. `clean_pg_conn` opens a connection on the module's cloned database, calls
+   `reset_schema` once before your test, and closes the connection at
+   teardown.
+
+Use `clean_pg_conn` unless you need one of the halves: a suite that seeds its
+own actor set calls `truncate_schema` and seeds exactly what it wants; a suite
+that already holds a connection (a `module_pg_pool` checkout, a worker-aware
+fixture) calls `reset_schema` on it. Tables your own `extra_setup` added are
+not in TaskQ's truncate list and remain yours to reset.
+
+Do not hand-roll a truncate loop for the taskq tables: a hand-written list
+drifts the first time a migration adds a table with a foreign key, and the
+failure is a stale row that turns an `INSERT` into an `UPDATE` while every
+assertion still passes.
 
 The PG fixtures above request a `pg_dsn` fixture **by name**; it is part of
 the contract but is deliberately NOT published (how you provision Postgres is
@@ -582,8 +815,8 @@ override; see
 [PostgreSQL template databases](#postgresql-template-databases) for the
 composition and its lifecycle.
 
-For reference, TaskQ's OWN suite (`tests/conftest.py`) defines these
-additional fixtures: they are repo-private, not published:
+For reference, TaskQ's own suite defines these additional fixtures: they are
+repo-private, not published:
 
 | Fixture | Scope | Yields | Notes |
 |---|---|---|---|
@@ -611,11 +844,21 @@ async def test_pg_backend(clean_jobs_app: JobsApp) -> None:
 
 ### Health-socket isolation under xdist
 
-`WorkerSettings.health_socket_path` defaults to the shared path
-`/tmp/taskq_health.sock`. Two in-process workers racing to bind it (e.g. under
-pytest-xdist) lose with `EADDRINUSE` or silently steal each other's socket.
-Mint a unique path per test with `taskq.testing.health.unique_health_sock_path`
-and pass it at settings construction time:
+The `health_socket_path` **setting** defaults to the static
+`/tmp/taskq_health.sock`, but that value is only what a settings object carries
+when nobody configured it. A worker started by the `taskq worker` CLI
+substitutes `default_worker_health_socket_path()` — `/tmp/taskq_health_<pid>.sock`
+— whenever neither the flag, `TASKQ_HEALTH_SOCKET_PATH`, nor the `.env` cascade
+set a path, so two co-located CLI workers do not collide.
+
+An in-process worker built from a settings object does not go through that CLI
+step, so it binds whatever the object says — the shared static path by default.
+Two such workers sharing one path collide at bind time: startup's stale-socket
+check leaves a live connectable socket intact rather than stealing it, so the
+loser gets `EADDRINUSE`, logs a `health-server-unavailable` warning, and
+continues boot without the Unix health listener (while any independently
+configured TCP health listener remains unaffected). Mint a unique path per
+worker and pass it at settings construction time:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 from taskq.testing.health import unique_health_sock_path
@@ -829,9 +1072,36 @@ assert_has_otel_event(
 | Helper | Description |
 |---|---|
 | `wait_for(event, timeout=2.0)` | Wait for an `asyncio.Event` with test-failure semantics on timeout. |
+| `wait_for_condition(condition, *, description, timeout=5.0)` | Poll a synchronous or async predicate until true; on timeout it fails naming what never became true. |
+| `wait_for_job_status(backend, job_id, status, *, timeout=2.0)` | Poll a backend until the row reaches a status, and return the row. |
 | `wait_for_leader(deps, timeout=5.0)` | Wait for the leader event on `WorkerDeps`. |
 | `pg_now(conn)` | Return PG's `clock_timestamp()`: use instead of `datetime.now(UTC)` for cutoffs compared against SQL-written rows. |
 | `plain_cli_output(output)` | Strip ANSI escapes and collapse whitespace for stable CLI-output assertions. |
+
+Never poll with `asyncio.sleep(...)` in a test: a fixed nap is either slower
+than it needs to be or, on a loaded runner, shorter than the work. The two
+wait helpers poll on a monotonic deadline and fail with a message that names
+the observable, so a timeout says what never happened instead of a bare
+assertion later on.
+
+```python
+import asyncio
+
+from taskq.testing import plain_cli_output, wait_for_condition
+
+
+async def test_cli_reports_ready() -> None:
+    printed: list[str] = []
+
+    async def print_banner() -> None:
+        printed.append("\x1b[32mready\x1b[0m")
+
+    task = asyncio.create_task(print_banner())
+    await wait_for_condition(lambda: bool(printed), description="the CLI printed its banner")
+    await task
+
+    assert plain_cli_output(printed[0]) == "ready"
+```
 
 ---
 
@@ -862,6 +1132,32 @@ pinned_lock = make_job_row(status="pending", locked_by_worker=worker_id)
 # Seed the heartbeat timestamp (None by default).
 heartbeating = make_job_row(status="running", last_heartbeat_at=datetime(2026, 6, 1, tzinfo=UTC))
 ```
+
+`make_enqueue_args` is its counterpart for code that takes `EnqueueArgs`
+directly (backend methods, scheduler paths). It mints the job id itself, so a
+test reads `args.id` instead of importing an id helper:
+
+```python
+from datetime import UTC, datetime
+
+from taskq.testing import make_enqueue_args
+
+args = make_enqueue_args(
+    actor="reporting_actor",
+    payload={"report": "daily"},
+    max_attempts=5,
+    scheduled_at=datetime(2025, 1, 1, tzinfo=UTC),
+)
+
+# The builder minted the id; register a cancel event or assert on the row
+# using this value rather than minting one separately.
+job_id = args.id
+assert job_id is not None
+```
+
+Both builders are plain constructors: pass every field that the assertion
+depends on, and let the defaults cover the rest. They exist so a schema change
+is a one-line update in the builder rather than an edit in every test.
 
 ---
 
@@ -900,23 +1196,35 @@ works correctly when `ChaosException` propagates through
 ### ChaosPool
 
 `ChaosPool` is a pool-like object that yields a `ChaosConnection` from
-`acquire()`. Temporarily replace `backend._worker_pool` to test mid-transaction
-failures in backend methods:
+`acquire()`. Point one of the pool fields on the `WorkerDeps` handle at it:
+the backend reads `deps.worker_pool`, `deps.heartbeat_pool`, and
+`deps.dispatcher_pool` dynamically on every access, so a swap takes effect
+without rebuilding the backend (for static pools; a credential reload on a
+factory-backed pool replaces the field with a newly built pool). Choose the
+pool the method under test actually checks out:
+
+* `deps.worker_pool` — enqueue, terminal writes, reads, sweeps, most methods;
+* `deps.dispatcher_pool` — `dispatch_batch` and the other claim-path reads;
+* `deps.heartbeat_pool` — `heartbeat_jobs` and `extend_reservation_leases`.
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
-from taskq.testing.asyncpg_chaos import ChaosPool
+from taskq.testing.asyncpg_chaos import ChaosException, ChaosPool
 
 chaos_conn = ChaosConnection(real_conn, fail_on_call=5)
-saved_pool = backend._worker_pool
-backend._worker_pool = ChaosPool(chaos_conn)
+saved_pool = deps.worker_pool
+deps.worker_pool = ChaosPool(chaos_conn)
 try:
-    # ... exercise backend method that acquires from the pool ...
+    # ... exercise a backend method that checks out deps.worker_pool ...
     ...
 except ChaosException:
     pass  # expected
 finally:
-    backend._worker_pool = saved_pool
+    deps.worker_pool = saved_pool
 ```
+
+A primitive that takes a pool directly needs no swap at all: pass
+`pg_pool=ChaosPool(chaos_conn)` to `TokenBucket.acquire`, `SlidingWindow.acquire`,
+or the rate-limit registry call.
 
 `ChaosException` carries the `call_number` for debugging. It does not swallow
 `CancelledError`, which propagates naturally from the wrapped connection.
@@ -948,13 +1256,12 @@ deterministic invariant holds for every generated input.
 
 ```python
 from datetime import UTC, datetime, timedelta
+
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
-from taskq._ids import new_job_id
-from taskq.backend import EnqueueArgs
-from taskq.testing.clock import FakeClock
-from taskq.testing.in_memory import InMemoryBackend
+from taskq import FakeClock, new_uuid
+from taskq.testing import InMemoryBackend, make_enqueue_args
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
 _LOCK_LEASE = timedelta(seconds=60)
@@ -962,10 +1269,20 @@ _LOCK_LEASE = timedelta(seconds=60)
 
 @settings(max_examples=200, deadline=None)
 @given(
-    delay_seconds=st.floats(min_value=1, max_value=3600, allow_nan=False),
+    delay_seconds=st.floats(
+        min_value=1,
+        max_value=3600,
+        allow_nan=False,
+        allow_infinity=False,
+    ),
     deadline_offset=st.one_of(
         st.none(),
-        st.floats(min_value=0, max_value=7200, allow_nan=False),
+        st.floats(
+            min_value=0,
+            max_value=7200,
+            allow_nan=False,
+            allow_infinity=False,
+        ),
     ),
 )
 async def test_snooze_deterministic_outcome(
@@ -973,6 +1290,7 @@ async def test_snooze_deterministic_outcome(
     deadline_offset: float | None,
 ) -> None:
     backend = InMemoryBackend(clock=FakeClock(_START))
+    backend.register_actor_config(actor="test_actor")
     delay = timedelta(seconds=delay_seconds)
     schedule_to_close = (
         None if deadline_offset is None else _START + timedelta(seconds=deadline_offset)
@@ -982,25 +1300,27 @@ async def test_snooze_deterministic_outcome(
     if schedule_to_close is not None:
         assume(schedule_to_close > _START)
 
-    job_id = new_job_id()
-    await backend.enqueue(
-        EnqueueArgs(
-            id=job_id,
-            actor="test_actor",
-            queue="default",
-            payload={"key": "value"},
-            max_attempts=5,
-            retry_kind="transient",
-            scheduled_at=_START,
-            schedule_to_close=schedule_to_close,
-        )
+    args = make_enqueue_args(
+        actor="test_actor",
+        payload={"key": "value"},
+        max_attempts=5,
+        scheduled_at=_START,
+        schedule_to_close=schedule_to_close,
     )
+    await backend.enqueue(args)
 
-    wid = backend._worker_id
+    wid = new_uuid()
     dispatched = await backend.dispatch_batch(wid, ["default"], limit=1, lock_lease=_LOCK_LEASE)
     assert len(dispatched) == 1
+    row = dispatched[0]
 
-    result = await backend.mark_snoozed(job_id, wid, delay)
+    result = await backend.mark_snoozed(
+        args.id,
+        wid,
+        delay,
+        attempt=row.attempt,
+        claim_epoch=row.claim_epoch,
+    )
     deadline_exceeded = schedule_to_close is not None and _START + delay > schedule_to_close
 
     if deadline_exceeded:
@@ -1091,38 +1411,175 @@ headroom: the same six-round-trip tick can exceed a 0.1s command budget on a
 healthy worker, and the `(max_heartbeat_failures + 1)`-th consecutive timeout
 self-isolates it. If you build worker env dicts for that tier, set
 `TASKQ_HEARTBEAT_COMMAND_TIMEOUT` to at least `0.5` alongside
-`TASKQ_LOCK_LEASE >= 8.0` (the e2e suite's `build_e2e_worker_env` in
-`tests/e2e/conftest.py` is the reference), and validate the dict with
+`TASKQ_LOCK_LEASE >= 8.0`, and validate the dict with
 `WorkerSettings.load_from_dict(...)` so an incoherent timing override fails at
 fixture setup rather than inside the container.
 
-### Embedded worker readiness
+### The fast-integration composition: containers, template clones, and one live worker
 
-A harness that launches a real worker inside the test's own event loop needs
-to know when bootstrap finished: pools opened, the `workers` row registered,
-actor and queue capacity synced, crons converged, health listener startup
-finished (when health is enabled), and the consumer loops spawned. Polling the
-database or calling `asyncio.sleep(...)` cannot tell you that, and a startup
-failure before the
-live loop leaves a naive waiter hanging forever.
+This is the complete fast-integration stack: one Postgres container and one
+Redis container per xdist worker, one sealed template per worker, one cloned
+database per module, a `reset_schema` per test (through `clean_pg_conn`), and
+a real worker per test that requests one, started after the reset and stopped
+before the next one. The composition owns its containers, so it needs no
+external DSN or ambient environment configuration (configure `asyncio_mode = "auto"`
+and the `module` loop scopes in `pyproject.toml` / `pytest.ini` as shown under
+[Pytest fixtures](#pytest-fixtures)). Each process mints a run token by default.
+Set `TASKQ_TEST_RUN_TOKEN` to a fresh, invocation-unique value inherited by
+every xdist worker when external cleanup tooling needs one common label; the
+recipe accepts arbitrary text because it hashes the value.
 
-Pass `ready_event` to `worker_main_async` and wait for it with
-`asyncio.FIRST_COMPLETED` against the worker task, so the same wait also
-surfaces a failed boot:
+```python no-exec — fast integration conftest using testcontainers
+from __future__ import annotations
 
-```python no-exec — not executed: starts a real worker that runs until its own shutdown, and continues a module the guide is building
 import asyncio
 import contextlib
+import hashlib
+import os
+from collections.abc import AsyncIterator, Iterator, Mapping
+from typing import Any
 
+import asyncpg
+import pytest
+import pytest_asyncio
+from testcontainers.community.postgres import PostgresContainer
+from testcontainers.community.redis import RedisContainer
+
+from taskq import ActorRef, new_uuid
+from taskq.settings import WorkerSettings
+from taskq.testing.fixtures import ModulePgSchema, clean_pg_conn
+from taskq.testing.health import unique_health_sock_path
+from taskq.testing.settings import make_integration_settings
+from taskq.testing.template import (
+    clone_scratch_db,
+    drop_scratch_db,
+    drop_template_db,
+    ensure_migrated_template_db,
+)
 from taskq.worker.run import worker_main_async
 
+__all__ = ["clean_pg_conn"]  # re-exported for test modules
 
-async def test_my_actor_round_trips(pg_dsn: str, actor_registry) -> None:
+PG_IMAGE = "postgres:18-alpine"
+REDIS_IMAGE = "redis:7-alpine"
+TEMPLATE_SCHEMA = "taskq"
+RUN_TOKEN = hashlib.sha256(
+    (os.environ.get("TASKQ_TEST_RUN_TOKEN") or str(new_uuid())).encode()
+).hexdigest()[:12]
+# Label every container with the run it belongs to: a container a crashed run
+# left behind is then identifiable, and removable, by label alone.
+CONTAINER_LABELS = {"taskq.test.run-token": RUN_TOKEN}
+
+
+@pytest.fixture(scope="session")
+def pg_container() -> Iterator[PostgresContainer]:
+    container = PostgresContainer(
+        PG_IMAGE,
+        username="taskq",
+        password="taskq",
+        dbname="taskq",
+        driver=None,
+    ).with_kwargs(labels=CONTAINER_LABELS)
+    with container:
+        yield container
+
+
+@pytest.fixture(scope="session")
+def redis_container() -> Iterator[RedisContainer]:
+    container = RedisContainer(REDIS_IMAGE).with_kwargs(labels=CONTAINER_LABELS)
+    with container:
+        yield container
+
+
+@pytest.fixture(scope="session")
+def admin_dsn(pg_container: PostgresContainer) -> str:
+    return pg_container.get_connection_url()
+
+
+@pytest.fixture(scope="session")
+def redis_url(redis_container: RedisContainer) -> str:
+    host = redis_container.get_container_host_ip()
+    port = redis_container.get_exposed_port(6379)
+    return f"redis://{host}:{port}/0"
+
+
+@pytest.fixture(scope="session")
+def template_prefix(request: pytest.FixtureRequest) -> str:
+    # One namespace per xdist worker ("master" when serial), so a worker's
+    # teardown can only ever drop the databases it built itself.
+    worker_input = getattr(request.config, "workerinput", {})
+    return f"tq_fast_{RUN_TOKEN}_{worker_input.get('workerid', 'master')}_"
+
+
+@pytest_asyncio.fixture(scope="session", loop_scope="session")
+async def sealed_template(admin_dsn: str, template_prefix: str) -> AsyncIterator[str]:
+    template = await ensure_migrated_template_db(
+        admin_dsn,
+        schema=TEMPLATE_SCHEMA,
+        seed_default_actors=True,
+        prefix=template_prefix,
+    )
+    try:
+        yield template
+    finally:
+        await drop_template_db(admin_dsn, template, expected_prefix=template_prefix)
+
+
+@pytest_asyncio.fixture(scope="module")
+async def module_pg_schema(
+    request: pytest.FixtureRequest,
+    admin_dsn: str,
+    template_prefix: str,
+    sealed_template: str,
+) -> AsyncIterator[ModulePgSchema]:
+    label = f"{template_prefix}:{request.module.__name__}"
+    db_name = f"tq_sc_{RUN_TOKEN}_{hashlib.sha256(label.encode()).hexdigest()[:12]}"
+    dsn = await clone_scratch_db(
+        admin_dsn,
+        db_name,
+        template_db=sealed_template,
+        template_prefix=template_prefix,
+    )
+    try:
+        yield ModulePgSchema(schema_name=TEMPLATE_SCHEMA, pg_dsn=dsn)
+    finally:
+        await drop_scratch_db(admin_dsn, db_name, protected_prefixes=(template_prefix,))
+
+
+@pytest.fixture
+def worker_settings(module_pg_schema: ModulePgSchema, redis_url: str) -> WorkerSettings:
+    """Settings for this test's worker, with its own health-socket path."""
+    return make_integration_settings(
+        module_pg_schema.pg_dsn,
+        SCHEMA_NAME=module_pg_schema.schema_name,
+        REDIS_URL=redis_url,
+        HEALTH_SOCKET_PATH=unique_health_sock_path("fast_integration"),
+        # A containerised Postgres under a loaded runner needs more headroom
+        # than the single-digit-millisecond local defaults assume.
+        HEARTBEAT_COMMAND_TIMEOUT="0.5",
+        LOCK_LEASE="8.0",
+    )
+
+
+@pytest_asyncio.fixture
+async def live_worker(
+    worker_settings: WorkerSettings,
+    actor_registry: Mapping[str, ActorRef[Any, Any]],
+    clean_pg_conn: asyncpg.Connection,  # noqa: ARG001  # ordering dependency: reset before boot
+) -> AsyncIterator[asyncio.Task[int]]:
+    """One real worker for this test, booted after the per-test schema reset.
+
+    Depending on ``clean_pg_conn`` is what makes the reset safe: a live
+    worker's maintenance loop writes several tables in one transaction, and a
+    multi-table ``TRUNCATE`` racing it can deadlock. The worker starts after
+    the reset and is awaited stopped in teardown, so the next test's reset
+    never races it.
+    """
     ready = asyncio.Event()
     worker = asyncio.create_task(
         worker_main_async(
-            make_integration_settings(pg_dsn),
-            actor_registry=actor_registry,
+            worker_settings,
+            actor_registry=dict(actor_registry),
             cron_registry=[],
             ready_event=ready,
         )
@@ -1131,49 +1588,159 @@ async def test_my_actor_round_trips(pg_dsn: str, actor_registry) -> None:
     try:
         done, _ = await asyncio.wait(
             {ready_waiter, worker},
-            timeout=30.0,
+            timeout=60.0,
             return_when=asyncio.FIRST_COMPLETED,
         )
         if not done:
-            raise TimeoutError("the worker did not signal readiness within 30 seconds")
-        if not ready.is_set():
-            # Startup failed before the live loop: the worker task carries
-            # the real cause, and ready_event stays unset forever.
+            raise TimeoutError("the worker did not signal readiness within 60 seconds")
+        if worker in done:
+            # Surface the boot exception itself, or refuse a clean early exit
+            # for a fixture whose tests require a live worker.
             worker.result()
             raise AssertionError("the worker exited before it signalled readiness")
-        if worker in done:
-            # A clean until_idle exit is not a failed boot, but this test
-            # still requires a live worker for its advertised round-trip.
-            worker.result()
-            raise AssertionError("the worker exited before the workload ran")
-
-        # Bootstrap completed: enqueue work and assert on results.
-
+        yield worker
     finally:
-        ready_waiter.cancel()
         worker.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await ready_waiter
+        ready_waiter.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await worker
+        with contextlib.suppress(asyncio.CancelledError):
+            await ready_waiter
 ```
 
-What the event means, exactly: all required bootstrap work has finished
-(pool open, worker registration, actor and queue capacity sync, rate-limit
-and reservation sync, cron registration and convergence, isolated process-pool
-warm-up, and health/metrics listener startup when health is enabled) and every
-long-lived sibling task has been spawned. It is raised synchronously, with no
-intervening `await`, so a waiter never observes a half-started worker. It does
-**not** promise that the first heartbeat has landed, so `/ready` can still
-answer `503` for a beat afterwards; probe `/live` when you need to confirm
-that a health listener is serving.
+The conftest is complete except for one thing it deliberately does not invent:
+`actor_registry`, the mapping of actor name to `ActorRef` the worker dispatches
+from. Your suite supplies it as a fixture of that name. A module built on the
+composition looks like this — a real enqueue → dispatch → execute →
+terminal-write round trip, plus the per-test reset and the `create_worker`
+PG helper:
 
-A boot that raises before the live loop never raises the event, which is why
-the wait above also watches the worker task: waiting on the event alone turns
-a startup failure into a wait until the timeout, while watching both surfaces
-the exception immediately through the completed task. The synchronous
-`worker_main` has no `ready_event` — it owns its loop and returns only once
-the worker is done.
+```python no-exec — complete test module; extracted and run as an isolated downstream project
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import asyncpg
+import pytest
+from pydantic import BaseModel
+
+from taskq import ActorRef, TaskQ, actor, new_uuid
+from taskq.testing import create_pending_job, create_worker, get_job_triple
+from taskq.testing.fixtures import ModulePgSchema
+
+
+class GreetPayload(BaseModel):
+    name: str
+
+
+class GreetResult(BaseModel):
+    greeting: str
+
+
+@actor(name="greet")
+async def greet(payload: GreetPayload) -> GreetResult:
+    return GreetResult(greeting=f"hello {payload.name}")
+
+
+@pytest.fixture(scope="module")
+def actor_registry() -> dict[str, ActorRef[Any, Any]]:
+    return {greet.name: greet}
+
+
+async def test_the_live_worker_executes_a_job_end_to_end(
+    module_pg_schema: ModulePgSchema,
+    live_worker: object,
+) -> None:
+    async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=module_pg_schema.schema_name) as client:
+        handle = await client.enqueue(greet, GreetPayload(name="Ada"))
+        result = await handle.wait(timeout=60.0)
+
+    assert result == GreetResult(greeting="hello Ada")
+
+    # Read the rows the worker wrote, not just the client's result: the job
+    # is terminal and carries exactly one succeeded attempt plus its events.
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        triple = await get_job_triple(conn, module_pg_schema.schema_name, handle.job_id)
+    finally:
+        await conn.close()
+    assert triple.row["status"] == "succeeded"
+    assert [attempt["outcome"] for attempt in triple.attempts] == ["succeeded"]
+    assert triple.events
+
+
+@pytest.mark.parametrize("rows", [3, 1])
+async def test_each_test_starts_with_an_empty_job_table(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+    rows: int,
+) -> None:
+    conn = clean_pg_conn
+    # Whatever the previous test left behind is gone: the rows below survive
+    # only inside this test, and however pytest orders the two cases the
+    # assertion holds only if every test started from reset_schema.
+    assert await conn.fetchval('SELECT count(*) FROM "taskq".jobs') == 0
+    worker_id = new_uuid()
+    await create_worker(conn, module_pg_schema.schema_name, worker_id, queues=["default"])
+    assert await conn.fetchval('SELECT count(*) FROM "taskq".workers WHERE id = $1', worker_id) == 1
+    # Scheduled in the future: the rows must survive the test, which they would
+    # not if the live worker were allowed to claim them.
+    scheduled_at = datetime.now(UTC) + timedelta(hours=1)
+    for _ in range(rows):
+        await create_pending_job(
+            conn,
+            module_pg_schema.schema_name,
+            status="scheduled",
+            scheduled_at=scheduled_at,
+        )
+    assert await conn.fetchval('SELECT count(*) FROM "taskq".jobs') == rows
+```
+
+Both modes are safe. Serially, the session fixture builds one template and
+each module clones it. Under `pytest -n auto`, every worker process owns its
+own containers, its own `template_prefix` (the worker id is in it), its own
+template, and its own module clones, so no two processes can touch the same
+database. Per-test isolation is the same `reset_schema` chain in both modes.
+
+The worker is per test on purpose. A live worker keeps a maintenance loop and
+a heartbeat running against the schema, and neither is quiescable through a
+public API; resetting under it would leave the suite racing a multi-table
+`TRUNCATE` against the worker's own multi-table writes. Booting the worker
+after the reset costs a sub-second startup per test and removes the race
+entirely.
+
+Latency is dominated by the first test in a session: container boot plus one
+migration set. Every later module pays only a template clone, and every later
+test pays the reset plus the worker boot. That clone is cheap but not free in
+WAL terms: PostgreSQL's default `STRATEGY = WAL_LOG` writes the template's
+blocks to the write-ahead log, so each clone costs roughly the template's size
+in WAL — see [Reuse, pruning, and WAL volume](#reuse-pruning-and-wal-volume).
+
+### Embedded worker readiness
+
+`ready_event` is what makes the `live_worker` fixture above safe. It is set
+after all required bootstrap work has finished (pool open, worker
+registration, actor and queue capacity sync, rate-limit and reservation sync,
+cron registration and convergence, isolated process-pool warm-up, and
+health/metrics listener startup when health is enabled) and every long-lived
+sibling task has been spawned. It is raised synchronously, with no intervening
+`await`, so a waiter never observes a half-started worker.
+
+Polling the database or sleeping cannot tell you that bootstrap finished, and
+a startup failure before the live loop leaves a naive waiter hanging. Wait on
+the event against the worker task with `FIRST_COMPLETED`, as `live_worker`
+does, so a boot that raises surfaces its own exception through the completed
+worker task instead of parking the suite until the timeout.
+
+The event does **not** promise that the first heartbeat has landed, so
+`/ready` can still answer `503` for a beat afterwards; probe `/live` when you
+need to confirm that a health listener is serving. And because
+`worker_main_async` runs until cancelled, a fixture that requires a live
+worker must also reject a worker task that finished before the workload ran
+(the `live_worker` fixture raises rather than yielding a finished task).
+The synchronous `worker_main` has no `ready_event`: it owns its loop and
+returns only once the worker is done.
 
 ### PG row helpers
 
@@ -1188,7 +1755,7 @@ the worker is done.
 | `seed_actors(conn, schema)` | Seed default `actor_config` rows. |
 | `reset_schema(conn, schema)` | Truncate all tables (FK-safe CASCADE) + re-seed. |
 | `truncate_schema(conn, schema)` | Truncate all tables. |
-| `get_job_triple(conn, schema, job_id)` | Fetch job + actor config + worker. |
+| `get_job_triple(conn, schema, job_id)` | Fetch a job's row, its `job_attempts` rows, and its `job_events` rows as one `JobTriple`. |
 | `prune_terminal_jobs(conn, schema="taskq", ...)` | Run the leader's real archive-and-delete prune; see [Terminal-job retention](#terminal-job-retention). |
 | `DEFAULT_ACTORS` | Default actor names seeded for tests. |
 
@@ -1408,9 +1975,8 @@ passed as `protected_prefixes` is rejected as a `TypeError`.
 database, and any database marked as a template. `template_db_name` appends
 a 32-character fingerprint, so the prefix must leave room inside
 PostgreSQL's 63-byte identifier limit; an over-long name is rejected rather
-than truncated. `tests/test_testing_template_downstream_recipe.py` runs this
-composition as an isolated downstream pytest project, including the teardown
-assertions.
+than truncated. The library's own suite runs this composition as an isolated
+downstream pytest project, including the teardown assertions.
 
 Read the recipe's pieces separately:
 
@@ -1795,10 +2361,10 @@ async def per_test_scratch_db(
 The session fixture drops the post-phase child before the pre-phase base. The
 child holds its own files after sealing, so either order is safe, but
 removing the dependent name first keeps a crashed teardown's leftovers
-explicable from `pg_database` alone. `tests/test_testing_template_downstream_recipe.py`
-runs this composition as an isolated downstream pytest project in both serial
-and `-n 2` xdist modes, including the teardown assertions; the same module
-runs the minimal recipe above.
+explicable from `pg_database` alone. The library's own suite runs this
+composition as an isolated downstream pytest project in both serial and
+`-n 2` xdist modes, including the teardown assertions; the same harness runs
+the minimal recipe above.
 
 Roles and credentials are cluster bootstrap, not fixture work: the recipe
 expects `TASKQ_TEST_PG_DSN` (the administrative URI), `TASKQ_TEST_MIGRATE_DSN`
@@ -1935,7 +2501,7 @@ async def install_timescale(conn: asyncpg.Connection, schema: str) -> None:
 
 The setting is not copied to clones, so they run with normal background
 workers. Verified against the pinned `timescale/timescaledb:2.32.1-pg18`
-image; see `tests/test_testing_template.py` for the live case.
+image in the library's own timescaledb coverage.
 
 ---
 
