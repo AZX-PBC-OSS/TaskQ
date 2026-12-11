@@ -83,6 +83,7 @@ _LEADER_ONLY_GAUGES: tuple[tuple[str, str, str], ...] = (
     ),
     ("taskq.cron.disabled_schedules", "_disabled_schedules_gauge", "1"),
     ("taskq.cron.failure_disabled_schedules", "_failure_disabled_schedules_gauge", "1"),
+    ("taskq.wf_progress_nodes_total", "_wf_progress_gauge", "1"),
 )
 
 _CALLBACKS: dict[str, str] = {
@@ -106,6 +107,7 @@ _CALLBACKS: dict[str, str] = {
     "taskq.maintenance_leader.lease_expires_in_seconds": "_observe_leader_lease_expires_in_seconds",
     "taskq.cron.disabled_schedules": "_observe_disabled_schedules",
     "taskq.cron.failure_disabled_schedules": "_observe_failure_disabled_schedules",
+    "taskq.wf_progress_nodes_total": "_observe_wf_progress",
 }
 
 
@@ -185,6 +187,7 @@ def _reset_leader_caches() -> Iterator[None]:  # pyright: ignore[reportUnusedFun
     obs_mod.update_dead_letter_prune_backlog_cache(None, None)
     otel_mod.clear_leader_lease_expires_in_seconds()
     otel_mod.clear_disabled_schedules_count()
+    obs_mod.update_wf_progress_cache({})
 
 
 async def test_leader_only_gauges_are_absent_after_demotion(
@@ -209,6 +212,7 @@ async def test_leader_only_gauges_are_absent_after_demotion(
     obs_mod.record_leader_lease_expires_in_seconds("w1", 30.0)
     obs_mod.update_disabled_schedules_count(3)
     obs_mod.update_failure_disabled_schedules_count(1)
+    obs_mod.update_wf_progress_cache({("demo_wf", "blocked"): 1})
 
     # Sanity: while leading, the values are exported.
     assert [p.value for p in _points(reader, "taskq.queue.depth")] == [7]
@@ -236,6 +240,7 @@ async def test_leader_only_gauges_are_absent_after_demotion(
     ] == [30.0]
     assert [p.value for p in _points(reader, "taskq.cron.disabled_schedules")] == [3]
     assert [p.value for p in _points(reader, "taskq.cron.failure_disabled_schedules")] == [1]
+    assert [p.value for p in _points(reader, "taskq.wf_progress_nodes_total")] == [1]
 
     is_leader = LeaderFlag()
     is_leader.set()
@@ -571,3 +576,174 @@ async def test_queue_depth_loop_cron_disabled_sampler_failure_clears_gauges_and_
     assert _points(reader, "taskq.cron.failure_disabled_schedules") == []
     assert recorded_timeouts == ["cron_disabled"]
     assert any(e.get("event") == "cron-disabled-sampling-failed" for e in captured)
+
+
+@pytest.mark.asyncio
+async def test_queue_depth_loop_wf_progress_sampler_failure_clears_gauge_and_records_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the isolated ``wf_progress`` read fails inside ``_queue_depth_loop``,
+    the cached series clears to absent (never left exporting stale counts),
+    ``wf-progress-sampling-failed`` is logged, and the ``wf_progress`` sweep
+    timeout counter increments."""
+    import contextlib
+    from datetime import UTC, datetime
+
+    import asyncpg
+    import structlog.testing
+
+    from taskq.settings import WorkerSettings
+    from taskq.testing.clock import FakeClock
+    from taskq.worker import _leader_sweeps
+    from taskq.worker._leader_sweeps import SweepContext, _queue_depth_loop
+    from taskq.worker.deps import WorkerDeps
+
+    reader = _isolated_leader_gauges(monkeypatch)
+    obs_mod.update_wf_progress_cache({("demo_wf", "blocked"): 2})
+    assert [p.value for p in _points(reader, "taskq.wf_progress_nodes_total")] == [2]
+
+    shutdown = asyncio.Event()
+    recorded_timeouts: list[str] = []
+    monkeypatch.setattr(_leader_sweeps, "record_sweep_timeout", recorded_timeouts.append)
+
+    class _FailingWfProgressConn:
+        async def fetch(self, sql: str, *_args: object) -> list[dict[str, object]]:
+            if "dead_letter_entries" in sql:
+                return [{"depth": 0, "oldest_age_seconds": None, "ready": 0, "unverified": 0}]
+            if "cron_schedules" in sql:
+                return [{"disabled_count": 0, "failure_disabled_count": 0}]
+            if "wf_edge" in sql:
+                shutdown.set()
+                raise TimeoutError("wf_progress rollup read timed out")
+            return []
+
+        async def fetchval(self, _sql: str, *_args: object) -> object:
+            return None
+
+    class _SamplerPool:
+        @contextlib.asynccontextmanager
+        async def acquire(
+            self,
+            *,
+            timeout: float | None = None,  # noqa: ASYNC109  # Why: matches asyncpg.Pool.acquire signature.
+        ) -> AsyncGenerator[_FailingWfProgressConn]:
+            yield _FailingWfProgressConn()
+
+    is_leader = LeaderFlag()
+    is_leader.set()
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://user:pass@localhost:5432/taskq",  # pragma: allowlist secret
+            "TASKQ_QUEUE_DEPTH_INTERVAL": "1.0",
+            "TASKQ_WORKFLOWS_ENABLED": "true",
+        }
+    )
+    deps = WorkerDeps(
+        settings=settings,
+        dispatcher_pool=cast("asyncpg.Pool", _SamplerPool()),
+        heartbeat_pool=cast("asyncpg.Pool", _SamplerPool()),
+        worker_pool=cast("asyncpg.Pool", _SamplerPool()),
+        notify_conn=None,
+        leader_conn=None,
+        is_leader=is_leader,
+    )
+    ctx = SweepContext(
+        deps=deps,
+        backend=cast("Backend", object()),
+        clock=FakeClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC)),
+        worker_id=new_uuid(),
+    )
+
+    with structlog.testing.capture_logs() as captured:
+        await asyncio.wait_for(_queue_depth_loop(ctx, shutdown), timeout=5.0)
+
+    assert _points(reader, "taskq.wf_progress_nodes_total") == []
+    assert recorded_timeouts == ["wf_progress"]
+    assert any(e.get("event") == "wf-progress-sampling-failed" for e in captured)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("demote_mid_read", "expected_values"),
+    [
+        (False, [1]),
+        (True, []),
+    ],
+    ids=["leading_publishes", "demoted_mid_read_suppresses"],
+)
+async def test_queue_depth_loop_wf_progress_demotion_mid_read_does_not_republish(
+    monkeypatch: pytest.MonkeyPatch,
+    demote_mid_read: bool,
+    expected_values: list[int],
+) -> None:
+    """An in-flight ``wf_progress`` read that completes after demotion must not
+    repopulate ``_wf_progress_cache`` after ``_demote`` cleared it."""
+    import contextlib
+    from datetime import UTC, datetime
+
+    import asyncpg
+
+    from taskq.settings import WorkerSettings
+    from taskq.testing.clock import FakeClock
+    from taskq.worker._leader_sweeps import SweepContext, _queue_depth_loop
+    from taskq.worker.deps import WorkerDeps
+
+    reader = _isolated_leader_gauges(monkeypatch)
+    shutdown = asyncio.Event()
+    is_leader = LeaderFlag()
+    is_leader.set()
+
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://user:pass@localhost:5432/taskq",  # pragma: allowlist secret
+            "TASKQ_QUEUE_DEPTH_INTERVAL": "1.0",
+            "TASKQ_WORKFLOWS_ENABLED": "true",
+        }
+    )
+
+    class _WfProgressConn:
+        async def fetch(self, sql: str, *_args: object) -> list[dict[str, object]]:
+            if "dead_letter_entries" in sql:
+                return [{"depth": 0, "oldest_age_seconds": None, "ready": 0, "unverified": 0}]
+            if "cron_schedules" in sql:
+                return [{"disabled_count": 0, "failure_disabled_count": 0}]
+            if "wf_edge" in sql:
+                if demote_mid_read:
+                    # Simulate _demote() landing while the rollup query is in flight.
+                    deps.stop_leading()
+                    obs_mod.update_wf_progress_cache({})
+                shutdown.set()
+                return [{"workflow": "demo_wf", "state": "blocked", "count": 1}]
+            return []
+
+        async def fetchval(self, _sql: str, *_args: object) -> object:
+            return None
+
+    class _SamplerPool:
+        @contextlib.asynccontextmanager
+        async def acquire(
+            self,
+            *,
+            timeout: float | None = None,  # noqa: ASYNC109  # Why: matches asyncpg.Pool.acquire signature.
+        ) -> AsyncGenerator[_WfProgressConn]:
+            yield _WfProgressConn()
+
+    deps = WorkerDeps(
+        settings=settings,
+        dispatcher_pool=cast("asyncpg.Pool", _SamplerPool()),
+        heartbeat_pool=cast("asyncpg.Pool", _SamplerPool()),
+        worker_pool=cast("asyncpg.Pool", _SamplerPool()),
+        notify_conn=None,
+        leader_conn=None,
+        is_leader=is_leader,
+    )
+    ctx = SweepContext(
+        deps=deps,
+        backend=cast("Backend", object()),
+        clock=FakeClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC)),
+        worker_id=new_uuid(),
+    )
+
+    await asyncio.wait_for(_queue_depth_loop(ctx, shutdown), timeout=5.0)
+
+    assert [p.value for p in _points(reader, "taskq.wf_progress_nodes_total")] == expected_values

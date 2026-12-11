@@ -5057,11 +5057,14 @@ def record_workflow_deps_torn_down(workflow: str, generation: int | str, *, fail
 # and the admin's per-run page (the rollup read by run id), never the
 # fleet gauge.
 #
-# the maintenance leader (the PG-rollup reader — the same process class that
-# samples queue depth) on the admin's health/metrics surface, at the leader's
-# existing metrics tick (the vanilla pattern — never a worker scrape, never the
-# opt-in TASKQ_METRICS_PORT worker port). One grouped read (the same read the
-# admin's status panel uses — the query-count pin), index-driven
+# The maintenance leader samples it in the worker process (the PG-rollup
+# reader — the same process class that samples queue depth) at its existing
+# metrics tick, and that process's own TASKQ_METRICS_PORT pull listener serves
+# it — the surface every leader-sampled gauge lives on. An admin-only scrape
+# never carries it: the admin's /jobs/health/metrics bridge serves only what
+# its own process recorded, and no admin process runs a leader.
+# One grouped read (the same read the admin's status panel uses — the
+# query-count pin), index-driven
 # (jobs_wf_flow_nodes_idx, 01.00.26_02 — the uuid-cast expression, the
 # workflow-rows-only partial `metadata ? 'flow_id'`). the alert suggestion
 # ships with the gauge (a metric nobody alerts on is a decoration):
@@ -5094,7 +5097,8 @@ _wf_progress_gauge = get_meter().create_observable_gauge(
     name="taskq.wf_progress_nodes_total",
     description=(
         "Workflow node rows per declared workflow and derived node state, "
-        "sampled by the maintenance leader on the admin surface. "
+        "sampled by the maintenance leader in the worker process and served "
+        "on that worker's TASKQ_METRICS_PORT listener. "
         "Unregistered workflows collapse onto the _other_ bucket (summed); "
         "never per-node labels — the per-node truth is the row and the "
         "run's admin page. The alert: TaskQWorkflowBlockedStuck (a run "

@@ -2760,9 +2760,11 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                                 exc,
                             )
                     # The workflow node view: the maintenance leader is the
-                    # PG-rollup reader, the admin's health/metrics surface the
-                    # reading plane (never a worker scrape, never the worker
-                    # metrics port). One grouped read (the same read class the
+                    # PG-rollup reader, and the WORKER process it runs in is
+                    # the reading plane — this worker's own TASKQ_METRICS_PORT
+                    # pull listener serves the gauge (an admin-only scrape
+                    # never does: no admin process runs a leader).
+                    # One grouped read (the same read class the
                     # admin's status panel uses — one query per status read),
                     # index-driven (jobs_wf_flow_nodes_idx, 01.00.26_02 — the
                     # uuid-cast expression, the workflow-rows-only partial).
@@ -2789,8 +2791,13 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                                     name = "_other_"
                                 key = (name, str(row["state"]))
                                 collapsed[key] = collapsed.get(key, 0) + int(row["count"])
-                            update_wf_progress_cache(collapsed)
+                            # Demotion may have cleared caches while this read was
+                            # in flight; re-check before writing with no await in
+                            # between so a demoted pod cannot republish stale counts.
+                            if ctx.deps.leading():
+                                update_wf_progress_cache(collapsed)
                         except Exception as exc:
+                            update_wf_progress_cache({})
                             _sampler_read_failed(
                                 ctx, "wf_progress", "wf-progress-sampling-failed", exc
                             )
@@ -2817,12 +2824,12 @@ async def _queue_depth_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     _queue_utilization(due_depth, live_workers, capacity)
                 )
             except Exception as exc:
-                # A failure in an earlier queue read bypasses both dead-letter
-                # reads; do not leave their previous samples looking freshly
-                # sampled.
+                # A failure in an earlier queue read bypasses the isolated
+                # samplers below; clear them so stale samples do not look current.
                 update_dead_letter_cache(None, None)
                 update_dead_letter_prune_backlog_cache(None, None)
                 clear_disabled_schedules_count()
+                update_wf_progress_cache({})
                 _sampler_read_failed(ctx, "queue_depth", "queue-depth-sampling-failed", exc)
         await _sleep_interruptible(shutdown, ctx.deps.settings.queue_depth_interval)
 

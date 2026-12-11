@@ -130,6 +130,14 @@ def live(worker_scrapes: dict[str, str]) -> Exposition:
 
 
 @pytest.fixture(scope="module")
+def live_port(worker_scrapes: dict[str, str]) -> Exposition:
+    """The live worker's own ``TASKQ_METRICS_PORT`` listener scrape: the
+    surface the leader-sampled gauges — the workflow node view included —
+    are documented to be scraped from."""
+    return parse_exposition(worker_scrapes["LIVE.port"])
+
+
+@pytest.fixture(scope="module")
 def final(worker_scrapes: dict[str, str]) -> Exposition:
     return parse_exposition(worker_scrapes["FINAL"])
 
@@ -1650,7 +1658,11 @@ def test_threshold_margins_fire_exactly_at_the_documented_line(
 # Same family note as TestFleetHandover.
 @pytest.mark.load_sensitive
 def test_harness_series_are_bound_to_the_served_exposition(
-    live: Exposition, follower: Exposition, hostile_mid: Exposition, emitter: Exposition
+    live: Exposition,
+    live_port: Exposition,
+    follower: Exposition,
+    hostile_mid: Exposition,
+    emitter: Exposition,
 ) -> None:
     """A rule-test harness that hand-types series can drift from the
     emitted truth while every case still passes (a wrong-but-consistent
@@ -1661,8 +1673,10 @@ def test_harness_series_are_bound_to_the_served_exposition(
     pathology cannot be staged live (the sweep-abort pair, the
     skipped-slots counter no live run reaches: the 1-hour default
     catch-up window swallows the probes' staged backlog, and the
-    wf-progress and dead-letter gauges whose observable emission is the
-    maintenance leader's admin-surface sample, never a worker scrape). The
+    dead-letter gauges over their leader-sampled episode population). The
+    workflow node view is a WORKER family like every other leader-sampled
+    gauge: the worker probe registers a workflow and seeds its node view,
+    so the case label values bind to that worker's own scrape. The
     firing set's exact coverage of every shipped rule is asserted below."""
     emitted = live.names() | follower.names() | hostile_mid.names() | emitter.names()
     cases = _build_promtool_cases(live)
@@ -1680,15 +1694,18 @@ def test_harness_series_are_bound_to_the_served_exposition(
     # the real emitters serve, not just the names. ``wf_progress`` is
     # bound on BOTH labels it carries: ``state`` is the one the alert
     # filters on, so binding only ``workflow`` left the harness free to
-    # feed a state the production sampler cannot emit.
-    for family, bound_label in (
-        ("taskq_maintenance_leader_sweep_timeouts_total", "sweep_name"),
-        ("taskq_maintenance_leader_sweep_unexpected_errors_total", "sweep_name"),
-        ("taskq_cron_skipped_slots_total", "actor"),
-        ("taskq_wf_progress_nodes_total", "workflow"),
-        ("taskq_wf_progress_nodes_total", "state"),
+    # feed a state the production sampler cannot emit. Its binding source
+    # is the WORKER scrape: the sampler runs inside the leader's worker
+    # process, and the admin's bridge in a process without a leader never
+    # carries the family at all.
+    for family, bound_label, served_by in (
+        ("taskq_maintenance_leader_sweep_timeouts_total", "sweep_name", emitter),
+        ("taskq_maintenance_leader_sweep_unexpected_errors_total", "sweep_name", emitter),
+        ("taskq_cron_skipped_slots_total", "actor", emitter),
+        ("taskq_wf_progress_nodes_total", "workflow", live_port),
+        ("taskq_wf_progress_nodes_total", "state", live_port),
     ):
-        served_label_values = emitter.label_values(family, bound_label)
+        served_label_values = served_by.label_values(family, bound_label)
         for case in cases:
             for input_entry in case["input_series"]:
                 if input_entry["series"].split("{")[0] != family:
@@ -1733,11 +1750,12 @@ def test_every_alert_rule_fires_on_real_names_and_labels(
     # real probes emitted (the healthy run for every family a healthy
     # worker carries; the hostile run adds the failure-only counters -
     # taskq_heartbeat_misses_total among them; the emitter probe adds the
-    # three cannot-stage-live counters - the two sweep-abort counters
-    # whose PG-abort pathology cannot be staged against a live shared
-    # schema, and the cron skipped-slots counter no live run reaches -
-    # whose emission paths are the real public
-    # record_sweep_*/record_cron_skipped_slots API). Label values and
+    # families no live run stages - the two sweep-abort counters whose
+    # PG-abort pathology cannot be staged against a live shared schema, the
+    # cron skipped-slots counter no live run reaches, the queue-paused and
+    # dead-letter gauges, the lease-renewal skip counter, and the claim-health
+    # ratio - whose emission paths are the real public record_*/update_* APIs).
+    # Label values and
     # Promql syntax are stripped before scanning; a rule operand the
     # bridge never serves would make the rule unevaluatable against real
     # data.
@@ -1757,9 +1775,8 @@ def test_every_alert_rule_fires_on_real_names_and_labels(
             assert token in emitted, (
                 f"rule {rule['alert']} references {token}, which the real scrapes never emitted"
             )
-        # The label names the rule matches on must be real too (the
-        # emitter-bound families' labels are real the same way — the
-        # wf-progress gauge's `state` lives only on the emitter's series).
+        # The label names the rule matches on must be real too — the
+        # emitter-bound families' labels are as real as any other's.
         for label in set(re.findall(r"(\w+)\s*=\"", str(rule["expr"]))):
             assert (
                 any(
