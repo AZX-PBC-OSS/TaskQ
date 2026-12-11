@@ -162,7 +162,7 @@ services:
     build:
       context: ..
       dockerfile: examples/Dockerfile
-    command: uv run --no-sync uvicorn examples.fastapi_app.main:app --host 0.0.0.0 --port 8002
+    command: uv run --no-sync uvicorn examples.fastapi_app.main:create_app --factory --host 0.0.0.0 --port 8002
     ports:
       - "8002:8002"
     depends_on:
