@@ -9,6 +9,7 @@ so a unit test can build it and swap the application's client through
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
@@ -19,6 +20,7 @@ from examples.fastapi_app.access import authorize_tenant_job, build_auth_depende
 from examples.fastapi_app.actors import process_item
 from examples.fastapi_app.routes import router
 from taskq import TaskQ, project_actor_fire_policy
+from taskq.connections import pool_lifecycle_kwargs, pool_size_kwargs
 from taskq.settings import TaskQSettings
 from taskq.web.admin import create_router as create_admin_router
 from taskq.web.admin import setup_admin_state, teardown_admin_state
@@ -29,6 +31,19 @@ ADMIN_BASE_PATH = "/admin"
 
 #: Where the standalone per-job progress bridge mounts for the app's own users.
 PROGRESS_BASE_PATH = "/progress"
+
+#: Seconds to wait for checked-out LISTEN connections to drain on shutdown
+#: before terminating the host-owned stream pool.
+STREAM_POOL_CLOSE_TIMEOUT_SECS = 5.0
+
+
+async def _close_stream_pool(pool: asyncpg.Pool) -> None:
+    """Close the host-owned LISTEN pool with a bound so shutdown cannot hang."""
+    try:
+        async with asyncio.timeout(STREAM_POOL_CLOSE_TIMEOUT_SECS):
+            await pool.close()
+    except TimeoutError:
+        pool.terminate()
 
 
 def _resolve_pg_pool(request: Request) -> asyncpg.Pool:
@@ -58,8 +73,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         # A pool dedicated to the long-lived LISTEN connections behind the
         # admin's SSE feeds and the workflow progress stream, so they cannot
         # consume the client pool's capacity. Session-scoped LISTEN must not
-        # traverse a transaction-mode pooler, hence the direct DSN.
-        stream_pool = await asyncpg.create_pool(str(settings.resolved_pg_dsn_direct))
+        # traverse a transaction-mode pooler, hence the direct DSN. Its
+        # ``max_size`` is the admin's dedicated LISTEN budget; ``init_size=1,
+        # min_size=0`` validates the direct endpoint at startup without
+        # pinning idle connections, and ``pool_lifecycle_kwargs`` forwards the
+        # connect timeout and idle-connection recycling policy.
+        stream_pool = await asyncpg.create_pool(
+            str(settings.resolved_pg_dsn_direct),
+            **pool_lifecycle_kwargs(settings),
+            **pool_size_kwargs(1, settings.admin_max_sse_connections, min_size=0),
+        )
         assert stream_pool is not None  # asyncpg types create_pool as Pool | None
 
         admin_bundle = create_admin_router(
@@ -72,6 +95,9 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             home_url="/",
             actor_fire_policies={process_item.name: project_actor_fire_policy(process_item)},
         )
+        # Mount routers once per app (process-lifetime auth dependency);
+        # per-lifespan resources refresh through ``setup_admin_state`` and the
+        # progress router's resolver callbacks.
         routers_mounted = getattr(app.state, "taskq_example_routers_mounted", False)
         progress_router = None
         if not routers_mounted:
@@ -89,15 +115,16 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
             app.state.taskq_example_routers_mounted = True
         yield
     finally:
-        # Every exit past construction closes what it opened - a failed pool
-        # create or a refused admin setup included - and teardown is last
-        # because it releases the admin's references to these live handles.
+        # Close the client first so active admin LISTEN feeds observe shutdown
+        # and release their ``stream_pool`` checkouts before the stream pool
+        # drains. Nested ``finally`` blocks ensure every opened handle closes
+        # and admin state is torn down even on partial startup failure.
         try:
-            if stream_pool is not None:
-                await stream_pool.close()
+            await tq.close()
         finally:
             try:
-                await tq.close()
+                if stream_pool is not None:
+                    await _close_stream_pool(stream_pool)
             finally:
                 teardown_admin_state(app)
 

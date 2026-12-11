@@ -8,7 +8,6 @@ those shapes.
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable
 from typing import Any
 from uuid import UUID
@@ -16,11 +15,13 @@ from uuid import UUID
 from fastapi import Request
 
 from taskq import JobId, TaskQ
+from taskq.settings import TaskQSettings
 from taskq.web.admin.auth import token_auth
 
 #: Environment variable carrying the bearer token the admin and progress
-#: mounts require. Unset means the mounts run unauthenticated, which the
-#: routers only permit in a dev environment.
+#: mounts require. Resolved through TaskQ's dotenv cascade; unset means the
+#: mounts run unauthenticated, which the routers only permit in a dev
+#: environment.
 DEMO_AUTH_ENV = "TASKQ_DEMO_AUTH_TOKEN"
 
 #: The tenant this demo deployment owns. Jobs are stamped with it at enqueue
@@ -31,11 +32,12 @@ DEMO_TENANT = "demo"
 def build_auth_dependency() -> Callable[..., Any] | None:
     """The admin and progress routers' auth gate: a bearer token or nothing.
 
-    Read here rather than from ``TaskQSettings`` because the token is this
-    application's own deployment secret, not a TaskQ setting.
+    Resolved through ``TaskQSettings.resolve_cascade_value`` so ``.env`` files
+    and process environment follow the same cascade as ``TaskQSettings.load()``,
+    without promoting this application-owned secret into a library setting.
     """
-    token = os.environ.get(DEMO_AUTH_ENV)
-    return token_auth(token) if token else None
+    token = TaskQSettings.resolve_cascade_value(DEMO_AUTH_ENV)
+    return token_auth(token, field_name=DEMO_AUTH_ENV) if token else None
 
 
 async def authorize_tenant_job(request: Request, job_id: UUID) -> bool:

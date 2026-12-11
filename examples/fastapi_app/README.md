@@ -12,8 +12,13 @@ Full walkthrough: [FastAPI Integration](https://AZX-PBC-OSS.github.io/TaskQ/guid
 ## Running
 
 ```bash
-uv run uvicorn examples.fastapi_app.main:create_app --factory --reload
+TASKQ_ENVIRONMENT=dev uv run uvicorn examples.fastapi_app.main:create_app --factory --reload
 ```
+
+`TASKQ_ENVIRONMENT=dev` permits starting without `TASKQ_DEMO_AUTH_TOKEN` for
+local development. Outside `dev`, set `TASKQ_DEMO_AUTH_TOKEN` (in your
+environment or `.env`); otherwise the `/admin` and `/progress` router factories
+refuse startup fail-closed.
 
 The app only enqueues jobs; it does not run a worker. `process_item` is
 registered in `examples/worker.py`'s `ACTORS` dict on the `examples` queue, so
@@ -33,7 +38,10 @@ only, and `process_item` jobs never run.
 | `TASKQ_PG_DSN` | Yes | PostgreSQL DSN. Migrate the schema before first use. |
 | `TASKQ_REDIS_URL` | No | Redis URL; serves live progress SSE and admin live state. Without it the progress stream answers `503` and clients poll `/progress/api/job/{job_id}/state`. |
 | `TASKQ_SCHEMA_NAME` | No | TaskQ schema name (default: `taskq`). |
-| `TASKQ_DEMO_AUTH_TOKEN` | No | Bearer token required by the admin and progress mounts. Unset leaves them unauthenticated, which the routers only permit when `TASKQ_ENVIRONMENT` is `dev`/`development`. |
+| `TASKQ_ENVIRONMENT` | No | Deployment environment label. Setting `dev` or `development` permits unauthenticated `/admin` and `/progress` mounts when `TASKQ_DEMO_AUTH_TOKEN` is unset. |
+| `TASKQ_DEMO_AUTH_TOKEN` | No | Bearer token required by the admin and progress mounts (resolved through TaskQ's `.env` cascade as well as process environment variables). Unset leaves them unauthenticated, which the routers only permit when `TASKQ_ENVIRONMENT` is `dev`/`development` or when `TASKQ_ADMIN_UI_REQUIRE_AUTH=false` / `TASKQ_PROGRESS_REQUIRE_AUTH=false` is explicitly configured. |
+| `TASKQ_ADMIN_ACTIONS_ENABLED` | No | Opt-in to admin mutation actions such as cancel, retry, and run-now (default: `false`; mutations answer `403` until enabled). |
+| `TASKQ_ADMIN_UI_SECURE_COOKIES` | No | Marks the admin CSRF cookie `Secure` (default: `true`). Set to `false` only for plain-HTTP local development (as the Docker Compose stack does). |
 
 ## API
 

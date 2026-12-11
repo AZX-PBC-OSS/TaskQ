@@ -129,7 +129,7 @@ jobs:
           sync-args: --all-extras --group dev --group e2e
 
       - name: Type check with pyright
-        run: uv run --no-sync pyright src/taskq tests
+        run: uv run --no-sync pyright src/taskq tests examples
 
   type-probes:
     # The negative type-probe corpus: the workflows API's wrong-shape

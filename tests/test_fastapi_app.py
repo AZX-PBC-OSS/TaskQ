@@ -26,27 +26,35 @@ import asyncio
 import contextlib
 from collections.abc import AsyncGenerator, AsyncIterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Literal
 
+import asyncpg
 import pytest
 
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 
+import examples.fastapi_app.main as fastapi_app_main
 import httpx
-from examples.fastapi_app.access import DEMO_TENANT
+from examples.fastapi_app.access import DEMO_AUTH_ENV, DEMO_TENANT, build_auth_dependency
 from examples.fastapi_app.actors import ItemPayload, process_item
 from examples.fastapi_app.main import create_app
 from examples.fastapi_app.routes import get_tq
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 
 from taskq import FakeClock, TaskQ
 from taskq._ids import new_base62
 from taskq._reaper import reap_cancelled_child
 from taskq.client import JobsClient
-from taskq.settings import WorkerSettings
+from taskq.settings import TaskQSettings, WorkerSettings
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.health import unique_health_sock_path
 from taskq.testing.in_memory import InMemoryBackend
+from taskq.web.admin import AdminBundle
+from taskq.web.admin._state import (  # pyright: ignore[reportPrivateUsage]  # Why: the key inventory is what the teardown contract sweeps.
+    _ADMIN_STATE_ATTRS,
+)
 from taskq.worker.run import worker_main_async
 from tests._sse_asgi import settled_sse_shutdown_watcher
 from tests._template_db_fixtures import _TemplateHarness
@@ -131,6 +139,43 @@ async def test_in_memory_client_serves_the_job_api_without_postgres() -> None:
             }
     finally:
         app.dependency_overrides.pop(get_tq, None)
+
+
+async def test_dotenv_configured_token_reaches_the_auth_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """A token in ``.env`` reaches the bearer gate via TaskQ's dotenv cascade."""
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+    monkeypatch.delenv(DEMO_AUTH_ENV, raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
+    (tmp_path / ".env").write_text(
+        f"TASKQ_PG_DSN=postgresql://taskq:taskq@dotenv-host:5432/taskq\n"
+        f"{DEMO_AUTH_ENV}=from-dotenv\n",
+        encoding="utf-8",
+    )
+
+    assert "dotenv-host:5432" in str(TaskQSettings.load().pg_dsn)
+    dep = build_auth_dependency()
+    assert dep is not None
+
+    gated_app = FastAPI()
+
+    @gated_app.get("/protected", dependencies=[Depends(dep)])
+    async def _protected() -> dict[str, str]:
+        return {"ok": "yes"}
+
+    transport = httpx.ASGITransport(app=gated_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+        allowed = await http.get("/protected", headers={"Authorization": "Bearer from-dotenv"})
+        assert allowed.status_code == 200
+        assert allowed.json() == {"ok": "yes"}
+
+        wrong = await http.get("/protected", headers={"Authorization": "Bearer wrong-token"})
+        assert wrong.status_code == 401
+
+        missing = await http.get("/protected")
+        assert missing.status_code == 401
 
 
 # ── Integration fixtures: one template-cloned database per test ───────────
@@ -222,22 +267,99 @@ async def test_lifespan_binds_a_dedicated_stream_pool_and_tears_state_down(
         assert stream_pool is not client.pg_pool, (
             "the admin's LISTEN connections must not share the client's pool"
         )
+        assert stream_pool.get_min_size() == 0, "the dedicated LISTEN pool must not pin idle conns"
+        assert stream_pool.get_size() == 1, "startup should open only one initial LISTEN connection"
+        assert stream_pool.get_max_size() == app.state.taskq_settings.admin_max_sse_connections, (
+            "the dedicated LISTEN pool ceiling must align with admin_max_sse_connections"
+        )
         primary_pool = client.pg_pool
         assert client.redis_client is not None, "the example configures Redis from TASKQ_REDIS_URL"
 
-    for key in ("taskq_pg_pool", "taskq_stream_pool", "taskq_client", "taskq_settings"):
-        assert not hasattr(app.state, key), f"teardown must remove app.state.{key}"
+    assert not [attr for attr in _ADMIN_STATE_ATTRS if hasattr(app.state, attr)]
     assert primary_pool.is_closing(), "the client's pool must close on shutdown"
     assert stream_pool.is_closing(), "the host-owned LISTEN pool must close on shutdown"
 
 
 @pytest.mark.integration
 @pytest.mark.redis
-async def test_restarted_lifespan_serves_progress_from_its_fresh_client(
+@pytest.mark.parametrize(
+    "fail_at",
+    ["stream_pool", "admin_setup"],
+    ids=["stream_pool_create_fails", "admin_setup_fails"],
+)
+async def test_partial_startup_failure_closes_opened_resources_and_clears_admin_state(
+    example_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+    fail_at: Literal["stream_pool", "admin_setup"],
+) -> None:
+    """A failure after ``tq.open()`` closes opened pools and leaves no ``taskq_*`` state."""
+    captured_primary: asyncpg.Pool | None = None
+    captured_stream: asyncpg.Pool | None = None
+    real_create_pool = fastapi_app_main.asyncpg.create_pool
+    real_setup = fastapi_app_main.setup_admin_state
+
+    if fail_at == "stream_pool":
+        create_calls = 0
+
+        async def _create_pool_fail_second(*args: Any, **kwargs: Any) -> asyncpg.Pool | None:
+            nonlocal captured_primary, create_calls
+            create_calls += 1
+            if create_calls == 1:
+                pool = await real_create_pool(*args, **kwargs)
+                captured_primary = pool
+                return pool
+            raise RuntimeError("simulated stream pool creation failure")
+
+        monkeypatch.setattr(fastapi_app_main.asyncpg, "create_pool", _create_pool_fail_second)
+    else:
+
+        def _failing_setup(target_app: FastAPI, bundle: AdminBundle) -> None:
+            nonlocal captured_primary, captured_stream
+            captured_primary = target_app.state.tq.pg_pool
+            captured_stream = bundle.stream_pool
+            real_setup(target_app, bundle)
+            assert hasattr(target_app.state, "taskq_client")
+            raise RuntimeError("simulated admin setup failure")
+
+        monkeypatch.setattr(fastapi_app_main, "setup_admin_state", _failing_setup)
+
+    app = create_app()
+    with pytest.raises((RuntimeError, BaseExceptionGroup)) as exc_info:
+        async with live_lifespan(app):
+            pytest.fail("lifespan should have failed during startup")
+
+    failure: BaseException = exc_info.value
+    if isinstance(failure, BaseExceptionGroup):
+        assert len(failure.exceptions) == 1
+        failure = failure.exceptions[0]
+    expected_msg = (
+        "simulated stream pool creation failure"
+        if fail_at == "stream_pool"
+        else "simulated admin setup failure"
+    )
+    assert isinstance(failure, RuntimeError)
+    assert str(failure) == expected_msg
+
+    assert captured_primary is not None and captured_primary.is_closing(), (
+        "partial startup failure must close the client's primary pool"
+    )
+    if fail_at == "admin_setup":
+        assert captured_stream is not None and captured_stream.is_closing(), (
+            "partial startup failure after stream_pool creation must close stream_pool"
+        )
+    assert not [attr for attr in _ADMIN_STATE_ATTRS if hasattr(app.state, attr)], (
+        "partial startup failure must leave no taskq_* admin state attributes"
+    )
+    assert not hasattr(app.state, "taskq_example_routers_mounted")
+
+
+@pytest.mark.integration
+@pytest.mark.redis
+async def test_restarted_lifespan_serves_admin_and_progress_from_its_fresh_client(
     example_db: str,
     auth_headers: dict[str, str],
 ) -> None:
-    """A second lifespan must not serve routes bound to the first one's closed pool."""
+    """A second lifespan must serve both admin and progress from its fresh client."""
     app = create_app()
     async with live_lifespan(app):
         owned = await app.state.tq.enqueue(
@@ -247,12 +369,17 @@ async def test_restarted_lifespan_serves_progress_from_its_fresh_client(
     async with live_lifespan(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
-            response = await http.get(
+            admin_page = await http.get("/admin/jobs", headers=auth_headers)
+            progress = await http.get(
                 f"/progress/api/job/{owned.job_id}/state", headers=auth_headers
             )
 
-        assert response.status_code == 200
-        assert response.json()["status"] == "pending"
+        assert admin_page.status_code == 200
+        assert admin_page.cookies.get("taskq_csrf_token"), (
+            "admin page after restart must render normally and mint a CSRF cookie"
+        )
+        assert progress.status_code == 200
+        assert progress.json()["status"] == "pending"
 
 
 @pytest.mark.integration
@@ -369,7 +496,7 @@ async def test_progress_authorize_job_denies_a_job_from_another_tenant(
     example_app: FastAPI,
     auth_headers: dict[str, str],
 ) -> None:
-    """``authorize_job`` allows this tenant's job and refuses a foreign one."""
+    """``authorize_job`` allows this tenant's job and refuses foreign and missing jobs alike."""
     tq: TaskQ = example_app.state.tq
     owned = await tq.enqueue(
         process_item, ItemPayload(name="owned", steps=1), metadata={"tenant": DEMO_TENANT}
@@ -388,6 +515,10 @@ async def test_progress_authorize_job_denies_a_job_from_another_tenant(
         denied = await http.get(f"/progress/api/job/{foreign.job_id}/state", headers=auth_headers)
         assert denied.status_code == 403
         assert denied.json() == {"detail": "job not authorized"}
+
+        missing = await http.get(f"/progress/api/job/{_MISSING_JOB_ID}/state", headers=auth_headers)
+        assert missing.status_code == 403
+        assert missing.json() == {"detail": "job not authorized"}
 
         anonymous = await http.get(f"/progress/api/job/{owned.job_id}/state")
         assert anonymous.status_code == 401
