@@ -260,7 +260,6 @@ async def schedule_operations_preserve_their_types(
                 actor=produce.name,
                 name="hourly",
                 cron_expr="0 * * * *",
-                definition_owner="code",
             ),
             ("produce", ""),
         ],

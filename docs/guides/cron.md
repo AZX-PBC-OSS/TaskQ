@@ -619,14 +619,13 @@ explicit operation you run **after** the rollout completes.
 # Deployment pipeline, after all workers are on the new code:
 from taskq import CronScheduleSpec
 
-# The complete set of schedules this deploy still declares.
+# The complete set of schedules this deploy still keeps (or pass get_registered_crons()).
 declared = [
-    CronScheduleSpec(actor="sync_tenant", cron_expr="*/15 * * * *", definition_owner="code"),
+    CronScheduleSpec(actor="sync_tenant", cron_expr="*/15 * * * *"),
     CronScheduleSpec(
         actor="daily_report",
         name="nightly",
         cron_expr="0 3 * * *",
-        definition_owner="code",
     ),
 ]
 
@@ -639,14 +638,21 @@ deleted = await client.prune_orphan_schedules(
 
 Semantics:
 
-- `specs` is your **complete current registry**, not a delta. Each entry is a
+- `specs` is your **complete current keep-set**, not a delta. Each entry is a
   `CronScheduleSpec` or an `(actor, name)` tuple; `name=""` is the canonical
-  default schedule name and is a valid keep key.
-- `owned_actors` are actors that still carry declarations; only their rows
-  outside `specs` are deleted. `removed_actors` are retired actors; every stored
-  row for them is deleted, `name=""` included. Rows of actors in neither
-  collection are never candidates, so an operator-created schedule of an
-  unrelated actor is always safe.
+  default schedule name and is a valid keep key. Only `(actor, name)` is read
+  from each `CronScheduleSpec` — both default `definition_owner="operator"`
+  specs (including the output of `get_registered_crons()`) and
+  `definition_owner="code"` specs work identically. Definition convergence is
+  separate and happens at worker boot for `definition_owner="code"`.
+- **Keep-set membership is authoritative for `owned_actors`:** any stored
+  schedule on an actor in `owned_actors` whose `(actor, name)` is not in
+  `specs` — including ad-hoc operator-created rows on that actor — is deleted.
+  `removed_actors` are retired actors; every stored row for them is deleted,
+  `name=""` included. Rows of actors in neither collection are never
+  candidates. To protect ad-hoc operator-created rows on an actor, either omit
+  that actor from `owned_actors` or include their `(actor, name)` pairs in
+  `specs`.
 - **Anti-empty-registry guard:** every `owned_actors` entry must have at least
   one declared `(actor, name)` pair. A forgotten or empty `specs` therefore
   fails with `ValueError` instead of wiping the actor — if you do want to delete
@@ -654,10 +660,6 @@ Semantics:
 - Every `removed_actors` entry must declare nothing (`ValueError` otherwise):
   retiring an actor your code still declares would delete a live schedule.
   `owned_actors` and `removed_actors` must not overlap.
-- A `CronScheduleSpec` for an in-scope actor must have
-  `definition_owner="code"`. An operator-owned spec is operator intent, so it
-  is refused rather than treated as a code declaration; remove such a schedule
-  with `delete_schedule(schedule_id)` instead.
 - Backend callers (`PostgresBackend` / `InMemoryBackend`) take
   `prune_orphan_schedules(declared: Collection[tuple[str, str]], *, owned_actors=(), removed_actors=(), batch_size=200)`
   directly. Actor names must be non-blank, schedule names NUL-free and either

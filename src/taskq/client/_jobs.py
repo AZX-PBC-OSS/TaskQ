@@ -293,15 +293,18 @@ def _remap_chunk_item_error(
     raise exc
 
 
-def _schedule_pair_from_spec(spec: object) -> tuple[tuple[str, str], bool]:
-    """Return ``((actor, name), operator_owned)`` for one declared spec.
+def _schedule_pair_from_spec(spec: object) -> tuple[str, str]:
+    """Return the ``(actor, name)`` keep-set key for one declared spec.
 
-    ``isinstance`` only narrows a tuple to an untyped one, so the element pair is
-    re-checked here; the shared prune-scope normalizer then applies the actor
-    and schedule-name contract to the returned key.
+    Only ``(actor, name)`` is read from a :class:`CronScheduleSpec`;
+    definition ownership is orthogonal and governs boot-time convergence, not
+    prune keep-set membership. ``isinstance`` only narrows a tuple to an
+    untyped one, so the element pair is re-checked here; the shared
+    prune-scope normalizer then applies the actor and schedule-name contract
+    to the returned key.
     """
     if isinstance(spec, CronScheduleSpec):
-        return (spec.actor, spec.name), spec.definition_owner != "code"
+        return (spec.actor, spec.name)
     if isinstance(spec, tuple):
         items = cast("tuple[object, ...]", spec)
         if len(items) != 2:
@@ -311,7 +314,7 @@ def _schedule_pair_from_spec(spec: object) -> tuple[tuple[str, str], bool]:
             )
         actor, name = items
         if isinstance(actor, str) and isinstance(name, str):
-            return (actor, name), False
+            return (actor, name)
         raise TypeError(
             "specs elements must declare (actor, name) as strings, "
             f"got ({type(actor).__name__}, {type(name).__name__})"
@@ -324,28 +327,14 @@ def _schedule_pair_from_spec(spec: object) -> tuple[tuple[str, str], bool]:
 
 def _declared_schedule_pairs(
     specs: Collection[CronScheduleSpec | tuple[str, str]],
-) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
-    """Split the caller's cron *specs* into declared keys and operator-owned keys.
-
-    Returns ``(declared, operator_owned)``. ``declared`` is every
-    ``(actor, name)`` key the caller keeps, which is what the backend's
-    keep-set anti-join needs; ``operator_owned`` holds the keys whose spec is
-    operator-owned (``definition_owner != "code"``), because the prune must
-    refuse to treat an operator-owned definition as a code declaration.
-    """
+) -> list[tuple[str, str]]:
+    """Extract the ``(actor, name)`` keep-set keys from *specs*."""
     if isinstance(specs, (str, bytes, bytearray)):
         raise TypeError(
             "specs must be a collection of CronScheduleSpec or (actor, name) pairs, "
             f"not a bare {type(specs).__name__}"
         )
-    declared: list[tuple[str, str]] = []
-    operator_owned: list[tuple[str, str]] = []
-    for spec in specs:
-        pair, is_operator_owned = _schedule_pair_from_spec(spec)
-        declared.append(pair)
-        if is_operator_owned:
-            operator_owned.append(pair)
-    return declared, operator_owned
+    return [_schedule_pair_from_spec(spec) for spec in specs]
 
 
 class JobsClient:
@@ -2619,7 +2608,7 @@ class JobsClient:
         removed_actors: Collection[str] = (),
         batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     ) -> int:
-        """Delete stored cron schedules that no declaration in *specs* owns.
+        """Delete stored cron schedules outside the *specs* keep-set, scoped by actor.
 
         The explicit post-rollout operation for deployments whose code declares
         its cron schedules. A renamed or removed ``(actor, name)`` declaration
@@ -2627,41 +2616,39 @@ class JobsClient:
         rolling deploy (an old pod restarting would delete a schedule the new
         release just added), so call this after the rollout completes.
 
-        *specs* is the caller's complete current cron registry, not a delta:
-        a :class:`~taskq.cron.CronScheduleSpec` or an ``(actor, name)`` tuple
-        per declared schedule. *owned_actors* are actors that still carry
-        declarations; only their rows outside *specs* are deleted.
-        *removed_actors* are retired actors whose every stored row is deleted.
-        Rows of actors outside both collections are never candidates. Pass a
-        :class:`~taskq.cron.CronScheduleSpec` with ``definition_owner="code"``
-        for in-scope actors: an operator-owned spec is operator intent, so it
-        is refused rather than pruned.
+        *specs* is the caller's complete current keep-set, not a delta: each
+        entry is a :class:`~taskq.cron.CronScheduleSpec` or an ``(actor, name)``
+        tuple. Only ``(actor, name)`` is consumed from each
+        :class:`~taskq.cron.CronScheduleSpec`; definition convergence is
+        separate and occurs at worker boot for ``definition_owner="code"``.
+
+        Keep-set membership ``(actor, name)`` is authoritative for
+        *owned_actors*: any stored schedule on an actor in *owned_actors*
+        whose ``(actor, name)`` is not in *specs* (including ad-hoc
+        operator-created rows on that actor) is deleted, and every stored
+        schedule on *removed_actors* is deleted. Rows of actors outside both
+        collections are never candidates. To protect ad-hoc operator-created
+        rows on an actor, either omit that actor from *owned_actors* or
+        include their ``(actor, name)`` pairs in *specs*.
 
         Deletion is drained in bounded per-batch transactions of at most
         *batch_size* rows, so a mid-drain failure leaves earlier batches
         durably committed and re-running converges idempotently. Returns the
         exact count of deleted rows; the ``cron-orphan-schedules-pruned`` info
         event records the count and the scoped actors. Raises
-        :class:`ValueError` for an overlapping scope, a blank actor name, an
-        owned actor with no declared pair, a removed actor that is still
-        declared, or an operator-owned spec for an in-scope actor; and
-        :class:`TypeError` for a non-``str`` name or a bare string collection.
+        :class:`ValueError` for an overlapping scope, a blank actor name, a
+        whitespace-only schedule name, a non-positive or ``bool`` *batch_size*,
+        an owned actor with no declared pair, or a removed actor that is still
+        declared; and :class:`TypeError` for a non-``str`` name, an invalid
+        spec entry, or a bare string collection.
         """
-        declared, operator_owned = _declared_schedule_pairs(specs)
+        declared = _declared_schedule_pairs(specs)
         scope = normalize_orphan_schedule_prune_scope(
             declared,
             owned_actors=owned_actors,
             removed_actors=removed_actors,
             batch_size=batch_size,
         )
-        in_scope = set(scope.candidate_actors)
-        refused = sorted({pair for pair in operator_owned if pair[0] in in_scope})
-        if refused:
-            raise ValueError(
-                "prune_orphan_schedules cannot treat operator-owned schedules as "
-                "code declarations; declare them with definition_owner='code' or "
-                f"delete them explicitly with delete_schedule: {refused}"
-            )
         deleted = await self._backend.prune_orphan_schedules(
             scope.declared,
             owned_actors=scope.owned_actors,

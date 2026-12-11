@@ -4012,7 +4012,7 @@ class Backend(Protocol):
         removed_actors: Collection[str] = (),
         batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     ) -> int:
-        """Delete stored schedules that no code declaration owns, scoped by actor.
+        """Delete stored schedules outside the *declared* keep-set, scoped by actor.
 
         An explicit post-rollout operation for deployments whose code declares
         its cron schedules: a renamed or removed ``(actor, name)`` declaration
@@ -4021,12 +4021,15 @@ class Backend(Protocol):
         release just added). Call this after the rollout completes.
 
         *declared* is the caller's complete keep-set of ``(actor, name)`` keys
-        for the in-scope actors — the current code registry, not a delta.
-        *owned_actors* are actors that still carry declarations; only their
-        rows outside *declared* are deleted. *removed_actors* are retired
-        actors; every stored row for them is deleted. Scoping by actor is the
-        safety boundary: rows of any actor outside both collections are never
-        candidates.
+        for the in-scope actors: the current registry, not a delta. Keep-set
+        membership ``(actor, name)`` is authoritative for *owned_actors*: any
+        stored schedule on an actor in *owned_actors* whose ``(actor, name)``
+        is not in *declared* (including ad-hoc operator-created rows on that
+        actor) is deleted, and every stored schedule on *removed_actors* is
+        deleted. Scoping by actor is the safety boundary: rows of any actor
+        outside both collections are never candidates. To protect ad-hoc
+        operator-created rows on an actor, either omit that actor from
+        *owned_actors* or include their ``(actor, name)`` pairs in *declared*.
 
         Returns the exact count of deleted rows. Drained in bounded per-batch
         transactions of at most *batch_size* rows in one forward-only keyset

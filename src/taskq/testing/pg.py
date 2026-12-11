@@ -11,8 +11,8 @@ from taskq.backend._protocol import ConnLike
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining
+    DEFAULT_ARCHIVE_RETENTION,
     DEFAULT_PRUNE_BATCH_SIZE,
-    DEFAULT_PRUNE_RETENTION,
     DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
     require_schema,
 )
@@ -845,7 +845,7 @@ async def prune_terminal_jobs(
     *,
     retention: timedelta | None = None,
     retention_per_status: Mapping[str, timedelta] | None = None,
-    archive_retention: timedelta = DEFAULT_PRUNE_RETENTION,
+    archive_retention: timedelta = DEFAULT_ARCHIVE_RETENTION,
     actor_overrides: Mapping[str, timedelta] | None = None,
     batch_size: int = DEFAULT_PRUNE_BATCH_SIZE,
     statement_timeout_ms: int = DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
@@ -853,10 +853,10 @@ async def prune_terminal_jobs(
 ) -> PruneResult:
     """Run the real terminal-job prune against *conn*, for integration tests.
 
-    Wraps :func:`taskq.worker._leader_shared.prune_terminal_jobs` — the same
+    Wraps :func:`taskq.worker._leader_shared.prune_terminal_jobs` (the same
     archive-and-delete SQL the maintenance leader runs, with the same bounded,
     self-committing batches, ``statement_timeout`` bound, workflow-liveness
-    holds and metrics — so a test exercises production retention behaviour
+    holds, and metrics) so a test exercises production retention behaviour
     instead of a hand-written approximation. Safe inside an already-open
     transaction: each batch becomes a savepoint of it and the batch's
     ``SET LOCAL`` bounds are restored on exit.
@@ -872,7 +872,9 @@ async def prune_terminal_jobs(
             from the mapping keeps :data:`~taskq.constants.DEFAULT_PRUNE_RETENTION`.
             Mutually exclusive with *retention*.
         archive_retention: How long an archived row lives before the
-            archive-expiry sweep may delete it.
+            archive-expiry sweep may delete it. Defaults to
+            :data:`~taskq.constants.DEFAULT_ARCHIVE_RETENTION` (365 days,
+            matching ``WorkerSettings.archive_retention_period``).
         actor_overrides: Per-actor windows, each applied only where it is
             shorter than the status's window.
         batch_size: Rows per committed batch.

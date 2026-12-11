@@ -1228,9 +1228,10 @@ still apply.
 
 `retention` and `retention_per_status` are mutually exclusive; with neither,
 every terminal status gets `timedelta(0)`. A terminal status absent from
-`retention_per_status` keeps `DEFAULT_PRUNE_RETENTION` (30 days). Negative
-windows, unknown statuses, and passing both retention arguments raise
-`ValueError` before any SQL runs.
+`retention_per_status` keeps `DEFAULT_PRUNE_RETENTION` (30 days), and omitting
+`archive_retention` defaults to `DEFAULT_ARCHIVE_RETENTION` (365 days, matching
+`WorkerSettings.archive_retention_period`). Negative windows, unknown statuses,
+and passing both retention arguments raise `ValueError` before any SQL runs.
 
 `PruneResult` and `ArchiveExpiryResult` live in the driver-free `taskq.types`
 module and are re-exported unchanged from `taskq.testing` and

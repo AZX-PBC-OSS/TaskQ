@@ -246,11 +246,7 @@ class TestPruneScoping:
         client = _client_for(parity_backend)
 
         deleted = await client.prune_orphan_schedules(
-            [
-                CronScheduleSpec(
-                    actor="default_lane", cron_expr="0 * * * *", definition_owner="code"
-                )
-            ],
+            [CronScheduleSpec(actor="default_lane", cron_expr="0 * * * *")],
             owned_actors=["default_lane"],
         )
 
@@ -294,6 +290,49 @@ class TestPruneScoping:
         assert (first, second) == (1, 0)
         assert await _stored_names(parity_backend, "owned_lane") == {""}
 
+    async def test_in_scope_operator_created_row_is_deleted_unless_in_keep_set(
+        self, parity_backend: Backend
+    ) -> None:
+        """Keep-set membership is authoritative for ``owned_actors``: an ad-hoc
+        operator-created row on an owned actor survives when its ``(actor, name)``
+        pair is included in ``specs`` and is deleted when omitted."""
+        client = _client_for(parity_backend)
+        await parity_backend.create_schedule(
+            ScheduleCreateArgs(
+                actor="mixed_lane",
+                name="",
+                cron_expr="0 * * * *",
+                timezone="UTC",
+                next_fire_at=now_for_backend(parity_backend) + timedelta(hours=1),
+                owner="code",
+            )
+        )
+        await parity_backend.create_schedule(
+            ScheduleCreateArgs(
+                actor="mixed_lane",
+                name="adhoc_operator",
+                cron_expr="30 2 * * *",
+                timezone="UTC",
+                next_fire_at=now_for_backend(parity_backend) + timedelta(hours=1),
+                owner="operator",
+            )
+        )
+        declared_spec = CronScheduleSpec(actor="mixed_lane", cron_expr="0 * * * *")
+
+        kept = await client.prune_orphan_schedules(
+            [declared_spec, ("mixed_lane", "adhoc_operator")],
+            owned_actors=["mixed_lane"],
+        )
+        assert kept == 0
+        assert await _stored_names(parity_backend, "mixed_lane") == {"", "adhoc_operator"}
+
+        deleted = await client.prune_orphan_schedules(
+            [declared_spec],
+            owned_actors=["mixed_lane"],
+        )
+        assert deleted == 1
+        assert await _stored_names(parity_backend, "mixed_lane") == {""}
+
     async def test_operator_owned_schedules_of_unscoped_actors_survive(
         self, parity_backend: Backend
     ) -> None:
@@ -320,28 +359,59 @@ class TestPruneScoping:
 
 
 class TestPruneClientBoundary:
-    """The client turns specs into a keep-set and refuses operator-owned declarations."""
+    """The client extracts ``(actor, name)`` keep-set keys from specs and tuples."""
 
-    async def test_client_refuses_operator_owned_specs_for_in_scope_actors(
+    async def test_client_accepts_default_specs_identically_to_tuples(
         self, parity_backend: Backend
     ) -> None:
-        await _declare(parity_backend, "operator_lane", "")
-        await _declare(parity_backend, "operator_lane", "orphan")
-        # CronScheduleSpec defaults to definition_owner="operator".
-        operator_spec = CronScheduleSpec(actor="operator_lane", cron_expr="0 * * * *")
+        """Default ``CronScheduleSpec`` (``definition_owner='operator'``,
+        ``owner='code'``) matches ``cron(...)`` / ``get_registered_crons()`` and
+        preserves the declared pair identically to an ``(actor, name)`` tuple."""
+        await _declare(parity_backend, "spec_lane", "")
+        await _declare(parity_backend, "spec_lane", "orphan")
+        await _declare(parity_backend, "tuple_lane", "")
+        await _declare(parity_backend, "tuple_lane", "orphan")
+        default_spec = CronScheduleSpec(actor="spec_lane", cron_expr="0 * * * *")
+        assert default_spec.definition_owner == "operator"
+        assert default_spec.owner == "code"
 
-        with pytest.raises(ValueError, match="operator-owned"):
-            await _client_for(parity_backend).prune_orphan_schedules(
-                [operator_spec], owned_actors=["operator_lane"]
-            )
-        assert await _stored_names(parity_backend, "operator_lane") == {"", "orphan"}
+        deleted = await _client_for(parity_backend).prune_orphan_schedules(
+            [default_spec, ("tuple_lane", "")],
+            owned_actors=["spec_lane", "tuple_lane"],
+        )
 
-    async def test_client_accepts_operator_owned_specs_outside_the_scope(
+        assert deleted == 2
+        assert await _stored_names(parity_backend, "spec_lane") == {""}
+        assert await _stored_names(parity_backend, "tuple_lane") == {""}
+
+    async def test_client_accepts_operator_lifecycle_and_code_definition_specs(
+        self, parity_backend: Backend
+    ) -> None:
+        """Specs with ``owner='operator'`` and ``definition_owner='code'`` are
+        likewise accepted as keep-set entries: only ``(actor, name)`` is read."""
+        await _declare(parity_backend, "operator_lifecycle_lane", "nightly")
+        await _declare(parity_backend, "operator_lifecycle_lane", "orphan")
+        spec = CronScheduleSpec(
+            actor="operator_lifecycle_lane",
+            name="nightly",
+            cron_expr="0 3 * * *",
+            owner="operator",
+            definition_owner="code",
+        )
+
+        deleted = await _client_for(parity_backend).prune_orphan_schedules(
+            [spec], owned_actors=["operator_lifecycle_lane"]
+        )
+
+        assert deleted == 1
+        assert await _stored_names(parity_backend, "operator_lifecycle_lane") == {"nightly"}
+
+    async def test_client_ignores_specs_for_actors_outside_the_scope(
         self, parity_backend: Backend
     ) -> None:
         await _declare(parity_backend, "owned_lane", "")
         await _declare(parity_backend, "owned_lane", "orphan")
-        out_of_scope_spec = CronScheduleSpec(actor="some_operator_lane", cron_expr="0 * * * *")
+        out_of_scope_spec = CronScheduleSpec(actor="some_other_lane", cron_expr="0 * * * *")
 
         deleted = await _client_for(parity_backend).prune_orphan_schedules(
             [("owned_lane", ""), out_of_scope_spec], owned_actors=["owned_lane"]
@@ -373,11 +443,7 @@ class TestPruneClientBoundary:
             await _declare(tq.backend, "taskq_other", "")
 
             deleted = await tq.prune_orphan_schedules(
-                [
-                    CronScheduleSpec(
-                        actor="taskq_lane", cron_expr="0 * * * *", definition_owner="code"
-                    )
-                ],
+                [CronScheduleSpec(actor="taskq_lane", cron_expr="0 * * * *")],
                 owned_actors=["taskq_lane"],
                 removed_actors=["taskq_retired"],
                 batch_size=1,

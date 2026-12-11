@@ -1232,7 +1232,7 @@ bundle = create_router(
 
 `create_router()` returns an `AdminBundle` containing the router and all values needed for `app.state`. Call it before the first request and populate `app.state` via `setup_admin_state()`; when the pool or client only exists inside your lifespan, build the router with no pool and bind it in `setup_admin_state(app, bundle, pg_pool=...)` (or pass `client=` to `create_router()`), which is the readiness boundary that fails fast if nothing is bound. Then mount the router once, and pair the setup call with [`teardown_admin_state()`](#teardown_admin_state-lifespan-shutdown) in the lifespan:
 
-```python no-exec — needs a live pool and the host's real auth_dependency, which this fragment has none of; the whole lifecycle is pinned end to end by the embedded-mount tests
+```python no-exec — module-scope create_router() requires auth_dependency in non-dev environments (fail-closed) and the lifespan needs a live PostgreSQL pool; the lifecycle is pinned end to end by the embedded-mount tests
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 

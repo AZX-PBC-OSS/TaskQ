@@ -2352,15 +2352,18 @@ class TaskQ:
         removed_actors: Collection[str] = (),
         batch_size: int = DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     ) -> int:
-        """Delete stored cron schedules that no declaration in *specs* owns.
+        """Delete stored cron schedules outside the *specs* keep-set, scoped by actor.
 
         The explicit post-rollout operation for code-declared schedules: a
         renamed or removed declaration leaves its row behind, and pruning it at
-        worker boot would race a rolling deploy. Scope it with *owned_actors*
-        (still declared in code; lose only undeclared rows) and/or
-        *removed_actors* (retired; lose every row). Returns the deleted count.
-        Delegates to :meth:`JobsClient.prune_orphan_schedules` for the full
-        fail-closed semantics.
+        worker boot would race a rolling deploy. Keep-set membership
+        ``(actor, name)`` is authoritative for *owned_actors* (any stored row
+        on those actors not in *specs*, including ad-hoc operator-created rows,
+        is deleted); *removed_actors* lose every stored row. Only
+        ``(actor, name)`` is read from each :class:`~taskq.cron.CronScheduleSpec`.
+        Returns the deleted count. Delegates to
+        :meth:`JobsClient.prune_orphan_schedules` for the full fail-closed
+        semantics.
         """
         return await self._require_open().prune_orphan_schedules(
             specs,

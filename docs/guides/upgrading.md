@@ -4453,15 +4453,20 @@ nothing was lost, the move is documented here).
   - `prune_orphan_schedules(specs, *, owned_actors=(), removed_actors=(),
     batch_size=200)` on `TaskQ`, `JobsClient`, and `TaskQClient` (and
     `declared`/`owned_actors`/`removed_actors` on every `Backend`): the explicit
-    post-rollout deletion of schedule rows your code no longer declares. It is
+    post-rollout deletion of schedule rows outside your current keep-set. It is
     deliberately **not** a worker boot hook and has no ambient setting, because
-    deleting at boot would race a rolling deploy. Scope it by actor
-    (`owned_actors` keep their declared rows, `removed_actors` lose every row),
-    pass the complete current registry as `specs`, and expect `ValueError` for
+    deleting at boot would race a rolling deploy. Pass the complete current
+    keep-set as `specs` (each entry is a `CronScheduleSpec` or `(actor, name)`
+    tuple; only `(actor, name)` is read from each spec, so default
+    `definition_owner="operator"` declarations and `get_registered_crons()` work
+    directly). Keep-set membership is authoritative for `owned_actors`: any
+    stored schedule on an owned actor not present in `specs` — including ad-hoc
+    operator-created rows on that actor — is deleted (omit the actor from
+    `owned_actors` or include its `(actor, name)` pairs in `specs` to keep
+    them), while `removed_actors` lose every stored row. Expect `ValueError` for
     any scope that could delete more than you declared (an owned actor with no
-    declared pair, a still-declared removed actor, overlapping scopes, an
-    operator-owned spec for an in-scope actor). Re-running converges
-    idempotently; see
+    declared pair, a still-declared removed actor, or overlapping scopes).
+    Re-running converges idempotently; see
     [cron.md](cron.md#pruning-orphaned-schedules-after-a-rename-or-actor-retirement).
 - **Cron schedule ownership model (`disabled_by`, migration `01.00.19_02`)**:
   `cron_schedules` gains a nullable `disabled_by text` column recording WHO
@@ -5075,6 +5080,33 @@ indefinitely on a saturated pool:
 - **Shared SAML replay store**: `_PostgresSamlReplayStore` checkouts now honor
   `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (`role="admin-saml"`) and fail closed through
   the callback's error redirect when the pool is saturated.
+
+### `setup_admin_state()` no longer mutates `AdminBundle` resource fields
+
+> **Unreleased.** Compatibility change for embedded hosts inspecting
+> `AdminBundle` attributes after calling `setup_admin_state(app, bundle, ...)`.
+
+`setup_admin_state(app, bundle, ...)` no longer writes readiness-time resources
+back onto the `AdminBundle` instance. On a deferred bundle built before its
+FastAPI lifespan (with no pool or client at `create_router()` time), all five
+resource fields stay `None` on the bundle so a module-level bundle can be
+mounted once and reused safely across repeated lifespans.
+
+Read live per-lifespan resources from `app.state` instead of `AdminBundle`:
+
+| `AdminBundle` field (unchanged on deferred bundles) | Authoritative `app.state` key |
+|---|---|
+| `bundle.pg_pool` | `app.state.taskq_pg_pool` |
+| `bundle.client` | `app.state.taskq_client` |
+| `bundle.backend` | `app.state.taskq_backend` |
+| `bundle.redis_client` | `app.state.taskq_redis_client` |
+| `bundle.stream_pool` | `app.state.taskq_stream_pool` |
+
+Pair `setup_admin_state()` with the new symmetric `teardown_admin_state(app)`
+companion during lifespan shutdown: it deletes every `app.state.taskq_*`
+binding, invalidates the bundle's per-app clock and Redis health caches, and
+restores `app.exception_handlers` without closing host-owned pools or clients.
+See [admin-ui.md](admin-ui.md#teardown_admin_state-lifespan-shutdown).
 
 ## Shipped migration files are immutable
 

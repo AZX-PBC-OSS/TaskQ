@@ -19,6 +19,7 @@ import pytest
 from taskq._ids import new_job_id
 from taskq.backend._protocol import JobId
 from taskq.backend.statemachine import TERMINAL_STATUSES
+from taskq.constants import DEFAULT_ARCHIVE_RETENTION
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.pg import prune_terminal_jobs
 from taskq.types import PruneResult
@@ -200,6 +201,27 @@ async def test_archive_retention_sets_the_archived_rows_expiry_horizon(
     # statement, so the horizon is the interval plus the statement's own
     # microsecond drift.
     assert timedelta(days=7) <= horizon < timedelta(days=7, seconds=1)
+
+
+async def test_default_archive_retention_matches_production_365_day_horizon(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Omitting ``archive_retention`` stamps archived rows with the production
+    365-day ``DEFAULT_ARCHIVE_RETENTION`` horizon rather than the 30-day
+    hot-table prune default."""
+    schema = module_pg_schema.schema_name
+    job_id = await _seed_terminal_job(clean_pg_conn, schema, finished_ago=timedelta(minutes=5))
+
+    await prune_terminal_jobs(clean_pg_conn, schema)
+
+    row = await clean_pg_conn.fetchrow(
+        f'SELECT archived_at, expire_at FROM "{schema}".jobs_archive WHERE id = $1',  # noqa: S608  # Why: schema is fixture-derived; every value is $N-bound.
+        job_id,
+    )
+    assert row is not None
+    horizon = row["expire_at"] - row["archived_at"]
+    assert DEFAULT_ARCHIVE_RETENTION <= horizon < DEFAULT_ARCHIVE_RETENTION + timedelta(seconds=1)
 
 
 async def test_the_prune_runs_as_savepoints_inside_a_caller_transaction(
