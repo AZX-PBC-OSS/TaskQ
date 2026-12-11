@@ -1,10 +1,10 @@
-"""Executable documentation: run every ```python fence in docs/** against the real package.
+"""Executable documentation: run every published ```python fence against the real package.
 
-Review area 18's finding: none of the ~118 docs examples were ever executed —
-docs rot silently and nothing catches API drift. This module is the fix.
+Executing the fences against the real package catches API drift before the
+published examples mislead adopters.
 
-The extraction lives in :mod:`tests._docs_examples` (also used by the
-one-off inventory script, ``scripts/docs_example_inventory.py``). Each
+The extraction lives in :mod:`tests._docs_examples` (the one-off inventory
+script, ``scripts/docs_example_inventory.py``, mirrors it). Each
 ```python fence is executed in its own subprocess — fresh interpreter, fresh
 event loop, process-global registries never leak between examples — with:
 
@@ -12,9 +12,13 @@ event loop, process-global registries never leak between examples — with:
   and after), against the shared testcontainers-backed PG 18;
 - the shared Redis container (examples run sequentially: the module's
   ``integration`` marker pins it to one xdist worker);
-- an empty ``DOTENV_DIR``, so a developer's ``.env`` cannot silently satisfy
-  or poison an example (same hermeticity rule as the session fixture in the
-  root conftest);
+- an empty ``DOTENV_DIR`` and explicit environment loading, so a developer's
+  ``.env`` or load-control settings cannot silently satisfy, poison, or
+  disconnect an example from the harness configuration;
+- only the harness's own ``TASKQ_*`` configuration. Ambient ``TASKQ_*``
+  variables (split DSNs, the pooler flag, auth gates, credentials) are
+  stripped, so a fence that resolves settings via ``TaskQSettings.load()``
+  sees the harness's DSN and schema, never a developer's exported deployment;
 - a hard :data:`EXAMPLE_TIMEOUT_S` wall-clock kill. An example that cannot
   finish in 45 s is broken documentation, not a slow machine.
 
@@ -24,9 +28,11 @@ continuations of an earlier fence's scope, excerpts, placeholder connection
 strings, and interactive/long-running snippets — deliberately, visibly in
 the docs themselves. Any other tag is a collection error.
 
-The module is opt-in because every test needs Docker: run it with
-``TASKQ_DOCS_EXAMPLES=1`` (``make test-docs-examples``). The default suite
-skips the whole module, so there is no collision with the fast tier.
+The example tier is opt-in because it needs Docker for the PG/Redis
+containers: run it with ``TASKQ_DOCS_EXAMPLES=1``
+(``make test-docs-examples``). The default suite skips the whole module, so
+there is no collision with the fast tier. The corpus and env-hermeticity
+tests need no containers but ride the same opt-in tier.
 """
 
 from __future__ import annotations
@@ -41,7 +47,13 @@ from pathlib import Path
 
 import pytest
 
-from tests._docs_examples import REPO_ROOT, DocsExample, iter_examples, render_script
+from tests._docs_examples import (
+    REPO_ROOT,
+    DocsExample,
+    iter_examples,
+    public_markdown_files,
+    render_script,
+)
 
 #: Env var that opts into the docs-example tier. Unset → the module skips at
 #: collection (one visible skip, never silent) and the fast tier is untouched.
@@ -113,23 +125,30 @@ async def _run_example(
     with tempfile.TemporaryDirectory(prefix="docs-example-") as tmp:
         source = Path(tmp) / "example.py"
         source.write_text(script, encoding="utf-8")
-        env = {
-            **os.environ,
-            "TASKQ_PG_DSN": pg_dsn,
-            "TASKQ_SCHEMA_NAME": schema,
-            # The adoption guides' fences import the repo's own examples
-            # (examples/docshelf/*) — the adopter's checkout is the
-            # environment the fence teaches from; the scenarios' worker
-            # spawn carries the same discipline (the tests/conftest's
-            # pythonpath: REPO_ROOT).
-            "PYTHONPATH": str(REPO_ROOT),
-            # Hermetic: the developer's .env must not satisfy an example.
-            "DOTENV_DIR": tmp,
-        }
+        env = {key: value for key, value in os.environ.items() if not key.startswith("TASKQ_")}
+        env.update(
+            {
+                "TASKQ_PG_DSN": pg_dsn,
+                "TASKQ_SCHEMA_NAME": schema,
+                # The adoption guides' fences import the repo's own examples
+                # (examples/docshelf/*) — the adopter's checkout is the
+                # environment the fence teaches from; the scenarios' worker
+                # spawn carries the same discipline (the tests/conftest's
+                # pythonpath: REPO_ROOT).
+                "PYTHONPATH": str(REPO_ROOT),
+                # Hermetic: no developer dotfiles, and the harness's own
+                # TASKQ_* values stay readable under ambient load controls.
+                "DOTENV_DIR": tmp,
+                "DOTENV_READ_ENVIRON": "true",
+            }
+        )
+        # Redis is optional (the readiness example also runs without it), so
+        # only the harness's own URL is injected. Ambient TASKQ_* topology,
+        # auth, and credential overrides are stripped above: a fence that
+        # resolves its configuration through TaskQSettings.load() sees this
+        # harness's DSN and schema, never a developer's exported deployment.
         if redis_url is not None:
             env["TASKQ_REDIS_URL"] = redis_url
-        else:
-            env.pop("TASKQ_REDIS_URL", None)
         proc = await asyncio.create_subprocess_exec(
             sys.executable,
             str(source),
@@ -186,6 +205,83 @@ async def test_redis_health_example_supports_postgres_only_configuration(
 ) -> None:
     """The optional-Redis readiness example also runs when Redis is absent."""
     await _run_example(example, example_schema, docs_pg_dsn, redis_url=None)
+
+
+async def test_subprocess_ignores_ambient_taskq_topology_and_auth_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The fence's own ``TaskQSettings.load()`` sees only the harness's env.
+
+    A developer with a real deployment exported (split DSNs, a pooler flag, a
+    dev label, auth gates switched off) must not change what an example
+    resolves: the injected DSN and schema win, and the auth posture keeps its
+    fail-closed defaults.
+    """
+    harness_dsn = "postgresql://harness@localhost:5432/docs_examples"
+    schema = "docs_harness_environment"
+    ambient = {
+        "DOTENV_READ_ENVIRON": "false",
+        "TASKQ_PG_DSN": "postgresql://ambient@ambient-host:5432/ambient",
+        "TASKQ_PG_DSN_DIRECT": "postgresql://ambient@ambient-host:5432/ambient",
+        "TASKQ_PG_DSN_POOLED": "postgresql://ambient@ambient-host:5432/ambient",
+        "TASKQ_PG_IS_POOLED": "true",
+        "TASKQ_REDIS_URL": "redis://ambient-host:6379/15",
+        "TASKQ_ENVIRONMENT": "dev",
+        "TASKQ_ADMIN_UI_REQUIRE_AUTH": "false",
+        "TASKQ_PROGRESS_REQUIRE_AUTH": "false",
+        "TASKQ_HEALTH_REQUIRE_TOKEN": "false",
+    }
+    for name, value in ambient.items():
+        monkeypatch.setenv(name, value)
+
+    example = DocsExample(
+        example_id="virtual/ambient-env.md:1",
+        path="virtual/ambient-env.md",
+        open_line=1,
+        close_line=12,
+        info="python",
+        code=(
+            "from taskq.settings import TaskQSettings\n"
+            "\n"
+            "settings = TaskQSettings.load()\n"
+            f"assert str(settings.resolved_pg_dsn_direct) == {harness_dsn!r}\n"
+            f"assert str(settings.resolved_pg_dsn_pooled) == {harness_dsn!r}\n"
+            f"assert settings.schema_name == {schema!r}\n"
+            "assert settings.pg_is_pooled is False\n"
+            "assert settings.redis_url is None\n"
+            "assert settings.is_dev_environment is False\n"
+            "assert settings.admin_ui_require_auth is True\n"
+            "assert settings.progress_require_auth is True\n"
+            "assert settings.health_require_token is True\n"
+        ),
+    )
+
+    await _run_example(example, schema, harness_dsn, redis_url=None)
+
+
+def test_public_markdown_corpus_skips_scratch_directories(tmp_path: Path) -> None:
+    """Only published markdown joins the corpus, in path order.
+
+    The gitignored ``docs/superpowers/`` scratch tree is local workflow
+    state: including it would collect, anchor-sweep, and surface-scan pages
+    that never ship. A page merely *named* for it still publishes.
+    """
+    docs_root = tmp_path / "docs"
+    (docs_root / "guides").mkdir(parents=True)
+    (docs_root / "superpowers" / "plans").mkdir(parents=True)
+    (docs_root / "index.md").write_text("# Index\n", encoding="utf-8")
+    (docs_root / "guides" / "ops.md").write_text("# Ops\n", encoding="utf-8")
+    (docs_root / "guides" / "superpowers.md").write_text("# Published\n", encoding="utf-8")
+    (docs_root / "superpowers" / "scratch.md").write_text("# Scratch\n", encoding="utf-8")
+    (docs_root / "superpowers" / "plans" / "draft.md").write_text("# Draft\n", encoding="utf-8")
+
+    found = public_markdown_files(docs_root)
+
+    assert [path.relative_to(docs_root).as_posix() for path in found] == [
+        "guides/ops.md",
+        "guides/superpowers.md",
+        "index.md",
+    ]
 
 
 def test_no_exec_tag_is_deliberate() -> None:

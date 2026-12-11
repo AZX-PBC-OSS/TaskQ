@@ -1,10 +1,9 @@
 """Inventory every ```python fence in docs/** and README.md.
 
-Mechanical RED step for the docs-examples execution harness: emits one JSON
-record per fence (source path, line range, first line of code) plus a naive
-classification that the inventory run uses to bucket examples. The pytest
-harness (tests/test_docs_examples.py) re-implements the extraction; this
-script exists for the one-off red count and for tagging fences by hand.
+Emits one JSON record per fence (source path, line range, first line of code)
+plus a naive classification the inventory uses to bucket examples. The pytest
+harness's extraction lives in :mod:`tests._docs_examples`; this script mirrors
+it for the one-off count and for tagging fences by hand.
 """
 
 from __future__ import annotations

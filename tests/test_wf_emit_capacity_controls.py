@@ -19,6 +19,7 @@ import pytest
 
 from taskq.backend._protocol import JobId
 from taskq.workflows._sql import WorkflowSql
+from tests._docs_examples import public_markdown_files
 
 
 class DocsFenceSyntaxError(AssertionError):
@@ -321,7 +322,7 @@ def test_docs_surface_scan_rejects_missing_and_finds_qualified_error() -> None:
     ]
     assert _collect_doc_names(positive) == {"EmitReservationExceededError"}
 
-    docs = [(str(p), p.read_text()) for p in sorted(Path("docs").rglob("*.md"))]
+    docs = [(str(p), p.read_text()) for p in public_markdown_files(Path("docs"))]
     documented = _collect_doc_names(docs)
     missing = sorted(name for name in documented if name not in wf_surface.__all__)
     assert missing == [], missing

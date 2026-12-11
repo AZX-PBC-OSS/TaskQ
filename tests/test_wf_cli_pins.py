@@ -66,6 +66,7 @@ from taskq.workflows._cli import (
 )
 from taskq.workflows.api import GateDecl
 from taskq.workflows.api._hitl import HoldContext
+from tests._docs_examples import public_markdown_files
 from tests._wf_fixtures import RedLog
 
 runner = CliRunner()
@@ -1859,7 +1860,9 @@ def test_the_docs_anchor_link_check() -> None:
     from pathlib import Path
 
     docs_root = (Path(__file__).parent.parent / "docs").resolve()
-    docs = {str(md.relative_to(docs_root)): md.read_text() for md in docs_root.rglob("*.md")}
+    docs = {
+        str(md.relative_to(docs_root)): md.read_text() for md in public_markdown_files(docs_root)
+    }
 
     def slug(title: str) -> str:
         t = title.strip().lower().replace("`", "")

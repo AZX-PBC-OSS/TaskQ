@@ -93,6 +93,7 @@ from taskq.workflows.api._validate import (
     WorkflowValidationError,
     validate_compiled,
 )
+from tests._docs_examples import public_markdown_files
 
 
 class _Ingest(BaseModel):
@@ -641,14 +642,11 @@ def test_1b_the_map_source_removal_is_documented() -> None:
 
     repo = Path(__file__).resolve().parent.parent
     changelog = (repo / "CHANGELOG.md").read_text()
-    guide_hits = []
-    guide = repo / "docs" / "workflows.md"
-    if guide.exists():
-        guide_hits.append(guide.read_text())
-    for other in (repo / "docs").glob("**/*.md"):
-        text = other.read_text()
-        if "map_source" in text and "key" in text:
-            guide_hits.append(text)
+    guide_hits = [
+        text
+        for text in (path.read_text() for path in public_markdown_files(repo / "docs"))
+        if "map_source" in text and "key" in text
+    ]
     pattern = re.compile(r"map_source[^\n]*key", re.IGNORECASE)
     assert any(pattern.search(text) for text in [changelog, *guide_hits]), (
         "the map_source key= removal is documented nowhere readable — "
