@@ -3201,7 +3201,7 @@ pre-build `CONCURRENTLY` by hand are in each migration file's OPS NOTE
 (the migration then no-ops via `IF NOT EXISTS`). The wait for each lock
 is bounded by `ddl_lock_timeout` as everywhere else.
 
-Two more changes land with the same round (the probe-index removal and the checksum-ledger cleanup):
+Two additional migration cleanups ship alongside these indexes (the probe-index removal and the checksum-ledger cleanup):
 
 - The dead probe index pair is gone. The unreleased stack built
   `jobs_repended_probe_idx` (`01.00.11_01`) and dropped it again two
@@ -4071,10 +4071,8 @@ the authoritative record and these notes age out.
 
 ### Workflows (the DAG engine)
 
-The workflow round's pending notes, moved here from hand-written
-`CHANGELOG.md` blocks (the generator owns that file — these entries were
-invisible to the release-notes pipeline there; nothing was lost, the move
-is documented here).
+Pending release notes for the workflow DAG engine live here until the next
+release is cut and the generated `CHANGELOG.md` takes over.
 
 
 ### Added
@@ -4624,7 +4622,7 @@ warning.
 > list under-counts by one.
 
 The admin's `GET /admin/sse/{topic}` endpoint validates `topic` against
-a closed vocabulary; the workflow round added **`holds`** (the
+a closed vocabulary; workflow support adds **`holds`** (the
 hold/decision stream the run explorer's holds panel rides) alongside the
 existing `jobs`, `workers`, `queues` and `history`. Anything that
 enumerates the topic list to size its own resources — a semaphore keyed

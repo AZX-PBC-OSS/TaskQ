@@ -197,11 +197,9 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
         from examples.workflows import drive_loop, wf_app
 
         drive_task = asyncio.create_task(drive_loop(pg_pool, settings.schema_name))
-        # Task.cancel is a sync method (it returns bool) — pushed as a
-        # sync callback. push_async_callback would await the bool at
-        # teardown (TypeError: object bool can't be used in 'await' —
-        # CERT2 F-CERT2-1's demo-teardown red; the serve path itself
-        # was always fine, the live stack proves it).
+        # Task.cancel is a sync method (returns bool), so register it via
+        # stack.callback rather than push_async_callback (which would try
+        # to await the returned bool at teardown).
         stack.callback(drive_task.cancel)
 
         # The Backend the client built reaches the admin router too: without

@@ -337,10 +337,10 @@ class DemoHeartbeat(BaseModel):
 @vanilla_actor
 async def demo_heartbeat(payload: DemoHeartbeat) -> DemoHeartbeat:
     """The workers' registry face: the fleet's vanilla actor the demo's
-    worker processes subscribe with (the WORKFLOW definitions ride the
-    app's import — the D1 registry — and the boot projection reads the
-    app from `iter_imported_apps`; the registry needs one REAL actor to
-    boot)."""
+    worker processes subscribe with (the workflow definitions ride the
+    app's import into the definition registry, and the boot projection
+    reads the app from `iter_imported_apps`; the registry needs one real
+    actor to boot)."""
     return payload
 
 

@@ -1597,7 +1597,7 @@ taskq ui serve [OPTIONS]
 | `--redis-url` | `str` | `TASKQ_REDIS_URL` | `None` | Redis URL for real-time SSE progress |
 | `--host` | `str` | `TASKQ_ADMIN_HOST` | `0.0.0.0` | Bind address |
 | `--port` | `int` | `TASKQ_ADMIN_PORT` | `8080` | Bind port |
-| `--migrate` | `bool` | `TASKQ_MIGRATE_ON_START` | `false` | Apply pending migrations before starting. Aborts startup if migrations fail. |
+| `--migrate` | `bool` | `TASKQ_MIGRATE_ON_START` | `false` | Apply pending `pre`-phase migrations only before starting (leaves `post`-phase migrations behind an explicit `taskq migrate up` / `taskq migrate up --phase post`, so `SchemaStatus.is_ready` can pass while `SchemaStatus.is_current` stays `False` until `post` converges). Aborts startup if migrations fail. |
 | `--pg-credential-provider` | `str` | `None` | `TASKQ_PG_CREDENTIAL_PROVIDER` | `module:attr` reference to a `PgCredentialProvider` for the admin UI's Postgres pool. `taskq.auth:USE_STATIC_CREDENTIALS` selects the static DSN deliberately. See [Managed identities](managed-identities.md). |
 | `--redis-credential-provider` | `str` | `None` | `TASKQ_REDIS_CREDENTIAL_PROVIDER` | `module:attr` reference to a `RedisCredentialProvider`. Requires `TASKQ_REDIS_URL` unless the ref resolves to `taskq.auth:USE_STATIC_CREDENTIALS`, directly or from a factory. |
 

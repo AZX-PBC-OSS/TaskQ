@@ -2367,8 +2367,9 @@ The wiring's typing story has TWO faces, and both are load-bearing:
    exactly why the second face exists.
 2. **The validator face** (runtime, checker-independent): `wf.validate()`
    re-proves the wiring's totality from the compiled graph (the rules
-   table in the API reference). A graph that typechecks AND validates
-   is pinned clean by BOTH; a mutation of either face fails its own pin.
+   table in the API reference). Static typechecking and `wf.validate()`
+   enforce independent invariants, so a wiring error on either face is
+   caught directly by that face.
 
 ### The two faces — what each one owns (the honest boundary)
 

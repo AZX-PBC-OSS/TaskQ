@@ -385,11 +385,11 @@ no-earlier-than-scheduled, and the hold survives a SIGKILL.
 
 ## Verification & scenarios
 
-The scenarios' evidence is recorded with the adoption's runs: the
-1000-transaction flake scenario's journal (every external call, its
-outcome, its latency), the concurrency overlap measured from the rows
-(the fan-out enriched 32-wide), the engine attempt histograms, the
-SIGKILL scenarios' resume proofs (children carried past attempt 1 by the
+The example's scenario suite (`examples/ledgerwatch/tests/`) verifies these
+invariants end to end: the 1000-transaction flake scenario's journal (every
+external call, its outcome, its latency), the concurrency overlap measured
+from the rows (the fan-out enriched 32-wide), the engine attempt histograms,
+the SIGKILL scenarios' resume proofs (children carried past attempt 1 by the
 reclaim), and the chaos suite's per-iteration variance. The invariants
 run UNCONDITIONALLY: all transactions reach typed terminal, nothing
-lost, nothing duplicated — a failure is a finding, reported, never a knob.
+lost, nothing duplicated — any violation fails the scenario outright.

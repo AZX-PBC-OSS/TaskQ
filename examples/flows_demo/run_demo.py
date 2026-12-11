@@ -72,9 +72,10 @@ def _die(message: str) -> None:
 
 
 async def _seed_actor_config_rows(pool: asyncpg.Pool, schema: str) -> None:
-    """The capacity terms' actor_config face: the boot projection (the
-    F3 law's call site) computes the cohorts + their declared terms;
-    the same two-phase upsert the worker boot runs lands the rows."""
+    """Seed ``actor_config`` rows via the workflow boot projection.
+
+    Computes the workflow cohorts and their declared capacity terms, then
+    writes them with the same two-phase upsert used at worker startup."""
     from examples.flows_demo.app import flows_app
     from taskq.worker.startup import sync_actor_config
     from taskq.workflows._worker_execution import (

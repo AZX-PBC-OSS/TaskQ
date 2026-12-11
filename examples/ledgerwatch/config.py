@@ -86,12 +86,13 @@ class LedgerWatchSettings:
     approval_window_s: float = 300.0
     #: The reconciliation timer's scheduled delay (seconds).
     recon_delay_s: float = 60.0
-    #: The enrichment ladder's budget (per map child). NOTE (the
-    #: adoption's finding F3): the framework's map-item ladder caps at
-    #: 3 attempts regardless of this knob (the row carries the wired
-    #: value; the ladder does not honor it — evidence in the repo's
-    #: finding ledger), so the deep retry budget for transient
-    #: enrichment errors is the client's own policy below.
+    #: The enrichment ladder's budget (per map child). The framework's
+    #: map-item ladder honours the wired ``max_attempts`` stamped on the
+    #: child rows (inherited from ``map_source(..., max_attempts=...)``).
+    #: The client-side retry policy below is an in-body performance choice
+    #: for transient enrichment errors so a flake costs a cheap re-call
+    #: instead of re-entering the body, leaving the framework ladder for
+    #: crashes and reclaims.
     enrich_max_attempts: int = 6
     #: The client's own retry policy for transient enrichment errors
     #: (in-body: the external-call retries are the product's concern;

@@ -86,7 +86,7 @@ The `scheduled_to_pending` sweep (Sweep 3) runs every 1 second **on the leader o
 |---|---|
 | No leader elected | No worker holds the `maintenance_leader` row lease (a candidate claims it whenever the lease has lapsed and the holder has been quiet for four heartbeat intervals). |
 | Leader process died | The watchdog stopped the lease renewals and no other worker has claimed the row yet. |
-| PgBouncer in transaction mode | `leader_conn` must be a direct session; behind a transaction pooler the row-lease renewals land on different backends and the courtesy `taskq:maintenance_leader:<schema>` advisory lock cannot be held. |
+| Leader cannot reach or write `maintenance_leader` | Surviving pods log `election-attempt-failed` due to database connectivity, missing `INSERT`/`UPDATE`/`DELETE` grants on `{schema}.maintenance_leader`, or a misconfigured direct DSN. `leader_conn` still requires a direct Postgres DSN (`TASKQ_PG_DSN_DIRECT` / `TASKQ_PG_DSN`) for session-scoped features (such as `LISTEN/NOTIFY`, sweep advisory locks, and the courtesy roll-protection advisory lock), and pooled-only configs fail worker startup validation; losing the courtesy advisory lock alone does not prevent row-lease election or job promotion. |
 | Sweep batches keep timing out | A leader **is** healthy, but the database cannot finish bounded batches inside the batch `statement_timeout`; promotion still progresses batch by batch, but slower than jobs arrive. See the warning below and [TaskQSweepTimeouts](runbooks.md#taskqsweeptimeouts). |
 
 !!! danger "A growing `scheduled` backlog with a healthy leader means promotion is not keeping up"
@@ -460,7 +460,7 @@ No leader is elected, maintenance sweeps do not run, or `/admin/leader` shows no
 |---|---|
 | No leader elected | `maintenance_leader` table is empty; no worker has won the row's lease. |
 | Lapsed lease nobody takes | The holder went silent and its `expires_at` has passed, but no surviving pod can reach or write the row. |
-| PgBouncer interference | `leader_conn` routes through transaction-mode pooling, which the election, renewal, and resign statements all require a direct session for. |
+| Direct DSN misconfigured (PgBouncer) | `leader_conn` requires a direct Postgres DSN (`TASKQ_PG_DSN_DIRECT` / `TASKQ_PG_DSN`) for session-scoped roles (`LISTEN/NOTIFY`, sweep advisory locks, and the courtesy roll-protection lock). Pooled-only configs are rejected at worker startup, and pointing a direct DSN at a transaction-mode pooler without declaring pooling breaks prepared-statement caches and session-scoped locks (the `maintenance_leader` lease SQL itself is row-based). |
 
 ### Diagnosis
 

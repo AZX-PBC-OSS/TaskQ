@@ -320,17 +320,26 @@ records settled. The two-channel persistence answers it:
   the "at 14:32" question's answer, one seq space for the body's
   emissions and the engine's projections.
 
-The map's read-side aggregate is a DECLARED pure function over the
-children's result rows, evaluated at read time — mid-flight, without
-blocking the join:
+A map can also declare a pure read-side `aggregate=` function over its
+children's decoded results on the compiled workflow definition (writing
+nothing during execution). For live dashboards and mid-flight progress
+inspection, the supported public read face exported from `taskq.workflows`
+is `run_display(pool, runner.wsql, flow_id)` paired with
+`keyed_display(display)` — combining each node's authoritative ledger
+status with its latest `wf_node_progress` state:
 
-```python no-exec — not executed: the declared aggregate's shape (read back through taskq.workflows.read_map_aggregate)
+```python no-exec — not executed: fragment, names bound by an earlier fence
+from taskq.workflows import keyed_display, run_display
+
 enriched = map_source(
     ingested,
     enrich_item,
     aggregate=lambda rows: {"readable": sum(1 for r in rows if isinstance(r, Summary))},
 )
-# the dashboard's read: taskq.workflows.read_map_aggregate(pool, schema, flow_id, parent_id)
+
+# Live run/progress read face (authoritative ledger status + latest progress state):
+display = await run_display(pool, runner.wsql, flow_id)
+by_node = keyed_display(display)
 ```
 
 This is deliberately NOT a windowed-aggregation engine: there are no

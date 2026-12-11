@@ -59,11 +59,9 @@ class AdverseDynamics:
     sub_analysis_max_s: float = 3.0
 
     #: The extraction ladder's depth (stamped on the map's child rows).
-    #: The ladder honors this stamp (the map item ladders to the
-    #: wired max_attempts, pinned in
-    #: tests/test_wf_holdmap_cures_pins.py). The inner budget below stays
-    #: as the cheap in-attempt absorber — a flake costs a re-call, not
-    #: a body re-run.
+    #: The map-item ladder honours the wired ``max_attempts``. The inner
+    #: budget below stays as a cheap in-attempt absorber so a flake costs
+    #: a re-call rather than a body re-run.
     extract_max_attempts: int = 8
 
     #: The app's inner retry budget (the flaky-call absorber): 10 inner

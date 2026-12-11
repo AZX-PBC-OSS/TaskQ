@@ -17,15 +17,14 @@ Three graphs:
     body ENFORCES the schedule, never trusts the wake) -> the pass ->
     the typed report.
 
-WHY the REVIEW IS ITS own RUN (an adoption shape, recorded with the
-evidence that forced it): a hold's identity is
-``(workflow_id, node_key, signal_name, hold_epoch)`` — map SIBLINGS of
-one step share ``node_key``, so two HIGH-risk transactions holding
-CONCURRENTLY in one map collide on one hold row: one answer wakes one
-sibling, the other wedges (observed both in-process and in worker mode;
-filed as friction F2). The per-transaction review run gives every hold
-its own node key — the concurrent-holds promise holds — and the review
-run's id is the address the operator's console resolves.
+WHY THE REVIEW IS ITS OWN RUN: a hold's unique identity includes the map
+index — ``(workflow_id, node_key, signal_name, COALESCE(map_index, -1),
+hold_epoch)`` — so concurrent holds from map siblings are distinct rows
+and individually addressable. LedgerWatch still opens a dedicated
+``txn_review`` run per high-risk transaction as a domain design choice:
+each review has its own workflow lifecycle, run-key idempotency, and
+operator console address (the review run id) independent of the ingest
+batch.
 
 One ``LedgerWatchDeps`` instance bound at the app's
 door; bodies opt in by declaring the parameter. No module globals, no
@@ -184,22 +183,20 @@ async def enrich_item(
     """Per-transaction enrichment — the map's item child. The EXTERNAL
     call rides the mock API (the adverse world lives there).
 
-    CLIENT'S own RETRY POLICY (recorded — finding F3): the
-    framework's map-item ladder caps at 3 attempts regardless of the
-    wired ``max_attempts`` (the row carries the value; the ladder does
-    not honor it — the always-fail probe's evidence is in the finding
-    ledger), so the deep budget for TRANSIENT enrichment errors is
-    here, in the body: every retry is its own journalled call, and the
-    engine's ladder stays for what ladders are for (crashes, reclaims).
+    CLIENT RETRY POLICY: the framework's map-item ladder honours the
+    wired ``max_attempts`` budget (inherited from ``map_source``). The
+    short retry loop here is an in-body performance choice for transient
+    enrichment errors — a flake costs a cheap re-call rather than a full
+    body re-run — while the engine's ladder handles crashes and reclaims.
 
-    CALL IS not SUBSTEP-LEDGERED (a measured adoption decision)
-    the substep's replay-dedup taxed the fan-out EIGHT-fold (A/B on a
-    300-child batch: max in-flight 32 -> 4, 10.1 s -> 27.1 s — the
-    ledger claim serializes concurrent map children; finding F4), and
-    the enrichment call tolerates the at-least-once boundary (the
-    verdict is a pure function of the transaction; a body re-run after
-    a crash re-calls the API and lands the same verdict). A substep
-    stays for the calls that canNOT tolerate a re-run."""
+    NOT SUBSTEP-LEDGERED: ``ctx.substep`` takes separate pool
+    acquisitions for its claim and terminal write, holding no pool
+    connection while the body runs (so concurrent map children do not
+    serialize on the pool). Here enrichment deliberately skips
+    ``ctx.substep`` because the call tolerates at-least-once re-execution
+    (the verdict is a pure function of the transaction, so a re-run after
+    a crash re-calls the API and lands the same verdict), reserving
+    ``ctx.substep`` for side effects that cannot tolerate a re-run."""
     await ctx.progress(None, f"enriching {txn.txn_id}", None)
     last = deps.settings.enrich_client_retries - 1
     for try_index in range(deps.settings.enrich_client_retries):

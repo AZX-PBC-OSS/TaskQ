@@ -110,24 +110,25 @@ the triage below before touching replica counts.
   WHERE status = 'scheduled' AND scheduled_at <= clock_timestamp();
   ```
 
-- SQL: is anything holding this schema's maintenance advisory lock? The
-  lock key is schema-qualified
-  (`hashtextextended('taskq:maintenance_leader:<schema>', 0)`, built by
-  `taskq.constants.schema_lock_name`), so it appears with `classid = 0`:
+- SQL: inspect the authoritative `{schema}.maintenance_leader` lease row:
 
   ```sql
-  SELECT pid, locktype, classid, objid, granted
-  FROM pg_locks
-  WHERE locktype = 'advisory' AND classid = 0;
+  SELECT worker_id, elected_at, expires_at,
+         expires_at >= clock_timestamp() AS lease_live
+  FROM taskq.maintenance_leader;
   ```
 
-  A `granted = false` waiter with an old `pid`, or a holder whose `pid`
-  maps to a session of this schema that should not be leader (a stuck
-  partitioned holder), is the finding. The classic *second-schema* cause:
-  another schema's deployment silently holding the one shared lock,
-  fixed by the schema-qualified names (see
-  [TaskQLeaderLockContention](#taskqleaderlockcontention)); a holder from
-  another schema now takes a different key and cannot stall this one.
+  The lease row is what confers leadership; the courtesy advisory lock
+  (`taskq:maintenance_leader:<schema>`) is taken by a winner only for
+  old-release roll protection and is never required or waited on. An
+  empty table or a lapsed lease (`lease_live = false`) that no survivor
+  claims points at connectivity, `election-attempt-failed` errors, or
+  missing grants on `{schema}.maintenance_leader`. A live lease held by
+  a running leader while due jobs accumulate points at sweep timeouts
+  (`TaskQSweepTimeouts` / `TaskQSweepDegraded`) or database latency on
+  that leader. (The historical second-schema starvation incident was
+  fixed by schema-scoped lease tables and schema-qualified lock keys; see
+  [TaskQLeaderLockContention](#taskqleaderlockcontention).)
 
 **Clock-domain caveat (both sides of the difference are wall clock).** The
 alert's expression computes `time() - <gauge>` in the wall-clock domain on
@@ -164,7 +165,7 @@ whose maintenance view has no such exposure.
    table; check their `election-attempt-failed` logs and the application
    role's grants on it. Recovering the role needs nothing else: no privilege
    over other sessions, and no manual intervention in the database.
-3. If no lock contention and no timeouts: check leader health
+3. If the lease is live and no sweep timeouts are firing: check leader health
    (`sum(taskq_maintenance_leader_is_leader) == 1`; the
    `TaskQLeaderSplitBrainOrNoLeader` alert covers the zero-leader case) and
    Postgres connectivity/latency from the leader pod.
@@ -373,45 +374,49 @@ And even when a timeout fires, it fixes the future, not the present: the dead tu
 
 ## TaskQLeaderLockContention
 
-**What fired.** `sum(rate(taskq_leader_lock_contention_total[10m])) > 0 and sum(taskq_maintenance_leader_is_leader) < 1` sustained for 10 minutes: maintenance-lock acquisitions are being lost AND no worker holds leadership. The counter is recorded by the *losing* side at every maintenance acquisition point, labeled by `lock`.
+**What fired.** `sum(rate(taskq_leader_lock_contention_total[10m])) > 0 and sum(taskq_maintenance_leader_is_leader) < 1` sustained for 10 minutes: maintenance contention events are being recorded AND no worker holds leadership. The counter is recorded by the *losing* side, labeled by `lock`, across two distinct paths:
 
-The leader-count operand is what makes this alertable at all. A healthy multi-worker fleet has exactly one winner per election round and every other worker records a loss, so a lost-acquire rate above zero is the **normal steady state** of any fleet larger than one worker; an alert on that rate alone pages on health and trains operators to silence it. Losses while the leader count has fallen below one is the genuine signature: nobody ever wins. Both operands are summed to fleet-wide scalars so the vector join pairs; an `and` between series carrying different label sets never matches, and Prometheus reports that as an empty result rather than an error. The lock key is schema-qualified (`taskq:maintenance_leader:<schema>`), built by `taskq.constants.schema_lock_name`, so contention is always between sessions of the **same schema**: a second schema in the same database takes a different key and cannot starve this one (the cross-schema silent starvation the unqualified lock name allowed is fixed). What sustained contention on a schema-qualified lock means: same-schema double-election attempts that keep losing (two pods of this deployment racing each other every heartbeat), or a stuck/long-held session sitting on this schema's key.
+- **Leader election (`taskq:maintenance_leader:<schema>`):** leadership is conferred by the `{schema}.maintenance_leader` lease row (the courtesy advisory lock is optional old-release roll protection and is never required or waited on). A losing candidate records contention **once per distinct observed holder** `(worker_id, elected_at)` or whenever it cannot read the lease row at all — so a stable multi-worker fleet settles with zero ongoing election contention, and a normal handover records one event per follower.
+- **Maintenance sweeps (`taskq:prune:<schema>`, `taskq:archive_expiry:<schema>`):** `prune` and `archive_expiry` take real non-blocking `pg_try_advisory_lock` locks and record contention when another session holds that sweep's advisory lock.
+
+The leader-count operand (`sum(taskq_maintenance_leader_is_leader) < 1`) separates benign handover bursts or transient sweep contention from a leaderless fleet: brief contention while a healthy leader holds the role (`sum == 1`) is not a leader outage, whereas sustained contention while no worker holds leadership means election handover churn, pods unable to read or claim `{schema}.maintenance_leader`, or repeated renewal failures. Both operands are summed to fleet-wide scalars so the vector join pairs; an `and` between series carrying different label sets never matches, and Prometheus reports that as an empty result rather than an error. Every lock key is schema-qualified via `taskq.constants.schema_lock_name`, so another schema in the same database uses a distinct lease table and distinct lock keys and cannot starve this deployment.
 
 **How to confirm.**
 
-- Metric: `taskq_leader_lock_contention_total` rising, labeled by `lock`; confirm the label is your schema's `taskq:maintenance_leader:<schema>`. Read it beside `sum(taskq_maintenance_leader_is_leader)`: a rising rate with that sum at 1 is an ordinary fleet electing a leader, not an incident. A rate that equals the election attempt rate (`taskq_leader_election_attempts_total`) fleet-wide, with the sum at 0, means no worker ever wins.
-- SQL: advisory lock holders and waiters:
+- Metric: `taskq_leader_lock_contention_total` rising, labeled by `lock`; check whether the label is `taskq:maintenance_leader:<schema>` (leader-lease election transitions / unreadable lease row) or a sweep advisory lock (`taskq:prune:<schema>`, `taskq:archive_expiry:<schema>`). Read it beside `sum(taskq_maintenance_leader_is_leader)` and `taskq_leader_election_attempts_total`: a rising election-contention rate with leader count at 0 means no worker is retaining the lease.
+- SQL: inspect the authoritative `{schema}.maintenance_leader` lease row first:
+
+  ```sql
+  SELECT worker_id, elected_at, expires_at,
+         expires_at >= clock_timestamp() AS lease_live
+  FROM taskq.maintenance_leader;
+  ```
+
+  Because election contention is recorded once per distinct observed holder, a stable fleet records nothing after it settles and a handover records one event per follower. A sustained rate on `taskq:maintenance_leader:<schema>` therefore means either the row's `(worker_id, elected_at)` keeps changing (handover churn) or the counting pod cannot read the lease row (check its `leader-retry` and `election-attempt-failed` logs and Postgres connectivity).
+- SQL (for `prune` / `archive_expiry` advisory-lock contention, or to inspect courtesy locks during a mixed-version roll):
 
   ```sql
   SELECT l.pid, l.classid, l.objid, l.granted, a.application_name,
          now() - a.backend_start AS session_age
   FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
-  WHERE l.locktype = 'advisory';
+  WHERE l.locktype = 'advisory' AND l.classid = 0;
   ```
 
-  The lock is a single bigint key (`hashtextextended('taskq:maintenance_leader:<schema>', 0)`), so it appears with `classid = 0`; match `objid` against `SELECT hashtextextended('taskq:maintenance_leader:<your-schema>', 0)` to pick this deployment's row out of the set. Contention is recorded once per distinct holder a pod finds in its way, so a stable fleet (however many followers it has) records nothing after it settles, and a handover records one event per pod. A sustained rate therefore means the observed holder keeps changing (handover churn), or that this pod cannot even read the lease row to observe a stable holder; its probe fails every cycle; check its `leader-retry` lines and connectivity.
+  Match `objid` against `SELECT hashtextextended('<lock_name>', 0)` (for example `taskq:prune:<your-schema>` or `taskq:archive_expiry:<your-schema>`).
 
 **How to remediate.**
 
-1. Identify the winning session from the SQL above. Because the key is schema-qualified, a holder belonging to another schema or deployment sharing this database is **not** the cause: it holds a different key. The holder is a session of this same schema.
-2. Cross-check it against `{schema}.maintenance_leader`. A pod that follows a
-   live lease records no contention at all, and a pod that finds the row
-   absent wins it outright on its next cycle, so a sustained rate means the
-   counter's remaining shapes: the row's holder keeps changing (handover
-   churn), or the counting pod cannot read the row at all. A courtesy lock
-   held by a session no lease row accounts for never produces it: the lease
-   is what confers the role, so nothing waits on that session, but a lock
-   nobody owns still points at a pod that elected under an older release,
-   or at a session one left behind.
+1. Check `{schema}.maintenance_leader` and worker `election-attempt-failed` / `leader-retry` logs. If the row is absent or lapsed (`expires_at < clock_timestamp()`) and no pod claims it, fix surviving pods' Postgres connectivity or restore `INSERT`/`UPDATE`/`DELETE` grants on `{schema}.maintenance_leader`. If `(worker_id, elected_at)` keeps changing (handover churn), investigate why elected leaders lose renewals (database latency, watchdog failures, or pod restarts). No manual lock termination is needed to recover leadership: the lease row is authoritative and nothing waits on the courtesy advisory lock.
+2. If the rising `lock` label is `taskq:prune:<schema>` or `taskq:archive_expiry:<schema>`, use the `pg_locks` query above to identify the session holding that sweep's advisory lock (a long-running prune/archive sweep or a stuck session on this same schema).
 3. **Upgrade discipline:** the schema-qualified names replaced the
-   unqualified (`taskq:maintenance_leader`) ones outright, and the two are
-   NOT overlap-compatible: a mixed old/new fleet holds different keys, so
-   old and new releases can both act as leader of the same schema at once
-   (sweeps stay row-safe under `FOR UPDATE SKIP LOCKED`; cron gains a
-   double-fire window because its lock is what serialises ticks). Adopt a
-   release that changes lock names by restarting the fleet onto it, not by
-   rolling it; the window is the deploy, not the steady state (see
-   `taskq.constants.schema_lock_name`).
+   unqualified (`taskq:maintenance_leader`) ones outright, and a courtesy
+   lock held by a session no lease row accounts for points at a pod from a
+   pre-lease release (or a session one left behind). Mixed pre-lease and
+   lease-row fleets can double-lead the same schema during a roll (sweeps
+   stay row-safe under `FOR UPDATE SKIP LOCKED`; cron gains a double-fire
+   window because its lock is what serialises ticks). Adopt a release that
+   changes lock names or election authority by restarting the fleet onto
+   it, not by rolling it (see `taskq.constants.schema_lock_name`).
 4. Confirm recovery: `taskq_leader_lock_contention_total` stops rising and
    `sum(taskq_maintenance_leader_is_leader) == 1` again
    (see `TaskQLeaderSplitBrainOrNoLeader`).

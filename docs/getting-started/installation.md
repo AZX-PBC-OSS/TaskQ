@@ -96,10 +96,9 @@ Services started:
 |---------|------|-------|
 | `postgres` | 5432 | Postgres with `max_connections=200`, `shared_buffers=256MB` |
 | `redis` | 6379 | Redis without persistence (`appendonly no`) |
-| `admin` | 8080 | TaskQ admin UI (`taskq ui serve --migrate`, so migrations are applied on startup) |
+| `admin` | 8080 | TaskQ admin UI (`taskq ui serve --migrate`, applies `pre`-phase migrations on startup) |
 
-The `admin` service runs `taskq ui serve --migrate` which applies pending migrations before starting the UI. When
-using the full compose stack you do not need to run migrations manually.
+The `admin` service runs `taskq ui serve --migrate`, which applies pending **`pre`-phase migrations only** before starting the UI (so `SchemaStatus.is_ready` becomes true while `post`-phase migrations stay behind an explicit `taskq migrate up` / `taskq migrate up --phase post`, leaving `SchemaStatus.is_current` false until they run). On a fresh compose stack, run `taskq migrate up` once to apply both `pre` and `post` phases and converge the schema completely.
 
 To start Postgres and Redis only (for running the worker locally outside Docker):
 
@@ -172,9 +171,12 @@ endpoint: it reads the ledger and reports whether every discovered migration is
 applied, without writing or taking an advisory lock. See
 [Deployment: programmatic readiness checks](../guides/deployment.md#programmatic-readiness-checks-schema_status).
 
-Alternatively, set `TASKQ_MIGRATE_ON_START=true` to have the admin UI apply migrations
-automatically at startup. Production workers should still run `taskq migrate up` manually
-before the worker process starts.
+Alternatively, set `TASKQ_MIGRATE_ON_START=true` to have the admin UI apply pending
+**`pre`-phase migrations only** at startup (leaving `post`-phase migrations—and
+`SchemaStatus.is_current`—for an explicit `taskq migrate up` on fresh installs or
+`taskq migrate up --phase post` after a rolling deploy). Production workers never
+self-migrate and should still run `taskq migrate up --phase pre` (or `taskq migrate up`
+on a fresh install) before the worker process starts.
 
 ---
 

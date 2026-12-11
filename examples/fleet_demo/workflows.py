@@ -8,9 +8,9 @@ SMALLEST leg — the source + one conditional chain + one hold resolved.
 * the HOLD: the enrich step awaits the typed ``ReviewDecision`` — the
   demo's act resolves it (the operator's stand-in: `HitlClient.resolve`).
 
-The workflow definitions ride the module's import (the D1 registry); the
-fleet worker's boot projection reads the app from `iter_imported_apps` —
-the fleet's own worker executes these rows through the intercept.
+The workflow definitions ride the module's import into the definition
+registry; the fleet worker's boot projection reads the app from
+`iter_imported_apps` so the fleet's own worker executes these rows.
 """
 
 from __future__ import annotations

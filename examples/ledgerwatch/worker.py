@@ -16,13 +16,13 @@ import asyncio
 import sys
 from typing import Any
 
-# the app's definitions + the deps binding (the D1 registry the fleet-claimed
-# execution door resolves bodies from).
+# Importing the app registers its workflow definitions and deps binding in the
+# definition registry so fleet-claimed rows can resolve their step bodies.
 import asyncpg
 from pydantic import BaseModel
 
 from examples.ledgerwatch.app import (
-    app,  # noqa: F401  # pyright: ignore[reportUnusedImport]  # Why: the import is the registration (D1 + the boot projection).
+    app,  # noqa: F401  # pyright: ignore[reportUnusedImport]  # Why: the import registers workflow definitions and cohort boot projections.
 )
 from examples.ledgerwatch.store import bootstrap_conn
 from taskq import ActorRef, actor

@@ -238,9 +238,14 @@ documents — 15/15 green):
   child's hold driven individually runs real worker processes, the
   fleet mode the crash scenarios use.
 - **The route join has one consumer, and the feed pages sequentially.**
-  `publish_digest` is the route join's single consumer; `deliver_batch`
-  delivers one page at a time. Both are the example's own design
-  choices for dispatch order, not engine requirements.
+  `publish_digest` is the route join's single consumer, and `deliver_batch`
+  pages large deliveries (100 documents per page) and waits for each page's
+  run to reach terminal before launching the next. While the in-process
+  driver handles large route fans cleanly, concurrent multi-page route joins
+  under a multi-worker fleet have not been proven free of a dispatch-before-
+  terminal ordering race when a downstream consumer resolves join arguments;
+  keeping sequential page delivery is a deliberate fleet-ordering safeguard
+  rather than casual ceremony.
 - **The 1000-parent fan-in bound is real for chunk-level maps.**
   `map_source`'s children are the documents, never the chunks;
   `child_driven=True` lifts the bound when one join genuinely needs

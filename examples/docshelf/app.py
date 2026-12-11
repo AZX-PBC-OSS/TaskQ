@@ -183,10 +183,9 @@ async def extract_doc_chunks(
       short jittered backoff inside one attempt — a flake costs a cheap
       re-call, never a body re-run (the chunk's earlier chunks replay
       free through the substep ledger, but the re-run still re-enters
-      the map body). The framework ladder HONORS ITS STAMP now (friction
-      F1 is CURED — the holdmap lane's ladder-inheritance cure: the map
-      item ladders to the wired ``max_attempts=``, pinned green), so the
-      inner budget is a performance choice, not a compensation.
+      the map body). The framework ladder honours the wired ``max_attempts``
+      stamped on the map children, so the inner budget is a performance
+      choice, not a compensation.
     * the FRAMEWORK ladder (the map's ladder): the layer for INFRA
       faults — a reclaim after a crash re-runs the attempt without
       burning it. The child drill's poison exercises the ladder itself.
@@ -241,13 +240,11 @@ async def run_sub_analyses(
     The last child tail to finish assembles every child's recorded
     outcome and delivers the BATCH payload into the hold — the resolve's
     CAS makes the delivery exactly-once (a second assembler's resolve is
-    the defined no-op). the SHAPE IS the BATCH JOIN'S own DESIGN, not A
-    COLLISION DODGE: the hold identity carries the MAP INDEX
-    (concurrent per-item holds on one node key are addressable and
-    individually resolvable, pinned in
-    tests/test_wf_holdmap_cures_pins.py), so a wait-per-child would
-    not collide; the batch still joins through one hold, one
-    resume because the parent consumes one batch answer."""
+    the defined no-op). The batch shape is a domain design choice rather
+    than a collision workaround: the hold identity carries the map index,
+    so concurrent per-item holds on one node key are distinct and
+    individually resolvable; the batch still joins through one hold and
+    one resume because the parent consumes one batch answer."""
     pool = await deps.pool()
     parent = str(ctx.flow_id)
     runner = FlowRunner(SHELF_APP.get("docshelf_sub_analysis"), pool, deps.schema)
@@ -839,17 +836,17 @@ async def deliver_batch(pool: asyncpg.Pool, schema: str, batch: DeliveryBatch) -
     double-run (the run-key arbiter's claim; the duplicate-feed drill
     exercises it).
 
-    one flow's ROUTE fan is safe to ~150 classified elements SOLO — past
-    it, and under multi-page concurrency, the route join's
-    fire/arg-resolution raced its consumer (friction F4). The in-process
-    face is clean (re-probed at 3 rounds x 200 elements, all green, and
-    a substep no longer pins the pool connection across the body); the
-    FLEET face was never re-convicted and never disproven, so the feed
-    still pages its deliveries and delivers the pages one AT A TIME
-    (each page's run reaches terminal before the next page fires). The
-    zero-loss invariant is per DOCUMENT across the pages. A single-page
-    delivery returns without waiting (the crash drills' shape: the flow
-    must be RUNNING while the drill kills the worker).
+    Each page stays within a bounded route fan (100 docs per page) and
+    multi-page deliveries run sequentially (waiting for each page's run
+    to reach terminal before starting the next). While the in-process
+    driver handles large route fans cleanly and ``ctx.substep`` no longer
+    holds a pool connection across the body, concurrent multi-page route
+    joins under a multi-worker fleet have not been proven free of a
+    dispatch-before-terminal ordering race when a downstream consumer
+    resolves join arguments, so the feed keeps sequential page delivery
+    as a fleet-ordering safeguard. The zero-loss invariant holds per
+    document across all pages. A single-page delivery returns without
+    waiting so crash scenarios can interrupt a live running flow.
 
     Returns one flow id per page."""
     page_size = DOCSHELF_CONFIG.delivery_page_docs
