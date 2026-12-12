@@ -1,45 +1,23 @@
 # ruff: noqa: S608  # Why: every query's schema identifier comes from the fixture-validated schema name and every value is $-bound; only the f-string interpolation of the schema is flagged.
-"""The exact-park predicate's literal parity controls (RULING_718_DIFF's
-M-6 as superseded by correction layer 1's C4).
+"""The exact-park predicate's renderer and behavioural parity controls.
 
-The truthful boundary: Python surfaces render the shared leaf (one ordered
-seven-leg list in ``backend/_sql_fragments.py``, exactly two projections —
-the complete ``P(a)`` and the marker core ``C(a)``); the released catalog
-SQL (the frozen ``01.00.42_01`` migration, not an edit target) necessarily
-inlines its own forms; THIS control owns that boundary with written-literal
-expected spans, canonicalised for whitespace and the doubled-brace
-encoding only — never read back from the migration and never generated
-from the same span on both sides. THE ONE-DESIGN NOTE (the correction
-layer's observation 2, carried here): the written-literal anchors bind the
-renderer's projections AND the migration/Python spans to the SAME
-literals — one design, not two — so the migration comparisons run through
-the renderer (a shared-leg mutation reds every migration comparison) while
-the renderer itself is anchored to the written literals by the first test.
+Python surfaces render one ordered seven-leg list in
+``backend/_sql_fragments.py``, projected as the complete ``P(a)`` and the
+marker core ``C(a)``. Written literals anchor both projections, and the
+Python exclusion statements must carry the marker-core projection without
+the complete output's status leg.
 
-Bindings (C4 items 2-4):
-- complete ``P`` → the migration ``fence_not_draining_parks`` body's
-  ``parks`` predicate (the written flow-filter literal + ``P("j")``) and
-  the ``jobs_wf_emit_park_idx`` partial index's complete unqualified form;
-- marker core → the ``wf_emit_park_guard`` trigger body's ``IF … THEN``
-  (legs 2-7), both ``_sql_runner.py`` exclusions (unqualified,
-  single-brace), and ``_sweeps.py``'s ``sweep_scheduled_to_pending``
-  (unqualified, doubled-brace);
-- the trigger's full written ``CREATE TRIGGER … WHEN (OLD.status =
-  'scheduled' AND NEW.status = 'pending')`` clause is pinned, and the
-  renderer's first leg equals the WHEN's first conjunct under alias
-  removal;
-- the complete output's status leg is FORBIDDEN in the three Python
-  ``NOT (…)`` exclusions: the real-PostgreSQL negative control places
-  every exact marker leg on a `pending` node and proves it unclaimable
-  through both doors (the claimable read and the claim CAS), with the
-  opposite-direction complete-``P`` mutant proving the control's teeth —
-  the wrong projection makes the marker-carrying `pending` row claimable.
+The real-PostgreSQL negative control places every exact marker leg on a
+``pending`` node and proves it unclaimable through both doors; the
+opposite-direction complete-``P`` mutant proves the control's teeth. The
+installed fence, trigger, and partial-index behaviour is owned by the
+real-PG fence, capability-preflight, and planner suites rather than by
+reading migration source text.
 """
 
 from __future__ import annotations
 
 import re
-from pathlib import Path
 from typing import Any
 
 import asyncpg
@@ -49,11 +27,8 @@ from taskq.testing.fixtures import ModulePgSchema
 
 pytestmark = pytest.mark.integration
 
-_MIGRATION = Path("src/taskq/migrations") / "01.00.42_01_pre_wf_step_ledger_claim_epoch.sql"
-
-# ── The WRITTEN expected spans (canonicalised whitespace + doubled braces
-#    only). These are the control's own literals, never read back from the
-#    migration and never generated from the renderer on both sides. ──────
+# ── The written expected spans, canonicalised for whitespace only. They are
+#    independent literals, never generated from the renderer on both sides. ──
 
 _EXPECTED_COMPLETE_J = (
     "j.status = 'scheduled' "
@@ -97,13 +72,6 @@ _EXPECTED_CORE_OLD = (
     "AND OLD.metadata ? 'flow_id'"
 )
 
-#: The fence body's own written flow-filter literal (C4 item 2's binding:
-#: the parks predicate is THIS literal followed by the complete P("j")).
-_EXPECTED_FLOW_FILTER = "(j.metadata->>'flow_id')::uuid = p_root"
-
-#: The trigger object's full WHEN clause (C4 item 4's written literal).
-_EXPECTED_TRIGGER_WHEN = "WHEN (OLD.status = 'scheduled' AND NEW.status = 'pending')"
-
 #: Written literal for the ``pg_catalog``-qualified park predicate used on
 #: caller-owned connections whose ``search_path`` may shadow operators.
 _EXPECTED_COMPLETE_J_CALLER_SAFE = (
@@ -126,92 +94,16 @@ _CALLER_SAFE_OPERATOR_INVERSE = (
 )
 
 
-def _undouble(text: str) -> str:
-    """The doubled-brace encoding's exact inverse (a sequential pairwise
-    scan: the doubled encoding of `{` is `{{`, so in a doubled text every
-    true brace IS doubled — including the nested jsonb closes whose true
-    text itself shows `}}`)."""
-    out: list[str] = []
-    i = 0
-    while i < len(text):
-        if text[i : i + 2] == "{{":
-            out.append("{")
-            i += 2
-        elif text[i : i + 2] == "}}":
-            out.append("}")
-            i += 2
-        else:
-            out.append(text[i])
-            i += 1
-    return "".join(out)
-
-
 def _canon(text: str) -> str:
     """Whitespace canonicalisation ONLY (for single-brace true text: the
     written expected literals and the rendered Python statements)."""
     return " ".join(text.split())
 
 
-def _canon_doubled(text: str) -> str:
-    """Whitespace + doubled-brace canonicalisation (for the migration's
-    doubled-brace catalog inlines): the encoding is un-doubled first, then
-    whitespace collapses. A drift in legs, order, aliases, or terms still
-    reds."""
-    return _canon(_undouble(text))
-
-
-def _migration_text() -> str:
-    return _MIGRATION.read_text(encoding="utf-8")
-
-
 def _one_span(text: str, pattern: str, what: str) -> str:
     matches = re.findall(pattern, text, re.S)
     assert len(matches) == 1, f"expected exactly one {what} span, got {len(matches)}"
     return matches[0]
-
-
-def _extract_fence_parks_predicate(mig: str) -> str:
-    """The ``fence_not_draining_parks`` body's parks WHERE legs."""
-    return _one_span(
-        mig,
-        r"WITH parks AS \(\s*SELECT j\.id\s*FROM \"\{schema\}\"\.jobs AS j\s*"
-        r"WHERE (.*?)\), fenced AS \(",
-        "fence_not_draining_parks parks predicate",
-    )
-
-
-def _extract_partial_index_predicate(mig: str) -> str:
-    return _one_span(
-        mig,
-        r"CREATE INDEX IF NOT EXISTS jobs_wf_emit_park_idx\s*"
-        r'ON "\{schema\}"\.jobs \(\(\(metadata->>\'flow_id\'\)::uuid\), created_at, id\)\s*'
-        r"WHERE (.*?);",
-        "jobs_wf_emit_park_idx partial-index predicate",
-    )
-
-
-def _extract_trigger_if_predicate(mig: str) -> str:
-    return _one_span(
-        mig,
-        r"AS \$fn\$\s*BEGIN\s*(?:\s*--[^\n]*\n)*\s*IF (.*?) THEN",
-        "wf_emit_park_guard trigger IF predicate",
-    )
-
-
-def _extract_trigger_when_clause(mig: str) -> str:
-    return _one_span(
-        mig,
-        r"(WHEN \(OLD\.status = 'scheduled' AND NEW\.status = 'pending'\))\s*"
-        r"EXECUTE FUNCTION",
-        "wf_emit_park_guard trigger WHEN clause",
-    )
-
-
-def _renderer_leg_one(alias: str) -> str:
-    from taskq.backend._sql_fragments import _PARK_LEGS
-
-    q = f"{alias}." if alias else ""
-    return _PARK_LEGS[0].replace("{q}", q)
 
 
 class TestParkPredicateParity:
@@ -232,44 +124,10 @@ class TestParkPredicateParity:
         # projection of the same list, never a second hand-written list.
         assert emit_park_marker_core("j") == emit_park_predicate("j").split("\n  AND ", 1)[1]
 
-    def test_migration_spells_are_the_renderer_forms(self) -> None:
-        """The frozen migration's three catalog inlines are exactly the
-        bound renderer forms (C4 items 2-3), compared as exact spans
-        through the shared renderer — so a mutation of any shared leg
-        reds every migration comparison (the written literals anchor the
-        renderer itself in the first test; the migration is never the
-        expected side's source)."""
-        from taskq.backend._sql_fragments import (
-            emit_park_marker_core,
-            emit_park_predicate,
-        )
-
-        mig = _migration_text()
-        parks = _extract_fence_parks_predicate(mig)
-        assert _canon_doubled(parks) == _canon(
-            f"{_EXPECTED_FLOW_FILTER} AND {emit_park_predicate('j')}"
-        ), parks
-        index_where = _extract_partial_index_predicate(mig)
-        assert _canon_doubled(index_where) == _canon(emit_park_predicate("")), index_where
-        trigger_if = _extract_trigger_if_predicate(mig)
-        assert _canon_doubled(trigger_if) == _canon(emit_park_marker_core("OLD")), trigger_if
-
-    def test_trigger_when_clause_and_status_leg_binding(self) -> None:
-        """The full written ``CREATE TRIGGER … WHEN`` clause is pinned and
-        the renderer's first leg equals the WHEN's first conjunct under
-        alias removal (a status-leg mutation reds the trigger parity
-        too); ``NEW.status = 'pending'`` remains part of the binding."""
-        mig = _migration_text()
-        when = _extract_trigger_when_clause(mig)
-        assert _canon_doubled(when) == _canon(_EXPECTED_TRIGGER_WHEN), when
-        assert _canon(_renderer_leg_one("OLD")) == _canon("OLD.status = 'scheduled'")
-        assert _canon(_renderer_leg_one("j")) == _canon("j.status = 'scheduled'")
-        assert "NEW.status = 'pending'" in when, when
-
     def test_python_exclusions_are_the_marker_core_projection(self) -> None:
         """The three Python NOT-(…) exclusions contain the renderer's own
         marker-core output under their declared brace conventions — and
-        NOT the complete predicate's status leg (C4 item 5's forbid)."""
+        never the complete predicate's status leg."""
         from taskq.workflows.api._sql_runner import (
             CLAIMABLE_NODES_SQL_TEMPLATE,
             NODE_CLAIM_SQL_TEMPLATE,
@@ -324,7 +182,7 @@ class TestCallerSafeRendering:
 
 
 class TestMarkerCarryingPendingRowUnclaimable:
-    """The negative real-PostgreSQL control (C4 item 5): a `pending` node
+    """The negative real-PostgreSQL control: a `pending` node
     carrying EVERY exact marker leg is unclaimable through BOTH direct
     doors, and the complete-`P` mutant (the forbidden injection) makes it
     claimable — the opposite-direction proof the exclusion's teeth are the

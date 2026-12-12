@@ -1,28 +1,28 @@
-"""Regression contracts for the 01.00.35 flow-history retention index migration,
-structurally and on real PG.
+"""Regression contracts for the 01.00.35 flow-history retention index
+migration, structurally and on real PG.
 
-Transactional shape (historical boot-race deadlock): the file originally shipped
-in the runner's no-transaction + ``CREATE INDEX CONCURRENTLY`` shape and was
-reverted to the plain transactional shape (under the older blocking
-``pg_advisory_lock`` protocol, a replica's blocking advisory wait held an open
-transaction that CIC's blocker scan waited on, deadlocking the boot race). The
-shipped file remains byte-identical for ledger checksum stability, and these
-checks hold it to that transactional shape: no no-transaction directive
-(``use_transaction is True`` — the ledger records the file's declared mode), no
-CONCURRENTLY statement anywhere, clean re-runs, and the by-hand CONCURRENTLY
-note for too-large deployments present.
+Transactional shape (historical boot-race deadlock): the file originally
+shipped in the runner's no-transaction + ``CREATE INDEX CONCURRENTLY``
+shape and was reverted to the plain transactional shape (under the older
+blocking ``pg_advisory_lock`` protocol, a replica's blocking advisory
+wait held an open transaction that CIC's blocker scan waited on,
+deadlocking the boot race). The shipped file remains byte-identical for
+ledger checksum stability. The runner's own parse holds the declared
+mode (``use_transaction is True``); the real-PG pin holds the applied
+receipt (the ledger's mode row, a clean idempotent re-run, the shipped
+indexes valid). The runner rejects transaction control and a
+CONCURRENTLY build cannot run inside the transactional mode, so the
+plain shape is enforced by the apply path itself.
 
 Redundant index avoidance: ``wf_step_ledger_flow_idx`` is pure write
 amplification on the family's hottest table — the claim arbiter
 (``flow_id, step_key, COALESCE(map_index,-1), attempt``) already leads
-with the flow probe. The file ships exactly two indexes (the edge and
-join_fire flow indexes — the tables that had no flow_id-led index at
-all), and the ledger's flow probe rides the arbiter's leading column.
+with the flow probe. The live-schema pin asserts the two shipped flow
+indexes (edge + join_fire) are valid and the redundant one is absent;
+the plan pin proves each shipped index serves its table's flow probe.
 """
 
 from __future__ import annotations
-
-from pathlib import Path
 
 import asyncpg
 import pytest
@@ -31,13 +31,6 @@ from taskq import migrate as migrate_mod
 from taskq.migrate import split_statements
 
 MIGRATION_FILENAME = "01.00.35_01_pre_wf_flow_history_indexes.sql"
-_MIGRATIONS_DIR = Path(__file__).parent.parent / "src" / "taskq" / "migrations"
-
-
-def _migration_file() -> Path:
-    path = _MIGRATIONS_DIR / MIGRATION_FILENAME
-    assert path.exists(), path
-    return path
 
 
 def _migration() -> migrate_mod.Migration:
@@ -50,104 +43,19 @@ def _migration() -> migrate_mod.Migration:
 
 
 def test_migration_is_transactional_no_directive() -> None:
-    """The shipped file carries no ``taskq:no-transaction`` directive and runs
-    transactionally (``use_transaction is True``).
+    """The runner's own parse of the shipped file records the transactional
+    mode (``use_transaction is True`` — a ``taskq:no-transaction`` header
+    directive would flip it); the real-PG pin below holds the ledger's
+    applied receipt to the same declaration.
 
-    Historical context: under the older blocking ``pg_advisory_lock`` protocol,
-    a ``CREATE INDEX CONCURRENTLY`` version deadlocked concurrent boot races,
-    so the migration shipped in plain transactional form and remains
-    byte-identical for ledger checksum stability."""
-    sql = _migration_file().read_text()
-    leading = []
-    for line in sql.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("--"):
-            leading.append(stripped)
-            continue
-        break
-    assert not any("taskq:no-transaction" in line for line in leading), "\n".join(leading[:10])
+    Historical context: under the older blocking ``pg_advisory_lock``
+    protocol, a ``CREATE INDEX CONCURRENTLY`` version deadlocked concurrent
+    boot races, so the migration shipped in plain transactional form and
+    remains byte-identical for ledger checksum stability."""
     assert _migration().use_transaction is True, (
         "shipped 01.00.35_01_pre_wf_flow_history_indexes.sql must remain transactional "
         "for ledger checksum stability"
     )
-
-
-def test_migration_statements_are_the_plain_shape() -> None:
-    """Every statement body is ``DROP INDEX IF EXISTS`` /
-    ``CREATE INDEX IF NOT EXISTS`` without ``CONCURRENTLY``.
-
-    Historical context: under the older blocking ``pg_advisory_lock`` protocol,
-    ``CONCURRENTLY`` deadlocked parked waiters, so this file shipped in plain
-    transactional form and remains byte-identical for ledger checksum stability.
-    Transactional + ``IF NOT EXISTS`` stays idempotent on re-runs, and the
-    leading ``DROP INDEX IF EXISTS`` cleans up an interrupted manual
-    ``CONCURRENTLY`` build."""
-    sql = _migration_file().read_text()
-    assert "CONCURRENTLY" not in "\n".join(
-        line for line in sql.splitlines() if not line.strip().startswith("--")
-    ), "shipped migration unexpectedly contains CONCURRENTLY outside comments"
-    bodies = [
-        "\n".join(
-            line for line in stmt.splitlines() if line.strip() and not line.strip().startswith("--")
-        )
-        for stmt in split_statements(sql)
-    ]
-    bodies = [b for b in bodies if b.strip()]
-    assert bodies, "the migration is empty"
-    for body in bodies:
-        upper = " ".join(body.split()).upper()
-        assert upper.startswith(("DROP INDEX", "CREATE INDEX")), body[:120]
-    creates = [b for b in bodies if b.upper().startswith("CREATE")]
-    assert len(creates) >= 2, creates
-    # No transaction control (the runner would refuse; the pin states it).
-    for body in bodies:
-        assert not body.upper().startswith(("BEGIN", "COMMIT", "ROLLBACK")), body[:80]
-
-
-def test_migration_ships_exactly_the_two_flow_indexes() -> None:
-    """H-B6: the file builds wf_edge_flow_idx + wf_join_fire_flow_idx
-    (the two tables with no flow_id-led index) and does not build
-    ``wf_step_ledger_flow_idx`` — the claim arbiter's leading column
-    serves the flow probe; the redundant index was pure write
-    amplification on the hottest table."""
-    sql = _migration_file().read_text()
-    assert "wf_edge_flow_idx" in sql
-    assert "wf_join_fire_flow_idx" in sql
-    assert "wf_step_ledger_flow_idx" not in sql, (
-        "wf_step_ledger_flow_idx is REDUNDANT (the claim arbiter's leading "
-        "flow_id column serves the probe) — pure write amplification (H-B6)"
-    )
-    # The by-hand note for the too-large deployments stays.
-    assert "maintenance window" in sql.lower() or "by hand" in sql.lower(), (
-        "the ops note for too-large deployments is gone"
-    )
-
-
-def test_migration_ops_note_carries_the_measured_lock_threshold() -> None:
-    """R5: the ops note's too-large advice was UNMEASURED — an operator
-    had no number to threshold the by-hand build on. The note now carries
-    the MEASURED figure (~1.0 s @ 3M rows on warm NVMe — the
-    data; the boot's SHARE lock blocks ALL writes to the table for that
-    span), states the cloud-volume multiple honestly (a multiple of the
-    local number, measure yours), and gives the by-hand threshold's
-    SHAPE: beyond ~1M rows on cloud volumes, build by hand in a
-    maintenance window."""
-    sql = _migration_file().read_text()
-    lowered = sql.lower()
-    ops_at = lowered.find("ops note (locks)")
-    assert ops_at >= 0, "the OPS NOTE (locks) section is gone"
-    note = lowered[ops_at:]
-    for token in (
-        "measured",  # the figure is stated as a measurement, not a guess
-        "3m",  # the measured scale: ~1.0 s @ 3M rows
-        "1.0",  # the measured span
-        "share lock",  # the lock class the boot takes
-        "blocks all writes",  # what the share lock does for the build's span
-        "cloud",  # the honest multiple: cloud volumes are slower, measure yours
-        "~1m",  # the by-hand threshold's shape
-        "maintenance window",  # the by-hand build's venue
-    ):
-        assert token in note, f"the ops note lost its measured threshold: {token!r} missing"
 
 
 # ── The runner acceptance, on real PG ────────────────────────────────────

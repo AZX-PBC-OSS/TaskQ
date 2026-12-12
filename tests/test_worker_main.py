@@ -440,17 +440,37 @@ async def test_main_suppresses_the_progress_fanout_warning_for_a_resolved_client
     """
     import redis.asyncio as redis_async
 
+    from taskq.worker import _bootstrap as bootstrap_mod
+
     resolved_client = redis_async.Redis(host="127.0.0.1", port=6379)
+    emitted_clients: list[object] = []
+    real_emit = bootstrap_mod._emit_progress_fanout_unconfigured_warning  # pyright: ignore[reportPrivateUsage]  # Why: wrap the real emitter so the startup handoff and its log outcome are observed together.
+
+    def _record_emit(*, redis_client: object | None) -> None:
+        emitted_clients.append(redis_client)
+        real_emit(redis_client=redis_client)
+
     try:
         with _use_test_harness(settings) as h:
             assert h.deps is not None
             h.deps.redis_client = resolved_client
-            with structlog.testing.capture_logs() as logs:
+            with (
+                patch(
+                    "taskq.worker._bootstrap._emit_progress_fanout_unconfigured_warning",
+                    new=_record_emit,
+                ),
+                structlog.testing.capture_logs() as logs,
+            ):
                 result = await _main(settings)
     finally:
         await resolved_client.aclose()
 
     assert result == 0
+    assert emitted_clients == [resolved_client], (
+        "the boot must invoke the fanout-warning emitter exactly once with the "
+        "resolved WorkerDeps client; deleting the handoff or substituting another "
+        f"predicate would leave the log-only assertion green: {emitted_clients!r}"
+    )
     assert [entry for entry in logs if entry["event"] == "progress-fanout-unconfigured"] == []
 
 

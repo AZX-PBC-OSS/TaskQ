@@ -148,6 +148,85 @@ def test_xdist_group_marker_preserves_single_worker_affinity(tmp_path: Path) -> 
     )
 
 
+def test_worker_reports_reach_the_controller(tmp_path: Path) -> None:
+    """Skip and blocked-network reports from an xdist worker reach the controller.
+
+    The worker and controller are separate processes, so this exercises the real
+    workeroutput serialization rather than assuming tuple shapes survive it.
+    """
+    (tmp_path / "conftest.py").write_text(
+        textwrap.dedent(
+            """
+            import importlib.util
+            import sys
+
+            spec = importlib.util.spec_from_file_location(
+                "taskq_root_pytest_plugin", __REPO_ROOT__ + "/conftest.py"
+            )
+            root = importlib.util.module_from_spec(spec)
+            sys.modules[spec.name] = root
+            spec.loader.exec_module(root)
+            globals()["_no_outbound_network"] = root._no_outbound_network
+            for name in (
+                "pytest_addoption",
+                "pytest_configure",
+                "pytest_sessionfinish",
+                "pytest_testnodedown",
+                "pytest_terminal_summary",
+            ):
+                globals()[name] = getattr(root, name)
+            """
+        ).replace("__REPO_ROOT__", repr(str(_REPO_ROOT))),
+        encoding="utf-8",
+    )
+    (tmp_path / "test_worker_reports.py").write_text(
+        "import socket\n"
+        "import pytest\n"
+        "from taskq_root_pytest_plugin import OutboundNetworkBlockedError\n\n"
+        "def test_worker_skip():\n"
+        "    pytest.skip('deliberate worker skip')\n\n"
+        "def test_blocked_public_connection():\n"
+        "    with socket.socket() as sock, pytest.raises(OutboundNetworkBlockedError):\n"
+        "        sock.settimeout(2)\n"
+        "        sock.connect(('8.8.8.8', 80))\n",
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(  # noqa: S603  # Why: fixed interpreter and pytest flags over a test-owned temp directory; no shell or untrusted input.
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            str(tmp_path / "test_worker_reports.py"),
+            "-n",
+            "1",
+            "--fail-on-skip",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "no:randomly",
+            "-q",
+            "--no-header",
+        ],
+        cwd=tmp_path,
+        env=_child_env(),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 1, (
+        "a worker skip did not fail the controller: the forwarded skip report was "
+        f"lost or ignored\n{output}"
+    )
+    assert "test_worker_skip" in output, output
+    assert "fail-on-skip: skipped evidence refused" in output, output
+    assert "outbound connections blocked" in output, output
+    assert "8.8.8.8" in output, output
+
+
 #: The import roots the taskq[fastapi] extra installs (python-multipart ships
 #: both of its names), so the child below collects in the environment the
 #: non-fastapi extras CI lanes have.

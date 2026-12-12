@@ -651,7 +651,7 @@ def test_the_compose_workers_subscribe_to_the_demo_queues() -> None:
         check=False,
         timeout=120,
     )
-    assert probe.returncode == 0 and "True" in probe.stdout, (
+    assert probe.returncode == 0 and probe.stdout.strip() == "True", (
         "importing examples.worker does not load the demo's workflow definitions — "
         "a queue-routed claim would die on a foreign step key:"
         f"\n{probe.stdout}\n{probe.stderr}"

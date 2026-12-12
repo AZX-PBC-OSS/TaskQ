@@ -16,10 +16,13 @@ belongs to the static lane — native Ruff ``TID251`` banned APIs under
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import inspect
 import subprocess
 import sys
 import textwrap
-from typing import Any
+from collections.abc import AsyncGenerator, Callable
+from typing import Any, cast
 
 import pytest
 from redis.asyncio import Connection as RedisAsyncConnection
@@ -368,23 +371,19 @@ def test_testing_fixture_connect_budget_is_the_outside_system_bound() -> None:
     assert TEST_REDIS_CONNECT_TIMEOUT_SECS == POLL_FAILURE_BUDGET_SECS
 
 
-def test_connect_budget_reaches_the_connection_kwargs() -> None:
-    """``from_url`` forwards the budget into the pool's connection kwargs
-    (the seam the failing connect actually reads), including the shape the
-    fixtures dial with — ``socket_timeout=None`` must not drag the connect
-    budget back to redis-py's default."""
-    from redis.asyncio import from_url
+async def test_clean_redis_client_connect_budget_reaches_the_connection_kwargs() -> None:
+    """The real fixture hands its 30s connect budget to redis-py's pool,
+    without re-enabling the independent 5s read budget."""
+    from taskq.testing.fixtures import clean_redis_client
 
-    from taskq.testing.fixtures import TEST_REDIS_CONNECT_TIMEOUT_SECS
-
-    client = from_url(
-        "redis://localhost:6379/0",
-        socket_timeout=None,
-        socket_connect_timeout=TEST_REDIS_CONNECT_TIMEOUT_SECS,
+    fixture = cast(
+        "Callable[[str], AsyncGenerator[Any, None]]",
+        inspect.unwrap(clean_redis_client),
     )
-    kwargs = client.connection_pool.connection_kwargs
-    assert kwargs["socket_connect_timeout"] == 30.0
-    assert kwargs["socket_timeout"] is None
+    async with contextlib.asynccontextmanager(fixture)("redis://localhost:6379/0") as client:
+        kwargs = client.connection_pool.connection_kwargs
+        assert kwargs["socket_connect_timeout"] == 30.0
+        assert kwargs["socket_timeout"] is None
 
 
 def test_import_discipline_redis_extra_is_optional_in_fresh_interpreter() -> None:

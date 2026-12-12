@@ -463,7 +463,7 @@ async def test_pin_21_sweep_arms_wired_into_the_maintenance_loop(
         check=True,
         timeout=60,
     )
-    assert "False" in lazy_import.stdout, lazy_import.stdout
+    assert lazy_import.stdout.strip() == "False", lazy_import.stdout
 
 
 # ── Pin 8: misnamed-child (blocked-with-reason, never a silent fire) ────

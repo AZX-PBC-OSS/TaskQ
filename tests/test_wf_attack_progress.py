@@ -9,10 +9,12 @@ storage).
   PRE-VALIDATION dict: ``{"page": "42"}`` against a declared
   ``page: int`` passes and the STRING lands in
   ``wf_node_progress.data``; undeclared extra keys pass and store.
-* ``ProgressEmitter.submit()`` is public and validates
-  NOTHING: ``submit(999, …)`` persists ``pct=999``; the migration's
-  comment claims pct's smallint is "the storage-domain twin" of the
-  0..100 bound but no CHECK constraint exists.
+* ``ProgressEmitter.submit()`` was public and validated
+  NOTHING: ``submit(999, …)`` persisted ``pct=999``, and the migration's
+  comment claimed pct's smallint was "the storage-domain twin" of the
+  0..100 bound with no CHECK behind it — the cured shape refuses the
+  out-of-domain emission at the door AND the storage domain refuses it
+  from ANY writer (the CHECK pinned on the live schema below).
 * the auto-class path (``project_auto_event``) discards the
   ring-trim's drop count: only user-class flushes write the
   ``__stream__`` counters — "dropped ON the RECORD" is a
@@ -111,48 +113,41 @@ async def test_f_prog_2a_out_of_domain_pct_refused_and_check_constrained(
 ) -> None:
     """Two halves of one lie: the door admits what the op's own contract
     forbids (pct outside 0..100), and the storage domain's claimed teeth
-    (the smallint-as-bound comment in 01.00.28) exist only in prose."""
+    (the smallint column's twin of the op's 0..100 bound) must be the
+    schema's own refusal — a CHECK that answers a direct out-of-domain
+    write, not prose in a migration header."""
     flow = await seed_flow(wf_conn, wf_schema)
     node = await seed_running_node(wf_conn, wf_schema, flow)
     emitter = ProgressEmitter(wf_pool, wf_sql, flow_id=flow, node_id=node)
-    refused: Exception | None = None
-    try:
+    with pytest.raises(ProgressRefusedError):
         await emitter.emit(999, "out of domain", None)
-    except Exception as exc:  # the fix's door refusal (ProgressRefusedError or kin)
-        refused = exc
     await emitter.aclose()  # drains whatever the bypass armed — no leaked task either way
     stored = await wf_conn.fetchval(
         f'SELECT pct FROM "{wf_schema}".wf_node_progress WHERE node_id = $1 AND channel = $2',
         node,
         "progress",
     )
-    assert refused is not None, (
-        f"Submit(999) bypassed the typed gate and the row persisted "
-        f"pct={stored} — an out-of-domain pct must be REFUSED at the door"
-    )
     assert stored is None, "a refused emission must write nothing"
 
-    # the storage's own teeth — or the claim's correction. The migration's
-    # comment (01.00.28) claims the smallint column is "the storage-domain
-    # twin" of the 0..100 bound; a claim without a check is prose.
-    from pathlib import Path
-
-    import taskq.migrations
-
-    checks = await wf_conn.fetch(
-        "SELECT pg_get_constraintdef(c.oid) AS def FROM pg_constraint c "
-        "WHERE c.conrelid = $1::regclass AND c.contype = 'c'",
-        f"{wf_schema}.wf_node_progress",
+    # The storage domain's own teeth: the pct column's domain CHECK (the
+    # smallint twin of the op's 0..100 bound) must refuse an out-of-domain
+    # write from ANY writer — a door the Python gate cannot guard, since a
+    # bypassed or foreign writer goes straight to SQL.
+    with pytest.raises(asyncpg.CheckViolationError):
+        await wf_conn.execute(
+            f'INSERT INTO "{wf_schema}".wf_node_progress (node_id, channel, pct) '
+            "VALUES ($1::uuid, 'progress', 999)",
+            node,
+        )
+    stored_after = await wf_conn.fetchval(
+        f'SELECT pct FROM "{wf_schema}".wf_node_progress WHERE node_id = $1 AND channel = $2',
+        node,
+        "progress",
     )
-    pct_checks = [r["def"] for r in checks if "pct" in r["def"]]
-    migration_text = (
-        Path(taskq.migrations.__file__).parent / "01.00.29_01_pre_wf_progress.sql"
-    ).read_text()
-    claim_present = "storage-domain twin" in migration_text
-    assert pct_checks or not claim_present, (
-        "The migration claims pct's smallint is the storage-domain twin "
-        "of the 0..100 bound, but no CHECK constraint carries it — either the storage "
-        "grows the teeth (a CHECK on pct) or the claim is corrected"
+    assert stored_after is None, (
+        f"the refused direct write landed anyway: pct={stored_after!r} — the "
+        "storage domain's CHECK is gone (the op's 0..100 bound must be the "
+        "schema's own refusal, never a comment's claim)"
     )
 
 
@@ -171,7 +166,7 @@ async def test_f_prog_2b_the_validated_path_is_the_only_write_path(
     emitter = ProgressEmitter(wf_pool, wf_sql, flow_id=flow, node_id=node)
     refused: Exception | None = None
     try:
-        await emitter.emit(999, "bypass", None)
+        await submit(emitter, 999, "bypass", None)
     except ProgressRefusedError as exc:
         refused = exc
     await emitter.aclose()  # drains whatever the bypass armed — no leaked task either way

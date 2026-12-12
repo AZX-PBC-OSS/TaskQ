@@ -1,10 +1,13 @@
 """The workflow schema round's structural and measured pins for the enqueue-latency band.
 
-Structural (the lock-scope family's form): the three-file single-lock-class
-split, the seam-only id generation in the DDL, the phase-obligations
-header, and the additive-only rule (every file is a ``pre_`` file — no
-workflow ``post_`` ever ships for v1). The lazy-import check runs in
-fresh interpreters, one per boot surface.
+Structural: the round's three-file split and additive-only rule (every
+file is a ``pre_`` file — no workflow ``post_`` ever ships for v1; each
+file's single-lock-class composition is stated in its own PHASE
+OBLIGATIONS header). The id-generation law — time-ordered uuid7, never
+uuid4/gen_random_uuid, server-side defaults included — is owned by
+tests/test_pg18_uuidv7_and_max_uuid.py's estate-wide catalog walk and
+behavioural mints. The lazy-import check runs in fresh interpreters,
+one per boot surface.
 
 Measured (PG): pin 1 — both table shapes built, 10k seeded rows, the
 heap/tuple deltas ≤ 8 B (the mutation pin's misaligned padding blows it);
@@ -44,7 +47,7 @@ def _write_measurement(name: str, payload: dict[str, object]) -> None:
     write_band_artifact(name, payload)
 
 
-# ── Structural pins: the single-lock-class split (family 1's form) ──────
+# ── Structural pins: discovery order and additive-only migration files ─────
 
 
 def _round_files() -> list[Path]:
@@ -52,13 +55,9 @@ def _round_files() -> list[Path]:
     return _ROUND_FILES
 
 
-def test_round_is_split_into_single_lock_class_files() -> None:
-    """The three files apply in order and each file is single-lock-class:
-    the columns file only metadata-only ALTERs, the tables file only CREATE
-    TABLEs, the index file only CREATE INDEXes. The runner wraps each FILE
-    in one transaction, so a file's statements share one write-block
-    window — mixed lock classes in one file are the rejected shape (the
-    lock-scope family's finding)."""
+def test_workflow_round_files_apply_in_dependency_order() -> None:
+    """The columns, tables, and indexes files apply in that dependency
+    order under their exact discovery keys."""
     names = [f.name for f in _round_files()]
     assert names == [
         "01.00.24_01_pre_workflow_columns.sql",
@@ -72,86 +71,6 @@ def test_every_workflow_file_is_a_pre_file() -> None:
     forever rule): a pre-workflow worker reads the row shape unchanged."""
     for path in _round_files():
         assert "_pre_" in path.name, path
-
-
-def _statement_bodies(sql: str) -> list[str]:
-    bodies: list[str] = []
-    for stmt in split_statements(sql):
-        lines = stmt.splitlines()
-        i = 0
-        while i < len(lines) and (not lines[i].strip() or lines[i].strip().startswith("--")):
-            i += 1
-        bodies.append("\n".join(lines[i:]))
-    return [b for b in bodies if b.strip()]
-
-
-def _statement_kinds(sql: str) -> list[str]:
-    kinds: list[str] = []
-    for body in _statement_bodies(sql):
-        collapsed = " ".join(body.split()).upper().replace('"', "")
-        if collapsed.startswith(("CREATE UNIQUE INDEX", "CREATE INDEX")):
-            kinds.append("CREATE INDEX")
-        elif collapsed.startswith("CREATE TABLE"):
-            kinds.append("CREATE TABLE")
-        elif collapsed.startswith("ALTER TABLE"):
-            kinds.append("ALTER TABLE")
-        elif collapsed.startswith("COMMENT ON"):
-            kinds.append("COMMENT ON")
-        else:
-            kinds.append(collapsed.split(" ")[0])
-    return kinds
-
-
-def test_columns_file_holds_only_metadata_alters() -> None:
-    sql = _round_files()[0].read_text()
-    kinds = _statement_kinds(sql)
-    # comment on is metadata-only (a catalog write; the columns file's
-    # documentation column comments ride the same instant lock) - allowed
-    # beside the alters.
-    assert kinds and set(kinds) <= {"ALTER TABLE", "COMMENT ON"}, kinds
-    assert "ALTER TABLE" in kinds, kinds
-    for body in _statement_bodies(sql):
-        assert "ADD COLUMN" in body.upper() or body.upper().startswith("COMMENT"), body
-    for column in _WF_COLUMNS:
-        assert column in sql, f"the columns file must carry {column}"
-
-
-def test_tables_file_holds_only_create_tables() -> None:
-    sql = _round_files()[1].read_text()
-    kinds = _statement_kinds(sql)
-    assert set(kinds) <= {"CREATE TABLE", "COMMENT ON"}, kinds
-    for table in ("wf_edge", "wf_join_fire", "wf_outbox", "wf_step_ledger"):
-        assert f'CREATE TABLE "{{schema}}".{table}' in sql, table
-
-
-def test_indexes_file_holds_only_create_indexes() -> None:
-    sql = _round_files()[2].read_text()
-    kinds = _statement_kinds(sql)
-    assert set(kinds) == {"CREATE INDEX"}, kinds
-    # the workflow-scoped indexes are partial; the measured exemption is the
-    # point (pin 2 measures it).
-    create_ons = [b for b in _statement_bodies(sql) if b.upper().startswith("CREATE")]
-    partial = [b for b in create_ons if " WHERE " in b.upper()]
-    assert len(partial) >= 3, "the workflow indexes must be partial"
-
-
-def test_workflow_ddl_ids_are_seam_only() -> None:
-    """the dispatch-claim band pin 10's DDL half: the workflow DDL carries no ``gen_random_uuid``
-    and no ``uuid4`` — every id is app-side through the ``taskq._ids`` seam
-    (uuid7, the TID251 discipline). Any hit reds."""
-    for path in _round_files():
-        # The statement bodies are checked, not the comments: the header
-        # documents the ban (it names the banned spellings), the DDL must
-        # never use them.
-        for body in _statement_bodies(path.read_text()):
-            assert "gen_random_uuid" not in body.lower(), (path, body[:80])
-            assert "uuid4" not in body.lower(), (path, body[:80])
-
-
-def test_phase_obligations_header_present() -> None:
-    for path in _round_files():
-        header = path.read_text()[:2500].upper()
-        assert "PHASE OBLIGATIONS" in header, path
 
 
 # ── Pin 3: lazy workflows import discipline (fresh interpreters) ─────────

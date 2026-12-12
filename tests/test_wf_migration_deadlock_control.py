@@ -49,15 +49,6 @@ async def _drop(pg_dsn: str, schema: str) -> None:
         await conn.close()
 
 
-def _folded_statements(schema: str) -> list[str]:
-    """The folded 42_01's own statements, in file order (the runner's
-    splitter)."""
-    from taskq.migrate import discover, split_statements
-
-    migration = next(m for m in discover() if m.key == "01.00.42_01:pre")
-    return split_statements(migration.render(schema))
-
-
 #: The handshake's PER-BACKEND, PER-RELATION half-probes (C6): each half is
 #: one backend HOLDING its own table's lock while WAITING (granted=f) on the
 #: OTHER table's — the migration half holds wf_step_ledger and waits on
@@ -197,8 +188,6 @@ async def test_migration_deadlock_handshake_is_victim_agnostic(pg_dsn: str) -> N
     schema = f"c9_{new_uuid_str().replace('-', '')[:16]}"
     await _fresh_schema(pg_dsn, schema)
     try:
-        statements = _folded_statements(schema)
-        assert "ADD COLUMN" in statements[0] and "wf_step_ledger" in statements[0]
         # The migration side is the RUNNER (the real apply path — its own
         # one-file transaction and its own schema_migrations bookkeeping).
         migration_conn = await asyncpg.connect(pg_dsn)
@@ -210,8 +199,7 @@ async def test_migration_deadlock_handshake_is_victim_agnostic(pg_dsn: str) -> N
             try:
                 # Scoped to 42_01: this control exercises THAT file's deadlock
                 # handshake and catalog set. The later 42_02 POST widens
-                # map_index and re-creates the arbiter, which would move the
-                # smallint rendering asserted below.
+                # map_index and re-creates the arbiter.
                 await apply_pending(migration_conn, schema=schema, target="01.00.42_01")
                 outcome["migration"] = "committed"
             except asyncpg.PostgresError as exc:

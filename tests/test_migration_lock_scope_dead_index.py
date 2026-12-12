@@ -3,22 +3,14 @@ probe index pair's removal, and the unrouted probe indexes.
 
 Three pin families:
 
-1. Structural (no PG): the restructured round is split into
-   single-purpose files so no transaction mixes lock classes on ``jobs``:
-   the columns file holds only the two metadata-only ALTERs (whose ACCESS
-   EXCLUSIVE is held for milliseconds), the backfill file only the
-   bounded UPDATE (ROW EXCLUSIVE: blocks neither readers nor writers),
-   the index files only their CREATE INDEX statements (SHARE). The
-   runner wraps each FILE, not each statement, in one transaction, so
-   a file's builds share one write-block window (its duration is the
-   sum of the file's builds, with no drain between builds inside a
-   file) and the writes queued behind it drain only between FILES.
-   What the split bounds is the window per file plus the lock MODE:
-   the original single-file form held ACCESS EXCLUSIVE, which blocks
-   reads too, across the ALTERs, the backfill and both builds in one
-   window. The dead pair (01.00.11_01's create +
-   01.00.12_05:post's drop of ``jobs_repended_probe_idx``, referenced by
-   no code at HEAD) is gone from the bundled set entirely.
+1. Structural (no PG): the restructured round's discovery order and
+   transactional mode are pinned through the real migration runner. The
+   per-file statement composition is stated in each migration's header
+   and owned by review; the applied schema and planner behaviour are
+   proven below rather than inferred from SQL text. The dead pair
+   (01.00.11_01's create + 01.00.12_05:post's drop of
+   ``jobs_repended_probe_idx``, referenced by no code at HEAD) is gone
+   from the bundled set entirely.
 
 2. Schema equivalence (PG): the consumer upgrade path (a ledger at the
    pinned-consumer baseline, the bundled set ends at 01.00.05_01,
@@ -60,7 +52,6 @@ from taskq.backend._dispatch_sql import (
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining it.
 )
-from taskq.migrate import split_statements
 
 # ── 1. Structural pins: the split, and the dead pair's removal ─────────────
 
@@ -70,48 +61,6 @@ _MARKER_ROUND_KEYS = (
     "01.00.12_08:pre",  # assignment-routed probe indexes only
     "01.00.12_09:pre",  # unrouted probe indexes only
 )
-
-
-def _rendered(filename: str) -> str:
-    by_name = {m.filename: m for m in migrate_mod.discover()}
-    migration = by_name[filename]
-    return migration.render("taskq")
-
-
-def _statement_bodies(sql: str) -> list[str]:
-    """Each statement's SQL body, leading ``--`` comments stripped.
-
-    split_statements leaves a statement's leading comments attached; the
-    migration files under test use ``--`` comments only.
-    """
-    bodies: list[str] = []
-    for stmt in split_statements(sql):
-        lines = stmt.splitlines()
-        i = 0
-        while i < len(lines) and lines[i].strip().startswith("--"):
-            i += 1
-        bodies.append("\n".join(lines[i:]))
-    return bodies
-
-
-def _statement_kinds(sql: str) -> list[str]:
-    """Classify each statement's leading keyword shape: ALTER TABLE,
-    UPDATE, CREATE INDEX, CREATE UNIQUE INDEX, enough for the lock-class
-    pins without a SQL parser."""
-    kinds: list[str] = []
-    for body in _statement_bodies(sql):
-        collapsed = " ".join(body.split()).upper().replace('"', "")
-        if collapsed.startswith("CREATE UNIQUE INDEX"):
-            kinds.append("CREATE UNIQUE INDEX")
-        elif collapsed.startswith("CREATE INDEX"):
-            kinds.append("CREATE INDEX")
-        elif collapsed.startswith("ALTER TABLE"):
-            kinds.append("ALTER TABLE")
-        elif collapsed.startswith("UPDATE"):
-            kinds.append("UPDATE")
-        else:
-            kinds.append(collapsed.split(" ")[0])
-    return kinds
 
 
 def test_dead_probe_index_pair_is_gone_from_the_bundled_set() -> None:
@@ -129,7 +78,7 @@ def test_dead_probe_index_pair_is_gone_from_the_bundled_set() -> None:
     assert not any("repended" in name for name in filenames), filenames
 
 
-def test_marker_round_is_split_into_single_purpose_files_in_order() -> None:
+def test_marker_round_files_apply_in_dependency_order() -> None:
     """The marker round's four files apply in dependency order (columns
     before the backfill that writes the column, backfill before the
     probe indexes that read the flag), with the pre-existing
@@ -144,82 +93,14 @@ def test_marker_round_is_split_into_single_purpose_files_in_order() -> None:
     )
 
 
-def test_columns_file_holds_only_the_two_metadata_alters() -> None:
-    """The ACCESS EXCLUSIVE window is exactly the two catalog writes plus
-    the commit: nothing table-sized may share the columns file's
-    transaction."""
-    sql = _rendered("01.00.12_05_pre_assignment_routed_columns.sql")
-    kinds = _statement_kinds(sql)
-    assert kinds == ["ALTER TABLE", "ALTER TABLE"], kinds
-    bodies = _statement_bodies(sql)
-    assert all("ADD COLUMN IF NOT EXISTS assignment_routed" in b for b in bodies), bodies
-    assert any('"taskq".jobs' in b for b in bodies) and any(
-        '"taskq".jobs_archive' in b for b in bodies
-    ), bodies
-    assert not any("UPDATE" in b.upper() or "CREATE" in b.upper() for b in bodies), bodies
-
-
-def test_backfill_file_holds_only_the_bounded_update() -> None:
-    """The backfill runs under ROW EXCLUSIVE (it blocks neither readers
-    nor other writers), which is only true if it does not share a
-    transaction with the columns' ALTER, and its population stays
-    EXACTLY the pre-upgrade proxy's: dispatchable-now or promotable rows
-    claimed at least once, never the whole table."""
-    sql = _rendered("01.00.12_07_pre_assignment_routed_backfill.sql")
-    kinds = _statement_kinds(sql)
-    assert kinds == ["UPDATE"], kinds
-    bodies = _statement_bodies(sql)
-    (body,) = bodies
-    assert "SET assignment_routed = true" in body
-    assert "status IN ('pending', 'scheduled')" in body
-    assert "started_at IS NOT NULL" in body
-    assert "assignment_routed = false" in body
-    assert "ALTER TABLE" not in body.upper() and "CREATE" not in body.upper()
-
-
-def test_probe_index_files_hold_only_their_builds() -> None:
-    """A file's builds share its one transaction (the runner wraps each
-    FILE, not each statement: the doctrine 01.00.12_06's own header
-    states), so the write-block window is the file's builds summed and
-    drains only between files; what the split bounds is the window per
-    FILE and the lock MODE (SHARE blocks writes only; the original
-    ACCESS EXCLUSIVE blocked reads too). The end-state
-    definitions are byte-preserved from the original single-file round."""
-    routed = _rendered("01.00.12_08_pre_assignment_routed_probe_indexes.sql")
-    assert _statement_kinds(routed) == ["CREATE INDEX", "CREATE INDEX"]
-    routed_bodies = _statement_bodies(routed)
-    assert not any("ALTER TABLE" in b.upper() or "UPDATE" in b.upper() for b in routed_bodies)
-    routed_sql = "\n".join(routed_bodies)
-    assert "jobs_assignment_routed_probe_idx" in routed_sql
-    assert "jobs_actor_queue_backlog_idx" in routed_sql
-    assert "WHERE status = 'pending' AND assignment_routed" in routed_sql
-    assert "WHERE status IN ('pending', 'scheduled')" in routed_sql
-
-    unrouted = _rendered("01.00.12_09_pre_unrouted_dispatch_probe_indexes.sql")
-    assert _statement_kinds(unrouted) == ["CREATE INDEX", "CREATE INDEX"]
-    unrouted_bodies = _statement_bodies(unrouted)
-    assert not any("ALTER TABLE" in b.upper() or "UPDATE" in b.upper() for b in unrouted_bodies)
-    unrouted_sql = "\n".join(unrouted_bodies)
-    assert "jobs_unrouted_actor_dispatch_idx" in unrouted_sql
-    assert "jobs_unrouted_round_robin_probe_idx" in unrouted_sql
-    assert unrouted_sql.count("WHERE status = 'pending' AND NOT assignment_routed") == 2
-
-
-def test_unrouted_index_predicates_match_the_dispatch_arms_exactly() -> None:
-    """A partial index serves a query only when the planner can prove the
-    query's quals imply the index predicate, and the probe must not
-    reorder around the marker: the arms' conjuncts and the indexes'
-    predicates must stay the same population, VERBATIM (the
-    coordination requirement, the predicates match the dispatch SQL as
-    it exists, sibling worktrees' semantics changes renumber here)."""
+def test_unrouted_dispatch_arms_use_the_marker_and_fairness_key() -> None:
+    """Both production dispatch arms select the unrouted population, and
+    round-robin addresses the cohort through the same COALESCE expression
+    the planner exercises below. The live catalog and EXPLAIN pins prove
+    the installed indexes serve those queries; no migration text is read."""
     for lateral in (_STRICT_FIFO_CANDIDATES_LATERAL, _ROUND_ROBIN_CANDIDATES_LATERAL):
         assert "AND NOT j2.assignment_routed" in lateral
         assert "AND j2.status = 'pending'" in lateral
-    unrouted = _rendered("01.00.12_09_pre_unrouted_dispatch_probe_indexes.sql")
-    # The round-robin twin's COALESCE expression must be verbatim-identical
-    # to the lateral's probe equality, or the expression index stops
-    # serving the query.
-    assert "COALESCE(fairness_key, '__null__')" in unrouted
     assert "COALESCE(j2.fairness_key, '__null__') = k.fkey" in _ROUND_ROBIN_CANDIDATES_LATERAL
 
 

@@ -125,9 +125,7 @@ async def doctor_env(
         "doctor_"
         + "".join(ch if ch.isalnum() else "_" for ch in request.node.name.lower())[:40]
         + "_"
-        # Not a TaskQ id - a random schema-name suffix; UUIDv7's
-        # time-ordered prefix would leak nothing but its length here.
-        + uuid.uuid4().hex[:8]  # noqa: TID251
+        + uuid.uuid4().hex[:8]  # noqa: TID251  # Why: the schema-name suffix is not a persisted id — no B-tree, no ordering; randomness is the point (namespace uniqueness only).
     )
     conn = await asyncpg.connect(pg_dsn)
     try:

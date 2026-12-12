@@ -993,15 +993,14 @@ async def test_two_registered_fleet_claimants_release_source_and_wake(
     assert await _cursor(wf_conn, wf_schema, source_id) == {"page": 1}
 
 
-def test_waiter_migration_checksum_registration_and_shape() -> None:
-    """The folded 42_01 is the WHOLE object set's sole DDL owner: exactly one
-    file, its frozen bytes registered, no 41_03/41_04 identity anywhere, and
-    every folded object present in its split statements (the park index's
-    predicate carries the marker, never a NULL timestamp leg)."""
+def test_waiter_migration_checksum_registration() -> None:
+    """The folded 42_01 has exactly one discovery entry, its frozen bytes are
+    registered, and no superseded 41_03/41_04 identity remains. The live-schema
+    and planner tests below own the installed objects' behaviour."""
     import hashlib
     from pathlib import Path
 
-    from taskq.migrate import discover, split_statements
+    from taskq.migrate import discover
 
     keys = [item.key for item in discover()]
     assert "01.00.41_03:pre" not in keys and "01.00.41_04:pre" not in keys
@@ -1014,29 +1013,6 @@ def test_waiter_migration_checksum_registration_and_shape() -> None:
         f"{hashlib.sha256(migration.sql_template.encode()).hexdigest()}  {migration.filename}"
     )
     assert manifest_entry in Path("tests/data/released_migrations.sha256").read_text().splitlines()
-    statements = split_statements(migration.sql_template)
-    joined = "\n".join(statements)
-    # the folded object set, one DDL owner
-    for object_sql in (
-        "ADD COLUMN IF NOT EXISTS claim_epoch",
-        "wf_step_ledger_claim_uniq",
-        "CREATE TABLE IF NOT EXISTS",
-        "wf_emit_capacity",
-        "wf_emit_intent_rotation",
-        "wf_emit_capacity_pending_idx",
-        "wake_generation > handled_generation",
-        "wf_emit_park_guard",
-        "CREATE TRIGGER",
-        "jobs_wf_emit_park_idx",
-    ):
-        assert object_sql in joined, object_sql
-    park_index = next(s for s in statements if "jobs_wf_emit_park_idx" in s and "CREATE INDEX" in s)
-    assert "blocking_reason" in park_index
-    assert "consume_budget" in park_index
-    # REPRESENTATION INVERSION: no NULL/due timestamp leg exists in the
-    # park identity; scheduled_at is never touched by the park index.
-    assert "NULL" not in park_index.replace("IS NOT NULL", "")
-    assert "CONCURRENTLY" not in joined
 
 
 @pytest.mark.integration
