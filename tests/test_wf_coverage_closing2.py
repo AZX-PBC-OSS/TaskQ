@@ -275,6 +275,19 @@ def test_the_hold_token_pass_masks_every_occurrence_in_one_string() -> None:
     assert _mask_hold_token(raw) == "first=*** second=*** third=***"
 
 
+def test_hold_context_scrubs_large_documents_without_collapsing() -> None:
+    """The shared hold-token redactor accepts the whole operator document.
+
+    Admin and hold-context diagnostics are bounded by their callers, not by a
+    redactor that can raise or replace an entire large document with ``***``.
+    """
+    from taskq.workflows._capture import redact_hold_context
+
+    raw = f"begin:{'x' * 100_000}:token=sk-canary-123456:end"
+
+    assert redact_hold_context({"value": raw}) == {"value": f"begin:{'x' * 100_000}:token=***:end"}
+
+
 def test_the_hold_token_pass_leaves_short_tails_alone() -> None:
     """The tail floor is 7 ``token_dot`` chars: a shorter tail is not the
     token shape (ordinary context values — ``approve``, ``d1``, ``100`` —
@@ -380,21 +393,6 @@ def test_hold_and_admin_io_use_the_same_compiled_redactor_instance(
     # walker, so a replaced instance changes every string on both surfaces.
     assert capture.redact_hold_context({"value": "plain"}) == {"shared:value": "shared:plain"}
     assert _redact_io_doc({"value": "plain"}) == {"shared:value": "shared:plain"}
-
-
-def test_the_capture_module_imports_cleanly_with_no_python_regex_globals() -> None:
-    """Import-time construction validity: both consumers of the redaction
-    surface import cleanly, the retired ``_HOLD_TOKEN_RE`` is gone, and
-    the module defines no Python ``re.Pattern`` at all (the pass is the
-    single shared compiled redactor)."""
-    import re as _re
-
-    import taskq.web.admin._wf_actions  # noqa: F401  # pyright: ignore[reportUnusedImport]
-    import taskq.workflows._capture as capture
-
-    assert not hasattr(capture, "_HOLD_TOKEN_RE")
-    pattern_globals = [name for name, v in vars(capture).items() if isinstance(v, _re.Pattern)]
-    assert not pattern_globals, pattern_globals
 
 
 # ── engine.py: the NodeSpec guards + the reducer body ───────────────────

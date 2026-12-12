@@ -44,7 +44,7 @@ Every command target above takes an `env` prerequisite that verifies the environ
 
 #### The `tors` dependency and the local `tors` checkout
 
-`tors` (`tors>=0.23.4`) is a core dependency, like `dotenvmodel` — it is
+`tors` (`tors>=0.24.0`) is a core dependency, like `dotenvmodel` — it is
 published by the same org (AZX PBC) as TaskQ. It accelerates the
 escape-parity NUL scan that guards `MAX_RESULT_BYTES` and provides the
 Rust redaction primitives behind exception-text scrubbing
@@ -62,9 +62,14 @@ uv pip install --python .venv/bin/python ../tors   # or wherever your tors check
 Ownership split: `tors` owns its own Rust benchmarks and its complexity/scaling
 suite (`tors/benches/`, `test_scaling_pins.py`, `test_gil_release.py`); TaskQ
 owns behavioral and correctness parity — that the masks actually redact, that
-clean text survives verbatim, and that TaskQ's rule selection is right. Do not
-re-add timing-ratio tests or scaling microbenchmarks here for `tors`
-internals; express the TaskQ-side contract behaviorally.
+clean text survives verbatim, and that TaskQ's rule selection is right. That
+selection includes `cookie_headers` for `Cookie:`/`Set-Cookie:` values. The
+0.24.0 native rules own `=`-delimited `aws_secret_access_key` query/conninfo
+forms; TaskQ's remaining `Rule.kv` covers the colon, JSON, repr, and
+escaped-JSON forms. The canonical chain runs `uri_userinfo` before
+`pg_detail_lines`, with no TaskQ userinfo pre-pass. Do not re-add timing-ratio
+tests or scaling microbenchmarks here for `tors` internals; express the
+TaskQ-side contract behaviorally.
 
 ### Test Commands
 

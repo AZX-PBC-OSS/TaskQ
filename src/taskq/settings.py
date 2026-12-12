@@ -3013,9 +3013,10 @@ class WorkerSettings(TaskQSettings):
         "raw text, including those row values, to every configured telemetry "
         "backend; the worker logs a startup WARNING while it is off. "
         "Credential and secret masking (scheme://user:***@host, bearer and "
-        "Basic/Token header values, OAuth token fields, JWTs, presigned-URL "
-        "signatures, libpq connection parameters, and the vendor secret "
-        "families) is NOT affected by this setting and is always applied - no "
+        "Basic/Token header values, Cookie:/Set-Cookie: header values, OAuth "
+        "token fields, JWTs, presigned-URL signatures, libpq connection "
+        "parameters, and the vendor secret families) is NOT affected by this "
+        "setting and is always applied - no "
         "debugging case justifies sending a password or token to a telemetry "
         "vendor.",
     )

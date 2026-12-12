@@ -2946,9 +2946,10 @@ inside the database trust boundary. Do not treat stored tracebacks as secret-fre
 
 On the scrubbed surfaces, `scrub_secrets` rewrites recognised vendor secret material and marker-scoped
 JWTs into short correlation tokens, and the canonical `scrub_log_text` chain masks URI and libpq
-credentials, authorization values, OAuth token fields and presigned-URL signatures and drops
-PostgreSQL `DETAIL:` lines. The credential-masking stages are unconditional (a library update that
-adds a secret family is picked up without a Python prefilter); only the `DETAIL` drop is toggled by
+credentials, authorization and cookie header values, OAuth token fields and presigned-URL
+signatures and drops PostgreSQL `DETAIL:` lines. The credential-masking stages are unconditional (a
+library update that adds a secret family is picked up without a Python prefilter); only the
+`DETAIL` drop is toggled by
 `TASKQ_EXCEPTION_REDACTION_ENABLED`. Scrubbed message text is then character-bounded
 (`TASKQ_EXCEPTION_MESSAGE_MAX_CHARS`, default 2000) with an explicit truncation marker.
 

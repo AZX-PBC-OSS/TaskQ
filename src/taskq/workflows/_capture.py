@@ -179,7 +179,11 @@ def build_capture(
 #: true args; the operator reads the masked one. One module-level
 #: ``CompiledRedactor`` (GIL-free Rust, zero-allocation identity return on
 #: clean text) shared with the Admin node-I/O display — a second instance
-#: could drift from the masks both surfaces are pinned to.
+#: could drift from the masks both surfaces are pinned to. No
+#: ``max_input_chars``: the callers already bound the document, and either
+#: overflow mode would break this path's contract (``"throw"`` raises inside a
+#: failure path, ``"redact"`` collapses a large legitimate capture to one
+#: mask).
 _HOLD_TOKEN_REDACTOR: Final[CompiledRedactor] = CompiledRedactor(
     [
         Rule.prefix(

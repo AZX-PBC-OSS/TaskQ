@@ -21,15 +21,9 @@ is canonical under dict ordering.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Final
+from typing import Final
 
 from tors import content_hash
-
-if TYPE_CHECKING:
-    # Type-only export: jsonvalue lives in tors' stubs, not its runtime
-    # module -- future annotations make the string-form uses safe.
-    from tors import JSONValue
-
 
 __all__ = ["code_version_payload", "compute_code_version"]
 
@@ -43,16 +37,14 @@ def code_version_payload(
     qualname: str,
     source: str | None,
     pinned: str | None = None,
-) -> JSONValue:
+) -> dict[str, str]:
     """The canonical payload the version hash covers.
 
     Every field is NAMED (a dict, hashed canonically by tors — key order
     cannot matter), never a positional concat: adding a field changes every
     hash (a clean invalidation), reordering nothing.
     """
-    # Annotated as jsonvalue (not dict[str, str]): the stub's dict shape is
-    # invariant in its value type, and the literal contextualizes cleanly.
-    payload: JSONValue = {
+    payload: dict[str, str] = {
         "schema": _PAYLOAD_VERSION,
         "module": module,
         "qualname": qualname,

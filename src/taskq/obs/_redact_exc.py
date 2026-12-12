@@ -6,7 +6,7 @@ collector, a vendor SaaS), so exception text must be scrubbed before it goes
 there -- the same discipline :func:`taskq._dsn.dsn_host` already applies to
 logs, which the span path bypassed entirely.
 
-Four concrete leaks, all verified by execution rather than assumed:
+Five concrete leaks, all verified by execution rather than assumed:
 
 * **Postgres error DETAIL carries row values.** ``str()`` of an asyncpg
   ``PostgresError`` appends the server's ``DETAIL:`` and ``HINT:`` lines, and
@@ -21,6 +21,15 @@ Four concrete leaks, all verified by execution rather than assumed:
   included), in any casing -- appearing in a message is masked, so a DSN
   that reaches an exception by any route cannot be forwarded verbatim, in
   whichever spelling it carries the credential.
+* **Session cookies in header-bearing text.** A ``Cookie:``/``Set-Cookie:``
+  header VALUE is a bearer credential for the admin surface -- TaskQ's own
+  ``taskq_session``, ``taskq_csrf_token``, ``taskq_oidc_state`` and
+  ``taskq_saml_request`` cookies, and any vendor cookie an upstream service
+  set -- and it reaches exception text wherever a request is echoed: a
+  driver's HTTP repr, an SDK's request dump, or a diagnosis written by hand.
+  The ``cookie_headers`` rule masks it in bare HTTP, JSON/repr, and
+  escaped-JSON frames alike, anchored on an RFC 6265 ``<cookie-name>=`` pair
+  so prose (``cookie: missing from request``) and non-cookie values survive.
 * **Bearer tokens and signatures in HTTP-failure bodies.** A managed-identity
   credential failure (azure-identity's ``HttpResponseError`` shape) appends
   the HTTP body to ``str(exc)``, and the body carries a raw access token --
@@ -40,13 +49,15 @@ Four concrete leaks, all verified by execution rather than assumed:
   (the masks are literal, and a corrupted name is not the header the
   credential was sent under); an opaque credential appearing with NEITHER a
   scheme word nor a token name around it is not caught (masking arbitrary
-  long strings would over-redact diagnostics); a bare scheme word whose
-  value carries no digit rides (the digit requirement is what keeps the
-  common nouns "token"/"basic" out of honest prose -- every realistic
-  credential alphabet carries digits). The JWT rule is ``eyJ``-strict (the
-  JOSE-header prefix), so it leaves dotted hostnames alone -- narrower than
-  the conservative three-segment Python shape it replaces, which masked a
-  hostname whose three labels were each 16+ base64url chars.
+  long strings would over-redact diagnostics); a bare scheme word whose value
+  carries no digit rides -- that shape guard is what keeps the common nouns
+  "token"/"basic" out of honest prose, and it costs a digit-free, single-case
+  value, including TaskQ's own bearer tokens because
+  ``taskq._token_auth.validate_bearer_token_value`` imposes no length or digit
+  floor. The JWT rule is ``eyJ``-strict (the JOSE-header prefix), so it leaves
+  dotted hostnames alone -- narrower than the conservative three-segment Python
+  shape it replaces, which masked a hostname whose three labels were each 16+
+  base64url chars.
 * **Rejected Pydantic validation inputs.** ``str()`` of a
   ``pydantic.ValidationError`` embeds ``input_value=...`` (which can carry
   raw payloads, PII, or credentials) and ``errors.pydantic.dev`` URLs.
@@ -124,9 +135,12 @@ _TORS_SECRET_RULES: Final[tuple[SecretRuleName, ...]] = (
 )
 
 #: Rules handed to ``tors.scrub_log_text`` for Postgres DETAIL lines and
-#: the credential grammars it owns (one GIL-detached Rust pass). Three of
-#: ``tors.LOG_RULES_ALL``'s names are deliberately left out, each for its own
-#: reason:
+#: the credential grammars it owns (one GIL-detached Rust pass), written in
+#: upstream's canonical order: ``uri_userinfo`` before ``pg_detail_lines``,
+#: because the DETAIL drop can delete the ``@host`` userinfo anchors on and a
+#: later userinfo pass would then ship the password bare (``pg://u:p``). Five
+#: of ``tors.LOG_RULES_ALL``'s names are deliberately left out, each for its
+#: own reason:
 #:
 #: * ``secret_tokens`` -- redundant: ``scrub_secrets`` already ran and wrote
 #:   its ``<head>~<12-hex>`` correlation tokens. (Running the rule does NOT
@@ -136,15 +150,28 @@ _TORS_SECRET_RULES: Final[tuple[SecretRuleName, ...]] = (
 #: * ``uri_query_creds`` -- subsumed by ``uri_query_creds_extended``.
 #: * ``pem_key_truncated`` -- already selected by ``_TORS_SECRET_RULES`` for
 #:   ``scrub_secrets``.
+#: * ``uri_userinfo_full`` -- masks the whole userinfo, so
+#:   ``postgresql://taskq:***@host`` degenerates to ``postgresql://***@host``
+#:   and an auth failure no longer says which role (``app``, ``migrator``, a
+#:   Vault dynamic role) could not connect. ``uri_userinfo`` masks the
+#:   password and keeps the username, which is the diagnostic half.
+#: * ``bare_bearer`` -- consumes the ``key=`` anchor that ``oauth_tokens``
+#:   and ``libpq_conninfo_creds`` match on, so ``Bearer access_token="<secret>"``
+#:   comes out ``Bearer ***"<secret>"``: the rule that would have masked the
+#:   token downstream is robbed of its anchor and the secret ships. It also
+#:   rewrites RFC 6750 ``WWW-Authenticate: Bearer realm="admin"`` and
+#:   diagnostic phrases such as ``Bearer TokenExpired``. Revisit when the
+#:   upstream anchor handling allows both.
 #:
 #: The tuple stays explicit rather than derived from ``LOG_RULES_ALL`` so a
 #: rule a future ``tors`` adds cannot silently widen over-redaction of
 #: exception diagnostics; ``test_log_rules_cover_the_tors_log_catalogue``
 #: pins the exact set difference, forcing a deliberate review.
 _TORS_LOG_RULES_WITH_DETAIL: Final[tuple[LogRuleName, ...]] = (
-    "pg_detail_lines",
     "uri_userinfo",
+    "pg_detail_lines",
     "auth_headers",
+    "cookie_headers",
     "oauth_tokens",
     "jwt_tokens",
     "presigned_url_sigs",
@@ -158,22 +185,21 @@ _TORS_LOG_RULES_CREDS_ONLY: Final[tuple[LogRuleName, ...]] = tuple(
     rule for rule in _TORS_LOG_RULES_WITH_DETAIL if rule != "pg_detail_lines"
 )
 
-#: The URI userinfo rule, run as its own stage before the canonical log chain.
-#: ``pg_detail_lines`` deletes a repr-flattened ``\nDETAIL:`` run through the
-#: end of the line, which can swallow the ``@host`` a userinfo password needs
-#: to anchor on; masking userinfo first keeps the credential from surviving as
-#: ``pg://u:p`` (an ordering leak). The canonical chain still runs the rule.
-_URI_USERINFO_STAGE: Final[tuple[LogRuleName, ...]] = ("uri_userinfo",)
-
-#: The one credential name upstream covers only behind a query anchor:
-#: ``uri_query_creds_extended`` owns ``aws_secret_access_key`` as
-#: ``?aws_secret_access_key=``, but an SDK config repr, a JSON body, or an
-#: interpolated message carries it bare, quoted, or JSON-escaped, and no
-#: native rule consumes those shapes. ``oauth_tokens`` owns the
+#: The one credential name upstream covers only in ``=``-delimited forms:
+#: ``uri_query_creds_extended`` and ``libpq_conninfo_creds`` own
+#: ``aws_secret_access_key=…`` (query and conninfo), but a JSON body, an SDK
+#: config repr, or an interpolated message delimits it with ``:`` or quotes,
+#: and no native rule consumes those shapes. ``oauth_tokens`` owns the
 #: OAuth/OpenID names (``client_secret`` included) in every shape, so this is
 #: the only name TaskQ widens beyond upstream's rules. The quote modes are
 #: disjoint and tors's replacement preserves the lane's framing, so one
-#: rule masks every shape without corrupting quoted text.
+#: rule masks every shape without corrupting quoted text; the ``=``-delimited
+#: quoted form (``aws_secret_access_key='…'``) lands here first and the
+#: conninfo lane then normalizes it to ``aws_secret_access_key=***``.
+#:
+#: No ``max_input_chars``: this runs on the never-raise failure path, where
+#: ``"throw"`` would defeat the guard and ``"redact"`` would collapse an
+#: unusually large legitimate message into a single mask.
 _AWS_SECRET_ACCESS_KEY_REDACTOR: Final[CompiledRedactor] = CompiledRedactor(
     [
         Rule.kv(
@@ -233,18 +259,17 @@ def _scrub_text(text: str) -> str:
     2. ``tors.scrub_secrets`` rewrites recognized vendor secret-key material
        and marker-scoped bearer JWTs (truncated PEM keys included) into
        ``<head>~<12-hex>`` correlation tokens.
-    3. When ``_redaction_enabled`` is ``True``, ``tors.scrub_log_text`` masks
-       URI userinfo on its own first, because the canonical pass's DETAIL
-       deletion can eat the ``@host`` its password needs to anchor on.
-    4. One ``Rule.kv`` lane masks ``aws_secret_access_key`` in the unanchored
+    3. One ``Rule.kv`` lane masks ``aws_secret_access_key`` in the unanchored
        shapes no native rule covers -- see
        :data:`_AWS_SECRET_ACCESS_KEY_REDACTOR`.
-    5. The canonical ``tors.scrub_log_text`` chain drops Postgres DETAIL lines
+    4. The canonical ``tors.scrub_log_text`` chain drops Postgres DETAIL lines
        -- the ``_redaction_enabled`` toggle's only effect -- and masks
-       URI/libpq credentials, authorization scheme values, OAuth token fields
+       URI userinfo and libpq credentials, authorization scheme values,
+       ``Cookie:``/``Set-Cookie:`` header values, OAuth token fields
        (backslash-escaped values included), ``eyJ``-led JWTs and
-       presigned-URL signatures. It runs to its own bounded fixed point, so
-       the value returned is fully redacted and needs no reapplication.
+       presigned-URL signatures. It runs ``uri_userinfo`` before
+       ``pg_detail_lines`` and then to its own bounded fixed point, so the
+       value returned is fully redacted and needs no reapplication.
 
     All Rust passes run unconditionally without a hand-maintained Python
     prefilter so newly added upstream secret families are never bypassed.
@@ -261,8 +286,6 @@ def _scrub_text(text: str) -> str:
         except UnicodeEncodeError:
             text = sanitize_surrogates(text)
     text = scrub_secrets(text, rules=_TORS_SECRET_RULES)
-    if _redaction_enabled:
-        text = scrub_log_text(text, _URI_USERINFO_STAGE)
     text = _AWS_SECRET_ACCESS_KEY_REDACTOR.scrub(text)
     scrubbed = scrub_log_text(
         text,
@@ -279,9 +302,10 @@ def mask_credentials(text: str) -> str:
 
     Runs surrogate sanitization, vendor-secret scrubbing (``tors.scrub_secrets``),
     and ``tors.scrub_log_text`` (URI userinfo, extended URI query credentials,
-    libpq conninfo passwords, authorization scheme values, OAuth token fields,
-    JWTs, presigned-URL signatures), plus the unanchored
-    ``aws_secret_access_key`` name upstream leaves to its query-anchored rule.
+    libpq conninfo passwords, authorization scheme values, ``Cookie:`` and
+    ``Set-Cookie:`` header values, OAuth token fields, JWTs, presigned-URL
+    signatures), plus the unanchored ``aws_secret_access_key`` name upstream
+    leaves to its ``=``-delimited rules.
     Note: lone UTF-16 surrogates are backslash-escaped before crossing into
     Rust, so callers checking ``masked != raw`` must treat that as "modified by
     sanitization or credential masking".

@@ -51,12 +51,16 @@ dependencies = [
     # truncated PEM keys), `strip_controls` with `mode="nonprintable"`,
     # `CompiledRedactor`, `contains_unescaped`, `truncate_to_bounds`,
     # `utf8_byte_len`, and `content_hash`. >=0.23.4 addresses RUSTSEC-2026-0649
-    # and RUSTSEC-2026-0650 in bundled Rust dependencies. Resolves from PyPI or
+    # and RUSTSEC-2026-0650 in bundled Rust dependencies. >=0.24.0 runs
+    # `uri_userinfo` before `pg_detail_lines` with a fail-closed escaped
+    # `DETAIL:` boundary, accepts email-shaped userinfo usernames, adds the
+    # `cookie_headers` log rule, and widens vendor secret-prefix boundaries to
+    # a preceding hyphen. Resolves from PyPI or
     # the operator's index; do NOT point this requirement at a local path. `tors`
     # owns its Rust benchmarks and complexity/scaling suite (`tors/benches/`,
     # `test_scaling_pins.py`, `test_gil_release.py`); TaskQ owns behavioral and
     # correctness parity only.
-    "tors>=0.23.4",
+    "tors>=0.24.0",
     "typer>=0.27.0",
     "uuid-utils>=1.0.0",
 ]

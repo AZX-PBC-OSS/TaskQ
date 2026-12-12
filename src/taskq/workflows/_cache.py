@@ -111,15 +111,12 @@ def cache_address(code_version: str, inputs: list[object]) -> str:
     face's point.
     """
     payload: list[object] = [encode_data_arg(v) for v in inputs]
-    # Annotated as jsonvalue (not dict[str, object]): the stub's dict
-    # shape is invariant in its value type, and the literal
-    # contextualizes cleanly (the code-version payload's own pattern —
-    # _version.py). The cast is the declared laundering: encode_data_arg's
-    # walk is the JSON-value guarantee (models dump through their own
-    # codec; the JSON-native values pass) — the address's input half is
-    # canonical jsonb by construction.
+    # The cast is the declared laundering: encode_data_arg's walk is the
+    # JSON-value guarantee (models dump through their own codec; the
+    # JSON-native values pass) — the address's input half is canonical jsonb
+    # by construction.
     json_input = cast("JSONValue", payload)
-    doc: JSONValue = {
+    doc = {
         "schema": _ADDRESS_VERSION,
         "code_version": code_version,
         "input": json_input,
