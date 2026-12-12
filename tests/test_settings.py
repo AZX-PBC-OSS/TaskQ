@@ -3662,11 +3662,16 @@ def test_postgres_dsn_fields_reject_a_sqlalchemy_driver_scheme(
             {field: f"{scheme}://u:{secret}@db-host:5432/taskq"}, validate=validate
         )
 
-    message = str(refused.value)
+    error = refused.value
+    message = str(error)
     assert field in message
     assert scheme.removeprefix("postgresql+") in message
     assert "raw asyncpg" in message
-    assert secret not in message
+    for surface in (message, repr(error), str(error.args), str(error.value)):
+        assert secret not in surface
+        assert "db-host" not in surface
+    assert error.__cause__ is None
+    assert error.__context__ is None
 
 
 def test_driver_scheme_refusal_stays_secret_free_with_other_load_errors() -> None:

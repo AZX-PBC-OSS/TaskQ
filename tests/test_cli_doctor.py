@@ -1235,6 +1235,9 @@ def test_unknown_env_scan_with_an_explicit_mapping_ignores_the_dotfile_cascade(
     (tmp_path / ".env").write_text("TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS=5000\n", encoding="utf-8")
     _clean_taskq_env(monkeypatch)
     monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+    # An explicit source is the caller's choice even when the ambient loader
+    # knobs would disable that source for an implicit scan.
+    monkeypatch.setenv("DOTENV_READ_ENVIRON", "false")
 
     assert unknown_taskq_env_vars({"TASKQ_MAX_CONCURENCY": "4"}) == ["TASKQ_MAX_CONCURENCY"]
 

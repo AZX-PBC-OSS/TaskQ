@@ -336,9 +336,9 @@ def _finite_float_or_none(value: float | None, ctx: ValidatorContext) -> float |
 def _redis_protocol_validator(value: int | None, ctx: ValidatorContext) -> RedisProtocol | None:
     """Validate ``redis_protocol`` against the supported RESP versions (2 or 3).
 
-    Runs on every load path, ``validate=False`` included, and is the one place
-    the closed set is enforced: the field's ``Literal[2, 3]`` annotation states
-    it statically, this hook keeps it true for input.
+    Runs on every load path, ``validate=False`` included. The field's
+    ``Literal[2, 3]`` annotation states the closed set statically, and this
+    hook preserves TaskQ's explicit runtime check for every input path.
     """
     if value is None:
         return None
@@ -496,7 +496,7 @@ class TaskQSettings(DotEnvConfig):
         "statement can never outlive the server connection a pooler remaps underneath it. "
         "Direct roles in a split-DSN topology keep their caches, and "
         "TASKQ_PG_POOLER_PREPARED_STATEMENTS can re-enable them on pooler-facing roles. "
-        "and the worker treats pooler-remap statement errors (SQLSTATE 26000 "
+        "The worker treats pooler-remap statement errors (SQLSTATE 26000 "
         "unnamed_prepared_statement, 42P05 duplicate_prepared_statement) as transient "
         "instead of loud surprises. Applies only to pools TaskQ builds: bring-your-own "
         "pools (WorkerConnections factories, a caller-supplied pool) must set the same "

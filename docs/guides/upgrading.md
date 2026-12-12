@@ -2123,7 +2123,7 @@ these two events must switch to `error_message`.
 > **Unreleased.** Breaking for deployments that rely on `.env` files
 > beating the process environment.
 
-dotenvmodel is bumped to `>=1.5.0`, adopting its 1.x defaults.
+dotenvmodel is bumped to `>=1.8.0`, adopting its 1.x defaults.
 Environment-variable precedence flips: the process environment now beats
 `.env` files by default (previously `.env` values overwrote `os.environ`);
 restore the files-beat-env-vars behaviour with `DOTENV_OVERRIDE=true` or
@@ -3280,7 +3280,7 @@ visible to tag-based filters and bulk cancels.
 > **Unreleased.** Silent unless a `reload()` or a `validate=False` load
 > produces values an earlier load would have accepted.
 
-dotenvmodel is bumped to `>=1.5.0` (the same bump as the
+dotenvmodel is bumped to `>=1.8.0` (the same bump as the
 environment-variable precedence change earlier in this guide) and
 `WorkerSettings` uses dotenvmodel's
 native `post_load()` hook instead of manual `load()`/`load_from_dict()`
@@ -3306,7 +3306,7 @@ duration, and DSN variables set to `""` at settings load with a typed error
 naming the offender (for example, an exported-but-empty
 `TASKQ_RESULT_MAX_BYTES` or a Kubernetes `value: ""` prevented startup), while
 empty or whitespace-only boolean variables coerced to `False`. dotenvmodel
-`>=1.5.0` now resolves present-but-empty values (and whitespace-only values on
+`>=1.8.0` now resolves present-but-empty values (and whitespace-only values on
 non-string scalars: numeric, boolean, duration, UUID, and path fields) to each
 field's declared default before constraints and validators run, so for those
 fields `""` (or whitespace on non-string scalars) means "leave this setting at
@@ -3847,13 +3847,6 @@ to produce. Check these before rolling out, not during.
 The queue-name charset is: letters, digits, `_`, `.`, `-`, with the first
 character a letter or `_`.
 
-**Unreleased.** The DSN row is new with this release: settings now carry a
-check that refuses a SQLAlchemy driver suffix, because TaskQ connects through
-raw `asyncpg`, which takes `postgresql://` and `postgres://` only. The refusal
-names the setting and never repeats the URL. Migration: drop the `+driver`
-part of the scheme in whichever variable carries it (`postgresql+asyncpg://…`
-becomes `postgresql://…`); nothing else about the DSN changes.
-
 Workgroup TOML configs follow the same load-time rule through
 `WorkgroupConfig.from_toml`:
 
@@ -3871,6 +3864,13 @@ Workgroup TOML configs follow the same load-time rule through
 
 Both raise `ValueError` at config load, from `taskq workgroup start` /
 `taskq workgroup validate` before any process spawns.
+
+**Unreleased.** The DSN row is new with this release: settings now carry a
+check that refuses a SQLAlchemy driver suffix, because TaskQ connects through
+raw `asyncpg`, which takes `postgresql://` and `postgres://` only. The refusal
+names the setting and never repeats the URL. Migration: drop the `+driver`
+part of the scheme in whichever variable carries it (`postgresql+asyncpg://…`
+becomes `postgresql://…`); nothing else about the DSN changes.
 
 Two further invariants apply **only when `watchdog_enabled=True`**:
 

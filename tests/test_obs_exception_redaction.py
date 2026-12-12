@@ -1946,6 +1946,27 @@ def test_cookie_header_values_are_masked_in_every_frame(raw: str, expected: str)
     assert out == expected
 
 
+@pytest.mark.parametrize("header", ["cookie", "COOKIE", "set-cookie", "Set-cookie"])
+def test_cookie_header_names_are_case_insensitive(header: str) -> None:
+    """HTTP field names are case-insensitive, and HTTP/2 emits them lowercase."""
+    from taskq.obs._redact_exc import mask_credentials
+
+    assert mask_credentials(f"{header}: {_SESSION_COOKIE}") == f"{header}: ***"
+
+
+def test_cookie_masking_preserves_neighbouring_http_headers() -> None:
+    """Each cookie header in an HTTP message is masked without consuming its peers."""
+    from taskq.obs._redact_exc import mask_credentials
+
+    raw = (
+        f"Cookie: {_SESSION_COOKIE}\r\n"
+        "X-Request-Id: request-123\r\n"
+        f"Set-Cookie: {_SESSION_COOKIE}; HttpOnly"
+    )
+
+    assert mask_credentials(raw) == ("Cookie: ***\r\nX-Request-Id: request-123\r\nSet-Cookie: ***")
+
+
 @pytest.mark.parametrize(
     "cookie_name",
     ["taskq_session", "taskq_csrf_token", "taskq_oidc_state", "taskq_saml_request"],

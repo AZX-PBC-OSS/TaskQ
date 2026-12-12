@@ -365,8 +365,7 @@ def test_startup_is_silent_in_the_default_configuration() -> None:
 
 
 def test_setting_description_says_credential_masking_is_never_lifted() -> None:
-    """``taskq config`` and the docs render this description; it is the place an
-    operator checks before flipping the switch."""
+    """The field description is the operator-facing guidance for this switch."""
     _type, info = WorkerSettings.get_fields()["exception_redaction_enabled"]
     description = info.description or ""
     assert "TASKQ_EXCEPTION_REDACTION_ENABLED" in description
