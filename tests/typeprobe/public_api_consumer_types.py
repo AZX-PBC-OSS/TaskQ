@@ -38,7 +38,12 @@ from taskq import (
     retention_policy_floor,
 )
 from taskq.aad import AadCredential, EntraIdPgProvider, EntraIdProvider, EntraIdRedisProvider
-from taskq.auth import PgCredentialProvider, RedisCredentialProvider, make_redis_client_factory
+from taskq.auth import (
+    PgCredentialProvider,
+    RedisCredentialProvider,
+    build_worker_connections,
+    make_redis_client_factory,
+)
 from taskq.backend import (
     DeadLetterSummary as BackendDeadLetterSummary,
 )
@@ -64,7 +69,12 @@ from taskq.backend import (
     retention_policy_floor as backend_retention_policy_floor,
 )
 from taskq.client import NotFinished as ClientNotFinished
-from taskq.connections import PoolLifecycleKwargs, RedisFactory, pool_lifecycle_kwargs
+from taskq.connections import (
+    PoolLifecycleKwargs,
+    RedisFactory,
+    WorkerConnections,
+    pool_lifecycle_kwargs,
+)
 from taskq.obs import (
     ExcInfoSafeBoundLogger,
     events_level_filter,
@@ -663,3 +673,29 @@ def reject_a_positional_close_credential(credential: AadCredential) -> None:
         credential,
         True,
     )  # MUST_ERROR(reportCallIssue, too-many-positional-arguments): close_credential is keyword-only
+
+
+# -- Sharing a reload schedule with the worker's factories --
+
+
+def share_a_capped_reload_schedule_with_the_worker(
+    provider: PgCredentialProvider,
+    settings: WorkerSettings,
+) -> WorkerConnections:
+    """``build_worker_connections`` takes the same schedule shape its
+    factories do: a capped schedule reaches all five roles unchanged."""
+    schedule = ReloadSchedule(configured=3600.0, cap_by_lease=True)
+    return build_worker_connections(settings, pg_provider=provider, reload_schedule=schedule)
+
+
+def reject_a_number_as_the_worker_reload_schedule(
+    provider: PgCredentialProvider,
+    settings: WorkerSettings,
+) -> WorkerConnections:
+    """The worker builder's schedule door is typed: an interval number is
+    not a schedule."""
+    return build_worker_connections(
+        settings,
+        pg_provider=provider,
+        reload_schedule=3600.0,
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): reload_schedule is ReloadSchedule | None

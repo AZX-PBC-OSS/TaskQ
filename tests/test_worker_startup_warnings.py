@@ -28,6 +28,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import asyncpg
+import pytest
 from pydantic import BaseModel, TypeAdapter
 
 from taskq._di.scopes import LoopScope
@@ -196,6 +197,7 @@ async def _maybe_open(
     factory_error: Exception | None = None,
     factory_hangs: bool = False,
     caller_supplied_pg_pools: bool = False,
+    pg_provider_disagreed: bool = False,
 ) -> tuple[bool, _NoteSpy, SimpleNamespace]:
     """Drive _maybe_open_slot_pool with a stubbed factory and deps.
 
@@ -230,6 +232,7 @@ async def _maybe_open(
                 factory=factory,
                 pg_credential_provider=None,
                 caller_supplied_pg_pools=caller_supplied_pg_pools,
+                pg_provider_disagreed=pg_provider_disagreed,
                 log=spy,
             )
     finally:
@@ -439,9 +442,9 @@ async def test_slot_pool_open_outside_deps_lifecycle_fails_loudly() -> None:
 async def test_slot_pool_warns_when_credentials_live_in_caller_pools() -> None:
     """Caller-supplied pools + no provider → the slot-pool credential warning.
 
-    The per-slot pool does not read WorkerConnections; a fleet whose
-    credential story lives entirely in its own pool objects must hear
-    that at startup, not at first dispatch.
+    A fleet whose credential story lives entirely in its own pool objects
+    declares nothing the worker can adopt, and must hear that at startup,
+    not at first dispatch.
     """
     loop_scope = await _make_loop_scope(resolved={asyncpg.Connection: _StubConn()})
     settings = _make_settings(max_concurrency=4)
@@ -449,6 +452,105 @@ async def test_slot_pool_warns_when_credentials_live_in_caller_pools() -> None:
     _opened, spy, _deps = await _maybe_open(loop_scope, settings, caller_supplied_pg_pools=True)
 
     assert "slot_pool_own_credentials" in spy.events
+
+
+async def test_slot_pool_warns_when_the_role_factories_disagree_on_a_provider() -> None:
+    """Disagreeing PG pool-role providers + no explicit one -> the same warning,
+    naming the disagreement.
+
+    A worker whose pool-role factories authenticate with different providers
+    has no single credential for the worker-internal pool to adopt, so it
+    falls back to the direct DSN. The operator's only signal that the slot
+    connections are the odd ones out is this warning.
+    """
+    loop_scope = await _make_loop_scope(resolved={asyncpg.Connection: _StubConn()})
+    settings = _make_settings(max_concurrency=4)
+
+    _opened, spy, _deps = await _maybe_open(
+        loop_scope,
+        settings,
+        caller_supplied_pg_pools=False,
+        pg_provider_disagreed=True,
+    )
+
+    assert "slot_pool_own_credentials" in spy.events
+    assert "more than one credential provider" in (spy.notes["slot_pool_own_credentials"] or "")
+
+
+@pytest.mark.parametrize(
+    ("caller_supplied_pg_pools", "pg_provider_disagreed"),
+    [
+        pytest.param(True, False, id="caller_pools"),
+        pytest.param(False, True, id="provider_disagreement"),
+    ],
+)
+async def test_slot_pool_credential_warning_survives_a_failed_direct_dsn_open(
+    caller_supplied_pg_pools: bool,
+    pg_provider_disagreed: bool,
+) -> None:
+    """The fallback warning must precede the direct-DSN authentication attempt.
+
+    A provider-only deployment commonly has no usable static password in its
+    direct DSN. Falling back therefore fails the pool open; emitting the
+    explanation only after that open would hide precisely the configuration
+    conflict the operator needs to diagnose.
+    """
+    loop_scope = await _make_loop_scope(resolved={asyncpg.Connection: _StubConn()})
+    settings = _make_settings(max_concurrency=4)
+    deps = SimpleNamespace(
+        _exit_stack=AsyncExitStack(),
+        slot_pool=None,
+        slot_pool_factory=None,
+    )
+    spy = _NoteSpy()
+
+    async def fail_authentication() -> Any:
+        raise RuntimeError("static DSN authentication unavailable")
+
+    async with deps._exit_stack:  # pyright: ignore[reportPrivateUsage]  # Why: the duck-typed deps owns this stack exactly as WorkerDeps does.
+        with pytest.raises(RuntimeError, match="slot pool failed to open"):
+            await _maybe_open_slot_pool(
+                loop_scope,
+                settings,
+                deps,  # type: ignore[arg-type]  # Why: duck-typed WorkerDeps stub, mirroring _maybe_open above.
+                factory=fail_authentication,
+                pg_credential_provider=None,
+                caller_supplied_pg_pools=caller_supplied_pg_pools,
+                pg_provider_disagreed=pg_provider_disagreed,
+                log=spy,
+            )
+
+    assert spy.events.count("slot_pool_own_credentials") == 1
+
+
+@pytest.mark.parametrize(
+    ("max_concurrency", "register_connection"),
+    [
+        pytest.param(1, True, id="single_slot_worker"),
+        pytest.param(4, False, id="no_loop_scope_connection"),
+    ],
+)
+async def test_slot_pool_credential_warning_waits_for_the_per_slot_path(
+    max_concurrency: int, register_connection: bool
+) -> None:
+    """No per-slot path, no warning: raising max_concurrency or registering
+    the LOOP-scope connection is what makes the slot pool's own credentials
+    observable, so warning before either would be noise about a pool that
+    does not exist."""
+    loop_scope = await _make_loop_scope(
+        resolved={asyncpg.Connection: _StubConn()} if register_connection else None
+    )
+    settings = _make_settings(max_concurrency=max_concurrency)
+
+    opened, spy, _deps = await _maybe_open(
+        loop_scope,
+        settings,
+        caller_supplied_pg_pools=True,
+        pg_provider_disagreed=True,
+    )
+
+    assert opened is False
+    assert "slot_pool_own_credentials" not in spy.events
 
 
 async def test_loop_conn_dsn_mismatch_and_max_concurrency_above_one_emits_both() -> None:

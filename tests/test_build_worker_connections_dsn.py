@@ -19,13 +19,13 @@ factories are built, so the fix belongs here.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from taskq import auth as auth_mod
-from taskq.auth import PgCredential
+from taskq.auth import PgCredential, ReloadSchedule, reload_schedule_of
 from taskq.connections import WorkerConnections
 from taskq.testing.settings import make_integration_settings
 
@@ -36,6 +36,11 @@ _EXPLICIT_POOLED = "postgresql://taskq:taskq@explicit-pooled:6432/appdb"
 
 class _Provider:
     async def get_pg_credential(self) -> Any:  # pragma: no cover - never called
+        raise AssertionError
+
+
+class _RedisProvider:
+    async def get_redis_credential(self) -> Any:  # pragma: no cover - never called
         raise AssertionError
 
 
@@ -382,3 +387,136 @@ async def test_an_explicit_username_overrides_both_split_dsns() -> None:
     opened = await _open_every_role(connections)
 
     assert [kwargs["user"] for kwargs in opened] == ["app_user"] * 5
+
+
+# ---- One shared ReloadSchedule across the five Postgres roles ----
+
+
+def _pg_factories(connections: WorkerConnections) -> tuple[Any, ...]:
+    """The five provider-built Postgres role factories, in build order."""
+    return (
+        connections.dispatcher_pool_factory,
+        connections.heartbeat_pool_factory,
+        connections.worker_pool_factory,
+        connections.notify_conn_factory,
+        connections.leader_conn_factory,
+    )
+
+
+def test_an_explicit_reload_schedule_is_shared_verbatim_by_every_pg_role() -> None:
+    """A caller-supplied schedule reaches all five roles as the same instance.
+
+    ``cap_by_lease`` is the point of the parameter: the caller picked that
+    ceiling, so re-deriving the schedule from ``settings.reload_interval``
+    would silently drop it.
+    """
+    settings = make_integration_settings(_SETTINGS_DSN, RELOAD_INTERVAL="111.0")
+    schedule = ReloadSchedule(configured=3600.0, cap_by_lease=True)
+
+    connections = auth_mod.build_worker_connections(
+        settings,
+        pg_provider=_Provider(),  # type: ignore[arg-type]  # Why: structural Protocol; the stub is never invoked.
+        reload_schedule=schedule,
+    )
+
+    factories = _pg_factories(connections)
+    assert all(reload_schedule_of(factory) is schedule for factory in factories)
+    assert schedule.configured == 3600.0, "the caller's interval must survive verbatim"
+    assert schedule.cap_by_lease is True
+
+
+def test_a_falsey_reload_schedule_subclass_is_still_shared_verbatim() -> None:
+    """Every accepted schedule instance is adopted by identity, not truthiness."""
+
+    class _FalseyReloadSchedule(ReloadSchedule):
+        def __bool__(self) -> bool:
+            return False
+
+    settings = make_integration_settings(_SETTINGS_DSN, RELOAD_INTERVAL="111.0")
+    schedule = _FalseyReloadSchedule(configured=3600.0, cap_by_lease=True)
+
+    connections = auth_mod.build_worker_connections(
+        settings,
+        pg_provider=_Provider(),  # type: ignore[arg-type]  # Why: structural Protocol; the stub is never invoked.
+        reload_schedule=schedule,
+    )
+
+    assert all(reload_schedule_of(factory) is schedule for factory in _pg_factories(connections))
+
+
+def test_the_default_reload_schedule_is_one_legacy_schedule_from_settings() -> None:
+    """No ``reload_schedule`` means the historical behaviour: one shared
+    legacy schedule carrying the operator's ``TASKQ_RELOAD_INTERVAL``."""
+    settings = make_integration_settings(_SETTINGS_DSN, RELOAD_INTERVAL="222.0")
+
+    connections = auth_mod.build_worker_connections(
+        settings,
+        pg_provider=_Provider(),  # type: ignore[arg-type]  # Why: structural Protocol; the stub is never invoked.
+    )
+
+    schedules = [reload_schedule_of(factory) for factory in _pg_factories(connections)]
+    assert schedules[0] is not None
+    assert all(schedule is schedules[0] for schedule in schedules[1:])
+    assert schedules[0].configured == 222.0
+    assert schedules[0].cap_by_lease is False
+
+
+@pytest.mark.parametrize("not_a_schedule", [3600.0, 3600, "3600", {"configured": 3600.0}])
+def test_a_non_reload_schedule_is_rejected_with_a_type_error(not_a_schedule: object) -> None:
+    """An interval number (or any non-schedule) is a misconfiguration, not a
+    cadence: refused by type before any provider-presence check."""
+    settings = make_integration_settings(_SETTINGS_DSN)
+
+    with pytest.raises(TypeError, match=r"must be a taskq\.auth\.ReloadSchedule"):
+        auth_mod.build_worker_connections(
+            settings,
+            pg_provider=_Provider(),  # type: ignore[arg-type]  # Why: structural Protocol; the stub is never invoked.
+            reload_schedule=cast(Any, not_a_schedule),
+        )
+
+
+def test_a_non_reload_schedule_error_names_its_type_without_echoing_its_value() -> None:
+    """The configuration error is actionable without exposing value contents."""
+
+    class _SensitiveReloadValue:
+        def __repr__(self) -> str:
+            return "sensitive-value-contents"
+
+    settings = make_integration_settings(_SETTINGS_DSN)
+
+    with pytest.raises(TypeError) as exc_info:
+        auth_mod.build_worker_connections(
+            settings,
+            pg_provider=_Provider(),  # type: ignore[arg-type]  # Why: structural Protocol; the stub is never invoked.
+            reload_schedule=cast(Any, _SensitiveReloadValue()),
+        )
+
+    message = str(exc_info.value)
+    assert "_SensitiveReloadValue" in message
+    assert "sensitive-value-contents" not in message
+
+
+def test_a_non_reload_schedule_is_rejected_even_on_a_redis_only_build() -> None:
+    """``pg_provider`` omitted alongside ``redis_provider`` must not turn the
+    type refusal into a silent pass or a different error."""
+    settings = make_integration_settings(_SETTINGS_DSN)
+
+    with pytest.raises(TypeError, match=r"must be a taskq\.auth\.ReloadSchedule"):
+        auth_mod.build_worker_connections(
+            settings,
+            redis_provider=_RedisProvider(),  # type: ignore[arg-type]  # Why: structural Protocol; the stub is never invoked.
+            reload_schedule=cast(Any, 3600.0),
+        )
+
+
+def test_a_reload_schedule_without_a_pg_provider_is_refused() -> None:
+    """A Redis-only build has no Postgres factory to record leases on, so a
+    schedule handed there would silently do nothing - refused instead."""
+    settings = make_integration_settings(_SETTINGS_DSN)
+
+    with pytest.raises(ValueError, match="'reload_schedule' requires 'pg_provider'"):
+        auth_mod.build_worker_connections(
+            settings,
+            redis_provider=_RedisProvider(),  # type: ignore[arg-type]  # Why: structural Protocol; the stub is never invoked.
+            reload_schedule=ReloadSchedule(configured=60.0),
+        )
