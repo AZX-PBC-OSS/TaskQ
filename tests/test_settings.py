@@ -13,7 +13,7 @@ from dotenvmodel import (
     TypeCoercionError,
     ValidationError,
 )
-from dotenvmodel.types import RedisDsn, SecretStr
+from dotenvmodel.types import PostgresDsn, RedisDsn, SecretStr
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -2920,9 +2920,9 @@ def test_cascade_env_var_names_lists_the_dotenv_keys_only(
 ) -> None:
     """The name set is the cascade's, never the process environment's.
 
-    ``taskq doctor`` unions it with ``os.environ`` to catch a typo'd
-    ``TASKQ_*`` name in a ``.env`` file - a name the loader reads but the
-    process environment never sees.
+    The question it answers is "which names did the operator configure in a
+    file?" - a name a ``.env`` file defines is invisible to ``os.environ``
+    alone, however the caller uses the answer.
     """
     env_dir = tmp_path / "dotenv"
     env_dir.mkdir()
@@ -3451,6 +3451,330 @@ def test_load_with_overrides_none_unsets_ambient_split_dsns_before_validation(
     assert str(settings.resolved_pg_dsn_direct) == cli_dsn
     assert str(settings.resolved_pg_dsn_pooled) == cli_dsn
     assert settings.has_separate_direct_dsn is False
+
+
+# ── Derived settings: with_overrides() and reload() re-derive provenance ──
+
+
+@pytest.mark.parametrize("validate", [True, False], ids=["validate_true", "validate_false"])
+@pytest.mark.parametrize(
+    ("env", "overrides", "expected_direct", "expected_pooled"),
+    [
+        ({"TASKQ_PG_DSN": _BASE_DSN}, {"pg_dsn": _DIRECT_DSN}, _DIRECT_DSN, _DIRECT_DSN),
+        ({"TASKQ_PG_DSN": _BASE_DSN}, {"pg_dsn_direct": _DIRECT_DSN}, _DIRECT_DSN, _BASE_DSN),
+        ({"TASKQ_PG_DSN": _BASE_DSN}, {"pg_dsn_pooled": _POOLED_DSN}, _BASE_DSN, _POOLED_DSN),
+        (
+            {"TASKQ_PG_DSN": _BASE_DSN, "TASKQ_PG_DSN_DIRECT": _DIRECT_DSN},
+            {"pg_dsn_direct": None},
+            _BASE_DSN,
+            _BASE_DSN,
+        ),
+        (
+            {"TASKQ_PG_DSN": _BASE_DSN, "TASKQ_PG_DSN_DIRECT": _DIRECT_DSN},
+            {"pg_dsn_direct": ""},
+            _BASE_DSN,
+            _BASE_DSN,
+        ),
+        ({"TASKQ_PG_DSN_POOLED": _POOLED_DSN}, {"pg_dsn": _BASE_DSN}, _BASE_DSN, _POOLED_DSN),
+    ],
+    ids=[
+        "new_base",
+        "new_direct",
+        "new_pooled",
+        "cleared_direct",
+        "blank_direct",
+        "base_over_pooled_only",
+    ],
+)
+def test_with_overrides_re_derives_the_role_dsns_from_the_current_provenance(
+    env: dict[str, str],
+    overrides: dict[str, str | None],
+    expected_direct: str,
+    expected_pooled: str,
+    validate: bool,
+) -> None:
+    """A derived settings object resolves its role DSNs from its own provenance.
+
+    Resolution writes ``pg_dsn_direct`` / ``pg_dsn_pooled``, so the pair a
+    previous resolution filled in is not evidence an operator configured that
+    role: an override that changes the base DSN must reach both roles, and an
+    override that clears a role must fall back rather than keep the stale value.
+    The source instance is untouched either way.
+    """
+    source = TaskQSettings.load_from_dict(env)
+    source_direct, source_pooled = source.pg_dsn_direct, source.pg_dsn_pooled
+
+    derived = source.with_overrides(overrides, validate=validate)
+
+    assert derived.is_dsn_configured() is True
+    assert str(derived.resolved_pg_dsn_direct) == expected_direct
+    assert str(derived.resolved_pg_dsn_pooled) == expected_pooled
+    assert (source.pg_dsn_direct, source.pg_dsn_pooled) == (source_direct, source_pooled)
+
+
+@pytest.mark.parametrize("validate", [True, False], ids=["validate_true", "validate_false"])
+def test_a_pooled_only_derived_settings_still_fails_closed_on_the_direct_role(
+    validate: bool,
+) -> None:
+    """Overriding the pooled role alone never invents a direct endpoint.
+
+    The fail-closed shape (direct ``None``, so session-scoped work refuses
+    instead of dialling the localhost default or a transaction pooler) survives
+    a derived copy, and the refusal names the setting without leaking the
+    pooler's password.
+    """
+    derived = TaskQSettings.load_from_dict({"TASKQ_PG_DSN_POOLED": _POOLED_DSN}).with_overrides(
+        {"pg_dsn_pooled": "postgresql://u:derived-secret@derived-pooler:6432/db"}, validate=validate
+    )
+
+    assert derived.pg_dsn_direct is None
+    assert str(derived.resolved_pg_dsn_pooled) == (
+        "postgresql://u:derived-secret@derived-pooler:6432/db"
+    )
+    with pytest.raises(ValueError) as refusal:
+        _ = derived.resolved_pg_dsn_direct
+    assert "TASKQ_PG_DSN_DIRECT" in str(refusal.value)
+    assert "derived-secret" not in str(refusal.value)
+
+
+def test_a_typed_dsn_override_keeps_explicit_provenance_and_survives_reload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``PostgresDsn`` override is adopted as given and replayed by ``reload()``.
+
+    The typed form is what a caller building settings programmatically passes;
+    it must count as an explicit DSN (no reparse into a maybe-unset blank) and
+    stay recorded, so a later ``reload()`` layers it over the environment
+    cascade again instead of silently dropping it.
+    """
+    monkeypatch.setenv("TASKQ_PG_DSN", _BASE_DSN)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_POOLED", raising=False)
+
+    settings = TaskQSettings.load(
+        read_dotfiles=False, overrides={"pg_dsn": PostgresDsn(_DIRECT_DSN)}
+    )
+    assert settings.is_dsn_configured() is True
+    assert str(settings.pg_dsn) == _DIRECT_DSN
+    assert str(settings.resolved_pg_dsn_direct) == _DIRECT_DSN
+
+    settings.reload()
+
+    assert str(settings.pg_dsn) == _DIRECT_DSN
+    assert str(settings.resolved_pg_dsn_direct) == _DIRECT_DSN
+
+
+def test_reload_replays_recorded_overrides_until_overrides_empty_clears_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A bare ``reload()`` keeps the override layer; ``reload(overrides={})`` drops it.
+
+    Replaying is what keeps a layered load layered across a SIGHUP, and a
+    config built by ``load(overrides=...)`` must therefore keep the role it was
+    given rather than reverting to the cascade; clearing the layer restores the
+    cascade's resolution.
+    """
+    monkeypatch.setenv("TASKQ_PG_DSN", _BASE_DSN)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_POOLED", raising=False)
+
+    settings = TaskQSettings.load(read_dotfiles=False, overrides={"pg_dsn_pooled": _POOLED_DSN})
+    assert str(settings.resolved_pg_dsn_pooled) == _POOLED_DSN
+
+    settings.reload()
+    assert str(settings.resolved_pg_dsn_direct) == _BASE_DSN
+    assert str(settings.resolved_pg_dsn_pooled) == _POOLED_DSN
+
+    settings.reload(overrides={})
+    assert str(settings.resolved_pg_dsn_direct) == _BASE_DSN
+    assert str(settings.resolved_pg_dsn_pooled) == _BASE_DSN
+
+
+def test_chained_derivations_re_derive_the_role_dsns_from_each_copy() -> None:
+    """Every derivation resolves from the provenance it carries, not its values.
+
+    A role a previous derivation filled in from the base DSN is a fallback, not
+    an operator choice, so a later override of that base must reach it - and a
+    role cleared by one derivation must stay cleared through the next.
+    """
+    derived = (
+        TaskQSettings.load_from_dict({"TASKQ_PG_DSN_POOLED": _POOLED_DSN})
+        .with_overrides({"pg_dsn_pooled": "postgresql://u:first@pooler-one:6432/db"})
+        .with_overrides({"pg_dsn": _BASE_DSN})
+    )
+    assert str(derived.resolved_pg_dsn_direct) == _BASE_DSN
+    assert str(derived.resolved_pg_dsn_pooled) == "postgresql://u:first@pooler-one:6432/db"
+
+    cleared_then_rebased = (
+        TaskQSettings.load_from_dict(
+            {"TASKQ_PG_DSN": _BASE_DSN, "TASKQ_PG_DSN_DIRECT": _DIRECT_DSN}
+        )
+        .with_overrides({"pg_dsn_direct": None})
+        .with_overrides({"pg_dsn": _POOLED_DSN})
+    )
+    assert str(cleared_then_rebased.resolved_pg_dsn_direct) == _POOLED_DSN
+    assert str(cleared_then_rebased.resolved_pg_dsn_pooled) == _POOLED_DSN
+
+    blanked_then_pooled = (
+        TaskQSettings.load_from_dict(
+            {"TASKQ_PG_DSN": _BASE_DSN, "TASKQ_PG_DSN_DIRECT": _DIRECT_DSN}
+        )
+        .with_overrides({"pg_dsn_direct": ""})
+        .with_overrides({"pg_dsn_pooled": _POOLED_DSN})
+    )
+    assert str(blanked_then_pooled.resolved_pg_dsn_direct) == _BASE_DSN
+    assert str(blanked_then_pooled.resolved_pg_dsn_pooled) == _POOLED_DSN
+
+
+@pytest.mark.parametrize("validate", [True, False], ids=["validate_true", "validate_false"])
+@pytest.mark.parametrize(
+    ("field", "scheme"),
+    [
+        ("TASKQ_PG_DSN", "postgresql+asyncpg"),
+        ("TASKQ_PG_DSN_DIRECT", "postgresql+asyncpg"),
+        ("TASKQ_PG_DSN_POOLED", "postgresql+asyncpg"),
+        ("TASKQ_PG_DSN", "postgresql+psycopg"),
+        ("TASKQ_PG_DSN_DIRECT", "postgresql+psycopg"),
+        ("TASKQ_PG_DSN_POOLED", "postgresql+psycopg"),
+    ],
+    ids=[
+        "base_asyncpg",
+        "direct_asyncpg",
+        "pooled_asyncpg",
+        "base_psycopg",
+        "direct_psycopg",
+        "pooled_psycopg",
+    ],
+)
+def test_postgres_dsn_fields_reject_a_sqlalchemy_driver_scheme(
+    field: str, scheme: str, validate: bool
+) -> None:
+    """A ``+driver`` URL scheme fails at settings load, naming the setting.
+
+    ``PostgresDsn`` accepts the SQLAlchemy suffix, but TaskQ dials raw asyncpg,
+    which only rejects it when the first pool connects. The refusal names the
+    offending setting, states the expected scheme, and never echoes the URL,
+    whose password is a credential.
+    """
+    secret = "driver-scheme-secret"
+    with pytest.raises(ConstraintViolationError) as refused:
+        TaskQSettings.load_from_dict(
+            {field: f"{scheme}://u:{secret}@db-host:5432/taskq"}, validate=validate
+        )
+
+    message = str(refused.value)
+    assert field in message
+    assert scheme.removeprefix("postgresql+") in message
+    assert "raw asyncpg" in message
+    assert secret not in message
+
+
+def test_driver_scheme_refusal_stays_secret_free_with_other_load_errors() -> None:
+    """Aggregating an unrelated invalid setting must not expose the DSN.
+
+    Real deployments can carry more than one stale value at once. The DSN's
+    masking therefore has to survive dotenvmodel's multi-error boundary, not
+    only the single-error path.
+    """
+    dsn = "postgresql+asyncpg://driver-user:driver-scheme-secret@db-host:5432/taskq"
+    with pytest.raises(MultipleValidationErrors) as refused:
+        TaskQSettings.load_from_dict({"TASKQ_PG_DSN": dsn, "TASKQ_ADMIN_PORT": "0"})
+
+    message = str(refused.value)
+    assert "TASKQ_PG_DSN" in message
+    assert "TASKQ_ADMIN_PORT" in message
+    assert "driver-user" not in message
+    assert "driver-scheme-secret" not in message
+    assert "db-host" not in message
+
+
+def test_driver_scheme_rejection_leaves_the_reload_target_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A field-validator refusal publishes neither the bad DSN nor sibling updates."""
+    monkeypatch.setenv("TASKQ_PG_DSN", _BASE_DSN)
+    settings = TaskQSettings.load(read_dotfiles=False)
+
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", "reloaded_schema")
+    monkeypatch.setenv(
+        "TASKQ_PG_DSN", "postgresql+asyncpg://reload-user:reload-secret@reload-host/db"
+    )
+    with pytest.raises(ConstraintViolationError):
+        settings.reload()
+
+    assert settings.schema_name == "taskq"
+    assert str(settings.pg_dsn) == _BASE_DSN
+    assert str(settings.resolved_pg_dsn_direct) == _BASE_DSN
+    assert str(settings.resolved_pg_dsn_pooled) == _BASE_DSN
+    assert settings.is_dsn_configured() is True
+
+
+def test_a_driver_scheme_is_rejected_on_the_inherited_worker_settings() -> None:
+    """The guard is inherited, so a worker cannot boot on a DSN its pools cannot dial."""
+    with pytest.raises(ConstraintViolationError) as refused:
+        WorkerSettings.load_from_dict({"TASKQ_PG_DSN": "postgresql+asyncpg://u:p@h/db"})
+
+    assert "TASKQ_PG_DSN" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["TASKQ_PG_DSN", "TASKQ_PG_DSN_DIRECT", "TASKQ_PG_DSN_POOLED"],
+    ids=["base", "direct", "pooled"],
+)
+def test_a_pretyped_driver_dsn_is_refused(field: str) -> None:
+    """A caller-built ``PostgresDsn`` meets the same refusal as a raw string.
+
+    An already-typed value takes dotenvmodel's adopt-typed-value path rather
+    than string coercion, so the programmatic load paths must still reach the
+    guard - otherwise a caller could hand TaskQ a DSN its pools cannot dial.
+    """
+    with pytest.raises(ConstraintViolationError) as refused:
+        TaskQSettings.load_from_dict(
+            {field: PostgresDsn("postgresql+asyncpg://u:typed-secret@db-host:5432/taskq")}
+        )
+
+    message = str(refused.value)
+    assert field in message
+    assert "typed-secret" not in message
+
+
+def test_an_unsupported_driver_scheme_is_rejected_without_exposing_credentials() -> None:
+    """The ``postgres+driver`` spelling fails safely before the custom hook.
+
+    dotenvmodel accepts SQLAlchemy suffixes only on ``postgresql``; its earlier
+    scheme refusal must still mask the DSN when an operator uses ``postgres``.
+    """
+    with pytest.raises(TypeCoercionError) as refused:
+        TaskQSettings.load_from_dict(
+            {"TASKQ_PG_DSN": "postgres+asyncpg://scheme-user:scheme-secret@db-host:5432/taskq"}
+        )
+
+    error = refused.value
+    message = str(error)
+    assert "TASKQ_PG_DSN" in message
+    assert "scheme-user" not in message
+    assert "scheme-secret" not in message
+    assert "db-host" not in message
+    assert "scheme-secret" not in str(error.value)
+    assert error.__cause__ is None
+    assert error.__context__ is None
+
+
+@pytest.mark.parametrize("scheme", ["postgresql", "postgres"])
+def test_postgres_dsn_fields_accept_plain_asyncpg_schemes(scheme: str) -> None:
+    """``postgresql://`` and ``postgres://`` stay accepted on every DSN field."""
+    dsn = f"{scheme}://u:admitted-secret@db-host:5432/taskq"
+
+    settings = TaskQSettings.load_from_dict(
+        {"TASKQ_PG_DSN": dsn, "TASKQ_PG_DSN_DIRECT": dsn, "TASKQ_PG_DSN_POOLED": dsn}
+    )
+
+    assert (
+        str(settings.pg_dsn),
+        str(settings.resolved_pg_dsn_direct),
+        str(settings.resolved_pg_dsn_pooled),
+    ) == (dsn, dsn, dsn)
 
 
 # ── Process-isolated sync-actor settings & cgroup CPU count ──────────

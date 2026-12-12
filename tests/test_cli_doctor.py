@@ -1172,6 +1172,92 @@ def test_unknown_env_scan_includes_typos_from_the_dotenv_cascade(
     assert unknown_taskq_env_vars() == [typo]
 
 
+@pytest.mark.parametrize("read_environ", [True, False], ids=["environ_on", "environ_off"])
+def test_unknown_env_scan_reads_the_layers_the_loader_reads(
+    read_environ: bool,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The scan follows ``DOTENV_READ_ENVIRON`` exactly as ``load()`` does.
+
+    The knob decides which layers are this deployment's configuration at all, so
+    the scan must agree with the loader: with it off, a typo exported into the
+    process environment is not something TaskQ reads (neither for values nor for
+    drift), while the same typo in a ``.env`` file still is.
+    """
+    from taskq.doctor import unknown_taskq_env_vars
+
+    file_typo = "TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS"
+    shell_typo = "TASKQ_MAX_CONCURENCY"
+    (tmp_path / ".env").write_text(f"{file_typo}=5000\n", encoding="utf-8")
+    _clean_taskq_env(monkeypatch)
+    monkeypatch.delenv("DOTENV_READ_DOTFILES", raising=False)
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+    monkeypatch.setenv("DOTENV_READ_ENVIRON", "true" if read_environ else "false")
+    monkeypatch.setenv(shell_typo, "4")
+
+    unknown = unknown_taskq_env_vars()
+
+    assert file_typo in unknown
+    assert (shell_typo in unknown) is read_environ
+
+
+def test_unknown_env_scan_drops_the_dotfile_layer_when_the_loader_does(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``DOTENV_READ_DOTFILES=false`` takes the files out of the scan, not the environment.
+
+    Same parity rule as the environment knob: a name the loader would never read
+    from a file is not this deployment's configuration.
+    """
+    from taskq.doctor import unknown_taskq_env_vars
+
+    (tmp_path / ".env").write_text("TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS=5000\n", encoding="utf-8")
+    _clean_taskq_env(monkeypatch)
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+    monkeypatch.setenv("DOTENV_READ_DOTFILES", "false")
+    monkeypatch.setenv("TASKQ_MAX_CONCURENCY", "4")
+
+    assert unknown_taskq_env_vars() == ["TASKQ_MAX_CONCURENCY"]
+
+
+def test_unknown_env_scan_with_an_explicit_mapping_ignores_the_dotfile_cascade(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An explicit mapping is the caller's whole picture of the deployment.
+
+    The caller passes the names it wants judged; adding a typo from the
+    developer's or the deploy directory's ``.env`` file would report a name the
+    caller deliberately did not supply.
+    """
+    from taskq.doctor import unknown_taskq_env_vars
+
+    (tmp_path / ".env").write_text("TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS=5000\n", encoding="utf-8")
+    _clean_taskq_env(monkeypatch)
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+
+    assert unknown_taskq_env_vars({"TASKQ_MAX_CONCURENCY": "4"}) == ["TASKQ_MAX_CONCURENCY"]
+
+
+def test_unknown_env_scan_reports_cascade_keys_whose_values_are_references(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cascade key is reported by its name, whatever its value refers to.
+
+    ``.env`` values routinely interpolate other variables; the scan answers
+    "which names did the operator configure", so a value made only of a
+    `${...}` reference must neither hide its own key nor invent one.
+    """
+    from taskq.doctor import unknown_taskq_env_vars
+
+    typo = "TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS"
+    (tmp_path / ".env").write_text(f"{typo}=${{TASKQ_PG_DSN}}\n", encoding="utf-8")
+    _clean_taskq_env(monkeypatch)
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+
+    assert unknown_taskq_env_vars() == [typo]
+
+
 # ── The storage-mode family: the detected mode, first in every report ──
 
 

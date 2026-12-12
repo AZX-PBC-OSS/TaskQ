@@ -912,15 +912,15 @@ wheels = [
 
 [[package]]
 name = "dotenvmodel"
-version = "1.5.0"
+version = "1.8.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "python-dotenv" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/bb/1b/258b5afdc2f73b90b2234e079dea04fc764bda85d71c4ffab75c40f000f7/dotenvmodel-1.5.0.tar.gz", hash = "sha256:8cdec0e7ffa84b69dc298288e0b7bc5004b0c99b380a958d8371101618d01152", size = 159474, upload-time = "2026-12-10T04:53:56.681Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/75/bc/eb6019a3d9ac96baea01c0e5ed20544fe8b40afeb8701508e1a7b508bd1c/dotenvmodel-1.8.0.tar.gz", hash = "sha256:83d34d794d32f03874e0841ebd8456b3d3e48ff00814f9b87f7b6f4522f1b13d", size = 286555, upload-time = "2026-12-11T17:18:11.931Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cc/c2/4d1efc0cfb38f0f6e08bdc243a253ab6a4e0a0f1e1e2877160843e7ed6b9/dotenvmodel-1.5.0-py3-none-any.whl", hash = "sha256:43e90cb7557d6caef674f2623feb8daf68a0193ebfb79922a2fe76499431fede", size = 143703, upload-time = "2026-12-10T04:53:55.489Z" },
+    { url = "https://files.pythonhosted.org/packages/32/86/3ebd8a1b9dcd528df5a98feaee5179a998e22a6369aea78ad1cbdac18bf9/dotenvmodel-1.8.0-py3-none-any.whl", hash = "sha256:fd560a1bd1c6a946b0dc0d76d3de3038f34d81196f3d0850c4880824cf422449", size = 271206, upload-time = "2026-12-11T17:18:10.772Z" },
 ]
 
 [[package]]
@@ -3430,7 +3430,7 @@ requires-dist = [
     { name = "azure-identity", marker = "extra == 'aad'", specifier = ">=1.25.3" },
     { name = "boto3", marker = "extra == 'aws'", specifier = ">=1.43.56" },
     { name = "croniter", specifier = ">=6.2.4" },
-    { name = "dotenvmodel", specifier = ">=1.5.0" },
+    { name = "dotenvmodel", specifier = ">=1.8.0" },
     { name = "fastapi", marker = "extra == 'fastapi'", specifier = ">=0.140.0" },
     { name = "httpx2", marker = "extra == 'oidc'", specifier = ">=2.9.1" },
     { name = "humanize", marker = "extra == 'fastapi'", specifier = ">=4.16.0" },

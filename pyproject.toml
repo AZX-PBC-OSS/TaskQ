@@ -20,7 +20,15 @@ classifiers = [
 dependencies = [
     "asyncpg>=0.32.0",
     "croniter>=6.2.4",
-    "dotenvmodel>=1.5.0",
+    # >=1.8.0 is the floor for the configuration surface TaskQ uses directly:
+    # the exception-atomic reload(), the fields_set / field_sources provenance
+    # behind split-DSN resolution, PEP 695 alias resolution for the Literal-typed
+    # choice fields, read_env_files(params=...), env_var_names(), and
+    # find_unknown_env_vars() (the doctor's config-drift scan). It also reports a
+    # missing .env cascade at INFO rather than WARNING, keeping CLI loads quiet,
+    # and accepts SQLAlchemy `+driver` schemes on PostgresDsn, which TaskQ refuses
+    # at load because it dials raw asyncpg.
+    "dotenvmodel>=1.8.0",
     # Trail of Bits drop-in fork of orjson carrying fixes for PYSEC-2026-4403
     # through PYSEC-2026-4406 (no upstream orjson fixed release exists; Alpha
     # classifier, maintenance committed through 2027-05-31 — migrate before EOL).

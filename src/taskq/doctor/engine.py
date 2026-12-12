@@ -11,13 +11,12 @@ be a fifteen-argument call.
 from __future__ import annotations
 
 import difflib
-import os
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Final, cast
 
-from dotenvmodel import get_env_var_name
+from dotenvmodel import DotEnvConfig, find_unknown_env_vars
 
 from taskq.actor import ActorRef
 from taskq.actor_config_ops import ActorConfigRow
@@ -206,24 +205,32 @@ stays live on the names it does not define.
 """
 
 
+_CONFIG_MODELS: Final[tuple[type[DotEnvConfig], ...]] = (
+    TaskQSettings,
+    WorkerSettings,
+    OIDCSettings,
+    SAMLSettings,
+)
+"""Every settings model whose env-var names this package reads.
+
+``WorkerSettings`` carries every inherited ``TaskQSettings`` field; the SSO
+sub-configs are separate trees with their own ``TASKQ_OIDC_*`` / ``TASKQ_SAML_*``
+prefixes, so a legitimate SSO variable is never flagged unknown.
+"""
+
+
 def taskq_env_var_names() -> frozenset[str]:
     """Every ``TASKQ_*`` env-var name this package reads.
 
-    Derived from the models' own field registries (``get_fields``) with
-    dotenvmodel's :func:`dotenvmodel.get_env_var_name` - ``FieldInfo.alias``
-    when one is set, else ``env_prefix + FIELD_NAME.upper()`` - so the
-    reported names cannot drift from the ones ``load()`` reads.
-    ``WorkerSettings``' registry includes every inherited ``TaskQSettings``
-    field; the base model and the SSO sub-configs are unioned in explicitly
-    so a legitimate ``TASKQ_OIDC_*`` / ``TASKQ_SAML_*`` variable is never
-    flagged unknown. The shipped testing harness's own names are unioned in
-    for the same reason: they are read by this package, just not by a
-    settings model.
+    Derived from the models' own schemas through :meth:`DotEnvConfig.env_var_names`
+    - every leaf's ``FieldInfo.alias``, else ``env_prefix + FIELD_NAME.upper()`` -
+    so the reported names cannot drift from the ones ``load()`` reads. The
+    shipped testing harness's own names are unioned in too: they are read by
+    this package, just not by a settings model.
     """
     names: set[str] = set(_SHIPPED_TESTING_ENV_VARS)
-    for model in (TaskQSettings, WorkerSettings, OIDCSettings, SAMLSettings):
-        for field_name, (_field_type, field_info) in model.get_fields().items():
-            names.add(get_env_var_name(field_name, field_info.alias, model.env_prefix))
+    for model in _CONFIG_MODELS:
+        names.update(model.env_var_names())
     return frozenset(names)
 
 
@@ -237,20 +244,27 @@ def unknown_taskq_env_vars(env: Mapping[str, str] | None = None) -> list[str]:
     and the intended field applies its documented default. ``doctor`` is
     the loud surface for it. Sorted for a deterministic report.
 
-    *env* defaults to every name the deployment actually configured: the
-    process environment plus the ``.env*`` cascade the loader also reads. A
-    typo in a ``.env`` file is the same silent-default trap as one exported
-    in the shell, so scanning only ``os.environ`` would clear the most common
-    way to configure a TaskQ deployment. An explicit *env* is taken verbatim -
-    it is the caller's whole picture, and mixing the cascade into it would
-    report names the caller deliberately did not supply.
+    *env* defaults to every name the deployment actually configured, read the
+    way ``load()`` reads it: the process environment plus the ``.env*`` cascade,
+    each included or excluded by the ``DOTENV_READ_ENVIRON`` / ``DOTENV_READ_DOTFILES``
+    knobs. A typo in a ``.env`` file is the same silent-default trap as one
+    exported in the shell, so scanning only ``os.environ`` would clear the most
+    common way to configure a TaskQ deployment. An explicit *env* is taken
+    verbatim - it is the caller's whole picture, and mixing the cascade into it
+    would report names the caller deliberately did not supply.
     """
-    known = taskq_env_var_names()
-    if env is None:
-        names: set[str] = set(os.environ) | TaskQSettings.cascade_env_var_names()
-    else:
-        names = set(env)
-    return sorted(name for name in names if name.startswith("TASKQ_") and name not in known)
+    return [
+        unknown.name
+        for unknown in find_unknown_env_vars(
+            _CONFIG_MODELS,
+            environ=env,
+            # An explicit mapping replaces the cascade as well as the process
+            # environment: it is the caller's whole picture of the deployment.
+            read_dotfiles=False if env is not None else None,
+            extra_ignored_vars=_SHIPPED_TESTING_ENV_VARS,
+            include_suggestions=False,
+        )
+    ]
 
 
 def _unknown_env_findings(unknown_env_vars: Sequence[str]) -> list[str]:

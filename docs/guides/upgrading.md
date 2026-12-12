@@ -2131,9 +2131,10 @@ restore the files-beat-env-vars behaviour with `DOTENV_OVERRIDE=true` or
 `os.environ`: read `TASKQ_*` values from the settings instance, not the
 process environment, after a load. `TaskQSettings.load()` now forwards
 dotenvmodel's full parameter surface (`env`, `override`, `env_dir`,
-`read_dotfiles`, `read_environ`, `load_local`). Subclass string-field
-defaults containing `${VAR}` references are interpolated at load time
-(unset references resolve to `""`).
+`read_dotfiles`, `read_environ`, `load_local`, `overrides`). A bare
+`reload()` replays the recorded override layer; `reload(overrides={})` clears
+it. Subclass string-field defaults containing `${VAR}` references are
+interpolated at load time (unset references resolve to `""`).
 
 ### Time is unified on the database clock
 
@@ -3332,7 +3333,10 @@ its default":
 String, string-like secret, and collection fields keep their existing
 empty/whitespace semantics (and a whitespace-only DSN is rejected as
 malformed). `Optional` fields resolve `""` (and whitespace for non-string
-scalars) to `None` (unset).
+scalars) to `None` (unset). `Literal` choice fields are the exception: a
+defaulted choice falls back to its default for an unmatched blank value, while
+an optional choice such as `TASKQ_REDIS_PROTOCOL` rejects whitespace-only input
+and resolves only the empty string to `None`.
 
 ### Every mixed-clock decision is single-arbiter on the store's clock
 
@@ -3422,14 +3426,14 @@ fail-fast at `open()` (previously a late `ValueError` from redis-py), and an
 empty or whitespace-only `redis_url` raises `ValueError` at construction
 instead of silently disabling Redis.
 
-### The `.env`-not-found warning filter is narrowed
+### Missing `.env` files no longer emit a warning
 
-> **Unreleased.** Silent; real dotenvmodel warnings are visible again.
+> **Unreleased.** Silent; real dotenvmodel warnings remain visible.
 
-The `.env`-not-found warning suppression is narrowed to exactly that one
-warning: a `logging.Filter` matched on message prefix, instead of raising
-the whole `dotenvmodel` logger to ERROR, so real misconfiguration warnings
-(e.g. an invalid `DOTENV_*` value) stay visible.
+TaskQ's custom missing-dotfiles filter is removed. dotenvmodel `>=1.8.0`
+reports an empty cascade at INFO rather than WARNING, so ordinary CLI loads
+stay quiet without suppressing unrelated misconfiguration warnings (e.g. an
+invalid `DOTENV_*` value or a duplicate key).
 
 ### `start_to_close` now cancels the running actor
 
@@ -3838,9 +3842,17 @@ to produce. Check these before rolling out, not during.
 | `workgroup_instance` | not a valid UUID | raw `ValueError` mid-registration |
 | `worker_label` | contains a NUL | opaque asyncpg `22021 CharacterNotInRepertoireError` at startup |
 | `queues[*]` | outside the queue-name charset | accepted; jobs stranded on a queue no worker drains |
+| `TASKQ_PG_DSN`, `TASKQ_PG_DSN_DIRECT`, `TASKQ_PG_DSN_POOLED` | a SQLAlchemy `+driver` scheme (`postgresql+asyncpg://`, `postgresql+psycopg://`) | accepted at load; the first pool that dialled it failed with asyncpg's DSN error |
 
 The queue-name charset is: letters, digits, `_`, `.`, `-`, with the first
 character a letter or `_`.
+
+**Unreleased.** The DSN row is new with this release: settings now carry a
+check that refuses a SQLAlchemy driver suffix, because TaskQ connects through
+raw `asyncpg`, which takes `postgresql://` and `postgres://` only. The refusal
+names the setting and never repeats the URL. Migration: drop the `+driver`
+part of the scheme in whichever variable carries it (`postgresql+asyncpg://…`
+becomes `postgresql://…`); nothing else about the DSN changes.
 
 Workgroup TOML configs follow the same load-time rule through
 `WorkgroupConfig.from_toml`:

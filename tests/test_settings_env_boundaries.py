@@ -104,7 +104,9 @@ def test_whitespace_only_non_string_scalars_resolve_as_unset(
     Non-Optional scalars (including ``default=True`` safety/auth flags, ints,
     floats, and timedeltas) fall back to their declared defaults rather than
     failing coercion or silently inverting ``True`` defaults to ``False``;
-    Optional non-string scalars resolve to ``None``.
+    Optional non-string scalars resolve to ``None``. A ``Literal`` choice field
+    is not a non-string scalar: it keeps member validation (see
+    ``test_choice_fields_keep_member_validation_for_whitespace_only_values``).
     """
     defaults = _load({}, validate=validate)
     loaded = _load(
@@ -118,7 +120,6 @@ def test_whitespace_only_non_string_scalars_resolve_as_unset(
             "TASKQ_PRUNE_RETENTION_PERIOD": blank,
             "TASKQ_HEALTH_PORT": blank,
             "TASKQ_IDLE_MAX_RUNTIME": blank,
-            "TASKQ_REDIS_PROTOCOL": blank,
         },
         validate=validate,
     )
@@ -132,7 +133,38 @@ def test_whitespace_only_non_string_scalars_resolve_as_unset(
     assert loaded.prune_retention_period == defaults.prune_retention_period
     assert loaded.health_port is None
     assert loaded.idle_max_runtime is None
-    assert loaded.redis_protocol is None
+
+
+@pytest.mark.parametrize("blank", ["   ", "\t", " \n\t "], ids=["spaces", "tab", "mixed"])
+@pytest.mark.parametrize("validate", [True, False], ids=["validate_true", "validate_false"])
+def test_choice_fields_keep_member_validation_for_whitespace_only_values(
+    blank: str,
+    validate: bool,
+) -> None:
+    """A whitespace-only value for a ``Literal`` choice field keeps its member check.
+
+    ``Literal`` is not one of the scalar types whose blank value means unset:
+    a defaulted non-Optional choice falls back to its default, while an
+    ``Optional`` one (``redis_protocol``) has no default to resolve and refuses
+    the value, naming the field and the allowed members instead of quietly
+    reading as unset. An empty value still means unset for both.
+    """
+    defaults = _load({}, validate=validate)
+    assert defaults.rate_limit_sync_failure_policy == "warn"
+    assert (
+        _load(
+            {"TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY": blank}, validate=validate
+        ).rate_limit_sync_failure_policy
+        == "warn"
+    )
+    assert _load({"TASKQ_REDIS_PROTOCOL": ""}, validate=validate).redis_protocol is None
+
+    with pytest.raises(TypeCoercionError) as refusal:
+        _load({"TASKQ_REDIS_PROTOCOL": blank}, validate=validate)
+
+    assert refusal.value.field_name == "redis_protocol"
+    assert refusal.value.env_var_name == "TASKQ_REDIS_PROTOCOL"
+    assert "2, 3" in str(refusal.value)
 
 
 def test_defaults_load_with_every_non_optional_field_populated() -> None:
