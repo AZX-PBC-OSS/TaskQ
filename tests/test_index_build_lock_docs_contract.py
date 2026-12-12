@@ -65,8 +65,7 @@ async def _watch_build_locks(
     cannot race a mid-flight statement. The ``pg_locks`` row set is
     database-scoped via ``l.database`` (``pg_locks`` itself is
     cluster-wide; the regclass cast resolves in this database, the
-    explicit oid match keeps the probe honest about it), pinned
-    suite-wide by ``test_suite_hygiene.py``.
+    explicit oid match keeps the probe honest about it).
     """
     observed: set[str] = set()
     while not stop.is_set():

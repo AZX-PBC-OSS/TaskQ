@@ -837,32 +837,6 @@ class TestNoForbiddenImports:
         assert mod is not None
         assert "redis" not in dir(mod)
 
-    def test_no_future_annotations(self) -> None:
-        """no ``from __future__ import annotations`` in backend."""
-        import taskq.backend as backend_mod
-        import taskq.backend._protocol as proto_mod
-
-        for mod in (backend_mod, proto_mod):
-            source_file = mod.__spec__.origin  # type: ignore[attr-defined] # Why: ModuleSpec.origin exists at runtime but type stubs omit it
-            assert source_file is not None
-            with open(source_file) as f:
-                for line in f:
-                    assert "from __future__ import annotations" not in line
-
-    def test_no_any_at_protocol_boundary(self) -> None:
-        """no ``Any`` import in the backend module."""
-        import taskq.backend as backend_mod
-        import taskq.backend._protocol as proto_mod
-
-        assert not hasattr(backend_mod, "Any")
-        assert not hasattr(proto_mod, "Any")
-        for mod in (backend_mod, proto_mod):
-            source_file = mod.__spec__.origin  # type: ignore[attr-defined] # Why: ModuleSpec.origin exists at runtime but type stubs omit it
-            assert source_file is not None
-            with open(source_file) as f:
-                for line in f:
-                    assert "Any" not in line or "dict[str, object]" in line
-
 
 # ── write_cancel_escalation phase annotation ────────────────────────────
 

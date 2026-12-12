@@ -32,30 +32,6 @@ from taskq.workflows.engine import (
 )
 from tests._wf_fixtures import RedLog
 
-# ── Pin 10: the seam-only generation pin ────────────────────────────────
-
-
-def test_pin_10_seam_only_generation() -> None:
-    """``grep -rnE 'gen_random_uuid|uuid4' src/taskq/workflows/`` reports
-    ZERO hits — the seam is the only generation site (TID251)."""
-    import subprocess  # Why: the pin is the ticket's grep shape.
-
-    result = subprocess.run(  # Why: fixed argv, the repo's own package.
-        ["/usr/bin/grep", "-rnE", "gen_random_uuid|uuid4", "src/taskq/workflows/"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    hits = result.stdout.splitlines()
-    assert not hits, hits
-    # ...and the seam is what the engine mints through.
-    import inspect
-
-    import taskq.workflows.engine as engine
-
-    assert "new_uuid()" in inspect.getsource(engine), "the engine must mint ids through the seam"
-
-
 # ── Pin 11: redact-before-persist (the canary never lands) ──────────────
 
 

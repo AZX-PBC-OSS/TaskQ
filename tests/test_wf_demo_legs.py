@@ -635,13 +635,26 @@ def test_the_compose_workers_subscribe_to_the_demo_queues() -> None:
         assert len(holders) == 1, (
             f"{queue!r} rides {holders} — the cohort's node must run on ITS worker"
         )
-        # the worker's process carries the workflow definitions (a queue-routed
+    # the worker's process carries the workflow definitions (a queue-routed
     # claim can resolve its body — the subscription is only real if the D1
-    # registry is populated).
-    worker_py = (repo / "examples" / "worker.py").read_text()
-    assert "import examples.workflows" in worker_py, (
-        "the worker never imports the demo's workflow definitions — a "
-        "claimed queue-routed claim would die on a foreign step key"
+    # registry is populated). Proven in a fresh interpreter: in-process, an
+    # earlier test could have imported the package, so the check would pass
+    # vacuously.
+    probe = subprocess.run(  # Why: argv is a fixed literal list - the interpreter and an in-repo check string, never user input.
+        [
+            sys.executable,
+            "-c",
+            "import examples.worker, sys; print('examples.workflows' in sys.modules)",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert probe.returncode == 0 and probe.stdout.strip() == "True", (
+        "importing examples.worker does not load the demo's workflow definitions — "
+        "a queue-routed claim would die on a foreign step key:"
+        f"\n{probe.stdout}\n{probe.stderr}"
     )
 
 

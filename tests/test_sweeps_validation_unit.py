@@ -77,7 +77,7 @@ def schema_name() -> str:
     the value is an arbitrary marker string; it lives in a per-test fixture
     rather than a module-level constant so the byte-identical rendering pins
     get it from one place without re-introducing the shared/stale-constant
-    anti-pattern the suite-hygiene pin bans.
+    anti-pattern.
     """
     return "taskq"
 

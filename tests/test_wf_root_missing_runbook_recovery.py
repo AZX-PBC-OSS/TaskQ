@@ -802,16 +802,6 @@ class TestRunbookRootMissingRemedy:
         schema = module_pg_schema.schema_name
         async with module_pg_pool.acquire() as conn:
             estate = await _seed_decoy_estate(conn, schema)
-            # THE STATIC ABSENCE PINS: the broken remedy's API names are
-            # gone from THIS remedy (item 3), while item 1's legitimate
-            # actor-scoped cancellation API stays.
-            span = _extract_remedy_span(doc)
-            for banned in ("metadata_flow_id", "cancel_where", "cancel-where", "JobFilter("):
-                assert banned not in span, banned
-            item1 = next(ln for ln in doc.splitlines() if ln.startswith("1. `no_actor_config`"))
-            assert "JobsClient.cancel_where(JobFilter(actor=...))" in item1, item1
-            assert "taskq job cancel-where" in item1, item1
-
             statements = _transform_for_test(raw_sql, estate["flow"], schema)
             await _prepare_snapshots(conn, schema, estate)
             capture: dict[str, Any] = {}

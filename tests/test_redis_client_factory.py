@@ -8,17 +8,21 @@ docstring for why the fail-closed wall depends on them). The scheme pin:
 redis-py's ``from_url`` lets a caller-supplied ``connection_class=``
 overwrite its own scheme detection, so the fork-guard class the builder
 passes must itself resolve the URL's scheme (``rediss://`` → TLS,
-``unix://`` → the socket class). The no-bare-``from_url`` construction pin
-lives in ``tests/test_redis_construction_pin.py``.
+``unix://`` → the socket class). The no-bare-``from_url`` construction rule
+belongs to the static lane — native Ruff ``TID251`` banned APIs under
+``src/ruff.toml`` — not to a source-scanning test.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import inspect
 import subprocess
 import sys
 import textwrap
-from typing import Any
+from collections.abc import AsyncGenerator, Callable
+from typing import Any, cast
 
 import pytest
 from redis.asyncio import Connection as RedisAsyncConnection
@@ -341,6 +345,45 @@ async def test_build_redis_client_resp2_live_operations(clean_redis_url: str) ->
             await pubsub.aclose()
     finally:
         await client.aclose()
+
+
+# ── the testing layer's connect budget ──────────────────────────
+#
+# redis-py 8 defaults socket_connect_timeout to 5s; on a loaded runner the
+# testcontainer's address resolution out-runs it and the first command dies
+# with ``Timeout connecting to server`` — one observed red in ~12.7k runs
+# (Python 3.13's connect band, test_full_round_trip). The testing layer owns a
+# 30s connect budget (the tree's outside-system bound) that every fixture
+# client dials with; the connect phase is setup weather, never a pin's
+# subject.
+
+
+def test_testing_fixture_connect_budget_is_the_outside_system_bound() -> None:
+    """The testing layer's connect budget is 30s — the bound this tree
+    applies to every other wait on an outside system
+    (``POLL_FAILURE_BUDGET_SECS``, the reload factory timeout, the notify
+    reconnect ceiling) — so all the bounds move together or the drift is
+    a deliberate edit."""
+    from taskq.client._transport import POLL_FAILURE_BUDGET_SECS
+    from taskq.testing.fixtures import TEST_REDIS_CONNECT_TIMEOUT_SECS
+
+    assert TEST_REDIS_CONNECT_TIMEOUT_SECS == 30.0
+    assert TEST_REDIS_CONNECT_TIMEOUT_SECS == POLL_FAILURE_BUDGET_SECS
+
+
+async def test_clean_redis_client_connect_budget_reaches_the_connection_kwargs() -> None:
+    """The real fixture hands its 30s connect budget to redis-py's pool,
+    without re-enabling the independent 5s read budget."""
+    from taskq.testing.fixtures import clean_redis_client
+
+    fixture = cast(
+        "Callable[[str], AsyncGenerator[Any, None]]",
+        inspect.unwrap(clean_redis_client),
+    )
+    async with contextlib.asynccontextmanager(fixture)("redis://localhost:6379/0") as client:
+        kwargs = client.connection_pool.connection_kwargs
+        assert kwargs["socket_connect_timeout"] == 30.0
+        assert kwargs["socket_timeout"] is None
 
 
 def test_import_discipline_redis_extra_is_optional_in_fresh_interpreter() -> None:

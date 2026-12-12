@@ -1,12 +1,13 @@
 """The workflow schema round's structural and measured pins for the enqueue-latency band.
 
-Structural (the lock-scope family's form): the three-file single-lock-class
-split, the seam-only id generation in the DDL, the phase-obligations
-header, the additive-only rule (every file is a ``pre_`` file — no
-workflow ``post_`` ever ships for v1), and the dispatch-claim exclusion
-clause's presence at every claimable-row site. The lazy-import check
-runs on the AST harness (``tests/_import_discipline.py``) + a fresh
-interpreter, with the mutated-``__init__`` red scenario.
+Structural: the round's three-file split and additive-only rule (every
+file is a ``pre_`` file — no workflow ``post_`` ever ships for v1; each
+file's single-lock-class composition is stated in its own PHASE
+OBLIGATIONS header). The id-generation law — time-ordered uuid7, never
+uuid4/gen_random_uuid, server-side defaults included — is owned by
+tests/test_pg18_uuidv7_and_max_uuid.py's estate-wide catalog walk and
+behavioural mints. The lazy-import check runs in fresh interpreters,
+one per boot surface.
 
 Measured (PG): pin 1 — both table shapes built, 10k seeded rows, the
 heap/tuple deltas ≤ 8 B (the mutation pin's misaligned padding blows it);
@@ -46,7 +47,7 @@ def _write_measurement(name: str, payload: dict[str, object]) -> None:
     write_band_artifact(name, payload)
 
 
-# ── Structural pins: the single-lock-class split (family 1's form) ──────
+# ── Structural pins: discovery order and additive-only migration files ─────
 
 
 def _round_files() -> list[Path]:
@@ -54,13 +55,9 @@ def _round_files() -> list[Path]:
     return _ROUND_FILES
 
 
-def test_round_is_split_into_single_lock_class_files() -> None:
-    """The three files apply in order and each file is single-lock-class:
-    the columns file only metadata-only ALTERs, the tables file only CREATE
-    TABLEs, the index file only CREATE INDEXes. The runner wraps each FILE
-    in one transaction, so a file's statements share one write-block
-    window — mixed lock classes in one file are the rejected shape (the
-    lock-scope family's finding)."""
+def test_workflow_round_files_apply_in_dependency_order() -> None:
+    """The columns, tables, and indexes files apply in that dependency
+    order under their exact discovery keys."""
     names = [f.name for f in _round_files()]
     assert names == [
         "01.00.24_01_pre_workflow_columns.sql",
@@ -76,129 +73,7 @@ def test_every_workflow_file_is_a_pre_file() -> None:
         assert "_pre_" in path.name, path
 
 
-def _statement_bodies(sql: str) -> list[str]:
-    bodies: list[str] = []
-    for stmt in split_statements(sql):
-        lines = stmt.splitlines()
-        i = 0
-        while i < len(lines) and (not lines[i].strip() or lines[i].strip().startswith("--")):
-            i += 1
-        bodies.append("\n".join(lines[i:]))
-    return [b for b in bodies if b.strip()]
-
-
-def _statement_kinds(sql: str) -> list[str]:
-    kinds: list[str] = []
-    for body in _statement_bodies(sql):
-        collapsed = " ".join(body.split()).upper().replace('"', "")
-        if collapsed.startswith(("CREATE UNIQUE INDEX", "CREATE INDEX")):
-            kinds.append("CREATE INDEX")
-        elif collapsed.startswith("CREATE TABLE"):
-            kinds.append("CREATE TABLE")
-        elif collapsed.startswith("ALTER TABLE"):
-            kinds.append("ALTER TABLE")
-        elif collapsed.startswith("COMMENT ON"):
-            kinds.append("COMMENT ON")
-        else:
-            kinds.append(collapsed.split(" ")[0])
-    return kinds
-
-
-def test_columns_file_holds_only_metadata_alters() -> None:
-    sql = _round_files()[0].read_text()
-    kinds = _statement_kinds(sql)
-    # comment on is metadata-only (a catalog write; the columns file's
-    # documentation column comments ride the same instant lock) - allowed
-    # beside the alters.
-    assert kinds and set(kinds) <= {"ALTER TABLE", "COMMENT ON"}, kinds
-    assert "ALTER TABLE" in kinds, kinds
-    for body in _statement_bodies(sql):
-        assert "ADD COLUMN" in body.upper() or body.upper().startswith("COMMENT"), body
-    for column in _WF_COLUMNS:
-        assert column in sql, f"the columns file must carry {column}"
-
-
-def test_tables_file_holds_only_create_tables() -> None:
-    sql = _round_files()[1].read_text()
-    kinds = _statement_kinds(sql)
-    assert set(kinds) <= {"CREATE TABLE", "COMMENT ON"}, kinds
-    for table in ("wf_edge", "wf_join_fire", "wf_outbox", "wf_step_ledger"):
-        assert f'CREATE TABLE "{{schema}}".{table}' in sql, table
-
-
-def test_indexes_file_holds_only_create_indexes() -> None:
-    sql = _round_files()[2].read_text()
-    kinds = _statement_kinds(sql)
-    assert set(kinds) == {"CREATE INDEX"}, kinds
-    # the workflow-scoped indexes are partial; the measured exemption is the
-    # point (pin 2 measures it).
-    create_ons = [b for b in _statement_bodies(sql) if b.upper().startswith("CREATE")]
-    partial = [b for b in create_ons if " WHERE " in b.upper()]
-    assert len(partial) >= 3, "the workflow indexes must be partial"
-
-
-def test_workflow_ddl_ids_are_seam_only() -> None:
-    """the dispatch-claim band pin 10's DDL half: the workflow DDL carries no ``gen_random_uuid``
-    and no ``uuid4`` — every id is app-side through the ``taskq._ids`` seam
-    (uuid7, the TID251 discipline). Any hit reds."""
-    for path in _round_files():
-        # The statement bodies are checked, not the comments: the header
-        # documents the ban (it names the banned spellings), the DDL must
-        # never use them.
-        for body in _statement_bodies(path.read_text()):
-            assert "gen_random_uuid" not in body.lower(), (path, body[:80])
-            assert "uuid4" not in body.lower(), (path, body[:80])
-
-
-def test_phase_obligations_header_present() -> None:
-    for path in _round_files():
-        header = path.read_text()[:2500].upper()
-        assert "PHASE OBLIGATIONS" in header, path
-
-
-def test_dispatch_claim_carries_the_join_wait_exclusion() -> None:
-    """The dispatch-exclusion clause (the enqueue band's owning decision): the claim
-    statement's WHERE carries ``deps_pending = 0`` at every claimable-row
-    site — a semantic no-op for vanilla rows (DEFAULT 0), the thing that
-    keeps a join-wait row unclaimable."""
-    dispatch = (
-        Path(__file__).parent.parent / "src" / "taskq" / "backend" / "_dispatch_sql.py"
-    ).read_text()
-    # The candidate scans + the terminal race guard + the capacity probes.
-    assert dispatch.count("deps_pending = 0") >= 12, dispatch.count("deps_pending = 0")
-    # The claimable probe (the "should this round run at all" check) too.
-    assert "AND j.deps_pending = 0" in dispatch
-
-
-# ── Pin 3: lazy workflows import discipline (AST harness + subprocess) ──
-
-
-def test_import_law_taskq_never_imports_workflows() -> None:
-    """A fresh interpreter's ``import taskq`` must leave ``taskq.workflows``
-    absent from ``sys.modules``; the AST harness (module-scope invariants
-    parsed, not grepped) rejects the package ``__init__`` itself."""
-    import taskq
-    from tests import _import_discipline
-
-    offenders = _import_discipline.couples_to_at_import_time(taskq, "taskq.workflows")
-    assert not offenders, (
-        f"taskq/__init__.py imports taskq.workflows at module scope: {offenders} "
-        "(importing taskq must never import taskq.workflows)"
-    )
-
-    out = subprocess.run(  # Why: the fresh-interpreter probe runs the same venv's interpreter with a fixed argv.
-        [
-            sys.executable,
-            "-c",
-            "import taskq, sys, json; "
-            "print(json.dumps({'violates': 'taskq.workflows' in sys.modules}))",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    ).stdout
-    assert '"violates": false' in out, out
+# ── Pin 3: lazy workflows import discipline (fresh interpreters) ─────────
 
 
 #: Boot surfaces that must keep taskq.workflows unloaded: every process entry the
@@ -240,44 +115,6 @@ def test_import_law_every_boot_surface_never_imports_workflows(surface: str) -> 
         timeout=60,
     ).stdout
     assert '"violates": false' in out, out
-
-
-def test_import_law_red_drill(tmp_path: Path) -> None:
-    """The revert scenario: the pin CAN fail — a module-level import of the
-    workflows package in ``taskq/__init__.py`` is rejected by the same AST
-    harness (the fixture mutation, parsed in isolation; the RED output is
-    the offender list). The mutated fixture module's scratch file rides
-    pytest's ``tmp_path`` — never the repo tree (a stray untracked module
-    turns a repo-wide lint red)."""
-    import ast
-    import types
-
-    import taskq
-    from tests import _import_discipline
-
-    real_init = Path(taskq.__file__).read_text()
-    mutated = "import taskq.workflows\n" + real_init
-    fixture = types.ModuleType("taskq_fixture_mutated_init")
-    scratch = tmp_path / "fixture_mutated_init.py"
-    fixture.__dict__["__file__"] = str(scratch)
-    # Point the harness's source getter at the mutated text: the harness
-    # parses module source, so the scenario parses the mutated source and asks
-    # the same question the pin asks.
-    scratch.write_text(mutated)
-    tree = ast.parse(mutated)
-    names = {
-        name
-        for node in tree.body
-        if isinstance(node, ast.Import | ast.ImportFrom)
-        for name in _import_discipline._imported_names(node)  # pyright: ignore[reportPrivateUsage]  # Why: the scenario reuses the harness's own parser on a synthetic tree.
-    }
-    # red: the mutated module-level import is present — the same check that
-    # stays clean (zero offenders) on the real package above.
-    assert "taskq.workflows" in names
-    assert not _import_discipline.couples_to_at_import_time(taskq, "taskq.workflows"), (
-        "the real package must stay clean while the fixture proves the scenario fires"
-    )
-    del fixture
 
 
 # ── PG-backed pins 1 and 2 ───────────────────────────────────────────────

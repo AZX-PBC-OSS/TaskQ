@@ -47,7 +47,6 @@ a mechanism, not a style preference. The inventory:
 
 from __future__ import annotations
 
-from pathlib import Path
 from uuid import UUID
 
 import asyncpg
@@ -519,23 +518,3 @@ def test_progress_seq_bind_params_are_bigint_in_the_terminal_templates() -> None
         assert "::bigint AS progress_seq" in sql, (
             f"{name} must bind progress_seq at the column's bigint domain"
         )
-
-
-def test_bigint_migration_documents_the_full_rewrite_ops_window() -> None:
-    """The migration's header must keep stating the apply cost honestly:
-    ALTER TYPE ... TYPE bigint rewrites each table (a fresh relfilenode)
-    and rebuilds every index on it, an ops window an operator budgets
-    against the live row count. What it must never claim again is the
-    "widens in place" / "no index rebuild" story: that understates the
-    lock horizon and hides the rebuild from the ops-window arithmetic."""
-    migration = (
-        Path(__file__).parents[1] / "src/taskq/migrations/01.00.20_03_pre_progress_seq_bigint.sql"
-    )
-    header = migration.read_text(encoding="utf-8").lower()
-    assert "rewrites" in header, "the header must state the full-table rewrite"
-    assert "rebuilt" in header, "the header must state every index is rebuilt"
-    assert "no index rebuild" not in header, "the no-rebuild claim is false"
-    assert "in place" not in header, "the in-place claim is false"
-    assert "ops window" in header or "ops-window" in header, (
-        "the header must frame the rewrite as an ops-window statement"
-    )

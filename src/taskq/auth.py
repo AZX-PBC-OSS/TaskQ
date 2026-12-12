@@ -2092,7 +2092,7 @@ def make_redis_client_factory(
             **resilience_kwargs,
             **caller_kwargs,
         }
-        return redis_async.Redis.from_url(
+        return redis_async.Redis.from_url(  # noqa: TID251  # Why: the credential-backed factory must inject `credential_provider=adapter`, which build_redis_client does not expose; it resolves its own fork-guard connection class for the reload contract above.
             url,
             credential_provider=adapter,
             # connection_class is excluded from the splat and resolved here:

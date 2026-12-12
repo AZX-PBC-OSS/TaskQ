@@ -50,7 +50,6 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-import shutil
 import sys
 import types
 import uuid
@@ -78,6 +77,8 @@ from taskq.workflows import (
     sink,
     step,
 )
+
+from ._fixtures import workflows_page_runtime_report
 
 pytestmark = pytest.mark.integration
 
@@ -1071,201 +1072,57 @@ def test_the_sse_snapshot_carries_the_error_class() -> None:
 
 
 def test_the_page_js_patches_the_error_column_and_the_retry_affordance_live() -> None:
-    """H-C9 (the SSE patch's client half): the page script (1) patches
-    the Error cell from the frame's error_class, (2) adds the Retry
-    affordance to a row that ARRIVES at failed and removes it from a row
-    that LEAVES failed, and (3) renders the children census's "N more"
-    arm (the bounded render)."""
-    from pathlib import Path
+    """H-C9 (the SSE patch's client half): a node that fails while you watch
+    gains the retry form (native POST, the stamped CSRF, the retry action on the
+    run page's mounted prefix) and its Error cell patches from the frame's
+    class; a row that leaves failed loses the form and clears the cell."""
+    from taskq.web.admin._constants import BADGE_CHIP_BASE, STATUS_CHIP_CLASSES
 
-    js = Path(__file__).parents[2].joinpath("src/taskq/web/static/workflows.js").read_text()
-    assert "data-wf-node-error" in js, (
-        "CONTRACT: the Error cell patches from the frame's error_class"
+    facts = workflows_page_runtime_report()
+    frames = facts["frames"]
+    run_url = f"{facts['boot']['basePath']}/api/runs/{facts['boot']['runId']}"
+
+    assert frames["errorCell"] == "RuntimeError", frames
+    assert frames["chipClass"] == f"{BADGE_CHIP_BASE}{STATUS_CHIP_CLASSES['failed']}", frames
+    assert frames["retryAction"] == f"{run_url}/nodes/solo/retry", frames
+    assert frames["retryMethod"] == "post", frames
+    assert frames["retryCsrf"] == "the-csrf-token", (
+        f"the live form rides the stamped CSRF token, got {frames['retryCsrf']!r}"
     )
-    assert "data-wf-node-actions" in js, (
-        "CONTRACT: the Retry affordance adds/removes with the row's live state"
+    assert frames["retryConfirm"].startswith("Retry node solo?"), frames
+    assert frames["errorCellCleared"] == "—", (
+        f"CONTRACT: a node leaving failed clears the Error cell, got {frames}"
     )
-    assert "children_total" in js, (
-        "CONTRACT: the children census renders its 'N more' arm (the bounded render)"
-    )
-    assert "capture_pruned" in js, (
-        "CONTRACT: the I/O render names the pruned arm (never the suppression lie)"
-    )
-    assert "capture_attempt" in js, (
-        "CONTRACT: the capture block labels WHICH attempt's capture it shows"
+    assert frames["affordanceRemoved"] is True, (
+        f"CONTRACT: a row leaving failed LOSES the affordance, got {frames}"
     )
 
 
-_AFFORDANCE_HARNESS = r"""
-const fs = require("fs");
-const src = fs.readFileSync(process.argv[process.argv.length - 1], "utf8");
+def test_the_page_js_renders_the_panel_capture_census_and_walk_budget() -> None:
+    """The node panel's I/O render, executed: the capture block names WHICH
+    attempt's capture it shows, the retention-pruned arm names the prune (never
+    the suppression lie), the map census renders its "N more" arm from the
+    response's total, and the walk-budget cut rides its own labelled block."""
+    facts = workflows_page_runtime_report()
+    panel = facts["panel"]
+    run_url = f"{facts['boot']['basePath']}/api/runs/{facts['boot']['runId']}"
 
-// A recordable fake element (the harness's own DOM: the page script's
-// touched surface only). Attribute selectors resolve against the
-// appended children — the affordance's stale-form probe is the one the
-// add/remove law leans on.
-function el(tag) {
-  const set = new Set();
-  const node = {
-    tag: tag || "el",
-    textContent: "",
-    value: undefined,
-    children: [],
-    attrs: {},
-    setAttribute(k, v) { node.attrs[k] = v; },
-    getAttribute(k) { return node.attrs[k] !== undefined ? node.attrs[k] : null; },
-    removeAttribute(k) { delete node.attrs[k]; },
-    appendChild(c) { node.children.push(c); return c; },
-    querySelector(sel) {
-      const m = sel.match(/^\[([^=\]]+)="([^"]*)"\]$/);
-      if (!m) return null;
-      return node.children.find((c) => c.attrs && c.attrs[m[1]] === m[2]) || null;
-    },
-    addEventListener() {},
-    remove() {},
-  };
-  node.classList = {
-    add: (...names) => names.forEach((n) => set.add(n)),
-    remove: (...names) => names.forEach((n) => set.delete(n)),
-    contains: (n) => set.has(n),
-  };
-  return node;
-}
-
-const rows = {};
-function makeRow(key) {
-  const row = el("tr");
-  row.parts = {
-    chip: el("span"),
-    map: el("td"),
-    hold: el("td"),
-    error: el("td"),
-    actions: el("td"),
-  };
-  row.querySelector = (sel) => {
-    if (sel === "[data-wf-node-chip]") return row.parts.chip;
-    if (sel === "[data-wf-node-map]") return row.parts.map;
-    if (sel === "[data-wf-node-hold]") return row.parts.hold;
-    if (sel === "[data-wf-node-error]") return row.parts.error;
-    if (sel === "[data-wf-node-actions]") return row.parts.actions;
-    return null;
-  };
-  rows[key] = row;
-  return row;
-}
-const midRow = makeRow("mid");
-
-const bootEl = el("script");
-bootEl.textContent = JSON.stringify({
-  basePath: "",
-  runId: "r-1",
-  state: { seq: 0, nodes: [] },
-  streamUrl: "/api/runs/r-1/stream",
-});
-const tableEl = el("div");
-tableEl.attrs["data-csrf"] = "the-token";
-const graphHost = el("div");
-
-const statusIsland = el("script");
-statusIsland.textContent = JSON.stringify({
-  chip: { failed: "chip-failed", pending: "chip-pending" },
-  text: {},
-  badgeBase: "b ",
-});
-
-let es = null;
-global.window = { confirm: () => true };
-global.CSS = { escape: (s) => s };
-global.document = {
-  getElementById(id) {
-    if (id === "wf-boot") return bootEl;
-    if (id === "wf-graph-host") return graphHost;
-    if (id === "taskq-status-classes") return statusIsland;
-    return null;
-  },
-  querySelector(sel) {
-    if (sel === "[data-wf-node-table]") return tableEl;
-    if (sel && sel.startsWith('[data-wf-node-row="')) return rows[sel.split('"')[1]] || null;
-    return null;
-  },
-  createElement(tag) { return el(tag); },
-  querySelectorAll() { return []; },
-};
-// THE SCRIPT PROBES window.EventSource (not the bare global) — the stub
-// rides BOTH.
-const ESClass = class {
-  constructor(url) { es = this; this.url = url; this.handlers = {}; }
-  addEventListener(name, fn) { this.handlers[name] = fn; }
-  close() {}
-};
-global.window.EventSource = ESClass;
-global.EventSource = ESClass;
-
-eval(src);
-
-function frame(state) {
-  es.handlers["run_state"]({ data: JSON.stringify(state) });
-}
-
-// FRAME 1: mid ARRIVES at failed — the affordance must be ADDED.
-frame({
-  seq: 1, run_id: "r-1", status: "failed", root_status: "failed",
-  map_done: 0, map_children: 0, holds: [],
-  nodes: [{ key: "mid", status: "failed", error_class: "RuntimeError", hold: false, map_done: 0, map_children: 0 }],
-});
-const form = midRow.parts.actions.children.find(
-  (c) => c.attrs && c.attrs["data-wf-form"] === "rerun-node"
-);
-const out = { added: null, errorCell: midRow.parts.error.textContent };
-out.added = form ? { action: form.action, csrf: (form.children[0] || {}).value } : null;
-out.failedChip = midRow.parts.chip.className;
-
-// FRAME 2: mid LEAVES failed — the affordance must be REMOVED.
-frame({
-  seq: 2, run_id: "r-1", status: "running", root_status: "running",
-  map_done: 0, map_children: 0, holds: [],
-  nodes: [{ key: "mid", status: "running", error_class: null, hold: false, map_done: 0, map_children: 0 }],
-});
-out.removed = midRow.parts.actions.textContent;
-out.errorAfter = midRow.parts.error.textContent;
-out.unknownStatusChip = midRow.parts.chip.className;
-console.log(JSON.stringify(out));
-"""
-
-
-def test_live_node_frames_update_the_retry_affordance_error_and_status_chip() -> None:
-    """A row that arrives at failed gains the retry form (native POST, the
-    stamped CSRF, the retry action); a row that leaves failed loses it. The
-    Error cell and status chip patch from each frame, with chip classes read
-    from the server's JSON island and unknown statuses falling back to pending."""
-    import subprocess
-    from pathlib import Path
-
-    node = shutil.which("node")
-    if node is None:
-        pytest.skip("the JS behaviour is driven under Node")
-    js = Path(__file__).parents[2].joinpath("src/taskq/web/static/workflows.js")
-    result = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell; the paths are this file's own constants.
-        [node, "-e", _AFFORDANCE_HARNESS, "--", str(js)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    out = json.loads(result.stdout.strip().splitlines()[-1])
-    assert out["added"] is not None, (
-        f"CONTRACT: a row arriving at failed GAINS the retry form, got {out}"
-    )
-    assert out["added"]["action"] == "/api/runs/r-1/nodes/mid/retry", out["added"]
-    assert out["added"]["csrf"] == "the-token", (
-        f"the live form rides the stamped CSRF token, got {out['added']}"
-    )
-    assert out["removed"] == "—", (
-        f"CONTRACT: a row leaving failed LOSES the affordance, got {out['removed']!r}"
-    )
-    assert out["errorCell"] == "RuntimeError", out
-    assert out["errorAfter"] == "—", out
-    assert out["failedChip"] == "b chip-failed", out
-    assert out["unknownStatusChip"] == "b chip-pending", out
+    # The click listener is the panel's second door.
+    assert panel["clickUrls"] == [f"{run_url}/nodes/pruned"], panel
+    failed = panel["failed"]
+    assert any(
+        header.startswith("failure capture — attempt 2 (failed)") for header in failed["headers"]
+    ), failed
+    pruned = panel["pruned"]
+    assert pruned["headers"][1] == "failure capture", pruned
+    assert "pruned by retention" in pruned["bodies"][1], pruned
+    succeeded = panel["succeeded"]
+    assert "output — walk budget" in succeeded["headers"], succeeded
+    assert succeeded["headers"].index("output — walk budget") == succeeded["bodies"].index(
+        facts["walkNote"]
+    ), succeeded
+    assert "map children (8)" in succeeded["text"], succeeded
+    assert "6 more children not shown (total 8)" in succeeded["text"], succeeded
 
 
 async def test_the_panel_children_render_is_capped_with_the_more_arm(

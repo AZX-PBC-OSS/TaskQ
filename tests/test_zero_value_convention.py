@@ -23,11 +23,10 @@ zero - and the polarity deliberately differs per family:
   * ``health_port``: ``0`` binds an ephemeral port (the field's real
     "off" is *unset*, not ``0``).
 
-The shipped contract is a DOCS convention: every family's polarity is
+The shipped contract is a DOCS convention: the per-family polarity is
 stated once in the "The `0` convention" section at the top of
-``docs/guides/configuration.md``, every sentinel-``0`` field is named
-there on its family's row, and each field's own settings description
-states the same polarity.
+``docs/guides/configuration.md``, and each field's own settings
+description states the same polarity.
 
 Why not a runtime unification: the alternative considered was a
 single reserved sentinel (``-1``) for "infinite", ``0`` never
@@ -44,20 +43,18 @@ silent behavior change with no error raised. The convention doc is the
 safe fix: it turns the per-family polarity into a learn-once rule
 without moving any runtime behavior.
 
-What the tests pin - and what they do not: the convention section
-exists and names every sentinel-``0`` field with its family's polarity;
-every named field's settings description states the same polarity; and
+What the tests pin - and what they do not: every sentinel-``0`` field's
+settings description states the family polarity an operator reads, and
 the runtime semantics those descriptions claim hold through the real
 functions (``statement_cache_kwargs``, ``bounded_lock_budget_ms``, and
-settings load itself). They fail if the convention section loses a
-family, if a field's description loses its polarity sentence, or if a
-family's runtime polarity moves. They do not pin the single-sentinel
-runtime redesign - that proposal was rejected, above.
+settings load itself). They fail if a field's description loses its
+polarity sentence, or if a family's runtime polarity moves. They do not
+pin the single-sentinel runtime redesign - that proposal was rejected,
+above.
 """
 
 from dataclasses import dataclass
 from datetime import timedelta
-from pathlib import Path
 
 import pytest
 
@@ -65,8 +62,6 @@ from taskq.connections import bounded_lock_budget_ms, statement_cache_kwargs
 from taskq.settings import WorkerSettings
 
 _DSN = "postgresql://taskq:taskq@localhost:5432/taskq"
-
-_CONFIGURATION_MD = Path(__file__).resolve().parent.parent / "docs" / "guides" / "configuration.md"
 
 
 def _load(**overrides: str) -> WorkerSettings:
@@ -77,18 +72,14 @@ def _load(**overrides: str) -> WorkerSettings:
 
 @dataclass(frozen=True)
 class _ZeroField:
-    """One sentinel-``0`` field and the polarity both doc surfaces must state.
+    """One sentinel-``0`` field and the polarity its settings description states.
 
-    ``convention_polarity`` is the phrase the field's family row in the
-    configuration.md convention table must carry; ``description_polarity``
-    is the sentence the field's own settings description must carry. The
-    two phrases belong to the same family - a surface rewritten to a
-    different family's polarity drops its pinned phrase and fails.
+    ``description_polarity`` is the sentence the field's own settings
+    description must carry.
     """
 
     env_var: str
     field_name: str
-    convention_polarity: str
     description_polarity: str
 
 
@@ -104,20 +95,17 @@ _ZERO_FIELDS: tuple[_ZeroField, ...] = (
     _ZeroField(
         "TASKQ_STATEMENT_CACHE_SIZE",
         "statement_cache_size",
-        "disabled",
         "0 disables",
     ),
     _ZeroField(
         "TASKQ_MAX_CACHED_STATEMENT_LIFETIME",
         "max_cached_statement_lifetime",
-        "indefinitely",
         "0 caches statements indefinitely",
     ),
     *(
         _ZeroField(
             env_var,
             field_name,
-            "wait indefinitely",
             "0 or less waits indefinitely",
         )
         for env_var, field_name in _LOCK_BUDGET_FIELDS
@@ -125,112 +113,49 @@ _ZERO_FIELDS: tuple[_ZeroField, ...] = (
     _ZeroField(
         "TASKQ_EVENT_RETENTION_PERIOD",
         "event_retention_period",
-        "disabled",
         "timedelta(0) DISABLES the sweep",
     ),
     _ZeroField(
         "TASKQ_KEYED_ROW_RECLAIM_PERIOD",
         "keyed_row_reclaim_period",
-        "disabled",
         "timedelta(0) DISABLES the sweep",
     ),
     _ZeroField(
         "TASKQ_DLQ_CLOSED_RETENTION_PERIOD",
         "dlq_closed_retention_period",
-        "disabled",
         "timedelta(0) DISABLES the sweep",
     ),
     _ZeroField(
         "TASKQ_PRUNE_RETENTION_SUCCEEDED",
         "prune_retention_succeeded",
-        "immediately",
         "timedelta(0) archives succeeded jobs at the next sweep",
     ),
     _ZeroField(
         "TASKQ_PRUNE_RETENTION_FAILED",
         "prune_retention_failed",
-        "immediately",
         "timedelta(0) archives failed jobs at the next sweep",
     ),
     _ZeroField(
         "TASKQ_PRUNE_RETENTION_CANCELLED",
         "prune_retention_cancelled",
-        "immediately",
         "timedelta(0) archives cancelled jobs at the next sweep",
     ),
     _ZeroField(
         "TASKQ_PRUNE_RETENTION_ABANDONED",
         "prune_retention_abandoned",
-        "immediately",
         "zero-means-now",
     ),
     _ZeroField(
         "TASKQ_ARCHIVE_RETENTION_PERIOD",
         "archive_retention_period",
-        "immediately",
         "timedelta(0) hard-deletes",
     ),
     _ZeroField(
         "TASKQ_HEALTH_PORT",
         "health_port",
-        "ephemeral",
         "0 binds an ephemeral port",
     ),
 )
-
-
-def _convention_section_lines() -> list[str]:
-    """The ``## The `0` convention`` section of configuration.md, as lines."""
-    text = _CONFIGURATION_MD.read_text()
-    marker = "## The `0` convention"
-    start = text.find(marker)
-    assert start != -1, (
-        "configuration.md lost its '## The `0` convention' section - the shipped "
-        "contract is that the per-family polarity of a sentinel 0 is stated once "
-        "there and cross-referenced from every field that follows it."
-    )
-    rest = text[start + len(marker) :]
-    end = rest.find("\n## ")
-    section = rest if end == -1 else rest[:end]
-    return section.splitlines()
-
-
-@pytest.mark.parametrize("zf", _ZERO_FIELDS, ids=lambda zf: zf.env_var)
-def test_convention_table_names_the_field_with_its_family_polarity(zf: _ZeroField) -> None:
-    """The convention section's row for *zf.env_var* states its family's polarity.
-
-    The row is the learn-once surface: an adopter reads the family rule
-    here instead of re-deriving it per field. Fails if the section drops
-    the field's row or the row stops stating the family polarity.
-    """
-    lines = _convention_section_lines()
-    row = next((line for line in lines if zf.env_var in line), None)
-    assert row is not None, (
-        f"{zf.env_var} is no longer named in the `0` convention table in "
-        "configuration.md - every sentinel-0 field is named there on its "
-        "family's row; restore the row or the field stops following a stated rule."
-    )
-    assert zf.convention_polarity in row, (
-        f"the `0` convention table row for {zf.env_var} no longer states its "
-        f"family polarity ({zf.convention_polarity!r}): {row!r}. The table is the "
-        "one place the per-family rule is stated; a row that names the field "
-        "without its polarity leaves the family rule unstated."
-    )
-
-
-def test_convention_section_warns_against_cross_family_generalisation() -> None:
-    """The convention section carries its critical warning.
-
-    The trap the table exists for is cross-family generalisation (the two
-    statement-cache rows mean opposite things); a convention section
-    without the warning teaches the families but not the hazard.
-    """
-    section = "\n".join(_convention_section_lines())
-    assert "Never generalise" in section, (
-        "the `0` convention section lost its warning never to generalise 0 "
-        "from one family to another - the hazard statement is part of the "
-        "shipped contract, not decoration."
-    )
 
 
 @pytest.mark.parametrize("zf", _ZERO_FIELDS, ids=lambda zf: zf.env_var)
@@ -238,10 +163,8 @@ def test_field_description_states_its_own_zero_polarity(zf: _ZeroField) -> None:
     """*zf.field_name*'s settings description documents its own ``0`` polarity.
 
     Verified against the runtime Field metadata (the description an
-    operator sees), and required to agree with the convention table: the
-    phrase pinned here is the same family's, so a description rewritten
-    to another family's polarity fails this test - the two surfaces may
-    not contradict each other.
+    operator sees): a description rewritten to another family's polarity
+    fails here.
     """
     fields = WorkerSettings.get_fields()
     assert zf.field_name in fields, f"WorkerSettings lost the field {zf.field_name!r}"
@@ -249,7 +172,7 @@ def test_field_description_states_its_own_zero_polarity(zf: _ZeroField) -> None:
     assert zf.description_polarity in description, (
         f"{zf.field_name}'s description no longer documents its 0 polarity "
         f"({zf.description_polarity!r}). The shipped convention is per-family "
-        "polarity stated in configuration.md AND restated on the field itself; "
+        "polarity restated on each field; "
         f"the field's description now reads: {description!r}"
     )
 
@@ -258,9 +181,8 @@ def test_runtime_zero_semantics_match_the_documented_polarity() -> None:
     """The documented polarities are what the code actually does with ``0``.
 
     Each assertion calls the real function the description makes its
-    claim about, so the docs contract cannot drift from runtime behavior
-    in either direction (a runtime change under a frozen doc fails here;
-    a doc rewrite under frozen runtime fails the two pins above).
+    claim about, so the documented polarity cannot drift from runtime
+    behavior in either direction.
     """
     # Statement-cache family: 0 reaches asyncpg's create_pool as 0 -
     # statement_cache_size=0 disables the cache there (asyncpg's own

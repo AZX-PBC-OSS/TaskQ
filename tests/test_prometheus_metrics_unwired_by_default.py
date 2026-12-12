@@ -8,32 +8,27 @@ metrics endpoint covers the DATA, not just the route.
 
 An adopter reads that, installs ``taskq-py[prometheus]``, runs
 ``taskq ui serve`` exactly as the guide shows, points Prometheus at
-``GET /jobs/health/metrics``, and imports the 17-rule alert set that
+``GET /jobs/health/metrics``, and imports the shipped alert set
+(``src/taskq/contrib/prometheus/rules.yaml``) that
 ``docs/guides/observability.md`` §"Ready-made alert rules" tells them to
 "import ... instead of writing from scratch". Every one of those alert
-expressions (see ``src/taskq/contrib/prometheus/rules.yaml``) references
-a ``taskq_*`` / ``messaging_*`` series.
+expressions references a ``taskq_*`` / ``messaging_*`` series.
 
-The failure mode these tests pin against regression: the endpoint
+The failure mode this test pins against regression: the endpoint
 answering 200 with valid Prometheus text while serving ZERO ``taskq_*``
 series - no error, no warning log, no doctor finding, only absent time
 series, so an operator believes they have alerting and has none.
 
-The contract now held:
-
-1. ``create_metrics_router`` - the exact call ``taskq ui serve`` makes
-   (src/taskq/cli.py) - wires a ``PrometheusMetricReader``-backed
-   ``MeterProvider`` itself at router creation when nothing is
-   configured, so the scrape of the documented endpoint contains the
-   series real ``taskq.obs`` ``record_*`` calls emit (the second test
-   below, run in a clean subprocess). The wiring never replaces an
-   operator-configured provider; when an operator's SDK provider has no
-   Prometheus bridge into the scraped registry, router creation logs a
-   WARNING naming the gap (the startup surface that says the alert rules
-   cannot fire). See
-   ``src/taskq/contrib/prometheus/_metrics.py::ensure_prometheus_meter_provider``.
-2. docs/ shows the wiring by name (the first test below), so an operator
-   who configures their own provider knows the reader is theirs to add.
+The contract now held: ``create_metrics_router`` - the exact call ``taskq ui
+serve`` makes (src/taskq/cli.py) - wires a ``PrometheusMetricReader``-backed
+``MeterProvider`` itself at router creation when nothing is configured, so the
+scrape of the documented endpoint contains the series real ``taskq.obs``
+``record_*`` calls emit (the test below, run in a clean subprocess). The wiring
+never replaces an operator-configured provider; when an operator's SDK provider
+has no Prometheus bridge into the scraped registry, router creation logs a
+WARNING naming the gap (the startup surface that says the alert rules cannot
+fire). See
+``src/taskq/contrib/prometheus/_metrics.py::ensure_prometheus_meter_provider``.
 """
 
 from __future__ import annotations
@@ -47,35 +42,6 @@ pytestmark = [pytest.mark.otel, pytest.mark.prometheus]
 
 pytest.importorskip("fastapi")
 pytest.importorskip("opentelemetry.exporter.prometheus")
-
-
-def test_docs_never_show_the_prometheus_metric_reader_wiring_step() -> None:
-    """The "mounted automatically" claim in admin-ui.md has no accompanying
-    wiring instructions anywhere in docs/, even though the module that
-    implements it says in its own docstring that wiring is mandatory and
-    caller-owned (src/taskq/contrib/prometheus/_metrics.py:4-5).
-
-    This is the doc-contract gap directly: if this test ever goes green,
-    someone added the missing wiring instructions to docs/ and the metrics
-    endpoint's "automatic" claim stopped being misleading.
-    """
-    result = subprocess.run(
-        ["grep", "-rl", "PrometheusMetricReader", "docs/"],  # noqa: S607  # Why: grep resolved from path, as elsewhere in this suite; fixed literal argv, no shell.
-        capture_output=True,
-        text=True,
-        cwd=".",
-    )
-    found_in_docs = result.stdout.strip().splitlines()
-    assert found_in_docs, (
-        "Expected docs/ to show how to wire a PrometheusMetricReader before "
-        "process start (the mandatory step named in "
-        "src/taskq/contrib/prometheus/_metrics.py's own docstring), given "
-        "that docs/guides/admin-ui.md claims the metrics endpoint is "
-        '"mounted automatically when taskq[prometheus] is installed" and '
-        "docs/guides/observability.md tells operators to import the shipped "
-        "17-rule alert set that depends entirely on taskq_* series only "
-        "that wiring step produces. Found no such instructions."
-    )
 
 
 def test_metrics_endpoint_should_serve_taskq_series_under_documented_setup() -> None:

@@ -21,6 +21,7 @@ into a temp dir; the build needs ``uv`` on PATH and is skipped otherwise.
 
 from __future__ import annotations
 
+import email.parser
 import importlib
 import pkgutil
 import re
@@ -88,6 +89,17 @@ def test_wheel_ships_exactly_the_source_surface(built_wheel: Path) -> None:
         f"wheel-only={sorted(shipped_assets - src_assets)} "
         f"source-only={sorted(src_assets - shipped_assets)}"
     )
+
+
+def test_wheel_metadata_declares_flows_extra(built_wheel: Path) -> None:
+    """``uv sync --extra flows`` / ``taskq-py[flows]`` requires ``flows`` in Provides-Extra."""
+    with zipfile.ZipFile(built_wheel) as wheel:
+        metadata_files = [n for n in wheel.namelist() if n.endswith(".dist-info/METADATA")]
+        assert len(metadata_files) == 1, f"expected one METADATA entry, got {metadata_files}"
+        raw = wheel.read(metadata_files[0]).decode("utf-8")
+    message = email.parser.Parser().parsestr(raw)
+    extras = set(message.get_all("Provides-Extra") or [])
+    assert "flows" in extras, f"Provides-Extra missing 'flows': {sorted(extras)}"
 
 
 def _all_shipped_modules() -> Iterator[str]:

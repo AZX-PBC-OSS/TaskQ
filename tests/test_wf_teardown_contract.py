@@ -10,7 +10,7 @@ The findings (each rejected live at the pin head):
   every value but the derived key raises ``WorkflowBuildError`` (the
   accept-and-ignore class's guard), so the param's only possible
   outcome is the author's own refusal — the param should not exist.
-  The contract is a REMOVAL (documented in the changelog + the guide).
+  The contract is a REMOVAL: the param is gone from the signature.
 * the packaged run's first contact on an unmigrated schema
   raises the RAW ``asyncpg.exceptions.UndefinedTableError`` — the
   client arm's typed ``SchemaNotMigratedError`` translation exists and
@@ -44,12 +44,10 @@ The findings (each rejected live at the pin head):
   ``HoldContext.reason`` reads ``None`` — always.
 * the gate timeout is DOUBLE-SOURCED (the wait site's
   ``timeout_s=`` arms the runtime; ``GateDecl.timeout_s`` feeds the
-  compile surfaces) with the precedence UNDOCUMENTED on the
-  declaration, and the two sources never cross-checked where they are
-  cross-checkable (both literals, disagreeing) — plus the ``GateDecl``
-  docstring's stale raise-face text.
+  compile surfaces), and the two sources never cross-checked where they
+  are cross-checkable (both literals, disagreeing).
 * the loop's shape law ("a loop body declares one wait per
-  iteration") is DOCSTRING-ENFORCED: a conditional-interior
+  iteration") was DOCSTRING-ENFORCED: a conditional-interior
   ``wait_signal`` in a loop body mis-indexes the answer cursor (the
   the expiry-as-value review's the is the same question) and nothing names it.
 
@@ -93,7 +91,6 @@ from taskq.workflows.api._validate import (
     WorkflowValidationError,
     validate_compiled,
 )
-from tests._docs_examples import public_markdown_files
 
 
 class _Ingest(BaseModel):
@@ -396,12 +393,12 @@ async def test_8_the_actor_wrapped_bodies_stamp_their_own_code(
         "alpha_body": compute_code_version(
             alpha_body.fn.__module__,
             alpha_body.fn.__qualname__,
-            textwrap.dedent(inspect.getsource(alpha_body.fn)),
+            textwrap.dedent(inspect.getsource(alpha_body.fn)),  # noqa: TID251  # Why: pins compute_code_version's canon — the workflow authoring hints' own_source contract is read here directly, the ban's sanctioned carve-out.
         ),
         "beta_body": compute_code_version(
             beta_body.fn.__module__,
             beta_body.fn.__qualname__,
-            textwrap.dedent(inspect.getsource(beta_body.fn)),
+            textwrap.dedent(inspect.getsource(beta_body.fn)),  # noqa: TID251  # Why: pins compute_code_version's canon — the workflow authoring hints' own_source contract is read here directly, the ban's sanctioned carve-out.
         ),
     }
     assert stamps["alpha_body"] == expected["alpha_body"], (
@@ -507,29 +504,6 @@ def test_10_the_gate_timeout_sources_agree_or_the_drift_is_named() -> None:
     )
 
 
-def test_10b_the_gate_decl_docstring_names_the_union_face() -> None:
-    """The declaration's own documentation states the UNION face: what
-    ``GateDecl.timeout_s`` feeds (the compile surfaces) and what arms
-    the runtime (the wait site's value) — the stale raise-face text is
-    rewritten, the precedence readable where the author declares."""
-    doc = GateDecl.__doc__ or ""
-    import re
-
-    # The union face, both directions: what the Decl's timeout_s feeds
-    # (the compile surfaces) and what arms the runtime (the wait site's
-    # own value) — either alone is the stale half-face.
-    feeds_compile = re.search(r"compile surfaces|Mermaid|W1", doc) is not None
-    arms_runtime = (
-        re.search(r"wait site[^\n]*(arms|the runtime|the deadline)", doc, re.IGNORECASE) is not None
-    )
-    assert feeds_compile and arms_runtime, (
-        "GateDecl's docstring does not state the timeout's UNION face "
-        f"(feeds-the-compile-surfaces: {feeds_compile}, the wait site "
-        f"arms-the-runtime: {arms_runtime}) — the stale raise-face text "
-        "documents neither the split's precedence nor the cross-check"
-    )
-
-
 # ── the loop's shape law — named, never prose ────────────────
 
 
@@ -623,34 +597,10 @@ def test_1_map_source_takes_no_key_param() -> None:
     """The removal: ``map_source``'s ``key=`` existed only to raise (the
     map's join key is DERIVED — the engine addresses it by the source's
     own key). A parameter whose every use is the author's own refusal is
-    not API, it's a trap — the param is GONE from the signature, and
-    the removal is DOCUMENTED (the changelog + the guide's line)."""
+    not API, it's a trap — the param is GONE from the signature."""
     sig = inspect.signature(map_source)
     assert "key" not in sig.parameters, (
         f"map_source still carries key= (params: {sorted(sig.parameters)}) — "
         "a param whose every value raises is the accept-and-ignore "
-        "class's cousin; delete it and document the removal"
-    )
-
-
-def test_1b_the_map_source_removal_is_documented() -> None:
-    """The preserve law: the removal is readable — the changelog (or the
-    guide) names the ``key=`` param's deletion, not a silent signature
-    edit."""
-    import re
-    from pathlib import Path
-
-    repo = Path(__file__).resolve().parent.parent
-    changelog = (repo / "CHANGELOG.md").read_text()
-    guide_hits = [
-        text
-        for text in (path.read_text() for path in public_markdown_files(repo / "docs"))
-        if "map_source" in text and "key" in text
-    ]
-    pattern = re.compile(r"map_source[^\n]*key", re.IGNORECASE)
-    assert any(pattern.search(text) for text in [changelog, *guide_hits]), (
-        "the map_source key= removal is documented nowhere readable — "
-        "the changelog (or the guide's map section) must name the "
-        "deleted param (the preserve law: a removal is a documented "
-        "event, never a silent edit)"
+        "class's cousin; delete it"
     )

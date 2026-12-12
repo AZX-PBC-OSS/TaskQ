@@ -14,8 +14,7 @@ Until this file, both claims were prose only. The sibling doors each have their
 own execution pin — the backend + CLI in
 ``tests/test_operator_generic_cancel_surfaces_pg.py``, the admin page and its
 ``POST`` in ``tests/web_admin/test_attack_cancel_refusal_truth.py`` — while the
-client is exercised solely by ``tests/test_operator_cancel_contract_docs.py``,
-which asserts the docstring text exists and never runs the door. A later edit
+client's side was documented but never run. A later edit
 that wrapped ``write_cancel_request`` (a retry, a broader error translation) or
 that dropped the exclusion from ``_cancel_where``'s two CTEs would downgrade a
 documented refusal into a generic error or a silent bulk cancel with every gate

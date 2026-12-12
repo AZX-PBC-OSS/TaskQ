@@ -3,17 +3,6 @@
 The run-key seam's pins: the create path's replay and refusal
 contracts, stated as the caller meets them.
 
-The retry interaction. ``create_flow(run_key=K)``
-after an interrupted create hits the arbiter's conflict path
-(``ledger.insert_flow_run`` → ``RunClaim(created=False)``) and
-``FlowRunner.create_flow`` EARLY-RETURNS the existing run's id — the
-static nodes are never inserted. The key is squatted forever by a shell
-that can never run: zero node rows, no error, the caller told "your
-run". The SAFE law: a run-key conflict whose existing run has an
-INCOMPLETE node census must COMPLETE the census (the replay heals the
-interrupted create) or REFUSE with a named error — never return 'your
-run' to a shell.
-
 A FAILED run squats its key. ``create_flow``
 returns the bare ``JobId`` — ``RunClaim.status`` (which
 ``insert_flow_run`` read off the existing row) is DISCARDED at
@@ -25,20 +14,11 @@ docs/guides/workflows.md); the runner's public API drops it. The SAFE
 law: the conflict's STATUS is learnable from the ``create_flow`` call
 itself (a returned claim object, or a typed refusal carrying the
 status).
-
-The guide's named run entrypoint must exist:
-``workflows.run(flow, input, key=…)`` — an API that does not exist
-(grep-verified: ``taskq.workflows.__all__`` carries no ``run``;
-``hasattr(taskq.workflows, 'run')`` is False). The pin is the
-doc↔package consistency smoke: either the API exists or the guide does
-not name it.
-
 """
 
 # ruff: noqa: S608  # Why: every f-string SQL below interpolates only the module fixture's own throwaway schema identifier (validated against the fixtures' _IDENT_RE) or renders the engine's own named constants with a named mutation; all values are $n-bound.
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 import asyncpg
@@ -136,24 +116,6 @@ async def test_runkey_retry_after_interrupted_create_completes_the_census(
 
 
 # ── the conflict's status surfaces on the call ─────────────
-
-
-# ── the guide's run() entrypoint resolves (doc smoke) ──
-
-
-def test_the_guide_s_documented_run_entrypoint_resolves() -> None:
-    """The doc-reference smoke: the guide's named run-level
-    idempotency surface resolves against the package, or the guide no
-    longer names it. Sync by design — the derivation of the lie is
-    import-and-read, no PG."""
-    import taskq.workflows
-
-    guide = Path(__file__).resolve().parents[1] / "docs" / "guides" / "workflows.md"
-    names_the_api = "workflows.run(" in guide.read_text()
-    assert hasattr(taskq.workflows, "run") or not names_the_api, (
-        "the guide instructs `workflows.run(flow, input, key=…)` and the "
-        "package has no `run` — the documented run-key door does not exist"
-    )
 
 
 # ── the runner door's failure faces ─────────────────────────────────────

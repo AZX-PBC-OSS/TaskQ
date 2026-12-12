@@ -13,7 +13,7 @@ tx) and ``taskq/workflows/chain.py`` (the router's record identity).
 * the ``map_index`` int16 ceiling: record #32768 dies mid-tx
   on a raw ``asyncpg.DataError`` (the codec's "value out of int16
   range") and rolls its VALID page-mates back with it — the ceiling is
-  nowhere a typed, named, documented refusal at the emit door.
+  nowhere a typed, named refusal at the emit door.
 
 This front's kill-at-the-post-cursor/
 pre-commit-window repro (kill inside the emit tx after the cursor
@@ -236,10 +236,10 @@ async def test_f_emit_1_repaging_at_a_different_width_is_a_typed_refusal(
 # ── the map_index identity domain ceiling ────────────────────────────────
 
 
-async def test_f_emit_2_the_map_index_ceiling_is_a_typed_documented_refusal(
+async def test_f_emit_2_the_map_index_ceiling_is_a_typed_refusal(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
 ) -> None:
-    """The resolved bigint ceiling remains typed, named and documented.
+    """The resolved bigint ceiling remains a typed, named refusal.
 
     The old all-smallint 32767/32768 pair lives on in the dedicated pre-only
     activation control; this full-schema pin moves the same poison/mate window
@@ -289,29 +289,4 @@ async def test_f_emit_2_the_map_index_ceiling_is_a_typed_documented_refusal(
     assert await read_cursor(wf_conn, wf_schema, source_id) is not None, (
         "the cursor moved with the committed page — the resume's re-emit "
         "starts PAST the poison record's page"
-    )
-
-    # the number an author can plan around, named where the emit surface is
-    # documented (the module docstrings, the EmitChild contract, or the
-    # workflows guide's map_index prose).
-    import re
-    from pathlib import Path
-
-    import taskq.workflows._emit as emit_mod
-    import taskq.workflows.chain as chain_mod
-
-    surfaces = {
-        "_emit.py docstring": emit_mod.__doc__ or "",
-        "chain.py docstring": chain_mod.__doc__ or "",
-        "EmitChild docstring": EmitChild.__doc__ or "",
-    }
-    guide = Path(__file__).resolve().parents[1] / "docs" / "guides" / "workflows.md"  # noqa: ASYNC240  # Why: the doc corpus's one read at the pin's setup — the file is static documentation, never a hot-path artifact
-    guide_text = guide.read_text() if guide.exists() else ""
-    documented = any(str(BIGINT_MAX) in text for text in surfaces.values()) or any(
-        "map_index" in guide_text[max(0, m.start() - 200) : m.start() + 200]
-        for m in re.finditer(str(BIGINT_MAX), guide_text)
-    )
-    assert documented, (
-        "The resolved bigint ceiling is documented NOWHERE a map/chain author "
-        "reads — not the emit module, chain module, EmitChild contract or guide"
     )

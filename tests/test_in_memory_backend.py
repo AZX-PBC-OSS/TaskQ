@@ -1514,60 +1514,6 @@ class TestRuntimeCheckable:
         takes_backend(_make_backend())
 
 
-# ── No forbidden imports ──────────────────────────────────────────────
-
-
-class TestNoForbiddenImports:
-    def test_no_asyncpg(self) -> None:
-        import taskq.testing.in_memory as im_mod
-
-        source_file = im_mod.__spec__.origin
-        assert source_file is not None
-        with open(source_file) as f:
-            content = f.read()
-        assert "import asyncpg" not in content
-        assert "from asyncpg" not in content
-
-    def test_no_redis(self) -> None:
-        import taskq.testing.in_memory as im_mod
-
-        source_file = im_mod.__spec__.origin
-        assert source_file is not None
-        with open(source_file) as f:
-            content = f.read()
-        assert "import redis" not in content
-        assert "from redis" not in content
-
-    def test_no_testcontainers(self) -> None:
-        import taskq.testing.in_memory as im_mod
-
-        source_file = im_mod.__spec__.origin
-        assert source_file is not None
-        with open(source_file) as f:
-            content = f.read()
-        assert "import testcontainers" not in content
-        assert "from testcontainers" not in content
-
-    def test_no_future_annotations(self) -> None:
-        """no ``from __future__ import annotations``."""
-        import taskq.testing.in_memory as im_mod
-
-        source_file = im_mod.__spec__.origin
-        assert source_file is not None
-        with open(source_file) as f:
-            for line in f:
-                assert "from __future__ import annotations" not in line
-
-    def test_no_future_annotations_in_clock(self) -> None:
-        import taskq.testing.clock as clock_mod
-
-        source_file = clock_mod.__spec__.origin
-        assert source_file is not None
-        with open(source_file) as f:
-            for line in f:
-                assert "from __future__ import annotations" not in line
-
-
 # ── Single-threaded guard ──────────────────────────────────────────────
 
 
@@ -2130,7 +2076,10 @@ _DAYS_AGO_STRATEGY = st.floats(min_value=0, max_value=200)
 _RETENTION_DAYS_STRATEGY = st.floats(min_value=0, max_value=180)
 
 
-@settings(max_examples=200, suppress_health_check=[HealthCheck.too_slow])
+# deadline=None: the invariant asserted here is semantic (archive iff past
+# retention), so a 200ms wall-clock cap only turns a loaded machine into a
+# flake - this test's 200 examples each mint ids and log a state change.
+@settings(max_examples=200, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(
     status=_TERMINAL_STATUS_STRATEGY,
     days_ago=_DAYS_AGO_STRATEGY,

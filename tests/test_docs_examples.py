@@ -85,9 +85,8 @@ def docs_pg_dsn(pg_dsn: str) -> str:
     """The module's per-test database DSN; every example gets its own schema in it.
 
     Consumed through ``pg_dsn`` (the per-module database, force-dropped at
-    module teardown), never through the raw ``pg_container`` DSN - the
-    suite-hygiene guard forbids that, and rightly: a bare container DSN
-    would leave example schemas in the shared default database.
+    module teardown), never through the raw ``pg_container`` DSN: a bare
+    container DSN would leave example schemas in the shared default database.
     """
     return pg_dsn
 

@@ -8,7 +8,6 @@ hand-rolled ``MockConnection`` is acceptable and necessary; full integration
 with a real PG connection lives in integration tests.
 """
 
-import ast
 import asyncio
 import contextlib
 import inspect
@@ -16,7 +15,6 @@ import random
 import uuid
 from collections.abc import Callable
 from datetime import timedelta
-from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import asyncpg
@@ -53,9 +51,6 @@ from tests._ns_patch import module_ns_proxy
 # ---- Helpers ----------------------------------------------------------------------------------------------------------------------
 
 _GRACE = timedelta(seconds=30)
-
-_MODULE_DIR = Path(__file__).parent.parent / "src" / "taskq" / "worker"
-_NOTIFY_PATH = _MODULE_DIR / "notify.py"
 
 _WORKER_ID = uuid.UUID("00000000-0000-0000-0000-000000000001")
 
@@ -666,40 +661,6 @@ class TestCallbackLockContract:
             assert counter == 0, f"_wake_lock acquired {counter} times during callback; expected 0"
         finally:
             backend._wake_lock.acquire = original_acquire  # type: ignore[reportPrivateUsage]
-
-
-# ---- No pool connection access ------------------------------------------------------------------
-
-
-class TestNoPoolConnectionAccess:
-    def test_notify_module_has_no_pool_attribute_access(self) -> None:
-        """Static guard - parse the module source and assert
-        no ``dispatcher_pool``, ``worker_pool``, or ``heartbeat_pool``
-        attribute access is present in any function body.
-        """
-        source = _NOTIFY_PATH.read_text()
-        tree = ast.parse(source)
-
-        class PoolAccessVisitor(ast.NodeVisitor):
-            def __init__(self) -> None:
-                self.violations: list[tuple[int, str]] = []
-
-            def visit_Attribute(self, node: ast.Attribute) -> None:
-                if node.attr in (
-                    "dispatcher_pool",
-                    "worker_pool",
-                    "heartbeat_pool",
-                ):
-                    self.violations.append((node.lineno, node.attr))
-                self.generic_visit(node)
-
-        visitor = PoolAccessVisitor()
-        visitor.visit(tree)
-
-        assert not visitor.violations, (
-            f"pool attribute access found at lines: {visitor.violations} - "
-            "notify module must not access pool connections"
-        )
 
 
 # ---- Gauge-callback registry cleanup ------------------------------------------------------

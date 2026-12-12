@@ -316,10 +316,13 @@ ignore = [
 # `_ids.py` carries a line-scoped `# noqa: TID251` so the ban stays active on
 # every other line of that file.
 #
-# Ruff enforces the UUIDv7 ban repo-wide; `src/ruff.toml` adds the
-# stdlib-`json` ban for the library source tree only (tests and scripts use
-# stdlib `json` legitimately). No file-level `TID251` ignore exists anywhere
-# under `src/`.
+# Ruff enforces the UUIDv7 and env-var bans repo-wide (`TID251` bans
+# `os.putenv`/`os.unsetenv`; avoiding direct `os.environ` writes in tests is
+# review-owned); `src/ruff.toml` adds the stdlib-`json` and redis-construction
+# bans for the library source tree, and `tests/ruff.toml` adds the
+# `respx.mock` / `ast.parse` / `inspect.getsource` bans for the test tree
+# (tests and scripts use stdlib `json` legitimately). No file-level `TID251`
+# ignore exists anywhere.
 #
 # Python 3.14 added `uuid.uuid7()` to the stdlib, but this project supports
 # 3.12+, so `uuid_utils` remains the correct source. If the floor ever moves to
@@ -328,6 +331,8 @@ ignore = [
 "uuid.uuid4".msg = "TaskQ ids are UUIDv7. Use `new_uuid()` / `new_job_id()` from `taskq._ids` — uuid4 is random, which wrecks primary-key B-tree insert locality and makes `ORDER BY id` meaningless. If you genuinely need a non-time-ordered id, add `# noqa: TID251` with a `Why:` comment."
 "uuid_utils.uuid4".msg = "TaskQ ids are UUIDv7. Use `new_uuid()` / `new_job_id()` from `taskq._ids` — uuid4 is random, which wrecks primary-key B-tree insert locality and makes `ORDER BY id` meaningless. If you genuinely need a non-time-ordered id, add `# noqa: TID251` with a `Why:` comment."
 "uuid_utils.uuid7".msg = "Call `new_uuid()` / `new_job_id()` from `taskq._ids` instead of `uuid_utils.uuid7()` directly — they return a stdlib `uuid.UUID` and are the single generation seam the UUIDv7 invariant is enforced at."
+"os.putenv".msg = "In tests, always use `monkeypatch.setenv(...)` (never mutate `os.environ` directly — it has no failure-path teardown). In non-test code only, assign `os.environ[key] = value` instead of `os.putenv`, which changes the C runtime without updating `os.environ`. Use `# noqa: TID251` with a `Why:` comment only if raw `putenv` is genuinely required."
+"os.unsetenv".msg = "In tests, always use `monkeypatch.delenv(...)` (never mutate `os.environ` directly — it has no failure-path teardown). In non-test code only, use `os.environ.pop(key, None)` or `del os.environ[key]` instead of `os.unsetenv`, which bypasses `os.environ`. Use `# noqa: TID251` with a `Why:` comment only if raw `unsetenv` is genuinely required."
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "S105", "S106"]
@@ -336,9 +341,6 @@ ignore = [
 # user input reaches a command line; the partial executable path and the
 # subprocess calls are the gate's whole job.
 "tests/typeprobe/_gate.py" = ["S603", "S607"]
-# The ergonomics abstraction check: the same shape — a fixed-argv grep over the
-# repo's own surface paths (no user input; the check IS the grep).
-"tests/test_wf_ergonomics_contract.py" = ["S603", "S607"]
 # The `uuid_utils.uuid7()` call inside `new_uuid()` carries a line-scoped
 # `# noqa: TID251` (the seam's definition), so no file under `src/` is exempt.
 # The e2e suite's SQL: schema name validated against _IDENT_RE; all

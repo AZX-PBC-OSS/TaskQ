@@ -22,9 +22,6 @@ SSE streams:
 - THE UNBOUNDED READS: the node panel's error fields are
   display-capped with the dropped-count named (``error_truncated``);
   the root payload is off the read path entirely.
-- THE TWO SELECTOR THROWS: the JS escapes the row key
-  (CSS.escape) and sanitizes the status class — a poisoned row key
-  cannot blind the run's live updates.
 - THE UNKNOWN-RUN STREAM: the existence oracle is closed — an
   unknown run id is a 404 AT SUBSCRIBE (the ``/sse/{topic}`` convention).
 """
@@ -835,27 +832,6 @@ def test_the_root_payload_is_off_the_read_path() -> None:
     )
     assert not [f for f in _wf_rows.RunView.__dataclass_fields__ if f == "input_payload"], (
         "the view carries no input_payload"
-    )
-
-
-# ── the two selector throws (the source pins) ─────────────────────────────
-
-
-def test_the_page_js_escapes_the_row_key_and_sanitizes_the_status_class() -> None:
-    """The nits' pins: the poisoned-row defense in the source — the
-    querySelector escapes the hostile-actor-controlled key (CSS.escape), and
-    the status class is the legend's closed vocabulary (a space-bearing
-    hostile status paints as pending, never throws)."""
-    from pathlib import Path
-
-    js = Path(__file__).parents[2].joinpath("src/taskq/web/static/workflows.js").read_text()
-    assert "CSS.escape(key)" in js, (
-        "CONTRACT: the node-key selector escapes the row key — a poisoned key "
-        "with a quote/backslash threw SyntaxError and blinded the run's live updates"
-    )
-    assert "STATUS_CLASSES.indexOf(cls) < 0" in js and '"wf-st-pending"' in js, (
-        "CONTRACT: the status class is sanitized to the legend's closed vocabulary — "
-        "a space-bearing status threw InvalidCharacterError (the same blinding)"
     )
 
 

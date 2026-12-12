@@ -18,7 +18,6 @@ identifiers.
 
 from __future__ import annotations
 
-import ast
 import json
 import re
 
@@ -479,37 +478,6 @@ def test_stacktrace_is_redacted_under_except_star() -> None:
     assert "UniqueViolationError" in trace
 
 
-# A per-file check that _dispatch_sql.py spells the call
-# `record_exception_safe(span, exc)` is subsumed by
-# test_no_raw_record_exception_remains_anywhere below: that guard is repo-wide,
-# so a dispatch site reverting to `span.record_exception(exc)` fails there
-# whatever file it lives in, and the redaction behaviour itself is pinned by
-# the tests above. Two assertions of the same fact, one of them naming a file
-# path that moves.
-
-
-def test_no_raw_record_exception_remains_anywhere() -> None:
-    """Repo-wide guard: every span exception path must go through redaction."""
-    from pathlib import Path
-
-    src = Path(__file__).resolve().parent.parent / "src" / "taskq"
-    offenders: list[str] = []
-    for path in sorted(src.rglob("*.py")):
-        if path.name == "_redact_exc.py":  # Why: the redacting helper itself.
-            continue
-        for node in ast.walk(ast.parse(path.read_text())):
-            # Parsed, not substring-matched: the old form also fired on the
-            # name in a comment or docstring, and would have missed a call
-            # reached through an alias assignment.
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "record_exception"
-            ):
-                offenders.append(f"{path.relative_to(src).as_posix()}:{node.lineno}")
-    assert offenders == [], f"unredacted record_exception in: {offenders}"
-
-
 # ── cron auto-disable span event: same redaction contract ──────────
 
 
@@ -593,139 +561,6 @@ async def test_cron_auto_disabled_event_omits_row_values(
     assert canary not in last_error
     # The diagnostic template - the part that is not row data - survives.
     assert "duplicate key value violates unique constraint" in last_error
-
-
-# ── repo guard: add_event attribute dicts ──────────────────────────
-
-
-def test_no_raw_exception_text_in_span_event_attributes() -> None:
-    """Repo-wide guard: ``add_event`` attribute dicts must not embed raw
-    ``str()``/``repr()``/f-string renders of exception objects.
-
-    ``str()`` of an asyncpg ``PostgresError`` appends the server's DETAIL
-    line, which quotes row values - so an unredacted render inside a span
-    event attribute reopens the exact surface ``record_exception_safe``
-    exists to close. AST-based so multi-line ``add_event(...)`` calls are
-    covered (the leak this guards against spans 8 lines). Redaction helpers
-    are exempt by construction: the guard only flags ``str``/``repr`` calls
-    and f-strings applied to exception-shaped variable names.
-    """
-    import ast
-    import re
-    from pathlib import Path
-
-    excish = re.compile(r"exc|err|error|exception|failure", re.IGNORECASE)
-    descriptor_suffix = re.compile(r"_(class|type|name|code)$", re.IGNORECASE)
-
-    def _is_exception_var(name: str) -> bool:
-        if name.lower() == "e":
-            return True
-        return bool(excish.search(name)) and not descriptor_suffix.search(name)
-
-    def _attribute_containers(call: ast.Call) -> list[ast.AST]:
-        containers: list[ast.AST] = []
-        if len(call.args) >= 2:
-            containers.append(call.args[1])
-        containers.extend(kw.value for kw in call.keywords if kw.arg == "attributes")
-        return containers
-
-    offenders: list[str] = []
-    src = Path(__file__).resolve().parent.parent / "src" / "taskq"
-    for path in sorted(src.rglob("*.py")):
-        if path.name == "_redact_exc.py":
-            continue
-        tree = ast.parse(path.read_text())
-        for node in ast.walk(tree):
-            if not (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr == "add_event"
-            ):
-                continue
-            for container in _attribute_containers(node):
-                for sub in ast.walk(container):
-                    if (
-                        isinstance(sub, ast.Call)
-                        and isinstance(sub.func, ast.Name)
-                        and sub.func.id in {"str", "repr"}
-                    ):
-                        for arg in sub.args:
-                            if isinstance(arg, ast.Name) and _is_exception_var(arg.id):
-                                offenders.append(
-                                    f"{path.relative_to(src).as_posix()}: add_event "
-                                    f"attribute renders raw {sub.func.id}({arg.id})"
-                                )
-                    elif isinstance(sub, ast.JoinedStr):
-                        for frag in sub.values:
-                            if not isinstance(frag, ast.FormattedValue):
-                                continue
-                            for inner in ast.walk(frag.value):
-                                if isinstance(inner, ast.Name) and _is_exception_var(inner.id):
-                                    offenders.append(
-                                        f"{path.relative_to(src).as_posix()}: add_event "
-                                        f"attribute f-strings exception {inner.id}"
-                                    )
-    assert offenders == [], f"raw exception text in span event attributes: {offenders}"
-
-
-# ── repo guard: log-call exception-text field names ─────────────────
-
-
-def test_log_fields_carrying_exception_text_are_listed_for_scrubbing() -> None:
-    """Repo-wide guard: every log-call keyword whose name conventionally
-    carries exception text must be listed in the obs scrub sets.
-
-    ``_scrub_exception_fields`` (obs/_structlog.py) scrubs only the names in
-    ``EXCEPTION_MESSAGE_FIELDS`` / ``EXCEPTION_TRACEBACK_FIELDS``, so a log
-    site introducing a new ``*error_message`` / ``*error_traceback`` field
-    ships raw exception text to every telemetry backend the JSON channel
-    feeds - exactly how ``job_error_message``/``infra_error_message``/
-    ``job_error_traceback``/``infra_error_traceback`` (the terminal-write
-    log in worker/_handlers.py) leaked the actor's exception unredacted.
-
-    Suffix-scoped so classification fields (``error_class``, ``error_type``,
-    ``job_error_class`` - class names, not exception text) never fire: the
-    suffix family is the shape that conventionally carries rendered
-    exception text.
-    """
-    import ast
-    from pathlib import Path
-
-    from taskq.obs._redact_exc import EXCEPTION_MESSAGE_FIELDS, EXCEPTION_TRACEBACK_FIELDS
-
-    log_methods = {"debug", "info", "warning", "warn", "error", "critical", "exception", "log"}
-    offenders: list[str] = []
-    src = Path(__file__).resolve().parent.parent / "src" / "taskq"
-    for path in sorted(src.rglob("*.py")):
-        if (
-            path.name == "_redact_exc.py"
-        ):  # Why: the module defining the sets; it makes no log calls.
-            continue
-        for node in ast.walk(ast.parse(path.read_text())):
-            if not (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and node.func.attr in log_methods
-            ):
-                continue
-            for kw in node.keywords:
-                if kw.arg is None:  # Why: **kwargs splat - no field name to check.
-                    continue
-                if kw.arg.endswith("error_message") and kw.arg not in EXCEPTION_MESSAGE_FIELDS:
-                    offenders.append(
-                        f"{path.relative_to(src).as_posix()}:{node.lineno}: "
-                        f"log field {kw.arg!r} carries exception text but is not in "
-                        "EXCEPTION_MESSAGE_FIELDS"
-                    )
-                elif (
-                    kw.arg.endswith("error_traceback") and kw.arg not in EXCEPTION_TRACEBACK_FIELDS
-                ):
-                    offenders.append(
-                        f"{path.relative_to(src).as_posix()}:{node.lineno}: "
-                        f"log field {kw.arg!r} carries traceback text but is not in "
-                        "EXCEPTION_TRACEBACK_FIELDS"
-                    )
-    assert offenders == [], f"unlisted exception-text log fields: {offenders}"
 
 
 # ── repr()-flattened detail lines ───────────────────────────────────

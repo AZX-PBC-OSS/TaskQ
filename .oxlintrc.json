@@ -13,5 +13,13 @@
   },
   "rules": {
     "no-undef": "error"
-  }
+  },
+  "overrides": [
+    {
+      "files": ["tests/web_admin/**/*.js"],
+      "env": {
+        "node": true
+      }
+    }
+  ]
 }

@@ -160,8 +160,7 @@ async def _wait_for_lock_waiter(
     is satisfied by any other worker's parked statement, which would let
     the holder close the cycle before the drain's INSERT parks, invert
     which transaction's deadlock detector arms first, and abort the
-    holder instead of the drain the retry loop exists to exercise
-    (pinned suite-wide by ``test_suite_hygiene.py``)."""
+    holder instead of the drain the retry loop exists to exercise."""
     deadline = asyncio.get_running_loop().time() + budget
     while asyncio.get_running_loop().time() < deadline:
         waiters: int = await conn.fetchval(

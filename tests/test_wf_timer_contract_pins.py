@@ -37,9 +37,12 @@ The behaviors held:
   expires_at`` scan is a seq scan + sort per tick). the PIN: (a) the
   arm DRAINS (``drain=True`` semantics — one call cascade loops until
   the due-set empties): 1500 due timers all resolve within one cascade
-  in a handful of seconds; (b) a static pin: a migration carries an
-  index covering the due-scan (``expires_at`` on ``wf_signals``, the
-  held-partial or equivalent).
+  in a handful of seconds; (b) the due-scan is INDEX-LED — the partial
+  index receipt is pinned where the drain is pinned
+  (tests/test_wf_timer_cures_pins.py's EXPLAIN: no seq scan, no sort,
+  ``wf_signals_timer_due_idx`` leads the scan on the seeded 10k shape;
+  tests/test_index_audit.py pins the stable-instant bound as an index
+  cond on the production fire statement).
 * the EXPLORER'S FALSE AFFORDANCE: the admin run page renders the
   human RESOLVE form on a TIMER hold row (``workflow_detail.html``'s
   ``{% if h.status == 'held' and actions_enabled %}`` — any held row;
@@ -75,12 +78,10 @@ and the pin's assertion outlives the fix:
   + backfill prefix filters, the drain cascade — the pins were xpass-
   strict at the reconciliation ground; the receipt rows name the fix
   commits).
-* T3b — the marker is removed WITH the fix (the due-scan index ships:
-  ``01.00.34_01_pre_wf_timer_due_index.sql``, the partial index leading
-  ``expires_at`` with the timer predicate — better than asked) and the
-  matcher is fixed to the honest shape (``IF not EXISTS`` — the
-  original regex choked on the shipped spelling and read the
-  better-than-asked index as no index).
+* T3b — the due-scan index ships (``01.00.34_01_pre_wf_timer_due_index.sql``,
+  leading ``expires_at`` with the timer predicate). Its receipt is the
+  real-planner proof named above, not a regular expression over migration
+  text.
 * T4 — the marker is removed WITH the fix (the template branches
   ``is_timer`` via the holds projection's enrichment field) and the
   render harness rides the PRODUCTION enrichment (``_normalize_hold``)
@@ -416,35 +417,6 @@ async def test_t3a_the_timer_arm_drains_the_due_set_in_one_cascade(
     assert elapsed < 15.0, (
         f"the drain took {elapsed:.1f}s — the cascade must be a handful of seconds, "
         "never the per-tick march"
-    )
-
-
-def test_t3b_a_due_scan_index_exists_in_the_migrations() -> None:
-    """The due-scan's index (the static leg): the migrations carry an
-    index covering the timer due-scan — ``expires_at`` on ``wf_signals``
-    (the ``(status, expires_at)`` partial, the plain ``expires_at``, or
-    the equivalent whose column list LEADS the scan's filter+sort)."""
-    migrations = Path(__file__).resolve().parent.parent / "src" / "taskq" / "migrations"
-    statements: list[str] = []
-    for path in sorted(migrations.glob("*.sql")):
-        statements += re.findall(
-            # the shipped index is the partial index leading expires_at with
-            # the timer predicate, written CREATE INDEX IF NOT EXISTS — the
-            # original regex's `\w+` choked on the "IF NOT EXISTS" (matched
-            # "if", demanded "on", found "not") and read the better-than-asked
-            # index as no index.
-            r"CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?\w+\s+ON\s+[^;]+",
-            path.read_text(),
-            re.IGNORECASE,
-        )
-    signals_indexes = [s for s in statements if "wf_signals" in s]
-    assert signals_indexes, "no wf_signals index exists at all (the harness's own witness)"
-    due_scan = [s for s in signals_indexes if "expires_at" in s.lower()]
-    assert due_scan, (
-        f"No wf_signals index covers expires_at — the timer due-scan "
-        f"(status='held' + the __timer__ prefix + expires_at <= now ORDER BY "
-        f"expires_at) seq-scans + sorts per tick. The shipped indexes: "
-        f"{[s.splitlines()[0] for s in signals_indexes]}"
     )
 
 

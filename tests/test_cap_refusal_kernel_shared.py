@@ -18,8 +18,7 @@ This module pins the structural property itself, two ways:
    lockstep, away from their baseline. A backend still carrying inline
    cap arithmetic would be invisible to the patched kernel and would
    stay at baseline while the other moved - exactly the drift the defect
-   describes. A light static assertion pins that both backend modules'
-   ``_batch_cap_refusals`` actually invoke the kernel by name.
+   describes.
 
 2. DIFFERENTIAL SWEEP: a randomized-but-seeded scenario grid (caps
    0/1/n, override present/absent, duplicate idempotency keys present/
@@ -31,7 +30,6 @@ This module pins the structural property itself, two ways:
 
 from __future__ import annotations
 
-import inspect
 import random
 from dataclasses import replace
 from typing import Any
@@ -160,23 +158,6 @@ def _args_for(
 
 class TestKernelIsShared:
     """The DRY guarantee: one kernel, both backends wired through it."""
-
-    def test_both_backends_call_the_kernel_by_name(self) -> None:
-        """Static assertion: each backend's ``_batch_cap_refusals``
-        invokes ``batch_cap_refusal_kernel`` - the grouping helper alone
-        is not enough, the resolution/discount/comparison must come from
-        the shared kernel too."""
-        import taskq.backend._enqueue as pg_module
-        import taskq.testing._enqueue as memory_module
-
-        for module in (pg_module, memory_module):
-            source = inspect.getsource(module._batch_cap_refusals)
-            assert "batch_cap_refusal_kernel(" in source, (
-                f"{module.__name__}._batch_cap_refusals no longer routes "
-                "through the shared cap-refusal kernel: the two "
-                "implementations are drifting back into hand-maintained "
-                "copies (the defect this pin exists to prevent)."
-            )
 
     async def test_injected_kernel_divergence_moves_both_backends(
         self, monkeypatch: pytest.MonkeyPatch

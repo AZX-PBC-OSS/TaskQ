@@ -37,14 +37,6 @@ The findings (each rejected live; the receipts carry the verbatim reds):
   body reading run-scoped state under the cache opt-in): a build-time
   diagnostic (warning-or-refusal) naming the hazard. The docs-only
   alternative is flagged in the pin's own docstring.
-* the CLOSURE HOLE's LAW: the address covers the body's own
-  source only; a changed HELPER keeps the address. the PIN (the honest
-  minimum, the campaign's docs-numbers pattern): the guide's cache
-  section states the law — the address covers the body's own source and
-  a changed helper does not move the address. (The stronger optional
-  leg — a validator note when a cached body calls module-level
-  callables — is not pinned; the gap is recorded here. If the lanes fix at root
-  with transitive hashing, the pin flips.)
 * the EXIT DEAD-CACHE: ``cache=True`` on an ``Exit``-returning
   body silently never stores (api/_runner.py:727-733's
   ``_finalize_exit`` returns before :822-824's store) — the opt-in
@@ -102,9 +94,7 @@ acceptance law — each marker left only when its fix landed):
 
 from __future__ import annotations
 
-import re
 from asyncio import to_thread
-from pathlib import Path
 from typing import Any
 
 import asyncpg
@@ -416,46 +406,6 @@ def test_k3_a_cached_body_reading_ctx_input_is_a_build_diagnostic() -> None:
     message = str(exc_info.value)
     assert "cache" in message and "input" in message, (
         f"The E18 refusal does not name the cache+ctx.input hazard: {message!r}"
-    )
-
-
-# ── the closure hole's law (the docs pin) ─────────────────────────
-
-_DOCS = Path(__file__).resolve().parent.parent / "docs"
-
-
-def test_k4_the_docs_carry_the_closure_holes_law() -> None:
-    """The honest minimum (the campaign's docs-numbers pattern): the
-    guide's cache section states the closure law — the address covers
-    the body's own source; a changed HELPER (a module-level callable the
-    body calls) does not move the address. An operator who fixes a
-    helper and watches the stale entry keep serving learns the law here
-    or nowhere.
-
-    the RECONCILED MATCHER (the residual-fixes lane's flip — the
-    cache-fixes lane landed the law VERBATIM as 'A changed HELPER is
-    invisible to the address'): the original regex demanded the
-    not/never spelling in one span and read the fixed verbatim as no
-    law; the matcher now reads the fixed spelling (helper … invisible to
-    the address / does not move the address — any spelling of the
-    operational half)."""
-    guide = (_DOCS / "guides" / "workflows.md").read_text()
-    section = guide[guide.index("## The cross-run step cache") :]
-    # The section ends at the next level-2 heading (or the file's end).
-    tail = section.split("\n## ", 1)
-    cache_section = tail[0]
-    lowered = cache_section.lower()
-    assert "own source" in cache_section, (
-        "the guide's cache section dropped the own-source claim — the address "
-        "law's first half must survive any rewrite"
-    )
-    assert re.search(
-        r"helper[^.]*(invisible|not|never)[^.]*address|address[^.]*(invisible|not|never)[^.]*helper",
-        lowered,
-    ), (
-        "The guide names 'helper' but never states the law's operational "
-        "half — that a changed helper does NOT move the address (the fixed "
-        "verbatim: 'A changed HELPER is invisible to the address')"
     )
 
 

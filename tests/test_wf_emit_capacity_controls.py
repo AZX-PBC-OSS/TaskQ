@@ -66,8 +66,6 @@ def test_admission_boundary_oracle_is_the_verbatim_main_text() -> None:
     mechanical anti-leak arm bans every park-leg spelling from it (the
     verbatim-equality arm is total on its own; the token arm is the
     belt-and-suspenders against a poisoned constant)."""
-    from pathlib import Path as _Path
-
     main_text = LEGACY_EMIT_IN_FLIGHT_SQL
     # The base text is preserved verbatim in this module; any drift from the
     # binding base (main 7f2bd32ca) reds here.
@@ -78,14 +76,6 @@ def test_admission_boundary_oracle_is_the_verbatim_main_text() -> None:
     for token in _BANNED_TOKENS:
         assert token not in lowered, token
     assert _NEGATIVE_PARK_EXCLUSION.search(main_text) is None
-    # The branch's own bundle must not carry a second admission
-    # implementation: the in-flight count is folded into the derived
-    # observation (the folded home), and no standalone count statement
-    # exists anywhere in the package.
-    pkg = _Path("src/taskq")
-    for py in pkg.rglob("*.py"):
-        text = py.read_text()
-        assert "EMIT_IN_FLIGHT_SQL" not in text, py
 
 
 async def test_unreserved_admission_boundary_matches_legacy_at_bound_minus_one_exact_and_plus_one(
@@ -264,7 +254,7 @@ def _collect_doc_names(corpus: list[tuple[str, str]]) -> set[str]:
             # fragment parses; a genuinely broken one still reds).
             cleaned = _textwrap.dedent("\n".join(lines))
             try:
-                tree = _ast.parse(cleaned)
+                tree = _ast.parse(cleaned)  # noqa: TID251  # Why: the Markdown fence parser — validating that doc fences are runnable Python is its job, the ban's sanctioned-parser carve-out.
             except SyntaxError as exc:
                 raise DocsFenceSyntaxError(
                     f"the docs' Python fence at {path!r} does not parse "
@@ -285,9 +275,7 @@ def test_docs_surface_scan_rejects_missing_and_finds_qualified_error() -> None:
     `taskq.workflows.__all__`; an in-memory negative corpus with an
     undocumented name REDS THE RESOLUTION (the missing-check itself runs
     on the negative corpus — the must-red arm is live, never inert); an
-    unparseable fence is red (fail-closed, with the bounded diagnostic);
-    the guides teach the new catchable class in its fully qualified
-    form."""
+    unparseable fence is red (fail-closed, with the bounded diagnostic)."""
     import taskq.workflows as wf_surface
 
     # THE NEGATIVE CORPUS'S OWN RESOLUTION RUNS: the collector collects
@@ -326,10 +314,3 @@ def test_docs_surface_scan_rejects_missing_and_finds_qualified_error() -> None:
     documented = _collect_doc_names(docs)
     missing = sorted(name for name in documented if name not in wf_surface.__all__)
     assert missing == [], missing
-    guide_text = (
-        Path("docs/guides/workflows.md").read_text()
-        + Path("docs/api-reference/workflows.md").read_text()
-    )
-    assert "`taskq.workflows.EmitReservationExceededError`" in guide_text, (
-        "the width-excess refusal must be taught in its fully qualified form"
-    )

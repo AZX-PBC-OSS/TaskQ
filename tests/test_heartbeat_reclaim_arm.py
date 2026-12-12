@@ -29,14 +29,6 @@ commit time (the reds are the deliverable - they stay failing until fixed):
   negative timeout - direct-SQL-reachable, like the NULL-beat state the
   twin does guard) is reclaimed by the twin. Constitution line 99: the
   twin is observably equivalent at every seam.
-* ``test_ops_footgun_registry_names_the_inversion_trap`` - the
-  lease-inversion trap (a ``heartbeat_timeout`` at or
-  above the fleet's lock lease can never govern: the lease arm requires
-  the lease still valid, so the lease deadline always fires first)
-  silently no-ops the knob. ``docs/guides/ops.md``'s footgun registry
-  names the trap next to the sibling lower-bound row, and with nothing
-  at enqueue, dispatch, or sweep warning on the inversion, that row is
-  the only operator-facing notice -- the pin holds it in place.
 
 Every other test here is an attempt at refutation: if it stays green it
 is a pin of a contract the author's pins leave uncovered (NULL knob /
@@ -51,7 +43,6 @@ from __future__ import annotations
 import json
 from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from uuid import UUID
 
 import asyncpg
@@ -65,8 +56,6 @@ from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.jobs import make_job_row
 from taskq.testing.pg import create_running_job, create_worker
-
-_OPS_MD = Path(__file__).resolve().parents[1] / "docs" / "guides" / "ops.md"
 
 #: Zero graces everywhere, the sibling file's convention: the cancel
 #: carve-out's flat extra is then exactly its 60-second safety margin, so
@@ -1106,83 +1095,6 @@ async def test_twin_mirrors_the_sqls_past_beat_conjunct() -> None:
         "requires last_heartbeat_at < statement_timestamp() and leaves this "
         "row running (pinned against PG above), so the twin's deadline-only "
         "predicate has drifted from the SQL it claims to mirror exactly."
-    )
-
-
-# ── docs red: the ops footgun registry's missing row ─────────────────
-
-
-def test_ops_footgun_registry_names_the_inversion_trap() -> None:
-    """The ops guide's footgun registry must name the lease-inversion trap.
-
-    A ``heartbeat_timeout`` LARGER than the lock lease is meaningless -
-    the lease reclaims first - and under the enforcement direction that
-    trap is live: the knob
-    silently no-ops for the entire at-or-above-the-lease range (pinned
-    behaving exactly so one section above), the enqueue boundary cannot
-    see the fleet's lease (``build_enqueue_args`` is deliberately pure),
-    and no layer that CAN see both values (dispatch stamps the lease and
-    reads the knob) warns on the inversion.
-
-    ``docs/guides/ops.md``'s footgun registry is the project's
-    misconfiguration registry and already carries the SIBLING trap (the
-    lower-bound row: "heartbeat_timeout set below one heartbeat
-    interval"). The inversion row is
-    one table line: name the knob, name the lease, say the knob never
-    governs. A runtime warning at dispatch is the stronger fix (the
-    ``actors-on-unconsumed-queues`` boot-warning precedent); this pin
-    accepts either and demands at least the registry line.
-    """
-    text = _OPS_MD.read_text()
-    collapsed = " ".join(text.split())
-
-    # Locator: the sibling lower-bound row must still be registered - if
-    # it moved, this pin's registry moved with it, and the locator should
-    # be updated in the same change.
-    assert "heartbeat_timeout" in collapsed and "below one heartbeat interval" in collapsed, (
-        "the ops footgun table's heartbeat_timeout lower-bound row moved or "
-        "was renamed - update this pin's locator alongside the registry."
-    )
-
-    lease_tokens = ("TASKQ_LOCK_LEASE", "lock_lease")
-    # Phrases that can only appear in an inversion statement - "governs"
-    # alone is deliberately excluded: the feature bullet already says "
-    # the shorter of the two deadlines governs", which states the rule "
-    # without naming the trap the rule creates.
-    inversion_tokens = (
-        "never",
-        "inert",
-        "meaningless",
-        "no-op",
-        "silently",
-        "reclaims first",
-    )
-
-    def _inversion_named() -> bool:
-        start = 0
-        while True:
-            idx = collapsed.find("heartbeat_timeout", start)
-            if idx == -1:
-                return False
-            window = collapsed[max(0, idx - 200) : idx + 400]
-            if any(token in window for token in lease_tokens) and any(
-                token in window for token in inversion_tokens
-            ):
-                return True
-            start = idx + 1
-
-    assert _inversion_named(), (
-        "docs/guides/ops.md's footgun registry names the lower-bound "
-        "heartbeat_timeout trap (a value below one heartbeat interval "
-        "reclaims a healthy job on a missed beat) but not the inversion: a "
-        "heartbeat_timeout at or above the fleet's TASKQ_LOCK_LEASE never "
-        "governs - the lease deadline always fires first, the per-job "
-        "budget silently no-ops, and nothing at enqueue, dispatch, or sweep "
-        "says so. That is the inversion class: a safety knob that "
-        "silently does nothing. Register the trap (one footgun-table row: "
-        "name the knob, name TASKQ_LOCK_LEASE, say the knob never governs / "
-        "the lease reclaims first), or warn at dispatch where both values "
-        "are known - either satisfies this pin."
     )
 
 

@@ -391,9 +391,8 @@ def _pg_backend_count(dsn: str) -> int:
     async def _count() -> int:
         conn = await asyncpg.connect(dsn)
         try:
-            # Scoped to the querying connection's own database (the same
-            # discipline the suite-hygiene gate pins): pg_stat_activity is
-            # cluster-wide and the shared container hosts every xdist
+            # Scoped to the querying connection's own database: pg_stat_activity
+            # is cluster-wide and the shared container hosts every xdist
             # worker's per-module database.
             row = await conn.fetchrow(
                 "SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database()"

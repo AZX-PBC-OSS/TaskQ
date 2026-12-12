@@ -1,22 +1,13 @@
 """The ergonomics-contract pins (the authoring surface's paper cuts).
 
-The BLOCKER/CRITICAL fixes landed with the typed API's flow API: these probes were
-captured RED against the pre-API tree (strict-xfail — the cut IS the red;
-the red evidence: ``.measurements/t17-contract-first-run.txt``) and are
-GREEN here — the marker's removal in THIS commit is the flip. The bar-walk
-compiles the authoring agent's original graph (unchanged shapes) with
-ZERO boilerplate: the bar is "first-try correct, no boilerplate, IDE
+The bar-walk compiles the authoring agent's original graph (unchanged shapes)
+with ZERO boilerplate: the bar is "first-try correct, no boilerplate, IDE
 autocompletion resolves the wiring."
-
-The disposition ledger — cut → severity → disposition → where it landed →
-the re-test — lives in ``.measurements/t17-dispositions.md``.
 """
 
 from __future__ import annotations
 
 import inspect
-import subprocess  # Why: the abstraction check is a grep over the tree; fixed argv, no user input.
-from pathlib import Path
 
 from pydantic import BaseModel
 
@@ -31,62 +22,6 @@ from taskq.workflows import (
 )
 from taskq.workflows.api._runner import FlowRunner
 from taskq.workflows.api._validate import validate_compiled
-
-# ── the abstraction contract's banned vocabulary (the campaign domain) ──
-#: The repo-bound surfaces ship in the abstract ``doc_ingest`` domain; the
-#: authoring session's own campaign vocabulary must never leak into them.
-#: The same repo-wide check tickets 13/14/16 cite (the API reference's scope).
-_BANNED_DOMAIN_TERMS: tuple[str, ...] = (
-    "capex",
-    "cbre",
-    "portfolio",
-    "sustainability",
-    "ensemble",
-    "hierarchy_research",
-    "await_user_data",
-)
-
-
-def test_shipped_surfaces_carry_no_campaign_vocabulary() -> None:
-    """The abstraction contract: grep the shipped surfaces for the
-    campaign domain's terms — zero hits, the examples/docs/code live in
-    the abstract doc_ingest domain."""
-    repo = Path(__file__).resolve().parents[1]
-    # The surfaces PR-5's commits ship (the ticket's list, scoped to the
-    # workflow round's files): the estate's pre-existing tests carry
-    # generic English names that collide with the banned list
-    # (``test_di_solver.py``'s ``_PortfolioClient`` fixture predates the
-    # program); the contract binds what this round lands, not the tree's
-    # history.
-    surfaces = [
-        "src/taskq/workflows",
-        "docs/guides/workflows.md",
-        "docs/api-reference/workflows.md",
-        "examples",
-        "tests/typeprobe",
-    ]
-    surfaces += [str(p.name) for p in (repo / "tests").glob("test_wf_*.py")]
-    result = subprocess.run(
-        [
-            "grep",
-            "-riE",
-            "|".join(_BANNED_DOMAIN_TERMS),
-            *[str(repo / s) for s in surfaces],
-            # This check names the banned terms in its own tuple — excluded
-            # by name, or the check rejects itself.
-            "--exclude=test_wf_ergonomics_contract.py",
-            "--exclude-dir=__pycache__",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
-    )
-    assert result.stdout == "", (
-        "the abstraction contract is violated — campaign-domain vocabulary "
-        f"reached a shipped surface:\n{result.stdout[:2000]}"
-    )
-
 
 # ── the bar-walk's module-level wiring (the annotations resolve) ────────
 

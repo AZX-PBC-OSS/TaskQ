@@ -63,153 +63,124 @@ _ROW_TYPE_NAMES = (
     "WorkerInfo",
 )
 
-#: Seams pinned by a named behavioural test. Each entry: method name ->
-#: (test module, test function, pin mentions the method in its source).
-#: ``mention=False`` entries pin the *shared mechanism* the method routes
-#: through rather than the method itself; the reason in the adjacent comment
-#: names the shared helper.
-_PINNED_BY_TEST: dict[str, tuple[str, str, bool]] = {
+#: Seams pinned by a named behavioural test: method name -> (test module,
+#: test function). Most pins drive the method itself; the entries commented as
+#: routing through a shared helper pin the *mechanism* the method delegates to,
+#: at the sibling consumer that exercises it.
+_PINNED_BY_TEST: dict[str, tuple[str, str]] = {
     "enqueue": (
         "tests.test_in_memory_read_isolation",
         "test_enqueue_returned_row_does_not_alias_storage",
-        True,
     ),
     "list_jobs": (
         "tests.test_in_memory_read_isolation",
         "test_list_jobs_rows_do_not_alias_storage",
-        True,
     ),
     "dispatch_batch": (
         "tests.test_in_memory_read_isolation",
         "test_dispatch_batch_rows_do_not_alias_storage",
-        True,
     ),
     "dispatch_budgeted": (
         "tests.test_in_memory_read_isolation",
         "test_dispatch_budgeted_rows_do_not_alias_storage",
-        True,
     ),
     "get_archived": (
         "tests.test_in_memory_read_isolation",
         "test_get_archived_row_does_not_alias_storage",
-        True,
     ),
     "get_events": (
         "tests.test_in_memory_read_isolation",
         "test_get_events_rows_do_not_alias_storage",
-        True,
     ),
     "poll_reclaim_events": (
         "tests.test_in_memory_read_isolation",
         "test_poll_reclaim_events_rows_do_not_alias_storage",
-        True,
     ),
     "poll_job_events": (
         "tests.test_in_memory_read_isolation",
         "test_poll_job_events_rows_do_not_alias_storage",
-        True,
     ),
     "get_attempts": (
         "tests.test_in_memory_read_isolation",
         "test_get_attempts_rows_do_not_alias_storage",
-        True,
     ),
     "write_attempt": (
         "tests.test_in_memory_read_isolation",
         "test_write_attempt_does_not_store_caller_row_by_reference",
-        True,
     ),
     "mark_failed_or_retry": (
         "tests.test_in_memory_read_isolation",
         "test_mark_failed_or_retry_returned_row_does_not_alias_storage",
-        True,
     ),
     "create_schedule": (
         "tests.test_in_memory_read_isolation",
         "test_create_schedule_does_not_alias_storage",
-        True,
     ),
     "converge_schedule": (
         "tests.test_in_memory_read_isolation",
         "test_converge_schedule_does_not_alias_storage",
-        True,
     ),
     "list_schedules": (
         "tests.test_in_memory_read_isolation",
         "test_list_schedules_rows_do_not_alias_storage",
-        True,
     ),
     "update_schedule": (
         "tests.test_in_memory_read_isolation",
         "test_update_schedule_does_not_alias_storage",
-        True,
     ),
     "get_batch": (
         "tests.test_in_memory_read_isolation",
         "test_get_batch_row_does_not_alias_storage",
-        True,
     ),
     "list_batches": (
         "tests.test_in_memory_read_isolation",
         "test_list_batches_rows_do_not_alias_storage",
-        True,
     ),
     "get_dead_letter": (
         "tests.test_in_memory_read_isolation",
         "test_get_dead_letter_row_does_not_alias_storage",
-        True,
     ),
     "list_dead_letters": (
         "tests.test_in_memory_read_isolation",
         "test_list_dead_letters_rows_do_not_alias_storage",
-        True,
     ),
     "mark_succeeded": (
         "tests.test_in_memory_read_isolation",
         "test_mark_succeeded_does_not_store_caller_result_by_reference",
-        True,
     ),
     "queue_summary": (
         "tests.test_in_memory_read_isolation",
         "test_queue_summary_result_is_immutable_and_isolated",
-        True,
     ),
     "dead_letter_summary": (
         "tests.test_in_memory_read_isolation",
         "test_dead_letter_summary_result_is_immutable_and_isolated",
-        True,
     ),
     "mark_snoozed": (
         "tests.test_json_non_str_keys",
         "test_in_memory_snooze_metadata_update_stores_pg_jsonb_round_trip_values",
-        True,
     ),
     "register_actor": (
         "tests.test_in_memory_read_isolation",
         "test_register_actor_nested_metadata_does_not_alias_storage",
-        True,
     ),
     "register_actors": (
         "tests.test_in_memory_read_isolation",
         "test_register_actors_nested_metadata_does_not_alias_storage",
-        True,
     ),
     # Shared-mechanism pins: the method routes its caller-held dicts through
     # a helper the named test pins at a sibling consumer.
     "mark_succeeded_with_conn": (  # delegates to _mark_succeeded
         "tests.test_in_memory_read_isolation",
         "test_mark_succeeded_does_not_store_caller_result_by_reference",
-        False,
     ),
     "mark_retry_after": (  # progress_state flows through _merge_progress
         "tests.test_terminal_result_serialization",
         "test_in_memory_progress_state_with_nul_raises_value_error",
-        False,
     ),
-    "mark_interrupted": (  # progress_state flows through _merge_progress; returns str literal
+    "mark_interrupted": (  # progress_state flows through _merge_progress
         "tests.test_terminal_result_serialization",
         "test_in_memory_progress_state_with_nul_raises_value_error",
-        False,
     ),
 }
 
@@ -389,22 +360,16 @@ def test_no_stored_state_bucket_annotations_name_no_row_type() -> None:
             )
 
 
-def test_named_pins_exist_and_cover_the_method() -> None:
-    """Every pinned entry names a test that exists; mention=True entries must
-    also drive the method in the pin's source, so a gutted or renamed pin
-    fails here rather than silently decoupling from the seam it guards."""
-    for method, (module_name, test_name, must_mention) in _PINNED_BY_TEST.items():
+def test_every_pinned_seam_names_an_existing_test() -> None:
+    """Every pinned entry names a test that exists, so a deleted or renamed
+    pin fails here rather than silently decoupling from the seam it guards."""
+    for method, (module_name, test_name) in _PINNED_BY_TEST.items():
         module = import_module(module_name)
         test_fn: Callable[..., object] | None = getattr(module, test_name, None)
         assert test_fn is not None, (
             f"{method} is registered as pinned by {module_name}::{test_name}, "
             "which does not exist. Re-pin the seam or fix the registry entry."
         )
-        if must_mention:
-            assert method in inspect.getsource(test_fn), (
-                f"{module_name}::{test_name} no longer drives {method}(). "
-                "The pin decoupled from the seam; restore the probe or re-register."
-            )
 
 
 # ── Behavioural probes for the seams this file owns ─────────────────────

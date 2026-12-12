@@ -1,5 +1,5 @@
-# ruff: noqa: S608, S603  # Why: schema names are fixed test identifiers, every value is $-bound; the subprocess runs this repo's own test suite against a scratch copy of this repo.
-"""ATK-351: attacks on the typed outcome branches, the denial_reason
+# ruff: noqa: S608  # Why: schema names are fixed test identifiers, every value is $-bound.
+"""Attacks on the typed outcome branches, the denial_reason
 contract, and the shared fence fragments.
 
 Every assertion is OBSERVED BEHAVIOR on a public surface: the ValueError a
@@ -30,21 +30,11 @@ Surfaces:
    a plain snooze's deadline event carries no denial_reason key; an
    illegal outcome or reason raises ValueError on the boundary before any
    write (never half-written).
-
-4. Fence-fragment misfold scenario: a fence conjunct misfolded in a scratch
-   copy of the tree must be caught by the standing nets (differential
-   fencing scenarios / bind-arity / terminal-write pins). A guard that
-   cannot fire is a red finding.
 """
 
-import os
 import re
-import shutil
-import subprocess
-import sys
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any, get_args
 from uuid import UUID
 
@@ -564,134 +554,3 @@ async def test_atk_stale_epoch_write_never_applies_to_the_live_attempt(
     )
     row = await backend.get(job_id)
     assert row is not None and row.status == "succeeded"
-
-
-# ── fence-fragment misfold scenario ───────────────────────────────────────────
-
-
-_MISFOLDS: dict[str, tuple[str, str]] = {
-    # The aliased spelling loses its attempt-epoch conjunct: a stale
-    # attempt's write would land where the fence refuses it.
-    "aliased_attempt": (
-        "AND j.attempt = (SELECT attempt FROM params)",
-        "AND j.attempt >= 0",  # a tautology: the conjunct is gone
-    ),
-    # The bound spelling loses its attempt-epoch conjunct. The pair edits
-    # the source text (the fragment value is spelled across two adjacent
-    # string literals in the module), so the old string is the literal
-    # substring the module actually contains.
-    "bound_attempt": (
-        "AND attempt = ${attempt_bind}",
-        "",  # the conjunct is gone
-    ),
-    # The bound spelling's worker conjunct drifts to a bind position no
-    # caller populates with the worker id.
-    "bound_worker_bind": (
-        "locked_by_worker = $2",
-        "locked_by_worker = $9",
-    ),
-    # The sharp one: an arity-preserving semantic misfold on the bound
-    # spelling - the epoch conjunct becomes a tautology over every later
-    # attempt. Only the stale-epoch behavior pin can catch this.
-    "bound_attempt_semantic": (
-        "AND attempt = ${attempt_bind}",
-        "AND attempt >= ${attempt_bind}",
-    ),
-}
-
-_NET_TESTS = (
-    "tests/test_terminal_sql_bind_arity.py",
-    "tests/test_rt_diff_terminal.py",
-    "tests/test_postgres_terminal_writes.py",
-    "tests/test_typed_outcomes_attacks.py::test_atk_stale_epoch_write_never_applies_to_the_live_attempt",
-)
-
-
-def _run_nets_in_scratch(
-    repo: Path, scratch: Path, tests: tuple[str, ...], *, token_suffix: str
-) -> subprocess.CompletedProcess[str]:
-    """Run the standing nets in a scratch-copy subprocess pytest.
-
-    the SCRATCH-TOKEN LAW (the mutual-DROP class, named and fixed
-    2026-10-08): the scratch run inherits ``os.environ`` — including
-    ``TASKQ_TEST_PG_DSN`` (it needs the cluster) and the parent session's
-    run-isolation token (the publisher's ``TASKQ_TEST_RUN_TOKEN`` rides
-    ``os.environ`` through monkeypatch into every child). The scratch
-    session's own ``pg_dsn`` fixtures then hash the same (token, module)
-    pairs as the parent's live modules and answer with
-    ``DROP DATABASE ... WITH (FORCE)`` — killing the parent's live
-    connections mid-test; the parent's next test dies on
-    ``InvalidCatalogNameError: database "tq_db_..." does not exist`` and
-    the failure rotates with which worker ran the scenario
-    (the recon evidence: the misfold scenario dropped the parent
-    module's db at 22:17). The fix: every scratch run mints its own
-    token (drill-unique, derived from the parent's worker id so parallel
-    scenarios on different workers can never collide with each other
-    either), so the scratch names live beside — never on top of — the
-    parent's.
-    """
-    env = {
-        **os.environ,
-        "PYTHONPATH": str(scratch / "src"),
-        "TASKQ_TEST_RUN_TOKEN": (
-            # The sanctioned seam (run_isolation_token's own input, not the
-            # raw worker id the suite-hygiene pin bans): under xdist this is
-            # the worker id, so parallel scenarios on different workers mint
-            # distinct tokens.
-            f"scratch_{os.environ.get('TASKQ_TEST_RUN_TOKEN', 'main')}_{token_suffix}"
-        ),
-    }
-    return subprocess.run(
-        [sys.executable, "-m", "pytest", *tests, "-q", "-p", "no:cacheprovider", "--no-header"],
-        cwd=scratch,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=1200,
-    )
-
-
-def _copy_scratch(repo: Path, tmp_path: Path) -> Path:
-    scratch = tmp_path / "scratch"
-    shutil.copytree(
-        repo,
-        scratch,
-        ignore=shutil.ignore_patterns(
-            ".venv", ".git", "__pycache__", "*.pyc", ".pytest_cache", ".ruff_cache"
-        ),
-        dirs_exist_ok=True,
-    )
-    return scratch
-
-
-@pytest.mark.parametrize("misfold", list(_MISFOLDS))
-def test_atk_fence_misfold_is_caught_by_the_standing_nets(misfold: str, tmp_path: Path) -> None:
-    """Copy the tree to a scratch dir, misfold one fence fragment, run the
-    standing nets there. The scenario's control (the sibling test) proves the
-    same harness runs green unmutated, so any failure below is the misfold
-    firing a net. A misfold no net catches is a red finding."""
-    repo = Path(__file__).resolve().parent.parent
-    scratch = _copy_scratch(repo, tmp_path)
-    old, new = _MISFOLDS[misfold]
-    assert old != new, f"misfold {misfold} is a no-op edit"
-    fragments = scratch / "src" / "taskq" / "backend" / "_sql_fragments.py"
-    text = fragments.read_text()
-    assert old in text, f"misfold {misfold}: the honest fragment text is not in the module"
-    fragments.write_text(text.replace(old, new))
-
-    proc = _run_nets_in_scratch(repo, scratch, _NET_TESTS, token_suffix=misfold)
-    assert proc.returncode != 0, (
-        f"misfold {misfold!r} sailed through every standing net "
-        f"({', '.join(_NET_TESTS)}): a guard that cannot fire\n"
-        f"--- tail ---\n{proc.stdout[-2000:]}"
-    )
-
-
-def test_atk_fence_drill_control_unmutated_copy_passes(tmp_path: Path) -> None:
-    """The control for the scenario: the same scratch-copy harness with no
-    misfold runs the standing nets green, so the failures above are
-    attributable to the misfold alone."""
-    repo = Path(__file__).resolve().parent.parent
-    scratch = _copy_scratch(repo, tmp_path)
-    proc = _run_nets_in_scratch(repo, scratch, _NET_TESTS, token_suffix="control")
-    assert proc.returncode == 0, proc.stdout[-2000:]

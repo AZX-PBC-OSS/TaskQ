@@ -1335,7 +1335,7 @@ async def clean_redis_client(clean_redis_url: str) -> AsyncIterator[object]:
 
     Returns a fresh ``redis.asyncio.Redis`` client with ``decode_responses=False``.
     """
-    from redis.asyncio import from_url as redis_from_url
+    from redis.asyncio import from_url as redis_from_url  # noqa: TID251  # Why: the test fixture builds its own client (no credential adapter, fixture-owned timeouts) — the seam's auth/resilience machinery is production surface this fixture must not drag in.
 
     # socket_timeout=None: the client handed to every test of a module
     # rides the shared co-tenanted broker for the test's whole life; the

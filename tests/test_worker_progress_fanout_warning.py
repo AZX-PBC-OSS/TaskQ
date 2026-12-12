@@ -20,17 +20,10 @@ polling stream.
 Pure-Python unit tests - no PG required. Warnings are asserted as
 actually emitted (event, level, fields) via ``structlog.testing.
 capture_logs``, mirroring ``tests/test_worker_unconsumed_queue_warning.py``.
-The wiring of the call inside ``_main`` is pinned structurally (AST),
-for the same reason as there: deleting the production call leaves every
-helper-level unit test green. The pin goes one step further and binds
-the ARGUMENT: the call must pass ``deps.redis_client``, the exact
-object the publish block tests - a revert to any other predicate (the
-rate-limit gate's registry check included) changes the call shape and
-fails here.
+The call site inside ``_main`` is covered behaviourally by
+``tests/test_worker_main.py``, which drives the real bootstrap with a
+resolved (and an unresolved) Redis client.
 """
-
-import ast
-from pathlib import Path
 
 import structlog.testing
 
@@ -77,61 +70,3 @@ def test_resolved_client_does_not_warn() -> None:
         _emit_progress_fanout_unconfigured_warning(object())  # any resolved client
 
     assert not [e for e in logs if e["event"] == _EVENT], logs
-
-
-def test_main_wires_the_progress_fanout_warning() -> None:
-    """Structural wiring pin: ``_main`` must call the emitter exactly once,
-    with the resolved client.
-
-    Adversarial review motivation: deleting the production call leaves every
-    helper-level unit test green - they invoke the helper directly - so
-    the call itself needs its own guard. AST-based, not source-text
-    matching, so it is robust to reformatting (the
-    ``test_worker_unconsumed_queue_warning.py`` house pattern). The
-    keyword binding is part of the pin: the predicate must be
-    ``deps.redis_client``, the exact object context.py's publish block
-    tests. The rate-limit gate's registry-based predicate is not
-    equivalent (a DI-only provider serves limiters while the fanout
-    stays off; a caller-owned client fans out with no URL and no
-    provider), so reverting to it must fail this pin.
-    """
-    import taskq.worker._bootstrap as bootstrap_mod
-
-    source = ast.parse(Path(bootstrap_mod.__file__).read_text())
-
-    main_fn = next(
-        (
-            node
-            for node in ast.walk(source)
-            if isinstance(node, ast.AsyncFunctionDef) and node.name == "_main"
-        ),
-        None,
-    )
-    assert main_fn is not None, "_main must exist in taskq.worker._bootstrap"
-
-    emit_calls = [
-        node
-        for node in ast.walk(main_fn)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "_emit_progress_fanout_unconfigured_warning"
-    ]
-    assert len(emit_calls) == 1, (
-        "expected exactly one _emit_progress_fanout_unconfigured_warning "
-        f"call in _main, found {len(emit_calls)} at lines {[c.lineno for c in emit_calls]}"
-    )
-
-    call = emit_calls[0]
-    keywords = {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
-    arg = keywords.get("redis_client")
-    assert arg is not None, (
-        "the call must pass the resolved client as redis_client=; a "
-        "predicate that cannot see WorkerDeps.redis_client mis-warns in "
-        "both directions (DI-only deployments, caller-owned clients)"
-    )
-    assert isinstance(arg, ast.Attribute) and arg.attr == "redis_client", (
-        "the predicate must be deps.redis_client, the object the publish block tests"
-    )
-    assert isinstance(arg.value, ast.Name) and arg.value.id == "deps", (
-        "the client must come from the WorkerDeps instance, not a local or a settings attribute"
-    )

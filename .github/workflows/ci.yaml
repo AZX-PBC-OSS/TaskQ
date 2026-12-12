@@ -93,14 +93,15 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
+          cache: "npm"
 
       - name: Install the pinned Node dependencies
         run: npm ci
 
       # `lint:js` in package.json is the gate's single definition: it runs
-      # oxlint across src/taskq/web/static (ignoring vendored *.min.js via
-      # .oxlintrc.json), so any new first-party Admin JS file is checked
-      # automatically.
+      # oxlint across src/taskq/web/static and tests/web_admin (ignoring
+      # vendored *.min.js via .oxlintrc.json), so any new first-party Admin JS
+      # or test-harness JS file is checked automatically.
       - name: Lint the first-party Admin JavaScript
         run: |
           set -euo pipefail
@@ -224,12 +225,17 @@ jobs:
           python-version: ${{ matrix.python-version }}
           sync-args: --all-extras --group dev
 
-      # The admin UI's page component (src/taskq/web/static/admin.js) is
-      # tested by driving it under Node, so a job whose pytest can reach
-      # tests/web_admin needs it; the lanes below install it unconditionally.
+      # The admin UI's page components (src/taskq/web/static/*.js) are tested by
+      # driving them under Node (jsdom for the rendered workflow page), so a
+      # job whose pytest can reach tests/web_admin installs Node and the pinned
+      # npm devDependencies unconditionally.
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
+          cache: "npm"
+
+      - name: Install the pinned Node dependencies
+        run: npm ci
 
       # A leg must fail loudly if it is ever running an interpreter other
       # than the one it advertises.
@@ -436,6 +442,9 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
+          cache: "npm"
+      - name: Install the pinned Node dependencies
+        run: npm ci
       - name: Run the extra's own tests
         # The fastapi leg installs no redis, so the tests tagged for both
         # extras run in the redis leg (which installs fastapi) only.
@@ -464,6 +473,9 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
+          cache: "npm"
+      - name: Install the pinned Node dependencies
+        run: npm ci
       - name: Run both families together
         run: uv run --no-sync pytest -n 2 -m "(${{ matrix.select }}) and not load_sensitive and not timescale"
 
@@ -598,12 +610,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # Node is installed unconditionally: the admin JS tests need it, and a
-      # selection edit that starts reaching tests/web_admin must not also have
-      # to remember the install. (Same precedent in the lanes below.)
+      # Node and its pinned devDependencies are installed unconditionally: the
+      # admin JS tests need them, and a selection edit that starts reaching
+      # tests/web_admin must not also have to remember the install.
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
+          cache: "npm"
+
+      - name: Install the pinned Node dependencies
+        run: npm ci
 
       - uses: ./.github/actions/setup-uv-env
 
@@ -700,11 +716,15 @@ jobs:
 
       - uses: ./.github/actions/setup-uv-env
 
-      # Same reason as the test matrix: the admin.js tests run under Node
-      # and fail rather than skip when it is absent under CI=true.
+      # Same reason as the test matrix: the admin JS tests run under Node with
+      # jsdom and fail rather than skip when absent under CI=true.
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
+          cache: "npm"
+
+      - name: Install the pinned Node dependencies
+        run: npm ci
 
       # The mark filter matches the test matrix's ('not slow and not
       # load_sensitive'): the wall-clock tiers' slow regimes do not fit a

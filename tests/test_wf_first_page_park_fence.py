@@ -556,6 +556,60 @@ async def test_fence_spares_substep_map_and_older_epoch_decoys_both_forms(
         assert repaired == 0, f"{form}: the fenced source never re-enters the marker sweep"
 
 
+async def test_the_sql_function_fence_owns_the_no_cursor_park_and_fails_closed_without_a_child(
+    wf_conn: asyncpg.Connection, wf_schema: str
+) -> None:
+    """The catalog function's two faces the decoy matrix does not seed:
+
+    * the §5.4 law's EVERY-park ownership — a first-page park with NO
+      committed ``emit_cursor`` is fenced exactly like a cursor-bearing
+      one (a cursor gate in the parks predicate would strand the first
+      page forever: zero pages have committed, so no cursor can exist);
+    * the fail-closed refusal when the failed-root proof names no causal
+      child — the child argument must come from the derivation that
+      proved the root's failure, never a bare stamp match (a bare stamp
+      could resume the wrong sibling of a mapped source)."""
+    flow_id = await _seed_flow_root(wf_conn, wf_schema, status="failed")
+    source_id = await _seed_parked_source(wf_conn, wf_schema, flow_id, cursor=False)
+    claim_id = await _seed_awaited_ledger(
+        wf_conn,
+        wf_schema,
+        flow_id,
+        source_id,
+        step_key="source",
+        map_index=None,
+        attempt=1,
+        claim_epoch=2,
+    )
+    fenced = await wf_conn.fetchval(
+        f'SELECT "{wf_schema}".fence_not_draining_parked($1::uuid, $2::uuid)',
+        flow_id,
+        source_id,
+    )
+    assert int(fenced) == 1, fenced
+    source_row = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, error_class FROM "{wf_schema}".jobs WHERE id = $1::uuid',
+        source_id,
+    )
+    assert source_row is not None, source_id
+    assert source_row["status"] == "failed", dict(source_row)
+    assert source_row["error_class"] == WORKFLOW_NOT_DRAINING_CLASS, dict(source_row)
+    claim_row = await wf_conn.fetchrow(
+        f'SELECT status::text AS status FROM "{wf_schema}".wf_step_ledger WHERE id = $1::uuid',
+        claim_id,
+    )
+    assert claim_row is not None and claim_row["status"] == "fenced", dict(claim_row or {})
+
+    # The fail-closed face: no causal child in the proof, no fence — a
+    # loud typed refusal, never a best-effort stamp match.
+    with pytest.raises(asyncpg.PostgresError) as refused:
+        await wf_conn.execute(
+            f'SELECT "{wf_schema}".fence_not_draining_parked($1::uuid, NULL)',
+            flow_id,
+        )
+    assert refused.value.sqlstate == "WF003", str(refused.value)
+
+
 async def test_healthy_first_page_park_completes_its_first_page_exactly_once(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
 ) -> None:
@@ -689,16 +743,16 @@ async def test_healthy_first_page_park_completes_its_first_page_exactly_once(
     _ = wf_conn, wf_sql
 
 
-def test_migration_function_fences_the_same_current_claim_core() -> None:
-    """N-8a's parity control: the catalog PL/pgSQL function cannot call the
-    Python renderer, so it inlines the shared current-claim core — this
-    control proves the inline spelling matches
-    :func:`taskq.workflows._sql_claim.current_claim_join` exactly (the
-    same core, never a third identity policy), and that the Python
-    statement's rendered ledger association is byte-identical to the
-    core's own output."""
-    from pathlib import Path
-
+def test_the_python_fence_statement_carries_the_rendered_current_claim_core() -> None:
+    """N-8a's parity control, Python half: the fence statement's ledger
+    association is the RENDERER's own output — the same
+    :func:`taskq.workflows._sql_claim.current_claim_join` core every other
+    claim surface uses, never a third identity policy. The catalog
+    function's half of the parity (the migration's inlined
+    ``fence_not_draining_parked`` spelling) is proven BEHAVIOURALLY by
+    ``test_fence_spares_substep_map_and_older_epoch_decoys_both_forms``,
+    which drives both fence forms on the live schema and asserts they
+    fence exactly the same current-epoch awaited claim."""
     from taskq.workflows._sql_claim import current_claim_join
     from taskq.workflows._sql_finalize import WF_NOT_DRAINING_FENCE_SQL
 
@@ -721,33 +775,6 @@ def test_migration_function_fences_the_same_current_claim_core() -> None:
     # constant is assembled from the renderer, so the equality is the
     # drift-proof).
     assert rendered in WF_NOT_DRAINING_FENCE_SQL
-
-    # The migration function's INLINE spelling: every leg, the same
-    # aliases, the EXPLICIT causal-child argument (F11) with its own
-    # fail-closed null refusal, the strict single-row maximality (the
-    # same probe, one spelling of the tie-break), and no emitted-cursor
-    # gate anywhere in the function.
-    migration = next(Path("src/taskq/migrations").glob("01.00.42_01_*.sql"))
-    function_sql = migration.read_text()
-    assert "fence_not_draining_parked(p_root uuid, p_child uuid)" in function_sql
-    fence_body = function_sql.split("fence_not_draining_parked(p_root uuid, p_child uuid)", 1)[1]
-    assert "p_child IS NULL" in fence_body, (
-        "the explicit child id fails closed when the failed-root proof has none"
-    )
-    assert "j.metadata ? 'emit_cursor'" not in fence_body, (
-        "the §5.4 fence owns EVERY exact park — the cursor gate must not exist"
-    )
-    assert "l.job_id = fenced.id" in fence_body
-    assert "l.claim_epoch = fenced.claim_epoch" in fence_body
-    assert "l.step_key = fenced.step_key" in fence_body
-    assert "l.map_index IS NOT DISTINCT FROM fenced.map_index" in fence_body
-    assert "AND l.status = 'awaited'" in fence_body
-    assert "NOT EXISTS" in fence_body, (
-        "the migration's inline spelling carries the strict single-row "
-        "maximality — one winner can never fence two rows"
-    )
-    assert "(newer.attempt, newer.updated_at, newer.id)" in fence_body
-    assert "(l.attempt, l.updated_at, l.id)" in fence_body
 
 
 async def test_cancelled_parked_peer_is_never_failed_a_second_time(

@@ -1,5 +1,8 @@
 """Tests for taskq.web.health: create_health_router FastAPI router."""
 
+import subprocess
+import sys
+import textwrap
 from types import SimpleNamespace
 
 import asyncpg
@@ -15,10 +18,10 @@ from taskq.web.health import create_health_router
 from taskq.worker._watchdog import LoopLiveness
 from taskq.worker.health import build_ready_body, compute_health
 from taskq.worker.shutdown import ShutdownPhase
-from tests._import_discipline import imports_guarded_by_try, module_level_imports
 
-pytestmark = [pytest.mark.fastapi]
-pytestmark = pytest.mark.asyncio
+# asyncio_mode = "auto" collects the async tests here; an unconditional
+# asyncio marker would warn on the synchronous import check below.
+pytestmark = pytest.mark.fastapi
 
 
 @pytest.fixture(autouse=True)
@@ -208,25 +211,64 @@ async def test_ready_503_when_pg_ping_fails() -> None:
 
 # ── Import discipline ─────────────────────────────────────────────────
 
+#: Import ``taskq.web.health`` in an interpreter where the ``[fastapi]`` extra
+#: is genuinely absent (a ``sys.meta_path`` finder reports it missing the way
+#: a core-only install would). A guarded import with a degraded fallback keeps
+#: this import succeeding, so the endpoint silently not existing is the red.
+_IMPORT_HEALTH_WITHOUT_FASTAPI = textwrap.dedent(
+    """\
+    import sys
 
-def test_fastapi_is_a_hard_dependency_of_the_health_router() -> None:
-    """FastAPI must be imported outright, not behind a try/except.
 
-    A guarded import makes the dependency optional by construction: the except
-    arm decides what happens without it and the module still imports, so a
-    missing FastAPI surfaces as a health endpoint that quietly is not there
-    rather than as an ImportError at startup. Parsed rather than regexed -
-    the previous check only matched one particular spelling of the pattern and
-    would have missed `try:\n    from fastapi import ...`.
+    class _FastAPIAbsent:
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname == "fastapi" or fullname.startswith("fastapi."):
+                raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+            return None
+
+
+    sys.meta_path.insert(0, _FastAPIAbsent())
+
+    try:
+        import taskq.web.health
+    except ImportError as exc:
+        assert "fastapi" in str(exc).lower(), (
+            f"importing taskq.web.health without the [fastapi] extra failed "
+            f"without naming FastAPI: {exc}"
+        )
+        if isinstance(exc, ModuleNotFoundError):
+            assert exc.name == "fastapi", (
+                f"importing taskq.web.health without the [fastapi] extra failed on "
+                f"{exc.name!r}, not on fastapi: {exc}"
+            )
+    else:
+        raise AssertionError(
+            "taskq.web.health imported with the [fastapi] extra absent: the "
+            "health router must depend on it outright, so a core-only install "
+            "fails at import instead of serving without the endpoints"
+        )
     """
-    import taskq.web.health as health_mod
+)
 
-    guarded = {name for name in imports_guarded_by_try(health_mod) if name.startswith("fastapi")}
-    assert not guarded, f"fastapi imported behind a try/except: {sorted(guarded)}"
-    assert any(
-        name == "fastapi" or name.startswith("fastapi.")
-        for name in module_level_imports(health_mod)
-    ), "fastapi must be imported at module level"
+
+def test_the_health_router_requires_the_fastapi_extra() -> None:
+    """Without the ``[fastapi]`` extra, importing the health module raises
+    rather than exposing a silently endpoint-less router.
+
+    The proof is real import behaviour in a fresh interpreter, so a transitive
+    or ``try``-guarded fastapi import is exercised the same way a direct,
+    unguarded one is - neither can hide behind the module the test process
+    already imported successfully.
+    """
+    result = subprocess.run(  # noqa: S603  # Why: argv is a fixed literal list - the interpreter and an in-repo check string, never user input.
+        [sys.executable, "-c", _IMPORT_HEALTH_WITHOUT_FASTAPI],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, (
+        f"import-discipline check failed (stdout: {result.stdout!r}, stderr: {result.stderr!r})"
+    )
 
 
 # ── Helper-parity behavioural test ────────────────────────────────────

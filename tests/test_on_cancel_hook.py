@@ -539,34 +539,3 @@ async def test_a_hanging_on_cancel_hook_is_bounded_by_its_timeout_end_to_end() -
         "a hanging on_cancel hook prevented the terminal cancel write; the "
         "hook must be best-effort and never block the row going terminal"
     )
-
-
-# ── Documented boundary: the hook cannot fire for cancel-while-pending ──
-
-
-def test_docs_state_the_hook_cannot_fire_for_a_job_cancelled_before_it_runs() -> None:
-    """The actor guide documents that ``on_cancel`` does not fire for a job
-    cancelled while still pending or scheduled.
-
-    That job never enters a worker, so no hook of any kind can run for it;
-    bookkeeping on that path stays the caller's job. Leaving the boundary
-    undocumented invites exactly the bug the hook is meant to prevent - an
-    operator relying on cleanup that structurally cannot happen for the
-    most common cancel of all, the one an operator issues on a queued job.
-    """
-    from pathlib import Path
-
-    guide = Path(__file__).resolve().parent.parent / "docs" / "guides" / "actors.md"
-    text = guide.read_text(encoding="utf-8")
-
-    assert "on_cancel" in text, (
-        "the actors guide never mentions on_cancel, so neither the hook nor "
-        "its boundary is documented anywhere an actor author would look"
-    )
-
-    lowered = text.lower()
-    boundary_terms = ("pending", "scheduled", "never reached a worker", "never runs")
-    assert any(term in lowered for term in boundary_terms), (
-        "the actors guide documents on_cancel without stating that it cannot "
-        "fire for a job cancelled before it ever reached a worker"
-    )

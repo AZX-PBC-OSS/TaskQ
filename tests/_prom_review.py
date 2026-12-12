@@ -222,8 +222,8 @@ def _schema() -> str:
     """The probe's TaskQ schema, read per call.
 
     A module-level ``SCHEMA`` constant is the shared/stale-constant
-    anti-pattern the suite-hygiene pin bans; the env var is the one honest
-    source and every site reads it at call time instead.
+    anti-pattern; the env var is the one honest source and every site reads
+    it at call time instead.
     """
     return os.environ["PROBE_SCHEMA"]
 
@@ -689,7 +689,7 @@ METRICS_PORT = int(os.environ["PROBE_METRICS_PORT"])
 
 def _schema() -> str:
     """The probe's TaskQ schema, read per call - never a shared module
-    constant (the suite-hygiene pin's anti-pattern)."""
+    constant (the shared/stale-constant anti-pattern)."""
     return os.environ["PROBE_SCHEMA"]
 
 

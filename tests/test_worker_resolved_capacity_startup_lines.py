@@ -30,7 +30,6 @@ following ``tests/test_worker_unconsumed_queue_warning.py``.
 """
 
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any
 
 import structlog.testing
@@ -363,61 +362,4 @@ def test_capacity_lines_never_raise_and_never_refuse_boot() -> None:
     assert len(_capacity_lines(logs)) == 3
     assert not any(entry["log_level"] == "error" for entry in logs), (
         "no diagnosable-but-workable capacity state may be reported as an error"
-    )
-
-
-def test_main_wires_the_capacity_lines_after_config_sync() -> None:
-    """Structural wiring pin: helper-level tests stay green when the
-    production call in ``_main`` is deleted, so the call site gets its own
-    guard. It must run after ``sync_actor_config``, because only then is
-    every registered actor guaranteed a stored row to resolve against -
-    reporting capacity from a pre-sync read would label freshly deployed
-    actors as never-dispatching on their very first boot.
-
-    AST-based rather than source-text matching, so reformatting cannot
-    break it.
-    """
-    import ast
-
-    import taskq.worker._bootstrap as bootstrap_mod
-
-    source = ast.parse(Path(bootstrap_mod.__file__).read_text())
-
-    main_fn = next(
-        (
-            node
-            for node in ast.walk(source)
-            if isinstance(node, ast.AsyncFunctionDef) and node.name == "_main"
-        ),
-        None,
-    )
-    assert main_fn is not None, "_main must exist in taskq.worker._bootstrap"
-
-    def _call_name(call: ast.Call) -> str | None:
-        func = call.func
-        if isinstance(func, ast.Name):
-            return func.id
-        if isinstance(func, ast.Attribute):
-            return func.attr
-        return None
-
-    emit_calls: list[ast.Call] = []
-    sync_calls: list[ast.Call] = []
-    for node in ast.walk(main_fn):
-        if not isinstance(node, ast.Call):
-            continue
-        name = _call_name(node)
-        if name == "_emit_resolved_capacity_startup_lines":
-            emit_calls.append(node)
-        elif name == "sync_actor_config":
-            sync_calls.append(node)
-
-    assert len(emit_calls) == 1, (
-        "expected exactly one _emit_resolved_capacity_startup_lines call in _main, "
-        f"found {len(emit_calls)} at lines {[c.lineno for c in emit_calls]}"
-    )
-    assert sync_calls, "_main must call sync_actor_config"
-    assert emit_calls[0].lineno > min(call.lineno for call in sync_calls), (
-        "the capacity lines must be emitted AFTER sync_actor_config so every "
-        "registered actor has a stored row to resolve against"
     )

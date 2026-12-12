@@ -13,17 +13,19 @@ held signals, and the audit row commit together or not at all.
 
 Face C is the IMPORT LAW (§16.1's sibling): the cancel path is workflow
 engine (core deps only) — it must never reach the admin package (whose
-``__init__`` imports the ``fastapi`` extra). Rejected LIVE on the unfixed tree:
-``FlowRunner.cancel_workflow``'s lazy ``from taskq.web.admin._audit
-import …`` makes ``cancel_workflow`` raise ``ModuleNotFoundError`` on a
-base ``taskq[flows]`` install. The pin is strict-xfail until the lane
-moves the audit seam to a deps-free home; the fix flips this to XPASS-
-strict (a red that tells you to remove the marker), which is the scenario.
+``__init__`` imports the ``fastapi`` extra), because the audit seam lives in
+:mod:`taskq.audit`. A base ``taskq[flows]`` install is proven directly: a
+fresh interpreter that refuses both names imports the engine and audit core,
+then completes a real cancel against PostgreSQL.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
+import subprocess  # Why: the import law is proven in a fresh interpreter; argv contains no user input.
+import sys
+import textwrap
 from typing import Any
 
 import asyncpg
@@ -147,42 +149,104 @@ async def test_cancel_on_a_one_connection_pool_completes_atomically(
     )
 
 
-def test_the_cancel_path_never_imports_the_admin_package() -> None:
-    """FACE C — the import law: the workflows engine is core-deps-only;
-    no module under ``taskq/workflows/`` may import ``taskq.web.admin``
-    at any scope (module-level or function-local). AST-walked, both
-    scopes — the function-local lazy import is exactly where the
-    rejected seam lived.
+#: The import law, proven where a base ``taskq[flows]`` install lives: a
+#: fresh interpreter whose ``sys.meta_path`` refuses the admin package and the
+#: ``[fastapi]`` extra. Importing alone cannot reach a function-local import, so
+#: the script also cancels a real flow before checking ``sys.modules``.
+_CANCEL_WITHOUT_ADMIN = textwrap.dedent(
+    """\
+    import asyncio
+    import os
+    import sys
+    import uuid
 
-    The strict marker turned
-    XPASS the moment the fix landed (the audit seam moved to the
-    deps-free :mod:`taskq.audit`; the compat shim
-    ``taskq.web.admin._audit`` re-exports it and the engine never
-    imports the admin package). The pin now stands GREEN as the law:
-    any re-introduction of an admin import in the engine — including
-    the lazy shape — reds here."""
-    import ast
-    from pathlib import Path
+    import asyncpg
 
-    pkg = Path(__file__).resolve().parents[1] / "src" / "taskq" / "workflows"
-    offenders: list[str] = []
-    for path in sorted(pkg.rglob("*.py")):
-        tree = ast.parse(path.read_text(), filename=str(path))
-        for node in ast.walk(tree):
-            # (target, lineno) captured inside the narrowed branches: the
-            # walk's bare ast.AST carries no lineno (pyright's gate).
-            target: str | None = None
-            lineno = 0
-            if isinstance(node, ast.ImportFrom) and node.module:
-                target, lineno = node.module, node.lineno
-            elif isinstance(node, ast.Import):
-                target, lineno = (node.names[0].name if node.names else None), node.lineno
-            if target and target.startswith("taskq.web.admin"):
-                offenders.append(f"{path.name}:{lineno} imports {target}")
-    assert not offenders, (
-        "the workflows engine imports the admin package (the fastapi extra) — "
-        "the cancel path breaks on a base install: " + "; ".join(offenders)
+
+    class _AdminSurfaceAbsent:
+        def find_spec(self, fullname, path=None, target=None):
+            if fullname in ("fastapi", "taskq.web.admin") or fullname.startswith(
+                ("fastapi.", "taskq.web.admin.")
+            ):
+                raise ModuleNotFoundError(f"No module named {fullname!r}", name=fullname)
+            return None
+
+
+    sys.meta_path.insert(0, _AdminSurfaceAbsent())
+
+    import taskq.audit
+    import taskq.workflows.engine
+    from taskq.workflows import cancel_workflow_run
+
+
+    async def cancel():
+        pool = await asyncpg.create_pool(
+            os.environ["TASKQ_TEST_PG_DSN"], min_size=1, max_size=1
+        )
+        try:
+            cancelled = await cancel_workflow_run(
+                pool,
+                schema=os.environ["TASKQ_TEST_WF_SCHEMA"],
+                flow_id=uuid.UUID(sys.argv[1]),
+                reason="base-install cancel",
+                principal="base-install-check",
+            )
+            if cancelled != 1:
+                raise AssertionError(f"the seeded flow was not cancelled: {cancelled}")
+        finally:
+            await pool.close()
+
+
+    asyncio.run(cancel())
+
+    loaded = sorted(
+        name
+        for name in sys.modules
+        if name == "fastapi"
+        or name.startswith("fastapi.")
+        or name == "taskq.web.admin"
+        or name.startswith("taskq.web.admin.")
     )
+    if loaded:
+        raise AssertionError(
+            "the cancel path reached the admin package (the fastapi extra) "
+            f"with it absent: {loaded}"
+        )
+    """
+)
+
+
+async def test_the_cancel_path_never_imports_the_admin_package(
+    wf_conn: asyncpg.Connection, wf_schema: str, module_pg_schema: Any
+) -> None:
+    """A real cancel completes in a fresh interpreter where ``fastapi`` and
+    ``taskq.web.admin`` are unimportable, including the function-local audit
+    import, and neither package reaches ``sys.modules``."""
+    from tests._wf_fixtures import seed_flow
+
+    flow_id = await seed_flow(wf_conn, wf_schema, workflow="base_install_cancel")
+    result = await asyncio.to_thread(
+        subprocess.run,  # Why: fixed interpreter/check argv plus a fixture-minted run id, never user input.
+        [sys.executable, "-c", _CANCEL_WITHOUT_ADMIN, str(flow_id)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        env={
+            **os.environ,
+            "TASKQ_TEST_PG_DSN": str(module_pg_schema.pg_dsn),
+            "TASKQ_TEST_WF_SCHEMA": wf_schema,
+        },
+    )
+    assert result.returncode == 0, (
+        "the cancel path does not complete without the admin package / "
+        f"[fastapi] extra:\n{result.stdout}\n{result.stderr}"
+    )
+    assert await _cancel_state(wf_conn, wf_schema, flow_id) == {
+        "root": "cancelled",
+        "signal": None,
+        "audit_rows": 1,
+    }
 
 
 async def test_the_canonical_module_attr_patch_lands_exactly_one_row(

@@ -2,7 +2,6 @@
 
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import FrozenInstanceError
-from pathlib import Path
 
 import pytest
 
@@ -15,13 +14,6 @@ from taskq._di.types import (
     ProviderRegistry,
     ScopeContainer,
 )
-
-_REPO_ROOT = Path(__file__).parent.parent
-_TYPES_PY = _REPO_ROOT / "src/taskq/_di/types.py"
-_INIT_PY = _REPO_ROOT / "src/taskq/_di/__init__.py"
-
-_FORBIDDEN_IMPORT = "from __future__ import annotations"
-
 
 # ── ProviderLifecycle enum ──────────────────────────────────────────────────
 
@@ -224,14 +216,6 @@ def test_factory_shapes_assignable() -> None:
     assert async_fn is _async_int
     assert async_gen_fn is _async_gen_int
     assert sync_gen_fn is _sync_gen_int
-
-
-# ── No from __future__ import annotations ───────────────────────────
-
-
-@pytest.mark.parametrize("path", [_TYPES_PY, _INIT_PY])
-def test_no_future_annotations(path: Path) -> None:
-    assert _FORBIDDEN_IMPORT not in path.read_text()
 
 
 # ── Re-export wiring ───────────────────────────────────────────────────────

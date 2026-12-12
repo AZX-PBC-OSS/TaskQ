@@ -227,8 +227,8 @@ class _CronRig:
         # Scoped to this database: pg_stat_activity is cluster-wide and the shared
         # container hosts every xdist worker's database, so a pid-only filter can be
         # answered by a foreign backend that recycled the pid - the cron conn's
-        # state read from another test's session. tests/test_suite_hygiene.py pins
-        # the scope.
+        # state read from another test's session. Keep every pg_stat_activity
+        # read fenced to a database or to one backend this test opened.
         state = await self.deps.dispatcher_pool.fetchval(
             "SELECT state FROM pg_stat_activity WHERE pid = $1 AND datname = current_database()",
             self.cron_conn.get_server_pid(),

@@ -47,8 +47,14 @@ from taskq.settings import WorkerSettings
 
 _DSN = "postgresql://taskq:taskq@localhost:5432/taskq"
 
-# One representative per classified family (the full table is the module
-# docstring's content; the pins here hold the table's load-bearing members).
+# Load-bearing members of the classification table (whose full contents and
+# rationale live in the production module's docstring).
+_PG_WRITE_FAILURE_EVENTS = (
+    "cancel-pg-write-failed",
+    "force-cancel-pg-write-failed",
+    "release-pg-write-failed",
+)
+
 _HAPPY_REPRESENTATIVES = (
     "state-change",
     "cancel_phase_change",
@@ -73,6 +79,10 @@ _ANOMALY_REPRESENTATIVES = (
     "heartbeat-tick-failure",
     "heartbeat-tick-unexpected-error",
     "terminal-write-failed",
+    # The shutdown orchestrator's last-resort durability failures: emitted at
+    # WARNING today (so they survive every level by the level rule alone);
+    # classification is what keeps a re-levelled call site deliberate.
+    *_PG_WRITE_FAILURE_EVENTS,
     "isolate-self-complete",  # warning-level in production (the heartbeat's
     # shutdown path emits it at .warning); survives warning by name either way
     "rate-limit-dependency-failure",
@@ -364,6 +374,77 @@ def test_filter_at_off_keeps_warning_and_above(events_level: object) -> None:
         "cron-tick-failed",
         "sweep-expired-locks-failed",
     } <= survivors
+
+
+@pytest.mark.parametrize("event_name", _PG_WRITE_FAILURE_EVENTS)
+def test_pg_write_failures_drop_relevelled_info_lines_but_keep_warnings_at_off(
+    events_level: object, event_name: str
+) -> None:
+    """Classification still governs a durability failure re-levelled to INFO.
+
+    The production call sites emit WARNING, which survives ``off`` by level
+    alone. The INFO arm proves their names remain classified anomalies rather
+    than passing vacuously through the fail-open path.
+    """
+    assert _capture_with_filter("info", (event_name,)) == [
+        {"event": event_name, "methods": ["info", "warning", "error"]}
+    ], "the INFO precondition must reach the stream before the off assertion can prove suppression"
+
+    obs_mod.set_events_level("off")
+    structlog.configure(
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
+    log = obs_mod.get_logger("taskq.worker.shutdown")
+
+    with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
+        log.info(event_name)
+    assert cap == []
+
+    with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
+        log.warning(event_name)
+    assert [entry["event"] for entry in cap] == [event_name]
+
+
+def test_cron_conn_family_follows_events_level_at_off(events_level: object) -> None:
+    """At ``off`` the cron connection-repair family's INFO-method member is
+    dropped like every classified anomaly, while its WARNING-method members
+    still reach the operator.
+
+    The family is the leader's dedicated cron connection (``worker/leader.py``):
+    ``cron-conn-repaired`` reports at INFO that a tick failed and the
+    connection's transaction state had to be rolled back, so an unclassified
+    member would fail OPEN and survive ``off`` beside siblings that do not.
+    """
+    repaired = ("cron-conn-repaired",)
+    assert _capture_with_filter("info", repaired) == [
+        {"event": "cron-conn-repaired", "methods": ["info", "warning", "error"]}
+    ], "cron-conn-repaired no longer reaches the info-level stream at INFO"
+
+    obs_mod.set_events_level("off")
+    structlog.configure(
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
+    log = obs_mod.get_logger("taskq.worker.leader")
+    with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
+        log.info("cron-conn-repaired")
+    assert cap == [], (
+        "cron-conn-repaired is the family's INFO-method member: at off it must be "
+        "dropped with every other classified INFO-method anomaly"
+    )
+    for name in (
+        "cron-conn-lost",
+        "cron-conn-repair-failed",
+        "cron-conn-repair-cut",
+        "cron-conn-repair-escalated",
+    ):
+        with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
+            log.warning(name)
+        assert [e["event"] for e in cap] == [name], (
+            f"{name} must survive events_level=off at WARNING: off never blinds "
+            "the operator to a cron connection loss, cut, failure or escalation"
+        )
 
 
 # ── debug: adds the internals ────────────────────────────────────────

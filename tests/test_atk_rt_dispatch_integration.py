@@ -186,7 +186,7 @@ class _StageScriptBackend:
         # Local schema name: the scripted conns discriminate by SQL shape,
         # never by schema, so this is an opaque marker (the real-PG lanes
         # below mint their own per-test schema). A module-level constant
-        # here trips the suite-hygiene module-schema ban.
+        # here would be shared by every test in this file.
         schema = "taskq"
         spec = self.rounds[min(self.i, len(self.rounds) - 1)]
         self.i += 1

@@ -1,0 +1,607 @@
+"use strict";
+
+/*
+ * Drives the real src/taskq/web/static/workflows.js under Node against a
+ * jsdom window populated with the real server-rendered workflow_detail.html
+ * template (passed on stdin as JSON by tests/web_admin/_fixtures.py), and
+ * prints one JSON report of what the page script did.
+ *
+ * The assertions live in the Python modules that own the behaviours:
+ * tests/web_admin/test_workflows_page.py (the run page's interactions) and
+ * tests/web_admin/test_wf_hc_cures_pins.py (the live frame patch and the node
+ * panel's render).
+ *
+ * Usage: node workflows_page_runtime.js < payload.json
+ */
+
+const fs = require("fs");
+const path = require("path");
+const { JSDOM } = require("jsdom");
+
+const STATIC_JS = path.resolve(
+    __dirname,
+    "..",
+    "..",
+    "src",
+    "taskq",
+    "web",
+    "static",
+    "workflows.js"
+);
+
+const HOSTILE_MARKUP = "<img src=x onerror=alert(1)>";
+const HOSTILE_SCRIPT = "<script>alert(1)</script>";
+const WALK_NOTE =
+    "the display shows the first 9000 characters of 42000 - 33000 not shown";
+const MERMAID_MARKUP =
+    '<svg data-renderer="mermaid">' +
+    ["solo", "pruned", "done"]
+        .map((key) => `<g id="flowchart-${key}-1" class="node"><polygon></polygon></g>`)
+        .join("") +
+    "</svg>";
+
+const report = { errors: [] };
+
+async function stage(name, fn) {
+    try {
+        return await fn();
+    } catch (err) {
+        // Reported, never swallowed: a stage that blew up is a finding, and the
+        // Python side asserts this list is empty before anything else.
+        report.errors.push({
+            stage: name,
+            name: err && err.name,
+            message: err && err.message,
+            stack: err && err.stack,
+        });
+        return null;
+    }
+}
+
+function settle() {
+    // Every async surface here is a promise chain (the mermaid render, the
+    // fetches); draining the microtask queue is the whole wait. No timers, so
+    // the harness is deterministic and never sleeps.
+    return new Promise((resolve) => setImmediate(resolve));
+}
+
+async function settleAll() {
+    for (let round = 0; round < 8; round += 1) await settle();
+}
+
+function snapshotNode(key, status, errorClass) {
+    return {
+        key,
+        status,
+        error_class: errorClass || null,
+        hold: false,
+        map_done: 0,
+        map_children: 0,
+        deferral_label: null,
+        deadline_label: null,
+    };
+}
+
+// ── the panel payloads the routes serve ─────────────────────────────────
+
+function io(patch) {
+    return Object.assign(
+        {
+            input: null,
+            result: null,
+            capture: null,
+            capture_suppressed: false,
+            capture_pruned: false,
+        },
+        patch || {}
+    );
+}
+
+const PANEL_PAYLOADS = {
+    solo: {
+        key: "solo",
+        map_index: null,
+        status: "failed",
+        attempt: 2,
+        max_attempts: 3,
+        retry_kind: "transient",
+        trace_id: null,
+        cache_hit: null,
+        error_class: "EvilError",
+        error_message: HOSTILE_MARKUP,
+        parent: null,
+        timeline: [],
+        io: io({
+            capture: { input: '{"doc":"d1"}', error: "the armed failure" },
+            capture_attempt: 2,
+            capture_status: "failed",
+        }),
+        children: [],
+        children_total: 0,
+    },
+    pruned: {
+        key: "pruned",
+        map_index: null,
+        status: "failed",
+        attempt: 1,
+        max_attempts: 3,
+        retry_kind: null,
+        trace_id: null,
+        cache_hit: null,
+        error_class: "RuntimeError",
+        error_message: "the failure",
+        parent: null,
+        timeline: [],
+        io: io({ capture_pruned: true }),
+        children: [],
+        children_total: 0,
+    },
+    done: {
+        key: "done",
+        map_index: null,
+        status: "succeeded",
+        attempt: 1,
+        max_attempts: 1,
+        retry_kind: null,
+        trace_id: null,
+        cache_hit: null,
+        error_class: null,
+        error_message: null,
+        parent: null,
+        timeline: [],
+        io: io({
+            result: { text: HOSTILE_SCRIPT, truncated: false, walk_note: WALK_NOTE },
+        }),
+        children: [
+            { map_index: 0, status: "succeeded", attempt: 1, max_attempts: 1, error_class: null },
+            { map_index: 1, status: "succeeded", attempt: 1, max_attempts: 1, error_class: null },
+        ],
+        children_total: 8,
+    },
+};
+
+function panelPayloadFor(url) {
+    const key = decodeURIComponent(url.split("/nodes/")[1].split("?")[0]);
+    const payload = PANEL_PAYLOADS[key];
+    if (!payload) throw new Error("the harness serves no panel payload for " + key);
+    return payload;
+}
+
+// ── DOM helpers over the real jsdom window ──────────────────────────────
+
+function mustQuery(root, selector) {
+    const found = root.querySelector(selector);
+    if (!found) throw new Error("missing element in rendered template: " + selector);
+    return found;
+}
+
+function rowFor(doc, cssEscape, key) {
+    return mustQuery(doc, '[data-wf-node-row="' + cssEscape(key) + '"]');
+}
+
+function liveRetryForm(row, key) {
+    const form = row.querySelector('[data-wf-node-actions] [data-wf-form="rerun-node"]');
+    if (!form) throw new Error("the failed row " + key + " carries no live retry form");
+    return form;
+}
+
+function fieldValue(form, name) {
+    const input = form.querySelector('[name="' + name + '"]');
+    return input ? input.value : null;
+}
+
+function graphFacts(node) {
+    return {
+        tabindex: node.getAttribute("tabindex"),
+        role: node.getAttribute("role"),
+        ariaLabel: node.getAttribute("aria-label"),
+        // SVG elements expose class via the attribute in browsers (className is
+        // an SVGAnimatedString rather than a plain string).
+        className: node.getAttribute("class") || "",
+    };
+}
+
+function ioBlocks(panelIo) {
+    // renderIo appends a header <div> + a <pre> per block.
+    return Array.from(panelIo.children).reduce((blocks, child) => {
+        if (child.tagName === "DIV") blocks.push({ header: child.textContent, body: "" });
+        if (child.tagName === "PRE" && blocks.length) {
+            blocks[blocks.length - 1].body = child.textContent;
+        }
+        return blocks;
+    }, []);
+}
+
+function panelFacts(page) {
+    const blocks = ioBlocks(page.panelIo);
+    return {
+        key: page.panelKey.textContent,
+        headers: blocks.map((block) => block.header),
+        bodies: blocks.map((block) => block.body),
+        text: page.panelBody.textContent,
+        hidden: page.panel.classList.contains("hidden"),
+        errorHidden: page.panelError.classList.contains("hidden"),
+        errorText: page.panelError.textContent,
+    };
+}
+
+function dispatchSubmit(domWindow, form) {
+    const event = new domWindow.Event("submit", { bubbles: true, cancelable: true });
+    form.dispatchEvent(event);
+    return event;
+}
+
+// The confirm guard's own contract: one dialog per submit, and a declined
+// dialog submits nothing.
+function confirmGuard(page, form) {
+    page.confirmAnswer = false;
+    page.confirms.length = 0;
+    const declined = dispatchSubmit(page.domWindow, form);
+    const declinedMessages = page.confirms.slice();
+    page.confirmAnswer = true;
+    page.confirms.length = 0;
+    const accepted = dispatchSubmit(page.domWindow, form);
+    const acceptedMessages = page.confirms.slice();
+    return {
+        declinedMessages,
+        declinedPrevented: declined.defaultPrevented,
+        acceptedMessages,
+        acceptedPrevented: accepted.defaultPrevented,
+    };
+}
+
+function note(form) {
+    const last = form.lastElementChild;
+    return last ? { text: last.textContent, className: last.className } : null;
+}
+
+function frame(page, state) {
+    const stream = page.eventSources[page.eventSources.length - 1];
+    stream.handlers.run_state({ data: JSON.stringify(state) });
+}
+
+function requestsSince(page, count) {
+    return page.requests.slice(count).map((request) => request.url);
+}
+
+// ── the scenario ────────────────────────────────────────────────────────
+
+async function pageScenario() {
+    const payload = JSON.parse(fs.readFileSync(0, "utf8"));
+    const runId = payload.runId;
+    const basePath = payload.basePath;
+    const hostileKey = payload.hostileKey;
+
+    const dom = new JSDOM(payload.html, {
+        url: "http://test" + basePath + "/workflows/" + runId,
+    });
+    const domWindow = dom.window;
+
+    try {
+        const doc = domWindow.document;
+        const cssEscape = domWindow.CSS.escape.bind(domWindow.CSS);
+
+        // Record every innerHTML assignment made by workflows.js while still
+        // delegating to jsdom's real HTML/SVG parser.
+        const markupWrites = [];
+        const innerHtmlDescriptor = Object.getOwnPropertyDescriptor(
+            domWindow.Element.prototype,
+            "innerHTML"
+        );
+        Object.defineProperty(domWindow.Element.prototype, "innerHTML", {
+            configurable: true,
+            enumerable: innerHtmlDescriptor.enumerable,
+            get() {
+                return innerHtmlDescriptor.get.call(this);
+            },
+            set(value) {
+                markupWrites.push({ tag: this.tagName, markup: String(value) });
+                innerHtmlDescriptor.set.call(this, value);
+            },
+        });
+
+        const page = {
+            domWindow,
+            document: doc,
+            graphHost: mustQuery(doc, "#wf-graph-host"),
+            derived: mustQuery(doc, '[data-wf="derived-status"]'),
+            panel: mustQuery(doc, "#wf-panel"),
+            panelKey: mustQuery(doc, '#wf-panel [data-panel="key"]'),
+            panelBody: mustQuery(doc, '#wf-panel [data-panel="body"]'),
+            panelError: mustQuery(doc, '#wf-panel [data-panel="error"]'),
+            panelIo: mustQuery(doc, '#wf-panel [data-panel="io"]'),
+            rerunForm: mustQuery(doc, 'form[data-wf-form="rerun-run"]'),
+            abandonForm: mustQuery(doc, 'form[data-wf-form="abandon"]'),
+            resolveForm: mustQuery(doc, 'form[data-wf-form="resolve"]'),
+            requests: [],
+            confirms: [],
+            eventSources: [],
+            confirmAnswer: true,
+        };
+
+        class EventSourceStub {
+            constructor(url) {
+                this.url = String(url);
+                this.handlers = {};
+                page.eventSources.push(this);
+            }
+            addEventListener(name, handler) {
+                this.handlers[name] = handler;
+            }
+            close() {}
+        }
+
+        let resolveCount = 0;
+        let abandonCount = 0;
+        const fetchStub = (url, options) => {
+            const request = {
+                url: String(url),
+                method: (options && options.method) || "GET",
+            };
+            if (options && options.body && typeof options.body.entries === "function") {
+                request.fields = Object.fromEntries(options.body.entries());
+            }
+            page.requests.push(request);
+            let body;
+            if (request.url.endsWith("/resolve")) {
+                body =
+                    resolveCount === 0
+                        ? { status: "delivered" }
+                        : resolveCount === 1
+                          ? { status: "no-op", reason: "already resolved by an earlier submit" }
+                          : { status: "refused", reason: "the hold expired before this resolve" };
+                resolveCount += 1;
+            } else if (request.url.endsWith("/abandon")) {
+                body =
+                    abandonCount === 0
+                        ? { status: "delivered" }
+                        : abandonCount === 1
+                          ? { status: "no-op", reason: "already abandoned by an earlier submit" }
+                          : { status: "refused", reason: "the hold expired before this abandon" };
+                abandonCount += 1;
+            } else {
+                body = panelPayloadFor(request.url);
+            }
+            return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+        };
+
+        domWindow.EventSource = EventSourceStub;
+        domWindow.__wfSeq = 0;
+        domWindow.confirm = (message) => {
+            page.confirms.push(String(message));
+            return page.confirmAnswer;
+        };
+        domWindow.mermaid = {
+            initialize() {},
+            render() {
+                return Promise.resolve({ svg: MERMAID_MARKUP });
+            },
+        };
+        domWindow.fetch = fetchStub;
+
+        const define = (name, value) =>
+            Object.defineProperty(global, name, {
+                value,
+                writable: true,
+                configurable: true,
+                enumerable: false,
+            });
+        define("window", domWindow);
+        define("document", doc);
+        define("CSS", domWindow.CSS);
+        define("EventSource", EventSourceStub);
+        define("FormData", domWindow.FormData);
+        define("performance", { now: () => 0 });
+        define("fetch", fetchStub);
+
+        const facts = {};
+        require(STATIC_JS);
+        await settleAll();
+
+        const graphNodeFor = (key) =>
+            mustQuery(page.graphHost, '[data-node-key="' + cssEscape(key) + '"]');
+        const soloRow = rowFor(doc, cssEscape, "solo");
+        const hostileRow = rowFor(doc, cssEscape, hostileKey);
+
+        // ── boot: the graph binds once, then the stream connects ────────
+        facts.boot = {
+            runId,
+            basePath,
+            eventSourceUrl: page.eventSources[0].url,
+            eventSourceCount: page.eventSources.length,
+            graphNode: graphFacts(graphNodeFor("solo")),
+        };
+
+        // ── the live frame patch: a node that fails while you watch ─────
+        frame(page, {
+            seq: 2,
+            run_id: runId,
+            status: "failed",
+            root_status: "failed",
+            map_done: 0,
+            map_children: 0,
+            nodes: [
+                snapshotNode("solo", "failed", "RuntimeError"),
+                snapshotNode(hostileKey, "failed", "KeyError"),
+            ],
+        });
+        await settleAll();
+
+        const liveForm = liveRetryForm(soloRow, "solo");
+        const hostileForm = liveRetryForm(hostileRow, hostileKey);
+        facts.frames = {
+            errorCell: mustQuery(soloRow, "[data-wf-node-error]").textContent,
+            chipClass: mustQuery(soloRow, "[data-wf-node-chip]").className,
+            // Read the content attribute rather than form.action (which real
+            // browsers and happy-dom resolve against window.location.origin).
+            retryAction: liveForm.getAttribute("action"),
+            retryMethod: liveForm.method,
+            retryConfirm: liveForm.getAttribute("data-confirm"),
+            retryCsrf: fieldValue(liveForm, "csrf_token"),
+            hostileErrorCell: mustQuery(hostileRow, "[data-wf-node-error]").textContent,
+            hostileRetryAction: hostileForm.getAttribute("action"),
+        };
+        facts.liveFormConfirm = confirmGuard(page, liveForm);
+
+        // ── a duplicate or older frame never overwrites a fresh one ─────
+        for (const staleSeq of [2, 1]) {
+            frame(page, {
+                seq: staleSeq,
+                run_id: runId,
+                status: "cancelled",
+                root_status: "cancelled",
+                map_done: 0,
+                map_children: 0,
+                nodes: [snapshotNode("solo", "cancelled")],
+            });
+        }
+        await settleAll();
+        facts.staleFrame = {
+            derived: page.derived.textContent,
+            cursor: domWindow.__wfSeq,
+            errorCell: mustQuery(soloRow, "[data-wf-node-error]").textContent,
+            chipText: mustQuery(soloRow, "[data-wf-node-chip]").textContent,
+        };
+
+        // ── the unknown status falls back to the pending face ───────────
+        frame(page, {
+            seq: 3,
+            run_id: runId,
+            status: "running",
+            root_status: "running",
+            map_done: 0,
+            map_children: 0,
+            nodes: [
+                snapshotNode("solo", "exploded status"),
+                snapshotNode(hostileKey, "failed", "KeyError"),
+                snapshotNode("pruned", "failed", "RuntimeError"),
+                snapshotNode("done", "succeeded"),
+            ],
+        });
+        await settleAll();
+        facts.unknownStatus = {
+            chipClass: mustQuery(soloRow, "[data-wf-node-chip]").className,
+            chipText: mustQuery(soloRow, "[data-wf-node-chip]").textContent,
+            graphClass: graphNodeFor("solo").getAttribute("class") || "",
+        };
+        const soloActions = mustQuery(soloRow, "[data-wf-node-actions]");
+        facts.frames.affordanceRemoved =
+            soloActions.textContent === "\u2014" &&
+            soloActions.querySelector('[data-wf-form="rerun-node"]') === null;
+        facts.frames.errorCellCleared = mustQuery(soloRow, "[data-wf-node-error]").textContent;
+
+        // ── keyboard activation: Enter and Space open the panel, Tab does not
+        const fireKey = (target, key) => {
+            const event = new domWindow.KeyboardEvent("keydown", {
+                key,
+                bubbles: true,
+                cancelable: true,
+            });
+            target.dispatchEvent(event);
+            return event;
+        };
+
+        let before = page.requests.length;
+        const enter = fireKey(graphNodeFor("solo"), "Enter");
+        await settleAll();
+        const enterFacts = {
+            prevented: enter.defaultPrevented,
+            urls: requestsSince(page, before),
+        };
+        facts.panel = { failed: panelFacts(page) };
+
+        before = page.requests.length;
+        const space = fireKey(graphNodeFor("done"), " ");
+        await settleAll();
+        const spaceFacts = {
+            prevented: space.defaultPrevented,
+            urls: requestsSince(page, before),
+        };
+        facts.panel.succeeded = panelFacts(page);
+
+        before = page.requests.length;
+        const tab = fireKey(graphNodeFor("solo"), "Tab");
+        await settleAll();
+        facts.keyboard = {
+            enter: enterFacts,
+            space: spaceFacts,
+            tab: { prevented: tab.defaultPrevented, urls: requestsSince(page, before) },
+        };
+
+        // ── the click listener, and the panel's pruned-capture arm ──────
+        before = page.requests.length;
+        graphNodeFor("pruned").dispatchEvent(
+            new domWindow.MouseEvent("click", { bubbles: true, cancelable: true })
+        );
+        await settleAll();
+        facts.panel.clickUrls = requestsSince(page, before);
+        facts.panel.pruned = panelFacts(page);
+
+        // ── one confirm per rerun on the template's own rerun form ──────
+        facts.pageFormConfirm = confirmGuard(page, page.rerunForm);
+        facts.templateRerunConfirm = page.rerunForm.getAttribute("data-confirm");
+
+        // ── the abandon door: a declined confirm never abandons ─────────
+        page.confirmAnswer = false;
+        page.confirms.length = 0;
+        let beforeAbandon = page.requests.length;
+        const declinedAbandon = dispatchSubmit(domWindow, page.abandonForm);
+        const declinedAbandonMessages = page.confirms.slice();
+        await settleAll();
+        const declinedAbandonUrls = requestsSince(page, beforeAbandon);
+        page.confirmAnswer = true;
+        page.confirms.length = 0;
+        beforeAbandon = page.requests.length;
+        const acceptedAbandon = dispatchSubmit(domWindow, page.abandonForm);
+        const acceptedAbandonMessages = page.confirms.slice();
+        await settleAll();
+        const abandonRequests = page.requests.slice(beforeAbandon);
+        facts.abandon = {
+            declinedMessages: declinedAbandonMessages,
+            declinedPrevented: declinedAbandon.defaultPrevented,
+            declinedUrls: declinedAbandonUrls,
+            acceptedMessages: acceptedAbandonMessages,
+            acceptedPrevented: acceptedAbandon.defaultPrevented,
+            acceptedUrls: abandonRequests.map((request) => request.url),
+            acceptedFields: abandonRequests.length ? abandonRequests[0].fields : null,
+            note: note(page.abandonForm),
+        };
+        const beforeNoOpAbandon = page.requests.length;
+        dispatchSubmit(domWindow, page.abandonForm);
+        await settleAll();
+        facts.abandon.noOpUrls = requestsSince(page, beforeNoOpAbandon);
+        facts.abandon.noOpNote = note(page.abandonForm);
+        dispatchSubmit(domWindow, page.abandonForm);
+        await settleAll();
+        facts.abandon.refusedNote = note(page.abandonForm);
+
+        // ── the resolve door: delivered, then the defined no-op ─────────
+        before = page.requests.length;
+        dispatchSubmit(domWindow, page.resolveForm);
+        await settleAll();
+        facts.resolve = {
+            urls: requestsSince(page, before),
+            fields: page.requests[before].fields,
+            deliveredNote: note(page.resolveForm),
+        };
+        dispatchSubmit(domWindow, page.resolveForm);
+        await settleAll();
+        facts.resolve.noOpNote = note(page.resolveForm);
+        dispatchSubmit(domWindow, page.resolveForm);
+        await settleAll();
+        facts.resolve.refusedNote = note(page.resolveForm);
+
+        facts.markupWrites = markupWrites.slice();
+        facts.mermaidMarkup = MERMAID_MARKUP;
+        facts.hostile = { markup: HOSTILE_MARKUP, script: HOSTILE_SCRIPT };
+        facts.walkNote = WALK_NOTE;
+        return facts;
+    } finally {
+        domWindow.close();
+    }
+}
+
+(async () => {
+    report.result = await stage("page", pageScenario);
+    process.stdout.write(JSON.stringify(report));
+})();

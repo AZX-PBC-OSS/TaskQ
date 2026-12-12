@@ -2335,6 +2335,11 @@ async def _archive_expiry_loop(ctx: SweepContext, shutdown: asyncio.Event) -> No
     day; failures retry on the shared backoff ladder; a demotion-cut
     drain is an unfinished day whose remainder the ladder retries, see
     ``_prune_loop``).
+
+    Mirror-maintained on purpose: extracting the shared scaffold into one
+    parameterized loop would risk reordering the demotion-cut latch and the
+    ``leading()`` read whose no-await-between-them contract the demotion race
+    tests pin, so the two loops stay line-aligned by review instead.
     """
     guard = UnexpectedLoopErrorGuard("leader.archive_expiry")
     last_expiry_date: date | None = None

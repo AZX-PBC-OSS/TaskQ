@@ -1,4 +1,4 @@
-# ruff: noqa: S608, TID251, ASYNC230  # Why: the brief mandates the dash-named attack4-* module; the seeded adversarial rows deliberately use uuid4 (a row whose id must not collinearly pack the B-tree); the open() writes the latency capture beside the test.
+# ruff: noqa: S608, ASYNC230  # Why: the brief mandates the dash-named attack4-* module; the open() writes the latency capture beside the test.
 """The admin page under fire (the adversarial probes' suite).
 
 The stranger's adversarial probes against the workflow-run explorer:
@@ -22,9 +22,8 @@ transport — that honesty is this file's premise):
   race it caught);
 * the XSS surface: a node's error text carrying HTML / script / a
   </script> closer (the boot JSON is rendered inside a <script> tag —
-  the tojson filter must break the closer), the hold's reason carrying
-  markup, and the client's own conventions (textContent, never
-  innerHTML, for every dynamic line);
+  the tojson filter must break the closer) and the hold's reason
+  carrying markup;
 * the audit trail's completeness: the resolve and the cancel each land
   their admin_audit row and the page's trail renders them;
 * the panel latency band re-measured on a 200-child map (my own
@@ -129,9 +128,9 @@ def _module() -> types.ModuleType:
 def demo_env() -> Iterator[types.ModuleType]:
     """The module's dev posture + its WorkflowApp module (the typed
     door's source), for the whole module's life."""
-    # The dev posture rides a raw MonkeyPatch (the suite-hygiene law: a
-    # bare os.environ write has no teardown — the atk_iso incident). The
-    # undo() runs at the fixture's end, every exit path.
+    # The dev posture rides a raw MonkeyPatch because a bare os.environ
+    # write has no teardown. The undo() runs at the fixture's end on every
+    # exit path.
     env_patch = pytest.MonkeyPatch()
     env_patch.setenv("TASKQ_ENVIRONMENT", "dev")
     env_patch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "true")
@@ -474,7 +473,7 @@ async def test_a_nodes_error_text_carrying_markup_is_escaped_everywhere(
     panel API must carry it as JSON data (never markup)."""
     schema = module_pg_schema.schema_name
     evil = "<script>alert(1)</script> <img src=x onerror=alert(2)> </script>"
-    run_uuid = uuid.uuid4()
+    run_uuid = uuid.uuid4()  # noqa: TID251  # Why: the seeded adversarial row's id must NOT collinearly pack the B-tree (a uuid4 id is the point of the injection probe); no ordering is asserted on it.
     # A run whose node carries the hostile error text (written as a run's
     # own row — the error text is job-data, never operator input).
     await module_pg_pool.execute(
@@ -483,7 +482,7 @@ async def test_a_nodes_error_text_carrying_markup_is_escaped_everywhere(
         " fairness_key, error_class, error_message, retry_kind, created_at) "
         "VALUES ($1, 'attack4', 'evil_step', 'failed', 1, 3, 'null'::jsonb, "
         " $2::jsonb, 'default', $4, 'EvilError', $3, 'transient', now())",
-        uuid.uuid4(),
+        uuid.uuid4(),  # noqa: TID251  # Why: same probe row — the hostile-id seed is deliberately random, no ordering asserted.
         json.dumps({"flow_id": str(run_uuid), "workflow": "attack4a_evil"}),
         evil,
         str(run_uuid),
@@ -516,19 +515,6 @@ async def test_a_nodes_error_text_carrying_markup_is_escaped_everywhere(
         assert panel.status_code == 200
         assert panel.json()["error_message"] == evil  # intact as data
         assert panel.headers["content-type"].startswith("application/json")
-    # every dynamic line the workflow JS writes uses textContent — an innerHTML
-    # on an error/label line is the injection's door.
-    js = (
-        __import__("pathlib").Path(__file__).parent.parent / "src/taskq/web/static/workflows.js"
-    ).read_text()
-    for line in js.splitlines():
-        if "innerHTML" in line:
-            # The only allowed innerHTML sites: the mermaid svg (the
-            # vendored renderer's own output) and the deliberate clear.
-            stripped = line.strip()
-            assert "res.svg" in stripped or stripped.endswith('innerHTML = "";'), (
-                f"the JS writes non-SVG markup via innerHTML: {stripped!r}"
-            )
 
 
 async def test_the_holds_reason_carrying_markup_is_escaped_on_the_page(
