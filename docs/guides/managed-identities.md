@@ -1228,6 +1228,27 @@ from `WorkerSettings`. That is the point: hand-building one
 each role a full `max_size` pool (`5 x pool_max + 3` per replica) instead of
 `dispatcher_pool_size` / `heartbeat_pool_size` / `worker_pool_size`.
 
+The rotation cadence is overridable too. By default all five Postgres roles
+share one legacy `ReloadSchedule(configured=settings.reload_interval)`. To run
+the worker's rebuilds on the lease-capped cadence instead
+([Capping the configured interval by the active
+lease](#capping-the-configured-interval-by-the-active-lease)), pass
+`reload_schedule=`:
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+connections = build_worker_connections(
+    worker_settings,
+    pg_provider=provider,
+    reload_schedule=ReloadSchedule(configured=3600.0, cap_by_lease=True),
+)
+```
+
+The schedule is adopted verbatim — never re-derived from
+`TASKQ_RELOAD_INTERVAL` — and the same instance is handed to all five
+Postgres factories, so the worker's rebuild coordinator reads one cadence
+off them. Passing a schedule without `pg_provider` is refused (`ValueError`):
+a Redis-only build has no Postgres factory to record leases on.
+
 You only need this when you have a custom entrypoint. Running the stock
 console script, set `TASKQ_PG_CREDENTIAL_PROVIDER` instead
 ([From the CLI](#from-the-cli-no-custom-entrypoint)); with a custom

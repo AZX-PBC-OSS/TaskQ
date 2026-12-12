@@ -2119,6 +2119,7 @@ def build_worker_connections(
     pg_dsn_direct: str | None = None,
     pg_dsn_pooled: str | None = None,
     redis_url: str | None = None,
+    reload_schedule: ReloadSchedule | None = None,
 ) -> WorkerConnections:
     """Build the full set of provider-backed factories for one worker.
 
@@ -2158,15 +2159,46 @@ def build_worker_connections(
     ``dispatcher_pool_size`` / ``heartbeat_pool_size`` / ``worker_pool_size``.
     Overriding the endpoint keeps the budget.
 
+    Shared reload cadence
+    ---------------------
+
+    *reload_schedule* is the one :class:`ReloadSchedule` every Postgres
+    factory built here records leases on - pass
+    ``ReloadSchedule(configured=..., cap_by_lease=True)`` to run the
+    worker's rebuilds on the lease-capped cadence without hand-assembling
+    the five roles and losing their per-role sizing, statement cache,
+    keepalive and timeout wiring. The instance is adopted verbatim - never
+    copied, wrapped, or re-configured from ``settings.reload_interval`` -
+    so a consumer reading the cadence back with :func:`reload_schedule_of`
+    sees exactly the schedule it handed in. Omitted, the builder behaves
+    as it always has: one legacy
+    ``ReloadSchedule(configured=settings.reload_interval)`` shared by all
+    five roles.
+
     Raises ``ValueError`` when no provider is given, when *pg_dsn* is
-    combined with *pg_dsn_direct* / *pg_dsn_pooled*, or when
+    combined with *pg_dsn_direct* / *pg_dsn_pooled*, when
     *redis_provider* is set with no Redis URL available from either
-    *redis_url* or ``settings``: a Redis provider that quietly did nothing
-    is the failure mode this wiring exists to remove.
+    *redis_url* or ``settings``, or when *reload_schedule* is given
+    without *pg_provider* (a Redis-only build has no Postgres factory to
+    record leases on). Raises ``TypeError`` when *reload_schedule* is not
+    a :class:`ReloadSchedule`.
     """
+    # Same fail-closed shape as TaskQ's argument boundary: the schedule's
+    # type is refused before any provider-presence check, and the error
+    # names the type without echoing the value.
+    if reload_schedule is not None and not isinstance(reload_schedule, ReloadSchedule):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: this is a public boundary: a caller ignoring the annotation must fail here with the bad type named, not deep inside a factory build.
+        raise TypeError(
+            "build_worker_connections 'reload_schedule' must be a taskq.auth.ReloadSchedule "
+            f"or None, got {type(reload_schedule).__name__}"
+        )
     if pg_provider is None and redis_provider is None:
         raise ValueError(
             "build_worker_connections requires at least one of pg_provider / redis_provider"
+        )
+    if reload_schedule is not None and pg_provider is None:
+        raise ValueError(
+            "build_worker_connections 'reload_schedule' requires 'pg_provider': a "
+            "Redis-only build has no Postgres factory to record leases on"
         )
     if pg_dsn is not None and (pg_dsn_direct is not None or pg_dsn_pooled is not None):
         raise ValueError(
@@ -2216,8 +2248,14 @@ def build_worker_connections(
         # the cadence is the shortest lease any of them was granted, under
         # the operator's TASKQ_RELOAD_INTERVAL when that is set (see
         # ReloadSchedule). The reload coordinator reads it back off the
-        # factories with reload_schedule_of.
-        schedule = ReloadSchedule(configured=settings.reload_interval)
+        # factories with reload_schedule_of. A caller-supplied schedule is
+        # adopted verbatim: capping it by settings.reload_interval here
+        # would silently drop the cap_by_lease ceiling it was chosen for.
+        schedule = (
+            reload_schedule
+            if reload_schedule is not None
+            else ReloadSchedule(configured=settings.reload_interval)
+        )
         direct_tls = settings.pg_direct_tls
 
         pooled_reaches_pooler = settings.pg_is_pooled
