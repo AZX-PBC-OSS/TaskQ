@@ -87,7 +87,7 @@ from taskq.constants import (
 from taskq.constants import (
     require_schema,
 )
-from taskq.obs import get_logger
+from taskq.obs import get_logger, safe_exception_message
 from taskq.obs._exporter import neutralize_prometheus_pull_env
 from taskq.queue_capacity import QueueCapacityPolicy, validate_queue_int_mapping
 from taskq.worker._supervisor_health_pool import (
@@ -1883,10 +1883,10 @@ async def run_forever(config_path: Path | WorkgroupConfig) -> None:
                     max_size=len(health_workers) + 1,
                 )
             except Exception as exc:
-                from taskq.obs._redact_exc import mask_credentials
-
-                safe_err = re.sub(r"Value:\s*'[^']*'", "Value: '***'", mask_credentials(str(exc)))
-                logger.critical("workgroup.health_pool_failed", error=safe_err)
+                logger.critical(
+                    "workgroup.health_pool_failed",
+                    error=safe_exception_message(exc),
+                )
                 sys.exit(1)
             stack.push_async_callback(health_pool.aclose)
 

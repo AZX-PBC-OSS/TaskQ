@@ -21,13 +21,13 @@ dependencies = [
     "asyncpg>=0.32.0",
     "croniter>=6.2.4",
     # >=1.8.0 is the floor for the configuration surface TaskQ uses directly:
-    # the exception-atomic reload(), the fields_set / field_sources provenance
-    # behind split-DSN resolution, PEP 695 alias resolution for the Literal-typed
-    # choice fields, read_env_files(params=...), env_var_names(), and
-    # find_unknown_env_vars() (the doctor's config-drift scan). It also reports a
-    # missing .env cascade at INFO rather than WARNING, keeping CLI loads quiet,
-    # and accepts SQLAlchemy `+driver` schemes on PostgresDsn, which TaskQ refuses
-    # at load because it dials raw asyncpg.
+    # the exception-atomic reload(), the fields_set provenance behind split-DSN
+    # resolution, PEP 695 alias resolution for the Literal-typed choice fields,
+    # read_env_files(params=...), env_var_names(), and find_unknown_env_vars()
+    # (the doctor's config-drift scan). It also reports a missing .env cascade
+    # at INFO rather than WARNING, keeping CLI loads quiet, and accepts
+    # SQLAlchemy `+driver` schemes on PostgresDsn, which TaskQ refuses at load
+    # because it dials raw asyncpg.
     "dotenvmodel>=1.8.0",
     # Trail of Bits drop-in fork of orjson carrying fixes for PYSEC-2026-4403
     # through PYSEC-2026-4406 (no upstream orjson fixed release exists; Alpha
@@ -151,9 +151,10 @@ oidc = [
     # >=1.8.0: from that release the httpx_client integration is httpx2-first
     # (imports httpx2 directly; httpx is only a deprecated fallback), and 1.7.x
     # imported httpx unconditionally — a range this extra no longer ships httpx
-    # for, hence the floor. >=1.9.5: security floor — known advisories cover
-    # earlier releases in the 1.8.x/1.9.x lines. <2: guard against breaking
-    # changes in the next major, which this extra's discovery/JWKS
+    # for, hence the floor. >=1.9.5: security floor — 1.9.5 refuses SSH public
+    # keys and certificates as HMAC secrets (an unadvisored security fix absent
+    # in 1.9.4), on top of earlier advisories fixed by 1.9.1. <2: guard against
+    # breaking changes in the next major, which this extra's discovery/JWKS
     # integration has not been validated against.
     "authlib>=1.9.5,<2",
     # Sole HTTP client for the OIDC path: authlib's AsyncOAuth2Client subclasses

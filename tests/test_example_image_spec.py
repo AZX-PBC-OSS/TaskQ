@@ -142,4 +142,6 @@ def test_dockerfile_rendering_hardens_user_and_retains_uv_cache_cleanup(
         line for line in dockerfile.splitlines() if line.startswith("RUN ") and "uv sync " in line
     )
     assert "&& rm -rf /root/.cache/uv" in uv_sync_line, uv_sync_line
-    assert "--mount=type=cache,target=/root/.cache/uv" not in dockerfile
+    assert "--mount=" not in uv_sync_line, uv_sync_line
+    if not buildkit:
+        assert "--mount=" not in dockerfile

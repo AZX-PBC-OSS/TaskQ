@@ -51,9 +51,9 @@ async def run(
     context = DoctorContext(
         registry=registry,
         reads=reads,
-        # Scanned from the process environment the operator ran doctor in: the
-        # settings load cannot see a name it does not define, which is exactly
-        # why the scan is part of the report (see unknown_taskq_env_vars).
+        # Scanned across the process environment and .env* cascade according to
+        # DOTENV_READ_*: the settings load cannot see a name it does not define,
+        # which is why the scan is part of the report (see unknown_taskq_env_vars).
         unknown_env_vars=unknown_taskq_env_vars(),
         timescaledb_flag=settings.timescaledb_hypertables,
         worst_case_shutdown_seconds=settings.worst_case_shutdown_seconds_for(

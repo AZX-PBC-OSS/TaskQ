@@ -1251,26 +1251,26 @@ def test_opaque_bearer_token_is_masked_even_when_not_jwt_shaped() -> None:
     assert out == "Authorization: Bearer *** :: 401"
 
 
-# ── #463 round 2: the bare scheme word and the non-bearer schemes ────────
+# ── Bare scheme words and non-bearer authorization schemes ───────────────
 
 # An opaque token with no dot structure and (realistic for a credential)
 # digits in it.
-_OPAQUE_463 = "v9xK2mQ7wR4tY6uI1oP3aS5dF8gH0jL2zC4vB6nM"
-_B64_CREDS_463 = "ZGVwbG95LWJvdDpWc21aN2Yza1Exd1A5eFIy"  # deploy-bot:<secret>
+_OPAQUE_BEARER_TOKEN = "v9xK2mQ7wR4tY6uI1oP3aS5dF8gH0jL2zC4vB6nM"
+_BASIC_AUTH_B64_CREDS = "ZGVwbG95LWJvdDpWc21aN2Yza1Exd1A5eFIy"  # deploy-bot:<secret>
 
 
 @pytest.mark.parametrize(
     "raw",
     [
-        f"Bearer {_OPAQUE_463}",  # the raw header value: no header name
-        f"bearer {_OPAQUE_463}",
-        f"Token {_OPAQUE_463}",  # the GitHub scheme, raw value
-        f"Basic {_B64_CREDS_463}",  # base64 user:password, raw value
-        f"Authorization: Token {_OPAQUE_463}",  # rendered header, non-bearer scheme
-        f"Authorization: Basic {_B64_CREDS_463}",
-        f'"Authorization": "Token {_OPAQUE_463}"',  # the quoted renderings
-        f"{{'Authorization': 'Basic {_B64_CREDS_463}'}}",
-        f"Bearer\t{_OPAQUE_463}",  # a tab renders the frame too
+        f"Bearer {_OPAQUE_BEARER_TOKEN}",  # the raw header value: no header name
+        f"bearer {_OPAQUE_BEARER_TOKEN}",
+        f"Token {_OPAQUE_BEARER_TOKEN}",  # the GitHub scheme, raw value
+        f"Basic {_BASIC_AUTH_B64_CREDS}",  # base64 user:password, raw value
+        f"Authorization: Token {_OPAQUE_BEARER_TOKEN}",  # rendered header, non-bearer scheme
+        f"Authorization: Basic {_BASIC_AUTH_B64_CREDS}",
+        f'"Authorization": "Token {_OPAQUE_BEARER_TOKEN}"',  # the quoted renderings
+        f"{{'Authorization': 'Basic {_BASIC_AUTH_B64_CREDS}'}}",
+        f"Bearer\t{_OPAQUE_BEARER_TOKEN}",  # a tab renders the frame too
     ],
     ids=[
         "bare-bearer",
@@ -1285,17 +1285,15 @@ _B64_CREDS_463 = "ZGVwbG95LWJvdDpWc21aN2Yza1Exd1A5eFIy"  # deploy-bot:<secret>
     ],
 )
 def test_bare_scheme_and_non_bearer_scheme_credentials_are_masked(raw: str) -> None:
-    """(#463 round 2, red-proven against a real ``admin_audit`` row) The
-    unguarded chain required the ``Authorization:`` header name and the
-    ``bearer`` scheme word, so the raw header VALUE (``Bearer <opaque>``
-    -- the header name is the dict key, not the value) and the
-    ``Token``/``Basic`` scheme words shipped credential material
-    verbatim into the never-pruned audit ledger. Every framing here must
-    leave only the scheme word and the ``***`` marker."""
+    """The bare header value (``Bearer <opaque>``, where the header name is the
+    dict key rather than part of the value) and the ``Token``/``Basic`` scheme
+    words must be masked alongside framed ``Authorization: Bearer`` headers so
+    credential material never ships verbatim into logs or the audit ledger.
+    Every framing here must leave only the scheme word and the ``***`` marker."""
     from taskq.obs._redact_exc import _scrub_text, mask_credentials
 
     out = mask_credentials(raw)
-    assert _OPAQUE_463 not in out and _B64_CREDS_463 not in out
+    assert _OPAQUE_BEARER_TOKEN not in out and _BASIC_AUTH_B64_CREDS not in out
     assert "***" in out, f"the frame was dropped, not redacted: {out!r}"
     # The audit path and the exception path share the chain.
     assert out == _scrub_text(raw)
@@ -1347,9 +1345,9 @@ def test_omitted_bare_bearer_rule_keeps_the_diagnostics_it_would_mangle(
 
     assert mask_credentials(diagnostic) == diagnostic
 
-    anchored = f'Bearer access_token="{_OPAQUE_463}"'
+    anchored = f'Bearer access_token="{_OPAQUE_BEARER_TOKEN}"'
     out = mask_credentials(anchored)
-    assert _OPAQUE_463 not in out
+    assert _OPAQUE_BEARER_TOKEN not in out
     assert out == 'Bearer access_token="***"'
 
 
@@ -2738,3 +2736,130 @@ def test_sanitized_validation_chain_preserves_notes_repeated_members_and_group_b
     assert "input_value" not in rendered_deep
     assert "<exception traceback rendering failed>" not in rendered_deep
     assert "max_group_depth is 10" in rendered_deep
+
+
+def test_dotenvmodel_errors_render_input_free_across_message_and_traceback() -> None:
+    """dotenvmodel coercion and validation errors echo raw env values on both
+    their ``Value:`` and ``Error:`` lines; safe rendering strips the value
+    everywhere while keeping the error class and env-var/field identity."""
+    from dotenvmodel import (
+        ConstraintViolationError,
+        MissingFieldError,
+        MultipleValidationErrors,
+        TypeCoercionError,
+        UnknownFieldError,
+    )
+
+    from taskq.obs import render_exception, safe_exception_message, safe_str, safe_traceback_text
+    from taskq.settings import TaskQSettings
+
+    canary = "synthetic-secret-canary-987654"
+    # Real coercion error from TaskQSettings: raw str(exc) quotes the canary on
+    # both the ``Value:`` line and the ``Error:`` line.
+    with pytest.raises(TypeCoercionError) as coercion_refused:
+        TaskQSettings.load_from_dict({"TASKQ_ADMIN_PORT": canary})
+    coercion_exc = coercion_refused.value
+    raw = str(coercion_exc)
+    assert raw.count(canary) >= 2, f"precondition: canary must appear in Value and Error: {raw!r}"
+
+    for rendered in (
+        safe_str(coercion_exc),
+        safe_exception_message(coercion_exc),
+        safe_traceback_text(coercion_exc),
+        render_exception(coercion_exc).message,
+        render_exception(coercion_exc).stacktrace,
+    ):
+        assert canary not in rendered
+        assert "Value:" not in rendered
+        assert "TypeCoercionError" in rendered
+        assert "TASKQ_ADMIN_PORT" in rendered
+
+    # Chained dotenvmodel cause under a wrapper exception is scrubbed too.
+    try:
+        try:
+            raise coercion_exc
+        except TypeCoercionError as cause:
+            raise RuntimeError("settings load failed after 0.05s") from cause
+    except RuntimeError as chained:
+        chained_rendered = render_exception(chained)
+        assert canary not in chained_rendered.stacktrace
+        assert "0.05s" in chained_rendered.message
+        assert "TASKQ_ADMIN_PORT" in chained_rendered.stacktrace
+
+    # ConstraintViolationError with default safe_message=False strips raw value
+    # even when error_msg quotes it; safe_message=True preserves the safe prose.
+    unsafe_constraint = ConstraintViolationError(
+        field_name="log_format",
+        value=canary,
+        constraint="validator",
+        error_msg=f"log_format must be one of ['console', 'json'], got {canary!r}",
+        env_var_name="TASKQ_LOG_FORMAT",
+    )
+    unsafe_out = safe_exception_message(unsafe_constraint)
+    assert canary not in unsafe_out
+    assert "TASKQ_LOG_FORMAT" in unsafe_out
+    assert "ConstraintViolationError" in unsafe_out
+
+    safe_constraint = ConstraintViolationError(
+        field_name="pg_dsn",
+        value=canary,
+        constraint="validator",
+        error_msg="TASKQ_PG_DSN names the SQLAlchemy driver scheme 'asyncpg'.",
+        env_var_name="TASKQ_PG_DSN",
+        safe_message=True,
+    )
+    safe_out = safe_exception_message(safe_constraint)
+    assert canary not in safe_out
+    assert "TASKQ_PG_DSN" in safe_out
+    assert "asyncpg" in safe_out
+
+    # Aggregate MultipleValidationErrors scrubs every member.
+    missing = MissingFieldError("pg_dsn", env_var_name="TASKQ_PG_DSN")
+    unknown = UnknownFieldError("TASKQ_TYPO_VAR")
+    aggregate = MultipleValidationErrors([coercion_exc, unsafe_constraint, missing, unknown])
+    agg_out = safe_exception_message(aggregate)
+    assert canary not in agg_out
+    assert "TASKQ_ADMIN_PORT" in agg_out
+    assert "TASKQ_LOG_FORMAT" in agg_out
+    assert "TASKQ_PG_DSN" in agg_out
+    assert "TASKQ_TYPO_VAR" in agg_out
+
+
+def test_pydantic_and_dotenvmodel_validation_errors_both_strip_rejected_input() -> None:
+    """Both Pydantic ``ValidationError`` and dotenvmodel ``TypeCoercionError``
+    strip rejected input while preserving structural diagnostics, and non-secret
+    timeout diagnostics pass through unchanged."""
+    from dotenvmodel import TypeCoercionError
+    from pydantic import BaseModel
+
+    from taskq.obs import safe_exception_message
+
+    canary = "rejected-secret-value-42"
+
+    class _SamplePayload(BaseModel):
+        retries: int
+
+    with pytest.raises(Exception) as pydantic_refused:
+        _SamplePayload.model_validate({"retries": canary})
+    pydantic_out = safe_exception_message(pydantic_refused.value)
+    assert canary not in pydantic_out
+    assert "input_value" not in pydantic_out
+    assert "_SamplePayload" in pydantic_out
+    assert "retries" in pydantic_out
+
+    dotenv_exc = TypeCoercionError(
+        field_name="pool_min_size",
+        value=canary,
+        error_msg=f"invalid literal for int() with base 10: {canary!r}",
+        field_type=int,
+        env_var_name="TASKQ_POOL_MIN_SIZE",
+    )
+    dotenv_out = safe_exception_message(dotenv_exc)
+    assert canary not in dotenv_out
+    assert "TASKQ_POOL_MIN_SIZE" in dotenv_out
+    assert "TypeCoercionError" in dotenv_out
+
+    timeout_out = safe_exception_message(
+        TimeoutError("health capability probe timed out after 0.05s")
+    )
+    assert "0.05s" in timeout_out

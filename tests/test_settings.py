@@ -3699,15 +3699,19 @@ def test_driver_scheme_rejection_leaves_the_reload_target_unchanged(
     """A field-validator refusal publishes neither the bad DSN nor sibling updates."""
     monkeypatch.setenv("TASKQ_PG_DSN", _BASE_DSN)
     settings = TaskQSettings.load(read_dotfiles=False)
+    before_schema = settings.schema_name
+    attempted_schema = (
+        "reloaded_schema" if before_schema != "reloaded_schema" else "reloaded_schema_alt"
+    )
 
-    monkeypatch.setenv("TASKQ_SCHEMA_NAME", "reloaded_schema")
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", attempted_schema)
     monkeypatch.setenv(
         "TASKQ_PG_DSN", "postgresql+asyncpg://reload-user:reload-secret@reload-host/db"
     )
     with pytest.raises(ConstraintViolationError):
         settings.reload()
 
-    assert settings.schema_name == "taskq"
+    assert settings.schema_name == before_schema
     assert str(settings.pg_dsn) == _BASE_DSN
     assert str(settings.resolved_pg_dsn_direct) == _BASE_DSN
     assert str(settings.resolved_pg_dsn_pooled) == _BASE_DSN

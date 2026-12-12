@@ -54,18 +54,25 @@ Five concrete leaks, all verified by execution rather than assumed:
   "token"/"basic" out of honest prose, and it costs a digit-free, single-case
   value, including TaskQ's own bearer tokens because
   ``taskq._token_auth.validate_bearer_token_value`` imposes no length or digit
-  floor. The JWT rule is ``eyJ``-strict (the JOSE-header prefix), so it leaves
+  floor. Cookie masking covers ``Cookie:``/``Set-Cookie:`` header frames only
+  (not raw Python cookie dicts, bare JSON cookie keys, or ``Set-Cookie2:``).
+  The JWT rule is ``eyJ``-strict (the JOSE-header prefix), so it leaves
   dotted hostnames alone -- narrower than the conservative three-segment Python
   shape it replaces, which masked a hostname whose three labels were each 16+
   base64url chars.
-* **Rejected Pydantic validation inputs.** ``str()`` of a
+* **Rejected Pydantic and dotenvmodel validation inputs.** ``str()`` of a
   ``pydantic.ValidationError`` embeds ``input_value=...`` (which can carry
-  raw payloads, PII, or credentials) and ``errors.pydantic.dev`` URLs.
-  :func:`safe_str`, :func:`safe_traceback_text`, and :func:`render_exception`
-  always render ``ValidationError`` and ``PayloadValidationError`` input-free
-  at any depth in a ``__cause__``/``__context__`` chain or
-  ``BaseExceptionGroup``, retaining only the model title and sanitized
-  ``loc``/``msg``/``type`` diagnostics.
+  raw payloads, PII, or credentials) and ``errors.pydantic.dev`` URLs, and
+  ``str()`` of a ``dotenvmodel`` validation/coercion error (such as
+  ``TypeCoercionError``, ``ConstraintViolationError``, or
+  ``MultipleValidationErrors``) echoes raw environment values on both its
+  ``Value:`` and ``Error:`` lines. :func:`safe_str`,
+  :func:`safe_traceback_text`, and :func:`render_exception` always render
+  ``ValidationError``, ``PayloadValidationError``, and ``dotenvmodel``
+  validation errors input-free at any depth in a ``__cause__``/``__context__``
+  chain or ``BaseExceptionGroup``, retaining only structural diagnostics
+  (model title and ``loc``/``msg``/``type``, or env-var/field identity and
+  error class).
 
 Scope, deliberately narrow: only ``DETAIL`` is dropped. ``HINT`` is Postgres's
 suggested fix and ``CONTEXT`` is the PL/pgSQL call stack -- both structural,
@@ -100,6 +107,12 @@ from tors import SECRET_RULES_DEFAULT, CompiledRedactor, Rule, scrub_log_text, s
 from taskq._json import sanitize_nul_str, sanitize_surrogates
 
 if TYPE_CHECKING:
+    from dotenvmodel import (
+        MultipleValidationErrors as DotEnvMultipleValidationErrors,
+    )
+    from dotenvmodel import (
+        ValidationError as DotEnvValidationError,
+    )
     from opentelemetry.trace import Span
     from pydantic import ValidationError
     from tors import LogRuleName, SecretRuleName
@@ -135,12 +148,12 @@ _TORS_SECRET_RULES: Final[tuple[SecretRuleName, ...]] = (
 )
 
 #: Rules handed to ``tors.scrub_log_text`` for Postgres DETAIL lines and
-#: the credential grammars it owns (one GIL-detached Rust pass), written in
-#: upstream's canonical order: ``uri_userinfo`` before ``pg_detail_lines``,
-#: because the DETAIL drop can delete the ``@host`` userinfo anchors on and a
-#: later userinfo pass would then ship the password bare (``pg://u:p``). Five
-#: of ``tors.LOG_RULES_ALL``'s names are deliberately left out, each for its
-#: own reason:
+#: the credential grammars it owns (one GIL-detached Rust pass), listed in
+#: upstream's canonical order for readability (``tors.scrub_log_text`` itself
+#: enforces canonical rule order -- ``uri_userinfo`` before
+#: ``pg_detail_lines`` -- and bounded fixed-point iteration regardless of
+#: caller tuple order). Five of ``tors.LOG_RULES_ALL``'s names are deliberately
+#: left out, each for its own reason:
 #:
 #: * ``secret_tokens`` -- redundant: ``scrub_secrets`` already ran and wrote
 #:   its ``<head>~<12-hex>`` correlation tokens. (Running the rule does NOT
@@ -497,10 +510,18 @@ def safe_str(exc: BaseException) -> str:
     suspension it could strand.
     """
     try:
+        from dotenvmodel import (
+            MultipleValidationErrors as DotEnvMultipleValidationErrors,
+        )
+        from dotenvmodel import (
+            ValidationError as DotEnvValidationError,
+        )
         from pydantic import ValidationError
 
         if isinstance(exc, ValidationError):
             return _pydantic_validation_summary(exc)
+        if isinstance(exc, (DotEnvValidationError, DotEnvMultipleValidationErrors)):
+            return _dotenvmodel_validation_summary(exc)
         return str(exc)
     # Why BaseException: cpython's traceback._safe_string idiom - a hostile
     # __str__ may raise any BaseException subclass, and this helper is a
@@ -647,6 +668,63 @@ def _pydantic_validation_summary(exc: ValidationError) -> str:
     return "\n".join(lines)
 
 
+def _dotenvmodel_error_line(exc: DotEnvValidationError) -> str:
+    """Render one dotenvmodel ``ValidationError`` without echoing raw env input.
+
+    ``str(exc)`` emits both ``Value: ...`` and ``Error: ...``; coercion and
+    validator failures routinely quote the rejected raw value inside
+    ``error_msg`` (for example ``invalid literal for int() with base 10:
+    '<raw>'``), so only the error class, env-var/field identity, and safe
+    metadata are included. ``error_msg`` is preserved only when
+    ``safe_message is True`` (dotenvmodel's explicit opt-in certifying
+    secret-free validator prose).
+    """
+    from dotenvmodel import (
+        ConstraintViolationError,
+        MissingFieldError,
+        TypeCoercionError,
+        UnknownFieldError,
+    )
+
+    class_name = safe_type_name(exc)
+    env_var = exc.env_var_name or exc.field_name or "<unknown>"
+    field_name = exc.field_name
+    subject = (
+        f"{env_var} (field '{field_name}')" if field_name and field_name != env_var else env_var
+    )
+
+    if isinstance(exc, MissingFieldError):
+        return f"{class_name}: {subject}: required field is not set"
+    if isinstance(exc, UnknownFieldError):
+        return f"{class_name}: {env_var}: unknown environment variable"
+    if exc.safe_message is True and exc.error_msg:
+        return f"{class_name}: {subject}: {exc.error_msg}"
+    if isinstance(exc, TypeCoercionError):
+        return f"{class_name}: {subject} failed type coercion"
+    if isinstance(exc, ConstraintViolationError):
+        constraint = getattr(exc, "constraint", None)
+        if isinstance(constraint, str) and constraint:
+            return f"{class_name}: {subject} violated constraint ({constraint})"
+        return f"{class_name}: {subject} failed constraint validation"
+    return f"{class_name}: {subject} failed validation"
+
+
+def _dotenvmodel_validation_summary(
+    exc: DotEnvValidationError | DotEnvMultipleValidationErrors,
+) -> str:
+    """Input-free summary of a dotenvmodel validation or coercion error."""
+    from dotenvmodel import MultipleValidationErrors as DotEnvMultipleValidationErrors
+
+    if isinstance(exc, DotEnvMultipleValidationErrors):
+        lines = [
+            f"{safe_type_name(exc)}: configuration validation failed with {len(exc.errors)} error(s)"
+        ]
+        for err in exc.errors:
+            lines.append(f"    {_dotenvmodel_error_line(err)}")
+        return "\n".join(lines)
+    return _dotenvmodel_error_line(exc)
+
+
 class _SanitizedExceptionView(BaseException):
     """Input-free exception stand-in handed to ``traceback.TracebackException``.
 
@@ -676,12 +754,20 @@ def _safe_notes(exc: BaseException) -> object:
 
 def _sanitized_validation_message(exc: BaseException) -> str | None:
     """Return an input-free message for validation errors, or ``None`` otherwise."""
+    from dotenvmodel import (
+        MultipleValidationErrors as DotEnvMultipleValidationErrors,
+    )
+    from dotenvmodel import (
+        ValidationError as DotEnvValidationError,
+    )
     from pydantic import ValidationError
 
     from taskq.exceptions import PayloadValidationError
 
     if isinstance(exc, ValidationError):
         return _pydantic_validation_summary(exc)
+    if isinstance(exc, (DotEnvValidationError, DotEnvMultipleValidationErrors)):
+        return _dotenvmodel_validation_summary(exc)
     if isinstance(exc, PayloadValidationError):
         errors = exc.validation_errors
         if not errors and isinstance(exc.__cause__, ValidationError):
@@ -701,6 +787,12 @@ def _chain_reaches_validation_error(exc: BaseException) -> bool:
     path below is only skipped when sanitization would actually change the
     rendered output.
     """
+    from dotenvmodel import (
+        MultipleValidationErrors as DotEnvMultipleValidationErrors,
+    )
+    from dotenvmodel import (
+        ValidationError as DotEnvValidationError,
+    )
     from pydantic import ValidationError
 
     from taskq.exceptions import PayloadValidationError
@@ -712,7 +804,15 @@ def _chain_reaches_validation_error(exc: BaseException) -> bool:
         if id(node) in seen:
             continue
         seen.add(id(node))
-        if isinstance(node, (ValidationError, PayloadValidationError)):
+        if isinstance(
+            node,
+            (
+                ValidationError,
+                PayloadValidationError,
+                DotEnvValidationError,
+                DotEnvMultipleValidationErrors,
+            ),
+        ):
             return True
         if node.__cause__ is not None:
             stack.append(node.__cause__)
@@ -736,6 +836,12 @@ def _replace_if_validation_node(
     ``exceptions``) so CPython's ``__notes__``, repeated-member handling,
     ``max_group_width``, and ``max_group_depth`` semantics apply unchanged.
     """
+    from dotenvmodel import (
+        MultipleValidationErrors as DotEnvMultipleValidationErrors,
+    )
+    from dotenvmodel import (
+        ValidationError as DotEnvValidationError,
+    )
     from pydantic import ValidationError
 
     from taskq.exceptions import PayloadValidationError
@@ -751,6 +857,17 @@ def _replace_if_validation_node(
     sanitized.__context__ = te.__context__
     sanitized.__suppress_context__ = te.__suppress_context__
     sanitized.exceptions = te.exceptions
+
+    # A dotenvmodel validation/coercion error chains the raw coercion or
+    # validator exception (e.g. ``ValueError: invalid literal for int(): '<raw>'``)
+    # on ``__cause__``/``__context__``; drop that inner chain unless the error
+    # explicitly opted into ``safe_message=True``.
+    if isinstance(exc, DotEnvMultipleValidationErrors) or (
+        isinstance(exc, DotEnvValidationError) and exc.safe_message is not True
+    ):
+        sanitized.__cause__ = None
+        sanitized.__context__ = None
+        sanitized.__suppress_context__ = True
 
     # A PayloadValidationError already summarizes its direct pydantic cause in
     # its own block; suppress that direct cause unless it carries notes or a
@@ -925,24 +1042,22 @@ def record_exception_safe(span: Span, exc: BaseException) -> None:
 #: Event-dict field names that conventionally carry exception message text on
 #: the log channel. Derived from the log sites in ``src/taskq`` that render
 #: exception text into a field (``error=…``, ``error_message=…``, the
-#: terminal-write log's ``job_error_message``/``infra_error_message`` …) ,
-#: not an automatically exhaustive set: when a new log field is introduced
-#: whose value is rendered exception text (``str(exc)``/``repr(exc)``/
-#: ``traceback.format_exception``), its name must be added here or the JSON
-#: channel ships it unredacted. ``test_log_fields_carrying_exception_text_…``
-#: in tests/test_obs_exception_redaction.py guards the ``*error_message``/
-#: ``*error_traceback`` suffix family against exactly that drift; values
-#: that are classification strings ("deadline_exceeded") pass the scrubbers
-#: unchanged, so scrubbing only bites text that genuinely carries exception
-#: detail.
+#: terminal-write log's ``job_error_message``/``infra_error_message`` …),
+#: not an automatically exhaustive set: any new log field whose value carries
+#: rendered exception text (``str(exc)``/``repr(exc)``/
+#: ``traceback.format_exception``) must be registered here (or in
+#: :data:`EXCEPTION_TRACEBACK_FIELDS` for tracebacks) or the log processor
+#: will pass it through unredacted. Short classification strings
+#: ("deadline_exceeded") pass the scrubbers unchanged, so registering an
+#: exception-bearing field only modifies text that carries exception detail.
 EXCEPTION_MESSAGE_FIELDS = frozenset(
     {"error", "error_message", "exc", "job_error_message", "infra_error_message"}
 )
 
-#: Event-dict field names that conventionally carry rendered traceback text ,
+#: Event-dict field names that conventionally carry rendered traceback text,
 #: scrubbed line-wise like :func:`render_exception`, without the message-length
-#: bound, so the traceback stays diagnostic. Same derivation and guard
-#: contract as :data:`EXCEPTION_MESSAGE_FIELDS`.
+#: bound, so the traceback stays diagnostic. Same registration convention as
+#: :data:`EXCEPTION_MESSAGE_FIELDS`.
 EXCEPTION_TRACEBACK_FIELDS = frozenset(
     {"error_traceback", "job_error_traceback", "infra_error_traceback", "stderr_tail"}
 )

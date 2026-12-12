@@ -2691,6 +2691,16 @@ raises, so nothing points you at the call site; audit for them explicitly.
   and it reports the dropped remainder count. The bound follows
   `TASKQ_EXCEPTION_MESSAGE_MAX_CHARS` when raised.
 
+* **`Cookie:` and `Set-Cookie:` header values are masked in scrubbed exception
+  messages and logs (Unreleased).** Exception messages, tracebacks, spans, and
+  structured log fields scrubbed by TaskQ's exception redaction now mask
+  `Cookie:` and `Set-Cookie:` header values (in bare HTTP, JSON, Python repr,
+  and backslash-escaped frames, anchored on RFC 6265 `<cookie-name>=` pairs) to
+  `***`. This masking is unconditional and is not disabled by
+  `TASKQ_EXCEPTION_REDACTION_ENABLED=false`; any dashboard or alert inspecting
+  raw cookie values in error payloads will now observe `***` (see
+  [Exception redaction](observability.md#exception-redaction)).
+
 * **The dispatch fence refuses every row stamped `metadata.hold`, and that
   refusal costs a heap visit per standing held row per dispatch round.** A
   stamped row is the held representation (the in-process claim CAS already
@@ -3296,10 +3306,14 @@ must be one of ['console', 'json'], got <value>``.
 
 ### Empty and whitespace-only scalar environment variables load declared defaults
 
-> **Unreleased.** Silent; a non-`Optional` numeric, boolean, duration, or DSN
-> `TASKQ_*` variable set to `""` (and a non-string scalar set to whitespace
-> such as `"   "`) now resolves to its shipped default instead of being
-> refused (or, for `default=True` booleans, coercing to `False`).
+> **Unreleased.** Mostly silent, with one boot refusal: a non-`Optional`
+> numeric, boolean, duration, or DSN `TASKQ_*` variable set to `""` (and a
+> non-string scalar set to whitespace such as `"   "`) now resolves to its
+> shipped default instead of being refused (or, for `default=True` booleans,
+> coercing to `False`). Exception: `TASKQ_REDIS_PROTOCOL` raises
+> `TypeCoercionError` at settings load on whitespace-only input (while still
+> resolving empty string `""` to `None`); see
+> [Configuration that no longer loads](#configuration-that-no-longer-loads).
 
 Previously, TaskQ's empty-value guard rejected non-`Optional` numeric,
 duration, and DSN variables set to `""` at settings load with a typed error
@@ -3843,6 +3857,7 @@ to produce. Check these before rolling out, not during.
 | `worker_label` | contains a NUL | opaque asyncpg `22021 CharacterNotInRepertoireError` at startup |
 | `queues[*]` | outside the queue-name charset | accepted; jobs stranded on a queue no worker drains |
 | `TASKQ_PG_DSN`, `TASKQ_PG_DSN_DIRECT`, `TASKQ_PG_DSN_POOLED` | a SQLAlchemy `+driver` scheme (`postgresql+asyncpg://`, `postgresql+psycopg://`) | accepted at load; the first pool that dialled it failed with asyncpg's DSN error |
+| `TASKQ_REDIS_PROTOCOL` | whitespace-only input (e.g. `"   "`; raises `TypeCoercionError`; empty string `""` still resolves to `None`) | optional `int \| None` field (unlike other optional numeric scalars under `dotenvmodel>=1.8.0`, an optional `Literal` choice does not fold whitespace to `None`) |
 
 The queue-name charset is: letters, digits, `_`, `.`, `-`, with the first
 character a letter or `_`.
@@ -3865,12 +3880,14 @@ Workgroup TOML configs follow the same load-time rule through
 Both raise `ValueError` at config load, from `taskq workgroup start` /
 `taskq workgroup validate` before any process spawns.
 
-**Unreleased.** The DSN row is new with this release: settings now carry a
-check that refuses a SQLAlchemy driver suffix, because TaskQ connects through
-raw `asyncpg`, which takes `postgresql://` and `postgres://` only. The refusal
-names the setting and never repeats the URL. Migration: drop the `+driver`
-part of the scheme in whichever variable carries it (`postgresql+asyncpg://…`
-becomes `postgresql://…`); nothing else about the DSN changes.
+**Unreleased.** The DSN and `TASKQ_REDIS_PROTOCOL` rows are new with this
+release: settings now carry a check that refuses a SQLAlchemy driver suffix,
+because TaskQ connects through raw `asyncpg`, which takes `postgresql://` and
+`postgres://` only. The refusal names the setting and never repeats the URL.
+Migration: drop the `+driver` part of the scheme in whichever variable carries
+it (`postgresql+asyncpg://…` becomes `postgresql://…`); nothing else about the
+DSN changes. For `TASKQ_REDIS_PROTOCOL`, pass an empty string `""` or unset the
+variable rather than whitespace (for example in a Helm or template value).
 
 Two further invariants apply **only when `watchdog_enabled=True`**:
 

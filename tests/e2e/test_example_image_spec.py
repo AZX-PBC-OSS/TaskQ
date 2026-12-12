@@ -49,6 +49,7 @@ from pathlib import Path
 for mod in (
     "taskq",
     "fastapi",
+    "python_multipart",
     "redis",
     "examples.worker",
     "examples.app",
@@ -96,6 +97,9 @@ print(
             "venv_pip_present": importlib.util.find_spec("pip") is not None,
             "system_pip_absent": sys_pip_check.stdout.strip() == "True",
             "pip_on_path": shutil.which("pip") is not None or shutil.which("pip3") is not None,
+            "uvicorn_on_path": shutil.which("uvicorn") is not None,
+            "python_multipart_present": importlib.util.find_spec("python_multipart") is not None
+            or importlib.util.find_spec("multipart") is not None,
             "excluded_present": excluded_present,
         }
     )
@@ -152,6 +156,8 @@ def test_example_image_spec_runtime_contract() -> None:
         assert report["venv_pip_present"] is False, report
         assert report["system_pip_absent"] is True, report
         assert report["pip_on_path"] is False, report
+        assert report["uvicorn_on_path"] is True, report
+        assert report["python_multipart_present"] is True, report
         assert report["excluded_present"] == [], report
     finally:
         remove_e2e_image(built.tag)
