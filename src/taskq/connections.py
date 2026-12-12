@@ -412,12 +412,12 @@ def clamp_pool_min_size(floor: int, max_size: int, *, pool_name: str) -> int:
     the role pools (``TASKQ_DISPATCHER_POOL_SIZE`` and friends let the operator
     fix the mismatch). Three pools derive their ceiling from something else -
     the supervisor health pool from the health-checked worker count, the slot
-    pool from ``max_concurrency``, and the UI admin pool from a fixed 4 - so a
-    floor that is valid for the fleet would otherwise abort startup. Clamping
-    keeps the operator's floor for those pools while naming, in the log, the
-    exact pool, the configured floor and the ceiling it was cut to: silently
-    degrading a documented operator pin would leave a warm-connection count
-    nobody can explain.
+    pool from ``max_concurrency``, and the UI admin pool from ``UI_POOL_MAX``
+    - so a floor that is valid for the fleet would otherwise abort startup.
+    Clamping keeps the operator's floor for those pools while naming, in the
+    log, the exact pool, the configured floor and the ceiling it was cut to:
+    silently degrading a documented operator pin would leave a warm-connection
+    count nobody can explain.
     """
     if floor <= max_size:
         return floor

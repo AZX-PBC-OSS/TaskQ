@@ -136,6 +136,7 @@ from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex for defence-in-depth schema validation at this SQL interpolation site, the queue_ops convention.
     MAX_QUEUE_MAX_CONCURRENT,
     NO_DI_REGISTRY_REF,
+    UI_POOL_MAX,
 )
 from taskq.exceptions import (
     ActorConfigDriftList,
@@ -2642,10 +2643,10 @@ def _ui_serve(
                     **pool_lifecycle_kwargs(settings),
                     **pool_size_kwargs(
                         1,
-                        4,
+                        UI_POOL_MAX,
                         min_size=clamp_pool_min_size(
                             resolve_pool_min_size(settings.pool_min_size, provider_backed=False),
-                            4,
+                            UI_POOL_MAX,
                             pool_name="ui-admin",
                         ),
                     ),
@@ -2984,7 +2985,7 @@ def ui_serve(
                 pool_factory = make_pg_pool_factory(
                     resolved_dsn,
                     pg_provider,
-                    max_size=4,
+                    max_size=UI_POOL_MAX,
                     # Provider-backed: 'auto' keeps the maintained floor at 0 so
                     # idle connections keep rotating onto fresh credentials.
                     pool_min_size=resolve_pool_min_size(

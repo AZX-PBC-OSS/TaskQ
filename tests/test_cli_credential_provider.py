@@ -692,6 +692,11 @@ async def test_ui_serve_uses_credential_provider(
     monkeypatch: pytest.MonkeyPatch, fake_pg: list[Any]
 ) -> None:
     """`taskq ui serve --pg-credential-provider` builds its admin pool through the provider."""
+    import taskq.cli as cli_mod
+    from taskq.constants import UI_POOL_MAX
+
+    pool_max = UI_POOL_MAX + 2
+    monkeypatch.setattr(cli_mod, "UI_POOL_MAX", pool_max)
     captured: dict[str, Any] = {}
 
     def fake_ui_serve(*args: Any, **kwargs: Any) -> None:
@@ -705,6 +710,10 @@ async def test_ui_serve_uses_credential_provider(
     pool_factory = captured.get("pool_factory")
     assert pool_factory is not None, "ui serve ignored the credential provider"
     pool = await pool_factory()
+
+    assert pool.kwargs["max_size"] == pool_max, (
+        "the provider-backed UI pool reads the standalone UI's exported ceiling"
+    )
     assert PROVIDER.pg_calls > 0
     token = await pool.kwargs["password"]()
     assert token == f"pg-token-{PROVIDER.pg_calls}"

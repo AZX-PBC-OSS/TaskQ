@@ -923,6 +923,41 @@ def test_admin_lifecycle_pair_is_public_on_the_admin_module_only() -> None:
     assert "teardown_admin_state" not in taskq.__all__
 
 
+def test_ui_pool_max_is_one_constant_on_every_zero_extra_path() -> None:
+    """``UI_POOL_MAX`` is the standalone admin UI pool's ceiling, defined once
+    in the cross-cutting constants module and importable from ``taskq.cli`` so
+    capacity tooling works without the ``taskq[fastapi]`` extra.
+
+    Identity rather than equality: the CLI pool constructors and the exported
+    surface must read the same object, so bumping the ceiling reaches every
+    pool instead of leaving a copy behind at the old number.
+    """
+    import taskq.cli as cli_mod
+    import taskq.constants as constants_mod
+
+    assert "UI_POOL_MAX" in constants_mod.__all__
+    assert isinstance(constants_mod.UI_POOL_MAX, int)
+    assert constants_mod.UI_POOL_MAX > 0
+    assert constants_mod.UI_POOL_MAX == 4
+    assert cli_mod.UI_POOL_MAX is constants_mod.UI_POOL_MAX
+    assert not hasattr(taskq, "UI_POOL_MAX")
+    assert "UI_POOL_MAX" not in taskq.__all__
+
+
+def test_ui_pool_max_is_public_on_the_admin_module() -> None:
+    """A host importing the admin router can read the pool ceiling from
+    ``taskq.web.admin`` itself, and it is the same constant ``taskq.cli``
+    builds the standalone UI's pools with."""
+    pytest.importorskip("fastapi")
+    pytest.importorskip("jinja2")
+
+    import taskq.constants as constants_mod
+    import taskq.web.admin as admin_mod
+
+    assert "UI_POOL_MAX" in admin_mod.__all__
+    assert admin_mod.UI_POOL_MAX is constants_mod.UI_POOL_MAX
+
+
 # -- Testing terminal-job prune surface --
 
 

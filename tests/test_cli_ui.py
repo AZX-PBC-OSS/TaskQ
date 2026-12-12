@@ -533,12 +533,14 @@ def _capture_app_for_lifespan(
     pool: _FakePool,
     redis_client: _FakeRedis | None = None,
     redis_url: str | None = None,
+    pool_kwargs: dict[str, object] | None = None,
 ) -> object:
     """Run _ui_serve with a stubbed uvicorn.run and return the FastAPI app.
 
     When redis_client is given, redis.asyncio.from_url is patched to return
     it and _ui_serve is invoked with *redis_url* (a placeholder when the
-    caller passes none).
+    caller passes none). When pool_kwargs is given, it receives the keyword
+    arguments asyncpg.create_pool was called with.
     """
     import uvicorn
 
@@ -549,8 +551,13 @@ def _capture_app_for_lifespan(
     def _fake_uvicorn_run(app: object, **kwargs: object) -> None:
         captured["app"] = app
 
+    def _create_pool(*_args: object, **kwargs: object) -> _FakePool:
+        if pool_kwargs is not None:
+            pool_kwargs.update(kwargs)
+        return pool
+
     monkeypatch.setattr(uvicorn, "run", _fake_uvicorn_run)
-    monkeypatch.setattr(cli_mod.asyncpg, "create_pool", lambda *a, **kw: pool)
+    monkeypatch.setattr(cli_mod.asyncpg, "create_pool", _create_pool)
 
     if redis_client is not None:
         import redis.asyncio as aioredis
@@ -993,6 +1000,38 @@ def test_ui_serve_lifespan_runs_migration_when_requested(
     assert pool_kwargs["init_size"] == 1
     # 'auto' on a static-DSN pool: one warm connection as the maintained floor.
     assert pool_kwargs["min_size"] == 1
+
+
+async def test_ui_serve_static_pool_ceiling_is_the_public_admin_pool_max(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The static-DSN admin pool is built to ``UI_POOL_MAX``, and a fleet-wide
+    ``TASKQ_POOL_MIN_SIZE`` floor above that ceiling is clamped to it: the
+    ceiling is a constant, not a setting, so the UI must still boot.
+
+    ``pool_size_kwargs`` refuses a floor above a pool's ceiling, so losing the
+    clamp turns a valid fleet configuration into a refused startup.
+    """
+    from fastapi import FastAPI
+
+    import taskq.cli as cli_mod
+    from taskq.constants import UI_POOL_MAX
+
+    pool_max = UI_POOL_MAX + 2
+    monkeypatch.setattr(cli_mod, "UI_POOL_MAX", pool_max)
+    # Valid for the fleet's role pools, above this pool's ceiling. Varying the
+    # exported value proves the constructor reads it rather than a literal.
+    monkeypatch.setenv("TASKQ_POOL_MIN_SIZE", str(pool_max + 4))
+    pool_kwargs: dict[str, object] = {}
+    app = _capture_app_for_lifespan(monkeypatch, _FakePool(), pool_kwargs=pool_kwargs)
+
+    assert isinstance(app, FastAPI)
+    async with asyncio.timeout(5):
+        async with app.router.lifespan_context(app):
+            pass
+
+    assert pool_kwargs["max_size"] == pool_max
+    assert pool_kwargs["min_size"] == pool_max
 
 
 async def test_ui_serve_lifespan_closes_providers_when_migration_fails(

@@ -660,6 +660,8 @@ A worker holds **up to four pools plus dedicated connections**:
   `max_concurrency + 1` direct; at the default `max_concurrency=8` that is **19 direct +
   12 pooled = 31 max** (33 on the leader).
 - Per-`TaskQ` client (web/API pod): one pool, ≤ **5** connections.
+- Standalone admin UI process (`taskq ui serve`): one live pool, ≤ **4** connections
+  in steady state (`taskq.constants.UI_POOL_MAX`, at most half held by `LISTEN` streams).
 - Workgroup supervisor with child health checks: `health_workers + 1` extra.
 
 Fleet formula:
@@ -670,6 +672,11 @@ pooled  = M * int(max_concurrency * 1.5)
 total   = direct + pooled + web_pods * 5 (+ supervisor health pool) + your app's own pools
 # slot_pool: max_concurrency + 1 on the per-slot path, 0 otherwise
 ```
+
+Add one such pool per standalone `taskq ui serve` process: like your app's own pools, it
+sits outside `compute_connection_budget()`'s worker-and-web arithmetic. A provider-backed
+UI builds its replacement pool before closing the old one during credential rotation, so
+budget up to `2 × UI_POOL_MAX` per UI process for that drain window.
 
 Worked example: 10 workers at `max_concurrency=16`, defaults elsewhere:
 
