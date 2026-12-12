@@ -229,13 +229,20 @@ after authentication (so `request.state.principal` and the
 `taskq.web.admin.get_principal`) and before the admin cache dependencies, so
 a refusing guard never waits on a pool checkout. `/static/*` runs none of
 them, so a failed check never takes down the stylesheet an error page needs.
+On SSE endpoints, FastAPI resolves `dependencies=` once at subscribe time;
+for mid-stream authorization or session revocation, configure
+`session_verifier` (see [SSE connection limits](#sse-connection-limits)).
 
 One caveat for lazy-binding hosts: a failure one of these dependencies raises
-on the very first request - before `setup_admin_state(app, bundle)` has ever
-run - is handled by the host's own FastAPI exception handling, because the
+on the very first request (before `setup_admin_state(app, bundle)` has ever
+run) is handled by the host's own FastAPI exception handling, because the
 admin's error handlers (`app.state.taskq_exception_handlers`) are not
-installed until that call. Once `setup_admin_state` has run, later failures
-render through the admin's own error page with the full authenticated chrome.
+installed until that call. Once `setup_admin_state` has run, later failures in
+the exception families the admin renders (`HTTPException`,
+`RequestValidationError`, and the Postgres/socket outage family) render through
+the admin's own error page with the full authenticated chrome. Other exception
+classes have no admin renderer and remain the host application's responsibility
+both before and after setup.
 
 ### Handing a refused caller back to your app
 
@@ -281,16 +288,17 @@ dependencies should raise `401` (not `302`) for non-HTML and `HX-Request: true`
 requests so htmx does not transparently follow `302` and swap a login page into
 the polled container (TaskQ's built-in SSO dependency already does this).
 
-For `GET`/`HEAD` requests, the return path is derived from the ASGI scope (`root_path` plus the request's
-own path and query), never from `Host`, `Referer`, `X-Forwarded-Host`, or
-`HX-Current-URL`: those are caller-supplied, so trusting one would turn your
-login route into an open redirect. For non-`GET`/`HEAD` requests, the return
-path is the mount landing page: the browser-visible URL of the mount root —
-the ASGI `root_path` plus the prefix the router is mounted at inside its own
-app. That is `/admin/` for a host mount, `/edge/admin/` behind
+For `GET`/`HEAD` requests, the return path is derived from the ASGI scope
+(`root_path` plus the request's own path and query, or the configured
+`base_path` plus the mount-relative path and query when `root_path` is empty
+behind a prefix-stripping proxy), never from `Host`, `Referer`,
+`X-Forwarded-Host`, or `HX-Current-URL`: those are caller-supplied, so
+trusting one would turn your login route into an open redirect. For
+non-`GET`/`HEAD` requests, the return path is the browser-visible mount
+landing page: `/admin/` for a host mount, `/edge/admin/` behind
 `--root-path /edge`, and `/edge/admin/` for a stripping proxy that configured
 `base_path="/edge/admin"` with no `root_path`. A return path longer than 2048 characters,
-or one that is not a safe same-origin path, is dropped rather than reflected -
+or one that is not a safe same-origin path, is dropped rather than reflected;
 the hand-off still happens, just without a `next`. A request whose path is
 already the login (or home) route keeps the error page instead, because
 redirecting it there would loop. The options matter only to a mount with an
@@ -382,6 +390,16 @@ strict one:
   'unsafe-inline'`.** Mermaid draws its diagrams with inline `<style>`
   elements; keep `'self'` in the list so the `<link rel="stylesheet">` that
   loads the admin chrome still applies.
+
+For a workflow-enabled router, a single combined policy covering every admin
+page is:
+
+```http
+Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; style-src-attr 'unsafe-inline'; style-src-elem 'self' 'unsafe-inline'
+```
+
+When the workflow surface is disabled (`enable_workflows=False` or
+`TASKQ_ADMIN_UI_WORKFLOWS_ENABLED=false`), omit `style-src-elem`.
 
 ### Rate-limit reset endpoint
 

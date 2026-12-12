@@ -868,10 +868,9 @@ def test_a_refused_mutation_lands_on_the_browser_visible_mount_root(
 def test_a_refused_navigation_returns_to_the_page_the_caller_asked_for(
     topology: MountedAdminTopology, method: str
 ) -> None:
-    """A refused GET/HEAD is sent back to the page and query it asked for: the
-    ASGI root plus the request's own path, whichever way the host mounted the
-    router underneath it. A stripping proxy's prefix is the one part the app
-    never receives without ``--root-path``, so it cannot appear here."""
+    """A refused GET/HEAD returns to the browser-visible page and query the
+    caller asked for in every mounting topology, including behind a
+    prefix-stripping proxy whose external prefix lives only in ``base_path``."""
     client = mounted_admin_client(
         _StubPool(),
         topology,
@@ -886,9 +885,7 @@ def test_a_refused_navigation_returns_to_the_page_the_caller_asked_for(
     )
 
     assert response.status_code == 302
-    assert _location_query(response) == {
-        "next": [f"{topology.root_path}{topology.router_prefix}/queues?status=failed"]
-    }
+    assert _location_query(response) == {"next": [f"{topology.landing}queues?status=failed"]}
 
 
 @pytest.mark.parametrize(

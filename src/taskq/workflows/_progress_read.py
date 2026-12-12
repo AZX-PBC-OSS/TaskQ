@@ -446,11 +446,10 @@ async def progress_stream_generator(
 
     *should_continue* is the caller's liveness re-check (the HTTP face binds
     its session verifier here): it runs at the top of every poll tick,
-    BEFORE the pool is resolved or any row is read, so a stream that must
-    stop — a revoked session, an idle flow emitting no frames — ends at the
-    next tick with no further query and no further frame. The initial
-    display is the caller's own pre-open check: it runs before this
-    generator starts.
+    BEFORE the pool is resolved or any row is read, so a revoked session ends
+    at the next tick with no further query and no further frame even when the
+    flow is idle and emits no events. The initial display is the caller's own
+    pre-open check: it runs before this generator starts.
     """
     import asyncio as _asyncio
 

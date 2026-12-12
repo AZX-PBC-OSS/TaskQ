@@ -2428,6 +2428,83 @@ def test_setup_reclaims_an_admin_exception_key_the_host_displaced_in_the_live_st
     assert host_side.text == "host-404"
 
 
+def test_mount_prefix_resolution_caches_lazily_and_invalidates_on_rebuild(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mount prefix lookup resolves lazily after late ``include_router``,
+    reuses the cached prefix across host and admin error classifications
+    without repeating ``app.url_path_for`` scans, and invalidates when a
+    rebuilt installation moves the mount."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    app = FastAPI()
+    original_url_path_for = app.url_path_for
+    lookup_calls: list[str] = []
+
+    def counting_url_path_for(name: str, **path_params: Any) -> Any:
+        lookup_calls.append(name)
+        return original_url_path_for(name, **path_params)
+
+    monkeypatch.setattr(app, "url_path_for", counting_url_path_for)
+
+    first_bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        UnreachablePgPool(), base_path="/admin"
+    )
+    setup_admin_state(app, first_bundle)
+    assert lookup_calls == [], (
+        "setup_admin_state must not scan routes eagerly before include_router"
+    )
+
+    client = TestClient(app, raise_server_exceptions=False)
+    pre_include_miss = client.get("/host/before-include", headers={"Accept": "text/html"})
+    assert pre_include_miss.status_code == 404
+    assert "TaskQ Admin" not in pre_include_miss.text
+    assert len(lookup_calls) == 1
+
+    # Adding the router changes the route table, invalidating the cached miss.
+    app.include_router(first_bundle.router, prefix="/admin")
+
+    first_host_404 = client.get("/host/missing-1", headers={"Accept": "text/html"})
+    assert first_host_404.status_code == 404
+    assert "TaskQ Admin" not in first_host_404.text
+    assert len(lookup_calls) == 2
+
+    # Repeated host 404s and admin error renders reuse the cached prefix.
+    for path in ("/host/missing-2", "/host/missing-3"):
+        resp = client.get(path, headers={"Accept": "text/html"})
+        assert resp.status_code == 404
+        assert "TaskQ Admin" not in resp.text
+
+    admin_page = client.get("/admin/queues", headers={"Accept": "text/html"})
+    assert admin_page.status_code == 503
+    assert "TaskQ Admin" in admin_page.text
+
+    admin_machine = client.get("/admin/jobs/count")
+    assert admin_machine.status_code == 503
+    assert admin_machine.json() == {"detail": "postgres_unavailable"}
+    assert len(lookup_calls) == 2, "cached mount prefix must avoid repeated url_path_for scans"
+
+    # Rebuilding and moving the mount invalidates the cache on setup_admin_state.
+    second_bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        UnreachablePgPool(), base_path="/backoffice"
+    )
+    setup_admin_state(app, second_bundle)
+    app.include_router(second_bundle.router, prefix="/backoffice")
+
+    old_prefix_404 = client.get("/admin/no-such-page", headers={"Accept": "text/html"})
+    assert old_prefix_404.status_code == 404
+    assert "TaskQ Admin" not in old_prefix_404.text
+    assert len(lookup_calls) == 3
+
+    moved_page = client.get("/backoffice/queues", headers={"Accept": "text/html"})
+    assert moved_page.status_code == 503
+    assert "TaskQ Admin" in moved_page.text
+
+    moved_machine = client.get("/backoffice/jobs/count")
+    assert moved_machine.status_code == 503
+    assert moved_machine.json() == {"detail": "postgres_unavailable"}
+    assert len(lookup_calls) == 3, "moved mount prefix must be cached after first lookup"
+
+
 def test_a_new_bundle_moves_the_admin_mount_and_returns_the_old_prefix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

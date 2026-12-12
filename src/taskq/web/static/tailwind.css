@@ -94,10 +94,5 @@
 .theme-toggle-moon { display: none; }
 .dark .theme-toggle-sun { display: none; }
 .dark .theme-toggle-moon { display: inline; }
-.htmx-indicator { opacity: 0; transition: opacity 200ms ease-in; }
-.htmx-request .htmx-indicator, .htmx-request.htmx-indicator { opacity: 1; }
 .job-row { transition: background-color 0.3s ease; }
-.job-row.new-row { background-color: rgba(59, 130, 246, 0.08); }
-@keyframes slide-down { from { opacity: 0; transform: translateY(-8px); } to { opacity: 1; transform: translateY(0); } }
-.animate-slide-down { animation: slide-down 0.3s ease-out; }
 .progress-bar { transition: width 0.4s ease; }

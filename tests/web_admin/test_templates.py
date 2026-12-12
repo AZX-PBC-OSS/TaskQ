@@ -190,47 +190,32 @@ def test_base_template_theme_toggle_is_a_native_button_with_frame_zero_icons(
         assert re.search(rule, stylesheet.text), f"the toggle's frame-0 rule is missing: {rule}"
 
 
-def test_compiled_stylesheet_preserves_the_base_chrome_behaviour_rules(
+def test_served_stylesheet_artifact_includes_live_chrome_rules(
     make_app: Callable[..., Any],
 ) -> None:
-    """Moving the base rules to CSS must not drop their observable behaviour.
+    """Artifact contract for the served ``/static/admin.css`` stylesheet.
 
-    These are served bytes rather than source text, so a failed build or an
-    omitted rule fails here even when the template still links the stylesheet.
+    Checks that the served CSS response succeeds with a CSS content type and
+    contains the live chrome rules referenced by rendered templates (cloak,
+    theme toggle icons, job rows, and progress bars).
     """
     stylesheet = make_app().get("/static/admin.css")
     assert stylesheet.status_code == 200
+    assert "css" in stylesheet.headers.get("content-type", "")
     rules = {
-        "cloaked content stays hidden": r"\[x-cloak\]\s*\{\s*display:\s*none\s*!important",
-        "idle HTMX indicators stay hidden and transition": (
-            r"\.htmx-indicator\s*\{[^}]*\bopacity:\s*0\b[^}]*"
-            r"\btransition:\s*opacity\s+(?:200ms|0?\.2s)\s+ease-in"
-        ),
-        "active HTMX indicators become visible": (
-            r"\.htmx-request(?:\s+\.htmx-indicator|\.htmx-indicator)[^{]*"
-            r"\{\s*opacity:\s*1\b"
-        ),
-        "job rows transition their highlight": (
+        "Alpine x-cloak rule": r"\[x-cloak\]\s*\{\s*display:\s*none\s*!important",
+        "theme toggle sun icon rule": r"\.theme-toggle-sun[^{]*\{\s*display:\s*inline\b",
+        "theme toggle moon icon rule": r"\.theme-toggle-moon[^{]*\{\s*display:\s*none\b",
+        "dark-mode sun icon rule": r"\.dark\s+\.theme-toggle-sun[^{]*\{\s*display:\s*none\b",
+        "dark-mode moon icon rule": r"\.dark\s+\.theme-toggle-moon[^{]*\{\s*display:\s*inline\b",
+        "job row transition rule": (
             r"\.job-row\s*\{[^}]*\btransition:\s*background-color\s+0?\.3s\b"
         ),
-        "new job rows carry the original highlight colour": (
-            r"\.job-row\.new-row\s*\{[^}]*\bbackground-color:\s*"
-            r"(?:rgba\(\s*59\s*,\s*130\s*,\s*246\s*,\s*0?\.08\s*\)|#3b82f614)(?=[;}])"
-        ),
-        "slide-down keyframes retain both endpoints": (
-            r"@keyframes\s+slide-down\s*\{.*?opacity:\s*0\b.*?"
-            r"translateY\(-8px\).*?opacity:\s*1\b.*?translateY\(0\)"
-        ),
-        "slide-down animation references those keyframes": (
-            r"\.animate-slide-down\s*\{[^}]*\banimation:\s*0?\.3s\s+ease-out\s+slide-down"
-        ),
-        "progress bars transition their width": (
-            r"\.progress-bar\s*\{\s*transition:\s*width\s+0?\.4s\b"
-        ),
+        "progress bar transition rule": (r"\.progress-bar\s*\{\s*transition:\s*width\s+0?\.4s\b"),
     }
-    for behaviour, pattern in rules.items():
+    for rule_name, pattern in rules.items():
         assert re.search(pattern, stylesheet.text, re.S), (
-            f"the compiled stylesheet no longer ensures {behaviour}"
+            f"the served stylesheet artifact is missing {rule_name}"
         )
 
 

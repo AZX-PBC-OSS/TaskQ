@@ -643,6 +643,8 @@ def test_reservations_template_renders_run_coupled_hold_metadata(
     )
     assert "run-42" in html
     assert ("/workflows/run-42" in html) is run_link_expected
+    if not run_link_expected:
+        assert '<span class="font-mono text-xs">run-42</span>' in html
     assert "/jobs/run-42" not in html
     assert "tenant_ingest" in html
     assert "root running" in html
