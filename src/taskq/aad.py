@@ -42,17 +42,20 @@ async counterpart from :mod:`azure.identity.aio` (e.g.
 :class:`azure.identity.aio.DefaultAzureCredential`). See
 :data:`AadCredential`. Sync credentials are offloaded to a thread so
 their blocking HTTP never stalls the event loop. An explicit credential
-is **caller-owned**: create it once per process (async credentials are
-async context managers, close them in your lifespan). Pass ``None`` to
-let the provider lazily create one async ``DefaultAzureCredential`` and
-reuse it for its lifetime (a per-fetch credential would leak unclosed
-aiohttp sessions and cold-cache every acquisition); that credential is
-the provider's own, released by ``await provider.aclose()`` (or by
-using the provider as an async context manager), ``taskq ui serve``
-closes the providers it loads at shutdown, and an embedder closes the
-ones it constructs. The one-shot helpers ``fetch_pg_access_token`` /
-``fetch_redis_credentials`` called without a credential create and close
-one per call.
+is **caller-owned** by default: create it once per process (async
+credentials are async context managers, close them in your lifespan),
+or pass ``close_credential=True`` to hand its teardown to the provider.
+Pass ``None`` to let the provider lazily create one async
+``DefaultAzureCredential`` and reuse it for its lifetime (a per-fetch
+credential would leak unclosed aiohttp sessions and cold-cache every
+acquisition); that credential is the provider's own, released by
+``await provider.aclose()`` (or by using the provider as an async
+context manager), ``taskq ui serve`` closes the providers it loads at
+shutdown, and an embedder closes the ones it constructs. Pass
+``managed_identity_client_id=<client-id>`` to make that credential
+authenticate as a specific user-assigned managed identity. The one-shot
+helpers ``fetch_pg_access_token`` / ``fetch_redis_credentials`` called
+without a credential create and close one per call.
 
 This module never imports ``azure.identity`` at module top level, the
 import is deferred to call time so ``import taskq.aad`` is safe without
@@ -145,16 +148,23 @@ def _require_azure_identity_aio() -> Any:
     return azure.identity.aio
 
 
-def _default_credential() -> AadCredential:
+def _default_credential(managed_identity_client_id: str | None = None) -> AadCredential:
     """Return a default async ``DefaultAzureCredential``.
+
+    ``managed_identity_client_id`` selects a user-assigned managed identity;
+    when omitted the credential is built with no arguments so its default
+    chain (environment, workload identity, system-assigned identity) stands.
 
     The async credentials perform HTTP over aiohttp; if aiohttp is
     missing, construction raises :class:`ImportError`, re-raised here
     with install instructions.
     """
     azure_identity_aio = _require_azure_identity_aio()
+    arguments: dict[str, str] = {}
+    if managed_identity_client_id is not None:
+        arguments["managed_identity_client_id"] = managed_identity_client_id
     try:
-        return azure_identity_aio.DefaultAzureCredential()  # type: ignore[no-any-return]  # Why: azure.identity.aio has no stubs-exposed concrete return type; the instance satisfies AadCredential structurally.
+        return azure_identity_aio.DefaultAzureCredential(**arguments)  # type: ignore[no-any-return]  # Why: azure.identity.aio has no stubs-exposed concrete return type; the instance satisfies AadCredential structurally.
     except ImportError as exc:
         raise ImportError(
             "azure.identity.aio credentials require aiohttp. "
@@ -165,12 +175,14 @@ def _default_credential() -> AadCredential:
 async def _close_credential(credential: AadCredential) -> None:
     """Release *credential*'s transport, sync or async.
 
-    ``azure.identity.aio`` credentials close an aiohttp session through an
-    awaitable ``close()``; the sync ones close a ``requests`` session
-    synchronously; a credential with no ``close`` (a fake, a token cache)
-    has nothing to release.
+    Credentials expose one of two release names - ``aclose`` (the asyncio
+    idiom) or ``close`` (what ``azure.identity.aio`` uses) - and either may
+    be sync or return an awaitable. A credential with neither (a fake, a
+    token cache) has nothing to release.
     """
-    close = getattr(credential, "close", None)
+    close = getattr(credential, "aclose", None)
+    if not callable(close):
+        close = getattr(credential, "close", None)
     if not callable(close):
         return
     result = close()
@@ -189,12 +201,18 @@ class _LazyDefaultCredential:
     wedged.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, managed_identity_client_id: str | None = None) -> None:
+        self._managed_identity_client_id = managed_identity_client_id
         self._instance: AadCredential | None = None
 
     def get(self) -> AadCredential:
         if self._instance is None:
-            self._instance = _default_credential()
+            client_id = self._managed_identity_client_id
+            self._instance = (
+                _default_credential()
+                if client_id is None
+                else _default_credential(managed_identity_client_id=client_id)
+            )
         return self._instance
 
     async def aclose(self) -> None:
@@ -207,6 +225,24 @@ def _validate_optional_username(value: str | None, *, name: str) -> str | None:
     """Validate an optional Entra principal username."""
     if value is not None and not value.strip():
         raise ValueError(f"{name} must be a non-empty string when provided")
+    return value
+
+
+def _validate_managed_identity_client_id(value: object) -> str | None:
+    """Validate an optional user-assigned managed identity client ID."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(
+            f"managed_identity_client_id must be a non-empty string when provided, got {value!r}"
+        )
+    return value
+
+
+def _validate_close_credential(value: object) -> bool:
+    """Validate the provider's credential-ownership flag."""
+    if not isinstance(value, bool):
+        raise TypeError(f"close_credential must be a bool, got {value!r}")
     return value
 
 
@@ -413,29 +449,66 @@ def _decode_jwt_identity_name(jwt: str) -> str | None:
 class _EntraIdProviderBase:
     """Shared credential resolution for the Entra ID providers.
 
-    An explicit credential is used as-is (caller-owned). Otherwise a
-    single default async ``DefaultAzureCredential`` is created lazily and
-    reused for the provider's lifetime, see :class:`_LazyDefaultCredential`,
-    and released by :meth:`aclose`, which the provider's owner calls at
-    shutdown (or uses the provider as an async context manager). A
-    caller-owned credential is never closed here.
+    An explicit credential is used as-is and is caller-owned unless
+    ``close_credential=True`` transfers its teardown to this provider, in
+    which case :meth:`aclose` releases it and a later fetch raises
+    :class:`RuntimeError` rather than falling back to an ambient
+    ``DefaultAzureCredential`` (which could authenticate as a different
+    principal). Otherwise a single default async
+    ``DefaultAzureCredential`` is created lazily and reused for the
+    provider's lifetime, see :class:`_LazyDefaultCredential`, and released
+    by :meth:`aclose`, which the provider's owner calls at shutdown (or
+    uses the provider as an async context manager).
     """
 
     def __init__(
         self,
         credential: AadCredential | None = None,
         *,
+        managed_identity_client_id: str | None = None,
+        close_credential: bool = False,
         timeout: float = DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS,
     ) -> None:
+        close_owned = _validate_close_credential(close_credential)
+        client_id = _validate_managed_identity_client_id(managed_identity_client_id)
+        if client_id is not None and credential is not None:
+            raise ValueError(
+                "managed_identity_client_id cannot be combined with an explicit credential; "
+                "build the credential yourself as "
+                "DefaultAzureCredential(managed_identity_client_id=...) and pass it instead"
+            )
         self._credential = credential
-        self._default_credential = _LazyDefaultCredential()
+        self._owns_credential = close_owned and credential is not None
+        self._credential_closed = False
+        self._default_credential = _LazyDefaultCredential(client_id)
         self._timeout = _validate_acquisition_timeout(timeout)
 
     def _resolve_credential(self) -> AadCredential:
-        return self._credential if self._credential is not None else self._default_credential.get()
+        credential = self._credential
+        if credential is not None:
+            if self._credential_closed:
+                raise RuntimeError(
+                    "this provider's owned credential was released by aclose(); "
+                    "construct a new provider instead of fetching another token, "
+                    "because an ambient DefaultAzureCredential could authenticate "
+                    "as a different principal"
+                )
+            return credential
+        return self._default_credential.get()
 
     async def aclose(self) -> None:
-        """Release the default credential this provider created, if any."""
+        """Release the credential this provider owns, if any.
+
+        The default credential is recreated on a later fetch; a released
+        explicit credential is not, so a provider built around one serves
+        exactly one lifecycle.
+        """
+        credential = self._credential
+        if credential is not None and self._owns_credential and not self._credential_closed:
+            # Marked before awaiting: a concurrent or repeated aclose() must
+            # not release the same credential twice.
+            self._credential_closed = True
+            await _close_credential(credential)
         await self._default_credential.aclose()
 
     async def __aenter__(self) -> Self:
@@ -463,18 +536,27 @@ class EntraIdPgProvider(_EntraIdProviderBase, PgCredentialProvider):
 
     ``credential`` defaults to a lazily-created, provider-reused async
     ``DefaultAzureCredential``; pass a process-wide credential to own its
-    lifecycle (recommended in production).
+    lifecycle (recommended in production), or ``close_credential=True`` to
+    let the provider close it. ``managed_identity_client_id`` selects a
+    user-assigned managed identity on the provider's own credential.
     """
 
     def __init__(
         self,
         credential: AadCredential | None = None,
         *,
+        managed_identity_client_id: str | None = None,
+        close_credential: bool = False,
         username: str | None = None,
         derive_username: bool = True,
         timeout: float = DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS,
     ) -> None:
-        super().__init__(credential, timeout=timeout)
+        super().__init__(
+            credential,
+            managed_identity_client_id=managed_identity_client_id,
+            close_credential=close_credential,
+            timeout=timeout,
+        )
         self._pg_username = _validate_optional_username(username, name="username")
         self._derive_pg_username = derive_username
 
@@ -502,16 +584,25 @@ class EntraIdRedisProvider(_EntraIdProviderBase, RedisCredentialProvider):
 
     Returns ``(managed-identity object ID, AAD token)``. Pass ``username``
     explicitly in production to avoid JWT decoding on every reconnect.
+    ``credential``, ``managed_identity_client_id``, and ``close_credential``
+    follow the ownership rules described on :class:`EntraIdPgProvider`.
     """
 
     def __init__(
         self,
         credential: AadCredential | None = None,
         *,
+        managed_identity_client_id: str | None = None,
+        close_credential: bool = False,
         username: str | None = None,
         timeout: float = DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS,
     ) -> None:
-        super().__init__(credential, timeout=timeout)
+        super().__init__(
+            credential,
+            managed_identity_client_id=managed_identity_client_id,
+            close_credential=close_credential,
+            timeout=timeout,
+        )
         self._redis_username = _validate_optional_username(username, name="username")
 
     async def get_redis_credential(self) -> RedisCredential:
@@ -529,18 +620,28 @@ class EntraIdProvider(EntraIdPgProvider, EntraIdRedisProvider):
     Convenience class for deployments that use AAD for both Postgres and
     Redis, pass one instance to :func:`~taskq.auth.make_pg_pool_factory`
     and :func:`~taskq.auth.make_redis_client_factory`.
+    ``credential``, ``managed_identity_client_id``, and ``close_credential``
+    follow the ownership rules described on :class:`EntraIdPgProvider`.
     """
 
     def __init__(
         self,
         credential: AadCredential | None = None,
         *,
+        managed_identity_client_id: str | None = None,
+        close_credential: bool = False,
         pg_username: str | None = None,
         derive_pg_username: bool = True,
         redis_username: str | None = None,
         timeout: float = DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS,
     ) -> None:
-        _EntraIdProviderBase.__init__(self, credential, timeout=timeout)
+        _EntraIdProviderBase.__init__(
+            self,
+            credential,
+            managed_identity_client_id=managed_identity_client_id,
+            close_credential=close_credential,
+            timeout=timeout,
+        )
         self._pg_username = _validate_optional_username(pg_username, name="pg_username")
         self._derive_pg_username = derive_pg_username
         self._redis_username = _validate_optional_username(redis_username, name="redis_username")

@@ -12,7 +12,7 @@ import asyncio
 import base64
 import json
 import threading
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -520,6 +520,269 @@ async def test_one_shot_fetcher_closes_the_default_credential_when_the_fetch_fai
     with pytest.raises(RuntimeError, match="IMDS"):
         await fetch_pg_access_token()
     assert _Failing.closed == 1
+
+
+# ── Managed identity selection & credential ownership ─────────────────
+
+_PROVIDER_CASES = pytest.mark.parametrize(
+    ("provider_factory", "fetch_method"),
+    [
+        (EntraIdPgProvider, "get_pg_credential"),
+        (EntraIdRedisProvider, "get_redis_credential"),
+        (EntraIdProvider, "get_pg_credential"),
+        (EntraIdProvider, "get_redis_credential"),
+    ],
+    ids=["pg", "redis", "combined-pg", "combined-redis"],
+)
+
+
+class _ClosableCredential:
+    """Explicit credential whose close method's shape the subclasses vary."""
+
+    def __init__(self) -> None:
+        self.close_calls = 0
+
+    def get_token(self, *scopes: str, **_kw: object) -> _FakeAccessToken:
+        return _FakeAccessToken(_make_jwt())
+
+
+class _SyncCloseCredential(_ClosableCredential):
+    def close(self) -> None:
+        self.close_calls += 1
+
+
+class _AsyncCloseCredential(_ClosableCredential):
+    async def close(self) -> None:
+        self.close_calls += 1
+
+
+class _SyncAcloseCredential(_ClosableCredential):
+    def aclose(self) -> None:
+        self.close_calls += 1
+
+
+class _AsyncAcloseCredential(_ClosableCredential):
+    async def aclose(self) -> None:
+        self.close_calls += 1
+
+
+class _RecordingDefaultAzureCredential(_FakeAsyncCredential):
+    """Records the keyword arguments the provider builds its default credential with."""
+
+    constructions: ClassVar[list[dict[str, Any]]] = []
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(token=_make_jwt())
+        type(self).constructions.append(kwargs)
+
+    async def close(self) -> None:
+        return None
+
+
+@pytest.fixture
+def recording_default_credential(
+    monkeypatch: pytest.MonkeyPatch,
+) -> type[_RecordingDefaultAzureCredential]:
+    import azure.identity.aio
+
+    _RecordingDefaultAzureCredential.constructions = []
+    monkeypatch.setattr(
+        azure.identity.aio, "DefaultAzureCredential", _RecordingDefaultAzureCredential
+    )
+    return _RecordingDefaultAzureCredential
+
+
+@_PROVIDER_CASES
+async def test_provider_builds_its_default_credential_with_the_managed_identity_client_id(
+    provider_factory: Any,
+    fetch_method: str,
+    recording_default_credential: type[_RecordingDefaultAzureCredential],
+) -> None:
+    """A client ID selects the user-assigned identity on the one lazily built default credential."""
+    provider = provider_factory(managed_identity_client_id="client-id-1234")
+    assert recording_default_credential.constructions == []
+
+    await getattr(provider, fetch_method)()
+    await getattr(provider, fetch_method)()
+
+    assert recording_default_credential.constructions == [
+        {"managed_identity_client_id": "client-id-1234"}
+    ]
+
+
+async def test_managed_identity_client_id_is_retained_when_default_credential_is_recreated(
+    recording_default_credential: type[_RecordingDefaultAzureCredential],
+) -> None:
+    """Closing early must not drop the selected identity on the provider's next lifecycle."""
+    provider = EntraIdPgProvider(managed_identity_client_id="client-id-1234", close_credential=True)
+
+    await provider.get_pg_credential()
+    await provider.aclose()
+    await provider.get_pg_credential()
+    await provider.aclose()
+
+    assert recording_default_credential.constructions == [
+        {"managed_identity_client_id": "client-id-1234"},
+        {"managed_identity_client_id": "client-id-1234"},
+    ]
+
+
+@_PROVIDER_CASES
+async def test_provider_without_a_client_id_builds_the_default_credential_with_no_arguments(
+    provider_factory: Any,
+    fetch_method: str,
+    recording_default_credential: type[_RecordingDefaultAzureCredential],
+) -> None:
+    """Omitting the client ID keeps the zero-argument DefaultAzureCredential() call."""
+    provider = provider_factory()
+
+    await getattr(provider, fetch_method)()
+
+    assert recording_default_credential.constructions == [{}]
+
+
+@pytest.mark.parametrize(
+    "bad_close_credential",
+    [1, 0, "true", None],
+    ids=["one", "zero", "string", "none"],
+)
+def test_entra_providers_reject_a_non_bool_close_credential(bad_close_credential: Any) -> None:
+    """Ownership is a flag: a truthy stand-in must not silently enable teardown."""
+    with pytest.raises(TypeError, match="close_credential"):
+        EntraIdPgProvider(_FakeAsyncCredential(), close_credential=bad_close_credential)
+    with pytest.raises(TypeError, match="close_credential"):
+        EntraIdRedisProvider(_FakeAsyncCredential(), close_credential=bad_close_credential)
+    with pytest.raises(TypeError, match="close_credential"):
+        EntraIdProvider(_FakeAsyncCredential(), close_credential=bad_close_credential)
+
+
+@pytest.mark.parametrize(
+    "bad_client_id",
+    [b"client-id", 42, "", "   ", "\t\n"],
+    ids=["bytes", "int", "empty", "blank", "whitespace"],
+)
+def test_entra_providers_reject_an_invalid_managed_identity_client_id(bad_client_id: Any) -> None:
+    """A blank or non-string client ID would select the wrong identity silently."""
+    with pytest.raises(ValueError, match="managed_identity_client_id"):
+        EntraIdPgProvider(managed_identity_client_id=bad_client_id)
+    with pytest.raises(ValueError, match="managed_identity_client_id"):
+        EntraIdRedisProvider(managed_identity_client_id=bad_client_id)
+    with pytest.raises(ValueError, match="managed_identity_client_id"):
+        EntraIdProvider(managed_identity_client_id=bad_client_id)
+
+
+def test_entra_providers_reject_a_client_id_alongside_an_explicit_credential() -> None:
+    """The client ID configures the provider's own credential only; two sources must not compete."""
+    credential = _FakeAsyncCredential()
+
+    with pytest.raises(ValueError, match="managed_identity_client_id"):
+        EntraIdPgProvider(credential, managed_identity_client_id="client-id")
+    with pytest.raises(ValueError, match="managed_identity_client_id"):
+        EntraIdRedisProvider(credential, managed_identity_client_id="client-id")
+    with pytest.raises(ValueError, match="managed_identity_client_id"):
+        EntraIdProvider(credential, managed_identity_client_id="client-id")
+
+
+def test_entra_providers_accept_close_credential_with_a_client_id() -> None:
+    """The default credential is provider-owned, so close_credential neither conflicts nor matters."""
+    EntraIdPgProvider(managed_identity_client_id="client-id", close_credential=True)
+    EntraIdRedisProvider(managed_identity_client_id="client-id", close_credential=True)
+    EntraIdProvider(managed_identity_client_id="client-id", close_credential=True)
+
+
+@pytest.mark.parametrize(
+    "credential_type",
+    [_SyncCloseCredential, _AsyncCloseCredential, _SyncAcloseCredential, _AsyncAcloseCredential],
+    ids=["sync-close", "async-close", "sync-aclose", "async-aclose"],
+)
+async def test_aclose_releases_an_owned_explicit_credential_exactly_once(
+    credential_type: type[_ClosableCredential],
+) -> None:
+    """close_credential=True transfers teardown: done at most once, whatever shape close takes."""
+    credential = credential_type()
+
+    async with EntraIdPgProvider(credential, close_credential=True) as provider:
+        await provider.get_pg_credential()
+    await provider.aclose()
+
+    assert credential.close_calls == 1
+
+
+async def test_concurrent_aclose_calls_close_the_owned_credential_once() -> None:
+    """A second aclose() arriving mid-close returns without releasing the credential again."""
+
+    class _SlowCloseCredential(_ClosableCredential):
+        def __init__(self) -> None:
+            super().__init__()
+            self.closing = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def close(self) -> None:
+            self.close_calls += 1
+            self.closing.set()
+            await self.release.wait()
+
+    credential = _SlowCloseCredential()
+    provider = EntraIdPgProvider(credential, close_credential=True)
+    await provider.get_pg_credential()
+
+    first = asyncio.create_task(provider.aclose())
+    await credential.closing.wait()
+    second = asyncio.create_task(provider.aclose())
+    try:
+        await asyncio.wait_for(second, timeout=5.0)
+    finally:
+        # Released on the failure path too, so a regression leaves no task
+        # parked on the credential past the end of this test.
+        credential.release.set()
+    await first
+
+    assert credential.close_calls == 1
+
+
+@_PROVIDER_CASES
+async def test_fetch_after_close_of_an_owned_credential_fails_closed(
+    provider_factory: Any, fetch_method: str
+) -> None:
+    """A closed owned credential must never degrade to an ambient default credential."""
+    credential = _ClosableCredential()
+    with patch("taskq.aad._default_credential") as mock_default:
+        provider = provider_factory(credential, close_credential=True)
+        await getattr(provider, fetch_method)()
+        await provider.aclose()
+
+        with pytest.raises(RuntimeError, match="released by aclose"):
+            await getattr(provider, fetch_method)()
+
+    mock_default.assert_not_called()
+
+
+@_PROVIDER_CASES
+async def test_aclose_leaves_a_caller_owned_credential_open_and_usable(
+    provider_factory: Any, fetch_method: str
+) -> None:
+    """Without close_credential=True the credential stays the caller's to close."""
+    credential = _AsyncCloseCredential()
+    provider = provider_factory(credential)
+    await getattr(provider, fetch_method)()
+
+    await provider.aclose()
+    await getattr(provider, fetch_method)()
+
+    assert credential.close_calls == 0
+
+
+async def test_close_credential_true_with_a_default_credential_closes_it_once(
+    counting_credential: type[_CountingCredential],
+) -> None:
+    """close_credential=True is accepted with credential=None and closes that credential once."""
+    provider = EntraIdPgProvider(close_credential=True)
+
+    await provider.get_pg_credential()
+    await provider.aclose()
+    await provider.aclose()
+
+    assert counting_credential.closed == 1
 
 
 # ── User-assigned managed identity PG username derivation ──────────────

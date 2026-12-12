@@ -764,9 +764,33 @@ The providers accept either an **async** credential
 (`azure.identity.aio`, as above) or a **sync** `azure.identity`
 credential: sync credentials perform blocking HTTP, so their
 `get_token` is offloaded to a thread and never stalls the event loop.
-The credential you pass is **caller-owned** (close it in your lifespan).
+The credential you pass is **caller-owned** (close it in your lifespan,
+or hand that teardown to the provider with `close_credential=True`).
 Pass `credential=None` (the default) and the provider lazily creates
 **one** `DefaultAzureCredential` and reuses it for its lifetime.
+
+**User-assigned identity (`managed_identity_client_id=`)**: pass a
+client ID with `credential=None` and the provider's lazily created
+credential is built as
+`DefaultAzureCredential(managed_identity_client_id=<client-id>)`, so
+the process authenticates as that user-assigned managed identity instead
+of whatever the default chain picks. Combining it with an explicit
+`credential=` raises `ValueError`, because the client ID configures the
+provider's own credential only: build your credential with the client ID
+and pass it instead.
+
+**Credential ownership (`close_credential=`)**: an explicit credential
+stays yours to close unless you pass `close_credential=True`, which
+transfers its teardown to the provider. `await provider.aclose()` (or
+leaving `async with provider:`) then releases it exactly once, whether it
+exposes `close` or `aclose`, sync or async, and repeated or concurrent
+`aclose()` calls stay harmless. An owned explicit credential is never
+reset: a token fetch after `aclose()` raises `RuntimeError` rather than
+silently falling back to an ambient `DefaultAzureCredential`, which could
+authenticate as a different principal. A credential the provider does not
+own is never closed. `close_credential=True` with `credential=None` is
+accepted and changes nothing: the default credential is provider-owned
+already.
 
 **Postgres username derivation (`xms_mirid`)**: Azure user-assigned
 managed identity (UAMI) tokens carry the ARM resource ID in the JWT
