@@ -141,46 +141,38 @@ async def _serve(settings: WorkerSettings) -> None:
 
     from taskq import TaskQ
 
-    async with DefaultAzureCredential() as cred:
-        # One provider instance for both PG and Redis (EntraIdProvider implements
-        # both Protocols). The client uses a factory-built pool (fresh aad
-        # token at construction) and a factory-built Redis client (auto-
-        # rotating tokens on reconnect).
-        provider = EntraIdProvider(cred)
-        pool_factory = make_pg_pool_factory(
-            str(settings.pg_dsn_direct), provider, init_size=1, max_size=5
-        )
-        pool = await pool_factory()
-        # Factory-build a caller-owned Redis client (auto-rotating tokens).
-        redis_client = None
-        if settings.redis_url:
-            redis_factory = make_redis_client_factory(str(settings.redis_url), provider)
-            redis_client = await redis_factory()
+    # One provider instance for both PG and Redis (EntraIdProvider implements
+    # both Protocols), and close_credential=True hands its teardown to the
+    # provider so a single aclose() releases what this process opened.
+    provider = EntraIdProvider(DefaultAzureCredential(), close_credential=True)
+    redis_url = str(settings.redis_url) if settings.redis_url else None
+    # The client owns what the providers build: tq.close() closes the pool and
+    # the Redis client (whose AAD token rotates on every reconnect), and no
+    # reload is needed for ordinary token refresh. Add reload_interval= to drop
+    # sessions opened under a revoked token on a fixed cadence.
+    tq = TaskQ(
+        dsn=str(settings.pg_dsn_direct),
+        pg_provider=provider,
+        redis_url=redis_url,
+        redis_provider=provider if redis_url else None,
+        schema=settings.schema_name,
+        # Redis provides pub/sub for tq.stream(); without it, stream() polls PG.
+    )
+    try:
+        await tq.open()
         try:
-            tq = TaskQ(
-                pool=pool,  # caller-owned
-                redis_client=redis_client,  # caller-owned, None if no Redis
-                schema=settings.schema_name,
-                # tq.stream() needs a LISTEN transport: Redis (above), or
-                # pg_conn_factory=/listen_conn= here. Pool-only mode with no
-                # Redis raises a documented RuntimeError from stream().
+            app = _build_app(tq)
+            config = uvicorn.Config(  # type: ignore[union-attr]
+                app,
+                host="0.0.0.0",  # noqa: S104  # Why: demo app; production deployments override.
+                port=8000,
             )
-            await tq.open()
-            try:
-                app = _build_app(tq)
-                config = uvicorn.Config(  # type: ignore[union-attr]
-                    app,
-                    host="0.0.0.0",  # noqa: S104  # Why: demo app; production deployments override.
-                    port=8000,
-                )
-                server = uvicorn.Server(config)  # type: ignore[union-attr]
-                await server.serve()
-            finally:
-                await tq.close()
+            server = uvicorn.Server(config)  # type: ignore[union-attr]
+            await server.serve()
         finally:
-            await pool.close()
-            if redis_client is not None:
-                await redis_client.aclose()
+            await tq.close()
+    finally:
+        await provider.aclose()
 
 
 def _build_app(tq: Any) -> FastAPI:

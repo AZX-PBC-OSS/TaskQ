@@ -20,6 +20,7 @@ from pydantic import BaseModel
 
 from taskq import TaskQ, actor
 from taskq._ids import new_base62
+from taskq.aad import EntraIdProvider
 from taskq.auth import PgCredential, ensure_sslmode_require, make_pg_pool_factory
 from taskq.backend._protocol import JobFilter
 from taskq.migrate import apply_pending
@@ -41,6 +42,32 @@ class _Payload(BaseModel):
 @actor(name="tq_client_cred_actor")
 async def _cred_actor(_payload: _Payload) -> None:
     pass
+
+
+class _AccessToken:
+    """The token shape the Azure SDK's ``get_token`` returns."""
+
+    def __init__(self, token: str) -> None:
+        self.token = token
+
+
+class _ManagedIdentityCredential:
+    """The Azure token boundary: one async ``get_token`` and one ``close``.
+
+    Counts both, so a test can tell a fetch from the provider's own release.
+    """
+
+    def __init__(self, token: str) -> None:
+        self._token = token
+        self.token_calls = 0
+        self.close_calls = 0
+
+    async def get_token(self, *_scopes: str, **_kwargs: object) -> _AccessToken:
+        self.token_calls += 1
+        return _AccessToken(self._token)
+
+    async def close(self) -> None:
+        self.close_calls += 1
 
 
 class _StaticProvider:
@@ -267,6 +294,61 @@ async def test_reload_credentials_requires_an_open_client(pg_dsn: str) -> None:
     tq = TaskQ(pool_factory=_factory, schema=_SCHEMA_LABEL)
     with pytest.raises(RuntimeError, match="not open"):
         await tq.reload_credentials()
+
+
+async def test_entra_id_provider_serves_pg_and_redis_through_its_credential(
+    pg_dsn: str, module_redis_url: str
+) -> None:
+    """The assembled Entra flow: one provider, both stores, one owned credential.
+
+    Only the Azure token endpoint is doubled - the ``AadCredential`` boundary.
+    Everything above it is the production stack: ``EntraIdProvider``, both
+    credential-backed factories, and the client that takes them. The doubled
+    token is the container's own password and the DSN carries none, so the
+    client can only connect through the provider.
+    """
+    pytest.importorskip("redis.asyncio", reason="the [redis] extra")
+    await _prepare_schema(pg_dsn)
+    stripped = _disable_ssl(pg_dsn).replace(f":{_CONTAINER_PASSWORD}@", "@")
+    credential = _ManagedIdentityCredential(_CONTAINER_PASSWORD)
+    provider = EntraIdProvider(credential, close_credential=True, redis_username="default")
+
+    tq = TaskQ(
+        dsn=stripped,
+        pg_provider=provider,
+        redis_url=module_redis_url,
+        redis_provider=provider,
+        schema=_SCHEMA_LABEL,
+    )
+    await tq.open()
+    try:
+        handle = await tq.enqueue(_cred_actor, _Payload(value=1))
+        assert await tq.get(handle.job_id) is not None
+        assert tq.redis_configured is True
+        assert await tq.ping_redis() is True
+        assert credential.token_calls >= 2, "both stores authenticate through the one credential"
+
+        # Both stores take the rotated credential.
+        await tq.reload_credentials()
+
+        assert await tq.ping_redis() is True
+        assert await tq.get(handle.job_id) is not None
+        await tq.actors.list()
+    finally:
+        await tq.close()
+
+    # TaskQ never closes a provider it was handed, so the credential is intact
+    # and the provider still issues from it.
+    assert credential.close_calls == 0
+    pg_credential = await provider.get_pg_credential()
+    assert pg_credential.password == _CONTAINER_PASSWORD
+
+    await provider.aclose()
+
+    assert credential.close_calls == 1, "the provider must release the credential it owns"
+    # Fail-closed: never fall back to an ambient credential after the release.
+    with pytest.raises(RuntimeError, match="aclose"):
+        await provider.get_redis_credential()
 
 
 async def test_failed_reload_keeps_the_working_pool(pg_dsn: str) -> None:

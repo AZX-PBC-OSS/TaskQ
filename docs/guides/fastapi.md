@@ -183,6 +183,53 @@ Points that are easy to get wrong:
   several apps, or cannot configure itself through global environment
   variables — see [Programmatic settings injection](admin-ui.md#programmatic-settings-injection).
 
+## Redis: opt out, or let the client own the credential
+
+`TaskQ(settings=settings)` takes the Redis URL from that settings object. Two
+deployments need one more decision:
+
+- **No Redis (Postgres-only).** Pass `enable_redis=False`. The client then
+  carries no broker at all - `redis_configured` is `False`, `redis_client` is
+  `None`, and a `TASKQ_REDIS_URL` the shared settings (or the environment)
+  happen to carry is ignored, without mutating those settings. Combining the
+  opt-out with an explicit `redis_url`, `redis_client`, `redis_factory`,
+  `redis_provider` or `redis_protocol` raises `ValueError`: the two contradict
+  each other. Guard optional Redis with `if tq.redis_configured:` rather than
+  catching the `RuntimeError` `ping_redis()` raises when it is unconfigured.
+- **Rotating Redis credentials (Entra ID, Vault, and similar).** Pass
+  `redis_provider=provider` alongside the URL. The client owns the Redis
+  client the provider's factory builds, closes it with `tq.close()`, and swaps
+  it with the pool on `tq.reload_credentials()`. Nothing hand-built belongs in
+  the lifespan; the provider itself stays yours to close. See
+  [Redis credentials on the client](managed-identities.md#redis-credentials-on-the-client).
+
+```python no-exec — needs an AAD/Vault provider and live PostgreSQL and Redis
+from taskq import TaskQ
+from taskq.aad import EntraIdProvider
+from taskq.settings import TaskQSettings
+
+settings = TaskQSettings.load()
+provider = EntraIdProvider(close_credential=True)
+redis_url = str(settings.redis_url) if settings.redis_url else None
+tq = TaskQ(
+    settings=settings,
+    pg_provider=provider,
+    redis_url=redis_url,  # the endpoint the provider authenticates to
+    redis_provider=provider if redis_url else None,
+)
+try:
+    await tq.open()
+    # ...serve...
+finally:
+    try:
+        await tq.close()
+    finally:
+        await provider.aclose()
+
+# A Postgres-only app sharing the same settings object opts out instead:
+postgres_only = TaskQ(settings=settings, enable_redis=False)
+```
+
 ## One typed client for your application's routes
 
 Your application's own routes should depend on the structural `TaskQClient`

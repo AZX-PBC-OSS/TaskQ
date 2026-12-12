@@ -973,9 +973,10 @@ that consumer.
 empty if the event hasn't cleared the visibility-delay margin yet; it then
 retries on a short, bounded cadence (`_catch_up_after_notify`) until the
 margin elapses, rather than falling back to a full (possibly much longer)
-`poll_timeout` wait. Redis-configured `TaskQ` clients (whether constructed
-with `redis_url=` or `redis_client=`) use the bounded `poll_timeout` poll loop
-instead of opening an additional PostgreSQL `LISTEN` connection.
+`poll_timeout` wait. Redis-configured `TaskQ` clients (constructed with
+`redis_url=`, `redis_client=`, `redis_factory=`, or `redis_provider=`) use the
+bounded `poll_timeout` poll loop instead of opening an additional PostgreSQL
+`LISTEN` connection.
 This is the standard "polling publisher" mitigation for the transactional
 outbox pattern's well-known bigserial-ordering hazard; the alternative,
 fully exact fix is to read commit order directly off the WAL (logical

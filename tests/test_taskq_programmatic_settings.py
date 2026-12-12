@@ -1063,17 +1063,19 @@ async def test_a_dual_provider_client_keeps_the_ambient_redis_protocol(
     assert collapses[0]["protocol"] == 3
 
 
-async def test_a_caller_owned_pool_still_resolves_the_ambient_redis_endpoint(
+async def test_a_caller_owned_pool_still_resolves_the_ambient_redis_configuration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A caller-owned pool states no DSN, which must not cost the Redis
-    provider its ambient endpoint."""
+    provider its ambient endpoint or wire protocol."""
     monkeypatch.setenv("TASKQ_REDIS_URL", "rediss://ambient:6380/4")
+    monkeypatch.setenv("TASKQ_REDIS_PROTOCOL", "3")
     collapses = _record_redis_factories(monkeypatch)
 
     TaskQ(pool=_FakePool(), redis_provider=_RedisProvider())  # type: ignore[arg-type]  # Why: duck-typed pool; construction only.
 
     assert collapses[0]["url"] == "rediss://ambient:6380/4"
+    assert collapses[0]["protocol"] == 3
 
 
 def test_a_redis_provider_without_any_endpoint_is_refused(
