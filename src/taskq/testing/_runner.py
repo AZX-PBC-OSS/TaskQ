@@ -88,7 +88,7 @@ class _StubContext:
     The full ``JobContext`` arrives later; here, stubs receive a duck-typed
     object with the fields they read: ``job_id``, ``attempt``,
     ``snooze_count``, ``payload``, ``parent_id``, ``root_job_id``,
-    ``cancel_event``, ``span``, and
+    ``worker_id``, ``cancel_event``, ``span``, and
     ``cancellation_requested``.  Aligned with the production
     ``taskq.context.JobContext`` shape at the duck-typed
     ``cancel_event`` / ``cancellation_requested`` level, at the
@@ -128,6 +128,7 @@ class _StubContext:
         "root_job_id",
         "snooze_count",
         "span",
+        "worker_id",
     )
 
     def __init__(
@@ -138,6 +139,7 @@ class _StubContext:
         cancel_event: asyncio.Event | None,
         snooze_count: int = 0,
         *,
+        worker_id: UUID,
         parent_id: JobId | None = None,
         root_job_id: JobId | None = None,
         jobs: "SubJobEnqueuer | None" = None,
@@ -148,6 +150,7 @@ class _StubContext:
         self.payload = payload
         self.cancel_event = cancel_event
         self.snooze_count = snooze_count
+        self.worker_id = worker_id
         self.parent_id = parent_id
         self.root_job_id = root_job_id
         self.span: Span | None = None
@@ -347,13 +350,14 @@ def _build_run_actor(
         idempotency_max_bytes=backend._idempotency_max_bytes,  # pyright: ignore[reportPrivateUsage]  # Why: co-located test runner forwards the backend's configured idempotency bound to in-actor enqueues.
     )
 
-    async def run_actor(job_row: JobRow, ctx: JobContext[BaseModel]) -> object:  # pyright: ignore[reportUnusedParameter]  # Why: _build_run_actor receives the production JobContext from consume_one_job but passes a duck-typed _StubContext to the stub; the ctx parameter is unused here.
+    async def run_actor(job_row: JobRow, ctx: JobContext[BaseModel]) -> object:
         stub_ctx = _StubContext(
             job_id=job_row.id,
             attempt=job_row.attempt,
             payload=job_row.payload,
             cancel_event=cancel_events.get(job_row.id),
             snooze_count=job_row.snooze_count,
+            worker_id=ctx.worker_id,
             parent_id=job_row.parent_id,
             root_job_id=resolve_job_lineage(job_row).root_job_id,
             jobs=sub_job_enqueuer,
@@ -439,9 +443,11 @@ def register_stub(
     actor-config entry from :func:`~taskq.actor_config.actor_config_from_ref`
     with JSONB-materialized metadata (matching :meth:`InMemoryBackend.register_actor`).
 
-    The stub receives ``(payload, ctx)`` where *ctx* is a minimal object
-    with ``job_id: JobId``, ``attempt: int``, ``payload: dict``, and
-    ``cancel_event: asyncio.Event | None``.
+    The stub receives ``(payload, ctx)`` where *ctx* is a
+    :class:`_StubContext` - see its docstring for the duck-typed field
+    surface (``job_id``, ``attempt``, ``worker_id``, ``span``, the
+    cancellation and progress members, and more) actors read under the
+    runner.
 
     ``payload_type`` is the Pydantic model the consumer validates the
     raw row payload against before invoking the stub, the same
@@ -893,7 +899,7 @@ async def tick_cancel_polling(backend: "InMemoryBackend") -> None:
         ):
             # Escalate to phase 2, delegate to write_cancel_escalation
             # so the EventRow is written.
-            await backend.write_cancel_escalation(job_id, backend._worker_id, 2)  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
+            await backend.write_cancel_escalation(job_id, backend.worker_id, 2)
 
         elif (
             row.cancel_phase == 2
@@ -1069,7 +1075,7 @@ async def run_until_drained(backend: "InMemoryBackend", *, cancel_polling: bool 
     This branch is documented because ``run_until_drained`` is a
     test-only method that should not be called with a real clock.
 
-    Dispatch uses ``dispatch_batch(self._worker_id, queues, limit=1,
+    Dispatch uses ``dispatch_batch(self.worker_id, queues, limit=1,
     lock_lease=timedelta(seconds=60))`` where *queues* is derived from
     the set of queues currently in use (all unique queue names from
     ``_jobs.values()``).  This mirrors the single-worker model.
@@ -1125,7 +1131,7 @@ async def run_until_drained(backend: "InMemoryBackend", *, cancel_polling: bool 
             # Step 2: dispatch one job
             queues = list({r.queue for r in backend._jobs.values()})  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
             dispatched = await backend.dispatch_batch(
-                backend._worker_id,  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
+                backend.worker_id,
                 queues,
                 limit=1,
                 lock_lease=timedelta(seconds=60),
@@ -1201,7 +1207,7 @@ async def run_until_drained(backend: "InMemoryBackend", *, cancel_polling: bool 
                 outcome = await consume_one_job(
                     backend,
                     job,
-                    backend._worker_id,  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
+                    backend.worker_id,
                     run_actor=_build_run_actor(stub, backend._cancel_events, backend),  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
                     actor_config=actor_cfg,
                     payload_type=actor_cfg.payload_type,
@@ -1221,7 +1227,7 @@ async def run_until_drained(backend: "InMemoryBackend", *, cancel_polling: bool 
                 )
                 await backend.mark_failed_or_retry(
                     job_id=job.id,
-                    worker_id=backend._worker_id,  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
+                    worker_id=backend.worker_id,
                     error_info=error_info,
                     retry_delay=None,
                     attempt=job.attempt,

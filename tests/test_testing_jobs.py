@@ -8,7 +8,16 @@ from uuid import UUID
 import taskq.testing
 import taskq.testing.jobs
 from taskq.backend._protocol import DEFAULT_UNIQUE_STATES, CancelPhase, JobId
-from taskq.testing.jobs import error_info, make_enqueue_args, make_job_row
+from taskq.testing.clock import FakeClock
+from taskq.testing.in_memory import InMemoryBackend
+from taskq.testing.jobs import (
+    enqueue_and_dispatch_memory,
+    error_info,
+    make_enqueue_args,
+    make_job_row,
+)
+
+_START = datetime(2025, 1, 1, tzinfo=UTC)
 
 _PINNED_JOB_ID = UUID("aaaaaaaa-bbbb-cccc-dddd-000000000001")
 _PINNED_WORKER_ID = UUID("11111111-2222-3333-4444-555555555555")
@@ -132,3 +141,19 @@ def test_error_info_custom_values() -> None:
     assert info.error_class == "TypeError"
     assert info.error_message == "oops"
     assert info.error_traceback is None
+
+
+async def test_enqueue_and_dispatch_memory_returns_the_backend_worker_id() -> None:
+    """The returned worker id is the backend's public identity, and the
+    dispatched row locks to exactly that identity."""
+    backend = InMemoryBackend(clock=FakeClock(start=_START))
+    # Dispatch candidates come from the actor registry ("no actors
+    # registered" must never read as "no filter"), so the helper's default
+    # actor needs its config row before the claim can see the job.
+    backend.register_actor_config(actor="test_actor", queue="default")
+    job_id, worker_id = await enqueue_and_dispatch_memory(backend)
+
+    assert worker_id == backend.worker_id
+    row = await backend.get(job_id)
+    assert row is not None
+    assert row.locked_by_worker == backend.worker_id

@@ -2,7 +2,7 @@
 
 ``_StubContext`` is a declared minimal subset of the production
 ``taskq.context.JobContext`` - the members actors read under
-``run_until_drained``. Three contracts are pinned here:
+``run_until_drained``. The declared contracts pinned here include:
 
 * ``span`` - the documented trace-correlation field
   (``docs/guides/observability.md``: "``ctx.span`` is the live consumer
@@ -15,6 +15,11 @@
   ``tests/test_job_context_mirror_field_parity.py``, which excludes
   ``_StubContext`` from its field walk (declared minimal subset), so
   the runner half is behaviour-pinned here instead.
+
+* ``worker_id`` - the dispatching worker's identity: an actor reading
+  the documented field observes exactly ``InMemoryBackend.worker_id``,
+  the identity the claim locked under, and the constructor requires it
+  as a keyword-only, slot-bound argument.
 
 * The documented method surface - ``await ctx.progress(...)``,
   ``ctx.check_cancelled()``, and ``ctx.should_abort()``
@@ -40,13 +45,17 @@
 import asyncio
 from datetime import UTC, datetime
 
+import pytest
 from pydantic import BaseModel
 
-from taskq._ids import new_job_id
+from taskq._ids import new_job_id, new_uuid
 from taskq.actor import actor
 from taskq.backend._protocol import EnqueueArgs
 from taskq.context import ItemOutcomes
-from taskq.testing._runner import PassthroughPayload
+from taskq.testing._runner import (
+    PassthroughPayload,
+    _StubContext,  # pyright: ignore[reportPrivateUsage]  # Why: the constructor/slots checks below pin the stub context's declared contract directly.
+)
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
 
@@ -90,6 +99,90 @@ async def test_stub_context_span_read_matches_the_documented_disabled_value() ->
         "the runner hands the actor the documented OTel-disabled value "
         f"(None, as an uninstrumented production worker would); got {observed}"
     )
+
+
+async def test_stub_actor_reads_ctx_worker_id_matching_the_backend() -> None:
+    """An actor reading the documented ``ctx.worker_id`` field through
+    ``run_until_drained`` observes the backend's own worker identity -
+    the same id the dispatch claimed under, exactly what a worker actor
+    sees (the attempt runs under the worker that holds the lock). A
+    failing read would be the stub-context drift class on the runner
+    path: an actor written to the documented contract breaking only
+    under the test backend."""
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+    observed: list[tuple[object, object]] = []
+
+    async def reader(payload: object, ctx: object) -> object:
+        running_row = await backend.get(args.id)
+        assert running_row is not None
+        observed.append(
+            (
+                ctx.worker_id,  # type: ignore[attr-defined]  # Why: stub ctx is duck-typed; the pinned contract is that the read works and yields the backend's identity.
+                running_row.locked_by_worker,
+            )
+        )
+        return {"ok": True}
+
+    backend.register_stub("reader", reader, payload_type=PassthroughPayload)
+    args = EnqueueArgs(
+        id=new_job_id(),
+        actor="reader",
+        queue="default",
+        payload={},
+        max_attempts=3,
+        retry_kind="transient",
+        scheduled_at=_START,
+    )
+    await backend.enqueue(args)
+    await backend.run_until_drained()
+
+    row = await backend.get(args.id)
+    assert row is not None
+    assert row.status == "succeeded", (
+        "a stub reading the documented ctx.worker_id field must succeed; "
+        f"got status={row.status} error_class={row.error_class}"
+    )
+    assert observed == [(backend.worker_id, backend.worker_id)], (
+        "the claim and the actor context must carry the dispatching worker's identity; "
+        f"got {observed}, backend worker_id is {backend.worker_id}"
+    )
+
+
+def test_stub_context_worker_id_is_required_keyword_only_and_slot_bound() -> None:
+    """The declared contract: ``worker_id`` is slot-bound (no ``__dict__``
+    escape hatch) and a required keyword-only constructor argument - a
+    stub context cannot exist without an explicit worker identity."""
+    assert "worker_id" in _StubContext.__slots__
+    worker_id = new_uuid()
+
+    stub_ctx = _StubContext(
+        job_id=new_job_id(),
+        attempt=1,
+        payload={},
+        cancel_event=None,
+        worker_id=worker_id,
+    )
+    assert stub_ctx.worker_id is worker_id
+    assert not hasattr(stub_ctx, "__dict__")
+
+    with pytest.raises(TypeError, match="worker_id"):
+        _StubContext(  # pyright: ignore[reportCallIssue]  # Why: the pinned contract is that omitting the worker identity is a constructor error.
+            job_id=new_job_id(),
+            attempt=1,
+            payload={},
+            cancel_event=None,
+        )
+
+    with pytest.raises(TypeError, match="positional"):
+        _StubContext(
+            new_job_id(),
+            1,
+            {},
+            None,
+            0,
+            worker_id,  # pyright: ignore[reportCallIssue]  # Why: the pinned contract rejects a positional worker identity.
+        )
 
 
 async def test_documented_method_surface_is_exercisable_through_the_runner() -> None:
