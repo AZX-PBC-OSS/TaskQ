@@ -3,10 +3,12 @@
 Contract: ``TaskQ(settings=...)`` accepts a loaded :class:`TaskQSettings`
 (including :class:`WorkerSettings`) or a mapping of client settings field
 names, and drives every knob the client consumes from it - the connection
-source, schema, Redis configuration, pool/TLS/lifecycle tuning, enqueue lock
-budgets, and the client-behaviour settings - without reading ``os.environ`` or
-the ``.env`` cascade. ``settings=None`` keeps the historical environment
-cascade untouched (pinned by ``tests/test_client_cli_first_use_bounded.py``).
+source, schema, Redis configuration (or its explicit opt-out ``enable_redis``,
+and the credential-backed ``redis_factory`` / ``redis_provider`` that replaces
+it), pool/TLS/lifecycle tuning, enqueue lock budgets, and the client-behaviour
+settings - without reading ``os.environ`` or the ``.env`` cascade.
+``settings=None`` keeps the historical environment cascade untouched (pinned by
+``tests/test_client_cli_first_use_bounded.py``).
 
 What is observed, and where: pool/TLS knobs at the real ``asyncpg.create_pool``
 call ``TaskQ.open()`` makes, with one hand-rolled awaitable pool double behind
@@ -28,7 +30,7 @@ from dotenvmodel import ValidationError
 from pydantic import BaseModel
 
 from taskq.actor import ActorRef
-from taskq.auth import PgCredential, ReloadSchedule
+from taskq.auth import PgCredential, RedisCredential, ReloadSchedule
 from taskq.client._taskq import TaskQ
 from taskq.connections import PoolLifecycleKwargs
 from taskq.retry import RetryPolicy
@@ -113,6 +115,18 @@ class _Provider:
         return PgCredential(password="taskq")
 
 
+class _RedisProvider:
+    """Redis credential-provider double returning one canned credential."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def get_redis_credential(self) -> RedisCredential:
+        self.calls += 1
+        # Why commented: test fixture credential, never a real secret.
+        return RedisCredential(username="cache-user", password="cache-token")
+
+
 def _record_create_pool(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """Record every ``asyncpg.create_pool`` call, returning a fake pool.
 
@@ -140,6 +154,38 @@ def _record_redis_builds(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Any
     builds: list[tuple[str, Any]] = []
     monkeypatch.setattr("taskq._redis_client.build_redis_client", _build)
     return builds
+
+
+def _record_redis_factories(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """Record every credential-backed factory the constructor builds.
+
+    ``redis_provider`` is sugar over :func:`taskq.auth.make_redis_client_factory`,
+    so the collapse is observed where it happens: the endpoint, provider, and
+    protocol the sugar hands the worker fleet's own factory builder.
+    """
+    from taskq import auth as auth_module
+
+    collapses: list[dict[str, Any]] = []
+
+    def _make(url: str, provider: Any, *, protocol: Any = None, **_kwargs: Any) -> Any:
+        collapses.append({"url": url, "provider": provider, "protocol": protocol})
+
+        async def factory() -> _FakeRedis:
+            return _FakeRedis()
+
+        return factory
+
+    monkeypatch.setattr(auth_module, "make_redis_client_factory", _make)
+    return collapses
+
+
+def _redis_factory_double() -> Any:
+    """A zero-arg factory yielding a fresh Redis client double per build."""
+
+    async def factory() -> _FakeRedis:
+        return _FakeRedis()
+
+    return factory
 
 
 def _loaded(**overrides: str) -> TaskQSettings:
@@ -759,6 +805,309 @@ async def test_caller_owned_redis_client_suppresses_settings_redis_protocol_with
 def test_redis_protocol_with_a_caller_owned_client_is_refused() -> None:
     with pytest.raises(ValueError, match="caller-owned 'redis_client'"):
         TaskQ(settings=_loaded(), redis_client=_FakeRedis(), redis_protocol=3)
+
+
+# ── Explicit Redis opt-out ─────────────────────────────────
+
+
+@_SETTINGS_FORMS
+async def test_enable_redis_false_suppresses_the_settings_redis_without_mutating_it(
+    monkeypatch: pytest.MonkeyPatch, use_mapping: bool
+) -> None:
+    """An embedder sharing one settings object (or running where the broker is
+    configured) opts out without touching it: no client is built, and a loaded
+    settings instance is left exactly as the caller wrote it."""
+    _record_create_pool(monkeypatch)
+    builds = _record_redis_builds(monkeypatch)
+    overrides = {"TASKQ_REDIS_URL": "redis://cache:6379/2", "TASKQ_REDIS_PROTOCOL": "2"}
+    settings = _mapping(**overrides) if use_mapping else _loaded(**overrides)
+
+    tq = TaskQ(settings=settings, enable_redis=False)
+    assert tq.redis_configured is False
+
+    async with tq:
+        assert tq.redis_client is None
+
+    assert builds == []
+    if use_mapping:
+        assert settings == _mapping(**overrides)
+    else:
+        assert isinstance(settings, TaskQSettings)
+        assert str(settings.redis_url) == "redis://cache:6379/2"
+        assert settings.redis_protocol == 2
+
+
+@_SETTINGS_FORMS
+async def test_enable_redis_false_suppresses_a_settings_protocol_without_a_url(
+    monkeypatch: pytest.MonkeyPatch, use_mapping: bool
+) -> None:
+    """A protocol with no endpoint is refused for a Redis client, and moot for
+    one that opted out: the opt-out clears both before validation."""
+    _record_create_pool(monkeypatch)
+    builds = _record_redis_builds(monkeypatch)
+    settings = (
+        _mapping(TASKQ_REDIS_PROTOCOL="2") if use_mapping else _loaded(TASKQ_REDIS_PROTOCOL="2")
+    )
+
+    async with TaskQ(settings=settings, enable_redis=False) as tq:
+        assert tq.redis_client is None
+
+    assert builds == []
+
+
+async def test_enable_redis_false_suppresses_invalid_mapping_redis_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The opt-out is decided before the mapping is validated, so an unused raw
+    endpoint cannot reject a client that will never dial it."""
+    _record_create_pool(monkeypatch)
+    builds = _record_redis_builds(monkeypatch)
+
+    async with TaskQ(
+        settings={
+            "pg_dsn": _DSN,
+            "redis_url": "http://not-redis",
+            "redis_protocol": "not-a-number",
+        },
+        enable_redis=False,
+    ) as tq:
+        assert tq.redis_client is None
+
+    assert builds == []
+
+
+async def test_enable_redis_false_suppresses_the_ambient_redis_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no settings object the ambient cascade is the only configuration
+    source, and the opt-out reaches it too: TASKQ_REDIS_URL is not dialled."""
+    monkeypatch.setenv("TASKQ_REDIS_URL", "redis://ambient:6379/0")
+    monkeypatch.setenv("TASKQ_REDIS_PROTOCOL", "3")
+    _record_create_pool(monkeypatch)
+    builds = _record_redis_builds(monkeypatch)
+
+    async with TaskQ(dsn=_DSN, enable_redis=False) as tq:
+        assert tq.redis_client is None
+
+    assert builds == []
+
+
+@pytest.mark.parametrize(
+    ("taskq_kwargs", "named"),
+    [
+        pytest.param({"redis_url": "redis://cache:6379/0"}, "redis_url", id="redis_url"),
+        pytest.param({"redis_client": _FakeRedis()}, "redis_client", id="redis_client"),
+        pytest.param({"redis_factory": _redis_factory_double()}, "redis_factory", id="factory"),
+        pytest.param({"redis_provider": _RedisProvider()}, "redis_provider", id="provider"),
+        pytest.param({"redis_protocol": 2}, "redis_protocol", id="redis_protocol"),
+    ],
+)
+def test_enable_redis_false_refuses_every_explicit_redis_argument(
+    taskq_kwargs: dict[str, Any], named: str
+) -> None:
+    """Passing a Redis source beside the opt-out contradicts the decision, so it
+    is refused by name rather than silently ignored."""
+    with pytest.raises(ValueError, match=rf"enable_redis=False.*{named}"):
+        TaskQ(settings=_loaded(), enable_redis=False, **taskq_kwargs)
+
+
+@pytest.mark.parametrize("not_a_bool", [1, "false", None], ids=["int", "str", "none"])
+def test_enable_redis_must_be_a_bool(not_a_bool: object) -> None:
+    with pytest.raises(TypeError, match="enable_redis"):
+        TaskQ(settings=_loaded(), enable_redis=not_a_bool)  # type: ignore[arg-type]  # Why: the refused values are the behaviour under test.
+
+
+# ── Credential-backed Redis factories ──────────────────────
+
+
+@_SETTINGS_FORMS
+async def test_a_redis_factory_suppresses_the_settings_redis_configuration(
+    monkeypatch: pytest.MonkeyPatch, use_mapping: bool
+) -> None:
+    """A factory owns the whole Redis client, so the settings' endpoint and
+    protocol must not also build one (and must not be validated to do so)."""
+    _record_create_pool(monkeypatch)
+    builds = _record_redis_builds(monkeypatch)
+    overrides = {"TASKQ_REDIS_URL": "redis://settings:6379/0", "TASKQ_REDIS_PROTOCOL": "2"}
+    settings = _mapping(**overrides) if use_mapping else _loaded(**overrides)
+
+    tq = TaskQ(settings=settings, redis_factory=_redis_factory_double())
+    assert tq.redis_configured is True
+
+    async with tq:
+        assert tq.redis_client is not None
+
+    assert builds == []
+    if not use_mapping:
+        assert isinstance(settings, TaskQSettings)
+        assert str(settings.redis_url) == "redis://settings:6379/0"
+
+
+async def test_a_redis_factory_suppresses_invalid_mapping_redis_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _record_create_pool(monkeypatch)
+    builds = _record_redis_builds(monkeypatch)
+
+    async with TaskQ(
+        settings={
+            "pg_dsn": _DSN,
+            "redis_url": "http://not-redis",
+            "redis_protocol": "not-a-number",
+        },
+        redis_factory=_redis_factory_double(),
+    ) as tq:
+        assert tq.redis_client is not None
+
+    assert builds == []
+
+
+@pytest.mark.parametrize(
+    ("taskq_kwargs", "message"),
+    [
+        pytest.param(
+            {"redis_url": "redis://cache:6379/0"}, "'redis_factory' or 'redis_url'", id="redis_url"
+        ),
+        pytest.param(
+            {"redis_client": _FakeRedis()}, "'redis_factory' or 'redis_client'", id="redis_client"
+        ),
+        pytest.param(
+            {"redis_provider": _RedisProvider()},
+            "'redis_factory' or 'redis_provider'",
+            id="provider",
+        ),
+        pytest.param(
+            {"redis_protocol": 2},
+            "'redis_protocol' cannot be used with 'redis_factory'",
+            id="protocol",
+        ),
+    ],
+)
+def test_a_redis_factory_is_mutually_exclusive_with_every_other_redis_source(
+    taskq_kwargs: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        TaskQ(settings=_loaded(), redis_factory=_redis_factory_double(), **taskq_kwargs)
+
+
+@_SETTINGS_FORMS
+async def test_a_redis_provider_collapses_the_settings_endpoint_into_a_factory(
+    monkeypatch: pytest.MonkeyPatch, use_mapping: bool
+) -> None:
+    """``redis_provider`` is sugar over the factory the worker fleet builds:
+    the resolved endpoint and protocol arrive there, and the client serves the
+    client that factory produces."""
+    _record_create_pool(monkeypatch)
+    collapses = _record_redis_factories(monkeypatch)
+    provider = _RedisProvider()
+    overrides = {"TASKQ_REDIS_URL": "rediss://cache:6380/1", "TASKQ_REDIS_PROTOCOL": "3"}
+    settings = _mapping(**overrides) if use_mapping else _loaded(**overrides)
+
+    tq = TaskQ(settings=settings, redis_provider=provider)
+    assert tq.redis_configured is True
+
+    async with tq:
+        assert tq.redis_client is not None
+
+    assert collapses == [{"url": "rediss://cache:6380/1", "provider": provider, "protocol": 3}]
+
+
+async def test_explicit_redis_arguments_are_the_ones_the_provider_factory_gets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _record_create_pool(monkeypatch)
+    collapses = _record_redis_factories(monkeypatch)
+    settings = _loaded(TASKQ_REDIS_URL="rediss://settings:6380/0", TASKQ_REDIS_PROTOCOL="3")
+
+    async with TaskQ(
+        settings=settings,
+        redis_provider=_RedisProvider(),
+        redis_url="rediss://explicit:6380/9",
+        redis_protocol=2,
+    ) as tq:
+        assert tq.redis_client is not None
+
+    assert collapses[0]["url"] == "rediss://explicit:6380/9"
+    assert collapses[0]["protocol"] == 2
+
+
+async def test_a_redis_provider_resolves_the_ambient_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no settings object the provider still gets a broker: the ambient
+    cascade supplies the endpoint and protocol, and an unrelated malformed
+    setting is never read on the way."""
+    monkeypatch.setenv("TASKQ_REDIS_URL", "rediss://ambient:6380/4")
+    monkeypatch.setenv("TASKQ_REDIS_PROTOCOL", "3")
+    monkeypatch.setenv("TASKQ_ADMIN_PORT", "not-a-port")
+    collapses = _record_redis_factories(monkeypatch)
+
+    TaskQ(dsn=_DSN, redis_provider=_RedisProvider())
+
+    assert collapses[0]["url"] == "rediss://ambient:6380/4"
+    assert collapses[0]["protocol"] == 3
+
+
+async def test_a_dual_provider_client_keeps_the_ambient_redis_protocol(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The PG provider sugar resolves its own settings, and that resolution must
+    not drop the ambient Redis protocol the Redis provider needs."""
+    monkeypatch.setenv("TASKQ_REDIS_URL", "rediss://ambient:6380/4")
+    monkeypatch.setenv("TASKQ_REDIS_PROTOCOL", "3")
+    collapses = _record_redis_factories(monkeypatch)
+
+    TaskQ(dsn=_DSN, pg_provider=_Provider(), redis_provider=_RedisProvider())
+
+    assert collapses[0]["url"] == "rediss://ambient:6380/4"
+    assert collapses[0]["protocol"] == 3
+
+
+async def test_a_caller_owned_pool_still_resolves_the_ambient_redis_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller-owned pool states no DSN, which must not cost the Redis
+    provider its ambient endpoint."""
+    monkeypatch.setenv("TASKQ_REDIS_URL", "rediss://ambient:6380/4")
+    collapses = _record_redis_factories(monkeypatch)
+
+    TaskQ(pool=_FakePool(), redis_provider=_RedisProvider())  # type: ignore[arg-type]  # Why: duck-typed pool; construction only.
+
+    assert collapses[0]["url"] == "rediss://ambient:6380/4"
+
+
+def test_a_redis_provider_without_any_endpoint_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("TASKQ_REDIS_URL", raising=False)
+    with pytest.raises(ValueError, match="redis_provider' requires 'redis_url'"):
+        TaskQ(settings=_loaded(), redis_provider=_RedisProvider())
+    with pytest.raises(ValueError, match="redis_provider' requires 'redis_url'"):
+        TaskQ(dsn=_DSN, redis_provider=_RedisProvider())
+
+
+@pytest.mark.parametrize(
+    ("taskq_kwargs", "message"),
+    [
+        pytest.param(
+            {"redis_client": _FakeRedis()}, "'redis_provider' or 'redis_client'", id="redis_client"
+        ),
+        pytest.param(
+            {"redis_factory": _redis_factory_double()},
+            "'redis_factory' or 'redis_provider'",
+            id="redis_factory",
+        ),
+    ],
+)
+def test_a_redis_provider_is_mutually_exclusive_with_a_handle_or_factory(
+    taskq_kwargs: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        TaskQ(
+            settings=_loaded(TASKQ_REDIS_URL="rediss://cache:6380/0"),
+            redis_provider=_RedisProvider(),
+            **taskq_kwargs,
+        )
 
 
 # ── Connection-source precedence ──────────────────────────────────────

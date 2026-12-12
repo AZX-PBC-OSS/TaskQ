@@ -250,8 +250,9 @@ def resolve_live_backend(state: Any) -> Backend | None:
 def resolve_live_redis_client(state: Any) -> Any | None:
     """The live Redis client, or ``None`` when Redis is not configured.
 
-    A TaskQ client answers with whichever handle it holds — caller-supplied
-    or opened from ``redis_url`` — so both deployment shapes reach the admin
+    A TaskQ client answers with whichever handle it holds — caller-supplied,
+    opened from ``redis_url``, or built by a credential-backed factory and
+    swapped on credential reload — so every deployment shape reaches the admin
     routes identically. Raw wiring keeps the legacy fallback.
     """
     client: Any = getattr(state, "taskq_client", None)

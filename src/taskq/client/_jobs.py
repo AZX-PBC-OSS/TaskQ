@@ -398,21 +398,37 @@ class JobsClient:
     def redis_client(self) -> Any | None:
         """The live Redis client, or ``None`` when Redis is unconfigured.
 
-        Whichever producer produced it: a caller-supplied client
-        forwarded by :class:`TaskQ`, or the one :meth:`_open_redis`
-        built from ``redis_url``. Read-only view; :meth:`close` drops the
-        reference, and TaskQ closes only the URL-created handle it owns.
+        Whichever producer produced it: a caller-supplied client, the one
+        :meth:`_open_redis` built from ``redis_url``, or the credential-
+        backed factory client its owner installed through
+        :meth:`_adopt_redis_client`. Read-only view; :meth:`close` drops the
+        reference. Only the ``redis_url`` handle is closed here - the others
+        belong to the caller or to the owner that installed them.
         """
         return self._redis_client
+
+    def _adopt_redis_client(self, redis_client: Any | None) -> None:
+        """Install the live Redis handle a :class:`TaskQ` owner supplies.
+
+        The owner-side seam for every handle :class:`TaskQ` does not build
+        here: a caller-owned ``redis_client=``, a credential-backed
+        factory's client, and the replacement a rotation installs. Those
+        clients' lifetime belongs to the caller or to ``TaskQ._owned_redis``
+        (which closes each one exactly once), so they are never registered on
+        :attr:`_exit_stack` - a stack entry would grow with every rotation and
+        close a handle twice.
+        """
+        self._redis_client = redis_client
 
     @property
     def redis_configured(self) -> bool:
         """Whether a Redis client is configured on this client.
 
         Zero I/O: reflects configuration, never broker reachability —
-        ``True`` for a caller-supplied ``redis_client`` and for the one
-        :meth:`_open_redis` built from ``redis_url``, ``False`` after
-        :meth:`close` drops the handle. Callers with optional Redis guard
+        ``True`` for a caller-supplied ``redis_client``, the one
+        :meth:`_open_redis` built from ``redis_url``, and an adopted
+        credential-factory client; ``False`` after :meth:`close` drops the
+        handle. Callers with optional Redis guard
         with ``if client.redis_configured:``; use :meth:`ping_redis` to
         ask whether the broker is actually reachable.
         """
@@ -506,7 +522,7 @@ class JobsClient:
                     f"{dsn_host(settings.redis_url)} is unreachable or black-holed. "
                     "The open fails loudly instead of parking forever."
                 ) from exc
-            self._redis_client = client
+            self._adopt_redis_client(client)
         self._settings = settings
 
     async def ping_redis(self, *, timeout: float = 2.0) -> bool:  # noqa: ASYNC109  # Why: timeout is part of the public API contract; the probe runs under asyncio.timeout internally

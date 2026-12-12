@@ -56,6 +56,7 @@ from taskq._json import loads
 from taskq.cli import app
 from taskq.client._taskq import TaskQ
 from taskq.constants import DEFAULT_CLAIM_LEASE, DEFAULT_MAX_RETRY_BACKOFF
+from taskq.exceptions import ClientNotOpenError
 from taskq.testing.assertions import wait_for_condition
 from tests._pg_capability_stub import pg_capability_checkout, server_version_metadata
 
@@ -339,6 +340,140 @@ async def test_taskq_reload_credentials_pool_factory_is_bounded(
         assert tq._pool is first
         assert tq._deps is not None and tq._deps.worker_pool is first
         assert first.close_calls == 0, "a failed rotation must never close the live pool"
+        async with asyncio.timeout(_TEST_BUDGET_SECS):
+            await tq.close()
+        return
+    pytest.fail("reload_credentials() returned against a factory that never returns")
+
+
+# ── TaskQ.open(): the first factory Redis client is bounded ─────────
+
+
+async def test_taskq_open_redis_factory_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first ``redis_factory()`` call during ``TaskQ.open()`` completes or
+    raises within the configured bound. A token endpoint that accepts the call
+    and never returns must fail the open loudly, not park the client process
+    before any watchdog exists."""
+    import taskq.client._taskq as taskq_mod
+
+    monkeypatch.setattr(taskq_mod, "_RELOAD_FACTORY_TIMEOUT_SECS", _PROD_BOUND_SECS, raising=False)
+    entered = asyncio.Event()
+
+    tq = TaskQ(
+        pool=_FakePool("caller"),  # type: ignore[arg-type]  # Why: duck-typed pool at open(); the fake's acquire() serves the capability probe, the redis bound is what this test measures.
+        redis_factory=_black_hole_redis_factory(entered),
+        schema="taskq",
+    )
+    budget = asyncio.timeout(_TEST_BUDGET_SECS)
+    try:
+        async with budget:
+            await tq.open()
+    except TimeoutError as exc:
+        assert entered.is_set(), "open failed before reaching the redis factory call"
+        if budget.expired():
+            pytest.fail(
+                "TaskQ.open() parks forever in the redis_factory() call: still "
+                f"suspended {_TEST_BUDGET_SECS:.0f}s in with a "
+                f"{_PROD_BOUND_SECS}s bound configured. The token fetch lives "
+                "inside the factory and client processes arm no watchdogs."
+            )
+        assert "redis_factory" in str(exc), f"the timeout must name the seam, got: {exc!r}"
+        # Nothing was published: the client refuses, and no provisional Redis
+        # client is left owned for close() to release.
+        with pytest.raises(ClientNotOpenError):
+            _ = tq.redis_client
+        assert tq._owned_redis is None
+        return
+    pytest.fail("open() returned against a factory that never returns")
+
+
+async def test_taskq_open_redis_factory_initialize_is_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The factory-built Redis client's eager ``initialize()`` - the first broker
+    round trip - is bounded too, and the client it abandoned is released."""
+    import taskq.client._taskq as taskq_mod
+
+    monkeypatch.setattr(taskq_mod, "_RELOAD_FACTORY_TIMEOUT_SECS", _PROD_BOUND_SECS, raising=False)
+    client = _FakeRedisHangingInitialize()
+
+    async def factory() -> Any:
+        return client
+
+    tq = TaskQ(
+        pool=_FakePool("caller"),  # type: ignore[arg-type]  # Why: duck-typed pool at open(); the fake's acquire() serves the capability probe, the redis bound is what this test measures.
+        redis_factory=factory,
+        schema="taskq",
+    )
+    budget = asyncio.timeout(_TEST_BUDGET_SECS)
+    try:
+        async with budget:
+            await tq.open()
+    except TimeoutError as exc:
+        assert client.initialize_entered, "open failed before reaching initialize()"
+        if budget.expired():
+            pytest.fail(
+                "TaskQ.open() parks forever in the factory client's initialize(): "
+                f"still suspended {_TEST_BUDGET_SECS:.0f}s in with a "
+                f"{_PROD_BOUND_SECS}s bound configured."
+            )
+        assert "initialize" in str(exc), f"the timeout must name the seam, got: {exc!r}"
+        # The abandoned client is released before the open raises, and nothing
+        # is published or left owned.
+        assert client.aclose_calls == 1
+        with pytest.raises(ClientNotOpenError):
+            _ = tq.redis_client
+        assert tq._owned_redis is None
+        return
+    pytest.fail("open() returned against a broker that never completes initialize()")
+
+
+async def test_taskq_reload_credentials_redis_factory_is_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``reload_credentials()``'s Redis factory call is bounded the same way: a
+    token endpoint that wedged after a healthy first fetch fails the rotation
+    loudly and leaves the live client serving."""
+    import taskq.client._taskq as taskq_mod
+
+    monkeypatch.setattr(taskq_mod, "_RELOAD_FACTORY_TIMEOUT_SECS", _PROD_BOUND_SECS, raising=False)
+    first = _FakeRedisHangingInitialize()
+    first.initialize = AsyncMock(return_value=None)  # type: ignore[method-assign]  # Why: the open's client initializes successfully; the rotation's hangs.
+    reload_entered = asyncio.Event()
+    calls = {"n": 0}
+
+    async def factory() -> Any:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return first
+        reload_entered.set()
+        await asyncio.Event().wait()  # the rotation fetch black-holes
+        raise AssertionError("unreachable: the hang gate is never set")
+
+    tq = TaskQ(
+        pool=_FakePool("caller"),  # type: ignore[arg-type]  # Why: duck-typed pool at open().
+        redis_factory=factory,
+        schema="taskq",
+    )
+    async with asyncio.timeout(_TEST_BUDGET_SECS):
+        await tq.open()
+    assert tq.redis_client is first
+
+    budget = asyncio.timeout(_TEST_BUDGET_SECS)
+    try:
+        async with budget:
+            await tq.reload_credentials()
+    except TimeoutError as exc:
+        assert reload_entered.is_set(), "reload failed before reaching the factory call"
+        if budget.expired():
+            pytest.fail(
+                "TaskQ.reload_credentials() parks forever in the redis_factory() "
+                f"call: still suspended {_TEST_BUDGET_SECS:.0f}s in with a "
+                f"{_PROD_BOUND_SECS}s bound configured."
+            )
+        assert "redis_factory" in str(exc), f"the timeout must name the seam, got: {exc!r}"
+        assert tq.redis_client is first
+        assert first.aclose_calls == 0, "a failed rotation must never close the live client"
         async with asyncio.timeout(_TEST_BUDGET_SECS):
             await tq.close()
         return
