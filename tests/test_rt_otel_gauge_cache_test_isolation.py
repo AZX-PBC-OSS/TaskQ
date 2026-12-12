@@ -117,6 +117,7 @@ def test_reset_otel_gauge_caches_restores_construction_state() -> None:
     obs_mod.update_stranded_jobs_cache({("orphan_actor", "no_actor_config"): 3})
     obs_mod.update_reservation_slots_cache({"bucket_a": 2})
     obs_mod.update_keyed_reclaim_pending(7)
+    obs_mod.update_ratelimit_bucket_tokens_cache({("bucket_a", "token_bucket"): 1.5})
     obs_mod.record_sweep_success("wf_step_cache_retention", cadence_s=3600.0)
     obs_mod.record_sweep_batch_size("prune", 250)
     obs_mod.record_sweep_batch_size_configured("prune", 1000)
@@ -126,6 +127,12 @@ def test_reset_otel_gauge_caches_restores_construction_state() -> None:
     obs_mod.update_actor_oldest_pending_age_cache({("actor_a", "default"): 12.0})
     obs_mod.update_oldest_due_age_cache(11.0)
     obs_mod.update_scheduled_count_cache(6)
+    obs_mod.update_scheduled_horizon_cache(3600.0)
+    obs_mod.update_chain_barriers_armed_cache(2, 30.0)
+    obs_mod.update_terminal_hooks_backlog_cache({"failed": 1}, 60.0)
+    obs_mod.update_jobs_retrying_cache({"actor_a": 2})
+    obs_mod.update_jobs_retry_headroom_cache({"actor_a": 1})
+    obs_mod.set_isolate_pool_source(_NeverIsolatePool())
     obs_mod.update_running_lease_expired_cache(2)
     obs_mod.update_heartbeat_consecutive_failures("w1", 3)
     obs_mod.update_disabled_schedules_count(1)
@@ -157,6 +164,15 @@ def test_reset_otel_gauge_caches_restores_construction_state() -> None:
 
     reset_otel_gauge_caches()
 
+    assert otel_mod._ratelimit_bucket_tokens_cache == {}
+    assert otel_mod._scheduled_horizon_seconds == 0.0
+    assert otel_mod._chain_barriers_armed is None
+    assert otel_mod._oldest_armed_barrier_age_s is None
+    assert otel_mod._terminal_hooks_pending == {}
+    assert otel_mod._oldest_unsettled_hook_age_s is None
+    assert otel_mod._jobs_retrying_cache == {}
+    assert otel_mod._jobs_retry_headroom_cache == {}
+    assert otel_mod._isolate_pool_source is None
     assert otel_mod._queue_depth_cache == {}  # pyright: ignore[reportPrivateUsage]  # Why: the reset's completeness is the point of the test.
     assert otel_mod._sse_connections_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._sse_listen_cache == {}  # pyright: ignore[reportPrivateUsage]
@@ -210,3 +226,10 @@ class _NeverOccupancySource:
 
     def occupancy_by_queue(self) -> dict[str, int]:
         return {"critical": 1}
+
+
+class _NeverIsolatePool:
+    """Structural stand-in for the isolated-process pool gauge's source."""
+
+    def slot_state_counts(self) -> dict[str, int]:
+        return {"busy": 1}

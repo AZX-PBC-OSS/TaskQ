@@ -304,14 +304,15 @@ def reset_otel_gauge_caches() -> None:
 
     Covers the gauge-fed caches (queue depth — including the derived
     per-status, utilization, and pause-state/age families — SSE connections and
-    dedicated LISTEN occupancy, stranded jobs, reservation
-    slots, keyed-reclaim pending, sweep success/batch-size stamps, the
-    leader lease TTL, jobs-by-status, actor backlog and oldest-pending
-    age, oldest-due age, scheduled count, running-lease-expired count,
-    sweep cadence, heartbeat consecutive failures, disabled schedules, the slot-pool
-    occupancy source, the cancel-pending count, the dead-letter depth and
-    oldest-episode age, the dead-letter prune-backlog pair, and the wf-progress
-    per-(workflow, state) counts) plus the two label-admission sets and
+    dedicated LISTEN occupancy, stranded jobs, reservation slots, keyed-reclaim
+    pending, rate-limit bucket tokens, sweep success/batch-size stamps, the
+    leader lease TTL, jobs-by-status, actor backlog and oldest-pending age,
+    oldest-due age, scheduled count/horizon, chain-barrier and terminal-hook
+    backlogs, the retry-ladder pair, running-lease-expired count, sweep cadence,
+    heartbeat consecutive failures, disabled schedules, the slot-pool and
+    isolated-process-pool sources, the cancel-pending count, the dead-letter
+    depth and oldest-episode age, the dead-letter prune-backlog pair, and the
+    wf-progress per-(workflow, state) counts) plus the two label-admission sets and
     the cron failure-level ledger, emitter-side process globals the
     cardinality tests were already forced to pin per test because a prior
     test's admissions widen a later test's boundary.  Deliberately not
@@ -333,6 +334,7 @@ def reset_otel_gauge_caches() -> None:
     otel_mod._reservation_slots_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
     otel_mod._run_reservations_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above - the leader's live-vs-reclaimable hold split is process state a reclaim-driving test must not leave behind.
     otel_mod._keyed_reclaim_pending = 0  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
+    otel_mod._ratelimit_bucket_tokens_cache = {}
     otel_mod._sweep_success_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
     otel_mod._sweep_success_monotonic_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: the monotonic twin ledger maintenance_health reads; cleared with the wall one so no stamp leaks between tests.
     otel_mod._sweep_cadence_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: the per-arm cadence ledger maintenance_health reads; a leak would bend a later test's stall bound.
@@ -344,6 +346,13 @@ def reset_otel_gauge_caches() -> None:
     otel_mod._actor_oldest_pending_age_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
     otel_mod._oldest_due_age_seconds = 0.0  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
     otel_mod._scheduled_count = 0  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
+    otel_mod._scheduled_horizon_seconds = 0.0
+    otel_mod._chain_barriers_armed = None
+    otel_mod._oldest_armed_barrier_age_s = None
+    otel_mod._terminal_hooks_pending = {}
+    otel_mod._oldest_unsettled_hook_age_s = None
+    otel_mod._jobs_retrying_cache = {}
+    otel_mod._jobs_retry_headroom_cache = {}
     otel_mod._running_lease_expired_count = 0  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
     otel_mod._heartbeat_consecutive_failures_count = 0  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
     otel_mod._disabled_schedules_count = None  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above - construction state is None (absent until the leader samples).
@@ -364,6 +373,7 @@ def reset_otel_gauge_caches() -> None:
     otel_mod._dead_letter_prune_backlog_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above - the queue-depth loop's prune-backlog state split.
     otel_mod._dead_letter_oldest_prune_eligible_age_seconds = None  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above - None means nothing is owed a prune, never a fabricated 0 seconds.
     otel_mod._wf_progress_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above - the wf-progress sampler's per-(workflow, state) counts.
+    otel_mod._isolate_pool_source = None
     otel_mod._queue_label_values.clear()  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above, the set is iterated only on the emitter thread, so in-place clear is the copy-on-write exemption's exact case.
     otel_mod._cron_actor_label_values.clear()  # pyright: ignore[reportPrivateUsage]  # Why: same seam and same exemption as above.
     otel_mod._cron_failure_levels.clear()  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.

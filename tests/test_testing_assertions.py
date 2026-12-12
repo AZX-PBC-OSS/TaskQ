@@ -655,8 +655,8 @@ async def test_wait_for_job_status_clamps_sleep_to_remaining_timeout(
     )
 
     row = await wait_for_job_status(
-        backend,  # type: ignore[arg-type]
-        "job-1",  # type: ignore[arg-type]
+        backend,
+        "job-1",
         "succeeded",
         timeout=1.0,
         poll_interval=10.0,
@@ -753,7 +753,7 @@ async def test_wait_for_job_status_external_cancel_propagates() -> None:
             return None  # pragma: no cover - unreachable while the event stays unset
 
     task = asyncio.create_task(
-        wait_for_job_status(_BlockedBackend(), "job-1", "succeeded", timeout=5.0)  # type: ignore[arg-type]
+        wait_for_job_status(_BlockedBackend(), "job-1", "succeeded", timeout=5.0)
     )
     await asyncio.wait_for(started.wait(), timeout=1.0)
     task.cancel()
@@ -772,8 +772,8 @@ async def test_wait_for_job_status_rejects_invalid_timeout_before_polling(bad: f
 
     with pytest.raises(ValueError, match="timeout must be a positive finite"):
         await wait_for_job_status(
-            _RecordingBackend(),  # type: ignore[arg-type]
-            "job-1",  # type: ignore[arg-type]
+            _RecordingBackend(),
+            "job-1",
             "succeeded",
             timeout=bad,
         )
@@ -793,8 +793,8 @@ async def test_wait_for_job_status_rejects_invalid_poll_interval_before_polling(
 
     with pytest.raises(ValueError, match="poll_interval must be a positive finite"):
         await wait_for_job_status(
-            _RecordingBackend(),  # type: ignore[arg-type]
-            "job-1",  # type: ignore[arg-type]
+            _RecordingBackend(),
+            "job-1",
             "succeeded",
             poll_interval=bad,
         )
