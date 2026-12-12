@@ -56,6 +56,7 @@ from taskq.auth import (
     make_pg_pool_factory,
     override_reload_schedule,
     reload_schedule_of,
+    rollback_unpublished_lease,
 )
 from taskq.backend._protocol import Backend, JobRow, ScheduleCreateArgs, ScheduleRecord
 from taskq.backend.clock import Clock
@@ -353,13 +354,13 @@ def _unanimous_pg_reload_schedule(conns: WorkerConnections | None) -> ReloadSche
     """The one :class:`ReloadSchedule` identity declared across *conns*' PG roles.
 
     Factories without a declaration do not participate. Returns ``None`` when
-    no factory declares a schedule or the declarations disagree. The worker rebuilds
-    every factory it owns on one cadence (see :func:`_worker_reload_schedule`),
-    and a slot-pool factory declaring its own schedule would be a second
-    identity: the composition would then wrap the caller's declaration in a
-    legacy parent, dropping the ``cap_by_lease`` ceiling it stood for. Reading
-    the identity back is what lets all six Postgres factories stay on one
-    schedule.
+    no factory declares a schedule or the declarations disagree. The worker
+    rebuilds every factory it owns on one cadence (see
+    :func:`_worker_reload_schedule`), and a slot-pool factory declaring its own
+    schedule would prevent direct adoption of the caller's declaration. Under a
+    worker-level interval that split would also wrap a capped declaration in a
+    legacy parent, dropping its ``cap_by_lease`` ceiling. Reading the identity
+    back is what lets all six Postgres factories stay on one schedule.
     """
     if conns is None:
         return None
@@ -405,11 +406,12 @@ def _resolve_slot_pool_credentials(
     ``connections``' :class:`ReloadSchedule` is adopted only alongside the
     provider those factories authenticate with - the adopted one, or an
     explicitly passed identical instance. The worker rebuilds all its
-    factories on one cadence (:func:`_worker_reload_schedule`), so a slot pool
-    on any other schedule is a second identity that costs the caller the
-    ``cap_by_lease`` ceiling it declared. A different explicit provider keeps
-    the slot pool on its own default cadence, because then the slot pool is
-    not serving the resources that schedule was declared for.
+    factories on one cadence (:func:`_worker_reload_schedule`), so sharing the
+    identity lets it adopt that declaration directly; in particular, a matching
+    worker-level interval does not become an override that discards its
+    ``cap_by_lease`` ceiling. A different explicit provider keeps the slot pool
+    on its own default cadence, because then the slot pool is not serving the
+    resources that schedule was declared for.
     """
     declared = _pg_credential_providers(conns)
     unanimous = declared[0] if len(declared) == 1 else None
@@ -546,8 +548,8 @@ def _slot_pool_factory(
         # role pools, on the same cadence: the operator's interval, else
         # the lease it is granted (the coordinator composes every factory's
         # schedule, see _worker_reload_schedule). A schedule the caller's
-        # factories declared is adopted as-is, so this pool is not a second
-        # identity that would make the composition drop a lease cap.
+        # factories declared is adopted as-is, so the coordinator can adopt
+        # that one declaration directly instead of composing a second identity.
         schedule = (
             reload_schedule
             if reload_schedule is not None
@@ -833,29 +835,66 @@ async def _maybe_open_slot_pool(
         stack.push_async_callback(close_provider_bounded, provider, "slot", CLOSE_TIMEOUT_SECS)
         deps._credential_providers = (*deps._credential_providers, provider)
 
-    try:
-        pool = await asyncio.wait_for(factory(), timeout=settings.reload_factory_timeout)
-    except Exception as exc:
-        raise RuntimeError(
-            f"slot pool failed to open on host {host!r} within "
-            f"{settings.reload_factory_timeout}s (sized "
-            f"{settings.max_concurrency + 1} for {settings.max_concurrency} consumer "
-            "slots plus the readiness probe), a worker that cannot open its "
-            "transaction connections must not boot. Check the direct DSN and "
-            "credentials."
-        ) from exc
-    try:
-        await _probe_pool_capabilities(
-            pool,
-            settings,
-            prefer_sql=role_reaches_pooler(settings, direct_role=True),
-            context="during worker startup (slot pool)",
+    if pg_credential_provider is None and (caller_supplied_pg_pools or pg_provider_disagreed):
+        if pg_provider_disagreed:
+            reason = "pg_provider_disagreement"
+            note = (
+                "the Postgres role factories on WorkerConnections declare more "
+                "than one credential provider, so the per-slot transaction pool "
+                "has no single provider to adopt and authenticates from the "
+                "direct DSN. Pass pg_credential_provider to worker_main / "
+                "worker_main_async naming the provider the slot connections "
+                "should use, or run the transactional actor on a "
+                "max_concurrency=1 worker."
+            )
+        else:
+            reason = "no_pg_provider_on_worker_connections"
+            note = (
+                "the caller-supplied WorkerConnections pools declare no "
+                "credential provider, so the per-slot transaction pool "
+                "authenticates from the direct DSN. A fleet whose credential "
+                "story lives entirely in its own pool factories must pass "
+                "pg_credential_provider to worker_main / worker_main_async, or "
+                "run the transactional actor on a max_concurrency=1 worker."
+            )
+        # Warn before the open: a provider-only DSN commonly has no static
+        # password, so the fallback itself can fail authentication. The reason
+        # for that attempt must not be hidden behind its expected failure.
+        log.warning(
+            "slot_pool_own_credentials",
+            kind="slot_pool_own_credentials",
+            host=host,
+            reason=reason,
+            note=note,
         )
-    except BaseException:
-        # The pool is TaskQ-owned and not yet on the exit stack: a refused or
-        # failed attestation must not leak its connections.
-        await close_pool_bounded(pool, "slot", CLOSE_TIMEOUT_SECS)
-        raise
+
+    # The capability probe can still refuse the pool after its factory has
+    # recorded the issued lease. Roll that unpublished recording back on every
+    # failure or cancellation so a closed pool cannot cap the shared schedule.
+    with rollback_unpublished_lease(factory):
+        try:
+            pool = await asyncio.wait_for(factory(), timeout=settings.reload_factory_timeout)
+        except Exception as exc:
+            raise RuntimeError(
+                f"slot pool failed to open on host {host!r} within "
+                f"{settings.reload_factory_timeout}s (sized "
+                f"{settings.max_concurrency + 1} for {settings.max_concurrency} consumer "
+                "slots plus the readiness probe), a worker that cannot open its "
+                "transaction connections must not boot. Check the direct DSN and "
+                "credentials."
+            ) from exc
+        try:
+            await _probe_pool_capabilities(
+                pool,
+                settings,
+                prefer_sql=role_reaches_pooler(settings, direct_role=True),
+                context="during worker startup (slot pool)",
+            )
+        except BaseException:
+            # The pool is TaskQ-owned and not yet on the exit stack: a refused or
+            # failed attestation must not leak its connections.
+            await close_pool_bounded(pool, "slot", CLOSE_TIMEOUT_SECS)
+            raise
 
     if session_state or inherited_init is not None:
         log.info(
@@ -935,35 +974,6 @@ async def _maybe_open_slot_pool(
             "RLS-driving GUC)."
         ),
     )
-    if pg_credential_provider is None and (caller_supplied_pg_pools or pg_provider_disagreed):
-        if pg_provider_disagreed:
-            reason = "pg_provider_disagreement"
-            note = (
-                "the Postgres role factories on WorkerConnections declare more "
-                "than one credential provider, so the per-slot transaction pool "
-                "has no single provider to adopt and authenticates from the "
-                "direct DSN. Pass pg_credential_provider to worker_main / "
-                "worker_main_async naming the provider the slot connections "
-                "should use, or run the transactional actor on a "
-                "max_concurrency=1 worker."
-            )
-        else:
-            reason = "no_pg_provider_on_worker_connections"
-            note = (
-                "the caller-supplied WorkerConnections pools declare no "
-                "credential provider, so the per-slot transaction pool "
-                "authenticates from the direct DSN. A fleet whose credential "
-                "story lives entirely in its own pool factories must pass "
-                "pg_credential_provider to worker_main / worker_main_async, or "
-                "run the transactional actor on a max_concurrency=1 worker."
-            )
-        log.warning(
-            "slot_pool_own_credentials",
-            kind="slot_pool_own_credentials",
-            host=host,
-            reason=reason,
-            note=note,
-        )
     return True
 
 
@@ -3877,16 +3887,15 @@ def _worker_reload_schedule(deps: WorkerDeps) -> ReloadSchedule:
     across them wins. Live: a lease recorded on a later rebuild is seen
     through the composite.
 
-    A capped declaration survives the composition: one schedule is adopted
-    directly when the worker setting does not conflict, and several compose
-    into a capped composite whose ``configured`` is the tightest ceiling they
-    declare, so a capped factory keeps overriding its own cadence with the
-    lease it is serving rather than being wrapped into a legacy parent that
-    would arm no timer at all. Schedules that are all legacy compose exactly
-    as before, and an explicit ``settings.reload_interval`` stays the
-    operator's override: it wraps every declaration, so a capped one stops
-    capping and each discarded ceiling is warned about
-    (:func:`taskq.auth.override_reload_schedule`).
+    One unanimous declaration is adopted directly when the worker setting
+    does not conflict, preserving either its legacy configured interval or
+    its lease cap. Several declarations compose on the tightest configured
+    interval any of them carries; an unconfigured declaration never erases
+    another's cadence. When any declaration is capped, the composite stays
+    capped so its active leases can still tighten that interval. A conflicting
+    explicit ``settings.reload_interval`` stays the operator's override: it
+    wraps every declaration, so a capped one stops capping and each discarded
+    ceiling is warned about (:func:`taskq.auth.override_reload_schedule`).
     """
     declared: dict[int, ReloadSchedule] = {}
     for factory in (
@@ -3902,17 +3911,18 @@ def _worker_reload_schedule(deps: WorkerDeps) -> ReloadSchedule:
             declared.setdefault(id(schedule), schedule)
     schedules = tuple(declared.values())
     override = deps.settings.reload_interval
-    if len(schedules) == 1 and schedules[0].cap_by_lease:
+    if len(schedules) == 1:
         schedule = schedules[0]
         if override is None or schedule.configured == override:
             return schedule
-    capped = [schedule for schedule in schedules if schedule.cap_by_lease]
-    if override is None and capped:
-        ceilings = [schedule.configured for schedule in capped if schedule.configured is not None]
+    if override is None:
+        configured = [
+            schedule.configured for schedule in schedules if schedule.configured is not None
+        ]
         return ReloadSchedule(
-            configured=min(ceilings) if ceilings else None,
+            configured=min(configured) if configured else None,
             sources=schedules,
-            cap_by_lease=True,
+            cap_by_lease=any(schedule.cap_by_lease for schedule in schedules),
         )
     return override_reload_schedule(schedules, override, role="worker")
 

@@ -2193,10 +2193,10 @@ async def test_connections_supply_the_slot_pool_credentials_and_cadence(
     An embedder passes one ``WorkerConnections`` whose five Postgres
     factories authenticate with one provider on one declared cadence. The
     worker must adopt both for its internal per-slot transaction pool
-    instead of making the caller restate the provider or - worse - letting
-    the sixth Postgres factory declare its own schedule, which costs the
-    caller the ``cap_by_lease`` ceiling it asked for and warns about a
-    conflict the caller never created.
+    instead of making the caller restate the provider or splitting the six
+    Postgres factories across two schedule identities. A matching worker
+    interval would then override rather than adopt the capped declaration,
+    warning about a conflict the caller never created.
     """
     schema = f"twb_{new_base62()}".lower()
     await _prepare_schema_for(pg_dsn, schema)

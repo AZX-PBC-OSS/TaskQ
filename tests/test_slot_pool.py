@@ -320,8 +320,8 @@ async def test_slot_pool_factory_passes_no_server_settings_when_there_is_nothing
 # factories is adopted. What must never happen is a silent guess - two
 # disagreeing declarations fall back to the direct DSN with a boot warning -
 # and the pool must join the cadence those factories declared rather than
-# introducing a second ReloadSchedule identity, which would cost the caller
-# the cap_by_lease ceiling it declared.
+# introducing a second ReloadSchedule identity that prevents directly adopting
+# the caller's capped declaration.
 
 _FACTORY_DSN = "postgresql://taskq:taskq@localhost:5432/taskq?sslmode=disable"
 _FACTORY_REDIS_URL = "rediss://cache.test.invalid:6380/0"
@@ -332,6 +332,17 @@ class _StaticPgProvider:
 
     async def get_pg_credential(self) -> PgCredential:
         return PgCredential(password="static-test-password")
+
+
+class _LeasePgProvider:
+    """A provider issuing a short-lived dynamic username/password pair."""
+
+    async def get_pg_credential(self) -> PgCredential:
+        return PgCredential(
+            password="leased-test-password",
+            username="leased-test-user",
+            lease_duration=120.0,
+        )
 
 
 class _RedisOnlyProvider:
@@ -528,7 +539,7 @@ async def test_a_session_rebuild_keeps_the_reload_schedule_it_was_built_with() -
     state (or its declared init hook) must not silently re-point the pool at
     a fresh default schedule: the schedule is part of what the factory is. A
     rebuild that dropped it would hand the worker a second ReloadSchedule
-    identity and cost the caller a declared lease cap."""
+    identity instead of the one capped declaration it must adopt directly."""
     settings = _make_settings(max_concurrency=2, pg_dsn_direct="postgresql://u:p@h:5432/db")
     provider = _StaticPgProvider()
     schedule = ReloadSchedule(configured=900.0, cap_by_lease=True)
@@ -572,6 +583,51 @@ async def test_a_session_rebuild_keeps_the_reload_schedule_it_was_built_with() -
     )
     assert create_pool.call_args.kwargs["server_settings"] == {"search_path": "app,public"}
     assert deps.slot_pool_factory is builds[1]
+
+
+async def test_a_rejected_slot_pool_releases_its_lease_on_the_shared_schedule() -> None:
+    """A pool refused by the capability probe must stop capping the cadence.
+
+    The slot factory records its issued pair as soon as the driver returns a
+    pool. If the subsequent capability probe refuses that pool, leaving its
+    lease on the schedule shared with the five role factories makes a closed
+    resource tighten every later rebuild and any retry using the same schedule.
+    """
+    settings = _make_settings(max_concurrency=2, pg_dsn_direct="postgresql://u:p@h:5432/db")
+    provider = _LeasePgProvider()
+    schedule = ReloadSchedule(configured=900.0, cap_by_lease=True)
+
+    async def fetchval(_query: str) -> object:
+        return ""
+
+    deps, loop_scope, stack = await _slot_pool_harness(SimpleNamespace(fetchval=fetchval))
+    deps._credential_providers = (provider,)
+    pool = _FakePool()
+
+    async def refuse_capabilities(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("slot endpoint refused by the capability probe")
+
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("asyncpg.create_pool", AsyncMock(return_value=pool))
+            mp.setattr(_bootstrap, "_probe_pool_capabilities", refuse_capabilities)
+            with pytest.raises(RuntimeError, match="refused by the capability probe"):
+                await _maybe_open_slot_pool(
+                    loop_scope,
+                    settings,
+                    deps,
+                    factory=_slot_pool_factory(settings, provider, reload_schedule=schedule),
+                    pg_credential_provider=provider,
+                    caller_supplied_pg_pools=False,
+                    log=_quiet_log(),
+                )
+    finally:
+        await stack.aclose()
+
+    assert schedule.interval == 900.0, (
+        "the rejected slot pool's 120-second lease must not survive its close"
+    )
+    assert schedule.lease_duration is None
 
 
 # ── Registered-connection session state read ─────────────────────────────

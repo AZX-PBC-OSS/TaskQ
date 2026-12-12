@@ -441,10 +441,11 @@ worker_main(settings, actor_registry=ACTORS, connections=connections)
 The per-slot transaction pool (opened when a LOOP-scope `asyncpg.Connection` is registered and
 `max_concurrency > 1`) reads that same story off the five Postgres role factories: exactly one
 `PgCredentialProvider` declared across them is what it authenticates with, and the one
-`ReloadSchedule` they share is what it is rebuilt on. So the provider is named **once**, and a
-`cap_by_lease=True` ceiling reaches the slot pool instead of being dropped by a second
-schedule identity. Pass `pg_credential_provider=` to `worker_main` / `worker_main_async` to
-override what `connections` declares; a fleet whose pools are built some other way (or whose
+`ReloadSchedule` they share is what it is rebuilt on. So the provider is named **once**, and all
+six Postgres factories keep one schedule identity, letting the worker adopt the caller's cadence
+and any `cap_by_lease=True` ceiling directly. Pass `pg_credential_provider=` to `worker_main` /
+`worker_main_async` to override what `connections` declares; a fleet whose pools are built some
+other way (or whose
 factories declare *disagreeing* providers) falls back to the direct DSN and is warned about at
 boot. See [Worker: `WorkerConnections`](#worker-workerconnections).
 
@@ -573,11 +574,13 @@ for the resource still serving (`TaskQ.open()` and every
 published, the drain of the pool it replaced can no longer take its lease back).
 In default legacy mode (`cap_by_lease=False`), rollback leaves the historical
 shortest lease in place.
-The worker reads the schedules its factories declare as one cadence: when
-several of them are capped it takes the tightest ceiling they declare and still
-follows their active leases, so leases recorded per factory keep bounding the
-rebuild of all of them — unless `TASKQ_RELOAD_INTERVAL` is set, which wins over
-every declaration and warns for each capped one it wraps.
+The worker reads the schedules its factories declare as one cadence: several
+declarations use the tightest configured interval any of them carries, and an
+unconfigured declaration never erases another's cadence. If any declaration is
+capped, the composite still follows their active leases, so leases recorded per
+factory keep bounding the rebuild of all of them — unless a conflicting
+`TASKQ_RELOAD_INTERVAL` is set, which wins over every declaration and warns for
+each capped one it wraps.
 
 A factory's entry stands for the resource it built, which is what a rebuild
 replaces. A consumer that keeps several resources open from one factory at

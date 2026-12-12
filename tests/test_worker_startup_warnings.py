@@ -479,6 +479,52 @@ async def test_slot_pool_warns_when_the_role_factories_disagree_on_a_provider() 
 
 
 @pytest.mark.parametrize(
+    ("caller_supplied_pg_pools", "pg_provider_disagreed"),
+    [
+        pytest.param(True, False, id="caller_pools"),
+        pytest.param(False, True, id="provider_disagreement"),
+    ],
+)
+async def test_slot_pool_credential_warning_survives_a_failed_direct_dsn_open(
+    caller_supplied_pg_pools: bool,
+    pg_provider_disagreed: bool,
+) -> None:
+    """The fallback warning must precede the direct-DSN authentication attempt.
+
+    A provider-only deployment commonly has no usable static password in its
+    direct DSN. Falling back therefore fails the pool open; emitting the
+    explanation only after that open would hide precisely the configuration
+    conflict the operator needs to diagnose.
+    """
+    loop_scope = await _make_loop_scope(resolved={asyncpg.Connection: _StubConn()})
+    settings = _make_settings(max_concurrency=4)
+    deps = SimpleNamespace(
+        _exit_stack=AsyncExitStack(),
+        slot_pool=None,
+        slot_pool_factory=None,
+    )
+    spy = _NoteSpy()
+
+    async def fail_authentication() -> Any:
+        raise RuntimeError("static DSN authentication unavailable")
+
+    async with deps._exit_stack:  # pyright: ignore[reportPrivateUsage]  # Why: the duck-typed deps owns this stack exactly as WorkerDeps does.
+        with pytest.raises(RuntimeError, match="slot pool failed to open"):
+            await _maybe_open_slot_pool(
+                loop_scope,
+                settings,
+                deps,  # type: ignore[arg-type]  # Why: duck-typed WorkerDeps stub, mirroring _maybe_open above.
+                factory=fail_authentication,
+                pg_credential_provider=None,
+                caller_supplied_pg_pools=caller_supplied_pg_pools,
+                pg_provider_disagreed=pg_provider_disagreed,
+                log=spy,
+            )
+
+    assert spy.events.count("slot_pool_own_credentials") == 1
+
+
+@pytest.mark.parametrize(
     ("max_concurrency", "register_connection"),
     [
         pytest.param(1, True, id="single_slot_worker"),
