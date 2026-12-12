@@ -10,7 +10,8 @@ Covers:
   inside a 30 s budget, non-infra errors propagate untouched
 - the same failure budget on the decode_message leg (one shared run:
   either leg's infra failures spend it, either leg's success resets it)
-- JobsClient lifecycle: _open_redis, close, redis_client passthrough to JobHandle
+- JobsClient lifecycle: _open_redis, close, the handle resolving its
+  stream's Redis client through the client's live handle
 - root-tree streaming (``include_children=True``): dual-channel subscribe before
   the first row read, descendant events at depth, authoritative Postgres
   termination, cross-root drop, per-job ``(seq, status)`` dedup, the fail-closed
@@ -23,7 +24,7 @@ import contextlib
 import dataclasses
 import functools
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from typing import cast
 from unittest.mock import AsyncMock, MagicMock
@@ -102,12 +103,13 @@ def _handle_with_client(  # pyright: ignore[reportUnusedFunction] # Why: test he
     client = JobsClient(backend, settings=settings)
     if redis_client is not None:
         client._redis_client = redis_client  # type: ignore[assignment] # Why: test-only injection of mock redis client
+    # Mirrors JobsClient's handle construction: no frozen Redis field, the
+    # handle resolves the live client through the JobsClient it holds.
     return JobHandle(
         client=client,
         row=row or _row(),
         result_adapter=_RA,
         was_existing=False,
-        _redis_client=redis_client,
         _settings=settings,
     )
 
@@ -644,25 +646,62 @@ async def test_jobs_client_open_redis_none_when_no_url() -> None:
     await client.close()
 
 
-async def test_jobs_client_enqueue_passes_redis_and_settings_to_handle() -> None:
+async def test_enqueue_shaped_handle_stream_follows_its_clients_redis_rotation() -> None:
+    """A JobsClient-built handle's stream follows the client's live Redis handle.
+
+    The handle carries no construction-time Redis snapshot: after the first
+    generation delivers an event, installing a replacement moves the existing
+    stream onto that generation's terminal event.
+    """
     from taskq.client._jobs import JobsClient
 
-    backend = InMemoryBackend(clock=FakeClock(_START))
     settings = TaskQSettings.load_from_dict({"TASKQ_SCHEMA_NAME": _SCHEMA_LABEL})
+    backend = _stub_backend(rows=[_row(status="running", progress_seq=0)])
     client = JobsClient(backend, settings=settings)
-
-    row = _row(status="pending")
+    first_client = MagicMock(spec=["pubsub"])
+    replacement_client = MagicMock(spec=["pubsub"])
+    first_pubsub = _make_pubsub_mock([{"type": "message", "data": _progress_event_bytes(seq=1)}])
+    replacement_pubsub = _make_pubsub_mock(
+        [
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=2, kind="state_change", status="succeeded", terminal=True
+                ),
+            }
+        ]
+    )
+    first_client.pubsub.return_value = first_pubsub
+    replacement_client.pubsub.return_value = replacement_pubsub
+    client._redis_client = first_client  # type: ignore[assignment] # Why: test-only injection of the opening generation
     handle = JobHandle(
         client=client,
-        row=row,
+        row=_row(status="running", progress_seq=0),
         result_adapter=_RA,
         was_existing=False,
-        _redis_client=client._redis_client,
-        _settings=client._settings,
+        _settings=settings,
     )
-    assert handle._redis_client is None
-    assert handle._handle_settings == settings
-    await client.close()
+    read_first = first_pubsub.get_message
+
+    async def _rotate_after_first_message(**kwargs: object) -> object:
+        message = await read_first(**kwargs)
+        if message is not None:
+            client._redis_client = replacement_client  # pyright: ignore[reportPrivateUsage]  # Why: the same field _adopt_redis_client writes on rotation.
+        return message
+
+    first_pubsub.get_message = _rotate_after_first_message
+    try:
+        events = [event async for event in handle.progress_stream()]
+
+        assert [event.seq for event in events] == [1, 2]
+        assert events[-1].terminal is True
+        assert first_pubsub.unsubscribe.await_count == 0  # type: ignore[union-attr] # Why: a retired pubsub is closed without re-dialing UNSUBSCRIBE.
+        first_pubsub.aclose.assert_awaited_once()
+        replacement_pubsub.subscribe.assert_awaited_once()
+        replacement_pubsub.unsubscribe.assert_awaited_once()
+        replacement_pubsub.aclose.assert_awaited_once()
+    finally:
+        await client.close()
 
 
 # ── Bounded pubsub close in redis_event_stream ───────────────────────
@@ -738,7 +777,12 @@ async def test_transport_bounds_hung_pubsub_close(monkeypatch: pytest.MonkeyPatc
     with structlog.testing.capture_logs() as captured:
         async with asyncio.timeout(5):
             async for _ in redis_event_stream(
-                redis_client, "chan", 0.01, _decode, _on_timeout, job_id=cast(JobId, _JOB_ID)
+                lambda: redis_client,
+                "chan",
+                0.01,
+                _decode,
+                _on_timeout,
+                job_id=cast(JobId, _JOB_ID),
             ):
                 pass
 
@@ -811,7 +855,7 @@ async def test_transport_bounds_a_wedged_pubsub_operation(
             if wedged_operation in ("subscribe", "read"):
                 with pytest.raises(TimeoutError):
                     async for _ in redis_event_stream(
-                        redis_client,
+                        lambda: redis_client,
                         "chan",
                         0.01,
                         _decode,
@@ -821,7 +865,7 @@ async def test_transport_bounds_a_wedged_pubsub_operation(
                         pass
             else:
                 async for _ in redis_event_stream(
-                    redis_client,
+                    lambda: redis_client,
                     "chan",
                     0.01,
                     _decode,
@@ -838,6 +882,319 @@ async def test_transport_bounds_a_wedged_pubsub_operation(
     assert timeout is not None, captured
     assert timeout["operation"] == wedged_operation
     assert timeout["log_level"] == "warning"
+
+
+async def test_transport_surfaces_its_errors_without_the_redis_driver_installed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The broker loop's own error reaches the caller with no driver present.
+
+    The transport's rotation classifier lazily imports redis-py; these
+    mock-based transport tests must keep serving a local checkout without
+    the ``[redis]`` extra, and an absent driver must answer "not a redis
+    error" - never replace the error being classified (here the read
+    bound's ``TimeoutError``) with the import's own failure.
+    """
+    import sys
+
+    import taskq.client._transport as transport_mod
+    from taskq.client._transport import redis_event_stream
+
+    # Simulate the redis-less checkout the way the classifier sees it: its
+    # lazy import resolves fresh, so drop the cached driver and pin the
+    # parent to the import system's "do not resolve" sentinel. monkeypatch
+    # restores both when the test ends.
+    monkeypatch.delitem(sys.modules, "redis.exceptions", raising=False)
+    monkeypatch.setitem(sys.modules, "redis", None)
+    monkeypatch.setattr(transport_mod, "CLOSE_TIMEOUT_SECS", 0.02)
+    pubsub = _WedgedPubSub("read")
+    redis_client = MagicMock(spec=["pubsub"])
+    redis_client.pubsub.return_value = pubsub
+
+    async def _decode(raw: str) -> ProgressEvent | None:
+        return None
+
+    async def _on_timeout() -> ProgressEvent | None:
+        return _terminal_event()
+
+    async with asyncio.timeout(1):
+        with pytest.raises(TimeoutError):
+            async for _ in redis_event_stream(
+                lambda: redis_client,
+                "chan",
+                0.01,
+                _decode,
+                _on_timeout,
+                job_id=cast(JobId, _JOB_ID),
+            ):
+                pass
+
+    assert pubsub.aclose_calls == 1
+
+
+# ── Rotation following in redis_event_stream ────────────────────────────
+
+
+class _RetiringPubSub:
+    """A pubsub double whose broker dies on cue with the real driver error.
+
+    Delivers the queued messages, then raises redis-py's ``ConnectionError``
+    on every later read - the shape of a credential rotation draining the
+    client whose pool this pubsub's connection came from. *on_retired* runs
+    just before the raise, so the test can install the replacement
+    generation the way a published rotation does.
+    """
+
+    def __init__(
+        self,
+        messages: Sequence[dict[str, object] | None],
+        error: Exception,
+        on_retired: Callable[[], None],
+    ) -> None:
+        self._remaining = list(messages)
+        self._error = error
+        self._on_retired = on_retired
+        self.unsubscribed = False
+        self.aclose_calls = 0
+
+    async def subscribe(self, *channels: str) -> None:
+        pass
+
+    async def get_message(
+        self,
+        *,
+        ignore_subscribe_messages: bool = True,
+        timeout: float = 0,  # noqa: ASYNC109  # Why: mirrors redis-py PubSub.get_message signature.
+    ) -> object:
+        if self._remaining:
+            return self._remaining.pop(0)
+        self._on_retired()
+        raise self._error
+
+    async def unsubscribe(self, *channels: str) -> None:
+        self.unsubscribed = True
+
+    async def aclose(self) -> None:
+        self.aclose_calls += 1
+
+
+@pytest.mark.parametrize(
+    "rotation_timing",
+    ["mid_read_error", "between_reads"],
+    ids=lambda timing: timing,
+)
+async def test_transport_resubscribes_when_a_rotation_retires_the_client(
+    rotation_timing: str,
+) -> None:
+    """A credential rotation that retires the subscribed client is followed,
+    not fatal: the transport resolves the replacement generation, releases
+    the retired pubsub, resubscribes, and keeps delivering - whether the
+    retirement surfaced as a driver ``ConnectionError`` mid-read or landed
+    silently between reads, where redis-py would otherwise reconnect the
+    retired pubsub's next command through the retired client's pool. The
+    dedup state lives in the caller's decode closure, so the resubscribe
+    cannot double-deliver an event the retired generation already produced.
+    """
+    from taskq.client._transport import redis_event_stream
+
+    pytest.importorskip("redis.exceptions", reason="the [redis] extra")
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    retired_client = MagicMock(spec=["pubsub"])
+    replacement_client = MagicMock(spec=["pubsub"])
+    live: list[MagicMock] = []
+
+    def _resolve() -> MagicMock:
+        return live[-1]
+
+    def _rotate() -> None:
+        if live[-1] is not replacement_client:
+            live.append(replacement_client)
+
+    # "mid_read_error" flips the generation inside the failing read, the
+    # shape of the close landing while the read is parked on the socket;
+    # "between_reads" flips it after the retired generation delivered a
+    # message, the shape of the close landing between two reads, where no
+    # error ever surfaces and only the read-check can catch it.
+    retired_pubsub = _RetiringPubSub(
+        [{"type": "message", "data": _progress_event_bytes(seq=1)}],
+        RedisConnectionError("Connection closed by server."),
+        on_retired=_rotate if rotation_timing == "mid_read_error" else (lambda: None),
+    )
+    retired_client.pubsub.return_value = retired_pubsub
+    live.append(retired_client)
+    # The replacement generation repeats the retired one's last event (a
+    # redelivery on the channel) before the terminal write; the shared dedup
+    # state must drop the repeat.
+    replacement_pubsub = _make_pubsub_mock(
+        [
+            {"type": "message", "data": _progress_event_bytes(seq=1)},
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=2, kind="state_change", status="succeeded", terminal=True
+                ),
+            },
+        ]
+    )
+    replacement_client.pubsub.return_value = replacement_pubsub
+
+    last_seq = -1
+
+    async def _decode(raw: str) -> ProgressEvent | None:
+        nonlocal last_seq
+        if rotation_timing == "between_reads":
+            _rotate()
+        event = ProgressEvent.model_validate_json(raw)
+        if event.kind == "progress" and event.seq <= last_seq:
+            return None
+        last_seq = event.seq
+        return event
+
+    with structlog.testing.capture_logs() as captured:
+        events = [
+            event
+            async for event in redis_event_stream(
+                _resolve,
+                "chan",
+                0.01,
+                _decode,
+                None,
+                job_id=cast(JobId, _JOB_ID),
+            )
+        ]
+
+    assert [event.seq for event in events] == [1, 2]
+    assert events[-1].terminal is True
+    # Both generations' pubsubs are released, each exactly once. The retired
+    # one is closed without an UNSUBSCRIBE first: its connection is dead, and
+    # the command would only make redis-py reconnect the retired client's
+    # pool and resubscribe on it before the close disconnects it again.
+    assert retired_pubsub.unsubscribed is False
+    assert retired_pubsub.aclose_calls == 1
+    replacement_pubsub.subscribe.assert_awaited_once()
+    replacement_pubsub.unsubscribe.assert_awaited_once()
+    replacement_pubsub.aclose.assert_awaited_once()
+    followed = [entry for entry in captured if entry["event"] == "stream-redis-rotation-followed"]
+    assert len(followed) == 1, captured
+
+
+async def test_transport_re_resolves_after_retired_pubsub_close() -> None:
+    """A second rotation during the first pubsub's close is followed too.
+
+    Closing a retired pubsub yields to the event loop. The generation captured
+    before that await may itself be retired when the close returns, so the next
+    subscription must resolve the live handle again rather than reopening it.
+    """
+    from taskq.client._transport import redis_event_stream
+
+    first_client = MagicMock(spec=["pubsub"])
+    second_client = MagicMock(spec=["pubsub"])
+    third_client = MagicMock(spec=["pubsub"])
+    live = [first_client]
+    first_pubsub = _make_pubsub_mock([{"type": "message", "data": _progress_event_bytes(seq=1)}])
+    first_client.pubsub.return_value = first_pubsub
+
+    async def _rotate_during_close() -> None:
+        live.append(third_client)
+
+    first_pubsub.aclose.side_effect = _rotate_during_close
+    second_client.pubsub.side_effect = AssertionError(
+        "a replacement retired during the previous pubsub's close must not be reopened"
+    )
+    third_pubsub = _make_pubsub_mock(
+        [
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=2, kind="state_change", status="succeeded", terminal=True
+                ),
+            }
+        ]
+    )
+    third_client.pubsub.return_value = third_pubsub
+
+    async def _decode(raw: str) -> ProgressEvent | None:
+        if live[-1] is first_client:
+            live.append(second_client)
+        return ProgressEvent.model_validate_json(raw)
+
+    events = [
+        event
+        async for event in redis_event_stream(
+            lambda: live[-1],
+            "chan",
+            0.01,
+            _decode,
+            None,
+            job_id=cast(JobId, _JOB_ID),
+        )
+    ]
+
+    assert [event.seq for event in events] == [1, 2]
+    assert events[-1].terminal is True
+    first_pubsub.aclose.assert_awaited_once()
+    second_client.pubsub.assert_not_called()
+    third_pubsub.subscribe.assert_awaited_once()
+    third_pubsub.unsubscribe.assert_awaited_once()
+    third_pubsub.aclose.assert_awaited_once()
+
+
+@pytest.mark.parametrize(
+    "after_error",
+    ["same_generation", "no_client"],
+    ids=lambda case: case,
+)
+async def test_transport_propagates_a_connection_error_without_a_replacement(
+    after_error: str,
+) -> None:
+    """A broker ``ConnectionError`` with no replacement generation is a real
+    outage, not a rotation: the resolver hands back the same client (or none,
+    an owner that closed), and the driver error propagates untouched - the
+    documented raw-error contract for a broker that is genuinely down."""
+    from taskq.client._transport import redis_event_stream
+
+    pytest.importorskip("redis.exceptions", reason="the [redis] extra")
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    state = {"retired": False}
+
+    def _retired() -> None:
+        state["retired"] = True
+
+    retired_pubsub = _RetiringPubSub(
+        [],
+        RedisConnectionError("Connection closed by server."),
+        on_retired=_retired,
+    )
+    redis_client = MagicMock(spec=["pubsub"])
+    redis_client.pubsub.return_value = retired_pubsub
+
+    def _resolve() -> object:
+        if state["retired"] and after_error == "no_client":
+            return None
+        return redis_client
+
+    async def _decode(raw: str) -> ProgressEvent | None:
+        return None
+
+    with (
+        structlog.testing.capture_logs() as captured,
+        pytest.raises(RedisConnectionError),
+    ):
+        async for _ in redis_event_stream(
+            _resolve,
+            "chan",
+            0.01,
+            _decode,
+            None,
+            job_id=cast(JobId, _JOB_ID),
+        ):
+            pytest.fail("a dead broker yields no events")
+
+    assert retired_pubsub.unsubscribed is True
+    assert retired_pubsub.aclose_calls == 1
+    assert not [entry for entry in captured if entry["event"] == "stream-redis-rotation-followed"]
 
 
 # ── The on_timeout failure budget in redis_event_stream ───────────────
@@ -951,11 +1308,12 @@ async def test_redis_on_timeout_infra_error_within_budget_keeps_the_stream_alive
             raise asyncpg.InterfaceError("connection closed")
         return _terminal_event()
 
+    redis_client = _silent_redis_client()
     with structlog.testing.capture_logs() as captured:
         events = [
             event
             async for event in redis_event_stream(
-                _silent_redis_client(),
+                lambda: redis_client,
                 "chan",
                 0.01,
                 _decode,
@@ -987,12 +1345,13 @@ async def test_redis_on_timeout_infra_errors_past_the_budget_raise_stream_unavai
     async def _on_timeout() -> ProgressEvent | None:
         raise asyncpg.InterfaceError("connection closed")
 
+    redis_client = _silent_redis_client()
     with (
         structlog.testing.capture_logs() as captured,
         pytest.raises(StreamUnavailable) as info,
     ):
         async for _ in redis_event_stream(
-            _silent_redis_client(),
+            lambda: redis_client,
             "chan",
             0.01,
             _decode,
@@ -1032,12 +1391,13 @@ async def test_redis_on_timeout_key_error_propagates_untouched() -> None:
     async def _on_timeout() -> ProgressEvent | None:
         raise KeyError(_JOB_ID)
 
+    redis_client = _silent_redis_client()
     with (
         structlog.testing.capture_logs() as captured,
         pytest.raises(KeyError),
     ):
         async for _ in redis_event_stream(
-            _silent_redis_client(),
+            lambda: redis_client,
             "chan",
             0.01,
             _decode,
@@ -1074,11 +1434,12 @@ async def test_redis_on_timeout_successful_read_resets_the_failure_run() -> None
             raise OSError("again")
         return _terminal_event()
 
+    redis_client = _silent_redis_client()
     with structlog.testing.capture_logs() as captured:
         events = [
             event
             async for event in redis_event_stream(
-                _silent_redis_client(),
+                lambda: redis_client,
                 "chan",
                 0.01,
                 _decode,
@@ -1139,7 +1500,7 @@ async def test_redis_decode_infra_error_within_budget_keeps_the_stream_alive() -
         events = [
             event
             async for event in redis_event_stream(
-                client,
+                lambda: client,
                 "chan",
                 0.01,
                 _decode,
@@ -1178,7 +1539,7 @@ async def test_redis_decode_infra_errors_past_the_budget_raise_stream_unavailabl
         pytest.raises(StreamUnavailable) as info,
     ):
         async for _ in redis_event_stream(
-            client,
+            lambda: client,
             "chan",
             0.01,
             _decode,
@@ -1222,7 +1583,7 @@ async def test_redis_decode_key_error_propagates_untouched() -> None:
         pytest.raises(KeyError),
     ):
         async for _ in redis_event_stream(
-            client,
+            lambda: client,
             "chan",
             0.01,
             _decode,
@@ -1262,7 +1623,7 @@ async def test_redis_decode_success_resets_the_failure_run() -> None:
         events = [
             event
             async for event in redis_event_stream(
-                client,
+                lambda: client,
                 "chan",
                 0.01,
                 _decode,
@@ -1301,7 +1662,7 @@ async def test_redis_message_and_timeout_legs_share_one_failure_budget() -> None
         pytest.raises(StreamUnavailable) as info,
     ):
         async for _ in redis_event_stream(
-            client,
+            lambda: client,
             "chan",
             0.01,
             _decode,
@@ -2682,6 +3043,84 @@ async def test_taskq_progress_stream_raises_when_a_redis_row_disappears(
     assert info.value.args == (_ROOT_ID,)
     assert len(events) == reads_before_removal
     assert pubsub.aclose.await_count == reads_before_removal  # type: ignore[union-attr] # Why: the pubsub close is the observable resource release.
+
+
+async def test_taskq_progress_stream_tree_follows_a_rotated_redis_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A tree stream moved onto a replacement Redis client re-runs its
+    opening read on the resubscribe - deduplicated by the tracker, so no
+    event double-delivers - and ends on the replacement's live wire,
+    exactly as it would have on the generation it opened on.
+
+    The rotation lands during the first poll-timeout reconciliation, the
+    shape of ``reload_credentials`` publishing a replacement handle between
+    two reads: no broker error ever surfaces, so only the transport's
+    read-leading generation check can follow it.
+    """
+    from taskq.client import _transport
+    from taskq.client._taskq import TaskQ
+
+    monkeypatch.setattr(_transport, "PROGRESS_STREAM_POLL_TIMEOUT_SECS", 0.01)
+    backend = _tree_backend(root_rows=[_row_for(_ROOT_ID, status="running", progress_seq=1)])
+    original_get = backend.get
+
+    retired_pubsub = _make_pubsub_mock([])  # silent: the stream parks on it
+    replacement_pubsub = _make_pubsub_mock(
+        [
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=2, kind="state_change", status="succeeded", terminal=True, job_id=_ROOT_ID
+                ),
+            }
+        ]
+    )
+    taskq = cast(TaskQ, _taskq_for(backend, redis_client=_tree_redis_client(retired_pubsub)))
+    replacement_client = _tree_redis_client(replacement_pubsub)
+
+    get_calls = 0
+
+    async def _get_rotating(job_id: JobId) -> JobRow | None:
+        nonlocal get_calls
+        get_calls += 1
+        if get_calls == 2:
+            # The first reconciliation read: the owner publishes the
+            # replacement generation here, the way reload_credentials
+            # adopts it before draining the retired client.
+            owner_client = taskq._client
+            assert owner_client is not None  # _taskq_for publishes the JobsClient it built
+            owner_client._redis_client = replacement_client  # pyright: ignore[reportPrivateUsage]  # Why: the same field _adopt_redis_client writes on a rotation; the stream must follow it.
+        return await original_get(job_id)
+
+    backend.get = _get_rotating
+
+    # The outer timeout is the regression signal: without the read-leading
+    # generation check the stream would park on the retired, silent pubsub
+    # forever, never seeing the replacement's terminal envelope.
+    async with asyncio.timeout(10):
+        events = [
+            event
+            async for event in taskq.progress_stream(cast(JobId, _ROOT_ID), include_children=True)
+        ]
+
+    assert [(event.status, event.seq, event.terminal) for event in events] == [
+        ("running", 1, False),
+        ("succeeded", 2, True),
+    ]
+    # The retired generation's pubsub is released without an UNSUBSCRIBE (a
+    # command would only reconnect its dead pool) and never read again.
+    retired_pubsub.subscribe.assert_awaited_once()
+    assert retired_pubsub.unsubscribe.await_count == 0  # type: ignore[union-attr] # Why: the retired generation's unsubscribe is deliberately skipped.
+    retired_pubsub.aclose.assert_awaited_once()
+    # The replacement carries both channels and gets the normal polite exit.
+    replacement_pubsub.subscribe.assert_awaited_once()
+    assert _subscribed_channels(replacement_pubsub) == (
+        progress_channel(_SCHEMA_LABEL, _ROOT_ID),
+        progress_root_channel(_SCHEMA_LABEL, _ROOT_ID),
+    )
+    replacement_pubsub.unsubscribe.assert_awaited_once()
+    replacement_pubsub.aclose.assert_awaited_once()
 
 
 async def test_taskq_progress_stream_single_job_redis_performs_one_opening_read() -> None:

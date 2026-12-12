@@ -1394,11 +1394,15 @@ or `redis_provider=` is **TaskQ-owned**: `tq.close()` closes it, and
 object itself is never closed by the client - you own its teardown (for the
 Entra ID providers, `await provider.aclose()`). `redis_configured` reports
 `True` from construction for either hook, and `tq.redis_client` /
-`tq.ping_redis()` always observe the live rotated handle. `redis_factory=`
-suppresses the Redis endpoint and protocol a supplied `settings=` object
-carries, the same way `redis_client=` does; `redis_provider=` instead uses
-that URL and protocol as the endpoint and wire version its factory
-authenticates to.
+`tq.ping_redis()` always observe the live rotated handle. An already-open
+`stream()` / `progress_stream()` subscription follows the rotation too: the
+transport resolves the live handle before every read, so the retired
+generation's drain is a transparent resubscribe onto the replacement - a
+long-lived progress consumer never dies with a credential rotation.
+`redis_factory=` suppresses the Redis endpoint and protocol a supplied
+`settings=` object carries, the same way `redis_client=` does;
+`redis_provider=` instead uses that URL and protocol as the endpoint and wire
+version its factory authenticates to.
 
 Rotation covers both stores: with only `redis_factory=` / `redis_provider=`
 set, `reload_interval=` arms the same background loop the PG sugar uses
@@ -1504,25 +1508,25 @@ async def lifespan(app):
     # close_credential=True hands this credential's teardown to the provider,
     # so the lifespan closes the credential it opened in one place.
     provider = EntraIdProvider(DefaultAzureCredential(), close_credential=True)
-    redis_url = str(settings.redis_url) if settings.redis_url else None
-    # Pool and Redis client are TaskQ-owned: pg_provider / redis_provider build
-    # them, tq.close() closes them, and reload_credentials() swaps both.
-    tq = TaskQ(
-        dsn=str(settings.pg_dsn_direct),
-        pg_provider=provider,
-        redis_url=redis_url,  # None on a Postgres-only deployment
-        redis_provider=provider if redis_url else None,
-        schema=settings.schema_name,
-    )
     try:
-        await tq.open()
-        app.state.tq = tq
-        yield
-    finally:
+        redis_url = str(settings.redis_url) if settings.redis_url else None
+        # Pool and Redis client are TaskQ-owned: pg_provider / redis_provider build
+        # them, tq.close() closes them, and reload_credentials() swaps both.
+        tq = TaskQ(
+            dsn=str(settings.pg_dsn_direct),
+            pg_provider=provider,
+            redis_url=redis_url,  # None on a Postgres-only deployment
+            redis_provider=provider if redis_url else None,
+            schema=settings.schema_name,
+        )
         try:
-            await tq.close()
+            await tq.open()
+            app.state.tq = tq
+            yield
         finally:
-            await provider.aclose()
+            await tq.close()
+    finally:
+        await provider.aclose()
 ```
 
 A Postgres-only application can pass `enable_redis=False` instead of leaving

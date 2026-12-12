@@ -861,7 +861,6 @@ class JobsClient:
             row=row,
             result_adapter=ref.result_adapter,
             was_existing=(row.id != args.id),
-            _redis_client=self._redis_client,
             _settings=self._settings,
         )
 
@@ -1102,7 +1101,6 @@ class JobsClient:
                 row=row,
                 result_adapter=items[i].actor_ref.result_adapter,
                 was_existing=(row.id != args.id),
-                _redis_client=self._redis_client,
                 _settings=self._settings,
             )
             handles.append(handle)
@@ -1117,7 +1115,6 @@ class JobsClient:
                 was_existing=(finalizer_row.id != finalizer_args.id)
                 if finalizer_args is not None
                 else False,
-                _redis_client=self._redis_client,
                 _settings=self._settings,
             )
             handles.append(finalizer_handle)
@@ -1401,7 +1398,6 @@ class JobsClient:
                         row=row,
                         result_adapter=ref.result_adapter,
                         was_existing=(row.id != args_id),
-                        _redis_client=self._redis_client,
                         _settings=self._settings,
                     )
                 )
@@ -1476,7 +1472,6 @@ class JobsClient:
                                 row=row,
                                 result_adapter=chunk_items[i].actor_ref.result_adapter,
                                 was_existing=(row.id != chunk_args[i].id),
-                                _redis_client=self._redis_client,
                                 _settings=self._settings,
                             )
                         )
@@ -1492,7 +1487,6 @@ class JobsClient:
                 was_existing=(finalizer_row.id != finalizer_args.id)
                 if finalizer_args is not None
                 else False,
-                _redis_client=self._redis_client,
                 _settings=self._settings,
             )
             all_handles.append(finalizer_handle)
@@ -1708,7 +1702,6 @@ class JobsClient:
             row=row,
             result_adapter=adapter,
             was_existing=False,
-            _redis_client=self._redis_client,
             _settings=self._settings,
         )
 

@@ -1984,7 +1984,11 @@ class TaskQ:
         backend deps behind ``enqueue``/``get``/``list``/``cancel``, the
         :attr:`actors` client, the ``stream()`` poll, and :attr:`redis_client`
         / :meth:`ping_redis` - at the replacements, then closes the old ones
-        with the same bounded drains used at ``close()``.
+        with the same bounded drains used at ``close()``. An already-open
+        ``stream()`` / ``progress_stream()`` Redis subscription follows the
+        replacement too: its transport resolves the live handle per read
+        cycle, so the retired generation's drain is a transparent
+        resubscribe, not the end of the consumer's stream.
 
         A PG credential pair (a Vault lease) is rotated automatically on the
         client's :class:`~taskq.auth.ReloadSchedule` - ``reload_interval``
@@ -3007,6 +3011,11 @@ class TaskQ:
           state-change event to the job's Redis channel, so a transition
           is delivered as it happens; the row is re-read from Postgres
           every ``poll_timeout`` seconds (default 30) as the safety net.
+          A credential rotation that replaces the client's Redis handle
+          is followed transparently: the stream resubscribes on the
+          replacement generation, and any event published during the
+          swap's brief disconnect is covered by that same safety-net
+          re-read, exactly like a dropped pub/sub message.
         * **Postgres only** - nothing announces a job's transitions over
           NOTIFY, so the row is re-read through the client's pool every
           ``min(poll_timeout, 0.5)`` seconds: a terminal write is observed
@@ -3055,7 +3064,6 @@ class TaskQ:
         redis_client = client.redis_client
         gen: AsyncGenerator[JobEvent, None] = (
             _stream_redis(
-                redis_client,
                 self._schema,
                 job_id,
                 client,
@@ -3132,12 +3140,15 @@ class TaskQ:
         # aclosing: the transport chain is closed FROM here on every exit that
         # is not its own exhaustion (a consumer ``break``), so no generator is
         # left for the GC's asyncgen finalizer and the pubsub is released
-        # inside the call.
+        # inside the call. The Redis client is resolved live from the client
+        # per read cycle, so an already-open stream follows a credential
+        # rotation onto the replacement handle instead of dying with - or
+        # silently outliving - the retired one.
         async with contextlib.aclosing(
             progress_event_stream(
                 client.backend,
                 job_id,
-                redis_client=client.redis_client,
+                resolve_redis_client=lambda: client.redis_client,
                 schema_name=self._schema,
                 include_children=include_children,
                 missing_is_error=True,
@@ -3425,7 +3436,6 @@ async def _stream_pg(
 
 
 async def _stream_redis(
-    redis_client: Any,
     schema: str,
     job_id: JobId,
     client: JobsClient,
@@ -3441,8 +3451,16 @@ async def _stream_redis(
     :class:`~taskq.progress._events.ProgressEvent` JSON (not ``JobEvent``);
     on each message the authoritative row is re-fetched via
     ``backend.get(job_id)`` to produce a ``JobEvent``.
+
+    The client is resolved through *client* per read cycle rather than
+    frozen here, so a credential rotation that swaps the client's live
+    handle is followed onto the replacement generation instead of ending
+    the stream when the retired handle's pubsub is drained.
     """
     from taskq.client._transport import parse_progress_event, redis_event_stream
+
+    def _live_redis_client() -> Any | None:
+        return client.redis_client
 
     channel = progress_channel(schema, job_id)
     state = {"last_seq": last_seq, "last_status": last_status}
@@ -3470,7 +3488,7 @@ async def _stream_redis(
     # loop-leak guard names, and an unbounded delay on the cleanup.
     async with contextlib.aclosing(
         redis_event_stream(
-            redis_client,
+            _live_redis_client,
             channel,
             poll_timeout=poll_timeout,
             decode_message=decode,

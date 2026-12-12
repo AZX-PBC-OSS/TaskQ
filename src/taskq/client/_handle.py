@@ -128,6 +128,9 @@ class JobHandle[R: BaseModel | None]:
         self._deduplicated_onto_terminal: bool = was_existing and row.status in TERMINAL_STATUSES
         self._client = client
         self._backend: Backend = backend if backend is not None else client.backend  # pyright: ignore[reportOptionalMemberAccess]  # Why: client is guaranteed non-None when backend is None; the ValueError above ensures at least one is provided
+        # The progress-stream Redis source only for a handle built without a
+        # client; with one, _live_redis_client resolves the client's live
+        # handle so a credential rotation is followed.
         self._redis_client: "redis_async.Redis | None" = _redis_client  # noqa: UP037  # Why: redis_async is under TYPE_CHECKING; string annotation prevents a runtime import cycle.
         self._handle_settings: "TaskQSettings | None" = _settings  # noqa: UP037  # Why: TaskQSettings is under TYPE_CHECKING; string annotation prevents a runtime import cycle.
 
@@ -463,6 +466,21 @@ class JobHandle[R: BaseModel | None]:
 
     # ── progress_stream ────────────────────────────────────────────────
 
+    def _live_redis_client(self) -> "redis_async.Redis | None":
+        """The Redis client this handle's stream subscribes through, per use.
+
+        Resolved through the owning :class:`~taskq.client.JobsClient` when
+        the handle has one, so a credential rotation that installs a
+        replacement client is followed onto the live generation rather than
+        the handle's construction-time snapshot. The ``_redis_client`` the
+        handle was constructed with is the source only for a handle built
+        without a client (its backend alone), which has no live owner to
+        ask.
+        """
+        if self._client is not None:
+            return self._client.redis_client
+        return self._redis_client
+
     async def progress_stream(
         self, *, include_children: bool = False
     ) -> AsyncIterator[ProgressEvent]:
@@ -543,7 +561,7 @@ class JobHandle[R: BaseModel | None]:
                 self._backend,
                 self.job_id,
                 snapshot=self._row,
-                redis_client=self._redis_client,
+                resolve_redis_client=self._live_redis_client,
                 schema_name=(
                     self._handle_settings.schema_name if self._handle_settings is not None else None
                 ),

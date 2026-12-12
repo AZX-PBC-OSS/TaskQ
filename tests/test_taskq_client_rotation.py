@@ -1861,12 +1861,12 @@ async def test_a_redis_only_reload_interval_rotates_and_close_stops_it() -> None
             )
             assert tq.redis_client is built[-1]
             assert built[0].close_calls == 1
+            rotation_task = tq._reload_task  # pyright: ignore[reportPrivateUsage]  # Why: close() must reap this exact timer, not merely leave it dormant.
 
     armed = [entry for entry in logs if entry["event"] == "client-credential-rotation-armed"]
     assert [entry["reload_interval"] for entry in armed] == [0.05]
-    builds_at_close = len(built)
-    await asyncio.sleep(0.15)
-    assert len(built) == builds_at_close
+    assert rotation_task is not None
+    assert rotation_task.done()
     # Every generation is closed exactly once: a factory client registered on
     # JobsClient's exit stack as well as owned here would be closed twice.
     assert [client.close_calls for client in built] == [1] * len(built)

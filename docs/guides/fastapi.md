@@ -209,22 +209,22 @@ from taskq.aad import EntraIdProvider
 from taskq.settings import TaskQSettings
 
 settings = TaskQSettings.load()
-provider = EntraIdProvider(close_credential=True)
-redis_url = str(settings.redis_url) if settings.redis_url else None
-tq = TaskQ(
-    settings=settings,
-    pg_provider=provider,
-    redis_url=redis_url,  # the endpoint the provider authenticates to
-    redis_provider=provider if redis_url else None,
-)
+provider = EntraIdProvider()
 try:
-    await tq.open()
-    # ...serve...
-finally:
+    redis_url = str(settings.redis_url) if settings.redis_url else None
+    tq = TaskQ(
+        settings=settings,
+        pg_provider=provider,
+        redis_url=redis_url,  # the endpoint the provider authenticates to
+        redis_provider=provider if redis_url else None,
+    )
     try:
-        await tq.close()
+        await tq.open()
+        # ...serve...
     finally:
-        await provider.aclose()
+        await tq.close()
+finally:
+    await provider.aclose()
 
 # A Postgres-only app sharing the same settings object opts out instead:
 postgres_only = TaskQ(settings=settings, enable_redis=False)
