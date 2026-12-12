@@ -203,7 +203,7 @@ async def enqueue_and_dispatch_memory(
     actor: str = "test_actor",
     queue: str = "default",
     max_attempts: int = 3,
-    retry_kind: str = "transient",
+    retry_kind: RetryKind = "transient",
 ) -> tuple[JobId, UUID]:
     """Enqueue and dispatch a job on the in-memory backend.
 
@@ -216,7 +216,7 @@ async def enqueue_and_dispatch_memory(
         queue=queue,
         payload={"key": "value"},
         max_attempts=max_attempts,
-        retry_kind=retry_kind,  # type: ignore[arg-type]  # Why: retry_kind param is str but EnqueueArgs.retry_kind expects RetryKind; known-valid values are passed here
+        retry_kind=retry_kind,
         scheduled_at=now,
         tags=(),
     )
@@ -251,12 +251,23 @@ async def enqueue_and_dispatch_pg(
     ``job_events`` row (``backend/_dispatch.py``), so a fixture that
     inserts one leaves the PG event stream one row ahead of everything
     the memory twin can produce and breaks the cross-backend comparison.
+
+    The worker row records the queue it claims, so the fleet reads that
+    report workers' queues (``list_workers``, queue coverage) match the
+    jobs this helper hands it.
+
+    Requires a matching ``actor_config`` row for *actor* on *queue* before
+    claiming: PostgreSQL's dispatch CTE joins ``actor_config`` even for
+    uncapped actors. ``test_actor`` on ``"default"`` is included in
+    :data:`~taskq.testing.pg.DEFAULT_ACTORS`; custom actors or queues must be
+    seeded first via :func:`~taskq.testing.pg.seed_actors` or
+    :func:`~taskq.testing.pg.reset_schema`.
     """
     from taskq.testing.pg import create_worker
 
     wid = worker_id or new_uuid()
     async with backend._worker_pool.acquire() as conn:  # pyright: ignore[reportPrivateUsage]  # Why: test-only helper; the worker row must exist before dispatch claims against it, and the pool is the fixture's connection source.
-        await create_worker(conn, backend._schema_name, wid)  # pyright: ignore[reportPrivateUsage]  # Why: same test-only access to the rendered schema name.
+        await create_worker(conn, backend._schema_name, wid, queues=[queue])  # pyright: ignore[reportPrivateUsage]  # Why: same test-only access to the rendered schema name.
     args = EnqueueArgs(
         id=new_job_id(),
         actor=actor,
@@ -273,8 +284,18 @@ async def enqueue_and_dispatch_pg(
         limit=1,
         lock_lease=timedelta(seconds=60),
     )
-    assert len(dispatched) == 1
-    assert dispatched[0].id == row.id
+    if len(dispatched) != 1:
+        raise AssertionError(
+            f"enqueue_and_dispatch_pg expected to claim 1 job for actor {actor!r} on queue "
+            f"{queue!r}, got {len(dispatched)} dispatched row(s). "
+            f"Ensure an actor_config row exists for {actor!r} on queue {queue!r} "
+            "(for example via seed_actors(conn, schema, actors=[...]))."
+        )
+    if dispatched[0].id != row.id:
+        raise AssertionError(
+            f"enqueue_and_dispatch_pg claimed job {dispatched[0].id} instead of newly enqueued "
+            f"job {row.id} for actor {actor!r} on queue {queue!r}"
+        )
     return row.id, wid
 
 

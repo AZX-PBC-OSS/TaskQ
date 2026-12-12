@@ -10,7 +10,10 @@ from __future__ import annotations
 import dataclasses
 import importlib
 import inspect
+import subprocess
 import sys
+import textwrap
+from pathlib import Path
 from typing import Protocol, TypeVar, get_args, get_origin, get_type_hints
 from uuid import UUID
 
@@ -984,3 +987,87 @@ def test_make_job_context_is_public_on_the_testing_surface_only() -> None:
     assert taskq.testing.make_job_context is testing_job_context.make_job_context
     assert "make_job_context" not in taskq.__all__
     assert not hasattr(taskq, "make_job_context")
+
+
+# -- Testing dispatch-helper surface --
+
+
+def test_testing_reexports_dispatch_helpers_unchanged() -> None:
+    """``enqueue_and_dispatch_memory`` and ``enqueue_and_dispatch_pg`` are part
+    of the ``taskq.testing`` package contract, identical to the objects
+    ``taskq.testing.jobs`` defines, and stay off the top-level ``taskq``
+    package."""
+    import taskq.testing.jobs as testing_jobs
+
+    for name in ("enqueue_and_dispatch_memory", "enqueue_and_dispatch_pg"):
+        canonical = getattr(testing_jobs, name)
+        assert name in testing_jobs.__all__, name
+        assert name in taskq.testing.__all__, name
+        assert getattr(taskq.testing, name) is canonical, name
+        assert name not in taskq.__all__, name
+        assert not hasattr(taskq, name), name
+
+
+# -- Testing DI-harness surface --
+
+
+def test_testing_reexports_the_di_harness_unchanged() -> None:
+    """``di_test_harness`` and ``DITestHarness`` are the package contract's
+    public DI surface, identical to the objects ``taskq.testing.di`` defines,
+    and never reachable from the top-level package: production code must not
+    pick up a test harness."""
+    import taskq.testing.di as testing_di
+
+    for name in ("DITestHarness", "di_test_harness"):
+        canonical = getattr(testing_di, name)
+        assert name in testing_di.__all__, name
+        assert name in taskq.testing.__all__, name
+        assert getattr(taskq.testing, name) is canonical, name
+        assert name not in taskq.__all__, name
+        assert not hasattr(taskq, name), name
+
+
+# -- Import isolation --
+
+
+_OPTIONAL_DEPENDENCIES = ("asyncpg", "redis", "pytest", "testcontainers", "opentelemetry.sdk")
+
+_IMPORT_ISOLATION_SCRIPT = textwrap.dedent(
+    """
+    import sys
+
+    import taskq.testing
+    import taskq.testing.di
+
+    forbidden = %r
+    leaked = sorted(
+        name
+        for name in sys.modules
+        if any(name == prefix or name.startswith(prefix + ".") for prefix in forbidden)
+    )
+    print("\\n".join(leaked))
+    """
+) % (_OPTIONAL_DEPENDENCIES,)
+
+
+def test_importing_the_testing_package_loads_no_driver_or_optional_extra() -> None:
+    """Importing the whole ``taskq.testing`` contract, DI harness included,
+    pulls no asyncpg driver, Redis client, pytest, testcontainers, or OTel SDK.
+
+    A downstream suite without those extras must be able to collect. Only a
+    fresh interpreter proves it: this suite's own fixtures have all of them
+    loaded already.
+    """
+    completed = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell - this file's own literal import script on the current interpreter; no untrusted input.
+        [sys.executable, "-c", _IMPORT_ISOLATION_SCRIPT],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        # ``python -c`` puts the cwd first on sys.path. Run from this tree's
+        # source root so a shared editable install cannot test another checkout.
+        cwd=Path(__file__).resolve().parents[1] / "src",
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    leaked = completed.stdout.split()
+    assert leaked == [], f"importing taskq.testing pulled optional dependencies: {leaked}"

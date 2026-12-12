@@ -45,15 +45,16 @@ clone it rather than migrating per module.
 4. [run_until_drained](#run_until_drained)
 5. [Testing workflows (the real-PG face)](#testing-workflows-the-real-pg-face)
 6. [Testing cancellation](#testing-cancellation)
-7. [Pytest fixtures](#pytest-fixtures)
-8. [Isolating logging state](#isolating-logging-state)
-9. [OTel test utilities](#otel-test-utilities)
-10. [Assertions](#assertions)
-11. [Job-row builders](#job-row-builders)
-12. [Chaos testing](#chaos-testing)
-13. [Property-based testing](#property-based-testing)
-14. [Integration tests](#integration-tests)
-15. [PostgreSQL template databases](#postgresql-template-databases)
+7. [The DI test harness](#the-di-test-harness)
+8. [Pytest fixtures](#pytest-fixtures)
+9. [Isolating logging state](#isolating-logging-state)
+10. [OTel test utilities](#otel-test-utilities)
+11. [Assertions](#assertions)
+12. [Job-row builders](#job-row-builders)
+13. [Chaos testing](#chaos-testing)
+14. [Property-based testing](#property-based-testing)
+15. [Integration tests](#integration-tests)
+16. [PostgreSQL template databases](#postgresql-template-databases)
 
 ---
 
@@ -553,6 +554,86 @@ production contexts use: a test asserts on the real per-item fault isolation
 
 ---
 
+## The DI test harness
+
+`di_test_harness` boots the `PROCESS` -> `THREAD` -> `LOOP` scope chain a
+worker boots and hands back a resolver, so a test can call a DI-wired actor
+without a database, driver, or worker process:
+
+```python
+import asyncio
+
+from pydantic import BaseModel
+
+from taskq.actor import actor
+from taskq.di import ProviderRegistry, Scope
+from taskq.testing import di_test_harness
+
+
+class WelcomePayload(BaseModel):
+    address: str
+
+
+class Mailer:
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    def send(self, address: str) -> None:
+        self.sent.append(address)
+
+
+@actor(queue="notifications")
+async def send_welcome_email(payload: WelcomePayload, mailer: Mailer) -> None:
+    mailer.send(payload.address)
+
+
+async def main() -> None:
+    registry = ProviderRegistry()
+    registry.register_value(Mailer, Scope.LOOP, Mailer())
+
+    async with di_test_harness(registry, actors=[send_welcome_email]) as di:
+        kwargs = await di.resolve(send_welcome_email)
+        assert set(kwargs) == {"mailer"}
+        await send_welcome_email(WelcomePayload(address="ada@example.com"), **kwargs)
+        assert await di.get(Mailer) is kwargs["mailer"]
+
+
+asyncio.run(main())
+```
+
+`resolve` returns only the resolved dependencies: an `ActorRef`'s `payload`
+and `ctx` are the caller's to supply, so they never appear in the result (an
+actor that names them differently fails here for the same reason it cannot be
+dispatched). Anything else the caller already holds is named in `passthrough=`
+and excluded the same way. `get(type_)` looks a provider up by its registered
+type — for assertions on the dependency itself — and keeps the static type.
+
+The scope semantics are the worker's: `PROCESS`/`THREAD`/`LOOP` providers are
+resolved and cached once at entry, `TRANSIENT` providers are fresh per
+resolution, and every registered teardown runs in `TRANSIENT` -> `LOOP` ->
+`THREAD` -> `PROCESS` order on return, on exception, and under cancellation.
+
+`actors=` takes a mapping or any iterable of refs, and is validated at entry
+together with the caller-registered provider graph: a missing provider,
+dependency cycle, or scope violation fails at entry instead of surfacing later
+as a confusing resolution error, and your registry is never sealed or mutated,
+so one module-level registry serves many tests. Because the harness never
+mutates the caller's registry, it does not auto-register worker-injected
+built-ins (`Clock`, `WorkerSettings`, `asyncpg.Pool`); tests for actors
+injecting any of those must register test providers explicitly on the registry.
+`settings=` defaults to a no-DB `WorkerSettings` used only to supply the
+default `factory_timeout` (`reload_factory_timeout`), without registering a
+`WorkerSettings` provider; `factory_timeout=` overrides that per-factory open
+bound. Using the harness after its `async with` block has exited raises
+`RuntimeError`.
+
+The harness resolves dependencies; it does not dispatch or execute jobs. For
+that, register a stub and drain the in-memory backend (see
+[InMemoryBackend](#inmemorybackend)), or claim a real row with
+`enqueue_and_dispatch_pg` (see [PG row helpers](#pg-row-helpers)).
+
+---
+
 ## Pytest fixtures
 
 Async tests and fixtures need pytest-asyncio configured; the loop scopes
@@ -1001,7 +1082,10 @@ async def test_span_emitted(monkeypatch: pytest.MonkeyPatch) -> None:
 ### Test meter
 
 `setup_meter` creates a per-test `MeterProvider` backed by
-`InMemoryMetricReader` and patches the four core dispatch-path instruments:
+`InMemoryMetricReader` and binds every synchronous module singleton in
+`taskq.obs._otel` (every counter, histogram, and up-down counter registered in
+`taskq.obs._otel._MODULE_INSTRUMENTS`) plus the two per-queue worker capacity
+gauges, and patches `get_meter` for call-time instruments:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 from taskq.testing.otel import setup_meter, counter_value, histogram_points
@@ -1016,6 +1100,21 @@ async def test_metrics_recorded(monkeypatch: pytest.MonkeyPatch) -> None:
     assert counter_value(reader, "messaging.client.consumed.messages") >= 1
     assert len(histogram_points(reader, "messaging.process.duration")) >= 1
 ```
+
+Each patched instrument keeps its production metric name, unit, description,
+and bucket boundaries, and synchronous instruments emit no data point until
+recorded — so a fresh setup collects nothing and a metric's presence is itself
+an assertion. The remaining observable gauges in `taskq.obs._otel` are opted in
+per test with `extra_instruments=`, naming canonical metric names (a sequence,
+or a `{metric_name: kind}` mapping). Sibling-module import-time instruments
+defined outside `taskq.obs._otel` (such as `taskq.notify.*` or `taskq.admin.*`)
+are not part of that registry and are not rebound by `setup_meter`. Unknown
+names, a declared kind that differs from the registered one, a bare
+`str`/`bytes`, and private `_module_attr` spellings all raise before anything
+is patched, so a rejected call leaves the module singletons untouched. Opting
+in a gauge means its callback runs against whatever process-global its
+production writer fills; use `reset_otel_gauge_caches` for that state, as the
+autouse guard below does.
 
 Metric query helpers:
 
@@ -1121,8 +1220,8 @@ assert_has_otel_event(
 | Helper | Description |
 |---|---|
 | `wait_for(event, timeout=2.0)` | Wait for an `asyncio.Event` with test-failure semantics on timeout. |
-| `wait_for_condition(condition, *, description, timeout=5.0)` | Poll a synchronous or async predicate until true; on timeout it fails naming what never became true. |
-| `wait_for_job_status(backend, job_id, status, *, timeout=2.0)` | Poll a backend until the row reaches a status, and return the row. |
+| `wait_for_condition(condition, *, description, timeout=5.0, poll_interval=0.01)` | Poll a synchronous or async predicate until true; on timeout it fails naming what never became true. |
+| `wait_for_job_status(backend, job_id, status, *, timeout=2.0, poll_interval=0.05)` | Poll a backend until the row reaches a status, and return the row. |
 | `wait_for_leader(deps, timeout=5.0)` | Wait for the leader event on `WorkerDeps`. |
 | `pg_now(conn)` | Return PG's `clock_timestamp()`: use instead of `datetime.now(UTC)` for cutoffs compared against SQL-written rows. |
 | `plain_cli_output(output)` | Strip ANSI escapes and collapse whitespace for stable CLI-output assertions. |
@@ -1132,6 +1231,16 @@ than it needs to be or, on a loaded runner, shorter than the work. The two
 wait helpers poll on a monotonic deadline and fail with a message that names
 the observable, so a timeout says what never happened instead of a bare
 assertion later on.
+
+Both are hard-bounded: the whole wait runs inside one `asyncio.timeout_at`
+deadline (the sleep is clamped to the remaining budget), so a hung predicate —
+an async one that never returns, a backend whose query wedges — fails the test
+at the deadline with the descriptive `AssertionError` rather than hanging it.
+A `TimeoutError` the predicate or backend raised itself is not the wait
+helper's timeout and propagates unchanged, and external cancellation still
+arrives as `CancelledError`. `timeout` and `poll_interval` are validated up
+front: zero, negative, `NaN`, `inf`, and booleans raise `ValueError` before any
+polling, rather than spinning or hanging.
 
 ```python
 import asyncio
@@ -1801,9 +1910,10 @@ returns only once the worker is done.
 | `create_running_job(conn, schema, ...)` | Insert a running job row. |
 | `create_workered_running_job(conn, schema)` | Insert worker + running job, returns `(worker_id, job_id)`. |
 | `create_worker(conn, schema, worker_id, *, queues=None, last_seen_at=None)` | Insert a worker row; `queues` defaults to `["default"]` (an explicit empty sequence is preserved, and a bare string is rejected rather than split into characters), `last_seen_at` must be timezone-aware when given, and omitting it stores the database's `now()`. |
-| `seed_actors(conn, schema)` | Seed default `actor_config` rows. |
-| `reset_schema(conn, schema)` | Truncate all tables (FK-safe CASCADE) + re-seed. |
+| `seed_actors(conn, schema, *, actors=None)` | Seed `actor_config` rows for actor names or `ActorRef`s. A ref seeds the queue it declares, a plain name seeds `"default"`; `None` seeds `DEFAULT_ACTORS`, and an empty sequence seeds nothing. Bare strings/bytes, mappings, invalid element types, and one name on two different queues raise before any SQL runs, and existing rows are never overwritten. |
+| `reset_schema(conn, schema, *, actors=None)` | Truncate all tables (FK-safe CASCADE) + re-seed with the same `actors` contract. |
 | `truncate_schema(conn, schema)` | Truncate all tables. |
+| `enqueue_and_dispatch_pg(backend, worker_id=None, *, actor="test_actor", queue="default", ...)` | Enqueue and claim one job through `PostgresBackend.dispatch_batch` (in `taskq.testing` / `taskq.testing.jobs`), creating a worker row on `queue` and returning `(job_id, worker_id)`. Requires an `actor_config` row for `(actor, queue)`: `"test_actor"` on `"default"` is in `DEFAULT_ACTORS`, while custom actors or queues must be seeded first via `seed_actors(...)` or `reset_schema(..., actors=[...])`. |
 | `get_job_triple(conn, schema, job_id)` | Fetch a job's row, its `job_attempts` rows, and its `job_events` rows as one `JobTriple`. |
 | `prune_terminal_jobs(conn, schema="taskq", ...)` | Run the leader's real archive-and-delete prune; see [Terminal-job retention](#terminal-job-retention). |
 | `DEFAULT_ACTORS` | Default actor names seeded for tests. |

@@ -11,7 +11,7 @@ import asyncio
 import contextlib
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, assert_never, cast
@@ -519,6 +519,93 @@ class LoopScope(ScopeContainer):
 
     def get(self, type_: type) -> object | None:
         return self._cache.get(type_)
+
+
+@dataclass(frozen=True, slots=True)
+class ScopeChain:
+    """The PROCESS -> THREAD -> LOOP containers one bootstrap opened.
+
+    ``containers`` is the live scope map the chain's resolver reads, so a
+    caller that opens a narrower container of its own (the TRANSIENT container
+    an actor invocation or a test harness owns) registers it there and every
+    resolution through the chain reaches it too. The chain owns no lifecycle
+    of its own: each container's teardown belongs to the exit stack the
+    bootstrap pushed it onto.
+    """
+
+    process_scope: ProcessScope
+    thread_scope: ThreadScope
+    loop_scope: LoopScope
+    containers: dict[Scope, ScopeContainerProtocol]
+    _resolver: _Resolver
+
+    def open_transient_scope(self, *, factory_timeout: float | None = None) -> ScopeContainer:
+        """Open the TRANSIENT container this chain's resolver can reach.
+
+        Bootstrap never opens it: no wider-scope provider may depend on a
+        TRANSIENT one (the validation direction rule), so only the code that
+        resolves a TRANSIENT provider, a worker's per-job actor scope or a
+        test harness, owns this container and its teardown. Registering it on
+        ``containers`` lets top-level and nested resolution select it, matching
+        the four-container shape the worker's per-invocation scope builds. The
+        caller chooses *factory_timeout*: the test harness passes
+        its configured bound, while a worker invocation leaves it to the job deadline.
+        """
+        transient = ScopeContainer(
+            scope=Scope.TRANSIENT,
+            resolver=self._resolver,
+            factory_timeout=factory_timeout,
+        )
+        self.containers[Scope.TRANSIENT] = transient
+        return transient
+
+
+async def open_scope_chain(
+    exit_stack: AsyncExitStack,
+    registry: ProviderRegistry,
+    settings: WorkerSettings,
+    *,
+    factory_timeout: float | None = None,
+) -> ScopeChain:
+    """Bootstrap the worker's PROCESS -> THREAD -> LOOP scope chain.
+
+    This is the single startup order the worker and the public DI test
+    harness share, so a downstream test exercises the scopes its production
+    actor would. Each scope's shutdown is pushed onto *exit_stack* before its
+    bootstrap is awaited: a provider that fails in THREAD or LOOP still
+    unwinds the scopes already opened, and a normal exit closes them strictly
+    LOOP -> THREAD -> PROCESS.
+
+    *factory_timeout* bounds each factory's first-use open in every scope;
+    the worker passes ``reload_factory_timeout`` so a black-holed factory
+    fails bootstrap loudly instead of wedging it before any watchdog is
+    armed.
+    """
+    containers: dict[Scope, ScopeContainerProtocol] = {}
+    resolver = make_resolver(registry, containers)
+
+    process_scope = ProcessScope(resolver=resolver, factory_timeout=factory_timeout)
+    containers[Scope.PROCESS] = process_scope
+    exit_stack.push_async_callback(process_scope.shutdown)
+    await process_scope.bootstrap(registry, settings)
+
+    thread_scope = ThreadScope(resolver=resolver, factory_timeout=factory_timeout)
+    containers[Scope.THREAD] = thread_scope
+    exit_stack.push_async_callback(thread_scope.shutdown)
+    await thread_scope.bootstrap(registry, process_scope)
+
+    loop_scope = LoopScope(resolver=resolver, factory_timeout=factory_timeout)
+    containers[Scope.LOOP] = loop_scope
+    exit_stack.push_async_callback(loop_scope.shutdown)
+    await loop_scope.bootstrap(registry, process_scope, thread_scope)
+
+    return ScopeChain(
+        process_scope=process_scope,
+        thread_scope=thread_scope,
+        loop_scope=loop_scope,
+        containers=containers,
+        _resolver=resolver,
+    )
 
 
 class LoopScopeSlotView:

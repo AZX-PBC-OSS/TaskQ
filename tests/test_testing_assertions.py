@@ -24,6 +24,7 @@ from taskq.testing.assertions import (
     pg_now,
     plain_cli_output,
     wait_for,
+    wait_for_condition,
     wait_for_job_status,
     wait_for_leader,
 )
@@ -481,6 +482,145 @@ async def test_wait_for_raises_when_event_never_set() -> None:
         await wait_for(event, timeout=0.05)
 
 
+# ── wait_for_condition ─────────────────────────────────────────────────
+
+
+async def test_wait_for_condition_returns_when_sync_condition_true() -> None:
+    await wait_for_condition(lambda: True, description="flip")
+
+
+async def test_wait_for_condition_awaits_async_condition() -> None:
+    async def condition() -> bool:
+        return True
+
+    await wait_for_condition(condition, description="flip")
+
+
+async def test_wait_for_condition_times_out_when_condition_stays_false() -> None:
+    """The ordinary timeout path: the deadline expires inside the interval
+    sleep between false polls, not inside the predicate. The poll and its
+    sleep must stay inside the timeout bound or this loop never ends."""
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    with pytest.raises(AssertionError, match=r"banner printed within 0\.1s"):
+        await wait_for_condition(lambda: False, description="banner printed", timeout=0.1)
+    assert loop.time() - start < 1.0
+
+
+async def test_wait_for_condition_clamps_sleep_to_remaining_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    delays: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", record_sleep)
+    outcomes = iter((False, True))
+
+    await wait_for_condition(
+        lambda: next(outcomes),
+        description="flip",
+        timeout=1.0,
+        poll_interval=10.0,
+    )
+
+    assert len(delays) == 1
+    assert 0 < delays[0] <= 1.0
+
+
+async def test_wait_for_condition_hung_predicate_fails_within_deadline() -> None:
+    """A predicate that never returns must hit the AssertionError at the
+    timeout budget, not wedge the worker until the suite-wide timeout fires."""
+    never = asyncio.Event()
+
+    async def hung() -> bool:
+        await never.wait()
+        return True  # pragma: no cover - unreachable while the event stays unset
+
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    with pytest.raises(AssertionError, match=r"counter flip within 0\.1s"):
+        await wait_for_condition(hung, description="counter flip", timeout=0.1)
+    assert loop.time() - start < 1.0
+
+
+async def test_wait_for_condition_predicate_timeout_error_propagates() -> None:
+    """A TimeoutError the predicate raises before the deadline is the
+    predicate's own failure and reaches the caller unwrapped."""
+
+    failure = TimeoutError("predicate timed out")
+
+    async def times_out() -> bool:
+        raise failure
+
+    with pytest.raises(TimeoutError) as exc_info:
+        await wait_for_condition(times_out, description="flip", timeout=5.0)
+    assert exc_info.value is failure
+
+
+async def test_wait_for_condition_external_cancel_propagates() -> None:
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def hung() -> bool:
+        started.set()
+        await never.wait()
+        return True  # pragma: no cover - unreachable while the event stays unset
+
+    task = asyncio.create_task(wait_for_condition(hung, description="counter flip", timeout=5.0))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+_INVALID_DURATIONS: list[object] = [
+    True,
+    False,
+    float("nan"),
+    float("inf"),
+    float("-inf"),
+    0,
+    -1,
+    -0.5,
+    "1.0",
+    None,
+]
+
+
+@pytest.mark.parametrize("bad", _INVALID_DURATIONS)
+async def test_wait_for_condition_rejects_invalid_timeout_before_polling(
+    bad: Any,
+) -> None:
+    called = False
+
+    def condition() -> bool:
+        nonlocal called
+        called = True
+        return True
+
+    with pytest.raises(ValueError, match="timeout must be a positive finite"):
+        await wait_for_condition(condition, description="flip", timeout=bad)
+    assert not called
+
+
+@pytest.mark.parametrize("bad", _INVALID_DURATIONS)
+async def test_wait_for_condition_rejects_invalid_poll_interval_before_polling(
+    bad: Any,
+) -> None:
+    called = False
+
+    def condition() -> bool:
+        nonlocal called
+        called = True
+        return True
+
+    with pytest.raises(ValueError, match="poll_interval must be a positive finite"):
+        await wait_for_condition(condition, description="flip", poll_interval=bad)
+    assert not called
+
+
 # ── wait_for_job_status ─────────────────────────────────────────────────
 
 
@@ -512,6 +652,32 @@ async def test_wait_for_job_status_advances_and_succeeds() -> None:
     assert row.status == "succeeded"
 
 
+async def test_wait_for_job_status_clamps_sleep_to_remaining_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    delays: list[float] = []
+
+    async def record_sleep(delay: float) -> None:
+        delays.append(delay)
+
+    monkeypatch.setattr(asyncio, "sleep", record_sleep)
+    backend = _QueueBackend(
+        [SimpleNamespace(status="pending"), SimpleNamespace(status="succeeded")]
+    )
+
+    row = await wait_for_job_status(
+        backend,
+        "job-1",
+        "succeeded",
+        timeout=1.0,
+        poll_interval=10.0,
+    )
+
+    assert row.status == "succeeded"
+    assert len(delays) == 1
+    assert 0 < delays[0] <= 1.0
+
+
 async def test_wait_for_job_status_times_out_with_actual_and_expected_in_message() -> None:
     backend = _QueueBackend([SimpleNamespace(status="pending")])
     with pytest.raises(AssertionError, match=r"did not reach status 'succeeded'.*'pending'"):
@@ -534,6 +700,148 @@ async def test_wait_for_job_status_times_out_when_row_none() -> None:
             timeout=0.05,
             poll_interval=0.01,
         )
+
+
+class _NeverReturningBackend:
+    """Hangs forever on the very first get call."""
+
+    def __init__(self) -> None:
+        self._never = asyncio.Event()
+
+    async def get(self, job_id: object) -> SimpleNamespace | None:
+        await self._never.wait()
+        return None  # pragma: no cover - unreachable while the event stays unset
+
+
+class _HangingBackend:
+    """Returns one real row, then hangs forever on every later get."""
+
+    def __init__(self, first_row: SimpleNamespace | None) -> None:
+        self._first_row = first_row
+        self._polled = False
+        self._never = asyncio.Event()
+
+    async def get(self, job_id: object) -> SimpleNamespace | None:
+        if not self._polled:
+            self._polled = True
+            return self._first_row
+        await self._never.wait()
+        return self._first_row  # pragma: no cover - unreachable while the event stays unset
+
+
+async def test_wait_for_job_status_first_poll_hang_reports_backend_did_not_return() -> None:
+    """When the first backend.get never returns, the failure reports the hung
+    call rather than masquerading as a missing row (actual: None)."""
+    backend = _NeverReturningBackend()
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    with pytest.raises(
+        AssertionError,
+        match=r"did not reach status 'succeeded' within 0\.1s \(backend\.get did not return\)",
+    ) as exc_info:
+        await wait_for_job_status(backend, "job-1", "succeeded", timeout=0.1, poll_interval=0.01)
+    assert "actual: None" not in str(exc_info.value)
+    assert loop.time() - start < 1.0
+
+
+async def test_wait_for_job_status_later_poll_hang_reports_hung_call_and_last_status() -> None:
+    """A backend.get that hangs on a later poll fails promptly and reports both
+    that the lookup did not return and the last completed status."""
+    backend = _HangingBackend(SimpleNamespace(status="running"))
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    with pytest.raises(
+        AssertionError,
+        match=(
+            r"did not reach status 'succeeded' within 0\.1s "
+            r"\(backend\.get did not return; last status: 'running'\)"
+        ),
+    ):
+        await wait_for_job_status(backend, "job-1", "succeeded", timeout=0.1, poll_interval=0.01)
+    assert loop.time() - start < 1.0
+
+
+async def test_wait_for_job_status_later_poll_hang_after_none_reports_backend_did_not_return() -> (
+    None
+):
+    backend = _HangingBackend(None)
+    with pytest.raises(AssertionError, match=r"\(backend\.get did not return\)") as exc_info:
+        await wait_for_job_status(backend, "job-1", "succeeded", timeout=0.1, poll_interval=0.01)
+    assert "actual: None" not in str(exc_info.value)
+
+
+async def test_wait_for_job_status_backend_timeout_error_propagates() -> None:
+    """A TimeoutError the backend raises before the deadline is the
+    backend's own failure and reaches the caller unwrapped."""
+
+    failure = TimeoutError("backend timed out")
+
+    class _TimingOutBackend:
+        async def get(self, job_id: object) -> SimpleNamespace | None:
+            raise failure
+
+    with pytest.raises(TimeoutError) as exc_info:
+        await wait_for_job_status(_TimingOutBackend(), "job-1", "succeeded", timeout=5.0)
+    assert exc_info.value is failure
+
+
+async def test_wait_for_job_status_external_cancel_propagates() -> None:
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    class _BlockedBackend:
+        async def get(self, job_id: object) -> SimpleNamespace | None:
+            started.set()
+            await never.wait()
+            return None  # pragma: no cover - unreachable while the event stays unset
+
+    task = asyncio.create_task(
+        wait_for_job_status(_BlockedBackend(), "job-1", "succeeded", timeout=5.0)
+    )
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.parametrize("bad", _INVALID_DURATIONS)
+async def test_wait_for_job_status_rejects_invalid_timeout_before_polling(bad: Any) -> None:
+    calls: list[object] = []
+
+    class _RecordingBackend:
+        async def get(self, job_id: object) -> SimpleNamespace | None:
+            calls.append(job_id)
+            return None
+
+    with pytest.raises(ValueError, match="timeout must be a positive finite"):
+        await wait_for_job_status(
+            _RecordingBackend(),
+            "job-1",
+            "succeeded",
+            timeout=bad,
+        )
+    assert not calls
+
+
+@pytest.mark.parametrize("bad", _INVALID_DURATIONS)
+async def test_wait_for_job_status_rejects_invalid_poll_interval_before_polling(
+    bad: Any,
+) -> None:
+    calls: list[object] = []
+
+    class _RecordingBackend:
+        async def get(self, job_id: object) -> SimpleNamespace | None:
+            calls.append(job_id)
+            return None
+
+    with pytest.raises(ValueError, match="poll_interval must be a positive finite"):
+        await wait_for_job_status(
+            _RecordingBackend(),
+            "job-1",
+            "succeeded",
+            poll_interval=bad,
+        )
+    assert not calls
 
 
 # ── wait_for_leader ──────────────────────────────────────────────────────

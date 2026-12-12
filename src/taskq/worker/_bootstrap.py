@@ -37,8 +37,8 @@ from taskq._close import (
     isolated_pool_close_timeout,
     worst_case_teardown_tail,
 )
-from taskq._di import ProviderRegistry, Scope
-from taskq._di.scopes import LoopScope, ProcessScope, ThreadScope, make_resolver
+from taskq._di import ProviderRegistry
+from taskq._di.scopes import LoopScope, open_scope_chain
 from taskq._dsn import dsn_host as _dsn_host
 from taskq._fire_policy import ActorFirePolicy, project_actor_fire_policy
 from taskq._forkguard import guarded_connection_class, install_fork_guard
@@ -2487,9 +2487,6 @@ async def _main(
             await close_provider_bounded(provider, "worker-startup", CLOSE_TIMEOUT_SECS)
         raise
 
-    scope_containers: dict[Scope, ProcessScope | ThreadScope | LoopScope] = {}
-    resolver = make_resolver(registry, scope_containers)  # type: ignore[arg-type]  # Why: make_resolver expects dict[Scope, ScopeContainerProtocol]; scope_containers holds concrete subclasses that satisfy the Protocol, pyright cannot verify dict covariance across the Protocol boundary
-
     loop = asyncio.get_running_loop()
 
     set_otel_enabled(settings.otel_enabled)
@@ -2616,24 +2613,15 @@ async def _main(
         # open carries: a black-holed "database pools, HTTP
         # clients" di factory fails boot loudly within the bound instead
         # of wedging worker startup undetected.
-        process_scope = ProcessScope(
-            resolver=resolver, factory_timeout=settings.reload_factory_timeout
+        scope_chain = await open_scope_chain(
+            di_scope_teardown,
+            registry,
+            settings,
+            factory_timeout=settings.reload_factory_timeout,
         )
-        scope_containers[Scope.PROCESS] = process_scope
-        di_scope_teardown.push_async_callback(process_scope.shutdown)
-        await process_scope.bootstrap(registry, settings)
-
-        thread_scope = ThreadScope(
-            resolver=resolver, factory_timeout=settings.reload_factory_timeout
-        )
-        scope_containers[Scope.THREAD] = thread_scope
-        di_scope_teardown.push_async_callback(thread_scope.shutdown)
-        await thread_scope.bootstrap(registry, process_scope)
-
-        loop_scope = LoopScope(resolver=resolver, factory_timeout=settings.reload_factory_timeout)
-        scope_containers[Scope.LOOP] = loop_scope
-        di_scope_teardown.push_async_callback(loop_scope.shutdown)
-        await loop_scope.bootstrap(registry, process_scope, thread_scope)
+        process_scope = scope_chain.process_scope
+        thread_scope = scope_chain.thread_scope
+        loop_scope = scope_chain.loop_scope
 
         _clock_obj = process_scope.get(Clock)
         if _clock_obj is None or not isinstance(_clock_obj, Clock):

@@ -32,10 +32,17 @@ construction state for every gauge-read global.
 
 from __future__ import annotations
 
+import pytest
+
 import taskq.obs as obs_mod
 import taskq.obs._otel as otel_mod
 from taskq.queue_capacity import QueueCapacityPolicy
-from taskq.testing.otel import reset_otel_gauge_caches
+from taskq.testing.otel import (
+    attribute_str,
+    counter_data_points,
+    reset_otel_gauge_caches,
+    setup_meter,
+)
 
 
 async def test_prune_family_batch_size_stamps_are_process_global() -> None:
@@ -100,6 +107,7 @@ def test_gauge_caches_are_at_construction_state_for_each_reader() -> None:
     assert otel_mod._worker_queue_capacity_source is None  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._queue_label_values == set()  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._cron_actor_label_values == set()  # pyright: ignore[reportPrivateUsage]
+    assert otel_mod._bucket_label_values == set()  # pyright: ignore[reportPrivateUsage]
     assert len(otel_mod._cron_failure_levels) == 0  # pyright: ignore[reportPrivateUsage]
 
 
@@ -117,6 +125,7 @@ def test_reset_otel_gauge_caches_restores_construction_state() -> None:
     obs_mod.update_stranded_jobs_cache({("orphan_actor", "no_actor_config"): 3})
     obs_mod.update_reservation_slots_cache({"bucket_a": 2})
     obs_mod.update_keyed_reclaim_pending(7)
+    obs_mod.update_ratelimit_bucket_tokens_cache({("bucket_a", "token_bucket"): 1.5})
     obs_mod.record_sweep_success("wf_step_cache_retention", cadence_s=3600.0)
     obs_mod.record_sweep_batch_size("prune", 250)
     obs_mod.record_sweep_batch_size_configured("prune", 1000)
@@ -126,6 +135,12 @@ def test_reset_otel_gauge_caches_restores_construction_state() -> None:
     obs_mod.update_actor_oldest_pending_age_cache({("actor_a", "default"): 12.0})
     obs_mod.update_oldest_due_age_cache(11.0)
     obs_mod.update_scheduled_count_cache(6)
+    obs_mod.update_scheduled_horizon_cache(3600.0)
+    obs_mod.update_chain_barriers_armed_cache(2, 30.0)
+    obs_mod.update_terminal_hooks_backlog_cache({"failed": 1}, 60.0)
+    obs_mod.update_jobs_retrying_cache({"actor_a": 2})
+    obs_mod.update_jobs_retry_headroom_cache({"actor_a": 1})
+    obs_mod.set_isolate_pool_source(_NeverIsolatePool())
     obs_mod.update_running_lease_expired_cache(2)
     obs_mod.update_heartbeat_consecutive_failures("w1", 3)
     obs_mod.update_disabled_schedules_count(1)
@@ -154,9 +169,19 @@ def test_reset_otel_gauge_caches_restores_construction_state() -> None:
     # widen a later test's boundary), so they reset too.
     obs_mod.record_published_message("actor_a", "queue_a")
     obs_mod.record_cron_failure("actor_a", 1)
+    obs_mod.record_ratelimit_refund_failure("sixtyfour:tenant-1", "redis", "TimeoutError")
 
     reset_otel_gauge_caches()
 
+    assert otel_mod._ratelimit_bucket_tokens_cache == {}
+    assert otel_mod._scheduled_horizon_seconds == 0.0
+    assert otel_mod._chain_barriers_armed is None
+    assert otel_mod._oldest_armed_barrier_age_s is None
+    assert otel_mod._terminal_hooks_pending == {}
+    assert otel_mod._oldest_unsettled_hook_age_s is None
+    assert otel_mod._jobs_retrying_cache == {}
+    assert otel_mod._jobs_retry_headroom_cache == {}
+    assert otel_mod._isolate_pool_source is None
     assert otel_mod._queue_depth_cache == {}  # pyright: ignore[reportPrivateUsage]  # Why: the reset's completeness is the point of the test.
     assert otel_mod._sse_connections_cache == {}  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._sse_listen_cache == {}  # pyright: ignore[reportPrivateUsage]
@@ -192,7 +217,28 @@ def test_reset_otel_gauge_caches_restores_construction_state() -> None:
     assert otel_mod._worker_queue_capacity_source is None  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._queue_label_values == set()  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._cron_actor_label_values == set()  # pyright: ignore[reportPrivateUsage]
+    assert otel_mod._bucket_label_values == set()  # pyright: ignore[reportPrivateUsage]
     assert len(otel_mod._cron_failure_levels) == 0  # pyright: ignore[reportPrivateUsage]
+
+
+def test_reset_otel_gauge_caches_clears_bucket_label_admissions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Saturating the keyed-bucket label cap in one test must not collapse a
+    later test's bucket label to ``_other_`` after ``reset_otel_gauge_caches``."""
+    for i in range(otel_mod._MAX_BUCKET_LABEL_VALUES):  # pyright: ignore[reportPrivateUsage]
+        obs_mod.record_ratelimit_refund_failure(f"sixtyfour:i-{i}", "redis", "TimeoutError")
+
+    reset_otel_gauge_caches()
+
+    reader = setup_meter(monkeypatch)
+    obs_mod.record_ratelimit_refund_failure("sixtyfour:tenant-7", "redis", "TimeoutError")
+
+    labels = [
+        attribute_str((point.attributes or {})["bucket"])
+        for point in counter_data_points(reader, "taskq.ratelimit.refund_failures")
+    ]
+    assert labels == ["sixtyfour:tenant-7"]
 
 
 class _NeverPool:
@@ -210,3 +256,10 @@ class _NeverOccupancySource:
 
     def occupancy_by_queue(self) -> dict[str, int]:
         return {"critical": 1}
+
+
+class _NeverIsolatePool:
+    """Structural stand-in for the isolated-process pool gauge's source."""
+
+    def slot_state_counts(self) -> dict[str, int]:
+        return {"busy": 1}

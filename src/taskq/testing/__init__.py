@@ -21,6 +21,11 @@ OTel test utilities (``ListSpanExporter``, ``setup_tracer``, ``setup_meter``)
 are not re-exported here, import them from ``taskq.testing.otel`` directly.
 They require the ``[otel]`` extra (``opentelemetry-sdk``).
 
+``di_test_harness`` resolves a registry's providers the way a worker boots,
+with no database or worker process, and ``enqueue_and_dispatch_memory`` /
+``enqueue_and_dispatch_pg`` drive one job through each backend's real claim
+path. Both stay on this namespace, never on ``taskq``.
+
 ``isolated_logging_state`` (from :mod:`taskq.testing.logging`) runs a test
 block against a clean TaskQ/structlog logging sandbox and restores the host's
 exact state on exit; it pulls in no heavy dependency of its own.
@@ -50,10 +55,17 @@ from taskq.testing.assertions import (
     wait_for_leader,
 )
 from taskq.testing.clock import FakeClock
+from taskq.testing.di import DITestHarness, di_test_harness
 from taskq.testing.health import unique_health_sock_path
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.job_context import JobContext, make_job_context
-from taskq.testing.jobs import error_info, make_enqueue_args, make_job_row
+from taskq.testing.jobs import (
+    enqueue_and_dispatch_memory,
+    enqueue_and_dispatch_pg,
+    error_info,
+    make_enqueue_args,
+    make_job_row,
+)
 from taskq.testing.logging import isolated_logging_state
 from taskq.testing.pg import (
     DEFAULT_ACTORS,
@@ -76,6 +88,7 @@ from taskq.types import ArchiveExpiryResult, PruneResult
 __all__ = [
     "DEFAULT_ACTORS",
     "ArchiveExpiryResult",
+    "DITestHarness",
     "EmptyPayload",
     "FakeBackend",
     "FakeClock",
@@ -98,6 +111,9 @@ __all__ = [
     "create_worker",
     "create_workered_running_job",
     "default_actor_config",
+    "di_test_harness",
+    "enqueue_and_dispatch_memory",
+    "enqueue_and_dispatch_pg",
     "error_info",
     "get_job_triple",
     "isolated_logging_state",
