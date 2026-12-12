@@ -486,12 +486,14 @@ Two shipped ownership postures; pick one deliberately per actor via `capacity_ow
    `actor-config-capacity-override` at info level and are auditable via `taskq actor-config diff`.
 2. **Code-owned (`capacity_owner="code"`):** declare `capacity_owner="code"` on `@actor(...)` so
    worker startup converges stored capacity on every boot (logging each change at WARNING as
-   `actor-config-capacity-code-change`). `max_concurrent` and `result_ttl` always converge to the
-   code literal; an explicit `max_pending=N` converges to `N`, an explicit `max_pending=None` clears
-   the stored column to SQL `NULL`, and omitting `max_pending` preserves whatever cap is currently
-   stored without drift logs. An operator's live tune reverts on the next boot for converged fields;
-   reserve `capacity_owner="code"` for actors whose capacity belongs in version control rather than
-   live overrides.
+   `actor-config-capacity-code-change`). An explicit `max_concurrent=N` converges to `N`, an explicit
+   `max_concurrent=None` clears the stored column to SQL `NULL` (uncapped), `result_ttl` always
+   converges, an explicit `max_pending=N` converges to `N`, an explicit `max_pending=None` clears the
+   stored column to SQL `NULL`, and omitting `max_concurrent` or `max_pending` preserves whatever is
+   currently stored without drift logs: an omitted cap is how a code-owned actor leaves that one knob
+   operator-owned. An operator's live tune reverts on the next boot for converged fields; reserve
+   `capacity_owner="code"` for actors whose capacity belongs in version control rather than live
+   overrides.
 
 The queue assignment is operator-owned once a row exists: move an actor between queues
 with `taskq actor-config move-queue ACTOR NEW_QUEUE`: the target inherits the old queue's

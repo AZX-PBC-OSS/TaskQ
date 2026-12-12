@@ -30,7 +30,7 @@ import asyncpg
 import pytest
 from pydantic import BaseModel
 
-from taskq.actor_config import UNSET, ActorConfig
+from taskq.actor_config import UNSET, ActorConfig, Unset
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.settings import WorkerSettings
 from taskq.workflows import (
@@ -412,7 +412,8 @@ def test_projection_rows_carry_the_declared_caps() -> None:
 
 def test_projection_rows_default_the_unset_caps() -> None:
     """A cohort whose nodes declare no terms projects the undeclared defaults —
-    None for max_concurrent/result_ttl and UNSET for max_pending."""
+    UNSET for max_concurrent and max_pending (so a code-owned boot preserves
+    any operator-tuned stored value) and None for result_ttl."""
     app = WorkflowApp()
 
     @app.workflow("plain-flow")
@@ -420,9 +421,51 @@ def test_projection_rows_default_the_unset_caps() -> None:
         return build(step(_plain_body, Ingest(doc_id="d"), key="plain", actor="wf-plain"))
 
     row = next(c for c in project_workflow_actor_configs() if c.actor == "wf-plain")
-    assert row.max_concurrent is None
+    assert isinstance(row.max_concurrent, Unset)
     assert row.max_pending is UNSET
     assert row.result_ttl is None
+
+
+def test_projection_preserves_an_explicitly_cleared_chain_cap() -> None:
+    """CLEAR_POLICY stops inheritance and explicitly uncaps the cohort.
+
+    That is distinct from a cohort that never declared a cap: under code
+    ownership the former converges the stored column to NULL on boot.
+    """
+    from taskq.workflows import CLEAR_POLICY, Chain, ExecutionPolicy, Step
+
+    app = WorkflowApp()
+    chain = Chain(
+        name="cleared-cap-chain",
+        start="work",
+        steps={
+            "work": Step(
+                body=_plain_body,
+                outcomes=Report,
+                policy=ExecutionPolicy(max_concurrent=CLEAR_POLICY),
+            )
+        },
+        default_policy=ExecutionPolicy(max_concurrent=3, capacity_owner="code"),
+    )
+
+    @app.actor(max_concurrent=3, capacity_owner="code")
+    async def source(ctx: StepContext) -> None:
+        return None  # pragma: no cover - the declaration is projected, not driven
+
+    @app.workflow("cleared-cap-flow")
+    def cleared_cap_flow() -> Promise[object]:
+        return build(
+            chain_source(
+                chain,
+                source,
+                key="source",
+                policy=ExecutionPolicy(max_concurrent=CLEAR_POLICY),
+            )
+        )
+
+    row = next(c for c in project_workflow_actor_configs() if c.actor == "wf")
+    assert row.capacity_owner == "code"
+    assert row.max_concurrent is None
 
 
 async def _plain_body(ctx: StepContext, params: Ingest) -> Report:
@@ -2271,4 +2314,4 @@ def test_the_code_only_step_flows_the_owner_into_the_decl() -> None:
     assert node.capacity_owner == "code"
     rows = {c.actor: c for c in project_workflow_actor_configs()}
     assert rows["wf-only"].capacity_owner == "code"
-    assert rows["wf-only"].max_concurrent is None
+    assert isinstance(rows["wf-only"].max_concurrent, Unset)

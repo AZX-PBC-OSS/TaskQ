@@ -99,8 +99,8 @@ __all__ = ["KEEP", "ActorFn", "ActorFnWithCtx", "ActorHandler", "ActorRef", "Kee
 class KeepOption:
     """Sentinel marking an option :meth:`ActorRef.with_options` leaves unchanged.
 
-    Distinct from :data:`~taskq.actor_config.UNSET` (which declares
-    ``max_pending`` omitted) and from ``None`` (which clears a nullable
+    Distinct from :data:`~taskq.actor_config.UNSET` (which declares a
+    capacity option omitted) and from ``None`` (which clears a nullable
     option), so omitted, ``UNSET``, ``None`` and an explicit value all stay
     unambiguous. Typed wrappers forwarding to :meth:`ActorRef.with_options`
     can use :data:`KEEP` (typed as :class:`KeepOption`) as their default.
@@ -187,13 +187,23 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
             ``actor_config.max_concurrent IS NULL`` semantics in the
             dispatch CTE. Allowed values are ``None`` or ``int >= 0``.
             A value of ``0`` means no jobs may run for this actor
-            (useful for emergency drain scenarios).
+            (useful for emergency drain scenarios). This is the resolved
+            runtime cap; the declared tri-state (omitted, explicitly
+            unbounded, or numeric) is :attr:`declared_max_concurrent`.
 
             max_concurrent may transiently exceed configured value by
             up to (num_active_producers - 1) * max_concurrent per
             actor under heavy contention (or (num_producers - 1) *
             limit_n when limit_n < max_concurrent). For strict
             correctness, use ConcurrencyReservation.
+
+        declared_max_concurrent: The ``max_concurrent`` argument as
+            declared: :data:`~taskq.actor_config.UNSET` when omitted,
+            ``None`` for an explicit ``max_concurrent=None``, else the
+            integer. ``capacity_owner="code"`` startup sync and
+            ``taskq actor-config diff`` read this, so omitting the cap
+            preserves any operator-tuned stored value while an explicit
+            ``None`` converges the stored column to SQL ``NULL``.
 
         metadata: Arbitrary key-value metadata stored in
             ``actor_config.metadata`` (``jsonb not NULL``). Must be a
@@ -222,6 +232,7 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
     __slots__ = (
         "_fn",
         "capacity_owner",
+        "declared_max_concurrent",
         "declared_max_pending",
         "dependencies",
         "is_sync",
@@ -268,7 +279,7 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         retry: RetryPolicy,
         result_ttl: timedelta | None,
         singleton: bool = False,
-        max_concurrent: int | None = None,
+        max_concurrent: int | Unset | None = UNSET,
         max_pending: int | Unset | None = UNSET,
         metadata: dict[str, object] | None = None,
         capacity_owner: CapacityOwner = CAPACITY_OWNER_OPERATOR,
@@ -308,15 +319,20 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         self.retry = retry
         self.result_ttl = result_ttl
         self.singleton = singleton
-        self.max_concurrent = max_concurrent
+        self.declared_max_concurrent: int | Unset | None = max_concurrent
+        self.max_concurrent: int | None = (
+            None if isinstance(max_concurrent, Unset) else max_concurrent
+        )
         self.declared_max_pending: int | Unset | None = max_pending
         self.max_pending: int | None = None if isinstance(max_pending, Unset) else max_pending
         # "operator" (the default) is the estate's own law — the stored row
-        # wins on every conflict. "code" hands max_concurrent/result_ttl to the
-        # declaration: the startup upsert rewrites them from the literal on
-        # every boot (the retry contract's law, on the capacity axes), so a
-        # changed literal deploys instead of silently doing nothing after first
-        # boot.
+        # wins on every conflict. "code" hands an explicitly declared
+        # max_concurrent and result_ttl to the declaration: the startup upsert
+        # rewrites them from the literal on every boot (the retry contract's
+        # law, on the capacity axes), so a changed literal deploys instead of
+        # silently doing nothing after first boot. Omitting max_concurrent
+        # (UNSET) preserves the stored cap even under "code": only an explicit
+        # declaration overrides the operator's tuned value.
         self.capacity_owner: CapacityOwner = capacity_owner
         self.metadata = {} if metadata is None else metadata
         self.unique_for = unique_for
@@ -346,7 +362,7 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         retry: RetryPolicy | KeepOption | None = KEEP,
         result_ttl: timedelta | KeepOption | None = KEEP,
         singleton: bool | KeepOption = KEEP,
-        max_concurrent: int | KeepOption | None = KEEP,
+        max_concurrent: int | Unset | KeepOption | None = KEEP,
         max_pending: int | Unset | KeepOption | None = KEEP,
         metadata: dict[str, object] | KeepOption | None = KEEP,
         capacity_owner: CapacityOwner | KeepOption = KEEP,
@@ -387,10 +403,12 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         :class:`RetryPolicy`, ``name`` re-derives ``fn.__qualname__``,
         ``metadata`` becomes ``{}``, ``rate_limits``/``reservations`` become
         ``[]``, and the TTLs, hooks, ``retry_classifier``, ``unique_for`` and
-        ``start_to_close`` clear. ``max_pending`` is tri-state: omitted
-        (:data:`KEEP`) preserves :attr:`declared_max_pending` (including
-        ``UNSET``), ``UNSET`` declares it omitted, and ``None`` records an
-        explicit clear (SQL ``NULL`` when the declaration is converged).
+        ``start_to_close`` clear. ``max_concurrent`` and ``max_pending`` are
+        tri-state: omitted (:data:`KEEP`) preserves
+        :attr:`declared_max_concurrent` / :attr:`declared_max_pending`
+        (including ``UNSET``), ``UNSET`` declares the option omitted, and
+        ``None`` records an explicit clear (SQL ``NULL`` when the
+        declaration is converged under ``capacity_owner="code"``).
 
         Mutable containers are copied at the top level only: a caller-owned
         ``metadata`` dict or rate-limit list cannot be mutated through the
@@ -433,13 +451,17 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         else:
             effective_reservations = [] if reservations is None else list(reservations)
 
+        effective_max_concurrent = (
+            self.declared_max_concurrent
+            if isinstance(max_concurrent, KeepOption)
+            else max_concurrent
+        )
         effective_max_pending = (
             self.declared_max_pending if isinstance(max_pending, KeepOption) else max_pending
         )
         effective_queue = _keep_or(queue, self.queue)
         effective_result_ttl = _keep_or(result_ttl, self.result_ttl)
         effective_singleton = _keep_or(singleton, self.singleton)
-        effective_max_concurrent = _keep_or(max_concurrent, self.max_concurrent)
         effective_capacity_owner: CapacityOwner = (
             self.capacity_owner if isinstance(capacity_owner, KeepOption) else capacity_owner
         )
@@ -628,7 +650,7 @@ def actor[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTy
     retry: RetryPolicy | None = None,
     result_ttl: timedelta | None = None,
     singleton: bool = False,
-    max_concurrent: int | None = None,
+    max_concurrent: int | Unset | None = UNSET,
     max_pending: int | Unset | None = UNSET,
     metadata: dict[str, object] | None = None,
     capacity_owner: CapacityOwner = CAPACITY_OWNER_OPERATOR,
@@ -660,7 +682,7 @@ def actor[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTy
     retry: RetryPolicy | None = None,
     result_ttl: timedelta | None = None,
     singleton: bool = False,
-    max_concurrent: int | None = None,
+    max_concurrent: int | Unset | None = UNSET,
     max_pending: int | Unset | None = UNSET,
     metadata: dict[str, object] | None = None,
     capacity_owner: CapacityOwner = CAPACITY_OWNER_OPERATOR,
@@ -725,7 +747,11 @@ def actor[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTy
             ``actor_config.max_concurrent IS NULL`` semantics in the
             dispatch CTE. Allowed values are ``None`` or ``int >= 0``.
             A value of ``0`` means no jobs may run for this actor
-            (useful for emergency drain scenarios).
+            (useful for emergency drain scenarios). Omitting the cap is
+            distinct from declaring ``None``: under
+            ``capacity_owner="code"`` the startup sync preserves the
+            stored cap when omitted and clears it to SQL ``NULL`` when
+            declared ``None``.
 
             max_concurrent may transiently exceed configured value by
             up to (num_active_producers - 1) * max_concurrent per
@@ -746,15 +772,16 @@ def actor[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTy
             the literal seeds the row on first creation, and the stored
             value wins every conflict after — a changed explicit literal
             logs ``actor-config-capacity-override`` without writing, while
-            omitting ``max_pending`` preserves the stored value with no
-            drift log. ``"code"``: the startup upsert rewrites
-            ``max_concurrent`` and ``result_ttl`` from the literal on every
-            boot, and converges ``max_pending`` whenever explicitly
-            declared (``max_pending=N`` writes ``N``, ``max_pending=None``
+            omitting ``max_concurrent`` or ``max_pending`` preserves the
+            stored value with no drift log. ``"code"``: the startup upsert
+            rewrites an explicitly declared ``max_concurrent`` and
+            ``result_ttl`` from the literal on every boot, and converges
+            ``max_pending`` whenever explicitly declared
+            (``max_pending=N`` writes ``N``, ``max_pending=None``
             clears the stored cap to SQL ``NULL``), while omitting
-            ``max_pending`` preserves whatever cap is currently stored
-            without emitting drift logs. The queue assignment stays
-            operator-owned for both owners (moved by
+            ``max_concurrent`` or ``max_pending`` preserves whatever value
+            is currently stored without emitting drift logs. The queue
+            assignment stays operator-owned for both owners (moved by
             ``taskq actor-config move-queue``). Anything other than
             ``"operator"`` or ``"code"`` raises ``ValueError`` at
             decoration time.
@@ -866,7 +893,7 @@ def _validate_actor_options(
     what: str,
     name: str,
     metadata: dict[str, object] | None,
-    max_concurrent: int | None,
+    max_concurrent: int | Unset | None,
     max_pending: int | Unset | None,
     capacity_owner: CapacityOwner,
     priority: int,
@@ -904,10 +931,14 @@ def _validate_actor_options(
     if metadata is not None and "retention_days" in metadata:
         normalize_retention_days(metadata["retention_days"])
 
-    if max_concurrent is not None and (
-        isinstance(max_concurrent, bool)  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: bool is an int subclass; True/False must not pass as 1/0.
-        or not isinstance(max_concurrent, int)  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker.
-        or max_concurrent < 0
+    if (
+        not isinstance(max_concurrent, Unset)
+        and max_concurrent is not None
+        and (
+            isinstance(max_concurrent, bool)  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: bool is an int subclass; True/False must not pass as 1/0.
+            or not isinstance(max_concurrent, int)  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker.
+            or max_concurrent < 0
+        )
     ):
         raise ValueError(
             f"{what} max_concurrent must be None or a non-negative integer; "
@@ -980,7 +1011,7 @@ def _build_ref[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInva
     retry: RetryPolicy,
     result_ttl: timedelta | None,
     singleton: bool,
-    max_concurrent: int | None,
+    max_concurrent: int | Unset | None = UNSET,
     max_pending: int | Unset | None = UNSET,
     metadata: dict[str, object] | None,
     capacity_owner: CapacityOwner = CAPACITY_OWNER_OPERATOR,

@@ -57,7 +57,7 @@ from uuid import UUID
 import asyncpg
 
 from taskq._shield import shield_with_retrieval
-from taskq.actor_config import UNSET, ActorConfig
+from taskq.actor_config import UNSET, ActorConfig, Unset
 from taskq.backend._protocol import JobId, JobRow
 from taskq.constants import CANCEL_ORIGIN_PEER_FAILURE, resolve_priority_stamp
 from taskq.context import CancelOrigin
@@ -290,32 +290,37 @@ class _CapacityTerms(NamedTuple):
     ``capacity_owner`` is the ``capacity_owner="code"`` opt-in (the handle's declaration, read
     at the wiring): "operator" (the default) seeds the row and leaves
     the stored capacity operator-owned; "code" projects into the
-    ``ActorConfig`` the config sync consumes, whose upsert rewrites the
-    cohort's ``max_concurrent`` and ``result_ttl`` from the literal on every boot
-    while projecting ``max_pending=UNSET`` so any operator-set stored
-    ``max_pending`` is preserved untouched.
+    ``ActorConfig`` the config sync consumes, whose upsert rewrites an
+    explicitly declared cohort ``max_concurrent`` and ``result_ttl`` from the
+    literal on every boot while projecting ``UNSET`` for an undeclared
+    ``max_concurrent``, so an operator-tuned stored value is preserved untouched.
     The route arms declare their own owner (``RouteArm.capacity_owner``,
     default "operator"): an overriding arm's declaration threads
     per-arm onto the arm's effective cohort, and its owner participates
     in the one-cap law's comparison below."""
 
-    max_concurrent: int | None
+    max_concurrent: int | Unset | None
     result_ttl: float | None
     capacity_owner: str = "operator"
 
 
 #: The projection's default for an actor whose nodes declare no capacity
-#: terms — every field the seed-only ``None`` (the vanilla rows' own
-#: undeclared shape). A 3-tuple is always truthy, so the ``.get() is
-#: None`` test — never an ``or`` — picks it.
-_UNSET_CAPACITY_TERMS = _CapacityTerms(None, None)
+#: terms. A 3-tuple is always truthy, so the ``.get() is None`` test — never
+#: an ``or`` — picks it.
+_UNSET_CAPACITY_TERMS = _CapacityTerms(UNSET, None)
 
 
 def _capacity_terms_of(node: object) -> _CapacityTerms:
     """One node's declared terms, read through the decl surface (the
     ``getattr`` walk is the projection's own contract with the decl)."""
+    resolved = getattr(node, "execution_policy", None)
+    if resolved is not None:
+        max_concurrent = resolved.declared_max_concurrent
+    else:
+        declared = getattr(node, "max_concurrent", None)
+        max_concurrent = UNSET if declared is None else declared
     return _CapacityTerms(
-        getattr(node, "max_concurrent", None),
+        max_concurrent,
         getattr(node, "result_ttl", None),
         getattr(node, "capacity_owner", "operator"),
     )
@@ -691,8 +696,9 @@ def _workflow_cohorts(
                 cohorts.add((arm_actor, arm.queue or node.map_queue))
                 # the arm's terms project onto the arm's effective cohort — the
                 # same one-cap law, the same refusal shape.
+                arm_cap = getattr(arm, "max_concurrent", None)
                 arm_terms = _CapacityTerms(
-                    getattr(arm, "max_concurrent", None),
+                    UNSET if arm_cap is None else arm_cap,
                     getattr(arm, "result_ttl", None),
                     getattr(arm, "capacity_owner", "operator"),
                 )
@@ -713,7 +719,7 @@ def _workflow_cohorts(
             target = chain.resolved_policy(step_key, resolve_names=False)
             cohorts.add((target.actor, target.queue))
             chain_terms = _CapacityTerms(
-                target.max_concurrent,
+                target.declared_max_concurrent,
                 target.result_ttl,
                 target.capacity_owner,
             )
@@ -736,12 +742,18 @@ def _workflow_cohorts(
         queue = policy.queue
         assert isinstance(actor, str) and isinstance(queue, str)
         cohorts.add((actor, queue))
+        from taskq.workflows._policy import resolve_execution_policy
+
+        target = resolve_execution_policy(
+            step_policy=policy,
+            compatibility_actor=actor,
+            compatibility_queue=queue,
+            resolve_names=False,
+        )
         terms = _CapacityTerms(
-            policy.max_concurrent if type(policy.max_concurrent) is int else None,
-            float(policy.result_ttl)  # pyright: ignore[reportArgumentType]  # ExecutionPolicy normalizes a declared TTL to finite seconds
-            if type(policy.result_ttl) in (int, float)
-            else None,
-            policy.capacity_owner if isinstance(policy.capacity_owner, str) else "operator",
+            target.declared_max_concurrent,
+            target.result_ttl,
+            target.capacity_owner,
         )
         if terms != _UNSET_CAPACITY_TERMS:
             existing = caps.get(actor)
@@ -938,8 +950,8 @@ def project_with_failures() -> tuple[list[ActorConfig], list[str]]:
                 totals[actor] = (next(iter(merged)), merged)
     configured: list[ActorConfig] = []
     for actor, (queue, _seen) in sorted(totals.items()):
-        # or their unset defaults. an actor whose nodes declare none projects
-        # the all-None row — the same seed-only shape the vanilla rows carry.
+        # or their unset defaults: an actor whose nodes declare no capacity
+        # terms projects both caps as UNSET and result_ttl as None.
         # reservations do not ride the row (ActorConfig has no field for them):
         # their slot rows materialize through the bootstrap's ensure-slots
         # pass, fed by :func:`collect_workflow_reservations`.
@@ -949,10 +961,10 @@ def project_with_failures() -> tuple[list[ActorConfig], list[str]]:
         configured.append(
             ActorConfig(
                 actor=actor,
+                # Omission and CLEAR_POLICY stay distinct through policy
+                # resolution: the former preserves a code-owned stored cap;
+                # the latter explicitly converges it to SQL NULL.
                 max_concurrent=terms.max_concurrent,
-                # max_pending is not on the workflow surface: project UNSET so
-                # initial insert seeds SQL NULL while code-owned boots preserve
-                # any operator-set stored max_pending instead of clearing it.
                 max_pending=UNSET,
                 result_ttl=terms.result_ttl,
                 queue=queue,

@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Final, Literal, cast
 import structlog
 from pydantic import BaseModel, ConfigDict, Field
 
-from taskq.actor_config import CapacityOwner, validate_capacity_owner
+from taskq.actor_config import UNSET, CapacityOwner, Unset, validate_capacity_owner
 from taskq.backend._protocol import ErrorInfo, JobId, RetryKind
 from taskq.constants import check_max_attempts_domain, check_priority_domain
 from taskq.ratelimit.refs import KeyedRateLimitRef, KeyedReservationRef
@@ -622,6 +622,23 @@ def _chosen[T](
     return fallback
 
 
+def _resolve_max_concurrent(
+    layers: Sequence[ExecutionPolicy | None],
+) -> tuple[int | None, int | Unset | None]:
+    """Resolve the runtime cap without losing an explicit CLEAR_POLICY."""
+    for layer in layers:
+        if layer is None:
+            continue
+        value = layer.max_concurrent
+        if value is _UNSET or value is None:
+            continue
+        if value is CLEAR_POLICY:
+            return None, None
+        declared = cast("int", value)
+        return declared, declared
+    return None, UNSET
+
+
 @dataclass(frozen=True, slots=True)
 class ResolvedExecutionPolicy:
     """The one effective target shared by starts, successors and projection."""
@@ -642,6 +659,9 @@ class ResolvedExecutionPolicy:
     # legacy public source keeps its original fixed ladder when retry is absent.
     legacy_max_attempts: int = 3
     legacy_retry_kind: StoredFiniteRetryKind = "transient"
+    #: The declaration projected into actor_config. Unlike the resolved cap,
+    #: this preserves the difference between omission and CLEAR_POLICY.
+    declared_max_concurrent: int | Unset | None = UNSET
 
     @property
     def max_attempts(self) -> int:
@@ -827,6 +847,7 @@ def resolve_execution_policy(
     priority = _chosen(layers, "priority", None)
     if run_priority is not None:
         priority = run_priority
+    max_concurrent, declared_max_concurrent = _resolve_max_concurrent(layers)
     return ResolvedExecutionPolicy(
         actor=actor,
         queue=queue,
@@ -834,7 +855,8 @@ def resolve_execution_policy(
         reservation_decls=reservation_decl_tuple,
         rate_limits=rates,
         reservations=reservations,
-        max_concurrent=_chosen(layers, "max_concurrent", None),
+        max_concurrent=max_concurrent,
+        declared_max_concurrent=declared_max_concurrent,
         result_ttl=_chosen(layers, "result_ttl", None),
         capacity_owner=_chosen(layers, "capacity_owner", "operator"),
         priority=priority,

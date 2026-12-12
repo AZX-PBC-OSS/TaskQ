@@ -38,7 +38,7 @@ def test_max_concurrent_explicit_value() -> None:
 
 
 def test_max_concurrent_default_is_none() -> None:
-    """@actor(max_concurrent=None) (default) produces max_concurrent is None."""
+    """Omitting max_concurrent leaves the resolved max_concurrent ``None`` (unbounded)."""
 
     @actor
     async def my_actor(payload: SimplePayload, *args: object, **kwargs: object) -> None:
@@ -55,6 +55,36 @@ def test_max_concurrent_zero_accepted() -> None:
         pass
 
     assert my_actor.max_concurrent == 0
+
+
+def test_max_concurrent_declaration_is_tri_state() -> None:
+    """Omitting the cap, explicit ``None`` and a numeric cap stay distinct.
+
+    The resolved runtime cap is ``None`` for both of the first two, but only
+    the explicit ``None`` may clear a stored cap on boot, so the declaration
+    is carried separately.
+    """
+
+    @actor
+    async def omitted(payload: SimplePayload) -> None:
+        pass
+
+    assert isinstance(omitted.declared_max_concurrent, Unset)
+    assert omitted.max_concurrent is None
+
+    @actor(max_concurrent=None)
+    async def explicit_uncap(payload: SimplePayload) -> None:
+        pass
+
+    assert explicit_uncap.declared_max_concurrent is None
+    assert explicit_uncap.max_concurrent is None
+
+    @actor(max_concurrent=5)
+    async def capped(payload: SimplePayload) -> None:
+        pass
+
+    assert capped.declared_max_concurrent == 5
+    assert capped.max_concurrent == 5
 
 
 # ── Positive: metadata parameter ───────────────────────────────────────
@@ -796,6 +826,7 @@ def test_with_options_clone_projects_into_the_actor_config_carrier() -> None:
     assert carrier.actor == clone.name
     assert carrier.metadata == {"owner": "team-b"}
     assert carrier.capacity_owner == "code"
+    assert carrier.max_concurrent == 3
     assert carrier.max_pending is None
     assert carrier.queue == clone.queue
     assert carrier.result_ttl == timedelta(hours=1).total_seconds()
@@ -858,6 +889,25 @@ def test_with_options_max_pending_is_tri_state() -> None:
     inherited = undeclared.with_options(queue="other")
     assert isinstance(inherited.declared_max_pending, Unset)
     assert inherited.max_pending is None
+
+
+def test_with_options_max_concurrent_is_tri_state() -> None:
+    """Omitted preserves the declaration, ``UNSET`` omits it, ``None`` clears it."""
+    preserved = _clone_source_actor.with_options(queue="other")
+    assert preserved.declared_max_concurrent == 3
+    assert preserved.max_concurrent == 3
+
+    unset = _clone_source_actor.with_options(max_concurrent=UNSET)
+    assert isinstance(unset.declared_max_concurrent, Unset)
+    assert unset.max_concurrent is None
+
+    inherited_unset = unset.with_options(queue="other")
+    assert inherited_unset.declared_max_concurrent is UNSET
+    assert inherited_unset.max_concurrent is None
+
+    cleared = _clone_source_actor.with_options(max_concurrent=None)
+    assert cleared.declared_max_concurrent is None
+    assert cleared.max_concurrent is None
 
 
 def test_with_options_copies_top_level_containers_shallowly() -> None:

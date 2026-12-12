@@ -10,14 +10,18 @@ boot; editing code silently does nothing.
 
 The opt-in is per-actor: ``@actor(capacity_owner="code")`` /
 ``@app.actor(capacity_owner="code")``. For code-owned actors the
-upsert's SET clause INCLUDES ``max_concurrent`` and ``result_ttl`` (the
-retry contract's own law, on the capacity axes); the queue and
-``max_pending`` stay operator-owned for both owners. With no code-owned
+upsert's SET clause INCLUDES the explicitly declared ``max_concurrent``
+and ``result_ttl`` (the retry contract's own law, on the capacity axes);
+``max_pending`` converges whenever it is explicitly declared, an omitted
+(``UNSET``) ``max_concurrent`` or ``max_pending`` keeps the stored value,
+and the queue stays operator-owned for both owners. With no code-owned
 rows the statement is byte-identical to the operator's alone.
 
 Pins here:
 * a code-owned actor's capacity change deploys by code after first boot
   (real PG);
+* an omitted ``max_concurrent`` preserves the operator-tuned stored cap
+  instead of clearing it on every boot (real PG);
 * a default actor's row is untouched by a code change (real PG);
 * the seed INSERT path is unchanged (real PG);
 * the declaration surface accepts and rejects the right shapes;
@@ -40,6 +44,7 @@ from taskq._ids import new_base62
 from taskq._json import dumps_str, loads
 from taskq.actor import actor
 from taskq.actor_config import UNSET, ActorConfig, Unset, actor_config_from_ref
+from taskq.actor_config_ops import set_actor_config_capacity
 from taskq.exceptions import ActorConfigDriftList
 from taskq.worker.startup import sync_actor_config
 
@@ -146,7 +151,7 @@ def _make_record(
 
 def _make_config(
     actor: str,
-    max_concurrent: int | None = None,
+    max_concurrent: int | Unset | None = None,
     max_pending: int | Unset | None = UNSET,
     queue: str = "default",
     result_ttl: float | None = None,
@@ -171,6 +176,78 @@ def _make_config(
 # ═══════════════════════════════════════════════════════════════════════════════
 # Unit-tier: the statement partition (fake connection)
 # ═══════════════════════════════════════════════════════════════════════════════
+
+
+@pytest.mark.asyncio
+async def test_omitted_max_concurrent_skips_drift_log_for_both_owners(
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """Omitting ``max_concurrent`` (``UNSET``) is not a divergence against a
+    stored numeric cap: no ``actor-config-capacity-code-change`` for a
+    code-owned actor and no ``actor-config-capacity-override`` for an
+    operator-owned one. Declaring ``None`` explicitly IS the divergence, and
+    the deploy announces itself."""
+    fake_conn = FakeAsyncpgConnection()
+    fake_conn.set_select_rows(
+        [
+            _make_record("op_actor", max_concurrent=5, queue="default"),
+            _make_record("code_actor", max_concurrent=5, queue="default"),
+            _make_record("op_cleared", max_concurrent=5, queue="default"),
+            _make_record("code_cleared", max_concurrent=5, queue="default"),
+        ]
+    )
+
+    await sync_actor_config(
+        fake_conn,  # pyright: ignore[reportArgumentType]  # Why: unit-test double, see the sibling sync pins.
+        [
+            _make_config("op_actor", max_concurrent=UNSET, capacity_owner="operator"),
+            _make_config("code_actor", max_concurrent=UNSET, capacity_owner="code"),
+            _make_config("op_cleared", max_concurrent=None, capacity_owner="operator"),
+            _make_config("code_cleared", max_concurrent=None, capacity_owner="code"),
+        ],
+    )
+
+    change_events = {
+        e["actor"] for e in structlog_capture if e["event"] == "actor-config-capacity-code-change"
+    }
+    override_events = {
+        e["actor"] for e in structlog_capture if e["event"] == "actor-config-capacity-override"
+    }
+    assert change_events == {"code_cleared"}, (
+        "an omitted cap preserves the stored value silently; an explicit None is the deploy"
+    )
+    assert override_events == {"op_cleared"}, (
+        "an omitted cap never logs an override; an explicit None diverging from the stored "
+        "value does"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_mixed_code_owned_sync_runs_one_statement_per_declared_face() -> None:
+    """The partition's write shape, count-shaped: the operator row and each
+    distinct code-owned declaration face ride one statement apiece (five here:
+    operator plus all four code-owned faces), never one statement per actor."""
+    fake_conn = FakeAsyncpgConnection()
+    fake_conn.set_select_rows(
+        [
+            _make_record(name, max_concurrent=5, queue="default")
+            for name in ("op", "code_omitted", "code_mc", "code_mp", "code_both", "code_both_two")
+        ]
+    )
+
+    await sync_actor_config(
+        fake_conn,  # pyright: ignore[reportArgumentType]  # Why: unit-test double, see the sibling sync pins.
+        [
+            _make_config("op"),
+            _make_config("code_omitted", max_concurrent=UNSET, capacity_owner="code"),
+            _make_config("code_mc", max_concurrent=4, capacity_owner="code"),
+            _make_config("code_mp", max_concurrent=UNSET, max_pending=20, capacity_owner="code"),
+            _make_config("code_both", max_concurrent=4, max_pending=20, capacity_owner="code"),
+            _make_config("code_both_two", max_concurrent=6, max_pending=30, capacity_owner="code"),
+        ],
+    )
+
+    assert len(fake_conn._execute_calls) == 5
 
 
 @pytest.mark.asyncio
@@ -536,7 +613,9 @@ async def test_default_actor_row_is_untouched_by_a_code_change(
 ) -> None:
     """The operator-owns law (byte-identity, real PG): a DEFAULT actor's
     row survives a changed literal untouched — boot 2's upsert cannot
-    flip it back, exactly the pre-opt-in behavior."""
+    flip it back, exactly the pre-opt-in behavior. An explicit
+    ``max_concurrent=None`` is a declaration too, and an operator-owned row
+    still ignores it."""
     schema = f"tacs_{new_base62()}".lower()
     await _ensure_schema(pg_conn, schema)
 
@@ -548,6 +627,13 @@ async def test_default_actor_row_is_untouched_by_a_code_change(
     stored = await _read_row(pg_conn, schema, "operator")
     assert stored["max_concurrent"] == 2, "the stored value wins on every conflict"
     assert stored["result_ttl"] == 60.0
+
+    boot_three = [_make_config("operator", max_concurrent=None)]
+    await sync_actor_config(pg_conn, boot_three, schema=schema)
+    stored = await _read_row(pg_conn, schema, "operator")
+    assert stored["max_concurrent"] == 2, (
+        "an explicit max_concurrent=None neither clears nor writes an operator-owned column"
+    )
 
 
 @pytest.mark.asyncio
@@ -769,13 +855,12 @@ async def test_code_owned_uncapping_deploys_null_and_warns(
     pg_conn: asyncpg.Connection,
     structlog_capture: list[structlog.types.EventDict],
 ) -> None:
-    """The NULL-out (the re-review's residual 2): a code-owned actor
-    whose literal UNCAPS (a numeric cap → ``None``) deploys the NULL —
-    the code-owned SET assigns unconditionally (the declaration-of-
-    record-wins law) — and the deploy announces itself: the
-    ``actor-config-capacity-code-change`` warning carrying
-    ``registered=None`` against the STORED old value, one event per
-    field. A cap-blind sync leaves the stored cap at its
+    """The NULL-out: a code-owned actor whose literal UNCAPS (a numeric cap
+    → an explicit ``None``) deploys the NULL — an explicitly declared
+    ``max_concurrent`` is assigned by the code-owned SET clause — and the
+    deploy announces itself: the ``actor-config-capacity-code-change``
+    warning carrying ``registered=None`` against the STORED old value, one
+    event per field. A cap-blind sync leaves the stored cap at its
     first-registration value forever: un-capping by code silently did
     nothing."""
     schema = f"tacs_{new_base62()}".lower()
@@ -791,16 +876,152 @@ async def test_code_owned_uncapping_deploys_null_and_warns(
     await sync_actor_config(pg_conn, boot_two, schema=schema)
     uncapped = await _read_row(pg_conn, schema, "uncap")
     assert uncapped["max_concurrent"] is None, (
-        "the code-owned un-cap deploys: the SET clause assigns the NULL "
-        "unconditionally — the declaration of record wins"
+        "the code-owned un-cap deploys: an explicitly declared max_concurrent "
+        "is assigned by the SET clause"
     )
     assert uncapped["result_ttl"] is None
 
     change_events = [
         e for e in structlog_capture if e["event"] == "actor-config-capacity-code-change"
     ]
-    announced = {e["field"]: (e["registered"], e["stored"]) for e in change_events}
-    assert announced == {
+    announcement = {e["field"]: (e["registered"], e["stored"]) for e in change_events}
+    assert announcement == {
         "max_concurrent": (None, 2),
         "result_ttl": (None, 60.0),
     }, "each un-capped field's deploy announces registered=None against the stored old value"
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_an_omitted_max_concurrent_leaves_the_operator_tuned_cap_alone(
+    pg_conn: asyncpg.Connection,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """The regression this tri-state exists for: a code-owned worker that
+    does not declare ``max_concurrent`` must not clear an operator-tuned
+    stored cap to SQL ``NULL`` on every boot, and must not claim a
+    divergence it never declared. Re-syncing with the same omitted literal
+    after the operator's ``taskq actor-config set`` keeps the tuned cap."""
+    schema = f"tacs_{new_base62()}".lower()
+    await _ensure_schema(pg_conn, schema)
+
+    @actor(name="untouched", max_concurrent=2, capacity_owner="code")
+    async def _boot_one(payload: _Probe) -> None:
+        del payload
+
+    await sync_actor_config(pg_conn, [actor_config_from_ref(_boot_one)], schema=schema)
+    tuned = await set_actor_config_capacity(pg_conn, "untouched", max_concurrent=7, schema=schema)
+    assert tuned is not None and tuned.max_concurrent == 7
+
+    @actor(name="untouched", capacity_owner="code")
+    async def _boot_two(payload: _Probe) -> None:
+        del payload
+
+    # The declaration omits the cap entirely: UNSET (not an explicit None).
+    assert isinstance(_boot_two.declared_max_concurrent, Unset)
+    await sync_actor_config(pg_conn, [actor_config_from_ref(_boot_two)], schema=schema)
+
+    stored = await _read_row(pg_conn, schema, "untouched")
+    assert stored["max_concurrent"] == 7, (
+        "an omitted max_concurrent preserves the operator-tuned stored cap instead of "
+        "clearing it to NULL on every boot"
+    )
+    assert not [
+        e for e in structlog_capture if e["event"] == "actor-config-capacity-code-change"
+    ], "an omitted cap changes nothing, so it announces nothing"
+    assert not [e for e in structlog_capture if e["event"] == "actor-config-capacity-override"], (
+        "an omitted cap is not a declared override either"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_each_declared_capacity_face_converges_only_what_it_declares(
+    pg_conn: asyncpg.Connection,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """The four ``(max_concurrent, max_pending)`` declaration states under
+    ``capacity_owner="code"``, each against a row an operator has since
+    tuned by hand: an omitted column keeps the stored value, an explicit
+    ``N`` writes ``N``, an explicit ``None`` clears the column to SQL
+    ``NULL``. Only the columns a face declares announce a change."""
+    schema = f"tacs_{new_base62()}".lower()
+    await _ensure_schema(pg_conn, schema)
+
+    faces: dict[str, tuple[int | Unset | None, int | Unset | None]] = {
+        "both_omitted": (UNSET, UNSET),
+        "mc_declared": (6, UNSET),
+        "mp_declared": (UNSET, 400),
+        "both_declared": (None, None),
+    }
+    await sync_actor_config(
+        pg_conn,
+        [
+            _make_config(name, max_concurrent=1, max_pending=10, capacity_owner="code")
+            for name in faces
+        ],
+        schema=schema,
+    )
+    for name in faces:
+        tuned = await set_actor_config_capacity(
+            pg_conn, name, max_concurrent=7, max_pending=99, schema=schema
+        )
+        assert tuned is not None
+
+    await sync_actor_config(
+        pg_conn,
+        [
+            _make_config(name, max_concurrent=mc, max_pending=mp, capacity_owner="code")
+            for name, (mc, mp) in faces.items()
+        ],
+        schema=schema,
+    )
+
+    stored = {name: await _read_row(pg_conn, schema, name) for name in faces}
+    observed = {name: (row["max_concurrent"], row["max_pending"]) for name, row in stored.items()}
+    assert observed == {
+        "both_omitted": (7, 99),
+        "mc_declared": (6, 99),
+        "mp_declared": (7, 400),
+        "both_declared": (None, None),
+    }
+
+    announced = {
+        (e["actor"], e["field"])
+        for e in structlog_capture
+        if e["event"] == "actor-config-capacity-code-change"
+    }
+    assert announced == {
+        ("mc_declared", "max_concurrent"),
+        ("mp_declared", "max_pending"),
+        ("both_declared", "max_concurrent"),
+        ("both_declared", "max_pending"),
+    }, "only the columns a declaration sets may announce a deploy"
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_the_seed_insert_writes_null_for_an_undeclared_cap(
+    pg_conn: asyncpg.Connection,
+) -> None:
+    """A first sync seeds SQL ``NULL`` whether the cap was omitted or
+    explicitly cleared, and the declared integer otherwise. The INSERT list
+    is owner-blind, so both owners seed the same way."""
+    schema = f"tacs_{new_base62()}".lower()
+    await _ensure_schema(pg_conn, schema)
+
+    await sync_actor_config(
+        pg_conn,
+        [
+            _make_config("omitted", max_concurrent=UNSET, capacity_owner="code"),
+            _make_config("cleared", max_concurrent=None, capacity_owner="code"),
+            _make_config("seeded", max_concurrent=4, capacity_owner="code"),
+            _make_config("omitted_operator", max_concurrent=UNSET, capacity_owner="operator"),
+        ],
+        schema=schema,
+    )
+
+    assert (await _read_row(pg_conn, schema, "omitted"))["max_concurrent"] is None
+    assert (await _read_row(pg_conn, schema, "cleared"))["max_concurrent"] is None
+    assert (await _read_row(pg_conn, schema, "seeded"))["max_concurrent"] == 4
+    assert (await _read_row(pg_conn, schema, "omitted_operator"))["max_concurrent"] is None

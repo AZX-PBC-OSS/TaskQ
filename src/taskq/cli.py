@@ -1796,6 +1796,8 @@ def _report_queue_move(result: ActorQueueMoveResult) -> None:
 
 
 def _literal_for_field(ref: ActorRef[Any, Any], field: str) -> object:
+    if field == "max_concurrent":
+        return ref.declared_max_concurrent
     if field == "max_pending":
         return ref.declared_max_pending
     value: object = getattr(ref, field)
@@ -1818,7 +1820,7 @@ def _effective_capacity(field: str, literal: object, row: ActorConfigRow) -> tup
     a row exists, the stored column is fully authoritative and NULL means
     unlimited. ``max_pending`` / ``result_ttl`` fall back to the literal
     when the stored value is NULL (clearing reverts to the code default; an
-    omitted ``UNSET`` ``max_pending`` falls back to ``None``).
+    omitted ``UNSET`` falls back to ``None``).
     """
     stored = getattr(row, field)
     if field == "max_concurrent":
@@ -1942,13 +1944,15 @@ def actor_config_diff(
     Per actor and field, shows the @actor(...) literal, the stored value,
     and the value the engine actually enforces right now ("effective").
     Reach for this when debugging "why is my change not taking effect":
-    a capacity literal that differs from the stored row is IGNORED at
-    runtime, the stored value wins; tune it with `taskq actor-config
-    set`, and a queue mismatch means the two routing halves disagree
-    (boot adopts the stored queue and cron fires follow it while producers
-    enqueue by their own literal); reconcile with `taskq actor-config
-    move-queue`. A metadata mismatch still refuses the next worker
-    startup with ActorConfigDriftList.
+    the stored row is what dispatch reads, so an operator-owned (the
+    default) capacity literal that differs from it is never applied, while
+    a `capacity_owner="code"` actor's explicit literal converges on its
+    next boot and an omitted one preserves the stored value. Tune it with
+    `taskq actor-config set`, and a queue mismatch means the two routing
+    halves disagree (boot adopts the stored queue and cron fires follow it
+    while producers enqueue by their own literal); reconcile with `taskq
+    actor-config move-queue`. A metadata mismatch still refuses the next
+    worker startup with ActorConfigDriftList.
 
     Exit codes: 0 no gate-failing drift; 1 at least one actor fails the
     gate, a registry actor with no stored row (it does not dispatch until

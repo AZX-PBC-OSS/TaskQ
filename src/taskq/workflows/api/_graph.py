@@ -715,11 +715,13 @@ class NodeDecl:
     rate_limits: tuple[RateLimitDecl, ...] = ()
     #: the node's capacity terms. The projection carries them
     #: into the cohort's ``ActorConfig`` (seed-only, operator-owned
-    #: thereafter); the fork's children inherit the source's terms unless the
-    #: arm overrides. NB: ``max_pending`` is deliberately not on this surface
-    #: (the engine's inserts bypass the enqueue admission and the claim SQL
-    #: cannot bound a backlog without wedging it, so the knob was dead; removal
-    #: is the honest scope).
+    #: thereafter; an undeclared term projects UNSET, so
+    #: ``capacity_owner="code"`` preserves the stored value); the fork's
+    #: children inherit the source's terms unless the arm overrides. NB:
+    #: ``max_pending`` is deliberately not on this surface (the engine's
+    #: inserts bypass the enqueue admission and the claim SQL cannot bound a
+    #: backlog without wedging it, so the knob was dead; removal is the honest
+    #: scope).
     max_concurrent: int | None = None
     reservations: tuple[object, ...] = ()
     result_ttl: float | None = None
@@ -754,9 +756,9 @@ class NodeDecl:
     #: different bounds with no conflict law).
     start_to_close: timedelta | None = None
     #: "operator" (the default) keeps the estate's seed-only law; "code" makes
-    #: the config sync rewrite the cohort's max_concurrent/result_ttl from the
-    #: projected literal on every boot. The projection carries it into the
-    #: cohort's ``ActorConfig``.
+    #: the config sync rewrite an explicitly declared cohort
+    #: max_concurrent/result_ttl from the projected literal on every boot. The
+    #: projection carries it into the cohort's ``ActorConfig``.
     capacity_owner: str = "operator"
     #: The compile's node discriminator. Exactly six values are assigned:
     #: ``"step"`` (the default), ``"gather"``, ``"map_join"``,
