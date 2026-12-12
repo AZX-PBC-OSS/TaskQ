@@ -274,9 +274,12 @@ jobs:
       # load_sensitive they run in the load-sensitive lane below,
       # serially. That tier has its own lane for the same wall-clock
       # reason.
-      - name: Pre-pull TimescaleDB image for hypertable modules
+      - name: Pre-pull Postgres and TimescaleDB images for integration modules
         if: matrix.scope == 'full'
-        run: docker pull -q timescale/timescaledb:2.32.1-pg18
+        run: |
+          set -euo pipefail
+          docker pull -q postgres:18-alpine
+          docker pull -q timescale/timescaledb:2.32.1-pg18
 
       - name: Run the suite (all extras, minus slow and load-sensitive)
         env:
@@ -510,6 +513,7 @@ jobs:
 
       - name: Run the hypertable family
         env:
+          TASKQ_TEST_PG_IMAGE: postgres:18-alpine
           TASKQ_TEST_TIMESCALEDB_IMAGE: timescale/timescaledb:2.32.1-pg18
         run: |
           set -euo pipefail
@@ -734,10 +738,15 @@ jobs:
       # the same code, not exclusive to it). This job stays the one place
       # the fast+integration suite runs with coverage; the slow tier's
       # lane owns the wall-clock families.
-      - name: Pre-pull TimescaleDB image for hypertable modules
-        run: docker pull -q timescale/timescaledb:2.32.1-pg18
+      - name: Pre-pull Postgres and TimescaleDB images for integration modules
+        run: |
+          set -euo pipefail
+          docker pull -q postgres:18-alpine
+          docker pull -q timescale/timescaledb:2.32.1-pg18
 
       - name: Run tests with coverage gate
+        env:
+          TASKQ_TEST_PG_IMAGE: postgres:18-alpine
         # faulthandler_timeout: same dump-only hang-name as the test
         # matrix's lane (its step comment holds the full rationale; this
         # lane matches the same mark filter, so no 2700s slow-tier trial

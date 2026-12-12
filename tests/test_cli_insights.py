@@ -29,6 +29,7 @@ scope. The integration tier at the bottom runs the same commands against a
 real migrated Postgres container with a seeded scenario.
 """
 
+import os
 from collections.abc import AsyncIterator, Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -51,6 +52,7 @@ runner = CliRunner()
 # The doctor's read-only discipline, restated for this command family: any
 # writing verb in any statement the command issued is a failure.
 _WRITE_VERBS = ("insert", "update", "delete", "truncate", "drop", "alter", "create")
+_PG_IMAGE = os.environ.get("TASKQ_TEST_PG_IMAGE") or "postgres:18-alpine"
 
 
 class _FakeConn:
@@ -1083,7 +1085,7 @@ def pg_container() -> Iterator[Any]:
 
     with with_ephemeral_data(
         PostgresContainer(
-            image="postgres:18", username="taskq", password="taskq", dbname="taskq"
+            image=_PG_IMAGE, username="taskq", password="taskq", dbname="taskq"
         ).with_kwargs(labels=creator_labels())
     ) as container:
         yield container

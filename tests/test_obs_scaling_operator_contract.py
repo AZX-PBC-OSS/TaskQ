@@ -42,6 +42,7 @@ Five pins live here:
 
 from __future__ import annotations
 
+import os
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -73,7 +74,7 @@ from taskq.worker._leader_sweeps import (  # pyright: ignore[reportPrivateUsage]
     _queue_utilization,
 )
 
-_PG_IMAGE = "postgres:18"
+_PG_IMAGE = os.environ.get("TASKQ_TEST_PG_IMAGE") or "postgres:18-alpine"
 
 _CAP = otel_mod._MAX_QUEUE_LABEL_VALUES  # pyright: ignore[reportPrivateUsage]  # Why: the tests assert behaviour at the cap; duplicating the constant would let it drift from the thing it guards.
 
