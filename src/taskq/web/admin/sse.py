@@ -514,8 +514,8 @@ def register(router: AdminRouter) -> None:
         if topic not in valid_topics:
             if topic == _HOLDS_TOPIC:
                 # Refused before the pool probe and every permit below: the
-                # feed is unregistered surface on this deployment, not a
-                # stream that starts and fails.
+                # feed is disabled surface on this deployment, not a stream
+                # that starts and fails.
                 raise HTTPException(
                     status_code=404,
                     detail=(

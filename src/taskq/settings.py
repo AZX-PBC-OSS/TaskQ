@@ -703,7 +703,7 @@ class TaskQSettings(DotEnvConfig):
         description="TASKQ_ADMIN_UI_WORKFLOWS_ENABLED. When False, the admin "
         "UI serves no workflow surface: the Workflows tab, the /workflows "
         "pages, the /api/runs/* and flow-progress routes, and the /sse/holds "
-        "feed are all absent, and the pages that name a workflow run render "
+        "feed all answer 404, and the pages that name a workflow run render "
         "its id without a link. Workflow-row safety guards are unaffected: a "
         "workflow-owned job still refuses the generic cancel/retry/redrive "
         "verbs. Set it for deployments that use TaskQ as a job queue only.",

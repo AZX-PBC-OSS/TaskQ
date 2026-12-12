@@ -1117,12 +1117,13 @@ async def test_flow_progress_stream_refuses_a_revoked_session_before_opening(
 ) -> None:
     """A session already revoked — or one the verifier cannot answer for — is
     refused before the stream opens: no frame, no ``ProgressListener``, no
-    progress generator (hence no ``run_display``), and both permits stay in
-    their budgets for the next connection."""
+    progress generator (hence no ``run_display``), no PostgreSQL checkout, and
+    both permits stay in their budgets for the next connection."""
     import httpx
     import structlog.testing
 
     from taskq._ids import new_uuid
+    from taskq.workflows.engine import render_workflow_sql
     from tests.web_admin._fixtures import admin_app
 
     session: dict[str, Any] = {"valid": False, "failure": denial}
@@ -1149,10 +1150,11 @@ async def test_flow_progress_stream_refuses_a_revoked_session_before_opening(
     monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "1")
     monkeypatch.setattr(_sse_limit_mod, "_SEMAPHORES", {})
     # A shared pool with headroom for exactly one LISTEN stream: a refusal that
-    # kept its permit would degrade the stream that follows it.
-    app = admin_app(
-        _SizedPool(max_size=2, size=1, idle=1), schema="taskq", session_verifier=_verifier
-    )
+    # kept its permit would degrade the stream that follows it. Count every
+    # checkout too: the session gate must precede the router's clock probe, not
+    # merely the progress reads.
+    database = _SizedWorkflowReadDatabase(render_workflow_sql("taskq"), max_size=2, size=1, idle=1)
+    app = admin_app(database, schema="taskq", session_verifier=_verifier)
     path = f"/api/flow/{new_uuid()}/progress/stream"
 
     with structlog.testing.capture_logs() as logs:
@@ -1167,6 +1169,7 @@ async def test_flow_progress_stream_refuses_a_revoked_session_before_opening(
             assert refused.text == "", "a refused session must not receive a frame"
             assert served() == 0, "the progress generator ran for a refused session"
             assert lifecycle == [], "a LISTEN consumer was opened for a refused session"
+            assert database.acquire_calls == 0, "a refused session caused a PostgreSQL checkout"
 
             session.update(valid=True, failure="")
             admitted = await client.get(path)

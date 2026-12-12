@@ -2185,6 +2185,37 @@ def test_a_mounted_router_refuses_a_rebuilt_bundle_with_a_different_workflow_sur
     assert app.state.taskq_workflows_enabled is True
 
 
+@pytest.mark.parametrize(
+    ("original_enabled", "rebuilt_enabled"),
+    [(True, False), (False, True)],
+    ids=["disable", "enable"],
+)
+@pytest.mark.parametrize(
+    "rebuilt_base_path", ["/admin", "/backoffice"], ids=["same-mount", "moved-mount"]
+)
+def test_a_mounted_router_refuses_a_workflow_surface_change_after_teardown(
+    original_enabled: bool, rebuilt_enabled: bool, rebuilt_base_path: str
+) -> None:
+    """Teardown releases request state, not the routes still mounted on the app.
+
+    A later lifespan cannot publish templates that disagree with those routes,
+    including when the rebuilt bundle also moves the browser-visible mount:
+    the construction-time guard must still reject the rebuilt bundle.
+    """
+    pool = _StubPool()
+    app = FastAPI()
+    original = create_router(pool, base_path="/admin", enable_workflows=original_enabled)
+    setup_admin_state(app, original)
+    app.include_router(original.router, prefix="/admin")
+    teardown_admin_state(app)
+    rebuilt = create_router(pool, base_path=rebuilt_base_path, enable_workflows=rebuilt_enabled)
+
+    with pytest.raises(ValueError, match=r"enable_workflows.*already-mounted router"):
+        setup_admin_state(app, rebuilt)
+
+    assert not [attr for attr in _ADMIN_STATE_ATTRS if hasattr(app.state, attr)]
+
+
 def test_a_bundle_may_choose_its_workflow_surface_before_the_router_is_mounted() -> None:
     """The rebuild guard does not strand a host that has only published state."""
     pool = _StubPool()

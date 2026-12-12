@@ -21,10 +21,11 @@ import asyncpg
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request, params
 from fastapi.responses import RedirectResponse, Response
+from fastapi.routing import iter_route_contexts
 from jinja2 import Environment, PackageLoader
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware as _GZipMiddleware
-from starlette.routing import NoMatchFound
+from starlette.routing import BaseRoute, Host, Mount
 from starlette.types import Receive, Scope, Send
 
 from taskq._fire_policy import ActorFirePolicyLike
@@ -402,13 +403,17 @@ def _app_caches_dependency(
     explicitly at their render site. Skipping the probe on POST also keeps
     each route's own input validation ahead of every database checkout.
 
-    A disabled holds topic must reach its 404 without even resolving a pool:
-    its router-level cache dependency therefore declines the pool dependency
-    for that one route instead of merely skipping the checkout after resolving
-    it. Path parameters are already populated when FastAPI runs dependencies.
+    Two routes decline the pool dependency itself, rather than skipping only
+    the checkout after resolving it: a disabled holds topic must reach its 404
+    without touching PostgreSQL, and the flow progress stream's initial session
+    gate must run before any database work. The stream renders no relative
+    timestamps, so it has no clock probe to do. Path parameters are already
+    populated when FastAPI runs dependencies.
     """
 
     def _clock_probe_pool(request: Request) -> BoundedPool | None:
+        if "flow_id" in request.path_params and request.url.path.endswith("/progress/stream"):
+            return None
         if not workflows_enabled and request.path_params.get("topic") == "holds":
             return None
         return get_admin_pool(pool=get_pg_pool(request), settings=get_settings(request))
@@ -1013,8 +1018,9 @@ class AdminBundle:
     with no ``auth_dependency`` because nothing is pre-auth there.
 
     ``index_route_name`` is the name of this router's own ``"/"`` route, stable
-    for its browser-visible mount. The error handlers resolve the router's
-    app-internal mount prefix from it, so ``parent.mount("/admin", sub_app)`` and
+    for its browser-visible mount and registered workflow surface. The error
+    handlers resolve the router's app-internal mount prefix from it, so
+    ``parent.mount("/admin", sub_app)`` and
     ``app.include_router(bundle.router, prefix="/admin")`` classify and render
     admin requests identically.
 
@@ -1035,8 +1041,8 @@ class AdminBundle:
     # The mount-stable name of this router's own "/" index route. The error
     # boundary resolves where the router is mounted *inside* its app from it
     # (see ``resolve_app_mount_prefix``). The name is namespaced away from a
-    # host's conventional ``index`` route and stable across a bundle rebuild,
-    # whose already-mounted router must remain resolvable.
+    # host's conventional ``index`` route and stable across a same-surface
+    # bundle rebuild, whose already-mounted router must remain resolvable.
     index_route_name: str
     # The bundle's per-app UI caches. The Jinja `time_ago` filter renders
     # against `db_clock_offset`, and the mode badge's 5 s Redis verdict lives
@@ -1265,6 +1271,49 @@ def _warn_if_redis_unwired(bundle: AdminBundle, redis_client: Any | None) -> Non
     )
 
 
+# The deterministic admin index route naming: a fixed prefix (namespaced away
+# from a host's conventional ``index`` route), a digest of the mount's base
+# path, and a suffix that encodes the route surface the router registered.
+_ADMIN_INDEX_ROUTE_NAME_PREFIX: str = "taskq_admin_index_"
+_ADMIN_INDEX_ROUTE_NAME_DISABLED_SUFFIX: str = "_without_workflows"
+
+
+def _admin_index_route_name(base_path: str, workflows_enabled: bool) -> str:
+    """Name one mount's index route, including its fixed route surface.
+
+    The enabled spelling stays compatible with existing mounts. Encoding the
+    surface lets the rebuild guard read a still-mounted router's registration
+    from the route table even after per-lifespan state has been torn down.
+    """
+    mount_digest = hashlib.sha256(base_path.encode("utf-8")).hexdigest()[:16]
+    suffix = "" if workflows_enabled else _ADMIN_INDEX_ROUTE_NAME_DISABLED_SUFFIX
+    return f"{_ADMIN_INDEX_ROUTE_NAME_PREFIX}{mount_digest}{suffix}"
+
+
+def _mounted_admin_workflow_surfaces(routes: Sequence[BaseRoute]) -> set[bool]:
+    """The distinct workflow surfaces admin routers under *routes* registered.
+
+    Walks the public route table collecting every admin index route name, so
+    routers are found wherever they sit and whatever ``base_path`` they were
+    built for. ``iter_route_contexts`` (FastAPI's public route iterator) is
+    what reaches names through the opaque wrapper ``include_router`` leaves
+    in an app's route list, and a ``Mount``/``Host`` exposes its nested table
+    through the public ``routes`` property. The route table is the one source
+    that still describes the mounted routers after a lifespan teardown
+    deleted every ``taskq_*`` attribute; each index name's suffix carries the
+    surface its router fixed at construction.
+    """
+    surfaces: set[bool] = set()
+    for context in iter_route_contexts(routes):
+        name = context.name
+        if name is not None and name.startswith(_ADMIN_INDEX_ROUTE_NAME_PREFIX):
+            surfaces.add(not name.endswith(_ADMIN_INDEX_ROUTE_NAME_DISABLED_SUFFIX))
+        route = context.route
+        if isinstance(route, (Mount, Host)):
+            surfaces.update(_mounted_admin_workflow_surfaces(route.routes))
+    return surfaces
+
+
 def setup_admin_state(
     app: HostApplication,
     bundle: AdminBundle,
@@ -1363,23 +1412,14 @@ def setup_admin_state(
     displaced), not a supported host configuration surface.
     """
     same_bundle = getattr(app.state, "taskq_db_clock_offset", None) is bundle.db_clock_offset
-    current_installation = getattr(app.state, "taskq_exception_handlers", None)
-    current_index_name = getattr(current_installation, "index_route_name", None)
-    url_path_for = getattr(app, "url_path_for", None)
-    router_is_mounted = False
-    if current_index_name is not None and callable(url_path_for):
-        try:
-            url_path_for(current_index_name)
-        except NoMatchFound:
-            pass
-        else:
-            router_is_mounted = True
-    current_workflows_enabled = getattr(app.state, "taskq_workflows_enabled", None)
-    if (
-        router_is_mounted
-        and current_workflows_enabled is not None
-        and current_workflows_enabled != bundle.workflows_enabled
-    ):
+    # Route registration is fixed at construction, so a rebuilt bundle whose
+    # enable_workflows disagrees with any admin router still mounted on this
+    # app must be refused before state is replaced: the route table - not the
+    # per-lifespan attributes a teardown deletes, and not names derived from
+    # the incoming bundle's base_path, which never name a router mounted
+    # elsewhere - is what still describes the routers this app is serving.
+    mounted_surfaces = _mounted_admin_workflow_surfaces(getattr(app, "routes", None) or ())
+    if any(surface != bundle.workflows_enabled for surface in mounted_surfaces):
         raise ValueError(
             "enable_workflows cannot change beneath an already-mounted router: "
             "its route registration is fixed at construction. Mount the rebuilt "
@@ -1859,10 +1899,11 @@ def create_router(
     boolean wins over the settings in both directions. When it resolves
     ``False`` the router serves no workflow surface at all: the Workflows tab
     and the ``/workflows*`` pages, ``/api/runs/*``, the flow progress stream
-    (``/api/flow/{flow_id}/progress/stream``), and the ``/sse/holds`` feed are
-    unregistered (they answer ``404`` like any other unmounted path, and
-    ``/sse/holds`` refuses before taking any SSE or LISTEN permit), while the
-    pages that name a workflow run render its id without a link. The
+    (``/api/flow/{flow_id}/progress/stream``), and the ``/sse/holds`` feed all
+    answer ``404``. The unmounted paths refuse directly; the registered holds
+    route runs its normal auth dependencies and then refuses before taking any
+    SSE or LISTEN permit, while the pages that name a workflow run render its
+    id without a link. The
     per-job progress routes (``/jobs/api/job/{job_id}/progress/stream`` and
     ``/jobs/api/job/{job_id}/state``) are not workflow surface and stay
     registered, as do the workflow-row safety guards: a workflow-owned row
@@ -2121,11 +2162,11 @@ def create_router(
 
     # Why a mount-stable name rather than the function's own: a host route
     # named "index" (the conventional name for "/") would otherwise answer
-    # ``url_path_for`` first. Rebuilding a bundle for the same mount keeps the
-    # name, so its already-mounted router remains the resolution source. Route
-    # names are app-scoped, so equal base paths in separate apps do not collide.
-    mount_digest = hashlib.sha256(base_path.encode("utf-8")).hexdigest()[:16]
-    index_route_name = f"taskq_admin_index_{mount_digest}"
+    # ``url_path_for`` first. Rebuilding a bundle for the same mount and route
+    # surface keeps the name, so its already-mounted router remains the
+    # resolution source. Route names are app-scoped, so equal base paths in
+    # separate apps do not collide.
+    index_route_name = _admin_index_route_name(base_path, workflows_enabled)
 
     @router.get("/", name=index_route_name)
     async def index() -> RedirectResponse:  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
