@@ -34,6 +34,7 @@ itself a deliberate contract amendment to record here.
 from __future__ import annotations
 
 import inspect
+import os
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
@@ -56,7 +57,7 @@ from taskq.testing._shared_containers import (
 #: ``INSIGHTS_CONTRACT_VERSION`` in the same commit as the breaking change.
 _CONTRACT_VERSION = 1
 
-_PG_IMAGE = "postgres:18"
+_PG_IMAGE = os.environ.get("TASKQ_TEST_PG_IMAGE") or "postgres:18-alpine"
 
 #: The function set: ``__all__``'s exact contents, order-insensitive (the
 #: ordering is presentation; the set is the contract).

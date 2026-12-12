@@ -20,7 +20,7 @@ The three configurations:
   are Timescale-license features the server refuses — measured
   ``FeatureNotSupportedError`` — so the deploy registers nothing and
   retention stays with the row-level sweeps;
-* ``vanilla`` — plain ``postgres:18``, the flag off: plain tables, the
+* ``vanilla`` — plain ``postgres:18-alpine``, the flag off: plain tables, the
   row-level sweeps own all of retention. The repo's default mode, bound
   into the matrix explicitly by running the same lifecycle on it.
 
@@ -92,6 +92,7 @@ from tests.test_timescale_deploy_e2e import (
 
 pytestmark = pytest.mark.integration
 
+_PG_IMAGE = os.environ.get("TASKQ_TEST_PG_IMAGE") or "postgres:18-alpine"
 _TIMESCALE_IMAGE = (
     os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE") or "timescale/timescaledb:2.32.1-pg18"
 )
@@ -158,7 +159,7 @@ def vanilla_container() -> Iterator[Any]:
 
     with with_ephemeral_data(
         PostgresContainer(
-            image="postgres:18",
+            image=_PG_IMAGE,
             username="taskq",
             password="taskq",
             dbname="taskq",

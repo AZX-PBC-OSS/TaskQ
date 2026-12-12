@@ -59,7 +59,7 @@ from taskq.timescale import enable_hypertables
 
 pytestmark = [pytest.mark.integration, pytest.mark.timescale]
 
-_PG_IMAGE = "postgres:18"
+_PG_IMAGE = os.environ.get("TASKQ_TEST_PG_IMAGE") or "postgres:18-alpine"
 _TIMESCALE_IMAGE_DEFAULT = "timescale/timescaledb:2.32.1-pg18"
 _TIMESCALE_IMAGE = os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE") or _TIMESCALE_IMAGE_DEFAULT
 

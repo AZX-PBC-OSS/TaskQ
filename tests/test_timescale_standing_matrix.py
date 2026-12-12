@@ -60,6 +60,7 @@ from tests.test_timescaledb_hypertables import _TIMESCALE_IMAGE_DEFAULT
 
 pytestmark = pytest.mark.integration
 
+_PG_IMAGE = os.environ.get("TASKQ_TEST_PG_IMAGE") or "postgres:18-alpine"
 _TIMESCALE_IMAGE = os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE") or _TIMESCALE_IMAGE_DEFAULT
 
 #: The three tables the conversion turns into hypertables - the matrix's
@@ -124,7 +125,7 @@ def plain_container() -> Iterator[Any]:
 
     with with_ephemeral_data(
         PostgresContainer(
-            image="postgres:18",
+            image=_PG_IMAGE,
             username="taskq",
             password="taskq",
             dbname="taskq",
