@@ -23,6 +23,7 @@ import signal
 import threading
 import time
 from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, cast
 
@@ -51,9 +52,11 @@ from taskq.auth import (
     PgCredentialProvider,
     ReloadSchedule,
     credential_provider_of,
+    dedup_providers_by_identity,
     make_pg_pool_factory,
     override_reload_schedule,
     reload_schedule_of,
+    rollback_unpublished_lease,
 )
 from taskq.backend._protocol import Backend, JobRow, ScheduleCreateArgs, ScheduleRecord
 from taskq.backend.clock import Clock
@@ -141,6 +144,7 @@ from taskq.worker.deps import (
     _probe_pool_capabilities,  # pyright: ignore[reportPrivateUsage]  # Why: the slot pool is a worker role pool and must share the role probes' checkout/query bound, not grow a second timeout policy.
     connection_credential_providers,
     open_worker_deps,
+    pg_pool_role_factories,
 )
 from taskq.worker.health import HealthServer, HealthTcpBindError, HealthUnixBindCollisionError
 from taskq.worker.heartbeat import heartbeat_loop
@@ -303,12 +307,14 @@ def _emit_sub_enqueue_startup_warnings(
 def _caller_supplied_pg_pools(conns: WorkerConnections | None) -> bool:
     """Whether any PG pool role is caller-supplied via WorkerConnections.
 
-    The slot pool does not read WorkerConnections, so a fleet whose
-    credential story lives entirely in its own pool objects needs to
-    know that at startup, this predicate drives that warning. Scoped
-    to the pool roles (not has_any(), which also covers dedicated
-    connections and Redis): notify/leader conns carry no pool-credential
-    story.
+    One of the two reasons the per-slot pool can end up with no credential
+    provider (see :func:`_resolve_slot_pool_credentials`): a caller-owned pool
+    or a factory built some other way declares no provider, so a fleet whose
+    credential story lives entirely in its own pool objects has nothing here to
+    adopt. Scoped to the pool roles rather than ``has_any()``: a
+    ``WorkerConnections`` that overrides only Redis leaves the PG role pools on
+    the DSN, where the slot pool's own DSN fallback is what the operator
+    configured and not a surprise worth a warning.
     """
     if conns is None:
         return False
@@ -319,6 +325,113 @@ def _caller_supplied_pg_pools(conns: WorkerConnections | None) -> bool:
         or conns.heartbeat_pool_factory is not None
         or conns.worker_pool is not None
         or conns.worker_pool_factory is not None
+    )
+
+
+def _pg_credential_providers(conns: WorkerConnections | None) -> list[PgCredentialProvider]:
+    """The distinct Postgres credential providers *conns*' pool roles declare, by identity.
+
+    Read off the three PG pool-role factories (``dispatcher``, ``heartbeat``,
+    ``worker``) only, so a credential override scoped strictly to
+    ``notify_conn_factory`` or ``leader_conn_factory`` never silently changes
+    the database identity of the per-slot transaction pool. A Redis-only
+    ``WorkerConnections`` declares none even when its provider implements both
+    protocols, and a factory built some other way declares nothing at all
+    (:func:`taskq.auth.credential_provider_of` answers ``None``). Identity, not
+    equality, is what makes providers distinct here: one instance serving
+    several roles is one provider, while two equal instances own two separate
+    credential sessions.
+    """
+    if conns is None:
+        return []
+    unique = dedup_providers_by_identity(
+        provider
+        for factory in pg_pool_role_factories(conns)
+        for provider in (credential_provider_of(factory),)
+        if provider is not None
+    )
+    return [provider for provider in unique if isinstance(provider, PgCredentialProvider)]
+
+
+def _unanimous_pg_reload_schedule(conns: WorkerConnections | None) -> ReloadSchedule | None:
+    """The one :class:`ReloadSchedule` identity declared across *conns*' PG pool roles.
+
+    Reads the three PG pool-role factories (``dispatcher``, ``heartbeat``,
+    ``worker``) only; factories without a declaration do not participate.
+    Returns ``None`` when no pool-role factory declares a schedule or the
+    declarations disagree. The worker rebuilds every factory it owns on one
+    cadence (see :func:`_worker_reload_schedule`), and a slot-pool factory
+    declaring its own schedule would prevent direct adoption of the caller's
+    declaration. Under a uniform :func:`taskq.auth.build_worker_connections`
+    build all five Postgres roles share one schedule, so reading the pool-role
+    identity lets all six Postgres factories stay on one schedule.
+    """
+    if conns is None:
+        return None
+    declared: dict[int, ReloadSchedule] = {}
+    for factory in pg_pool_role_factories(conns):
+        schedule = reload_schedule_of(factory)
+        if schedule is not None:
+            declared.setdefault(id(schedule), schedule)
+    schedules = tuple(declared.values())
+    return schedules[0] if len(schedules) == 1 else None
+
+
+@dataclass(frozen=True, slots=True)
+class _SlotPoolCredentials:
+    """The credential story the per-slot transaction pool runs on."""
+
+    provider: PgCredentialProvider | None
+    """The provider slot connections authenticate with, or ``None`` for the
+    direct DSN."""
+    reload_schedule: ReloadSchedule | None
+    """The cadence the pool's factory records leases on, ``None`` to let
+    :func:`_slot_pool_factory` declare its own legacy schedule."""
+    providers_disagree: bool
+    """No explicit provider was given and the PG pool-role factories declare
+    more than one, so none could be adopted."""
+
+
+def _resolve_slot_pool_credentials(
+    conns: WorkerConnections | None,
+    pg_credential_provider: PgCredentialProvider | None,
+) -> _SlotPoolCredentials:
+    """Resolve the provider and cadence the per-slot transaction pool runs on.
+
+    An explicit *pg_credential_provider* always wins: the caller named the
+    credential slot connections must use, whatever ``connections`` declares.
+    Otherwise a single provider declared across ``connections``' three PG
+    pool-role factories (``dispatcher``, ``heartbeat``, ``worker``) is
+    adopted, so an embedder passing a
+    :func:`taskq.auth.build_worker_connections` result never has to restate the
+    provider the role pools already authenticate with, while a credential
+    override scoped strictly to ``notify_conn_factory`` or
+    ``leader_conn_factory`` leaves the slot pool on the direct DSN. Disagreeing
+    pool-role declarations are not a guess to make: the pool falls back to the
+    direct DSN, and the disagreement is reported once the per-slot path
+    activates.
+
+    ``connections``' :class:`ReloadSchedule` is adopted only alongside the
+    provider those pool factories authenticate with - the adopted one, or an
+    explicitly passed identical instance. The worker rebuilds all its
+    factories on one cadence (:func:`_worker_reload_schedule`), so sharing the
+    identity lets it adopt that declaration directly; in particular, a matching
+    worker-level interval does not become an override that discards its
+    ``cap_by_lease`` ceiling. A different explicit provider keeps the slot pool
+    on its own default cadence, because then the slot pool is not serving the
+    resources that schedule was declared for.
+    """
+    declared = _pg_credential_providers(conns)
+    unanimous = declared[0] if len(declared) == 1 else None
+    provider = pg_credential_provider if pg_credential_provider is not None else unanimous
+    return _SlotPoolCredentials(
+        provider=provider,
+        reload_schedule=(
+            _unanimous_pg_reload_schedule(conns)
+            if provider is not None and provider is unanimous
+            else None
+        ),
+        providers_disagree=pg_credential_provider is None and len(declared) > 1,
     )
 
 
@@ -333,6 +446,8 @@ def _slot_pool_factory(
     pg_credential_provider: PgCredentialProvider | None,
     session_settings: Mapping[str, str] | None = None,
     init: Callable[[asyncpg.Connection], Awaitable[None]] | None = None,
+    *,
+    reload_schedule: ReloadSchedule | None = None,
 ) -> PoolFactory:
     """Build the factory for the worker's per-slot transaction pool.
 
@@ -379,6 +494,16 @@ def _slot_pool_factory(
     own: a codec applied after the build reaches only lazily opened
     connections, so warm and cold connections would decode the same
     type DIFFERENTLY within one pool.
+
+    *reload_schedule* is the cadence a provider-backed slot pool records
+    its leases on: ``connections``' own :class:`ReloadSchedule` when the
+    caller's factories declared one unanimously (resolved by
+    :func:`_resolve_slot_pool_credentials`), so the sixth Postgres factory
+    joins the same identity the other five do and the worker's reload
+    composition keeps any ``cap_by_lease`` ceiling. For a provider-backed
+    pool, ``None`` falls back to the legacy
+    ``ReloadSchedule(configured=settings.reload_interval)``; a DSN-built pool
+    declares no schedule because it has no credentials to rotate.
     """
     direct = str(settings.resolved_pg_dsn_direct)
     size = settings.max_concurrency + 1
@@ -430,8 +555,14 @@ def _slot_pool_factory(
         # The slot pool is rebuilt by the same reload coordinator as the
         # role pools, on the same cadence: the operator's interval, else
         # the lease it is granted (the coordinator composes every factory's
-        # schedule, see _worker_reload_schedule).
-        schedule = ReloadSchedule(configured=settings.reload_interval)
+        # schedule, see _worker_reload_schedule). A schedule the caller's
+        # factories declared is adopted as-is, so the coordinator can adopt
+        # that one declaration directly instead of composing a second identity.
+        schedule = (
+            reload_schedule
+            if reload_schedule is not None
+            else ReloadSchedule(configured=settings.reload_interval)
+        )
         if inherited is None and init is None:
             return make_pg_pool_factory(
                 direct,
@@ -603,6 +734,7 @@ async def _maybe_open_slot_pool(
     factory: PoolFactory,
     pg_credential_provider: PgCredentialProvider | None,
     caller_supplied_pg_pools: bool,
+    pg_provider_disagreed: bool = False,
     di_registry: ProviderRegistry | None = None,
     log: structlog.stdlib.BoundLogger,
 ) -> bool:
@@ -637,7 +769,12 @@ async def _maybe_open_slot_pool(
     hook DECLARED on the registration's factory (see
     :func:`_registered_connection_init_hook`) is threaded into the
     rebuild, so a codec the application installs per-connection decodes
-    identically on every slot connection.
+    identically on every slot connection. The rebuild carries the supplied
+    factory's own :class:`~taskq.auth.ReloadSchedule` across as well
+    (``reload_schedule_of``), so rebuilding for a reason that has nothing
+    to do with credentials never changes the cadence the pool is later
+    rebuilt on: the schedule is part of what the factory is, not of the
+    state being added.
 
     What cannot be carried is said, not dropped: when the registration
     exposes no init hook (a raw ``register_value`` connection, or a
@@ -651,6 +788,14 @@ async def _maybe_open_slot_pool(
     is what runbooks searched for and the mode must stay confirmable
     from the logs, the mode signal fires exactly when the pool opened,
     never as a predicate guess.
+
+    *pg_provider_disagreed* reports that the caller's Postgres factories
+    declare more than one credential provider, so none could be adopted
+    (see :func:`_resolve_slot_pool_credentials`). It only escalates the
+    credential warning: a pool that fell back to the direct DSN for that
+    reason is exactly as invisible to an operator as one whose callers
+    supplied pools without a provider, and the warning must name why the
+    credential story stops here.
     """
     resolved = loop_scope.resolved_cache()
     registered = resolved.get(asyncpg.Connection)
@@ -675,7 +820,11 @@ async def _maybe_open_slot_pool(
     inherited_init = _registered_connection_init_hook(di_registry)
     if session_state or inherited_init is not None:
         factory = _slot_pool_factory(
-            settings, pg_credential_provider, session_state, init=inherited_init
+            settings,
+            pg_credential_provider,
+            session_state,
+            init=inherited_init,
+            reload_schedule=reload_schedule_of(factory),
         )
 
     # The slot pool's provider, when it is not already tracked on deps (it
@@ -694,29 +843,89 @@ async def _maybe_open_slot_pool(
         stack.push_async_callback(close_provider_bounded, provider, "slot", CLOSE_TIMEOUT_SECS)
         deps._credential_providers = (*deps._credential_providers, provider)
 
-    try:
-        pool = await asyncio.wait_for(factory(), timeout=settings.reload_factory_timeout)
-    except Exception as exc:
-        raise RuntimeError(
-            f"slot pool failed to open on host {host!r} within "
-            f"{settings.reload_factory_timeout}s (sized "
-            f"{settings.max_concurrency + 1} for {settings.max_concurrency} consumer "
-            "slots plus the readiness probe), a worker that cannot open its "
-            "transaction connections must not boot. Check the direct DSN and "
-            "credentials."
-        ) from exc
-    try:
-        await _probe_pool_capabilities(
-            pool,
-            settings,
-            prefer_sql=role_reaches_pooler(settings, direct_role=True),
-            context="during worker startup (slot pool)",
+    if pg_credential_provider is None and (caller_supplied_pg_pools or pg_provider_disagreed):
+        if pg_provider_disagreed:
+            reason = "pg_provider_disagreement"
+            note = (
+                "the Postgres pool-role factories on WorkerConnections declare more "
+                "than one credential provider, so the per-slot transaction pool "
+                "has no single provider to adopt and authenticates from the "
+                "direct DSN. Pass pg_credential_provider to worker_main / "
+                "worker_main_async naming the provider the slot connections "
+                "should use, or run the transactional actor on a "
+                "max_concurrency=1 worker."
+            )
+        else:
+            reason = "no_pg_provider_on_worker_connections"
+            note = (
+                "the caller-supplied WorkerConnections pools declare no "
+                "credential provider, so the per-slot transaction pool "
+                "authenticates from the direct DSN. A fleet whose credential "
+                "story lives entirely in its own pool factories must pass "
+                "pg_credential_provider to worker_main / worker_main_async, or "
+                "run the transactional actor on a max_concurrency=1 worker."
+            )
+        # Warn before the open: a provider-only DSN commonly has no static
+        # password, so the fallback itself can fail authentication. The reason
+        # for that attempt must not be hidden behind its expected failure.
+        log.warning(
+            "slot_pool_own_credentials",
+            kind="slot_pool_own_credentials",
+            host=host,
+            reason=reason,
+            note=note,
         )
-    except BaseException:
-        # The pool is TaskQ-owned and not yet on the exit stack: a refused or
-        # failed attestation must not leak its connections.
-        await close_pool_bounded(pool, "slot", CLOSE_TIMEOUT_SECS)
-        raise
+
+    # The capability probe or teardown registration can still fail after the
+    # factory records the issued lease. Keep close-callback registration and
+    # publication inside the rollback boundary so any pre-publication failure
+    # both closes the pool and rolls back its lease on the shared schedule.
+    with rollback_unpublished_lease(factory):
+        try:
+            pool = await asyncio.wait_for(factory(), timeout=settings.reload_factory_timeout)
+        except Exception as exc:
+            raise RuntimeError(
+                f"slot pool failed to open on host {host!r} within "
+                f"{settings.reload_factory_timeout}s (sized "
+                f"{settings.max_concurrency + 1} for {settings.max_concurrency} consumer "
+                "slots plus the readiness probe), a worker that cannot open its "
+                "transaction connections must not boot. Check the direct DSN and "
+                "credentials."
+            ) from exc
+
+        async def _close_slot_pool(p: asyncpg.Pool = pool) -> None:
+            # Why default-arg binding and module-global reads at call time:
+            # same loop-safety and monkeypatch seams as _resolve_pool's
+            # teardown callback in taskq.worker.deps. The identity-checked clear
+            # keeps a credential-reload replacement pool's gauge registered.
+            clear_slot_pool_occupancy_source(p)
+            await close_pool_bounded(p, "slot", CLOSE_TIMEOUT_SECS)
+
+        registered_close = False
+        try:
+            await _probe_pool_capabilities(
+                pool,
+                settings,
+                prefer_sql=role_reaches_pooler(settings, direct_role=True),
+                context="during worker startup (slot pool)",
+            )
+            stack.push_async_callback(_close_slot_pool)
+            registered_close = True
+            deps.slot_pool = pool
+            # Why record the carried hook on deps: the pool's warm connections got
+            # inherited_init at connect time (the factory's init=), and dispatch must
+            # never re-apply it, exactly once per physical connection. asyncpg pools
+            # are __slots__-sealed, so the disposition lives on deps next to the pool.
+            deps.slot_pool_connection_init = inherited_init
+            deps.slot_pool_factory = factory if pg_credential_provider is not None else None
+            set_slot_pool_occupancy_source(pool)
+        except BaseException:
+            # The pool is TaskQ-owned: if teardown registration has not
+            # succeeded yet, close it inline so a refused probe or failed
+            # registration never leaks connections.
+            if not registered_close:
+                await close_pool_bounded(pool, "slot", CLOSE_TIMEOUT_SECS)
+            raise
 
     if session_state or inherited_init is not None:
         log.info(
@@ -757,23 +966,6 @@ async def _maybe_open_slot_pool(
             ),
         )
 
-    async def _close_slot_pool(p: asyncpg.Pool = pool) -> None:
-        # Why default-arg binding and module-global reads at call time:
-        # same loop-safety and monkeypatch seams as _resolve_pool's
-        # teardown callback in taskq.worker.deps. The identity-checked clear
-        # keeps a credential-reload replacement pool's gauge registered.
-        clear_slot_pool_occupancy_source(p)
-        await close_pool_bounded(p, "slot", CLOSE_TIMEOUT_SECS)
-
-    stack.push_async_callback(_close_slot_pool)
-    deps.slot_pool = pool
-    # Why record the carried hook on deps: the pool's warm connections got
-    # inherited_init at connect time (the factory's init=), and dispatch must
-    # never re-apply it, exactly once per physical connection. asyncpg pools
-    # are __slots__-sealed, so the disposition lives on deps next to the pool.
-    deps.slot_pool_connection_init = inherited_init
-    deps.slot_pool_factory = factory if pg_credential_provider is not None else None
-    set_slot_pool_occupancy_source(pool)
     log.info(
         "transactional_consume_per_slot",
         kind="transactional_consume_per_slot",
@@ -796,21 +988,6 @@ async def _maybe_open_slot_pool(
             "RLS-driving GUC)."
         ),
     )
-    if caller_supplied_pg_pools and pg_credential_provider is None:
-        log.warning(
-            "slot_pool_own_credentials",
-            kind="slot_pool_own_credentials",
-            host=host,
-            note=(
-                "caller-supplied WorkerConnections pools are in play, but the "
-                "per-slot transaction pool does not read WorkerConnections, it is "
-                "worker-internal and authenticates from the direct DSN (or "
-                "pg_credential_provider, which is not set). A fleet whose credential "
-                "story lives entirely in its own pool factories must pass "
-                "pg_credential_provider to worker_main, or run the transactional "
-                "actor on a max_concurrency=1 worker."
-            ),
-        )
     return True
 
 
@@ -2385,11 +2562,21 @@ async def _main(
     ``pg_credential_provider`` is the resolved Postgres credential
     provider the worker's internal per-slot transaction pool
     authenticates with when the per-slot path activates (a LOOP-scope
-    connection registered plus ``max_concurrency > 1``). The role pools
-    take their credentials from ``connections``; the slot pool
-    deliberately does not (it is worker-internal), so this parameter is
-    how the documented managed-identity path reaches it. ``None`` means
-    the slot pool authenticates from the direct DSN.
+    connection registered plus ``max_concurrency > 1``). It always wins
+    over whatever ``connections`` declares. ``None`` lets the worker
+    derive it: exactly one ``PgCredentialProvider`` declared across
+    ``connections``' three Postgres pool-role factories (``dispatcher``,
+    ``heartbeat``, ``worker``) is adopted, so an embedder that builds its
+    roles uniformly with :func:`taskq.auth.build_worker_connections` never
+    restates it, while a provider scoped strictly to ``notify_conn_factory``
+    or ``leader_conn_factory`` leaves the slot pool on the direct DSN, and
+    disagreeing pool-role declarations fall back to the direct DSN and warn
+    (``slot_pool_own_credentials``) once the per-slot path activates. The
+    slot pool also adopts ``connections``' one unanimous pool-role
+    :class:`~taskq.auth.ReloadSchedule` whenever it runs the same provider
+    those pool factories authenticate with, so all six Postgres factories of a
+    worker built uniformly share one cadence and a declared ``cap_by_lease``
+    ceiling survives the composition.
 
     ``actor_registry`` is a mapping from short name to :class:`ActorRef`
     containing every ``@actor``-decorated handler this worker intends to
@@ -2648,13 +2835,19 @@ async def _main(
         # app-registered loop-scope connection is resolvable, and before
         # the startup warnings so the mode signal and any credential
         # warning land with the rest of the startup story.
+        slot_credentials = _resolve_slot_pool_credentials(connections, pg_credential_provider)
         await _maybe_open_slot_pool(
             loop_scope,
             settings,
             deps,
-            factory=_slot_pool_factory(settings, pg_credential_provider),
-            pg_credential_provider=pg_credential_provider,
+            factory=_slot_pool_factory(
+                settings,
+                slot_credentials.provider,
+                reload_schedule=slot_credentials.reload_schedule,
+            ),
+            pg_credential_provider=slot_credentials.provider,
             caller_supplied_pg_pools=_caller_supplied_pg_pools(connections),
+            pg_provider_disagreed=slot_credentials.providers_disagree,
             di_registry=registry,
             log=_startup_log,
         )
@@ -3710,14 +3903,15 @@ def _worker_reload_schedule(deps: WorkerDeps) -> ReloadSchedule:
     across them wins. Live: a lease recorded on a later rebuild is seen
     through the composite.
 
-    A capped declaration survives the composition: one schedule is adopted
-    directly when the worker setting does not conflict, and several compose
-    into a capped composite whose ``configured`` is the tightest ceiling they
-    declare, so a capped factory keeps overriding its own cadence with the
-    lease it is serving rather than being wrapped into a legacy parent that
-    would arm no timer at all. Schedules that are all legacy compose exactly
-    as before, and an explicit ``settings.reload_interval`` stays the
-    operator's override: it wraps every declaration, so a capped one stops
+    One unanimous declaration is adopted directly when the worker setting
+    does not conflict, preserving either its legacy configured interval or
+    its lease cap. Several declarations compose on the tightest configured
+    interval any of them carries; an unconfigured declaration never erases
+    another's cadence. When any declaration is capped, the composite stays
+    capped so its active leases can still tighten that interval. An explicit
+    ``settings.reload_interval`` that matches every declared schedule's
+    configured interval composes without overriding; a conflicting one stays
+    the operator's override, wrapping every declaration so a capped one stops
     capping and each discarded ceiling is warned about
     (:func:`taskq.auth.override_reload_schedule`).
     """
@@ -3735,17 +3929,24 @@ def _worker_reload_schedule(deps: WorkerDeps) -> ReloadSchedule:
             declared.setdefault(id(schedule), schedule)
     schedules = tuple(declared.values())
     override = deps.settings.reload_interval
-    if len(schedules) == 1 and schedules[0].cap_by_lease:
+    if len(schedules) == 1:
         schedule = schedules[0]
         if override is None or schedule.configured == override:
             return schedule
-    capped = [schedule for schedule in schedules if schedule.cap_by_lease]
-    if override is None and capped:
-        ceilings = [schedule.configured for schedule in capped if schedule.configured is not None]
+    if override is None:
+        configured = [
+            schedule.configured for schedule in schedules if schedule.configured is not None
+        ]
         return ReloadSchedule(
-            configured=min(ceilings) if ceilings else None,
+            configured=min(configured) if configured else None,
             sources=schedules,
-            cap_by_lease=True,
+            cap_by_lease=any(schedule.cap_by_lease for schedule in schedules),
+        )
+    if schedules and all(schedule.configured == override for schedule in schedules):
+        return ReloadSchedule(
+            configured=override,
+            sources=schedules,
+            cap_by_lease=any(schedule.cap_by_lease for schedule in schedules),
         )
     return override_reload_schedule(schedules, override, role="worker")
 
@@ -4069,9 +4270,13 @@ def worker_main(
 
     ``pg_credential_provider`` is the resolved Postgres credential
     provider for the worker-internal per-slot transaction pool (see
-    :func:`_main`). Pass the same provider used to build
-    ``connections``, the slot pool does not read WorkerConnections.
-    ``None`` authenticates it from the direct DSN.
+    :func:`_main`). Omit it and the worker adopts the one provider
+    ``connections``' Postgres role factories declare - the shape a
+    :func:`taskq.auth.build_worker_connections` result has - so passing the
+    same provider twice is no longer necessary. Pass it explicitly to
+    override what ``connections`` declares; ``None`` with no unanimous
+    provider on ``connections`` authenticates the slot pool from the
+    direct DSN.
 
     ``di_registry`` is an optional pre-configured :class:`ProviderRegistry`
     containing application-specific provider registrations (database pools,

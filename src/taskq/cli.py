@@ -520,8 +520,10 @@ def _credential_connections(
 
     Every provider resolved here is returned alongside, because this command
     owns them until :func:`_worker_main` does. The Postgres one is also handed
-    to the worker separately: the per-slot transaction pool does not read
-    WorkerConnections, so it must not be resolved twice.
+    to the worker separately so the per-slot transaction pool authenticates as
+    the identical instance ``connections`` declares - resolving the ref twice
+    would build two provider sessions for one credential, and the slot pool
+    would not recognise the schedule its own factories share.
     """
     pg_provider = (
         load_pg_credential_provider(pg_ref, option="--pg-credential-provider")

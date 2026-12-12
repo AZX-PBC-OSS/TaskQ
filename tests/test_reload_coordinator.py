@@ -405,6 +405,74 @@ async def test_coordinator_derives_its_timer_from_the_granted_lease(
     assert derived[0]["lease_duration"] == pytest.approx(0.2)
 
 
+async def test_coordinator_adopts_a_shared_legacy_schedule_without_a_worker_override() -> None:
+    """A unanimous legacy declaration carries its configured worker cadence.
+
+    ``build_worker_connections`` accepts every ``ReloadSchedule``, not only
+    capped ones. With no separate ``TASKQ_RELOAD_INTERVAL`` override, wrapping
+    the shared legacy schedule in an unconfigured parent would silence its
+    interval entirely when the provider reports no lease duration.
+    """
+    from taskq.auth import ReloadSchedule, make_pg_pool_factory
+
+    settings = _make_settings()
+    provider = LeaseProvider(lease_duration=None)
+    declared = ReloadSchedule(configured=600.0)
+    fakes = [_FakePool("wk-1")]
+    with patch.object(asyncpg, "create_pool", _make_pool_factory(fakes)):
+        factory = make_pg_pool_factory(
+            "postgresql://fake:fake@fake:5432/fake",
+            provider,
+            reload_schedule=declared,
+        )
+        async with open_worker_deps(
+            settings, connections=_basic_conns(worker_pool_factory=factory)
+        ) as deps:
+            schedule = _worker_reload_schedule(deps)
+
+    assert schedule.interval == 600.0
+
+
+@pytest.mark.parametrize("other_cap_by_lease", [False, True], ids=["legacy", "capped"])
+async def test_coordinator_honours_a_legacy_interval_beside_an_unconfigured_schedule(
+    other_cap_by_lease: bool,
+) -> None:
+    """An unconfigured slot-pool schedule must not erase the roles' cadence.
+
+    A different explicit slot-pool provider deliberately keeps its own default
+    schedule. That unconfigured schedule must not erase the legacy configured
+    interval another factory declares by composing an unconfigured parent. The
+    same rule holds when the other factory declares a capped schedule.
+    """
+    from taskq.auth import ReloadSchedule, make_pg_pool_factory
+
+    settings = _make_settings()
+    provider = LeaseProvider(lease_duration=None)
+    fakes = [_FakePool("dp-1"), _FakePool("wk-1")]
+    with patch.object(asyncpg, "create_pool", _make_pool_factory(fakes)):
+        dispatcher_factory = make_pg_pool_factory(
+            "postgresql://fake:fake@fake:5432/fake",
+            provider,
+            reload_schedule=ReloadSchedule(configured=600.0),
+        )
+        worker_factory = make_pg_pool_factory(
+            "postgresql://fake:fake@fake:5432/fake",
+            provider,
+            reload_schedule=ReloadSchedule(cap_by_lease=other_cap_by_lease),
+        )
+        async with open_worker_deps(
+            settings,
+            connections=_basic_conns(
+                dispatcher_pool_factory=dispatcher_factory,
+                worker_pool_factory=worker_factory,
+            ),
+        ) as deps:
+            schedule = _worker_reload_schedule(deps)
+
+    assert schedule.interval == 600.0
+    assert schedule.cap_by_lease is other_cap_by_lease
+
+
 @pytest.mark.parametrize(
     ("worker_interval", "declared_interval", "lease_duration", "expected_interval", "derived"),
     [
@@ -521,6 +589,93 @@ async def test_coordinator_preserves_capped_ceilings_across_factory_schedules() 
 
     assert schedule.interval == 600.0
     assert schedule.derived is False
+
+
+@pytest.mark.parametrize(
+    "second_cap_by_lease",
+    [
+        pytest.param(True, id="both_capped"),
+        pytest.param(False, id="capped_and_legacy"),
+    ],
+)
+async def test_coordinator_preserves_cap_across_distinct_schedules_when_interval_matches(
+    second_cap_by_lease: bool,
+) -> None:
+    """Multiple distinct schedules whose configured interval all match
+    ``TASKQ_RELOAD_INTERVAL`` compose without overriding or discarding
+    ``cap_by_lease`` (for example, a capped role schedule alongside a legacy
+    slot-pool schedule on the same 600s interval)."""
+    from taskq.auth import ReloadSchedule, make_pg_pool_factory
+
+    settings = _make_settings(TASKQ_RELOAD_INTERVAL="600")
+    provider = LeaseProvider(lease_duration=120.0)
+    first = ReloadSchedule(configured=600.0, cap_by_lease=True)
+    second = ReloadSchedule(configured=600.0, cap_by_lease=second_cap_by_lease)
+    fakes = [_FakePool("dp-1"), _FakePool("wk-1")]
+    with patch.object(asyncpg, "create_pool", _make_pool_factory(fakes)):
+        dispatcher_factory = make_pg_pool_factory(
+            "postgresql://fake:fake@fake:5432/fake",
+            provider,
+            reload_schedule=first,
+        )
+        worker_factory = make_pg_pool_factory(
+            "postgresql://fake:fake@fake:5432/fake",
+            provider,
+            reload_schedule=second,
+        )
+        async with open_worker_deps(
+            settings,
+            connections=_basic_conns(
+                dispatcher_pool_factory=dispatcher_factory,
+                worker_pool_factory=worker_factory,
+            ),
+        ) as deps:
+            with structlog.testing.capture_logs() as logs:
+                composed = _worker_reload_schedule(deps)
+            assert composed.cap_by_lease is True
+            assert composed.configured == 600.0
+            assert composed.interval == 60.0
+
+    warnings = [entry for entry in logs if entry["event"] == "pg-lease-cap-overridden"]
+    assert warnings == []
+
+
+async def test_coordinator_overrides_multiple_schedules_when_interval_conflicts() -> None:
+    """When ``TASKQ_RELOAD_INTERVAL`` differs from at least one declared
+    schedule, the explicit override still wins and warns on each capped source."""
+    from taskq.auth import ReloadSchedule, make_pg_pool_factory
+
+    settings = _make_settings(TASKQ_RELOAD_INTERVAL="600")
+    provider = LeaseProvider(lease_duration=120.0)
+    matching = ReloadSchedule(configured=600.0, cap_by_lease=True)
+    conflicting = ReloadSchedule(configured=900.0, cap_by_lease=True)
+    fakes = [_FakePool("dp-1"), _FakePool("wk-1")]
+    with patch.object(asyncpg, "create_pool", _make_pool_factory(fakes)):
+        dispatcher_factory = make_pg_pool_factory(
+            "postgresql://fake:fake@fake:5432/fake",
+            provider,
+            reload_schedule=matching,
+        )
+        worker_factory = make_pg_pool_factory(
+            "postgresql://fake:fake@fake:5432/fake",
+            provider,
+            reload_schedule=conflicting,
+        )
+        async with open_worker_deps(
+            settings,
+            connections=_basic_conns(
+                dispatcher_pool_factory=dispatcher_factory,
+                worker_pool_factory=worker_factory,
+            ),
+        ) as deps:
+            with structlog.testing.capture_logs() as logs:
+                composed = _worker_reload_schedule(deps)
+            assert composed.cap_by_lease is False
+            assert composed.configured == 600.0
+            assert composed.interval == 600.0
+
+    warnings = [entry for entry in logs if entry["event"] == "pg-lease-cap-overridden"]
+    assert len(warnings) == 2
 
 
 @pytest.mark.parametrize(
