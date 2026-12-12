@@ -95,6 +95,7 @@ __all__ = [
     "connection_credential_providers",
     "open_dedicated_conn",
     "open_worker_deps",
+    "pg_pool_role_factories",
     "pg_role_factories",
     "reload_credentials",
 ]
@@ -805,21 +806,37 @@ class WorkerDeps:
         self.reload_event.set()
 
 
-def pg_role_factories(
+def pg_pool_role_factories(
     conns: WorkerConnections,
-) -> tuple[PoolFactory | ConnFactory | None, ...]:
-    """The five Postgres role factories on *conns*, ``None`` where unset.
+) -> tuple[PoolFactory | None, ...]:
+    """The three Postgres pool-role factories on *conns*, ``None`` where unset.
 
-    One source of truth for "which factories are the worker's Postgres
-    roles": the credential teardown, the slot pool's provider derivation and
-    its reload-schedule derivation all read the same five attributes, and a
-    new Postgres role added to :class:`~taskq.connections.WorkerConnections`
-    must reach all of them together.
+    The per-slot transaction pool derives its implicit credential provider and
+    reload schedule from these three pool roles only, so a credential override
+    scoped strictly to ``notify_conn_factory`` or ``leader_conn_factory`` never
+    silently changes the database identity of job-transaction connections.
+    :func:`taskq.auth.build_worker_connections` wires all five Postgres roles
+    uniformly, so the standard builder path remains unanimous.
     """
     return (
         conns.dispatcher_pool_factory,
         conns.heartbeat_pool_factory,
         conns.worker_pool_factory,
+    )
+
+
+def pg_role_factories(
+    conns: WorkerConnections,
+) -> tuple[PoolFactory | ConnFactory | None, ...]:
+    """The five Postgres role factories on *conns*, ``None`` where unset.
+
+    Covers every Postgres role whose factory-declared credential provider this
+    worker owns and tears down (the three pool roles from
+    :func:`pg_pool_role_factories` plus the two dedicated single-connection
+    roles).
+    """
+    return (
+        *pg_pool_role_factories(conns),
         conns.notify_conn_factory,
         conns.leader_conn_factory,
     )

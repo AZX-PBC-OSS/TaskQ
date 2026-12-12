@@ -73,6 +73,7 @@ from taskq.worker._bootstrap import (
     _startup_log,
 )
 from taskq.worker.health import _ping_slot_pool
+from tests._lease_provider import LeaseProvider
 from tests._pg_capability_stub import pg_capability_checkout
 
 
@@ -313,15 +314,9 @@ async def test_slot_pool_factory_passes_no_server_settings_when_there_is_nothing
 
 # ── Credential provider and cadence derived from WorkerConnections ───────
 #
-# The per-slot pool is worker-internal, but it runs inside a worker whose
-# Postgres role factories already authenticate with a credential provider.
-# An embedder passing a build_worker_connections(...) result must not have
-# to name that provider twice: one provider declared across the role
-# factories is adopted. What must never happen is a silent guess - two
-# disagreeing declarations fall back to the direct DSN with a boot warning -
-# and the pool must join the cadence those factories declared rather than
-# introducing a second ReloadSchedule identity that prevents directly adopting
-# the caller's capped declaration.
+# Implicit slot-pool derivation reads the three Postgres pool-role factories
+# (dispatcher, heartbeat, worker) only, keeping dedicated single-connection
+# overrides isolated while keeping build_worker_connections(...) unanimous.
 
 _FACTORY_DSN = "postgresql://taskq:taskq@localhost:5432/taskq?sslmode=disable"
 _FACTORY_REDIS_URL = "rediss://cache.test.invalid:6380/0"
@@ -332,17 +327,6 @@ class _StaticPgProvider:
 
     async def get_pg_credential(self) -> PgCredential:
         return PgCredential(password="static-test-password")
-
-
-class _LeasePgProvider:
-    """A provider issuing a short-lived dynamic username/password pair."""
-
-    async def get_pg_credential(self) -> PgCredential:
-        return PgCredential(
-            password="leased-test-password",
-            username="leased-test-user",
-            lease_duration=120.0,
-        )
 
 
 class _RedisOnlyProvider:
@@ -371,8 +355,8 @@ def _pool_factory_declaring(
 
 
 def test_a_unanimous_provider_on_the_role_factories_is_adopted() -> None:
-    """One provider behind any subset of the Postgres roles is the provider
-    the slot pool authenticates with - the redundancy this removes."""
+    """One provider behind any subset of the three Postgres pool roles
+    (dispatcher, heartbeat, worker) is adopted by the slot pool."""
     provider = _StaticPgProvider()
     conns = WorkerConnections(
         dispatcher_pool_factory=_pool_factory_declaring(provider),
@@ -395,7 +379,7 @@ def test_an_explicit_provider_wins_over_what_the_connections_declare(
 ) -> None:
     """An explicit provider is the caller naming the credential the slot
     connections must use; ``connections`` cannot override that, including
-    when its role factories disagree."""
+    when its pool-role factories disagree."""
     declared = _StaticPgProvider()
     explicit = _StaticPgProvider()
     conns = WorkerConnections(
@@ -414,21 +398,64 @@ def test_an_explicit_provider_wins_over_what_the_connections_declare(
 
 
 def test_disagreeing_providers_fall_back_to_the_direct_dsn() -> None:
-    """Two distinct providers leave no single credential to adopt: the pool
-    falls back to the DSN and the disagreement is reported rather than
-    guessed at. Declared on the dedicated connections only, where no pool
-    role is caller-supplied at all - the shape that used to pass silently."""
+    """Two distinct pool-role providers leave no single credential to adopt:
+    the pool falls back to the direct DSN and reports the disagreement."""
     first = _StaticPgProvider()
     second = _StaticPgProvider()
     conns = WorkerConnections(
-        notify_conn_factory=make_dedicated_conn_factory(_FACTORY_DSN, first),
-        leader_conn_factory=make_dedicated_conn_factory(_FACTORY_DSN, second),
+        dispatcher_pool_factory=_pool_factory_declaring(first),
+        worker_pool_factory=_pool_factory_declaring(second),
     )
 
     resolved = _resolve_slot_pool_credentials(conns, None)
 
     assert resolved.provider is None
     assert resolved.providers_disagree is True
+    assert resolved.reload_schedule is None
+
+
+@pytest.mark.parametrize(
+    "conns",
+    [
+        pytest.param(
+            WorkerConnections(
+                notify_conn_factory=make_dedicated_conn_factory(
+                    _FACTORY_DSN,
+                    _StaticPgProvider(),
+                    reload_schedule=ReloadSchedule(configured=900.0, cap_by_lease=True),
+                )
+            ),
+            id="notify_only",
+        ),
+        pytest.param(
+            WorkerConnections(
+                leader_conn_factory=make_dedicated_conn_factory(
+                    _FACTORY_DSN,
+                    _StaticPgProvider(),
+                    reload_schedule=ReloadSchedule(configured=900.0, cap_by_lease=True),
+                )
+            ),
+            id="leader_only",
+        ),
+        pytest.param(
+            WorkerConnections(
+                notify_conn_factory=make_dedicated_conn_factory(_FACTORY_DSN, _StaticPgProvider()),
+                leader_conn_factory=make_dedicated_conn_factory(_FACTORY_DSN, _StaticPgProvider()),
+            ),
+            id="both_dedicated_distinct",
+        ),
+    ],
+)
+def test_dedicated_only_providers_are_not_adopted_by_the_slot_pool(
+    conns: WorkerConnections,
+) -> None:
+    """A provider declared only on ``notify_conn_factory`` or
+    ``leader_conn_factory`` (with all three pool roles on static DSN) must not
+    silently change the per-slot pool's database identity or schedule."""
+    resolved = _resolve_slot_pool_credentials(conns, None)
+
+    assert resolved.provider is None
+    assert resolved.providers_disagree is False
     assert resolved.reload_schedule is None
 
 
@@ -466,16 +493,14 @@ def test_a_postgres_role_factory_declaring_a_redis_provider_is_ignored() -> None
 
 
 def test_the_unanimous_schedule_is_adopted_with_the_provider_it_belongs_to() -> None:
-    """A slot pool running the same provider as the role factories runs the
-    same cadence too, whether that provider was adopted or passed explicitly:
-    one schedule identity across all six Postgres factories."""
+    """A slot pool running the same provider as the pool-role factories runs
+    the same cadence too, whether that provider was adopted or passed
+    explicitly: one schedule identity across the worker's Postgres factories."""
     provider = _StaticPgProvider()
     schedule = ReloadSchedule(configured=900.0, cap_by_lease=True)
     conns = WorkerConnections(
         dispatcher_pool_factory=_pool_factory_declaring(provider, schedule),
-        leader_conn_factory=make_dedicated_conn_factory(
-            _FACTORY_DSN, provider, reload_schedule=schedule
-        ),
+        worker_pool_factory=_pool_factory_declaring(provider, schedule),
     )
 
     adopted = _resolve_slot_pool_credentials(conns, None)
@@ -594,7 +619,7 @@ async def test_a_rejected_slot_pool_releases_its_lease_on_the_shared_schedule() 
     resource tighten every later rebuild and any retry using the same schedule.
     """
     settings = _make_settings(max_concurrency=2, pg_dsn_direct="postgresql://u:p@h:5432/db")
-    provider = _LeasePgProvider()
+    provider = LeaseProvider(120.0)
     schedule = ReloadSchedule(configured=900.0, cap_by_lease=True)
 
     async def fetchval(_query: str) -> object:
@@ -624,8 +649,54 @@ async def test_a_rejected_slot_pool_releases_its_lease_on_the_shared_schedule() 
     finally:
         await stack.aclose()
 
+    assert pool.close_calls == 1
+    assert deps.slot_pool is None
+    assert deps.slot_pool_factory is None
     assert schedule.interval == 900.0, (
         "the rejected slot pool's 120-second lease must not survive its close"
+    )
+    assert schedule.lease_duration is None
+
+
+async def test_a_registration_failure_after_probe_closes_slot_pool_and_rolls_back_lease() -> None:
+    """A failure during teardown registration after open/probe must close the
+    slot pool and roll back its recorded lease on the shared schedule."""
+    settings = _make_settings(max_concurrency=2, pg_dsn_direct="postgresql://u:p@h:5432/db")
+    provider = LeaseProvider(120.0)
+    schedule = ReloadSchedule(configured=900.0, cap_by_lease=True)
+
+    async def fetchval(_query: str) -> object:
+        return ""
+
+    deps, loop_scope, stack = await _slot_pool_harness(SimpleNamespace(fetchval=fetchval))
+    deps._credential_providers = (provider,)
+    pool = _FakePool()
+
+    def fail_push_callback(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("exit stack registration failed")
+
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr("asyncpg.create_pool", AsyncMock(return_value=pool))
+            mp.setattr(stack, "push_async_callback", fail_push_callback)
+            with pytest.raises(RuntimeError, match="exit stack registration failed"):
+                await _maybe_open_slot_pool(
+                    loop_scope,
+                    settings,
+                    deps,
+                    factory=_slot_pool_factory(settings, provider, reload_schedule=schedule),
+                    pg_credential_provider=provider,
+                    caller_supplied_pg_pools=False,
+                    log=_quiet_log(),
+                )
+    finally:
+        await stack.aclose()
+
+    assert pool.close_calls == 1, "an opened pool whose teardown failed to register must be closed"
+    assert deps.slot_pool is None
+    assert deps.slot_pool_factory is None
+    assert schedule.interval == 900.0, (
+        "the unpublished slot pool's 120-second lease must roll back on registration failure"
     )
     assert schedule.lease_duration is None
 
@@ -1565,10 +1636,14 @@ class _FakePool:
     close against ``close()``, and ``acquire`` answers the pool's open-time
     capability probe (see tests/_pg_capability_stub)."""
 
+    def __init__(self) -> None:
+        self.close_calls = 0
+
     def acquire(self, timeout: float | None = None) -> Any:
         return pg_capability_checkout()
 
     async def close(self) -> None:
+        self.close_calls += 1
         return None
 
     def terminate(self) -> None:

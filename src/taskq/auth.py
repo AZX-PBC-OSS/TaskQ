@@ -2167,11 +2167,13 @@ def build_worker_connections(
     ``ReloadSchedule(configured=..., cap_by_lease=True)`` to run the
     worker's rebuilds on the lease-capped cadence without hand-assembling
     the five roles and losing their per-role sizing, statement cache,
-    keepalive and timeout wiring. The instance is adopted verbatim - never
-    copied, wrapped, or re-configured from ``settings.reload_interval`` -
-    so a consumer reading the cadence back with :func:`reload_schedule_of`
-    sees exactly the schedule it handed in. Omitted, the builder behaves
-    as it always has: one legacy
+    keepalive and timeout wiring. The instance is adopted verbatim at build
+    time (never copied, wrapped, or re-configured from
+    ``settings.reload_interval``), so a consumer reading the cadence back with
+    :func:`reload_schedule_of` sees exactly the schedule it handed in; at
+    worker startup, a conflicting ``TASKQ_RELOAD_INTERVAL`` still overrides
+    every declared schedule and warns (see :func:`override_reload_schedule`).
+    Omitted, the builder behaves as it always has: one legacy
     ``ReloadSchedule(configured=settings.reload_interval)`` shared by all
     five roles.
 

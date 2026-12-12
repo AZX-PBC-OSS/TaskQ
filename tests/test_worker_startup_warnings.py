@@ -455,14 +455,13 @@ async def test_slot_pool_warns_when_credentials_live_in_caller_pools() -> None:
 
 
 async def test_slot_pool_warns_when_the_role_factories_disagree_on_a_provider() -> None:
-    """Disagreeing PG providers + no explicit one → the same warning, naming
-    the disagreement.
+    """Disagreeing PG pool-role providers + no explicit one -> the same warning,
+    naming the disagreement.
 
-    A worker whose dedicated connections each authenticate with a different
-    provider has no single credential for the worker-internal pool to adopt,
-    so it falls back to the direct DSN. The operator's only signal that the
-    slot connections are the odd ones out is this warning, and it must fire
-    even though no *pool* role is caller-supplied.
+    A worker whose pool-role factories authenticate with different providers
+    has no single credential for the worker-internal pool to adopt, so it
+    falls back to the direct DSN. The operator's only signal that the slot
+    connections are the odd ones out is this warning.
     """
     loop_scope = await _make_loop_scope(resolved={asyncpg.Connection: _StubConn()})
     settings = _make_settings(max_concurrency=4)
