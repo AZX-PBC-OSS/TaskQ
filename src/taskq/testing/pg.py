@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 from uuid import UUID
 
 from taskq._ids import new_uuid
@@ -333,33 +333,53 @@ async def truncate_schema(conn: _Conn, schema: str) -> None:
     )
 
 
-def _actor_queue_seeds(
-    actors: Sequence[str | ActorRef[Any, Any]] | None,
-) -> tuple[list[str], list[str]]:
+def _actor_queue_seeds(actors: object) -> tuple[list[str], list[str]]:
     """Resolve actor names and refs into parallel ``(actor, queue)`` bind arrays.
 
     An :class:`~taskq.actor.ActorRef` seeds its declared queue, a plain name
-    seeds ``"default"``. Identical ``(name, queue)`` repeats collapse to one
-    pair; the same name with two different queues is ambiguous (``ON CONFLICT
-    (actor) DO NOTHING`` would keep whichever pair landed first) and raises
-    before any SQL runs.
+    seeds ``"default"``. Bare ``str``/``bytes``, mappings, non-iterables, and
+    entries that are neither ``str`` nor ``ActorRef`` are rejected with
+    ``TypeError`` at runtime before any SQL runs. Identical ``(name, queue)``
+    repeats collapse to one pair; the same name with two different queues is
+    ambiguous (``ON CONFLICT (actor) DO NOTHING`` would keep whichever pair
+    landed first) and raises ``ValueError`` before any SQL runs.
 
     ``None`` seeds :data:`DEFAULT_ACTORS`; an empty sequence seeds nothing.
     """
-    if isinstance(actors, (str, bytes)):
+    actors_type_name = type(actors).__name__
+    if actors is None:
+        source: Iterable[object] = DEFAULT_ACTORS
+    elif isinstance(actors, (str, bytes)):
         raise TypeError(
-            "actors must be a sequence of actor names or ActorRefs, "
-            f"not a single {type(actors).__name__}"
+            f"actors= must be a sequence of actor names or ActorRefs, not a single {actors_type_name}"
         )
-    source = DEFAULT_ACTORS if actors is None else actors
+    elif isinstance(actors, Mapping):
+        raise TypeError(
+            "actors= must be a sequence of actor names or ActorRefs, "
+            f"not a mapping ({actors_type_name}); pass list(mapping.values()) "
+            "or a sequence of ActorRef instances"
+        )
+    elif isinstance(actors, Iterable):
+        # Why the cast: isinstance(actors, Iterable) validates iterability at
+        # runtime while narrowing element type to object keeps the element checks
+        # below checked under strict pyright.
+        source = cast("Iterable[object]", actors)
+    else:
+        raise TypeError(
+            f"actors= must be a sequence of actor names or ActorRefs, not {actors_type_name}"
+        )
     names: list[str] = []
     queues: list[str] = []
     queue_by_name: dict[str, str] = {}
     for entry in source:
         if isinstance(entry, ActorRef):
             name, queue = entry.name, entry.queue
-        else:
+        elif isinstance(entry, str):
             name, queue = entry, "default"
+        else:
+            raise TypeError(
+                f"actors= entries must be str or ActorRef, got {type(entry).__name__}: {entry!r}"
+            )
         if name in queue_by_name:
             seeded_queue = queue_by_name[name]
             if seeded_queue != queue:
@@ -405,8 +425,9 @@ async def seed_actors(
     """Insert actor_config rows for the given actors (or DEFAULT_ACTORS).
 
     Each ``ActorRef`` seeds its declared queue, so an ``@actor(queue="billing")``
-    ref needs no hand-written SQL; a plain name seeds ``"default"``. Invalid or
-    ambiguous input fails before any SQL runs.
+    ref needs no hand-written SQL; a plain name seeds ``"default"``. Bare
+    strings/bytes, mappings, non-``str``/non-``ActorRef`` entries, and
+    conflicting queues for one actor are rejected at runtime before any SQL runs.
 
     ``ON CONFLICT (actor) DO NOTHING`` makes this safe to call
     alongside custom seed data, it never overwrites existing rows.
@@ -460,7 +481,9 @@ async def reset_schema(
 
     Tests needing a custom actor set can pass ``actors=[...]`` of names or
     :class:`~taskq.actor.ActorRef` refs (each seeding its declared queue);
-    tests that need an empty actor_config can pass ``actors=[]``.
+    tests that need an empty actor_config can pass ``actors=[]``. Bare
+    strings/bytes, mappings, non-``str``/non-``ActorRef`` entries, and
+    conflicting queues are rejected at runtime.
 
     The actor set is resolved first, so invalid input fails before the
     truncate rather than leaving the schema reset and unseeded.

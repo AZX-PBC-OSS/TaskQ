@@ -1,35 +1,28 @@
-"""Behavioural tests for the actor-seeding and real-dispatch test helpers.
+"""Behavioural tests for the one-job dispatch helpers and assembled testing stack.
 
-``seed_actors``/``reset_schema`` accept :class:`~taskq.actor.ActorRef` entries,
-so an ``@actor(queue="billing")`` ref seeds its declared queue without
-hand-written SQL, and ``enqueue_and_dispatch_pg`` records the queue its worker
-row consumes. The assembled test at the end drives the DI harness, actor
-seeding, real dispatch, and the OTel meter as one flow over PostgreSQL.
+``enqueue_and_dispatch_memory`` and ``enqueue_and_dispatch_pg`` enqueue and
+claim a job through each backend's real dispatch path, recording the worker's
+queue and surfacing a clear diagnostic if PostgreSQL's ``actor_config``
+prerequisite is missing. The assembled test at the end drives the DI harness,
+actor seeding, real dispatch, and the OTel meter as one flow over PostgreSQL.
 """
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
-from typing import Any
-
-import asyncpg
 import pytest
 from pydantic import BaseModel
 
 from taskq.actor import actor
 from taskq.di import ProviderRegistry, Scope
 from taskq.testing import (
-    create_pending_job,
     di_test_harness,
     enqueue_and_dispatch_memory,
     enqueue_and_dispatch_pg,
-    reset_schema,
     seed_actors,
-    truncate_schema,
     wait_for_condition,
     wait_for_job_status,
 )
-from taskq.testing.fixtures import JobsApp, ModulePgSchema
+from taskq.testing.fixtures import JobsApp
 from taskq.testing.in_memory import InMemoryBackend
 
 
@@ -56,58 +49,6 @@ async def di_billing_actor(payload: DispatchPayload, budget: DispatchBudget) -> 
     budget.handled.append(payload)
 
 
-class _NoSqlConn:
-    """Connection double that fails on any attribute access.
-
-    Proves the invalid-input checks raise before the helper issues SQL.
-    """
-
-    def __getattr__(self, name: str) -> Any:
-        raise AssertionError(f"unexpected DB call: {name}")
-
-
-async def _actor_config_rows(conn: asyncpg.Connection, schema: str) -> list[tuple[str, str]]:
-    rows = await conn.fetch(
-        f'SELECT actor, queue FROM "{schema}".actor_config ORDER BY actor'  # noqa: S608  # Why: validated fixture schema identifier; no values interpolated.
-    )
-    return [(str(row["actor"]), str(row["queue"])) for row in rows]
-
-
-@pytest.mark.parametrize(
-    "helper",
-    [seed_actors, reset_schema],
-    ids=["seed_actors", "reset_schema"],
-)
-@pytest.mark.parametrize(
-    ("actors", "match"),
-    [
-        pytest.param("billing", "not a single str", id="bare-str"),
-        pytest.param(b"billing", "not a single bytes", id="bare-bytes"),
-    ],
-)
-async def test_actor_seeding_helpers_reject_invalid_actor_arguments_before_any_sql(
-    helper: Callable[..., Awaitable[None]],
-    actors: object,
-    match: str,
-) -> None:
-    conn: Any = _NoSqlConn()
-    with pytest.raises(TypeError, match=match):
-        await helper(conn, "valid_schema", actors=actors)
-
-
-@pytest.mark.parametrize(
-    "helper",
-    [seed_actors, reset_schema],
-    ids=["seed_actors", "reset_schema"],
-)
-async def test_actor_seeding_helpers_reject_conflicting_queues_for_one_actor_before_any_sql(
-    helper: Callable[..., Awaitable[None]],
-) -> None:
-    conn: Any = _NoSqlConn()
-    with pytest.raises(ValueError, match=r"billing_actor.*conflicting queues"):
-        await helper(conn, "valid_schema", actors=[billing_actor, billing_actor.name])
-
-
 async def test_enqueue_and_dispatch_memory_keeps_the_requested_retry_kind(
     memory_jobs: InMemoryBackend,
 ) -> None:
@@ -121,75 +62,6 @@ async def test_enqueue_and_dispatch_memory_keeps_the_requested_retry_kind(
     assert row.queue == "billing"
     assert row.status == "running"
     assert row.locked_by_worker == worker_id
-
-
-@pytest.mark.integration
-async def test_seed_actors_seeds_actor_ref_queues_alongside_default_named_actors(
-    clean_pg_conn: asyncpg.Connection,
-    module_pg_schema: ModulePgSchema,
-) -> None:
-    schema = module_pg_schema.schema_name
-    await truncate_schema(clean_pg_conn, schema)
-    await clean_pg_conn.execute(
-        f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES ($1, $2)',  # noqa: S608  # Why: validated fixture schema identifier.
-        "keep_me",
-        "custom_q",
-    )
-
-    await seed_actors(
-        clean_pg_conn,
-        schema,
-        actors=["plain_actor", billing_actor, billing_actor, "keep_me"],
-    )
-
-    assert await _actor_config_rows(clean_pg_conn, schema) == [
-        ("billing_actor", "billing"),
-        ("keep_me", "custom_q"),
-        ("plain_actor", "default"),
-    ]
-
-
-@pytest.mark.integration
-async def test_reset_schema_seeds_actor_ref_queues_after_truncating(
-    clean_pg_conn: asyncpg.Connection,
-    module_pg_schema: ModulePgSchema,
-) -> None:
-    schema = module_pg_schema.schema_name
-    await create_pending_job(clean_pg_conn, schema)
-    await clean_pg_conn.execute(
-        f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES ($1, $2)',  # noqa: S608  # Why: validated fixture schema identifier.
-        "stale_actor",
-        "custom_q",
-    )
-
-    await reset_schema(clean_pg_conn, schema, actors=[billing_actor, "plain_actor"])
-
-    jobs_remaining = await clean_pg_conn.fetchval(
-        f'SELECT count(*) FROM "{schema}".jobs'  # noqa: S608  # Why: validated fixture schema identifier.
-    )
-    assert jobs_remaining == 0
-    assert await _actor_config_rows(clean_pg_conn, schema) == [
-        ("billing_actor", "billing"),
-        ("plain_actor", "default"),
-    ]
-
-
-@pytest.mark.integration
-async def test_reset_schema_with_no_actors_truncates_and_seeds_nothing(
-    clean_pg_conn: asyncpg.Connection,
-    module_pg_schema: ModulePgSchema,
-) -> None:
-    schema = module_pg_schema.schema_name
-    await seed_actors(clean_pg_conn, schema, actors=["stale_actor"])
-    await create_pending_job(clean_pg_conn, schema)
-
-    await reset_schema(clean_pg_conn, schema, actors=[])
-
-    jobs_remaining = await clean_pg_conn.fetchval(
-        f'SELECT count(*) FROM "{schema}".jobs'  # noqa: S608  # Why: validated fixture schema identifier.
-    )
-    assert jobs_remaining == 0
-    assert await _actor_config_rows(clean_pg_conn, schema) == []
 
 
 @pytest.mark.integration
@@ -221,6 +93,28 @@ async def test_enqueue_and_dispatch_pg_registers_its_worker_on_the_dispatched_qu
     assert job_row["queue"] == "billing"
     assert job_row["status"] == "running"
     assert job_row["locked_by_worker"] == worker_id
+
+
+@pytest.mark.integration
+async def test_enqueue_and_dispatch_pg_reports_missing_actor_config_with_seeding_hint(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """When actor_config has no row for the actor, the claim returns 0 rows
+    and the helper fails naming the actor, queue, count, and seed_actors."""
+    _, backend = clean_jobs_app
+
+    with pytest.raises(
+        AssertionError,
+        match=(
+            r"actor 'unseeded_billing_actor'.*queue 'billing'.*got 0 dispatched"
+            r".*actor_config.*seed_actors"
+        ),
+    ):
+        await enqueue_and_dispatch_pg(
+            backend,
+            actor="unseeded_billing_actor",
+            queue="billing",
+        )
 
 
 @pytest.mark.integration

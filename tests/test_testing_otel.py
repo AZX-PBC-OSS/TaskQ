@@ -23,7 +23,7 @@ from opentelemetry.metrics import (
     UpDownCounter,
 )
 from opentelemetry.sdk.metrics import MeterProvider
-from opentelemetry.sdk.metrics.export import NumberDataPoint
+from opentelemetry.sdk.metrics.export import HistogramDataPoint, NumberDataPoint
 
 import taskq.obs as obs_mod
 import taskq.obs._otel as otel_mod
@@ -74,12 +74,12 @@ def _labels(point: NumberDataPoint) -> dict[str, str]:
     return {key: attribute_str(value) for key, value in (point.attributes or {}).items()}
 
 
-def _record_one(instrument: Counter | Histogram | UpDownCounter) -> None:
-    """Record one data point so the instrument's metric reaches the reader."""
+def _record_value(instrument: Counter | Histogram | UpDownCounter, value: int) -> None:
+    """Record *value* so the instrument's metric reaches the reader with a distinct reading."""
     if isinstance(instrument, Histogram):
-        instrument.record(0.5)
+        instrument.record(float(value))
     else:
-        instrument.add(1)
+        instrument.add(value)
 
 
 def test_registry_covers_every_module_level_instrument() -> None:
@@ -141,15 +141,32 @@ def test_fresh_setup_meter_reports_no_metrics(monkeypatch: pytest.MonkeyPatch) -
 def test_setup_meter_binds_every_synchronous_instrument_under_its_metric_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Each bound module attribute must report under its own canonical metric name.
+
+    Recording a distinct positive value per spec ensures swapping any two
+    same-kind instruments fails on the mismatched reading rather than passing
+    a set-equality check on metric names alone.
+    """
     reader = setup_meter(monkeypatch)
     synchronous = _synchronous_specs()
 
-    for attr, _spec in synchronous:
-        _record_one(getattr(otel_mod, attr))
+    for idx, (attr, _spec) in enumerate(synchronous, start=1):
+        _record_value(getattr(otel_mod, attr), idx)
 
-    assert {metric.name for metric in collect_metrics(reader)} == {
-        spec.name for _attr, spec in synchronous
-    }
+    metrics = {metric.name: metric for metric in collect_metrics(reader)}
+    assert set(metrics) == {spec.name for _attr, spec in synchronous}
+
+    for idx, (attr, spec) in enumerate(synchronous, start=1):
+        points = list(metrics[spec.name].data.data_points)
+        assert len(points) == 1, (attr, spec.name)
+        point = points[0]
+        if spec.kind == "histogram":
+            assert isinstance(point, HistogramDataPoint), (attr, spec.name)
+            assert point.count == 1, (attr, spec.name)
+            assert point.sum == float(idx), (attr, spec.name)
+        else:
+            assert isinstance(point, NumberDataPoint), (attr, spec.name)
+            assert point.value == idx, (attr, spec.name)
 
 
 def test_setup_meter_recreates_instruments_with_canonical_metadata(
@@ -157,8 +174,8 @@ def test_setup_meter_recreates_instruments_with_canonical_metadata(
 ) -> None:
     reader = setup_meter(monkeypatch)
     synchronous = _synchronous_specs()
-    for attr, _spec in synchronous:
-        _record_one(getattr(otel_mod, attr))
+    for idx, (attr, _spec) in enumerate(synchronous, start=1):
+        _record_value(getattr(otel_mod, attr), idx)
 
     metrics = {metric.name: metric for metric in collect_metrics(reader)}
     for _attr, spec in synchronous:

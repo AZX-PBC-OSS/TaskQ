@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import AsyncIterator, Callable, Mapping
+from datetime import UTC, datetime
 from itertools import count
 from typing import Any
 
@@ -21,6 +22,8 @@ import pytest
 from taskq._di.registry import ProviderRegistry
 from taskq._di.scope import Scope
 from taskq.actor import ActorRef, actor
+from taskq.backend.clock import Clock
+from taskq.clock import FakeClock
 from taskq.context import JobContext
 from taskq.exceptions import DependencyCycle, MissingProvider, ScopeViolation
 from taskq.settings import WorkerSettings
@@ -71,6 +74,14 @@ class _LoopWithProcessDep:
 
     def __init__(self, process: _ProcessDep) -> None:
         self.process = process
+
+
+class _TransientWithLoopDep:
+    """TRANSIENT-scoped provider whose own factory depends on a LOOP provider."""
+
+    def __init__(self, loop_dep: _LoopDep, token: str) -> None:
+        self.loop_dep = loop_dep
+        self.token = token
 
 
 def _make_loop_with_process_dep(process: _ProcessDep) -> _LoopWithProcessDep:
@@ -165,11 +176,25 @@ async def _actor_with_missing_dep(payload: EmptyPayload, missing: _Unprovided) -
     del payload, missing
 
 
+@actor
+async def _actor_requiring_clock(payload: EmptyPayload, clock: Clock) -> None:
+    del payload, clock
+
+
+@actor
+async def _actor_requiring_settings(payload: EmptyPayload, settings: WorkerSettings) -> None:
+    del payload, settings
+
+
 async def _lookup_dep(dep: _LoopDep) -> _LoopDep:
     return dep
 
 
 async def _lookup_transient_dep(dep: _TransientDep) -> _TransientDep:
+    return dep
+
+
+async def _lookup_transient_with_loop(dep: _TransientWithLoopDep) -> _TransientWithLoopDep:
     return dep
 
 
@@ -268,10 +293,11 @@ async def test_cancellation_still_tears_down_every_scope_lifo() -> None:
 
 
 async def test_cancellation_during_transient_teardown_still_closes_outer_scopes() -> None:
-    """Cancellation delivered while the innermost provider is closing must
-    not strand the wider scopes that the harness still owns."""
+    """Cancellation delivered while the innermost provider is closing must let
+    its async cleanup complete before outer scopes close, then re-raise."""
     events: list[str] = []
     transient_teardown_started = asyncio.Event()
+    allow_transient_teardown_finish = asyncio.Event()
     registry = ProviderRegistry()
     _register_logged(registry, _ProcessDep, Scope.PROCESS, "process", events)
     _register_logged(registry, _ThreadDep, Scope.THREAD, "thread", events)
@@ -283,10 +309,10 @@ async def test_cancellation_during_transient_teardown_still_closes_outer_scopes(
             yield _TransientDep()
         finally:
             transient_teardown_started.set()
-            try:
-                await asyncio.Future()
-            finally:
-                events.append("stop:transient")
+            # Must cross this await point to completion before any outer scope
+            # closes, rather than being truncated by the outer cancellation.
+            await allow_transient_teardown_finish.wait()
+            events.append("stop:transient")
 
     registry.register_factory(_TransientDep, Scope.TRANSIENT, make_transient)
 
@@ -297,6 +323,13 @@ async def test_cancellation_during_transient_teardown_still_closes_outer_scopes(
     task = asyncio.create_task(run_until_cancelled())
     await asyncio.wait_for(transient_teardown_started.wait(), timeout=1)
     task.cancel()
+    # Let the cancellation reach the awaiting exit before unblocking cleanup:
+    # outer scopes must not begin closing while transient cleanup is in flight.
+    await asyncio.sleep(0)
+    assert events == ["start:process", "start:thread", "start:loop", "start:transient"]
+    assert not task.done()
+
+    allow_transient_teardown_finish.set()
     with pytest.raises(asyncio.CancelledError):
         await task
 
@@ -491,6 +524,59 @@ async def test_resolve_passthrough_supplies_values_and_is_not_returned() -> None
     assert await _callable_with_unprovided(**kwargs, injected=injected) == (dep, injected)
 
 
+@pytest.mark.parametrize(
+    ("actor_ref", "expected_name"),
+    [
+        pytest.param(_actor_requiring_clock, "Clock", id="clock"),
+        pytest.param(_actor_requiring_settings, "WorkerSettings", id="worker-settings"),
+    ],
+)
+async def test_worker_builtin_providers_are_not_auto_registered_and_require_explicit_registration(
+    actor_ref: ActorRef[Any, Any],
+    expected_name: str,
+) -> None:
+    """The harness never mutates the caller's registry, so worker-injected
+    built-ins (Clock, WorkerSettings) must be registered explicitly when an
+    actor requires them."""
+    registry = ProviderRegistry()
+    settings = WorkerSettings.load_from_dict(
+        {
+            "PG_DSN": "postgres://u:p@localhost:5432/db",
+            "LOCK_LEASE": "60",
+            "HEARTBEAT_INTERVAL": "10",
+        }
+    )
+
+    with pytest.raises(MissingProvider, match=expected_name):
+        async with di_test_harness(registry, actors=[actor_ref], settings=settings):
+            pytest.fail("unregistered worker built-in must fail validation at entry")
+    assert registry.is_sealed is False
+
+
+async def test_explicitly_registered_clock_and_settings_resolve_through_the_harness() -> None:
+    fake_clock = FakeClock(datetime(2026, 1, 1, tzinfo=UTC))
+    settings = WorkerSettings.load_from_dict(
+        {
+            "PG_DSN": "postgres://u:p@localhost:5432/db",
+            "LOCK_LEASE": "60",
+            "HEARTBEAT_INTERVAL": "10",
+        }
+    )
+    registry = ProviderRegistry()
+    registry.register_value(Clock, Scope.PROCESS, fake_clock)
+    registry.register_value(WorkerSettings, Scope.PROCESS, settings)
+
+    async with di_test_harness(
+        registry,
+        actors=[_actor_requiring_clock, _actor_requiring_settings],
+    ) as di:
+        assert await di.resolve(_actor_requiring_clock) == {"clock": fake_clock}
+        assert await di.resolve(_actor_requiring_settings) == {"settings": settings}
+        assert await di.get(Clock) is fake_clock
+        assert await di.get(WorkerSettings) is settings
+    assert registry.is_sealed is False
+
+
 async def test_nested_provider_dependencies_resolve_through_the_chain() -> None:
     process = _ProcessDep()
     registry = ProviderRegistry()
@@ -542,6 +628,35 @@ async def test_transient_resolve_and_get_are_fresh_and_torn_down_lifo() -> None:
         second = await di.get(_TransientDep)
         assert first is not second
         assert created == ["transient-1", "transient-2"]
+        assert closed == []
+
+    assert closed == ["transient-2", "transient-1"]
+
+
+async def test_transient_provider_depending_on_loop_provider_shares_loop_and_tears_down_lifo() -> (
+    None
+):
+    loop_dep = _LoopDep()
+    closed: list[str] = []
+    tokens = count(1)
+
+    async def factory(dep: _LoopDep) -> AsyncIterator[_TransientWithLoopDep]:
+        token = f"transient-{next(tokens)}"
+        yield _TransientWithLoopDep(dep, token)
+        closed.append(token)
+
+    registry = ProviderRegistry()
+    registry.register_value(_LoopDep, Scope.LOOP, loop_dep)
+    registry.register_factory(_TransientWithLoopDep, Scope.TRANSIENT, factory)
+
+    async with di_test_harness(registry) as di:
+        first = (await di.resolve(_lookup_transient_with_loop))["dep"]
+        second = await di.get(_TransientWithLoopDep)
+        assert isinstance(first, _TransientWithLoopDep)
+        assert first is not second
+        assert first.loop_dep is loop_dep
+        assert second.loop_dep is loop_dep
+        assert await di.get(_LoopDep) is loop_dep
         assert closed == []
 
     assert closed == ["transient-2", "transient-1"]

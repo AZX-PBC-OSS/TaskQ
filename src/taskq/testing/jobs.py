@@ -255,6 +255,13 @@ async def enqueue_and_dispatch_pg(
     The worker row records the queue it claims, so the fleet reads that
     report workers' queues (``list_workers``, queue coverage) match the
     jobs this helper hands it.
+
+    Requires a matching ``actor_config`` row for *actor* on *queue* before
+    claiming: PostgreSQL's dispatch CTE joins ``actor_config`` even for
+    uncapped actors. ``test_actor`` on ``"default"`` is included in
+    :data:`~taskq.testing.pg.DEFAULT_ACTORS`; custom actors or queues must be
+    seeded first via :func:`~taskq.testing.pg.seed_actors` or
+    :func:`~taskq.testing.pg.reset_schema`.
     """
     from taskq.testing.pg import create_worker
 
@@ -277,8 +284,18 @@ async def enqueue_and_dispatch_pg(
         limit=1,
         lock_lease=timedelta(seconds=60),
     )
-    assert len(dispatched) == 1
-    assert dispatched[0].id == row.id
+    if len(dispatched) != 1:
+        raise AssertionError(
+            f"enqueue_and_dispatch_pg expected to claim 1 job for actor {actor!r} on queue "
+            f"{queue!r}, got {len(dispatched)} dispatched row(s). "
+            f"Ensure an actor_config row exists for {actor!r} on queue {queue!r} "
+            "(for example via seed_actors(conn, schema, actors=[...]))."
+        )
+    if dispatched[0].id != row.id:
+        raise AssertionError(
+            f"enqueue_and_dispatch_pg claimed job {dispatched[0].id} instead of newly enqueued "
+            f"job {row.id} for actor {actor!r} on queue {queue!r}"
+        )
     return row.id, wid
 
 

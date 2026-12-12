@@ -7,7 +7,7 @@ import math
 import re
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Final, Protocol, runtime_checkable
 
 from taskq._json import loads
 from taskq.backend._protocol import JobId, JobRow
@@ -43,7 +43,14 @@ __all__ = [
 _ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[!-~])")
 
 
-def _validate_positive_finite(**durations: object) -> None:
+class _PendingType:
+    """Sentinel returned by a poll step while the awaited state has not arrived."""
+
+
+_PENDING: Final = _PendingType()
+
+
+def _validate_positive_finite(*, timeout: object, poll_interval: object) -> None:
     """Reject non-duration values before they reach deadline arithmetic.
 
     ``bool`` is an ``int`` subclass but ``True`` is not a duration; NaN and
@@ -51,7 +58,7 @@ def _validate_positive_finite(**durations: object) -> None:
     deadline in the past. Failing up front beats a helper that hangs or
     spins on a mistyped argument.
     """
-    for name, value in durations.items():
+    for name, value in (("timeout", timeout), ("poll_interval", poll_interval)):
         if (
             isinstance(value, bool)
             or not isinstance(value, (int, float))
@@ -59,6 +66,47 @@ def _validate_positive_finite(**durations: object) -> None:
             or value <= 0
         ):
             raise ValueError(f"{name} must be a positive finite number of seconds, got {value!r}")
+
+
+async def _poll_until_ready[T](
+    poll: Callable[[], Awaitable[T | _PendingType]],
+    *,
+    timeout: float,  # noqa: ASYNC109
+    poll_interval: float,
+    on_timeout: Callable[[], str],
+) -> T:
+    """Poll *poll* until it returns a value other than :data:`_PENDING`.
+
+    Owns duration validation, the single monotonic ``asyncio.timeout_at``
+    deadline, ``bound.expired()`` discrimination (so a ``TimeoutError``
+    raised by the polled operation itself propagates unwrapped while external
+    cancellation arrives as ``CancelledError``), and non-negative sleep
+    clamping to the remaining budget.
+    """
+    _validate_positive_finite(timeout=timeout, poll_interval=poll_interval)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    # Constructed before the ``try`` so the handler below can never see an
+    # unbound name: ``asyncio.timeout_at()`` constructs without starting (a
+    # not-yet-entered timeout answers ``expired()`` with False), the
+    # ``async with`` entry inside starts it. External cancellation is
+    # re-raised unchanged by asyncio.timeout; only its own expiry surfaces
+    # as TimeoutError.
+    bound = asyncio.timeout_at(deadline)
+    try:
+        async with bound:
+            while True:
+                result = await poll()
+                if not isinstance(result, _PendingType):
+                    return result
+                # Clamp to the remaining non-negative budget: a poll interval
+                # larger than the timeout must not rely on cancellation to end
+                # it, and an overrunning poll must not pass a negative delay.
+                await asyncio.sleep(max(0.0, min(poll_interval, deadline - loop.time())))
+    except TimeoutError:
+        if not bound.expired():
+            raise  # A TimeoutError the polled operation raised before our deadline is its own failure.
+        raise AssertionError(on_timeout()) from None
 
 
 def plain_cli_output(output: str) -> str:
@@ -325,31 +373,19 @@ async def wait_for_condition(
     an event, prefer :func:`wait_for`: an event wait resolves exactly
     when the work finishes, with no cadence at all.
     """
-    _validate_positive_finite(timeout=timeout, poll_interval=poll_interval)
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
-    # Constructed before the ``try`` so the handler below can never see an
-    # unbound name: ``asyncio.timeout_at()`` constructs without starting (a
-    # not-yet-entered timeout answers ``expired()`` with False), the
-    # ``async with`` entry inside starts it. External cancellation is
-    # re-raised unchanged by asyncio.timeout; only its own expiry surfaces
-    # as TimeoutError.
-    bound = asyncio.timeout_at(deadline)
-    try:
-        async with bound:
-            while True:
-                outcome: bool | Awaitable[bool] = condition()
-                if isinstance(outcome, Awaitable):
-                    outcome = await outcome
-                if outcome:
-                    return
-                # Clamp to the remaining budget: a poll interval larger
-                # than the timeout must not rely on cancellation to end it.
-                await asyncio.sleep(min(poll_interval, deadline - loop.time()))
-    except TimeoutError:
-        if not bound.expired():
-            raise  # A TimeoutError the predicate raised before our deadline is its own failure.
-        raise AssertionError(f"{description} within {timeout}s") from None
+
+    async def _step() -> _PendingType | None:
+        outcome: bool | Awaitable[bool] = condition()
+        if isinstance(outcome, Awaitable):
+            outcome = await outcome
+        return None if outcome else _PENDING
+
+    await _poll_until_ready(
+        _step,
+        timeout=timeout,
+        poll_interval=poll_interval,
+        on_timeout=lambda: f"{description} within {timeout}s",
+    )
 
 
 async def wait_for_job_status(
@@ -360,29 +396,46 @@ async def wait_for_job_status(
     timeout: float = 2.0,  # noqa: ASYNC109
     poll_interval: float = 0.05,
 ) -> JobRow:
-    """Poll backend.get until the job reaches the expected status."""
-    _validate_positive_finite(timeout=timeout, poll_interval=poll_interval)
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout
+    """Poll ``backend.get`` until *job_id* reaches *status*, returning the row.
+
+    Runs inside one monotonic deadline (clamping each sleep to the remaining
+    budget) so a wedged ``backend.get()`` call fails promptly with an
+    ``AssertionError`` rather than hanging the test. When the deadline expires
+    while ``backend.get()`` is in flight, the message reports that
+    ``backend.get did not return`` (plus the last completed status if an
+    earlier poll saw a row) instead of reporting ``actual: None``. A
+    ``TimeoutError`` raised by the backend before the deadline propagates
+    unwrapped, and external cancellation arrives as ``CancelledError``.
+    """
     last_row: JobRow | None = None
-    # Constructed before the ``try`` so the handler below can never see an
-    # unbound name; see wait_for_condition for the timeout/cancel semantics.
-    bound = asyncio.timeout_at(deadline)
-    try:
-        async with bound:
-            while True:
-                row = await backend.get(job_id)
-                if row is not None and _get(row, "status") == status:
-                    return row
-                last_row = row
-                await asyncio.sleep(min(poll_interval, deadline - loop.time()))
-    except TimeoutError:
-        if not bound.expired():
-            raise  # A TimeoutError the backend raised before our deadline is its own failure.
+    in_flight = False
+
+    async def _step() -> JobRow | _PendingType:
+        nonlocal last_row, in_flight
+        in_flight = True
+        row = await backend.get(job_id)
+        in_flight = False
+        if row is not None and _get(row, "status") == status:
+            return row
+        last_row = row
+        return _PENDING
+
+    def _on_timeout() -> str:
+        prefix = f"Job {job_id} did not reach status {status!r} within {timeout}s"
+        if in_flight:
+            if last_row is not None:
+                last_status = _get(last_row, "status")
+                return f"{prefix} (backend.get did not return; last status: {last_status!r})"
+            return f"{prefix} (backend.get did not return)"
         actual = _get(last_row, "status") if last_row is not None else None
-        raise AssertionError(
-            f"Job {job_id} did not reach status {status!r} within {timeout}s (actual: {actual!r})"
-        ) from None
+        return f"{prefix} (actual: {actual!r})"
+
+    return await _poll_until_ready(
+        _step,
+        timeout=timeout,
+        poll_interval=poll_interval,
+        on_timeout=_on_timeout,
+    )
 
 
 async def wait_for_leader(deps: _LeaderDeps, timeout: float = 5.0) -> None:  # noqa: ASYNC109

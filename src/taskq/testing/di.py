@@ -7,11 +7,15 @@ top of it, and tears the whole stack down in LIFO order
 then resolve a real :class:`~taskq.actor.ActorRef`'s dependency kwargs or look
 up a provider by type, with no database, driver, or worker process.
 
-The registry and the supplied actor graph are validated up front through the
-worker's own non-mutating walk (:meth:`~taskq._di.registry.ProviderRegistry.check_valid`),
-so a missing provider, dependency cycle, or scope violation fails the test at
-entry rather than surfacing later as a confusing runtime error. The caller's
-registry is never sealed or otherwise mutated.
+The caller-registered provider graph and any supplied actor graph are validated
+up front without sealing or mutating the registry
+(:meth:`~taskq._di.registry.ProviderRegistry.check_valid`), so a missing
+provider, dependency cycle, or scope violation fails the test at entry rather
+than surfacing later as a confusing runtime error. Because the harness never
+mutates the registry, it does not auto-register worker-injected built-ins
+(:class:`~taskq.backend.clock.Clock`, :class:`~taskq.settings.WorkerSettings`,
+``asyncpg.Pool``); tests for actors that inject those types register test
+providers for them explicitly on the registry.
 """
 
 from collections.abc import Callable, Iterable, Mapping
@@ -22,6 +26,7 @@ from taskq._di._validate import run_validation
 from taskq._di.registry import ProviderRegistry
 from taskq._di.scopes import ScopeChain, open_scope_chain
 from taskq._di.solver import solve_dependencies
+from taskq._shield import shield_until_complete
 from taskq.actor import ActorRef
 from taskq.settings import WorkerSettings
 
@@ -38,11 +43,14 @@ def di_test_harness(
     """Open a DI test harness over *registry* as an ``async with`` context.
 
     *actors* (a name -> ref mapping or any iterable of refs) are validated
-    alongside the registry's provider graph at entry; they are otherwise not
-    consulted, since :meth:`DITestHarness.resolve` accepts any ref. *settings*
-    defaults to a no-DB :class:`WorkerSettings`; *factory_timeout* bounds each
-    factory's first-use open and defaults to that settings'
-    ``reload_factory_timeout``.
+    alongside the caller-registered provider graph at entry without mutating
+    or sealing *registry*; they are otherwise not consulted, since
+    :meth:`DITestHarness.resolve` accepts any ref. Worker-injected built-ins
+    (``Clock``, ``WorkerSettings``, ``asyncpg.Pool``) are not auto-registered,
+    so actors requiring them must have test providers registered on *registry*.
+    *settings* defaults to a no-DB :class:`WorkerSettings` used only to supply
+    the default *factory_timeout* (``reload_factory_timeout``), which bounds
+    each factory's first-use open.
     """
     return DITestHarness(
         registry,
@@ -103,7 +111,16 @@ class DITestHarness:
                 factory_timeout=factory_timeout,
             )
             transient_scope = chain.open_transient_scope(factory_timeout=factory_timeout)
-            stack.push_async_callback(transient_scope.aclose)
+
+            async def _close_transient_scope() -> None:
+                # Hold cancellation until the active transient teardown finishes
+                # so outer scopes (LOOP -> THREAD -> PROCESS) never close while
+                # a transient provider's async cleanup is still running, then
+                # re-raise cancellation to unwind the remaining scopes.
+                if transient_scope.has_teardown_work:
+                    await shield_until_complete(transient_scope.aclose())
+
+            stack.push_async_callback(_close_transient_scope)
         except BaseException:
             self._state = "closed"
             await stack.aclose()

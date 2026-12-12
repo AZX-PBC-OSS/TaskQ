@@ -255,9 +255,14 @@ You only call `validate()` directly when you are **not** passing the registry
 to a worker, e.g. in a standalone test that builds a `ProviderRegistry` and
 resolves providers without a worker. `validate()` is idempotent: a second
 call (including the worker's) is a no-op. Tests usually reach for
-[`di_test_harness`](testing.md#the-di-test-harness) instead: it runs the same
-validation walk without sealing the registry, then opens the worker's own
-scope chain so providers can be resolved and torn down like production.
+[`di_test_harness`](testing.md#the-di-test-harness) instead: it validates only
+the caller-registered providers (and any supplied `actors=`) without mutating
+or sealing the registry, then opens the worker's own scope chain so providers
+can be resolved and torn down like production. Because the harness never
+mutates the caller's registry, it does not auto-register worker-injected
+built-ins (`Clock`, `WorkerSettings`, `asyncpg.Pool`); tests for actors that
+inject those types must register test providers for them explicitly on the
+registry.
 
 ---
 

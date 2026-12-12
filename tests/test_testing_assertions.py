@@ -575,12 +575,23 @@ async def test_wait_for_condition_external_cancel_propagates() -> None:
         await task
 
 
-_INVALID_DURATIONS = [True, False, float("nan"), float("inf"), float("-inf"), 0, -1, -0.5]
+_INVALID_DURATIONS: list[object] = [
+    True,
+    False,
+    float("nan"),
+    float("inf"),
+    float("-inf"),
+    0,
+    -1,
+    -0.5,
+    "1.0",
+    None,
+]
 
 
 @pytest.mark.parametrize("bad", _INVALID_DURATIONS)
 async def test_wait_for_condition_rejects_invalid_timeout_before_polling(
-    bad: float,
+    bad: Any,
 ) -> None:
     called = False
 
@@ -596,7 +607,7 @@ async def test_wait_for_condition_rejects_invalid_timeout_before_polling(
 
 @pytest.mark.parametrize("bad", _INVALID_DURATIONS)
 async def test_wait_for_condition_rejects_invalid_poll_interval_before_polling(
-    bad: float,
+    bad: Any,
 ) -> None:
     called = False
 
@@ -691,6 +702,17 @@ async def test_wait_for_job_status_times_out_when_row_none() -> None:
         )
 
 
+class _NeverReturningBackend:
+    """Hangs forever on the very first get call."""
+
+    def __init__(self) -> None:
+        self._never = asyncio.Event()
+
+    async def get(self, job_id: object) -> SimpleNamespace | None:
+        await self._never.wait()
+        return None  # pragma: no cover - unreachable while the event stays unset
+
+
 class _HangingBackend:
     """Returns one real row, then hangs forever on every later get."""
 
@@ -707,24 +729,45 @@ class _HangingBackend:
         return self._first_row  # pragma: no cover - unreachable while the event stays unset
 
 
-async def test_wait_for_job_status_hung_backend_fails_within_deadline_with_last_status() -> None:
-    """A backend.get that hangs on a later poll must not wedge the runner:
-    the deadline AssertionError fires promptly and reports the status the
-    last successful poll observed."""
+async def test_wait_for_job_status_first_poll_hang_reports_backend_did_not_return() -> None:
+    """When the first backend.get never returns, the failure reports the hung
+    call rather than masquerading as a missing row (actual: None)."""
+    backend = _NeverReturningBackend()
+    loop = asyncio.get_running_loop()
+    start = loop.time()
+    with pytest.raises(
+        AssertionError,
+        match=r"did not reach status 'succeeded' within 0\.1s \(backend\.get did not return\)",
+    ) as exc_info:
+        await wait_for_job_status(backend, "job-1", "succeeded", timeout=0.1, poll_interval=0.01)
+    assert "actual: None" not in str(exc_info.value)
+    assert loop.time() - start < 1.0
+
+
+async def test_wait_for_job_status_later_poll_hang_reports_hung_call_and_last_status() -> None:
+    """A backend.get that hangs on a later poll fails promptly and reports both
+    that the lookup did not return and the last completed status."""
     backend = _HangingBackend(SimpleNamespace(status="running"))
     loop = asyncio.get_running_loop()
     start = loop.time()
     with pytest.raises(
-        AssertionError, match=r"did not reach status 'succeeded' within 0.1s \(actual: 'running'\)"
+        AssertionError,
+        match=(
+            r"did not reach status 'succeeded' within 0\.1s "
+            r"\(backend\.get did not return; last status: 'running'\)"
+        ),
     ):
         await wait_for_job_status(backend, "job-1", "succeeded", timeout=0.1, poll_interval=0.01)
     assert loop.time() - start < 1.0
 
 
-async def test_wait_for_job_status_hung_backend_reports_none_when_no_row_seen() -> None:
+async def test_wait_for_job_status_later_poll_hang_after_none_reports_backend_did_not_return() -> (
+    None
+):
     backend = _HangingBackend(None)
-    with pytest.raises(AssertionError, match=r"\(actual: None\)"):
+    with pytest.raises(AssertionError, match=r"\(backend\.get did not return\)") as exc_info:
         await wait_for_job_status(backend, "job-1", "succeeded", timeout=0.1, poll_interval=0.01)
+    assert "actual: None" not in str(exc_info.value)
 
 
 async def test_wait_for_job_status_backend_timeout_error_propagates() -> None:
@@ -762,7 +805,7 @@ async def test_wait_for_job_status_external_cancel_propagates() -> None:
 
 
 @pytest.mark.parametrize("bad", _INVALID_DURATIONS)
-async def test_wait_for_job_status_rejects_invalid_timeout_before_polling(bad: float) -> None:
+async def test_wait_for_job_status_rejects_invalid_timeout_before_polling(bad: Any) -> None:
     calls: list[object] = []
 
     class _RecordingBackend:
@@ -782,7 +825,7 @@ async def test_wait_for_job_status_rejects_invalid_timeout_before_polling(bad: f
 
 @pytest.mark.parametrize("bad", _INVALID_DURATIONS)
 async def test_wait_for_job_status_rejects_invalid_poll_interval_before_polling(
-    bad: float,
+    bad: Any,
 ) -> None:
     calls: list[object] = []
 

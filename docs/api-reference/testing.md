@@ -131,13 +131,14 @@ them from the defining module:
 ## Actor seeding and one-job dispatch
 
 `seed_actors(conn, schema, *, actors=...)` and `reset_schema(conn, schema, *,
-actors=...)` accept either actor names or `ActorRef`s. A ref seeds the queue it
-declares, so an `@actor(queue="billing")` ref needs no hand-written SQL, while a
-plain name seeds `"default"`; the same name seeded on two different queues in
-one call raises `ValueError` before any SQL runs, and a bare
-`str`/`bytes` is refused rather than iterated character by character.
-`seed_actors` inserts with `ON CONFLICT (actor) DO NOTHING`, so it never
-overwrites rows a test seeded itself.
+actors=...)` accept a sequence of actor names or `ActorRef`s. A ref seeds the
+queue it declares, so an `@actor(queue="billing")` ref needs no hand-written
+SQL, while a plain name seeds `"default"`; the same name seeded on two
+different queues in one call raises `ValueError` before any SQL runs, and a
+bare `str`/`bytes`, a mapping, or any non-`str`/non-`ActorRef` element is
+rejected with `TypeError` at runtime before any SQL runs. `seed_actors` inserts
+with `ON CONFLICT (actor) DO NOTHING`, so it never overwrites rows a test
+seeded itself.
 
 `enqueue_and_dispatch_memory(backend, *, actor=..., queue=..., retry_kind=...)`
 and `enqueue_and_dispatch_pg(backend, worker_id=None, *, actor=..., queue=...,
@@ -145,19 +146,27 @@ retry_kind=...)` enqueue one job and claim it through each backend's real
 `dispatch_batch` path, returning `(job_id, worker_id)`. The PG twin creates the
 worker row bound to `queue`, so the fleet reads report the queue its jobs came
 from; both take the `RetryKind` vocabulary (`"transient"`, `"indefinite"`,
-`"non_retryable"`). Neither helper executes the job: the row is left
-`running`, locked by the returned worker id.
+`"non_retryable"`). Unlike `enqueue_and_dispatch_memory`, PostgreSQL's claim
+CTE joins `actor_config` even for uncapped actors, so `enqueue_and_dispatch_pg`
+requires a matching `actor_config` row before claiming (`"test_actor"` on
+`"default"` is included in `DEFAULT_ACTORS`; custom actors or queues must be
+seeded first via `seed_actors(...)` or `reset_schema(..., actors=[...])`).
+Neither helper executes the job: the row is left `running`, locked by the
+returned worker id.
 
 ## DI test harness: taskq.testing.di
 
 `di_test_harness(registry, *, actors=None, settings=None, factory_timeout=None)`
 boots the worker's own `PROCESS` -> `THREAD` -> `LOOP` scope chain over a
 `ProviderRegistry` and opens a harness-owned `TRANSIENT` container on top of
-it, with no database, driver, or worker process. The provider graph — and the
-supplied actor graph — is validated up front through the worker's non-mutating
-walk, so a missing provider, dependency cycle, or scope violation fails at
-entry rather than surfacing later as a confusing resolution error; the
-caller's registry is never sealed or otherwise mutated.
+it, with no database, driver, or worker process. The caller-registered provider
+graph — and any supplied actor graph — is validated up front without sealing or
+otherwise mutating the caller's registry, so a missing provider, dependency
+cycle, or scope violation fails at entry rather than surfacing later as a
+confusing resolution error. Because the harness never mutates the registry, it
+does not auto-register worker-injected built-ins (`Clock`, `WorkerSettings`,
+`asyncpg.Pool`): tests for actors injecting those types must register test
+providers explicitly on the registry.
 
 | Member | Contract |
 |---|---|
@@ -165,9 +174,10 @@ caller's registry is never sealed or otherwise mutated.
 | `await di.resolve(target, *, passthrough=None)` | The DI kwargs to spread into an `ActorRef` or plain callable. An `ActorRef`'s `payload`/`ctx` (and anything named in `passthrough`) are supplied by the caller and excluded from the result. |
 | `await di.get(type_)` | The provider registered for `type_`, resolved from its declared scope with the same caches and teardown registration as `resolve`. The static return type is `type_`'s own type. |
 
-`settings` defaults to a no-DB `WorkerSettings`, and `factory_timeout` defaults
-to that settings' `reload_factory_timeout`. Using the harness after its
-`async with` block has exited raises `RuntimeError`. The
+`settings` defaults to a no-DB `WorkerSettings` used only to supply the default
+`factory_timeout` (`reload_factory_timeout`), without registering a
+`WorkerSettings` provider. Using the harness after its `async with` block has
+exited raises `RuntimeError`. The
 [Testing guide](../guides/testing.md#the-di-test-harness) walks the usage in
 context.
 
@@ -249,15 +259,19 @@ The module also defines three `autouse` pytest fixtures —
 are deliberately left private (the test conftest imports them directly, not
 through the contract).
 
-`setup_meter` rebuilds TaskQ's import-time metric instruments from the
-canonical registry in `taskq.obs._otel._MODULE_INSTRUMENTS`, so every recorded
-counter, histogram, and up-down counter (and both per-queue worker capacity gauges)
-reaches the returned reader under its production metric name, unit,
-description, and bucket boundaries. Synchronous instruments emit no data point
-until recorded, so a fresh setup still collects nothing. Instruments outside
-that default set — the remaining observable gauges — are opted into per test
-with `extra_instruments=`, naming canonical metric names (or a
+`setup_meter` binds every synchronous module singleton in `taskq.obs._otel`
+(from `taskq.obs._otel._MODULE_INSTRUMENTS`) plus both per-queue worker
+capacity gauges and patches `get_meter` for call-time instruments, so those
+counters, histograms, and up-down counters reach the returned reader under
+their production metric name, unit, description, and bucket boundaries.
+Synchronous instruments emit no data point until recorded, so a fresh setup
+still collects nothing. The remaining observable gauges registered in
+`taskq.obs._otel._MODULE_INSTRUMENTS` are opted into per test with
+`extra_instruments=`, naming canonical metric names (or a
 `{metric_name: kind}` mapping) and never private `_module_attr` spellings.
+Import-time instruments defined in sibling modules outside `taskq.obs._otel`
+(such as `taskq.notify.*` or `taskq.admin.*`) are not part of that registry and
+are not rebound by `setup_meter`.
 
 ::: taskq.testing.otel
     options:
