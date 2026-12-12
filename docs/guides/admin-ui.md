@@ -689,7 +689,7 @@ The job detail page includes a **Cancel** button (for non-terminal jobs) and a *
 
 The Job State section's **Locked By Worker** value and each attempt row's **Worker** cell link to that worker's page (`/workers/{worker_id}`). A job with no locking worker and an attempt whose worker reference was cleared (the `job_attempts` foreign key is `ON DELETE SET NULL`) render the dash every empty cell uses, so an absent reference never leaves a link to nowhere.
 
-**A non-terminal workflow row renders no Cancel button.** Its cancel belongs to the run, not the node, so the button is replaced by a run-door panel naming the workflow run, its page link, and both doors that do own the cancel (`taskq flows cancel <run_id>` and `POST /api/runs/<run_id>/cancel`), with the workflow page link and `POST` path prefixed by the admin `base_path` when the router is mounted under one. A vanilla job whose `metadata` happens to carry a `flow_id` (with no `step_key`) still gets the ordinary form.
+**A non-terminal workflow row renders no Cancel button.** Its cancel belongs to the run, not the node, so the button is replaced by a run-door panel naming the workflow run and the doors that own the cancel. While the workflow surface is enabled, the panel links the run page and names both `taskq flows cancel <run_id>` and `POST /api/runs/<run_id>/cancel`, with those paths prefixed by the admin `base_path` when the router is mounted under one. With the surface disabled, it keeps the run id and CLI command but omits the unregistered page and POST paths. A vanilla job whose `metadata` happens to carry a `flow_id` (with no `step_key`) still gets the ordinary form.
 
 **A terminal workflow row renders no Retry button either.** Its re-arm belongs to the run, not the node, so the button is replaced by a run-door panel naming `taskq flows retry <run_id> <node_key>` for a `failed` node in a non-cancelled run. Other terminal node states and cancelled runs require a new run; for a `__flow__` root the panel also says a new run is the route (the root is not a retryable node). `wf_after_terminal_effect` leaves, `loop.escalation` rows, and vanilla jobs with a coincidental `flow_id` keep the ordinary Retry form.
 
@@ -1612,6 +1612,7 @@ The complete inventory of keys the admin wiring uses is: `taskq_pg_pool`,
 router was wired with `client=`, otherwise `None`), `taskq_templates`,
 `taskq_settings`, `taskq_base_path`, `taskq_backend`, `taskq_rate_limit_registry`,
 `taskq_actor_fire_policies`, `taskq_session_verifier`, `taskq_workflow_app`,
+`taskq_workflows_enabled` (the resolved workflow surface switch),
 `taskq_pool_backend` (the bounded read adapter, rebuilt on demand),
 `taskq_db_clock_offset`, `taskq_redis_health_cache`, and `taskq_listen_budget`
 (the per-app LISTEN semaphore, created by the first stream).

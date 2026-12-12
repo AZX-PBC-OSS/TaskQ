@@ -429,11 +429,14 @@ class _AppendHostCsp:
     Pure ASGI, and an append: Starlette runs middleware outside the route, so
     assigning the header here would drop the ``frame-ancestors`` policy the
     admin router set - the host middleware pattern
-    ``docs/guides/admin-ui.md`` documents.
+    ``docs/guides/admin-ui.md`` documents. ``policy`` is the header value the
+    host appends; the default is the strict script policy, and the mounted
+    host journeys append the fuller style policy under the same seam.
     """
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, *, policy: str = _HOST_SCRIPT_SRC) -> None:
         self.app = app
+        self.policy = policy
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -442,7 +445,7 @@ class _AppendHostCsp:
 
         async def send_with_host_policy(message: Message) -> None:
             if message["type"] == "http.response.start":
-                MutableHeaders(scope=message).append("Content-Security-Policy", _HOST_SCRIPT_SRC)
+                MutableHeaders(scope=message).append("Content-Security-Policy", self.policy)
             await send(message)
 
         await self.app(scope, receive, send_with_host_policy)

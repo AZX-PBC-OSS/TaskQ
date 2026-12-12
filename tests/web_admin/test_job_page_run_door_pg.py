@@ -1,9 +1,9 @@
 # ruff: noqa: S608  # Why: every schema interpolation is the fixture-validated per-module identifier; every caller value is $N-bound.
 """The job page's run door and the generic cancel/retry verbs, over the REAL backend.
 
-``tests/web_admin/test_attack_cancel_refusal_truth.py`` pins the page's panel and
-the route's ``409`` against a *stub* backend that raises the refusal, so nothing
-there exercises the production path the operator actually drives: the page's
+The render-tier refusal suites pin the page's panel and the route's ``409``
+against a *stub* backend that raises the refusal, so nothing there exercises
+the production path the operator actually drives: the page's
 classification reading the real row, the route's pre-checks, the real
 ``cancel_request``/``retry_job`` statement deciding, and the audit trail staying
 empty because nothing was written.
