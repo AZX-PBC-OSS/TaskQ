@@ -1540,7 +1540,12 @@ async def test_span_emitted(monkeypatch: pytest.MonkeyPatch) -> None:
 ### Setting up a test meter
 
 `taskq.testing.otel.setup_meter` creates a per-test `MeterProvider` backed by
-`InMemoryMetricReader` and patches the four core dispatch-path instruments:
+`InMemoryMetricReader` and patches every synchronous singleton in
+`taskq.obs._otel` — all counters, histograms, and the up-down counter — plus
+the worker capacity gauges and `obs.get_meter`. Emissions from those
+instruments, and from lazy instruments resolved through the patched meter,
+reach the reader. The remaining observable gauges are opt-in by canonical
+metric name through `extra_instruments`. Assertions read straight off the reader:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 from taskq.testing.otel import setup_meter, counter_value, histogram_points

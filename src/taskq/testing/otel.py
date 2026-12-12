@@ -6,7 +6,7 @@ need to set up providers, exporters, or patching themselves.
 
 import contextlib
 import logging
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from typing import Any
 
 import pytest
@@ -108,92 +108,146 @@ def setup_tracer(
     return provider, exporter
 
 
+_DEFAULT_OBSERVABLE_GAUGES: tuple[str, ...] = (
+    "taskq.worker.queue_reserved_slots",
+    "taskq.worker.queue_elastic_occupancy",
+)
+"""The observable gauges :func:`setup_meter` binds without being asked.
+
+The worker's per-queue capacity pair: the two gauges a test drives through
+``set_worker_queue_capacity_source``. Every other gauge stays opt-in so a test
+that never touches it neither runs its callback nor inherits its state.
+"""
+
+_SYNCHRONOUS_KINDS: frozenset[str] = frozenset({"counter", "histogram", "up_down_counter"})
+"""Kinds that emit no data point until recorded, so binding them adds no metric."""
+
+_UNDECLARED_KIND: object = object()
+"""Sequence entries carry no declared kind; a mapping's ``None`` is still a mismatch."""
+
+
 def setup_meter(
     monkeypatch: pytest.MonkeyPatch,
     *,
-    extra_instruments: dict[str, str] | None = None,
+    extra_instruments: Sequence[str] | Mapping[str, str] | None = None,
 ) -> InMemoryMetricReader:
-    """Create a test-scoped MeterProvider and patch ``obs.get_meter``.
+    """Create a test-scoped MeterProvider and patch the module's instruments.
 
-    By default patches the instruments used by the dispatch and consumer
-    paths.  Pass *extra_instruments* as ``{module_attr: instrument_type}``
-    (where type is ``"counter"`` or ``"histogram"``) to patch additional
-    module-level instruments.
+    By default binds every synchronous module singleton in
+    :mod:`taskq.obs._otel` (all counters, histograms and the up-down counter)
+    plus the worker capacity gauges in :data:`_DEFAULT_OBSERVABLE_GAUGES`, so
+    emissions from those singletons and from call-time instruments resolved
+    through the patched ``get_meter`` reach the returned
+    ``InMemoryMetricReader``. The instruments are re-created from
+    ``taskq.obs._otel._MODULE_INSTRUMENTS``, so they carry the canonical metric
+    name, unit, description, bucket boundaries, and gauge callbacks production
+    emits with. Synchronous instruments emit no data point until recorded, so
+    ``collect_metrics(reader)`` stays empty on a fresh setup.
 
-    Returns the ``InMemoryMetricReader`` for metric assertions.
+    *extra_instruments* opts further instruments in by canonical public metric
+    name: a sequence of names, or a ``{metric_name: kind}`` mapping whose kinds
+    are checked against the registry (``"counter"``, ``"histogram"``,
+    ``"up_down_counter"``, ``"observable_gauge"``). Names, kinds, and private
+    ``_module_attr`` spellings are all validated before anything is patched, so
+    a rejected call leaves the module singletons untouched.
     """
+    specs = _instrument_specs_to_bind(extra_instruments)
+
     from opentelemetry.sdk.metrics import MeterProvider
 
     reader = InMemoryMetricReader()
     new_provider = MeterProvider(metric_readers=[reader])
     new_meter = new_provider.get_meter(obs_mod.INSTRUMENTATION_NAME, otel_mod._version())  # type: ignore[reportPrivateUsage]  # Why: testing utility reads private module state for test-scoped meter setup.
 
-    monkeypatch.setattr(
-        otel_mod,
-        "_dispatch_duration",
-        new_meter.create_histogram("taskq.dispatch.duration", unit="s"),
-    )
-    monkeypatch.setattr(
-        otel_mod,
-        "_dispatch_failures",
-        new_meter.create_counter("taskq.dispatch.failures", unit="1"),
-    )
-    monkeypatch.setattr(
-        otel_mod,
-        "_pool_acquire_duration",
-        new_meter.create_histogram("taskq.dispatch.pool_acquire_duration", unit="s"),
-    )
-    monkeypatch.setattr(
-        otel_mod,
-        "_worker_queue_claims",
-        new_meter.create_counter("taskq.worker.queue_claims", unit="1"),
-    )
-    monkeypatch.setattr(
-        otel_mod,
-        "_budgeted_round_duration",
-        new_meter.create_histogram("taskq.dispatch.budgeted_round_duration", unit="s"),
-    )
-    monkeypatch.setattr(
-        otel_mod,
-        "_budgeted_round_failures",
-        new_meter.create_counter("taskq.dispatch.budgeted_round_failures", unit="1"),
-    )
-    new_meter.create_observable_gauge(
-        name="taskq.worker.queue_reserved_slots",
-        unit="1",
-        callbacks=[otel_mod._observe_worker_queue_reserved_slots],  # type: ignore[reportPrivateUsage]
-    )
-    new_meter.create_observable_gauge(
-        name="taskq.worker.queue_elastic_occupancy",
-        unit="1",
-        callbacks=[otel_mod._observe_worker_queue_elastic_occupancy],  # type: ignore[reportPrivateUsage]
-    )
-    monkeypatch.setattr(
-        otel_mod,
-        "_consumed_messages",
-        new_meter.create_counter("messaging.client.consumed.messages", unit="1"),
-    )
-    monkeypatch.setattr(
-        otel_mod,
-        "_process_duration",
-        new_meter.create_histogram("messaging.process.duration", unit="s"),
-    )
-    monkeypatch.setattr(
-        otel_mod,
-        "_published_messages",
-        new_meter.create_counter("messaging.client.published.messages", unit="1"),
-    )
+    for spec in specs:
+        instrument = spec.create(new_meter)
+        if spec.attr is not None:
+            monkeypatch.setattr(otel_mod, spec.attr, instrument)
     monkeypatch.setattr(otel_mod, "get_meter", lambda: new_meter)
     monkeypatch.setattr(obs_mod, "get_meter", lambda: new_meter)
-
-    if extra_instruments:
-        for attr, kind in extra_instruments.items():
-            if kind == "counter":
-                monkeypatch.setattr(otel_mod, attr, new_meter.create_counter(attr, unit="1"))
-            elif kind == "histogram":
-                monkeypatch.setattr(otel_mod, attr, new_meter.create_histogram(attr, unit="s"))
-
     return reader
+
+
+def _instrument_specs_to_bind(
+    extra_instruments: Sequence[str] | Mapping[str, str] | None,
+) -> list[otel_mod._InstrumentSpec]:
+    """Resolve and validate every instrument :func:`setup_meter` will bind.
+
+    Reads the registry and the caller's request only; validation finishing
+    before the first ``monkeypatch.setattr`` is what makes a rejected call
+    leave :mod:`taskq.obs._otel` untouched.
+    """
+    registry = otel_mod._MODULE_INSTRUMENTS
+    specs = [
+        spec
+        for spec in registry.values()
+        if spec.kind in _SYNCHRONOUS_KINDS or spec.name in _DEFAULT_OBSERVABLE_GAUGES
+    ]
+    bound = {spec.name for spec in specs}
+    for spec in _requested_specs(extra_instruments, registry):
+        if spec.name not in bound:
+            bound.add(spec.name)
+            specs.append(spec)
+    return specs
+
+
+def _requested_specs(
+    extra_instruments: Sequence[str] | Mapping[str, str] | None,
+    registry: Mapping[str, otel_mod._InstrumentSpec],
+) -> list[otel_mod._InstrumentSpec]:
+    """Resolve the caller's *extra_instruments* onto their registry specs."""
+    if extra_instruments is None:
+        return []
+    if isinstance(extra_instruments, str | bytes):
+        raise TypeError(
+            "extra_instruments takes a sequence of canonical metric names or a "
+            "{metric_name: kind} mapping, not a bare " + type(extra_instruments).__name__
+        )
+    entries: list[tuple[object, object]]
+    if isinstance(extra_instruments, Mapping):
+        entries = list(extra_instruments.items())
+    else:
+        entries = [(name, _UNDECLARED_KIND) for name in extra_instruments]
+
+    resolved: list[otel_mod._InstrumentSpec] = []
+    for name, declared_kind in entries:
+        if not isinstance(name, str):
+            raise TypeError(
+                f"extra_instruments metric names must be str, not {type(name).__name__}"
+            )
+        resolved.append(_resolve_instrument(name, registry, declared_kind))
+    return resolved
+
+
+def _resolve_instrument(
+    name: str,
+    registry: Mapping[str, otel_mod._InstrumentSpec],
+    declared_kind: object,
+) -> otel_mod._InstrumentSpec:
+    """Map one requested canonical metric name onto its registry spec."""
+    if name.startswith("_"):
+        attribute_match = next((spec for spec in registry.values() if spec.attr == name), None)
+        if attribute_match is not None:
+            raise ValueError(
+                "extra_instruments takes canonical metric names, not private module "
+                f"attributes: pass {attribute_match.name!r} instead of {name!r}"
+            )
+        raise ValueError(
+            f"unknown metric name {name!r}: extra_instruments takes canonical metric "
+            "names, not private module attributes"
+        )
+    spec = registry.get(name)
+    if spec is None:
+        raise ValueError(
+            f"unknown metric name {name!r}: extra_instruments takes a canonical metric "
+            "name registered in taskq.obs._otel._MODULE_INSTRUMENTS"
+        )
+    if declared_kind is not _UNDECLARED_KIND and declared_kind != spec.kind:
+        raise ValueError(
+            f"{name!r} is registered as a {spec.kind}, not a {declared_kind}; "
+            "the kind is fixed by the production instrument"
+        )
+    return spec
 
 
 def restore_otel_enabled(saved: bool) -> None:

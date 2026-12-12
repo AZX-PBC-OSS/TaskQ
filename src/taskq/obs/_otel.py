@@ -5,7 +5,11 @@ failures never propagate to user or actor code.  All metric instruments
 are module-level singletons created at import time from the global meter provider,
 except the call-time-resolved ones behind :func:`_lazy_counter` /
 :func:`_lazy_histogram` (see there for why the singleton pattern does not
-fit them).
+fit them).  Every import-time instrument is declared once in
+:data:`_MODULE_INSTRUMENTS`, the registry that records its canonical metric
+name, unit, description, bucket advisory and gauge callbacks, and from which
+:func:`taskq.testing.otel.setup_meter` recreates its default and requested
+instruments on a test meter.
 
 Label cardinality contract
 --------------------------
@@ -46,13 +50,22 @@ import importlib.metadata
 import sys
 import time
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
-from typing import Literal, Protocol
+from dataclasses import dataclass
+from typing import Literal, Protocol, assert_never
 from weakref import WeakKeyDictionary
 
 import structlog
 from opentelemetry import metrics, trace
 from opentelemetry.context import Context
-from opentelemetry.metrics import CallbackOptions, Counter, Histogram, Meter, Observation
+from opentelemetry.metrics import (
+    CallbackOptions,
+    Counter,
+    Histogram,
+    Meter,
+    ObservableGauge,
+    Observation,
+    UpDownCounter,
+)
 from opentelemetry.trace import Span, StatusCode, Tracer
 from opentelemetry.util.types import Attributes
 
@@ -269,6 +282,161 @@ def get_meter() -> Meter:
     return _library_meter
 
 
+type _InstrumentKind = Literal["counter", "histogram", "up_down_counter", "observable_gauge"]
+"""The instrument kinds :class:`_InstrumentSpec` describes."""
+
+type _GaugeCallback = Callable[[CallbackOptions], Iterable[Observation]]
+"""An observable gauge's collection callback."""
+
+
+@dataclass(frozen=True, slots=True)
+class _InstrumentSpec:
+    """Declarative identity of one import-time module instrument.
+
+    ``name`` is the canonical public metric name; ``attr`` is the module
+    attribute the singleton is bound to (``None`` for the gauges registered
+    only for their callback).  The rest is everything another meter needs to
+    recreate the instrument faithfully: unit, description, histogram bucket
+    advisory, and gauge callbacks.
+
+    The module builds each singleton through the ``create_*`` methods below,
+    and :func:`taskq.testing.otel.setup_meter` rebuilds its default and
+    requested instruments from these same specs on its test meter, so a
+    production instrument and its test double cannot drift in name, unit,
+    description, or buckets.
+    """
+
+    name: str
+    kind: _InstrumentKind
+    attr: str | None = None
+    unit: str = ""
+    description: str = ""
+    boundaries: tuple[float, ...] = ()
+    callbacks: tuple[_GaugeCallback, ...] = ()
+
+    def create_counter(self, meter: Meter) -> Counter:
+        return meter.create_counter(self.name, unit=self.unit, description=self.description)
+
+    def create_histogram(self, meter: Meter) -> Histogram:
+        return meter.create_histogram(
+            self.name,
+            unit=self.unit,
+            description=self.description,
+            explicit_bucket_boundaries_advisory=self.boundaries or None,
+        )
+
+    def create_up_down_counter(self, meter: Meter) -> UpDownCounter:
+        return meter.create_up_down_counter(self.name, unit=self.unit, description=self.description)
+
+    def create_observable_gauge(self, meter: Meter) -> ObservableGauge:
+        return meter.create_observable_gauge(
+            self.name,
+            callbacks=list(self.callbacks),
+            unit=self.unit,
+            description=self.description,
+        )
+
+    def create(self, meter: Meter) -> Counter | Histogram | UpDownCounter | ObservableGauge:
+        """Create this spec's instrument on *meter*, dispatching on its kind."""
+        match self.kind:
+            case "counter":
+                return self.create_counter(meter)
+            case "histogram":
+                return self.create_histogram(meter)
+            case "up_down_counter":
+                return self.create_up_down_counter(meter)
+            case "observable_gauge":
+                return self.create_observable_gauge(meter)
+            case _ as unhandled:
+                assert_never(unhandled)
+
+
+_MODULE_INSTRUMENTS: dict[str, _InstrumentSpec] = {}
+"""Every import-time instrument this module owns, keyed by canonical metric name.
+
+The single source of truth for the module singletons below and for
+:func:`taskq.testing.otel.setup_meter`, which rebuilds the selected instruments
+on a test meter. Populated at import time by the ``_module_*`` factories that
+create each singleton, so an instrument cannot exist without its spec and a
+spec cannot exist without its instrument.
+"""
+
+
+def _record(spec: _InstrumentSpec) -> _InstrumentSpec:
+    """Add *spec* to :data:`_MODULE_INSTRUMENTS`, the module's one registry."""
+    _MODULE_INSTRUMENTS[spec.name] = spec
+    return spec
+
+
+def _module_counter(name: str, *, attr: str, unit: str = "", description: str = "") -> Counter:
+    """Register and create the counter singleton bound to the module *attr*."""
+    spec = _record(
+        _InstrumentSpec(name=name, kind="counter", attr=attr, unit=unit, description=description)
+    )
+    return spec.create_counter(get_meter())
+
+
+def _module_histogram(
+    name: str,
+    *,
+    attr: str,
+    unit: str = "",
+    description: str = "",
+    boundaries: tuple[float, ...] = (),
+) -> Histogram:
+    """Register and create the histogram singleton bound to the module *attr*."""
+    spec = _record(
+        _InstrumentSpec(
+            name=name,
+            kind="histogram",
+            attr=attr,
+            unit=unit,
+            description=description,
+            boundaries=boundaries,
+        )
+    )
+    return spec.create_histogram(get_meter())
+
+
+def _module_up_down_counter(
+    name: str, *, attr: str, unit: str = "", description: str = ""
+) -> UpDownCounter:
+    """Register and create the up-down counter singleton bound to the module *attr*."""
+    spec = _record(
+        _InstrumentSpec(
+            name=name, kind="up_down_counter", attr=attr, unit=unit, description=description
+        )
+    )
+    return spec.create_up_down_counter(get_meter())
+
+
+def _module_observable_gauge(
+    name: str,
+    *,
+    callbacks: Sequence[_GaugeCallback],
+    attr: str | None = None,
+    unit: str = "",
+    description: str = "",
+) -> ObservableGauge:
+    """Register and create an observable gauge.
+
+    Binds the singleton to the module *attr* when one is given; a gauge with
+    no *attr* is registered for its callback alone, which is how the
+    always-on process gauges are wired.
+    """
+    spec = _record(
+        _InstrumentSpec(
+            name=name,
+            kind="observable_gauge",
+            attr=attr,
+            unit=unit,
+            description=description,
+            callbacks=tuple(callbacks),
+        )
+    )
+    return spec.create_observable_gauge(get_meter())
+
+
 def _record_scrubbed_error(span: Span, exc: BaseException) -> None:
     """Give *span* a scrubbed error signal for whichever half the call site left unset.
 
@@ -387,10 +555,13 @@ def record_cancel_requested() -> None:
         _log.warning("otel-metric-record-failed", instrument_name="taskq.cancellation.requested")
 
 
-_cancellation_requested = get_meter().create_counter("taskq.cancellation.requested")
+_cancellation_requested = _module_counter(
+    "taskq.cancellation.requested", attr="_cancellation_requested"
+)
 
-_cancels_actored = get_meter().create_counter(
+_cancels_actored = _module_counter(
     "taskq.jobs.cancels_actored",
+    attr="_cancels_actored",
     description=(
         "Operator cancel requests this worker observed in its cancel-poll "
         "and began acting on (the cooperative observation, or the "
@@ -433,8 +604,9 @@ def record_cancel_actored(actor: str) -> None:
         _log.warning("otel-metric-record-failed", instrument_name="taskq.jobs.cancels_actored")
 
 
-_backpressure_errors = get_meter().create_counter(
+_backpressure_errors = _module_counter(
     "taskq.backpressure.errors",
+    attr="_backpressure_errors",
     description=(
         "Synchronous backpressure signals raised at enqueue. "
         "Attributes: actor (registered actor name, bounded cardinality; the "
@@ -488,8 +660,9 @@ def _resolve_error_type(error_type: str | None) -> str:
     return type(active).__name__ if active is not None else "unknown"
 
 
-_capacity_refresh_failures = get_meter().create_counter(
+_capacity_refresh_failures = _module_counter(
     "taskq.backpressure.capacity_refresh_failures",
+    attr="_capacity_refresh_failures",
     description=(
         "Failed refreshes of the enqueue-side actor_config capacity cache. "
         "Attributes: degraded ('stale_snapshot' when a previous snapshot is "
@@ -538,8 +711,9 @@ def record_capacity_refresh_failure(*, has_snapshot: bool, error_type: str | Non
         )
 
 
-_deadline_exceeded_sweep_jobs_failed = get_meter().create_counter(
+_deadline_exceeded_sweep_jobs_failed = _module_counter(
     "taskq.deadline_exceeded_sweep.jobs_failed",
+    attr="_deadline_exceeded_sweep_jobs_failed",
     description="Jobs transitioned to failed by the deadline-exceeded sweep, labeled by actor.",
     unit="1",
 )
@@ -564,8 +738,9 @@ def record_deadline_exceeded_swept(actor: str, count: int = 1) -> None:
     record_job_timeout(actor, kind="schedule_to_close", count=count)
 
 
-_reclaimed_jobs = get_meter().create_counter(
+_reclaimed_jobs = _module_counter(
     "taskq.jobs.reclaimed",
+    attr="_reclaimed_jobs",
     description=(
         "Running jobs reclaimed by the expired-locks sweep (the holder broke "
         "its liveness promise - lease expiry or heartbeat timeout), labeled "
@@ -598,8 +773,9 @@ def record_reclaimed_jobs(actor: str, disposition: str, count: int = 1) -> None:
         _log.warning("otel-metric-record-failed", instrument_name="taskq.jobs.reclaimed")
 
 
-_caller_page_deferrals = get_meter().create_counter(
+_caller_page_deferrals = _module_counter(
     "taskq.jobs.caller_page_deferrals",
+    attr="_caller_page_deferrals",
     description=(
         "Crashed-reclaim deferrals granted to a caller-held page: the sweep "
         "found an expired running row still carrying the caller page's hold "
@@ -632,8 +808,9 @@ def record_caller_page_deferrals(actor: str, count: int = 1) -> None:
         )
 
 
-_chain_barrier_settled = get_meter().create_counter(
+_chain_barrier_settled = _module_counter(
     "taskq.workflows.chain_barrier.settled",
+    attr="_chain_barrier_settled",
     description=(
         "Chain barriers settled, by outcome and by the seat that settled "
         "them. outcome=released is the healthy reactive release; "
@@ -735,8 +912,9 @@ def bounded_queue_label(queue: str) -> str:
     return _bounded_queue(queue)
 
 
-_published_messages = get_meter().create_counter(
+_published_messages = _module_counter(
     "messaging.client.published.messages",
+    attr="_published_messages",
     description=(
         "Count of jobs enqueued, labeled by actor and queue "
         "(queue capped at the first _MAX_QUEUE_LABEL_VALUES distinct "
@@ -758,8 +936,9 @@ def record_published_message(actor: str, queue: str) -> None:
     _published_messages.add(1, {"actor": actor, "queue": _bounded_queue(queue)})
 
 
-_dispatch_duration = get_meter().create_histogram(
+_dispatch_duration = _module_histogram(
     "taskq.dispatch.duration",
+    attr="_dispatch_duration",
     description=(
         "Dispatch query latency (SQL execution only), labeled by queue "
         "(capped -- see _bounded_queue)."
@@ -770,7 +949,7 @@ _dispatch_duration = get_meter().create_histogram(
     # the 0..10000 set (unit-agnostic), which renders every healthy
     # sub-50ms dispatch as a ~4.95s p99 - the alert firing on a healthy
     # fleet (review proven: mass in the le=5s bucket quantiles to 4.95).
-    explicit_bucket_boundaries_advisory=(
+    boundaries=(
         0.001,
         0.0025,
         0.005,
@@ -798,8 +977,9 @@ def record_dispatch_duration(queue: str, elapsed: float) -> None:
     _dispatch_duration.record(elapsed, {"queue": _bounded_queue(queue)})
 
 
-_pool_acquire_duration = get_meter().create_histogram(
+_pool_acquire_duration = _module_histogram(
     "taskq.dispatch.pool_acquire_duration",
+    attr="_pool_acquire_duration",
     description=(
         "Dispatch round pool-acquire wait (no SQL), labeled by queue "
         "(capped -- see _bounded_queue). Kept apart from "
@@ -812,7 +992,7 @@ _pool_acquire_duration = get_meter().create_histogram(
     # Seconds-scaled: healthy waits are sub-second, pool exhaustion runs
     # to the dispatcher command timeout; the SDK's default 0..10000
     # boundaries cannot express that range usefully.
-    explicit_bucket_boundaries_advisory=(
+    boundaries=(
         0.001,
         0.005,
         0.01,
@@ -841,8 +1021,9 @@ def record_pool_acquire_duration(queue: str, elapsed: float) -> None:
     _pool_acquire_duration.record(elapsed, {"queue": _bounded_queue(queue)})
 
 
-_dispatch_failures = get_meter().create_counter(
+_dispatch_failures = _module_counter(
     "taskq.dispatch.failures",
+    attr="_dispatch_failures",
     description=(
         "Count of dispatch rounds that raised before returning a claim set, "
         "labeled by queue (capped -- see _bounded_queue) and error_type "
@@ -881,8 +1062,9 @@ type QueueClaimTranche = Literal["reserved", "elastic"]
 type BudgetedDispatchStage = Literal["acquire", "resolve_state", "pass1", "pass2"]
 """Which stage of a budgeted dispatch round raised."""
 
-_worker_queue_claims = get_meter().create_counter(
+_worker_queue_claims = _module_counter(
     "taskq.worker.queue_claims",
+    attr="_worker_queue_claims",
     description=(
         "Jobs claimed in budgeted dispatch mode, labeled by routing queue "
         "(capped -- see _bounded_queue) and tranche ('reserved' | 'elastic')."
@@ -898,15 +1080,16 @@ def record_worker_queue_claims(queue: str, *, tranche: QueueClaimTranche, count:
     _worker_queue_claims.add(count, {"queue": _bounded_queue(queue), "tranche": tranche})
 
 
-_budgeted_round_duration = get_meter().create_histogram(
+_budgeted_round_duration = _module_histogram(
     "taskq.dispatch.budgeted_round_duration",
+    attr="_budgeted_round_duration",
     description=(
         "Total wall-clock duration of a budgeted dispatch round (including pool "
         "acquisition wait, queue-state resolution, Pass 1, and Pass 2 through "
         "completion or failure)."
     ),
     unit="s",
-    explicit_bucket_boundaries_advisory=(
+    boundaries=(
         0.001,
         0.0025,
         0.005,
@@ -930,8 +1113,9 @@ def record_budgeted_dispatch_duration(elapsed: float) -> None:
     _budgeted_round_duration.record(elapsed)
 
 
-_budgeted_round_failures = get_meter().create_counter(
+_budgeted_round_failures = _module_counter(
     "taskq.dispatch.budgeted_round_failures",
+    attr="_budgeted_round_failures",
     description=(
         "Budgeted dispatch rounds that failed, labeled by stage "
         "('acquire' | 'resolve_state' | 'pass1' | 'pass2')."
@@ -947,8 +1131,9 @@ def record_budgeted_dispatch_failure(*, stage: BudgetedDispatchStage) -> None:
     _budgeted_round_failures.add(1, {"stage": stage})
 
 
-_corrupt_dispatch_rows = get_meter().create_counter(
+_corrupt_dispatch_rows = _module_counter(
     "taskq.dispatch.corrupt_rows",
+    attr="_corrupt_dispatch_rows",
     description=(
         "Count of claimed rows whose jsonb columns could not be decoded to "
         "the row contract, labeled by queue (capped -- see _bounded_queue) "
@@ -974,8 +1159,9 @@ def record_corrupt_dispatch_row(queue: str, column: str) -> None:
     _corrupt_dispatch_rows.add(1, {"queue": _bounded_queue(queue), "column": column})
 
 
-_consumed_messages = get_meter().create_counter(
+_consumed_messages = _module_counter(
     "messaging.client.consumed.messages",
+    attr="_consumed_messages",
     description=(
         "Count of jobs consumed, labeled by actor, queue (capped -- see "
         "_bounded_queue), and outcome."
@@ -1095,8 +1281,9 @@ def record_loop_stall_attribution(actor: str | None, *, kind: str) -> None:
     )
 
 
-_process_duration = get_meter().create_histogram(
+_process_duration = _module_histogram(
     "messaging.process.duration",
+    attr="_process_duration",
     description=(
         "Job execution duration, labeled by actor, queue (capped -- see "
         "_bounded_queue) and outcome (the consumed-messages outcome set), so "
@@ -1108,7 +1295,7 @@ _process_duration = get_meter().create_histogram(
     # outcome-split distributions ("p95 far above p50"), and the SDK's
     # default 0..10000 boundaries render every sub-5s attempt as a ~4.95s
     # quantile - the documented read impossible.
-    explicit_bucket_boundaries_advisory=(
+    boundaries=(
         0.005,
         0.01,
         0.025,
@@ -1274,8 +1461,9 @@ def record_job_timeout(actor: str, *, kind: TimeoutKind, count: int = 1) -> None
 #: ``taskq.obs`` surface, and dropping them would be a breaking change for a
 #: value the callers already have to hand.
 
-_lock_expires_in_seconds = get_meter().create_histogram(
+_lock_expires_in_seconds = _module_histogram(
     "taskq.lock.expires_in_seconds",
+    attr="_lock_expires_in_seconds",
     description=(
         "Lease remaining on this worker's job locks at the moment the "
         "heartbeat's jobs-lock UPDATE landed: lock_lease minus the gap since "
@@ -1287,7 +1475,7 @@ _lock_expires_in_seconds = get_meter().create_histogram(
         "histogram. No dimensions."
     ),
     unit="s",
-    explicit_bucket_boundaries_advisory=(0, 5, 10, 15, 20, 30, 45, 60),
+    boundaries=(0, 5, 10, 15, 20, 30, 45, 60),
 )
 
 
@@ -1306,14 +1494,16 @@ def record_lock_expires_in_seconds(worker_id: str, remaining_ttl: float) -> None
     _lock_expires_in_seconds.record(remaining_ttl)
 
 
-_heartbeat_misses = get_meter().create_counter(
+_heartbeat_misses = _module_counter(
     "taskq.heartbeat.misses",
+    attr="_heartbeat_misses",
     description="Heartbeat renewal failures.",
     unit="1",
 )
 
-_lease_renewal_skipped = get_meter().create_counter(
+_lease_renewal_skipped = _module_counter(
     "taskq.heartbeat.lease_renewal_skipped",
+    attr="_lease_renewal_skipped",
     description=(
         "Due job-lock leases a heartbeat beat could not renew because "
         "another transaction held the row (the lock-first renewal's "
@@ -1354,8 +1544,9 @@ def record_heartbeat_miss(worker_id: str) -> None:
     _heartbeat_misses.add(1)
 
 
-_slot_pool_acquire_failures = get_meter().create_counter(
+_slot_pool_acquire_failures = _module_counter(
     "taskq.worker.slot_pool.acquire_failures",
+    attr="_slot_pool_acquire_failures",
     description=(
         "Bounded acquires from the per-slot transaction pool that failed "
         "(timeout or connection error). An acquire failure is "
@@ -1444,8 +1635,9 @@ def _observe_slot_pool_occupancy(options: CallbackOptions) -> Iterable[Observati
     yield Observation(in_use)
 
 
-_slot_pool_occupancy_gauge = get_meter().create_observable_gauge(
-    name="taskq.worker.slot_pool.connections_in_use",
+_slot_pool_occupancy_gauge = _module_observable_gauge(
+    "taskq.worker.slot_pool.connections_in_use",
+    attr="_slot_pool_occupancy_gauge",
     description=(
         "Connections of the per-slot transaction pool currently held by "
         "dispatching jobs. A pool pinned at its maximum for hours with "
@@ -1506,8 +1698,9 @@ def _observe_pool_occupancy(options: CallbackOptions) -> Iterable[Observation]:
         yield Observation(in_use, {"role": role})
 
 
-_pool_occupancy_gauge = get_meter().create_observable_gauge(
-    name="taskq.pool.connections_in_use",
+_pool_occupancy_gauge = _module_observable_gauge(
+    "taskq.pool.connections_in_use",
+    attr="_pool_occupancy_gauge",
     description=(
         "Connections of one TaskQ-built role pool currently checked out. "
         "Compare against the role's configured pool ceiling for saturation; "
@@ -1518,8 +1711,9 @@ _pool_occupancy_gauge = get_meter().create_observable_gauge(
 )
 
 
-_pool_reconnects = get_meter().create_counter(
+_pool_reconnects = _module_counter(
     "taskq.pool.reconnects_total",
+    attr="_pool_reconnects",
     description=(
         "Physical connections a TaskQ-built role pool opened after its first "
         "generation (warm set plus initial growth up to pool ceiling), i.e. "
@@ -1597,8 +1791,8 @@ def _observe_worker_max_concurrency(options: CallbackOptions) -> Iterable[Observ
     yield Observation(source[1])
 
 
-get_meter().create_observable_gauge(
-    name="taskq.worker.active_jobs",
+_module_observable_gauge(
+    "taskq.worker.active_jobs",
     description=(
         "Jobs in flight on this worker process. No dimensions: one series "
         "per process. Divide by taskq.worker.max_concurrency for utilisation."
@@ -1607,8 +1801,8 @@ get_meter().create_observable_gauge(
     callbacks=[_observe_worker_active_jobs],
 )
 
-get_meter().create_observable_gauge(
-    name="taskq.worker.max_concurrency",
+_module_observable_gauge(
+    "taskq.worker.max_concurrency",
     description=(
         "This worker process's configured max_concurrency, the ceiling "
         "taskq.worker.active_jobs saturates against. No dimensions."
@@ -1711,8 +1905,8 @@ def _observe_worker_queue_elastic_occupancy(options: CallbackOptions) -> Iterabl
         yield Observation(value, {"queue": label})
 
 
-get_meter().create_observable_gauge(
-    name="taskq.worker.queue_reserved_slots",
+_module_observable_gauge(
+    "taskq.worker.queue_reserved_slots",
     description=(
         "Per-queue reserved worker slots broken down by state ('used' | 'free'), "
         "labeled by queue (capped -- see _bounded_queue)."
@@ -1721,8 +1915,8 @@ get_meter().create_observable_gauge(
     callbacks=[_observe_worker_queue_reserved_slots],
 )
 
-get_meter().create_observable_gauge(
-    name="taskq.worker.queue_elastic_occupancy",
+_module_observable_gauge(
+    "taskq.worker.queue_elastic_occupancy",
     description=(
         "Per-queue occupancy currently drawing from the shared elastic slot pool "
         "(max(0, occupancy[queue] - reserved[queue])), labeled by queue "
@@ -1780,8 +1974,9 @@ def _observe_queue_depth(options: CallbackOptions) -> Iterable[Observation]:
     return _observe_capped_per_queue(_queue_depth_cache)
 
 
-_queue_depth_gauge = get_meter().create_observable_gauge(
-    name="taskq.queue.depth",
+_queue_depth_gauge = _module_observable_gauge(
+    "taskq.queue.depth",
+    attr="_queue_depth_gauge",
     description=(
         "Number of pending/scheduled jobs per queue, sampled by the leader "
         "(capped: the _MAX_QUEUE_LABEL_VALUES deepest queues keep their own "
@@ -1839,8 +2034,9 @@ def _observe_queue_depth_by_status(options: CallbackOptions) -> Iterable[Observa
     return _observe_capped_per_queue_status(_queue_depth_by_status_cache)
 
 
-_queue_depth_by_status_gauge = get_meter().create_observable_gauge(
-    name="taskq.queue.depth_by_status",
+_queue_depth_by_status_gauge = _module_observable_gauge(
+    "taskq.queue.depth_by_status",
+    attr="_queue_depth_by_status_gauge",
     description=(
         "Pending and scheduled jobs per (queue, status), sampled by the "
         "leader in the same tick as taskq.queue.depth (same cap: the "
@@ -1880,8 +2076,9 @@ def _observe_queue_live_workers(options: CallbackOptions) -> Iterable[Observatio
     return _observe_capped_per_queue(_queue_live_workers_cache)
 
 
-_queue_live_workers_gauge = get_meter().create_observable_gauge(
-    name="taskq.queue.live_workers",
+_queue_live_workers_gauge = _module_observable_gauge(
+    "taskq.queue.live_workers",
+    attr="_queue_live_workers_gauge",
     description=(
         "Workers whose last_seen_at is within the liveness window, per queue "
         "they subscribe to, sampled by the leader with taskq.queue.depth "
@@ -1922,8 +2119,9 @@ def _observe_queue_utilization(options: CallbackOptions) -> Iterable[Observation
     return _observe_capped_per_queue(_queue_utilization_cache)
 
 
-_queue_utilization_gauge = get_meter().create_observable_gauge(
-    name="taskq.queue.utilization",
+_queue_utilization_gauge = _module_observable_gauge(
+    "taskq.queue.utilization",
+    attr="_queue_utilization_gauge",
     description=(
         "Due depth divided by effective capacity (routed actor capacity x "
         "live workers) per queue, sampled by the leader with "
@@ -1966,8 +2164,9 @@ def _observe_queue_paused(options: CallbackOptions) -> Iterable[Observation]:
     return _observe_capped_per_queue(_queue_paused_cache)
 
 
-_queue_paused_gauge = get_meter().create_observable_gauge(
-    name="taskq.queue.paused",
+_queue_paused_gauge = _module_observable_gauge(
+    "taskq.queue.paused",
+    attr="_queue_paused_gauge",
     description=(
         "1 while a queue's operators have paused it (queues.paused_at is "
         "set), 0 while it is running, sampled by the leader with "
@@ -2004,8 +2203,9 @@ def _observe_queue_paused_age(options: CallbackOptions) -> Iterable[Observation]
     return _observe_capped_per_queue(_queue_paused_age_cache)
 
 
-_queue_paused_age_gauge = get_meter().create_observable_gauge(
-    name="taskq.queue.paused_age_seconds",
+_queue_paused_age_gauge = _module_observable_gauge(
+    "taskq.queue.paused_age_seconds",
+    attr="_queue_paused_age_gauge",
     description=(
         "Seconds since the queue was paused, per paused queue only, sampled "
         "by the leader with taskq.queue.paused (same cap: the largest "
@@ -2086,8 +2286,9 @@ def _observe_stranded_jobs(options: CallbackOptions) -> Iterable[Observation]:
         yield Observation(count, {"actor": actor, "reason": reason})
 
 
-_stranded_jobs_gauge = get_meter().create_observable_gauge(
-    name="taskq.jobs.stranded",
+_stranded_jobs_gauge = _module_observable_gauge(
+    "taskq.jobs.stranded",
+    attr="_stranded_jobs_gauge",
     description=(
         "Pending/scheduled jobs that cannot make progress, sampled by the "
         "leader. Attributes: actor, reason ('no_actor_config', the actor "
@@ -2125,8 +2326,9 @@ def _observe_reservation_slots(options: CallbackOptions) -> Iterable[Observation
         yield Observation(count, {"bucket": bucket})
 
 
-_reservation_slots_gauge = get_meter().create_observable_gauge(
-    name="taskq.reservation.slots_used",
+_reservation_slots_gauge = _module_observable_gauge(
+    "taskq.reservation.slots_used",
+    attr="_reservation_slots_gauge",
     description="In-use reservation slots per bucket, sampled by the leader.",
     unit="1",
     callbacks=[_observe_reservation_slots],
@@ -2176,8 +2378,9 @@ def clear_run_reservations_cache() -> None:
     _run_reservations_cache = {}
 
 
-_run_reservations_gauge = get_meter().create_observable_gauge(
-    name="taskq.reservation.run_holds",
+_run_reservations_gauge = _module_observable_gauge(
+    "taskq.reservation.run_holds",
+    attr="_run_reservations_gauge",
     description=(
         "Root-coupled run-reservation slot holds, by state: 'live' "
         "(the run's root is still live, or its graph is still unwinding under "
@@ -2189,8 +2392,9 @@ _run_reservations_gauge = get_meter().create_observable_gauge(
     callbacks=[_observe_run_reservations],
 )
 
-_run_reservations_oldest_age_gauge = get_meter().create_observable_gauge(
-    name="taskq.reservation.oldest_reclaimable_run_hold_seconds",
+_run_reservations_oldest_age_gauge = _module_observable_gauge(
+    "taskq.reservation.oldest_reclaimable_run_hold_seconds",
+    attr="_run_reservations_oldest_age_gauge",
     description=(
         "Age in seconds of the oldest reclaimable run-coupled reservation "
         "hold (0 when none is due). A value that keeps growing while "
@@ -2202,8 +2406,9 @@ _run_reservations_oldest_age_gauge = get_meter().create_observable_gauge(
 )
 
 
-_progress_publish_failures = get_meter().create_counter(
+_progress_publish_failures = _module_counter(
     "taskq.progress.publish_failures",
+    attr="_progress_publish_failures",
     description=(
         "Redis publish failures for progress fanout. "
         "Attributes: channel ('per_job' | 'root' | 'global'), error_type (exception class name)."
@@ -2275,8 +2480,9 @@ def record_sub_enqueue_failure(actor: str, count: int, error_type: str | None = 
     ).add(count, {"actor": actor, "error_type": _resolve_error_type(error_type)})
 
 
-_ratelimit_refund_failures = get_meter().create_counter(
+_ratelimit_refund_failures = _module_counter(
     "taskq.ratelimit.refund_failures",
+    attr="_ratelimit_refund_failures",
     description=(
         "Rate-limit refund/rollback failures and unrecovered in-flight acquires, "
         "labeled by bucket, backend, and error_type (exception class name, a "
@@ -2662,8 +2868,9 @@ def _observe_keyed_reclaim_pending(options: CallbackOptions) -> Iterable[Observa
     yield Observation(_keyed_reclaim_pending)
 
 
-_keyed_reclaim_pending_gauge = get_meter().create_observable_gauge(
-    name="taskq.ratelimit.reclaim_pending",
+_keyed_reclaim_pending_gauge = _module_observable_gauge(
+    "taskq.ratelimit.reclaim_pending",
+    attr="_keyed_reclaim_pending_gauge",
     description=(
         "Evicted keyed bucket names, reservations and rate limits alike, "
         "waiting for their rows (slot or bucket) to be reclaimed by the next "
@@ -2714,8 +2921,9 @@ def _observe_ratelimit_bucket_tokens(options: CallbackOptions) -> Iterable[Obser
         yield Observation(tokens, {"bucket": bucket, "kind": kind})
 
 
-_ratelimit_bucket_tokens_gauge = get_meter().create_observable_gauge(
-    name="taskq.ratelimit.bucket_tokens",
+_ratelimit_bucket_tokens_gauge = _module_observable_gauge(
+    "taskq.ratelimit.bucket_tokens",
+    attr="_ratelimit_bucket_tokens_gauge",
     description=(
         "Admission budget currently left in each rate-limit bucket: "
         "tokens_remaining for a token bucket, remaining admissions for a "
@@ -2736,14 +2944,16 @@ _ratelimit_bucket_tokens_gauge = get_meter().create_observable_gauge(
 )
 
 
-_leader_election_attempts = get_meter().create_counter(
+_leader_election_attempts = _module_counter(
     "taskq.leader.election_attempts",
+    attr="_leader_election_attempts",
     description="Leader election attempts. No dimensions.",
     unit="1",
 )
 
-_leader_election_failures = get_meter().create_counter(
+_leader_election_failures = _module_counter(
     "taskq.leader.election_failures",
+    attr="_leader_election_failures",
     description="Election attempts that did not win the lock. No dimensions.",
     unit="1",
 )
@@ -2837,8 +3047,9 @@ def _bounded_bucket(bucket: str) -> str:
     )
 
 
-_cron_consecutive_failures = get_meter().create_up_down_counter(
+_cron_consecutive_failures = _module_up_down_counter(
     "taskq.cron.consecutive_failures",
+    attr="_cron_consecutive_failures",
     description=(
         "Cron execution failures currently outstanding per actor: the SUM "
         "of cron_schedules.consecutive_failures over the actor's schedules. "
@@ -2856,8 +3067,9 @@ _cron_consecutive_failures = get_meter().create_up_down_counter(
 )
 
 
-_cron_lock_contention = get_meter().create_counter(
+_cron_lock_contention = _module_counter(
     "taskq.cron.lock_contention",
+    attr="_cron_lock_contention",
     unit="1",
     description=(
         "Cron ticks that returned without firing because another session held "
@@ -2883,8 +3095,9 @@ def record_cron_lock_contention(worker_id: str) -> None:
     _cron_lock_contention.add(1)
 
 
-_cron_budget_deferrals = get_meter().create_counter(
+_cron_budget_deferrals = _module_counter(
     "taskq.cron.budget_deferrals",
+    attr="_cron_budget_deferrals",
     unit="1",
     description=(
         "Cron fires deferred because the tick's funded factory budget had no "
@@ -3254,8 +3467,9 @@ def _observe_failure_disabled_schedules(options: CallbackOptions) -> Iterable[Ob
         yield Observation(_failure_disabled_schedules_count)
 
 
-_disabled_schedules_gauge = get_meter().create_observable_gauge(
-    name="taskq.cron.disabled_schedules",
+_disabled_schedules_gauge = _module_observable_gauge(
+    "taskq.cron.disabled_schedules",
+    attr="_disabled_schedules_gauge",
     description=(
         "Currently disabled cron schedules (enabled = false), including "
         "failure-count auto-disables, bulk disable_schedules_for_actors "
@@ -3267,8 +3481,9 @@ _disabled_schedules_gauge = get_meter().create_observable_gauge(
     callbacks=[_observe_disabled_schedules],
 )
 
-_failure_disabled_schedules_gauge = get_meter().create_observable_gauge(
-    name="taskq.cron.failure_disabled_schedules",
+_failure_disabled_schedules_gauge = _module_observable_gauge(
+    "taskq.cron.failure_disabled_schedules",
+    attr="_failure_disabled_schedules_gauge",
     description=(
         "Cron schedules auto-disabled by consecutive fire failures "
         "(enabled = false AND disabled_by = 'auto' AND last_fire_error IS NOT NULL). "
@@ -3327,8 +3542,9 @@ def _observe_cron_slots_behind(options: CallbackOptions) -> Iterable[Observation
         yield Observation(depth, {"actor": actor})
 
 
-_cron_slots_behind_gauge = get_meter().create_observable_gauge(
-    name="taskq.cron.slots_behind",
+_cron_slots_behind_gauge = _module_observable_gauge(
+    "taskq.cron.slots_behind",
+    attr="_cron_slots_behind_gauge",
     description=(
         "How far behind its schedule a cron actor's fire was when it "
         "skipped, in FIRE UNITS (a */5 schedule reported as 3 was three "
@@ -3383,8 +3599,9 @@ def record_sweep_timeout(sweep_name: str) -> None:
     _sweep_timeouts.add(1, {"sweep_name": sweep_name})
 
 
-_sweep_timeouts = get_meter().create_counter(
+_sweep_timeouts = _module_counter(
     "taskq.maintenance_leader.sweep_timeouts",
+    attr="_sweep_timeouts",
     description=(
         "Sweep calls aborted by a deadline or server-side statement cancel, "
         "and gauge-sampler reads that did not complete for ANY reason (the "
@@ -3416,8 +3633,9 @@ def record_sweep_unexpected_error(sweep_name: str) -> None:
     _sweep_unexpected_errors.add(1, {"sweep_name": sweep_name})
 
 
-_sweep_unexpected_errors = get_meter().create_counter(
+_sweep_unexpected_errors = _module_counter(
     "taskq.maintenance_leader.sweep_unexpected_errors",
+    attr="_sweep_unexpected_errors",
     description=(
         "Sweep batch statements that failed with an error outside the "
         "deadline family (a constraint violation, a connection reset, any "
@@ -3499,8 +3717,8 @@ def _observe_sweep_success(options: CallbackOptions) -> Iterable[Observation]:
         yield Observation(stamp, {"sweep_name": sweep_name})
 
 
-get_meter().create_observable_gauge(
-    name="taskq.maintenance_leader.sweep_last_success_seconds",
+_module_observable_gauge(
+    "taskq.maintenance_leader.sweep_last_success_seconds",
     description=(
         "Unix timestamp of each sweep's last successful call. "
         "time() - this value is sweep staleness; a value that never moves "
@@ -3544,8 +3762,8 @@ def _observe_sweep_batch_size(options: CallbackOptions) -> Iterable[Observation]
         yield Observation(size, {"sweep_name": sweep_name})
 
 
-get_meter().create_observable_gauge(
-    name="taskq.maintenance_leader.sweep_batch_size",
+_module_observable_gauge(
+    "taskq.maintenance_leader.sweep_batch_size",
     description="Rows per committed batch each sweep is currently using.",
     unit="1",
     callbacks=[_observe_sweep_batch_size],
@@ -3584,8 +3802,8 @@ def _observe_sweep_batch_size_configured(options: CallbackOptions) -> Iterable[O
         yield Observation(size, {"sweep_name": sweep_name})
 
 
-get_meter().create_observable_gauge(
-    name="taskq.maintenance_leader.sweep_batch_size_configured",
+_module_observable_gauge(
+    "taskq.maintenance_leader.sweep_batch_size_configured",
     description=(
         "Rows per committed batch this worker's event_writer_batch_size "
         "configures for each sweep; compare against "
@@ -3658,8 +3876,9 @@ def _observe_leader_lease_expires_in_seconds(options: CallbackOptions) -> Iterab
         yield Observation(_leader_lease_expires_in_seconds_cache)
 
 
-_leader_lease_expires_in_seconds_gauge = get_meter().create_observable_gauge(
-    name="taskq.maintenance_leader.lease_expires_in_seconds",
+_leader_lease_expires_in_seconds_gauge = _module_observable_gauge(
+    "taskq.maintenance_leader.lease_expires_in_seconds",
+    attr="_leader_lease_expires_in_seconds_gauge",
     description=(
         "Seconds until the leader lease expires, as stamped by this "
         "process's last successful election or renewal. Present only on "
@@ -3702,8 +3921,9 @@ def record_lock_contention(lock_name: str) -> None:
     _lock_contention.add(1, {"lock": lock_name})
 
 
-_lock_contention = get_meter().create_counter(
+_lock_contention = _module_counter(
     "taskq.leader.lock_contention",
+    attr="_lock_contention",
     description=(
         "Maintenance contention events recorded by the losing side, labeled "
         "by lock name: deduplicated lost leader-lease elections (holder "
@@ -3743,8 +3963,8 @@ def _observe_jobs_by_status(options: CallbackOptions) -> Iterable[Observation]:
 
 _jobs_by_status_cache: dict[str, int] = {}
 
-get_meter().create_observable_gauge(
-    name="taskq.jobs.by_status",
+_module_observable_gauge(
+    "taskq.jobs.by_status",
     description=(
         "Jobs per live status, counted exactly and sampled by every "
         "worker; terminal statuses are not sampled."
@@ -3785,8 +4005,8 @@ def _observe_actor_backlog(options: CallbackOptions) -> Iterable[Observation]:
 
 _actor_backlog_cache: dict[tuple[str, str], int] = {}
 
-get_meter().create_observable_gauge(
-    name="taskq.jobs.actor_backlog",
+_module_observable_gauge(
+    "taskq.jobs.actor_backlog",
     description=(
         "Pending jobs per (actor, queue). An actor whose jobs are never "
         "consumed is the series that rises without bound while its "
@@ -3819,8 +4039,8 @@ def _observe_jobs_running(options: CallbackOptions) -> Iterable[Observation]:
 
 _jobs_running_cache: dict[str, int] = {}
 
-get_meter().create_observable_gauge(
-    name="taskq.jobs.running",
+_module_observable_gauge(
+    "taskq.jobs.running",
     description=(
         "Running jobs per actor, sampled by every worker with taskq.jobs.by_status. "
         "Beside taskq.worker.active_jobs (per process) and "
@@ -3856,8 +4076,8 @@ def _observe_actor_oldest_running_age(options: CallbackOptions) -> Iterable[Obse
 
 _actor_oldest_running_age_cache: dict[str, float] = {}
 
-get_meter().create_observable_gauge(
-    name="taskq.jobs.oldest_running_age_seconds",
+_module_observable_gauge(
+    "taskq.jobs.oldest_running_age_seconds",
     description=(
         "Seconds since the oldest running attempt of each actor started, "
         "sampled by every worker with taskq.jobs.running. Past the actor's "
@@ -3882,8 +4102,8 @@ def _observe_actor_oldest_pending_age(options: CallbackOptions) -> Iterable[Obse
 
 _actor_oldest_pending_age_cache: dict[tuple[str, str], float] = {}
 
-get_meter().create_observable_gauge(
-    name="taskq.jobs.oldest_pending_age_seconds",
+_module_observable_gauge(
+    "taskq.jobs.oldest_pending_age_seconds",
     description=(
         "Seconds since the oldest PENDING job became eligible, per (actor, "
         "queue). Depth alone is ambiguous, a deep queue that drains is "
@@ -3913,8 +4133,8 @@ def _observe_oldest_due_age(options: CallbackOptions) -> Iterable[Observation]:
 
 _oldest_due_age_seconds: float = 0.0
 
-get_meter().create_observable_gauge(
-    name="taskq.jobs.oldest_due_age_seconds",
+_module_observable_gauge(
+    "taskq.jobs.oldest_due_age_seconds",
     description=(
         "Seconds since the oldest scheduled job became due for promotion. "
         "Grows monotonically while promotion is stalled."
@@ -3949,8 +4169,8 @@ def _observe_scheduled_count(options: CallbackOptions) -> Iterable[Observation]:
 
 _scheduled_count: int = 0
 
-get_meter().create_observable_gauge(
-    name="taskq.jobs.scheduled_count",
+_module_observable_gauge(
+    "taskq.jobs.scheduled_count",
     description=(
         "Count of jobs currently in `scheduled` status, sampled by the "
         "backlog detection leader. Label-less twin of "
@@ -3986,8 +4206,9 @@ def _observe_scheduled_horizon(options: CallbackOptions) -> Iterable[Observation
     yield Observation(_scheduled_horizon_seconds)
 
 
-_scheduled_horizon_gauge = get_meter().create_observable_gauge(
-    name="taskq.jobs.scheduled_horizon_seconds",
+_scheduled_horizon_gauge = _module_observable_gauge(
+    "taskq.jobs.scheduled_horizon_seconds",
+    attr="_scheduled_horizon_gauge",
     description=(
         "Seconds between now and the FURTHEST-out scheduled job's wake "
         "time (MAX(scheduled_at) - now, over status='scheduled'), sampled "
@@ -4040,8 +4261,8 @@ def _observe_oldest_armed_barrier_age(options: CallbackOptions) -> Iterable[Obse
         yield Observation(_oldest_armed_barrier_age_s)
 
 
-get_meter().create_observable_gauge(
-    name="taskq.workflows.chain_barriers_armed",
+_module_observable_gauge(
+    "taskq.workflows.chain_barriers_armed",
     description=(
         "Chain barriers currently armed (pending, still owing their reserved "
         "dependency, still carrying the chain_barrier marker), sampled by "
@@ -4059,8 +4280,8 @@ get_meter().create_observable_gauge(
     callbacks=[_observe_chain_barriers_armed],
 )
 
-get_meter().create_observable_gauge(
-    name="taskq.workflows.oldest_armed_barrier_age_seconds",
+_module_observable_gauge(
+    "taskq.workflows.oldest_armed_barrier_age_seconds",
     description=(
         "Age of the OLDEST armed chain barrier (now - created_at). Paired "
         "with taskq.workflows.chain_barriers_armed from the same sample, so "
@@ -4115,8 +4336,8 @@ def _observe_oldest_unsettled_hook_age(options: CallbackOptions) -> Iterable[Obs
         yield Observation(_oldest_unsettled_hook_age_s)
 
 
-get_meter().create_observable_gauge(
-    name="taskq.workflows.terminal_hooks_pending",
+_module_observable_gauge(
+    "taskq.workflows.terminal_hooks_pending",
     description=(
         "Terminal runs whose on_terminal hook has not yet written its durable "
         "outbox intent, by the run's terminal status. Each status is exact below "
@@ -4137,8 +4358,8 @@ get_meter().create_observable_gauge(
     callbacks=[_observe_terminal_hooks_pending],
 )
 
-get_meter().create_observable_gauge(
-    name="taskq.workflows.oldest_unsettled_hook_age_seconds",
+_module_observable_gauge(
+    "taskq.workflows.oldest_unsettled_hook_age_seconds",
     description=(
         "Age of the OLDEST terminal run whose on_terminal hook has not yet "
         "written its durable outbox intent (now - finished_at), from the same sample as "
@@ -4184,8 +4405,9 @@ def _observe_cancel_pending(options: CallbackOptions) -> Iterable[Observation]:
         yield Observation(_cancel_pending_count)
 
 
-_cancel_pending_gauge = get_meter().create_observable_gauge(
-    name="taskq.jobs.cancel_pending",
+_cancel_pending_gauge = _module_observable_gauge(
+    "taskq.jobs.cancel_pending",
+    attr="_cancel_pending_gauge",
     description=(
         "Non-terminal jobs with a cancel in flight (cancel_phase > 0), "
         "sampled by the leader with taskq.queue.depth. The durable "
@@ -4241,8 +4463,9 @@ def _observe_dead_letter_oldest_age(options: CallbackOptions) -> Iterable[Observ
         yield Observation(_dead_letter_oldest_age_seconds)
 
 
-_dead_letter_depth_gauge = get_meter().create_observable_gauge(
-    name="taskq.jobs.dead_letter_depth",
+_dead_letter_depth_gauge = _module_observable_gauge(
+    "taskq.jobs.dead_letter_depth",
+    attr="_dead_letter_depth_gauge",
     description=(
         "Open dead-letter episodes (state = 'open'), sampled by the leader "
         "with taskq.queue.depth. The episode's history lives on the row and "
@@ -4263,8 +4486,9 @@ _dead_letter_depth_gauge = get_meter().create_observable_gauge(
     callbacks=[_observe_dead_letter_depth],
 )
 
-_dead_letter_oldest_age_gauge = get_meter().create_observable_gauge(
-    name="taskq.jobs.dead_letter_oldest_age_seconds",
+_dead_letter_oldest_age_gauge = _module_observable_gauge(
+    "taskq.jobs.dead_letter_oldest_age_seconds",
+    attr="_dead_letter_oldest_age_gauge",
     description=(
         "Age of the OLDEST open dead-letter episode "
         "(statement_timestamp() - entered_at), from the same sample as "
@@ -4283,8 +4507,9 @@ _dead_letter_oldest_age_gauge = get_meter().create_observable_gauge(
 )
 
 
-_dead_letter_classified = get_meter().create_counter(
+_dead_letter_classified = _module_counter(
     "taskq.jobs.dead_letter_classified",
+    attr="_dead_letter_classified",
     description=(
         "Legacy dead-letter episodes the closed-episode prune resolved to a "
         "source_in_hot_jobs verdict, by verdict: 'prune_ready' (the source "
@@ -4370,8 +4595,9 @@ def _observe_dead_letter_oldest_prune_eligible_age(
         yield Observation(_dead_letter_oldest_prune_eligible_age_seconds)
 
 
-_dead_letter_prune_backlog_gauge = get_meter().create_observable_gauge(
-    name="taskq.jobs.dead_letter_prune_backlog",
+_dead_letter_prune_backlog_gauge = _module_observable_gauge(
+    "taskq.jobs.dead_letter_prune_backlog",
+    attr="_dead_letter_prune_backlog_gauge",
     description=(
         "Aged closed dead-letter episodes the dlq_prune sweep owes a delete, "
         "by state: 'ready' (discarded / source_reopened, or redriven with the "
@@ -4394,8 +4620,9 @@ _dead_letter_prune_backlog_gauge = get_meter().create_observable_gauge(
     callbacks=[_observe_dead_letter_prune_backlog],
 )
 
-_dead_letter_oldest_prune_eligible_age_gauge = get_meter().create_observable_gauge(
-    name="taskq.jobs.dead_letter_oldest_prune_eligible_age_seconds",
+_dead_letter_oldest_prune_eligible_age_gauge = _module_observable_gauge(
+    "taskq.jobs.dead_letter_oldest_prune_eligible_age_seconds",
+    attr="_dead_letter_oldest_prune_eligible_age_gauge",
     description=(
         "Age in seconds of the OLDEST episode the dlq_prune sweep owes work "
         "(statement_timestamp() - the oldest aged closed_at across both "
@@ -4451,8 +4678,9 @@ def _observe_running_lease_expired(options: CallbackOptions) -> Iterable[Observa
 
 _running_lease_expired_count: int = 0
 
-_running_lease_expired_gauge = get_meter().create_observable_gauge(
-    name="taskq.jobs.running_lease_expired",
+_running_lease_expired_gauge = _module_observable_gauge(
+    "taskq.jobs.running_lease_expired",
+    attr="_running_lease_expired_gauge",
     description=(
         "Running jobs whose lock lease is past expiry (the zombie-running "
         "shape), with rows in a cancel phase (cancel_phase != 0) carved out "
@@ -4522,8 +4750,9 @@ def _observe_jobs_retrying(options: CallbackOptions) -> Iterable[Observation]:
 
 _jobs_retrying_cache: dict[str, int] = {}
 
-_jobs_retrying_gauge = get_meter().create_observable_gauge(
-    name="taskq.jobs.retrying",
+_jobs_retrying_gauge = _module_observable_gauge(
+    "taskq.jobs.retrying",
+    attr="_jobs_retrying_gauge",
     description=(
         "Non-terminal jobs (pending/scheduled/running) that are past "
         "their first attempt (attempt > 0), per actor, sampled by every "
@@ -4554,8 +4783,9 @@ def _observe_jobs_retry_headroom(options: CallbackOptions) -> Iterable[Observati
 
 _jobs_retry_headroom_cache: dict[str, int] = {}
 
-_jobs_retry_headroom_gauge = get_meter().create_observable_gauge(
-    name="taskq.jobs.retry_headroom",
+_jobs_retry_headroom_gauge = _module_observable_gauge(
+    "taskq.jobs.retry_headroom",
+    attr="_jobs_retry_headroom_gauge",
     description=(
         "The MINIMUM of max_attempts - attempt over an actor's live "
         "non-terminal rows with attempt > 0: how many attempts the "
@@ -4570,8 +4800,9 @@ _jobs_retry_headroom_gauge = get_meter().create_observable_gauge(
 )
 
 
-_pruned_jobs = get_meter().create_counter(
+_pruned_jobs = _module_counter(
     "taskq.pruned.jobs",
+    attr="_pruned_jobs",
     description="Jobs removed by the prune sweep, labeled by actor and status.",
     unit="1",
 )
@@ -4588,8 +4819,9 @@ def record_pruned_jobs(actor: str, status: str, count: int = 1) -> None:
     _pruned_jobs.add(count, {"actor": actor, "status": status})
 
 
-_archived_jobs = get_meter().create_counter(
+_archived_jobs = _module_counter(
     "taskq.archived.jobs",
+    attr="_archived_jobs",
     description="Jobs archived (moved to jobs_archive) by the prune sweep, labeled by status.",
     unit="1",
 )
@@ -4606,8 +4838,9 @@ def record_archived_jobs(status: str, count: int = 1) -> None:
     _archived_jobs.add(count, {"status": status})
 
 
-_expired_archive_jobs = get_meter().create_counter(
+_expired_archive_jobs = _module_counter(
     "taskq.expired_archive.jobs",
+    attr="_expired_archive_jobs",
     description="Archive rows hard-deleted by the archive expiry sweep, labeled by status.",
     unit="1",
 )
@@ -4647,16 +4880,18 @@ def _observe_heartbeat_consecutive_failures(
     yield Observation(_heartbeat_consecutive_failures_count)
 
 
-_heartbeat_consecutive_failures_gauge = get_meter().create_observable_gauge(
-    name="taskq.heartbeat.consecutive_failures",
+_heartbeat_consecutive_failures_gauge = _module_observable_gauge(
+    "taskq.heartbeat.consecutive_failures",
+    attr="_heartbeat_consecutive_failures_gauge",
     description="Consecutive heartbeat tick failures for this worker (sample-on-scrape).",
     unit="1",
     callbacks=[_observe_heartbeat_consecutive_failures],
 )
 
 
-_error_reporter_failures = get_meter().create_counter(
+_error_reporter_failures = _module_counter(
     "taskq.error_reporter.failures",
+    attr="_error_reporter_failures",
     description=(
         "ErrorReporter.report() failures, labeled by reporter_type. "
         "A failing reporter never crashes the worker."
@@ -4818,8 +5053,9 @@ def _observe_sse_connections(options: CallbackOptions) -> Iterable[Observation]:
         yield Observation(count, {"topic": topic, "surface": surface})
 
 
-_sse_connections_gauge = get_meter().create_observable_gauge(
-    name="taskq.admin.sse.connections",
+_sse_connections_gauge = _module_observable_gauge(
+    "taskq.admin.sse.connections",
+    attr="_sse_connections_gauge",
     description=(
         "SSE streams currently open, per (topic, surface). surface is the "
         "closed enum 'admin' (the admin UI's SSE endpoints) or 'progress' "
@@ -4919,8 +5155,9 @@ def _observe_sse_listen_connections(options: CallbackOptions) -> Iterable[Observ
         yield Observation(count, {"topic": topic})
 
 
-_sse_listen_gauge = get_meter().create_observable_gauge(
-    name="taskq.admin.sse.listen_connections",
+_sse_listen_gauge = _module_observable_gauge(
+    "taskq.admin.sse.listen_connections",
+    attr="_sse_listen_gauge",
     description=(
         "Dedicated PostgreSQL LISTEN connections currently held by SSE "
         "streams, per topic (the same closed vocabulary as "
@@ -5095,8 +5332,9 @@ def _observe_wf_progress(options: CallbackOptions) -> Iterable[Observation]:
         yield Observation(count, {"workflow": workflow, "state": state})
 
 
-_wf_progress_gauge = get_meter().create_observable_gauge(
-    name="taskq.wf_progress_nodes_total",
+_wf_progress_gauge = _module_observable_gauge(
+    "taskq.wf_progress_nodes_total",
+    attr="_wf_progress_gauge",
     description=(
         "Workflow node rows per declared workflow and derived node state, "
         "sampled by the maintenance leader in the worker process and served "
@@ -5166,8 +5404,9 @@ def _observe_isolate_pool_slots(options: CallbackOptions) -> Iterable[Observatio
         yield Observation(count, {"state": state})
 
 
-_isolate_pool_slots_gauge = get_meter().create_observable_gauge(
-    name="taskq.isolate.pool_slots",
+_isolate_pool_slots_gauge = _module_observable_gauge(
+    "taskq.isolate.pool_slots",
+    attr="_isolate_pool_slots_gauge",
     description=(
         "Current slot counts in the isolated sync-actor process pool, "
         "labeled by low-cardinality state (idle, busy, starting, recycling, respawning)."
@@ -5176,14 +5415,15 @@ _isolate_pool_slots_gauge = get_meter().create_observable_gauge(
     callbacks=[_observe_isolate_pool_slots],
 )
 
-_isolate_slot_wait_seconds = get_meter().create_histogram(
-    name="taskq.isolate.slot_wait_seconds",
+_isolate_slot_wait_seconds = _module_histogram(
+    "taskq.isolate.slot_wait_seconds",
+    attr="_isolate_slot_wait_seconds",
     description=(
         "Seconds a consumer waited to acquire an idle process slot from the "
         "isolated sync-actor pool."
     ),
     unit="s",
-    explicit_bucket_boundaries_advisory=(
+    boundaries=(
         0.0005,
         0.001,
         0.005,
@@ -5201,8 +5441,9 @@ _isolate_slot_wait_seconds = get_meter().create_histogram(
     ),
 )
 
-_isolate_process_recycles_total = get_meter().create_counter(
-    name="taskq.isolate.process_recycles_total",
+_isolate_process_recycles_total = _module_counter(
+    "taskq.isolate.process_recycles_total",
+    attr="_isolate_process_recycles_total",
     description=(
         "Isolated sync-actor child processes recycled after task completion, "
         "labeled by reason ('max_tasks' | 'max_memory')."
@@ -5210,8 +5451,9 @@ _isolate_process_recycles_total = get_meter().create_counter(
     unit="1",
 )
 
-_isolate_process_crashes_total = get_meter().create_counter(
-    name="taskq.isolate.process_crashes_total",
+_isolate_process_crashes_total = _module_counter(
+    "taskq.isolate.process_crashes_total",
+    attr="_isolate_process_crashes_total",
     description=(
         "Isolated sync-actor child process crashes or protocol violations, "
         "labeled by normalized signal/failure class."
