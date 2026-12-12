@@ -46,9 +46,37 @@ keyword arguments when constructing one directly. Because the testing
 constructor intentionally omits production's private worker-wiring parameters,
 `dataclasses.replace` is not supported on `taskq.testing.JobContext`.
 
+## `make_job_context()`
+
+`taskq.testing.make_job_context(payload, **overrides)` builds a complete
+testing `JobContext` from the payload alone. It mints the job id, the cancel
+event, a job-scoped logger, and the sub-job enqueuer, resolves the simulated
+lineage, and defaults `actor="test_actor"`, `queue="default"`, `attempt=1`,
+`claim_epoch=1`, `snooze_count=0`, `cancel_origin=CancelOrigin.NONE`, and
+`span=None`. Every remaining job-scope field (the lineage, the cancel stamps,
+an explicit logger or dependency mapping) is an override:
+
+- Omit both `backend` and `jobs` and the factory allocates an
+  `InMemoryBackend` on a `FakeClock` starting at `2025-01-01 UTC`, so
+  `ctx.jobs.enqueue(...)` writes through it.
+- Pass `backend=` to adopt that backend's worker identity by default and
+  register the context's cancel event with it. To exercise cancellation,
+  pass the `job_id` of a running row in that backend: `write_cancel_request()`
+  plus `tick_cancel_polling()` then reach the context exactly as for a
+  dispatched job. An unknown job id makes `write_cancel_request()` return
+  `False`.
+- Pass `jobs=` to bring your own enqueuer. With no `backend=`, no backend is
+  allocated and the worker id is `worker_id` or a freshly minted UUIDv7;
+  when both are supplied, the backend still provides the default worker
+  identity and cancel registration.
+- `parent_id` / `root_job_id` resolve through the production
+  `resolve_job_lineage`, so a legacy child and a non-canonical root marker
+  behave exactly as they do under a worker. The factory never mutates the
+  ambient `parent_tags()` contextvars.
+
 ## Namespace surface
 
-`taskq.testing.__all__` is the package contract: 44 names, each re-exported
+`taskq.testing.__all__` is the package contract: 45 names, each re-exported
 from the module that defines it:
 
 | Home module | Names |
@@ -58,7 +86,7 @@ from the module that defines it:
 | `taskq.testing.actor` | `EmptyPayload`, `FakeBackend`, `StubActorConfig`, `as_backend`, `default_actor_config` |
 | `taskq.testing.assertions` | `assert_attempt`, `assert_has_event`, `assert_has_otel_event`, `assert_has_span`, `assert_job_status`, `assert_job_terminal`, `assert_transition_sequence`, `parse_detail`, `pg_now`, `plain_cli_output`, `wait_for`, `wait_for_condition`, `wait_for_job_status`, `wait_for_leader` |
 | `taskq.testing.health` | `unique_health_sock_path` |
-| `taskq.testing.job_context` | `JobContext` |
+| `taskq.testing.job_context` | `JobContext`, `make_job_context` |
 | `taskq.testing.jobs` | `error_info`, `make_enqueue_args`, `make_job_row` |
 | `taskq.testing.logging` | `isolated_logging_state` |
 | `taskq.testing.pg` | `DEFAULT_ACTORS`, `JobTriple`, `create_pending_job`, `create_running_job`, `create_worker`, `create_workered_running_job`, `get_job_triple`, `prune_terminal_jobs`, `reset_schema`, `seed_actors`, `setup_running_job`, `truncate_schema` |
@@ -66,7 +94,7 @@ from the module that defines it:
 | `taskq.testing.spy` | `WarningSpy` |
 | `taskq.types` | `ArchiveExpiryResult`, `PruneResult` |
 
-All 44 render under the package directive below. Four more surfaces are
+All 45 render under the package directive below. Four more surfaces are
 also **not** in the package `__all__` and have their own sections:
 the pytest fixtures (`taskq.testing.fixtures` — keeps `pytest`/`asyncpg` off
 the package import path), the OTel test utilities (`taskq.testing.otel` —

@@ -423,6 +423,13 @@ class SubJobEnqueuer:
       Every write joins that one transaction and the buffers are this
       job's alone, so a sibling slot's flush/discard/drain can never
       reach them.
+
+    ``worker_pool=None`` is the fail-closed default: an enqueuer with
+    neither a bound connection nor a pool raises on every autonomous
+    write, because outside an actor body ``ctx.jobs`` does not exist.
+    ``allow_autonomous=True`` opts into the autonomous arm without a
+    pool, for backends that write without a driver (the in-memory test
+    twin). Nothing in production passes it.
     """
 
     def __init__(
@@ -437,9 +444,10 @@ class SubJobEnqueuer:
         env_queues: Sequence[str] | None = None,
         transaction_conn: ConnLike | None = None,
         idempotency_max_bytes: int = MAX_IDEMPOTENCY_KEY_BYTES,
+        allow_autonomous: bool = False,
     ) -> None:
         self._loop_scope_resolved = loop_scope_resolved
-        self._worker_pool = worker_pool
+        self._allow_autonomous = allow_autonomous or (worker_pool is not None)
         self._backend = backend
         self._clock = clock if clock is not None else SystemClock()
         self._capacity_cache = (
@@ -746,7 +754,7 @@ class SubJobEnqueuer:
                 self._loop_enqueue_args.append(_PendingEnqueue(args, handle))
             return handle
 
-        if self._worker_pool is None:
+        if not self._allow_autonomous:
             raise RuntimeError("ctx.jobs is only available inside an actor body")
 
         row = await self._backend.enqueue(args)
@@ -888,7 +896,7 @@ class SubJobEnqueuer:
         exactly as a single sub-job's write is.
         """
         conn, in_transaction = self._resolve_connection(connection)
-        if conn is None and self._worker_pool is None:
+        if conn is None and not self._allow_autonomous:
             raise RuntimeError("ctx.jobs is only available inside an actor body")
 
         parent_id = current_parent_id()
@@ -1082,7 +1090,7 @@ class SubJobEnqueuer:
                 )
             return batch_handle
 
-        if self._worker_pool is None:
+        if not self._allow_autonomous:
             raise RuntimeError("ctx.jobs is only available inside an actor body")
 
         # Build every pure args value before any backend read: a malformed

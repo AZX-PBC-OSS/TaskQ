@@ -11,6 +11,7 @@ exactly as a consumer receives it rather than copied into a private test.
 """
 
 import asyncio
+import logging
 from pathlib import Path
 
 import pytest
@@ -23,9 +24,11 @@ from taskq.constants import ROOT_JOB_ID_METADATA_KEY
 from taskq.context import (
     JobContext as CtxJobContext,  # Why: the @actor decorator detects the ctx parameter by the production JobContext annotation.
 )
+from taskq.obs import setup_logging
 from taskq.testing.fixtures import ActorRunnerCallable
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.job_context import JobContext
+from taskq.testing.logging import isolated_logging_state
 from tests._docs_examples import iter_examples
 from tests._downstream_pytest import (
     DOWNSTREAM_PYTEST_INI,
@@ -61,6 +64,28 @@ async def test_actor_runner_async_actor(
 
     result = await actor_runner(my_async_actor, {"key": "val"}, backend=memory_jobs)
     assert result == 42
+
+
+async def test_actor_runner_preserves_its_logger_name(
+    actor_runner: ActorRunnerCallable,
+    memory_jobs: InMemoryBackend,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Delegating context construction keeps the fixture's established log
+    identity on records emitted by the actor."""
+
+    def emitting_actor(payload: object, ctx: JobContext[BaseModel]) -> None:
+        ctx.log.info("actor-runner-log-identity")
+
+    with isolated_logging_state():
+        setup_logging(level="INFO", log_format="json")
+        with caplog.at_level(logging.INFO, logger="taskq.testing.actor_runner"):
+            await actor_runner(emitting_actor, {}, backend=memory_jobs)
+
+    records = [
+        record for record in caplog.records if "actor-runner-log-identity" in record.getMessage()
+    ]
+    assert [record.name for record in records] == ["taskq.testing.actor_runner"]
 
 
 # ── cancellation ───────────────────────────────────────────────

@@ -308,6 +308,28 @@ class _ArchivedJobRow:
     expire_at: datetime
 
 
+def _make_in_memory_enqueuer(backend: "InMemoryBackend") -> "SubJobEnqueuer":
+    """The actor-body sub-job enqueuer over *backend*, autonomous by design.
+
+    The in-memory twin has no asyncpg pool, so the enqueuer is built with
+    ``worker_pool=None`` and ``allow_autonomous=True``: the autonomous arm
+    writes through the backend and never checks out a pool.
+    """
+    # Why a function-level import: taskq.client pulls the wider client
+    # package; keeping it out of this module's import graph preserves the
+    # driver-free taskq.testing import boundary (pinned by
+    # test_testing_no_transitive_asyncpg).
+    from taskq.client._enqueuer import SubJobEnqueuer
+
+    return SubJobEnqueuer(
+        loop_scope_resolved=None,
+        worker_pool=None,
+        backend=backend,
+        allow_autonomous=True,
+        idempotency_max_bytes=backend._idempotency_max_bytes,  # pyright: ignore[reportPrivateUsage]  # Why: co-located test runner forwards the backend's configured idempotency bound to in-actor enqueues.
+    )
+
+
 def _build_run_actor(
     stub: StubFn,
     cancel_events: dict[JobId, asyncio.Event],
@@ -334,21 +356,9 @@ def _build_run_actor(
     # package; keeping it out of this module's import graph preserves the
     # driver-free taskq.testing import boundary (pinned by
     # test_testing_no_transitive_asyncpg).
-    from taskq.client._enqueuer import SubJobEnqueuer, resolve_job_lineage
+    from taskq.client._enqueuer import resolve_job_lineage
 
-    # Why a marker, not None: SubJobEnqueuer only None-checks
-    # worker_pool, it is the gate on the enqueuer's autonomous fallback
-    # arm, which writes through the backend and never dereferences the
-    # pool. The in-memory backend has no asyncpg pool by design; without
-    # the marker every ctx.jobs.enqueue would raise "ctx.jobs is only
-    # available inside an actor body" under the runner.
-    autonomous_pool_marker: Any = object()
-    sub_job_enqueuer = SubJobEnqueuer(
-        loop_scope_resolved=None,
-        worker_pool=autonomous_pool_marker,
-        backend=backend,
-        idempotency_max_bytes=backend._idempotency_max_bytes,  # pyright: ignore[reportPrivateUsage]  # Why: co-located test runner forwards the backend's configured idempotency bound to in-actor enqueues.
-    )
+    sub_job_enqueuer = _make_in_memory_enqueuer(backend)
 
     async def run_actor(job_row: JobRow, ctx: JobContext[BaseModel]) -> object:
         stub_ctx = _StubContext(

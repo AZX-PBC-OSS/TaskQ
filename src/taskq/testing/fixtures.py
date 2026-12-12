@@ -89,7 +89,7 @@ import inspect
 import os
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
@@ -102,8 +102,7 @@ from pydantic import BaseModel
 
 from taskq._ids import new_job_id, new_uuid
 from taskq.backend._protocol import JobId
-from taskq.client._enqueuer import SubJobEnqueuer, parent_tags, resolve_job_lineage
-from taskq.constants import ROOT_JOB_ID_METADATA_KEY
+from taskq.client._enqueuer import parent_tags
 from taskq.obs import bind_job_context
 from taskq.testing._shared_containers import (
     DRAGONFLY_IMAGE,
@@ -117,8 +116,7 @@ from taskq.testing._shared_containers import (
 )
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend, PassthroughPayload
-from taskq.testing.job_context import JobContext
-from taskq.testing.jobs import make_job_row
+from taskq.testing.job_context import JobContext, _resolve_simulated_lineage, make_job_context
 from taskq.testing.pg import (
     DEFAULT_ACTORS,
     _create_worker,  # pyright: ignore[reportPrivateUsage]  # Why: _create_worker is a shared test helper published by the testing module; private prefix scopes it within the testing package.
@@ -298,11 +296,6 @@ def _handler_call_shape(fn: Callable[..., object]) -> tuple[bool, frozenset[str]
     return wants_ctx, frozenset(dep_names)
 
 
-def _lineage_marker_value(value: object) -> object:
-    """Format a UUID for row metadata while preserving non-UUID runtime values verbatim."""
-    return str(value) if isinstance(value, UUID) else value
-
-
 @pytest.fixture
 def actor_runner() -> ActorRunnerCallable:
     """Yield a callable that constructs a synthetic ``JobContext`` and
@@ -352,8 +345,6 @@ def actor_runner() -> ActorRunnerCallable:
         **deps: object,
     ) -> object:
         jid: JobId = JobId(job_id) if job_id is not None else new_job_id()
-        evt = cancel_event or asyncio.Event()
-        backend.register_cancel_event(jid, evt)
 
         # Coerce arbitrary payload shapes into BaseModel, the production
         # JobContext requires P: BaseModel. Real test payloads (BaseModel
@@ -367,47 +358,23 @@ def actor_runner() -> ActorRunnerCallable:
         else:
             ctx_payload = PassthroughPayload.model_validate({"value": payload})
 
-        # Derive attempt and child lineage through the production row parser
-        # so the fixture shares the exact canonical-marker and legacy-child
-        # semantics with the worker.
-        simulated_parent_id = JobId(parent_id) if parent_id is not None else None
-        simulated_metadata: dict[str, object] = (
-            {ROOT_JOB_ID_METADATA_KEY: _lineage_marker_value(root_job_id)}
-            if root_job_id is not None
-            else {}
+        # The children's lineage tag is the only thing the fixture needs
+        # from the simulated row; the context resolves the same lineage
+        # itself through the shared helper.
+        lineage, _ = _resolve_simulated_lineage(
+            job_id=jid, parent_id=parent_id, root_job_id=root_job_id
         )
-        simulated_row = replace(
-            make_job_row(attempt=attempt, actor=actor, queue=queue),
-            id=jid,
-            parent_id=simulated_parent_id,
-            metadata=simulated_metadata,
-        )
-        lineage = resolve_job_lineage(simulated_row)
 
-        ctx: JobContext[BaseModel] = JobContext(
+        ctx: JobContext[BaseModel] = make_job_context(
+            ctx_payload,
+            backend=backend,
             job_id=jid,
             actor=actor,
             queue=queue,
             attempt=attempt,
             claim_epoch=claim_epoch,
             snooze_count=snooze_count,
-            payload=ctx_payload,
-            cancel_event=evt,
-            worker_id=backend._worker_id,  # type: ignore[reportPrivateUsage]  # Why: fixture is an owned helper; _worker_id is private to InMemoryBackend but readable here for JobContext construction
-            parent_id=simulated_row.parent_id,
-            root_job_id=lineage.root_job_id,
-            # Why a marker for worker_pool: SubJobEnqueuer only None-checks
-            # the pool (the gate on its autonomous fallback arm, which
-            # writes through the backend and never dereferences it); the
-            # in-memory backend has no asyncpg pool, and without the
-            # marker every ctx.jobs.enqueue would raise "ctx.jobs is only
-            # available inside an actor body".
-            jobs=SubJobEnqueuer(
-                loop_scope_resolved=None,
-                worker_pool=object(),  # type: ignore[arg-type]  # Why: SubJobEnqueuer only None-checks the pool, it gates its autonomous fallback arm which writes through the backend and never dereferences it; the in-memory backend has no asyncpg pool.
-                backend=backend,
-                idempotency_max_bytes=backend._idempotency_max_bytes,  # type: ignore[reportPrivateUsage]  # Why: fixture is an owned helper forwarding the backend's configured idempotency bound.
-            ),
+            cancel_event=cancel_event,
             log=bind_job_context(
                 structlog.get_logger("taskq.testing.actor_runner"),
                 job_id=jid,
@@ -418,6 +385,8 @@ def actor_runner() -> ActorRunnerCallable:
                 trace_id="",
             ),
             deps=deps if deps else None,
+            parent_id=parent_id,
+            root_job_id=root_job_id,
         )
 
         wants_ctx, declared_deps = _handler_call_shape(actor_fn)
