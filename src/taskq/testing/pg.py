@@ -7,6 +7,7 @@ from uuid import UUID
 
 from taskq._ids import new_uuid
 from taskq._json import dumps_str
+from taskq.actor import ActorRef
 from taskq.backend._protocol import ConnLike
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import (
@@ -332,28 +333,88 @@ async def truncate_schema(conn: _Conn, schema: str) -> None:
     )
 
 
+def _actor_queue_seeds(
+    actors: Sequence[str | ActorRef[Any, Any]] | None,
+) -> tuple[list[str], list[str]]:
+    """Resolve actor names and refs into parallel ``(actor, queue)`` bind arrays.
+
+    An :class:`~taskq.actor.ActorRef` seeds its declared queue, a plain name
+    seeds ``"default"``. Identical ``(name, queue)`` repeats collapse to one
+    pair; the same name with two different queues is ambiguous (``ON CONFLICT
+    (actor) DO NOTHING`` would keep whichever pair landed first) and raises
+    before any SQL runs.
+
+    ``None`` seeds :data:`DEFAULT_ACTORS`; an empty sequence seeds nothing.
+    """
+    if isinstance(actors, (str, bytes)):
+        raise TypeError(
+            "actors must be a sequence of actor names or ActorRefs, "
+            f"not a single {type(actors).__name__}"
+        )
+    source = DEFAULT_ACTORS if actors is None else actors
+    names: list[str] = []
+    queues: list[str] = []
+    queue_by_name: dict[str, str] = {}
+    for entry in source:
+        if isinstance(entry, ActorRef):
+            name, queue = entry.name, entry.queue
+        else:
+            name, queue = entry, "default"
+        if name in queue_by_name:
+            seeded_queue = queue_by_name[name]
+            if seeded_queue != queue:
+                raise ValueError(
+                    f"actor {name!r} is seeded on conflicting queues {seeded_queue!r} and {queue!r}"
+                )
+            continue
+        queue_by_name[name] = queue
+        names.append(name)
+        queues.append(queue)
+    return names, queues
+
+
+async def _insert_actor_config(
+    conn: _Conn,
+    schema: str,
+    names: list[str],
+    queues: list[str],
+) -> None:
+    """Seed ``(actor, queue)`` pairs in one parameterized statement.
+
+    ``ON CONFLICT (actor) DO NOTHING`` makes this safe to call alongside
+    custom seed data: it never overwrites existing rows. One ``unnest`` bind
+    keeps the round-trip count constant in the number of actors.
+    """
+    if not names:
+        return
+    await conn.execute(
+        f'INSERT INTO "{schema}".actor_config (actor, queue) '  # noqa: S608  # Why: schema is _IDENT_RE-validated; every value is $N-bound.
+        "SELECT actor, queue FROM unnest($1::text[], $2::text[]) AS t(actor, queue) "
+        "ON CONFLICT (actor) DO NOTHING",
+        names,
+        queues,
+    )
+
+
 async def seed_actors(
     conn: _Conn,
     schema: str,
     *,
-    actors: Sequence[str] | None = None,
+    actors: Sequence[str | ActorRef[Any, Any]] | None = None,
 ) -> None:
     """Insert actor_config rows for the given actors (or DEFAULT_ACTORS).
+
+    Each ``ActorRef`` seeds its declared queue, so an ``@actor(queue="billing")``
+    ref needs no hand-written SQL; a plain name seeds ``"default"``. Invalid or
+    ambiguous input fails before any SQL runs.
 
     ``ON CONFLICT (actor) DO NOTHING`` makes this safe to call
     alongside custom seed data, it never overwrites existing rows.
     """
     if not _IDENT_RE.match(schema):
         raise ValueError(f"invalid schema name {schema!r}")
-    target = actors if actors is not None else DEFAULT_ACTORS
-    if not target:
-        return
-    await conn.execute(
-        f'INSERT INTO "{schema}".actor_config (actor, queue) '  # noqa: S608
-        "SELECT actor, 'default' FROM unnest($1::text[]) AS actor "
-        "ON CONFLICT (actor) DO NOTHING",
-        list(target),
-    )
+    names, queues = _actor_queue_seeds(actors)
+    await _insert_actor_config(conn, schema, names, queues)
 
 
 #: Command budget for a fixture teardown schema drop. Generous for a loaded CI
@@ -393,15 +454,20 @@ async def reset_schema(
     conn: _Conn,
     schema: str,
     *,
-    actors: Sequence[str] | None = None,
+    actors: Sequence[str | ActorRef[Any, Any]] | None = None,
 ) -> None:
-    """Truncate all dynamic tables then seed default actor_config rows.
+    """Truncate all dynamic tables then seed the given actor_config rows.
 
-    Tests needing a custom actor set can pass ``actors=[...]``;
+    Tests needing a custom actor set can pass ``actors=[...]`` of names or
+    :class:`~taskq.actor.ActorRef` refs (each seeding its declared queue);
     tests that need an empty actor_config can pass ``actors=[]``.
+
+    The actor set is resolved first, so invalid input fails before the
+    truncate rather than leaving the schema reset and unseeded.
     """
+    names, queues = _actor_queue_seeds(actors)
     await truncate_schema(conn, schema)
-    await seed_actors(conn, schema, actors=actors)
+    await _insert_actor_config(conn, schema, names, queues)
 
 
 class JobTriple(NamedTuple):
