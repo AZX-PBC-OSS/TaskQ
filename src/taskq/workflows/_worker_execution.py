@@ -290,9 +290,9 @@ class _CapacityTerms(NamedTuple):
     ``capacity_owner`` is the ``capacity_owner="code"`` opt-in (the handle's declaration, read
     at the wiring): "operator" (the default) seeds the row and leaves
     the stored capacity operator-owned; "code" projects into the
-    ``ActorConfig`` the config sync consumes, whose upsert rewrites an
-    explicitly declared cohort ``max_concurrent`` and ``result_ttl`` from the
-    literal on every boot while projecting ``UNSET`` for an undeclared
+    ``ActorConfig`` the config sync consumes, whose upsert rewrites
+    ``result_ttl`` on every boot and an explicitly declared cohort
+    ``max_concurrent`` from the literal on every boot while projecting ``UNSET`` for an undeclared
     ``max_concurrent``, so an operator-tuned stored value is preserved untouched.
     The route arms declare their own owner (``RouteArm.capacity_owner``,
     default "operator"): an overriding arm's declaration threads

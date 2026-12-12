@@ -1064,7 +1064,7 @@ A rolling deploy that changes `metadata` for the same actor name still trips the
 
 Do not leave `--force-update-actor-config` set permanently. It allows any future metadata drift to be silently overwritten, removing the startup guard that protects against accidental mis-deploys.
 
-A rolling deploy that only changes `max_concurrent`, `max_pending`, or `result_ttl` in the `@actor(...)` decorator needs none of this: those fields no longer participate in drift detection at all. Old and new pods can register different literals for the same actor simultaneously without either one failing to start; the stored row (whatever it currently is) stays authoritative throughout the rollout. Use `taskq actor-config set` if you actually want the new literal to take effect.
+A rolling deploy that only changes `max_concurrent`, `max_pending`, or `result_ttl` in the `@actor(...)` decorator never trips the metadata guard. Under `capacity_owner="operator"`, old and new pods can register different literals for the same actor without either one failing to start; the stored row stays authoritative throughout the rollout. Use `taskq actor-config set` if you actually want the new literal to take effect. Under `capacity_owner="code"`, each boot instead rewrites `result_ttl` and explicitly declared caps from that pod's literal while preserving omitted caps, so the rollout converges the stored row as the new pods start.
 
 ---
 
@@ -1348,7 +1348,7 @@ All variables use the `TASKQ_` prefix. `WorkerSettings` extends `TaskQSettings`;
 | `TASKQ_WORKER_GROUP` | `str` | `default` | Consumer group name on CONSUMER spans |
 | `TASKQ_LOG_FORMAT` | `str` | `json` | `json` or `console` |
 | `TASKQ_LOG_LEVEL` | `str` | `INFO` | Root logger level with `configure_logging=True`; only the `"taskq"` logger level with `configure_logging=False` |
-| `TASKQ_FORCE_UPDATE_ACTOR_CONFIG` | `bool` | `False` | Overwrite metadata-drifted actor-config rows without raising (the queue assignment and capacity fields are never boot-rewritten, and it does not bypass `TASKQ_ACTOR_QUEUE_DRIFT_POLICY=error`); see [ActorConfig sync](#actorconfig-sync) |
+| `TASKQ_FORCE_UPDATE_ACTOR_CONFIG` | `bool` | `False` | Overwrite metadata-drifted actor-config rows without raising (the queue is never boot-rewritten, capacity follows each actor's `capacity_owner`, and this flag does not bypass `TASKQ_ACTOR_QUEUE_DRIFT_POLICY=error`); see [ActorConfig sync](#actorconfig-sync) |
 | `TASKQ_QUEUES_STRICT` | `bool` | `False` | Refuse a submit whose queue no registered assignment and no declared queue set serves, and a worker boot whose configured queue nothing routes to; orthogonal to the actor-queue boot policies below |
 | `TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY` | `warn` \| `error` | `warn` | Refuse the boot when rate-limit bucket publish, slot reconcile/materialisation, or slot-shape verification fails; see [Strict boot guards](#strict-boot-guards) |
 | `TASKQ_ACTOR_QUEUE_COVERAGE_POLICY` | `warn` \| `error` | `warn` | Refuse the boot when this worker consumes no queues or serves an actor routed to a queue it does not consume; see [Actor queue coverage](#actor-queue-coverage) |

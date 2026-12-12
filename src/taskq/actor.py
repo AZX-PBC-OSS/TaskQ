@@ -326,8 +326,8 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         self.declared_max_pending: int | Unset | None = max_pending
         self.max_pending: int | None = None if isinstance(max_pending, Unset) else max_pending
         # "operator" (the default) is the estate's own law — the stored row
-        # wins on every conflict. "code" hands an explicitly declared
-        # max_concurrent and result_ttl to the declaration: the startup upsert
+        # wins on every conflict. "code" hands result_ttl and an explicitly
+        # declared max_concurrent to the declaration: the startup upsert
         # rewrites them from the literal on every boot (the retry contract's
         # law, on the capacity axes), so a changed literal deploys instead of
         # silently doing nothing after first boot. Omitting max_concurrent

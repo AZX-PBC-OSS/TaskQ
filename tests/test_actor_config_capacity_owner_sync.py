@@ -49,7 +49,7 @@ from taskq.exceptions import ActorConfigDriftList
 from taskq.worker.startup import sync_actor_config
 
 
-class _Probe(BaseModel):
+class _Payload(BaseModel):
     """The vanilla decorator pins' payload model (module level — the
     ref's hint resolution reads the module's namespace)."""
 
@@ -397,13 +397,13 @@ def test_the_vanilla_surface_accepts_the_owner_names() -> None:
     and carries them on the ref."""
 
     @actor(capacity_owner="code")
-    async def code_owned(payload: _Probe) -> str:
+    async def code_owned(payload: _Payload) -> str:
         return payload.doc_id  # pragma: no cover - the pin drives the declaration
 
     assert code_owned.capacity_owner == "code"
 
     @actor()
-    async def default_owned(payload: _Probe) -> str:
+    async def default_owned(payload: _Payload) -> str:
         return payload.doc_id  # pragma: no cover
 
     assert default_owned.capacity_owner == "operator"
@@ -416,7 +416,7 @@ def test_the_vanilla_surface_rejects_the_wrong_shapes(bad: object) -> None:
     with pytest.raises(ValueError, match="capacity_owner"):
 
         @actor(capacity_owner=bad)  # type: ignore[arg-type]  # Why: the refused shapes are the pin's subject — the checker's own refusal and the runtime door agree.
-        async def refused(payload: _Probe) -> str:
+        async def refused(payload: _Payload) -> str:
             return payload.doc_id  # pragma: no cover
 
 
@@ -692,7 +692,7 @@ async def test_code_owned_queue_stays_operator_owned_while_max_pending_converges
     await _ensure_schema(pg_conn, schema)
 
     @actor(name="both", max_concurrent=2, max_pending=30, queue="default", capacity_owner="code")
-    async def _boot_one(payload: _Probe) -> None:
+    async def _boot_one(payload: _Payload) -> None:
         del payload
 
     await sync_actor_config(pg_conn, [actor_config_from_ref(_boot_one)], schema=schema)
@@ -700,7 +700,7 @@ async def test_code_owned_queue_stays_operator_owned_while_max_pending_converges
 
     # Explicit numeric max_pending converges; queue change does NOT overwrite stored queue.
     @actor(name="both", max_concurrent=2, max_pending=99, queue="critical", capacity_owner="code")
-    async def _boot_two(payload: _Probe) -> None:
+    async def _boot_two(payload: _Payload) -> None:
         del payload
 
     await sync_actor_config(pg_conn, [actor_config_from_ref(_boot_two)], schema=schema)
@@ -711,7 +711,7 @@ async def test_code_owned_queue_stays_operator_owned_while_max_pending_converges
 
     # Omitted max_pending (UNSET) preserves stored max_pending=99.
     @actor(name="both", max_concurrent=4, queue="default", capacity_owner="code")
-    async def _boot_three(payload: _Probe) -> None:
+    async def _boot_three(payload: _Payload) -> None:
         del payload
 
     await sync_actor_config(pg_conn, [actor_config_from_ref(_boot_three)], schema=schema)
@@ -721,7 +721,7 @@ async def test_code_owned_queue_stays_operator_owned_while_max_pending_converges
 
     # Explicit max_pending=None clears stored max_pending to SQL NULL.
     @actor(name="both", max_concurrent=4, max_pending=None, queue="default", capacity_owner="code")
-    async def _boot_four(payload: _Probe) -> None:
+    async def _boot_four(payload: _Payload) -> None:
         del payload
 
     await sync_actor_config(pg_conn, [actor_config_from_ref(_boot_four)], schema=schema)
@@ -906,7 +906,7 @@ async def test_an_omitted_max_concurrent_leaves_the_operator_tuned_cap_alone(
     await _ensure_schema(pg_conn, schema)
 
     @actor(name="untouched", max_concurrent=2, capacity_owner="code")
-    async def _boot_one(payload: _Probe) -> None:
+    async def _boot_one(payload: _Payload) -> None:
         del payload
 
     await sync_actor_config(pg_conn, [actor_config_from_ref(_boot_one)], schema=schema)
@@ -914,7 +914,7 @@ async def test_an_omitted_max_concurrent_leaves_the_operator_tuned_cap_alone(
     assert tuned is not None and tuned.max_concurrent == 7
 
     @actor(name="untouched", capacity_owner="code")
-    async def _boot_two(payload: _Probe) -> None:
+    async def _boot_two(payload: _Payload) -> None:
         del payload
 
     # The declaration omits the cap entirely: UNSET (not an explicit None).

@@ -140,8 +140,8 @@ class WorkflowActor:
         # with no conflict law.
         self.start_to_close = start_to_close
         # "operator" (the default) keeps the estate's seed-only law — the
-        # stored row wins every conflict after first boot. "code" hands an
-        # explicitly declared max_concurrent and result_ttl to the declaration:
+        # stored row wins every conflict after first boot. "code" hands
+        # result_ttl and an explicitly declared max_concurrent to the declaration:
         # the config sync's upsert rewrites them from the projected literal on
         # every boot (an undeclared max_concurrent projects UNSET and preserves
         # the stored value). The declaration rides the handle into the wiring (the

@@ -1,10 +1,12 @@
 """Operator surface for reading and tuning stored `{schema}.actor_config` rows.
 
-Complements :func:`taskq.worker.startup.sync_actor_config`: that function
-only ever *seeds* a row's capacity fields (``max_concurrent``,
-``max_pending``, ``result_ttl``) on first registration and otherwise
-leaves them untouched. This module is how an operator changes them
-afterwards, on a live deployment, without a code change or a worker
+Complements :func:`taskq.worker.startup.sync_actor_config`: under the
+default ``capacity_owner="operator"`` that function only *seeds* a row's
+capacity fields (``max_concurrent``, ``max_pending``, ``result_ttl``) on
+first registration and otherwise leaves them untouched; under code
+ownership, declared caps and ``result_ttl`` converge on boot. This module
+is how an operator
+changes them on a live deployment, without a code change or a worker
 restart. All three are re-read by the engine without a restart:
 
 * ``max_concurrent``, the dispatch query joins ``actor_config`` fresh

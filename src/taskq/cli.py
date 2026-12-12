@@ -1958,9 +1958,9 @@ def actor_config_diff(
     gate, a registry actor with no stored row (it does not dispatch until
     one is seeded), a queue assignment mismatch (producer literals and
     cron routing disagree), or a metadata mismatch (startup-blocking).
-    Capacity-only differences never affect the exit code: stored capacity
-    is operator-owned by design, so they are reportable drift, not
-    gate-failing drift.
+    Capacity-only differences never affect the exit code: capacity
+    convergence is non-blocking under either owner, so these are reportable
+    differences, not gate-failing drift.
     """
     registry = _load_actor_registry(actors)
     settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)

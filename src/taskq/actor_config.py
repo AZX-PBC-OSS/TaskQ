@@ -31,8 +31,8 @@ writing. Omitting ``max_concurrent`` or ``max_pending`` (``UNSET``) preserves
 the stored value and emits no drift log.
 
 ``"code"`` (the opt-in): the declaration of record is the code literal — the
-startup upsert's ``DO UPDATE SET`` rewrites an explicitly declared
-``max_concurrent`` and ``result_ttl`` on every boot, and converges
+startup upsert's ``DO UPDATE SET`` rewrites ``result_ttl`` on every boot and
+rewrites ``max_concurrent`` whenever explicitly declared, and converges
 ``max_pending`` whenever explicitly declared (numeric ``N`` writes ``N``;
 explicit ``None`` clears to SQL ``NULL``), while omitting ``max_concurrent``
 or ``max_pending`` (``UNSET``) preserves the stored value without emitting
@@ -125,8 +125,8 @@ class ActorConfig:
     retry_kind: str = "transient"
     # Who owns the capacity columns once this row exists. "operator" (the
     # default) leaves stored capacity untouched on conflict; "code" rewrites
-    # an explicitly declared max_concurrent and result_ttl on every boot, and
-    # converges max_pending whenever explicitly declared (numeric or explicit
+    # result_ttl on every boot and max_concurrent whenever explicitly declared,
+    # and converges max_pending whenever explicitly declared (numeric or explicit
     # None) while preserving stored capacity when omitted (UNSET). The queue
     # assignment stays operator-owned for both owners. Plain ``str`` (the
     # retry_kind shape): the two owner names are the decorators' static door

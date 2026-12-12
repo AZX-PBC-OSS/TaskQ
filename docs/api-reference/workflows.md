@@ -549,9 +549,9 @@ rows (the step's own `priority=` overrides it, the per-call override
 overrides both — the precedence law in the wiring verbs table).
 `capacity_owner=` is the stored-capacity ownership: `"operator"` (the
 default) is the seed-only law — the operator owns the row thereafter, a
-later literal change logs a mismatch, never writes; `"code"` hands an
-explicitly declared `max_concurrent`/`result_ttl` to the declaration — the
-boot sync REWRITES them from the literal on every boot, while a cohort that
+later literal change logs a mismatch, never writes; `"code"` hands
+`result_ttl` and an explicitly declared `max_concurrent` to the declaration —
+the boot sync REWRITES them from the literal on every boot, while a cohort that
 declares no `max_concurrent` projects it as omitted (`UNSET`) and keeps the
 stored value. On this handle, `None` remains the omitted default; a chain
 policy's explicit `CLEAR_POLICY` instead projects a clear to SQL `NULL`.

@@ -3326,8 +3326,9 @@ def _emit_resolved_capacity_startup_lines(
                 declared=ref.declared_max_concurrent,
                 stored=_UNCAPPED if stored.max_concurrent is None else stored.max_concurrent,
                 note=(
-                    "the stored actor_config capacity wins: the startup upsert "
-                    "leaves the capacity columns alone once a row exists, so "
+                    "the stored actor_config capacity wins for this operator-owned "
+                    "actor: the startup upsert leaves the capacity columns alone "
+                    "once a row exists, so "
                     "the declared value has no effect until the stored row is "
                     "changed"
                 ),

@@ -28,7 +28,7 @@ SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata,
 # ── The upserts' shared body ────────────────────────────────────────────
 # ONE INSERT…SELECT…unnest statement (the 12-position bind list included)
 # with a ``{capacity_set}`` slot for the ``DO UPDATE SET`` clause's
-# capacity assignments — the three rendered statements below share this body,
+# capacity assignments — all rendered statements below share this body,
 # so their bind lists cannot drift. The slot is filled by token replacement
 # (the house convention, never ``.format``): the body keeps ``{schema}``
 # for the caller's ``.format(schema=schema)`` at the boot-time call.
@@ -474,7 +474,7 @@ async def sync_actor_config(
                 jitter_array: list[float | None] = [cfg.retry_jitter for cfg in configs]
                 # The declared retry contract: code-owned, rewritten on
                 # every boot (see the upsert SQL comment for why this
-                # family is not operator-owned like the capacity fields).
+                # family differs from capacity under the default owner).
                 attempts_array: list[int] = [cfg.max_attempts for cfg in configs]
                 kind_array: list[str] = [cfg.retry_kind for cfg in configs]
                 names_array: list[str] = [cfg.actor for cfg in configs]

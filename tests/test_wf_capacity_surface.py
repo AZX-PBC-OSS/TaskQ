@@ -426,18 +426,27 @@ def test_projection_rows_default_the_unset_caps() -> None:
     assert row.result_ttl is None
 
 
-def test_projection_preserves_an_explicitly_cleared_chain_cap() -> None:
-    """CLEAR_POLICY stops inheritance and explicitly uncaps the cohort.
+def test_projection_distinguishes_explicit_clears_from_an_omitted_source_cap() -> None:
+    """CLEAR_POLICY explicitly uncaps chain and terminal-effect cohorts.
 
-    That is distinct from a cohort that never declared a cap: under code
-    ownership the former converges the stored column to NULL on boot.
+    Independent actor names keep those clears from masking one another or the
+    source's omitted cap: under code ownership a clear converges the stored
+    column to NULL while omission preserves it.
     """
-    from taskq.workflows import CLEAR_POLICY, Chain, ExecutionPolicy, Step
+    from taskq.workflows import (
+        CLEAR_POLICY,
+        Chain,
+        ExecutionPolicy,
+        RunTerminalEvent,
+        Step,
+        TerminalEffect,
+    )
 
     app = WorkflowApp()
     chain = Chain(
         name="cleared-cap-chain",
         start="work",
+        actor="chain-leaf",
         steps={
             "work": Step(
                 body=_plain_body,
@@ -445,31 +454,46 @@ def test_projection_preserves_an_explicitly_cleared_chain_cap() -> None:
                 policy=ExecutionPolicy(max_concurrent=CLEAR_POLICY),
             )
         },
-        default_policy=ExecutionPolicy(max_concurrent=3, capacity_owner="code"),
+        default_policy=ExecutionPolicy(actor="chain-leaf", max_concurrent=3, capacity_owner="code"),
     )
 
-    @app.actor(max_concurrent=3, capacity_owner="code")
+    @app.actor(capacity_owner="code")
     async def source(ctx: StepContext) -> None:
         return None  # pragma: no cover - the declaration is projected, not driven
 
-    @app.workflow("cleared-cap-flow")
+    async def on_terminal(ctx: StepContext, event: RunTerminalEvent) -> None:
+        return None  # pragma: no cover - the declaration is projected, not driven
+
+    effect = TerminalEffect(
+        body=on_terminal,
+        policy=ExecutionPolicy(
+            actor="terminal-effect",
+            queue="default",
+            max_concurrent=CLEAR_POLICY,
+            capacity_owner="code",
+        ),
+    )
+
+    @app.workflow("cleared-cap-flow", on_terminal=effect)
     def cleared_cap_flow() -> Promise[object]:
         return build(
             chain_source(
                 chain,
                 source,
                 key="source",
-                policy=ExecutionPolicy(max_concurrent=CLEAR_POLICY),
+                actor="chain-source",
+                policy=ExecutionPolicy(capacity_owner="code"),
             )
         )
 
-    row = next(c for c in project_workflow_actor_configs() if c.actor == "wf")
-    assert row.capacity_owner == "code"
-    assert row.max_concurrent is None
+    rows = {c.actor: c for c in project_workflow_actor_configs()}
+    assert isinstance(rows["chain-source"].max_concurrent, Unset)
+    assert rows["chain-leaf"].max_concurrent is None
+    assert rows["terminal-effect"].max_concurrent is None
 
 
 async def _plain_body(ctx: StepContext, params: Ingest) -> Report:
-    """The uncapped body (the default-cohort probe)."""
+    """The uncapped body used by the default-cohort declarations."""
     return Report(ref=params.doc_id)  # pragma: no cover - the runner drives real bodies
 
 
