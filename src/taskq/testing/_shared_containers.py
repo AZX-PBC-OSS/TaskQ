@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Generator, Iterable, Mapping
+import sys
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -143,6 +144,18 @@ def _pg_command() -> str:
     )
 
 
+def _owner_liveness_sweeps(labels: Mapping[str, str], *, created: datetime, now: datetime) -> bool:
+    """Verdict for a resource whose owner labels are present.
+
+    A dead owner's leftover is swept immediately. A live owner keeps it only until
+    ``SWEEP_AGE_LIMIT``: without that bound a recycled pid would shield an ancient
+    leftover forever.
+    """
+    if not any(pid_alive(pid) for pid in labeled_pids(labels)):
+        return True
+    return now - created > SWEEP_AGE_LIMIT
+
+
 def should_sweep_stale_container(
     *,
     image: str,
@@ -154,16 +167,18 @@ def should_sweep_stale_container(
 ) -> bool:
     """Pure keep/remove predicate for leftover test containers.
 
-    Never sweeps ``taskq-*`` compose containers or unlabeled co-tenant containers;
-    for managed / repo-owned containers, owner-pid liveness takes precedence over age.
+    Never sweeps ``taskq-*`` compose containers or unlabeled co-tenant containers.
+    Managed and repo-owned containers go by owner liveness, aged out past
+    ``SWEEP_AGE_LIMIT``; an unlabeled one is only ever removed once it has stopped.
     """
     if name.startswith(_PROTECTED_NAME_PREFIX):
         return False
-    if labels.get(MANAGED_LABEL) != "true" and not image.startswith(_REPO_OWNED_IMAGE_PREFIXES):
+    is_managed = labels.get(MANAGED_LABEL) == "true"
+    if not is_managed and not image.startswith(_REPO_OWNED_IMAGE_PREFIXES):
         return False
     if any(OWNER_PID_LABEL_RE.match(key) for key in labels):
-        return not any(pid_alive(pid) for pid in labeled_pids(labels))
-    if now - created > SWEEP_AGE_LIMIT:
+        return _owner_liveness_sweeps(labels, created=created, now=now)
+    if is_managed and now - created > SWEEP_AGE_LIMIT:
         return True
     return not running
 
@@ -171,12 +186,13 @@ def should_sweep_stale_container(
 def should_sweep_stale_volume(
     *, name: str, labels: Mapping[str, str], created: datetime, now: datetime
 ) -> bool:
+    """Pure keep/remove predicate for named test volumes, on the container rules."""
     if not name.startswith(VOLUME_NAME_PREFIX):
         return False
     if labels.get(MANAGED_LABEL) != "true":
         return False
     if any(OWNER_PID_LABEL_RE.match(key) for key in labels):
-        return not any(pid_alive(pid) for pid in labeled_pids(labels))
+        return _owner_liveness_sweeps(labels, created=created, now=now)
     return now - created > SWEEP_AGE_LIMIT
 
 
@@ -198,6 +214,12 @@ class _DockerContainerLike(Protocol):
     def labels(self) -> dict[str, str]: ...
     @property
     def attrs(self) -> dict[str, object]: ...
+    def remove(self, *, force: bool = ..., v: bool = ...) -> None: ...
+
+
+class _RemovableContainerLike(Protocol):
+    """What removing a container actually needs; the full model is not required."""
+
     def remove(self, *, force: bool = ..., v: bool = ...) -> None: ...
 
 
@@ -261,6 +283,14 @@ class _TestContainerLike(Protocol):
     def with_volume_mapping(self, host: str, container: str, mode: str = ...) -> object: ...
 
 
+class _StartedTestContainerLike(Protocol):
+    """The testcontainers surface a startup rollback needs."""
+
+    @property
+    def image(self) -> str: ...
+    def get_wrapped_container(self) -> _RemovableContainerLike: ...
+
+
 def _docker_client() -> _DockerClientLike:
     import docker
 
@@ -322,7 +352,79 @@ def container_running(container_id: str) -> bool:
         return False
 
 
-def remove_container_with_volumes(container: _DockerContainerLike) -> None:
+def _short_container_id(container_id: str) -> str:
+    """The 12-character prefix Docker prints; full ids make a log line unreadable."""
+    return container_id[:12]
+
+
+def _log_teardown_error(*, action: str, target: str, exc: BaseException) -> None:
+    """Report one failed teardown, sweep, or rollback step on stderr.
+
+    Best-effort cleanup has no caller to return to, so stderr is the operator's only
+    evidence that a container, volume, or network outlived the run. The step and its
+    target name what failed; only the error's type and text follow, never the pair's
+    DSN or credentials.
+    """
+    from taskq.obs._redact_exc import safe_exception_message
+
+    detail = " ".join(f"{type(exc).__name__}: {safe_exception_message(exc)}".split())
+    with suppress(OSError, ValueError):
+        print(
+            f"[TaskQ] event=teardown-error action={action} target={target} error={detail}",
+            file=sys.stderr,
+        )
+
+
+def _volume_is_in_use(exc: BaseException) -> bool:
+    """The daemon refused to remove a volume a live container still mounts."""
+    from docker.errors import APIError
+
+    return isinstance(exc, APIError) and (
+        exc.status_code == 409 or "volume is in use" in str(exc).lower()
+    )
+
+
+@contextmanager
+def _teardown_step(
+    *, action: str, target: str, expected: Callable[[BaseException], bool] | None = None
+) -> Generator[None, None, None]:
+    """Run one best-effort teardown step and keep going whatever it hits.
+
+    ``NotFound`` is a completed teardown of something already gone; ``expected`` names
+    any other refusal this caller treats as routine (the daemon's volume refcount
+    guard). Everything else is reported once on stderr and swallowed, so a sibling
+    container, network, or volume is still processed.
+    """
+    from docker.errors import NotFound
+
+    try:
+        yield
+    except NotFound:
+        pass
+    except (*_docker_errors(), OSError) as exc:
+        if expected is None or not expected(exc):
+            _log_teardown_error(action=action, target=target, exc=exc)
+
+
+@contextmanager
+def _rollback_step(*, action: str, target: str) -> Generator[None, None, None]:
+    """Run one undo step on a failure path without ever replacing the primary error.
+
+    Deliberately broader than ``_teardown_step``: a rollback runs while another
+    exception is already in flight (a lock timeout, a full disk, an interrupted
+    start), and a secondary failure here would otherwise mask what actually broke.
+    """
+    try:
+        yield
+    except BaseException as exc:
+        # Deliberately broad: a rollback step must never replace the in-flight failure.
+        from docker.errors import NotFound
+
+        if not isinstance(exc, NotFound):
+            _log_teardown_error(action=action, target=target, exc=exc)
+
+
+def remove_container_with_volumes(container: _RemovableContainerLike) -> None:
     from docker.errors import NotFound
 
     with suppress(NotFound):
@@ -380,7 +482,7 @@ def persistent_test_volume(
         yield
     finally:
         for name in names:
-            with suppress(*_docker_errors()):
+            with _teardown_step(action="remove-volume", target=name):
                 client.volumes.get(name).remove(force=True)
 
 
@@ -394,57 +496,77 @@ def _created_or_now(
 
 
 def _remove_stale_networks(client: _DockerClientLike, now: datetime) -> int:
+    from docker.errors import NotFound
+
     try:
         networks = client.networks.list()
-    except _docker_errors():
+    except NotFound:
+        return 0
+    except (*_docker_errors(), OSError) as exc:
+        _log_teardown_error(action="list-networks", target="sweep", exc=exc)
         return 0
     swept = 0
     for network in networks:
-        try:
+        name = network.name or ""
+        with _teardown_step(action="remove-network", target=name):
             if should_sweep_stale_network(
-                name=network.name or "",
+                name=name,
                 created=_created_or_now(network.attrs, now),
                 now=now,
             ):
                 network.remove()
                 swept += 1
-        except _docker_errors():
-            continue
     return swept
 
 
 def cleanup_stale_test_volumes(client: _DockerClientLike, now: datetime) -> int:
+    from docker.errors import NotFound
+
     try:
         volumes = client.volumes.list()
-    except _docker_errors():
+    except NotFound:
+        return 0
+    except (*_docker_errors(), OSError) as exc:
+        _log_teardown_error(action="list-volumes", target="sweep", exc=exc)
         return 0
     swept = 0
     for volume in volumes:
-        try:
+        name = volume.name or ""
+        # A live fixture still mounting its volume is the daemon's own refcount guard.
+        with _teardown_step(action="remove-volume", target=name, expected=_volume_is_in_use):
             if should_sweep_stale_volume(
-                name=volume.name or "",
+                name=name,
                 labels=cast("dict[str, str]", volume.attrs.get("Labels") or {}),
                 created=_created_or_now(volume.attrs, now, key="CreatedAt"),
                 now=now,
             ):
                 volume.remove(force=True)
                 swept += 1
-        except _docker_errors():
-            continue
     return swept
 
 
 def cleanup_stale_testcontainers() -> None:
     """Best-effort cleanup of stale TaskQ-managed containers, e2e networks, and named test volumes."""
+    now = datetime.now(tz=UTC)
+    from docker.errors import NotFound
+
     try:
         client = _docker_client()
-        containers = client.containers.list(all=True)
-    except _docker_errors():
+    except NotFound:
         return
-    now = datetime.now(tz=UTC)
+    except (*_docker_errors(), OSError) as exc:
+        _log_teardown_error(action="connect", target="sweep", exc=exc)
+        return
+    try:
+        containers = client.containers.list(all=True)
+    except NotFound:
+        containers = []
+    except (*_docker_errors(), OSError) as exc:
+        _log_teardown_error(action="list-containers", target="sweep", exc=exc)
+        containers = []
     swept_containers = 0
     for container in containers:
-        try:
+        with _teardown_step(action="remove-container", target=container.name or container.id):
             config = cast("dict[str, object] | None", container.attrs.get("Config"))
             image = str((config or {}).get("Image") or "")
             if should_sweep_stale_container(
@@ -457,8 +579,6 @@ def cleanup_stale_testcontainers() -> None:
             ):
                 remove_container_with_volumes(container)
                 swept_containers += 1
-        except _docker_errors():
-            continue
     swept_networks = _remove_stale_networks(client, now)
     swept_volumes = cleanup_stale_test_volumes(client, now)
     print(
@@ -467,48 +587,81 @@ def cleanup_stale_testcontainers() -> None:
     )
 
 
+def _discard_testcontainer(container: _StartedTestContainerLike) -> None:
+    """Remove a test container a failed startup created but never handed to a caller.
+
+    ``DockerContainer.start()`` assigns the wrapped container before it starts it, so
+    a failure part-way leaves it on the daemon. ``ContainerStartException`` means the
+    create never got that far: there is nothing to remove.
+    """
+    from testcontainers.core.exceptions import ContainerStartException
+
+    with suppress(ContainerStartException):
+        remove_container_with_volumes(container.get_wrapped_container())
+
+
+def _rollback_started_containers(containers: Sequence[_StartedTestContainerLike]) -> None:
+    """Tear down, newest first, whatever a failed startup already brought up."""
+    for container in reversed(containers):
+        with _rollback_step(action="remove-container", target=container.image):
+            _discard_testcontainer(container)
+
+
 def start_shared_services() -> SharedServices:
+    """Start the shared Postgres + Dragonfly pair without orphaning a partial start."""
     from testcontainers.community.postgres import PostgresContainer
     from testcontainers.community.redis import RedisContainer
 
     cleanup_stale_testcontainers()
 
     owner_labels = creator_labels()
-    pg = with_ephemeral_data(
-        PostgresContainer(
-            _PG_IMAGE,
-            username=_PG_USERNAME,
-            password=_PG_PASSWORD,
-            dbname=_PG_DBNAME,
-            command=_pg_command(),
-        ).with_kwargs(labels=owner_labels, shm_size=_PG_SHM_SIZE)
-    )
-    pg.start()
-    redis = with_ephemeral_data(
-        RedisContainer(image=DRAGONFLY_IMAGE)
-        .with_command(f"--dbnum {REDIS_DB_POOL_SIZE} {DRAGONFLY_RESOURCE_FLAGS}")
-        .with_kwargs(labels=owner_labels)
-    )
-    redis.start()
-    return SharedServices(
-        pg_dsn=pg.get_connection_url().replace("postgresql+psycopg2://", "postgresql://"),
-        pg_container_id=str(pg.get_wrapped_container().id),
-        redis_host=str(redis.get_container_host_ip()),
-        redis_port=int(redis.get_exposed_port(6379)),
-        redis_container_id=str(redis.get_wrapped_container().id),
-    )
+    started: list[_StartedTestContainerLike] = []
+    try:
+        pg = with_ephemeral_data(
+            PostgresContainer(
+                _PG_IMAGE,
+                username=_PG_USERNAME,
+                password=_PG_PASSWORD,
+                dbname=_PG_DBNAME,
+                command=_pg_command(),
+            ).with_kwargs(labels=owner_labels, shm_size=_PG_SHM_SIZE)
+        )
+        # Recorded before starting: start() creates the container before it is ready,
+        # so a failure from here on still has something to remove.
+        started.append(pg)
+        pg.start()
+        redis = with_ephemeral_data(
+            RedisContainer(image=DRAGONFLY_IMAGE)
+            .with_command(f"--dbnum {REDIS_DB_POOL_SIZE} {DRAGONFLY_RESOURCE_FLAGS}")
+            .with_kwargs(labels=owner_labels)
+        )
+        started.append(redis)
+        redis.start()
+        return SharedServices(
+            pg_dsn=pg.get_connection_url().replace("postgresql+psycopg2://", "postgresql://"),
+            pg_container_id=str(pg.get_wrapped_container().id),
+            redis_host=str(redis.get_container_host_ip()),
+            redis_port=int(redis.get_exposed_port(6379)),
+            redis_container_id=str(redis.get_wrapped_container().id),
+        )
+    except BaseException:
+        _rollback_started_containers(started)
+        raise
 
 
 def stop_shared_services(info: SharedServices) -> None:
+    from docker.errors import NotFound
+
     try:
         containers = _docker_client().containers
-    except _docker_errors():
+    except NotFound:
+        return
+    except (*_docker_errors(), OSError) as exc:
+        _log_teardown_error(action="connect", target="pair", exc=exc)
         return
     for container_id in (info.pg_container_id, info.redis_container_id):
-        try:
+        with _teardown_step(action="remove-container", target=_short_container_id(container_id)):
             remove_container_with_volumes(containers.get(container_id))
-        except _docker_errors():
-            continue
 
 
 def services_have_live_owner(info: SharedServices) -> bool:
@@ -544,9 +697,15 @@ class SharedServices:
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
+    """Replace ``path`` atomically, leaving no ``.tmp`` file behind when the write fails."""
     tmp = path.with_name(path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except BaseException:
+        with _rollback_step(action="unlink-temp", target=str(tmp)):
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 def _read_int(path: Path) -> int:
@@ -586,13 +745,23 @@ def claim_container_holders(
 ) -> bool:
     holder = os.getpid() if pid is None else pid
     ids = list(container_ids)
-    with _holder_registry(state_dir) as path:
-        holders = _read_holders(path)
-        already_held = any(container_id in holders for container_id in ids)
-        for container_id in ids:
-            holders.setdefault(container_id, []).append(holder)
-        _atomic_write_text(path, dumps_str(holders))
-        return already_held
+    claim_published = False
+    try:
+        with _holder_registry(state_dir) as path:
+            holders = _read_holders(path)
+            already_held = any(container_id in holders for container_id in ids)
+            for container_id in ids:
+                holders.setdefault(container_id, []).append(holder)
+            _atomic_write_text(path, dumps_str(holders))
+            claim_published = True
+            return already_held
+    except BaseException:
+        # The registry write can commit before lock release fails. Undo only that
+        # published claim; a failed write must not release an older nested claim.
+        if claim_published:
+            with _rollback_step(action="release-holders", target=", ".join(ids)):
+                release_container_holders(ids, state_dir=state_dir, pid=holder)
+        raise
 
 
 def release_container_holders(
@@ -618,6 +787,12 @@ def _recorded_pair_is(info_path: Path, info: SharedServices) -> bool:
     return False
 
 
+def _pair_target(pg_container_id: str, redis_container_id: str) -> str:
+    return (
+        f"pg={_short_container_id(pg_container_id)} redis={_short_container_id(redis_container_id)}"
+    )
+
+
 def _log_pair_event(
     event: str,
     info: SharedServices,
@@ -627,14 +802,102 @@ def _log_pair_event(
 ) -> None:
     parts = [
         f"event={event}",
-        f"pg={info.pg_container_id[:12]}",
-        f"redis={info.redis_container_id[:12]}",
+        _pair_target(info.pg_container_id, info.redis_container_id),
     ]
     if reason is not None:
         parts.append(f"reason={reason}")
     if state_dir is not None:
         parts.append(f"state_dir={state_dir}")
     print("[TaskQ] " + " ".join(parts))
+
+
+def _undo_acquisition(
+    *,
+    claimed: tuple[str, str] | None,
+    fresh: SharedServices | None,
+    state_dir: Path,
+    info_path: Path,
+) -> None:
+    """Undo a half-finished acquire, so a failed call leaves no claim, container, or record.
+
+    Only a pair this call started is stopped and unlinked: a reused pair belongs to the
+    process still holding it, and dropping its record would strand that run.
+    """
+    if claimed is not None:
+        with _rollback_step(action="release-holders", target=_pair_target(*claimed)):
+            release_container_holders(claimed, state_dir=state_dir)
+    if fresh is not None:
+        with _rollback_step(
+            action="remove-container",
+            target=_pair_target(fresh.pg_container_id, fresh.redis_container_id),
+        ):
+            stop_shared_services(fresh)
+        with _rollback_step(action="unlink-state", target=str(info_path)):
+            if _recorded_pair_is(info_path, fresh):
+                info_path.unlink(missing_ok=True)
+
+
+def _acquire_pair(state_dir: Path, *, info_path: Path, redis_db_path: Path) -> SharedServices:
+    """Reuse a pair still in use, or start and publish a fresh one, under the invocation lock.
+
+    Lock release is inside the transaction: every failure before the caller receives
+    the pair undoes what this call acquired. The pair event is logged last, so a
+    publish that never became durable is never announced as a started pair.
+    """
+    from filelock import FileLock
+
+    lock = FileLock(str(state_dir / _LOCK_FILENAME))
+    info: SharedServices | None = None
+    fresh_start_reason: str | None = None
+    claimed: tuple[str, str] | None = None
+    fresh: SharedServices | None = None
+    try:
+        with lock:
+            if info_path.exists():
+                try:
+                    candidate = SharedServices(**_json_loads(info_path.read_text(encoding="utf-8")))
+                except (ValueError, TypeError):
+                    candidate = None
+                if candidate is None:
+                    fresh_start_reason = "corrupt-state-file"
+                else:
+                    recorded = (candidate.pg_container_id, candidate.redis_container_id)
+                    already_held = claim_container_holders(recorded, state_dir=state_dir)
+                    claimed = recorded
+                    if not all(container_running(container_id) for container_id in recorded):
+                        # A member died, so the pair can serve nobody: once no live holder
+                        # remains, the survivor goes with it rather than being adopted.
+                        if release_container_holders(recorded, state_dir=state_dir):
+                            stop_shared_services(candidate)
+                        claimed = None  # the release above dropped our claim either way
+                        fresh_start_reason = "recorded-containers-not-running"
+                    elif already_held or services_have_live_owner(candidate):
+                        info = candidate
+                    else:
+                        release_container_holders(recorded, state_dir=state_dir)
+                        claimed = None
+                        stop_shared_services(candidate)
+                        info_path.unlink(missing_ok=True)
+                        fresh_start_reason = "recorded-pair-unheld"
+            if info is not None:
+                _log_pair_event("pair-reused", info)
+                return info
+            info = start_shared_services()
+            fresh = info
+            claimed = (info.pg_container_id, info.redis_container_id)
+            claim_container_holders(claimed, state_dir=state_dir)
+            _atomic_write_text(info_path, dumps_str(asdict(info)))
+            _atomic_write_text(redis_db_path, "0")
+            _log_pair_event(
+                "pair-fresh-started" if fresh_start_reason else "pair-started",
+                info,
+                state_dir=state_dir,
+                reason=fresh_start_reason,
+            )
+            return info
+    except BaseException:
+        _undo_acquisition(claimed=claimed, fresh=fresh, state_dir=state_dir, info_path=info_path)
+        raise
 
 
 @contextmanager
@@ -644,51 +907,12 @@ def shared_service_pair(state_dir: Path) -> Generator[SharedServices, None, None
 
     info_path = state_dir / _INFO_FILENAME
     redis_db_path = state_dir / _REDIS_DB_FILENAME
-    lock = FileLock(str(state_dir / _LOCK_FILENAME))
-
-    with lock:
-        info: SharedServices | None = None
-        fresh_start_reason: str | None = None
-        if info_path.exists():
-            try:
-                candidate = SharedServices(**_json_loads(info_path.read_text(encoding="utf-8")))
-            except (ValueError, TypeError):
-                candidate = None
-            if candidate is None:
-                fresh_start_reason = "corrupt-state-file"
-            else:
-                recorded = (candidate.pg_container_id, candidate.redis_container_id)
-                already_held = claim_container_holders(recorded, state_dir=state_dir)
-                if not (container_running(recorded[0]) and container_running(recorded[1])):
-                    release_container_holders(recorded, state_dir=state_dir)
-                    fresh_start_reason = "recorded-containers-not-running"
-                elif already_held or services_have_live_owner(candidate):
-                    info = candidate
-                else:
-                    release_container_holders(recorded, state_dir=state_dir)
-                    stop_shared_services(candidate)
-                    info_path.unlink(missing_ok=True)
-                    fresh_start_reason = "recorded-pair-unheld"
-        if info is None:
-            info = start_shared_services()
-            _atomic_write_text(info_path, dumps_str(asdict(info)))
-            _atomic_write_text(redis_db_path, "0")
-            _log_pair_event(
-                "pair-fresh-started" if fresh_start_reason else "pair-started",
-                info,
-                state_dir=state_dir,
-                reason=fresh_start_reason,
-            )
-            claim_container_holders(
-                (info.pg_container_id, info.redis_container_id), state_dir=state_dir
-            )
-        else:
-            _log_pair_event("pair-reused", info)
+    info = _acquire_pair(state_dir, info_path=info_path, redis_db_path=redis_db_path)
 
     try:
         yield info
     finally:
-        with lock:
+        with FileLock(str(state_dir / _LOCK_FILENAME)):
             if release_container_holders(
                 (info.pg_container_id, info.redis_container_id), state_dir=state_dir
             ):

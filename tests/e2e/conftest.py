@@ -165,10 +165,9 @@ def e2e_network() -> Iterator[Network]:
     other sweep entry point). With Ryuk disabled process-wide (see
     :mod:`taskq.testing._shared_containers`), this is what reaps a CRASHED
     run's leftovers: labeled containers whose owner pids are dead, exited
-    unlabeled ones, and this suite's pid-suffixed networks. Live runs are
-    safe: their containers' ownership labels and network pid suffixes prove
-    liveness to the sweep. Best-effort by design - a Docker hiccup never
-    blocks the session.
+    unlabeled ones, and this suite's pid-suffixed networks. Ownership labels
+    and network pid suffixes keep live runs safe until the shared 24h age
+    backstop. Best-effort by design - a Docker hiccup never blocks the session.
 
     The same entry point sweeps this tier's IMAGE-level strays (see
     :mod:`tests.e2e._image_hygiene`): pid-owned worker and example-image
@@ -220,7 +219,7 @@ def e2e_pg(e2e_network: Network) -> Iterator[E2EPg]:
     Labeled with the ownership labels: Ryuk is disabled process-wide (see
     :mod:`taskq.testing._shared_containers`), so labeling is what lets a
     future run's sweep remove this container if the session crashes - an
-    unlabeled RUNNING leftover would otherwise be kept for 24h. Skips
+    unlabeled RUNNING leftover would otherwise be kept indefinitely. Skips
     with a reason (never errors) when the Docker daemon is unreachable.
     """
     skip_test_without_docker()
@@ -634,7 +633,7 @@ async def running_worker(
     # worker containers must stay sweepable via the e2e sweep (the
     # ``taskq-e2e-worker`` image prefix makes them sweep candidates; the
     # labels let the sweep remove running leftovers once their owner pids
-    # die, instead of keeping them for the 24h backstop).
+    # die; an unlabeled running leftover is never removed).
     container.with_kwargs(labels=creator_labels())
     container.with_network(network).with_network_aliases(alias)
     for key, value in env.items():
