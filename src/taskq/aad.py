@@ -188,15 +188,21 @@ async def _close_credential(credential: AadCredential) -> None:
 
     Credentials expose one of two release names - ``aclose`` (the asyncio
     idiom) or ``close`` (what ``azure.identity.aio`` uses) - and either may
-    be sync or return an awaitable. A credential with neither (a fake, a
-    token cache) has nothing to release.
+    be sync or return an awaitable. Non-coroutine callables are offloaded
+    to a thread so blocking teardown never stalls the event loop or defeats
+    an enclosing timeout; any awaitable returned by a sync wrapper is then
+    awaited on the event loop. A credential with neither (a fake, a token
+    cache) has nothing to release.
     """
     close = getattr(credential, "aclose", None)
     if not callable(close):
         close = getattr(credential, "close", None)
     if not callable(close):
         return
-    result = close()
+    if inspect.iscoroutinefunction(close):
+        await close()
+        return
+    result = await asyncio.to_thread(close)
     if inspect.isawaitable(result):
         await result
 
