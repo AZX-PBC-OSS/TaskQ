@@ -1,6 +1,7 @@
 """Tests for base template rendering and static file serving, including the
 static path-traversal refusal."""
 
+import json
 import re
 from collections.abc import Callable
 from typing import Any
@@ -149,11 +150,15 @@ def test_served_page_extracts_all_alpine_directive_forms(
 
 
 def test_base_template_theme_toggle_is_a_native_button_with_frame_zero_icons(
-    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+    monkeypatch: pytest.MonkeyPatch,
+    stub_pool: _StubPool,
+    make_app: Callable[..., Any],
 ) -> None:
     """The toggle stays a keyboard-operable button with an accessible name,
     and both icon states are plain CSS visibility so the correct one shows on
-    frame 0 without waiting for a script."""
+    frame 0 without waiting for a script. The rules live in the compiled
+    stylesheet the page links — not an inline <style> block, which a strict
+    host style-src 'self' blocks."""
     html = _render_base(monkeypatch=monkeypatch, pool=stub_pool)
     button = re.search(r"<button[^>]*data-theme-toggle[^>]*>(.*?)</button>", html, re.S)
     assert button is not None, "the theme toggle must be a button carrying the data hook"
@@ -168,16 +173,76 @@ def test_base_template_theme_toggle_is_a_native_button_with_frame_zero_icons(
     assert '<span class="theme-toggle-sun">☀</span>' in button.group(1)
     assert '<span class="theme-toggle-moon">☾</span>' in button.group(1)
 
-    style = re.search(r"<style>(.*?)</style>", html, re.S)
-    assert style is not None, "the chrome must style the toggle's two icon states"
-    css = style.group(1)
+    # Judge the rules where the browser gets them: the served stylesheet the
+    # rendered page links. The minifier may merge selectors sharing a block
+    # (e.g. `.theme-toggle-moon,.dark .theme-toggle-sun`), so the selector is
+    # matched only up to the rule's opening brace.
+    link = re.search(r'<link rel="stylesheet" href="([^"]+)">', html)
+    assert link is not None, "the chrome must link the compiled stylesheet"
+    stylesheet = make_app().get(link.group(1))
+    assert stylesheet.status_code == 200
     for rule in (
-        r"\.theme-toggle-sun\s*\{\s*display:\s*inline;?\s*\}",
-        r"\.theme-toggle-moon\s*\{\s*display:\s*none;?\s*\}",
-        r"\.dark\s+\.theme-toggle-sun\s*\{\s*display:\s*none;?\s*\}",
-        r"\.dark\s+\.theme-toggle-moon\s*\{\s*display:\s*inline;?\s*\}",
+        r"\.theme-toggle-sun[^{]*\{\s*display:\s*inline\b",
+        r"\.theme-toggle-moon[^{]*\{\s*display:\s*none\b",
+        r"\.dark\s+\.theme-toggle-sun[^{]*\{\s*display:\s*none\b",
+        r"\.dark\s+\.theme-toggle-moon[^{]*\{\s*display:\s*inline\b",
     ):
-        assert re.search(rule, css), f"the toggle's frame-0 rule is missing: {rule}"
+        assert re.search(rule, stylesheet.text), f"the toggle's frame-0 rule is missing: {rule}"
+
+
+def test_served_stylesheet_artifact_includes_live_chrome_rules(
+    make_app: Callable[..., Any],
+) -> None:
+    """Artifact contract for the served ``/static/admin.css`` stylesheet.
+
+    Checks that the served CSS response succeeds with a CSS content type and
+    contains the live chrome rules referenced by rendered templates (cloak,
+    theme toggle icons, job rows, and progress bars).
+    """
+    stylesheet = make_app().get("/static/admin.css")
+    assert stylesheet.status_code == 200
+    assert "css" in stylesheet.headers.get("content-type", "")
+    rules = {
+        "Alpine x-cloak rule": r"\[x-cloak\]\s*\{\s*display:\s*none\s*!important",
+        "theme toggle sun icon rule": r"\.theme-toggle-sun[^{]*\{\s*display:\s*inline\b",
+        "theme toggle moon icon rule": r"\.theme-toggle-moon[^{]*\{\s*display:\s*none\b",
+        "dark-mode sun icon rule": r"\.dark\s+\.theme-toggle-sun[^{]*\{\s*display:\s*none\b",
+        "dark-mode moon icon rule": r"\.dark\s+\.theme-toggle-moon[^{]*\{\s*display:\s*inline\b",
+        "job row transition rule": (
+            r"\.job-row\s*\{[^}]*\btransition:\s*background-color\s+0?\.3s\b"
+        ),
+        "progress bar transition rule": (r"\.progress-bar\s*\{\s*transition:\s*width\s+0?\.4s\b"),
+    }
+    for rule_name, pattern in rules.items():
+        assert re.search(pattern, stylesheet.text, re.S), (
+            f"the served stylesheet artifact is missing {rule_name}"
+        )
+
+
+def test_base_template_renders_no_inline_style_element(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """The chrome's rules ship in the compiled stylesheet: an inline <style>
+    element in the base layout would break a strict host style-src 'self' on
+    every admin page, so none is rendered."""
+    html = _render_base(monkeypatch=monkeypatch, pool=stub_pool)
+    assert "<style" not in html, html[html.index("<style") : html.index("<style") + 120]
+
+
+def test_base_template_htmx_config_disables_indicator_style_injection(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """HTMX injects an inline <style> for its indicators at ready time unless
+    the page hands it a config that switches that off, and a strict host
+    style-src 'self' blocks the injected block. Judged by the config value the
+    vendored build reads, not by the meta's spelling: reformatting the tag is
+    not a regression."""
+    html = _render_base(monkeypatch=monkeypatch, pool=stub_pool)
+    page = ServedPage()
+    page.feed(html)
+    page.close()
+    assert page.htmx_config is not None, "the base layout must configure HTMX"
+    assert json.loads(page.htmx_config)["includeIndicatorStyles"] is False
 
 
 def test_meta_refresh_delay_is_floored_at_one_second(
@@ -294,8 +359,26 @@ def test_base_template_contains_navigation_links(
         "/rate-limits",
         "/reservations",
         "/leader",
+        "/workflows",
     ]:
         assert f'href="{path}"' in html
+
+
+def test_base_template_hides_the_workflows_tab_when_the_surface_is_disabled(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """A workflows-disabled mount serves no /workflows route, so the tab that
+    would lead there is not rendered either."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    bundle = create_router(stub_pool, enable_workflows=False)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+    html = bundle.templates.get_template("_base.html").render(
+        realtime_mode="polling", mode_label="polling mode", suppress_refresh=False
+    )
+
+    assert 'href="/workflows"' not in html
+    assert ">Workflows</a>" not in html
+    assert 'href="/queues"' in html, "the rest of the navigation is unchanged"
 
 
 def test_base_template_uses_semantic_elements(

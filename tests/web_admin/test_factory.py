@@ -37,7 +37,13 @@ from taskq.web.admin import (
 )
 from tests._sse_asgi import open_sse_stream, settled_sse_shutdown_watcher
 
-from . import StubBackend, StubRecord, _StubPool
+from . import (
+    RENDER_ONLY_SCRIPTS,
+    StubBackend,
+    StubPool,
+    StubRecord,
+    _StubPool,
+)
 from ._fixtures import postgres_backend_for_pool
 
 pytestmark = [pytest.mark.fastapi]
@@ -931,6 +937,7 @@ def _clock_offset_probe_app(stub_pool: _StubPool, offset: Any) -> Any:
     caches = _factory_mod._app_caches_dependency(  # pyright: ignore[reportPrivateUsage]  # Why: the dependency factory is the seam the router installs.
         offset,
         _factory_mod._RedisHealthCache(),  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+        True,
     )
     router = APIRouter(dependencies=[Depends(caches)])
 
@@ -1661,3 +1668,465 @@ async def test_two_assembled_admin_apps_keep_their_injected_settings_isolated(
     finally:
         for client in clients:
             await client.close()
+
+
+# ── Host post-auth dependencies (``dependencies=``) ─────────────────────
+#
+# ``create_router(dependencies=...)`` splices the host's own dependencies
+# between authentication and the admin cache dependencies on every dynamic
+# route. The execution order is the contract: a guard may read the principal
+# authentication resolved, and must refuse before the cache dependency's
+# clock probe makes any pool checkout.
+
+
+def _ordered_dependency_client(
+    pool: Any,
+    order: list[str],
+    host_observation: dict[str, Any],
+) -> TestClient:
+    """A TestClient whose router runs one recording host post-auth dependency.
+
+    *order* collects ``"auth"`` then ``"host"`` as the request passes through
+    them; *host_observation* captures what the host dependency saw on
+    ``request.state`` while it ran. The schema is pinned so the render and
+    progress scripts (keyed to ``"taskq"``) answer regardless of the ambient
+    environment.
+    """
+    from fastapi import Depends
+
+    def allow_auth() -> str:
+        order.append("auth")
+        return "ops-admin"
+
+    async def host_guard(request: Request) -> None:
+        order.append("host")
+        host_observation["auth_passed"] = getattr(request.state, "_taskq_auth_passed", None)
+        host_observation["principal"] = getattr(request.state, "principal", None)
+        host_observation["caches_published"] = hasattr(request.state, "taskq_db_clock_offset")
+
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        pool,
+        auth_dependency=allow_auth,
+        dependencies=[Depends(host_guard)],
+        schema="taskq",
+    )
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router)
+    return TestClient(app)
+
+
+def test_host_post_auth_dependencies_run_after_auth_and_before_the_caches(
+    stub_pool: _StubPool,
+) -> None:
+    """On a dynamic HTML route the host dependency runs after authentication
+    published the principal and before the cache dependency published the
+    request's caches."""
+    order: list[str] = []
+    observation: dict[str, Any] = {}
+    client = _ordered_dependency_client(stub_pool, order, observation)
+
+    assert client.get("/queues").status_code == 200
+
+    assert order == ["auth", "host"]
+    assert observation == {
+        "auth_passed": True,
+        "principal": "ops-admin",
+        "caches_published": False,
+    }
+
+
+def test_host_dependencies_run_in_order_before_caches_reach_the_handler(
+    stub_pool: _StubPool,
+) -> None:
+    """Multiple host guards retain their declared order, and the handler runs
+    with the caches that the router publishes only after those guards pass."""
+    from fastapi import Depends
+
+    order: list[str] = []
+
+    def allow_auth() -> None:
+        order.append("auth")
+
+    def tenant_guard() -> None:
+        order.append("tenant")
+
+    def role_guard() -> None:
+        order.append("role")
+
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        stub_pool,
+        auth_dependency=allow_auth,
+        dependencies=[Depends(tenant_guard), Depends(role_guard)],
+        schema="taskq",
+    )
+
+    @bundle.router.get("/ordered-host-guards")
+    def ordered_handler(request: Request) -> dict[str, bool]:
+        order.append("handler")
+        return {"cache_published": hasattr(request.state, "taskq_db_clock_offset")}
+
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router)
+
+    response = TestClient(app).get("/ordered-host-guards")
+
+    assert response.status_code == 200
+    assert response.json() == {"cache_published": True}
+    assert order == ["auth", "tenant", "role", "handler"]
+
+
+def test_host_post_auth_dependencies_cover_json_and_nested_progress_routes() -> None:
+    """The JSON and nested progress routes run the same post-auth chain, and
+    the shared auth dependency runs exactly once per request there: the
+    nested progress router's own auth gate reuses FastAPI's per-request
+    dependency cache."""
+    order: list[str] = []
+    observation: dict[str, Any] = {}
+    # The render tier's page scripts plus the nested progress read, so one
+    # pool serves the JSON count route and the nested state route.
+    pool = StubPool(
+        scripts={
+            **RENDER_ONLY_SCRIPTS,
+            'SELECT progress_state, progress_seq, status FROM "taskq".jobs WHERE id = $1': StubRecord(
+                {"status": "running", "progress_seq": 1, "progress_state": {"step": 1}}
+            ),
+        }
+    )
+    client = _ordered_dependency_client(pool, order, observation)
+
+    jobs_count = client.get("/jobs/count")
+    assert jobs_count.status_code == 200, jobs_count.text
+    assert order == ["auth", "host"]
+    assert observation["auth_passed"] is True
+    assert observation["caches_published"] is False
+
+    order.clear()
+    state = client.get(f"/jobs/api/job/{_PROGRESS_JOB_ID}/state")
+    assert state.status_code == 200, state.text
+    assert state.json()["progress_seq"] == 1
+    assert order == ["auth", "host"], (
+        "auth runs once for the whole nested-route request, not again through "
+        "the progress router's own gate"
+    )
+    assert observation == {
+        "auth_passed": True,
+        "principal": "ops-admin",
+        "caches_published": False,
+    }
+
+
+def test_host_dependencies_never_run_when_authentication_refuses(
+    make_app: Callable[..., Any],
+) -> None:
+    """An authentication refusal short-circuits both the host guards and the
+    admin cache dependency, leaving the caller on the pre-auth error page."""
+    from fastapi import Depends, HTTPException
+
+    pool = _CheckoutRecordingPool()
+    host_calls: list[str] = []
+
+    def deny_auth() -> None:
+        raise HTTPException(status_code=401, detail="sign in first")
+
+    def host_guard() -> None:
+        host_calls.append("host")
+
+    client = make_app(
+        pool=pool,
+        auth_dependency=deny_auth,
+        dependencies=[Depends(host_guard)],
+    )
+
+    response = client.get("/queues", headers={"Accept": "text/html"})
+
+    assert response.status_code == 401
+    assert "<nav" not in response.text
+    assert host_calls == []
+    assert pool.checkouts == 0
+
+
+def test_the_dependencies_snapshot_is_taken_at_construction(
+    stub_pool: _StubPool,
+) -> None:
+    """Mutating the sequence the host passed after ``create_router`` returns
+    cannot change routing: the router serves the dependencies it was built
+    with, not the list's later contents."""
+    from fastapi import Depends
+
+    order: list[str] = []
+
+    def allow_auth() -> None:
+        return None
+
+    async def guard(request: Request) -> None:
+        order.append("host")
+
+    async def late_bomb(request: Request) -> None:
+        raise AssertionError("a dependency appended after construction must never run")
+
+    dependencies: list[Any] = [Depends(guard)]
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        stub_pool, auth_dependency=allow_auth, dependencies=dependencies, schema="taskq"
+    )
+    dependencies.append(Depends(late_bomb))
+
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router)
+
+    assert TestClient(app).get("/queues").status_code == 200
+    assert order == ["host"]
+
+
+@pytest.mark.parametrize(
+    "bad_dependencies",
+    [
+        pytest.param(lambda: None, id="bare-callable"),
+        pytest.param("taskq.web.admin", id="string"),
+        pytest.param(object(), id="non-sequence-object"),
+        pytest.param([lambda: None], id="list-of-callable"),
+        pytest.param([object()], id="list-of-object"),
+    ],
+)
+def test_dependencies_entries_that_are_not_depends_are_refused_at_construction(
+    stub_pool: _StubPool, bad_dependencies: Any
+) -> None:
+    """A non-``Depends`` entry (or a non-sequence ``dependencies`` value) is
+    the host's configuration bug and fails at ``create_router`` rather than
+    surfacing as a routing error on the first request."""
+    with pytest.raises(TypeError, match="Depends"):
+        create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+            stub_pool,
+            dependencies=bad_dependencies,  # type: ignore[arg-type]  # Why: the runtime type guard is what this pins; the annotation forbids the value on purpose.
+        )
+
+
+def test_security_entries_are_accepted_like_depends(stub_pool: _StubPool) -> None:
+    """``fastapi.Security(...)`` builds a ``params.Depends`` subclass, so the
+    same parameter carries host guards written either way - and the guard
+    actually runs on the dynamic routes."""
+    from fastapi import Security
+
+    order: list[str] = []
+
+    def allow_auth() -> None:
+        return None
+
+    async def guard(request: Request) -> None:
+        order.append("host")
+
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        stub_pool, auth_dependency=allow_auth, dependencies=[Security(guard)], schema="taskq"
+    )
+
+    @bundle.router.get("/security-guard")
+    def protected_route() -> dict[str, bool]:
+        return {"served": True}
+
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router)
+
+    response = TestClient(app).get("/security-guard")
+    assert response.status_code == 200
+    assert order == ["host"]
+
+
+def test_static_assets_run_no_host_dependency_even_when_one_always_refuses(
+    make_app: Callable[..., Any],
+) -> None:
+    """A host post-auth dependency that refuses everything still leaves the
+    static assets serving: an unauthenticated error page has to be able to
+    load its stylesheet. The same guard is provably live on the dynamic
+    routes in the same app."""
+    from fastapi import Depends, HTTPException
+
+    events: list[str] = []
+
+    def allow_auth() -> None:
+        events.append("auth")
+
+    async def refuse(request: Request) -> None:
+        auth_passed = getattr(request.state, "_taskq_auth_passed", False)
+        events.append(f"host:{auth_passed}")
+        raise HTTPException(status_code=503, detail="host guard refuses everything")
+
+    pool = _CheckoutRecordingPool()
+    client = make_app(pool=pool, auth_dependency=allow_auth, dependencies=[Depends(refuse)])
+
+    for asset_path in ("/static/admin.css", "/static/chrome.js"):
+        assert client.get(asset_path).status_code == 200, asset_path
+    assert events == [], "a static asset runs neither authentication nor host dependencies"
+
+    for dynamic_path in ("/queues", "/sse/jobs"):
+        assert client.get(dynamic_path).status_code == 503, dynamic_path
+    assert events == ["auth", "host:True", "auth", "host:True"]
+    assert pool.checkouts == 0, "a refused guard runs before the admin cache checkout"
+
+
+@pytest.mark.parametrize("status_code", [403, 503])
+def test_a_post_auth_dependency_refusal_renders_authenticated_chrome(
+    make_app: Callable[..., Any], status_code: int
+) -> None:
+    """A post-auth dependency's refusal is answered with the full navigation
+    chrome, because authentication already set ``_taskq_auth_passed`` when the
+    guard raised - the caller got through auth and is refused for another
+    reason, unlike a pre-auth refusal's minimal chrome."""
+    from fastapi import Depends, HTTPException
+
+    def allow_auth() -> None:
+        return None
+
+    async def refuse_after_auth(request: Request) -> None:
+        raise HTTPException(status_code=status_code, detail="post-auth refusal")
+
+    client = make_app(
+        auth_dependency=allow_auth,
+        dependencies=[Depends(refuse_after_auth)],
+    )
+
+    response = client.get("/queues", headers={"Accept": "text/html"})
+
+    assert response.status_code == status_code
+    assert response.headers["content-type"].startswith("text/html")
+    assert "<nav" in response.text, "authenticated chrome carries the navigation"
+    assert 'href="/queues"' in response.text
+
+
+# ── Workflow surface opt-out ────────────────────────────────────────────
+
+
+def test_the_workflow_surface_is_served_by_default(stub_pool: _StubPool) -> None:
+    """The default settings keep the whole workflow surface: the bundle reports
+    the switch on, and the templates render against the same answer."""
+    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+    assert bundle.workflows_enabled is True
+    assert bundle.templates.globals["workflows_enabled"] is True
+
+
+@pytest.mark.parametrize(
+    ("settings_env", "enable_workflows", "expected"),
+    [
+        pytest.param({}, None, True, id="settings-default"),
+        pytest.param({"TASKQ_ADMIN_UI_WORKFLOWS_ENABLED": "false"}, None, False, id="settings-off"),
+        pytest.param(
+            {"TASKQ_ADMIN_UI_WORKFLOWS_ENABLED": "false"},
+            True,
+            True,
+            id="explicit-on-overrides-settings-off",
+        ),
+        pytest.param({}, False, False, id="explicit-off-overrides-settings-default"),
+    ],
+)
+def test_enable_workflows_resolves_over_the_settings(
+    stub_pool: _StubPool,
+    settings_env: dict[str, str],
+    enable_workflows: bool | None,
+    expected: bool,
+) -> None:
+    """``enable_workflows`` wins over ``admin_ui_workflows_enabled`` in both
+    directions, and the one resolved answer reaches the templates."""
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        stub_pool,
+        settings=_loaded_settings(**settings_env),
+        enable_workflows=enable_workflows,
+    )
+
+    assert bundle.workflows_enabled is expected
+    assert bundle.templates.globals["workflows_enabled"] is expected
+    route_paths = {getattr(route, "path", None) for route in bundle.router.routes}  # pyright: ignore[reportUnknownVariableType]  # Why: APIRouter.routes is not fully typed.
+    for path in (
+        "/workflows",
+        "/api/runs/{run_id}/stream",
+        "/api/flow/{flow_id}/progress/stream",
+    ):
+        assert (path in route_paths) is expected
+
+
+def test_the_ambient_environment_can_disable_the_workflow_surface(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """``taskq ui serve`` (which passes its loaded settings) and an embedded
+    host that passes none both resolve the switch from the environment."""
+    monkeypatch.setenv("TASKQ_ADMIN_UI_WORKFLOWS_ENABLED", "false")
+
+    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+    assert bundle.workflows_enabled is False
+    assert bundle.templates.globals["workflows_enabled"] is False
+
+
+def test_a_workflow_app_is_accepted_while_the_surface_is_enabled(stub_pool: _StubPool) -> None:
+    """The contradiction guard is not over-broad: the shipped default pairs a
+    workflow app with its surface."""
+    workflow_app = object()
+
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        stub_pool, workflow_app=workflow_app
+    )
+
+    assert bundle.workflow_app is workflow_app
+    assert bundle.workflows_enabled is True
+
+
+@pytest.mark.parametrize("option", ["parameter", "settings"], ids=["enable_workflows", "settings"])
+def test_a_workflow_app_with_the_surface_disabled_is_refused(
+    stub_pool: _StubPool, option: str
+) -> None:
+    """A WorkflowApp whose pages and action routes are never registered could
+    never be reached: the contradiction fails closed at construction."""
+    kwargs: dict[str, Any] = {"workflow_app": object()}
+    if option == "parameter":
+        kwargs["enable_workflows"] = False
+    else:
+        kwargs["settings"] = _loaded_settings(TASKQ_ADMIN_UI_WORKFLOWS_ENABLED="false")
+
+    with pytest.raises(ValueError, match="workflow_app was supplied"):
+        create_router(stub_pool, **kwargs)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+
+def test_a_disabled_workflow_surface_unregisters_its_routes(
+    make_app: Callable[..., Any],
+) -> None:
+    """Every workflow path answers 404 as an unmounted route does, while the
+    per-job progress routes (not workflow surface) keep serving."""
+    run_id = UUID("00000000-0000-0000-0000-0000000000aa")
+    client = make_app(pool=_scripted_progress_pool("taskq", progress_seq=2), enable_workflows=False)
+
+    for method, path in (
+        ("GET", "/workflows"),
+        ("GET", f"/workflows/{run_id}"),
+        ("GET", f"/api/runs/{run_id}/stream"),
+        ("POST", f"/api/runs/{run_id}/cancel"),
+        ("GET", f"/api/flow/{run_id}/progress/stream"),
+    ):
+        assert client.request(method, path).status_code == 404, (
+            f"{method} {path} is still served with workflows disabled"
+        )
+
+    state = client.get(f"/jobs/api/job/{_PROGRESS_JOB_ID}/state")
+    assert state.status_code == 200
+    assert state.json()["progress_seq"] == 2
+
+
+async def test_a_disabled_workflow_surface_keeps_the_per_job_progress_stream() -> None:
+    """The workflow opt-out does not disable an ordinary job's own live progress."""
+    redis = _ProgressRedis()
+    bundle = create_router(
+        _scripted_progress_pool("taskq", progress_seq=2),  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool double.
+        redis_client=redis,  # pyright: ignore[reportArgumentType]  # Why: duck-typed Redis double.
+        enable_workflows=False,
+    )
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router)
+
+    status = await open_sse_stream(app, f"/jobs/api/job/{_PROGRESS_JOB_ID}/progress/stream")
+
+    assert status == 200
+    assert redis.pubsub_instance.subscribed_channels == [
+        progress_channel("taskq", _PROGRESS_JOB_ID)
+    ]

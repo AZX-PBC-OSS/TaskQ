@@ -81,6 +81,7 @@ _ADMIN_STATE_ATTRS: tuple[str, ...] = (
     "taskq_stream_pool",
     "taskq_templates",
     "taskq_workflow_app",
+    "taskq_workflows_enabled",
 )
 
 

@@ -80,9 +80,13 @@ from taskq.web.progress import create_router as create_progress_router
 
 from . import StubBackend, _StubPool
 from ._fixtures import (
+    ADMIN_MOUNT_TOPOLOGIES,
+    ADMIN_MOUNT_TOPOLOGY_IDS,
+    MountedAdminTopology,
     UnreachablePgPool,
     legacy_wired_admin_app,
     live_lifespan,
+    mounted_admin_client,
 )
 
 pytestmark = [pytest.mark.fastapi]
@@ -1887,6 +1891,160 @@ def test_queue_named_sse_keeps_the_html_error_surface(
 
 
 @pytest.mark.parametrize(
+    "topology",
+    ADMIN_MOUNT_TOPOLOGIES,
+    ids=ADMIN_MOUNT_TOPOLOGY_IDS,
+)
+def test_admin_request_classification_holds_in_every_embedding_topology(
+    topology: MountedAdminTopology,
+) -> None:
+    """Inside every mounting shape, an admin failure is the admin's to render.
+
+    The router's app-internal mount prefix - not the browser-visible
+    ``base_path`` - is what tells an admin request from a host request: a
+    dedicated sub-application leaves the router at the sub-app's root, while
+    ``include_router(prefix=...)`` carries the prefix in the host's route
+    table. A silent misclassification replaces the branded 503 with a plain
+    500 and the machine envelope with an HTML page, so each surface is
+    asserted independently.
+    """
+    client = mounted_admin_client(UnreachablePgPool(), topology)
+
+    page = client.get(f"{topology.request_prefix}/queues", headers={"Accept": "text/html"})
+    assert page.status_code == 503, page.text[:200]
+    assert page.headers["content-type"].startswith("text/html")
+    assert "TaskQ Admin" in page.text
+    assert page.headers["retry-after"] == "5"
+
+    machine = client.get(f"{topology.request_prefix}/jobs/count", headers={"Accept": "text/html"})
+    assert machine.status_code == 503
+    assert machine.json() == {"detail": "postgres_unavailable"}
+    assert machine.headers["retry-after"] == "2"
+
+    missing = client.get(f"{topology.request_prefix}/no-such-page", headers={"Accept": "text/html"})
+    assert missing.status_code == 404
+    assert missing.headers["content-type"].startswith("text/html")
+    assert "TaskQ Admin" in missing.text
+
+
+def test_admin_request_classification_supports_a_non_ascii_mount() -> None:
+    """A legal internationalized mount keeps the admin's error surfaces.
+
+    The mount prefix comes from URL generation while request routing uses the
+    decoded ASGI path; those representations must not make the whole mount look
+    like host routes.
+    """
+    app = FastAPI()
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        UnreachablePgPool(), base_path="/tâskq"
+    )
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router, prefix=bundle.base_path)
+    client = TestClient(app, raise_server_exceptions=False)
+
+    page = client.get("/tâskq/queues", headers={"Accept": "text/html"})
+    assert page.status_code == 503, page.text[:200]
+    assert "TaskQ Admin" in page.text
+
+    machine = client.get("/tâskq/jobs/count", headers={"Accept": "text/html"})
+    assert machine.status_code == 503
+    assert machine.json() == {"detail": "postgres_unavailable"}
+
+
+def test_rebuilt_bundle_keeps_a_root_mounted_sub_app_behind_a_proxy_root() -> None:
+    """Replacing a bundle does not require replacing its already-mounted router.
+
+    The existing routes keep serving from the rebuilt bundle's state. Behind a
+    proxy root, the installation must still resolve that original router's
+    root-mounted position rather than mistaking the sub-app's mount for an
+    app-internal router prefix.
+    """
+    sub_app = FastAPI()
+    original = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        UnreachablePgPool(), base_path="/admin"
+    )
+    sub_app.include_router(original.router)
+    setup_admin_state(sub_app, original)
+    app = FastAPI()
+    app.mount("/admin", sub_app)
+
+    rebuilt = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        UnreachablePgPool(), base_path="/admin"
+    )
+    setup_admin_state(sub_app, rebuilt)
+    client = TestClient(app, root_path="/edge", raise_server_exceptions=False)
+
+    page = client.get("/edge/admin/queues", headers={"Accept": "text/html"})
+    assert page.status_code == 503, page.text[:200]
+    assert "TaskQ Admin" in page.text
+
+    machine = client.get("/edge/admin/jobs/count", headers={"Accept": "text/html"})
+    assert machine.status_code == 503
+    assert machine.json() == {"detail": "postgres_unavailable"}
+
+
+def test_a_root_path_matching_the_base_path_does_not_hijack_host_routes() -> None:
+    """``--root-path /admin`` next to an admin included at ``/admin`` doubles
+    the prefix: the host's ``/foo`` route is the browser's ``/admin/foo``, and
+    is outside the admin mount the router itself sits under. It must keep its
+    own plain 500 rather than being answered by the admin's 503 surface, while
+    a genuine admin request under the doubled path still classifies as one.
+    """
+    app = FastAPI()
+
+    @app.get("/foo")
+    async def host_failure() -> None:
+        raise OSError("host route failed")
+
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        UnreachablePgPool(), base_path="/admin"
+    )
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router, prefix="/admin")
+    client = TestClient(app, root_path="/admin", raise_server_exceptions=False)
+
+    host_route = client.get("/admin/foo")
+    assert host_route.status_code == 500, host_route.text[:200]
+    assert "TaskQ Admin" not in host_route.text
+
+    admin_page = client.get("/admin/admin/queues", headers={"Accept": "text/html"})
+    assert admin_page.status_code == 503, admin_page.text[:200]
+    assert "TaskQ Admin" in admin_page.text
+
+    admin_machine = client.get("/admin/admin/jobs/count")
+    assert admin_machine.status_code == 503
+    assert admin_machine.json() == {"detail": "postgres_unavailable"}
+
+
+def test_a_host_index_route_cannot_stand_in_for_the_admin_mount() -> None:
+    """The admin's mount prefix comes from its own index route, not from a
+    route named like one a host may already own. A host ``/`` route (the
+    conventional ``index`` name) must keep its own failure surface, and the
+    admin's own pages must keep theirs.
+    """
+    app = FastAPI()
+
+    @app.get("/", name="index")
+    async def host_home() -> None:
+        raise OSError("host home failed")
+
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        UnreachablePgPool(), base_path="/admin"
+    )
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router, prefix="/admin")
+    client = TestClient(app, raise_server_exceptions=False)
+
+    host_home_response = client.get("/")
+    assert host_home_response.status_code == 500, host_home_response.text[:200]
+    assert "TaskQ Admin" not in host_home_response.text
+
+    admin_page = client.get("/admin/queues", headers={"Accept": "text/html"})
+    assert admin_page.status_code == 503, admin_page.text[:200]
+    assert "TaskQ Admin" in admin_page.text
+
+
+@pytest.mark.parametrize(
     "register_after_setup", [False, True], ids=["before-setup", "after-setup-and-rebuild"]
 )
 def test_more_specific_host_handlers_do_not_claim_admin_errors(
@@ -1999,6 +2157,77 @@ def test_repeated_setup_keeps_host_handlers_and_admin_surfaces(
     envelope = client.get("/admin/jobs/count")
     assert envelope.status_code == 503
     assert envelope.json() == {"detail": "postgres_unavailable"}
+
+
+def test_a_mounted_router_refuses_a_rebuilt_bundle_with_a_different_workflow_surface() -> None:
+    """Route registration cannot change under an already-mounted router.
+
+    Accepting the rebuilt state would leave the old workflow routes serving
+    beside templates that hide their links. Refuse before replacing any state.
+    """
+    pool = _StubPool()
+    pool.scripts["d.deferring, d.next_fire"] = []
+    app = FastAPI()
+    original = create_router(pool, base_path="/admin", enable_workflows=True)
+    setup_admin_state(app, original)
+    app.include_router(original.router, prefix="/admin")
+    assert str(app.url_path_for(app.state.taskq_exception_handlers.index_route_name)) == "/admin/"
+    rebuilt = create_router(pool, base_path="/admin", enable_workflows=False)
+
+    with pytest.raises(ValueError, match=r"enable_workflows.*already-mounted router"):
+        setup_admin_state(app, rebuilt)
+
+    client = TestClient(app)
+    assert client.get("/admin/workflows").status_code == 200
+    queues = client.get("/admin/queues")
+    assert queues.status_code == 200
+    assert 'href="/admin/workflows"' in queues.text
+    assert app.state.taskq_workflows_enabled is True
+
+
+@pytest.mark.parametrize(
+    ("original_enabled", "rebuilt_enabled"),
+    [(True, False), (False, True)],
+    ids=["disable", "enable"],
+)
+@pytest.mark.parametrize(
+    "rebuilt_base_path", ["/admin", "/backoffice"], ids=["same-mount", "moved-mount"]
+)
+def test_a_mounted_router_refuses_a_workflow_surface_change_after_teardown(
+    original_enabled: bool, rebuilt_enabled: bool, rebuilt_base_path: str
+) -> None:
+    """Teardown releases request state, not the routes still mounted on the app.
+
+    A later lifespan cannot publish templates that disagree with those routes,
+    including when the rebuilt bundle also moves the browser-visible mount:
+    the construction-time guard must still reject the rebuilt bundle.
+    """
+    pool = _StubPool()
+    app = FastAPI()
+    original = create_router(pool, base_path="/admin", enable_workflows=original_enabled)
+    setup_admin_state(app, original)
+    app.include_router(original.router, prefix="/admin")
+    teardown_admin_state(app)
+    rebuilt = create_router(pool, base_path=rebuilt_base_path, enable_workflows=rebuilt_enabled)
+
+    with pytest.raises(ValueError, match=r"enable_workflows.*already-mounted router"):
+        setup_admin_state(app, rebuilt)
+
+    assert not [attr for attr in _ADMIN_STATE_ATTRS if hasattr(app.state, attr)]
+
+
+def test_a_bundle_may_choose_its_workflow_surface_before_the_router_is_mounted() -> None:
+    """The rebuild guard does not strand a host that has only published state."""
+    pool = _StubPool()
+    app = FastAPI()
+    setup_admin_state(app, create_router(pool, base_path="/admin", enable_workflows=True))
+    rebuilt = create_router(pool, base_path="/admin", enable_workflows=False)
+
+    setup_admin_state(app, rebuilt)
+    app.include_router(rebuilt.router, prefix="/admin")
+
+    assert TestClient(app).get("/admin/workflows").status_code == 404
+    assert app.state.taskq_workflows_enabled is False
 
 
 class _RecordingMiddleware:
@@ -2197,6 +2426,83 @@ def test_setup_reclaims_an_admin_exception_key_the_host_displaced_in_the_live_st
     host_side = client.get("/host/failure")
     assert host_side.status_code == _HOST_HANDLED_STATUS
     assert host_side.text == "host-404"
+
+
+def test_mount_prefix_resolution_caches_lazily_and_invalidates_on_rebuild(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mount prefix lookup resolves lazily after late ``include_router``,
+    reuses the cached prefix across host and admin error classifications
+    without repeating ``app.url_path_for`` scans, and invalidates when a
+    rebuilt installation moves the mount."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    app = FastAPI()
+    original_url_path_for = app.url_path_for
+    lookup_calls: list[str] = []
+
+    def counting_url_path_for(name: str, **path_params: Any) -> Any:
+        lookup_calls.append(name)
+        return original_url_path_for(name, **path_params)
+
+    monkeypatch.setattr(app, "url_path_for", counting_url_path_for)
+
+    first_bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        UnreachablePgPool(), base_path="/admin"
+    )
+    setup_admin_state(app, first_bundle)
+    assert lookup_calls == [], (
+        "setup_admin_state must not scan routes eagerly before include_router"
+    )
+
+    client = TestClient(app, raise_server_exceptions=False)
+    pre_include_miss = client.get("/host/before-include", headers={"Accept": "text/html"})
+    assert pre_include_miss.status_code == 404
+    assert "TaskQ Admin" not in pre_include_miss.text
+    assert len(lookup_calls) == 1
+
+    # Adding the router changes the route table, invalidating the cached miss.
+    app.include_router(first_bundle.router, prefix="/admin")
+
+    first_host_404 = client.get("/host/missing-1", headers={"Accept": "text/html"})
+    assert first_host_404.status_code == 404
+    assert "TaskQ Admin" not in first_host_404.text
+    assert len(lookup_calls) == 2
+
+    # Repeated host 404s and admin error renders reuse the cached prefix.
+    for path in ("/host/missing-2", "/host/missing-3"):
+        resp = client.get(path, headers={"Accept": "text/html"})
+        assert resp.status_code == 404
+        assert "TaskQ Admin" not in resp.text
+
+    admin_page = client.get("/admin/queues", headers={"Accept": "text/html"})
+    assert admin_page.status_code == 503
+    assert "TaskQ Admin" in admin_page.text
+
+    admin_machine = client.get("/admin/jobs/count")
+    assert admin_machine.status_code == 503
+    assert admin_machine.json() == {"detail": "postgres_unavailable"}
+    assert len(lookup_calls) == 2, "cached mount prefix must avoid repeated url_path_for scans"
+
+    # Rebuilding and moving the mount invalidates the cache on setup_admin_state.
+    second_bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        UnreachablePgPool(), base_path="/backoffice"
+    )
+    setup_admin_state(app, second_bundle)
+    app.include_router(second_bundle.router, prefix="/backoffice")
+
+    old_prefix_404 = client.get("/admin/no-such-page", headers={"Accept": "text/html"})
+    assert old_prefix_404.status_code == 404
+    assert "TaskQ Admin" not in old_prefix_404.text
+    assert len(lookup_calls) == 3
+
+    moved_page = client.get("/backoffice/queues", headers={"Accept": "text/html"})
+    assert moved_page.status_code == 503
+    assert "TaskQ Admin" in moved_page.text
+
+    moved_machine = client.get("/backoffice/jobs/count")
+    assert moved_machine.status_code == 503
+    assert moved_machine.json() == {"detail": "postgres_unavailable"}
+    assert len(lookup_calls) == 3, "moved mount prefix must be cached after first lookup"
 
 
 def test_a_new_bundle_moves_the_admin_mount_and_returns_the_old_prefix(

@@ -1,6 +1,7 @@
 {% extends "_base.html" %}
 {% set active_page = "job_detail" %}
 {% from "_partials/job_card.html" import status_badge, duration_fmt, attempt_budget %}
+{% from "_partials/workflow_run_ref.html" import workflow_run_ref %}
 
 {% block title %}Job {{ job.id }} — TaskQ Admin{% endblock %}
 
@@ -44,13 +45,18 @@
             {% if workflow_cancel_required %}
             {# A workflow node's cancel belongs to its run: the generic cancel
                route refuses these rows, so offering the form would be a dead
-               button. Name the run and both doors that do own it. #}
+               button. Name the run and the doors that own it: the CLI always,
+               and the JSON cancel action only while the workflow surface is
+               served. #}
             <div class="text-sm text-slate-600 dark:text-slate-400 max-w-xs text-right">
                 This job is part of workflow run
-                <a href="{{ base_path }}/workflows/{{ workflow_run_id }}"
-                   class="text-blue-600 dark:text-blue-400 hover:underline">{{ workflow_run_id }}</a>.
+                {{ workflow_run_ref(workflow_run_id, base_path, "text-blue-600 dark:text-blue-400 hover:underline") }}.
+                {% if workflows_enabled %}
                 Cancel the run instead: <code>taskq flows cancel {{ workflow_run_id }}</code>
                 or <code>POST {{ base_path }}/api/runs/{{ workflow_run_id }}/cancel</code>.
+                {% else %}
+                Cancel the run instead: <code>taskq flows cancel {{ workflow_run_id }}</code>.
+                {% endif %}
             </div>
             {% else %}
             {# data-confirm-label is read by the chrome script's delegated
@@ -80,8 +86,7 @@
             <div class="text-sm text-slate-600 dark:text-slate-400 max-w-xs text-right">
                 This job is {% if job.step_key == '__flow__' %}the root of{% else %}part of{% endif %}
                 workflow run
-                <a href="{{ base_path }}/workflows/{{ workflow_run_id }}"
-                   class="text-blue-600 dark:text-blue-400 hover:underline">{{ workflow_run_id }}</a>.
+                {{ workflow_run_ref(workflow_run_id, base_path, "text-blue-600 dark:text-blue-400 hover:underline") }}.
                 {% if job.step_key == '__flow__' %}
                 A run root is not retried as a node — start a new run instead.
                 {% else %}

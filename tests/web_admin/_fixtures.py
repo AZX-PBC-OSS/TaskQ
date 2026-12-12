@@ -31,6 +31,7 @@ import shutil
 import subprocess
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
@@ -45,6 +46,7 @@ import structlog.types
 if TYPE_CHECKING:
     import asyncpg
     from fastapi import FastAPI
+    from fastapi.testclient import TestClient
 
     from taskq.backend.postgres import PostgresBackend
     from taskq.web.admin import AdminBundle
@@ -652,6 +654,123 @@ def legacy_wired_admin_app(
     app.state.backend = bundle.backend
     app.include_router(bundle.router, prefix=bundle.base_path)
     return app, bundle
+
+
+@dataclass(frozen=True)
+class MountedAdminTopology:
+    """One supported way a host serves the admin router.
+
+    ``name`` labels the shape in test ids. ``base_path`` is the browser-visible
+    prefix the router is told to render URLs for, ``root_path`` the ASGI root a
+    reverse proxy adds ahead of it, and ``router_prefix`` where the router is
+    actually mounted inside the app (the ``include_router`` prefix, or the
+    sub-application's mount path). ``request_prefix`` is the path shape a
+    ``TestClient`` must request for the routes to match; ``landing`` is the
+    browser-visible URL of the mount's own root, which is where a refused
+    mutation sends a caller to sign in.
+    """
+
+    name: str
+    base_path: str
+    root_path: str
+    router_prefix: str
+    request_prefix: str
+    landing: str
+    dedicated_sub_app: bool = False
+
+
+#: Every topology the admin's request classification must work under: included
+#: in the host app, included behind ``--root-path``, with an external prefix in
+#: ``base_path`` for a stripping proxy, and mounted as a dedicated sub-app
+#: (with and without ``--root-path``).
+ADMIN_MOUNT_TOPOLOGIES: tuple[MountedAdminTopology, ...] = (
+    MountedAdminTopology(
+        name="included",
+        base_path="/admin",
+        root_path="",
+        router_prefix="/admin",
+        request_prefix="/admin",
+        landing="/admin/",
+    ),
+    MountedAdminTopology(
+        name="included-under-root-path",
+        base_path="/admin",
+        root_path="/edge",
+        router_prefix="/admin",
+        request_prefix="/admin",
+        landing="/edge/admin/",
+    ),
+    MountedAdminTopology(
+        name="external-prefix-in-base-path",
+        base_path="/taskq/admin",
+        root_path="/taskq",
+        router_prefix="/admin",
+        request_prefix="/admin",
+        landing="/taskq/admin/",
+    ),
+    MountedAdminTopology(
+        name="stripping-proxy",
+        base_path="/edge/admin",
+        root_path="",
+        router_prefix="/admin",
+        request_prefix="/admin",
+        landing="/edge/admin/",
+    ),
+    MountedAdminTopology(
+        name="dedicated-sub-app",
+        base_path="/admin",
+        root_path="",
+        router_prefix="/admin",
+        request_prefix="/admin",
+        landing="/admin/",
+        dedicated_sub_app=True,
+    ),
+    MountedAdminTopology(
+        name="dedicated-sub-app-under-root-path",
+        base_path="/admin",
+        root_path="/edge",
+        router_prefix="/admin",
+        request_prefix="/edge/admin",
+        landing="/edge/admin/",
+        dedicated_sub_app=True,
+    ),
+)
+
+#: ``ADMIN_MOUNT_TOPOLOGIES``' names, in matrix order.
+ADMIN_MOUNT_TOPOLOGY_IDS: tuple[str, ...] = tuple(
+    topology.name for topology in ADMIN_MOUNT_TOPOLOGIES
+)
+
+
+def mounted_admin_client(
+    pool: Any, topology: MountedAdminTopology, **router_kwargs: Any
+) -> TestClient:
+    """A client for the admin router mounted as *topology* describes.
+
+    The dedicated sub-application shape readies the sub-app by hand: a mounted
+    app's lifespan does not run, so the host's lifespan performs
+    ``setup_admin_state`` on the app its routes are actually served by.
+    ``router_kwargs`` ride to ``create_router``.
+    """
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from taskq.web.admin import create_router, setup_admin_state
+
+    bundle = create_router(pool, base_path=topology.base_path, **router_kwargs)
+    if topology.dedicated_sub_app:
+        sub_app = FastAPI()
+        sub_app.include_router(bundle.router)
+        setup_admin_state(sub_app, bundle)
+        app = FastAPI()
+        app.mount(topology.router_prefix, sub_app)
+    else:
+        app = FastAPI()
+        setup_admin_state(app, bundle)
+        app.include_router(bundle.router, prefix=topology.router_prefix)
+    return TestClient(
+        app, root_path=topology.root_path, raise_server_exceptions=False, follow_redirects=False
+    )
 
 
 @asynccontextmanager

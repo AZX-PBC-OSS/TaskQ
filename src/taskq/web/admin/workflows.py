@@ -28,7 +28,7 @@ from typing import Any, Final, cast
 import asyncpg
 import structlog
 from asyncpg.exceptions import UndefinedTableError
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from jinja2 import Environment
 
@@ -36,6 +36,7 @@ from taskq._json import loads as _json_loads
 from taskq.web._pool import BoundedPool
 from taskq.web.admin._constants import reject_unknown_query_params
 from taskq.web.admin._factory import (
+    AdminRouter,
     get_admin_pool,
     get_base_path,
     get_csrf_token,
@@ -235,8 +236,16 @@ def _refusal_banner(request: Request) -> str | None:
     return f"The last action was refused ({value}); nothing changed."
 
 
-def register(router: APIRouter) -> None:
-    """Attach the explorer's pages + the machine routes to *router*."""
+def register(router: AdminRouter) -> None:
+    """Attach the explorer's pages + the machine routes to *router*.
+
+    A deployment that switched the workflow surface off registers none of it:
+    the pages and the ``/api/runs/*`` action routes are absent rather than
+    rendered against a ledger it does not use, so every workflow path answers
+    ``404`` exactly like any other unmounted route.
+    """
+    if not router.workflows_enabled:
+        return
     register_actions(router)
 
     @router.get("/workflows", response_class=HTMLResponse)

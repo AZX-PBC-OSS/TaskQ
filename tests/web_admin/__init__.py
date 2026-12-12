@@ -55,10 +55,11 @@ class ServedPage(HTMLParser):
 
     ``directives`` is every Alpine attribute the page binds (name, value, in
     document order) - the contract the CSP evaluator is judged against -
-    and ``islands`` is the text of each inert ``type="application/json"``
-    element a served ``/static/*.js`` parses. Collected from the parsed
-    response, never from template source, so a rendered page is the only
-    input.
+    ``islands`` is the text of each inert ``type="application/json"`` element
+    a served ``/static/*.js`` parses, and ``htmx_config`` is the first HTMX
+    configuration meta's content, matching the vendored script's lookup.
+    Collected from the parsed response, never from template source, so a
+    rendered page is the only input.
 
     ``handle_startendtag`` shares ``handle_starttag``: a self-closing element
     (``<input ... />``) still carries the directives that matter.
@@ -68,11 +69,14 @@ class ServedPage(HTMLParser):
         super().__init__()
         self.directives: list[tuple[str, str | None]] = []
         self.islands: dict[str, str] = {}
+        self.htmx_config: str | None = None
         self._island_id: str | None = None
         self._body: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attributes = dict(attrs)
+        if self.htmx_config is None and tag == "meta" and attributes.get("name") == "htmx-config":
+            self.htmx_config = attributes.get("content")
         if tag == "script" and (attributes.get("type") or "").strip().lower() == "application/json":
             self._island_id = attributes.get("id") or ""
             self._body = []

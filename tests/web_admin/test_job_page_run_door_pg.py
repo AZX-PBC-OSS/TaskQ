@@ -1,9 +1,9 @@
 # ruff: noqa: S608  # Why: every schema interpolation is the fixture-validated per-module identifier; every caller value is $N-bound.
 """The job page's run door and the generic cancel/retry verbs, over the REAL backend.
 
-``tests/web_admin/test_attack_cancel_refusal_truth.py`` pins the page's panel and
-the route's ``409`` against a *stub* backend that raises the refusal, so nothing
-there exercises the production path the operator actually drives: the page's
+The render-tier refusal suites pin the page's panel and the route's ``409``
+against a *stub* backend that raises the refusal, so nothing there exercises
+the production path the operator actually drives: the page's
 classification reading the real row, the route's pre-checks, the real
 ``cancel_request``/``retry_job`` statement deciding, and the audit trail staying
 empty because nothing was written.
@@ -434,6 +434,83 @@ async def test_a_failed_flow_root_page_offers_a_new_run_instead_of_a_retry_form(
     assert await _row_status(pg_dsn, schema, root) == "failed", (
         "a REFUSED root retry must leave the root terminal"
     )
+
+
+@pytest.mark.parametrize(
+    ("job_status", "verb", "cli_guidance"),
+    [
+        pytest.param(
+            "pending",
+            "cancel",
+            f"taskq flows cancel {_NODE_FLOW_ID}",
+            id="cancel",
+        ),
+        pytest.param(
+            "failed",
+            "retry",
+            f"taskq flows retry {_NODE_FLOW_ID} source",
+            id="retry",
+        ),
+    ],
+)
+async def test_a_disabled_workflow_surface_keeps_the_real_generic_mutation_refusals(
+    clean_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+    job_status: str,
+    verb: str,
+    cli_guidance: str,
+) -> None:
+    """Removing the run pages never makes a workflow row a generic job.
+
+    The disabled page keeps the truthful CLI remedy without dead links, and a
+    direct generic POST still meets the real backend's refusal without a write.
+    """
+    deps, backend = clean_jobs_app
+    schema = module_pg_schema.schema_name
+    node = await _seed_job_row(
+        module_pg_schema.pg_dsn,
+        schema,
+        step_key="source",
+        metadata={"flow_id": _NODE_FLOW_ID},
+        fairness_key=_NODE_FLOW_ID,
+        status=job_status,
+    )
+    bundle = create_router(deps.worker_pool, schema=schema, backend=backend, enable_workflows=False)
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)  # type: ignore[arg-type]  # Why: ASGI app; see the sibling fixture's note.
+    async with httpx.AsyncClient(transport=transport, base_url="http://rundoor.local") as client:
+        page = await client.get(f"/jobs/{node}")
+        token = await _csrf(client)
+        response = await client.post(f"/jobs/{node}/{verb}", data={"csrf_token": token})
+
+    assert page.status_code == 200
+    assert cli_guidance in page.text
+    assert "/workflows/" not in page.text
+    assert "/api/runs/" not in page.text
+    assert f"/jobs/{node}/{verb}" not in page.text
+    assert response.status_code == 409
+
+    conn = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        row = await conn.fetchrow(
+            f'SELECT status::text AS status FROM "{schema}".jobs WHERE id = $1',
+            uuid_mod.UUID(node),
+        )
+        audit_rows = await conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".admin_audit WHERE target_id = $1',
+            node,
+        )
+        events = await conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".job_events WHERE job_id = $1',
+            uuid_mod.UUID(node),
+        )
+    finally:
+        await conn.close()
+    assert row is not None and row["status"] == job_status
+    assert audit_rows == 0
+    assert events == 0
 
 
 async def test_a_vanilla_terminal_job_keeps_its_retry_form_and_is_re_pended(

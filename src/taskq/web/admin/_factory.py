@@ -4,11 +4,12 @@ Importing this module requires the ``taskq[fastapi]`` optional extra.
 """
 
 import asyncio
+import hashlib
 import importlib
 import pkgutil
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -18,11 +19,13 @@ from urllib.parse import urlsplit
 
 import asyncpg
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, params
 from fastapi.responses import RedirectResponse, Response
+from fastapi.routing import iter_route_contexts
 from jinja2 import Environment, PackageLoader
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware as _GZipMiddleware
+from starlette.routing import BaseRoute, Host, Mount
 from starlette.types import Receive, Scope, Send
 
 from taskq._fire_policy import ActorFirePolicyLike
@@ -381,6 +384,7 @@ _CACHES_NOT_PUBLISHED: str = (
 def _app_caches_dependency(
     clock_offset: _DbClockOffset,
     health_cache: _RedisHealthCache,
+    workflows_enabled: bool,
 ) -> Callable[..., Awaitable[None]]:
     """Build the router-level dependency that scopes one app's UI caches.
 
@@ -398,11 +402,25 @@ def _app_caches_dependency(
     re-render the list page and call :func:`refresh_admin_clock_offset`
     explicitly at their render site. Skipping the probe on POST also keeps
     each route's own input validation ahead of every database checkout.
+
+    Two routes decline the pool dependency itself, rather than skipping only
+    the checkout after resolving it: a disabled holds topic must reach its 404
+    without touching PostgreSQL, and the flow progress stream's initial session
+    gate must run before any database work. The stream renders no relative
+    timestamps, so it has no clock probe to do. Path parameters are already
+    populated when FastAPI runs dependencies.
     """
+
+    def _clock_probe_pool(request: Request) -> BoundedPool | None:
+        if "flow_id" in request.path_params and request.url.path.endswith("/progress/stream"):
+            return None
+        if not workflows_enabled and request.path_params.get("topic") == "holds":
+            return None
+        return get_admin_pool(pool=get_pg_pool(request), settings=get_settings(request))
 
     async def _publish(
         request: Request,
-        pool: BoundedPool = Depends(get_admin_pool),
+        pool: BoundedPool | None = Depends(_clock_probe_pool),
     ) -> None:
         published_offset: Any = getattr(request.app.state, "taskq_db_clock_offset", None)
         request_offset = (
@@ -414,7 +432,7 @@ def _app_caches_dependency(
         )
         request.state.taskq_db_clock_offset = request_offset
         request.state.taskq_redis_health_cache = request_health
-        if request.method not in {"GET", "HEAD"}:
+        if pool is None or request.method not in {"GET", "HEAD"}:
             return
         await refresh_db_clock_offset(request_offset, pool)
 
@@ -580,8 +598,8 @@ def get_redis_client(request: Request) -> Any | None:
 def get_session_verifier(request: Request) -> Callable[[Request], Awaitable[bool]] | None:
     """Dependency: the SSE session re-check from ``app.state`` .
 
-    Long-lived SSE streams re-invoke it (before every yielded event, at every
-    keepalive tick) so a session revoked mid-stream stops receiving frames.
+    Long-lived SSE streams re-invoke it before the first frame and at each
+    surface's poll/keepalive cadence so a revoked session stops receiving frames.
     ``getattr`` with a ``None`` default rather than an attribute read: a host
     that mounted the router without calling ``setup_admin_state`` -- the state
     the other page dependencies already require -- gets an unrechecked stream
@@ -745,10 +763,16 @@ class _FramingHeadersRoute(AdminErrorBoundaryRoute):
         live under a strict one. Every executable script loads from the served
         ``/static`` directory and the vendored Alpine build is the CSP variant,
         so a host ``script-src 'self'`` — no ``'unsafe-inline'``, no
-        ``'unsafe-eval'`` — runs the pages unchanged. A host ``style-src``
-        still needs ``'unsafe-inline'``: progress-bar widths, the base
-        template's ``<style>`` block, the HTMX indicators, and Mermaid's inline
-        SVG styles are inline styles.
+        ``'unsafe-eval'`` — runs the pages unchanged. No server-rendered page
+        carries a ``<style>`` element either: the chrome's rules ship in the
+        compiled ``/static/admin.css`` and the base layout's ``htmx-config`` meta stops
+        HTMX injecting its indicator styles at runtime. Non-workflow pages
+        therefore run under ``style-src 'self'`` with
+        ``style-src-attr 'unsafe-inline'`` for the progress bars' inline
+        ``style="width: ..."`` attributes. Workflow detail pages that render
+        Mermaid additionally need ``style-src-elem 'self' 'unsafe-inline'`` —
+        Mermaid draws with inline ``<style>`` elements, and keeping ``'self'``
+        in the list is what lets the ``<link rel="stylesheet">`` load.
 
         When a host application already put a ``Content-Security-Policy`` on
         the response (a custom route on ``bundle.router`` returning its own
@@ -935,6 +959,23 @@ def _csrf_route_class(settings: TaskQSettings) -> type[_CsrfRoute]:
     return _ConfiguredCsrfRoute
 
 
+class AdminRouter(APIRouter):
+    """The admin router, carrying the resolved surface switch its route modules register against.
+
+    A route module registers itself from ``register(router)`` and has no other
+    handle on the bundle's resolved configuration, so a switch that decides
+    whether routes exist (the workflow surface: its pages, action routes, the
+    flow progress stream, and the holds feed) is read from here rather than from
+    the raw settings: an explicit ``enable_workflows`` passed to
+    :func:`create_router` overrides ``admin_ui_workflows_enabled``, and every
+    consumer must see that resolved answer.
+    """
+
+    def __init__(self, *, workflows_enabled: bool, **router_kwargs: Any) -> None:
+        super().__init__(**router_kwargs)
+        self.workflows_enabled = workflows_enabled
+
+
 @dataclass
 class AdminBundle:
     """Returned by ``create_router()``; contains the router and all app.state values.
@@ -975,21 +1016,45 @@ class AdminBundle:
     them to the error handlers, which are their only consumer. ``None`` keeps
     the mount's own refusal page, and all three are meaningless to a mount
     with no ``auth_dependency`` because nothing is pre-auth there.
+
+    ``index_route_name`` is the name of this router's own ``"/"`` route, stable
+    for its browser-visible mount and registered workflow surface. The error
+    handlers resolve the router's app-internal mount prefix from it, so
+    ``parent.mount("/admin", sub_app)`` and
+    ``app.include_router(bundle.router, prefix="/admin")`` classify and render
+    admin requests identically.
+
+    ``workflows_enabled`` is the resolved workflow surface switch: an explicit
+    ``enable_workflows`` or the settings' ``admin_ui_workflows_enabled``,
+    whichever the factory took. It is the value the router's own route modules
+    registered against and the value templates receive as the
+    ``workflows_enabled`` global.
     """
 
-    router: APIRouter
+    router: AdminRouter
     templates: Environment
     pg_pool: asyncpg.Pool | None
     schema: str
     redis_client: Any | None
     settings: TaskQSettings
     base_path: str
+    # The mount-stable name of this router's own "/" index route. The error
+    # boundary resolves where the router is mounted *inside* its app from it
+    # (see ``resolve_app_mount_prefix``). The name is namespaced away from a
+    # host's conventional ``index`` route and stable across a same-surface
+    # bundle rebuild, whose already-mounted router must remain resolvable.
+    index_route_name: str
     # The bundle's per-app UI caches. The Jinja `time_ago` filter renders
     # against `db_clock_offset`, and the mode badge's 5 s Redis verdict lives
     # in `redis_health_cache`; both are scoped to this bundle so two admin
     # apps in one process never share a measurement or a failure.
     db_clock_offset: _DbClockOffset
     redis_health_cache: _RedisHealthCache
+    # The resolved workflow surface switch (an explicit enable_workflows wins
+    # over settings.admin_ui_workflows_enabled). Every workflow consumer reads
+    # it: the router's route modules at registration, and the pages as the
+    # ``workflows_enabled`` template global.
+    workflows_enabled: bool = True
     backend: Backend | None = None
     rate_limit_registry: RateLimitRegistry | None = None
     # The actor fire policies (``taskq._fire_policy.ActorFirePolicy``,
@@ -1206,6 +1271,49 @@ def _warn_if_redis_unwired(bundle: AdminBundle, redis_client: Any | None) -> Non
     )
 
 
+# The deterministic admin index route naming: a fixed prefix (namespaced away
+# from a host's conventional ``index`` route), a digest of the mount's base
+# path, and a suffix that encodes the route surface the router registered.
+_ADMIN_INDEX_ROUTE_NAME_PREFIX: str = "taskq_admin_index_"
+_ADMIN_INDEX_ROUTE_NAME_DISABLED_SUFFIX: str = "_without_workflows"
+
+
+def _admin_index_route_name(base_path: str, workflows_enabled: bool) -> str:
+    """Name one mount's index route, including its fixed route surface.
+
+    The enabled spelling stays compatible with existing mounts. Encoding the
+    surface lets the rebuild guard read a still-mounted router's registration
+    from the route table even after per-lifespan state has been torn down.
+    """
+    mount_digest = hashlib.sha256(base_path.encode("utf-8")).hexdigest()[:16]
+    suffix = "" if workflows_enabled else _ADMIN_INDEX_ROUTE_NAME_DISABLED_SUFFIX
+    return f"{_ADMIN_INDEX_ROUTE_NAME_PREFIX}{mount_digest}{suffix}"
+
+
+def _mounted_admin_workflow_surfaces(routes: Sequence[BaseRoute]) -> set[bool]:
+    """The distinct workflow surfaces admin routers under *routes* registered.
+
+    Walks the public route table collecting every admin index route name, so
+    routers are found wherever they sit and whatever ``base_path`` they were
+    built for. ``iter_route_contexts`` (FastAPI's public route iterator) is
+    what reaches names through the opaque wrapper ``include_router`` leaves
+    in an app's route list, and a ``Mount``/``Host`` exposes its nested table
+    through the public ``routes`` property. The route table is the one source
+    that still describes the mounted routers after a lifespan teardown
+    deleted every ``taskq_*`` attribute; each index name's suffix carries the
+    surface its router fixed at construction.
+    """
+    surfaces: set[bool] = set()
+    for context in iter_route_contexts(routes):
+        name = context.name
+        if name is not None and name.startswith(_ADMIN_INDEX_ROUTE_NAME_PREFIX):
+            surfaces.add(not name.endswith(_ADMIN_INDEX_ROUTE_NAME_DISABLED_SUFFIX))
+        route = context.route
+        if isinstance(route, (Mount, Host)):
+            surfaces.update(_mounted_admin_workflow_surfaces(route.routes))
+    return surfaces
+
+
 def setup_admin_state(
     app: HostApplication,
     bundle: AdminBundle,
@@ -1242,7 +1350,12 @@ def setup_admin_state(
     than serving a router with nothing to read.
     Rebinding an already-bound bundle to a *different* pool or client is a
     wiring bug and raises ``ValueError``; installing a different, rebuilt
-    bundle replaces the app's state outright.
+    bundle replaces the app's state outright. The one construction-time
+    exception is ``enable_workflows``: changing its resolved value while the
+    previous router remains mounted raises ``ValueError`` before any state is
+    replaced, because the mounted route table cannot change with the bundle.
+    Mount the rebuilt router in a fresh host application instead. Changing the
+    value before the old router has been included is safe.
 
     Pair this with :func:`teardown_admin_state` in the lifespan's shutdown
     half when the same app may run another lifespan.
@@ -1299,6 +1412,19 @@ def setup_admin_state(
     displaced), not a supported host configuration surface.
     """
     same_bundle = getattr(app.state, "taskq_db_clock_offset", None) is bundle.db_clock_offset
+    # Route registration is fixed at construction, so a rebuilt bundle whose
+    # enable_workflows disagrees with any admin router still mounted on this
+    # app must be refused before state is replaced: the route table - not the
+    # per-lifespan attributes a teardown deletes, and not names derived from
+    # the incoming bundle's base_path, which never name a router mounted
+    # elsewhere - is what still describes the routers this app is serving.
+    mounted_surfaces = _mounted_admin_workflow_surfaces(getattr(app, "routes", None) or ())
+    if any(surface != bundle.workflows_enabled for surface in mounted_surfaces):
+        raise ValueError(
+            "enable_workflows cannot change beneath an already-mounted router: "
+            "its route registration is fixed at construction. Mount the rebuilt "
+            "router in a fresh host application instead."
+        )
     # What this app is already serving from. For the active bundle the live
     # handles on app.state outrank the construction-time ones, so a repeated
     # setup with no arguments - or after the host swapped a handle there, a
@@ -1451,6 +1577,7 @@ def setup_admin_state(
     app.state.taskq_schema = bundle.schema
     app.state.taskq_templates = bundle.templates
     app.state.taskq_settings = bundle.settings
+    app.state.taskq_workflows_enabled = bundle.workflows_enabled
     app.state.taskq_base_path = bundle.base_path
     app.state.taskq_db_clock_offset = bundle.db_clock_offset
     app.state.taskq_redis_health_cache = bundle.redis_health_cache
@@ -1472,6 +1599,7 @@ def setup_admin_state(
         login_next_param=bundle.login_next_param,
         home_url=bundle.home_url,
         frame_ancestors=bundle.settings.admin_ui_frame_ancestors,
+        index_route_name=bundle.index_route_name,
     )
 
 
@@ -1598,6 +1726,33 @@ def _validate_redirect_base_path(base_path: str) -> str:
     return base_path
 
 
+def _validated_post_auth_dependencies(
+    dependencies: Sequence[params.Depends] | None,
+) -> tuple[params.Depends, ...]:
+    """Snapshot the host's post-auth dependencies, validating every entry.
+
+    ``fastapi.Security(...)`` builds a ``params.Depends`` subclass instance,
+    so the ``isinstance`` check accepts both spellings while refusing a bare
+    callable, a string, or any other object that would otherwise surface as a
+    confusing routing error on the first request. The tuple snapshot keeps a
+    caller's later mutation of the sequence they passed from changing routing.
+    """
+    if dependencies is None:
+        return ()
+    if not isinstance(dependencies, Sequence) or isinstance(dependencies, (str, bytes)):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the runtime guard is the boundary: a caller ignoring the annotation (a bare string or non-sequence) must fail here with a clear message, not at routing.
+        raise TypeError(
+            "dependencies must be a sequence of fastapi.Depends(...) or "
+            f"fastapi.Security(...) entries, got {type(dependencies).__name__}"
+        )
+    for entry in dependencies:
+        if not isinstance(entry, params.Depends):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: same boundary guard: a bare callable or object entry is refused at construction.
+            raise TypeError(
+                "every dependencies entry must be fastapi.Depends(...) or "
+                f"fastapi.Security(...), got {type(entry).__name__}"
+            )
+    return tuple(dependencies)
+
+
 def create_router(
     pg_pool: asyncpg.Pool | None = None,
     *,
@@ -1605,11 +1760,13 @@ def create_router(
     redis_client: Any
     | None = None,  # Why: redis is an optional dependency (taskq[redis]); only runtime use is `is not None` boolean check, erasure boundary documented per erasure-boundary policy
     auth_dependency: Callable[..., Any] | None = None,
+    dependencies: Sequence[params.Depends] | None = None,
     base_path: str = "",
     backend: Backend | None = None,
     rate_limit_registry: RateLimitRegistry | None = None,
     actor_fire_policies: Mapping[str, ActorFirePolicyLike] | None = None,
     session_verifier: Callable[[Request], Awaitable[bool]] | None = None,
+    enable_workflows: bool | None = None,
     workflow_app: Any = None,
     include_in_schema: bool = False,
     redirect_bare_prefix: bool = False,
@@ -1651,9 +1808,25 @@ def create_router(
     and TaskQ never closes it — it belongs to the host. Passing the primary
     pool itself (``stream_pool is pg_pool``) normalizes to shared mode.
 
-    ``base_path`` must match the prefix passed to ``include_router`` (e.g.
-    ``"/admin"``).  It is injected as a Jinja2 global so templates can build
-    prefix-safe URLs with ``{{ base_path }}/queues`` etc.
+    ``base_path`` is the browser-visible prefix the admin is served under
+    (``"/admin"``). It is injected as a Jinja2 global so templates can build
+    prefix-safe URLs with ``{{ base_path }}/queues`` etc., and it is the prefix
+    a reverse proxy exposes, which is not always the prefix the router is
+    mounted at inside this app. Two topologies are supported:
+
+    - ``app.include_router(bundle.router, prefix=base_path)`` embeds the
+      router in the host app; pass the same ``base_path``.
+    - a dedicated sub-application, ``sub_app.include_router(bundle.router)``
+      then ``parent.mount(base_path, sub_app)``. Call
+      ``setup_admin_state(sub_app, bundle)``: the admin routes resolve their
+      resources from the app they are served by, and a mounted app's lifespan
+      does not run, so the host's lifespan performs the setup. ``base_path``
+      stays the browser-visible prefix.
+
+    Either way a reverse proxy may expose the mount under one more prefix; the
+    request's ASGI ``root_path`` carries that, and the admin derives the
+    router's app-internal mount prefix from its own route table rather than
+    assuming ``base_path``.
 
     ``settings`` is where this router's configuration comes from: a loaded
     :class:`~taskq.settings.TaskQSettings` (used as given, with no
@@ -1701,9 +1874,46 @@ def create_router(
     dependencies (``create_auth_dependency``, ``token_auth``) attach to the
     callable they return. A host supplying its own ``auth_dependency``
     without that attribute MUST pass ``session_verifier`` explicitly to keep
-    the re-check; otherwise the admin ``/sse/{topic}`` streams authenticate
-    once at subscribe with no mid-stream re-check, and a one-per-router
-    ``admin-sse-no-session-verifier`` warning fires at startup.
+    the re-check; otherwise the admin SSE streams (``/sse/{topic}``, the
+    nested per-job progress stream, the flow progress stream, and the workflow
+    run stream) authenticate once at subscribe with no mid-stream re-check, and
+    a one-per-router ``admin-sse-no-session-verifier`` warning fires at startup.
+
+    ``dependencies`` are the host's own FastAPI dependencies for every dynamic
+    admin route - HTML, JSON, and SSE, plus the nested per-job progress
+    routes - run strictly after authentication (so ``request.state.principal``
+    and ``_taskq_auth_passed`` are already set; a tenant or role check reads
+    the principal via :func:`get_principal`) and before the admin cache
+    dependencies, in the order given. ``/static/*`` runs none of them, so a
+    failed check never takes down the stylesheet an error page needs. Every
+    entry must be ``fastapi.Depends(...)`` or ``fastapi.Security(...)``;
+    anything else raises ``TypeError`` here, before a router exists. For a
+    lazy-binding host, a failure one of these dependencies raises on the very
+    first request - before ``setup_admin_state(app, bundle)`` has ever run -
+    is handled by the host's own FastAPI exception handling, because
+    ``app.state.taskq_exception_handlers`` is not installed until that call.
+
+    ``enable_workflows`` is the workflow surface switch. ``None`` (the
+    default) follows the resolved settings' ``admin_ui_workflows_enabled``
+    (``TASKQ_ADMIN_UI_WORKFLOWS_ENABLED``, default ``True``); an explicit
+    boolean wins over the settings in both directions. When it resolves
+    ``False`` the router serves no workflow surface at all: the Workflows tab
+    and the ``/workflows*`` pages, ``/api/runs/*``, the flow progress stream
+    (``/api/flow/{flow_id}/progress/stream``), and the ``/sse/holds`` feed all
+    answer ``404``. The unmounted paths refuse directly; the registered holds
+    route runs its normal auth dependencies and then refuses before taking any
+    SSE or LISTEN permit, while the pages that name a workflow run render its
+    id without a link. The
+    per-job progress routes (``/jobs/api/job/{job_id}/progress/stream`` and
+    ``/jobs/api/job/{job_id}/state``) are not workflow surface and stay
+    registered, as do the workflow-row safety guards: a workflow-owned row
+    still refuses the generic cancel, retry, and redrive verbs. Passing
+    ``workflow_app`` together with a resolved ``False`` raises ``ValueError``
+    here, because the app whose surface is switched off could never be
+    reached. Route registration is fixed at construction, so a rebuilt bundle
+    with a different resolved value is refused by ``setup_admin_state`` while
+    the previous router remains mounted; use a fresh host application for the
+    rebuilt router instead of mixing old routes with new templates.
 
     ``include_in_schema`` (default ``False``) controls whether this router's
     routes appear in the host app's OpenAPI schema. It covers the admin
@@ -1743,6 +1953,23 @@ def create_router(
         mapping_settings["schema_name"] = None
         settings_to_resolve = mapping_settings
     resolved_settings = resolve_router_settings(settings_to_resolve)
+    # One resolved answer for the whole surface. An explicit ``enable_workflows``
+    # wins over the settings field, so an embedded host can switch the workflow
+    # UI off without touching the environment cascade; every consumer below
+    # reads this value, never the raw setting, so an override cannot leave the
+    # routes enabled while the pages render as disabled.
+    workflows_enabled = (
+        resolved_settings.admin_ui_workflows_enabled
+        if enable_workflows is None
+        else enable_workflows
+    )
+    if not workflows_enabled and workflow_app is not None:
+        raise ValueError(
+            "enable_workflows=False (or TASKQ_ADMIN_UI_WORKFLOWS_ENABLED=false) "
+            "removes the workflow admin surface, but workflow_app was supplied: "
+            "an app whose pages and action routes are never registered can never "
+            "be reached. Pass workflow_app only when the workflow surface is enabled."
+        )
     resolved_schema = _resolve_wiring_schema(schema, client, resolved_settings.schema_name)
     _reject_client_resource_conflicts(
         client=client,
@@ -1762,6 +1989,10 @@ def create_router(
         home_url=home_url,
         base_path=base_path,
     )
+    # Refused here, before a request exists: a non-Depends entry is the host's
+    # configuration bug, and at routing time it would surface as a confusing
+    # dependency-resolution error instead of this constructor failure.
+    host_dependencies = _validated_post_auth_dependencies(dependencies)
 
     normalized_stream_pool = stream_pool
     if (
@@ -1793,8 +2024,8 @@ def create_router(
             "admin-sse-no-session-verifier",
             detail=(
                 "auth_dependency exposes no session_verifier re-check, so the "
-                "admin /sse/{topic} streams authenticate once at subscribe "
-                "and keep delivering frames after a session is revoked. Pass "
+                "admin SSE streams authenticate once at subscribe and keep "
+                "delivering frames after a session is revoked. Pass "
                 "a session_verifier to create_router, or build the "
                 "dependency with taskq's create_auth_dependency/token_auth, "
                 "which attach one."
@@ -1808,6 +2039,7 @@ def create_router(
     clock_offset = _DbClockOffset()
     health_cache = _RedisHealthCache()
     env.globals["base_path"] = base_path  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals; str is valid.
+    env.globals["workflows_enabled"] = workflows_enabled  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals; bool is valid.
     poll_interval_ms = int(resolved_settings.admin_ui_polling_interval_seconds * 1000)
     env.globals["poll_interval_ms"] = poll_interval_ms  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals; int is valid.
     # Why a callable rather than a plain value: the token is per request (the
@@ -1853,7 +2085,13 @@ def create_router(
     # shown to a caller who never got through authentication.
     router_dependencies: list[Any] = [
         Depends(_capture_principal_dependency(auth_dependency)),
-        Depends(_app_caches_dependency(clock_offset, health_cache)),
+        # The host's post-auth dependencies, exactly where they belong: after
+        # authentication (a failure here renders authenticated chrome, because
+        # ``_taskq_auth_passed`` is already set) and before the caches (so a
+        # guard refuses before any pool checkout). Registered after the static
+        # route below, the spliced entries never run for ``/static/*``.
+        *host_dependencies,
+        Depends(_app_caches_dependency(clock_offset, health_cache, workflows_enabled)),
     ]
 
     # Built without dependencies on purpose: FastAPI snapshots the router's
@@ -1864,7 +2102,8 @@ def create_router(
     # unable to load its own stylesheet and mints a cookie beside
     # ``Cache-Control: public``. Everything registered after the extend below
     # inherits them, custom host routes included.
-    router = APIRouter(
+    router = AdminRouter(
+        workflows_enabled=workflows_enabled,
         route_class=_csrf_route_class(resolved_settings),
         include_in_schema=include_in_schema,
     )
@@ -1921,7 +2160,15 @@ def create_router(
                 target = f"{target}?{query}"
             return RedirectResponse(url=target, status_code=307)
 
-    @router.get("/")
+    # Why a mount-stable name rather than the function's own: a host route
+    # named "index" (the conventional name for "/") would otherwise answer
+    # ``url_path_for`` first. Rebuilding a bundle for the same mount and route
+    # surface keeps the name, so its already-mounted router remains the
+    # resolution source. Route names are app-scoped, so equal base paths in
+    # separate apps do not collide.
+    index_route_name = _admin_index_route_name(base_path, workflows_enabled)
+
+    @router.get("/", name=index_route_name)
     async def index() -> RedirectResponse:  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
         return RedirectResponse(url="queues", status_code=302)
 
@@ -1972,12 +2219,14 @@ def create_router(
         redis_client=redis_client,
         settings=resolved_settings,
         base_path=base_path,
+        index_route_name=index_route_name,
         db_clock_offset=clock_offset,
         redis_health_cache=health_cache,
         backend=backend,
         rate_limit_registry=rate_limit_registry,
         actor_fire_policies=actor_fire_policies,
         session_verifier=session_verifier,
+        workflows_enabled=workflows_enabled,
         workflow_app=workflow_app,
         client=client,
         stream_pool=normalized_stream_pool,
@@ -1993,7 +2242,7 @@ def create_router(
 
 
 def _discover_and_register(
-    router: APIRouter,
+    router: AdminRouter,
 ) -> None:
     """Iterate sibling submodules and call their ``register()`` if present.
 

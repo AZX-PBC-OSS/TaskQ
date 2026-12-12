@@ -406,15 +406,16 @@ def test_router_level_html_errors_honor_same_origin_framing_and_host_csp(
     assert _HOST_SCRIPT_SRC in policies
 
 
-# ── Strict host Content-Security-Policy (script-src 'self') ───────────────
+# ── Strict host Content-Security-Policy (script-src 'self', style-src 'self')
 #
 # A host mounts the admin router under its own policy. The strict one is
-# `script-src 'self'`: no inline script, no `eval`, no `new Function`. TaskQ
-# emits no script-src of its own, so the host's middleware supplies it, and
-# TaskQ's `frame-ancestors` must survive alongside it. These tests drive the
+# `script-src 'self'; style-src 'self'`: no inline script, no `eval`, no
+# `new Function`, no `<style>` element. TaskQ emits no script-src/style-src
+# of its own, so the host's middleware supplies them, and TaskQ's
+# `frame-ancestors` must survive alongside it. These tests drive the
 # assembled app over HTTP and read the parsed response: a template that starts
-# shipping inline code again fails here even though every server-side render
-# assertion still passes.
+# shipping inline code or an inline style block again fails here even though
+# every server-side render assertion still passes.
 
 _HOST_SCRIPT_SRC = "script-src 'self'"
 _FRAME_ANCESTORS = "frame-ancestors 'none'"
@@ -428,11 +429,14 @@ class _AppendHostCsp:
     Pure ASGI, and an append: Starlette runs middleware outside the route, so
     assigning the header here would drop the ``frame-ancestors`` policy the
     admin router set - the host middleware pattern
-    ``docs/guides/admin-ui.md`` documents.
+    ``docs/guides/admin-ui.md`` documents. ``policy`` is the header value the
+    host appends; the default is the strict script policy, and the mounted
+    host journeys append the fuller style policy under the same seam.
     """
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, *, policy: str = _HOST_SCRIPT_SRC) -> None:
         self.app = app
+        self.policy = policy
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -441,18 +445,20 @@ class _AppendHostCsp:
 
         async def send_with_host_policy(message: Message) -> None:
             if message["type"] == "http.response.start":
-                MutableHeaders(scope=message).append("Content-Security-Policy", _HOST_SCRIPT_SRC)
+                MutableHeaders(scope=message).append("Content-Security-Policy", self.policy)
             await send(message)
 
         await self.app(scope, receive, send_with_host_policy)
 
 
 class _CspResponseAudit(HTMLParser):
-    """What a strict ``script-src 'self'`` policy judges in one parsed page.
+    """What strict ``script-src``/``style-src 'self'`` policies judge in one page.
 
     Collects each ``<script>`` element's loading shape (external ``src`` vs
-    the ``type`` of an inline element), every ``on*=`` attribute, and every
-    ``javascript:`` URL. Script bodies are captured verbatim: the browser does
+    the ``type`` of an inline element), every ``on*=`` attribute, every
+    ``javascript:`` URL, every ``<style>`` element, and the ``htmx-config``
+    meta (HTMX injects an inline style block for its indicators unless the
+    page disables it). Script bodies are captured verbatim: the browser does
     not decode character references inside a script element, and neither does
     this parser.
     """
@@ -462,6 +468,9 @@ class _CspResponseAudit(HTMLParser):
         self.scripts: list[dict[str, str | None]] = []
         self.inline_handlers: list[tuple[str, str]] = []
         self.javascript_urls: list[tuple[str, str, str]] = []
+        self.style_elements = 0
+        self.htmx_config_raw: str | None = None
+        self.htmx_config: dict[str, object] | None = None
         self._open_script: dict[str, str | None] | None = None
         self._body: list[str] = []
 
@@ -476,6 +485,16 @@ class _CspResponseAudit(HTMLParser):
                 and value.strip().lower().startswith("javascript:")
             ):
                 self.javascript_urls.append((tag, name, value))
+        if tag == "style":
+            self.style_elements += 1
+        elif tag == "meta" and attributes.get("name") == "htmx-config":
+            self.htmx_config_raw = attributes.get("content")
+            try:
+                self.htmx_config = json.loads(self.htmx_config_raw or "")
+            except ValueError:
+                # Recorded as a violation by the response check, not swallowed.
+                self.htmx_config = None
+
         if tag == "script":
             self._open_script = {
                 "src": attributes.get("src"),
@@ -585,6 +604,24 @@ def _response_violations(
         for tag, name, value in audit.javascript_urls
     ]
     problems += _script_violations(client, path, audit, assets, static_prefix=static_prefix)
+    if audit.style_elements:
+        problems.append(
+            f"{path}: {audit.style_elements} inline <style> element(s), "
+            "which a strict host style-src 'self' policy blocks"
+        )
+    if audit.htmx_config_raw is None:
+        problems.append(
+            f'{path}: no <meta name="htmx-config"> disabling HTMX\'s indicator style injection'
+        )
+    elif audit.htmx_config is None:
+        problems.append(
+            f"{path}: the htmx-config meta does not parse as JSON: {audit.htmx_config_raw!r}"
+        )
+    elif audit.htmx_config.get("includeIndicatorStyles") is not False:
+        problems.append(
+            f"{path}: the htmx-config meta leaves includeIndicatorStyles enabled: "
+            f"{audit.htmx_config_raw!r}"
+        )
     return problems
 
 
@@ -618,6 +655,7 @@ def test_the_response_audit_checks_a_script_closed_by_end_of_document(
             ("content-security-policy", _FRAME_ANCESTORS),
         ],
         text=(
+            '<meta name="htmx-config" content=\'{"includeIndicatorStyles": false}\'>'
             '<script src="/static/chrome.js"></script>'
             '<script type="application/json">{}</script>'
             "<script>alert(1)"
@@ -630,6 +668,56 @@ def test_the_response_audit_checks_a_script_closed_by_end_of_document(
         "/broken: inline executable <script type=text/javascript>, "
         "which a strict host policy blocks"
     ]
+
+
+@pytest.mark.parametrize(
+    ("markup", "expected_problem"),
+    [
+        (
+            "<style>.x{color:red}</style>"
+            '<meta name="htmx-config" content=\'{"includeIndicatorStyles": false}\'>',
+            "inline <style> element",
+        ),
+        (
+            '<meta name="htmx-config" content=\'{"includeIndicatorStyles": true}\'>',
+            "leaves includeIndicatorStyles enabled",
+        ),
+        (
+            '<meta name="other-config" content="{}">',
+            'no <meta name="htmx-config">',
+        ),
+        (
+            '<meta name="htmx-config" content="not-json">',
+            "does not parse as JSON",
+        ),
+    ],
+    ids=[
+        "inline-style-element",
+        "indicator-styles-enabled",
+        "htmx-config-meta-missing",
+        "htmx-config-not-json",
+    ],
+)
+def test_the_response_audit_flags_inline_style_and_htmx_config_gaps(
+    strict_csp_admin_app: FastAPI,
+    markup: str,
+    expected_problem: str,
+) -> None:
+    """The style half of the audit is load-bearing, not decorative: an inline
+    ``<style>`` element, an absent, unparseable, or insufficient
+    ``htmx-config`` meta each fail a rendered response."""
+    response = Response(
+        200,
+        headers=[
+            ("content-security-policy", _HOST_SCRIPT_SRC),
+            ("content-security-policy", _FRAME_ANCESTORS),
+        ],
+        text=markup,
+    )
+
+    violations = _response_violations(TestClient(strict_csp_admin_app), "/broken", response, {})
+
+    assert any(expected_problem in violation for violation in violations), violations
 
 
 def test_the_html_error_page_satisfies_a_strict_host_csp(strict_csp_admin_app: FastAPI) -> None:

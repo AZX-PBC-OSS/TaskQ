@@ -340,9 +340,9 @@ def create_session_verifier(
 
     A stream that authenticates only at request acceptance keeps delivering
     frames after its session is invalidated. The routers that own such streams
-    (the per-job progress SSE bridge and the admin ``/sse/{topic}`` endpoint)
-    re-invoke this callable before every yielded event and at every keepalive
-    tick, and close the stream when it answers ``False``.
+    (the per-job progress SSE bridge and the admin SSE endpoints) re-invoke
+    this callable before the first frame and at each stream's poll/keepalive
+    cadence, and close the stream when it answers ``False``.
 
     The check is the same one the auth dependency runs per request -- cookie
     signature, ``max_age_seconds`` expiry, and the group allowlist -- so all

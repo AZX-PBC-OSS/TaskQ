@@ -83,3 +83,16 @@
 .wf-st-abandoned-fill { background: #f1f5f9; border: 1px solid #94a3b8; }
 .wf-st-held-fill { background: #fef3c7; border: 1px solid #d97706; }
 .wf-st-skipped-fill { background: #f1f5f9; border: 1px solid #94a3b8; }
+
+/* ── the base chrome's frame-0 and behaviour rules ────────────────
+   These live in the compiled stylesheet rather than an inline <style>
+   block in _base.html so the pages stay compatible with a strict host
+   style-src 'self'; plain rules rather than `dark:` utilities so the
+   two-state theme icons need no utility churn. */
+[x-cloak] { display: none !important; }
+.theme-toggle-sun { display: inline; }
+.theme-toggle-moon { display: none; }
+.dark .theme-toggle-sun { display: none; }
+.dark .theme-toggle-moon { display: inline; }
+.job-row { transition: background-color 0.3s ease; }
+.progress-bar { transition: width 0.4s ease; }

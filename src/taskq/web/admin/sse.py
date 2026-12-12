@@ -17,7 +17,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 
 import asyncpg
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from taskq._close import CLOSE_TIMEOUT_SECS
@@ -37,6 +37,7 @@ from taskq.web._sse_limit import (
 )
 from taskq.web.admin._constants import MAX_STREAM_CONSECUTIVE_FAILURES
 from taskq.web.admin._factory import (
+    AdminRouter,
     get_pg_pool,
     get_realtime_ctx,
     get_schema,
@@ -58,6 +59,10 @@ from taskq.web.admin._state import (
 logger = structlog.get_logger("taskq.web.admin.sse")
 
 _KEEPALIVE_INTERVAL: float = 30.0
+
+#: The HITL broadcast topic. It rides the workflow surface: a deployment that
+#: switched workflows off serves no hold feed either.
+_HOLDS_TOPIC: str = "holds"
 
 _RECONNECT_BACKOFF_INITIAL: float = 1.0
 
@@ -304,7 +309,7 @@ async def _holds_generator(
     resolve_pool: Callable[[], asyncpg.Pool | None],
     schema: str | None,
     session_verifier: Callable[[], Awaitable[bool]] | None = None,
-    topic: str = "holds",
+    topic: str = _HOLDS_TOPIC,
     admin_ready: Callable[[], bool] | None = None,
 ) -> AsyncGenerator[str, None]:
     """Stream the HITL broadcast as SSE ``hold`` frames — the
@@ -460,13 +465,21 @@ async def _holds_generator(
         release_stream_slot(semaphore, "admin", topic)
 
 
-def register(router: APIRouter) -> None:
+def register(router: AdminRouter) -> None:
     """Attach the ``GET /sse/mode`` probe and the ``GET /sse/{topic}`` SSE endpoint.
 
     ``/sse/mode`` is registered first: FastAPI matches routes in registration
     order, so the probe must exist before the ``{topic}`` catch-all or the
     topic route claims the path (and answers 400 for an unknown topic).
+
+    The topic vocabulary is fixed here, from the router's resolved workflow
+    switch: with the workflow surface disabled the ``holds`` feed is not a
+    topic at all, so ``/sse/holds`` answers ``404`` like the workflow routes
+    (an unknown topic still answers ``400``).
     """
+    valid_topics = frozenset({"queues", "jobs", "workers", "history"})
+    if router.workflows_enabled:
+        valid_topics = valid_topics | {_HOLDS_TOPIC}
 
     @router.get("/sse/mode")
     async def sse_mode(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
@@ -498,8 +511,19 @@ def register(router: APIRouter) -> None:
             get_session_verifier
         ),
     ) -> StreamingResponse:
-        _valid_topics = frozenset({"queues", "jobs", "workers", "history", "holds"})
-        if topic not in _valid_topics:
+        if topic not in valid_topics:
+            if topic == _HOLDS_TOPIC:
+                # Refused before the pool probe and every permit below: the
+                # feed is disabled surface on this deployment, not a stream
+                # that starts and fails.
+                raise HTTPException(
+                    status_code=404,
+                    detail=(
+                        "the holds feed is disabled on this deployment: its workflow "
+                        "surface is switched off (TASKQ_ADMIN_UI_WORKFLOWS_ENABLED=false "
+                        "or create_router(enable_workflows=False))"
+                    ),
+                )
             raise HTTPException(status_code=400, detail=f"unknown SSE topic: {topic!r}")
         # The primary pool is authoritative for the whole admin surface: a
         # dedicated stream_pool isolates LISTEN capacity, not the client
@@ -546,7 +570,7 @@ def register(router: APIRouter) -> None:
             _session_verifier: Callable[[], Awaitable[bool]] | None = (
                 (lambda: session_verifier(request)) if session_verifier is not None else None
             )
-            if topic == "holds":
+            if topic == _HOLDS_TOPIC:
                 # the typed listener's events — backfilled at subscribe, then the
                 # live NOTIFYs. The pool is re-resolved on every LISTEN
                 # (re)connect: a rotation (the primary pool in shared mode, or a

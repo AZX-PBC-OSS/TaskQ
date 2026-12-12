@@ -33,14 +33,21 @@ pytest.importorskip("jinja2")
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
+from taskq._ids import new_uuid
 from taskq.web.admin import create_router, setup_admin_state
-from taskq.web.admin._auth_redirect import AuthRedirects
+from taskq.web.admin._auth_redirect import AuthRedirects, resolve_app_mount_prefix
 from taskq.web.admin.auth import (  # pyright: ignore[reportPrivateUsage]  # Why: a real auth dependency arms this per-request logout token, so a test dependency arms it the same way to keep the sign-out assertions non-vacuous.
     _session as _sso_session,
 )
 
 from . import _StubPool
-from ._fixtures import assert_branded_minimal_chrome
+from ._fixtures import (
+    ADMIN_MOUNT_TOPOLOGIES,
+    ADMIN_MOUNT_TOPOLOGY_IDS,
+    MountedAdminTopology,
+    assert_branded_minimal_chrome,
+    mounted_admin_client,
+)
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -820,6 +827,173 @@ def test_a_prefixed_mount_pre_auth_401_mutation_targets_the_mount_landing_page(
     landed = client.get(next_target, follow_redirects=True)
     assert landed.status_code == 200
     assert landed.url.path == "/admin/queues"
+
+
+@pytest.mark.parametrize(
+    "topology",
+    ADMIN_MOUNT_TOPOLOGIES,
+    ids=ADMIN_MOUNT_TOPOLOGY_IDS,
+)
+def test_a_refused_mutation_lands_on_the_browser_visible_mount_root(
+    topology: MountedAdminTopology,
+) -> None:
+    """A refused POST is never replayed through the login route, so the page's
+    ``Sign in`` link carries the mount's own landing page as its return path -
+    the browser-visible URL, whatever shape the host mounted the router in.
+    """
+    client = mounted_admin_client(
+        _StubPool(),
+        topology,
+        auth_dependency=_unauthorized_with_a_live_session,
+        login_url="/login",
+    )
+
+    response = client.post(
+        f"{topology.request_prefix}/jobs/{new_uuid()}/cancel", headers={"Accept": "text/html"}
+    )
+
+    assert response.status_code == 401
+    assert response.headers["cache-control"] == "no-store"
+    match = re.search(r'href="(/login\?[^"]+)"', response.text)
+    assert match is not None, "a refused mutation keeps the page and its sign-in link"
+    assert parse_qs(urlsplit(match.group(1)).query) == {"next": [topology.landing]}
+
+
+@pytest.mark.parametrize(
+    "topology",
+    ADMIN_MOUNT_TOPOLOGIES,
+    ids=ADMIN_MOUNT_TOPOLOGY_IDS,
+)
+@pytest.mark.parametrize("method", ["GET", "HEAD"])
+def test_a_refused_navigation_returns_to_the_page_the_caller_asked_for(
+    topology: MountedAdminTopology, method: str
+) -> None:
+    """A refused GET/HEAD returns to the browser-visible page and query the
+    caller asked for in every mounting topology, including behind a
+    prefix-stripping proxy whose external prefix lives only in ``base_path``."""
+    client = mounted_admin_client(
+        _StubPool(),
+        topology,
+        auth_dependency=_unauthorized_with_a_live_session,
+        login_url="/login",
+    )
+
+    response = client.request(
+        method,
+        f"{topology.request_prefix}/queues?status=failed",
+        headers={"Accept": "text/html"},
+    )
+
+    assert response.status_code == 302
+    assert _location_query(response) == {"next": [f"{topology.landing}queues?status=failed"]}
+
+
+@pytest.mark.parametrize(
+    "topology",
+    ADMIN_MOUNT_TOPOLOGIES,
+    ids=ADMIN_MOUNT_TOPOLOGY_IDS,
+)
+def test_a_pre_auth_403_renders_the_admin_page_in_every_topology(
+    topology: MountedAdminTopology,
+) -> None:
+    """A caller refused before authentication completes gets the admin's own
+    branded 403 with the host home page as its way out, in every mounting
+    shape - never a host 500, a JSON wall, or the login route."""
+    client = mounted_admin_client(
+        _StubPool(),
+        topology,
+        auth_dependency=_forbidden_with_a_live_session,
+        login_url="/login",
+        home_url="/home",
+    )
+
+    response = client.get(f"{topology.request_prefix}/queues", headers={"Accept": "text/html"})
+
+    assert response.status_code == 403
+    assert response.headers["content-type"].startswith("text/html")
+    assert "Access denied" in response.text
+    assert "Return to home" in response.text
+    assert 'href="/home"' in response.text
+    assert "Sign in required" not in response.text
+    assert_branded_minimal_chrome(response.text, base_path=topology.base_path)
+
+
+@pytest.mark.parametrize(
+    ("base_path", "root_path", "landing"),
+    [
+        pytest.param("/admin", "", "/admin/", id="root-mount"),
+        pytest.param("/taskq/admin", "/taskq", "/taskq/admin/", id="root-in-base-path"),
+        pytest.param("/edge/admin", "/edge", "/edge/admin/", id="stripped-proxy-root"),
+    ],
+)
+def test_a_refused_mutation_without_a_request_app_uses_the_configured_prefix(
+    base_path: str, root_path: str, landing: str
+) -> None:
+    """A synthetic ``Request`` carries no app to ask where the router sits, so
+    the landing page falls back to ``base_path`` with the ASGI root stripped:
+    behind a non-stripping proxy the configured path already carries it."""
+    redirects = AuthRedirects.validated(
+        login_url="/login", login_next_param="next", home_url=None, base_path=base_path
+    )
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/queues",
+            "root_path": root_path,
+            "headers": [],
+            "query_string": b"",
+        }
+    )
+
+    target = redirects.sign_in_target(request)
+
+    assert target is not None
+    assert parse_qs(urlsplit(target).query) == {"next": [landing]}
+
+
+def test_mount_prefix_resolution_defaults_to_the_segment_stripping_fallback() -> None:
+    """Direct callers with a synthetic request need no route-name argument."""
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/admin/queues",
+            "root_path": "/taskq",
+            "headers": [],
+            "query_string": b"",
+        }
+    )
+
+    assert resolve_app_mount_prefix(request, base_path="/taskq/admin") == "/admin"
+
+
+def test_a_refused_mutation_falls_back_when_the_index_route_is_not_registered_there() -> None:
+    """An app that does not carry this bundle's index route cannot report the
+    mount, so the configured prefix is the fallback rather than a crash."""
+    redirects = AuthRedirects.validated(
+        login_url="/login",
+        login_next_param="next",
+        home_url=None,
+        base_path="/edge/admin",
+        index_route_name="taskq_admin_index_unregistered",
+    )
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/queues",
+            "root_path": "",
+            "headers": [],
+            "query_string": b"",
+            "app": FastAPI(),
+        }
+    )
+
+    target = redirects.sign_in_target(request)
+
+    assert target is not None
+    assert parse_qs(urlsplit(target).query) == {"next": ["/edge/admin/"]}
 
 
 def test_a_pre_auth_403_offers_the_host_home_page_and_never_the_login(

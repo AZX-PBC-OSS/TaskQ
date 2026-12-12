@@ -574,11 +574,24 @@ async def test_vanilla_flow_metadata_does_not_render_a_workflow_link(
     assert f"/workflows/{flow_id}" not in detail.text
 
 
+@pytest.mark.parametrize(
+    ("router_kwargs", "run_link_expected"),
+    [
+        pytest.param({}, True, id="workflow-surface-enabled"),
+        pytest.param({"enable_workflows": False}, False, id="workflow-surface-disabled"),
+    ],
+)
 async def test_read_pages_render_shell_safe_workflow_retry_guidance(
     clean_jobs_app: JobsApp,
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
+    router_kwargs: dict[str, object],
+    run_link_expected: bool,
 ) -> None:
+    """Both pages name the run a workflow-owned episode belongs to and offer
+    its shell-safe retry command; the run is a link only while the deployment
+    serves the workflow surface (a disabled mount registers no /workflows
+    page, so a link there would be a dead end)."""
     backend = clean_jobs_app.backend
     schema = module_pg_schema.schema_name
     worker_id = fresh_worker_id()
@@ -591,7 +604,7 @@ async def test_read_pages_render_shell_safe_workflow_retry_guidance(
     async with module_pg_pool.acquire() as conn:
         await stamp_terminal_status(conn, schema, job_id, step_key=step_key)
     [entry] = await _open_entries(backend)
-    app = admin_app(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, **router_kwargs)
 
     listing = await _get(app, "/dead-letters")
     detail = await _get(app, f"/dead-letters/{entry.dead_letter_id}")
@@ -599,7 +612,8 @@ async def test_read_pages_render_shell_safe_workflow_retry_guidance(
     command = f"taskq flows retry {flow_id} '{step_key}'"
     for resp in (listing, detail):
         assert resp.status_code == 200
-        assert f"/workflows/{flow_id}" in resp.text
+        assert flow_id in resp.text
+        assert (f"/workflows/{flow_id}" in resp.text) is run_link_expected
         assert command in html_module.unescape(resp.text)
     assert shlex.split(command) == ["taskq", "flows", "retry", flow_id, step_key]
 
@@ -1072,6 +1086,41 @@ async def test_single_redrive_workflow_owned_names_the_run_and_its_verb(
     assert resp.status_code == 409
     detail = resp.json()["detail"]
     assert "/taskq/workflows/flow-1" in detail
+    assert "taskq flows retry flow-1 charge" in detail
+    assert await _audit_rows(module_pg_pool, schema, "dlq.redrive") == []
+
+
+async def test_single_redrive_workflow_owned_omits_the_run_link_when_the_surface_is_disabled(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The workflow-owned refusal keeps its safety guard and its CLI remedy
+    when the workflow UI is off; only the dead /workflows path goes, and the
+    run id is still named so the operator can act."""
+    _enable_redrive(monkeypatch)
+    schema = module_pg_schema.schema_name
+    token = await admin_csrf_token(module_pg_pool, schema)
+    entry_id = new_uuid()
+    backend = _ScriptedRedriveBackend(
+        RedriveOutcome(
+            dead_letter_id=entry_id,
+            status="skipped_workflow_owned",
+            flow_id="flow-1",
+            step_key="charge",
+        )
+    )
+    app = admin_app(
+        module_pg_pool, schema, backend=backend, base_path="/taskq", enable_workflows=False
+    )
+
+    resp = await _post(app, f"/taskq/dead-letters/{entry_id}/redrive", {}, token=token)
+
+    assert resp.status_code == 409
+    detail = resp.json()["detail"]
+    assert "flow-1" in detail
+    assert "/workflows/" not in detail
     assert "taskq flows retry flow-1 charge" in detail
     assert await _audit_rows(module_pg_pool, schema, "dlq.redrive") == []
 

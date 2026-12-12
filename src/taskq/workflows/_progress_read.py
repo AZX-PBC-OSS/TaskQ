@@ -411,6 +411,7 @@ async def progress_stream_generator(
     listener: ProgressListener | None = None,
     resolve_pool: Callable[[], CheckoutPool] | None = None,
     on_listener_closed: Callable[[], Awaitable[None]] | None = None,
+    should_continue: Callable[[], Awaitable[bool]] | None = None,
 ) -> AsyncGenerator[dict[str, str], None]:
     """The run's progress SSE stream — the frames the HTTP face maps onto
     ``sse-starlette`` (the route is the thin mapping; this generator is
@@ -442,6 +443,13 @@ async def progress_stream_generator(
     or a failover target — whose seq space and rows the old baseline says
     nothing about, and a cursor carried over would name a position that
     database never had ("the silent-gap" shape by a second route).
+
+    *should_continue* is the caller's liveness re-check (the HTTP face binds
+    its session verifier here): it runs at the top of every poll tick,
+    BEFORE the pool is resolved or any row is read, so a revoked session ends
+    at the next tick with no further query and no further frame even when the
+    flow is idle and emits no events. The initial display is the caller's own
+    pre-open check: it runs before this generator starts.
     """
     import asyncio as _asyncio
 
@@ -479,6 +487,8 @@ async def progress_stream_generator(
             await on_listener_closed()
 
     while stop is None or not stop.is_set():
+        if should_continue is not None and not await should_continue():
+            return
         await _drop_closed_listener()
         read_pool = resolve_pool() if resolve_pool is not None else pool
         if _pool_identity(read_pool) is not resolved_pool:

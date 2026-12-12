@@ -365,9 +365,9 @@ def session_gate(
     timeout_fields: Mapping[str, object],
 ) -> Callable[[], Awaitable[bool]]:
     """The mid-stream session re-check, built once per stream: runs
-    before the first frame and once per loop iteration — before every
-    yielded event and at every keepalive tick. A failure ends the
-    stream (fail closed); a verifier exception is revocation; a check
+    before the first frame and once per streaming loop iteration, gating
+    the frame, frame batch, or keepalive that iteration emits. A failure
+    ends the stream (fail closed); a verifier exception is revocation; a check
     that outlives :data:`SESSION_RECHECK_TIMEOUT_SECS` is unknown
     state, also revocation (a hung host verifier must not freeze the
     stream inside its own keepalive path).

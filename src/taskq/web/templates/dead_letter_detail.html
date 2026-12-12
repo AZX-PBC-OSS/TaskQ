@@ -1,5 +1,6 @@
 {% extends "_base.html" %}
 {% set active_page = "dead_letters" %}
+{% from "_partials/workflow_run_ref.html" import workflow_run_ref %}
 
 {% block title %}Dead letter {{ entry.dead_letter_id if entry else "" }} — TaskQ Admin{% endblock %}
 
@@ -121,7 +122,7 @@
             <div class="sm:col-span-2">
                 <dt class="text-xs text-slate-500 dark:text-slate-400">Workflow</dt>
                 <dd>
-                    <a href="{{ base_path }}/workflows/{{ entry.flow_id }}" class="text-blue-600 dark:text-blue-400 hover:underline">{{ entry.flow_id }}</a>
+                    {{ workflow_run_ref(entry.flow_id, base_path, "text-blue-600 dark:text-blue-400 hover:underline") }}
                     {% if entry.step_key %}<span class="text-slate-400"> / </span><span class="font-mono text-xs">{{ entry.step_key }}</span>{% endif %}
                     {% if workflow_retry_command %}<div class="font-mono text-xs text-slate-500 dark:text-slate-400">{{ workflow_retry_command }}</div>{% endif %}
                 </dd>

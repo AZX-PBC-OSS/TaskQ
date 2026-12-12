@@ -1,0 +1,13 @@
+{#- The workflow run reference shared by the pages that name one: a link into
+    the run page while the deployment serves the workflow surface, and the bare
+    run id when it does not: ``workflows_enabled=false`` registers no
+    ``/workflows`` route, so a link there would be a dead end. Both the anchor
+    classes and optional plain-text classes ride in so each cell keeps its
+    typography when workflows are disabled. -#}
+{%- macro workflow_run_ref(run_id, base_path, anchor_class, text_class="font-mono") -%}
+{%- if workflows_enabled -%}
+<a href="{{ base_path }}/workflows/{{ run_id }}" class="{{ anchor_class }}">{{ run_id }}</a>
+{%- else -%}
+<span class="{{ text_class }}">{{ run_id }}</span>
+{%- endif -%}
+{%- endmacro -%}

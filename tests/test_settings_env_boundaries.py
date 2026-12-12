@@ -405,3 +405,31 @@ def test_generate_env_example_masks_dsn_and_round_trips_timedelta_defaults() -> 
     assert reloaded.prune_retention_failed == defaults.prune_retention_failed
     assert reloaded.prune_retention_cancelled == defaults.prune_retention_cancelled
     assert reloaded.prune_retention_abandoned == defaults.prune_retention_abandoned
+
+
+def test_admin_ui_workflows_enabled_reads_its_documented_env_var() -> None:
+    """The workflow surface switch is an operator-facing boolean: false turns it
+    off, an unset or blank value keeps the shipped default (the surface on),
+    and a non-boolean value is refused rather than silently coerced."""
+    assert TaskQSettings.load_from_dict({}).admin_ui_workflows_enabled is True
+    assert (
+        TaskQSettings.load_from_dict(
+            {"TASKQ_ADMIN_UI_WORKFLOWS_ENABLED": "true"}
+        ).admin_ui_workflows_enabled
+        is True
+    )
+    assert (
+        TaskQSettings.load_from_dict(
+            {"TASKQ_ADMIN_UI_WORKFLOWS_ENABLED": "false"}
+        ).admin_ui_workflows_enabled
+        is False
+    )
+    assert (
+        TaskQSettings.load_from_dict(
+            {"TASKQ_ADMIN_UI_WORKFLOWS_ENABLED": ""}
+        ).admin_ui_workflows_enabled
+        is True
+    )
+    with pytest.raises(TypeCoercionError) as refusal:
+        TaskQSettings.load_from_dict({"TASKQ_ADMIN_UI_WORKFLOWS_ENABLED": "maybe"})
+    assert refusal.value.field_name == "admin_ui_workflows_enabled"
