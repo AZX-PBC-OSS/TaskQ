@@ -267,6 +267,51 @@ async def test_cancellation_still_tears_down_every_scope_lifo() -> None:
     ]
 
 
+async def test_cancellation_during_transient_teardown_still_closes_outer_scopes() -> None:
+    """Cancellation delivered while the innermost provider is closing must
+    not strand the wider scopes that the harness still owns."""
+    events: list[str] = []
+    transient_teardown_started = asyncio.Event()
+    registry = ProviderRegistry()
+    _register_logged(registry, _ProcessDep, Scope.PROCESS, "process", events)
+    _register_logged(registry, _ThreadDep, Scope.THREAD, "thread", events)
+    _register_logged(registry, _LoopDep, Scope.LOOP, "loop", events)
+
+    async def make_transient() -> AsyncIterator[_TransientDep]:
+        events.append("start:transient")
+        try:
+            yield _TransientDep()
+        finally:
+            transient_teardown_started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                events.append("stop:transient")
+
+    registry.register_factory(_TransientDep, Scope.TRANSIENT, make_transient)
+
+    async def run_until_cancelled() -> None:
+        async with di_test_harness(registry) as di:
+            await di.get(_TransientDep)
+
+    task = asyncio.create_task(run_until_cancelled())
+    await asyncio.wait_for(transient_teardown_started.wait(), timeout=1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert events == [
+        "start:process",
+        "start:thread",
+        "start:loop",
+        "start:transient",
+        "stop:transient",
+        "stop:loop",
+        "stop:thread",
+        "stop:process",
+    ]
+
+
 @pytest.mark.parametrize("failing_scope", [Scope.THREAD, Scope.LOOP], ids=["thread", "loop"])
 async def test_mid_bootstrap_failure_tears_down_already_opened_scopes(
     failing_scope: Scope,

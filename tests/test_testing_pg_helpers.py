@@ -3,7 +3,8 @@
 ``seed_actors``/``reset_schema`` accept :class:`~taskq.actor.ActorRef` entries,
 so an ``@actor(queue="billing")`` ref seeds its declared queue without
 hand-written SQL, and ``enqueue_and_dispatch_pg`` records the queue its worker
-row consumes.
+row consumes. The assembled test at the end drives the DI harness, actor
+seeding, real dispatch, and the OTel meter as one flow over PostgreSQL.
 """
 
 from __future__ import annotations
@@ -16,20 +17,43 @@ import pytest
 from pydantic import BaseModel
 
 from taskq.actor import actor
+from taskq.di import ProviderRegistry, Scope
+from taskq.testing import (
+    create_pending_job,
+    di_test_harness,
+    enqueue_and_dispatch_memory,
+    enqueue_and_dispatch_pg,
+    reset_schema,
+    seed_actors,
+    truncate_schema,
+    wait_for_condition,
+    wait_for_job_status,
+)
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
 from taskq.testing.in_memory import InMemoryBackend
-from taskq.testing.jobs import enqueue_and_dispatch_memory, enqueue_and_dispatch_pg
-from taskq.testing.pg import create_pending_job, reset_schema, seed_actors, truncate_schema
 
 
 class DispatchPayload(BaseModel):
     key: str = "value"
 
 
+class DispatchBudget:
+    """LOOP-scoped provider the assembled actor receives, recording its work."""
+
+    def __init__(self) -> None:
+        self.handled: list[DispatchPayload] = []
+
+
 @actor(name="billing_actor", queue="billing")
 async def billing_actor(payload: DispatchPayload) -> None:
     """Billing-queue actor. Never executed here: only its declared queue is under test."""
     del payload
+
+
+@actor(name="di_billing_actor", queue="billing_di")
+async def di_billing_actor(payload: DispatchPayload, budget: DispatchBudget) -> None:
+    """Billing-queue actor that needs one DI provider."""
+    budget.handled.append(payload)
 
 
 class _NoSqlConn:
@@ -197,3 +221,52 @@ async def test_enqueue_and_dispatch_pg_registers_its_worker_on_the_dispatched_qu
     assert job_row["queue"] == "billing"
     assert job_row["status"] == "running"
     assert job_row["locked_by_worker"] == worker_id
+
+
+@pytest.mark.integration
+async def test_the_testing_utilities_assemble_over_real_postgres_otel_and_di(
+    clean_jobs_app: JobsApp,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One flow through all four testing slices, each at its real boundary.
+
+    A custom-queue actor is resolved from a real scope chain
+    (``di_test_harness``), seeded as an ``ActorRef`` (``seed_actors``), claimed
+    by a worker bound to its queue (``enqueue_and_dispatch_pg``), observed on
+    the production instruments (``setup_meter``), and confirmed through the
+    bounded waits. An optional extra is skipped inside the body rather than at
+    module scope so the rest of this file still collects without it.
+    """
+    pytest.importorskip("opentelemetry.sdk")
+
+    from taskq.testing.otel import histogram_points, setup_meter
+
+    deps, backend = clean_jobs_app
+    schema = deps.settings.schema_name
+
+    budget = DispatchBudget()
+    registry = ProviderRegistry()
+    registry.register_value(DispatchBudget, Scope.LOOP, budget)
+
+    async with di_test_harness(registry, actors=[di_billing_actor]) as harness:
+        kwargs = await harness.resolve(di_billing_actor)
+        assert kwargs == {"budget": budget}
+        await di_billing_actor(DispatchPayload(key="resolved"), **kwargs)
+    assert [payload.key for payload in budget.handled] == ["resolved"]
+
+    reader = setup_meter(monkeypatch)
+
+    async with deps.worker_pool.acquire() as conn:
+        await seed_actors(conn, schema, actors=[di_billing_actor])
+
+    job_id, worker_id = await enqueue_and_dispatch_pg(
+        backend, actor=di_billing_actor.name, queue=di_billing_actor.queue
+    )
+
+    row = await wait_for_job_status(backend, job_id, "running")
+    assert row.queue == di_billing_actor.queue
+    assert row.locked_by_worker == worker_id
+    await wait_for_condition(
+        lambda: bool(histogram_points(reader, "taskq.dispatch.pool_acquire_duration")),
+        description="the claim recorded its dispatcher pool-acquire duration",
+    )

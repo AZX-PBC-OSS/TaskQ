@@ -131,6 +131,13 @@ _CORPUS: tuple[str, ...] = (
     # ``ActorRef`` invocation cleanly, while a testing context for another
     # payload model reds the invariant generic on both checkers.
     "testing_job_context_negative_types.py",
+    # the testing package's DI harness, actor seeder, and dispatch helpers: a
+    # resolved provider keeps its registered type through ``get[T]``, both
+    # actor-collection shapes are accepted, and ``RetryKind`` is the retry
+    # vocabulary, while a mis-typed harness result, a bare actor-name string,
+    # an unknown retry kind, and a wrong resolve target or passthrough shape
+    # red on both checkers.
+    "testing_utilities_negative_types.py",
     # Promoted public API exports (JobRow, retention_policy_floor,
     # clear_timescaledb_availability_cache, ExcInfoSafeBoundLogger,
     # events_level_filter, install_events_level_filter, safe_exception_parts,

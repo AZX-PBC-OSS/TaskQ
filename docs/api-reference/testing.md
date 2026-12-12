@@ -81,7 +81,7 @@ an explicit logger or dependency mapping) is an override:
 
 ## Namespace surface
 
-`taskq.testing.__all__` is the package contract: 45 names, each re-exported
+`taskq.testing.__all__` is the package contract: 49 names, each re-exported
 from the module that defines it:
 
 | Home module | Names |
@@ -90,16 +90,17 @@ from the module that defines it:
 | `taskq.testing.clock` | `FakeClock` (shim; canonical home `taskq.clock`) |
 | `taskq.testing.actor` | `EmptyPayload`, `FakeBackend`, `StubActorConfig`, `as_backend`, `default_actor_config` |
 | `taskq.testing.assertions` | `assert_attempt`, `assert_has_event`, `assert_has_otel_event`, `assert_has_span`, `assert_job_status`, `assert_job_terminal`, `assert_transition_sequence`, `parse_detail`, `pg_now`, `plain_cli_output`, `wait_for`, `wait_for_condition`, `wait_for_job_status`, `wait_for_leader` |
+| `taskq.testing.di` | `DITestHarness`, `di_test_harness` |
 | `taskq.testing.health` | `unique_health_sock_path` |
 | `taskq.testing.job_context` | `JobContext`, `make_job_context` |
-| `taskq.testing.jobs` | `error_info`, `make_enqueue_args`, `make_job_row` |
+| `taskq.testing.jobs` | `enqueue_and_dispatch_memory`, `enqueue_and_dispatch_pg`, `error_info`, `make_enqueue_args`, `make_job_row` |
 | `taskq.testing.logging` | `isolated_logging_state` |
 | `taskq.testing.pg` | `DEFAULT_ACTORS`, `JobTriple`, `create_pending_job`, `create_running_job`, `create_worker`, `create_workered_running_job`, `get_job_triple`, `prune_terminal_jobs`, `reset_schema`, `seed_actors`, `setup_running_job`, `truncate_schema` |
 | `taskq.testing.settings` | `make_integration_settings`, `make_integration_settings_dict` |
 | `taskq.testing.spy` | `WarningSpy` |
 | `taskq.types` | `ArchiveExpiryResult`, `PruneResult` |
 
-All 45 render under the package directive below. Four more surfaces are
+All 49 render under the package directive below. Four more surfaces are
 also **not** in the package `__all__` and have their own sections:
 the pytest fixtures (`taskq.testing.fixtures` — keeps `pytest`/`asyncpg` off
 the package import path), the OTel test utilities (`taskq.testing.otel` —
@@ -119,7 +120,6 @@ them from the defining module:
 | Home module | Names |
 |---|---|
 | `taskq.testing.in_memory` | `BACKEND_PROTOCOL_VERSION`, `PassthroughPayload`, `StubFn`, `decode_batch_cursor`, `decode_cursor`, `encode_batch_cursor`, `encode_cursor`, `wait_for_batch` |
-| `taskq.testing.jobs` | `enqueue_and_dispatch_memory` (enqueue + dispatch against an `InMemoryBackend`), `enqueue_and_dispatch_pg` (same against a PG backend) |
 | `taskq.testing.pg` | `ROW_VISIT_COUNTER_ROLE` (role the row-visit probe runs as), `SCHEMA_DROP_TIMEOUT_SECS` (command budget for a teardown schema drop), `RowVisitCounter`, `drop_schema_bounded` (drop a schema `CASCADE` on a dedicated connection with a bounded command), `install_row_visit_counter`, `read_row_visits` |
 | `taskq.testing.settings` | `shorten_chaos_settings` (context manager: shorten heartbeat/lease timings for chaos tests) |
 | `taskq.testing.template` | `DEFAULT_TEMPLATE_PREFIX`, `clone_scratch_db`, `create_migrated_scratch_db`, `drop_scratch_db`, `drop_template_db`, `ensure_migrated_template_db`, `migration_fingerprint`, `template_db_name` |
@@ -127,6 +127,51 @@ them from the defining module:
 ## Package surface (fakes, assertions, settings factories)
 
 ::: taskq.testing
+
+## Actor seeding and one-job dispatch
+
+`seed_actors(conn, schema, *, actors=...)` and `reset_schema(conn, schema, *,
+actors=...)` accept either actor names or `ActorRef`s. A ref seeds the queue it
+declares, so an `@actor(queue="billing")` ref needs no hand-written SQL, while a
+plain name seeds `"default"`; the same name seeded on two different queues in
+one call raises `ValueError` before any SQL runs, and a bare
+`str`/`bytes` is refused rather than iterated character by character.
+`seed_actors` inserts with `ON CONFLICT (actor) DO NOTHING`, so it never
+overwrites rows a test seeded itself.
+
+`enqueue_and_dispatch_memory(backend, *, actor=..., queue=..., retry_kind=...)`
+and `enqueue_and_dispatch_pg(backend, worker_id=None, *, actor=..., queue=...,
+retry_kind=...)` enqueue one job and claim it through each backend's real
+`dispatch_batch` path, returning `(job_id, worker_id)`. The PG twin creates the
+worker row bound to `queue`, so the fleet reads report the queue its jobs came
+from; both take the `RetryKind` vocabulary (`"transient"`, `"indefinite"`,
+`"non_retryable"`). Neither helper executes the job: the row is left
+`running`, locked by the returned worker id.
+
+## DI test harness: taskq.testing.di
+
+`di_test_harness(registry, *, actors=None, settings=None, factory_timeout=None)`
+boots the worker's own `PROCESS` -> `THREAD` -> `LOOP` scope chain over a
+`ProviderRegistry` and opens a harness-owned `TRANSIENT` container on top of
+it, with no database, driver, or worker process. The provider graph — and the
+supplied actor graph — is validated up front through the worker's non-mutating
+walk, so a missing provider, dependency cycle, or scope violation fails at
+entry rather than surfacing later as a confusing resolution error; the
+caller's registry is never sealed or otherwise mutated.
+
+| Member | Contract |
+|---|---|
+| `async with di_test_harness(...) as di` | Boots the chain and tears it down LIFO on every exit path: `TRANSIENT` -> `LOOP` -> `THREAD` -> `PROCESS`, by return, by exception, and under cancellation. |
+| `await di.resolve(target, *, passthrough=None)` | The DI kwargs to spread into an `ActorRef` or plain callable. An `ActorRef`'s `payload`/`ctx` (and anything named in `passthrough`) are supplied by the caller and excluded from the result. |
+| `await di.get(type_)` | The provider registered for `type_`, resolved from its declared scope with the same caches and teardown registration as `resolve`. The static return type is `type_`'s own type. |
+
+`settings` defaults to a no-DB `WorkerSettings`, and `factory_timeout` defaults
+to that settings' `reload_factory_timeout`. Using the harness after its
+`async with` block has exited raises `RuntimeError`. The
+[Testing guide](../guides/testing.md#the-di-test-harness) walks the usage in
+context.
+
+::: taskq.testing.di
 
 ## Logging-state isolation: taskq.testing.logging
 
@@ -203,6 +248,16 @@ The module also defines three `autouse` pytest fixtures —
 `__all__` on the module is exactly that public surface: the autouse guards
 are deliberately left private (the test conftest imports them directly, not
 through the contract).
+
+`setup_meter` rebuilds TaskQ's import-time metric instruments from the
+canonical registry in `taskq.obs._otel._MODULE_INSTRUMENTS`, so every recorded
+counter, histogram, and up-down counter (and both per-queue worker capacity gauges)
+reaches the returned reader under its production metric name, unit,
+description, and bucket boundaries. Synchronous instruments emit no data point
+until recorded, so a fresh setup still collects nothing. Instruments outside
+that default set — the remaining observable gauges — are opted into per test
+with `extra_instruments=`, naming canonical metric names (or a
+`{metric_name: kind}` mapping) and never private `_module_attr` spellings.
 
 ::: taskq.testing.otel
     options:
