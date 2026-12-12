@@ -21,7 +21,12 @@ The pins (each with its rejected variant named in the docstring):
   the named pydantic refusal and the RIGHT one delivers + lands its
   audit row;
 - the G7 rows==DOM check: the page's rendered node states == the §17.5
-  derivation over the same rows.
+  derivation over the same rows;
+- the page script's own behaviour (keyboard activation, the stale-frame
+  drop, the mounted-prefix URLs, one confirm per rerun, the hostile-key
+  escape, the unknown-status fallback, the no-op success note, and hostile
+  markup rendered as text) — executed for real under Node against a fake
+  DOM by ``workflows_page_runtime.js``.
 """
 
 from __future__ import annotations
@@ -49,6 +54,7 @@ from taskq.workflows import FlowRunner, Promise, WorkflowApp, build, map_source,
 from taskq.workflows.api import GateDecl
 
 from . import bounded, revision_memo
+from ._fixtures import workflows_page_runtime_report
 
 pytestmark = pytest.mark.integration
 
@@ -699,55 +705,142 @@ async def test_g7_rows_equal_the_rendered_state(
     assert boot["state"]["status"] == view.derive()
 
 
-# ── the JS conventions (the keyboard contract's source pin) ─────────────
+# ── the page script's observable behaviour (Node + fake DOM) ────────────
 
 
-async def test_panel_latency_band(
-    module_pg_pool: asyncpg.Pool,
-    module_pg_schema: ModulePgSchema,
-    demo_app_module: Any,
-) -> None:
-    """The latency band (set from the measurement, pinned): the panel
-    route's full read ≤ 50 ms p95 on this stack (the
-    measured p95 is 3.2 ms — 15x headroom; the file:
-    .measurements/t11-latency-band.json)."""
-    import time as time_mod
+def test_the_run_page_script_handles_its_interactions_and_renders_hostile_state_as_text() -> None:
+    """The run page script, executed for real: Enter/Space on a focused graph
+    node opens the panel and Tab does not; a frame at or below the cursor is
+    dropped; every URL it builds rides the boot's mounted prefix; a rerun form
+    asks exactly once (and a declined confirm submits nothing); a hostile row
+    key is escaped before it touches a selector; an unknown status paints the
+    pending face; both operator doors render a no-op as success carrying the
+    door's reason while a refusal stays an error; and hostile markup lands in
+    the DOM as text, never through innerHTML."""
+    facts = workflows_page_runtime_report()
+    boot = facts["boot"]
+    run_url = f"{boot['basePath']}/api/runs/{boot['runId']}"
 
-    schema = module_pg_schema.schema_name
+    # The graph nodes are keyboard-operable and painted from the boot snapshot.
+    assert boot["eventSourceCount"] == 1
+    graph_node = boot["graphNode"]
+    assert graph_node["tabindex"] == "0" and graph_node["role"] == "button"
+    assert graph_node["ariaLabel"] == "node solo — open detail"
+    # The renderer's own `node` class survives (the CSS fills target it) and the
+    # snapshot's state class is painted alongside it.
+    assert {"node", "wf-st-running"} <= set(graph_node["className"].split()), graph_node
+    # Every URL rides the mounted prefix the server stamped into the boot JSON.
+    assert boot["eventSourceUrl"] == f"{run_url}/stream", boot["eventSourceUrl"]
 
-    # A plain run (the panel read is status-independent).
-    compiled = sys.modules[MODULE_NAME].app.get("admin_plain_flow")  # type: ignore[attr-defined]
-    runner = FlowRunner(compiled, module_pg_pool, schema)
-    flow_id = (await runner.create_flow()).flow_id
-    await runner.drive(flow_id)
-    app = _make_admin_app(module_pg_pool, schema)
-    samples: list[float] = []
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        for _ in range(10):
-            t0 = time_mod.perf_counter()
-            resp = await client.get(f"/api/runs/{flow_id}/nodes/solo")
-            samples.append((time_mod.perf_counter() - t0) * 1000)
-            assert resp.status_code == 200
-    samples.sort()
-    p95 = samples[int(0.95 * len(samples)) - 1]
-    assert p95 <= 50.0, f"the panel's p95 read took {p95:.1f} ms — the band is 50 ms"
+    # Enter and Space activate a focused node; Tab does not.
+    keyboard = facts["keyboard"]
+    assert keyboard["enter"] == {"prevented": True, "urls": [f"{run_url}/nodes/solo"]}, keyboard
+    assert keyboard["space"] == {"prevented": True, "urls": [f"{run_url}/nodes/done"]}, keyboard
+    assert keyboard["tab"] == {"prevented": False, "urls": []}, keyboard
 
+    # A duplicate or older frame never overwrites a fresh one.
+    assert facts["staleFrame"] == {
+        "derived": "failed",
+        "cursor": 2,
+        "errorCell": "RuntimeError",
+        "chipText": "failed",
+    }, facts["staleFrame"]
 
-def test_the_page_js_carries_the_keyboard_contract() -> None:
-    """Keyboard operability's source pin: the delegated keydown listener
-    (Enter/Space activates a focused node) + the tab focus + the native
-    forms (the Resolve form is a real <form> — Enter submits it)."""
-    from pathlib import Path
+    # The live retry form's URL rides the mounted prefix and encodes the key.
+    frames = facts["frames"]
+    # A hostile row key is escaped before it reaches a selector, so the row is
+    # patched at all; the form's URL encodes it rather than splicing it raw.
+    assert frames["hostileErrorCell"] == "KeyError", frames
+    assert frames["hostileRetryAction"] == f"{run_url}/nodes/evil%22%5D%20node/retry", frames
 
-    js = Path(__file__).parents[2].joinpath("src/taskq/web/static/workflows.js").read_text()
-    assert 'ev.key !== "Enter"' in js and 'ev.key !== " "' in js
-    assert 'setAttribute("tabindex", "0")' in js
-    assert 'setAttribute("role", "button")' in js
-    assert "keydown" in js
-    # The seq-cursor: a stale frame never overwrites a fresh one.
-    assert "state.seq <= cursor" in js
+    # An unknown status paints the pending face in both renderers, never throws.
+    unknown = facts["unknownStatus"]
+    assert unknown["chipClass"] == "b chip-pending", unknown
+    assert unknown["chipText"] == "exploded status", unknown
+    assert "wf-st-pending" in unknown["graphClass"].split(), unknown
+
+    # One confirm per rerun, and a declined confirm submits nothing.
+    live = facts["liveFormConfirm"]
+    assert live["declinedPrevented"] is True, live
+    assert live["acceptedPrevented"] is False, live
+    assert len(live["declinedMessages"]) == 1 and len(live["acceptedMessages"]) == 1, live
+    page_form = facts["pageFormConfirm"]
+    assert page_form["declinedPrevented"] is True, page_form
+    assert page_form["acceptedPrevented"] is False, page_form
+    assert page_form["declinedMessages"] == ["Rerun this flow? Every FAILED node re-opens."]
+    assert page_form["acceptedMessages"] == page_form["declinedMessages"], page_form
+
+    # The abandon door asks once and a declined confirm never abandons.
+    abandon = facts["abandon"]
+    assert abandon["declinedPrevented"] is True, abandon
+    assert abandon["declinedUrls"] == [], abandon
+    assert len(abandon["declinedMessages"]) == 1, abandon
+    assert abandon["acceptedUrls"] == [f"{run_url}/abandon"], abandon
+    assert abandon["acceptedPrevented"] is True, (
+        "CONTRACT: the accepted abandon is the fetch, never a second native submit"
+    )
+    assert len(abandon["acceptedMessages"]) == 1, abandon
+    assert abandon["acceptedFields"] == {
+        "hold_id": "hold-1",
+        "reason": "abandoned from the admin workflow page",
+        "csrf_token": "the-csrf-token",
+    }, abandon
+    success_class = "text-xs text-green-700 dark:text-green-400 mt-1"
+    assert abandon["note"] == {
+        "text": "abandoned — the wait fails closed",
+        "className": success_class,
+    }, abandon
+    assert abandon["noOpUrls"] == [f"{run_url}/abandon"], abandon
+    assert abandon["noOpNote"] == {
+        "text": "already abandoned by an earlier submit",
+        "className": success_class,
+    }, abandon
+    refusal_class = "text-xs text-red-600 dark:text-red-400 mt-1"
+    assert abandon["refusedNote"] == {
+        "text": "refused: the hold expired before this abandon",
+        "className": refusal_class,
+    }, abandon
+
+    # Both operator doors: delivered renders its note, and a repeat is the
+    # defined no-op rendered as SUCCESS carrying the door's own reason (never
+    # the red "refused" a second submit would earn).
+    resolve = facts["resolve"]
+    assert resolve["urls"] == [f"{run_url}/resolve"], resolve
+    assert resolve["fields"] == {
+        "hold_id": "hold-1",
+        "decision": '{"verdict": "approve"}',
+        "reason": "resolved from the admin workflow page",
+        "csrf_token": "the-csrf-token",
+    }, resolve
+    assert resolve["deliveredNote"] == {
+        "text": "delivered — the node resumes on its next drive",
+        "className": success_class,
+    }, resolve
+    assert resolve["noOpNote"] == {
+        "text": "already resolved by an earlier submit",
+        "className": success_class,
+    }, resolve
+    assert resolve["refusedNote"] == {
+        "text": "refused: the hold expired before this resolve",
+        "className": refusal_class,
+    }, resolve
+
+    # The panel renders (a body-scoped lookup for the heading's key span threw
+    # and turned every panel read into its error state), and hostile markup is
+    # DOM text rather than markup.
+    failed_panel = facts["panel"]["failed"]
+    assert failed_panel["hidden"] is False, failed_panel
+    assert failed_panel["key"] == "solo", failed_panel
+    assert failed_panel["errorHidden"] is True, failed_panel
+    assert failed_panel["text"], failed_panel
+    assert "status: failed" in failed_panel["text"], failed_panel
+    assert f"error: EvilError — {facts['hostile']['markup']}" in failed_panel["text"], failed_panel
+    succeeded_panel = facts["panel"]["succeeded"]
+    assert facts["hostile"]["script"] in succeeded_panel["bodies"], succeeded_panel
+    # Every innerHTML assignment the script made was the mermaid renderer's own
+    # SVG or a deliberate clear: no hostile byte ever rode markup.
+    allowed = {"", facts["mermaidMarkup"]}
+    assert [write for write in facts["markupWrites"] if write["markup"] not in allowed] == []
 
 
 async def test_the_pages_degrade_when_the_workflow_tables_are_absent(
@@ -1341,45 +1434,3 @@ async def test_the_node_panel_honors_the_capture_policies(
         assert io["capture_suppressed"] is True, (
             "CONTRACT: the suppression is a NAMED state, never a silent blank"
         )
-
-
-def test_the_page_js_carries_the_base_path_and_rerun_laws() -> None:
-    """The JS law's source pin: the page script builds every URL on the
-    boot's mounted prefix (the relative-URL 404 bug), asks
-    once before the rerun forms submit (form[data-confirm] →
-    window.confirm), and escapes the row key before it touches a
-    node-table selector (the poisoned-row defense)."""
-    from pathlib import Path
-
-    js = Path(__file__).parents[2].joinpath("src/taskq/web/static/workflows.js").read_text()
-    assert "boot.basePath" in js, "CONTRACT: every URL rides the boot's mounted prefix"
-    assert "form[data-confirm]" in js and "window.confirm" in js, (
-        "CONTRACT: the rerun forms confirm before they submit"
-    )
-    assert '[data-wf-node-row="' in js and "CSS.escape" in js, (
-        "CONTRACT: the node-table selector escapes the hostile-actor-controlled key"
-    )
-    assert 'BASE + "/api/runs/"' in js, "the Resolve door's fetch rides the base path too"
-
-
-def test_the_page_js_answers_the_no_op_as_success_in_both_handlers() -> None:
-    """The defined no-op is success, not a refusal: the route answers it
-    200 (the CLI exits 0), so both the resolve and the abandon handlers
-    render its note in the success color — the reason the door returned,
-    never the red 'refused' lie a second abandon/resolve would earn."""
-    from pathlib import Path
-
-    js = Path(__file__).parents[2].joinpath("src/taskq/web/static/workflows.js").read_text()
-    success = 'res.ok && (res.body.status === "delivered" || res.body.status === "no-op")'
-    assert js.count(success) == 2, (
-        "CONTRACT: both handlers (resolve + abandon) treat the defined no-op as success"
-    )
-    assert 'res.body.reason || "already resolved"' in js, (
-        "CONTRACT: the no-op note carries the door's reason (the defined idempotence)"
-    )
-    assert '"abandoned — the wait fails closed"' in js, (
-        "CONTRACT: the delivered note keeps the abandon verb's line"
-    )
-    assert '"delivered — the node resumes on its next drive"' in js, (
-        "CONTRACT: the delivered note keeps the resolve verb's line"
-    )

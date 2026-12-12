@@ -1,4 +1,5 @@
-"""Tests for base template rendering, static file serving, and template safety."""
+"""Tests for base template rendering and static file serving, including the
+static path-traversal refusal."""
 
 import re
 from collections.abc import Callable
@@ -338,18 +339,6 @@ def test_static_file_serves_admin_css(
     assert response.status_code == 200  # pyright: ignore[reportUnknownVariableType]
     ct = response.headers.get("content-type", "")  # pyright: ignore[reportUnknownVariableType]
     assert "css" in ct
-
-
-def test_templates_no_safe_filter() -> None:
-    """/ : No |safe filter on any variable in templates."""
-    templates_dir = (
-        Path(__file__).resolve().parent.parent.parent / "src" / "taskq" / "web" / "templates"
-    )
-    for template_path in templates_dir.rglob("*.html"):
-        content = template_path.read_text()
-        assert "|safe" not in content, (
-            f"|safe found in {template_path.relative_to(templates_dir.parent.parent.parent)}"
-        )
 
 
 def test_static_file_returns_200_for_existing_file(

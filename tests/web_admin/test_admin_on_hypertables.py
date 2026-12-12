@@ -40,13 +40,11 @@ schema and proves every surface the audit names:
    queries, queue detail, workers, leader, schedules, rate-limits,
    reservations) and the ``SELECT 1`` ready-probe shape the health
    router runs.
-6. The failure surfaces: the watchdog/loop-stall machinery is
-   schema-agnostic by design — pinned here by a source scan (no
-   schema-interpolated SQL in ``_watchdog.py``/``_transient.py``; the
-   health router's only DB statement is ``SELECT 1``) plus the
-   behavioral half: the watchdog's ``loop_stalls`` tally reaches the
-   workers page through ``workers.metadata`` and must render on the
-   converted schema.
+6. The failure surfaces: the watchdog's ``loop_stalls`` tally reaches
+   the workers page through ``workers.metadata`` — never a direct query
+   against the converted job tables — and must render on the converted
+   schema; the ready probe's ``SELECT 1`` runs on the converted
+   schema's pool.
 7. The mutation actions, driven through the REAL router with a REAL
    ``PostgresBackend`` (route census, ``@router.post`` over
    ``src/taskq/web/admin``: job cancel, job retry, schedule
@@ -101,7 +99,6 @@ import uuid
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
 
@@ -1811,40 +1808,6 @@ async def test_ready_probe_statement_runs_on_converted_schema(lab: _Lab) -> None
 
 
 # ── 6. The failure surfaces: watchdog / loop-stall machinery ─────────────
-
-
-def test_watchdog_machinery_is_schema_agnostic() -> None:
-    """The watchdog/loop-stall/transient-error machinery must issue no
-    schema-interpolated SQL at all — its tally reaches the admin UI
-    through ``workers.metadata``, written by the heartbeat, never by a
-    direct query against the (converted) job tables. Pinned as a source
-    contract: no FROM/into/UPDATE/JOIN against ``{schema}`` anywhere in
-    ``_watchdog.py`` or ``_transient.py``."""
-    worker_dir = Path(__import__("taskq.worker", fromlist=["__path__"]).__path__[0])
-    sql_shape = re.compile(r"\b(?:FROM|INTO|UPDATE|JOIN)\b\s*[\"']?\{schema\}", re.IGNORECASE)
-    for name in ("_watchdog.py", "_transient.py"):
-        src = (worker_dir / name).read_text()
-        assert not sql_shape.search(src), (
-            f"{name} grew schema-interpolated SQL: the watchdog machinery "
-            "must stay schema-agnostic or this pin (and the hypertable "
-            "audit) must be revisited"
-        )
-
-
-def test_health_router_issues_only_select_one() -> None:
-    """Same source contract for the health router: the live/ready shapes
-    are schema-free — ``SELECT 1`` is the only statement (the statements
-    live in ``worker/health.py``; ``web/health.py`` is its transport)."""
-    web_dir = Path(__import__("taskq.web", fromlist=["__path__"]).__path__[0])
-    src = (web_dir / "health.py").read_text()
-    assert "{schema}" not in src, "the health router must not interpolate the schema"
-
-    worker_dir = Path(__import__("taskq.worker", fromlist=["__path__"]).__path__[0])
-    worker_src = (worker_dir / "health.py").read_text()
-    executes = re.findall(r"execute\(\s*\"([^\"]+)\"", worker_src)
-    assert executes, "health.py's DB statements must stay greppable"
-    assert all(stmt == "SELECT 1" for stmt in executes), executes
-    assert "{schema}" not in worker_src, "the health router must not interpolate the schema"
 
 
 async def test_watchdog_stall_tally_renders_on_converted_schema(lab: _Lab) -> None:

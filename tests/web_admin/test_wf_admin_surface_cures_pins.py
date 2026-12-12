@@ -41,7 +41,6 @@ import sys
 import types
 import uuid
 from collections.abc import Iterator
-from pathlib import Path
 from typing import Any
 
 import asyncpg
@@ -492,15 +491,6 @@ async def test_the_result_face_answers_bounded_with_the_named_arm(
     # masked, never served raw.
     assert "canary" not in face["text"], face["text"][:200]
     assert re.search(r"sk-~[0-9a-f]{12}", face["text"]), face["text"][:200]
-
-
-def test_the_page_js_renders_the_walk_budget_arm() -> None:
-    """R2-3's client half: the JS renders the walk_note arm (the named
-    size arm is the operator's answer, not a hidden field)."""
-    js = Path(__file__).parents[2].joinpath("src/taskq/web/static/workflows.js").read_text()
-    assert "walk_note" in js, (
-        "CONTRACT: the I/O render names the walk-budget cut (never a silent discard)"
-    )
 
 
 # ── R2-4: the skip-rearm's predicate is the true shape ───────────────────

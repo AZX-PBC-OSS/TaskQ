@@ -24,10 +24,15 @@ served pages.
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import re
+import shutil
+import subprocess
 from collections.abc import AsyncGenerator, Callable, Generator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 from uuid import UUID
@@ -727,3 +732,46 @@ def assert_branded_minimal_chrome(html: str, *, base_path: str = "") -> None:
     assert f'href="{prefix}/"' not in html, "the brand must not link back into a refusing mount"
     assert "Sign out" not in html, "a signed-out caller has no session to end"
     assert "Back to Queues" not in html, "the dead-end CTA is hidden along with the nav"
+
+
+# ── The workflow run page's script, driven under Node ────────────────────
+
+_WORKFLOWS_PAGE_RUNTIME = _WEB_ADMIN_DIR / "workflows_page_runtime.js"
+
+
+@cache
+def workflows_page_runtime_report() -> dict[str, Any]:
+    """What ``workflows.js`` did against the fake DOM, as observable facts.
+
+    The harness runs the real static script and reports the listeners it fired,
+    the text/classes/URLs it wrote, and every innerHTML assignment it made. It
+    is memoised because the report is a deterministic function of the shipped
+    script and the page fixtures the harness builds itself: both owning suites
+    assert their own facts from that one run.
+    """
+    node = shutil.which("node")
+    if node is None:
+        if os.environ.get("CI"):
+            pytest.fail(
+                "node is not on PATH in CI: the run page's behavioural proof would skip "
+                "silently; the workflow's setup-node step is missing or broken"
+            )
+        pytest.skip("the run page's script is driven under Node")
+    result = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell; the harness path is this module's own constant.
+        [node, str(_WORKFLOWS_PAGE_RUNTIME)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert result.returncode == 0, (
+        f"the run page harness exited {result.returncode}\n{result.stderr}"
+    )
+    report: dict[str, Any] = json.loads(result.stdout)
+    # A stage that threw is reported, never swallowed: name what blew up before
+    # any assertion on the scenario's outcome.
+    assert report["errors"] == [], json.dumps(report["errors"], indent=2)
+    facts = report["result"]
+    # The JSON boundary narrows here; the facts dict is the harness's contract.
+    assert isinstance(facts, dict), report
+    return facts

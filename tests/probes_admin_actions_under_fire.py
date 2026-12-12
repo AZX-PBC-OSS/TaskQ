@@ -22,9 +22,8 @@ transport — that honesty is this file's premise):
   race it caught);
 * the XSS surface: a node's error text carrying HTML / script / a
   </script> closer (the boot JSON is rendered inside a <script> tag —
-  the tojson filter must break the closer), the hold's reason carrying
-  markup, and the client's own conventions (textContent, never
-  innerHTML, for every dynamic line);
+  the tojson filter must break the closer) and the hold's reason
+  carrying markup;
 * the audit trail's completeness: the resolve and the cancel each land
   their admin_audit row and the page's trail renders them;
 * the panel latency band re-measured on a 200-child map (my own
@@ -516,19 +515,6 @@ async def test_a_nodes_error_text_carrying_markup_is_escaped_everywhere(
         assert panel.status_code == 200
         assert panel.json()["error_message"] == evil  # intact as data
         assert panel.headers["content-type"].startswith("application/json")
-    # every dynamic line the workflow JS writes uses textContent — an innerHTML
-    # on an error/label line is the injection's door.
-    js = (
-        __import__("pathlib").Path(__file__).parent.parent / "src/taskq/web/static/workflows.js"
-    ).read_text()
-    for line in js.splitlines():
-        if "innerHTML" in line:
-            # The only allowed innerHTML sites: the mermaid svg (the
-            # vendored renderer's own output) and the deliberate clear.
-            stripped = line.strip()
-            assert "res.svg" in stripped or stripped.endswith('innerHTML = "";'), (
-                f"the JS writes non-SVG markup via innerHTML: {stripped!r}"
-            )
 
 
 async def test_the_holds_reason_carrying_markup_is_escaped_on_the_page(

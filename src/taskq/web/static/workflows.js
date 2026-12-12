@@ -353,7 +353,8 @@
     panelLoading.classList.add("hidden");
     panelBody.classList.remove("hidden");
     renderIo(data.io);
-    panelBody.querySelector('[data-panel="key"]').textContent =
+    // The key span lives in the panel's heading, outside panelBody.
+    panel.querySelector('[data-panel="key"]').textContent =
       data.key + (data.map_index !== null && data.map_index !== undefined ? " #" + data.map_index : "");
     var lines = [
       "status: " + data.status,
