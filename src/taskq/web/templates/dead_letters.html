@@ -1,6 +1,7 @@
 {% extends "_base.html" %}
 {% set active_page = "dead_letters" %}
 {% from "_partials/table.html" import styled_table, table_header, table_body, table_row %}
+{% from "_partials/workflow_run_ref.html" import workflow_run_ref %}
 
 {% block title %}Dead Letters — TaskQ Admin{% endblock %}
 
@@ -120,7 +121,7 @@
             <td class="px-4 py-2.5 text-xs text-slate-500 dark:text-slate-400 max-w-[180px] truncate" title="{{ entry.error_class or '' }}">{{ (entry.error_class or "—")[:60] }}</td>
             <td class="px-4 py-2.5 text-xs">
                 {% if entry.owner_kind == "workflow_node" and entry.flow_id %}
-                <a href="{{ base_path }}/workflows/{{ entry.flow_id }}" class="text-blue-600 dark:text-blue-400 hover:underline">{{ entry.flow_id }}</a>
+                {{ workflow_run_ref(entry.flow_id, base_path, "text-blue-600 dark:text-blue-400 hover:underline") }}
                 {% set retry_command = workflow_retry_command(entry.flow_id, entry.step_key) %}
                 {% if retry_command %}<div class="font-mono text-slate-500 dark:text-slate-400">{{ retry_command }}</div>{% endif %}
                 {% else %}—{% endif %}

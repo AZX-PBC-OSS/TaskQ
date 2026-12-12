@@ -262,6 +262,84 @@ def test_sse_endpoint_unknown_topic_returns_400(
     assert "unknown SSE topic" in response.text  # pyright: ignore[reportUnknownMemberType]
 
 
+# ── SSE endpoint: the holds feed rides the workflow surface ────────────
+
+
+async def test_a_disabled_holds_topic_is_a_404_that_takes_no_pool_or_sse_permit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A workflows-disabled mount registers no hold feed, so ``/sse/holds``
+    refuses as absent (404) rather than opening a stream that ends at once.
+    The refusal precedes every pool checkout (a pool whose checkouts all fail
+    still answers 404) and every permit (the one-permit budget below is still
+    there for a topic that exists). An unknown topic keeps its own 400."""
+    import httpx
+
+    from tests.web_admin._fixtures import AlwaysExhaustedPool, admin_app
+
+    _sse_limit_mod._SEMAPHORES.clear()  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_MAX_SSE_CONNECTIONS", "1")
+    monkeypatch.setattr(_sse_mod, "_sse_generator", _finite_sse_generator)
+
+    semaphore = _sse_limit_mod._semaphore(ADMIN_SSE_BUDGET_KEY, 1)  # pyright: ignore[reportPrivateUsage]  # Why: holding the sole permit makes any disabled-topic acquisition observable as a 503.
+    await semaphore.acquire()
+    try:
+        exhausted = AlwaysExhaustedPool()
+        unavailable = admin_app(exhausted, schema="taskq", enable_workflows=False)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=unavailable), base_url="http://test"
+        ) as client:
+            assert (await client.get("/sse/holds")).status_code == 404
+        assert exhausted.timeouts == [], "the disabled topic must not check out PostgreSQL"
+
+        unavailable.state.taskq_pg_pool = None
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=unavailable), base_url="http://test"
+        ) as client:
+            assert (await client.get("/sse/holds")).status_code == 404
+
+        app = admin_app(_StubPool(), schema="taskq", enable_workflows=False)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            refused = await client.get("/sse/holds")
+            assert refused.status_code == 404
+            assert "TASKQ_ADMIN_UI_WORKFLOWS_ENABLED" in refused.json()["detail"]
+            assert (await client.get("/sse/bogus_topic")).status_code == 400
+    finally:
+        semaphore.release()
+        _sse_limit_mod._SEMAPHORES.clear()  # pyright: ignore[reportPrivateUsage]
+
+    # The released permit still serves a topic that exists (the SSE drive
+    # helper owns the library's watcher lifecycle).
+    assert await _open_stream_status(app, "/sse/jobs") == 200
+
+
+@pytest.mark.parametrize(
+    ("override", "expected_status"),
+    [
+        pytest.param(None, 404, id="settings-disabled"),
+        pytest.param(True, 200, id="explicit-enable-overrides-settings"),
+    ],
+)
+def test_holds_topic_follows_the_resolved_workflow_setting(
+    monkeypatch: pytest.MonkeyPatch,
+    make_app: Callable[..., Any],
+    override: bool | None,
+    expected_status: int,
+) -> None:
+    """The environment switch and its explicit override reach the SSE vocabulary."""
+    _sse_limit_mod._SEMAPHORES.clear()  # pyright: ignore[reportPrivateUsage]
+    monkeypatch.setenv("TASKQ_ADMIN_UI_WORKFLOWS_ENABLED", "false")
+    monkeypatch.setattr(_sse_mod, "_holds_generator", _finite_sse_generator)
+    try:
+        client = make_app(enable_workflows=override)
+        assert client.get("/sse/holds").status_code == expected_status
+    finally:
+        _sse_limit_mod._SEMAPHORES.clear()  # pyright: ignore[reportPrivateUsage]
+
+
 # ── Global admin SSE budget & pool starvation guards ────────────────────
 
 

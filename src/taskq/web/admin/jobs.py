@@ -61,6 +61,7 @@ from taskq.web.admin._constants import (
 )
 from taskq.web.admin._error_handling import PG_UNAVAILABLE_FAMILY
 from taskq.web.admin._factory import (
+    AdminRouter,
     get_admin_pool,
     get_backend,
     get_base_path,
@@ -698,7 +699,7 @@ async def _resolve_filter_args(
     return where, params, tab, statuses
 
 
-def register(router: APIRouter) -> None:
+def register(router: AdminRouter) -> None:
     """Attach job detail, cancel, list, count, and SSE routes to *router*."""
 
     # ── Jobs list page ──────────────────────────────────────────────────
@@ -1174,7 +1175,22 @@ def register(router: APIRouter) -> None:
         # (or lands in the host's own routes).
         return RedirectResponse(url=f"{base_path}/jobs/{job_id}", status_code=303)
 
-    # ── the workflow progress stream (the SSE face's HTTP mapping) ────
+    if router.workflows_enabled:
+        # The flow progress stream rides the workflow surface: with the
+        # workflow UI switched off there is no run page to consume it, so the
+        # path stays unregistered and answers 404 like the other workflow
+        # routes. The per-job progress routes this module and the nested
+        # progress router register are not workflow surface and are untouched.
+        _register_flow_progress_stream(router)
+
+
+def _register_flow_progress_stream(router: APIRouter) -> None:
+    """Register the workflow progress stream: the SSE face's HTTP mapping.
+
+    The admin mount registers it only while the workflow surface is enabled
+    (see :func:`register`), so a job-queue-only deployment serves no stream
+    for a ledger nothing renders.
+    """
 
     @router.get("/api/flow/{flow_id}/progress/stream")
     async def flow_progress_stream(  # pyright: ignore[reportUnusedFunction, reportUntypedFunctionDecorator]  # Why: registered via FastAPI decorator; pyright cannot see the route registration, and the router's `.get` is the untyped decorator shape the file's other registrations already carry their ignores for.

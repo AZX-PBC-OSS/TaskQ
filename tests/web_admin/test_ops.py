@@ -592,14 +592,25 @@ def test_reservations_template_held_slots_with_job_links(
     assert "worker-1" in html
 
 
+@pytest.mark.parametrize(
+    ("router_kwargs", "run_link_expected"),
+    [
+        pytest.param({}, True, id="workflow-surface-enabled"),
+        pytest.param({"enable_workflows": False}, False, id="workflow-surface-disabled"),
+    ],
+)
 def test_reservations_template_renders_run_coupled_hold_metadata(
-    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+    monkeypatch: pytest.MonkeyPatch,
+    stub_pool: _StubPool,
+    router_kwargs: dict[str, object],
+    run_link_expected: bool,
 ) -> None:
-    """reservations.html renders a root-coupled hold with the run link, the
-    workflow, the root status, the acquisition age, and the run label — the
-    fields the ops page hands it for a seat a whole workflow run owns."""
+    """reservations.html renders a root-coupled hold with the workflow, the root
+    status, the acquisition age, and the run label — the fields the ops page
+    hands it for a seat a whole workflow run owns — and it links the run only
+    while the deployment serves the workflow surface."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
-    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    bundle = create_router(stub_pool, **router_kwargs)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
     env = bundle.templates
     template = env.get_template("reservations.html")
     acquired = datetime.now(UTC) - timedelta(minutes=3)
@@ -630,7 +641,8 @@ def test_reservations_template_renders_run_coupled_hold_metadata(
             },
         ],
     )
-    assert "/workflows/run-42" in html
+    assert "run-42" in html
+    assert ("/workflows/run-42" in html) is run_link_expected
     assert "/jobs/run-42" not in html
     assert "tenant_ingest" in html
     assert "root running" in html

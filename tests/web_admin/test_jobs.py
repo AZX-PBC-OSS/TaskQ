@@ -154,6 +154,71 @@ def test_job_detail_renders_the_ceiling_for_bounded_kinds(
     assert "— (indefinite)" not in html
 
 
+#: A run id the workflow panels name; the pages render it as text when the
+#: workflow surface is off and as a link when it is on.
+_WORKFLOW_RUN_ID = "0198e2a7-9c1b-7c6a-b2f5-3f4a5b6c7d8e"
+
+
+@pytest.mark.parametrize(
+    ("job_overrides", "panel", "cli_command", "generic_verb"),
+    [
+        pytest.param(
+            {"status": "running", "step_key": "charge"},
+            {"workflow_cancel_required": True, "workflow_retry_required": False},
+            f"taskq flows cancel {_WORKFLOW_RUN_ID}",
+            "cancel",
+            id="cancel-panel",
+        ),
+        pytest.param(
+            {"status": "failed", "step_key": "charge"},
+            {"workflow_cancel_required": False, "workflow_retry_required": True},
+            f"taskq flows retry {_WORKFLOW_RUN_ID} charge",
+            "retry",
+            id="retry-panel",
+        ),
+    ],
+)
+def test_job_detail_workflow_panel_keeps_cli_guidance_without_dead_links(
+    monkeypatch: pytest.MonkeyPatch,
+    stub_pool: _StubPool,
+    job_overrides: dict[str, object],
+    panel: dict[str, bool],
+    cli_command: str,
+    generic_verb: str,
+) -> None:
+    """A workflows-disabled mount registers no /workflows page and no /api/runs
+    action, so a workflow row's panel names the run id and the CLI door (both
+    true) without linking to either dead path. The row is still routed away
+    from the generic verb's form, because that POST is refused either way."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    bundle = create_router(stub_pool, enable_workflows=False)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    template = bundle.templates.get_template("job_detail.html")
+    job = _detail_job_data(**job_overrides)
+
+    html = template.render(
+        job=job,
+        attempts=[],
+        events=[],
+        terminal_statuses={"succeeded", "failed", "cancelled"},
+        is_archived=False,
+        csrf_token="csrf-token",
+        admin_actions_enabled=True,
+        backend_configured=True,
+        workflow_run_id=_WORKFLOW_RUN_ID,
+        realtime_mode="polling",
+        mode_label="polling mode",
+        **panel,
+    )
+
+    assert _WORKFLOW_RUN_ID in html, "the run the row belongs to is still named"
+    assert cli_command in html, "the CLI door is still offered"
+    assert f"/workflows/{_WORKFLOW_RUN_ID}" not in html
+    assert "/api/runs/" not in html
+    assert f'action="/jobs/{job["id"]}/{generic_verb}"' not in html, (
+        "a workflow row must not offer the generic verb its backend refuses"
+    )
+
+
 def test_jobs_list_marks_max_attempts_inert_for_indefinite_retry(
     monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
 ) -> None:

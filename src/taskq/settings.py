@@ -698,6 +698,16 @@ class TaskQSettings(DotEnvConfig):
         "error and allow an unauthenticated admin UI in non-dev (not "
         "recommended - only for air-gapped or localhost-only deployments).",
     )
+    admin_ui_workflows_enabled: bool = Field(
+        default=True,
+        description="TASKQ_ADMIN_UI_WORKFLOWS_ENABLED. When False, the admin "
+        "UI serves no workflow surface: the Workflows tab, the /workflows "
+        "pages, the /api/runs/* and flow-progress routes, and the /sse/holds "
+        "feed are all absent, and the pages that name a workflow run render "
+        "its id without a link. Workflow-row safety guards are unaffected: a "
+        "workflow-owned job still refuses the generic cancel/retry/redrive "
+        "verbs. Set it for deployments that use TaskQ as a job queue only.",
+    )
     admin_ui_frame_ancestors: str = Field(
         default="none",
         validator=_frame_ancestors_validator,

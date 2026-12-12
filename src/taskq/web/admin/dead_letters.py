@@ -23,7 +23,7 @@ from uuid import UUID
 
 import structlog
 from asyncpg.exceptions import UndefinedTableError
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 from jinja2 import Environment
 
@@ -54,6 +54,7 @@ from taskq.web.admin._audit import (
 )
 from taskq.web.admin._constants import parse_text_filter, reject_unknown_query_params
 from taskq.web.admin._factory import (
+    AdminRouter,
     get_admin_pool,
     get_backend,
     get_base_path,
@@ -309,8 +310,14 @@ def _list_url(
 # ── outcome rendering ──────────────────────────────────────────────────
 
 
-def _refusal_detail(outcome: RedriveOutcome, *, base_path: str) -> str:
-    """The 409 body for a hard refusal: what happened and what to do instead."""
+def _refusal_detail(outcome: RedriveOutcome, *, base_path: str, workflows_enabled: bool) -> str:
+    """The 409 body for a hard refusal: what happened and what to do instead.
+
+    ``workflows_enabled`` decides whether the workflow-owned episode names the
+    run as a link target; with the workflow surface switched off the run id and
+    the CLI retry stay (both are true), but the dead ``/workflows/...`` path is
+    not offered.
+    """
     if outcome.status == "skipped_workflow_owned":
         parts = [
             "This episode belongs to a workflow node, whose retry is owned by the workflow "
@@ -321,7 +328,11 @@ def _refusal_detail(outcome: RedriveOutcome, *, base_path: str) -> str:
                 f"Retry the node through the workflow engine: {WORKFLOW_RETRY_COMMAND_PLACEHOLDER}."
             )
             return " ".join(parts)
-        parts.append(f"The run is at {base_path}/workflows/{outcome.flow_id}.")
+        parts.append(
+            f"The run is at {base_path}/workflows/{outcome.flow_id}."
+            if workflows_enabled
+            else f"The run is {outcome.flow_id}."
+        )
         command = workflow_retry_command(outcome.flow_id, outcome.step_key)
         if command is not None:
             parts.append(f"Retry the node with: {command}.")
@@ -474,7 +485,7 @@ def _render_list(
 # ── routes ─────────────────────────────────────────────────────────────
 
 
-def register(router: APIRouter) -> None:
+def register(router: AdminRouter) -> None:
     """Attach the dead-letter pages and mutation routes to *router*."""
 
     @router.get("/dead-letters", response_class=HTMLResponse)
@@ -622,7 +633,12 @@ def register(router: APIRouter) -> None:
         # Every other status is a hard refusal: the source and the entry are
         # untouched, so no success audit row is written and the operator is
         # told which verb owns the row instead.
-        raise HTTPException(status_code=409, detail=_refusal_detail(outcome, base_path=base_path))
+        raise HTTPException(
+            status_code=409,
+            detail=_refusal_detail(
+                outcome, base_path=base_path, workflows_enabled=router.workflows_enabled
+            ),
+        )
 
     @router.post("/dead-letters/{dead_letter_id}/discard")
     async def dead_letter_discard(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.

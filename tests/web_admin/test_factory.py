@@ -937,6 +937,7 @@ def _clock_offset_probe_app(stub_pool: _StubPool, offset: Any) -> Any:
     caches = _factory_mod._app_caches_dependency(  # pyright: ignore[reportPrivateUsage]  # Why: the dependency factory is the seam the router installs.
         offset,
         _factory_mod._RedisHealthCache(),  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+        True,
     )
     router = APIRouter(dependencies=[Depends(caches)])
 
@@ -1992,3 +1993,140 @@ def test_a_post_auth_dependency_refusal_renders_authenticated_chrome(
     assert response.headers["content-type"].startswith("text/html")
     assert "<nav" in response.text, "authenticated chrome carries the navigation"
     assert 'href="/queues"' in response.text
+
+
+# ── Workflow surface opt-out ────────────────────────────────────────────
+
+
+def test_the_workflow_surface_is_served_by_default(stub_pool: _StubPool) -> None:
+    """The default settings keep the whole workflow surface: the bundle reports
+    the switch on, and the templates render against the same answer."""
+    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+    assert bundle.workflows_enabled is True
+    assert bundle.templates.globals["workflows_enabled"] is True
+
+
+@pytest.mark.parametrize(
+    ("settings_env", "enable_workflows", "expected"),
+    [
+        pytest.param({}, None, True, id="settings-default"),
+        pytest.param({"TASKQ_ADMIN_UI_WORKFLOWS_ENABLED": "false"}, None, False, id="settings-off"),
+        pytest.param(
+            {"TASKQ_ADMIN_UI_WORKFLOWS_ENABLED": "false"},
+            True,
+            True,
+            id="explicit-on-overrides-settings-off",
+        ),
+        pytest.param({}, False, False, id="explicit-off-overrides-settings-default"),
+    ],
+)
+def test_enable_workflows_resolves_over_the_settings(
+    stub_pool: _StubPool,
+    settings_env: dict[str, str],
+    enable_workflows: bool | None,
+    expected: bool,
+) -> None:
+    """``enable_workflows`` wins over ``admin_ui_workflows_enabled`` in both
+    directions, and the one resolved answer reaches the templates."""
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        stub_pool,
+        settings=_loaded_settings(**settings_env),
+        enable_workflows=enable_workflows,
+    )
+
+    assert bundle.workflows_enabled is expected
+    assert bundle.templates.globals["workflows_enabled"] is expected
+    route_paths = {getattr(route, "path", None) for route in bundle.router.routes}  # pyright: ignore[reportUnknownVariableType]  # Why: APIRouter.routes is not fully typed.
+    for path in (
+        "/workflows",
+        "/api/runs/{run_id}/stream",
+        "/api/flow/{flow_id}/progress/stream",
+    ):
+        assert (path in route_paths) is expected
+
+
+def test_the_ambient_environment_can_disable_the_workflow_surface(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """``taskq ui serve`` (which passes its loaded settings) and an embedded
+    host that passes none both resolve the switch from the environment."""
+    monkeypatch.setenv("TASKQ_ADMIN_UI_WORKFLOWS_ENABLED", "false")
+
+    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+    assert bundle.workflows_enabled is False
+    assert bundle.templates.globals["workflows_enabled"] is False
+
+
+def test_a_workflow_app_is_accepted_while_the_surface_is_enabled(stub_pool: _StubPool) -> None:
+    """The contradiction guard is not over-broad: the shipped default pairs a
+    workflow app with its surface."""
+    workflow_app = object()
+
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        stub_pool, workflow_app=workflow_app
+    )
+
+    assert bundle.workflow_app is workflow_app
+    assert bundle.workflows_enabled is True
+
+
+@pytest.mark.parametrize("option", ["parameter", "settings"], ids=["enable_workflows", "settings"])
+def test_a_workflow_app_with_the_surface_disabled_is_refused(
+    stub_pool: _StubPool, option: str
+) -> None:
+    """A WorkflowApp whose pages and action routes are never registered could
+    never be reached: the contradiction fails closed at construction."""
+    kwargs: dict[str, Any] = {"workflow_app": object()}
+    if option == "parameter":
+        kwargs["enable_workflows"] = False
+    else:
+        kwargs["settings"] = _loaded_settings(TASKQ_ADMIN_UI_WORKFLOWS_ENABLED="false")
+
+    with pytest.raises(ValueError, match="workflow_app was supplied"):
+        create_router(stub_pool, **kwargs)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+
+def test_a_disabled_workflow_surface_unregisters_its_routes(
+    make_app: Callable[..., Any],
+) -> None:
+    """Every workflow path answers 404 as an unmounted route does, while the
+    per-job progress routes (not workflow surface) keep serving."""
+    run_id = UUID("00000000-0000-0000-0000-0000000000aa")
+    client = make_app(pool=_scripted_progress_pool("taskq", progress_seq=2), enable_workflows=False)
+
+    for method, path in (
+        ("GET", "/workflows"),
+        ("GET", f"/workflows/{run_id}"),
+        ("GET", f"/api/runs/{run_id}/stream"),
+        ("POST", f"/api/runs/{run_id}/cancel"),
+        ("GET", f"/api/flow/{run_id}/progress/stream"),
+    ):
+        assert client.request(method, path).status_code == 404, (
+            f"{method} {path} is still served with workflows disabled"
+        )
+
+    state = client.get(f"/jobs/api/job/{_PROGRESS_JOB_ID}/state")
+    assert state.status_code == 200
+    assert state.json()["progress_seq"] == 2
+
+
+async def test_a_disabled_workflow_surface_keeps_the_per_job_progress_stream() -> None:
+    """The workflow opt-out does not disable an ordinary job's own live progress."""
+    redis = _ProgressRedis()
+    bundle = create_router(
+        _scripted_progress_pool("taskq", progress_seq=2),  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool double.
+        redis_client=redis,  # pyright: ignore[reportArgumentType]  # Why: duck-typed Redis double.
+        enable_workflows=False,
+    )
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router)
+
+    status = await open_sse_stream(app, f"/jobs/api/job/{_PROGRESS_JOB_ID}/progress/stream")
+
+    assert status == 200
+    assert redis.pubsub_instance.subscribed_channels == [
+        progress_channel("taskq", _PROGRESS_JOB_ID)
+    ]

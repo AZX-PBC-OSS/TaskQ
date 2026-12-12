@@ -48,6 +48,7 @@ The server reads configuration from the standard `TASKQ_` environment variables 
 | `TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS` | `2.0` | Refresh interval for pages that poll Postgres. The dead-letter pages do not poll. |
 | `TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET` | `false` | When `True`, enables the reset button on the `/rate-limits` page. |
 | `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE` | `false` | When `True`, enables the Redrive controls on `/dead-letters` (single and bulk) on top of `TASKQ_ADMIN_ACTIONS_ENABLED`. Discard is gated by the actions flag alone. |
+| `TASKQ_ADMIN_UI_WORKFLOWS_ENABLED` | `true` | When `false`, the admin UI serves no workflow surface: no **Workflows** tab, `/workflows*`, `/api/runs/*`, flow progress stream, or `/sse/holds` feed. Pages that name a run render its id without a link; workflow-row safety guards are unchanged. See [Disabling the workflow surface](#disabling-the-workflow-surface). |
 | `TASKQ_SCHEMA_NAME` | `taskq` | Postgres schema containing TaskQ tables. |
 | `TASKQ_ENVIRONMENT` | _(none)_ | Set to `dev` or `development` to bypass the fail-closed auth check (local development only). |
 | `TASKQ_ADMIN_UI_REQUIRE_AUTH` | `true` | When `true` (the default), `create_router()` raises `RuntimeError` in non-dev environments if no `auth_dependency` is configured. Set to `false` to suppress the error and allow an unauthenticated admin UI behind a reverse proxy (not recommended unless you have an external auth layer). |
@@ -56,6 +57,34 @@ The server reads configuration from the standard `TASKQ_` environment variables 
 | `TASKQ_ADMIN_ACQUIRE_TIMEOUT` | `5.0` | Seconds a request waits for a Postgres pool checkout (including shared SAML callback replay-store checkouts) or a Redis read before answering `503` (`Retry-After: 2`) — or failing closed on SAML callback. A wedged pool or a black-holed broker fails the request visibly instead of hanging it and every request behind it. |
 | `TASKQ_HEALTH_TOKEN` | _(none)_ | Bearer token for machine-to-machine access to `/jobs/health/*` endpoints. When set, must be a non-empty printable ASCII token with no spaces, tabs, or ASCII control characters (`0x00`–`0x1F`, `0x7F`), and health/metrics routes require a matching `Authorization: Bearer <token>` header. Leave empty for unauthenticated cluster-internal access. |
 | `TASKQ_HEALTH_REQUIRE_TOKEN` | `true` | When `true` (the default), `taskq ui serve` raises `RuntimeError` if `TASKQ_HEALTH_TOKEN` is empty in a non-dev environment, failing closed. Set to `false` to allow unauthenticated health/metrics in non-dev (e.g. when relying on network policy). |
+
+### Disabling the workflow surface
+
+A deployment that uses TaskQ only as a job queue can switch the workflow UI off
+with `TASKQ_ADMIN_UI_WORKFLOWS_ENABLED=false`, or per mount with
+`create_router(..., enable_workflows=False)` (an explicit boolean wins over the
+setting in both directions). The admin then serves no workflow surface: the
+**Workflows** tab, the `/workflows*` pages, the `/api/runs/*` action routes, the
+flow progress stream (`/api/flow/{flow_id}/progress/stream`), and the
+`/sse/holds` feed are unregistered. Each answers `404` like any other unmounted
+path, and `/sse/holds` refuses before taking any SSE or `LISTEN` permit. The
+pages that name a run (job detail, dead letters, reservations) render the run id
+without a link and keep the CLI guidance (`taskq flows retry ...`). The per-job
+progress routes (`/jobs/api/job/{job_id}/progress/stream` and
+`/jobs/api/job/{job_id}/state`) are not workflow surface and stay registered.
+
+Safety is unchanged: a workflow-owned job still refuses the generic cancel and
+retry verbs, and a workflow-owned dead-letter episode still refuses redrive with
+`409`, because the ledger belongs to the workflow engine either way. Passing
+`workflow_app` together with the disabled surface raises `ValueError` from
+`create_router()`: a `WorkflowApp` whose pages and action routes are never
+registered could never be reached.
+
+The workflow route table is fixed when `create_router()` runs. If a rebuilt
+bundle changes the resolved switch, `setup_admin_state()` raises `ValueError`
+while the previous router is still mounted rather than combining old routes
+with new templates. Mount the rebuilt router in a fresh host application;
+changing the switch before the old router has been included is safe.
 
 ### Docker Compose
 
@@ -881,7 +910,7 @@ command); `422` for a blank discard reason; `503` when the host configured no Ba
 
 ### `GET /admin/sse/{topic}`
 
-SSE (Server-Sent Events) endpoint over a PG `LISTEN` on the schema's events channel. `topic` is one of `jobs`, `workers`, `queues`, `history`, `holds` (anything else is `400`). The first four are state feeds: on connect they emit an initial `event: status` frame with `{"status": "awaiting_progress_backend"}`, then `event: state_change` frames as NOTIFY payloads arrive and `: keepalive` comments every 30 seconds — the jobs page is that feed's only page consumer. `holds` is the HITL broadcast face: the typed listener's events (`HoldCreated` / `HoldResolved` / `HoldExpired` / `Backfilled`) as `hold` frames, with the open holds BACKFILLED at subscribe (a page render sees the pending approvals without a poll); the `Backfilled` reconcile snapshot drops any hold card a later outage disowned. The resolve/deliver door is unchanged — this is the read face only. Shares the global admin SSE budget (`TASKQ_ADMIN_MAX_SSE_CONNECTIONS`) and the pool-aware `LISTEN` cap (`503` with `Retry-After: 2` when exhausted); see [SSE connection limits](#sse-connection-limits) below.
+SSE (Server-Sent Events) endpoint over a PG `LISTEN` on the schema's events channel. `topic` is one of `jobs`, `workers`, `queues`, `history`, `holds` (`holds` only while the workflow surface is enabled — see [Disabling the workflow surface](#disabling-the-workflow-surface); an unknown topic is `400`, and `holds` on a workflows-disabled deployment is `404`). The first four are state feeds: on connect they emit an initial `event: status` frame with `{"status": "awaiting_progress_backend"}`, then `event: state_change` frames as NOTIFY payloads arrive and `: keepalive` comments every 30 seconds — the jobs page is that feed's only page consumer. `holds` is the HITL broadcast face: the typed listener's events (`HoldCreated` / `HoldResolved` / `HoldExpired` / `Backfilled`) as `hold` frames, with the open holds BACKFILLED at subscribe (a page render sees the pending approvals without a poll); the `Backfilled` reconcile snapshot drops any hold card a later outage disowned. The resolve/deliver door is unchanged — this is the read face only. Shares the global admin SSE budget (`TASKQ_ADMIN_MAX_SSE_CONNECTIONS`) and the pool-aware `LISTEN` cap (`503` with `Retry-After: 2` when exhausted); see [SSE connection limits](#sse-connection-limits) below.
 
 ### `GET /admin/sse/mode`
 
@@ -1405,6 +1434,7 @@ bundle = create_router(
 | `actor_fire_policies` | `Mapping[str, object] \| None` | `None` | Optional mapping from actor name to that actor's declared fire defaults — `singleton`, `max_pending`, `priority`, `start_to_close`, and `schedule_to_close_interval` (the `kind="indefinite"` `retry.time_budget`; [`time_budget_as_interval`](../api-reference/retry.md) renders it from a declaration). Build it with [`project_actor_fire_policy`](../api-reference/taskq.md): `{name: project_actor_fire_policy(ref) for name, ref in actors.items()}` produces a full [`ActorFirePolicy`](../api-reference/taskq.md) per declared actor. This is the same mapping the worker bootstrap hands the cron tick. Wired: run-now fires carry those declared values, stamp the `singleton` flag, and apply the registry `max_pending` fallback, exactly like a cron fire. `None` (default): the run-now fire uses the stored `actor_config` row alone — the registry-less residual described on the run-now endpoint above; on a backend-enabled router that gap is announced at startup by the `admin-ui-no-actor-fire-policies` warning, and a router with no Backend never serves run-now at all. |
 | `session_verifier` | `Callable[[Request], Awaitable[bool]] \| None` | `None` | Optional async re-check long-lived SSE streams re-invoke, returning whether the session that opened the stream is still valid. Every admin SSE family calls it — `/sse/{topic}`, the nested per-job progress stream, the flow progress stream, and the workflow run stream — before the first frame and once per poll/keepalive tick, so a revoked (or unverifiable) session ends the stream promptly, idle or active. When omitted, it is derived from the `session_verifier` attribute the taskq auth dependencies (`create_auth_dependency`, `token_auth`) attach to their returned callable. A host supplying its own `auth_dependency` without that attribute must pass `session_verifier` explicitly to keep the re-check; otherwise the admin SSE streams authenticate once at subscribe with no mid-stream re-check, and a one-per-router `admin-sse-no-session-verifier` warning fires at startup. |
 | `stream_pool` | `asyncpg.Pool \| None` | `None` | Optional pool dedicated to the long-lived PostgreSQL `LISTEN` connections behind the admin SSE feeds (`/sse/{topic}`, `/sse/holds`) and the workflow progress stream, so they cannot consume the primary pool's capacity. A dedicated pool may spend its whole `max_size` on LISTEN streams; the shared primary pool keeps half of its `max_size` for page renders. May be combined with `client` (the short-lived reads stay on the client's primary pool), and a host may swap `app.state.taskq_stream_pool` at runtime to move reconnects onto a replacement. Passing the primary pool itself (`stream_pool is pg_pool`) normalizes to shared mode. TaskQ never closes it: the pool belongs to the host. |
+| `enable_workflows` | `bool \| None` | `None` (follows `TASKQ_ADMIN_UI_WORKFLOWS_ENABLED`, default `true`) | Workflow surface switch. An explicit boolean wins over the resolved settings. When it resolves `false`, the router registers none of the workflow surface — the **Workflows** tab, `/workflows*`, `/api/runs/*`, `/api/flow/{flow_id}/progress/stream`, and `/sse/holds` — so those paths answer `404`; pages that name a run render its id without a link, while workflow-row cancel/retry/redrive guards stay in force. Passing `workflow_app` with the surface disabled raises `ValueError` at construction. See [Disabling the workflow surface](#disabling-the-workflow-surface). |
 | `workflow_app` | `WorkflowApp \| None` | `None` | Optional mounted `WorkflowApp` (from `taskq.workflows`); the workflow-run page's typed resolve/deliver actions validate operator input through its bound gates. Without one those endpoints answer `501` with the named reason — no untyped deliver surface ships. |
 | `settings` | `TaskQSettings \| Mapping[str, str \| None] \| None` | `None` | Where this router's configuration comes from. See [Programmatic settings injection](#programmatic-settings-injection). |
 | `include_in_schema` | `bool` | `False` | Controls whether admin HTML, SSE, and nested progress routes appear in the host app's `/openapi.json`. Defaults to `False` so embedding the admin UI does not pollute host API specs or generated API clients. Pass `True` to opt in. |

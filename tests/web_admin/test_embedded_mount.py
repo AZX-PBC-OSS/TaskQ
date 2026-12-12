@@ -2159,6 +2159,46 @@ def test_repeated_setup_keeps_host_handlers_and_admin_surfaces(
     assert envelope.json() == {"detail": "postgres_unavailable"}
 
 
+def test_a_mounted_router_refuses_a_rebuilt_bundle_with_a_different_workflow_surface() -> None:
+    """Route registration cannot change under an already-mounted router.
+
+    Accepting the rebuilt state would leave the old workflow routes serving
+    beside templates that hide their links. Refuse before replacing any state.
+    """
+    pool = _StubPool()
+    pool.scripts["d.deferring, d.next_fire"] = []
+    app = FastAPI()
+    original = create_router(pool, base_path="/admin", enable_workflows=True)
+    setup_admin_state(app, original)
+    app.include_router(original.router, prefix="/admin")
+    assert str(app.url_path_for(app.state.taskq_exception_handlers.index_route_name)) == "/admin/"
+    rebuilt = create_router(pool, base_path="/admin", enable_workflows=False)
+
+    with pytest.raises(ValueError, match=r"enable_workflows.*already-mounted router"):
+        setup_admin_state(app, rebuilt)
+
+    client = TestClient(app)
+    assert client.get("/admin/workflows").status_code == 200
+    queues = client.get("/admin/queues")
+    assert queues.status_code == 200
+    assert 'href="/admin/workflows"' in queues.text
+    assert app.state.taskq_workflows_enabled is True
+
+
+def test_a_bundle_may_choose_its_workflow_surface_before_the_router_is_mounted() -> None:
+    """The rebuild guard does not strand a host that has only published state."""
+    pool = _StubPool()
+    app = FastAPI()
+    setup_admin_state(app, create_router(pool, base_path="/admin", enable_workflows=True))
+    rebuilt = create_router(pool, base_path="/admin", enable_workflows=False)
+
+    setup_admin_state(app, rebuilt)
+    app.include_router(rebuilt.router, prefix="/admin")
+
+    assert TestClient(app).get("/admin/workflows").status_code == 404
+    assert app.state.taskq_workflows_enabled is False
+
+
 class _RecordingMiddleware:
     """Pure ASGI middleware that records visited paths on the live instance."""
 

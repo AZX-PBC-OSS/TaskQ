@@ -374,8 +374,26 @@ def test_base_template_contains_navigation_links(
         "/rate-limits",
         "/reservations",
         "/leader",
+        "/workflows",
     ]:
         assert f'href="{path}"' in html
+
+
+def test_base_template_hides_the_workflows_tab_when_the_surface_is_disabled(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """A workflows-disabled mount serves no /workflows route, so the tab that
+    would lead there is not rendered either."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    bundle = create_router(stub_pool, enable_workflows=False)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+    html = bundle.templates.get_template("_base.html").render(
+        realtime_mode="polling", mode_label="polling mode", suppress_refresh=False
+    )
+
+    assert 'href="/workflows"' not in html
+    assert ">Workflows</a>" not in html
+    assert 'href="/queues"' in html, "the rest of the navigation is unchanged"
 
 
 def test_base_template_uses_semantic_elements(
