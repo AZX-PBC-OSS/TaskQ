@@ -174,6 +174,39 @@ admin's own pages and mutations, and any custom route you register on
 `bundle.router` - while leaving the static assets reachable, cacheable, and
 free of the CSRF cookie.
 
+### Running your own dependencies after authentication
+
+When a guard needs more than authentication decided - a tenant check, a role
+requirement, or a lazy pool binding that must run only for requests that got
+through - pass it as `dependencies=`:
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+bundle = create_router(
+    pg_pool,
+    schema="taskq",
+    auth_dependency=require_token,
+    dependencies=[Depends(require_admin_role)],  # runs after auth, before the pages
+    base_path="/admin",
+)
+```
+
+Every entry must be `fastapi.Depends(...)` or `fastapi.Security(...)`;
+anything else raises `TypeError` when `create_router()` is called, before a
+router exists. The entries run in the order given on every dynamic admin route
+- HTML, JSON, and SSE, plus the nested per-job progress routes - strictly
+after authentication (so `request.state.principal` and the
+`_taskq_auth_passed` sentinel are already set; read the principal with
+`taskq.web.admin.get_principal`) and before the admin cache dependencies, so
+a refusing guard never waits on a pool checkout. `/static/*` runs none of
+them, so a failed check never takes down the stylesheet an error page needs.
+
+One caveat for lazy-binding hosts: a failure one of these dependencies raises
+on the very first request - before `setup_admin_state(app, bundle)` has ever
+run - is handled by the host's own FastAPI exception handling, because the
+admin's error handlers (`app.state.taskq_exception_handlers`) are not
+installed until that call. Once `setup_admin_state` has run, later failures
+render through the admin's own error page with the full authenticated chrome.
+
 ### Handing a refused caller back to your app
 
 An embedded admin mount does not own your login route or your home page, so
@@ -1365,6 +1398,7 @@ bundle = create_router(
 | `schema` | `str \| None` | `None` (`client.schema` with a client; otherwise the resolved settings' `schema_name`, default `"taskq"`) | Postgres schema. Must match `[A-Za-z_][A-Za-z0-9_]*`; raises `ValueError` otherwise. With `client`, omit it to inherit the client's schema; a different value raises `ValueError`. |
 | `redis_client` | `redis.asyncio.Redis \| None` | `None` | Optional Redis client. Enables live Redis state on the rate-limits page. |
 | `auth_dependency` | `Callable \| None` | `None` | FastAPI dependency applied to every dynamic route (the `/static/*` assets are exempt, so an unauthenticated error page can still load its stylesheet and scripts). If `None` and the resolved settings' environment is not `dev`/`development`, `create_router()` raises `RuntimeError` when their `admin_ui_require_auth` is true (the default fail-closed posture). Set `TASKQ_ADMIN_UI_REQUIRE_AUTH=false` in the environment cascade, or `admin_ui_require_auth=false` on injected settings, only to allow unauthenticated access behind a reverse proxy. |
+| `dependencies` | `Sequence[Depends] \| None` | `None` | Extra FastAPI dependencies (`Depends(...)` or `Security(...)` entries) run on every dynamic admin route — HTML, JSON, and SSE, plus the nested per-job progress routes — strictly after authentication and before the admin cache dependencies, in the order given. `/static/*` runs none of them. Anything but `Depends`/`Security` entries raises `TypeError` at construction. See [Running your own dependencies after authentication](#running-your-own-dependencies-after-authentication). |
 | `base_path` | `str` | `""` | The browser-visible prefix the admin is served under, injected as a Jinja2 global so templates build correct URLs. Pass the same value you mount it at with `app.include_router(bundle.router, prefix=base_path)`. For a [dedicated sub-application](#mounting-as-a-dedicated-sub-application) (`parent.mount("/admin", sub_app)`) it is still the browser-visible mount prefix (`"/admin"`), even though the router sits at the sub-app's root. Behind a proxy that adds a prefix, keep `base_path` as the path the browser sees and let the ASGI `root_path` carry the proxy's prefix. |
 | `backend` | `Backend \| None` | `None` | Optional pre-built `Backend` to reuse — from a `TaskQ` client, read its read-only `tq.backend` accessor. When `None`, **no Backend is built**: `app.state.taskq_backend` stays `None`, the backend-mediated mutation routes (`jobs/{id}/cancel`, `jobs/{id}/retry`, `schedules/{id}/run`, the dead-letter `dead-letters/...` redrive/discard routes) answer `503`, and the pages hide their buttons (the bundle is what the templates read). Both standalone mounts (`backend=None`) and concrete `PostgresBackend` deployments have the dead-letter read pages (`/dead-letters`, detail, and bulk-mutation re-renders) served through the shared bounded PostgreSQL read adapter over the admin `pg_pool` under the bundle's `schema`, honoring `TASKQ_ADMIN_ACQUIRE_TIMEOUT`; concrete `PostgresBackend` mutations are wrapped so every pool checkout is bounded without mutating the supplied backend (non-PostgreSQL backends such as `InMemoryBackend` pass through verbatim). A concrete `PostgresBackend` whose `backend.schema != schema` raises `ValueError` at `create_router()` construction or `setup_admin_state()` readiness (schema equality is enforced at construction and readiness, not re-checked on a later mid-life `app.state.taskq_backend` swap). Pass an explicit Backend to enable mutations — `create_router` never constructs one from `pg_pool`/`schema`. |
 | `rate_limit_registry` | `RateLimitRegistry \| None` | `None` | Optional owned `RateLimitRegistry` the admin pages read configured primitives from — pass the API-process instance in a multi-process deployment. Default `None` resolves to the module singleton, so same-process behavior is unchanged. |

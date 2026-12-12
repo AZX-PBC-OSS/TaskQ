@@ -9,7 +9,7 @@ import importlib
 import pkgutil
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 import asyncpg
 import structlog
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, params
 from fastapi.responses import RedirectResponse, Response
 from jinja2 import Environment, PackageLoader
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -1618,6 +1618,33 @@ def _validate_redirect_base_path(base_path: str) -> str:
     return base_path
 
 
+def _validated_post_auth_dependencies(
+    dependencies: Sequence[params.Depends] | None,
+) -> tuple[params.Depends, ...]:
+    """Snapshot the host's post-auth dependencies, validating every entry.
+
+    ``fastapi.Security(...)`` builds a ``params.Depends`` subclass instance,
+    so the ``isinstance`` check accepts both spellings while refusing a bare
+    callable, a string, or any other object that would otherwise surface as a
+    confusing routing error on the first request. The tuple snapshot keeps a
+    caller's later mutation of the sequence they passed from changing routing.
+    """
+    if dependencies is None:
+        return ()
+    if not isinstance(dependencies, Sequence) or isinstance(dependencies, (str, bytes)):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the runtime guard is the boundary: a caller ignoring the annotation (a bare string or non-sequence) must fail here with a clear message, not at routing.
+        raise TypeError(
+            "dependencies must be a sequence of fastapi.Depends(...) or "
+            f"fastapi.Security(...) entries, got {type(dependencies).__name__}"
+        )
+    for entry in dependencies:
+        if not isinstance(entry, params.Depends):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: same boundary guard: a bare callable or object entry is refused at construction.
+            raise TypeError(
+                "every dependencies entry must be fastapi.Depends(...) or "
+                f"fastapi.Security(...), got {type(entry).__name__}"
+            )
+    return tuple(dependencies)
+
+
 def create_router(
     pg_pool: asyncpg.Pool | None = None,
     *,
@@ -1625,6 +1652,7 @@ def create_router(
     redis_client: Any
     | None = None,  # Why: redis is an optional dependency (taskq[redis]); only runtime use is `is not None` boolean check, erasure boundary documented per erasure-boundary policy
     auth_dependency: Callable[..., Any] | None = None,
+    dependencies: Sequence[params.Depends] | None = None,
     base_path: str = "",
     backend: Backend | None = None,
     rate_limit_registry: RateLimitRegistry | None = None,
@@ -1742,6 +1770,20 @@ def create_router(
     run stream) authenticate once at subscribe with no mid-stream re-check, and
     a one-per-router ``admin-sse-no-session-verifier`` warning fires at startup.
 
+    ``dependencies`` are the host's own FastAPI dependencies for every dynamic
+    admin route - HTML, JSON, and SSE, plus the nested per-job progress
+    routes - run strictly after authentication (so ``request.state.principal``
+    and ``_taskq_auth_passed`` are already set; a tenant or role check reads
+    the principal via :func:`get_principal`) and before the admin cache
+    dependencies, in the order given. ``/static/*`` runs none of them, so a
+    failed check never takes down the stylesheet an error page needs. Every
+    entry must be ``fastapi.Depends(...)`` or ``fastapi.Security(...)``;
+    anything else raises ``TypeError`` here, before a router exists. For a
+    lazy-binding host, a failure one of these dependencies raises on the very
+    first request - before ``setup_admin_state(app, bundle)`` has ever run -
+    is handled by the host's own FastAPI exception handling, because
+    ``app.state.taskq_exception_handlers`` is not installed until that call.
+
     ``include_in_schema`` (default ``False``) controls whether this router's
     routes appear in the host app's OpenAPI schema. It covers the admin
     routes and the nested progress routes this router mounts; the SSO
@@ -1799,6 +1841,10 @@ def create_router(
         home_url=home_url,
         base_path=base_path,
     )
+    # Refused here, before a request exists: a non-Depends entry is the host's
+    # configuration bug, and at routing time it would surface as a confusing
+    # dependency-resolution error instead of this constructor failure.
+    host_dependencies = _validated_post_auth_dependencies(dependencies)
 
     normalized_stream_pool = stream_pool
     if (
@@ -1890,6 +1936,12 @@ def create_router(
     # shown to a caller who never got through authentication.
     router_dependencies: list[Any] = [
         Depends(_capture_principal_dependency(auth_dependency)),
+        # The host's post-auth dependencies, exactly where they belong: after
+        # authentication (a failure here renders authenticated chrome, because
+        # ``_taskq_auth_passed`` is already set) and before the caches (so a
+        # guard refuses before any pool checkout). Registered after the static
+        # route below, the spliced entries never run for ``/static/*``.
+        *host_dependencies,
         Depends(_app_caches_dependency(clock_offset, health_cache)),
     ]
 
