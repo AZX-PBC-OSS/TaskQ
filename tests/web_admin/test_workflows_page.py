@@ -25,8 +25,9 @@ The pins (each with its rejected variant named in the docstring):
 - the page script's own behaviour (keyboard activation, the stale-frame
   drop, the mounted-prefix URLs, one confirm per rerun, the hostile-key
   escape, the unknown-status fallback, the no-op success note, and hostile
-  markup rendered as text) — executed for real under Node against a fake
-  DOM by ``workflows_page_runtime.js``.
+  markup rendered as text) — executed for real under Node against the
+  rendered ``workflow_detail.html`` template in ``jsdom`` by
+  ``workflows_page_runtime.js``.
 """
 
 from __future__ import annotations
@@ -754,8 +755,10 @@ def test_the_run_page_script_handles_its_interactions_and_renders_hostile_state_
     assert frames["hostileRetryAction"] == f"{run_url}/nodes/evil%22%5D%20node/retry", frames
 
     # An unknown status paints the pending face in both renderers, never throws.
+    from taskq.web.admin._constants import BADGE_CHIP_BASE, STATUS_CHIP_CLASSES
+
     unknown = facts["unknownStatus"]
-    assert unknown["chipClass"] == "b chip-pending", unknown
+    assert unknown["chipClass"] == f"{BADGE_CHIP_BASE}{STATUS_CHIP_CLASSES['pending']}", unknown
     assert unknown["chipText"] == "exploded status", unknown
     assert "wf-st-pending" in unknown["graphClass"].split(), unknown
 
@@ -767,7 +770,9 @@ def test_the_run_page_script_handles_its_interactions_and_renders_hostile_state_
     page_form = facts["pageFormConfirm"]
     assert page_form["declinedPrevented"] is True, page_form
     assert page_form["acceptedPrevented"] is False, page_form
-    assert page_form["declinedMessages"] == ["Rerun this flow? Every FAILED node re-opens."]
+    template_confirm = facts["templateRerunConfirm"]
+    assert template_confirm and "Rerun this flow?" in template_confirm, template_confirm
+    assert page_form["declinedMessages"] == [template_confirm], page_form
     assert page_form["acceptedMessages"] == page_form["declinedMessages"], page_form
 
     # The abandon door asks once and a declined confirm never abandons.
@@ -806,12 +811,10 @@ def test_the_run_page_script_handles_its_interactions_and_renders_hostile_state_
     # the red "refused" a second submit would earn).
     resolve = facts["resolve"]
     assert resolve["urls"] == [f"{run_url}/resolve"], resolve
-    assert resolve["fields"] == {
-        "hold_id": "hold-1",
-        "decision": '{"verdict": "approve"}',
-        "reason": "resolved from the admin workflow page",
-        "csrf_token": "the-csrf-token",
-    }, resolve
+    assert resolve["fields"]["hold_id"] == "hold-1", resolve
+    assert resolve["fields"]["reason"] == "resolved from the admin workflow page", resolve
+    assert resolve["fields"]["csrf_token"] == "the-csrf-token", resolve
+    assert json.loads(resolve["fields"]["decision"]) == {"verdict": "approve", "note": ""}, resolve
     assert resolve["deliveredNote"] == {
         "text": "delivered — the node resumes on its next drive",
         "className": success_class,

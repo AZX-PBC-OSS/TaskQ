@@ -737,17 +737,140 @@ def assert_branded_minimal_chrome(html: str, *, base_path: str = "") -> None:
 # ── The workflow run page's script, driven under Node ────────────────────
 
 _WORKFLOWS_PAGE_RUNTIME = _WEB_ADMIN_DIR / "workflows_page_runtime.js"
+_REPO_ROOT = _WEB_ADMIN_DIR.parents[1]
+_WORKFLOWS_RUNTIME_RUN_ID = "018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f"
+_WORKFLOWS_RUNTIME_BASE_PATH = "/mnt/app"
+# A row key carrying a quote, closing bracket, and space: unescaped inside an
+# attribute selector it throws SyntaxError in the browser and blinds live updates.
+_WORKFLOWS_RUNTIME_HOSTILE_KEY = 'evil"] node'
+_WORKFLOWS_RUNTIME_CSRF = "the-csrf-token"
+
+
+def _render_workflow_detail_html() -> str:
+    """Render the real ``workflow_detail.html`` template with representative data.
+
+    Driving ``workflows.js`` against the real template output guarantees the
+    DOM hooks (``data-wf="node-table"``, ``data-csrf``, ``#wf-panel``,
+    ``[data-panel="key"]`` in the heading, ``#wf-graph-host``, confirm copy)
+    cannot drift from the served page.
+    """
+    from types import SimpleNamespace
+
+    from jinja2 import Environment, PackageLoader
+
+    from taskq.web.admin._constants import (
+        BADGE_CHIP_BASE,
+        STATUS_CHIP_CLASSES,
+        STATUS_TEXT_CLASSES,
+    )
+
+    env = Environment(autoescape=True, loader=PackageLoader("taskq.web", "templates"))
+    env.globals["base_path"] = _WORKFLOWS_RUNTIME_BASE_PATH  # pyright: ignore[reportArgumentType]
+    env.globals["poll_interval_ms"] = 2000  # pyright: ignore[reportArgumentType]
+    env.globals["sso_logout_token"] = lambda: ""  # pyright: ignore[reportArgumentType]
+    env.globals["status_chip_classes"] = STATUS_CHIP_CLASSES  # pyright: ignore[reportArgumentType]
+    env.globals["status_text_classes"] = STATUS_TEXT_CLASSES  # pyright: ignore[reportArgumentType]
+    env.globals["badge_chip_base"] = BADGE_CHIP_BASE  # pyright: ignore[reportArgumentType]
+
+    node_keys = ["solo", _WORKFLOWS_RUNTIME_HOSTILE_KEY, "pruned", "done"]
+    nodes = [
+        {
+            "key": key,
+            "status": "running",
+            "hold": False,
+            "join_wait": False,
+            "map_done": 0,
+            "map_children": 0,
+            "error_class": None,
+            "deferral_label": None,
+            "deadline_label": None,
+        }
+        for key in node_keys
+    ]
+    holds = [
+        {
+            "hold_id": "hold-1",
+            "signal": "approve",
+            "node": "solo",
+            "epoch": 1,
+            "status": "held",
+            "reason": "operator review",
+            "tool": None,
+            "args": None,
+            "expires_at": None,
+            "resolved_at": None,
+            "payload_schema": None,
+            "is_timer": False,
+            "timer_key": None,
+            "timer_fired_by": None,
+        }
+    ]
+    boot = {
+        "runId": _WORKFLOWS_RUNTIME_RUN_ID,
+        "basePath": _WORKFLOWS_RUNTIME_BASE_PATH,
+        "mermaid": "graph TB",
+        "state": {
+            "seq": 0,
+            "run_id": _WORKFLOWS_RUNTIME_RUN_ID,
+            "status": "running",
+            "root_status": "running",
+            "map_done": 0,
+            "map_children": 0,
+            "nodes": [
+                {
+                    "key": key,
+                    "status": "running",
+                    "error_class": None,
+                    "hold": False,
+                    "map_done": 0,
+                    "map_children": 0,
+                    "deferral_label": None,
+                    "deadline_label": None,
+                }
+                for key in ("solo", _WORKFLOWS_RUNTIME_HOSTILE_KEY)
+            ],
+        },
+        "streamUrl": f"{_WORKFLOWS_RUNTIME_BASE_PATH}/api/runs/{_WORKFLOWS_RUNTIME_RUN_ID}/stream",
+    }
+    run = SimpleNamespace(
+        run_id=_WORKFLOWS_RUNTIME_RUN_ID,
+        workflow="demo_flow",
+        root_status="running",
+        root_map_children=0,
+        root_map_done=0,
+        cancel_requested_at=None,
+        created_at="2026-09-27T12:00:00Z",
+        finished_at=None,
+        parent_flow_id=None,
+        child_flows=[],
+    )
+    return env.get_template("workflow_detail.html").render(
+        run=run,
+        installed=True,
+        derived="running",
+        refusal_banner=None,
+        nodes=nodes,
+        holds=holds,
+        events=[],
+        boot=boot,
+        csrf_token=_WORKFLOWS_RUNTIME_CSRF,
+        actions_enabled=True,
+        realtime_mode="polling",
+        mode_label="polling mode",
+        suppress_refresh=True,
+    )
 
 
 @cache
 def workflows_page_runtime_report() -> dict[str, Any]:
-    """What ``workflows.js`` did against the fake DOM, as observable facts.
+    """What ``workflows.js`` did against the rendered ``workflow_detail.html`` in jsdom.
 
-    The harness runs the real static script and reports the listeners it fired,
-    the text/classes/URLs it wrote, and every innerHTML assignment it made. It
-    is memoised because the report is a deterministic function of the shipped
-    script and the page fixtures the harness builds itself: both owning suites
-    assert their own facts from that one run.
+    The harness runs the real static script against the real Jinja-rendered
+    template inside a ``jsdom`` window and reports the listeners it fired,
+    the text/classes/URLs it wrote, and every ``innerHTML`` assignment it made.
+    It is memoised because the report is a deterministic function of the
+    shipped script and template: both owning suites assert their own facts from
+    that one run.
     """
     node = shutil.which("node")
     if node is None:
@@ -757,8 +880,22 @@ def workflows_page_runtime_report() -> dict[str, Any]:
                 "silently; the workflow's setup-node step is missing or broken"
             )
         pytest.skip("the run page's script is driven under Node")
+    if not (_REPO_ROOT / "node_modules" / "jsdom").exists():
+        pytest.fail(
+            "node_modules/jsdom is not installed; run `npm ci` in the repository root "
+            "before running the workflow page JS runtime tests"
+        )
+    payload = json.dumps(
+        {
+            "html": _render_workflow_detail_html(),
+            "runId": _WORKFLOWS_RUNTIME_RUN_ID,
+            "basePath": _WORKFLOWS_RUNTIME_BASE_PATH,
+            "hostileKey": _WORKFLOWS_RUNTIME_HOSTILE_KEY,
+        }
+    )
     result = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell; the harness path is this module's own constant.
         [node, str(_WORKFLOWS_PAGE_RUNTIME)],
+        input=payload,
         capture_output=True,
         text=True,
         encoding="utf-8",

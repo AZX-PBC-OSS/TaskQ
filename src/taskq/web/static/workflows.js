@@ -114,7 +114,7 @@
   // The form mirrors the server-rendered one exactly: native POST, the
   // stamped CSRF field, the reason, the confirm guard. ─────────────────
   function retryForm(key) {
-    var table = document.querySelector("[data-wf-node-table]");
+    var table = document.querySelector('[data-wf="node-table"]');
     var token = table ? table.getAttribute("data-csrf") || "" : "";
     var runId = boot.state ? boot.state.run_id : boot.runId;
     var form = document.createElement("form");
@@ -252,7 +252,7 @@
   }
 
   function tableHasCsrf() {
-    var table = document.querySelector("[data-wf-node-table]");
+    var table = document.querySelector('[data-wf="node-table"]');
     return !!(table && table.getAttribute("data-csrf"));
   }
 

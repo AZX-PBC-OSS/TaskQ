@@ -1076,12 +1076,14 @@ def test_the_page_js_patches_the_error_column_and_the_retry_affordance_live() ->
     gains the retry form (native POST, the stamped CSRF, the retry action on the
     run page's mounted prefix) and its Error cell patches from the frame's
     class; a row that leaves failed loses the form and clears the cell."""
+    from taskq.web.admin._constants import BADGE_CHIP_BASE, STATUS_CHIP_CLASSES
+
     facts = workflows_page_runtime_report()
     frames = facts["frames"]
     run_url = f"{facts['boot']['basePath']}/api/runs/{facts['boot']['runId']}"
 
     assert frames["errorCell"] == "RuntimeError", frames
-    assert frames["chipClass"] == "b chip-failed", frames
+    assert frames["chipClass"] == f"{BADGE_CHIP_BASE}{STATUS_CHIP_CLASSES['failed']}", frames
     assert frames["retryAction"] == f"{run_url}/nodes/solo/retry", frames
     assert frames["retryMethod"] == "post", frames
     assert frames["retryCsrf"] == "the-csrf-token", (

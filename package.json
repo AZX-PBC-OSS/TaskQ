@@ -1,17 +1,18 @@
 {
   "name": "taskq-admin-css",
   "private": true,
-  "description": "Build and lint the Admin UI static assets. Run 'npm ci && npm run build' to regenerate admin.css, and 'npm run lint:js' to lint the first-party Admin JavaScript.",
+  "description": "Build and lint the Admin UI static assets and JS test harnesses. Run 'npm ci && npm run build' to regenerate admin.css, and 'npm run lint:js' to lint the first-party Admin and test-harness JavaScript.",
   "scripts": {
     "build": "tailwindcss -i src/taskq/web/static/tailwind.css -o src/taskq/web/static/admin.css --minify",
     "watch": "tailwindcss -i src/taskq/web/static/tailwind.css -o src/taskq/web/static/admin.css --watch",
-    "lint:js": "oxlint --deny-warnings src/taskq/web/static"
+    "lint:js": "oxlint --deny-warnings src/taskq/web/static tests/web_admin"
   },
   "dependencies": {
     "@tailwindcss/cli": "^4.3.5",
     "tailwindcss": "^4.3.5"
   },
   "devDependencies": {
+    "jsdom": "31.0.1",
     "oxlint": "1.97.0"
   }
 }
