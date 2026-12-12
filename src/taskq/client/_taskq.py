@@ -50,6 +50,7 @@ from collections.abc import (
     Awaitable,
     Callable,
     Collection,
+    Coroutine,
     Iterable,
     Mapping,
     Sequence,
@@ -68,12 +69,17 @@ if TYPE_CHECKING:
     import redis.asyncio as redis_async
 
     from taskq._redis_client import RedisProtocol
-    from taskq.auth import PgCredentialProvider, ReloadSchedule
+    from taskq.auth import PgCredentialProvider, RedisCredentialProvider, ReloadSchedule
     from taskq.backend._protocol import ConnLike
-    from taskq.connections import ConnFactory, PoolFactory
+    from taskq.connections import ConnFactory, PoolFactory, RedisFactory
     from taskq.settings import TaskQSettings
 
-from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded, close_pool_bounded
+from taskq._close import (
+    CLOSE_TIMEOUT_SECS,
+    close_conn_bounded,
+    close_pool_bounded,
+    close_redis_bounded,
+)
 from taskq._forkguard import guarded_connection_class, install_fork_guard
 from taskq._json_response import orjson_response_class
 from taskq._reaper import reap_cancelled_child
@@ -156,6 +162,7 @@ from taskq.dlq import (
     RedriveOutcome,
 )
 from taskq.exceptions import ClientNotOpenError
+from taskq.obs import safe_exception_message
 from taskq.progress._events import ProgressEvent
 from taskq.types import (
     BackpressureSnapshot,
@@ -170,7 +177,7 @@ __all__ = ["ActorsClient", "EventRow", "JobEvent", "TaskQ", "orjson_response_cla
 logger = structlog.get_logger("taskq.client._taskq")
 
 _RELOAD_FACTORY_TIMEOUT_SECS: Final[float] = 30.0
-"""Bounds every ``pool_factory()`` call TaskQ itself makes, ``open()``'s
+"""Bounds every pool/Redis factory call TaskQ itself makes, ``open()``'s
 first build (the AAD first token fetch lives inside the factory) and
 :meth:`TaskQ.reload_credentials`'s rotation. Mirrors
 ``WorkerSettings.reload_factory_timeout``'s default (30.0): the SAME
@@ -178,7 +185,7 @@ bound the worker applies to every factory call it makes (bootstrap,
 reload, notify reconnect, worker/deps.py), not a second mechanism.
 Client processes arm no watchdogs, so an unbounded factory call is a
 silent process wedge; a hung token endpoint fails the open (or the
-reload, leaving the live pool serving) loudly instead. Module-level so
+reload, leaving the live resources serving) loudly instead. Module-level so
 tests shrink it as a seam (the ``CLOSE_TIMEOUT_SECS`` convention)."""
 
 _PG_STREAM_POLL_INTERVAL_S: Final[float] = 0.5
@@ -260,15 +267,19 @@ overlay folds in: its key-length cap, the strict-queue gate, the foreground
 schedule bulk-drain statement timeout, and the default worker-liveness window
 are the same operator knobs the worker fleet and admin surfaces read."""
 
-_REDIS_SETTINGS_FIELDS: Final[tuple[str, ...]] = ("redis_protocol",)
-"""The ``TaskQSettings`` Redis client fields folded into the client overlay."""
+_REDIS_SETTINGS_FIELDS: Final[tuple[str, ...]] = ("redis_url", "redis_protocol")
+"""The ``TaskQSettings`` Redis client fields: the broker and its wire protocol."""
+
+_REDIS_PROTOCOL_SETTINGS_FIELDS: Final[tuple[str, ...]] = ("redis_protocol",)
+"""The subset a client reading only its wire protocol over an already-known
+broker endpoint may take from the environment (see
+:func:`_settings_env_overlay`)."""
 
 _CLIENT_SETTINGS_FIELDS: Final[tuple[str, ...]] = (
     "pg_dsn",
     "pg_dsn_direct",
     "pg_dsn_pooled",
     "schema_name",
-    "redis_url",
     *_REDIS_SETTINGS_FIELDS,
     *_ENQUEUE_LOCK_BUDGET_FIELDS,
     *_POOL_SETTINGS_FIELDS,
@@ -285,7 +296,7 @@ constructor does not drive; accepting one would silently ignore it.
 """
 
 
-def _settings_env_overlay(*, include_redis: bool = False) -> dict[str, str]:
+def _settings_env_overlay(*, redis_fields: Sequence[str] = ()) -> dict[str, str]:
     """The operator's env-resolved client knobs, as a ``load_from_dict``
     overlay.
 
@@ -305,10 +316,13 @@ def _settings_env_overlay(*, include_redis: bool = False) -> dict[str, str]:
     ``command_timeout`` of the client pool), the TLS/pooler declarations,
     the statement-cache tuning, and the connection-lifecycle knobs
     (:data:`_POOL_SETTINGS_FIELDS`), the client's own enqueue behaviour
-    (:data:`_CLIENT_BEHAVIOUR_FIELDS`), and - only when *include_redis* is
-    set, because a Redis-less client never builds a Redis client and must
-    not fail open() on an unrelated malformed env var - Redis client
-    protocol settings (:data:`_REDIS_SETTINGS_FIELDS`). ``pg_direct_tls``
+    (:data:`_CLIENT_BEHAVIOUR_FIELDS`), and the Redis client fields named in
+    *redis_fields*: a Redis-less client, and one whose caller, factory, or
+    ``enable_redis=False`` owns or suppresses Redis, passes an empty tuple so
+    an unrelated malformed env var cannot fail its open(). A client with an
+    explicit broker passes :data:`_REDIS_PROTOCOL_SETTINGS_FIELDS`; the
+    ``redis_provider`` path, which resolves its broker from this same layer,
+    passes :data:`_REDIS_SETTINGS_FIELDS`. ``pg_direct_tls``
     matters because the client opens its own pool and LISTEN connection,
     so it must see the same TLS mode the worker fleet does;
     ``pg_is_pooled`` because the same declaration decides whether the
@@ -324,7 +338,7 @@ def _settings_env_overlay(*, include_redis: bool = False) -> dict[str, str]:
         *_ENQUEUE_LOCK_BUDGET_FIELDS,
         *_POOL_SETTINGS_FIELDS,
         *_CLIENT_BEHAVIOUR_FIELDS,
-        *(_REDIS_SETTINGS_FIELDS if include_redis else ()),
+        *redis_fields,
     )
     env_names = [
         get_env_var_name(field_name, fields[field_name][1].alias, TaskQSettings.env_prefix)
@@ -340,6 +354,7 @@ def _ambient_client_settings(
     redis_url: str | None,
     redis_protocol: "RedisProtocol | None",
     caller_owned_connections: bool,
+    ambient_redis_fields: Sequence[str] = (),
 ) -> "TaskQSettings":
     """The client's settings resolved from the ``.env`` cascade and process env.
 
@@ -348,10 +363,14 @@ def _ambient_client_settings(
     Reads exactly the fields this client consumes, so a malformed unrelated
     ``TASKQ_*`` variable cannot fail an embedder's construction
     (see :func:`_settings_env_overlay` and :func:`_resolve_default_schema_name`).
+
+    *ambient_redis_fields* names the Redis fields whose documented env channel
+    this resolution reads; every other Redis variable is left unread (see
+    :func:`_settings_env_overlay`).
     """
     from taskq.settings import CallerOwnedPoolSettings, TaskQSettings
 
-    load_data = _settings_env_overlay(include_redis=redis_url is not None)
+    load_data = _settings_env_overlay(redis_fields=ambient_redis_fields)
     load_data["TASKQ_SCHEMA_NAME"] = (
         schema if schema is not None else _resolve_default_schema_name()
     )
@@ -380,7 +399,7 @@ def _mapping_client_settings(
     schema: str | None,
     redis_url: str | None,
     redis_protocol: "RedisProtocol | None",
-    redis_client: Any | None,
+    suppress_redis: bool,
     caller_owned_connections: bool,
 ) -> "TaskQSettings":
     """The client's settings resolved from a programmatic field-value mapping.
@@ -391,10 +410,12 @@ def _mapping_client_settings(
     fail construction. Explicit values replace their mapping counterparts
     before validation, and explicit connection sources suppress unused mapping
     endpoints, so a lower-precedence raw value cannot reject the configuration
-    the client will actually use. A key naming a ``TaskQSettings`` field this
-    constructor does not read is refused here rather than silently ignored; a
-    key naming no field at all is refused by
-    :meth:`TaskQSettings.load_with_overrides`, which owns that message.
+    the client will actually use. *suppress_redis* clears the mapping's Redis
+    configuration outright, for a client whose caller supplies the handle, a
+    factory supplies it, or ``enable_redis=False`` opts out entirely. A key
+    naming a ``TaskQSettings`` field this constructor does not read is refused
+    here rather than silently ignored; a key naming no field at all is refused
+    by :meth:`TaskQSettings.load_with_overrides`, which owns that message.
     """
     from taskq.settings import CallerOwnedPoolSettings, TaskQSettings
 
@@ -420,9 +441,9 @@ def _mapping_client_settings(
         load_overrides.update(pg_dsn=dsn, pg_dsn_direct=None, pg_dsn_pooled=None)
     if schema is not None:
         load_overrides["schema_name"] = schema
-    if redis_client is not None:
-        # A caller-owned Redis client suppresses the mapping's Redis client
-        # configuration just as it suppresses a loaded settings object's.
+    if suppress_redis:
+        # The Redis configuration is not the mapping's to state: a caller-owned
+        # client, a credential-backed factory, or ``enable_redis=False``.
         load_overrides.update(redis_url=None, redis_protocol=None)
     else:
         if redis_url is not None:
@@ -485,8 +506,9 @@ def _resolve_client_settings(
     schema: str | None,
     redis_url: str | None,
     redis_protocol: "RedisProtocol | None",
-    redis_client: Any | None,
+    suppress_redis: bool,
     caller_owned_connections: bool,
+    resolve_redis_from_env: bool = False,
 ) -> _ResolvedClientSettings:
     """The one place a client's effective settings are derived.
 
@@ -514,11 +536,27 @@ def _resolve_client_settings(
     Raises :class:`ValueError` for an unloaded settings instance or an
     unsupported mapping key, and :class:`TypeError` for any other type.
 
-    *redis_client* only matters for a supplied base: a ``settings=None`` load
-    has no settings Redis configuration to suppress (``redis_url`` and
-    ``redis_client`` are mutually exclusive).
+    *suppress_redis* clears any Redis configuration the supplied base carries,
+    for a client whose Redis handle comes from elsewhere: a caller-owned
+    ``redis_client=``, a ``redis_factory``, or ``enable_redis=False``.
+
+    *resolve_redis_from_env* lets the ``settings=None`` load read the Redis
+    fields from the documented env channel. Only the ``redis_provider`` path
+    asks for it, because it must resolve a broker endpoint to hand to
+    ``make_redis_client_factory``; every other client keeps the historical
+    rule that the ambient env configures Redis only when ``redis_url=`` is
+    explicit.
     """
     from taskq.settings import TaskQSettings
+
+    if suppress_redis:
+        ambient_redis_fields: Sequence[str] = ()
+    elif redis_url is not None:
+        ambient_redis_fields = _REDIS_PROTOCOL_SETTINGS_FIELDS
+    elif resolve_redis_from_env:
+        ambient_redis_fields = _REDIS_SETTINGS_FIELDS
+    else:
+        ambient_redis_fields = ()
 
     if settings is None:
         base = _ambient_client_settings(
@@ -527,10 +565,21 @@ def _resolve_client_settings(
             redis_url=redis_url,
             redis_protocol=redis_protocol,
             caller_owned_connections=caller_owned_connections,
+            ambient_redis_fields=ambient_redis_fields,
         )
-        resolved = _ResolvedClientSettings(
-            settings=base, dsn=dsn, redis_url=redis_url, redis_protocol=redis_protocol
-        )
+        if resolve_redis_from_env:
+            # The env-resolved broker endpoint and protocol are what the
+            # credential-backed factory is built from.
+            resolved = _ResolvedClientSettings(
+                settings=base,
+                dsn=dsn,
+                redis_url=str(base.redis_url) if base.redis_url is not None else None,
+                redis_protocol=base.redis_protocol,
+            )
+        else:
+            resolved = _ResolvedClientSettings(
+                settings=base, dsn=dsn, redis_url=redis_url, redis_protocol=redis_protocol
+            )
     else:
         if isinstance(settings, TaskQSettings):
             if not settings.is_loaded:
@@ -548,7 +597,7 @@ def _resolve_client_settings(
                 schema=schema,
                 redis_url=redis_url,
                 redis_protocol=redis_protocol,
-                redis_client=redis_client,
+                suppress_redis=suppress_redis,
                 caller_owned_connections=caller_owned_connections,
             )
         else:
@@ -563,7 +612,7 @@ def _resolve_client_settings(
             schema=schema,
             redis_url=redis_url,
             redis_protocol=redis_protocol,
-            redis_client=redis_client,
+            suppress_redis=suppress_redis,
             caller_owned_connections=caller_owned_connections,
         )
 
@@ -577,16 +626,17 @@ def _client_settings_with_overrides(
     schema: str | None,
     redis_url: str | None,
     redis_protocol: "RedisProtocol | None",
-    redis_client: Any | None,
+    suppress_redis: bool,
     caller_owned_connections: bool,
 ) -> _ResolvedClientSettings:
     """Apply one client's explicit arguments over a caller-supplied settings base.
 
     The precedence is the documented one: an explicit connection source wins
     over the settings' own DSN, an explicit ``schema`` wins over
-    ``schema_name``, a caller-owned ``redis_client`` suppresses the settings'
-    Redis configuration, and explicit ``redis_url`` / ``redis_protocol`` win
-    over theirs. The base is the snapshot this client owns, so writing the
+    ``schema_name``, *suppress_redis* clears the settings' Redis configuration
+    (a caller-owned handle, a credential-backed factory, or
+    ``enable_redis=False``), and explicit ``redis_url`` / ``redis_protocol``
+    win over theirs. The base is the snapshot this client owns, so writing the
     effective values onto it keeps one settings object as the single source
     of truth for everything downstream (the pool builders, ``JobsClient``,
     and the Redis client).
@@ -629,9 +679,9 @@ def _client_settings_with_overrides(
         assert validated_explicit is not None  # schema is in explicit_values above.
         base.schema_name = validated_explicit.schema_name
 
-    if redis_client is not None:
-        # A caller-owned Redis client is the whole Redis configuration; the
-        # settings' URL/protocol must not also build one.
+    if suppress_redis:
+        # The settings' URL/protocol must not also build a Redis client
+        # alongside the handle (or the opt-out) that owns this client's Redis.
         base.redis_url = None
         base.redis_protocol = None
         effective_redis_url: str | None = None
@@ -714,8 +764,10 @@ def _validate_credential_rotation(
         )
     if reload_interval is not None and not has_factory:
         raise ValueError(
-            "TaskQ 'reload_interval' requires 'pool_factory' (or 'pg_provider'): a "
-            "pool built from 'dsn' or passed as 'pool=' has no factory to rebuild from"
+            "TaskQ 'reload_interval' requires 'pool_factory', 'pg_provider', "
+            "'redis_factory' or 'redis_provider': a pool built from 'dsn' or passed "
+            "as 'pool=', and a Redis handle passed as 'redis_client=', have no factory "
+            "to rebuild from"
         )
 
 
@@ -926,22 +978,62 @@ class TaskQ:
         TaskQ builds itself, never a caller-supplied ``pool`` /
         ``pool_factory``.
     redis_url:
-        Redis URL string. Mutually exclusive with ``redis_client``.
-        The library creates and owns the Redis client; ``close()`` will
-        close it. When omitted, a supplied ``settings`` object's
-        ``redis_url`` applies.
+        Redis URL string. Mutually exclusive with ``redis_client``,
+        ``redis_factory`` and ``enable_redis=False``. The library creates and
+        owns the Redis client; ``close()`` will close it. With
+        ``redis_provider``, this endpoint is instead passed to the
+        credential-backed factory. When omitted, a supplied ``settings``
+        object's ``redis_url`` applies.
     redis_client:
         An already-open ``redis.asyncio.Redis`` client. The caller retains
         ownership; ``close()`` will not close it. Mutually exclusive with
-        ``redis_url``, and it suppresses any Redis configuration on a
-        supplied ``settings`` object.
+        ``redis_url``, ``redis_factory`` and ``redis_provider``, and it
+        suppresses any Redis configuration on a supplied ``settings``
+        object.
+    redis_factory:
+        A zero-arg async factory returning a ``redis.asyncio.Redis`` client -
+        the same :data:`~taskq.connections.RedisFactory` the worker takes via
+        :class:`~taskq.connections.WorkerConnections`. TaskQ invokes it at
+        ``open()``, completes the client's eager ``initialize()``, and
+        **owns** the result: ``close()`` closes it, and
+        :meth:`reload_credentials` re-invokes the factory and swaps the fresh
+        client in. Pair it with
+        :func:`taskq.auth.make_redis_client_factory` for a rotating-credential
+        broker (an Entra ID token, a Vault lease): its connections re-fetch
+        the credential on every reconnect. It is the whole Redis
+        configuration, so it suppresses any Redis endpoint or protocol on a
+        supplied ``settings`` object. Mutually exclusive with ``redis_url``,
+        ``redis_client``, ``redis_provider`` and ``enable_redis=False``.
+    redis_provider:
+        A :class:`~taskq.auth.RedisCredentialProvider`. Sugar for
+        ``redis_factory=make_redis_client_factory(redis_url, redis_provider,
+        protocol=<effective redis_protocol>)`` - it is exactly that call and
+        nothing more, so the two paths share one mechanism. Requires a broker
+        endpoint: the explicit ``redis_url``, the URL a supplied ``settings``
+        object resolves, or ``TASKQ_REDIS_URL`` from the process environment
+        (or the ``.env`` cascade) when neither is given. Mutually exclusive
+        with ``redis_client``, ``redis_factory`` and ``enable_redis=False``.
+    enable_redis:
+        ``False`` opts this client out of Redis entirely, so an embedder can
+        share one ``TaskQSettings`` (or run in an environment exporting
+        ``TASKQ_REDIS_URL``) without carrying a broker it does not want.
+        Suppresses ``redis_url`` and ``redis_protocol`` wherever they would
+        otherwise come from - a supplied settings object (snapshotted, never
+        mutated), a settings mapping, or the ambient environment - and refuses
+        any explicit ``redis_url``, ``redis_client``, ``redis_factory``,
+        ``redis_provider`` or ``redis_protocol`` with a ``ValueError``, since
+        passing one contradicts the opt-out. A non-``bool`` is a
+        ``TypeError``. Defaults to ``True``.
     redis_protocol:
         Optional Redis RESP wire protocol version (``2`` for RESP2, ``3`` for
-        RESP3) applied to the TaskQ-built Redis client. Overrides
-        ``TASKQ_REDIS_PROTOCOL`` and a supplied ``settings`` object's
-        ``redis_protocol`` when set. Requires a TaskQ-built Redis client (an
-        explicit ``redis_url`` or the settings') and is mutually exclusive
-        with ``redis_client``.
+        RESP3) applied to the TaskQ-built or credential-backed Redis client.
+        Overrides ``TASKQ_REDIS_PROTOCOL`` and a supplied ``settings``
+        object's ``redis_protocol`` when set; ``redis_provider`` passes it to
+        the factory it builds. Requires a Redis endpoint the client resolves
+        (``redis_url``, a supplied ``settings`` URL, or ``TASKQ_REDIS_URL``
+        when ``settings=None``; ``redis_provider`` supplies credentials only
+        and still requires a resolved URL) and is mutually exclusive with
+        ``redis_client`` and ``redis_factory``.
     pg_conn_factory:
         A zero-arg async factory returning an ``asyncpg.Connection`` for the
         LISTEN/NOTIFY transport used by :meth:`watch_reclaims`. Mutually
@@ -960,20 +1052,22 @@ class TaskQ:
         has no wakeups and polls every ``min(poll_timeout, 0.5)`` seconds
         (never below 0.1 s, jittered ±20%).
     reload_interval:
-        Seconds between automatic :meth:`reload_credentials` rebuilds of a
-        factory-built pool (``pool_factory`` / ``pg_provider``); the
-        client-side ``TASKQ_RELOAD_INTERVAL``. When ``None`` (the default)
-        the cadence is derived from the lease the provider grants - a
-        Vault dynamic credential is rebuilt at half its lease TTL (see
-        :class:`taskq.auth.ReloadSchedule`) - and a factory whose
-        credential carries no lease is never rebuilt automatically
-        (token providers refresh per connection and need no rebuild).
+        Seconds between automatic :meth:`reload_credentials` rebuilds of
+        every factory-built resource (``pool_factory`` / ``pg_provider`` /
+        ``redis_factory`` / ``redis_provider``); the client-side
+        ``TASKQ_RELOAD_INTERVAL``. When ``None`` (the default) the cadence is
+        derived from the lease a PG provider grants - a Vault dynamic
+        credential is rebuilt at half its lease TTL (see
+        :class:`taskq.auth.ReloadSchedule`) - and a factory whose credential
+        carries no lease is never rebuilt automatically (token providers
+        refresh per connection and need no rebuild, so a Redis-only client
+        rotates on ``reload_interval`` alone).
         The rotation runs as a background task for the life of the client;
-        a rebuild that fails leaves the live pool serving and is retried
-        on the next tick. **Rejected** for ``dsn=`` and ``pool=`` (a
-        ``ValueError`` at construction), which have nothing to rebuild
-        from — it is not silently ignored, the docstring's earlier claim.
-        Mutually exclusive with ``reload_schedule``.
+        a rebuild that fails leaves the live resources serving and is retried
+        on the next tick. Without any factory it is **Rejected** (a
+        ``ValueError`` at construction): ``dsn=``, ``pool=`` and
+        ``redis_client=`` alone have nothing to rebuild from. Mutually
+        exclusive with ``reload_schedule``.
     reload_schedule:
         The :class:`~taskq.auth.ReloadSchedule` the ``pg_provider`` sugar's
         factory records each issued credential on, shared verbatim: the
@@ -1029,8 +1123,9 @@ class TaskQ:
         pooled DSN stands in for ``dsn`` when no explicit source is given;
         otherwise construction refuses the localhost model default), the
         default ``schema``, and the Redis configuration; each explicit
-        argument wins over its settings counterpart, and an explicit
-        ``redis_client`` suppresses the settings' Redis configuration.
+        argument wins over its settings counterpart, and a ``redis_client``,
+        a ``redis_factory`` or ``enable_redis=False`` suppresses the
+        settings' Redis configuration.
         Non-client fields carried on a loaded instance (such as
         ``admin_port``, ``reload_interval``, and ``pg_credential_provider``)
         are ignored here - pass ``reload_interval=`` and ``pg_provider=``
@@ -1049,6 +1144,9 @@ class TaskQ:
         max_pool_size: int = 5,
         redis_url: str | None = None,
         redis_client: Any | None = None,
+        redis_factory: "RedisFactory | None" = None,
+        redis_provider: "RedisCredentialProvider | None" = None,
+        enable_redis: bool = True,
         redis_protocol: "RedisProtocol | None" = None,
         pg_conn_factory: "ConnFactory | None" = None,
         listen_conn: "asyncpg.Connection | None" = None,
@@ -1059,19 +1157,60 @@ class TaskQ:
         lifecycle_kwargs: "Callable[[], PoolLifecycleKwargs] | None" = None,
         settings: "TaskQSettings | Mapping[str, str | None] | None" = None,
     ) -> None:
+        has_redis_factory = redis_factory is not None or redis_provider is not None
         _validate_credential_rotation(
             reload_interval=reload_interval,
             reload_schedule=reload_schedule,
             lifecycle_kwargs=lifecycle_kwargs,
             has_provider=pg_provider is not None,
-            has_factory=pool_factory is not None or pg_provider is not None,
+            has_factory=pool_factory is not None or pg_provider is not None or has_redis_factory,
         )
         if pg_provider is not None and pool_factory is not None:
             raise ValueError("TaskQ accepts 'pg_provider' or 'pool_factory', not both")
         if pg_conn_factory is not None and listen_conn is not None:
             raise ValueError("TaskQ accepts 'pg_conn_factory' or 'listen_conn', not both")
+        if not isinstance(enable_redis, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the annotation is caller guidance, not a runtime gate; an untyped ``enable_redis=1`` must be refused rather than silently read as a decision.
+            # Why strict: ``enable_redis=1`` or a truthy string would opt in
+            # or out silently, and the whole point of the argument is an
+            # explicit, reviewable decision.
+            raise TypeError(
+                f"TaskQ 'enable_redis' must be a bool, got {type(enable_redis).__name__}"
+            )
+        if not enable_redis:
+            # The opt-out is exclusive with every other Redis-declaring
+            # argument: passing one contradicts the decision, so refusing it
+            # here beats silently dropping half the caller's configuration.
+            conflicting = [
+                name
+                for name, value in (
+                    ("redis_url", redis_url),
+                    ("redis_client", redis_client),
+                    ("redis_factory", redis_factory),
+                    ("redis_provider", redis_provider),
+                    ("redis_protocol", redis_protocol),
+                )
+                if value is not None
+            ]
+            if conflicting:
+                raise ValueError(
+                    "TaskQ 'enable_redis=False' cannot be combined with "
+                    f"{', '.join(conflicting)}: it opts the client out of Redis"
+                )
         if redis_url is not None and redis_client is not None:
             raise ValueError("TaskQ accepts 'redis_url' or 'redis_client', not both")
+        if redis_factory is not None and redis_provider is not None:
+            raise ValueError("TaskQ accepts 'redis_factory' or 'redis_provider', not both")
+        if redis_factory is not None and redis_client is not None:
+            raise ValueError("TaskQ accepts 'redis_factory' or 'redis_client', not both")
+        if redis_factory is not None and redis_url is not None:
+            raise ValueError("TaskQ accepts 'redis_factory' or 'redis_url', not both")
+        if redis_factory is not None and redis_protocol is not None:
+            raise ValueError(
+                "TaskQ 'redis_protocol' cannot be used with 'redis_factory': the factory "
+                "owns the client's wire protocol"
+            )
+        if redis_provider is not None and redis_client is not None:
+            raise ValueError("TaskQ accepts 'redis_provider' or 'redis_client', not both")
         if redis_url is not None and not redis_url.strip():
             # Why: dotenvmodel coerces "" to None for the optional field, so
             # the os.getenv(..., "") anti-pattern would pass the is-not-None
@@ -1095,6 +1234,14 @@ class TaskQ:
         # is snapshotted here (detached, zero env/dotfile reads), so every
         # later ``open()``, retry, and reopen reuses the same frozen values;
         # ``settings=None`` keeps its historical lazy resolution.
+        # A caller-owned client, a credential-backed factory, and the explicit
+        # opt-out all leave the settings' Redis configuration unused, so it
+        # must not be validated: a malformed or unwanted endpoint a client
+        # will never dial cannot reject it.
+        suppress_redis = redis_client is not None or redis_factory is not None or not enable_redis
+        # Only the credential-provider sugar resolves its broker endpoint at
+        # construction, so only it reads the ambient Redis fields here.
+        resolve_redis_from_env = settings is None and redis_provider is not None
         resolved: _ResolvedClientSettings | None = None
         if settings is not None:
             resolved = _resolve_client_settings(
@@ -1103,24 +1250,38 @@ class TaskQ:
                 schema=schema,
                 redis_url=redis_url,
                 redis_protocol=validated_redis_protocol,
-                redis_client=redis_client,
+                suppress_redis=suppress_redis,
                 caller_owned_connections=caller_owned_connections,
             )
-        self._settings_snapshot: TaskQSettings | None = (
-            None if resolved is None else resolved.settings
-        )
+        elif resolve_redis_from_env:
+            resolved = _resolve_client_settings(
+                None,
+                dsn=dsn,
+                schema=schema,
+                redis_url=redis_url,
+                redis_protocol=validated_redis_protocol,
+                suppress_redis=suppress_redis,
+                caller_owned_connections=caller_owned_connections,
+                resolve_redis_from_env=True,
+            )
+        # Only a caller-supplied settings object is snapshotted. The ambient
+        # load above answers the Redis provider's endpoint now and is not
+        # frozen, so ``open()`` keeps reading the environment as it always has.
+        self._settings_snapshot: TaskQSettings | None = None
+        if settings is not None:
+            assert resolved is not None  # a supplied settings object always resolves one
+            self._settings_snapshot = resolved.settings
         effective_dsn = dsn if resolved is None else resolved.dsn
-        # A wire protocol (explicit or from supplied settings) needs a
-        # TaskQ-built Redis client to configure: the explicit URL, or the one
-        # the supplied settings carry.
+        # A wire protocol needs a Redis client to configure: the explicit URL,
+        # the settings', the credential-backed factory's, or none at all when
+        # the client opted out of Redis.
         effective_redis_url = redis_url if resolved is None else resolved.redis_url
         effective_redis_protocol: RedisProtocol | None = (
             validated_redis_protocol if resolved is None else resolved.redis_protocol
         )
         if effective_redis_protocol is not None and effective_redis_url is None:
             raise ValueError(
-                "TaskQ 'redis_protocol' requires 'redis_url': there is no TaskQ-built "
-                "Redis client to configure"
+                "TaskQ 'redis_protocol' requires 'redis_url': there is no Redis client to configure"
             )
         # The endpoint whose TLS mode settings must validate even after the
         # provider sugar replaces the dialled DSN with its factory.
@@ -1153,7 +1314,7 @@ class TaskQ:
                     schema=schema,
                     redis_url=None,
                     redis_protocol=None,
-                    redis_client=None,
+                    suppress_redis=False,
                     caller_owned_connections=False,
                 ).settings
             stmt_kwargs = statement_cache_kwargs(overlay_settings)
@@ -1201,6 +1362,30 @@ class TaskQ:
                 reload_schedule=declared_schedule,
             )
             effective_dsn = None
+
+        if redis_provider is not None:
+            if effective_redis_url is None:
+                raise ValueError(
+                    "TaskQ 'redis_provider' requires 'redis_url': the provider issues a "
+                    "credential, not a broker address. Pass 'redis_url' (and "
+                    "'redis_protocol' when the broker needs one), set TASKQ_REDIS_URL "
+                    "when settings=None, or pass 'redis_factory' when the factory "
+                    "resolves its own endpoint."
+                )
+            from taskq.auth import make_redis_client_factory
+
+            # The same collapse the pg_provider sugar performs: the provider is
+            # sugar over the factory the worker fleet also builds, so every
+            # downstream path sees one mechanism and the client's rotation has
+            # one factory to re-invoke.
+            redis_factory = make_redis_client_factory(
+                effective_redis_url,
+                redis_provider,
+                protocol=effective_redis_protocol,
+            )
+            # The factory is the whole Redis configuration now: keeping the
+            # endpoint here would build a second, static client at open().
+            effective_redis_url = None
 
         sources = [
             name
@@ -1257,6 +1442,12 @@ class TaskQ:
         self._redis_url = effective_redis_url
         self._redis_protocol: RedisProtocol | None = effective_redis_protocol
         self._redis_client: "redis_async.Redis | None" = redis_client  # type: ignore[type-arg]  # noqa: UP037  # Why: erasure boundary, redis_async is under TYPE_CHECKING; string annotation avoids runtime import. type-arg: redis-py stubs expose Redis as an unparameterised generic. The caller-supplied client is stored here and forwarded to JobsClient without entering it on the exit stack.
+        self._redis_factory: RedisFactory | None = redis_factory
+        # The live factory-built Redis client this client owns outright: the
+        # only handle close() closes and reload_credentials() replaces. Never
+        # registered on JobsClient's exit stack, which would grow with every
+        # rotation and close the current generation a second time.
+        self._owned_redis: redis_async.Redis | None = None  # type: ignore[type-arg]  # Why: erasure boundary, redis_async is under TYPE_CHECKING and redis-py stubs expose Redis as an unparameterised generic.
         self._pg_conn_factory = pg_conn_factory
         self._listen_conn = listen_conn
         self._poll_timeout = poll_timeout
@@ -1275,11 +1466,15 @@ class TaskQ:
         # Held so reload_credentials can swap the pool into the live backend
         # without reaching through the JobsClient into PostgresBackend._deps.
         self._deps: _ClientDeps | None = None
-        self._reload_schedule = self._make_reload_schedule(pool_factory, reload_interval)
+        self._reload_schedule = self._make_reload_schedule(
+            pool_factory, redis_factory, reload_interval
+        )
         self._reload_task: asyncio.Task[None] | None = None
-        # Old pools closing behind a reload stay owned until their bounded
-        # close finishes, including when the reload caller is cancelled.
-        self._pool_drain_tasks: set[asyncio.Task[None]] = set()
+        # Every close a rotation leaves running: the replaced pool and Redis
+        # client draining behind a published replacement, plus anything rolled
+        # back before publication. They stay owned until their bounded close
+        # finishes, including when the rotation caller is cancelled.
+        self._drain_tasks: set[asyncio.Task[None]] = set()
         # Serializes reload_credentials: the scheduled rotation and an
         # explicit call racing each other would each build a pool and one
         # would close the other's fresh one.
@@ -1287,12 +1482,14 @@ class TaskQ:
 
     @staticmethod
     def _make_reload_schedule(
-        pool_factory: "PoolFactory | None", reload_interval: float | None
+        pool_factory: "PoolFactory | None",
+        redis_factory: "RedisFactory | None",
+        reload_interval: float | None,
     ) -> "ReloadSchedule | None":
-        """The cadence the factory-built pool is rebuilt on, or ``None``
+        """The cadence the factory-built resources are rebuilt on, or ``None``
         when there is no factory to rebuild from.
 
-        The factory's declared schedule (:func:`taskq.auth.reload_schedule_of`)
+        The PG factory's declared schedule (:func:`taskq.auth.reload_schedule_of`)
         is the factory's own lease ledger, so the client adopts that exact
         instance whenever it already carries this client's cadence - the
         ``pg_provider`` sugar builds its factory on
@@ -1303,12 +1500,17 @@ class TaskQ:
         cadence is that interval alone, so a declared ``cap_by_lease``
         ceiling stops applying - :func:`taskq.auth.override_reload_schedule`
         warns for each discarded ceiling.
+
+        A Redis factory declares no lease ledger of its own (a
+        credential-backed client re-fetches its credential on every reconnect),
+        so a Redis-only client rotates on ``reload_interval`` alone and a
+        Redis-only client with no interval never rotates automatically.
         """
-        if pool_factory is None:
+        if pool_factory is None and redis_factory is None:
             return None
         from taskq.auth import override_reload_schedule, reload_schedule_of
 
-        declared = reload_schedule_of(pool_factory)
+        declared = reload_schedule_of(pool_factory) if pool_factory is not None else None
         if declared is not None and (
             reload_interval is None or declared.configured == reload_interval
         ):
@@ -1359,7 +1561,7 @@ class TaskQ:
                 schema=self._schema,
                 redis_url=self._redis_url,
                 redis_protocol=self._redis_protocol,
-                redis_client=self._redis_client,
+                suppress_redis=self._redis_client is not None or self._redis_factory is not None,
                 caller_owned_connections=not self._pool_bound_is_ours,
             ).settings
         # The TLS mode the settings resolved: the pool below and the LISTEN
@@ -1391,6 +1593,9 @@ class TaskQ:
         # does not inherit a cadence from a pool nothing serves. Nothing is rolled
         # back after publication: the live pool's lease is the one in service.
         with rollback_unpublished_lease(self._pool_factory):
+            # The provisional JobsClient, held here until it is published: any
+            # failure below must release what only it owns (its exit stack).
+            provisional_client: JobsClient | None = None
             try:
                 pool = await self._build_opening_pool(
                     settings=settings, pool_command_timeout=pool_command_timeout
@@ -1445,7 +1650,6 @@ class TaskQ:
                     heartbeat_pool=pool,
                     pg_capabilities=pg_capabilities,
                 )
-                self._deps = deps
                 backend = PostgresBackend(
                     deps,
                     clock=SystemClock(),
@@ -1457,19 +1661,143 @@ class TaskQ:
                         else RECLAIM_EVENT_VISIBILITY_DELAY
                     ),
                 )
-                self._client = JobsClient(backend, settings=settings)
-                self._actors_client = ActorsClient(pool, schema=self._schema)
+                # The whole generation is built on locals and published below
+                # in one await-free block: an observer (redis_client,
+                # ping_redis(), redis_configured, pg_pool) sees either the
+                # closed client or the complete one, never a half-open
+                # generation whose Redis setup is still in flight.
+                client = JobsClient(backend, settings=settings)
+                provisional_client = client
                 if self._redis_client is not None:
-                    self._client._redis_client = self._redis_client  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ owns the JobsClient lifecycle; assigning the caller-owned redis_client directly bypasses _open_redis so the client is not entered on the exit stack, TaskQ.close() must not close a caller-owned client.
+                    client._adopt_redis_client(self._redis_client)  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ owns the JobsClient lifecycle; a caller-owned client is adopted rather than opened so it never enters the exit stack close() unwinds.
+                elif self._redis_factory is not None:
+                    # Stored on self as it is built: close() is the one owner
+                    # that releases this open's provisional resources, on the
+                    # failure path below as much as on a normal close.
+                    self._owned_redis = await self._build_owned_redis(operation="open")
+                    client._adopt_redis_client(self._owned_redis)  # pyright: ignore[reportPrivateUsage]  # Why: the factory client's ownership sits on TaskQ._owned_redis, so it must not enter the exit stack close() unwinds.
                 elif self._redis_url is not None:
-                    await self._client._open_redis(settings)  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ owns the JobsClient lifecycle; _open_redis is the canonical hook for the owner to call after construction.
+                    await client._open_redis(settings)  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ owns the JobsClient lifecycle; _open_redis is the canonical hook for the owner to call after construction.
+                actors = ActorsClient(pool, schema=self._schema)
+                # Publication: every write here is synchronous, so no task can
+                # observe a partially opened client.
+                self._deps = deps
+                self._actors_client = actors
+                self._client = client
+                provisional_client = None  # published: close() owns it now
                 self._start_credential_rotation()
             except BaseException:
                 # __aexit__ never runs when __aenter__ fails here. Release what
                 # this open built - and only that: close() deliberately leaves a
-                # caller-owned pool and Redis client alone.
-                await self.close()
+                # caller-owned pool and Redis client alone. An unpublished
+                # JobsClient is released through its own exit stack: a
+                # static-URL Redis client it opened is registered there and
+                # ``self._client`` cannot reach it yet.
+                try:
+                    await self.close()
+                finally:
+                    if provisional_client is not None:
+                        await provisional_client.close()
                 raise
+
+    async def _build_owned_redis(self, *, operation: Literal["open", "reload_credentials"]) -> Any:
+        """Build and eagerly open one factory-built Redis client.
+
+        Bounded at both steps, like the pool factory open: an unbounded
+        ``redis_factory()`` (the AAD token fetch lives inside it) or
+        ``initialize()`` (the first broker round trip) parks a client process
+        that arms no watchdogs, with nothing to report it. A client that fails
+        its eager setup is closed here, so the caller never holds a broken
+        handle; the caller owns the returned client once it returns.
+        """
+        factory = self._redis_factory
+        assert factory is not None  # guarded by every call site
+        consequence = (
+            "The open fails loudly; nothing was built."
+            if operation == "open"
+            else "The live client is untouched and still serving."
+        )
+        bound = _RELOAD_FACTORY_TIMEOUT_SECS
+        client: Any = None
+        factory_deadline = asyncio.timeout(bound)
+        try:
+            async with factory_deadline:
+                client = await factory()
+        except BaseException as exc:
+            if factory_deadline.expired():
+                raise TimeoutError(
+                    f"TaskQ.{operation}(): redis_factory did not return within {bound}s, "
+                    "the credential provider behind it (e.g. a token endpoint) is "
+                    f"black-holed. {consequence}"
+                ) from exc
+            raise
+        initialize_deadline = asyncio.timeout(bound)
+        try:
+            async with initialize_deadline:
+                await client.initialize()
+        except BaseException as exc:
+            # Released behind a tracked, shielded drain: this runs on the
+            # failure path of a call that may itself be cancelled, and a
+            # cancelled caller must not take the close down with it.
+            await self._await_drains(
+                [
+                    self._spawn_drain(
+                        close_redis_bounded(client, "client", CLOSE_TIMEOUT_SECS),
+                        name="taskq.client.redis_drain",
+                    )
+                ]
+            )
+            if initialize_deadline.expired():
+                raise TimeoutError(
+                    f"TaskQ.{operation}(): the factory-built Redis client's initialize() "
+                    f"did not complete within {bound}s, the broker is unreachable or "
+                    f"black-holed. {consequence}"
+                ) from exc
+            raise
+        return client
+
+    def _spawn_drain(self, drain: Coroutine[Any, Any, None], *, name: str) -> asyncio.Task[None]:
+        """Run one bounded close as a tracked background task.
+
+        Tracked in :attr:`_drain_tasks` so :meth:`close` joins every close a
+        cancelled rotation or a refused replacement left behind, and so a
+        caller's cancellation never cancels the close itself.
+        """
+        task = asyncio.create_task(drain, name=name)
+        self._drain_tasks.add(task)
+        task.add_done_callback(self._drain_tasks.discard)
+        return task
+
+    @staticmethod
+    async def _close_jobs_client(client: JobsClient) -> None:
+        """Close the inner ``JobsClient`` with a log-and-continue teardown boundary.
+
+        Unlike :func:`close_pool_bounded` and :func:`close_redis_bounded`,
+        :meth:`JobsClient.close` unwinds its own exit stack and can raise.
+        Logging here prevents :meth:`close`'s drain join from turning a
+        teardown failure into silent success while keeping remaining drains
+        running and preserving outer ``asyncio.CancelledError``.
+        """
+        try:
+            await client.close()
+        except Exception as exc:
+            logger.warning(
+                "client-teardown-close-error",
+                error_type=type(exc).__name__,
+                error=safe_exception_message(exc) or type(exc).__name__,
+            )
+
+    @staticmethod
+    async def _await_drains(drains: Sequence[asyncio.Task[None]]) -> None:
+        """Wait for tracked drains, shielding them from this caller's cancellation.
+
+        The ordinary failure path does not return before the released
+        resources are closed, while a cancelled caller leaves each close
+        running and tracked for :meth:`close` to join. Drain exceptions are
+        absorbed on purpose: the bounded close helpers report their own
+        failures, and a drain must never replace the error that caused it.
+        """
+        await asyncio.gather(*(asyncio.shield(task) for task in drains), return_exceptions=True)
 
     async def _build_opening_pool(
         self, *, settings: "TaskQSettings", pool_command_timeout: float | None
@@ -1536,13 +1864,14 @@ class TaskQ:
         return created
 
     def _start_credential_rotation(self) -> None:
-        """Run :meth:`reload_credentials` on the pool's :class:`ReloadSchedule`.
+        """Run :meth:`reload_credentials` on the client's :class:`ReloadSchedule`.
 
-        Started only when there is a cadence to run: a factory-built pool
-        whose schedule has an interval - configured, or derived from the
-        lease the factory was just granted in :meth:`open`. A token
-        provider's pool has neither and rotates only when
-        :meth:`reload_credentials` is called. The task is owned by the
+        Started only when there is a cadence to run: a factory-built resource
+        whose schedule has an interval - ``reload_interval``, or a lease
+        derived from the credential the PG factory was just granted in
+        :meth:`open`. A token provider's pool and a Redis factory have no lease
+        and rotate only when :meth:`reload_credentials` is called or an
+        interval is configured. The task is owned by the
         client, cancelled in :meth:`close`, and replaced by
         :meth:`_rearm_credential_rotation` when an explicit rotation changes
         the cadence. Every caller stops an armed timer first, so one client
@@ -1601,89 +1930,114 @@ class TaskQ:
             self._start_credential_rotation()
 
     async def close(self) -> None:
-        """Close the client and release the pool if owned.
+        """Close the client and release the resources TaskQ owns.
 
         Called automatically by ``__aexit__``. Safe to call explicitly.
         No-op if already closed. Detaches live handles before awaiting
         teardown so cancellation mid-close leaves a coherent closed state
-        and a subsequent :meth:`open` cleanly rebuilds owned resources. A
-        factory-built pool's active lease is released too, so a schedule shared
-        with other clients stops accounting for the closed pool.
+        and a subsequent :meth:`open` cleanly rebuilds owned resources. Every
+        factory-built resource (the pool and the Redis client) is closed
+        exactly once here; a factory-built pool's active lease is released too,
+        so a schedule shared with other clients stops accounting for it.
+        Caller-owned resources - a ``pool``, a ``redis_client``, and the
+        ``pg_provider`` / ``redis_provider`` objects themselves - are never
+        closed; every resource TaskQ built (from a DSN, or through
+        ``pool_factory`` / ``pg_provider`` / ``redis_factory`` /
+        ``redis_provider``) is.
         """
         # Cancel the rotation before taking the lock, so a scheduled rebuild
         # already inside reload_credentials is cut instead of holding the lock
         # against this teardown.
         await self._stop_credential_rotation()
-        async with self._reload_lock:
-            client = self._client
-            self._client = None
-            self._actors_client = None
-            self._deps = None
-            # A reload that was in flight when the sweep above ran can have
-            # re-armed the rotation after publishing its replacement; it is
-            # stopped here, under the lock that guards arming.
-            await self._stop_credential_rotation()
-            pool = self._pool if self._owns_pool else None
-            if self._owns_pool:
-                self._pool = None
-            try:
+        pool: asyncpg.Pool | None = None
+        try:
+            async with self._reload_lock:
+                # A reload that was in flight when the sweep above ran can have
+                # re-armed the rotation after publishing its replacement. Stop it
+                # before detaching anything; after detachment there is no await
+                # until every owned close is tracked.
+                await self._stop_credential_rotation()
+                client = self._client
+                self._client = None
+                self._actors_client = None
+                self._deps = None
+                owned_redis = self._owned_redis
+                self._owned_redis = None
+                pool = self._pool if self._owns_pool else None
+                if self._owns_pool:
+                    self._pool = None
                 if client is not None:
-                    await client.close()
-            finally:
+                    self._spawn_drain(
+                        self._close_jobs_client(client),
+                        name="taskq.client.jobs_drain",
+                    )
+                if owned_redis is not None:
+                    self._spawn_drain(
+                        close_redis_bounded(owned_redis, "client", CLOSE_TIMEOUT_SECS),
+                        name="taskq.client.redis_drain",
+                    )
                 if pool is not None:
-                    try:
-                        # Why bounded: an enqueue in flight at close time can stall
-                        # Pool.close() indefinitely against a dead PG.
-                        await close_pool_bounded(pool, "client", CLOSE_TIMEOUT_SECS)
-                    finally:
-                        # A caller-supplied schedule can outlive this client and
-                        # serve others; a closed pool no longer caps their cadence.
-                        from taskq.auth import release_active_lease
+                    # Why bounded: an enqueue in flight at close time can stall
+                    # Pool.close() indefinitely against a dead PG.
+                    self._spawn_drain(
+                        close_pool_bounded(pool, "client", CLOSE_TIMEOUT_SECS),
+                        name="taskq.client.pool_drain",
+                    )
+            while pending := tuple(task for task in self._drain_tasks if not task.done()):
+                # Current and replaced resources alike stay owned until their
+                # bounded closes finish. Cancelling close() leaves every drain
+                # running and tracked for a retry close().
+                await asyncio.gather(
+                    *(asyncio.shield(task) for task in pending),
+                    return_exceptions=True,
+                )
+        finally:
+            if pool is not None:
+                # A caller-supplied schedule can outlive this client and serve
+                # others; a logically closed pool no longer caps their cadence.
+                from taskq.auth import release_active_lease
 
-                        release_active_lease(self._pool_factory)
-        while pending := tuple(task for task in self._pool_drain_tasks if not task.done()):
-            # A cancelled reload leaves its old-pool close running by design.
-            # Shield each tracked drain while joining so cancelling close()
-            # keeps in-flight drains running and tracked for a retry close().
-            await asyncio.gather(
-                *(asyncio.shield(task) for task in pending),
-                return_exceptions=True,
-            )
+                release_active_lease(self._pool_factory)
 
     async def reload_credentials(self) -> None:
-        """Rebuild the pool from ``pool_factory`` and swap it in, live.
+        """Rebuild every factory-built resource and swap it in, live.
 
         The client-side counterpart of
         :func:`taskq.worker.deps.reload_credentials`, and the supported
-        replacement for reaching into ``_pool`` / ``_client``: it invokes the
-        factory (which fetches a fresh credential), atomically points every
-        subsystem that holds a pool - the backend deps behind
-        ``enqueue``/``get``/``list``/``cancel``, the :attr:`actors` client, and
-        the ``stream()`` poll - at the new pool, then closes the old
-        one with the same bounded drain used at ``close()``.
+        replacement for reaching into ``_pool`` / ``_client``: it invokes
+        ``pool_factory`` and/or ``redis_factory`` (each fetches a fresh
+        credential), atomically points every subsystem that holds one - the
+        backend deps behind ``enqueue``/``get``/``list``/``cancel``, the
+        :attr:`actors` client, the ``stream()`` poll, and :attr:`redis_client`
+        / :meth:`ping_redis` - at the replacements, then closes the old ones
+        with the same bounded drains used at ``close()``. An already-open
+        ``stream()`` / ``progress_stream()`` Redis subscription follows the
+        replacement too: its transport resolves the live handle per read
+        cycle, so the retired generation's drain is a transparent
+        resubscribe, not the end of the consumer's stream.
 
-        A username-bearing pair (a Vault lease) is rotated automatically on
-        the client's :class:`~taskq.auth.ReloadSchedule` - ``reload_interval``
-        when given, otherwise half the granted lease TTL - so this is the
-        on-demand path: call it on any signal your issuer gives you, or to
-        drop sessions opened under a revoked token. It is not needed for
-        the ordinary token refresh that :func:`taskq.auth.make_pg_pool_factory`
-        already does per physical connection. Concurrent calls (the
+        A PG credential pair (a Vault lease) is rotated automatically on the
+        client's :class:`~taskq.auth.ReloadSchedule` - ``reload_interval``
+        when given, otherwise half the granted lease TTL. A Redis
+        credential-backed client refreshes its credential per reconnect, so it
+        rotates only on ``reload_interval`` or on this call. Either way this is
+        the on-demand path: call it on any signal your issuer gives you, or to
+        drop sessions opened under a revoked token. Concurrent calls (the
         scheduled rotation and an explicit one) are serialized.
 
         Raises :class:`~taskq.exceptions.ClientNotOpenError` (a
         :class:`RuntimeError` subclass) if the client is not open, or
-        :class:`RuntimeError` if the pool is caller-owned (``pool=``) - TaskQ
-        must never close a pool it does not own, so the caller rotates that
-        one itself.
+        :class:`RuntimeError` if every resource is caller-owned - TaskQ must
+        never close something it does not own, so the caller rotates that one
+        itself.
 
-        If the factory fails, or the pool it returns stands in front of a
-        server below TaskQ's PostgreSQL floor, the exception propagates and
-        the **current pool is left untouched and serving**: a transient
-        token-endpoint outage, or a failover target the schema migrations
-        cannot run on, must not turn into a client outage. The refused
-        replacement's credential is not counted either - the cadence stays
-        the one the serving pool was granted.
+        The rotation is all-or-nothing. If a factory fails, or a replacement
+        pool stands in front of a server below TaskQ's PostgreSQL floor, the
+        exception propagates and **the current generation is left untouched
+        and serving**; the refused replacements are closed and any credential
+        lease they recorded is rolled back. A transient token-endpoint outage,
+        or a failover target the schema migrations cannot run on, must not turn
+        into a client outage.
 
         An explicit call that installs a pool with a different cadence - the
         granted lease tightened, recovered, appeared or went away - re-arms
@@ -1696,77 +2050,106 @@ class TaskQ:
         async with self._reload_lock:
             # close() may have won the lock while this call waited. Do not build
             # a replacement for a client that is no longer open.
-            if self._client is None or self._deps is None:
+            client = self._client
+            deps = self._deps
+            if client is None or deps is None:
                 raise ClientNotOpenError(
                     "TaskQ is not open, call open() before reload_credentials()"
                 )
-            if self._pool_factory is None:
+            if self._pool_factory is None and self._redis_factory is None:
                 raise RuntimeError(
-                    "TaskQ.reload_credentials() requires 'pool_factory' (or 'pg_provider'); "
-                    "a pool passed as 'pool=' is caller-owned and must be rotated by its owner."
+                    "TaskQ.reload_credentials() requires 'pool_factory', 'pg_provider', "
+                    "'redis_factory' or 'redis_provider'; a pool passed as 'pool=' or a "
+                    "client passed as 'redis_client=' is caller-owned and must be "
+                    "rotated by its owner."
                 )
-            old_pool = self._pool
+            # Old resources reachable by this rotation only: a Redis-only
+            # rotation has no pool to replace and must never close the DSN pool
+            # serving beside it (and vice versa).
+            old_pool = self._pool if self._pool_factory is not None else None
+            old_redis = self._owned_redis if self._redis_factory is not None else None
             schedule = self._reload_schedule
             interval_before = schedule.interval if schedule is not None else None
-            # Everything the factory records from here until the replacement is
-            # published belongs to a pool that may still be refused (the
+            new_pool: asyncpg.Pool | None = None
+            new_redis: Any = None
+            capabilities: PgCapabilities | None = None
+            actors: ActorsClient | None = None
+            # Everything the factories record from here until the replacements
+            # are published belongs to resources that may still be refused (the
             # PostgreSQL floor probe) or abandoned (cancellation): roll it back
-            # with that pool, so the serving pool's lease stands. Publication
-            # ends the block - a drain of the old pool that is then cancelled
-            # must keep the new pool's lease in effect.
+            # with them, so the serving generation's lease stands. Publication
+            # ends the block - a drain of the old resources that is then
+            # cancelled must keep the new generation's lease in effect.
             with rollback_unpublished_lease(self._pool_factory):
-                # Built before anything is swapped, so a factory failure leaves the
-                # live pool in place, see the docstring. Why bounded: a hung token
-                # endpoint must fail the rotation loudly (the live pool keeps
-                # serving), never wedge the client, the same bound the worker's
-                # reload_credentials applies to its identical factory calls.
                 try:
-                    new_pool = await asyncio.wait_for(
-                        self._pool_factory(), timeout=_RELOAD_FACTORY_TIMEOUT_SECS
-                    )
-                except TimeoutError as exc:
-                    raise TimeoutError(
-                        f"TaskQ.reload_credentials(): pool_factory did not return "
-                        f"within {_RELOAD_FACTORY_TIMEOUT_SECS}s, the live pool is "
-                        "untouched and still serving. Check the credential provider "
-                        "behind TaskQ 'pool_factory'."
-                    ) from exc
-
-                # The rotated pool may reach a different server (a failover
-                # target, a cluster rolled back a major), so its capabilities
-                # are re-probed before it is published: the client's statements
-                # assume PG 18+ SQL, and the old answer describes the server the
-                # OLD pool reached. A refused replacement is closed here rather
-                # than leaked; the live pool keeps serving.
-                try:
-                    capabilities = await self._probe_pg_floor(
-                        new_pool,
-                        prefer_sql=self._deps.settings.pg_is_pooled,
-                        probe_timeout=self._capability_probe_timeout(),
-                        operation="reload_credentials",
-                    )
+                    if self._pool_factory is not None:
+                        new_pool, capabilities = await self._build_reloaded_pool(deps)
+                    if self._redis_factory is not None:
+                        new_redis = await self._build_owned_redis(operation="reload_credentials")
+                    if new_pool is not None:
+                        # Construct every replacement before publication, inside
+                        # the rollback boundary: a failure here drains both
+                        # provisional resources and leaves the live generation alone.
+                        actors = ActorsClient(new_pool, schema=self._schema)
                 except BaseException:
-                    await close_pool_bounded(new_pool, "client-reload", CLOSE_TIMEOUT_SECS)
+                    # A refusal or cancellation before publication leaves the
+                    # live generation serving. The provisional replacements
+                    # leave behind tracked, shielded drains so a cancelled
+                    # caller cannot cancel their close out from under them
+                    # (close() joins anything still running).
+                    provisional: list[asyncio.Task[None]] = []
+                    if new_pool is not None:
+                        provisional.append(
+                            self._spawn_drain(
+                                close_pool_bounded(new_pool, "client-reload", CLOSE_TIMEOUT_SECS),
+                                name="taskq.client.pool_drain",
+                            )
+                        )
+                    if new_redis is not None:
+                        provisional.append(
+                            self._spawn_drain(
+                                close_redis_bounded(new_redis, "client-reload", CLOSE_TIMEOUT_SECS),
+                                name="taskq.client.redis_drain",
+                            )
+                        )
+                    await self._await_drains(provisional)
                     raise
 
-                self._pool = new_pool
-                self._deps.worker_pool = new_pool
-                self._deps.heartbeat_pool = new_pool
-                self._deps.pg_capabilities = capabilities
-                # Rebuilt rather than mutated: ActorsClient takes its pool at
-                # construction and is a cheap, stateless facade over it.
-                self._actors_client = ActorsClient(new_pool, schema=self._schema)
+                # Publication: every write below is synchronous, so a reader
+                # observes the old generation or the whole new one.
+                if new_pool is not None:
+                    assert capabilities is not None  # built with every replacement pool
+                    assert actors is not None  # constructed with every replacement pool
+                    self._pool = new_pool
+                    deps.worker_pool = new_pool
+                    deps.heartbeat_pool = new_pool
+                    deps.pg_capabilities = capabilities
+                    self._actors_client = actors
+                if new_redis is not None:
+                    # Adopted on the live client rather than by replacing it:
+                    # the JobsClient stays the one facade over a shared backend,
+                    # so its capacity cache and any static-URL Redis client on
+                    # its exit stack keep their owner across a rotation.
+                    client._adopt_redis_client(new_redis)  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ owns the JobsClient lifecycle and the factory client it just installed.
+                    self._owned_redis = new_redis
 
-            drain: asyncio.Task[None] | None = None
+            drains: list[asyncio.Task[None]] = []
+            # Start the tracked drains before re-arming: cancellation while
+            # the old timer reaps must not strand the replaced resources open.
             if old_pool is not None:
-                # Start the tracked drain before re-arming: cancellation while
-                # the old timer reaps must not strand the replaced pool open.
-                drain = asyncio.create_task(
-                    close_pool_bounded(old_pool, "client-reload", CLOSE_TIMEOUT_SECS),
-                    name="taskq.client.pool_drain",
+                drains.append(
+                    self._spawn_drain(
+                        close_pool_bounded(old_pool, "client-reload", CLOSE_TIMEOUT_SECS),
+                        name="taskq.client.pool_drain",
+                    )
                 )
-                self._pool_drain_tasks.add(drain)
-                drain.add_done_callback(self._pool_drain_tasks.discard)
+            if old_redis is not None:
+                drains.append(
+                    self._spawn_drain(
+                        close_redis_bounded(old_redis, "client-reload", CLOSE_TIMEOUT_SECS),
+                        name="taskq.client.redis_drain",
+                    )
+                )
 
             # A rotation this client's own timer started re-reads the cadence on
             # its next wait; only an explicit call has to restart a loop parked
@@ -1774,12 +2157,60 @@ class TaskQ:
             if asyncio.current_task() is not self._reload_task:
                 await self._rearm_credential_rotation(interval_before)
 
-            if drain is not None:
-                # Why bounded: an enqueue in flight on the old pool can stall
-                # Pool.close() indefinitely against a dead PG. Shield the
-                # tracked task so cancelling the reload cannot orphan the
-                # close; close() joins any drain still outstanding.
-                await asyncio.shield(drain)
+            if drains:
+                # Why bounded: an enqueue in flight on the old pool, or a wedged
+                # broker on the old Redis client, can stall close() indefinitely.
+                # Shielded so cancelling the reload cannot orphan them; close()
+                # joins any drain still outstanding.
+                await self._await_drains(drains)
+
+    async def _build_reloaded_pool(
+        self, deps: _ClientDeps
+    ) -> tuple["asyncpg.Pool", PgCapabilities]:
+        """Build and floor-probe one replacement pool for a rotation.
+
+        Built before anything is swapped, so a factory failure or a server
+        below TaskQ's floor leaves the live pool in place (see
+        :meth:`reload_credentials`). Why bounded: a hung token endpoint must
+        fail the rotation loudly, never wedge the client, the same bound the
+        worker's reload applies to its identical factory calls.
+        """
+        factory = self._pool_factory
+        assert factory is not None  # guarded by the call site
+        try:
+            new_pool = await asyncio.wait_for(factory(), timeout=_RELOAD_FACTORY_TIMEOUT_SECS)
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"TaskQ.reload_credentials(): pool_factory did not return "
+                f"within {_RELOAD_FACTORY_TIMEOUT_SECS}s, the live pool is "
+                "untouched and still serving. Check the credential provider "
+                "behind TaskQ 'pool_factory'."
+            ) from exc
+
+        # The rotated pool may reach a different server (a failover target, a
+        # cluster rolled back a major), so its capabilities are re-probed
+        # before it is published: the client's statements assume PG 18+ SQL,
+        # and the old answer describes the server the OLD pool reached. A
+        # refused replacement is closed behind a tracked drain rather than
+        # inline, so a cancelled rotation cannot leak it.
+        try:
+            capabilities = await self._probe_pg_floor(
+                new_pool,
+                prefer_sql=deps.settings.pg_is_pooled,
+                probe_timeout=self._capability_probe_timeout(),
+                operation="reload_credentials",
+            )
+        except BaseException:
+            await self._await_drains(
+                [
+                    self._spawn_drain(
+                        close_pool_bounded(new_pool, "client-reload", CLOSE_TIMEOUT_SECS),
+                        name="taskq.client.pool_drain",
+                    )
+                ]
+            )
+            raise
+        return new_pool, capabilities
 
     async def __aenter__(self) -> "TaskQ":
         await self.open()
@@ -1906,8 +2337,9 @@ class TaskQ:
         """The live Redis client, or ``None`` when Redis is unconfigured.
 
         Delegates to the open :class:`JobsClient` (no second copy of the
-        handle), so it observes both a caller-supplied ``redis_client``
-        and the one ``open()`` builds from ``redis_url``. Raises
+        handle), so it observes a caller-supplied ``redis_client``, the one
+        ``open()`` builds from ``redis_url``, and the live client a
+        ``redis_factory`` / ``redis_provider`` rotation installed. Raises
         :class:`~taskq.exceptions.ClientNotOpenError` (a :class:`RuntimeError`
         subclass) if called before ``open()`` or after ``close()``.
         """
@@ -1918,8 +2350,9 @@ class TaskQ:
         """Whether a Redis client is configured on this client.
 
         Zero I/O, and usable before :meth:`open` (it reads the
-        constructor's ``redis_client=`` / ``redis_url=``) and after —
-        once open it reflects the live :class:`JobsClient`'s
+        constructor's ``redis_client=`` / ``redis_factory=`` /
+        ``redis_provider=`` / ``redis_url=``)
+        and after — once open it reflects the live :class:`JobsClient`'s
         configuration. A configuration predicate, not a health check:
         ``True`` does not imply the broker is reachable, and after
         :meth:`close` it still reports the constructor's configuration.
@@ -1927,15 +2360,20 @@ class TaskQ:
         """
         if self._client is not None:
             return self._client.redis_configured
-        return self._redis_client is not None or self._redis_url is not None
+        return (
+            self._redis_client is not None
+            or self._redis_factory is not None
+            or self._redis_url is not None
+        )
 
     async def ping_redis(self, *, timeout: float = 2.0) -> bool:  # noqa: ASYNC109  # Why: timeout is part of the public API contract; the probe runs under asyncio.timeout internally
         """Probe broker connectivity with one bounded ``PING``.
 
         Uses the open :class:`JobsClient`'s Redis handle (no second
-        copy), so it observes both a caller-supplied
-        ``redis_client`` and the one :meth:`open` builds from
-        ``redis_url``. Returns ``bool(result)`` — ``True`` on ``PONG`` —
+        copy), so it observes a caller-supplied ``redis_client``, the one
+        :meth:`open` builds from ``redis_url``, and the live client a
+        ``redis_factory`` / ``redis_provider`` rotation installed.
+        Returns ``bool(result)`` — ``True`` on ``PONG`` —
         within ``timeout`` seconds. Raises :class:`ValueError` for a
         ``timeout`` that cannot bound the probe (``bool``, non-numeric,
         ``nan``, ``inf``, ``<= 0``),
@@ -2599,6 +3037,11 @@ class TaskQ:
           state-change event to the job's Redis channel, so a transition
           is delivered as it happens; the row is re-read from Postgres
           every ``poll_timeout`` seconds (default 30) as the safety net.
+          A credential rotation that replaces the client's Redis handle
+          is followed transparently: the stream resubscribes on the
+          replacement generation, and any event published during the
+          swap's brief disconnect is covered by that same safety-net
+          re-read, exactly like a dropped pub/sub message.
         * **Postgres only** - nothing announces a job's transitions over
           NOTIFY, so the row is re-read through the client's pool every
           ``min(poll_timeout, 0.5)`` seconds: a terminal write is observed
@@ -2624,8 +3067,10 @@ class TaskQ:
 
         Raises
         ------
-        RuntimeError
-            Called before ``tq.open()`` or outside an ``async with`` block.
+        ClientNotOpenError
+            Called before ``tq.open()``, after ``tq.close()``, outside an
+            ``async with`` block, or if the client closes before the Redis
+            subscription opens (subclass of :class:`RuntimeError`).
         KeyError
             The job does not exist — at the opening read, or on any later
             poll whose row has been pruned in the meantime (the stream
@@ -2647,7 +3092,6 @@ class TaskQ:
         redis_client = client.redis_client
         gen: AsyncGenerator[JobEvent, None] = (
             _stream_redis(
-                redis_client,
                 self._schema,
                 job_id,
                 client,
@@ -2702,7 +3146,9 @@ class TaskQ:
         parent-linked row without a canonical ``root_job_id`` marker).
 
         Raises:
-            RuntimeError: called before ``open()`` or after ``close()``.
+            ClientNotOpenError: called before ``open()``, after ``close()``,
+                or if the client closes before the Redis subscription opens
+                (subclass of :class:`RuntimeError`).
             KeyError: the job exists in neither ``jobs`` nor
                 ``jobs_archive``. Tree mode reads after subscribing and
                 releases the subscription before this escapes.
@@ -2724,12 +3170,15 @@ class TaskQ:
         # aclosing: the transport chain is closed FROM here on every exit that
         # is not its own exhaustion (a consumer ``break``), so no generator is
         # left for the GC's asyncgen finalizer and the pubsub is released
-        # inside the call.
+        # inside the call. The Redis client is resolved live from the client
+        # per read cycle, so an already-open stream follows a credential
+        # rotation onto the replacement handle instead of dying with - or
+        # silently outliving - the retired one.
         async with contextlib.aclosing(
             progress_event_stream(
                 client.backend,
                 job_id,
-                redis_client=client.redis_client,
+                resolve_redis_client=lambda: client.redis_client,
                 schema_name=self._schema,
                 include_children=include_children,
                 missing_is_error=True,
@@ -3017,7 +3466,6 @@ async def _stream_pg(
 
 
 async def _stream_redis(
-    redis_client: Any,
     schema: str,
     job_id: JobId,
     client: JobsClient,
@@ -3033,8 +3481,16 @@ async def _stream_redis(
     :class:`~taskq.progress._events.ProgressEvent` JSON (not ``JobEvent``);
     on each message the authoritative row is re-fetched via
     ``backend.get(job_id)`` to produce a ``JobEvent``.
+
+    The client is resolved through *client* per read cycle rather than
+    frozen here, so a credential rotation that swaps the client's live
+    handle is followed onto the replacement generation instead of ending
+    the stream when the retired handle's pubsub is drained.
     """
     from taskq.client._transport import parse_progress_event, redis_event_stream
+
+    def _live_redis_client() -> Any | None:
+        return client.redis_client
 
     channel = progress_channel(schema, job_id)
     state = {"last_seq": last_seq, "last_status": last_status}
@@ -3062,7 +3518,7 @@ async def _stream_redis(
     # loop-leak guard names, and an unbounded delay on the cleanup.
     async with contextlib.aclosing(
         redis_event_stream(
-            redis_client,
+            _live_redis_client,
             channel,
             poll_timeout=poll_timeout,
             decode_message=decode,

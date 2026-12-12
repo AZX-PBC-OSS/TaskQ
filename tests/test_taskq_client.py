@@ -2,15 +2,16 @@
 
 Covers lifecycle (open/close/context-manager), constructor validation, and the
 public job operations (enqueue, get, get_row, list, cancel, stream), most against
-a real Postgres backend. The Redis configuration predicate and the bounded broker
-probe are covered hermetically over ``_StubPool`` and a scripted Redis double, and
-again against the live broker in ``TestLiveResourceAccessors``.
+a real Postgres backend. The Redis configuration predicate, the bounded broker
+probe, and the credential-injected Redis client are covered hermetically over
+``_StubPool`` and scripted Redis doubles, and again against the live broker in
+``TestLiveResourceAccessors`` and ``TestLiveRedisCredentialInjection``.
 """
 
 import asyncio
 import contextlib
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from typing import Any, Self, cast
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
@@ -22,14 +23,18 @@ from pydantic import BaseModel, TypeAdapter
 
 from taskq import TaskQ, actor
 from taskq._ids import new_base62, new_job_id
+from taskq.auth import RedisCredential
 from taskq.backend._enqueue import _enqueue_on_conn
 from taskq.backend._protocol import Backend, JobFilter, JobId, JobRow
 from taskq.backend._sql_templates import render as render_sql
 from taskq.backend.clock import SystemClock
 from taskq.client._handle import JobHandle
 from taskq.client._taskq import JobEvent, _stream_pg, _stream_redis
+from taskq.constants import progress_channel
 from taskq.exceptions import ClientNotOpenError, IdempotencyKeyLockTimeoutError
 from taskq.migrate import apply_pending
+from taskq.settings import TaskQSettings
+from taskq.testing.assertions import wait_for_condition
 from taskq.testing.jobs import make_enqueue_args
 from taskq.types import CancelResult
 from tests._pg_capability_stub import pg_capability_checkout
@@ -663,6 +668,313 @@ class TestLiveResourceAccessors:
 
         with pytest.raises(ClientNotOpenError):
             await tq.ping_redis()
+
+
+# ---------------------------------------------------------------------------
+# TestLiveRedisCredentialInjection - redis_factory / redis_provider / enable_redis
+# against the live PostgreSQL and Redis containers, through the public client.
+# ---------------------------------------------------------------------------
+
+
+class _ObservedLiveRedis:
+    """One live broker client, plus the releases its owner performed on it.
+
+    redis-py exposes no public closed-pool signal and reconnects lazily, so a
+    closed handle still answers ``ping()``. The factory's return value - the
+    caller-supplied boundary - therefore carries the release count, while every
+    operation still reaches the real broker.
+    """
+
+    def __init__(self, client: Any) -> None:
+        self.client = client
+        self.aclose_calls = 0
+        self.pubsub_calls = 0
+
+    async def initialize(self) -> Self:
+        await self.client.initialize()
+        return self
+
+    async def ping(self) -> bool:
+        return bool(await self.client.ping())
+
+    def pubsub(self) -> Any:
+        self.pubsub_calls += 1
+        return self.client.pubsub()
+
+    async def aclose(self) -> None:
+        self.aclose_calls += 1
+        await self.client.aclose()
+
+
+class _StaticRedisProvider:
+    """Minimal :class:`taskq.RedisCredentialProvider`, counting its fetches.
+
+    The shared container requires no password, so any pair authenticates; what
+    the count proves is that each client build consulted the provider.
+    """
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def get_redis_credential(self) -> RedisCredential:
+        self.calls += 1
+        return RedisCredential(username="default", password="taskq")
+
+
+class TestLiveRedisCredentialInjection:
+    """Client Redis DI against a real broker: open, ping, rotate, close."""
+
+    async def test_factory_built_redis_client_pings_and_rotates_onto_a_fresh_handle(
+        self, pg_dsn: str, module_redis_url: str
+    ) -> None:
+        """``redis_factory=`` is opened, served, rotated and released by TaskQ."""
+        redis_async = pytest.importorskip("redis.asyncio", reason="the [redis] extra")
+        await _migrate(pg_dsn)
+        built: list[_ObservedLiveRedis] = []
+
+        async def _factory() -> _ObservedLiveRedis:
+            client = _ObservedLiveRedis(redis_async.Redis.from_url(module_redis_url))
+            built.append(client)
+            return client
+
+        tq = TaskQ(dsn=pg_dsn, redis_factory=_factory, schema=_SCHEMA_LABEL)
+        await tq.open()
+        try:
+            assert tq.redis_configured is True
+            assert tq.redis_client is built[0]
+            assert await tq.ping_redis() is True
+
+            await tq.reload_credentials()
+
+            assert len(built) == 2
+            assert built[0].aclose_calls == 1, "the rotation must release the handle it replaced"
+            assert built[1].aclose_calls == 0
+            assert tq.redis_client is built[1]
+            assert await tq.ping_redis() is True
+            # The client's other resources still serve after the swap.
+            await tq.list(JobFilter())
+        finally:
+            await tq.close()
+
+        assert built[1].aclose_calls == 1, "close() must release the terminal handle"
+
+    async def test_provider_backed_redis_client_pings_and_rotates_onto_a_fresh_handle(
+        self, pg_dsn: str, module_redis_url: str
+    ) -> None:
+        """``redis_provider=`` reaches the broker, and leaves caller-owned resources alone."""
+        redis_async = pytest.importorskip("redis.asyncio", reason="the [redis] extra")
+        await _migrate(pg_dsn)
+        pool = await asyncpg.create_pool(dsn=pg_dsn, min_size=1, max_size=2)
+        assert pool is not None
+        provider = _StaticRedisProvider()
+        try:
+            tq = TaskQ(
+                pool=pool,
+                redis_url=module_redis_url,
+                redis_provider=provider,
+                schema=_SCHEMA_LABEL,
+            )
+            await tq.open()
+            try:
+                assert tq.redis_configured is True
+                first = tq.redis_client
+                assert isinstance(first, redis_async.Redis)
+                assert await tq.ping_redis() is True
+                fetches_before = provider.calls
+
+                await tq.reload_credentials()
+
+                # A fresh handle authenticates from a fresh credential.
+                assert provider.calls > fetches_before
+                second = tq.redis_client
+                assert isinstance(second, redis_async.Redis)
+                assert second is not first
+                assert await tq.ping_redis() is True
+                assert not pool.is_closing(), "a Redis rotation never closes a caller-owned pool"
+            finally:
+                await tq.close()
+
+            assert not pool.is_closing()
+            # The provider is caller-owned: nothing TaskQ did disabled it.
+            assert (await provider.get_redis_credential()).username == "default"
+        finally:
+            await pool.close()
+
+    async def test_redis_stream_remains_live_across_credential_rotation(
+        self, pg_dsn: str, module_redis_url: str
+    ) -> None:
+        """A successful Redis rotation must not strand an already-open job stream."""
+        redis_async = pytest.importorskip("redis.asyncio", reason="the [redis] extra")
+        await _migrate(pg_dsn)
+        built: list[_ObservedLiveRedis] = []
+
+        async def _factory() -> _ObservedLiveRedis:
+            client = _ObservedLiveRedis(redis_async.Redis.from_url(module_redis_url))
+            built.append(client)
+            return client
+
+        tq = TaskQ(
+            dsn=pg_dsn,
+            redis_factory=_factory,
+            schema=_SCHEMA_LABEL,
+            poll_timeout=0.05,
+        )
+        await tq.open()
+        consumer: asyncio.Task[None] | None = None
+        try:
+            handle = await tq.enqueue(_test_actor, _Payload())
+            events: list[JobEvent] = []
+
+            async def _consume() -> None:
+                async for event in tq.stream(handle.job_id):
+                    events.append(event)
+
+            consumer = asyncio.create_task(_consume())
+            channel = progress_channel(_SCHEMA_LABEL, handle.job_id)
+
+            async def _subscribed(client: _ObservedLiveRedis) -> bool:
+                if client.pubsub_calls < 1:
+                    return False
+                counts = await client.client.pubsub_numsub(channel)
+                return any(name == channel.encode() and count >= 1 for name, count in counts)
+
+            await wait_for_condition(
+                lambda: _subscribed(built[0]), description="the job's Redis subscription"
+            )
+            await tq.reload_credentials()
+            assert len(built) == 2
+            assert built[0].aclose_calls == 1, "the rotation must release the handle it replaced"
+            assert built[1].aclose_calls == 0
+            # Wait until the open stream has moved its subscription onto the
+            # replacement handle before writing terminal state; otherwise the
+            # safety-net Postgres poll would terminate the stream even if the
+            # subscription stayed on or resurrected built[0].
+            await wait_for_condition(
+                lambda: _subscribed(built[1]),
+                description="the job's Redis subscription on the replacement handle",
+            )
+            assert built[0].pubsub_calls == 1
+            assert built[1].pubsub_calls == 1
+            await _set_job_status(tq.pg_pool, _SCHEMA_LABEL, handle.job_id, "succeeded")
+            await asyncio.wait_for(consumer, timeout=5.0)
+
+            assert events[-1].status == "succeeded"
+            assert events[-1].terminal is True
+        finally:
+            if consumer is not None:
+                consumer.cancel()
+                await asyncio.gather(consumer, return_exceptions=True)
+            await tq.close()
+
+        assert built[0].aclose_calls == 1
+        assert built[1].aclose_calls == 1, "close() must release the terminal handle"
+
+    async def test_progress_streams_follow_the_rotated_redis_generation(
+        self, pg_dsn: str, module_redis_url: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Already-open progress streams - the facade's and a handle's - move
+        onto the replacement Redis client a rotation installs, rather than
+        ending with the retired one or silently reading it forever.
+
+        The two consumers cover both live-handle wirings: ``TaskQ
+        .progress_stream`` resolves through the open client, and the handle's
+        stream resolves through the JobsClient it was created with (the
+        handle carries no frozen Redis client of its own).
+        """
+        from taskq.client import _transport
+        from taskq.progress._events import ProgressEvent
+
+        redis_async = pytest.importorskip("redis.asyncio", reason="the [redis] extra")
+        # The progress transport's safety-net cadence is its own 30 s constant,
+        # not the client's poll_timeout; shrink it so the terminal write (made
+        # through PostgreSQL only, the fire-and-forget channel never speaking)
+        # is observed in test time.
+        monkeypatch.setattr(_transport, "PROGRESS_STREAM_POLL_TIMEOUT_SECS", 0.05)
+        await _migrate(pg_dsn)
+        built: list[_ObservedLiveRedis] = []
+
+        async def _factory() -> _ObservedLiveRedis:
+            client = _ObservedLiveRedis(redis_async.Redis.from_url(module_redis_url))
+            built.append(client)
+            return client
+
+        tq = TaskQ(
+            dsn=pg_dsn,
+            redis_factory=_factory,
+            schema=_SCHEMA_LABEL,
+        )
+        await tq.open()
+        consumers: list[asyncio.Task[None]] = []
+        try:
+            handle = await tq.enqueue(_test_actor, _Payload())
+            facade_events: list[ProgressEvent] = []
+            handle_events: list[ProgressEvent] = []
+
+            async def _consume_facade() -> None:
+                async for event in tq.progress_stream(handle.job_id):
+                    facade_events.append(event)
+
+            async def _consume_handle() -> None:
+                async for event in handle.progress_stream():
+                    handle_events.append(event)
+
+            consumers = [
+                asyncio.create_task(_consume_facade()),
+                asyncio.create_task(_consume_handle()),
+            ]
+            channel = progress_channel(_SCHEMA_LABEL, handle.job_id)
+
+            async def _both_subscribed(client: _ObservedLiveRedis) -> bool:
+                counts = await client.client.pubsub_numsub(channel)
+                return any(name == channel.encode() and count >= 2 for name, count in counts)
+
+            await wait_for_condition(
+                lambda: _both_subscribed(built[0]), description="both progress subscriptions"
+            )
+            await tq.reload_credentials()
+            # The observable contract: the subscriptions now ride the
+            # replacement generation, not a resurrected connection on the
+            # retired one redis-py would have silently re-dialled.
+            await wait_for_condition(
+                lambda: _both_subscribed(built[1]),
+                description="both progress subscriptions on the replacement handle",
+            )
+            await _set_job_status(tq.pg_pool, _SCHEMA_LABEL, handle.job_id, "succeeded")
+            await asyncio.wait_for(asyncio.gather(*consumers), timeout=5.0)
+
+            assert facade_events[-1].status == "succeeded"
+            assert facade_events[-1].terminal is True
+            assert handle_events[-1].status == "succeeded"
+            assert handle_events[-1].terminal is True
+        finally:
+            for consumer in consumers:
+                consumer.cancel()
+            await asyncio.gather(*consumers, return_exceptions=True)
+            await tq.close()
+
+    async def test_enable_redis_false_opens_postgres_only_from_shared_settings(
+        self, pg_dsn: str, module_redis_url: str
+    ) -> None:
+        """The opt-out drops a settings-carried broker without mutating the settings."""
+        await _migrate(pg_dsn)
+        settings = TaskQSettings.load_from_dict(
+            {
+                "TASKQ_PG_DSN": pg_dsn,
+                "TASKQ_SCHEMA_NAME": _SCHEMA_LABEL,
+                "TASKQ_REDIS_URL": module_redis_url,
+            }
+        )
+        async with TaskQ(settings=settings, enable_redis=False) as tq:
+            assert tq.redis_configured is False
+            assert tq.redis_client is None
+            with pytest.raises(RuntimeError, match="not configured"):
+                await tq.ping_redis()
+            # The client serves real PostgreSQL work with Redis opted out.
+            await tq.list(JobFilter())
+
+        assert str(settings.redis_url) == module_redis_url, (
+            "the caller's settings are never mutated"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1588,10 +1900,12 @@ class TestStreamRedisInternals:
         pubsub.get_message = _get_message
         redis_client = MagicMock(spec=["pubsub"])
         redis_client.pubsub.return_value = pubsub
+        # The mock rides where production puts the live handle: on the
+        # JobsClient, which _stream_redis resolves per read cycle.
+        client._redis_client = redis_client  # pyright: ignore[reportPrivateUsage]  # Why: test-only injection of the mock redis client
 
         with pytest.raises(KeyError):
             async for _ in _stream_redis(
-                redis_client,
                 settings_schema,
                 job_id,
                 client,

@@ -900,8 +900,10 @@ async def test_stream_redis_yields_job_events_on_state_change() -> None:
     redis_client.pubsub.return_value = pubsub
 
     events: list[JobEvent] = []
+    # The mock rides where production puts the live handle: on the
+    # JobsClient, which _stream_redis resolves per read cycle.
+    client._redis_client = redis_client  # type: ignore[assignment] # Why: test-only injection of the mock redis client
     async for event in _stream_redis(
-        redis_client,
         _SCHEMA_LABEL,
         cast(JobId, _JOB_ID),
         client,
@@ -940,8 +942,10 @@ async def test_stream_redis_skips_malformed_messages() -> None:
     redis_client.pubsub.return_value = pubsub
 
     events: list[JobEvent] = []
+    # The mock rides where production puts the live handle: on the
+    # JobsClient, which _stream_redis resolves per read cycle.
+    client._redis_client = redis_client  # type: ignore[assignment] # Why: test-only injection of the mock redis client
     async for event in _stream_redis(
-        redis_client,
         _SCHEMA_LABEL,
         cast(JobId, _JOB_ID),
         client,
@@ -970,8 +974,10 @@ async def test_stream_redis_timeout_triggers_re_fetch() -> None:
     redis_client.pubsub.return_value = pubsub
 
     events: list[JobEvent] = []
+    # The mock rides where production puts the live handle: on the
+    # JobsClient, which _stream_redis resolves per read cycle.
+    client._redis_client = redis_client  # type: ignore[assignment] # Why: test-only injection of the mock redis client
     async for event in _stream_redis(
-        redis_client,
         _SCHEMA_LABEL,
         cast(JobId, _JOB_ID),
         client,
@@ -1003,8 +1009,10 @@ async def test_stream_redis_skips_data_none() -> None:
     redis_client.pubsub.return_value = pubsub
 
     events: list[JobEvent] = []
+    # The mock rides where production puts the live handle: on the
+    # JobsClient, which _stream_redis resolves per read cycle.
+    client._redis_client = redis_client  # type: ignore[assignment] # Why: test-only injection of the mock redis client
     async for event in _stream_redis(
-        redis_client,
         _SCHEMA_LABEL,
         cast(JobId, _JOB_ID),
         client,
@@ -1039,8 +1047,10 @@ async def test_stream_redis_no_duplicate_on_same_state() -> None:
     redis_client.pubsub.return_value = pubsub
 
     events: list[JobEvent] = []
+    # The mock rides where production puts the live handle: on the
+    # JobsClient, which _stream_redis resolves per read cycle.
+    client._redis_client = redis_client  # type: ignore[assignment] # Why: test-only injection of the mock redis client
     async for event in _stream_redis(
-        redis_client,
         _SCHEMA_LABEL,
         cast(JobId, _JOB_ID),
         client,
@@ -1072,8 +1082,10 @@ async def test_stream_redis_cleanup_on_terminal() -> None:
     redis_client.pubsub.return_value = pubsub
 
     events: list[JobEvent] = []
+    # The mock rides where production puts the live handle: on the
+    # JobsClient, which _stream_redis resolves per read cycle.
+    client._redis_client = redis_client  # type: ignore[assignment] # Why: test-only injection of the mock redis client
     async for event in _stream_redis(
-        redis_client,
         _SCHEMA_LABEL,
         cast(JobId, _JOB_ID),
         client,

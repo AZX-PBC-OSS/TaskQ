@@ -26,7 +26,7 @@ from taskq._ids import canonical_job_id
 from taskq.backend._protocol import Backend, JobId, JobRow, JobStatus
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import ROOT_JOB_ID_METADATA_KEY, progress_channel, progress_root_channel
-from taskq.exceptions import StreamUnavailable
+from taskq.exceptions import ClientNotOpenError, StreamUnavailable
 from taskq.progress._events import ProgressEvent
 from taskq.progress._tree import MAX_DRAINED_TREE_FRAMES, RootTreeTracker, TreeEnvelopeVerdict
 
@@ -106,6 +106,24 @@ def _is_infra_error(exc: BaseException) -> bool:
     return isinstance(exc, (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError))
 
 
+def _is_redis_connection_error(exc: BaseException) -> bool:
+    """Whether *exc* is redis-py's own ``ConnectionError``.
+
+    Lazy import: this module stays importable - and its mock-based tests
+    runnable - without the optional ``[redis]`` extra, and the
+    classification runs on whatever error escapes the broker loop (an
+    asyncio ``TimeoutError`` from the read bound among them, which those
+    tests raise with no driver involved). An absent driver therefore
+    answers ``False`` - nothing can be its ``ConnectionError`` - rather
+    than letting the ``ImportError`` replace the error being classified.
+    """
+    try:
+        from redis.exceptions import ConnectionError as RedisConnectionError
+    except ImportError:
+        return False
+    return isinstance(exc, RedisConnectionError)
+
+
 def _is_terminal(event: Any) -> bool:
     return bool(getattr(event, "terminal", None))
 
@@ -146,7 +164,7 @@ def parse_progress_event(raw_str: str, *, job_id: JobId) -> ProgressEvent | None
 
 
 async def redis_event_stream[EventT](
-    redis_client: Any,
+    resolve_redis_client: Callable[[], Any | None],
     channels: str | Sequence[str],
     poll_timeout: float,
     decode_message: Callable[[str], Awaitable[EventT | None]],
@@ -167,16 +185,41 @@ async def redis_event_stream[EventT](
     this way, so the second subscription cannot open a window between the two
     in which a published event is lost.
 
+    *resolve_redis_client* hands back the Redis client this subscription
+    rides on, resolved per read cycle rather than frozen at open: the
+    facades pass the owning ``JobsClient``'s live handle, whose owner
+    (:meth:`~taskq.client.TaskQ.reload_credentials`) swaps it for a
+    replacement generation and closes the one it retired. A rotation is
+    followed onto the replacement - the subscription is moved before the
+    next read, and a ``ConnectionError`` that escapes redis-py's own
+    retry when the retired client's close lands mid-read is answered the
+    same way - so the consumer's stream never ends with the retired
+    generation. The check must lead every read: redis-py's PubSub
+    reconnects a command on a disconnected pubsub through the SAME
+    client's pool and resubscribes on_connect, so a rotation that lands
+    between reads would otherwise be silently served by a resurrected
+    connection on the retired generation. The deduplication and replay
+    state lives in the caller's *decode_message* / *on_timeout* closures,
+    above this loop, so a resubscribe cannot double-deliver; events
+    published in the swap's brief disconnect are covered by the same
+    fire-and-forget safety net as any dropped message (the poll-timeout
+    re-read). A broker error with no replacement - the same client still
+    live, or none at all, an owner that closed - is a genuine outage, and
+    the driver error propagates untouched, as before.
+
     Handles subscribe, the get_message loop, malformed message skipping,
     and cleanup (unsubscribe + close). *decode_message* is called for each
     valid message; *on_timeout* is called when get_message returns None
     (poll timeout). Both may return None to skip yielding.
 
-    *on_subscribed* runs once, after the subscriptions are open and before the
-    first wait, and yields the event it returns. A caller whose opening
-    Postgres read must not race the subscription does that read here; an error
-    out of it (``KeyError`` for a vanished row among them) propagates after the
-    subscription is released, without spending the failure budget.
+    *on_subscribed* runs after the subscriptions open and before the first
+    wait - on the opening subscribe and on every rotation resubscribe,
+    since its opening read is what must not race the subscription either
+    time - and yields the event it returns. A caller whose opening
+    Postgres read must not race the subscription does that read here; an
+    error out of it (``KeyError`` for a vanished row among them)
+    propagates after the subscription is released, without spending the
+    failure budget.
 
     *ends_after* decides when the stream is over, consulted after every
     wakeup that produced an event and after every poll-timeout reconciliation
@@ -212,7 +255,6 @@ async def redis_event_stream[EventT](
     every exit that is not exhaustion, and aclosing needs the aclose
     surface.
     """
-    pubsub = redis_client.pubsub()
     channel_names: tuple[str, ...] = (channels,) if isinstance(channels, str) else tuple(channels)
     channel_log_fields: dict[str, object] = (
         {"channel": channel_names[0]}
@@ -344,110 +386,190 @@ async def redis_event_stream[EventT](
             return None, False
         return event, True
 
-    try:
-        await _bounded_broker_call(
-            pubsub.subscribe(*channel_names),
-            operation="subscribe",
-            timeout_secs=CLOSE_TIMEOUT_SECS,
+    # One iteration per Redis generation. The facades choose the Redis
+    # transport only while the resolver hands back a live client, but the
+    # consumer's awaits between that decision and this body can straddle an
+    # owner close, so a client-less entry fails by name rather than as an
+    # AttributeError on None.
+    live_client = resolve_redis_client()
+    if live_client is None:
+        raise ClientNotOpenError(
+            "redis_event_stream opened with no live Redis client: the client that "
+            "configured this stream was closed before its subscription could open."
         )
-        stream_ended = False
-        if on_subscribed is not None:
-            opening = await on_subscribed()
-            if opening is not None:
-                yield opening
-            if await _ends(opening):
-                stream_ended = True
-
-        while not stream_ended:
-            raw_msg = await _bounded_broker_call(  # type: ignore[reportUnknownVariableType]  # Why: redis-py async stubs type get_message return as partially unknown.
-                pubsub.get_message(ignore_subscribe_messages=True, timeout=poll_timeout),
-                operation="read",
-                # The delegated timeout bounds only the read, not a reconnect
-                # inside redis-py's response parser; the grace covers that work.
-                timeout_secs=poll_timeout + CLOSE_TIMEOUT_SECS,
-            )
-            if raw_msg is None:
-                if on_timeout is not None:
-                    try:
-                        event = await on_timeout()
-                    except Exception as exc:
-                        if not _is_infra_error(exc):
-                            raise
-                        _budget_failure(exc, operation="reconcile")
-                        continue
-                    if event is not None:
-                        yield event
-                    ended = await _ends(event)
-                    if ended is None:
-                        continue
-                    # A successful re-read and termination check end the
-                    # failure run, even when the row was unchanged. A healthy
-                    # root read must not hide a failed descendant-liveness read.
-                    _budget_reset()
-                    if ended:
-                        stream_ended = True
-                        break
-                continue
-
-            event, decoded_ok = await _decode_raw_message(raw_msg)
-            if not decoded_ok:
-                continue
-            if event is None:
-                # A message that is not one of ours is still a healthy read of
-                # the channel and ends the failure run.
-                _budget_reset()
-                continue
-            yield event
-            ended = await _ends(event)
-            if ended is None:
-                continue
-            _budget_reset()
-            if ended:
-                stream_ended = True
-                break
-
-        if drain_limit > 0:
-            # Non-blocking bounded drain of already-queued frames before
-            # closing. Reading with ignore_subscribe_messages=False lets the
-            # drain step past subscribe acks sitting ahead of queued publishes
-            # (e.g. immediately after on_subscribed) instead of stopping on
-            # redis-py's None return for an ignored subscribe confirmation.
-            for _ in range(drain_limit):
-                raw_msg = await _bounded_broker_call(  # type: ignore[reportUnknownVariableType]  # Why: redis-py async stubs type get_message return as partially unknown.
-                    pubsub.get_message(ignore_subscribe_messages=False, timeout=0.0),
-                    operation="drain",
-                    timeout_secs=CLOSE_TIMEOUT_SECS,
-                )
-                if raw_msg is None:
-                    break
-                msg_type: object = raw_msg.get("type")  # type: ignore[reportUnknownArgumentType,reportUnknownVariableType]  # Why: redis-py stubs model get_message return with Unknown.
-                if msg_type is not None and msg_type not in ("message", "pmessage", "smessage"):
-                    continue
-                event, decoded_ok = await _decode_raw_message(raw_msg)
-                if not decoded_ok or event is None:
-                    continue
-                yield event
-            else:
-                logger.warning(
-                    "stream-close-drain-limit-reached",
-                    job_id=str(job_id),
-                    drain_limit=drain_limit,
-                    **channel_log_fields,
-                )
-    finally:
-        with contextlib.suppress(Exception):
-            # unsubscribe awaits connect/send too, so it needs the same bound
-            # as subscribe rather than relying on the bounded close below.
+    while True:
+        # A replacement captured before the previous pubsub's close may itself
+        # have been retired during that await. Re-resolve before subscribing so
+        # consecutive rotations never reopen a stale generation.
+        latest_client = resolve_redis_client()
+        if latest_client is not None:
+            live_client = latest_client
+        pubsub = live_client.pubsub()
+        # Set on every path that knows this pubsub's client was retired by
+        # its owner: the read-check below and the mid-read error handler.
+        # The finally then skips the unsubscribe, which on a disconnected
+        # pubsub would only make redis-py reconnect the retired client's
+        # pool and resubscribe on it - the exact generation the owner
+        # retired - before the close below disconnects it again.
+        retired_generation = False
+        try:
             await _bounded_broker_call(
-                pubsub.unsubscribe(*channel_names),
-                operation="unsubscribe",
+                pubsub.subscribe(*channel_names),
+                operation="subscribe",
                 timeout_secs=CLOSE_TIMEOUT_SECS,
             )
-        # Why bounded: keeps "every TaskQ-initiated close is bounded" true ,
-        # the helper never raises, so the redundant suppress is dropped and a
-        # hung broker cannot wedge the stream finalizer. Module-global read
-        # at call time: tests monkeypatch CLOSE_TIMEOUT_SECS to shrink it.
-        await close_redis_bounded(pubsub, "client-transport", CLOSE_TIMEOUT_SECS)
+            stream_ended = False
+            if on_subscribed is not None:
+                opening = await on_subscribed()
+                if opening is not None:
+                    yield opening
+                if await _ends(opening):
+                    stream_ended = True
+
+            replacement_client: Any | None = None
+            while not stream_ended:
+                # Rotation check before every read, not only on a broker
+                # error: redis-py's PubSub reconnects a command on a
+                # disconnected pubsub through the SAME client's pool and
+                # resubscribes on_connect, so a rotation that lands between
+                # reads would otherwise be silently served by a resurrected
+                # connection on the retired generation. One identity compare
+                # per read cycle (a field read on the owning facade) buys
+                # following the replacement before any such command runs.
+                # No live client at all is the owner-close race, not a
+                # rotation: the read proceeds and redis-py surfaces that
+                # closure however it surfaces it, the pre-rotation
+                # behaviour, which is the caller's lifecycle error to own.
+                current = resolve_redis_client()
+                if current is not None and current is not live_client:
+                    replacement_client = current
+                    break
+                raw_msg = await _bounded_broker_call(  # type: ignore[reportUnknownVariableType]  # Why: redis-py async stubs type get_message return as partially unknown.
+                    pubsub.get_message(ignore_subscribe_messages=True, timeout=poll_timeout),
+                    operation="read",
+                    # The delegated timeout bounds only the read, not a reconnect
+                    # inside redis-py's response parser; the grace covers that work.
+                    timeout_secs=poll_timeout + CLOSE_TIMEOUT_SECS,
+                )
+                if raw_msg is None:
+                    if on_timeout is not None:
+                        try:
+                            event = await on_timeout()
+                        except Exception as exc:
+                            if not _is_infra_error(exc):
+                                raise
+                            _budget_failure(exc, operation="reconcile")
+                            continue
+                        if event is not None:
+                            yield event
+                        ended = await _ends(event)
+                        if ended is None:
+                            continue
+                        # A successful re-read and termination check end the
+                        # failure run, even when the row was unchanged. A healthy
+                        # root read must not hide a failed descendant-liveness read.
+                        _budget_reset()
+                        if ended:
+                            stream_ended = True
+                            break
+                    continue
+
+                event, decoded_ok = await _decode_raw_message(raw_msg)
+                if not decoded_ok:
+                    continue
+                if event is None:
+                    # A message that is not one of ours is still a healthy read of
+                    # the channel and ends the failure run.
+                    _budget_reset()
+                    continue
+                yield event
+                ended = await _ends(event)
+                if ended is None:
+                    continue
+                _budget_reset()
+                if ended:
+                    stream_ended = True
+                    break
+
+            if replacement_client is not None:
+                live_client = replacement_client
+                retired_generation = True
+                logger.info(
+                    "stream-redis-rotation-followed",
+                    job_id=str(job_id),
+                    **channel_log_fields,
+                )
+                # The finally releases the retired pubsub; the loop's next
+                # pass resubscribes on the replacement generation.
+                continue
+            if drain_limit > 0:
+                # Non-blocking bounded drain of already-queued frames before
+                # closing. Reading with ignore_subscribe_messages=False lets the
+                # drain step past subscribe acks sitting ahead of queued publishes
+                # (e.g. immediately after on_subscribed) instead of stopping on
+                # redis-py's None return for an ignored subscribe confirmation.
+                for _ in range(drain_limit):
+                    raw_msg = await _bounded_broker_call(  # type: ignore[reportUnknownVariableType]  # Why: redis-py async stubs type get_message return as partially unknown.
+                        pubsub.get_message(ignore_subscribe_messages=False, timeout=0.0),
+                        operation="drain",
+                        timeout_secs=CLOSE_TIMEOUT_SECS,
+                    )
+                    if raw_msg is None:
+                        break
+                    msg_type: object = raw_msg.get("type")  # type: ignore[reportUnknownArgumentType,reportUnknownVariableType]  # Why: redis-py stubs model get_message return with Unknown.
+                    if msg_type is not None and msg_type not in ("message", "pmessage", "smessage"):
+                        continue
+                    event, decoded_ok = await _decode_raw_message(raw_msg)
+                    if not decoded_ok or event is None:
+                        continue
+                    yield event
+                else:
+                    logger.warning(
+                        "stream-close-drain-limit-reached",
+                        job_id=str(job_id),
+                        drain_limit=drain_limit,
+                        **channel_log_fields,
+                    )
+            return
+        except Exception as exc:
+            # The retired generation of a credential rotation can also die
+            # mid-read, the driver error escaping redis-py's own retry: a
+            # different client from the resolver is the replacement, and the
+            # loop's next pass resubscribes on it. The same client (or none)
+            # is an outage or a closed owner, and the driver error stands -
+            # resubscribing on a dead pool would only resurrect the retired
+            # credential.
+            if not _is_redis_connection_error(exc):
+                raise
+            replacement = resolve_redis_client()
+            if replacement is None or replacement is live_client:
+                raise
+            live_client = replacement
+            retired_generation = True
+            logger.info(
+                "stream-redis-rotation-followed",
+                job_id=str(job_id),
+                **channel_log_fields,
+            )
+        finally:
+            if not retired_generation:
+                with contextlib.suppress(Exception):
+                    # unsubscribe awaits connect/send too, so it needs the same bound
+                    # as subscribe rather than relying on the bounded close below.
+                    await _bounded_broker_call(
+                        pubsub.unsubscribe(*channel_names),
+                        operation="unsubscribe",
+                        timeout_secs=CLOSE_TIMEOUT_SECS,
+                    )
+            # Bounded (see the retired_generation note above for why a retired
+            # pubsub is closed without unsubscribing): runs on every pass's
+            # exit - normal end, raised error, and rotation continue - so no
+            # generation's pubsub leaks, and a hung broker cannot wedge the
+            # stream finalizer. Module-global read at call time (tests
+            # monkeypatch CLOSE_TIMEOUT_SECS to shrink it); PubSub.aclose()
+            # sends no command, so it cannot re-dial a retired pool the way
+            # an unsubscribe would.
+            await close_redis_bounded(pubsub, "client-transport", CLOSE_TIMEOUT_SECS)
 
 
 async def pg_poll_event_stream[EventT](
@@ -587,7 +709,7 @@ async def progress_event_stream(
     job_id: JobId,
     *,
     snapshot: JobRow | None = None,
-    redis_client: Any | None = None,
+    resolve_redis_client: Callable[[], Any | None],
     schema_name: str | None = None,
     include_children: bool = False,
     missing_is_error: bool = False,
@@ -604,9 +726,15 @@ async def progress_event_stream(
     *missing_is_error* selects the facade's ``KeyError`` contract when a row
     vanishes; the handle's default keeps its documented quiet-end behaviour.
 
+    *resolve_redis_client* supplies the live Redis client, resolved per
+    read cycle: the owning ``JobsClient``'s current handle, so a
+    ``TaskQ.reload_credentials`` rotation that swaps it is followed onto the
+    replacement generation rather than ending this stream when the retired
+    client's pubsub is drained.
+
     ``include_children=False`` is the single-job transport: Redis pub/sub when
-    *redis_client* and *schema_name* are both given, otherwise the jittered
-    Postgres poll fallback that synthesizes events from row diffs.
+    the resolver hands back a client and *schema_name* is given, otherwise the
+    jittered Postgres poll fallback that synthesizes events from row diffs.
 
     ``include_children=True`` streams the whole fan-out tree beneath *job_id*
     (which must be the tree's root) over ONE pubsub connection carrying both
@@ -645,24 +773,28 @@ async def progress_event_stream(
         )
 
     job_id = _coerce_job_id(job_id)
+    # Resolved once here to choose the transport; the arms re-resolve per
+    # read cycle through the same callable, so a rotation between this
+    # decision and the first subscribe lands on the replacement generation.
+    redis_live = resolve_redis_client()
 
     if include_children:
-        if redis_client is None or schema_name is None:
+        if redis_live is None or schema_name is None:
             raise NotImplementedError(
                 "progress_stream(include_children=True) requires the Redis transport (a Redis "
                 "client and the client's schema): a root tree has no bounded Postgres poll "
-                "fallback, so configure redis_url (or redis_client) to stream descendants."
+                "fallback, so configure Redis on the client to stream descendants."
             )
         async with contextlib.aclosing(
             _tree_progress_event_stream(
-                backend, redis_client, schema_name, job_id, snapshot=snapshot
+                backend, resolve_redis_client, schema_name, job_id, snapshot=snapshot
             )
         ) as feed:
             async for event in feed:
                 yield event
         return
 
-    if redis_client is not None and schema_name is not None:
+    if redis_live is not None and schema_name is not None:
         # The opening read: a job already terminal when this call was made
         # has nothing left to publish, so without it the generator would wait
         # on a silent channel forever. A handle's missing row falls through to
@@ -708,7 +840,7 @@ async def progress_event_stream(
         async with contextlib.aclosing(
             _redis_progress_event_stream(
                 backend,
-                redis_client,
+                resolve_redis_client,
                 progress_channel(schema_name, job_id),
                 job_id,
                 last_seq=current.progress_seq if current is not None else -1,
@@ -751,7 +883,7 @@ async def progress_event_stream(
 
 async def _redis_progress_event_stream(
     backend: Backend,
-    redis_client: Any,
+    resolve_redis_client: Callable[[], Any | None],
     channel: str,
     job_id: JobId,
     *,
@@ -803,7 +935,7 @@ async def _redis_progress_event_stream(
     # loop-leak guard names, and an unbounded delay on the cleanup.
     async with contextlib.aclosing(
         redis_event_stream(
-            redis_client,
+            resolve_redis_client,
             channel,
             poll_timeout=PROGRESS_STREAM_POLL_TIMEOUT_SECS,
             decode_message=decode,
@@ -859,7 +991,7 @@ async def _pg_progress_event_stream(
 
 async def _tree_progress_event_stream(
     backend: Backend,
-    redis_client: Any,
+    resolve_redis_client: Callable[[], Any | None],
     schema_name: str,
     root_job_id: JobId,
     *,
@@ -1020,7 +1152,7 @@ async def _tree_progress_event_stream(
 
     async with contextlib.aclosing(
         redis_event_stream(
-            redis_client,
+            resolve_redis_client,
             channels,
             poll_timeout=PROGRESS_STREAM_POLL_TIMEOUT_SECS,
             decode_message=decode,

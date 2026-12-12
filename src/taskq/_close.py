@@ -342,10 +342,11 @@ async def close_redis_bounded(client: _AsyncCloseable, label: str, close_timeout
 async def close_provider_bounded(provider: object, label: str, close_timeout: float) -> None:
     """Close a credential provider during teardown, bounded by ``close_timeout``.
 
-    A provider that owns a resource - the Entra ID providers' lazily created
-    ``DefaultAzureCredential`` holds an aiohttp session - releases it through
-    an async ``aclose()``; a provider without one (a token signer, a Vault
-    client the caller owns) has nothing to release and is left alone. Same
+    A provider that owns a credential - the Entra ID providers' lazily created
+    ``DefaultAzureCredential`` or an explicit credential whose teardown the
+    caller handed over - releases its transport through an async ``aclose()``;
+    a provider without one (a token signer, a Vault client the caller owns)
+    has nothing to release and is left alone. Same
     log-and-continue contract as :func:`close_redis_bounded`: never raises,
     a hung close is reported and teardown keeps unwinding.
     """

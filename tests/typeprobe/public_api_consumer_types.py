@@ -37,6 +37,7 @@ from taskq import (
     WorkerSettings,
     retention_policy_floor,
 )
+from taskq.aad import AadCredential, EntraIdPgProvider, EntraIdProvider, EntraIdRedisProvider
 from taskq.auth import PgCredentialProvider, RedisCredentialProvider, make_redis_client_factory
 from taskq.backend import (
     DeadLetterSummary as BackendDeadLetterSummary,
@@ -559,3 +560,106 @@ def reject_a_mapping_as_the_lifecycle_hooks(provider: PgCredentialProvider) -> N
         pg_provider=provider,
         lifecycle_kwargs={"max_queries": 10},
     )  # MUST_ERROR(reportArgumentType, invalid-argument-type): lifecycle_kwargs is Callable[[], PoolLifecycleKwargs] | None
+
+
+# -- Client Redis dependency injection and Entra ID credential ownership --
+
+
+def inject_redis_through_every_documented_client_door(
+    factory: RedisFactory,
+    provider: RedisCredentialProvider,
+) -> tuple[TaskQ, TaskQ, TaskQ]:
+    """A credential-backed factory, the provider sugar, and the opt-out all type-check.
+
+    ``redis_factory`` is the same :data:`~taskq.connections.RedisFactory` the
+    worker takes, ``redis_provider`` is the collapsed sugar, and
+    ``enable_redis=False`` needs no companion Redis argument at all.
+    """
+    from_factory = TaskQ(
+        dsn="postgresql://taskq@localhost/taskq",
+        redis_factory=factory,
+    )
+    from_provider = TaskQ(
+        dsn="postgresql://taskq@localhost/taskq",
+        redis_url="rediss://cache.test.invalid:6380/0",
+        redis_provider=provider,
+    )
+    postgres_only = TaskQ(
+        dsn="postgresql://taskq@localhost/taskq",
+        enable_redis=False,
+    )
+    return from_factory, from_provider, postgres_only
+
+
+def reject_a_url_as_the_redis_factory() -> None:
+    """The factory door is typed: a URL string is not an async factory."""
+    TaskQ(
+        dsn="postgresql://taskq@localhost/taskq",
+        redis_factory="rediss://cache.test.invalid:6380/0",
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): redis_factory is RedisFactory | None
+
+
+def reject_a_plain_object_as_the_redis_provider() -> None:
+    """The provider door is typed: only a RedisCredentialProvider is accepted."""
+    TaskQ(
+        dsn="postgresql://taskq@localhost/taskq",
+        redis_url="rediss://cache.test.invalid:6380/0",
+        redis_provider=object(),
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): redis_provider is RedisCredentialProvider | None
+
+
+def reject_a_string_as_the_redis_opt_out() -> None:
+    """The opt-out is a bool, not a truthy environment string."""
+    TaskQ(
+        dsn="postgresql://taskq@localhost/taskq",
+        enable_redis="false",
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): enable_redis is bool
+
+
+def build_entra_id_providers(
+    credential: AadCredential,
+) -> tuple[EntraIdPgProvider, EntraIdRedisProvider, EntraIdProvider]:
+    """Delegated teardown is typed on every provider."""
+    pg_only = EntraIdPgProvider(credential, close_credential=True)
+    redis_only = EntraIdRedisProvider(credential, close_credential=True, username="oid")
+    both = EntraIdProvider(
+        credential,
+        close_credential=True,
+        pg_username="app_role",
+        redis_username="oid",
+    )
+    return pg_only, redis_only, both
+
+
+def build_entra_id_providers_for_a_user_assigned_identity() -> tuple[
+    EntraIdPgProvider, EntraIdRedisProvider, EntraIdProvider
+]:
+    """Every provider accepts identity selection together with delegated teardown."""
+    client_id = "00000000-0000-0000-0000-000000000000"
+    return (
+        EntraIdPgProvider(managed_identity_client_id=client_id, close_credential=True),
+        EntraIdRedisProvider(managed_identity_client_id=client_id, close_credential=True),
+        EntraIdProvider(managed_identity_client_id=client_id, close_credential=True),
+    )
+
+
+def reject_a_number_as_the_managed_identity_client_id() -> None:
+    """The client ID door is typed: an identity is named by its client-id string."""
+    EntraIdProvider(
+        managed_identity_client_id=17,
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): managed_identity_client_id is str | None
+
+
+def reject_a_string_as_the_close_credential_flag() -> None:
+    """Ownership is a bool decision, not a truthy string."""
+    EntraIdRedisProvider(
+        close_credential="yes",
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): close_credential is bool
+
+
+def reject_a_positional_close_credential(credential: AadCredential) -> None:
+    """The ownership flag is keyword-only, so a positional bool reds."""
+    EntraIdProvider(
+        credential,
+        True,
+    )  # MUST_ERROR(reportCallIssue, too-many-positional-arguments): close_credential is keyword-only

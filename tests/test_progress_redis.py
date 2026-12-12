@@ -726,28 +726,36 @@ async def test_root_tree_stream_receives_live_descendant_and_closes_at_rest(
         assert current_root is not None and current_root.status == "succeeded"
         assert await backend.has_active_descendants(root_id) is True
 
+        from taskq.client._jobs import JobsClient
+
+        jobs_client = JobsClient(backend, settings=deps.settings)
+        jobs_client._adopt_redis_client(redis_client)  # pyright: ignore[reportPrivateUsage]  # Why: test-only adoption of the live test Redis client onto the JobsClient backing the handle.
         handle = JobHandle(
-            backend=backend,
+            client=jobs_client,
             row=current_root,
             result_adapter=TypeAdapter(type(None)),
             was_existing=False,
-            _redis_client=redis_client,
             _settings=deps.settings,
         )
-        async with asyncio.timeout(30):
-            async with contextlib.aclosing(handle.progress_stream(include_children=True)) as feed:
-                opening = await anext(feed)
-                assert opening.job_id == root_id
-                assert opening.terminal is True
+        try:
+            async with asyncio.timeout(30):
+                async with contextlib.aclosing(
+                    handle.progress_stream(include_children=True)
+                ) as feed:
+                    opening = await anext(feed)
+                    assert opening.job_id == root_id
+                    assert opening.terminal is True
 
-                # The opening event proves both subscriptions and the opening
-                # root read have completed, so no child event can race ahead of
-                # the subscriber.
-                async with asyncio.TaskGroup() as tasks:
-                    tasks.create_task(
-                        _consume(deps, backend, child_row, _progress_single_actor.fn, wid)
-                    )
-                    events = [event async for event in feed]
+                    # The opening event proves both subscriptions and the opening
+                    # root read have completed, so no child event can race ahead of
+                    # the subscriber.
+                    async with asyncio.TaskGroup() as tasks:
+                        tasks.create_task(
+                            _consume(deps, backend, child_row, _progress_single_actor.fn, wid)
+                        )
+                        events = [event async for event in feed]
+        finally:
+            await jobs_client.close()
 
         child_events = [event for event in events if event.job_id == child_id]
         assert any(event.kind == "progress" for event in child_events)

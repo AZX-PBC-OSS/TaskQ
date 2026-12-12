@@ -44,7 +44,7 @@ implementations available as extras:
 | --- | --- |
 | Token expires → **new** connections fail auth. Established sessions survive token expiry; it is pool growth / reconnects that get rejected. | Factory is called when TaskQ builds the pool; you fetch a fresh token then. |
 | A password passed as a fixed string is reused for every connection the pool opens later. | The factory builders pass `password=` as an **async callable**, which asyncpg awaits once per physical connection - pool growth and idle-recycle replacements each authenticate with a freshly fetched credential. |
-| Azure Redis requires a `CredentialProvider` returning `(username, token)` per reconnect. | You own the `redis.asyncio.Redis` client → pass a `CredentialProvider`. |
+| Azure Redis requires a `CredentialProvider` returning `(username, token)` per reconnect. | Pass a `CredentialProvider`: `redis_credential_provider` on `worker_main`, [`redis_provider=`](#redis-credentials-on-the-client) on `TaskQ`. The factory it collapses into re-fetches the credential on every reconnect. |
 | You already run an app-wide pool (FastAPI lifespan) and want to share it. | Pass the pool directly; TaskQ will **not** close a caller-owned resource. |
 | Migrations / `TaskQ.watch_reclaims()` open their own `asyncpg.connect(dsn)`. | `apply_pending_locked` and the client accept a `conn` / `conn_factory` so LISTEN/migrate work without a DSN. |
 
@@ -55,7 +55,7 @@ implementations available as extras:
 > own lifespan/finally.
 >
 > **Factory-produced** objects are **TaskQ-owned**. TaskQ closes them on
-> teardown via its `AsyncExitStack`.
+> teardown through the lifecycle owner that built them.
 
 Three consequences:
 
@@ -86,7 +86,7 @@ Three consequences:
 | Worker: leader conn | `WorkerConnections.leader_conn` | `leader_conn_factory` | Advisory-lock conn |
 | Worker: Redis | `WorkerConnections.redis_client` | `redis_client_factory` | Populates the worker's `redis.asyncio.Redis` DI binding (backing Redis rate limiters and actor injection) without creating a second URL-only client; factory-backed clients refresh the DI binding automatically on credential rotation |
 | Client: main pool | `TaskQ(pool=...)` (caller-owned) | `TaskQ(pool_factory=...)` or `TaskQ(dsn=..., pg_provider=...)` | TaskQ-owned; rotated on its `ReloadSchedule` (`reload_interval=` or the granted lease), on demand with `await tq.reload_credentials()` |
-| Client: Redis | `TaskQ(redis_client=...)` ✓ existing | n/a | |
+| Client: Redis | `TaskQ(redis_client=...)` (caller-owned) | `TaskQ(redis_factory=...)` or `TaskQ(redis_url=..., redis_provider=...)` | TaskQ-owned; rotated on `reload_interval=` or with `await tq.reload_credentials()`. `TaskQ(enable_redis=False)` opts a client out of Redis entirely, even when its settings carry `redis_url`. |
 | Client: `watch_reclaims` LISTEN conn | `TaskQ(listen_conn=...)` | `TaskQ(pg_conn_factory=...)` | Replaces the DSN-only LISTEN transport; `stream()` polls through the main pool and needs neither |
 | Migrate: locked apply | `apply_pending_locked(conn=...)` | `apply_pending_locked(conn_factory=...)` | `list_applied` / `apply_pending` take an open conn only; no factory |
 | Admin UI | `create_router(pg_pool=..., redis_client=...)` ✓ existing | n/a | Or `taskq ui serve --pg-credential-provider` / `--redis-credential-provider` |
@@ -216,8 +216,9 @@ same plan protection; `build_worker_connections` is the role-aware alternative.
 > `**client_kwargs` overrides cleanly across reloads.
 >
 > Only **custom hand-built** Redis clients — caller-owned `redis_client=`
-> instances or custom non-TaskQ `redis_client_factory=` callables — bypass
-> these defaults and must set them manually:
+> instances, or a `redis_factory=` / `redis_client_factory=` callable that is
+> not `make_redis_client_factory` — bypass these defaults and must set them
+> manually:
 >
 > ```python no-exec — not executed: fragment, names bound by an earlier fence
 > import redis.asyncio as redis_async
@@ -758,15 +759,47 @@ WorkerConnections(
 
 `EntraIdProvider` implements **both** Protocols: pass one instance to PG
 and Redis factories. For PG-only or Redis-only, use `EntraIdPgProvider` /
-`EntraIdRedisProvider` individually.
+`EntraIdRedisProvider` individually. On a `TaskQ` client the same instance
+feeds both stores - `redis_provider=` builds and rotates the Redis client for
+you (see [Redis credentials on the client](#redis-credentials-on-the-client)).
 
 The providers accept either an **async** credential
 (`azure.identity.aio`, as above) or a **sync** `azure.identity`
 credential: sync credentials perform blocking HTTP, so their
 `get_token` is offloaded to a thread and never stalls the event loop.
-The credential you pass is **caller-owned** (close it in your lifespan).
+The credential you pass is **caller-owned** (close it in your lifespan,
+or hand that teardown to the provider with `close_credential=True`).
 Pass `credential=None` (the default) and the provider lazily creates
 **one** `DefaultAzureCredential` and reuses it for its lifetime.
+
+**User-assigned identity (`managed_identity_client_id=`)**: pass a
+client ID with `credential=None` and the provider's lazily created
+credential is built as
+`DefaultAzureCredential(managed_identity_client_id=<client-id>)`. That
+selects the user-assigned managed identity **within the managed-identity
+stage** of `DefaultAzureCredential`'s normal credential chain; earlier
+stages (such as `EnvironmentCredential` when `AZURE_CLIENT_ID` /
+`AZURE_CLIENT_SECRET` / `AZURE_TENANT_ID` are set) still run first unless
+excluded. Deployments that must enforce one specific principal should
+construct an explicit credential (for example
+`ManagedIdentityCredential(client_id=...)` or `DefaultAzureCredential`
+with `exclude_*` options) and pass it via `credential=`. Combining
+`managed_identity_client_id=` with an explicit `credential=` raises
+`ValueError`, because the client ID configures the provider's own
+credential only.
+
+**Credential ownership (`close_credential=`)**: an explicit credential
+stays yours to close unless you pass `close_credential=True`, which
+transfers its teardown to the provider. `await provider.aclose()` (or
+leaving `async with provider:`) then releases it exactly once, whether it
+exposes `close` or `aclose`, sync or async, and repeated or concurrent
+`aclose()` calls stay harmless. An owned explicit credential is never
+reset: a token fetch after `aclose()` raises `RuntimeError` rather than
+silently falling back to an ambient `DefaultAzureCredential`, which could
+authenticate as a different principal. A credential the provider does not
+own is never closed. `close_credential=True` with `credential=None` is
+accepted and changes nothing: the default credential is provider-owned
+already.
 
 **Postgres username derivation (`xms_mirid`)**: Azure user-assigned
 managed identity (UAMI) tokens carry the ARM resource ID in the JWT
@@ -1323,6 +1356,82 @@ credential, and the way a **username-bearing pair** such as a Vault lease
 rotates (asyncpg resolves `user=` once per pool, so the pool stays on the
 pair it was built with), scheduled for you as described above.
 
+### Redis credentials on the client
+
+`TaskQ` takes the same Redis credential hooks the worker does, so a client on
+a rotating-credential broker no longer needs a hand-built
+`redis.asyncio.Redis` outside it. **`redis_provider=`** is the sugar: give it
+the provider and the endpoint, and the client owns the client it builds and
+swaps on every rotation.
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+from taskq import TaskQ
+
+tq = TaskQ(
+    dsn=dsn,
+    pg_provider=provider,
+    redis_url=settings.redis_url,
+    redis_provider=provider,
+)
+await tq.open()
+
+await tq.ping_redis()  # True: the client TaskQ built reaches the broker
+await tq.reload_credentials()  # both stores move to a fresh credential
+```
+
+**`redis_factory=`** is the same door one level down - the
+[`RedisFactory`](#poolfactory-connfactory-redisfactory-signatures) the worker
+takes per role - for a factory that needs the builders' other hooks:
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+from taskq import TaskQ, make_redis_client_factory
+
+tq = TaskQ(
+    dsn=dsn,
+    pg_provider=provider,
+    redis_factory=make_redis_client_factory(settings.redis_url, provider, protocol=3),
+)
+```
+
+Ownership follows the rule above. A client TaskQ built from `redis_factory=`
+or `redis_provider=` is **TaskQ-owned**: `tq.close()` closes it, and
+`reload_credentials()` builds a fresh one and drains the one it replaced. A
+`redis_client=` you pass stays yours, exactly as before, and the provider
+object itself is never closed by the client - you own its teardown (for the
+Entra ID providers, `await provider.aclose()`). `redis_configured` reports
+`True` from construction for either hook, and `tq.redis_client` /
+`tq.ping_redis()` always observe the live rotated handle. An already-open
+`stream()` / `progress_stream()` subscription follows the rotation too: the
+transport resolves the live handle before every read, so the retired
+generation's drain is a transparent resubscribe onto the replacement - a
+long-lived progress consumer never dies with a credential rotation.
+`redis_factory=` suppresses the Redis endpoint and protocol a supplied
+`settings=` object carries, the same way `redis_client=` does;
+`redis_provider=` instead uses that URL and protocol as the endpoint and wire
+version its factory authenticates to.
+
+Rotation covers both stores: with only `redis_factory=` / `redis_provider=`
+set, `reload_interval=` arms the same background loop the PG sugar uses
+(credential-backed brokers also re-fetch per reconnect, so an unarmed client
+still works). A combined PG + Redis reload is all-or-nothing - a failed or
+cancelled stage leaves the previous generation serving both stores, and the
+replaced resources are drained concurrently before the next rebuild.
+
+**Opting out (`enable_redis=False`)**: an embedder that shares one
+`TaskQSettings`, or runs where `TASKQ_REDIS_URL` is exported for other
+processes, can refuse Redis outright. The client then carries no broker at
+all - `redis_configured` is `False` and `redis_client` is `None` - without
+mutating the settings object you passed. Combining the opt-out with an
+explicit `redis_url`, `redis_client`, `redis_factory`, `redis_provider` or
+`redis_protocol` raises `ValueError`: passing both contradicts the decision.
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+# A shared settings object carrying a Redis URL, used by a Postgres-only client.
+tq = TaskQ(settings=settings, enable_redis=False)
+assert tq.redis_configured is False
+assert settings.redis_url is not None  # the caller's settings are untouched
+```
+
 ### LISTEN transport
 
 `TaskQ` accepts `pool=` and `redis_client=` (caller-owned). Two additions
@@ -1396,33 +1505,41 @@ myapp.auth:make_provider` (also `migrate status`, and `ui serve
 ```python
 from contextlib import asynccontextmanager
 from azure.identity.aio import DefaultAzureCredential
-from taskq import TaskQ, make_pg_pool_factory, make_redis_client_factory
+from taskq import TaskQ
 from taskq.aad import EntraIdProvider
 
 
 @asynccontextmanager
 async def lifespan(app):
-    # The credential is caller-owned: async with (or aclose() in a
-    # finally) so its aiohttp session is closed on shutdown.
-    async with DefaultAzureCredential() as cred:
-        provider = EntraIdProvider(cred)
-        # Factory-build a caller-owned pool (fresh AAD token at construction)
-        # and a caller-owned Redis client (auto-rotating tokens on reconnect).
-        pool_factory = make_pg_pool_factory(settings.pg_dsn_direct, provider, max_size=5)
-        pg_pool = await pool_factory()
-        redis_factory = make_redis_client_factory(settings.redis_url, provider)
-        redis_client = await redis_factory()
+    # close_credential=True hands this credential's teardown to the provider,
+    # so the lifespan closes the credential it opened in one place.
+    provider = EntraIdProvider(DefaultAzureCredential(), close_credential=True)
+    try:
+        redis_url = str(settings.redis_url) if settings.redis_url else None
+        # Pool and Redis client are TaskQ-owned: pg_provider / redis_provider build
+        # them, tq.close() closes them, and reload_credentials() swaps both.
+        tq = TaskQ(
+            dsn=str(settings.pg_dsn_direct),
+            pg_provider=provider,
+            redis_url=redis_url,  # None on a Postgres-only deployment
+            redis_provider=provider if redis_url else None,
+            schema=settings.schema_name,
+        )
         try:
-            app.state.tq = TaskQ(
-                pool=pg_pool,  # caller-owned
-                redis_client=redis_client,  # caller-owned
-            )
-            await app.state.tq.open()
+            await tq.open()
+            app.state.tq = tq
             yield
         finally:
-            await app.state.tq.close()
-            await pg_pool.close()
-            await redis_client.aclose()
+            await tq.close()
+    finally:
+        await provider.aclose()
 ```
+
+A Postgres-only application can pass `enable_redis=False` instead of leaving
+`redis_url=` unset: the client then ignores a `TASKQ_REDIS_URL` that its shared
+settings (or the environment) happen to carry, without mutating those settings.
+No scheduled reload is required for token refresh - credential-backed clients
+re-fetch on every physical connection - so `reload_interval=` is only worth
+setting to drop sessions opened under a revoked token on a fixed cadence.
 
 See `examples/fastapi_app/aad.py` for a runnable end-to-end scaffold.
