@@ -18,6 +18,11 @@ from taskq._ids import new_job_id, new_uuid
 from taskq.backend._dispatch import QueueState, QueueStateCache, _dispatch_batch
 from taskq.backend._enqueue import _enqueue, _enqueue_batch, _enqueue_with_conn
 from taskq.backend._protocol import EnqueueArgs, JobRow
+from taskq.backend._schedules import (
+    ScheduleSql,
+    delete_schedule_by_name,
+    get_schedule_by_name,
+)
 from taskq.backend._sql_templates import render as render_sql
 from taskq.testing.clock import FakeClock
 
@@ -602,3 +607,65 @@ async def test_gcra_denial_adds_exactly_one_retry_hint_read() -> None:
         # NumericValueOutOfRangeError on a poisoned value.
         "SELECT kind, state->>'tat' AS tat, EXTRA",
     ], shapes
+
+
+# ── Schedules by (actor, name) ────────────────────────────────────────────
+
+_SCHEDULE_SQL = ScheduleSql.build(_SCHEMA_LABEL)
+_BY_NAME_MARKER = "WHERE actor = $1 AND name = $2"
+
+
+def _schedule_record() -> _Record:
+    """Every column ``schedule_record_from_record`` reads."""
+    return _Record(
+        {
+            "id": new_uuid(),
+            "actor": "cron_actor",
+            "name": "nightly",
+            "cron_expr": "0 3 * * *",
+            "timezone": "UTC",
+            "dst_strategy": "skip",
+            "payload_factory": None,
+            "identity_key": None,
+            "enabled": True,
+            "disabled_by": None,
+            "last_fired_at": None,
+            "last_fire_error": None,
+            "consecutive_failures": 0,
+            "next_fire_at": _NOW,
+            "metadata": {},
+        }
+    )
+
+
+async def test_get_schedule_by_name_is_one_statement() -> None:
+    """The by-key read spends exactly one indexed SELECT: no transaction
+    around a single read, and no follow-up statement to materialise it."""
+    conn = _RecordingConn({_BY_NAME_MARKER: [_schedule_record()]})
+    record = await get_schedule_by_name(
+        _RecordingPool(conn),  # type: ignore[arg-type]  # Why: duck-typed recording pool.
+        _SCHEDULE_SQL,
+        "cron_actor",
+        "nightly",
+    )
+
+    assert record is not None
+    assert (record.actor, record.name) == ("cron_actor", "nightly")
+    assert len(conn.wire) == 1, _shape(conn.wire)
+    assert _BY_NAME_MARKER in conn.wire[0]
+
+
+async def test_delete_schedule_by_name_is_one_statement() -> None:
+    """The by-key delete establishes existence from its own RETURNING row,
+    so it costs one statement rather than a read plus a delete."""
+    conn = _RecordingConn({_BY_NAME_MARKER: [_Record({"id": new_uuid()})]})
+    deleted = await delete_schedule_by_name(
+        _RecordingPool(conn),  # type: ignore[arg-type]  # Why: duck-typed recording pool.
+        _SCHEDULE_SQL,
+        "cron_actor",
+        "nightly",
+    )
+
+    assert deleted is True
+    assert len(conn.wire) == 1, _shape(conn.wire)
+    assert conn.wire[0] == _SCHEDULE_SQL.delete_by_actor_name

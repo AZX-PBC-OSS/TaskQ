@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from taskq._ids import new_job_id, new_uuid
 from taskq.backend._protocol import AttemptRow, ErrorInfo, JobFilter
 from taskq.testing.actor import (
@@ -116,6 +118,20 @@ async def test_fake_backend_list_jobs_returns_empty_list() -> None:
     backend = FakeBackend()
     result = await backend.list_jobs(JobFilter())
     assert result == []
+
+
+@pytest.mark.parametrize(
+    "method_name",
+    ["get_schedule_by_name", "delete_schedule_by_name"],
+)
+async def test_fake_backend_by_name_schedule_operations_fail_clearly(
+    method_name: str,
+) -> None:
+    """Unsupported schedule reads and deletes never mimic an absent row."""
+    backend = FakeBackend()
+
+    with pytest.raises(NotImplementedError):
+        await getattr(backend, method_name)("actor_a", "nightly")
 
 
 async def test_fake_backend_count_pending_jobs_returns_empty_dict() -> None:

@@ -655,6 +655,184 @@ class TestConvergenceParity:
         assert third.schedule.next_fire_at == recomputed_fire
 
 
+class TestScheduleByKeyParity:
+    """The by-key schedule read and delete answer identically on both backends."""
+
+    @staticmethod
+    def _args(actor: str, name: str = "", **overrides: Any) -> ScheduleCreateArgs:
+        base: dict[str, Any] = {
+            "actor": actor,
+            "name": name,
+            "cron_expr": "0 3 * * *",
+            "timezone": "UTC",
+        }
+        base.update(overrides)
+        return ScheduleCreateArgs(**base)
+
+    async def test_get_by_name_returns_only_the_matching_key(self, parity_backend: Backend) -> None:
+        """``name=""`` is the canonical default key, not a wildcard, and a
+        sibling schedule of the same actor never answers for another name."""
+        fire = now_for_backend(parity_backend) + timedelta(hours=1)
+        default_named = await parity_backend.create_schedule(
+            self._args("key_actor", next_fire_at=fire)
+        )
+        named = await parity_backend.create_schedule(
+            self._args("key_actor", "nightly", cron_expr="0 4 * * *", next_fire_at=fire)
+        )
+
+        by_default_name = await parity_backend.get_schedule_by_name("key_actor")
+        assert by_default_name is not None
+        assert by_default_name.id == default_named.id
+
+        by_name = await parity_backend.get_schedule_by_name("key_actor", "nightly")
+        assert by_name is not None
+        assert by_name.id == named.id
+        assert by_name.cron_expr == "0 4 * * *"
+
+        assert await parity_backend.get_schedule_by_name("key_actor", "hourly") is None
+        assert await parity_backend.get_schedule_by_name("other_actor") is None
+
+    async def test_delete_by_name_removes_one_key_and_reports_it(
+        self, parity_backend: Backend
+    ) -> None:
+        """Returns whether a row went, so a repeat call reports ``False``
+        instead of raising, and only the named key is deleted."""
+        fire = now_for_backend(parity_backend) + timedelta(hours=1)
+        kept = await parity_backend.create_schedule(self._args("key_actor", next_fire_at=fire))
+        await parity_backend.create_schedule(self._args("key_actor", "nightly", next_fire_at=fire))
+
+        assert await parity_backend.delete_schedule_by_name("key_actor", "nightly") is True
+        assert await parity_backend.delete_schedule_by_name("key_actor", "nightly") is False
+        assert await parity_backend.get_schedule_by_name("key_actor", "nightly") is None
+
+        survivor = await parity_backend.get_schedule_by_name("key_actor")
+        assert survivor is not None
+        assert survivor.id == kept.id
+
+    async def test_deleting_by_id_frees_the_key(self, parity_backend: Backend) -> None:
+        """The existing ID-based delete also keeps the by-key index reusable."""
+        fire = now_for_backend(parity_backend) + timedelta(hours=1)
+        first = await parity_backend.create_schedule(
+            self._args("key_actor", "tenant:acme", next_fire_at=fire)
+        )
+
+        await parity_backend.delete_schedule(first.id)
+
+        assert await parity_backend.get_schedule_by_name("key_actor", "tenant:acme") is None
+        recreated = await parity_backend.create_schedule(
+            self._args("key_actor", "tenant:acme", next_fire_at=fire)
+        )
+        fetched = await parity_backend.get_schedule_by_name("key_actor", "tenant:acme")
+        assert fetched is not None
+        assert fetched.id == recreated.id
+
+    async def test_recreating_a_deleted_key_indexes_it_again(self, parity_backend: Backend) -> None:
+        """The freed key takes a new row, and convergence on it updates that
+        row in place rather than adding a second one for the same key."""
+        fire = now_for_backend(parity_backend) + timedelta(hours=1)
+        first = await parity_backend.create_schedule(
+            self._args("key_actor", "tenant:acme", next_fire_at=fire)
+        )
+        assert await parity_backend.delete_schedule_by_name("key_actor", "tenant:acme") is True
+
+        recreated = await parity_backend.create_schedule(
+            self._args("key_actor", "tenant:acme", next_fire_at=fire)
+        )
+        assert recreated.id != first.id
+        fetched = await parity_backend.get_schedule_by_name("key_actor", "tenant:acme")
+        assert fetched is not None
+        assert fetched.id == recreated.id
+
+        converged = await parity_backend.converge_schedule(
+            self._args("key_actor", "tenant:acme", cron_expr="0 5 * * *", next_fire_at=fire)
+        )
+        assert converged.created is False
+        assert converged.schedule.id == recreated.id
+        after_converge = await parity_backend.get_schedule_by_name("key_actor", "tenant:acme")
+        assert after_converge is not None
+        assert (after_converge.id, after_converge.cron_expr) == (recreated.id, "0 5 * * *")
+        assert len(await parity_backend.list_schedules(actor="key_actor")) == 1
+
+    async def test_pruning_an_orphan_frees_its_key(self, parity_backend: Backend) -> None:
+        """A pruned row leaves no stale ``(actor, name)`` key behind: the read
+        reports it absent and the key admits a fresh schedule."""
+        fire = now_for_backend(parity_backend) + timedelta(hours=1)
+        kept = await parity_backend.create_schedule(
+            self._args("key_actor", "keep", next_fire_at=fire)
+        )
+        await parity_backend.create_schedule(self._args("key_actor", "orphan", next_fire_at=fire))
+
+        deleted = await parity_backend.prune_orphan_schedules(
+            [("key_actor", "keep")], owned_actors=["key_actor"]
+        )
+        assert deleted == 1
+        assert await parity_backend.get_schedule_by_name("key_actor", "orphan") is None
+        kept_row = await parity_backend.get_schedule_by_name("key_actor", "keep")
+        assert kept_row is not None
+        assert kept_row.id == kept.id
+
+        replaced = await parity_backend.create_schedule(
+            self._args("key_actor", "orphan", next_fire_at=fire)
+        )
+        orphan_row = await parity_backend.get_schedule_by_name("key_actor", "orphan")
+        assert orphan_row is not None
+        assert orphan_row.id == replaced.id
+
+    @pytest.mark.parametrize(
+        ("actor", "name", "error", "match"),
+        [
+            pytest.param(7, "", TypeError, "must be str", id="non_str_actor"),
+            pytest.param("key_actor", 7, TypeError, "must be str", id="non_str_name"),
+            pytest.param("   ", "", ValueError, "must be non-blank", id="blank_actor"),
+            pytest.param("bad\x00actor", "", ValueError, "actor contains a NUL", id="nul_actor"),
+            pytest.param(
+                "key_actor",
+                "  ",
+                ValueError,
+                "must be '' or a non-blank name",
+                id="whitespace_name",
+            ),
+            pytest.param(
+                "key_actor",
+                "bad\x00name",
+                ValueError,
+                "schedule name contains a NUL",
+                id="nul_name",
+            ),
+        ],
+    )
+    async def test_invalid_keys_fail_closed_before_storage(
+        self,
+        parity_backend: Backend,
+        actor: Any,
+        name: Any,
+        error: type[Exception],
+        match: str,
+    ) -> None:
+        """An invalid key raises the shared validator's own error on both
+        backends, and the stored row survives untouched.
+
+        On PostgreSQL the error *type* is what proves the ordering: a NUL bound
+        as text raises asyncpg's own ``CharacterNotInRepertoireError`` and a
+        non-string fails in the driver's parameter encoding, so the shared
+        validator's ``ValueError``/``TypeError`` and its message can only come
+        from the check running before the statement.
+        """
+        fire = now_for_backend(parity_backend) + timedelta(hours=1)
+        stored = await parity_backend.create_schedule(
+            self._args("key_actor", "stable", next_fire_at=fire)
+        )
+
+        with pytest.raises(error, match=match):
+            await parity_backend.get_schedule_by_name(actor, name)
+        with pytest.raises(error, match=match):
+            await parity_backend.delete_schedule_by_name(actor, name)
+
+        survivor = await parity_backend.get_schedule_by_name("key_actor", "stable")
+        assert survivor is not None
+        assert survivor.id == stored.id
+
+
 # ── Real PostgreSQL: Schedule Update & Convergence Concurrency ─────────────
 
 

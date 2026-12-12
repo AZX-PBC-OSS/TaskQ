@@ -551,6 +551,24 @@ async def test_list_schedules_rows_do_not_alias_storage() -> None:
     assert "injected" not in reread[0].metadata
 
 
+async def test_get_schedule_by_name_does_not_alias_storage() -> None:
+    """The by-key read hands out a detached record: mutating its metadata (and
+    the nested dict inside it) must never reach stored state."""
+    backend = _make_backend()
+    await backend.create_schedule(_schedule_args({"nested": {"origin": "initial"}}))
+
+    fetched = await backend.get_schedule_by_name("sched_actor")
+    assert fetched is not None
+    fetched.metadata["injected"] = True
+    nested = fetched.metadata["nested"]
+    assert isinstance(nested, dict)
+    nested["origin"] = "mutated_return"
+
+    reread = await backend.get_schedule_by_name("sched_actor")
+    assert reread is not None
+    assert reread.metadata == {"nested": {"origin": "initial"}}
+
+
 async def test_update_schedule_does_not_alias_storage() -> None:
     """Both directions of the update seam: caller metadata copied in,
     stored record copied out."""

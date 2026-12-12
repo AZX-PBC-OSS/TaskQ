@@ -53,6 +53,7 @@ from taskq.backend._protocol import (
     ScheduleUpdateArgs,
     normalize_orphan_schedule_prune_scope,
     validate_schedule_definition_fields,
+    validate_schedule_key,
 )
 from taskq.backend._records import (
     _nul_item_payload_error,  # pyright: ignore[reportPrivateUsage]  # Why: the shared per-item jsonb NUL annotation helper, the same contract the streaming boundary re-locates; redefining it here would let client and backend drift
@@ -2478,6 +2479,24 @@ class JobsClient:
         """List cron schedules, optionally filtered by actor or enabled status."""
         return await self._backend.list_schedules(actor=actor, enabled=enabled)
 
+    async def get_schedule_by_name[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: str | ActorRef[P, R],
+        name: str = "",
+    ) -> "ScheduleRecord | None":
+        """Read the schedule keyed by ``(actor, name)``, ``None`` when absent.
+
+        One indexed read of the ``(actor, name)`` unique key, instead of
+        listing an actor's schedules and filtering them in the caller.
+        ``name=""`` is the canonical default schedule name, not a wildcard.
+        Raises :class:`TypeError` for a non-string actor or name and
+        :class:`ValueError` for a blank actor or a whitespace-only or
+        NUL-containing name, before any storage is touched.
+        """
+        actor_name = actor.name if isinstance(actor, ActorRef) else actor
+        actor_name, schedule_name = validate_schedule_key(actor_name, name)
+        return await self._backend.get_schedule_by_name(actor_name, schedule_name)
+
     async def update_schedule(
         self,
         schedule_id: UUID,
@@ -2535,6 +2554,23 @@ class JobsClient:
     async def delete_schedule(self, schedule_id: UUID) -> None:
         """Delete a cron schedule by ID.  Idempotent, no error if missing."""
         await self._backend.delete_schedule(schedule_id)
+
+    async def delete_schedule_by_name[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: str | ActorRef[P, R],
+        name: str = "",
+    ) -> bool:
+        """Delete the schedule keyed by ``(actor, name)`` in one round trip.
+
+        Returns ``True`` when a row was deleted and ``False`` when none
+        existed, so a repeated call reports the second as a no-op rather than
+        raising. Raises :class:`TypeError` for a non-string actor or name and
+        :class:`ValueError` for a blank actor or a whitespace-only or
+        NUL-containing name, before any storage is touched.
+        """
+        actor_name = actor.name if isinstance(actor, ActorRef) else actor
+        actor_name, schedule_name = validate_schedule_key(actor_name, name)
+        return await self._backend.delete_schedule_by_name(actor_name, schedule_name)
 
     async def disable_schedules_for_actors(
         self,

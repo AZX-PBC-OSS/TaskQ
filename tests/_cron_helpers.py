@@ -114,8 +114,8 @@ async def authoritative_now(backend: Backend) -> datetime:
 async def seed_last_fired_at(backend: Backend, schedule_id: UUID, ts: datetime) -> None:
     """Stamp ``last_fired_at`` directly on a stored schedule for parity checks."""
     if isinstance(backend, InMemoryBackend):
-        backend._schedules[schedule_id] = backend._schedules[schedule_id].model_copy(
-            update={"last_fired_at": ts}
+        backend._put_schedule(
+            backend._schedules[schedule_id].model_copy(update={"last_fired_at": ts})
         )
         return
     assert isinstance(backend, PostgresBackend)

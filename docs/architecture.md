@@ -298,12 +298,14 @@ class Backend(Protocol):
         actor: str | None = None,
         enabled: bool | None = None,
     ) -> list[ScheduleRecord]: ...
+    async def get_schedule_by_name(self, actor: str, name: str = "") -> ScheduleRecord | None: ...
     async def update_schedule(
         self,
         schedule_id: UUID,
         args: ScheduleUpdateArgs,
     ) -> ScheduleRecord: ...
     async def delete_schedule(self, schedule_id: UUID) -> None: ...
+    async def delete_schedule_by_name(self, actor: str, name: str = "") -> bool: ...
     async def disable_schedules_for_actors(
         self,
         actors: Collection[str],
@@ -478,6 +480,13 @@ obligations:
   refuses any scope that would widen coverage beyond the caller's declaration
   (overlapping `owned_actors`/`removed_actors`, an owned actor with no declared
   pair, or a removed actor that is still declared).
+- `get_schedule_by_name` and `delete_schedule_by_name` read and delete the
+  schedule keyed by `(actor, name)` — the table's own unique key — in a single
+  statement each, so a caller that knows the key never pays a per-actor list
+  scan. `get_schedule_by_name` returns the row or `None`;
+  `delete_schedule_by_name` reports whether a row was deleted (derived from the
+  DELETE's own `RETURNING`, never a preceding read), so a repeat call is a
+  reported no-op rather than an error.
 - `update_schedule` gained the atomic timing-recompute and same-value-phase
   contract: when `ScheduleUpdateArgs.next_fire_at` is `None` and at least one
   of `cron_expr`, `timezone`, or `dst_strategy` is provided, the backend must

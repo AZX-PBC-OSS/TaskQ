@@ -527,6 +527,17 @@ Application code managing dynamic or operator schedules through `TaskQ` or
   definition-only atomic insert-or-update by `(actor, name)`, returning
   `ScheduleConvergenceResult(schedule, created)`. It never implicitly flips
   `enabled` or `disabled_by` on an existing row.
+- **`get_schedule_by_name(actor, name="") -> ScheduleRecord | None`** and
+  **`delete_schedule_by_name(actor, name="") -> bool`**: the by-key pair.
+  `(actor, name)` is the schedule's unique key, so each is one indexed
+  statement instead of a `list_schedules(actor=...)` scan filtered in Python.
+  `get_schedule_by_name` returns the stored row or `None`;
+  `delete_schedule_by_name` returns whether a row was deleted, so a repeated
+  call reports `False` rather than raising. `name=""` is the canonical
+  default schedule name, not a wildcard. Both accept a `str` or an `ActorRef`,
+  reject a non-string actor/name with `TypeError` and a blank actor or a
+  whitespace-only or NUL-containing name with `ValueError`, all before any
+  read or delete is issued.
 - **`disable_schedules_for_actors(actors, *, batch_size=200)`** and
   **`recover_auto_disabled_schedules(actors, *, names=None, batch_size=200)`**: symmetric,
   bounded keyset-draining bulk operations for feature-flagged or disabled
@@ -580,6 +591,12 @@ result = await client.converge_schedule(
     static_payload={"tenant_id": "acme"},
 )
 await client.update_schedule(result.schedule.id, timezone="Europe/London")
+
+# Read or remove one schedule by its (actor, name) key, without listing the
+# actor's other schedules. delete reports whether a row went, so a re-run is
+# a no-op rather than an error.
+schedule = await client.get_schedule_by_name("sync_tenant", name="tenant:acme")
+removed = await client.delete_schedule_by_name("sync_tenant", name="tenant:acme")
 
 # Tear down an undeclared / feature-flagged integration lane without touching operator disables,
 # then recover dynamic rows explicitly (code-owned owner="code", enabled=True lanes also recover
@@ -819,9 +836,11 @@ seeded; under the default `capacity_owner="operator"`, `max_pending`, `max_concu
 (`taskq actor-config move-queue`) or an operator-set `result_ttl`
 (`taskq actor-config set --result-ttl`) makes fires differ from client enqueues by
 exactly that override for as long as it holds. On an actor that declares
-`capacity_owner="code"`, `max_concurrent`, `result_ttl`, and an explicitly declared
-`max_pending=N` or `max_pending=None` converge from the declaration on every boot
-(omitting `max_pending` preserves whatever cap is currently stored). `max_attempts` and the retry kind are code-owned and re-synced
+`capacity_owner="code"`, `result_ttl` converges from the declaration on every boot,
+and so does each cap the declaration sets explicitly (`max_concurrent=N` or
+`max_pending=N`, and an explicit `=None` clearing that cap back to uncapped).
+Omitting either cap (`max_concurrent` or `max_pending`) preserves whatever cap is
+currently stored. `max_attempts` and the retry kind are code-owned and re-synced
 from the declaration on every worker boot — a changed literal deploys by code, visible
 as `actor-config-retry-contract-change`. The four retry-curve columns (`retry_base`,
 `retry_cap`, `retry_backoff`, `retry_jitter`) are seeded at first registration only,

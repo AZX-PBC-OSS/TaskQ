@@ -17,12 +17,12 @@ loudness.
 
 from __future__ import annotations
 
-from typing import Any
-from unittest.mock import AsyncMock
+from collections.abc import Mapping
+from typing import Any, cast
 
 import structlog.testing
 
-from taskq._ids import new_uuid
+from taskq.backend._protocol import Backend
 from taskq.cron import CronScheduleSpec
 from taskq.worker._bootstrap import _warn_on_cron_drift
 
@@ -43,32 +43,53 @@ def _spec(**overrides: Any) -> CronScheduleSpec:
     return CronScheduleSpec(**base)
 
 
-def _stored(**overrides: Any) -> Any:
-    class _Row:
-        def __init__(self) -> None:
-            self.id = new_uuid()
-            self.actor = "nightly_report"
-            self.name = ""
-            self.cron_expr = "0 3 * * *"
-            self.timezone = "UTC"
-            self.dst_strategy = "skip"
-            self.enabled = True
-
-    row = _Row()
-    for k, v in overrides.items():
-        setattr(row, k, v)
-    return row
+class _Row:
+    def __init__(self, **overrides: Any) -> None:
+        self.id = "00000000-0000-0000-0000-000000000001"
+        self.actor = "nightly_report"
+        self.name = ""
+        self.cron_expr = "0 3 * * *"
+        self.timezone = "UTC"
+        self.dst_strategy = "skip"
+        self.enabled = True
+        for key, value in overrides.items():
+            setattr(self, key, value)
 
 
-def _backend(rows: list[Any]) -> Any:
-    backend = AsyncMock()
-    backend.list_schedules = AsyncMock(return_value=rows)
-    return backend
+class _ByKeyScheduleStore:
+    """The stored schedules, keyed the way the drift check reads them.
+
+    Deliberately exposes only ``get_schedule_by_name``: a regression back to
+    listing an actor's schedules and filtering them in Python raises
+    AttributeError here, ``_warn_on_cron_drift`` reports that as a failed check,
+    and every drift-expecting test below goes red.
+    """
+
+    def __init__(self, rows: Mapping[tuple[str, str], _Row]) -> None:
+        self._rows = dict(rows)
+
+    async def get_schedule_by_name(self, actor: str, name: str = "") -> _Row | None:
+        return self._rows.get((actor, name))
+
+
+class _FailingScheduleStore:
+    """A store whose by-key read fails, standing in for an unreachable database."""
+
+    async def get_schedule_by_name(self, actor: str, name: str = "") -> _Row | None:
+        raise RuntimeError("pg down")
+
+
+def _backend(rows: Mapping[tuple[str, str], _Row] | None = None) -> Backend:
+    return cast("Backend", _ByKeyScheduleStore(rows or {}))
+
+
+def _failing_backend() -> Backend:
+    return cast("Backend", _FailingScheduleStore())
 
 
 async def test_matching_schedule_does_not_warn() -> None:
     with structlog.testing.capture_logs() as logs:
-        await _warn_on_cron_drift(_backend([_stored()]), _spec())
+        await _warn_on_cron_drift(_backend({("nightly_report", ""): _Row()}), _spec())
     assert not [e for e in logs if e["event"] == "cron-schedule-drift"]
 
 
@@ -77,7 +98,8 @@ async def test_changed_cron_expr_warns_with_both_values() -> None:
     something differs."""
     with structlog.testing.capture_logs() as logs:
         await _warn_on_cron_drift(
-            _backend([_stored(cron_expr="0 3 * * *")]), _spec(cron_expr="*/15 * * * *")
+            _backend({("nightly_report", ""): _Row(cron_expr="0 3 * * *")}),
+            _spec(cron_expr="*/15 * * * *"),
         )
     entry = next(e for e in logs if e["event"] == "cron-schedule-drift")
     assert entry["log_level"] == "warning"
@@ -89,7 +111,7 @@ async def test_changed_cron_expr_warns_with_both_values() -> None:
 async def test_changed_timezone_and_dst_strategy_warn() -> None:
     with structlog.testing.capture_logs() as logs:
         await _warn_on_cron_drift(
-            _backend([_stored(timezone="UTC", dst_strategy="skip")]),
+            _backend({("nightly_report", ""): _Row(timezone="UTC", dst_strategy="skip")}),
             _spec(timezone="Europe/London", dst_strategy="fire_once"),
         )
     drift = next(e for e in logs if e["event"] == "cron-schedule-drift")["drift"]
@@ -101,33 +123,33 @@ async def test_enabled_is_not_treated_as_drift() -> None:
     toggle it. Warning about a deliberately disabled schedule on every startup
     would train operators to ignore this event."""
     with structlog.testing.capture_logs() as logs:
-        await _warn_on_cron_drift(_backend([_stored(enabled=False)]), _spec(enabled=True))
+        await _warn_on_cron_drift(
+            _backend({("nightly_report", ""): _Row(enabled=False)}), _spec(enabled=True)
+        )
     assert not [e for e in logs if e["event"] == "cron-schedule-drift"]
 
 
 async def test_drift_check_failure_never_breaks_startup() -> None:
     """Unlike actor_config drift, a cron mismatch means the wrong cadence, not
     a broken worker; detection must not be able to stop a worker booting."""
-    backend = AsyncMock()
-    backend.list_schedules = AsyncMock(side_effect=RuntimeError("pg down"))
     with structlog.testing.capture_logs() as logs:
-        await _warn_on_cron_drift(backend, _spec())  # must not raise
+        await _warn_on_cron_drift(_failing_backend(), _spec())  # must not raise
     assert [e for e in logs if e["event"] == "cron-schedule-drift-check-failed"]
 
 
 async def test_missing_row_is_not_reported_as_drift() -> None:
     """Raced with a delete, or the conflict came from another constraint."""
     with structlog.testing.capture_logs() as logs:
-        await _warn_on_cron_drift(_backend([]), _spec())
+        await _warn_on_cron_drift(_backend(), _spec())
     assert not [e for e in logs if e["event"] == "cron-schedule-drift"]
 
 
 async def test_named_schedules_are_matched_by_name() -> None:
     """An actor can own several schedules; drift must compare like with like."""
-    rows = [
-        _stored(name="hourly", cron_expr="0 * * * *"),
-        _stored(name="nightly", cron_expr="0 3 * * *"),
-    ]
+    rows = {
+        ("nightly_report", "hourly"): _Row(name="hourly", cron_expr="0 * * * *"),
+        ("nightly_report", "nightly"): _Row(name="nightly", cron_expr="0 3 * * *"),
+    }
     with structlog.testing.capture_logs() as logs:
         await _warn_on_cron_drift(_backend(rows), _spec(name="nightly", cron_expr="0 4 * * *"))
     entry = next(e for e in logs if e["event"] == "cron-schedule-drift")
