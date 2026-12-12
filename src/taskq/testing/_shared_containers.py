@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import warnings
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
@@ -358,21 +359,23 @@ def _short_container_id(container_id: str) -> str:
 
 
 def _log_teardown_error(*, action: str, target: str, exc: BaseException) -> None:
-    """Report one failed teardown, sweep, or rollback step on stderr.
+    """Report one failed teardown, sweep, or rollback step on stderr and as a warning.
 
-    Best-effort cleanup has no caller to return to, so stderr is the operator's only
-    evidence that a container, volume, or network outlived the run. The step and its
-    target name what failed; only the error's type and text follow, never the pair's
-    DSN or credentials.
+    Best-effort cleanup has no caller to return to, and pytest hides captured
+    stderr on passing runs, so emitting a ``RuntimeWarning`` alongside the
+    stderr line keeps leaked containers, volumes, or networks visible in the
+    warnings summary even when the suite is green. The step and its target name
+    what failed; only the error's type and text follow, never the pair's DSN or
+    credentials.
     """
     from taskq.obs._redact_exc import safe_exception_message
 
     detail = " ".join(f"{type(exc).__name__}: {safe_exception_message(exc)}".split())
+    line = f"[TaskQ] event=teardown-error action={action} target={target} error={detail}"
     with suppress(OSError, ValueError):
-        print(
-            f"[TaskQ] event=teardown-error action={action} target={target} error={detail}",
-            file=sys.stderr,
-        )
+        print(line, file=sys.stderr)
+    with suppress(OSError, ValueError):
+        warnings.warn(line, RuntimeWarning, stacklevel=2)
 
 
 def _volume_is_in_use(exc: BaseException) -> bool:
@@ -408,11 +411,12 @@ def _teardown_step(
 
 @contextmanager
 def _rollback_step(*, action: str, target: str) -> Generator[None, None, None]:
-    """Run one undo step on a failure path without ever replacing the primary error.
+    """Run one undo or teardown step without ever replacing an in-flight error.
 
-    Deliberately broader than ``_teardown_step``: a rollback runs while another
-    exception is already in flight (a lock timeout, a full disk, an interrupted
-    start), and a secondary failure here would otherwise mask what actually broke.
+    Deliberately broader than ``_teardown_step``: a rollback or fixture teardown
+    runs while another exception may already be in flight (a lock timeout, a full
+    disk, a failing test body), and a secondary failure here would otherwise mask
+    what actually broke.
     """
     try:
         yield
@@ -581,10 +585,13 @@ def cleanup_stale_testcontainers() -> None:
                 swept_containers += 1
     swept_networks = _remove_stale_networks(client, now)
     swept_volumes = cleanup_stale_test_volumes(client, now)
-    print(
+    summary = (
         f"[TaskQ] event=swept containers={swept_containers} networks={swept_networks}"
         f" volumes={swept_volumes}"
     )
+    print(summary)
+    if swept_containers or swept_networks or swept_volumes:
+        warnings.warn(summary, RuntimeWarning, stacklevel=2)
 
 
 def _discard_testcontainer(container: _StartedTestContainerLike) -> None:
@@ -837,14 +844,55 @@ def _undo_acquisition(
                 info_path.unlink(missing_ok=True)
 
 
+def _undo_after_lock_release(
+    *,
+    claimed: tuple[str, str] | None,
+    fresh: SharedServices | None,
+    state_dir: Path,
+    info_path: Path,
+) -> None:
+    """Undo an acquisition whose invocation-lock exit failed.
+
+    Because ``filelock`` unlocks the OS lock before clearing its descriptor,
+    a sibling worker may already have acquired the lock and adopted a freshly
+    published pair. Re-acquire the invocation lock before deciding whether this
+    call is still the sole holder; if re-acquisition fails, drop only our own
+    holder claim and never stop containers a sibling may now use.
+    """
+    if claimed is None and fresh is None:
+        return
+    from filelock import FileLock
+
+    lock_path = state_dir / _LOCK_FILENAME
+    reacquired = False
+    last_holder = False
+    with _rollback_step(action="lock-pair", target=str(lock_path)), FileLock(str(lock_path)):
+        reacquired = True
+        if claimed is not None:
+            with _rollback_step(action="release-holders", target=_pair_target(*claimed)):
+                last_holder = release_container_holders(claimed, state_dir=state_dir)
+        if fresh is not None and last_holder:
+            pair_target = _pair_target(fresh.pg_container_id, fresh.redis_container_id)
+            with _rollback_step(action="remove-container", target=pair_target):
+                stop_shared_services(fresh)
+            with _rollback_step(action="unlink-state", target=str(info_path)):
+                if _recorded_pair_is(info_path, fresh):
+                    info_path.unlink(missing_ok=True)
+    if not reacquired and claimed is not None:
+        with _rollback_step(action="release-holders", target=_pair_target(*claimed)):
+            release_container_holders(claimed, state_dir=state_dir)
+
+
 def _acquire_pair(state_dir: Path, *, info_path: Path, redis_db_path: Path) -> SharedServices:
     """Reuse a pair still in use, or start and publish a fresh one, under the invocation lock.
 
-    Every failure before the caller receives the pair is undone while the invocation
-    lock is still held: once the lock opens, a sibling worker may adopt whatever this
-    call published, and undoing after the release would tear that pair down under it.
-    The pair event is logged last, so a publish that never became durable is never
-    announced as a started pair.
+    Failures inside the critical section are undone before the invocation lock
+    opens, so no sibling can observe a half-published pair. If exiting the lock
+    itself raises after the critical section succeeded, the OS lock may already
+    be free and a sibling may have adopted the published pair; the outer handler
+    therefore re-acquires the lock and stops a fresh pair only when releasing
+    this process's holder claim confirms no live holder remains. The pair event
+    is logged last, so a publish that never became durable is never announced.
     """
     from filelock import FileLock
 
@@ -876,6 +924,7 @@ def _acquire_pair(state_dir: Path, *, info_path: Path, redis_db_path: Path) -> S
                             if release_container_holders(recorded, state_dir=state_dir):
                                 stop_shared_services(candidate)
                             claimed = None  # the release above dropped our claim either way
+                            info_path.unlink(missing_ok=True)
                             fresh_start_reason = "recorded-containers-not-running"
                         elif already_held or services_have_live_owner(candidate):
                             info = candidate
@@ -908,21 +957,46 @@ def _acquire_pair(state_dir: Path, *, info_path: Path, redis_db_path: Path) -> S
                 rolled_back = True
                 raise
     except BaseException:
-        # A lock acquire/release failure also strands the acquisition (the caller
-        # never received the pair); body failures already undid themselves above,
-        # and the undo must never run twice.
+        # Lock exit may fail after the OS lock has already opened, so rollback
+        # here must be sibling-safe; body failures already undid themselves above.
         if not rolled_back:
-            _undo_acquisition(
+            _undo_after_lock_release(
                 claimed=claimed, fresh=fresh, state_dir=state_dir, info_path=info_path
             )
         raise
 
 
+def _release_pair(info: SharedServices, *, state_dir: Path, info_path: Path) -> None:
+    """Release this session's holder claim and stop the pair if no live holder remains.
+
+    Each teardown step is isolated so a secondary failure is reported without
+    masking an in-flight test exception, and a failed holder release never
+    assumes this process was the last holder.
+    """
+    from filelock import FileLock
+
+    pair_target = _pair_target(info.pg_container_id, info.redis_container_id)
+    lock_path = state_dir / _LOCK_FILENAME
+    with _rollback_step(action="lock-pair", target=str(lock_path)), FileLock(str(lock_path)):
+        last_holder = False
+        with _rollback_step(action="release-holders", target=pair_target):
+            last_holder = release_container_holders(
+                (info.pg_container_id, info.redis_container_id), state_dir=state_dir
+            )
+        if not last_holder:
+            return
+        with _rollback_step(action="remove-container", target=pair_target):
+            stop_shared_services(info)
+        with _rollback_step(action="unlink-state", target=str(info_path)):
+            if _recorded_pair_is(info_path, info):
+                info_path.unlink(missing_ok=True)
+        with _rollback_step(action="log-pair-event", target=pair_target):
+            _log_pair_event("pair-stopped", info)
+
+
 @contextmanager
 def shared_service_pair(state_dir: Path) -> Generator[SharedServices, None, None]:
     """Acquire the shared Postgres + Dragonfly pair for one session-fixture lifetime."""
-    from filelock import FileLock
-
     info_path = state_dir / _INFO_FILENAME
     redis_db_path = state_dir / _REDIS_DB_FILENAME
     info = _acquire_pair(state_dir, info_path=info_path, redis_db_path=redis_db_path)
@@ -930,14 +1004,7 @@ def shared_service_pair(state_dir: Path) -> Generator[SharedServices, None, None
     try:
         yield info
     finally:
-        with FileLock(str(state_dir / _LOCK_FILENAME)):
-            if release_container_holders(
-                (info.pg_container_id, info.redis_container_id), state_dir=state_dir
-            ):
-                stop_shared_services(info)
-                if _recorded_pair_is(info_path, info):
-                    info_path.unlink(missing_ok=True)
-                _log_pair_event("pair-stopped", info)
+        _release_pair(info, state_dir=state_dir, info_path=info_path)
 
 
 def next_redis_logical_db(state_dir: Path) -> int:

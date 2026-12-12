@@ -72,7 +72,12 @@ an explicit logger or dependency mapping) is an override:
 - `parent_id` / `root_job_id` resolve through the production
   `resolve_job_lineage`, so a legacy child and a non-canonical root marker
   behave exactly as they do under a worker. The factory never mutates the
-  ambient `parent_tags()` contextvars.
+  ambient `parent_tags()` contextvars; to scope `ctx.jobs.enqueue(...)` child
+  rows identically to a worker or `actor_runner`, wrap the actor call in
+  `with parent_tags((), job_id=ctx.job_id, root_job_id=ctx.children_root_job_id):`
+  (`parent_tags` is re-exported on `taskq` and `taskq.client`). `ctx.children_root_job_id`
+  is a read-only property on `taskq.testing.JobContext` mirroring
+  `JobLineage.children_root_job_id`.
 
 ## Namespace surface
 

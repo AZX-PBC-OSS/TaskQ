@@ -12,9 +12,10 @@ On top of the inherited contract it carries two testing-only dataclass fields:
     The recorded sink for :meth:`JobContext.progress`; the fixture path has
     no Redis/Postgres wiring, so reports are recorded rather than published.
 
-It also exposes ``abort_requested``, a harness-only convenience property
+It also exposes two harness-only convenience properties: ``abort_requested``,
 aliasing the inherited ``_abort_requested`` sync-cancel event so both
-cancellation spellings share one event.
+cancellation spellings share one event, and ``children_root_job_id``, the
+root-job marker this job's child enqueues should carry under ``parent_tags()``.
 
 :func:`make_job_context` is the ergonomic entry point: it builds this class
 from a payload and derives the job id, cancel event, bound logger, sub-job
@@ -66,8 +67,8 @@ class JobContext[P: BaseModel](_ProductionJobContext[P]):
     ``should_abort``, ``for_each``, the cancel stamps); only
     :meth:`progress` is overridden, to validate and record instead of
     publish. ``deps`` and ``progress_reports`` are the two testing-only
-    dataclass fields, while ``abort_requested`` is a harness-only
-    convenience property aliasing ``_abort_requested``.
+    dataclass fields, while ``abort_requested`` and ``children_root_job_id``
+    are harness-only convenience properties.
 
     The constructor keeps this class's established positional order, which
     differs from :class:`taskq.context.JobContext`, so keyword arguments
@@ -150,6 +151,23 @@ class JobContext[P: BaseModel](_ProductionJobContext[P]):
         disagree.
         """
         return self._abort_requested
+
+    @property
+    def children_root_job_id(self) -> JobId | None:
+        """The ``root_job_id`` value this job's child enqueues should carry.
+
+        Mirrors :attr:`taskq.client._enqueuer.JobLineage.children_root_job_id`:
+        a marked descendant propagates its ``root_job_id``, a root job
+        (``parent_id is None``) stamps its own ``job_id``, and a legacy child
+        with no canonical root marker leaves its children's root ``None``.
+
+        Pass this to ``parent_tags((), job_id=ctx.job_id, root_job_id=ctx.children_root_job_id)``
+        around a direct actor invocation so ``ctx.jobs.enqueue(...)`` stamps the
+        same lineage a worker or ``actor_runner`` would.
+        """
+        if self.root_job_id is not None:
+            return self.root_job_id
+        return JobId(self.job_id) if self.parent_id is None else None
 
     @override
     async def progress(
@@ -257,7 +275,8 @@ def make_job_context[P: BaseModel](
     :func:`~taskq.client._enqueuer.resolve_job_lineage` semantics, exactly
     as a claimed row would, and never touch the ambient ``parent_tags()``
     contextvars: a test that wants child enqueues scoped to this job wraps
-    its own call in ``parent_tags()``.
+    its own call in
+    ``with parent_tags((), job_id=ctx.job_id, root_job_id=ctx.children_root_job_id):``.
     """
     resolved_job_id: JobId = JobId(job_id) if job_id is not None else new_job_id()
     resolved_cancel_event = cancel_event if cancel_event is not None else asyncio.Event()

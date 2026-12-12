@@ -116,7 +116,7 @@ from taskq.testing._shared_containers import (
 )
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend, PassthroughPayload
-from taskq.testing.job_context import JobContext, _resolve_simulated_lineage, make_job_context
+from taskq.testing.job_context import JobContext, make_job_context
 from taskq.testing.pg import (
     DEFAULT_ACTORS,
     _create_worker,  # pyright: ignore[reportPrivateUsage]  # Why: _create_worker is a shared test helper published by the testing module; private prefix scopes it within the testing package.
@@ -358,13 +358,6 @@ def actor_runner() -> ActorRunnerCallable:
         else:
             ctx_payload = PassthroughPayload.model_validate({"value": payload})
 
-        # The children's lineage tag is the only thing the fixture needs
-        # from the simulated row; the context resolves the same lineage
-        # itself through the shared helper.
-        lineage, _ = _resolve_simulated_lineage(
-            job_id=jid, parent_id=parent_id, root_job_id=root_job_id
-        )
-
         ctx: JobContext[BaseModel] = make_job_context(
             ctx_payload,
             backend=backend,
@@ -403,7 +396,7 @@ def actor_runner() -> ActorRunnerCallable:
         # parameter's residual union partially unknown (dict[Unknown]);
         # the fixture only needs the top type here.
         payload_arg: object = cast("object", ctx_payload if ref_like else payload)
-        with parent_tags((), job_id=jid, root_job_id=lineage.children_root_job_id):
+        with parent_tags((), job_id=jid, root_job_id=ctx.children_root_job_id):
             if wants_ctx:
                 result: object = actor_fn(payload_arg, ctx, **call_deps)
             else:

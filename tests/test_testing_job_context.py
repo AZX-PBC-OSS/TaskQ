@@ -26,14 +26,17 @@ from opentelemetry.trace import NonRecordingSpan, SpanContext
 from pydantic import BaseModel
 
 import taskq.testing.job_context as job_context_module
-from taskq import actor
+from taskq import actor, parent_tags
 from taskq._ids import new_uuid
 from taskq.backend._protocol import JobId
-from taskq.client._enqueuer import current_parent_id, current_root_job_id, parent_tags
+from taskq.client._enqueuer import current_parent_id, current_root_job_id
+from taskq.clock import FakeClock
+from taskq.constants import ROOT_JOB_ID_METADATA_KEY
 from taskq.context import CancelOrigin
 from taskq.context import JobContext as ProductionJobContext
 from taskq.testing import InMemoryBackend, JobContext, make_job_context
 from taskq.testing._runner import _make_in_memory_enqueuer
+from taskq.testing.fixtures import ActorRunnerCallable
 from taskq.testing.jobs import enqueue_and_dispatch_memory
 
 
@@ -254,6 +257,69 @@ def test_lineage_overrides_resolve_through_production_semantics(
 
     assert ctx.parent_id == (parent_id if has_parent else None)
     assert ctx.root_job_id == (root_job_id if has_root else None)
+    expected_children_root = (
+        JobId(root_job_id) if has_root else (None if has_parent else JobId(ctx.job_id))
+    )
+    assert ctx.children_root_job_id == expected_children_root
+
+
+@pytest.mark.parametrize(
+    ("has_parent", "has_root"),
+    [
+        pytest.param(False, False, id="root"),
+        pytest.param(True, True, id="marked-descendant"),
+        pytest.param(True, False, id="legacy-child"),
+    ],
+)
+async def test_child_enqueue_lineage_matches_actor_runner_across_lineage_shapes(
+    actor_runner: ActorRunnerCallable,
+    memory_jobs: InMemoryBackend,
+    has_parent: bool,
+    has_root: bool,
+) -> None:
+    """Wrapping a direct call in ``parent_tags((), job_id=ctx.job_id,
+    root_job_id=ctx.children_root_job_id)`` stamps the exact child
+    ``parent_id`` and root-job metadata that ``actor_runner`` stamps for root
+    jobs, marked descendants, and legacy children."""
+    job_id = new_uuid()
+    parent_id = new_uuid() if has_parent else None
+    root_job_id = new_uuid() if has_root else None
+    runner_backend = InMemoryBackend(clock=FakeClock(start=datetime(2025, 1, 1, tzinfo=UTC)))
+
+    async def fan_out(payload: Payload, ctx: JobContext[Payload]) -> JobId:
+        handle = await ctx.jobs.enqueue(child_actor, ChildPayload(value=payload.value))
+        return handle.job_id
+
+    runner_child_id = await actor_runner(
+        fan_out,
+        Payload(value=1),
+        backend=runner_backend,
+        job_id=job_id,
+        parent_id=parent_id,
+        root_job_id=root_job_id,
+    )
+    assert isinstance(runner_child_id, UUID)
+
+    ctx = make_job_context(
+        Payload(value=1),
+        backend=memory_jobs,
+        job_id=job_id,
+        parent_id=parent_id,
+        root_job_id=root_job_id,
+    )
+    with parent_tags((), job_id=ctx.job_id, root_job_id=ctx.children_root_job_id):
+        direct_child_id = await fan_out(ctx.payload, ctx)
+
+    runner_child = await runner_backend.get(JobId(runner_child_id))
+    direct_child = await memory_jobs.get(direct_child_id)
+    assert runner_child is not None
+    assert direct_child is not None
+    assert direct_child.parent_id == runner_child.parent_id == JobId(job_id)
+    assert direct_child.metadata.get(ROOT_JOB_ID_METADATA_KEY) == runner_child.metadata.get(
+        ROOT_JOB_ID_METADATA_KEY
+    )
+    expected_root_marker = str(root_job_id) if has_root else (None if has_parent else str(job_id))
+    assert direct_child.metadata.get(ROOT_JOB_ID_METADATA_KEY) == expected_root_marker
 
 
 @pytest.mark.parametrize("has_parent", [False, True], ids=["root", "legacy-child"])
@@ -268,6 +334,7 @@ def test_a_non_canonical_root_marker_is_not_lineage(has_parent: bool) -> None:
     )
 
     assert ctx.root_job_id is None
+    assert ctx.children_root_job_id == (None if has_parent else JobId(ctx.job_id))
 
 
 def test_lineage_resolution_leaves_the_ambient_parent_tags_alone() -> None:

@@ -736,7 +736,7 @@ The typings line up in both directions: `taskq.testing.JobContext` is a
 subclass of `taskq.context.JobContext`, so a handler annotated with the
 production class accepts what the fixture passes under strict `pyright` and
 `ty`, and a handler annotated with the testing class gets the extra assertion
-surface (`deps`, `progress_reports`, `abort_requested`) without a cast.
+surface (`deps`, `progress_reports`, `abort_requested`, `children_root_job_id`) without a cast.
 
 ### Direct actor unit tests with `make_job_context()`
 
@@ -779,7 +779,13 @@ leaves the factory with an in-memory backend of its own, and
 `backend=` when the test needs to drain or inspect those children).
 `parent_id` / `root_job_id` resolve through production `resolve_job_lineage`,
 so a descendant, a standalone job, and a legacy child report exactly what they
-would under a worker.
+would under a worker. Because `make_job_context()` leaves ambient
+`parent_tags()` contextvars untouched, a direct call whose actor body enqueues
+sub-jobs via `ctx.jobs.enqueue(...)` wraps the invocation in
+`with parent_tags((), job_id=ctx.job_id, root_job_id=ctx.children_root_job_id):`
+(importing `parent_tags` from `taskq` or `taskq.client`) so child rows carry
+the same `parent_id` and `root_job_id` markers that production workers and
+`actor_runner` stamp across root jobs, marked descendants, and legacy children.
 
 ### Integration fixtures (Postgres + Redis containers)
 
