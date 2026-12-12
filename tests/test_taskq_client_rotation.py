@@ -43,8 +43,6 @@ from taskq.auth import (
 from taskq.connections import PoolLifecycleKwargs
 from taskq.exceptions import ClientNotOpenError, UnsupportedPostgresVersionError
 from taskq.testing.assertions import wait_for, wait_for_condition
-from taskq.web._readiness import AdminPoolUnavailableError
-from taskq.web.admin._state import resolve_live_redis_client
 from tests._pg_capability_stub import SUITE_PG_SERVER_VERSION_NUM, pg_capability_checkout
 
 
@@ -1303,17 +1301,50 @@ async def test_open_publishes_the_factory_redis_client_atomically() -> None:
             _ = tq.redis_client
         with pytest.raises(ClientNotOpenError):
             await tq.ping_redis()
-        with pytest.raises(AdminPoolUnavailableError):
-            resolve_live_redis_client(SimpleNamespace(taskq_client=tq))
         # Configuration, not open state: the constructor declared a factory.
         assert tq.redis_configured is True
 
         gate.set()
         await asyncio.wait_for(opening, timeout=5.0)
         assert tq.redis_client is built[0]
-        assert resolve_live_redis_client(SimpleNamespace(taskq_client=tq)) is built[0]
         assert built[0].initialized is True
         assert await tq.ping_redis() is True
+    finally:
+        gate.set()
+        await asyncio.gather(opening, return_exceptions=True)
+        await tq.close()
+    assert built[0].close_calls == 1
+
+
+@pytest.mark.fastapi
+async def test_open_in_flight_resolve_live_redis_client_raises_until_published() -> None:
+    """Admin state's ``resolve_live_redis_client`` refuses with
+    ``AdminPoolUnavailableError`` while ``open()`` is awaiting Redis
+    ``initialize()``, then returns the factory-built handle once open."""
+    pytest.importorskip("fastapi")
+    from taskq.web._readiness import AdminPoolUnavailableError
+    from taskq.web.admin._state import resolve_live_redis_client
+
+    built: list[_RedisClientDouble] = []
+    gate = asyncio.Event()
+
+    async def factory() -> Any:
+        client = _RedisClientDouble()
+        client.initialize_gate = gate
+        built.append(client)
+        return client
+
+    tq = TaskQ(pool=_FakePool(), redis_factory=factory, schema="taskq")  # type: ignore[arg-type]  # Why: duck-typed caller-owned pool at open(); only the Redis lifecycle is under test.
+    opening = asyncio.create_task(tq.open())
+    try:
+        await wait_for_condition(lambda: bool(built), description="the opening redis_factory call")
+        await wait_for(built[0].initialize_entered, timeout=5.0, description="redis initialize")
+        with pytest.raises(AdminPoolUnavailableError):
+            resolve_live_redis_client(SimpleNamespace(taskq_client=tq))
+
+        gate.set()
+        await asyncio.wait_for(opening, timeout=5.0)
+        assert resolve_live_redis_client(SimpleNamespace(taskq_client=tq)) is built[0]
     finally:
         gate.set()
         await asyncio.gather(opening, return_exceptions=True)
