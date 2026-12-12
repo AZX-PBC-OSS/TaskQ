@@ -221,7 +221,7 @@ async def enqueue_and_dispatch_memory(
         tags=(),
     )
     await backend.enqueue(args)
-    worker_id = backend._worker_id  # type: ignore[reportPrivateUsage]  # Why: test-only
+    worker_id = backend.worker_id
     dispatched = await backend.dispatch_batch(
         worker_id,
         [queue],

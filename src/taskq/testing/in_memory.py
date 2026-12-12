@@ -486,6 +486,14 @@ class InMemoryBackend:
     # ── Test helpers ────────────────────────────────────────────────────
 
     @property
+    def worker_id(self) -> UUID:
+        """This backend's synthetic worker id, the identity every dispatch
+        claims under (``run_until_drained``, ``enqueue_and_dispatch_memory``)
+        and the value actors observe as ``ctx.worker_id``. Read-only: the
+        identity is fixed for the backend's lifetime, like a real worker's."""
+        return self._worker_id
+
+    @property
     def slot_table(self) -> _SlotTable:
         if self._slot_table is None:
             self._slot_table = _SlotTable()

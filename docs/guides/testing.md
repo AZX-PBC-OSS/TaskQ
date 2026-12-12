@@ -736,7 +736,56 @@ The typings line up in both directions: `taskq.testing.JobContext` is a
 subclass of `taskq.context.JobContext`, so a handler annotated with the
 production class accepts what the fixture passes under strict `pyright` and
 `ty`, and a handler annotated with the testing class gets the extra assertion
-surface (`deps`, `progress_reports`, `abort_requested`) without a cast.
+surface (`deps`, `progress_reports`, `abort_requested`, `children_root_job_id`) without a cast.
+
+### Direct actor unit tests with `make_job_context()`
+
+`actor_runner` owns the invocation when you hand it a handler. A test that
+makes the call itself - a parametrised body, a helper the actor and the test
+share, a handler shape the fixture does not mirror - builds the same context
+from [`taskq.testing.make_job_context`](../api-reference/testing.md#make_job_context):
+
+```python
+from datetime import UTC, datetime
+
+from pydantic import BaseModel
+
+from taskq.testing import FakeClock, InMemoryBackend, make_job_context
+from taskq.testing.jobs import enqueue_and_dispatch_memory
+
+
+class ChargePayload(BaseModel):
+    order_id: str
+
+
+memory_jobs = InMemoryBackend(clock=FakeClock(start=datetime(2025, 1, 1, tzinfo=UTC)))
+memory_jobs.register_actor_config(actor="test_actor")
+job_id, _ = await enqueue_and_dispatch_memory(memory_jobs)
+ctx = make_job_context(ChargePayload(order_id="ord-1"), backend=memory_jobs, job_id=job_id)
+
+assert await memory_jobs.write_cancel_request(ctx.job_id, reason="operator requested") is True
+await memory_jobs.tick_cancel_polling()
+
+assert ctx.cancellation_requested is True
+```
+
+The factory derives what a dispatch would supply: a job id, a cancel event, a
+job-scoped logger, the sub-job enqueuer, and the lineage. Passing `backend=`
+also adopts that backend's worker identity as `ctx.worker_id` by default and
+registers the cancel event. When `job_id` names a running row, the backend's
+cancel-poll simulation therefore reaches the context. Omitting `backend=`
+leaves the factory with an in-memory backend of its own, and
+`await ctx.jobs.enqueue(...)` still writes a real row through it (pass
+`backend=` when the test needs to drain or inspect those children).
+`parent_id` / `root_job_id` resolve through production `resolve_job_lineage`,
+so a descendant, a standalone job, and a legacy child report exactly what they
+would under a worker. Because `make_job_context()` leaves ambient
+`parent_tags()` contextvars untouched, a direct call whose actor body enqueues
+sub-jobs via `ctx.jobs.enqueue(...)` wraps the invocation in
+`with parent_tags((), job_id=ctx.job_id, root_job_id=ctx.children_root_job_id):`
+(importing `parent_tags` from `taskq` or `taskq.client`) so child rows carry
+the same `parent_id` and `root_job_id` markers that production workers and
+`actor_runner` stamp across root jobs, marked descendants, and legacy children.
 
 ### Integration fixtures (Postgres + Redis containers)
 

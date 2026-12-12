@@ -92,6 +92,7 @@ def _make_enqueuer(
     *,
     loop_scope_resolved: dict[type, object] | None = None,
     worker_pool: object | None = None,
+    allow_autonomous: bool = False,
     backend: InMemoryBackend | None = None,
     clock: FakeClock | None = None,
 ) -> SubJobEnqueuer:
@@ -104,6 +105,7 @@ def _make_enqueuer(
         worker_pool=worker_pool,  # type: ignore[arg-type] # Why: tests pass a plain object sentinel for worker_pool to satisfy the "pool is not None" guard; the autonomous path never calls pool.acquire()
         backend=backend,
         clock=clock,
+        allow_autonomous=allow_autonomous,
     )
 
 
@@ -353,6 +355,48 @@ async def test_outside_actor_body_raises() -> None:
 
     with pytest.raises(RuntimeError, match=r"ctx\.jobs is only available inside an actor body"):
         await enqueuer.enqueue(ref, _Payload())
+
+
+async def test_allow_autonomous_enqueues_without_a_pool() -> None:
+    """``allow_autonomous=True`` opens the autonomous arm for a backend that
+    writes without a driver: the row lands with no pool in sight."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=None, allow_autonomous=True, backend=backend)
+    ref = _make_actor_ref()
+
+    handle = await enqueuer.enqueue(ref, _Payload(value="a"))
+
+    assert await backend.get(handle.job_id) is not None
+
+
+async def test_allow_autonomous_enqueue_batch_without_a_pool() -> None:
+    """The plain batch arm is autonomous under the flag too."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=None, allow_autonomous=True, backend=backend)
+    ref = _make_actor_ref()
+
+    batch = await enqueuer.enqueue_batch([_item(ref, "a"), _item(ref, "b")])
+
+    for handle in batch.item_handles:
+        assert await backend.get(handle.job_id) is not None
+
+
+async def test_allow_autonomous_managed_batch_without_a_pool() -> None:
+    """A batch carrying a failure policy and a finalizer is autonomous under
+    the flag: the batch row, its members, and the finalizer are one unit."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=None, allow_autonomous=True, backend=backend)
+    ref = _make_actor_ref()
+
+    batch = await enqueuer.enqueue_batch(
+        [_item(ref, "a")],
+        failure_policy=AbortBatchAfter(2),
+        finalizer=_finalizer_item(),
+    )
+
+    assert await backend.get_batch(batch.batch_id) is not None
+    for handle in batch.job_handles:
+        assert await backend.get(handle.job_id) is not None
 
 
 # ── Buffer handle id stability ──────────────────────────────────────────
@@ -688,6 +732,21 @@ async def test_enqueue_batch_no_pool_raises_runtime_error() -> None:
 
     with pytest.raises(RuntimeError, match=r"ctx\.jobs is only available inside an actor body"):
         await enqueuer.enqueue_batch(items)
+
+
+async def test_managed_batch_outside_actor_body_raises() -> None:
+    """The managed arm (failure policy and/or finalizer) is fail-closed on the
+    same condition: no pool, no connection, no autonomy."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=None, backend=backend)
+    ref = _make_actor_ref()
+
+    with pytest.raises(RuntimeError, match=r"ctx\.jobs is only available inside an actor body"):
+        await enqueuer.enqueue_batch(
+            [EnqueueItem(actor_ref=ref, payload=_Payload())],
+            failure_policy=AbortBatchAfter(2),
+            finalizer=_finalizer_item(),
+        )
 
 
 # ── enqueue_batch batch_id injection ─────────────────────────────────────

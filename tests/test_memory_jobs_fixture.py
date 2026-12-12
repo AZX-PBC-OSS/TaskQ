@@ -191,6 +191,36 @@ def test_prune_terminal_jobs_get_type_hints_resolves_without_asyncpg() -> None:
     assert result.returncode == 0, result.stderr
 
 
+def test_make_job_context_get_type_hints_resolves_without_heavy_dependencies() -> None:
+    """``typing.get_type_hints(taskq.testing.make_job_context)`` resolves in a
+    process that never loads the driver or the test stack: the factory's
+    annotations name only driver-free modules, so a consumer can introspect the
+    public signature without the optional extras."""
+    script = (
+        "import sys\n"
+        "import typing\n"
+        "from taskq.testing import make_job_context\n"
+        "hints = typing.get_type_hints(make_job_context)\n"
+        "expected = {'payload', 'backend', 'job_id', 'actor', 'queue', 'attempt', "
+        "'claim_epoch', 'snooze_count', 'cancel_event', 'cancel_origin', "
+        "'abort_requested', 'span', 'worker_id', 'jobs', 'log', 'deps', "
+        "'parent_id', 'root_job_id', 'return'}\n"
+        "missing = expected - set(hints)\n"
+        "assert not missing, sorted(missing)\n"
+        "leaked = [name for name in "
+        f"{_HEAVY_DEPENDENCIES!r} "
+        "if name in sys.modules]\n"
+        "assert not leaked, leaked\n"
+    )
+    result = subprocess.run(  # noqa: S603  # Why: fixed literal script run under current interpreter, never user input.
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_template_module_imports_without_the_driver_or_test_stack() -> None:
     """importing taskq.testing.template is lightweight.
 

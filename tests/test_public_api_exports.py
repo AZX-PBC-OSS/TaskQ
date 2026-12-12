@@ -971,3 +971,16 @@ def test_testing_reexports_assertion_helpers_unchanged() -> None:
         assert getattr(taskq.testing, name) is canonical, name
         assert name not in taskq.__all__, name
         assert not hasattr(taskq, name), name
+
+
+def test_make_job_context_is_public_on_the_testing_surface_only() -> None:
+    """``make_job_context`` is the ``taskq.testing`` factory, re-exported from
+    its defining module unchanged and kept off the top-level package: it is a
+    test-support entry point, not a production constructor."""
+    import taskq.testing.job_context as testing_job_context
+
+    assert "make_job_context" in testing_job_context.__all__
+    assert "make_job_context" in taskq.testing.__all__
+    assert taskq.testing.make_job_context is testing_job_context.make_job_context
+    assert "make_job_context" not in taskq.__all__
+    assert not hasattr(taskq, "make_job_context")

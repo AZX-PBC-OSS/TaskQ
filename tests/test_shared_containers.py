@@ -11,6 +11,12 @@ The sweep contract pinned here exists because a liveness-blind sweep in the
 implementation this design was ported from once force-removed a CONCURRENTLY
 running pytest session's containers on a shared Docker daemon (~98x
 ConnectionRefusedError), so the label rules below are critical, not hygiene.
+Owner liveness protects a live session up to ``SWEEP_AGE_LIMIT`` only: past that
+bound the age backstop wins, so a recycled pid cannot shield an ancient leftover.
+The teardown pins hold the other half of the contract - ``NotFound`` is silent, any
+other refusal is reported once on stderr and as a ``RuntimeWarning``, and a sibling
+resource is still processed - because best-effort cleanup that fails quietly is a
+leak nobody sees.
 """
 
 from __future__ import annotations
@@ -19,7 +25,9 @@ import json
 import os
 import subprocess
 import sys
-from collections.abc import Iterator, Mapping
+import warnings
+from collections.abc import Generator, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -30,6 +38,7 @@ import pytest
 import yaml
 
 from taskq.testing import _shared_containers as sc
+from tests._ns_patch import patch_ns
 
 if TYPE_CHECKING:
     from _pytest.monkeypatch import MonkeyPatch
@@ -338,7 +347,11 @@ def test_skip_without_shared_kernel_skips_only_on_a_definite_no(
 
 
 def test_a_container_whose_creator_process_is_alive_is_kept() -> None:
-    labels = {sc.CREATOR_PID_LABEL: str(os.getpid()), sc.CONTROLLER_PID_LABEL: str(os.getppid())}
+    labels = {
+        sc.MANAGED_LABEL: "true",
+        sc.CREATOR_PID_LABEL: str(os.getpid()),
+        sc.CONTROLLER_PID_LABEL: str(os.getppid()),
+    }
     assert _decide(labels=labels) is False
 
 
@@ -346,12 +359,20 @@ def test_a_container_with_a_dead_creator_but_a_live_controller_is_kept() -> None
     """The xdist case the second label exists for: the creating worker can exit
     before sibling workers finish, so a dead creator pid alone must not condemn
     containers still in use."""
-    labels = {sc.CREATOR_PID_LABEL: str(_dead_pid()), sc.CONTROLLER_PID_LABEL: str(os.getpid())}
+    labels = {
+        sc.MANAGED_LABEL: "true",
+        sc.CREATOR_PID_LABEL: str(_dead_pid()),
+        sc.CONTROLLER_PID_LABEL: str(os.getpid()),
+    }
     assert _decide(labels=labels) is False
 
 
 def test_a_container_with_a_live_creator_but_a_dead_controller_is_kept() -> None:
-    labels = {sc.CREATOR_PID_LABEL: str(os.getpid()), sc.CONTROLLER_PID_LABEL: str(_dead_pid())}
+    labels = {
+        sc.MANAGED_LABEL: "true",
+        sc.CREATOR_PID_LABEL: str(os.getpid()),
+        sc.CONTROLLER_PID_LABEL: str(_dead_pid()),
+    }
     assert _decide(labels=labels) is False
 
 
@@ -364,19 +385,19 @@ def test_a_container_is_swept_once_every_labeled_owner_is_dead() -> None:
     assert _decide(labels=labels) is True
 
 
-def test_an_ancient_labeled_container_with_a_live_owner_is_kept() -> None:
-    """Owner liveness is evaluated BEFORE the age backstop: a soak or a long-running
-    local session legitimately owns containers older than 24h, and removing them
-    kills a live run. The backstop therefore only reaches containers whose pid
-    signals are absent (rule 4); a recycled pid shielding a dead run's leftover is
-    the accepted cost of never killing a live one."""
-    labels = {sc.CREATOR_PID_LABEL: str(os.getpid())}
-    assert _decide(labels=labels, created=_NOW - sc.SWEEP_AGE_LIMIT - timedelta(seconds=1)) is False
-
-
-def test_a_labeled_container_exactly_at_the_age_limit_with_a_live_owner_is_kept() -> None:
-    labels = {sc.CREATOR_PID_LABEL: str(os.getpid())}
+def test_an_ancient_labeled_container_with_a_live_owner_is_kept_up_to_the_age_backstop() -> None:
+    """A live owner grants a grace period, not immunity: a soak or a long-running
+    local session legitimately owns containers up to 24h old, and removing one kills
+    a live run. Past that bound the age backstop wins, so a recycled pid cannot
+    shield an ancient leftover forever."""
+    labels = {sc.MANAGED_LABEL: "true", sc.CREATOR_PID_LABEL: str(os.getpid())}
     assert _decide(labels=labels, created=_NOW - sc.SWEEP_AGE_LIMIT) is False
+    assert _decide(labels=labels, created=_NOW - sc.SWEEP_AGE_LIMIT + timedelta(seconds=1)) is False
+
+
+def test_a_labeled_container_past_the_age_limit_is_swept_despite_a_live_owner() -> None:
+    labels = {sc.MANAGED_LABEL: "true", sc.CREATOR_PID_LABEL: str(os.getpid())}
+    assert _decide(labels=labels, created=_NOW - sc.SWEEP_AGE_LIMIT - timedelta(seconds=1)) is True
 
 
 def test_an_unparseable_creator_pid_label_is_treated_as_stale() -> None:
@@ -415,22 +436,32 @@ def test_a_running_unlabeled_container_exactly_at_the_age_limit_is_kept() -> Non
 
 
 def test_a_foreign_repo_label_with_a_live_pid_is_honored() -> None:
-    """A created container (not running) carrying a foreign-shaped owner key
-    whose pid is alive is kept: the label arm decides, not the default arm."""
+    """A stopped managed container carrying a foreign-shaped owner key whose pid
+    is alive is kept: owner liveness decides instead of sweeping on stopped state."""
     assert (
-        _decide(running=False, labels={"otherproject.test.creator-pid": str(os.getpid())}) is False
+        _decide(
+            running=False,
+            labels={
+                sc.MANAGED_LABEL: "true",
+                "otherproject.test.creator-pid": str(os.getpid()),
+            },
+        )
+        is False
     )
 
 
 def test_a_created_container_with_a_dotted_owner_key_and_a_live_pid_is_kept() -> None:
-    """The suffix shape honors whatever precedes ``.test.``: a created container
-    (not running) labeled ``com.example.test.creator-pid`` with a LIVE pid is
-    kept by the label arm — were the label missed, the default arm would sweep
-    the non-running container despite the live owner."""
+    """The suffix shape honors whatever precedes ``.test.``: a stopped managed
+    container labeled ``com.example.test.creator-pid`` with a live pid is kept by
+    owner liveness; were the label missed, the stopped-container branch would
+    sweep it despite the live owner."""
     assert (
         _decide(
             running=False,
-            labels={"com.example.test.creator-pid": str(os.getpid())},
+            labels={
+                sc.MANAGED_LABEL: "true",
+                "com.example.test.creator-pid": str(os.getpid()),
+            },
         )
         is False
     )
@@ -644,14 +675,21 @@ def test_a_worker_shaped_basetemp_resolves_to_the_shared_invocation_dir(tmp_path
 # ── shared_service_pair: lock + refcount + reuse-or-start ───────────────────
 
 
-def _fake_services() -> sc.SharedServices:
+def _services_with_ids(*, pg_container_id: str, redis_container_id: str) -> sc.SharedServices:
+    """A pair record with chosen container ids; the address is fixed so equality and
+    identity assertions in these tests never hinge on a port."""
     return sc.SharedServices(
         pg_dsn="postgresql://taskq:taskq@127.0.0.1:5555/taskq",
-        pg_container_id="fake-pg-id",
+        pg_container_id=pg_container_id,
         redis_host="127.0.0.1",
         redis_port=6666,
-        redis_container_id="fake-redis-id",
+        redis_container_id=redis_container_id,
     )
+
+
+def _fake_services() -> sc.SharedServices:
+    """The pair the faked ``start_shared_services`` hands back."""
+    return _services_with_ids(pg_container_id="fake-pg-id", redis_container_id="fake-redis-id")
 
 
 @pytest.fixture
@@ -943,9 +981,15 @@ def test_e2e_worker_image_is_a_sweep_candidate() -> None:
 
 
 def test_e2e_worker_image_running_unlabeled_leftover_is_kept_not_deleted_blindly() -> None:
-    """A RUNNING unlabeled worker container (pre-label code) keeps the rule-5
-    semantics: left alone until the 24h backstop, never killed on a guess."""
-    assert _decide(image="taskq-e2e-worker:sha-4f2a91c0b7", running=True) is False
+    """A RUNNING unlabeled worker container (pre-label code) is left alone however
+    old it is: without a label the sweep cannot prove it is a leftover, and killing a
+    live e2e run is the failure this whole predicate exists to prevent."""
+    image = "taskq-e2e-worker:sha-4f2a91c0b7"
+    assert _decide(image=image, running=True) is False
+    assert (
+        _decide(image=image, running=True, created=_NOW - sc.SWEEP_AGE_LIMIT - timedelta(days=2))
+        is False
+    )
 
 
 # ── e2e network sweep ───────────────────────────────────────────────────────
@@ -1035,6 +1079,8 @@ class _FakeSweepContainer:
         status: str = "exited",
         created: datetime | None = None,
         container_id: str = "fake-sweep-id",
+        remove_error: BaseException | None = None,
+        removal_log: list[str] | None = None,
     ) -> None:
         # Relative to the real clock, not to _NOW. These fakes are read by
         # cleanup_stale_testcontainers(), which stamps `now` from
@@ -1052,12 +1098,18 @@ class _FakeSweepContainer:
             "Config": {"Image": image},
             "Created": created.isoformat(),
         }
+        self.remove_error = remove_error
+        self.removal_log = removal_log
         self.removed = False
         self.remove_kwargs: dict[str, object] = {}
 
     def remove(
         self, *, force: bool = False, v: bool = False
     ) -> None:  # Why: mirrors the docker-sdk signature the sweep calls.
+        if self.removal_log is not None:
+            self.removal_log.append(self.name)
+        if self.remove_error is not None:
+            raise self.remove_error
         self.removed = True
         self.remove_kwargs = {"force": force, "v": v}
 
@@ -1068,14 +1120,18 @@ class _FakeSweepNetwork:
         *,
         name: str,
         created: datetime | None = None,
+        remove_error: BaseException | None = None,
     ) -> None:
         # Real clock, for the same reason as _FakeSweepContainer above.
         created = datetime.now(UTC) - timedelta(hours=1) if created is None else created
         self.name = name
         self.attrs = {"Created": created.isoformat()}
+        self.remove_error = remove_error
         self.removed = False
 
     def remove(self) -> None:
+        if self.remove_error is not None:
+            raise self.remove_error
         self.removed = True
 
 
@@ -1092,6 +1148,7 @@ class _FakeSweepVolume:
         labels: dict[str, str] | None = None,
         created: datetime | None = None,
         in_use: bool = False,
+        remove_error: BaseException | None = None,
     ) -> None:
         # Real clock, for the same reason as _FakeSweepContainer above.
         created = datetime.now(UTC) - timedelta(hours=1) if created is None else created
@@ -1101,10 +1158,13 @@ class _FakeSweepVolume:
         # attribute the real object does not have (and pass).
         self.attrs = {"Name": name, "Labels": labels or {}, "CreatedAt": created.isoformat()}
         self.in_use = in_use
+        self.remove_error = remove_error
         self.removed = False
         self.remove_kwargs: dict[str, object] = {}
 
     def remove(self, *, force: bool = False) -> None:
+        if self.remove_error is not None:
+            raise self.remove_error
         if self.in_use:
             from docker.errors import APIError
 
@@ -1114,11 +1174,21 @@ class _FakeSweepVolume:
 
 
 class _FakeSweepVolumes:
-    def __init__(self, volumes: list[_FakeSweepVolume]) -> None:
+    def __init__(
+        self,
+        volumes: list[_FakeSweepVolume],
+        *,
+        created_in_use: bool = False,
+        list_error: BaseException | None = None,
+    ) -> None:
         self._volumes = volumes
+        self._created_in_use = created_in_use
+        self._list_error = list_error
         self.created: list[str] = []
 
     def list(self) -> list[_FakeSweepVolume]:
+        if self._list_error is not None:
+            raise self._list_error
         return self._volumes
 
     def get(self, name: str) -> _FakeSweepVolume:
@@ -1128,33 +1198,47 @@ class _FakeSweepVolumes:
         raise KeyError(name)
 
     def create(self, *, name: str, labels: Mapping[str, str]) -> _FakeSweepVolume:
-        volume = _FakeSweepVolume(name=name, labels=labels)
+        volume = _FakeSweepVolume(name=name, labels=labels, in_use=self._created_in_use)
         self._volumes.append(volume)
         self.created.append(name)
         return volume
 
 
 class _FakeSweepContainers:
-    def __init__(self, containers: list[_FakeSweepContainer]) -> None:
+    def __init__(
+        self, containers: list[_FakeSweepContainer], *, list_error: BaseException | None = None
+    ) -> None:
         self._containers = containers
+        self._list_error = list_error
 
     def list(
         self, *, all: bool = True
     ) -> list[_FakeSweepContainer]:  # Why: mirrors the docker-sdk keyword the sweep passes.
+        if self._list_error is not None:
+            raise self._list_error
         return self._containers
 
     def get(self, container_id: str) -> _FakeSweepContainer:
         for container in self._containers:
             if container.id == container_id:
                 return container
-        raise KeyError(container_id)
+        # docker-py raises NotFound for a container that is already gone, which is
+        # the single most common teardown outcome; the fake must not be gentler.
+        from docker.errors import NotFound
+
+        raise NotFound(f"No such container: {container_id}")
 
 
 class _FakeSweepNetworks:
-    def __init__(self, networks: list[_FakeSweepNetwork]) -> None:
+    def __init__(
+        self, networks: list[_FakeSweepNetwork], *, list_error: BaseException | None = None
+    ) -> None:
         self._networks = networks
+        self._list_error = list_error
 
     def list(self) -> list[_FakeSweepNetwork]:
+        if self._list_error is not None:
+            raise self._list_error
         return self._networks
 
 
@@ -1164,18 +1248,22 @@ class _FakeSweepClient:
         containers: list[_FakeSweepContainer],
         networks: list[_FakeSweepNetwork],
         volumes: list[_FakeSweepVolume] | None = None,
+        *,
+        container_list_error: BaseException | None = None,
+        network_list_error: BaseException | None = None,
+        volume_list_error: BaseException | None = None,
     ) -> None:
-        self.containers = _FakeSweepContainers(containers)
-        self.networks = _FakeSweepNetworks(networks)
-        self.volumes = _FakeSweepVolumes(volumes or [])
+        self.containers = _FakeSweepContainers(containers, list_error=container_list_error)
+        self.networks = _FakeSweepNetworks(networks, list_error=network_list_error)
+        self.volumes = _FakeSweepVolumes(volumes or [], list_error=volume_list_error)
 
 
 def test_sweep_removes_stale_containers_and_networks_and_logs_counts(
     monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """The Docker-I/O sweep removes exactly the stale container and the stale
-    e2e network (keeping live/foreign ones) and logs one ``[TaskQ]`` line with
-    the counts."""
+    e2e network (keeping live/foreign ones), logs one ``[TaskQ]`` line with
+    the counts, and emits a RuntimeWarning so swept leaks stay visible on green runs."""
     stale_container = _FakeSweepContainer(
         labels={
             sc.MANAGED_LABEL: "true",
@@ -1184,7 +1272,7 @@ def test_sweep_removes_stale_containers_and_networks_and_logs_counts(
         }
     )
     live_container = _FakeSweepContainer(
-        labels={sc.CREATOR_PID_LABEL: str(os.getpid())}, status="running"
+        labels={sc.MANAGED_LABEL: "true", sc.CREATOR_PID_LABEL: str(os.getpid())}, status="running"
     )
     foreign_container = _FakeSweepContainer(image="redis:8.10.1", status="running")
     stale_network = _FakeSweepNetwork(name=f"taskq-e2e-net-{_dead_pid()}")
@@ -1196,7 +1284,8 @@ def test_sweep_removes_stale_containers_and_networks_and_logs_counts(
     )
     monkeypatch.setattr(sc, "_docker_client", lambda: client)
 
-    sc.cleanup_stale_testcontainers()
+    with pytest.warns(RuntimeWarning, match=r"event=swept containers=1 networks=1 volumes=0"):
+        sc.cleanup_stale_testcontainers()
 
     assert stale_container.removed is True
     assert live_container.removed is False
@@ -1205,7 +1294,7 @@ def test_sweep_removes_stale_containers_and_networks_and_logs_counts(
     assert live_network.removed is False
     assert foreign_network.removed is False
     out = capsys.readouterr().out
-    assert "event=swept containers=1 networks=1" in out
+    assert "event=swept containers=1 networks=1 volumes=0" in out
 
 
 def test_swept_containers_take_their_anonymous_volumes_with_them(
@@ -1223,7 +1312,8 @@ def test_swept_containers_take_their_anonymous_volumes_with_them(
     )
     monkeypatch.setattr(sc, "_docker_client", lambda: _FakeSweepClient([stale], []))
 
-    sc.cleanup_stale_testcontainers()
+    with pytest.warns(RuntimeWarning, match=r"event=swept containers=1 networks=0 volumes=0"):
+        sc.cleanup_stale_testcontainers()
 
     assert stale.remove_kwargs == {"force": True, "v": True}
 
@@ -1257,16 +1347,24 @@ def test_sweep_leaves_everything_when_nothing_is_stale_but_still_logs(
 ) -> None:
     """A clean daemon still logs the zero-count sweep line - the line's
     presence is the evidence the sweep RAN (its absence means a Docker error
-    short-circuited it)."""
+    short-circuited it) - and emits no warning when nothing was swept."""
     client = _FakeSweepClient(
-        [_FakeSweepContainer(labels={sc.CREATOR_PID_LABEL: str(os.getpid())}, status="running")],
+        [
+            _FakeSweepContainer(
+                labels={sc.MANAGED_LABEL: "true", sc.CREATOR_PID_LABEL: str(os.getpid())},
+                status="running",
+            )
+        ],
         [_FakeSweepNetwork(name=f"taskq-e2e-net-{os.getpid()}")],
     )
     monkeypatch.setattr(sc, "_docker_client", lambda: client)
 
-    sc.cleanup_stale_testcontainers()
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        sc.cleanup_stale_testcontainers()
 
-    assert "event=swept containers=0 networks=0" in capsys.readouterr().out
+    assert recorded == []
+    assert "event=swept containers=0 networks=0 volumes=0" in capsys.readouterr().out
 
 
 def test_the_sweep_never_consults_the_holder_registry(monkeypatch: MonkeyPatch) -> None:
@@ -1291,7 +1389,8 @@ def test_the_sweep_never_consults_the_holder_registry(monkeypatch: MonkeyPatch) 
     stale = _FakeSweepContainer(labels=dead_labels, status="running")
     monkeypatch.setattr(sc, "_docker_client", lambda: _FakeSweepClient([stale], []))
 
-    sc.cleanup_stale_testcontainers()
+    with pytest.warns(RuntimeWarning, match=r"event=swept containers=1 networks=0 volumes=0"):
+        sc.cleanup_stale_testcontainers()
 
     assert stale.removed is True
 
@@ -1641,10 +1740,12 @@ def test_a_test_volume_whose_owner_is_alive_is_kept() -> None:
     assert _decide_volume(labels=labels) is False
 
 
-def test_a_test_volume_with_a_live_owner_is_kept_however_old_it_is() -> None:
-    """Liveness before age, as for containers: a multi-day soak owns its volumes."""
+def test_a_test_volume_with_a_live_owner_is_kept_up_to_the_age_backstop() -> None:
+    """The container rules apply unchanged: a live owner keeps its volume while the
+    fixture runs, and the 24h bound is the backstop against a recycled pid."""
     labels = {sc.MANAGED_LABEL: "true", sc.CREATOR_PID_LABEL: str(os.getpid())}
-    assert _decide_volume(labels=labels, created=_NOW - sc.SWEEP_AGE_LIMIT * 2) is False
+    assert _decide_volume(labels=labels, created=_NOW - sc.SWEEP_AGE_LIMIT) is False
+    assert _decide_volume(labels=labels, created=_NOW - sc.SWEEP_AGE_LIMIT * 2) is True
 
 
 def test_an_anonymous_volume_is_never_swept() -> None:
@@ -1675,9 +1776,12 @@ def test_an_unowned_test_volume_is_swept_only_past_the_age_backstop() -> None:
     )
 
 
-def test_volume_sweep_removes_only_this_suites_dead_volumes() -> None:
+def test_volume_sweep_removes_only_this_suites_dead_volumes(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     """The I/O arm: dead-owned swept, live/foreign/anonymous kept, and an in-use
-    volume tolerated (Docker's own refusal is the reference-count guard)."""
+    volume tolerated silently (Docker's own refusal is the reference-count guard,
+    and a live fixture holding it is not a sweep failure)."""
     dead = _FakeSweepVolume(
         name=f"{sc.VOLUME_NAME_PREFIX}kill9-pg-{_dead_pid()}-abcd",
         labels={
@@ -1709,20 +1813,23 @@ def test_volume_sweep_removes_only_this_suites_dead_volumes() -> None:
     assert in_use.removed is False
     assert anonymous.removed is False
     assert foreign.removed is False
+    assert capsys.readouterr().err == ""
 
 
 def test_the_sweep_log_line_reports_volumes_too(
     monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """One line reports what the whole sweep removed, volumes included: the line's
-    presence is the evidence the sweep ran, its counts the evidence of what it saw."""
+    presence is the evidence the sweep ran, its counts the evidence of what it saw,
+    and a non-zero sweep emits a RuntimeWarning so leaks show up on green runs."""
     dead_volume = _FakeSweepVolume(
         name=f"{sc.VOLUME_NAME_PREFIX}pg-restart-{_dead_pid()}-abcd",
         labels={sc.MANAGED_LABEL: "true", sc.CREATOR_PID_LABEL: str(_dead_pid())},
     )
     monkeypatch.setattr(sc, "_docker_client", lambda: _FakeSweepClient([], [], [dead_volume]))
 
-    sc.cleanup_stale_testcontainers()
+    with pytest.warns(RuntimeWarning, match=r"event=swept containers=0 networks=0 volumes=1"):
+        sc.cleanup_stale_testcontainers()
 
     assert "event=swept containers=0 networks=0 volumes=1" in capsys.readouterr().out
 
@@ -1771,12 +1878,1166 @@ def test_removing_an_already_removed_container_is_a_no_op() -> None:
     assert container.calls == [{"force": True, "v": True}]
 
 
+# ── Teardown, sweep, and rollback diagnostics ──────────────────────────────
+#
+# Best-effort cleanup has no caller to return an error to, so stderr is the only
+# place an operator can learn that a container, volume, or network outlived the
+# run. These pins hold the three-way contract: NotFound is silent, a refusal is
+# reported once and never stops the siblings, and the line never carries the DSN.
+
+
+def test_a_missing_container_is_not_reported_at_teardown(
+    monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A duplicate teardown, or a sweep racing the owner's last release, is routine:
+    ``NotFound`` is a completed removal, not an operator-actionable failure."""
+    redis = _FakeSweepContainer(container_id="redis-id", status="running")
+    monkeypatch.setattr(sc, "_docker_client", lambda: _FakeSweepClient([redis], []))
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        sc.stop_shared_services(
+            _services_with_ids(pg_container_id="gone-pg-id", redis_container_id="redis-id")
+        )
+
+    assert redis.remove_kwargs == {"force": True, "v": True}
+    assert recorded == []
+    assert capsys.readouterr().err == ""
+
+
+def test_a_refused_container_removal_is_reported_and_the_sibling_still_goes(
+    monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A daemon or permission failure while removing one member must neither hide
+    nor strand the other: the remaining container is still removed, long container
+    ids are shortened to 12 chars in the target field, and exactly one secret-free
+    line is written to stderr and emitted as a RuntimeWarning."""
+    from docker.errors import APIError
+
+    long_pg_id = "abcdef0123456789abcdef0123456789"
+    pg = _FakeSweepContainer(
+        container_id=long_pg_id,
+        status="running",
+        remove_error=APIError("cannot remove pg container"),
+    )
+    redis = _FakeSweepContainer(container_id="redis-id", status="running")
+    monkeypatch.setattr(sc, "_docker_client", lambda: _FakeSweepClient([pg, redis], []))
+
+    with pytest.warns(
+        RuntimeWarning,
+        match=r"event=teardown-error action=remove-container target=abcdef012345 ",
+    ) as warned:
+        sc.stop_shared_services(
+            _services_with_ids(pg_container_id=long_pg_id, redis_container_id="redis-id")
+        )
+
+    assert pg.removed is False
+    assert redis.remove_kwargs == {"force": True, "v": True}
+    err = capsys.readouterr().err
+    assert "event=teardown-error action=remove-container target=abcdef012345 " in err
+    assert f"target={long_pg_id}" not in err
+    assert "cannot remove pg container" in err
+    assert f"target={long_pg_id}" not in str(warned[0].message)
+    # The pair's DSN carries the throwaway password; it must never reach stderr or warnings.
+    assert "taskq:taskq@" not in err
+    assert "taskq:taskq@" not in str(warned[0].message)
+
+
+def test_an_unreachable_daemon_at_teardown_is_reported(
+    monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from docker.errors import DockerException
+
+    def unreachable() -> object:
+        raise DockerException("cannot connect to the Docker daemon")
+
+    monkeypatch.setattr(sc, "_docker_client", unreachable)
+
+    with pytest.warns(
+        RuntimeWarning,
+        match=r"event=teardown-error action=connect target=pair .*cannot connect to the Docker daemon",
+    ):
+        sc.stop_shared_services(_fake_services())
+
+    err = capsys.readouterr().err
+    assert "event=teardown-error action=connect target=pair" in err
+    assert "cannot connect to the Docker daemon" in err
+
+
+@pytest.mark.parametrize(
+    "stream_error",
+    [OSError("stderr is unwritable"), ValueError("I/O operation on closed file")],
+    ids=["unwritable", "closed"],
+)
+def test_an_unwritable_diagnostic_stream_does_not_stop_teardown(
+    monkeypatch: MonkeyPatch,
+    stream_error: BaseException,
+) -> None:
+    """An unusable stderr cannot report the refusal, but neither strands the sibling
+    nor suppresses the RuntimeWarning."""
+    from docker.errors import APIError
+
+    class _ClosedStderr:
+        def write(self, _text: str) -> int:
+            raise stream_error
+
+    pg = _FakeSweepContainer(
+        container_id="pg-id", status="running", remove_error=APIError("cannot remove pg-id")
+    )
+    redis = _FakeSweepContainer(container_id="redis-id", status="running")
+    monkeypatch.setattr(sc, "_docker_client", lambda: _FakeSweepClient([pg, redis], []))
+    patch_ns(monkeypatch, sc, "sys", stderr=_ClosedStderr())
+
+    with pytest.warns(
+        RuntimeWarning,
+        match=r"event=teardown-error action=remove-container target=pg-id",
+    ):
+        sc.stop_shared_services(
+            _services_with_ids(pg_container_id="pg-id", redis_container_id="redis-id")
+        )
+
+    assert redis.remove_kwargs == {"force": True, "v": True}
+
+
+def test_teardown_diagnostics_redact_credentials_carried_by_docker_errors(
+    monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The daemon's error text is external input and can quote a connection URL."""
+    from docker.errors import APIError
+
+    password = "teardown-password-7319"
+    pg = _FakeSweepContainer(
+        container_id="pg-id",
+        status="running",
+        remove_error=APIError(
+            f"remove failed for postgresql://taskq:{password}@db.internal:5432/taskq"
+        ),
+    )
+    monkeypatch.setattr(sc, "_docker_client", lambda: _FakeSweepClient([pg], []))
+
+    with pytest.warns(
+        RuntimeWarning,
+        match=r"event=teardown-error action=remove-container target=pg-id",
+    ) as warned:
+        sc.stop_shared_services(
+            _services_with_ids(pg_container_id="pg-id", redis_container_id="gone-redis-id")
+        )
+
+    err = capsys.readouterr().err
+    warning_text = str(warned[0].message)
+    assert "event=teardown-error action=remove-container target=pg-id" in err
+    assert password not in err
+    assert password not in warning_text
+    assert "postgresql://taskq:***@db.internal:5432/taskq" in err
+    assert "postgresql://taskq:***@db.internal:5432/taskq" in warning_text
+
+
+def test_the_sweep_reports_every_failed_listing_and_still_logs_its_counts(
+    monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A daemon that cannot answer one listing must not silence the sweep or abort
+    the rest of it: each failed phase is reported on stderr and via RuntimeWarning,
+    every phase still runs, and the zero-count summary emits no swept warning."""
+    from docker.errors import DockerException
+
+    client = _FakeSweepClient(
+        [],
+        [],
+        [],
+        container_list_error=DockerException("cannot list containers"),
+        network_list_error=DockerException("cannot list networks"),
+        volume_list_error=DockerException("cannot list volumes"),
+    )
+    monkeypatch.setattr(sc, "_docker_client", lambda: client)
+
+    with pytest.warns(RuntimeWarning, match=r"event=teardown-error") as warned:
+        sc.cleanup_stale_testcontainers()
+
+    captured = capsys.readouterr()
+    warning_messages = [str(item.message) for item in warned]
+    for action in ("list-containers", "list-networks", "list-volumes"):
+        expected = f"event=teardown-error action={action} target=sweep"
+        assert expected in captured.err
+        assert any(expected in msg for msg in warning_messages)
+    assert not any("event=swept" in msg for msg in warning_messages)
+    assert "event=swept containers=0 networks=0 volumes=0" in captured.out
+
+
+def test_missing_resources_during_sweep_listing_are_not_reported(
+    monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A resource disappearing while the sweep lists it is still routine teardown."""
+    from docker.errors import NotFound
+
+    client = _FakeSweepClient(
+        [],
+        [],
+        [],
+        container_list_error=NotFound("containers disappeared"),
+        network_list_error=NotFound("networks disappeared"),
+        volume_list_error=NotFound("volumes disappeared"),
+    )
+    monkeypatch.setattr(sc, "_docker_client", lambda: client)
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        sc.cleanup_stale_testcontainers()
+
+    captured = capsys.readouterr()
+    assert recorded == []
+    assert captured.err == ""
+    assert "event=swept containers=0 networks=0 volumes=0" in captured.out
+
+
+def test_the_sweep_reports_a_refused_removal_and_keeps_going(
+    monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from docker.errors import APIError
+
+    dead_owner = {sc.MANAGED_LABEL: "true", sc.CREATOR_PID_LABEL: str(_dead_pid())}
+    refused = _FakeSweepContainer(
+        name="refused", labels=dead_owner, remove_error=APIError("cannot remove refused")
+    )
+    stale = _FakeSweepContainer(name="stale", labels=dead_owner)
+    monkeypatch.setattr(sc, "_docker_client", lambda: _FakeSweepClient([refused, stale], []))
+
+    with pytest.warns(RuntimeWarning, match=r"\[TaskQ\] event=(?:teardown-error|swept)") as warned:
+        sc.cleanup_stale_testcontainers()
+
+    captured = capsys.readouterr()
+    warning_messages = [str(item.message) for item in warned]
+    assert stale.removed is True
+    assert "event=teardown-error action=remove-container target=refused" in captured.err
+    assert "event=swept containers=1 networks=0 volumes=0" in captured.out
+    assert any(
+        "event=teardown-error action=remove-container target=refused" in msg
+        for msg in warning_messages
+    )
+    assert any("event=swept containers=1 networks=0 volumes=0" in msg for msg in warning_messages)
+
+
+def test_failed_network_and_volume_removals_are_reported_without_stranding_siblings(
+    monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Each sweep phase isolates Docker and socket failures per resource."""
+    from docker.errors import APIError
+
+    dead_network = f"taskq-e2e-net-{_dead_pid()}"
+    refused_network = _FakeSweepNetwork(
+        name=dead_network, remove_error=APIError("network removal refused")
+    )
+    stale_network = _FakeSweepNetwork(name=f"taskq-e2e-net-{_dead_pid()}")
+    dead_labels = {sc.MANAGED_LABEL: "true", sc.CREATOR_PID_LABEL: str(_dead_pid())}
+    refused_volume = _FakeSweepVolume(
+        name=f"{sc.VOLUME_NAME_PREFIX}pg-restart-{_dead_pid()}-refused",
+        labels=dead_labels,
+        remove_error=OSError(13, "volume permission denied"),
+    )
+    stale_volume = _FakeSweepVolume(
+        name=f"{sc.VOLUME_NAME_PREFIX}pg-restart-{_dead_pid()}-stale",
+        labels=dead_labels,
+    )
+    client = _FakeSweepClient([], [refused_network, stale_network], [refused_volume, stale_volume])
+    monkeypatch.setattr(sc, "_docker_client", lambda: client)
+
+    with pytest.warns(RuntimeWarning, match=r"\[TaskQ\] event=(?:teardown-error|swept)") as warned:
+        sc.cleanup_stale_testcontainers()
+
+    assert stale_network.removed is True
+    assert stale_volume.removed is True
+    captured = capsys.readouterr()
+    warning_messages = [str(item.message) for item in warned]
+    assert f"action=remove-network target={dead_network}" in captured.err
+    assert f"action=remove-volume target={refused_volume.name}" in captured.err
+    assert "volume permission denied" in captured.err
+    assert "event=swept containers=0 networks=1 volumes=1" in captured.out
+    assert any(f"action=remove-network target={dead_network}" in msg for msg in warning_messages)
+    assert any(
+        f"action=remove-volume target={refused_volume.name}" in msg for msg in warning_messages
+    )
+    assert any("event=swept containers=0 networks=1 volumes=1" in msg for msg in warning_messages)
+
+
+def test_the_sweep_stays_silent_when_the_daemon_refuses_an_in_use_volume(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The daemon's 409 refusal means a live fixture still mounts the volume: that is
+    the refcount guard doing its job, not a sweep failure to wake anyone for."""
+    in_use = _FakeSweepVolume(
+        name=f"{sc.VOLUME_NAME_PREFIX}pg-restart-{_dead_pid()}-1234",
+        labels={sc.MANAGED_LABEL: "true", sc.CREATOR_PID_LABEL: str(_dead_pid())},
+        in_use=True,
+    )
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        swept = sc.cleanup_stale_test_volumes(
+            _FakeSweepClient([], [], [in_use]), datetime.now(tz=UTC)
+        )
+
+    assert swept == 0
+    assert in_use.removed is False
+    assert recorded == []
+    assert capsys.readouterr().err == ""
+
+
+def test_a_restart_fixture_reports_a_held_volume_and_removes_its_sibling(
+    monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The fixture owns its volumes, so a 409 is reported without stranding the rest."""
+    images = _FakeImages({"postgres:18-alpine": {"/var/lib/postgresql": {}, "/data": {}}})
+    volumes = _FakeSweepVolumes([])
+    monkeypatch.setattr(
+        sc, "_docker_client", lambda: SimpleNamespace(images=images, volumes=volumes)
+    )
+
+    with (
+        pytest.warns(RuntimeWarning, match=r"event=teardown-error action=remove-volume"),
+        sc.persistent_test_volume(_FakeContainer("postgres:18-alpine"), purpose="held-volume"),
+    ):
+        held, removable = volumes.list()
+        held.in_use = True
+
+    assert held.removed is False
+    assert removable.removed is True
+    err = capsys.readouterr().err
+    assert f"event=teardown-error action=remove-volume target={held.name}" in err
+    assert "volume is in use" in err
+    assert len(err.splitlines()) == 1
+
+
+# ── Transactional startup rollback ─────────────────────────────────────────
+#
+# testcontainers assigns the wrapped container before starting it, so every
+# failure after the first start orphans whatever is already up. These pins drive
+# the real start_shared_services() over fake testcontainers classes whose start
+# can fail at each step, and assert the daemon sees the rollback.
+
+
+class _FakeStartableContainer:
+    """A testcontainers container whose lifecycle a startup test can make fail.
+
+    ``create_calls`` mirrors ``DockerContainer.start()``: the wrapped docker
+    container is assigned before the start is attempted, so a failure part-way
+    leaves it on the daemon exactly as the real class does.
+    """
+
+    def __init__(self, *, image: str, container_id: str, removal_log: list[str]) -> None:
+        self.image = image
+        self.container_id = container_id
+        self.create_calls = 0
+        self.started = False
+        self.create_before_failing = True
+        self.start_error: BaseException | None = None
+        self.resolve_error: BaseException | None = None
+        self.wrapped = _FakeSweepContainer(
+            name=container_id,
+            image=image,
+            container_id=container_id,
+            status="running",
+            removal_log=removal_log,
+        )
+
+    def with_kwargs(self, **_kwargs: object) -> _FakeStartableContainer:
+        return self
+
+    def with_command(self, _command: str) -> _FakeStartableContainer:
+        return self
+
+    def start(self) -> _FakeStartableContainer:
+        if self.create_before_failing:
+            self.create_calls += 1
+        if self.start_error is not None:
+            raise self.start_error
+        self.started = True
+        return self
+
+    def get_wrapped_container(self) -> _FakeSweepContainer:
+        if self.create_calls == 0:
+            from testcontainers.core.exceptions import ContainerStartException
+
+            raise ContainerStartException("Container is not started")
+        return self.wrapped
+
+    def get_connection_url(self) -> str:
+        if self.resolve_error is not None:
+            raise self.resolve_error
+        return "postgresql+psycopg2://taskq:taskq@127.0.0.1:5555/taskq"
+
+    def get_container_host_ip(self) -> str:
+        return "127.0.0.1"
+
+    def get_exposed_port(self, _port: int) -> int:
+        return 6666
+
+
+class _StartupFakes:
+    """The two containers ``start_shared_services()`` constructs, pre-built so a
+    test can make either lifecycle step fail before the call."""
+
+    def __init__(self) -> None:
+        self.removals: list[str] = []
+        self.postgres = _FakeStartableContainer(
+            image=_PG_IMAGE, container_id="fresh-pg", removal_log=self.removals
+        )
+        self.redis = _FakeStartableContainer(
+            image=_DRAGONFLY_IMAGE, container_id="fresh-redis", removal_log=self.removals
+        )
+
+
+@pytest.fixture
+def startup_fakes(monkeypatch: MonkeyPatch) -> _StartupFakes:
+    """Replace testcontainers' classes with the fakes above; the module imports
+    them inside ``start_shared_services()``, so these attributes are what the real
+    production path resolves."""
+    postgres_module = pytest.importorskip("testcontainers.community.postgres")
+    redis_module = pytest.importorskip("testcontainers.community.redis")
+    fakes = _StartupFakes()
+    monkeypatch.setattr(postgres_module, "PostgresContainer", lambda *_a, **_k: fakes.postgres)
+    monkeypatch.setattr(redis_module, "RedisContainer", lambda *_a, **_k: fakes.redis)
+    # Every image declares no data directory (so the tmpfs wiring stays out of the
+    # way) and the daemon reports no memory budget.
+    images = _FakeImages({})
+    monkeypatch.setattr(sc, "_docker_client", lambda: SimpleNamespace(images=images, info=dict))
+    monkeypatch.setattr(sc, "cleanup_stale_testcontainers", lambda: None)
+    return fakes
+
+
+def test_a_failed_postgres_start_removes_the_container_it_created(
+    startup_fakes: _StartupFakes, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The first start is the commonest leak: the container exists on the daemon before
+    it is ready, so a refused start must take it back off."""
+    startup_fakes.postgres.start_error = RuntimeError("fresh-pg did not start")
+
+    with pytest.raises(RuntimeError, match="fresh-pg did not start"):
+        sc.start_shared_services()
+
+    assert startup_fakes.removals == ["fresh-pg"]
+    assert startup_fakes.postgres.wrapped.remove_kwargs == {"force": True, "v": True}
+    assert startup_fakes.redis.started is False
+    assert capsys.readouterr().err == ""
+
+
+def test_failed_redis_data_directory_setup_removes_the_started_postgres(
+    startup_fakes: _StartupFakes, monkeypatch: MonkeyPatch
+) -> None:
+    """Redis setup can fail after Postgres is running but before Redis is recorded."""
+    from docker.errors import DockerException
+
+    real_image_volume_paths = sc.image_volume_paths
+
+    def fail_redis_image_inspection(image: str) -> tuple[str, ...]:
+        if image == sc.DRAGONFLY_IMAGE:
+            raise DockerException("cannot inspect the Dragonfly image")
+        return real_image_volume_paths(image)
+
+    monkeypatch.setattr(sc, "image_volume_paths", fail_redis_image_inspection)
+
+    with pytest.raises(DockerException, match="cannot inspect the Dragonfly image"):
+        sc.start_shared_services()
+
+    assert startup_fakes.removals == ["fresh-pg"]
+    assert startup_fakes.redis.started is False
+
+
+def test_a_start_that_never_created_a_container_removes_nothing_and_says_nothing(
+    startup_fakes: _StartupFakes, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A failure before the container exists (an unpullable image, a refused create)
+    leaves nothing to remove; reporting it as a teardown failure would be noise."""
+    startup_fakes.postgres.create_before_failing = False
+    startup_fakes.postgres.start_error = RuntimeError("image pull failed")
+
+    with pytest.raises(RuntimeError, match="image pull failed"):
+        sc.start_shared_services()
+
+    assert startup_fakes.removals == []
+    assert capsys.readouterr().err == ""
+
+
+def test_a_failed_redis_start_removes_both_containers_newest_first(
+    startup_fakes: _StartupFakes,
+) -> None:
+    """The pair is torn down like nested ``finally`` blocks: the member started last
+    goes first, so a container never loses the dependency it is still talking to."""
+    startup_fakes.redis.start_error = RuntimeError("fresh-redis did not start")
+
+    with pytest.raises(RuntimeError, match="fresh-redis did not start"):
+        sc.start_shared_services()
+
+    assert startup_fakes.removals == ["fresh-redis", "fresh-pg"]
+
+
+def test_failed_post_start_resolution_removes_both_containers(
+    startup_fakes: _StartupFakes,
+) -> None:
+    """Both containers are running by the time the URLs and ids are read; a failure
+    there is the leak window furthest from the start call and the easiest to miss."""
+    startup_fakes.postgres.resolve_error = RuntimeError("fresh-pg resolved no url")
+
+    with pytest.raises(RuntimeError, match="fresh-pg resolved no url"):
+        sc.start_shared_services()
+
+    assert startup_fakes.removals == ["fresh-redis", "fresh-pg"]
+
+
+def test_an_interrupted_start_still_rolls_back_and_propagates_the_interrupt(
+    startup_fakes: _StartupFakes,
+) -> None:
+    """Ctrl-C during a container start is a ``BaseException``: catching only
+    ``Exception`` is what orphans a pair on every interrupted run."""
+    startup_fakes.redis.start_error = KeyboardInterrupt()
+
+    with pytest.raises(KeyboardInterrupt):
+        sc.start_shared_services()
+
+    assert startup_fakes.removals == ["fresh-redis", "fresh-pg"]
+
+
+def test_a_failed_rollback_is_reported_without_masking_the_primary_error(
+    startup_fakes: _StartupFakes, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The caller must still see what actually broke; the secondary rollback failure
+    is worth a stderr line and RuntimeWarning, never a replacement exception."""
+    from docker.errors import APIError
+
+    startup_fakes.postgres.start_error = RuntimeError("fresh-pg did not start")
+    startup_fakes.postgres.wrapped.remove_error = APIError("cannot remove fresh-pg")
+
+    with (
+        pytest.warns(RuntimeWarning, match=r"event=teardown-error action=remove-container"),
+        pytest.raises(RuntimeError, match="fresh-pg did not start"),
+    ):
+        sc.start_shared_services()
+
+    err = capsys.readouterr().err
+    assert f"event=teardown-error action=remove-container target={_PG_IMAGE}" in err
+    assert "cannot remove fresh-pg" in err
+
+
+def test_an_interrupted_rollback_preserves_the_start_error_and_removes_the_sibling(
+    startup_fakes: _StartupFakes, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A second interrupt during undo must not replace the error being rolled back."""
+    startup_fakes.redis.start_error = RuntimeError("fresh-redis did not start")
+    startup_fakes.redis.wrapped.remove_error = KeyboardInterrupt()
+
+    with (
+        pytest.warns(
+            RuntimeWarning,
+            match=r"event=teardown-error action=remove-container .*error=KeyboardInterrupt",
+        ),
+        pytest.raises(RuntimeError, match="fresh-redis did not start"),
+    ):
+        sc.start_shared_services()
+
+    assert startup_fakes.removals == ["fresh-redis", "fresh-pg"]
+    err = capsys.readouterr().err
+    assert "event=teardown-error action=remove-container" in err
+    assert "error=KeyboardInterrupt" in err
+
+
+# ── Transactional publish and claim rollback ───────────────────────────────
+#
+# A fresh pair is published in four steps under the invocation lock: claim the
+# containers, write the state record, reset the Redis DB counter, announce the
+# pair. A failure in any of them must leave no claim, no container, and no record
+# behind - and must never announce a pair that was never durable.
+
+
+def _fail_writes_to(file_name: str, monkeypatch: MonkeyPatch) -> None:
+    """Make the atomic write of *file_name* fail the way a full disk does."""
+    real_write_text = Path.write_text
+
+    def failing_write_text(
+        self: Path,
+        data: str,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> int:
+        if self.name == file_name:
+            raise OSError(28, "No space left on device")
+        return real_write_text(self, data, encoding=encoding, errors=errors, newline=newline)
+
+    monkeypatch.setattr(Path, "write_text", failing_write_text)
+
+
+def test_a_failed_initial_holder_claim_stops_the_fresh_pair_and_leaves_no_state(
+    tmp_path: Path,
+    pair_fakes: dict[str, list[object]],
+    monkeypatch: MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A failure after the first durable publish step gets the same undo as later writes."""
+    real_claim = sc.claim_container_holders
+
+    def fail_after_claim(container_ids: Iterable[str], *, state_dir: Path) -> bool:
+        real_claim(container_ids, state_dir=state_dir)
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(sc, "claim_container_holders", fail_after_claim)
+
+    with (
+        pytest.raises(OSError, match="No space left on device"),
+        sc.shared_service_pair(tmp_path),
+    ):
+        pass
+
+    assert pair_fakes["stop"] == [_fake_services()]
+    assert _holders(tmp_path) == {}
+    assert not (tmp_path / "taskq-test-services.json").exists()
+    assert "event=pair-started" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "failing_file",
+    ["taskq-test-services.json.tmp", "taskq-test-services.redis-db.tmp"],
+    ids=["state-record", "redis-db-counter"],
+)
+def test_a_failed_state_write_stops_the_fresh_pair_and_leaves_no_state(
+    tmp_path: Path,
+    pair_fakes: dict[str, list[object]],
+    monkeypatch: MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failing_file: str,
+) -> None:
+    """A failed publish leaves nothing behind: the containers are stopped, the holder
+    claim is released, no state record exists, and no pair-started line was written.
+    """
+    _fail_writes_to(failing_file, monkeypatch)
+
+    with (
+        pytest.raises(OSError, match="No space left on device"),
+        sc.shared_service_pair(tmp_path),
+    ):
+        pass
+
+    assert pair_fakes["stop"] == [_fake_services()]
+    assert _holders(tmp_path) == {}
+    assert not (tmp_path / "taskq-test-services.json").exists()
+    assert not (tmp_path / failing_file).exists()
+    assert "event=pair-started" not in capsys.readouterr().out
+
+
+def test_an_interrupted_pair_undo_preserves_the_publish_error_and_cleans_state(
+    tmp_path: Path,
+    pair_fakes: dict[str, list[object]],
+    monkeypatch: MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A secondary interrupt during pair removal neither replaces the publish
+    failure nor prevents the remaining claim and record cleanup."""
+    _fail_writes_to("taskq-test-services.redis-db.tmp", monkeypatch)
+
+    def interrupted_stop(_info: sc.SharedServices) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sc, "stop_shared_services", interrupted_stop)
+
+    with (
+        pytest.warns(
+            RuntimeWarning,
+            match=r"event=teardown-error action=remove-container .*error=KeyboardInterrupt",
+        ),
+        pytest.raises(OSError, match="No space left on device"),
+        sc.shared_service_pair(tmp_path),
+    ):
+        pass
+
+    assert _holders(tmp_path) == {}
+    assert not (tmp_path / "taskq-test-services.json").exists()
+    err = capsys.readouterr().err
+    assert "event=teardown-error action=remove-container" in err
+    assert "error=KeyboardInterrupt" in err
+
+
+def test_a_failed_acquire_rolls_back_while_the_invocation_lock_is_still_held(
+    tmp_path: Path,
+    pair_fakes: dict[str, list[object]],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """The rollback must finish before the invocation lock opens: the moment the
+    lock is free a sibling worker can enter, and a still-published record hands it
+    a pair this call is about to stop under it."""
+    import filelock
+
+    seen_at_release: dict[str, object] = {}
+    real_file_lock = filelock.FileLock
+
+    @contextmanager
+    def snapshot_pair_state_at_release(filename: str) -> Generator[filelock.FileLock, None, None]:
+        try:
+            with real_file_lock(filename) as lock:
+                yield lock
+        finally:
+            if Path(filename).name == "taskq-test-services.lock":
+                # The first state a sibling worker could observe once the lock opens.
+                seen_at_release["record"] = (tmp_path / "taskq-test-services.json").exists()
+                seen_at_release["holders"] = _holders(tmp_path)
+
+    monkeypatch.setattr(filelock, "FileLock", snapshot_pair_state_at_release)
+    _fail_writes_to("taskq-test-services.redis-db.tmp", monkeypatch)
+
+    with (
+        pytest.raises(OSError, match="No space left on device"),
+        sc.shared_service_pair(tmp_path),
+    ):
+        pass
+
+    assert seen_at_release == {"record": False, "holders": {}}
+
+
+def test_a_pair_that_could_not_be_announced_is_still_rolled_back(
+    tmp_path: Path,
+    pair_fakes: dict[str, list[object]],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """The announcement is last: a failure writing it leaves a claimed, recorded pair
+    the caller never receives, so it is torn down rather than leaked."""
+
+    def broken_log(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("stdout is closed")
+
+    monkeypatch.setattr(sc, "_log_pair_event", broken_log)
+
+    with pytest.raises(RuntimeError, match="stdout is closed"), sc.shared_service_pair(tmp_path):
+        pass
+
+    assert pair_fakes["stop"] == [_fake_services()]
+    assert _holders(tmp_path) == {}
+    assert not (tmp_path / "taskq-test-services.json").exists()
+
+
+def test_a_failed_reuse_announcement_releases_the_holder_claim(
+    tmp_path: Path, pair_fakes: dict[str, list[object]], monkeypatch: MonkeyPatch
+) -> None:
+    """A claim taken for a pair that is never handed back makes this worker look like
+    a live holder of containers it does not use, so the pair is never torn down."""
+    (tmp_path / "taskq-test-services.json").write_text(json.dumps(asdict(_fake_services())))
+
+    def broken_log(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("stdout is closed")
+
+    monkeypatch.setattr(sc, "_log_pair_event", broken_log)
+
+    with pytest.raises(RuntimeError, match="stdout is closed"), sc.shared_service_pair(tmp_path):
+        pass
+
+    assert _holders(tmp_path) == {}
+    # The pair belongs to whoever is still holding it; a failed acquire never removes it.
+    assert pair_fakes["stop"] == []
+    assert (tmp_path / "taskq-test-services.json").exists()
+
+
+def test_a_reuse_claim_that_fails_after_its_registry_write_is_released(
+    tmp_path: Path, pair_fakes: dict[str, list[object]], monkeypatch: MonkeyPatch
+) -> None:
+    """A lock-release failure cannot strand a claim for a pair the caller never got."""
+    (tmp_path / "taskq-test-services.json").write_text(json.dumps(asdict(_fake_services())))
+    real_registry = sc._holder_registry  # pyright: ignore[reportPrivateUsage]  # Why: the lock-exit failure is the external filesystem boundary under test.
+    failed = False
+
+    @contextmanager
+    def fail_first_registry_exit(state_dir: Path) -> Generator[Path, None, None]:
+        nonlocal failed
+        with real_registry(state_dir) as path:
+            yield path
+        if not failed:
+            failed = True
+            raise OSError("holder lock release failed")
+
+    monkeypatch.setattr(sc, "_holder_registry", fail_first_registry_exit)
+
+    with (
+        pytest.raises(OSError, match="holder lock release failed"),
+        sc.shared_service_pair(tmp_path),
+    ):
+        pass
+
+    assert _holders(tmp_path) == {}
+    assert pair_fakes["stop"] == []
+    assert (tmp_path / "taskq-test-services.json").exists()
+
+
+def test_a_reuse_claim_that_fails_before_writing_preserves_the_outer_claim(
+    tmp_path: Path, pair_fakes: dict[str, list[object]], monkeypatch: MonkeyPatch
+) -> None:
+    """A failed nested acquire must not release a fixture claim it never added."""
+    with sc.shared_service_pair(tmp_path):
+        with monkeypatch.context() as write_failure:
+            _fail_writes_to("holders.json.tmp", write_failure)
+            with (
+                pytest.raises(OSError, match="No space left on device"),
+                sc.shared_service_pair(tmp_path),
+            ):
+                pass
+
+        assert _holders(tmp_path) == {
+            "fake-pg-id": [os.getpid()],
+            "fake-redis-id": [os.getpid()],
+        }
+        assert pair_fakes["stop"] == []
+
+    assert pair_fakes["stop"] == [_fake_services()]
+
+
+@pytest.mark.parametrize("reuse", [False, True], ids=["fresh-pair", "reused-pair"])
+def test_an_invocation_lock_release_failure_rolls_back_the_acquisition(
+    tmp_path: Path,
+    pair_fakes: dict[str, list[object]],
+    monkeypatch: MonkeyPatch,
+    reuse: bool,
+) -> None:
+    """Releasing the invocation lock is part of acquisition, before the caller owns it."""
+    import filelock
+
+    info_path = tmp_path / "taskq-test-services.json"
+    if reuse:
+        info_path.write_text(json.dumps(asdict(_fake_services())))
+    real_file_lock = filelock.FileLock
+    failed = False
+
+    @contextmanager
+    def fail_pair_lock_exit(filename: str) -> Generator[filelock.FileLock, None, None]:
+        nonlocal failed
+        with real_file_lock(filename) as lock:
+            yield lock
+        if not failed and Path(filename).name == "taskq-test-services.lock":
+            failed = True
+            raise OSError("invocation lock release failed")
+
+    monkeypatch.setattr(filelock, "FileLock", fail_pair_lock_exit)
+
+    with (
+        pytest.raises(OSError, match="invocation lock release failed"),
+        sc.shared_service_pair(tmp_path),
+    ):
+        pass
+
+    assert _holders(tmp_path) == {}
+    assert pair_fakes["stop"] == ([] if reuse else [_fake_services()])
+    assert info_path.exists() is reuse
+
+
+def test_an_invocation_lock_release_failure_does_not_stop_a_pair_adopted_by_a_sibling(
+    tmp_path: Path,
+    pair_fakes: dict[str, list[object]],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Because filelock unlocks the OS lock before clearing its descriptor, a
+    sibling can acquire the lock and adopt a freshly published pair before the
+    first process's lock exit raises. The first process must release only its
+    own claim and leave the adopted pair running."""
+    import filelock
+
+    info_path = tmp_path / "taskq-test-services.json"
+    redis_db_path = tmp_path / "taskq-test-services.redis-db"
+    real_file_lock = filelock.FileLock
+    sibling_pid = os.getppid()
+    adopted_by_sibling: list[sc.SharedServices] = []
+    failed = False
+
+    @contextmanager
+    def adopt_then_fail_lock_exit(filename: str) -> Generator[filelock.FileLock, None, None]:
+        nonlocal failed
+        with real_file_lock(filename) as lock:
+            yield lock
+        if not failed and Path(filename).name == "taskq-test-services.lock":
+            failed = True
+            # The OS lock is now open: a sibling worker enters, claims, and adopts the pair.
+            with monkeypatch.context() as sibling_env:
+                sibling_env.setattr(os, "getpid", lambda: sibling_pid)
+                adopted_by_sibling.append(
+                    sc._acquire_pair(tmp_path, info_path=info_path, redis_db_path=redis_db_path)  # pyright: ignore[reportPrivateUsage]  # Why: drives the real sibling adoption path between OS unlock and lock-exit failure.
+                )
+            raise OSError("invocation lock release failed")
+
+    monkeypatch.setattr(filelock, "FileLock", adopt_then_fail_lock_exit)
+
+    with (
+        pytest.raises(OSError, match="invocation lock release failed"),
+        sc.shared_service_pair(tmp_path),
+    ):
+        pass
+
+    assert adopted_by_sibling == [_fake_services()]
+    assert pair_fakes["stop"] == []
+    assert info_path.exists() is True
+    assert _holders(tmp_path) == {
+        "fake-pg-id": [sibling_pid],
+        "fake-redis-id": [sibling_pid],
+    }
+
+    # Once the sibling itself exits, the pair is cleanly stopped and unlinked.
+    with monkeypatch.context() as sibling_env:
+        sibling_env.setattr(os, "getpid", lambda: sibling_pid)
+        sc._release_pair(adopted_by_sibling[0], state_dir=tmp_path, info_path=info_path)  # pyright: ignore[reportPrivateUsage]  # Why: completes the sibling's lifecycle after adoption.
+
+    assert pair_fakes["stop"] == [_fake_services()]
+    assert _holders(tmp_path) == {}
+    assert info_path.exists() is False
+
+
+def test_failed_holder_release_at_pair_exit_preserves_primary_error_and_does_not_stop_pair(
+    tmp_path: Path,
+    pair_fakes: dict[str, list[object]],
+    monkeypatch: MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A failing holder release during session teardown must neither replace the
+    test body's primary exception nor assume this process was the last holder."""
+
+    def broken_release(*_args: object, **_kwargs: object) -> bool:
+        raise OSError(28, "No space left on device")
+
+    with (
+        pytest.warns(
+            RuntimeWarning,
+            match=r"event=teardown-error action=release-holders .*No space left on device",
+        ),
+        pytest.raises(RuntimeError, match="test body boom"),
+        sc.shared_service_pair(tmp_path),
+    ):
+        monkeypatch.setattr(sc, "release_container_holders", broken_release)
+        raise RuntimeError("test body boom")
+
+    assert pair_fakes["stop"] == []
+    assert (tmp_path / "taskq-test-services.json").exists()
+    err = capsys.readouterr().err
+    assert "event=teardown-error action=release-holders" in err
+    assert "No space left on device" in err
+
+
+def test_failed_lock_acquire_at_pair_exit_preserves_primary_error_and_does_not_stop_pair(
+    tmp_path: Path,
+    pair_fakes: dict[str, list[object]],
+    monkeypatch: MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An unavailable invocation lock during session exit is reported without
+    masking the test failure or tearing down containers siblings may still hold."""
+    import filelock
+
+    @contextmanager
+    def broken_lock(_filename: str) -> Generator[object, None, None]:
+        raise OSError("invocation lock unavailable")
+        yield
+
+    with (
+        pytest.warns(
+            RuntimeWarning,
+            match=r"event=teardown-error action=lock-pair .*invocation lock unavailable",
+        ),
+        pytest.raises(RuntimeError, match="test body boom"),
+        sc.shared_service_pair(tmp_path),
+    ):
+        monkeypatch.setattr(filelock, "FileLock", broken_lock)
+        raise RuntimeError("test body boom")
+
+    assert pair_fakes["stop"] == []
+    assert (tmp_path / "taskq-test-services.json").exists()
+    err = capsys.readouterr().err
+    assert "event=teardown-error action=lock-pair" in err
+    assert "invocation lock unavailable" in err
+
+
+def test_failed_state_unlink_at_pair_exit_preserves_primary_error_and_logs_stop(
+    tmp_path: Path,
+    pair_fakes: dict[str, list[object]],
+    monkeypatch: MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """After holder release confirms last-holder status and containers are stopped,
+    a failed state-file unlink must neither mask the primary exception nor skip the
+    pair-stopped announcement."""
+    real_unlink = Path.unlink
+
+    def refuse_state_unlink(self: Path, *, missing_ok: bool = False) -> None:
+        if self.name == "taskq-test-services.json":
+            raise OSError(13, "state unlink refused")
+        real_unlink(self, missing_ok=missing_ok)
+
+    with (
+        pytest.warns(
+            RuntimeWarning,
+            match=r"event=teardown-error action=unlink-state .*state unlink refused",
+        ),
+        pytest.raises(RuntimeError, match="test body boom"),
+        sc.shared_service_pair(tmp_path),
+    ):
+        monkeypatch.setattr(Path, "unlink", refuse_state_unlink)
+        raise RuntimeError("test body boom")
+
+    assert pair_fakes["stop"] == [_fake_services()]
+    captured = capsys.readouterr()
+    assert "event=teardown-error action=unlink-state" in captured.err
+    assert "event=pair-stopped" in captured.out
+
+
+def test_failed_pair_stop_announcement_preserves_primary_error(
+    tmp_path: Path,
+    pair_fakes: dict[str, list[object]],
+    monkeypatch: MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A closed stdout during pair-stopped logging must not replace a test failure."""
+
+    def broken_log(*_args: object, **_kwargs: object) -> None:
+        raise ValueError("stdout is closed")
+
+    with (
+        pytest.warns(
+            RuntimeWarning,
+            match=r"event=teardown-error action=log-pair-event .*stdout is closed",
+        ),
+        pytest.raises(RuntimeError, match="test body boom"),
+        sc.shared_service_pair(tmp_path),
+    ):
+        monkeypatch.setattr(sc, "_log_pair_event", broken_log)
+        raise RuntimeError("test body boom")
+
+    assert pair_fakes["stop"] == [_fake_services()]
+    assert not (tmp_path / "taskq-test-services.json").exists()
+    assert "event=teardown-error action=log-pair-event" in capsys.readouterr().err
+
+
+def test_a_half_dead_recorded_pair_unlinks_its_stale_record_before_starting_fresh(
+    tmp_path: Path,
+    pair_fakes: dict[str, list[object]],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """If the fresh start after a half-dead pair fails, the stale state file is
+    already gone, matching the recorded-pair-unheld branch."""
+    recorded = _services_with_ids(
+        pg_container_id="stale-pg-id", redis_container_id="stale-redis-id"
+    )
+    info_path = tmp_path / "taskq-test-services.json"
+    info_path.write_text(json.dumps(asdict(recorded)))
+    monkeypatch.setattr(sc, "container_running", lambda container_id: container_id == "stale-pg-id")
+
+    def failing_start() -> sc.SharedServices:
+        raise RuntimeError("fresh start failed")
+
+    monkeypatch.setattr(sc, "start_shared_services", failing_start)
+
+    with (
+        pytest.raises(RuntimeError, match="fresh start failed"),
+        sc.shared_service_pair(tmp_path),
+    ):
+        pass
+
+    assert pair_fakes["stop"] == [recorded]
+    assert not info_path.exists()
+
+
+def test_a_half_dead_recorded_pair_takes_its_survivor_with_it(
+    tmp_path: Path, pair_fakes: dict[str, list[object]], monkeypatch: MonkeyPatch
+) -> None:
+    """One member died, so the pair serves nobody: the still-running sibling is
+    stopped with it instead of being adopted into a fresh pair."""
+    recorded = _services_with_ids(
+        pg_container_id="stale-pg-id", redis_container_id="stale-redis-id"
+    )
+    (tmp_path / "taskq-test-services.json").write_text(json.dumps(asdict(recorded)))
+    monkeypatch.setattr(sc, "container_running", lambda container_id: container_id == "stale-pg-id")
+
+    with sc.shared_service_pair(tmp_path) as services:
+        assert services == _fake_services()
+
+    assert pair_fakes["stop"] == [recorded, _fake_services()]
+
+
+def test_a_half_dead_recorded_pair_a_live_worker_still_holds_is_left_alone(
+    tmp_path: Path, pair_fakes: dict[str, list[object]], monkeypatch: MonkeyPatch
+) -> None:
+    """A sibling worker still holds the pair; removing the survivor under its feet is
+    the concurrent-run kill the whole label and holder design exists to prevent."""
+    recorded = _services_with_ids(
+        pg_container_id="stale-pg-id", redis_container_id="stale-redis-id"
+    )
+    (tmp_path / "taskq-test-services.json").write_text(json.dumps(asdict(recorded)))
+    sc.claim_container_holders(
+        (recorded.pg_container_id, recorded.redis_container_id),
+        state_dir=tmp_path,
+        pid=os.getppid(),
+    )
+    monkeypatch.setattr(sc, "container_running", lambda container_id: container_id == "stale-pg-id")
+
+    with sc.shared_service_pair(tmp_path) as services:
+        assert services == _fake_services()
+
+    assert pair_fakes["stop"] == [_fake_services()]
+
+
+# ── Atomic state-file writes ───────────────────────────────────────────────
+
+
+def test_a_successful_atomic_write_leaves_no_temporary_file(tmp_path: Path) -> None:
+    """A successful write must leave no residue either: the temporary is renamed, not
+    copied, so a reader never sees a partial state file."""
+    assert sc.next_redis_logical_db(tmp_path) == 1
+    assert sorted(p.name for p in tmp_path.iterdir() if p.suffix == ".tmp") == []
+
+
+@pytest.mark.parametrize("failure", ["write", "replace"], ids=["torn-write", "failed-replace"])
+def test_a_failed_atomic_write_cleans_up_its_temporary(
+    tmp_path: Path, monkeypatch: MonkeyPatch, failure: str
+) -> None:
+    """A torn write or a failed rename must not leave a ``.tmp`` file behind: the next
+    run's reader tolerates the target being absent, but a stale temporary beside it is
+    pure residue on every subsequent failure."""
+    if failure == "write":
+        _fail_writes_to("taskq-test-services.redis-db.tmp", monkeypatch)
+    else:
+
+        def refuse_replace(_src: object, _dst: object) -> None:
+            raise OSError(5, "Input/output error")
+
+        patch_ns(monkeypatch, sc, "os", replace=refuse_replace)
+
+    with pytest.raises(OSError):
+        sc.next_redis_logical_db(tmp_path)
+
+    assert not (tmp_path / "taskq-test-services.redis-db").exists()
+    assert not (tmp_path / "taskq-test-services.redis-db.tmp").exists()
+
+
+def test_a_failed_temporary_unlink_is_reported_without_masking_the_write_error(
+    tmp_path: Path, monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Residue that cannot be removed is visible; the original write failure still wins."""
+    _fail_writes_to("taskq-test-services.redis-db.tmp", monkeypatch)
+    real_unlink = Path.unlink
+
+    def refuse_temporary_unlink(self: Path, *, missing_ok: bool = False) -> None:
+        if self.name == "taskq-test-services.redis-db.tmp":
+            raise OSError(13, "temporary file permission denied")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", refuse_temporary_unlink)
+
+    with (
+        pytest.warns(
+            RuntimeWarning,
+            match=r"event=teardown-error action=unlink-temp .*temporary file permission denied",
+        ),
+        pytest.raises(OSError, match="No space left on device"),
+    ):
+        sc.next_redis_logical_db(tmp_path)
+
+    err = capsys.readouterr().err
+    assert "event=teardown-error action=unlink-temp" in err
+    assert "temporary file permission denied" in err
+
+
 # ── Behavioural canary: zero anonymous volumes on a real daemon ─────────────
 #
 # The unit pins above prove the wiring; this proves the outcome on real images,
 # which is where the declared VOLUME path actually decides whether Docker creates
-# an anonymous volume. Both images are the ones the ticket names: Postgres 18
-# (``VOLUME /var/lib/postgresql``) and Dragonfly (``VOLUME /data``).
+# an anonymous volume: Postgres 18 (``VOLUME /var/lib/postgresql``) and
+# Dragonfly (``VOLUME /data``).
 
 
 @pytest.mark.integration

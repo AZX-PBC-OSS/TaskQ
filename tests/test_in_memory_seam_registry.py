@@ -34,8 +34,11 @@ What to do when the completeness check fails on a method you added:
 
 import inspect
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from importlib import import_module
+from uuid import UUID
+
+import pytest
 
 from taskq._ids import new_job_id, new_uuid
 from taskq.backend._protocol import EnqueueArgs, JobId
@@ -260,6 +263,10 @@ _NO_STORED_STATE_ESCAPES: dict[str, str] = {
     ),
     "write_cancel_escalation": "returns bool; scalar arguments",
     "write_cancel_request": "returns bool; builds its own event detail",
+    "worker_id": (
+        "returns the backend's immutable worker UUID - a plain value, the "
+        "same identity every dispatch claims under, no stored mutable state"
+    ),
 }
 
 #: Seams that deliberately cannot answer: the store the seam reads does not
@@ -349,8 +356,10 @@ def test_no_stored_state_bucket_annotations_name_no_row_type() -> None:
     members = _public_members()
     for name in _NO_STORED_STATE_ESCAPES:
         member = members[name]
-        assert inspect.isfunction(member), f"{name}: expected a method"
-        annotation = str(inspect.signature(member).return_annotation)
+        # Properties carry their getter, not the annotation itself.
+        accessor = member.fget if isinstance(member, property) else member
+        assert inspect.isfunction(accessor), f"{name}: expected a method or property"
+        annotation = str(inspect.signature(accessor).return_annotation)
         for row_type in _ROW_TYPE_NAMES:
             assert row_type not in annotation, (
                 f"{name} is registered as 'no stored state escapes' but its return "
@@ -471,3 +480,30 @@ async def test_enqueue_batch_atomic_returned_rows_do_not_alias_storage() -> None
     stored = await _stored_payload(backend, args.id)
     assert "injected_caller" not in stored
     assert "injected_returned" not in stored
+
+
+async def test_worker_id_property_is_readonly_and_stamps_dispatched_locks() -> None:
+    """The public ``worker_id`` seam: a row claimed through the real
+    dispatch path locks to exactly that identity, and the property is
+    read-only - the identity is fixed for the backend's lifetime, like a
+    real worker's."""
+    backend = _make_backend()
+    assert isinstance(backend.worker_id, UUID)
+
+    args = _args({"key": "value"})
+    # Dispatch candidates come from the actor registry ("no actors
+    # registered" must never read as "no filter"), so the claim only
+    # sees the job once its actor's config row exists.
+    backend.register_actor_config(actor=args.actor, queue=args.queue)
+    await backend.enqueue(args)
+    dispatched = await backend.dispatch_batch(
+        backend.worker_id,
+        [args.queue],
+        limit=1,
+        lock_lease=timedelta(seconds=60),
+    )
+    assert len(dispatched) == 1
+    assert dispatched[0].locked_by_worker == backend.worker_id
+
+    with pytest.raises(AttributeError):
+        backend.worker_id = new_uuid()  # type: ignore[misc]  # Why: the pinned contract is that the write raises.

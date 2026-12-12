@@ -15,6 +15,7 @@ Pytest fixtures are not re-exported here, they live in
 ``JobContext`` is the production :class:`taskq.context.JobContext`
 subclassed with the harness's ``deps`` mapping and recorded progress sink,
 so a context typed against the production class accepts it unchanged.
+``make_job_context`` builds one from a payload alone.
 
 OTel test utilities (``ListSpanExporter``, ``setup_tracer``, ``setup_meter``)
 are not re-exported here, import them from ``taskq.testing.otel`` directly.
@@ -51,7 +52,7 @@ from taskq.testing.assertions import (
 from taskq.testing.clock import FakeClock
 from taskq.testing.health import unique_health_sock_path
 from taskq.testing.in_memory import InMemoryBackend
-from taskq.testing.job_context import JobContext
+from taskq.testing.job_context import JobContext, make_job_context
 from taskq.testing.jobs import error_info, make_enqueue_args, make_job_row
 from taskq.testing.logging import isolated_logging_state
 from taskq.testing.pg import (
@@ -103,6 +104,7 @@ __all__ = [
     "make_enqueue_args",
     "make_integration_settings",
     "make_integration_settings_dict",
+    "make_job_context",
     "make_job_row",
     "parse_detail",
     "pg_now",
