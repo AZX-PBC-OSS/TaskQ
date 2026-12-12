@@ -1,4 +1,4 @@
-# ruff: noqa: S608, S603, ASYNC221, TID251, N817  # Why: the dash-named attack4-* module; the cold-process probes run a subprocess with fixed argv; the seeded ledger rows deliberately use uuid4 (a ledger row the arbiter did not mint); bm is the probe corpus's local shorthand.
+# ruff: noqa: S608, S603, ASYNC221, N817  # Why: the dash-named attack4-* module; the cold-process probes run a subprocess with fixed argv; bm is the probe corpus's local shorthand.
 """The coverage residuals (the split owner's gaps, closed by
 these probes' own tests — the pack adds tests, never source).
 
@@ -745,7 +745,7 @@ async def test_signal_reads_a_delivered_payload_and_refuses_the_rest(
         "(id, workflow_id, node_key, signal_name, hold_epoch, call_id, payload, "
         " status, created_at) "
         "VALUES ($1, $2, 'review', 'Ghost', 1, 'g', 'null', 'cancelled', now())",
-        uuid.uuid4(),
+        uuid.uuid4(),  # noqa: TID251  # Why: the seeded signal row is a ledger row the arbiter did not mint — a random id is the point; no ordering is asserted on it.
         flow_id,
     )
     with pytest.raises(SignalUnavailableError) as ei2:

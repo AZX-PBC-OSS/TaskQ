@@ -250,7 +250,7 @@ def build_redis_client(
     # missing extra raises with the install hint rather than a bare
     # ModuleNotFoundError.
     try:
-        from redis.asyncio import from_url
+        from redis.asyncio import from_url  # noqa: TID251  # Why: this IS the sanctioned construction seam — build_redis_client's scheme-aware fork guard and resilience defaults are applied here, so the raw call is the definition, not a bypass.
     except ImportError as exc:
         raise _redis_import_error(exc) from exc
 

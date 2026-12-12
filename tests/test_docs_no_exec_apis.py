@@ -261,7 +261,7 @@ def _verify_fragment(
     where = f"{example.example_id}"
     code = textwrap.dedent(example.code)
     try:
-        tree = ast.parse(code)
+        tree = ast.parse(code)  # noqa: TID251  # Why: the executable-docs fence validator — parsing the docs corpus is its job, so the ban's sanctioned-parser carve-out is defined here.
     except SyntaxError:
         # Signature excerpts: keep rules 1-2 alive through the regex.
         for module, name in _regex_imports(code):
@@ -338,7 +338,9 @@ def _check_pages() -> _PageReport:
         for example in fences:
             if example.executed:
                 # The harness executes it; the namespace it binds is real.
-                page_bound |= _store_bound_names(ast.parse(textwrap.dedent(example.code)))
+                page_bound |= _store_bound_names(
+                    ast.parse(textwrap.dedent(example.code))  # noqa: TID251  # Why: executed fences' real bound names come from parsing the fence — the executable-docs validator's sanctioned parse.
+                )
                 continue
             report.no_exec_checked += 1
             if _DELIBERATELY_BROKEN in example.info:
@@ -416,7 +418,7 @@ def test_the_checker_reds_on_an_unbound_called_export() -> None:
     caller = _fragment("RetryPolicy(max_attempts=1)\n", 10)
 
     report = _PageReport()
-    page_bound = _store_bound_names(ast.parse(textwrap.dedent(binder.code)))
+    page_bound = _store_bound_names(ast.parse(textwrap.dedent(binder.code)))  # noqa: TID251  # Why: same fence-parser carve-out — the fragment-verification unit test parses its own fixture fragments.
     _verify_fragment(caller, {}, page_bound, report)
     assert not report.failures, report.failures
 

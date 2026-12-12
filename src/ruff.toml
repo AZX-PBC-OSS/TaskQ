@@ -1,7 +1,8 @@
 # Ruff configuration for the library source tree.
 #
-# `src/` inherits the repository's rules and adds one ban the rest of the repo
-# cannot carry: stdlib `json`. Every JSON read and write goes through
+# `src/` inherits the repository's rules and adds bans the rest of the repo
+# cannot carry: stdlib `json`, and direct `redis.asyncio` client construction.
+# Every JSON read and write goes through
 # `taskq._json` (meteorjson-backed, with TaskQ's own NUL and surrogate handling),
 # so a direct stdlib import would silently diverge on those semantics. Tests,
 # scripts, benchmarks, examples and validation code legitimately use stdlib
@@ -15,3 +16,5 @@ cache-dir = "../.ruff_cache"
 
 [lint.flake8-tidy-imports.extend-banned-api]
 "json".msg = "Import `taskq._json` (`dumps`, `loads`) instead of stdlib `json` — the library's JSON boundary carries meteorjson semantics plus TaskQ's NUL/surrogate handling. If a stdlib `json` use is genuinely correct here, add `# noqa: TID251` with a `Why:` comment."
+"redis.asyncio.from_url".msg = "Call `build_redis_client` from `taskq._redis_client` instead of `redis.asyncio.from_url` directly — the seam applies the credential adapter, scheme-appropriate fork guard, and resilience kwargs every client must carry. If a raw `from_url` is genuinely correct here, add `# noqa: TID251` with a `Why:` comment."
+"redis.asyncio.Redis.from_url".msg = "Call `build_redis_client` from `taskq._redis_client` instead of `Redis.from_url` directly — the seam applies the credential adapter, scheme-appropriate fork guard, and resilience kwargs every client must carry. If a raw `Redis.from_url` is genuinely correct here, add `# noqa: TID251` with a `Why:` comment."

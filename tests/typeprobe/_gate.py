@@ -181,7 +181,7 @@ def _must_error_lines(source: str) -> list[tuple[frozenset[str], frozenset[int]]
     assertion must name what it asserts)."""
     import ast
 
-    tree = ast.parse(source)
+    tree = ast.parse(source)  # noqa: TID251  # Why: the typeprobe gate's marker parser — parsing the probe corpus's MUST_ERROR markers is its job, the ban's sanctioned-parser carve-out.
     # The module docstring's range is EXCLUDED: it names the convention
     # ("Each ``MUST_ERROR`` marker names...") — prose, never an asserted
     # line. A marker must be a comment attached to code (trailing) or a

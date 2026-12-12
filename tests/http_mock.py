@@ -182,5 +182,7 @@ def stacks_for(url: str, method: str = "GET") -> set[str]:
 def mock_http(*, assert_all_called: bool = False) -> Generator[respx.MockRouter]:
     """A respx router that intercepts httpx and httpx2 through one route table."""
     _CALLS.clear()
-    with respx.mock(using=MultiCoreMocker.name, assert_all_called=assert_all_called) as router:
+    with respx.mock(  # noqa: TID251  # Why: this IS the sanctioned seam — mock_http selects the shared multi-mocker route table, so this raw call is the definition every test goes through, not a bypass.
+        using=MultiCoreMocker.name, assert_all_called=assert_all_called
+    ) as router:
         yield router

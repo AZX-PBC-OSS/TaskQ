@@ -254,7 +254,7 @@ def _collect_doc_names(corpus: list[tuple[str, str]]) -> set[str]:
             # fragment parses; a genuinely broken one still reds).
             cleaned = _textwrap.dedent("\n".join(lines))
             try:
-                tree = _ast.parse(cleaned)
+                tree = _ast.parse(cleaned)  # noqa: TID251  # Why: the Markdown fence parser — validating that doc fences are runnable Python is its job, the ban's sanctioned-parser carve-out.
             except SyntaxError as exc:
                 raise DocsFenceSyntaxError(
                     f"the docs' Python fence at {path!r} does not parse "

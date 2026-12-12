@@ -1,4 +1,4 @@
-# ruff: noqa: S608, TID251, ASYNC230  # Why: the brief mandates the dash-named attack4-* module; the seeded adversarial rows deliberately use uuid4 (a row whose id must not collinearly pack the B-tree); the open() writes the latency capture beside the test.
+# ruff: noqa: S608, ASYNC230  # Why: the brief mandates the dash-named attack4-* module; the open() writes the latency capture beside the test.
 """The admin page under fire (the adversarial probes' suite).
 
 The stranger's adversarial probes against the workflow-run explorer:
@@ -473,7 +473,7 @@ async def test_a_nodes_error_text_carrying_markup_is_escaped_everywhere(
     panel API must carry it as JSON data (never markup)."""
     schema = module_pg_schema.schema_name
     evil = "<script>alert(1)</script> <img src=x onerror=alert(2)> </script>"
-    run_uuid = uuid.uuid4()
+    run_uuid = uuid.uuid4()  # noqa: TID251  # Why: the seeded adversarial row's id must NOT collinearly pack the B-tree (a uuid4 id is the point of the injection probe); no ordering is asserted on it.
     # A run whose node carries the hostile error text (written as a run's
     # own row — the error text is job-data, never operator input).
     await module_pg_pool.execute(
@@ -482,7 +482,7 @@ async def test_a_nodes_error_text_carrying_markup_is_escaped_everywhere(
         " fairness_key, error_class, error_message, retry_kind, created_at) "
         "VALUES ($1, 'attack4', 'evil_step', 'failed', 1, 3, 'null'::jsonb, "
         " $2::jsonb, 'default', $4, 'EvilError', $3, 'transient', now())",
-        uuid.uuid4(),
+        uuid.uuid4(),  # noqa: TID251  # Why: same probe row — the hostile-id seed is deliberately random, no ordering asserted.
         json.dumps({"flow_id": str(run_uuid), "workflow": "attack4a_evil"}),
         evil,
         str(run_uuid),

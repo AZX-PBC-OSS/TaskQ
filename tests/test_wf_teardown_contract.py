@@ -393,12 +393,12 @@ async def test_8_the_actor_wrapped_bodies_stamp_their_own_code(
         "alpha_body": compute_code_version(
             alpha_body.fn.__module__,
             alpha_body.fn.__qualname__,
-            textwrap.dedent(inspect.getsource(alpha_body.fn)),
+            textwrap.dedent(inspect.getsource(alpha_body.fn)),  # noqa: TID251  # Why: pins compute_code_version's canon — the workflow authoring hints' own_source contract is read here directly, the ban's sanctioned carve-out.
         ),
         "beta_body": compute_code_version(
             beta_body.fn.__module__,
             beta_body.fn.__qualname__,
-            textwrap.dedent(inspect.getsource(beta_body.fn)),
+            textwrap.dedent(inspect.getsource(beta_body.fn)),  # noqa: TID251  # Why: pins compute_code_version's canon — the workflow authoring hints' own_source contract is read here directly, the ban's sanctioned carve-out.
         ),
     }
     assert stamps["alpha_body"] == expected["alpha_body"], (
