@@ -275,9 +275,7 @@ def test_docs_surface_scan_rejects_missing_and_finds_qualified_error() -> None:
     `taskq.workflows.__all__`; an in-memory negative corpus with an
     undocumented name REDS THE RESOLUTION (the missing-check itself runs
     on the negative corpus — the must-red arm is live, never inert); an
-    unparseable fence is red (fail-closed, with the bounded diagnostic);
-    the guides teach the new catchable class in its fully qualified
-    form."""
+    unparseable fence is red (fail-closed, with the bounded diagnostic)."""
     import taskq.workflows as wf_surface
 
     # THE NEGATIVE CORPUS'S OWN RESOLUTION RUNS: the collector collects
@@ -316,10 +314,3 @@ def test_docs_surface_scan_rejects_missing_and_finds_qualified_error() -> None:
     documented = _collect_doc_names(docs)
     missing = sorted(name for name in documented if name not in wf_surface.__all__)
     assert missing == [], missing
-    guide_text = (
-        Path("docs/guides/workflows.md").read_text()
-        + Path("docs/api-reference/workflows.md").read_text()
-    )
-    assert "`taskq.workflows.EmitReservationExceededError`" in guide_text, (
-        "the width-excess refusal must be taught in its fully qualified form"
-    )

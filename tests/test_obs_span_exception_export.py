@@ -1,9 +1,10 @@
 """Exported spans must never carry unscrubbed exception text.
 
 The sibling module ``test_obs_exception_redaction.py`` proves the *scrubbers*
-work and guards the source with an AST check. Neither can see this bug: the
-leak is emitted by the OpenTelemetry SDK, not by any ``record_exception`` call
-in TaskQ's source. ``Tracer.start_as_current_span`` defaults
+work; preventing direct raw ``span.record_exception(exc)`` or unscrubbed
+``add_event`` calls at new call sites is review-owned alongside
+``safe_start_span`` and ``record_exception_safe``. Scrubber unit tests alone
+cannot catch an SDK-side leak: ``Tracer.start_as_current_span`` defaults
 ``record_exception=True`` and ``set_status_on_exception=True``, so every span
 that re-raises after scrubbing got a *second*, raw ``exception`` event and had
 its scrubbed status description overwritten with ``str(exc)``.

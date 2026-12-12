@@ -14,6 +14,7 @@
 extend = "../pyproject.toml"
 cache-dir = "../.ruff_cache"
 
+# Use `extend-banned-api` (not `banned-api`), which merges with rather than replaces root bans.
 [lint.flake8-tidy-imports.extend-banned-api]
 "json".msg = "Import `taskq._json` (`dumps`, `loads`) instead of stdlib `json` — the library's JSON boundary carries meteorjson semantics plus TaskQ's NUL/surrogate handling. If a stdlib `json` use is genuinely correct here, add `# noqa: TID251` with a `Why:` comment."
 "redis.asyncio.from_url".msg = "Call `build_redis_client` from `taskq._redis_client` instead of `redis.asyncio.from_url` directly — the seam applies the credential adapter, scheme-appropriate fork guard, and resilience kwargs every client must carry. If a raw `from_url` is genuinely correct here, add `# noqa: TID251` with a `Why:` comment."

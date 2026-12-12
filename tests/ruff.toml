@@ -1,19 +1,19 @@
-# Ruff configuration for the test tree.
+# Ruff configuration for the `tests/` directory.
 #
-# `tests/` inherits the repository's rules and adds bans the rest of the repo
-# cannot carry: the three API shapes whose legitimate uses all live in the
-# test-support and executable-documentation seams (`tests/http_mock.py`'s
-# multi-mocker router, the typeprobe and docs-fence parsers, and the workflow
-# authoring hints' own memoization tests). Anywhere else, a direct
-# `respx.mock`, `ast.parse`, or
-# `inspect.getsource` is the shape the retired meta-test suite was built from,
-# so it is banned outright rather than left to review to catch.
+# Scoped to `tests/` only: production code legitimately uses `ast.parse` and
+# `inspect.getsource` in `src/taskq/workflows/api/_hints.py` and `_validate.py`,
+# and the repo-root `conftest.py` resolves root `pyproject.toml`. Within
+# `tests/`, `TID251` bans direct `respx.mock`, `ast.parse`, and
+# `inspect.getsource` calls (sanctioned test-support and executable-docs parser
+# sites carry line-scoped `# noqa: TID251` comments); broader filesystem/prose
+# scanning shapes (`rglob`, `read_text`) and root `conftest.py` are review-owned.
 #
 # This file sits outside the wheel and sdist (see the hatch wheel `packages`
 # and sdist `include` entries in pyproject.toml); it never ships.
 extend = "../pyproject.toml"
 cache-dir = "../.ruff_cache"
 
+# Use `extend-banned-api` (not `banned-api`), which merges with rather than replaces root bans.
 [lint.flake8-tidy-imports.extend-banned-api]
 "respx.mock".msg = "Use the `mock_http` context manager from `tests.http_mock` instead of `respx.mock` directly — it selects the shared multi-mocker route table so httpx and httpx2 are intercepted through one seam. If a raw `respx.mock` is genuinely correct here, add `# noqa: TID251` with a `Why:` comment."
 "ast.parse".msg = "Parsing test-source or fixture code with `ast.parse` is the source-sniffing meta-test shape the suite retired — test runtime behaviour instead. The only sanctioned uses are the typeprobe's marker parser and the executable-docs fence parser, which carry a line-scoped `# noqa: TID251` with a `Why:` comment."

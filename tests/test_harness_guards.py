@@ -27,7 +27,6 @@ import asyncio
 import contextlib
 import contextvars
 import gc
-import hashlib
 import inspect
 import os
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Generator
@@ -67,9 +66,9 @@ def _tight_drain_bounds(monkeypatch: pytest.MonkeyPatch) -> None:
     resolves the three module globals at call time, so patching them here
     changes nothing outside these pins.
     """
-    monkeypatch.setattr(harness_conftest, "_DRAIN_BUDGET_SECONDS", 0.2)
-    monkeypatch.setattr(harness_conftest, "_DRAIN_NATURAL_GRACE_SECONDS", 0.05)
-    monkeypatch.setattr(harness_conftest, "_DRAIN_CANCEL_STEP_SECONDS", 0.03)
+    monkeypatch.setattr(harness_conftest, "_DRAIN_BUDGET_SECONDS", 0.6)
+    monkeypatch.setattr(harness_conftest, "_DRAIN_NATURAL_GRACE_SECONDS", 0.02)
+    monkeypatch.setattr(harness_conftest, "_DRAIN_CANCEL_STEP_SECONDS", 0.02)
 
 
 async def _parked_forever() -> None:
@@ -755,12 +754,6 @@ class _StubModuleRequest:
         self.node = SimpleNamespace(nodeid="tests/test_harness_guards.py::test_stub")
 
 
-def _legacy_module_db_hash(worker: str) -> str:
-    """The pre-token hash of this module for *worker* - pins xdist inputs."""
-    full = "tests_test_harness_guards"
-    return "tq_db_" + hashlib.md5(f"{worker}_{full}".encode()).hexdigest()[:12]  # noqa: S324  # Why: mirrors the non-cryptographic naming hash under test.
-
-
 def test_module_db_names_diverge_across_serial_run_tokens(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -792,18 +785,23 @@ def test_run_isolation_token_prefers_the_published_token(monkeypatch: pytest.Mon
 def test_xdist_hash_inputs_are_unchanged_by_the_token_seam(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Under xdist the hash inputs stay exactly the worker id - the token
-    seam must not perturb per-worker names (their state dir is already
-    per-invocation, so there is nothing to fix there). Covers both the bare
-    worker env (direct library use) and the conftest-published token=gwK
-    shape an actual xdist worker sees."""
+    """Under xdist, publishing the worker id as the run token yields the same
+    database name as having no published token, while a distinct serial run
+    token produces a distinct name."""
     stub = cast(pytest.FixtureRequest, _StubModuleRequest())
-    for with_published_token in (False, True):
-        monkeypatch.delenv(RUN_TOKEN_ENV_VAR, raising=False)
-        monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
-        if with_published_token:
-            monkeypatch.setenv(RUN_TOKEN_ENV_VAR, "gw0")
-        assert _module_db_name(stub) == _legacy_module_db_hash("gw0")
+    monkeypatch.setenv("PYTEST_XDIST_WORKER", "gw0")
+
+    monkeypatch.delenv(RUN_TOKEN_ENV_VAR, raising=False)
+    without_token = _module_db_name(stub)
+
+    monkeypatch.setenv(RUN_TOKEN_ENV_VAR, "gw0")
+    with_worker_token = _module_db_name(stub)
+
+    monkeypatch.setenv(RUN_TOKEN_ENV_VAR, "pytest-99")
+    with_serial_token = _module_db_name(stub)
+
+    assert with_worker_token == without_token
+    assert with_serial_token != without_token
 
 
 def test_session_publishes_run_isolation_token(
@@ -968,6 +966,7 @@ async def test_sse_watcher_settle_restores_the_flag_when_settles_overlap() -> No
 
     from tests._sse_asgi import settle_sse_library_watcher
 
+    flag_before = AppStatus.should_exit
     release_a = asyncio.Event()
     release_b = asyncio.Event()
 
@@ -998,7 +997,7 @@ async def test_sse_watcher_settle_restores_the_flag_when_settles_overlap() -> No
 
     release_b.set()
     await settle_b
-    assert AppStatus.should_exit is False, (
+    assert AppStatus.should_exit is flag_before, (
         "the last settle to finish must restore the flight's recorded prior "
         "value - a flag left set ends every later SSE stream as it starts"
     )

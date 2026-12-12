@@ -316,11 +316,13 @@ ignore = [
 # `_ids.py` carries a line-scoped `# noqa: TID251` so the ban stays active on
 # every other line of that file.
 #
-# Ruff enforces the UUIDv7 and env-var bans repo-wide; `src/ruff.toml` adds the
-# stdlib-`json` and redis-construction bans for the library source tree, and
-# `tests/ruff.toml` adds the `respx.mock` / `ast.parse` / `inspect.getsource`
-# bans for the test tree (tests and scripts use stdlib `json` legitimately).
-# No file-level `TID251` ignore exists anywhere.
+# Ruff enforces the UUIDv7 and env-var bans repo-wide (`TID251` bans
+# `os.putenv`/`os.unsetenv`; avoiding direct `os.environ` writes in tests is
+# review-owned); `src/ruff.toml` adds the stdlib-`json` and redis-construction
+# bans for the library source tree, and `tests/ruff.toml` adds the
+# `respx.mock` / `ast.parse` / `inspect.getsource` bans for the test tree
+# (tests and scripts use stdlib `json` legitimately). No file-level `TID251`
+# ignore exists anywhere.
 #
 # Python 3.14 added `uuid.uuid7()` to the stdlib, but this project supports
 # 3.12+, so `uuid_utils` remains the correct source. If the floor ever moves to
@@ -329,8 +331,8 @@ ignore = [
 "uuid.uuid4".msg = "TaskQ ids are UUIDv7. Use `new_uuid()` / `new_job_id()` from `taskq._ids` — uuid4 is random, which wrecks primary-key B-tree insert locality and makes `ORDER BY id` meaningless. If you genuinely need a non-time-ordered id, add `# noqa: TID251` with a `Why:` comment."
 "uuid_utils.uuid4".msg = "TaskQ ids are UUIDv7. Use `new_uuid()` / `new_job_id()` from `taskq._ids` — uuid4 is random, which wrecks primary-key B-tree insert locality and makes `ORDER BY id` meaningless. If you genuinely need a non-time-ordered id, add `# noqa: TID251` with a `Why:` comment."
 "uuid_utils.uuid7".msg = "Call `new_uuid()` / `new_job_id()` from `taskq._ids` instead of `uuid_utils.uuid7()` directly — they return a stdlib `uuid.UUID` and are the single generation seam the UUIDv7 invariant is enforced at."
-"os.putenv".msg = "Use `monkeypatch.setenv(...)` in tests, or assign `os.environ[key] = value` — `os.putenv` changes the C runtime without updating `os.environ`, so `monkeypatch` and Python readers disagree with subprocesses and C-level readers. Use `# noqa: TID251` with a `Why:` comment only if a raw `putenv` is genuinely correct."
-"os.unsetenv".msg = "Use `monkeypatch.delenv(...)` in tests, or `os.environ.pop(key, None)` / `del os.environ[key]` — `os.unsetenv` bypasses `os.environ`, so the removal is invisible to `monkeypatch` and every reader of `os.environ`. Use `# noqa: TID251` with a `Why:` comment only if a raw `unsetenv` is genuinely correct."
+"os.putenv".msg = "In tests, always use `monkeypatch.setenv(...)` (never mutate `os.environ` directly — it has no failure-path teardown). In non-test code only, assign `os.environ[key] = value` instead of `os.putenv`, which changes the C runtime without updating `os.environ`. Use `# noqa: TID251` with a `Why:` comment only if raw `putenv` is genuinely required."
+"os.unsetenv".msg = "In tests, always use `monkeypatch.delenv(...)` (never mutate `os.environ` directly — it has no failure-path teardown). In non-test code only, use `os.environ.pop(key, None)` or `del os.environ[key]` instead of `os.unsetenv`, which bypasses `os.environ`. Use `# noqa: TID251` with a `Why:` comment only if raw `unsetenv` is genuinely required."
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101", "S105", "S106"]

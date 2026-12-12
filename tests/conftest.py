@@ -652,7 +652,6 @@ async def _drain_to_quiescence(
     loop: asyncio.AbstractEventLoop,
     tasks: set[asyncio.Task[object]],
     *,
-    before: set[asyncio.Task[object]],
     budget: float | None = None,
     natural_grace: float | None = None,
     cancel_step: float | None = None,
@@ -786,24 +785,13 @@ async def _fail_on_leaked_asyncio_tasks(request: pytest.FixtureRequest) -> Async
     from tests._loop_control import install_parent_link_factory  # the ownership factory
 
     install_parent_link_factory(loop)
-    before = asyncio.all_tasks(loop)
     try:
         yield
     finally:
-        after = asyncio.all_tasks(loop)
-        # This fixture is itself an async generator, so the task currently
-        # executing this finally block is pytest-asyncio's per-fixture
-        # ``async_finalizer`` driver (created at teardown, after the
-        # baseline snapshot - plugin.py's ``_wrap_asyncgen_fixture``).
-        # It is the guard's own machinery, never a leak.
-        current = asyncio.current_task()
-        if current is not None:
-            after.discard(current)
         # The central quiescence drain. Ownership is the call phase's own
-        # tasks: minted during the call (the call-start snapshot minus the
-        # guard's baseline) and still pending at the guard's teardown. A
-        # task created after the call (a fixture teardown's) is not the
-        # test's and is never drained or failed here.
+        # tasks: minted during the call (outside the call-start snapshot) and
+        # still pending at call end. A task created after the call (a fixture
+        # teardown's) is not the test's and is never drained or failed here.
         call_start = request.node.stash.get(_GUARD_CALL_START_KEY, set())
         window_residue = [
             t for t in request.node.stash.get(_GUARD_CALL_WINDOW_KEY, []) if t not in call_start
@@ -834,9 +822,7 @@ async def _fail_on_leaked_asyncio_tasks(request: pytest.FixtureRequest) -> Async
         benign = [t for t in done_residue if _is_benign_release_tail(t)]
         early_failed = [t for t in done_residue if not _is_benign_release_tail(t)]
         if window_residue:
-            drained, survivors = await _drain_to_quiescence(
-                loop, set(window_residue), before=call_start | before
-            )
+            drained, survivors = await _drain_to_quiescence(loop, set(window_residue))
             benign += [t for t in drained if _is_benign_release_tail(t)]
             not_benign = [t for t in drained if not _is_benign_release_tail(t)]
             if benign:
