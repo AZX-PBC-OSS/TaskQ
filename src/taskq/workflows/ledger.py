@@ -60,8 +60,6 @@ from taskq.workflows._sql import WorkflowSql
 if TYPE_CHECKING:
     from datetime import datetime
 
-    # Type-only export: JSONValue lives in tors' stubs, not its runtime
-    # module -- future annotations make the string-form uses safe.
     from tors import JSONValue
 
 __all__ = [

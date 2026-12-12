@@ -63,9 +63,7 @@ def test_worker_bootstrap_is_silent_when_the_setting_is_unset_or_false() -> None
 
 
 def test_settings_description_scopes_it_to_ui_serve() -> None:
-    """The description is what `taskq config` and the docs render, so assert
-    the value the field actually carries rather than the source that spells
-    it."""
+    """Assert the operator-facing value the field description carries."""
     _type, info = WorkerSettings.get_fields()["migrate_on_start"]
     description = info.description or ""
     assert "ui serve" in description

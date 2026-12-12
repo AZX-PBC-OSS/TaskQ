@@ -44,7 +44,7 @@ Every command target above takes an `env` prerequisite that verifies the environ
 
 #### The `tors` dependency and the local `tors` checkout
 
-`tors` (`tors>=0.23.4`) is a core dependency, like `dotenvmodel` — it is
+`tors` (`tors>=0.24.0`) is a core dependency, like `dotenvmodel` — it is
 published by the same org (AZX PBC) as TaskQ. It accelerates the
 escape-parity NUL scan that guards `MAX_RESULT_BYTES` and provides the
 Rust redaction primitives behind exception-text scrubbing
@@ -62,9 +62,14 @@ uv pip install --python .venv/bin/python ../tors   # or wherever your tors check
 Ownership split: `tors` owns its own Rust benchmarks and its complexity/scaling
 suite (`tors/benches/`, `test_scaling_pins.py`, `test_gil_release.py`); TaskQ
 owns behavioral and correctness parity — that the masks actually redact, that
-clean text survives verbatim, and that TaskQ's rule selection is right. Do not
-re-add timing-ratio tests or scaling microbenchmarks here for `tors`
-internals; express the TaskQ-side contract behaviorally.
+clean text survives verbatim, and that TaskQ's rule selection is right. That
+selection includes `cookie_headers` for `Cookie:`/`Set-Cookie:` values. The
+0.24.0 native rules own `=`-delimited `aws_secret_access_key` query/conninfo
+forms; TaskQ's remaining `Rule.kv` covers the colon, JSON, repr, and
+escaped-JSON forms. The canonical chain runs `uri_userinfo` before
+`pg_detail_lines`, with no TaskQ userinfo pre-pass. Do not re-add timing-ratio
+tests or scaling microbenchmarks here for `tors` internals; express the
+TaskQ-side contract behaviorally.
 
 ### Test Commands
 
@@ -128,7 +133,7 @@ Two rules follow from it:
 `taskq-py[oidc]` ships **httpx2** as its HTTP client — nothing under `src/taskq` imports `httpx` — and the dev group keeps `httpx` installed too, so the test environment has both stacks. They cannot see each other's mocks:
 
 - `src/taskq/web/admin/auth/oidc.py` does `import httpx2 as httpx` for the discovery and JWKS fetches.
-- authlib's `AsyncOAuth2Client` (pinned `>=1.8.0`, which prefers `httpx2` whenever it is importable) performs the token exchange.
+- authlib's `AsyncOAuth2Client` (pinned `>=1.9.5,<2`; it has preferred `httpx2` whenever it is importable since 1.8.0) performs the token exchange.
 - `respx` patches `httpcore` only. Out of the box it has no idea `httpx2` exists.
 
 So a bare `respx.mock()` intercepts at most half of the OIDC flow, and the rest escapes the mock entirely — with no error from respx itself. This is not hypothetical. In a sibling repo the same shape (authlib 1.8 preferring `httpx2` whenever it is importable, so its OAuth client silently moved off the stack respx patched) sent unit-lane traffic to the real Microsoft Entra endpoint for months while the suite stayed green, because the fake issuer was a routable Microsoft domain and the live error response happened to satisfy the assertion.

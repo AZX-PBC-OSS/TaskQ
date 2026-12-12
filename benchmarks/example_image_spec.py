@@ -51,7 +51,9 @@ def example_image_spec(repo_root: Path = _REPO_ROOT) -> ImageSpec:
     ``UV_PYTHON_PREFERENCE=only-system`` + ``UV_PYTHON=3.14`` system-interpreter
     binding (independent of the repository's ``.python-version``), pinned
     ``uv==0.13.10``, locked ``--no-dev`` sync with the ``fastapi`` and ``redis``
-    extras, uv cache and ``pip`` removal, and a non-root ``taskq`` runtime user.
+    extras, uv cache and ``pip`` removal, and a hardened non-root ``taskq``
+    runtime user (no home directory created, ``/app`` recorded as its home,
+    ``/usr/sbin/nologin`` login shell).
 
     The copy layer covers *repo_root* and filters it with the root
     ``.dockerignore``, matching what ``docker build -f examples/Dockerfile .``
@@ -66,7 +68,7 @@ def example_image_spec(repo_root: Path = _REPO_ROOT) -> ImageSpec:
     from containerspec import ImageSpec, load_dockerignore
 
     return (
-        ImageSpec.from_registry("python:3.14-slim-trixie", pin_digest=False)
+        ImageSpec.from_registry("python:3.14-slim-trixie", pin_digest=False)  # noqa: S604  # Why: ``shell=`` in user() below is a login-shell path, not a subprocess shell.
         .env({"UV_PYTHON_PREFERENCE": "only-system", "UV_PYTHON": "3.14"})
         .pip_install("uv==0.13.10")
         .workdir("/app")
@@ -79,7 +81,14 @@ def example_image_spec(repo_root: Path = _REPO_ROOT) -> ImageSpec:
             "uv sync --locked --no-dev --extra fastapi --extra redis && rm -rf /root/.cache/uv",
             "pip uninstall --no-cache-dir -y pip",
         )
-        .user(uid=1000, gid=1000, name="taskq")
+        .user(
+            uid=1000,
+            gid=1000,
+            name="taskq",
+            create_home=False,
+            home="/app",
+            shell="/usr/sbin/nologin",
+        )
         .chown("/app")
     )
 

@@ -250,6 +250,16 @@ def test_uri_credentials_are_masked_even_when_redaction_is_disabled(
             "SDK config: aws_secret_access_key=Zq7_wJ8mP2xLk9ZhR4tN",
             "Zq7_wJ8mP2xLk9ZhR4tN",
         ),
+        (
+            "cookie",
+            "Cookie: taskq_session=018e1234.sig7QwErTyUiOpAsDfGhJkLzXcVbNm; taskq_theme=dark",
+            "018e1234.sig7QwErTyUiOpAsDfGhJkLzXcVbNm",
+        ),
+        (
+            "set-cookie",
+            "Set-Cookie: taskq_session=018e1234.sig7QwErTyUiOpAsDfGhJkLzXcVbNm; HttpOnly",
+            "018e1234.sig7QwErTyUiOpAsDfGhJkLzXcVbNm",
+        ),
     ],
     ids=[
         "bearer",
@@ -262,6 +272,8 @@ def test_uri_credentials_are_masked_even_when_redaction_is_disabled(
         "query-client-secret",
         "query-aws-secret",
         "unanchored-aws-secret",
+        "cookie",
+        "set-cookie",
     ],
 )
 def test_credential_masks_survive_the_toggle(
@@ -288,10 +300,12 @@ def test_log_credential_masks_survive_the_toggle(
     signature = "0123456789abcdef0123456789abcdef"
     bearer = "smQ7_wJ8mP2xLk9ZhR4tNvBc3dF6gH1jY0pQ5sV2eT8o"
     vendor = "AKIAIOSFODNN7EXAMPLE"
+    cookie = "018e1234.sig7QwErTyUiOpAsDfGhJkLzXcVbNm"
     payload = (
         f"{DIAGNOSTIC}\nDETAIL: {CANARY}\n"
         f"Authorization: Bearer {bearer}; body {jwt}; vendor {vendor}; "
         f'{{"access_token": "{oauth}"}}; '
+        f"POST /admin failed with Cookie: taskq_session={cookie}; "
         f"GET https://bucket.example/obj?X-Amz-Signature={signature}"
     )
     redact_mod.set_exception_redaction_enabled(False)
@@ -299,7 +313,7 @@ def test_log_credential_masks_survive_the_toggle(
     foreign, own = _log_exception(RuntimeError(payload), capsys)
 
     assert CANARY in own, "the probe did not exercise the disabled DETAIL drop"
-    for secret in (bearer, jwt, oauth, signature, vendor):
+    for secret in (bearer, jwt, oauth, signature, vendor, cookie):
         assert secret not in own, f"credential reached TaskQ's JSON log: {secret[:16]}"
         assert secret not in foreign, f"credential reached the foreign handler: {secret[:16]}"
     assert "AKIA~" in own, "the vendor secret lost its correlation token"
@@ -351,8 +365,7 @@ def test_startup_is_silent_in_the_default_configuration() -> None:
 
 
 def test_setting_description_says_credential_masking_is_never_lifted() -> None:
-    """``taskq config`` and the docs render this description; it is the place an
-    operator checks before flipping the switch."""
+    """The field description is the operator-facing guidance for this switch."""
     _type, info = WorkerSettings.get_fields()["exception_redaction_enabled"]
     description = info.description or ""
     assert "TASKQ_EXCEPTION_REDACTION_ENABLED" in description

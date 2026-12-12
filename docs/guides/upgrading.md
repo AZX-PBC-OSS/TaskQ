@@ -2123,7 +2123,7 @@ these two events must switch to `error_message`.
 > **Unreleased.** Breaking for deployments that rely on `.env` files
 > beating the process environment.
 
-dotenvmodel is bumped to `>=1.5.0`, adopting its 1.x defaults.
+dotenvmodel is bumped to `>=1.8.0`, adopting its 1.x defaults.
 Environment-variable precedence flips: the process environment now beats
 `.env` files by default (previously `.env` values overwrote `os.environ`);
 restore the files-beat-env-vars behaviour with `DOTENV_OVERRIDE=true` or
@@ -2131,9 +2131,10 @@ restore the files-beat-env-vars behaviour with `DOTENV_OVERRIDE=true` or
 `os.environ`: read `TASKQ_*` values from the settings instance, not the
 process environment, after a load. `TaskQSettings.load()` now forwards
 dotenvmodel's full parameter surface (`env`, `override`, `env_dir`,
-`read_dotfiles`, `read_environ`, `load_local`). Subclass string-field
-defaults containing `${VAR}` references are interpolated at load time
-(unset references resolve to `""`).
+`read_dotfiles`, `read_environ`, `load_local`, `overrides`). A bare
+`reload()` replays the recorded override layer; `reload(overrides={})` clears
+it. Subclass string-field defaults containing `${VAR}` references are
+interpolated at load time (unset references resolve to `""`).
 
 ### Time is unified on the database clock
 
@@ -2689,6 +2690,16 @@ raises, so nothing points you at the call site; audit for them explicitly.
   the full text (the admin UI reads it there); only the log line truncates,
   and it reports the dropped remainder count. The bound follows
   `TASKQ_EXCEPTION_MESSAGE_MAX_CHARS` when raised.
+
+* **`Cookie:` and `Set-Cookie:` header values are masked in scrubbed exception
+  messages and logs (Unreleased).** Exception messages, tracebacks, spans, and
+  structured log fields scrubbed by TaskQ's exception redaction now mask
+  `Cookie:` and `Set-Cookie:` header values (in bare HTTP, JSON, Python repr,
+  and backslash-escaped frames, anchored on RFC 6265 `<cookie-name>=` pairs) to
+  `***`. This masking is unconditional and is not disabled by
+  `TASKQ_EXCEPTION_REDACTION_ENABLED=false`; any dashboard or alert inspecting
+  raw cookie values in error payloads will now observe `***` (see
+  [Exception redaction](observability.md#exception-redaction)).
 
 * **The dispatch fence refuses every row stamped `metadata.hold`, and that
   refusal costs a heap visit per standing held row per dispatch round.** A
@@ -3279,7 +3290,7 @@ visible to tag-based filters and bulk cancels.
 > **Unreleased.** Silent unless a `reload()` or a `validate=False` load
 > produces values an earlier load would have accepted.
 
-dotenvmodel is bumped to `>=1.5.0` (the same bump as the
+dotenvmodel is bumped to `>=1.8.0` (the same bump as the
 environment-variable precedence change earlier in this guide) and
 `WorkerSettings` uses dotenvmodel's
 native `post_load()` hook instead of manual `load()`/`load_from_dict()`
@@ -3295,17 +3306,21 @@ must be one of ['console', 'json'], got <value>``.
 
 ### Empty and whitespace-only scalar environment variables load declared defaults
 
-> **Unreleased.** Silent; a non-`Optional` numeric, boolean, duration, or DSN
-> `TASKQ_*` variable set to `""` (and a non-string scalar set to whitespace
-> such as `"   "`) now resolves to its shipped default instead of being
-> refused (or, for `default=True` booleans, coercing to `False`).
+> **Unreleased.** Mostly silent, with one boot refusal: a non-`Optional`
+> numeric, boolean, duration, or DSN `TASKQ_*` variable set to `""` (and a
+> non-string scalar set to whitespace such as `"   "`) now resolves to its
+> shipped default instead of being refused (or, for `default=True` booleans,
+> coercing to `False`). Exception: `TASKQ_REDIS_PROTOCOL` raises
+> `TypeCoercionError` at settings load on whitespace-only input (while still
+> resolving empty string `""` to `None`); see
+> [Configuration that no longer loads](#configuration-that-no-longer-loads).
 
 Previously, TaskQ's empty-value guard rejected non-`Optional` numeric,
 duration, and DSN variables set to `""` at settings load with a typed error
 naming the offender (for example, an exported-but-empty
 `TASKQ_RESULT_MAX_BYTES` or a Kubernetes `value: ""` prevented startup), while
 empty or whitespace-only boolean variables coerced to `False`. dotenvmodel
-`>=1.5.0` now resolves present-but-empty values (and whitespace-only values on
+`>=1.8.0` now resolves present-but-empty values (and whitespace-only values on
 non-string scalars: numeric, boolean, duration, UUID, and path fields) to each
 field's declared default before constraints and validators run, so for those
 fields `""` (or whitespace on non-string scalars) means "leave this setting at
@@ -3332,7 +3347,10 @@ its default":
 String, string-like secret, and collection fields keep their existing
 empty/whitespace semantics (and a whitespace-only DSN is rejected as
 malformed). `Optional` fields resolve `""` (and whitespace for non-string
-scalars) to `None` (unset).
+scalars) to `None` (unset). `Literal` choice fields are the exception: a
+defaulted choice falls back to its default for an unmatched blank value, while
+an optional choice such as `TASKQ_REDIS_PROTOCOL` rejects whitespace-only input
+and resolves only the empty string to `None`.
 
 ### Every mixed-clock decision is single-arbiter on the store's clock
 
@@ -3422,14 +3440,14 @@ fail-fast at `open()` (previously a late `ValueError` from redis-py), and an
 empty or whitespace-only `redis_url` raises `ValueError` at construction
 instead of silently disabling Redis.
 
-### The `.env`-not-found warning filter is narrowed
+### Missing `.env` files no longer emit a warning
 
-> **Unreleased.** Silent; real dotenvmodel warnings are visible again.
+> **Unreleased.** Silent; real dotenvmodel warnings remain visible.
 
-The `.env`-not-found warning suppression is narrowed to exactly that one
-warning: a `logging.Filter` matched on message prefix, instead of raising
-the whole `dotenvmodel` logger to ERROR, so real misconfiguration warnings
-(e.g. an invalid `DOTENV_*` value) stay visible.
+TaskQ's custom missing-dotfiles filter is removed. dotenvmodel `>=1.8.0`
+reports an empty cascade at INFO rather than WARNING, so ordinary CLI loads
+stay quiet without suppressing unrelated misconfiguration warnings (e.g. an
+invalid `DOTENV_*` value or a duplicate key).
 
 ### `start_to_close` now cancels the running actor
 
@@ -3838,6 +3856,8 @@ to produce. Check these before rolling out, not during.
 | `workgroup_instance` | not a valid UUID | raw `ValueError` mid-registration |
 | `worker_label` | contains a NUL | opaque asyncpg `22021 CharacterNotInRepertoireError` at startup |
 | `queues[*]` | outside the queue-name charset | accepted; jobs stranded on a queue no worker drains |
+| `TASKQ_PG_DSN`, `TASKQ_PG_DSN_DIRECT`, `TASKQ_PG_DSN_POOLED` | a SQLAlchemy `+driver` scheme (`postgresql+asyncpg://`, `postgresql+psycopg://`) | accepted at load; the first pool that dialled it failed with asyncpg's DSN error |
+| `TASKQ_REDIS_PROTOCOL` | whitespace-only input (e.g. `"   "`; raises `TypeCoercionError`; empty string `""` still resolves to `None`) | optional `int \| None` field (unlike other optional numeric scalars under `dotenvmodel>=1.8.0`, an optional `Literal` choice does not fold whitespace to `None`) |
 
 The queue-name charset is: letters, digits, `_`, `.`, `-`, with the first
 character a letter or `_`.
@@ -3859,6 +3879,15 @@ Workgroup TOML configs follow the same load-time rule through
 
 Both raise `ValueError` at config load, from `taskq workgroup start` /
 `taskq workgroup validate` before any process spawns.
+
+**Unreleased.** The DSN and `TASKQ_REDIS_PROTOCOL` rows are new with this
+release: settings now carry a check that refuses a SQLAlchemy driver suffix,
+because TaskQ connects through raw `asyncpg`, which takes `postgresql://` and
+`postgres://` only. The refusal names the setting and never repeats the URL.
+Migration: drop the `+driver` part of the scheme in whichever variable carries
+it (`postgresql+asyncpg://…` becomes `postgresql://…`); nothing else about the
+DSN changes. For `TASKQ_REDIS_PROTOCOL`, pass an empty string `""` or unset the
+variable rather than whitespace (for example in a Helm or template value).
 
 Two further invariants apply **only when `watchdog_enabled=True`**:
 
@@ -4537,9 +4566,10 @@ release is cut and the generated `CHANGELOG.md` takes over.
   session handling and group/role allowlist); `token_auth()` helper for
   machine-to-machine bearer-token auth; `TASKQ_SSO_BACKEND=none/oidc/saml`
   CLI integration for standalone `taskq ui serve`. The `taskq-py[oidc]` extra
-  no longer installs `httpx`; its `authlib` floor is now `>=1.8.0` (authlib
+  no longer installs `httpx`; its `authlib` floor is now `>=1.9.5,<2` (authlib
   1.8.0's `httpx_client` integration is httpx2-first, the direct OIDC calls
-  use `httpx2`, and nothing under `src/taskq` imports `httpx`).
+  use `httpx2`, and nothing under `src/taskq` imports `httpx`; the upper
+  bound guards against the next major, unvalidated here).
   `OIDCSettings`/`SAMLSettings` are separate DotEnvConfig classes with
   prefix scoping.
 

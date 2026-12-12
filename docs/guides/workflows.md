@@ -4112,8 +4112,8 @@ re-pended) beside the SCRUBBED `exception` event.
 **The redaction law** holds unchanged: a failing step's error is
 rendered through the obs layer's scrub pass once — the Postgres DETAIL
 row values are dropped and every credential family (URI userinfo and
-query credentials, libpq parameters, auth headers, OAuth/JWT tokens,
-presigned-URL signatures, vendor secrets) is masked, so none of it
+query credentials, libpq parameters, auth and cookie headers, OAuth/JWT
+tokens, presigned-URL signatures, vendor secrets) is masked, so none of it
 reaches the exporter. **The
 no-op law** holds unchanged: with telemetry off (`TASKQ_OTEL_ENABLED=false`)
 the attribute documents are never built, no span is created, and the run

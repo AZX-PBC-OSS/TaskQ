@@ -879,11 +879,11 @@ def _no_developer_dotfiles(  # pyright: ignore[reportUnusedFunction]  # Why: aut
 ) -> Iterator[None]:
     """Make the whole suite hermetic w.r.t. the developer's gitignored dotfiles.
 
-    :meth:`TaskQSettings.load` defaults ``override=True``: dotenvmodel's
-    cascade (``.env`` → ``.env.local`` → ``.env.{env}`` → ``.env.{env}.local``,
-    rooted at ``DOTENV_DIR`` or the CWD) is written into ``os.environ``,
-    overriding even ``monkeypatch.setenv`` values set earlier in the same
-    test. ``.env.example`` tells developers to create exactly such a file with
+    dotenvmodel resolves values from the ``.env`` cascade (``.env`` →
+    ``.env.local`` → ``.env.{env}`` → ``.env.{env}.local``, rooted at
+    ``DOTENV_DIR`` or the CWD) as well as the process environment, so a
+    developer's own file is a value source for every load that does not set
+    one. ``.env.example`` tells developers to create exactly such a file with
     ``TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq`` - so on a
     dev machine the ``settings`` fixture below would silently load the
     developer's own DSN and ``pg_conn`` would then run

@@ -2405,6 +2405,75 @@ async def test_run_forever_closes_the_health_pool_on_a_below_floor_refusal() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("error_kind", ["dotenvmodel", "pydantic"])
+async def test_run_forever_health_pool_failure_scrubs_validation_and_coercion_inputs(
+    monkeypatch: pytest.MonkeyPatch,
+    error_kind: str,
+) -> None:
+    """``workgroup.health_pool_failed`` logs input-free diagnostics via
+    ``safe_exception_message`` for both dotenvmodel coercion errors (whose raw
+    text echoes the rejected value on both ``Value:`` and ``Error:`` lines) and
+    Pydantic validation errors (which embed ``input_value=...``)."""
+    from dotenvmodel import TypeCoercionError
+    from pydantic import BaseModel
+
+    import taskq.worker.workgroup as workgroup_mod
+
+    canary = "super-secret-canary-value-991"
+
+    if error_kind == "dotenvmodel":
+        exc: Exception = TypeCoercionError(
+            field_name="pool_min_size",
+            value=canary,
+            error_msg=f"invalid literal for int() with base 10: {canary!r}",
+            field_type=int,
+            env_var_name="TASKQ_POOL_MIN_SIZE",
+        )
+        assert str(exc).count(canary) >= 2
+        expected_tokens = ("TypeCoercionError", "TASKQ_POOL_MIN_SIZE")
+    else:
+
+        class _ProbeConfig(BaseModel):
+            pool_min_size: int
+
+        with pytest.raises(Exception) as pydantic_refused:
+            _ProbeConfig.model_validate({"pool_min_size": canary})
+        exc = pydantic_refused.value
+        assert canary in str(exc)
+        expected_tokens = ("_ProbeConfig", "pool_min_size")
+
+    async def failing_open_health_pool(**kwargs: Any) -> Any:
+        raise exc
+
+    fake_proc = FakeProcess(returncode=None)
+    fake_pool = _FakeHealthPool()
+    signal_handlers: dict[int, Any] = {}
+    patches, _sigterm_registered, _health_pool_created = _install_run_forever_patches(
+        _make_health_enabled_config(), fake_proc, fake_pool, signal_handlers
+    )
+    monkeypatch.setattr(workgroup_mod, "open_supervisor_health_pool", failing_open_health_pool)
+
+    with (
+        patches,
+        structlog.testing.capture_logs() as captured,
+        pytest.raises(SystemExit) as refusal,
+    ):
+        await asyncio.wait_for(
+            workgroup_mod.run_forever(Path("/tmp/fake_wg_health_pool_redaction.toml")),
+            timeout=1,
+        )
+
+    assert refusal.value.code == 1
+    failure = next(event for event in captured if event["event"] == "workgroup.health_pool_failed")
+    logged_error = str(failure["error"])
+    assert canary not in logged_error
+    assert "Value:" not in logged_error
+    assert "input_value" not in logged_error
+    for token in expected_tokens:
+        assert token in logged_error
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("configured_tls", "env_tls"),
     [(True, None), (None, "true"), (False, "true")],

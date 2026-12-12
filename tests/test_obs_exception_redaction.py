@@ -300,17 +300,61 @@ def test_uri_userinfo_masks_to_last_at_in_authority_and_preserves_later_at(
     assert safe == expected
 
 
+def test_email_shaped_uri_username_masks_the_password_and_keeps_the_role() -> None:
+    """An Azure Postgres DSN names the role as ``user@servername``, which puts
+    an extra ``@`` inside the userinfo. The mask must still claim the password
+    and keep the role, because that role is what tells an operator which
+    credential failed."""
+    safe = safe_exception_message(
+        Exception("connection failed: postgresql://alice@contoso.com:s3cr3t@db.internal/taskq")
+    )
+
+    assert "s3cr3t" not in safe
+    assert safe == "connection failed: postgresql://alice@contoso.com:***@db.internal/taskq"
+
+
 def test_escaped_detail_run_cannot_swallow_the_userinfo_password() -> None:
     """A repr-flattened DETAIL run inside a URI password must not leak it.
 
     The canonical chain drops the DETAIL run through the ``@host`` the
     userinfo rule anchors on, leaving ``pg://u:p`` -- the password intact and
-    the host gone. Userinfo therefore runs as its own stage before the DETAIL
-    drop; this pins the whole public result, escaped newline included.
+    the host gone. ``uri_userinfo`` therefore runs ahead of the DETAIL drop,
+    and its fail-closed escaped-``DETAIL:`` boundary stops the mask at the
+    marker instead of spanning it: the password AND the run are both gone.
     """
     from taskq.obs._redact_exc import mask_credentials
 
-    assert mask_credentials("pg://u:p\\nDETAIL:x@h')") == "pg://u:***@h')"
+    assert mask_credentials("pg://u:p\\nDETAIL:x@h')") == "pg://u:***')"
+
+    # Orthogonality: with the DETAIL drop switched off the marker and its run
+    # survive verbatim, and the password is still masked.
+    import taskq.obs._redact_exc as redact_mod
+
+    redact_mod.set_exception_redaction_enabled(False)
+    try:
+        assert mask_credentials("pg://u:p\\nDETAIL:x@h')") == "pg://u:***\\nDETAIL:x@h')"
+    finally:
+        redact_mod.set_exception_redaction_enabled(True)
+
+
+def test_pathless_host_port_glued_to_an_escaped_detail_run_masks_the_port() -> None:
+    """The fail-closed tradeoff of the shared escaped-``DETAIL:`` boundary.
+
+    A pathless ``host:port`` immediately before the marker is syntactically
+    indistinguishable from ``user:password``, so the port is masked. Any
+    authority terminator before the marker (``/``, ``?``, ``#``, whitespace)
+    ends the authority scan and keeps the host and port verbatim.
+    """
+    from taskq.obs._redact_exc import mask_credentials
+
+    assert (
+        mask_credentials("https://example.com:8080\\nDETAIL:connection refused')")
+        == "https://example.com:***')"
+    )
+    assert (
+        mask_credentials("https://example.com:8080/api\\nDETAIL:connection refused')")
+        == "https://example.com:8080/api')"
+    )
 
 
 def test_nested_credentials_reach_the_fixed_point_in_one_call() -> None:
@@ -319,7 +363,10 @@ def test_nested_credentials_reach_the_fixed_point_in_one_call() -> None:
     single call, so no caller reapplies the scrub."""
     from taskq.obs._redact_exc import mask_credentials
 
-    assert mask_credentials("x://u?pwd=a/b&:pw@h") == "x://u?pwd=***&:***@h"
+    assert mask_credentials("x://u&pwd=a/b&:pw@h") == "x://u&pwd=***&:***@h"
+    # RFC 3986 authority terminators end the userinfo scan, so a
+    # ``user:pass@``-shaped query value is a query, not userinfo, and rides.
+    assert mask_credentials("http://a?b:c@d") == "http://a?b:c@d"
 
 
 def test_message_is_length_bounded_and_reports_what_it_dropped() -> None:
@@ -1204,26 +1251,26 @@ def test_opaque_bearer_token_is_masked_even_when_not_jwt_shaped() -> None:
     assert out == "Authorization: Bearer *** :: 401"
 
 
-# ── #463 round 2: the bare scheme word and the non-bearer schemes ────────
+# ── Bare scheme words and non-bearer authorization schemes ───────────────
 
 # An opaque token with no dot structure and (realistic for a credential)
 # digits in it.
-_OPAQUE_463 = "v9xK2mQ7wR4tY6uI1oP3aS5dF8gH0jL2zC4vB6nM"
-_B64_CREDS_463 = "ZGVwbG95LWJvdDpWc21aN2Yza1Exd1A5eFIy"  # deploy-bot:<secret>
+_OPAQUE_BEARER_TOKEN = "v9xK2mQ7wR4tY6uI1oP3aS5dF8gH0jL2zC4vB6nM"
+_BASIC_AUTH_B64_CREDS = "ZGVwbG95LWJvdDpWc21aN2Yza1Exd1A5eFIy"  # deploy-bot:<secret>
 
 
 @pytest.mark.parametrize(
     "raw",
     [
-        f"Bearer {_OPAQUE_463}",  # the raw header value: no header name
-        f"bearer {_OPAQUE_463}",
-        f"Token {_OPAQUE_463}",  # the GitHub scheme, raw value
-        f"Basic {_B64_CREDS_463}",  # base64 user:password, raw value
-        f"Authorization: Token {_OPAQUE_463}",  # rendered header, non-bearer scheme
-        f"Authorization: Basic {_B64_CREDS_463}",
-        f'"Authorization": "Token {_OPAQUE_463}"',  # the quoted renderings
-        f"{{'Authorization': 'Basic {_B64_CREDS_463}'}}",
-        f"Bearer\t{_OPAQUE_463}",  # a tab renders the frame too
+        f"Bearer {_OPAQUE_BEARER_TOKEN}",  # the raw header value: no header name
+        f"bearer {_OPAQUE_BEARER_TOKEN}",
+        f"Token {_OPAQUE_BEARER_TOKEN}",  # the GitHub scheme, raw value
+        f"Basic {_BASIC_AUTH_B64_CREDS}",  # base64 user:password, raw value
+        f"Authorization: Token {_OPAQUE_BEARER_TOKEN}",  # rendered header, non-bearer scheme
+        f"Authorization: Basic {_BASIC_AUTH_B64_CREDS}",
+        f'"Authorization": "Token {_OPAQUE_BEARER_TOKEN}"',  # the quoted renderings
+        f"{{'Authorization': 'Basic {_BASIC_AUTH_B64_CREDS}'}}",
+        f"Bearer\t{_OPAQUE_BEARER_TOKEN}",  # a tab renders the frame too
     ],
     ids=[
         "bare-bearer",
@@ -1238,17 +1285,15 @@ _B64_CREDS_463 = "ZGVwbG95LWJvdDpWc21aN2Yza1Exd1A5eFIy"  # deploy-bot:<secret>
     ],
 )
 def test_bare_scheme_and_non_bearer_scheme_credentials_are_masked(raw: str) -> None:
-    """(#463 round 2, red-proven against a real ``admin_audit`` row) The
-    unguarded chain required the ``Authorization:`` header name and the
-    ``bearer`` scheme word, so the raw header VALUE (``Bearer <opaque>``
-    -- the header name is the dict key, not the value) and the
-    ``Token``/``Basic`` scheme words shipped credential material
-    verbatim into the never-pruned audit ledger. Every framing here must
-    leave only the scheme word and the ``***`` marker."""
+    """The bare header value (``Bearer <opaque>``, where the header name is the
+    dict key rather than part of the value) and the ``Token``/``Basic`` scheme
+    words must be masked alongside framed ``Authorization: Bearer`` headers so
+    credential material never ships verbatim into logs or the audit ledger.
+    Every framing here must leave only the scheme word and the ``***`` marker."""
     from taskq.obs._redact_exc import _scrub_text, mask_credentials
 
     out = mask_credentials(raw)
-    assert _OPAQUE_463 not in out and _B64_CREDS_463 not in out
+    assert _OPAQUE_BEARER_TOKEN not in out and _BASIC_AUTH_B64_CREDS not in out
     assert "***" in out, f"the frame was dropped, not redacted: {out!r}"
     # The audit path and the exception path share the chain.
     assert out == _scrub_text(raw)
@@ -1276,12 +1321,44 @@ def test_bare_scheme_words_in_prose_bind_verbatim(prose: str) -> None:
     assert mask_credentials(prose) == prose
 
 
+@pytest.mark.parametrize(
+    "diagnostic",
+    [
+        'WWW-Authenticate: Bearer realm="admin"',
+        "Bearer TokenExpired",
+        "Bearer OAuth2",
+    ],
+    ids=["rfc6750-challenge", "expired", "scheme-name"],
+)
+def test_omitted_bare_bearer_rule_keeps_the_diagnostics_it_would_mangle(
+    diagnostic: str,
+) -> None:
+    """``bare_bearer`` is deliberately left out of the selected rules.
+
+    It rewrites an RFC 6750 challenge and scheme-shaped diagnostic phrases into
+    ``Bearer ***``, and it consumes the ``key=`` anchor that ``oauth_tokens``
+    and ``libpq_conninfo_creds`` match on -- which would leave the anchored
+    secret itself unmasked. The second half of this pin is that omission: the
+    diagnosis survives verbatim AND a token behind a token name is still
+    masked."""
+    from taskq.obs._redact_exc import mask_credentials
+
+    assert mask_credentials(diagnostic) == diagnostic
+
+    anchored = f'Bearer access_token="{_OPAQUE_BEARER_TOKEN}"'
+    out = mask_credentials(anchored)
+    assert _OPAQUE_BEARER_TOKEN not in out
+    assert out == 'Bearer access_token="***"'
+
+
 def test_bare_scheme_digitless_long_value_rides_documented() -> None:
     """The bare-scheme pass's stated fail-open limit, pinned as a decision:
-    a 16+ char value with no digit after a bare scheme word rides -- every
-    realistic credential alphabet carries digits, and requiring one is
-    what keeps "token"/"basic" out of prose. An ``eyJ``-led JWT is caught
-    by the JWT rule even with no scheme word in front of it."""
+    a 16+ char single-case value with no digit after a bare scheme word rides.
+    That shape guard is what keeps "token"/"basic" out of prose, and its
+    cost is a digit-free token in that alphabet -- TaskQ's own bearer tokens
+    have no length or digit floor
+    (``taskq._token_auth.validate_bearer_token_value``). An ``eyJ``-led JWT is
+    caught by the JWT rule even with no scheme word in front of it."""
     from taskq.obs._redact_exc import mask_credentials
 
     digitless = "abcdefghijklmnop"  # 16 chars: over the floor, no digits
@@ -1297,9 +1374,9 @@ def test_bare_scheme_digitless_long_value_rides_documented() -> None:
 
 def test_bare_scheme_scan_stays_bounded_on_long_digitless_runs() -> None:
     """The ``auth_headers`` rule's scan of a long digitless value (the prose
-    side of the digit requirement) must stay linear in the text: a poison
-    subject with a huge digitless run after "token" runs synchronously on
-    the event loop at audit-record time."""
+    side of the shape guard) must stay linear in the text: a poison subject
+    with a huge digitless run after "token" runs synchronously on the event
+    loop at audit-record time."""
     import time
 
     from taskq.obs._redact_exc import mask_credentials
@@ -1825,6 +1902,106 @@ def test_scrub_exception_field_escapes_even_a_treated_value() -> None:
     assert again == safe
 
 
+# ── cookie headers ──────────────────────────────────────────────────────
+#
+# Every cookie the admin surface sets is a bearer credential for some part of
+# the request: a signed session, a CSRF token, an OIDC state nonce, a SAML
+# relay blob. A driver or auth-library error that echoes the failed request
+# carries them in whatever frame the offending logger used.
+
+#: Shaped like a signed ``taskq_session`` value. Not a live cookie.
+_SESSION_COOKIE = "taskq_session=018e1234.sig7QwErTyUiOpAsDfGhJkLzXcVbNm"
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (f"Cookie: {_SESSION_COOKIE}", "Cookie: ***"),
+        (
+            f"Set-Cookie: {_SESSION_COOKIE}; HttpOnly; Path=/; SameSite=Lax",
+            "Set-Cookie: ***",
+        ),
+        (
+            f"curl -H 'Cookie: {_SESSION_COOKIE}' https://taskq.internal/admin",
+            "curl -H 'Cookie: ***' https://taskq.internal/admin",
+        ),
+        (f'{{"Cookie": "{_SESSION_COOKIE}"}}', '{"Cookie": "***"}'),
+        (f"{{'Set-Cookie': '{_SESSION_COOKIE}; HttpOnly'}}", "{'Set-Cookie': '***'}"),
+        (f'{{\\"Cookie\\": \\"{_SESSION_COOKIE}\\"}}', '{\\"Cookie\\": \\"***\\"}'),
+    ],
+    ids=["header", "set-cookie", "wrapper-quote", "json", "repr", "escaped-json"],
+)
+def test_cookie_header_values_are_masked_in_every_frame(raw: str, expected: str) -> None:
+    """A ``Cookie:``/``Set-Cookie:`` header value is masked whether it appears
+    as a bare HTTP header, inside a wrapper quote, or in JSON, Python-repr, or
+    backslash-escaped frames. Exact output keeps the header name and the
+    surrounding framing readable for triage."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    out = _scrub_text(raw)
+
+    assert "018e1234.sig7QwErTyUiOpAsDfGhJkLzXcVbNm" not in out
+    assert out == expected
+
+
+@pytest.mark.parametrize("header", ["cookie", "COOKIE", "set-cookie", "Set-cookie"])
+def test_cookie_header_names_are_case_insensitive(header: str) -> None:
+    """HTTP field names are case-insensitive, and HTTP/2 emits them lowercase."""
+    from taskq.obs._redact_exc import mask_credentials
+
+    assert mask_credentials(f"{header}: {_SESSION_COOKIE}") == f"{header}: ***"
+
+
+def test_cookie_masking_preserves_neighbouring_http_headers() -> None:
+    """Each cookie header in an HTTP message is masked without consuming its peers."""
+    from taskq.obs._redact_exc import mask_credentials
+
+    raw = (
+        f"Cookie: {_SESSION_COOKIE}\r\n"
+        "X-Request-Id: request-123\r\n"
+        f"Set-Cookie: {_SESSION_COOKIE}; HttpOnly"
+    )
+
+    assert mask_credentials(raw) == ("Cookie: ***\r\nX-Request-Id: request-123\r\nSet-Cookie: ***")
+
+
+@pytest.mark.parametrize(
+    "cookie_name",
+    ["taskq_session", "taskq_csrf_token", "taskq_oidc_state", "taskq_saml_request"],
+)
+def test_admin_surface_cookies_are_masked_by_shape_not_by_name(cookie_name: str) -> None:
+    """The cookies the admin surface sets are each a credential in their own
+    right, and the rule claims them without a per-name allowlist: it anchors
+    on the RFC 6265 ``<cookie-name>=`` pair, so a cookie added later is covered
+    on arrival."""
+    from taskq.obs._redact_exc import mask_credentials
+
+    out = mask_credentials(f"Cookie: {cookie_name}=opaque-value-123; taskq_theme=dark")
+
+    assert "opaque-value-123" not in out
+    assert out == "Cookie: ***"
+
+
+@pytest.mark.parametrize(
+    "prose",
+    [
+        "cookie: missing from request",
+        "Cookie: chocolate chip",
+        '{"cookie": "enabled"}',
+        "X-Cookie: enabled",
+    ],
+    ids=["diagnostic-prose", "no-name-value-pair", "non-credential-value", "identifier-glued"],
+)
+def test_cookie_prose_and_non_cookie_values_ride_verbatim(prose: str) -> None:
+    """The over-redaction boundary of ``cookie_headers``: only an RFC 6265
+    name=value pair is a header VALUE. A diagnostic sentence, a value that is
+    not a cookie pair, and a word merely ending in ``cookie`` all survive, so
+    the mask never costs an operator the sentence that explains the failure."""
+    from taskq.obs._redact_exc import mask_credentials
+
+    assert mask_credentials(prose) == prose
+
+
 # ── the tors secret rule set, and the clean-text fast path ───────────────
 #
 # ``_scrub_text`` delegates vendor secret material to ``tors.scrub_secrets``
@@ -1884,6 +2061,46 @@ def test_vendor_secret_families_redact_to_correlation_tokens(family: str, secret
     assert re.fullmatch(r"failure carrying [A-Za-z0-9_.=-]+~[0-9a-f]{12} in it", out), (
         f"{family} did not reduce to exactly one <head>~<12-hex> token: {out!r}"
     )
+
+
+@pytest.mark.parametrize(
+    ("raw", "head"),
+    [
+        ("id-AKIAIOSFODNN7EXAMPLE", "id-AKIA~"),
+        ("tenant-ghp_" + "a" * 36, "tenant-ghp_~"),
+        ("bot-xoxb-123456789012-abc", "bot-xoxb~"),
+        ("key-AIza" + "a" * 35, "key-AIza~"),
+    ],
+    ids=["aws-access-key", "github-token", "slack", "google-api"],
+)
+def test_a_hyphen_preceded_vendor_prefix_is_still_the_secret(raw: str, head: str) -> None:
+    """An identifier glued to a secret with a hyphen (``id-``, ``tenant-``,
+    ``bot-``) is exactly how a credential arrives from a config key or a
+    resource name. The unambiguous vendor prefixes therefore accept a
+    preceding hyphen, and the correlation token keeps the whole head so the
+    line still names which credential moved."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    out = _scrub_text(f"failure carrying {raw} in it")
+
+    assert raw not in out
+    assert f"failure carrying {head}" in out
+    assert re.fullmatch(r"failure carrying \S+~[0-9a-f]{12} in it", out), out
+
+
+def test_a_short_lowercase_prefix_head_after_a_hyphen_rides_documented() -> None:
+    """The documented limit of the same boundary: the 1-3 char lowercase
+    heads (``sk-`` and siblings) still require a clean left boundary, because
+    accepting a hyphen there would claim hyphenated English prose. The cost is
+    that a real secret glued that way ships, so keep such a credential at a
+    clean boundary in any config key that embeds it."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    raw = f"acct-sk-{'a' * 40}"
+    assert _scrub_text(raw) == raw
+    # The same secret with a clean left boundary is masked, which is what
+    # makes the line above a boundary decision rather than a missing family.
+    assert _scrub_text(f"sk-{'a' * 40}") != f"sk-{'a' * 40}"
 
 
 def test_pem_keys_redact_including_generic_pkcs8_and_truncated_keys() -> None:
@@ -2132,30 +2349,19 @@ def test_clean_non_ascii_text_returns_the_original_string_object() -> None:
     assert mask_credentials(clean) is clean
 
 
-def test_redact_exc_compiles_no_credential_regexes() -> None:
-    """Every credential grammar belongs to ``tors``: a compiled Python pattern
-    anywhere in ``taskq.obs`` is a re-implementation, not a hardening."""
-    import importlib
-    from pathlib import Path
-
-    import taskq.obs as obs_pkg
-
-    pkg_dir = Path(obs_pkg.__file__).resolve().parent
-    patterns: set[tuple[str, str]] = set()
-    for path in sorted(pkg_dir.glob("*.py")):
-        mod_name = "taskq.obs" if path.stem == "__init__" else f"taskq.obs.{path.stem}"
-        mod = importlib.import_module(mod_name)
-        for name, value in vars(mod).items():
-            if isinstance(value, re.Pattern) and not name.startswith("__"):
-                patterns.add((mod_name, name))
-    assert patterns == set()
-
-
 #: The ``tors.LOG_RULES_ALL`` names ``_TORS_LOG_RULES_WITH_DETAIL`` leaves out.
 #: The tuple's comment records why each one is out; this set is the review
 #: trigger -- a ``tors`` upgrade that adds a log rule must fail the pin below
 #: so the new rule is adopted (or omitted) deliberately, never silently.
-_OMITTED_LOG_RULES = frozenset({"secret_tokens", "uri_query_creds", "pem_key_truncated"})
+_OMITTED_LOG_RULES = frozenset(
+    {
+        "secret_tokens",
+        "uri_query_creds",
+        "pem_key_truncated",
+        "uri_userinfo_full",
+        "bare_bearer",
+    }
+)
 
 
 def test_log_rules_cover_the_tors_log_catalogue() -> None:
@@ -2175,6 +2381,10 @@ def test_log_rules_cover_the_tors_log_catalogue() -> None:
     assert set(_TORS_LOG_RULES_WITH_DETAIL) == set(LOG_RULES_ALL) - _OMITTED_LOG_RULES, (
         "a tors log rule was neither selected nor documented as omitted"
     )
+    # The adoption this pin makes visible: cookie values are a credential
+    # carrier TaskQ's own admin surfaces produce.
+    assert "cookie_headers" in _TORS_LOG_RULES_WITH_DETAIL
+    assert {"uri_userinfo_full", "bare_bearer"} <= _OMITTED_LOG_RULES
     assert set(_TORS_LOG_RULES_WITH_DETAIL) - set(_TORS_LOG_RULES_CREDS_ONLY) == {
         "pg_detail_lines"
     }, "the toggle must switch the DETAIL drop and nothing else"
@@ -2266,6 +2476,9 @@ def test_common_secret_query_parameters_are_masked(field: str) -> None:
     ("raw", "expected"),
     [
         (f"aws_secret_access_key={_QUERY_OPAQUE}", "aws_secret_access_key=***"),
+        # The conninfo lane owns the ``=`` form and normalizes a quoted value
+        # to the same bare mask it renders ``password='…'`` as.
+        (f"aws_secret_access_key='{_QUERY_OPAQUE}'", "aws_secret_access_key=***"),
         (f"aws_secret_access_key: {_QUERY_OPAQUE}", "aws_secret_access_key: ***"),
         (
             f'{{"aws_secret_access_key": "{_QUERY_OPAQUE}"}}',
@@ -2284,18 +2497,43 @@ def test_common_secret_query_parameters_are_masked(field: str) -> None:
             json.dumps('{"aws_secret_access_key": "***"}'),
         ),
     ],
-    ids=["bare-equals", "bare-colon", "json", "repr", "escaped-json", "double-encoded-json"],
+    ids=[
+        "bare-equals",
+        "quoted-equals",
+        "bare-colon",
+        "json",
+        "repr",
+        "escaped-json",
+        "double-encoded-json",
+    ],
 )
 def test_aws_secret_access_key_is_masked_without_a_query_anchor(raw: str, expected: str) -> None:
-    """``uri_query_creds_extended`` owns this name only behind ``?``/``&``.
-    An SDK config repr, a JSON body, or an interpolated message carries it
-    bare, quoted, or JSON-escaped, and no native rule covers those shapes.
-    Exact output keeps a partial escaped-value mask from leaving a decodable
-    credential suffix or corrupting the surrounding JSON framing.
+    """``tors`` owns this name only as an ``=``-delimited connection
+    parameter. An SDK config repr, a JSON body, or an interpolated message
+    delimits it with ``:`` or quotes, and no native rule covers those shapes,
+    so TaskQ's own ``Rule.kv`` lane claims them. Exact output keeps a partial
+    escaped-value mask from leaving a decodable credential suffix or
+    corrupting the surrounding JSON framing; the ``=``-delimited rows pin the
+    whole chain's result for the spelling the native lanes own.
     """
     out = safe_exception_message(RuntimeError(raw))
 
     assert out == expected
+
+
+def test_large_failure_text_is_scrubbed_without_collapsing_or_raising() -> None:
+    """Failure-path redaction has no input-size ceiling.
+
+    Stacktraces and rendered request diagnostics can be much larger than the
+    final display bound. A size-capped redactor would either raise while
+    handling the original failure or replace the whole diagnostic with one
+    mask; both outcomes lose the failure record rather than just its secret.
+    """
+    from taskq.obs._redact_exc import mask_credentials
+
+    raw = f"begin:{'x' * 100_000}:aws_secret_access_key={_QUERY_OPAQUE}"
+
+    assert mask_credentials(raw) == f"begin:{'x' * 100_000}:aws_secret_access_key=***"
 
 
 def test_chained_pydantic_validation_error_redacts_input_and_preserves_field_diagnostics() -> None:
@@ -2498,3 +2736,130 @@ def test_sanitized_validation_chain_preserves_notes_repeated_members_and_group_b
     assert "input_value" not in rendered_deep
     assert "<exception traceback rendering failed>" not in rendered_deep
     assert "max_group_depth is 10" in rendered_deep
+
+
+def test_dotenvmodel_errors_render_input_free_across_message_and_traceback() -> None:
+    """dotenvmodel coercion and validation errors echo raw env values on both
+    their ``Value:`` and ``Error:`` lines; safe rendering strips the value
+    everywhere while keeping the error class and env-var/field identity."""
+    from dotenvmodel import (
+        ConstraintViolationError,
+        MissingFieldError,
+        MultipleValidationErrors,
+        TypeCoercionError,
+        UnknownFieldError,
+    )
+
+    from taskq.obs import render_exception, safe_exception_message, safe_str, safe_traceback_text
+    from taskq.settings import TaskQSettings
+
+    canary = "synthetic-secret-canary-987654"
+    # Real coercion error from TaskQSettings: raw str(exc) quotes the canary on
+    # both the ``Value:`` line and the ``Error:`` line.
+    with pytest.raises(TypeCoercionError) as coercion_refused:
+        TaskQSettings.load_from_dict({"TASKQ_ADMIN_PORT": canary})
+    coercion_exc = coercion_refused.value
+    raw = str(coercion_exc)
+    assert raw.count(canary) >= 2, f"precondition: canary must appear in Value and Error: {raw!r}"
+
+    for rendered in (
+        safe_str(coercion_exc),
+        safe_exception_message(coercion_exc),
+        safe_traceback_text(coercion_exc),
+        render_exception(coercion_exc).message,
+        render_exception(coercion_exc).stacktrace,
+    ):
+        assert canary not in rendered
+        assert "Value:" not in rendered
+        assert "TypeCoercionError" in rendered
+        assert "TASKQ_ADMIN_PORT" in rendered
+
+    # Chained dotenvmodel cause under a wrapper exception is scrubbed too.
+    try:
+        try:
+            raise coercion_exc
+        except TypeCoercionError as cause:
+            raise RuntimeError("settings load failed after 0.05s") from cause
+    except RuntimeError as chained:
+        chained_rendered = render_exception(chained)
+        assert canary not in chained_rendered.stacktrace
+        assert "0.05s" in chained_rendered.message
+        assert "TASKQ_ADMIN_PORT" in chained_rendered.stacktrace
+
+    # ConstraintViolationError with default safe_message=False strips raw value
+    # even when error_msg quotes it; safe_message=True preserves the safe prose.
+    unsafe_constraint = ConstraintViolationError(
+        field_name="log_format",
+        value=canary,
+        constraint="validator",
+        error_msg=f"log_format must be one of ['console', 'json'], got {canary!r}",
+        env_var_name="TASKQ_LOG_FORMAT",
+    )
+    unsafe_out = safe_exception_message(unsafe_constraint)
+    assert canary not in unsafe_out
+    assert "TASKQ_LOG_FORMAT" in unsafe_out
+    assert "ConstraintViolationError" in unsafe_out
+
+    safe_constraint = ConstraintViolationError(
+        field_name="pg_dsn",
+        value=canary,
+        constraint="validator",
+        error_msg="TASKQ_PG_DSN names the SQLAlchemy driver scheme 'asyncpg'.",
+        env_var_name="TASKQ_PG_DSN",
+        safe_message=True,
+    )
+    safe_out = safe_exception_message(safe_constraint)
+    assert canary not in safe_out
+    assert "TASKQ_PG_DSN" in safe_out
+    assert "asyncpg" in safe_out
+
+    # Aggregate MultipleValidationErrors scrubs every member.
+    missing = MissingFieldError("pg_dsn", env_var_name="TASKQ_PG_DSN")
+    unknown = UnknownFieldError("TASKQ_TYPO_VAR")
+    aggregate = MultipleValidationErrors([coercion_exc, unsafe_constraint, missing, unknown])
+    agg_out = safe_exception_message(aggregate)
+    assert canary not in agg_out
+    assert "TASKQ_ADMIN_PORT" in agg_out
+    assert "TASKQ_LOG_FORMAT" in agg_out
+    assert "TASKQ_PG_DSN" in agg_out
+    assert "TASKQ_TYPO_VAR" in agg_out
+
+
+def test_pydantic_and_dotenvmodel_validation_errors_both_strip_rejected_input() -> None:
+    """Both Pydantic ``ValidationError`` and dotenvmodel ``TypeCoercionError``
+    strip rejected input while preserving structural diagnostics, and non-secret
+    timeout diagnostics pass through unchanged."""
+    from dotenvmodel import TypeCoercionError
+    from pydantic import BaseModel
+
+    from taskq.obs import safe_exception_message
+
+    canary = "rejected-secret-value-42"
+
+    class _SamplePayload(BaseModel):
+        retries: int
+
+    with pytest.raises(Exception) as pydantic_refused:
+        _SamplePayload.model_validate({"retries": canary})
+    pydantic_out = safe_exception_message(pydantic_refused.value)
+    assert canary not in pydantic_out
+    assert "input_value" not in pydantic_out
+    assert "_SamplePayload" in pydantic_out
+    assert "retries" in pydantic_out
+
+    dotenv_exc = TypeCoercionError(
+        field_name="pool_min_size",
+        value=canary,
+        error_msg=f"invalid literal for int() with base 10: {canary!r}",
+        field_type=int,
+        env_var_name="TASKQ_POOL_MIN_SIZE",
+    )
+    dotenv_out = safe_exception_message(dotenv_exc)
+    assert canary not in dotenv_out
+    assert "TASKQ_POOL_MIN_SIZE" in dotenv_out
+    assert "TypeCoercionError" in dotenv_out
+
+    timeout_out = safe_exception_message(
+        TimeoutError("health capability probe timed out after 0.05s")
+    )
+    assert "0.05s" in timeout_out

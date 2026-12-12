@@ -13,8 +13,8 @@ Covers (see task audit items, API-layer subset):
    a LOOP-scoped dependency.
 12. ``HealthServer`` only unlinks its own socket at shutdown (inode-guarded),
     and binds past a stale dead socket.
-14. ``TaskQSettings.load()`` suppresses dotenvmodel's "No .env files found"
-    WARNING and restores the previous logger level afterward.
+14. ``TaskQSettings.load()`` reports no missing-dotfiles WARNING (dotenvmodel
+    logs it at INFO) and leaves every other dotenvmodel warning visible.
 
 Unit-level only: no Postgres required. Uses ``InMemoryBackend`` /
 ``ProviderRegistry`` / direct exception construction as appropriate.
@@ -339,28 +339,31 @@ def test_unlink_stale_socket_leaves_live_socket_alone() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 14. dotenvmodel warning filtering on settings load
+# 14. dotenvmodel logging on settings load
 # ---------------------------------------------------------------------------
 
 
-def test_taskq_settings_load_suppresses_dotenv_warning(
+def test_taskq_settings_load_reports_no_missing_dotfiles_warning(
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """A load in a directory with no ``.env`` file stays quiet.
+
+    Nearly every CLI invocation loads settings in a project that configures
+    purely through real environment variables, so a missing-dotfiles message at
+    WARNING would be permanent noise. dotenvmodel reports it at INFO; this pins
+    the operator-visible half that TaskQ depends on.
+    """
     from taskq.settings import TaskQSettings
 
-    monkeypatch.chdir(tmp_path)  # empty dir: guarantees "No .env files found"
+    monkeypatch.chdir(tmp_path)  # empty dir: guarantees a missing cascade
     monkeypatch.setenv("TASKQ_PG_DSN", "postgresql://taskq:taskq@localhost:5432/taskq")
 
-    dotenv_logger = logging.getLogger(LOGGER_NAME)
-    original_level = dotenv_logger.level
-    try:
-        with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
-            TaskQSettings.load()
-        assert not any("No .env files found" in r.message for r in caplog.records)
-    finally:
-        assert dotenv_logger.level == original_level, "logger level must be restored"
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        TaskQSettings.load()
+
+    assert not any("No .env files found" in r.message for r in caplog.records)
 
 
 def test_taskq_settings_load_keeps_other_dotenvmodel_warnings_visible(
@@ -368,11 +371,12 @@ def test_taskq_settings_load_keeps_other_dotenvmodel_warnings_visible(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Only the "No .env files found" warning is filtered, not the logger.
+    """A duplicate key in a ``.env`` file stays visible at WARNING.
 
-    A duplicate key in a ``.env`` file is the misconfiguration the operator
-    most needs to see: the later assignment silently wins, so dropping the
-    warning would leave the earlier value looking effective.
+    The later assignment silently wins, so dropping the warning would leave the
+    earlier value looking effective - the misconfiguration an operator most
+    needs to see. TaskQ configures no dotenvmodel log filtering that could
+    swallow it.
     """
     from taskq.settings import TaskQSettings
 

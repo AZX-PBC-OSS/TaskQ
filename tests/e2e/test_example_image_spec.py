@@ -1,7 +1,8 @@
 """Docker runtime contract test for ``benchmarks/example_image_spec.py``.
 
 Verifies the built container's runtime contract against Docker: Python 3.14
-system interpreter, non-root ``taskq`` user (uid/gid 1000), required runtime
+system interpreter, hardened non-root ``taskq`` user (uid/gid 1000, ``/app``
+home, ``/usr/sbin/nologin`` shell), required runtime
 imports, excluded dev dependencies, removed ``pip`` installer, and excluded
 local paths.
 
@@ -48,6 +49,7 @@ from pathlib import Path
 for mod in (
     "taskq",
     "fastapi",
+    "python_multipart",
     "redis",
     "examples.worker",
     "examples.app",
@@ -79,6 +81,8 @@ excluded_present = [
     if Path("/app", name).exists()
 ]
 
+pw_record = pwd.getpwuid(os.getuid())
+
 print(
     json.dumps(
         {
@@ -86,11 +90,16 @@ print(
             "real_executable": sys_python,
             "uid": os.getuid(),
             "gid": os.getgid(),
-            "user": pwd.getpwuid(os.getuid()).pw_name,
+            "user": pw_record.pw_name,
+            "pw_dir": pw_record.pw_dir,
+            "pw_shell": pw_record.pw_shell,
             "pytest_present": importlib.util.find_spec("pytest") is not None,
             "venv_pip_present": importlib.util.find_spec("pip") is not None,
             "system_pip_absent": sys_pip_check.stdout.strip() == "True",
             "pip_on_path": shutil.which("pip") is not None or shutil.which("pip3") is not None,
+            "uvicorn_on_path": shutil.which("uvicorn") is not None,
+            "python_multipart_present": importlib.util.find_spec("python_multipart") is not None
+            or importlib.util.find_spec("multipart") is not None,
             "excluded_present": excluded_present,
         }
     )
@@ -141,10 +150,14 @@ def test_example_image_spec_runtime_contract() -> None:
         assert report["uid"] == 1000, report
         assert report["gid"] == 1000, report
         assert report["user"] == "taskq", report
+        assert report["pw_dir"] == "/app", report
+        assert report["pw_shell"] == "/usr/sbin/nologin", report
         assert report["pytest_present"] is False, report
         assert report["venv_pip_present"] is False, report
         assert report["system_pip_absent"] is True, report
         assert report["pip_on_path"] is False, report
+        assert report["uvicorn_on_path"] is True, report
+        assert report["python_multipart_present"] is True, report
         assert report["excluded_present"] == [], report
     finally:
         remove_e2e_image(built.tag)

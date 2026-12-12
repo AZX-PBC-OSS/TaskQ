@@ -20,7 +20,15 @@ classifiers = [
 dependencies = [
     "asyncpg>=0.32.0",
     "croniter>=6.2.4",
-    "dotenvmodel>=1.5.0",
+    # >=1.8.0 is the floor for the configuration surface TaskQ uses directly:
+    # the exception-atomic reload(), the fields_set provenance behind split-DSN
+    # resolution, PEP 695 alias resolution for the Literal-typed choice fields,
+    # read_env_files(params=...), env_var_names(), and find_unknown_env_vars()
+    # (the doctor's config-drift scan). It also reports a missing .env cascade
+    # at INFO rather than WARNING, keeping CLI loads quiet, and accepts
+    # SQLAlchemy `+driver` schemes on PostgresDsn, which TaskQ refuses at load
+    # because it dials raw asyncpg.
+    "dotenvmodel>=1.8.0",
     # Trail of Bits drop-in fork of orjson carrying fixes for PYSEC-2026-4403
     # through PYSEC-2026-4406 (no upstream orjson fixed release exists; Alpha
     # classifier, maintenance committed through 2027-05-31 — migrate before EOL).
@@ -51,12 +59,16 @@ dependencies = [
     # truncated PEM keys), `strip_controls` with `mode="nonprintable"`,
     # `CompiledRedactor`, `contains_unescaped`, `truncate_to_bounds`,
     # `utf8_byte_len`, and `content_hash`. >=0.23.4 addresses RUSTSEC-2026-0649
-    # and RUSTSEC-2026-0650 in bundled Rust dependencies. Resolves from PyPI or
+    # and RUSTSEC-2026-0650 in bundled Rust dependencies. >=0.24.0 runs
+    # `uri_userinfo` before `pg_detail_lines` with a fail-closed escaped
+    # `DETAIL:` boundary, accepts email-shaped userinfo usernames, adds the
+    # `cookie_headers` log rule, and widens vendor secret-prefix boundaries to
+    # a preceding hyphen. Resolves from PyPI or
     # the operator's index; do NOT point this requirement at a local path. `tors`
     # owns its Rust benchmarks and complexity/scaling suite (`tors/benches/`,
     # `test_scaling_pins.py`, `test_gil_release.py`); TaskQ owns behavioral and
     # correctness parity only.
-    "tors>=0.23.4",
+    "tors>=0.24.0",
     "typer>=0.27.0",
     "uuid-utils>=1.0.0",
 ]
@@ -139,8 +151,12 @@ oidc = [
     # >=1.8.0: from that release the httpx_client integration is httpx2-first
     # (imports httpx2 directly; httpx is only a deprecated fallback), and 1.7.x
     # imported httpx unconditionally — a range this extra no longer ships httpx
-    # for, hence the floor.
-    "authlib>=1.8.0",
+    # for, hence the floor. >=1.9.5: security floor — 1.9.5 refuses SSH public
+    # keys and certificates as HMAC secrets (an unadvisored security fix absent
+    # in 1.9.4), on top of earlier advisories fixed by 1.9.1. <2: guard against
+    # breaking changes in the next major, which this extra's discovery/JWKS
+    # integration has not been validated against.
+    "authlib>=1.9.5,<2",
     # Sole HTTP client for the OIDC path: authlib's AsyncOAuth2Client subclasses
     # httpx2.AsyncClient for the OAuth2 token-exchange flow, and the direct
     # OIDC calls (discovery, JWKS fetch) import httpx2 — nothing under
@@ -1088,9 +1104,13 @@ ignore_names = [
 dev = [
     "anyio>=4.14.2",
     "asyncpg-stubs>=0.32.0",
-    "authlib>=1.7.2",
+    # Same authlib floor as the oidc extra: the dev group installs the OIDC
+    # test suite, so a vulnerable authlib must not resolve here either.
+    "authlib>=1.9.5,<2",
     "fakeredis>=2.37.0",
-    "filelock>=3.32.4",
+    # >=4.3.0: security floor — the previous 3.x floor (3.32.4) carries known
+    # advisories.
+    "filelock>=4.3.0",
     "httpx>=0.28.1",
     "httpx2>=2.9.1",
     "hypothesis>=6.157.1",
@@ -1144,5 +1164,5 @@ typeprobe = [
 # non-e2e CI legs don't pull the docker SDK; collection of the tier is
 # gated separately via pytest --e2e (root conftest.py).
 e2e = [
-    "containerspec[build]>=0.3.1",
+    "containerspec[build]>=0.6.0",
 ]

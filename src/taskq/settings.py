@@ -11,23 +11,18 @@ overrides), subclass :class:`TaskQSettings` in the consuming application
 and pass that subclass instead.
 """
 
-import contextlib
-import logging
 import math
 import os
 import re
-from collections.abc import Generator, Iterable, Mapping, Sized
+from collections.abc import Iterable, Mapping, Sized
 from datetime import timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Literal, Self
+from typing import Final, Literal, Self
 from uuid import UUID
 
 from dotenvmodel import (
-    LOGGER_NAME,
     DotEnvConfig,
-    DotenvLayer,
     Field,
-    LoadParams,
     ValidationError,
     ValidatorContext,
     field_validator,
@@ -93,19 +88,6 @@ from taskq.queue_capacity import (
     parse_queue_int_mapping,
 )
 
-# dotenvmodel's literal coercion matches the raw environment string against
-# the field's runtime annotation, which must stay ``int | None`` for
-# ``"2"``/``"3"``/``""`` to coerce; the validator below still enforces the
-# closed ``{2, 3, None}`` set at runtime, so type-checked consumers see the
-# narrowed alias and every consumer can pass ``settings.redis_protocol``
-# straight into the typed Redis doors.
-if TYPE_CHECKING:
-    from typing import TypeAlias
-
-    _RedisProtocolField: TypeAlias = RedisProtocol | None  # noqa: UP040  # Why: PEP 695 `type` yields a TypeAliasType, not the plain ``int | None`` union the runtime branch below must hand dotenvmodel's coercion.
-else:
-    _RedisProtocolField = int | None
-
 type WorkerBootPolicy = Literal["warn", "error"]
 """How an opt-in worker bootstrap guard reacts to the condition it checks.
 
@@ -117,17 +99,6 @@ subclass. When the refusal wraps an underlying failure, that exact failure rides
 limits or routing it cannot trust instead of serving work that will never
 dispatch.
 """
-
-# Same dotenvmodel constraint as ``_RedisProtocolField`` above: the
-# field's runtime annotation drives coercion of the raw environment string, and
-# dotenvmodel cannot coerce a PEP 695 alias ("Unsupported type: ..."). Typed
-# consumers see the shared ``WorkerBootPolicy`` alias, the runtime branch hands
-# dotenvmodel the plain Literal it can match, and the validator hook keeps the
-# closed set checked independently of the built-in coercion.
-if TYPE_CHECKING:
-    _WorkerBootPolicyField: TypeAlias = WorkerBootPolicy  # noqa: UP040  # Why: see _RedisProtocolField above.
-else:
-    _WorkerBootPolicyField = Literal["warn", "error"]
 
 __all__ = [
     "SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS",
@@ -365,9 +336,9 @@ def _finite_float_or_none(value: float | None, ctx: ValidatorContext) -> float |
 def _redis_protocol_validator(value: int | None, ctx: ValidatorContext) -> RedisProtocol | None:
     """Validate ``redis_protocol`` against the supported RESP versions (2 or 3).
 
-    The hook always runs, under both ``validate=True`` and ``validate=False``,
-    so it is the runtime enforcement of the closed set ``_RedisProtocolField``
-    promises statically (see the alias above for why the two differ).
+    Runs on every load path, ``validate=False`` included. The field's
+    ``Literal[2, 3]`` annotation states the closed set statically, and this
+    hook preserves TaskQ's explicit runtime check for every input path.
     """
     if value is None:
         return None
@@ -429,47 +400,19 @@ def _finite_float(value: float, ctx: ValidatorContext) -> float:
     return value
 
 
-class _NoEnvFilesWarningFilter(logging.Filter):
-    """Drop only dotenvmodel's "No .env files found in <dir>" WARNING.
-
-    Why a logger-level filter works: every dotenvmodel module logs through
-    the single :data:`dotenvmodel.LOGGER_NAME` logger, there are no child
-    loggers, so one filter sees all of its records. Why prefix matching
-    rather than raising the logger level: the level approach swallows
-    *every* dotenvmodel warning, hiding real misconfiguration (an invalid
-    ``DOTENV_OVERRIDE`` value falling back to default precedence, or a
-    duplicate key in a ``.env`` file) with zero signal; this drops exactly
-    the one known-noisy warning and leaves the rest visible.
-    """
-
-    def filter(self, record: logging.LogRecord) -> bool:
-        # getMessage() rather than record.message: the message attribute is
-        # only populated during handler emission, after filtering runs.
-        return not record.getMessage().startswith("No .env files found")
-
-
-@contextlib.contextmanager
-def _suppress_no_env_files_warning() -> Generator[None]:
-    """Install :class:`_NoEnvFilesWarningFilter` on dotenvmodel's logger."""
-    dotenv_logger = logging.getLogger(LOGGER_NAME)
-    no_env_files = _NoEnvFilesWarningFilter()
-    dotenv_logger.addFilter(no_env_files)
-    try:
-        yield
-    finally:
-        dotenv_logger.removeFilter(no_env_files)
-
-
 class TaskQSettings(DotEnvConfig):
     """Top-level TaskQ runtime configuration."""
 
     env_prefix = "TASKQ_"
 
-    # Not Fields: split-DSN resolution and explicit-provenance markers set
-    # during loading and post_load (reset cleanly on reload).
+    # Not Fields: split-DSN resolution state, written by post_load(), plus the
+    # two provenance markers. A marker is set by the field's own after-hook when
+    # a load supplies a non-blank value, and cleared by ``_resolve_pg_dsns()``
+    # when the current load did not; ``fields_set`` alone cannot answer that
+    # afterwards, because resolution writes the role fields it fills and a blank
+    # optional DSN is supplied yet unset.
     _split_dsns: bool = False
     _dsn_resolved: bool = False
-    _pg_dsn_explicit: bool = False
     _pg_dsn_direct_explicit: bool = False
     _pg_dsn_pooled_explicit: bool = False
 
@@ -494,19 +437,13 @@ class TaskQSettings(DotEnvConfig):
         "Falls back to pg_dsn when explicitly set, else pg_dsn_direct.",
     )
 
-    @field_validator("pg_dsn", mode="before")
-    def _mark_pg_dsn_explicit(self, value: str, _ctx: ValidatorContext) -> str:
-        # Runs only when an external value was supplied (never on the field
-        # default); non-blank input records explicit base-DSN provenance so
-        # resolution distinguishes explicit localhost from the shipped default.
-        if value.strip():
-            self._pg_dsn_explicit = True
-        return value
-
     @field_validator("pg_dsn_direct")
     def _mark_pg_dsn_direct_explicit(
         self, value: PostgresDsn, _ctx: ValidatorContext
     ) -> PostgresDsn:
+        # Runs only for a value an external layer supplied (never on the field
+        # default, which is ``None``, and never on ``None``), so this is the one
+        # point that knows the operator configured this role.
         self._pg_dsn_direct_explicit = True
         return value
 
@@ -515,6 +452,35 @@ class TaskQSettings(DotEnvConfig):
         self, value: PostgresDsn, _ctx: ValidatorContext
     ) -> PostgresDsn:
         self._pg_dsn_pooled_explicit = True
+        return value
+
+    @field_validator("pg_dsn")
+    @field_validator("pg_dsn_direct")
+    @field_validator("pg_dsn_pooled")
+    @classmethod
+    def _reject_driver_suffix(cls, value: PostgresDsn, ctx: ValidatorContext) -> PostgresDsn:
+        """Refuse a SQLAlchemy ``+driver`` URL scheme on any Postgres DSN.
+
+        ``PostgresDsn`` accepts ``postgresql+asyncpg://`` and its siblings, but
+        TaskQ dials raw asyncpg, which only rejects the scheme later, when the
+        first pool connects - far from the setting that carried it. Rejecting
+        at load names the setting instead. ``safe_message`` keeps this concise
+        diagnostic visible while dotenvmodel masks the value of a sensitive DSN
+        field; the text repeats the driver token and never the URL.
+        """
+        if value.driver is not None:
+            raise ValidationError(
+                field_name=ctx.field_name,
+                value=None,
+                error_msg=(
+                    f"{ctx.env_var_name} names the SQLAlchemy driver scheme "
+                    f"'{value.driver}'. TaskQ connects through raw asyncpg, which "
+                    "accepts only postgresql:// or postgres:// without a +driver "
+                    "suffix; drop the +driver part of the URL scheme."
+                ),
+                env_var_name=ctx.env_var_name,
+                safe_message=True,
+            )
         return value
 
     pg_is_pooled: bool = Field(
@@ -530,7 +496,7 @@ class TaskQSettings(DotEnvConfig):
         "statement can never outlive the server connection a pooler remaps underneath it. "
         "Direct roles in a split-DSN topology keep their caches, and "
         "TASKQ_PG_POOLER_PREPARED_STATEMENTS can re-enable them on pooler-facing roles. "
-        "and the worker treats pooler-remap statement errors (SQLSTATE 26000 "
+        "The worker treats pooler-remap statement errors (SQLSTATE 26000 "
         "unnamed_prepared_statement, 42P05 duplicate_prepared_statement) as transient "
         "instead of loud surprises. Applies only to pools TaskQ builds: bring-your-own "
         "pools (WorkerConnections factories, a caller-supplied pool) must set the same "
@@ -586,7 +552,7 @@ class TaskQSettings(DotEnvConfig):
         default=None,
         description="Optional Redis URL. Required for real-time progress fanout.",
     )
-    redis_protocol: _RedisProtocolField = Field(
+    redis_protocol: RedisProtocol | None = Field(
         default=None,
         validator=_redis_protocol_validator,
         description="TASKQ_REDIS_PROTOCOL. Optional Redis wire protocol version "
@@ -1142,101 +1108,6 @@ class TaskQSettings(DotEnvConfig):
     )
 
     @classmethod
-    def load(
-        cls,
-        env: str | None = None,
-        *,
-        override: bool | None = None,
-        env_dir: Path | str | None = None,
-        read_dotfiles: bool | None = None,
-        read_environ: bool | None = None,
-        load_local: bool | None = None,
-    ) -> Self:
-        """Load settings via dotenvmodel's cascading ``.env`` discovery.
-
-        All parameters are forwarded to ``DotEnvConfig.load`` unchanged
-        (resolution: explicit argument > ``DOTENV_*`` env var > default).
-        ``override=None`` keeps dotenvmodel's default precedence, the
-        process environment beats ``.env`` files; pass ``override=True``
-        or set ``DOTENV_OVERRIDE=true`` to make ``.env`` files win instead.
-        ``read_dotfiles=False`` / ``read_environ=False`` disable the
-        ``.env`` cascade / the process environment respectively, per
-        dotenvmodel's documented symmetry.
-
-        dotenvmodel logs a WARNING ("No .env files found in <cwd>") on
-        every call when no ``.env`` file is present - noisy on every CLI
-        invocation in projects that configure purely via real environment
-        variables. ``read_dotfiles=False`` is not the answer: it silences
-        the warning but disables the ``.env`` cascade entirely, a
-        documented core TaskQ feature. This override instead installs a
-        :class:`_NoEnvFilesWarningFilter` on the ``dotenvmodel`` logger
-        for the duration of the call, dropping only that one warning;
-        every other dotenvmodel warning (e.g. an invalid ``DOTENV_*``
-        knob value) remains visible.
-
-        ``WorkerSettings.load`` inherits this override via MRO, so worker
-        startup gets the same quiet load.
-        """
-        with _suppress_no_env_files_warning():
-            return super().load(
-                env=env,
-                override=override,
-                env_dir=env_dir,
-                read_dotfiles=read_dotfiles,
-                read_environ=read_environ,
-                load_local=load_local,
-            )
-
-    def reload(
-        self,
-        env: str | None = None,
-        *,
-        override: bool | None = None,
-        env_dir: Path | str | None = None,
-        read_dotfiles: bool | None = None,
-        read_environ: bool | None = None,
-        load_local: bool | None = None,
-    ) -> Self:
-        """Atomically reload settings while resetting DSN provenance and resolution state.
-
-        Loads and validates a fresh candidate instance using the recorded load
-        parameters (matching :meth:`DotEnvConfig.reload` semantics) and
-        publishes its fields and provenance/topology markers onto ``self`` only
-        after validation succeeds. If reload raises, ``self`` stays unchanged.
-        """
-        recorded: LoadParams | None
-        try:
-            recorded = self.loaded_with()
-        except RuntimeError:
-            recorded = None
-        if recorded is not None:
-            env = recorded.env if env is None else env
-            override = recorded.override if override is None else override
-            env_dir = recorded.env_dir if env_dir is None else env_dir
-            read_dotfiles = recorded.read_dotfiles if read_dotfiles is None else read_dotfiles
-            read_environ = recorded.read_environ if read_environ is None else read_environ
-            load_local = recorded.load_local if load_local is None else load_local
-
-        candidate = type(self).load(
-            env=env,
-            override=override,
-            env_dir=env_dir,
-            read_dotfiles=read_dotfiles,
-            read_environ=read_environ,
-            load_local=load_local,
-        )
-        for field_name in type(self).get_fields():
-            setattr(self, field_name, getattr(candidate, field_name))
-        self._pg_dsn_explicit = candidate._pg_dsn_explicit
-        self._pg_dsn_direct_explicit = candidate._pg_dsn_direct_explicit
-        self._pg_dsn_pooled_explicit = candidate._pg_dsn_pooled_explicit
-        self._dsn_resolved = candidate._dsn_resolved
-        self._split_dsns = candidate._split_dsns
-        self._load_params = candidate.loaded_with()
-        self._loaded = True
-        return self
-
-    @classmethod
     def load_with_overrides(
         cls,
         overrides: Mapping[str, str | None],
@@ -1315,12 +1186,9 @@ class TaskQSettings(DotEnvConfig):
         at a time re-reads the same files once per name (44 passes for the
         UI's overlay). The read is per CALL here, and
         :meth:`resolve_cascade_value` is the single-name wrapper over it.
-
-        The "No .env files found" warning is filtered for the duration of
-        the cascade read, exactly as :meth:`load` filters it.
         """
         params = resolve_load_params()
-        layer = cls._read_cascade_layer(params)
+        layer = read_env_files(params=params)
         resolved: dict[str, str] = {}
         for env_var_name in env_var_names:
             value = resolve_env_value(env_var_name, dotenv_layer=layer, params=params)
@@ -1340,31 +1208,15 @@ class TaskQSettings(DotEnvConfig):
 
         The same layer :meth:`resolve_cascade_values` reads (so ``DOTENV_*``
         knobs, ``DOTENV_DIR`` and the local-file rule apply identically), asked
-        for its key set instead of its values: the caller's question is "which
-        names did the operator configure?" - ``taskq doctor`` reports a typo'd
-        ``TASKQ_*`` name found in a ``.env`` file, which ``os.environ`` alone
-        cannot see. Empty when dotfiles are switched off.
-        """
-        layer = cls._read_cascade_layer(resolve_load_params())
-        return frozenset() if layer is None else frozenset(layer.values)
+        for its key set instead of its values: the question is "which names did
+        the operator configure?" - a name a ``.env`` file defines is invisible
+        to ``os.environ`` alone. Empty when dotfiles are switched off.
 
-    @classmethod
-    def _read_cascade_layer(cls, params: LoadParams) -> DotenvLayer | None:
-        """The merged ``.env`` cascade for *params*, or ``None`` when dotfiles
-        are switched off.
-
-        The "No .env files found" warning is filtered for exactly the read,
-        the same one-warning filter :meth:`load` installs.
+        Interpolation is off: only the keys matter, and a file whose values
+        reference other variables should not be expanded (nor fail) for a
+        scan that never reads them.
         """
-        if not params.read_dotfiles:
-            return None
-        with _suppress_no_env_files_warning():
-            return read_env_files(
-                env=params.env,
-                env_dir=params.env_dir,
-                load_local=params.load_local,
-                read_environ=params.read_environ,
-            )
+        return frozenset(read_env_files(params=resolve_load_params(), interpolate=False).values)
 
     @property
     def oidc(self) -> OIDCSettings:
@@ -1405,19 +1257,6 @@ class TaskQSettings(DotEnvConfig):
         """
         return self.environment in {"dev", "development"}
 
-    @property
-    def is_loaded(self) -> bool:
-        """Whether this instance was populated by a load.
-
-        ``False`` on a bare ``TaskQSettings()`` / ``WorkerSettings()`` and
-        ``True`` after :meth:`load`, :meth:`load_from_dict`,
-        :meth:`load_with_overrides`, or :meth:`reload`. A bare instance has
-        field defaults but no validated topology (``resolved_pg_dsn_*`` raise
-        before ``post_load``), so consumers that take a caller-supplied
-        settings object use this to refuse one that never ran a load.
-        """
-        return self._loaded
-
     def is_dsn_configured(self) -> bool:
         """Whether any Postgres DSN setting was explicitly configured.
 
@@ -1427,8 +1266,17 @@ class TaskQSettings(DotEnvConfig):
         localhost URL matching the default). Returns ``False`` when only the
         shipped default applies, before :meth:`load` has run, or when only
         ``pg_credential_provider`` is set without a DSN.
+
+        ``pg_dsn`` is non-optional, so its presence in the load's own record
+        (:attr:`fields_set`) is the whole answer for it; the role markers hold
+        what each role's own hook recorded at load (see the class comment on
+        them).
         """
-        return self._pg_dsn_explicit or self._pg_dsn_direct_explicit or self._pg_dsn_pooled_explicit
+        return (
+            "pg_dsn" in self.fields_set
+            or self._pg_dsn_direct_explicit
+            or self._pg_dsn_pooled_explicit
+        )
 
     @property
     def resolved_pg_dsn_direct(self) -> PostgresDsn:
@@ -1493,13 +1341,31 @@ class TaskQSettings(DotEnvConfig):
           closed instead of dialling localhost or a transaction pooler.
         - Missing ``pg_dsn_pooled`` falls back to explicit ``pg_dsn`` if set,
           otherwise to ``pg_dsn_direct``.
+
+        Resolution writes the role fields, so a value this instance already holds
+        is not evidence the operator configured that role: both ``reload()`` and
+        ``with_overrides()`` re-run this hook over the pair a previous resolution
+        filled in, and a stale fallback must not outlive a changed base or split
+        DSN. Each marker is therefore cleared here whenever this load supplied no
+        value for its role, and every role is re-derived from the base before the
+        rules above apply. A marker is only ever cleared, never set, so a value
+        that resolution filled in cannot be mistaken for an operator's choice
+        when the next derivation runs.
         """
-        if self.pg_dsn_direct is None and (
-            self._pg_dsn_explicit or not self._pg_dsn_pooled_explicit
-        ):
+        base_explicit = "pg_dsn" in self.fields_set
+        if "pg_dsn_direct" not in self.fields_set or self.pg_dsn_direct is None:
+            self._pg_dsn_direct_explicit = False
+        if "pg_dsn_pooled" not in self.fields_set or self.pg_dsn_pooled is None:
+            self._pg_dsn_pooled_explicit = False
+        if not self._pg_dsn_direct_explicit:
+            self.pg_dsn_direct = None
+        if not self._pg_dsn_pooled_explicit:
+            self.pg_dsn_pooled = None
+
+        if self.pg_dsn_direct is None and (base_explicit or not self._pg_dsn_pooled_explicit):
             self.pg_dsn_direct = self.pg_dsn
         if self.pg_dsn_pooled is None:
-            if self._pg_dsn_explicit:
+            if base_explicit:
                 self.pg_dsn_pooled = self.pg_dsn
             elif self.pg_dsn_direct is not None:
                 self.pg_dsn_pooled = self.pg_dsn_direct
@@ -3013,9 +2879,10 @@ class WorkerSettings(TaskQSettings):
         "raw text, including those row values, to every configured telemetry "
         "backend; the worker logs a startup WARNING while it is off. "
         "Credential and secret masking (scheme://user:***@host, bearer and "
-        "Basic/Token header values, OAuth token fields, JWTs, presigned-URL "
-        "signatures, libpq connection parameters, and the vendor secret "
-        "families) is NOT affected by this setting and is always applied - no "
+        "Basic/Token header values, Cookie:/Set-Cookie: header values, OAuth "
+        "token fields, JWTs, presigned-URL signatures, libpq connection "
+        "parameters, and the vendor secret families) is NOT affected by this "
+        "setting and is always applied - no "
         "debugging case justifies sending a password or token to a telemetry "
         "vendor.",
     )
@@ -3374,7 +3241,7 @@ class WorkerSettings(TaskQSettings):
     )
 
     # -- Worker boot policies -------------------------------------------
-    rate_limit_sync_failure_policy: _WorkerBootPolicyField = Field(
+    rate_limit_sync_failure_policy: WorkerBootPolicy = Field(
         default="warn",
         validator=_worker_boot_policy_validator,
         description="TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY. What worker boot "
@@ -3390,7 +3257,7 @@ class WorkerSettings(TaskQSettings):
         "replica that can never dispatch reserved work. Independent of "
         "TASKQ_QUEUES_STRICT.",
     )
-    actor_queue_coverage_policy: _WorkerBootPolicyField = Field(
+    actor_queue_coverage_policy: WorkerBootPolicy = Field(
         default="warn",
         validator=_worker_boot_policy_validator,
         description="TASKQ_ACTOR_QUEUE_COVERAGE_POLICY. What worker boot "
@@ -3407,7 +3274,7 @@ class WorkerSettings(TaskQSettings):
         "silent by construction. Orthogonal to TASKQ_QUEUES_STRICT: both may "
         "be enabled together.",
     )
-    actor_queue_drift_policy: _WorkerBootPolicyField = Field(
+    actor_queue_drift_policy: WorkerBootPolicy = Field(
         default="warn",
         validator=_worker_boot_policy_validator,
         description="TASKQ_ACTOR_QUEUE_DRIFT_POLICY. What worker boot "

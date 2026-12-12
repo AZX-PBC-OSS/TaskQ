@@ -14,6 +14,7 @@ No Docker is required: ``content_hash()`` and ``tag()`` are pure.
 
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 
 import pytest
@@ -109,3 +110,38 @@ def test_included_file_change_invalidates_hash_and_tag(tmp_path: Path, relative_
 
     assert after.content_hash() != before.content_hash()
     assert after.tag(IMAGE_REPOSITORY) != before.tag(IMAGE_REPOSITORY)
+
+
+@pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "classic"])
+def test_dockerfile_rendering_hardens_user_and_retains_uv_cache_cleanup(
+    tmp_path: Path, buildkit: bool
+) -> None:
+    """The rendered Dockerfile mirrors ``examples/Dockerfile``'s hardened
+    ``taskq`` account (``--no-create-home``, ``/app`` home,
+    ``/usr/sbin/nologin`` shell) and keeps the single-stage uv cache cleanup
+    inline: on a classic (non-BuildKit) Docker build a cache mount would be
+    unsupported and would leave ``/root/.cache/uv`` inside the layer."""
+    repo = _write_repo(tmp_path / "repo", ignored_artifact="unused")
+    dockerfile = example_image_spec(repo).to_dockerfile(buildkit=buildkit)
+
+    useradd_line = next(line for line in dockerfile.splitlines() if "useradd" in line)
+    tokens = list(shlex.shlex(useradd_line, posix=True, punctuation_chars=True))
+    useradd_command = tokens[tokens.index("useradd") :]
+    useradd_command = useradd_command[: useradd_command.index(";")]
+    for option, value in (
+        ("-u", "1000"),
+        ("-g", "1000"),
+        ("-d", "/app"),
+        ("-s", "/usr/sbin/nologin"),
+    ):
+        assert useradd_command[useradd_command.index(option) + 1] == value, useradd_line
+    assert "-M" in useradd_command, useradd_line
+    assert useradd_command[-1] == "taskq", useradd_line
+
+    uv_sync_line = next(
+        line for line in dockerfile.splitlines() if line.startswith("RUN ") and "uv sync " in line
+    )
+    assert "&& rm -rf /root/.cache/uv" in uv_sync_line, uv_sync_line
+    assert "--mount=" not in uv_sync_line, uv_sync_line
+    if not buildkit:
+        assert "--mount=" not in dockerfile
