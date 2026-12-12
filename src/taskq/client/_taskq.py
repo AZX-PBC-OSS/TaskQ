@@ -162,6 +162,7 @@ from taskq.dlq import (
     RedriveOutcome,
 )
 from taskq.exceptions import ClientNotOpenError
+from taskq.obs import safe_exception_message
 from taskq.progress._events import ProgressEvent
 from taskq.types import (
     BackpressureSnapshot,
@@ -1029,8 +1030,10 @@ class TaskQ:
         Overrides ``TASKQ_REDIS_PROTOCOL`` and a supplied ``settings``
         object's ``redis_protocol`` when set; ``redis_provider`` passes it to
         the factory it builds. Requires a Redis endpoint the client resolves
-        (``redis_url``, ``redis_provider``, or the settings' URL) and is
-        mutually exclusive with ``redis_client`` and ``redis_factory``.
+        (``redis_url``, a supplied ``settings`` URL, or ``TASKQ_REDIS_URL``
+        when ``settings=None``; ``redis_provider`` supplies credentials only
+        and still requires a resolved URL) and is mutually exclusive with
+        ``redis_client`` and ``redis_factory``.
     pg_conn_factory:
         A zero-arg async factory returning an ``asyncpg.Connection`` for the
         LISTEN/NOTIFY transport used by :meth:`watch_reclaims`. Mutually
@@ -1365,8 +1368,9 @@ class TaskQ:
                 raise ValueError(
                     "TaskQ 'redis_provider' requires 'redis_url': the provider issues a "
                     "credential, not a broker address. Pass 'redis_url' (and "
-                    "'redis_protocol' when the broker needs one), set TASKQ_REDIS_URL, or "
-                    "pass 'redis_factory' when the factory resolves its own endpoint."
+                    "'redis_protocol' when the broker needs one), set TASKQ_REDIS_URL "
+                    "when settings=None, or pass 'redis_factory' when the factory "
+                    "resolves its own endpoint."
                 )
             from taskq.auth import make_redis_client_factory
 
@@ -1765,6 +1769,25 @@ class TaskQ:
         return task
 
     @staticmethod
+    async def _close_jobs_client(client: JobsClient) -> None:
+        """Close the inner ``JobsClient`` with a log-and-continue teardown boundary.
+
+        Unlike :func:`close_pool_bounded` and :func:`close_redis_bounded`,
+        :meth:`JobsClient.close` unwinds its own exit stack and can raise.
+        Logging here prevents :meth:`close`'s drain join from turning a
+        teardown failure into silent success while keeping remaining drains
+        running and preserving outer ``asyncio.CancelledError``.
+        """
+        try:
+            await client.close()
+        except Exception as exc:
+            logger.warning(
+                "client-teardown-close-error",
+                error_type=type(exc).__name__,
+                error=safe_exception_message(exc) or type(exc).__name__,
+            )
+
+    @staticmethod
     async def _await_drains(drains: Sequence[asyncio.Task[None]]) -> None:
         """Wait for tracked drains, shielding them from this caller's cancellation.
 
@@ -1944,7 +1967,10 @@ class TaskQ:
                 if self._owns_pool:
                     self._pool = None
                 if client is not None:
-                    self._spawn_drain(client.close(), name="taskq.client.jobs_drain")
+                    self._spawn_drain(
+                        self._close_jobs_client(client),
+                        name="taskq.client.jobs_drain",
+                    )
                 if owned_redis is not None:
                     self._spawn_drain(
                         close_redis_bounded(owned_redis, "client", CLOSE_TIMEOUT_SECS),
@@ -3041,8 +3067,10 @@ class TaskQ:
 
         Raises
         ------
-        RuntimeError
-            Called before ``tq.open()`` or outside an ``async with`` block.
+        ClientNotOpenError
+            Called before ``tq.open()``, after ``tq.close()``, outside an
+            ``async with`` block, or if the client closes before the Redis
+            subscription opens (subclass of :class:`RuntimeError`).
         KeyError
             The job does not exist — at the opening read, or on any later
             poll whose row has been pruned in the meantime (the stream
@@ -3118,7 +3146,9 @@ class TaskQ:
         parent-linked row without a canonical ``root_job_id`` marker).
 
         Raises:
-            RuntimeError: called before ``open()`` or after ``close()``.
+            ClientNotOpenError: called before ``open()``, after ``close()``,
+                or if the client closes before the Redis subscription opens
+                (subclass of :class:`RuntimeError`).
             KeyError: the job exists in neither ``jobs`` nor
                 ``jobs_archive``. Tree mode reads after subscribing and
                 releases the subscription before this escapes.

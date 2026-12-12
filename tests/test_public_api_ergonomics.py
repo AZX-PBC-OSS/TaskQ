@@ -225,19 +225,26 @@ async def test_progress_stream_redis_already_terminal_terminates() -> None:
     for an already-finished job (a retry after a reconnect, a slow client)
     never got a terminal event, the connection just hung.
     """
+    from taskq.client._jobs import JobsClient
+
+    settings = _load_settings()
     backend = _stub_backend([_row(status="succeeded", progress_seq=3)])
+    client = JobsClient(backend, settings=settings)
+    client._adopt_redis_client(_silent_pubsub())  # pyright: ignore[reportPrivateUsage]  # Why: test-only injection of a silent Redis stub via the owner seam.
     handle = JobHandle(
-        backend=backend,
+        client=client,
         row=_row(status="succeeded", progress_seq=3),
         result_adapter=_RA_NONE,
         was_existing=False,
-        _redis_client=_silent_pubsub(),
-        _settings=_load_settings(),
+        _settings=settings,
     )
     events: list[ProgressEvent] = []
-    async with asyncio.timeout(10):
-        async for event in handle.progress_stream():
-            events.append(event)
+    try:
+        async with asyncio.timeout(10):
+            async for event in handle.progress_stream():
+                events.append(event)
+    finally:
+        await client.close()
     assert len(events) == 1
     assert events[0].terminal is True
 
@@ -250,23 +257,30 @@ async def test_progress_stream_redis_missed_terminal_message_is_bounded() -> Non
     Confusion prevented: pub/sub is fire-and-forget; without the re-fetch
     the stream hung exactly when the job finished fastest.
     """
+    from taskq.client._jobs import JobsClient
+
     # First read (the initial snapshot): running. Second read (the
     # on-timeout re-fetch): terminal — the message was lost.
+    settings = _load_settings()
     backend = _stub_backend(
         [_row(status="running", progress_seq=1), _row(status="succeeded", progress_seq=2)]
     )
+    client = JobsClient(backend, settings=settings)
+    client._adopt_redis_client(_silent_pubsub())  # pyright: ignore[reportPrivateUsage]  # Why: test-only injection of a silent Redis stub via the owner seam.
     handle = JobHandle(
-        backend=backend,
+        client=client,
         row=_row(status="running", progress_seq=1),
         result_adapter=_RA_NONE,
         was_existing=False,
-        _redis_client=_silent_pubsub(),
-        _settings=_load_settings(),
+        _settings=settings,
     )
     events: list[ProgressEvent] = []
-    async with asyncio.timeout(10):
-        async for event in handle.progress_stream():
-            events.append(event)
+    try:
+        async with asyncio.timeout(10):
+            async for event in handle.progress_stream():
+                events.append(event)
+    finally:
+        await client.close()
     # Native replay (see tests/test_progress_stream.py): the snapshot row
     # (running, seq 1) is now the first event, then the on-timeout
     # re-fetch delivers the terminal event the wire lost. The contract

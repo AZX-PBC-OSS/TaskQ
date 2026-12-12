@@ -775,12 +775,18 @@ Pass `credential=None` (the default) and the provider lazily creates
 **User-assigned identity (`managed_identity_client_id=`)**: pass a
 client ID with `credential=None` and the provider's lazily created
 credential is built as
-`DefaultAzureCredential(managed_identity_client_id=<client-id>)`, so
-the process authenticates as that user-assigned managed identity instead
-of whatever the default chain picks. Combining it with an explicit
-`credential=` raises `ValueError`, because the client ID configures the
-provider's own credential only: build your credential with the client ID
-and pass it instead.
+`DefaultAzureCredential(managed_identity_client_id=<client-id>)`. That
+selects the user-assigned managed identity **within the managed-identity
+stage** of `DefaultAzureCredential`'s normal credential chain; earlier
+stages (such as `EnvironmentCredential` when `AZURE_CLIENT_ID` /
+`AZURE_CLIENT_SECRET` / `AZURE_TENANT_ID` are set) still run first unless
+excluded. Deployments that must enforce one specific principal should
+construct an explicit credential (for example
+`ManagedIdentityCredential(client_id=...)` or `DefaultAzureCredential`
+with `exclude_*` options) and pass it via `credential=`. Combining
+`managed_identity_client_id=` with an explicit `credential=` raises
+`ValueError`, because the client ID configures the provider's own
+credential only.
 
 **Credential ownership (`close_credential=`)**: an explicit credential
 stays yours to close unless you pass `close_credential=True`, which

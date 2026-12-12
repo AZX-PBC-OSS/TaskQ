@@ -1924,6 +1924,49 @@ async def test_close_never_closes_the_credential_providers(
     assert built[0].close_calls == 1
 
 
+async def test_close_logs_jobs_client_teardown_failure_and_finishes_remaining_drains() -> None:
+    """A failure out of ``JobsClient.close()`` is logged rather than silently
+    absorbed by ``TaskQ.close()``, secrets in the error message are scrubbed,
+    and the remaining owned pool/Redis drains still complete."""
+    built_pools: list[_FakePool] = []
+    built_redis: list[_RedisClientDouble] = []
+
+    async def pool_factory() -> Any:
+        pool = _FakePool()
+        built_pools.append(pool)
+        return cast(Any, pool)
+
+    tq = TaskQ(
+        pool_factory=pool_factory,
+        redis_factory=_redis_factory(built_redis),
+        schema="taskq",
+    )
+    await tq.open()
+    inner_client = tq._client  # pyright: ignore[reportPrivateUsage]  # Why: registering a failing callback on the inner JobsClient exit stack exercises the real JobsClient.close() failure path.
+    assert inner_client is not None
+
+    async def _failing_exit_stack_callback() -> None:
+        raise RuntimeError(
+            "exit-stack teardown failed: postgresql://app:super-secret-password@db.internal/app"
+        )
+
+    inner_client._exit_stack.push_async_callback(_failing_exit_stack_callback)  # pyright: ignore[reportPrivateUsage]  # Why: forces JobsClient.close()'s exit stack to raise during TaskQ.close().
+
+    with structlog.testing.capture_logs() as captured:
+        await tq.close()
+
+    errors = [entry for entry in captured if entry["event"] == "client-teardown-close-error"]
+    assert len(errors) == 1
+    assert errors[0]["log_level"] == "warning"
+    assert errors[0]["error_type"] == "RuntimeError"
+    assert "exit-stack teardown failed" in str(errors[0]["error"])
+    assert "super-secret-password" not in str(errors[0]["error"])
+    assert built_pools[0].closed.is_set()
+    assert built_redis[0].close_calls == 1
+    with pytest.raises(ClientNotOpenError):
+        _ = tq.pg_pool
+
+
 async def test_reload_credentials_refuses_a_fully_caller_owned_client() -> None:
     caller_client = _RedisClientDouble()
     tq = TaskQ(pool=_FakePool(), redis_client=caller_client, schema="taskq")  # type: ignore[arg-type]  # Why: duck-typed caller-owned pool.

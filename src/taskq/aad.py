@@ -52,8 +52,14 @@ acquisition); that credential is the provider's own, released by
 ``await provider.aclose()`` (or by using the provider as an async
 context manager), ``taskq ui serve`` closes the providers it loads at
 shutdown, and an embedder closes the ones it constructs. Pass
-``managed_identity_client_id=<client-id>`` to make that credential
-authenticate as a specific user-assigned managed identity. The one-shot
+``managed_identity_client_id=<client-id>`` to select a specific
+user-assigned managed identity within the managed-identity stage of
+``DefaultAzureCredential``'s normal credential chain (earlier stages such
+as ``EnvironmentCredential`` still run first unless excluded; deployments
+that must enforce one specific principal should construct an explicit
+credential such as ``ManagedIdentityCredential`` or
+``DefaultAzureCredential`` with ``exclude_*`` options and pass it via
+``credential=``). The one-shot
 helpers ``fetch_pg_access_token`` / ``fetch_redis_credentials`` called
 without a credential create and close one per call.
 
@@ -151,9 +157,14 @@ def _require_azure_identity_aio() -> Any:
 def _default_credential(managed_identity_client_id: str | None = None) -> AadCredential:
     """Return a default async ``DefaultAzureCredential``.
 
-    ``managed_identity_client_id`` selects a user-assigned managed identity;
-    when omitted the credential is built with no arguments so its default
-    chain (environment, workload identity, system-assigned identity) stands.
+    ``managed_identity_client_id`` selects a user-assigned managed identity
+    within the managed-identity stage of ``DefaultAzureCredential``'s normal
+    credential chain (earlier stages such as ``EnvironmentCredential`` still
+    run first unless excluded; callers that must enforce one specific
+    principal should construct an explicit ``ManagedIdentityCredential`` or
+    ``DefaultAzureCredential`` with ``exclude_*`` options and pass it via
+    ``credential=``). When omitted, the credential is built with no arguments
+    so the default chain stands unchanged.
 
     The async credentials perform HTTP over aiohttp; if aiohttp is
     missing, construction raises :class:`ImportError`, re-raised here
@@ -538,7 +549,11 @@ class EntraIdPgProvider(_EntraIdProviderBase, PgCredentialProvider):
     ``DefaultAzureCredential``; pass a process-wide credential to own its
     lifecycle (recommended in production), or ``close_credential=True`` to
     let the provider close it. ``managed_identity_client_id`` selects a
-    user-assigned managed identity on the provider's own credential.
+    user-assigned managed identity within the managed-identity stage of the
+    provider's default ``DefaultAzureCredential`` chain (pass an explicit
+    credential such as ``ManagedIdentityCredential`` or
+    ``DefaultAzureCredential`` with ``exclude_*`` via ``credential=`` when
+    one principal must be enforced).
     """
 
     def __init__(

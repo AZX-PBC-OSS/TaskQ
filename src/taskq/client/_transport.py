@@ -26,7 +26,7 @@ from taskq._ids import canonical_job_id
 from taskq.backend._protocol import Backend, JobId, JobRow, JobStatus
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import ROOT_JOB_ID_METADATA_KEY, progress_channel, progress_root_channel
-from taskq.exceptions import StreamUnavailable
+from taskq.exceptions import ClientNotOpenError, StreamUnavailable
 from taskq.progress._events import ProgressEvent
 from taskq.progress._tree import MAX_DRAINED_TREE_FRAMES, RootTreeTracker, TreeEnvelopeVerdict
 
@@ -393,7 +393,7 @@ async def redis_event_stream[EventT](
     # AttributeError on None.
     live_client = resolve_redis_client()
     if live_client is None:
-        raise RuntimeError(
+        raise ClientNotOpenError(
             "redis_event_stream opened with no live Redis client: the client that "
             "configured this stream was closed before its subscription could open."
         )

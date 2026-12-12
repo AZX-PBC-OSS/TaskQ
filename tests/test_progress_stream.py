@@ -38,7 +38,7 @@ from pydantic import TypeAdapter
 from taskq.backend._protocol import Backend, JobId, JobRow, JobStatus
 from taskq.client._handle import JobHandle
 from taskq.constants import progress_channel, progress_root_channel
-from taskq.exceptions import ProgressTreeTooLargeError, StreamUnavailable
+from taskq.exceptions import ClientNotOpenError, ProgressTreeTooLargeError, StreamUnavailable
 from taskq.progress._events import ProgressEvent
 from taskq.progress._tree import (
     MAX_DRAINED_TREE_FRAMES,
@@ -78,7 +78,6 @@ def _handle_from_backend(
     backend: Backend,
     *,
     row: JobRow | None = None,
-    redis_client: object | None = None,
     settings: TaskQSettings | None = None,
 ) -> JobHandle[None]:
     return JobHandle(
@@ -86,12 +85,11 @@ def _handle_from_backend(
         row=row or _row(),
         result_adapter=_RA,
         was_existing=False,
-        _redis_client=redis_client,
         _settings=settings,
     )
 
 
-def _handle_with_client(  # pyright: ignore[reportUnusedFunction] # Why: test helper called by parametrized test cases via fixtures.
+def _handle_with_client(
     backend: Backend,
     *,
     row: JobRow | None = None,
@@ -102,7 +100,7 @@ def _handle_with_client(  # pyright: ignore[reportUnusedFunction] # Why: test he
 
     client = JobsClient(backend, settings=settings)
     if redis_client is not None:
-        client._redis_client = redis_client  # type: ignore[assignment] # Why: test-only injection of mock redis client
+        client._adopt_redis_client(redis_client)  # pyright: ignore[reportPrivateUsage]  # Why: test-only injection of a mock Redis client via the owner seam.
     # Mirrors JobsClient's handle construction: no frozen Redis field, the
     # handle resolves the live client through the JobsClient it holds.
     return JobHandle(
@@ -298,7 +296,7 @@ async def test_redis_yields_progress_events() -> None:
     redis_client = MagicMock(spec=["pubsub"])
     redis_client.pubsub.return_value = pubsub
 
-    handle = _handle_from_backend(backend, row=row, redis_client=redis_client, settings=settings)
+    handle = _handle_with_client(backend, row=row, redis_client=redis_client, settings=settings)
 
     events: list[ProgressEvent] = []
     async for event in handle.progress_stream():
@@ -336,7 +334,7 @@ async def test_redis_skips_subscribe_confirmation() -> None:
     redis_client = MagicMock(spec=["pubsub"])
     redis_client.pubsub.return_value = pubsub
 
-    handle = _handle_from_backend(backend, row=row, redis_client=redis_client, settings=settings)
+    handle = _handle_with_client(backend, row=row, redis_client=redis_client, settings=settings)
 
     events: list[ProgressEvent] = []
     async for event in handle.progress_stream():
@@ -369,7 +367,7 @@ async def test_redis_discards_malformed_messages() -> None:
     redis_client = MagicMock(spec=["pubsub"])
     redis_client.pubsub.return_value = pubsub
 
-    handle = _handle_from_backend(backend, row=row, redis_client=redis_client, settings=settings)
+    handle = _handle_with_client(backend, row=row, redis_client=redis_client, settings=settings)
 
     events: list[ProgressEvent] = []
     with structlog.testing.capture_logs() as logs:
@@ -419,7 +417,7 @@ async def test_redis_deduplicates_by_seq() -> None:
     redis_client = MagicMock(spec=["pubsub"])
     redis_client.pubsub.return_value = pubsub
 
-    handle = _handle_from_backend(backend, row=row, redis_client=redis_client, settings=settings)
+    handle = _handle_with_client(backend, row=row, redis_client=redis_client, settings=settings)
 
     events: list[ProgressEvent] = []
     async for event in handle.progress_stream():
@@ -457,7 +455,7 @@ async def test_redis_state_change_not_deduplicated_by_seq() -> None:
     redis_client = MagicMock(spec=["pubsub"])
     redis_client.pubsub.return_value = pubsub
 
-    handle = _handle_from_backend(backend, row=row, redis_client=redis_client, settings=settings)
+    handle = _handle_with_client(backend, row=row, redis_client=redis_client, settings=settings)
 
     events: list[ProgressEvent] = []
     async for event in handle.progress_stream():
@@ -504,7 +502,7 @@ async def test_redis_replays_running_row_snapshot_before_the_live_tail() -> None
     redis_client = MagicMock(spec=["pubsub"])
     redis_client.pubsub.return_value = pubsub
 
-    handle = _handle_from_backend(backend, row=row, redis_client=redis_client, settings=settings)
+    handle = _handle_with_client(backend, row=row, redis_client=redis_client, settings=settings)
 
     events: list[ProgressEvent] = []
     async for event in handle.progress_stream():
@@ -550,7 +548,7 @@ async def test_redis_replays_snapshot_when_only_the_status_moved() -> None:
     redis_client = MagicMock(spec=["pubsub"])
     redis_client.pubsub.return_value = pubsub
 
-    handle = _handle_from_backend(backend, row=row, redis_client=redis_client, settings=settings)
+    handle = _handle_with_client(backend, row=row, redis_client=redis_client, settings=settings)
 
     events: list[ProgressEvent] = []
     async for event in handle.progress_stream():
@@ -574,7 +572,7 @@ async def test_redis_terminal_row_still_yields_and_returns() -> None:
     redis_client = MagicMock(spec=["pubsub"])
     redis_client.pubsub.return_value = pubsub
 
-    handle = _handle_from_backend(backend, row=row, redis_client=redis_client, settings=settings)
+    handle = _handle_with_client(backend, row=row, redis_client=redis_client, settings=settings)
 
     events: list[ProgressEvent] = []
     async for event in handle.progress_stream():
@@ -614,7 +612,7 @@ async def test_redis_no_phantom_snapshot_for_a_contentless_row() -> None:
     redis_client = MagicMock(spec=["pubsub"])
     redis_client.pubsub.return_value = pubsub
 
-    handle = _handle_from_backend(backend, row=row, redis_client=redis_client, settings=settings)
+    handle = _handle_with_client(backend, row=row, redis_client=redis_client, settings=settings)
 
     events: list[ProgressEvent] = []
     async for event in handle.progress_stream():
@@ -1197,6 +1195,59 @@ async def test_transport_propagates_a_connection_error_without_a_replacement(
     assert not [entry for entry in captured if entry["event"] == "stream-redis-rotation-followed"]
 
 
+@pytest.mark.parametrize(
+    "close_window",
+    ["during_opening_read", "after_opening_yield"],
+    ids=lambda case: case,
+)
+async def test_progress_stream_raises_client_not_open_if_owner_closes_before_subscribe(
+    close_window: str,
+) -> None:
+    """Closing the owning ``JobsClient`` between transport selection and the
+    Redis subscription raises ``ClientNotOpenError`` rather than bare
+    ``RuntimeError`` (or ``AttributeError``), without opening a pubsub."""
+    from taskq.client._jobs import JobsClient
+
+    settings = TaskQSettings.load_from_dict({"TASKQ_SCHEMA_NAME": _SCHEMA_LABEL})
+    opening_row = _row(
+        status="running",
+        progress_seq=0 if close_window == "during_opening_read" else 1,
+        job_id=_JOB_ID,
+    )
+    backend = AsyncMock(spec=Backend)
+    redis_client = MagicMock(spec=["pubsub"])
+    client = JobsClient(backend, settings=settings)
+    client._adopt_redis_client(redis_client)  # pyright: ignore[reportPrivateUsage]  # Why: test-only adoption of a Redis stub onto the owning JobsClient.
+
+    async def _get(job_id: JobId) -> JobRow | None:
+        if close_window == "during_opening_read":
+            await client.close()
+        return opening_row
+
+    backend.get = _get
+    handle = JobHandle(
+        client=client,
+        row=_row(status="running", progress_seq=0, job_id=_JOB_ID),
+        result_adapter=_RA,
+        was_existing=False,
+        _settings=settings,
+    )
+
+    try:
+        async with contextlib.aclosing(handle.progress_stream()) as stream:
+            if close_window == "after_opening_yield":
+                opening = await anext(stream)
+                assert opening.seq == 1
+                assert opening.terminal is False
+                await client.close()
+            with pytest.raises(ClientNotOpenError, match="closed before its subscription"):
+                await anext(stream)
+    finally:
+        await client.close()
+
+    redis_client.pubsub.assert_not_called()
+
+
 # ── The on_timeout failure budget in redis_event_stream ───────────────
 
 
@@ -1272,7 +1323,7 @@ async def test_progress_stream_survives_a_transient_blip_on_the_timeout_refetch(
         return _row(status="succeeded", progress_seq=1, job_id=_JOB_ID)  # the DB is back
 
     backend.get = _get
-    handle = _handle_from_backend(
+    handle = _handle_with_client(
         backend, row=row, redis_client=_silent_redis_client(), settings=settings
     )
 
@@ -1746,7 +1797,7 @@ def _tree_handle(
     pubsub: AsyncMock,
     root_row: JobRow | None = None,
 ) -> JobHandle[None]:
-    return _handle_from_backend(
+    return _handle_with_client(
         backend,
         row=root_row or _row_for(),
         redis_client=_tree_redis_client(pubsub),
@@ -2608,7 +2659,7 @@ async def test_tree_stream_refuses_a_descendant_that_is_not_the_tree_root() -> N
     child_row = dataclasses.replace(_row_for(_CHILD_ID), metadata={"root_job_id": str(_ROOT_ID)})
     backend = _tree_backend(root_rows=[child_row])
     pubsub = _make_pubsub_mock([])
-    handle = _handle_from_backend(
+    handle = _handle_with_client(
         backend,
         row=_row_for(_CHILD_ID),
         redis_client=_tree_redis_client(pubsub),
@@ -2643,7 +2694,7 @@ async def test_tree_stream_refuses_a_parent_linked_row_without_a_canonical_root_
     )
     backend = _tree_backend(root_rows=[legacy_child])
     pubsub = _make_pubsub_mock([])
-    handle = _handle_from_backend(
+    handle = _handle_with_client(
         backend,
         row=legacy_child,
         redis_client=_tree_redis_client(pubsub),
@@ -2708,7 +2759,7 @@ async def test_row_synthesised_events_carry_descendant_lineage_across_redis_and_
     # Redis opening snapshot for a stamped descendant carries both lineage fields.
     redis_backend = _stub_backend(rows=[descendant_row])
     pubsub = _make_pubsub_mock([])
-    redis_handle = _handle_from_backend(
+    redis_handle = _handle_with_client(
         redis_backend,
         row=descendant_row,
         redis_client=_tree_redis_client(pubsub),
@@ -2806,7 +2857,7 @@ async def test_tree_stream_releases_the_pubsub_when_the_consumer_is_cancelled() 
     pubsub = _ParkedPubSub()
     redis_client = MagicMock(spec=["pubsub"])
     redis_client.pubsub.return_value = pubsub
-    handle = _handle_from_backend(
+    handle = _handle_with_client(
         backend, row=_row_for(), redis_client=redis_client, settings=_tree_settings()
     )
 
@@ -2848,7 +2899,7 @@ async def test_tree_stream_against_the_in_memory_backend_raises() -> None:
     pub/sub is refused even when a Redis client was handed in."""
     backend = InMemoryBackend(clock=FakeClock(_START))
     pubsub = _make_pubsub_mock([])
-    handle = _handle_from_backend(
+    handle = _handle_with_client(
         backend, row=_row_for(), redis_client=_tree_redis_client(pubsub), settings=_tree_settings()
     )
 

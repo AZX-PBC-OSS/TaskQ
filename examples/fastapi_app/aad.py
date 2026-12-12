@@ -151,13 +151,13 @@ async def _serve(settings: WorkerSettings) -> None:
         # the Redis client (whose AAD token rotates on every reconnect), and no
         # reload is needed for ordinary token refresh. Add reload_interval= to drop
         # sessions opened under a revoked token on a fixed cadence.
+        # Redis provides pub/sub for tq.stream(); without it, stream() polls PG.
         tq = TaskQ(
             dsn=str(settings.pg_dsn_direct),
             pg_provider=provider,
             redis_url=redis_url,
             redis_provider=provider if redis_url else None,
             schema=settings.schema_name,
-            # Redis provides pub/sub for tq.stream(); without it, stream() polls PG.
         )
         await tq.open()
         try:

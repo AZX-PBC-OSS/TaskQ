@@ -115,7 +115,6 @@ class JobHandle[R: BaseModel | None]:
         was_existing: bool,
         client: "JobsClient | None" = None,
         backend: Backend | None = None,
-        _redis_client: "redis_async.Redis | None" = None,
         _settings: "TaskQSettings | None" = None,
     ) -> None:
         if client is None and backend is None:
@@ -128,10 +127,6 @@ class JobHandle[R: BaseModel | None]:
         self._deduplicated_onto_terminal: bool = was_existing and row.status in TERMINAL_STATUSES
         self._client = client
         self._backend: Backend = backend if backend is not None else client.backend  # pyright: ignore[reportOptionalMemberAccess]  # Why: client is guaranteed non-None when backend is None; the ValueError above ensures at least one is provided
-        # The progress-stream Redis source only for a handle built without a
-        # client; with one, _live_redis_client resolves the client's live
-        # handle so a credential rotation is followed.
-        self._redis_client: "redis_async.Redis | None" = _redis_client  # noqa: UP037  # Why: redis_async is under TYPE_CHECKING; string annotation prevents a runtime import cycle.
         self._handle_settings: "TaskQSettings | None" = _settings  # noqa: UP037  # Why: TaskQSettings is under TYPE_CHECKING; string annotation prevents a runtime import cycle.
 
     # ── Properties ─────────────────────────────────────────────────────
@@ -472,14 +467,12 @@ class JobHandle[R: BaseModel | None]:
         Resolved through the owning :class:`~taskq.client.JobsClient` when
         the handle has one, so a credential rotation that installs a
         replacement client is followed onto the live generation rather than
-        the handle's construction-time snapshot. The ``_redis_client`` the
-        handle was constructed with is the source only for a handle built
-        without a client (its backend alone), which has no live owner to
-        ask.
+        a construction-time snapshot. A backend-only handle has no client
+        owner and therefore always streams via the Postgres fallback.
         """
         if self._client is not None:
             return self._client.redis_client
-        return self._redis_client
+        return None
 
     async def progress_stream(
         self, *, include_children: bool = False
@@ -513,7 +506,10 @@ class JobHandle[R: BaseModel | None]:
         Raises :class:`NotImplementedError` when the backend does not
         support progress streaming (the in-memory backend sets its
         ``supports_progress_stream`` capability to False, it has no
-        pub/sub), and :class:`~taskq.exceptions.StreamUnavailable` when
+        pub/sub), :class:`~taskq.exceptions.ClientNotOpenError` (a
+        :class:`RuntimeError` subclass) if the owning client closes between
+        transport selection and opening the Redis subscription, and
+        :class:`~taskq.exceptions.StreamUnavailable` when
         the row could not be re-read for 30 s straight — the Postgres
         poll's own reads, and on the Redis path the safety-net re-reads
         behind the subscription (an infra error out of a re-read is

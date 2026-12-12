@@ -390,12 +390,15 @@ async def test_new_consumer_survives_old_repeated_head_wire() -> None:
 
     backend.get = _get
 
+    from taskq.client._jobs import JobsClient
+
+    client = JobsClient(backend, settings=settings)
+    client._adopt_redis_client(redis_client)  # pyright: ignore[reportPrivateUsage]  # Why: test-only adoption of the mock Redis client onto the JobsClient backing the handle.
     handle = JobHandle(
-        backend=backend,
+        client=client,
         row=row,
         result_adapter=_RA,
         was_existing=False,
-        _redis_client=redis_client,
         _settings=settings,
     )
 
@@ -406,11 +409,14 @@ async def test_new_consumer_survives_old_repeated_head_wire() -> None:
     # asyncgen finalizer to close one wave per generator after the call -
     # ``async_generator_athrow`` tasks the loop-leak guard names. One
     # deterministic close here drains the whole chain inside the call.
-    async with aclosing(handle.progress_stream()) as stream:
-        async for event in stream:
-            seen.append((event.kind, event.seq, event.terminal))
-            if event.terminal:
-                break
+    try:
+        async with aclosing(handle.progress_stream()) as stream:
+            async for event in stream:
+                seen.append((event.kind, event.seq, event.terminal))
+                if event.terminal:
+                    break
+    finally:
+        await client.close()
 
     kinds = [k for k, _, _ in seen]
     seqs = [s for _, s, _ in seen]
@@ -478,12 +484,15 @@ async def test_new_consumer_drops_true_progress_duplicates() -> None:
 
     backend.get = _get
 
+    from taskq.client._jobs import JobsClient
+
+    client = JobsClient(backend, settings=settings)
+    client._adopt_redis_client(redis_client)  # pyright: ignore[reportPrivateUsage]  # Why: test-only adoption of the mock Redis client onto the JobsClient backing the handle.
     handle = JobHandle(
-        backend=backend,
+        client=client,
         row=row,
         result_adapter=_RA,
         was_existing=False,
-        _redis_client=redis_client,
         _settings=settings,
     )
 
@@ -492,11 +501,14 @@ async def test_new_consumer_drops_true_progress_duplicates() -> None:
     # above - the ``break`` on the terminal event must close the generator
     # chain deterministically inside the call, never leave it suspended
     # for the GC's asyncgen finalizer waves the loop-leak guard names.
-    async with aclosing(handle.progress_stream()) as stream:
-        async for event in stream:
-            seen.append((event.kind, event.seq))
-            if event.terminal:
-                break
+    try:
+        async with aclosing(handle.progress_stream()) as stream:
+            async for event in stream:
+                seen.append((event.kind, event.seq))
+                if event.terminal:
+                    break
+    finally:
+        await client.close()
 
     assert seen == [
         ("progress", 5),

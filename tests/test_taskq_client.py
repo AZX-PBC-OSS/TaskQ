@@ -688,6 +688,7 @@ class _ObservedLiveRedis:
     def __init__(self, client: Any) -> None:
         self.client = client
         self.aclose_calls = 0
+        self.pubsub_calls = 0
 
     async def initialize(self) -> Self:
         await self.client.initialize()
@@ -697,6 +698,7 @@ class _ObservedLiveRedis:
         return bool(await self.client.ping())
 
     def pubsub(self) -> Any:
+        self.pubsub_calls += 1
         return self.client.pubsub()
 
     async def aclose(self) -> None:
@@ -830,11 +832,29 @@ class TestLiveRedisCredentialInjection:
             consumer = asyncio.create_task(_consume())
             channel = progress_channel(_SCHEMA_LABEL, handle.job_id)
 
-            async def _subscribed() -> bool:
-                return channel.encode() in await built[0].client.pubsub_channels()
+            async def _subscribed(client: _ObservedLiveRedis) -> bool:
+                if client.pubsub_calls < 1:
+                    return False
+                counts = await client.client.pubsub_numsub(channel)
+                return any(name == channel.encode() and count >= 1 for name, count in counts)
 
-            await wait_for_condition(_subscribed, description="the job's Redis subscription")
+            await wait_for_condition(
+                lambda: _subscribed(built[0]), description="the job's Redis subscription"
+            )
             await tq.reload_credentials()
+            assert len(built) == 2
+            assert built[0].aclose_calls == 1, "the rotation must release the handle it replaced"
+            assert built[1].aclose_calls == 0
+            # Wait until the open stream has moved its subscription onto the
+            # replacement handle before writing terminal state; otherwise the
+            # safety-net Postgres poll would terminate the stream even if the
+            # subscription stayed on or resurrected built[0].
+            await wait_for_condition(
+                lambda: _subscribed(built[1]),
+                description="the job's Redis subscription on the replacement handle",
+            )
+            assert built[0].pubsub_calls == 1
+            assert built[1].pubsub_calls == 1
             await _set_job_status(tq.pg_pool, _SCHEMA_LABEL, handle.job_id, "succeeded")
             await asyncio.wait_for(consumer, timeout=5.0)
 
@@ -845,6 +865,9 @@ class TestLiveRedisCredentialInjection:
                 consumer.cancel()
                 await asyncio.gather(consumer, return_exceptions=True)
             await tq.close()
+
+        assert built[0].aclose_calls == 1
+        assert built[1].aclose_calls == 1, "close() must release the terminal handle"
 
     async def test_progress_streams_follow_the_rotated_redis_generation(
         self, pg_dsn: str, module_redis_url: str, monkeypatch: pytest.MonkeyPatch

@@ -190,7 +190,8 @@ deployments need one more decision:
 
 - **No Redis (Postgres-only).** Pass `enable_redis=False`. The client then
   carries no broker at all - `redis_configured` is `False`, `redis_client` is
-  `None`, and a `TASKQ_REDIS_URL` the shared settings (or the environment)
+  `None` while open (raising `ClientNotOpenError` before open and after close),
+  and a `TASKQ_REDIS_URL` the shared settings (or the environment)
   happen to carry is ignored, without mutating those settings. Combining the
   opt-out with an explicit `redis_url`, `redis_client`, `redis_factory`,
   `redis_provider` or `redis_protocol` raises `ValueError`: the two contradict
