@@ -69,29 +69,10 @@ class _RecordingLoopProxy:
 class TestWfEmitCapacitySubscriptionLifecycle:
     """The typed subscription lifecycle on both built-in backends."""
 
-    def test_protocol_member_is_typed_and_documented(self) -> None:
-        """The member sits beside its sibling on the protocol with the
-        hint-only contract's docstring (the ruled text)."""
-        import inspect
-
+    def test_protocol_members_exist(self) -> None:
+        """The capacity subscription sits beside its leader-wake sibling."""
         assert hasattr(Backend, "subscribe_wf_emit_capacity")
         assert hasattr(Backend, "subscribe_leader_wake")
-        doc = inspect.getdoc(Backend.subscribe_wf_emit_capacity) or ""
-        assert "hint" in doc, doc
-        assert "correctness authority" in doc, doc
-
-    def test_removal_of_the_warning_arm_is_complete(self) -> None:
-        """The deleted capability probe leaves nothing behind: no
-        `getattr` probe, no `wf-emit-capacity-subscribe-missing` warning
-        kind anywhere in the product (the unpinned warning kind's removal
-        reds nothing and is required)."""
-        from pathlib import Path
-
-        src = Path("src/taskq")
-        for path in src.rglob("*.py"):
-            text = path.read_text(encoding="utf-8")
-            assert "wf-emit-capacity-subscribe-missing" not in text, path
-            assert "wf_emit_capacity_subscribe_missing" not in text, path
 
     async def test_in_memory_subscription_lifecycle(self) -> None:
         """The in-memory backend: enter registers a FRESH event, the

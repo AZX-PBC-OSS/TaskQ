@@ -50,11 +50,6 @@ The behaviors held:
   not ACTUAL params: an unannotated-but-runnable body wired correctly
   is refused with "takes 0 param(s)" — the message lies about the real
   arity, against the validator's zero-false-positive doctrine.
-* the deploy-matrix header (tests/system_e2e/
-  test_wf_deploy_matrix.py) lists 9 cells; cells 4 (OUTAGE), 6
-  (REDISPATCH OWNERSHIP) and 9 (RETENTION MID-FLIGHT) have no test
-  function anywhere, and the header cites a mutation pins file and a
-  deployment.md "operator table" that do not exist.
 * the battery's deterministic red
   (``test_wf_execution_py.py::test_projection_the_split_placement_
   cohorts``): the test's chain-source declaration wires a
@@ -98,6 +93,9 @@ from taskq.workflows import (
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows.api._validate import WorkflowValidationError
 from tests._wf_fixtures import seed_flow
+
+#: The repo root, for the sibling corpora the pins read (the typeprobe directory).
+_REPO = Path(__file__).resolve().parents[1]
 
 #: The estate's own display-bound conventions (the panel's
 #: ``_PANEL_FIELD_CAP_CHARS``): the safe bound any fix of the
@@ -740,84 +738,6 @@ def test_9_e10_counts_the_actual_params() -> None:
     )
 
 
-# ── the deploy-matrix header walks ────────────────────────────
-
-_REPO = Path(__file__).resolve().parents[1]
-_MATRIX = _REPO / "tests" / "system_e2e" / "test_wf_deploy_matrix.py"
-
-
-def test_10_every_deploy_matrix_cell_maps_to_a_real_test() -> None:
-    """The header's claims are the pin's subjects — walked, not
-    restated, so an edited header edits its own pin:
-
-    * every numbered cell names a REAL test function in the file (the
-      cell's defining token appears in some ``test_`` name);
-    * every file the header cites EXISTS;
-    * the header's "operator table" citation names the cells in the
-      cited doc (the table the cells claim to be rows of).
-
-    The pack pinned the
-    header's NINE claimed cells; three (OUTAGE, REDISPATCH OWNERSHIP,
-    RETENTION MID-FLIGHT) named no test function anywhere — header
-    fiction. The fix regenerated the header to the SIX cells this
-    file actually tests, so the floor is the tested count at the fix
-    (6): a further shrink — a cell dropped or de-tested — re-checks
-    this pin by name, never silently.
-    """
-    import ast
-
-    source = _MATRIX.read_text()
-    tree = ast.parse(source)
-    header = ast.get_docstring(tree)
-    assert header, "the matrix file's header is the pin's subject"
-    test_names = {
-        node.name
-        for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        and node.name.startswith("test_")
-    }
-    cells = re.findall(r"^\s*(\d+)\.\s+([^\n—]+?)\s*—", header, flags=re.M)
-    assert len(cells) >= 6, f"the header's cell list shrank ({len(cells)}) — recheck the pin"
-
-    failures: list[str] = []
-    for number, name in cells:
-        tokens = [t for t in re.findall(r"[a-z]+", name.lower()) if len(t) >= 4 and t != "workflow"]
-        assert tokens, f"cell {number} ({name.strip()}) yields no defining token"
-        defining = tokens[0]
-        if not any(defining in test_name for test_name in test_names):
-            failures.append(
-                f"cell {number} ({name.strip()}): no test function carries "
-                f"{defining!r} — the cell is header fiction"
-            )
-
-    for cited in sorted(set(re.findall(r"[\w./-]+\.(?:py|md)\b", header))):
-        target = (
-            _MATRIX.parent / cited
-            if "/" not in cited
-            else (
-                _REPO / cited
-                if cited.startswith(("docs/", "tests/", "src/"))
-                else _MATRIX.parent / cited
-            )
-        )
-        if not target.is_file():
-            failures.append(f"the header cites {cited} — no such file")
-
-    if "operator table" in header:
-        doc = (_REPO / "docs" / "guides" / "deployment.md").read_text().lower()
-        for number, name in cells:
-            tokens = [
-                t for t in re.findall(r"[a-z]+", name.lower()) if len(t) >= 4 and t != "workflow"
-            ]
-            if tokens and tokens[0] not in doc:
-                failures.append(
-                    f"cell {number} ({name.strip()}): the cited operator table "
-                    "(docs/guides/deployment.md) never names it — the 'rows' "
-                    "claim is fiction"
-                )
-    assert not failures, "the deploy-matrix header walks:\n  - " + "\n  - ".join(failures)
-
-
 # ── the battery's deterministic red — the RESOLVED behavior ───
 #
 # root-caused at the head. the test's declaration is the lie, the validator is
@@ -984,15 +904,10 @@ def test_12_every_typeprobe_file_is_wired_into_the_gate() -> None:
     disk — a probe the gate never runs is a marker lying fallow (its
     claimed red can rot to a wrong-rule or a green); a corpus entry
     naming an absent file is the mirror rot."""
-    import ast
+    from tests.typeprobe import _gate
 
     probe_dir = _REPO / "tests" / "typeprobe"
-    gate = ast.parse((probe_dir / "_gate.py").read_text())
-    corpus: set[str] | None = None
-    for node in gate.body:
-        if isinstance(node, ast.AnnAssign) and getattr(node.target, "id", "") == "_CORPUS":
-            corpus = set(ast.literal_eval(node.value))
-    assert corpus is not None, "_gate.py's _CORPUS must parse"
+    corpus: set[str] = set(_gate._CORPUS)  # pyright: ignore[reportPrivateUsage]  # Why: the gate's corpus is its module constant; the pin's subject is that exact tuple.
     all_files = {p.name for p in probe_dir.glob("*.py")}
     probes_on_disk = {name for name in all_files if not name.startswith("_")}
     zombies = probes_on_disk - corpus

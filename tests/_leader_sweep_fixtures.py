@@ -12,7 +12,11 @@ import asyncio
 import contextlib
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
+from typing import Any
+
+import pytest
 
 from taskq._ids import new_uuid
 from taskq.backend.clock import Clock
@@ -20,6 +24,8 @@ from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
+from taskq.worker import _leader_sweeps
+from taskq.worker._leader_shared import SweepContext
 from taskq.worker.deps import WorkerDeps
 from taskq.worker.leader import MaintenanceLeader
 
@@ -27,6 +33,7 @@ __all__ = [
     "FakeConn",
     "FakePool",
     "_WorkflowCapableBackend",
+    "_capture_sweep_specs",
     "_make_deps",
     "_make_leader",
     "_mem_backend",
@@ -176,6 +183,34 @@ def _make_deps(
 def _mem_backend() -> InMemoryBackend:
     """InMemoryBackend wired to the standard FakeClock start time."""
     return InMemoryBackend(clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)))
+
+
+async def _capture_sweep_specs(monkeypatch: pytest.MonkeyPatch, deps: WorkerDeps) -> dict[str, Any]:
+    """Build the production sweep table without running any of its rows."""
+    real_spec = _leader_sweeps._SweepSpec  # pyright: ignore[reportPrivateUsage]  # Why: the production table's row type is module-private; the check observes its construction.
+    specs: dict[str, Any] = {}
+
+    def _recording_spec(*args: object, **kwargs: object) -> Any:
+        spec: Any = real_spec(*args, **kwargs)  # pyright: ignore[reportCallIssue]  # Why: forwards the production dataclass's own signature unchanged.
+        specs[spec.name] = spec
+        return replace(spec, gated_on=("_capture_runs_no_sweep",))
+
+    monkeypatch.setattr(_leader_sweeps, "_SweepSpec", _recording_spec)
+    ctx = SweepContext(
+        deps=deps,
+        backend=object(),  # type: ignore[arg-type]  # Why: every row is gated off, so the loop never touches the backend.
+        clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)),
+        worker_id=new_uuid(),
+    )
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
+    try:
+        await wait_for_condition(
+            lambda: bool(specs), description="the leader sweep table must be constructed"
+        )
+    finally:
+        await _stop_loop(task, shutdown, delay=0.0)
+    return specs
 
 
 def _make_leader(

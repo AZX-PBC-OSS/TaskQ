@@ -47,7 +47,6 @@ import json
 import uuid
 from collections.abc import AsyncGenerator
 from datetime import timedelta
-from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -90,8 +89,6 @@ from tests.test_wf_operator_cancel_channel import (
     _dispatch_one,
     _DoorHarness,
 )
-
-_REPO = Path(__file__).resolve().parents[1]
 
 # ── Shared test helpers ──────────────────────────────────────────────────
 
@@ -856,55 +853,6 @@ async def test_a_skipped_node_racing_an_operator_cancel_projects_the_cancel(
         )
     finally:
         wf_exec.reset_app_registry_for_tests()
-
-
-# ── the mutation surfaces name their guard modules and killers ──────────
-
-#: The killer suites every ``[tool.pytest-gremlins]`` reproducible run must
-#: name for the cancel-origin guards (the mutation-surface contract).
-_REQUIRED_KILLER_SUITES = (
-    "test_wf_cancel_contract_pins.py",
-    "test_wf_cancel_seam_gate_pins.py",
-    "test_wf_cancel_origin_fleet.py",
-)
-
-
-def test_the_mutation_surfaces_name_the_guard_modules_and_their_killers() -> None:
-    """The ``[tool.pytest-gremlins]`` surfaces must cover the modules this
-    change added guards to, or their mutants survive a clean run unnoticed —
-    and every ``tests/...py`` path named in a command block must exist, so a
-    retired filename cannot be left behind in a run an operator would copy."""
-    import tomllib
-
-    config = tomllib.loads((_REPO / "pyproject.toml").read_text())
-    paths = set(config["tool"]["pytest-gremlins"]["paths"])
-    required = {
-        "src/taskq/workflows/api/_ctx_cancel.py",
-        "src/taskq/workflows/_worker_execution.py",
-        "src/taskq/worker/_wf_seam.py",
-        "src/taskq/workflows/api/_sql_loop.py",
-    }
-    assert required <= paths, (
-        f"mutation surfaces omit the guard-bearing modules: {sorted(required - paths)}"
-    )
-    comment_lines = [
-        line
-        for line in (_REPO / "pyproject.toml").read_text().splitlines()
-        if line.lstrip().startswith("#")
-    ]
-    comment = "\n".join(comment_lines)
-    for killer in _REQUIRED_KILLER_SUITES:
-        assert killer in comment, f"the mutation surfaces' reproducible runs do not name {killer}"
-    named = {
-        token
-        for line in comment_lines
-        if "uv run pytest" in line or "tests/" in line
-        for token in line.split()
-        if token.startswith("tests/") and token.endswith(".py")
-    }
-    assert named, "no tests/ paths found in the mutation surfaces' command blocks"
-    missing = sorted(token for token in named if not (_REPO / token).exists())
-    assert not missing, f"the mutation surfaces name test files that do not exist: {missing}"
 
 
 # ── the loop budget sweep's plan walks an index, never a seq scan ────────

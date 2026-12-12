@@ -15,7 +15,6 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import timedelta
-from pathlib import Path
 
 import asyncpg
 import pytest
@@ -419,32 +418,41 @@ async def test_pin_2_dispatch_fence_refuses_post_cancel_claim(
 # ── Pin 21: the sweep arms are wired (the registration is the fix) ──────
 
 
-def test_pin_21_sweep_arms_wired_into_the_maintenance_loop() -> None:
+async def test_pin_21_sweep_arms_wired_into_the_maintenance_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The three healing arms (the lock-first re-derive + fire, the outbox
     drain, the phantom reaper) are REGISTERED in the leader's maintenance
     sweep loop — the registration was the gap: the arms existed in
     ``taskq.workflows._sweep`` and nothing outside the package called
-    them, so the healing was unreachable in production. The pin rejects
-    an unwired arm (a spec deleted from the tick table reds) and the
-    §16.1 import law (importing the worker module never imports
-    ``taskq.workflows`` at module scope — the arms' imports stay lazy,
-    inside the spec calls)."""
-    import subprocess  # Why: the pin is the ticket's grep shape.
+    them, so the healing was unreachable in production.
+
+    Registration is observed where the loop builds its table: the row type
+    is replaced by a recorder that returns the real row with its capability
+    gate closed, so the table is constructed and the loop runs no sweep. The
+    ordering and per-row discipline assertions live in
+    ``tests/test_leader_sweep_tick_table.py``.
+
+    The second leg is the §16.1 import law: a fresh interpreter importing
+    the worker module must leave ``taskq.workflows`` unimported (the arms
+    ride per-call imports; a module-scope import of the package in the
+    sweep loop is the rejected shape)."""
+    import subprocess  # Why: fresh-interpreter check, fixed argv, the repo's own package.
     import sys
 
-    source = (
-        Path(__file__).parent.parent / "src" / "taskq" / "worker" / "_leader_sweeps.py"
-    ).read_text()
+    from tests._leader_sweep_fixtures import _capture_sweep_specs, _make_deps
+
+    registered = await _capture_sweep_specs(
+        monkeypatch, _make_deps(is_leader=True, sweep_interval=60.0)
+    )
     for arm in ("wf_join_rederive", "wf_outbox_drain", "wf_phantom_reap"):
-        assert f'name="{arm}"' in source, (
+        assert arm in registered, (
             f"the {arm} sweep arm is not registered in the leader's "
             "maintenance sweep loop — the healing is unreachable in production"
         )
-    # The lazy-import law: a fresh interpreter importing the worker module
-    # must leave taskq.workflows unimported (the arms ride per-call
-    # imports; a module-scope import of the package in the sweep loop is
-    # the rejected shape).
-    out = subprocess.run(  # Why: fresh-interpreter probe, fixed argv, the repo's own package.
+
+    lazy_import = await asyncio.to_thread(
+        subprocess.run,  # Why: fresh-interpreter check, fixed argv, the repo's own package.
         [
             sys.executable,
             "-c",
@@ -454,8 +462,8 @@ def test_pin_21_sweep_arms_wired_into_the_maintenance_loop() -> None:
         text=True,
         check=True,
         timeout=60,
-    ).stdout
-    assert "False" in out, out
+    )
+    assert "False" in lazy_import.stdout, lazy_import.stdout
 
 
 # ── Pin 8: misnamed-child (blocked-with-reason, never a silent fire) ────

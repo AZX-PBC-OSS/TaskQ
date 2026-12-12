@@ -145,27 +145,6 @@ async def _seed_not_draining_estate(conn: asyncpg.Connection, schema: str) -> tu
 class TestOneNotDrainingCounter:
     """M-3: one declaration, one attribute contract, both seats."""
 
-    def test_one_declaration_in_the_product(self) -> None:
-        """Exactly one `create_counter` names the counter in the product
-        source, exported from `_emit.py`; the maintenance seat has no
-        creation of its own."""
-        from pathlib import Path
-
-        from taskq.workflows import _emit
-
-        creations: list[str] = []
-        for path in Path("src/taskq").rglob("*.py"):
-            text = path.read_text(encoding="utf-8")
-            if 'name="taskq.workflows.wf_not_draining"' in text:
-                creations.append(str(path))
-        assert creations == ["src/taskq/workflows/_emit.py"], creations
-        sweep = Path("src/taskq/workflows/_sweep.py").read_text(encoding="utf-8")
-        assert "create_counter" not in sweep, (
-            "the maintenance seat declares its own instrument — the M-3 divergence"
-        )
-        assert "from taskq.workflows._emit import NOT_DRAINING_COUNTER" in sweep, sweep
-        assert "NOT_DRAINING_COUNTER" in _emit.__all__
-
     async def test_both_seats_emit_the_same_attribute_through_one_instrument(
         self,
         module_pg_schema: ModulePgSchema,

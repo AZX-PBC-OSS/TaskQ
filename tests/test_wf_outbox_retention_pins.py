@@ -78,14 +78,10 @@ async def test_delivered_outbox_ttl_prunes_delivered_only(
     assert [r["id"] for r in surviving] == sorted([fresh_delivered, old_undelivered])
 
 
-async def test_outbox_retention_wiring_is_registered_with_the_disable_sentinel(
-    wf_conn: asyncpg.Connection, wf_schema: str
-) -> None:
-    """The TTL arm's WIRING: the leader's sweep table carries it (the
-    registration WAS the D2's own finding class — the arms existed,
-    nothing called them), and ``timedelta(0)`` is the disable sentinel
-    (the deletion-sweep family's zero-means-off, the period gate's
-    enforcement point); the DEFAULT keeps the TTL alive (24h) — the
+def test_outbox_retention_zero_period_disables_and_the_default_keeps_it() -> None:
+    """The disable sentinel and the default: ``timedelta(0)`` switches the
+    TTL arm off (the deletion-sweep family's zero-means-off, the period
+    gate's enforcement point); the DEFAULT keeps it alive (24h) — the
     retention policy's row exists by default, never opt-in."""
     from taskq.settings import WorkerSettings
 
@@ -102,25 +98,6 @@ async def test_outbox_retention_wiring_is_registered_with_the_disable_sentinel(
         {"TASKQ_PG_DSN": "postgresql://x:x@localhost/x"}, validate=False
     )
     assert defaults.workflow_outbox_retention_period == timedelta(hours=24)
-
-    # The sweep table registers both arms (the registration-was-the-gap
-    # class: an arm nothing calls is a silent fix).
-    specs = _registered_spec_names()
-    assert "wf_outbox_retention" in specs
-    assert "wf_hold_stamp_reconcile" in specs
-
-
-def _registered_spec_names() -> set[str]:
-    """The sweep table's names, read from the module's own text (the
-    specs tuple is built inside _sweep_loop — the source grep is the
-    honest structural read for a registration pin)."""
-    import inspect
-    import re
-
-    import taskq.worker._leader_sweeps as sweeps_mod
-
-    text = inspect.getsource(sweeps_mod)
-    return set(re.findall(r'name="(wf_[a-z_]+)"', text))
 
 
 async def test_outbox_retention_disabled_by_zero_never_deletes(

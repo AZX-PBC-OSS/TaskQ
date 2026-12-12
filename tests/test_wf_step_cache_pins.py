@@ -572,16 +572,12 @@ async def test_the_sweep_prunes_expired_rows_only(
     assert surviving == {fresh_addr}, f"the sweep kept {surviving!r} — the expired row survived"
 
 
-async def test_the_retention_arm_is_registered_with_the_disable_sentinel(
-    wf_conn: asyncpg.Connection, wf_schema: str
-) -> None:
-    """The retention arm's WIRING: the leader's sweep table carries it
-    (an arm nothing calls is a silent fix), and ``timedelta(0)`` is the
-    disable sentinel (the deletion-sweep family's zero-means-off); the
-    DEFAULT keeps the arm alive. The setting is the arm's CADENCE, and the
-    loop-level contract (first eligible tick runs, then at most once per
-    period, never at zero) is pinned behaviourally in
-    ``tests/test_leader_sweep_tick_table.py``."""
+def test_the_sweep_period_is_the_disable_sentinel_and_the_default() -> None:
+    """The setting's two faces: ``timedelta(0)`` is the disable sentinel
+    (the deletion-sweep family's zero-means-off) and the DEFAULT keeps the
+    arm alive. The setting is the arm's CADENCE, and the loop-level contract
+    (first eligible tick runs, then at most once per period, never at zero)
+    is pinned behaviourally in ``tests/test_leader_sweep_tick_table.py``."""
     from taskq.settings import WorkerSettings
 
     settings = WorkerSettings.load_from_dict(
@@ -597,22 +593,3 @@ async def test_the_retention_arm_is_registered_with_the_disable_sentinel(
         {"TASKQ_PG_DSN": "postgresql://x:x@localhost/x"}, validate=False
     )
     assert defaults.workflow_step_cache_sweep_period == timedelta(hours=1)
-
-    specs = _registered_spec_names()
-    assert "wf_step_cache_retention" in specs, (
-        f"the sweep table registers {sorted(specs)} — the step-cache "
-        "retention arm exists but nothing calls it (the silent-fix class)"
-    )
-
-
-def _registered_spec_names() -> set[str]:
-    """The sweep table's names, read from the module's own text (the
-    specs tuple is built inside _sweep_loop — the source grep is the
-    honest structural read for a registration pin)."""
-    import inspect
-    import re
-
-    import taskq.worker._leader_sweeps as sweeps_mod
-
-    src = inspect.getsource(sweeps_mod)
-    return set(re.findall(r'name="([a-z0-9_]+)"', src))

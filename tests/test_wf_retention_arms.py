@@ -43,10 +43,7 @@ documents, one face across the five arms), the seeds override
 ``finished_at``, wf_edge's only honest age clock — the table has no
 timestamp column of its own), and no test sleeps.
 
-The structural red, recorded (the arms did not exist on origin/main):
-``git show origin/main:src/taskq/workflows/_sweep.py | grep -c
-"prune_wf_edge"`` → 0. The behavioral red is the zero-period negative
-control below.
+The behavioral red is the zero-period negative control below.
 """
 
 from __future__ import annotations
@@ -409,30 +406,6 @@ async def test_zero_period_is_the_disable_sentinel_and_the_default(
     for table in _TABLES:
         remaining = await _count(wf_conn, wf_schema, table, flow_id)
         assert remaining == 1, f"{table} moved under a zero period — the disable sentinel failed"
-
-    # The registration-was-the-gap class: the sweep table carries all
-    # five arms (an arm nothing calls is a silent fix).
-    specs = _registered_spec_names()
-    assert {
-        "wf_edge_retention",
-        "wf_join_fire_retention",
-        "wf_step_ledger_retention",
-        "wf_signals_retention",
-        "wf_node_progress_retention",
-    } <= specs
-
-
-def _registered_spec_names() -> set[str]:
-    """The sweep table's names, read from the module's own text (the
-    specs tuple is built inside _sweep_loop — the source grep is the
-    honest structural read for a registration pin)."""
-    import inspect
-    import re
-
-    import taskq.worker._leader_sweeps as sweeps_mod
-
-    text = inspect.getsource(sweeps_mod)
-    return set(re.findall(r'name="(wf_[a-z_]+)"', text))
 
 
 # ── (d) the batch bound honored ─────────────────────────────────────────
@@ -954,129 +927,6 @@ async def test_null_stamp_busy_shape_warning_not_starved(
     assert warnings[0]["table"] == "wf_edge"
 
 
-# ── (j) H-B2: the arms' batch derives from the prune family's own knob ──
-
-
-def test_arms_batch_derives_from_the_prune_family_knob() -> None:
-    """PIN (j): the five flow-history arms borrowed
-    ``event_writer_batch_size`` (100) — a 10M backlog = ~35 days per
-    table. The wiring is the prune family's own knob
-    (``prune_batch_size``, the deletion-sweep family's batch), asserted
-    structurally (the AST read of the five closures: the batch keyword
-    names prune_batch_size, the event-writer's name appears in none) +
-    the settings pin (the knob exists, positive, the prune family's
-    default). The closures also wire each arm's ROOTLESS pass (the
-    registration-was-the-gap class: a leg nothing calls is a silent
-    fix)."""
-    import ast
-    import inspect
-
-    import taskq.worker._leader_sweeps as sweeps_mod
-    from taskq.constants import DEFAULT_PRUNE_BATCH_SIZE
-    from taskq.settings import WorkerSettings
-
-    dsn = {"TASKQ_PG_DSN": "postgresql://x:x@localhost/x"}
-    s = WorkerSettings.load_from_dict(dsn, validate=False)
-    assert s.prune_batch_size >= 1
-    assert s.prune_batch_size == DEFAULT_PRUNE_BATCH_SIZE
-
-    closures = (
-        "wf_edge_retention_call",
-        "wf_join_fire_retention_call",
-        "wf_step_ledger_retention_call",
-        "wf_signals_retention_call",
-        "wf_node_progress_retention_call",
-    )
-    rootless_arms = (
-        "prune_wf_edge_rootless",
-        "prune_wf_join_fire_rootless",
-        "prune_wf_step_ledger_rootless",
-        "prune_wf_signals_rootless",
-        "prune_wf_node_progress_rootless",
-    )
-    tree = ast.parse(inspect.getsource(sweeps_mod))
-    found: dict[str, ast.AsyncFunctionDef] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.AsyncFunctionDef) and node.name in closures:
-            found[node.name] = node
-    assert set(found) == set(closures), (
-        f"the five retention closures are missing from the sweep loop: {set(closures) - set(found)}"
-    )
-    for name, rootless in zip(closures, rootless_arms, strict=True):
-        fn = found[name]
-        knob_calls, borrowed, rootless_calls = 0, 0, 0
-        for call in ast.walk(fn):
-            if not isinstance(call, ast.Call):
-                continue
-            if isinstance(call.func, ast.Name) and call.func.id == rootless:
-                rootless_calls += 1
-            for kw in call.keywords:
-                if kw.arg != "batch_size":
-                    continue
-                spelled = ast.unparse(kw.value)
-                if spelled == "ctx.deps.settings.prune_batch_size":
-                    knob_calls += 1
-                elif spelled == "ctx.deps.settings.event_writer_batch_size":
-                    borrowed += 1
-        assert knob_calls >= 1, (
-            f"{name} does not take the prune family's own batch knob "
-            "(H-B2: the borrowed event_writer_batch_size)"
-        )
-        assert borrowed == 0, f"{name} still borrows event_writer_batch_size (H-B2)"
-        assert rootless_calls == 1, (
-            f"{name} never calls {rootless} — the rootless leg is not "
-            "wired (the registration-was-the-gap class)"
-        )
-
-
-# ── (j2) the outbox/step-cache arms' batch: the same prune-family knob ───
-
-
-def test_outbox_and_step_cache_arms_derive_from_the_prune_family_knob() -> None:
-    """PIN (j2) — the mirror of (j) for the two DERIVED-DATA retention
-    arms: the delivered outbox's TTL arm and the step cache's
-    expired-corpses arm borrowed ``event_writer_batch_size`` (100) the
-    same way the five flow-history arms did (the same class —
-    a monotone population drained 100 rows per pass). Their wiring is
-    the prune family's own knob (``prune_batch_size``, the
-    deletion-sweep family's batch both arms' docstrings already
-    promise), asserted structurally: the AST read of the two closures —
-    the batch keyword names prune_batch_size, the event-writer's name
-    appears in neither."""
-    import ast
-    import inspect
-
-    import taskq.worker._leader_sweeps as sweeps_mod
-
-    closures = ("wf_outbox_retention_call", "wf_step_cache_retention_call")
-    tree = ast.parse(inspect.getsource(sweeps_mod))
-    found: dict[str, ast.AsyncFunctionDef] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.AsyncFunctionDef) and node.name in closures:
-            found[node.name] = node
-    assert set(found) == set(closures), (
-        f"the retention closures are missing from the sweep loop: {set(closures) - set(found)}"
-    )
-    for name, fn in found.items():
-        knob_calls, borrowed = 0, 0
-        for call in ast.walk(fn):
-            if not isinstance(call, ast.Call):
-                continue
-            for kw in call.keywords:
-                if kw.arg != "batch_size":
-                    continue
-                spelled = ast.unparse(kw.value)
-                if spelled == "ctx.deps.settings.prune_batch_size":
-                    knob_calls += 1
-                elif spelled == "ctx.deps.settings.event_writer_batch_size":
-                    borrowed += 1
-        assert knob_calls >= 1, (
-            f"{name} does not take the prune family's own batch knob "
-            "(the borrowed event_writer_batch_size is H-B2's class)"
-        )
-        assert borrowed == 0, f"{name} still borrows event_writer_batch_size (H-B2)"
-
-
 # ── (k) the: one clock face across the five arms' statements ───────────
 
 
@@ -1361,49 +1211,83 @@ async def test_rootless_walk_advances_past_a_live_pk_front(
 #    the tick-8 spike spread across the ticks ─────────────────────────────
 
 
-def test_rootless_gates_fire_phase_offset_never_two_in_one_tick() -> None:
-    """PIN (q): the five gates' counters ran in LOCKSTEP (every 8th call,
-    all five) — on tick 8 all five rootless walks + the five flows-side
-    passes ran in one tick (the rejected spike). The per-arm phase
-    offset (``turns % 8 == arm_index % 8``) spreads them: over 16
-    consecutive ticks each arm's rootless pass fires exactly TWICE and
-    never two in one tick. The behavioral read drives the gate factory;
-    the AST read pins the loop's WIRING (the five construction sites
-    carry the five distinct phases, in spec order)."""
-    import ast
-    import inspect
+async def test_leader_retention_arms_use_prune_batches_and_offset_rootless_passes(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The production closures bind ``prune_batch_size`` to every real
+    retention statement, and their constructed gates delete one distinct
+    rootless orphan per turn across two cycles rather than running all five
+    walks together or firing only once."""
+    from taskq.worker import _leader_sweeps
+    from tests._leader_sweep_fixtures import _capture_sweep_specs, _make_deps
+    from tests._wf_fixtures import StatementRecordingPool
 
-    import taskq.worker._leader_sweeps as sweeps_mod
-    from taskq.worker._leader_sweeps import _WF_ROOTLESS_PASS_EVERY, _wf_rootless_gate
+    recording = StatementRecordingPool(wf_pool)
+    deps = _make_deps(is_leader=True, sweep_interval=60.0)
+    deps.dispatcher_pool = recording  # type: ignore[assignment]  # Why: the recording proxy delegates the real pool's full connection surface.
+    deps.settings.schema_name = wf_schema
+    deps.settings.prune_batch_size = 1
+    deps.settings.event_writer_batch_size = 100
+    for arm in ("edge", "join_fire", "step_ledger", "signals", "node_progress"):
+        setattr(deps.settings, f"workflow_{arm}_retention_period", _RETENTION)
+    deps.settings.workflow_outbox_retention_period = _RETENTION
+    specs = await _capture_sweep_specs(monkeypatch, deps)
 
-    arms = ("wf_edge", "wf_join_fire", "wf_step_ledger", "wf_signals", "wf_node_progress")
-    gates = [_wf_rootless_gate(arm, i) for i, arm in enumerate(arms)]
-    fires: dict[str, list[int]] = {arm: [] for arm in arms}
-    for tick in range(1, 17):
-        for arm, gate in zip(arms, gates, strict=True):
-            if gate():
-                fires[arm].append(tick)
-    for i, arm in enumerate(arms):
-        assert len(fires[arm]) == 2, f"{arm} fired {len(fires[arm])}x over 16 ticks"
-        expected = [tick for tick in range(1, 17) if tick % _WF_ROOTLESS_PASS_EVERY == i]
-        assert fires[arm] == expected, f"{arm} fired on {fires[arm]}, expected {expected}"
-    per_tick = [sum(1 for arm in arms if tick in fires[arm]) for tick in range(1, 17)]
-    assert max(per_tick) <= 1, (
-        f"two rootless passes fired in one tick (the spike came back): {per_tick}"
+    async def seed_orphans() -> None:
+        # The flows-side passes cannot see these rows, so a positive return
+        # identifies the rootless pass that actually ran. Fresh rows in the
+        # second cycle distinguish a recurring cadence from a one-shot gate.
+        orphan_flow = new_uuid()
+        await _seed_edge(wf_conn, wf_schema, orphan_flow)
+        await _seed_join_fire(wf_conn, wf_schema, orphan_flow, age=_OLD)
+        await _seed_ledger(
+            wf_conn,
+            wf_schema,
+            orphan_flow,
+            status="succeeded",
+            age=_OLD,
+            step_key="orphan",
+        )
+        await _seed_signal(wf_conn, wf_schema, orphan_flow, status="held", age=_OLD, name="orphan")
+        await _seed_progress(wf_conn, wf_schema, new_uuid(), age=_OLD, channel="orphan")
+
+    await seed_orphans()
+
+    arms = (
+        "wf_edge_retention",
+        "wf_join_fire_retention",
+        "wf_step_ledger_retention",
+        "wf_signals_retention",
+        "wf_node_progress_retention",
     )
+    cadence = _leader_sweeps._WF_ROOTLESS_PASS_EVERY  # pyright: ignore[reportPrivateUsage]  # Why: the production cadence defines the constructed gates' full cycle.
+    for call in range(1, cadence * 2 + 1):
+        if call == cadence + 1:
+            await seed_orphans()
+        fired: list[str] = []
+        for arm in arms:
+            before = len(recording.statements)
+            if await specs[arm].call():
+                fired.append(arm)
+            assert len(recording.statements) > before, f"{arm} issued no retention statement"
+        expected = [arm for phase, arm in enumerate(arms) if call % cadence == phase % cadence]
+        assert fired == expected, (
+            f"turn {call} deleted through {fired}, expected {expected}: "
+            "the production rootless gates must be phase-offset"
+        )
 
-    tree = ast.parse(inspect.getsource(sweeps_mod))
-    phases = [
-        call.args[1].value
-        for call in ast.walk(tree)
-        if isinstance(call, ast.Call)
-        and isinstance(call.func, ast.Name)
-        and call.func.id == "_wf_rootless_gate"
-        and len(call.args) == 2
-        and isinstance(call.args[1], ast.Constant)
-    ]
-    assert phases == [0, 1, 2, 3, 4], (
-        f"the loop's gate constructions lost the per-arm phase offsets: {phases}"
+    for arm in ("wf_outbox_retention", "wf_step_cache_retention"):
+        before = len(recording.statements)
+        await specs[arm].call()
+        assert len(recording.statements) > before, f"{arm} issued no retention statement"
+
+    wrong_binds = [args for _, args in recording.statements if not args or args[0] != 1]
+    assert not wrong_binds, (
+        "every retention statement must bind prune_batch_size=1, not the "
+        f"event-writer knob: {wrong_binds}"
     )
 
 

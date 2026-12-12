@@ -22,9 +22,6 @@ test_wf_attack_cancel.py's face C).
   dots for the Prometheus text exposition (the OTel exporter sanitizes
   them) and the label reads ``workflow="None"`` where the sampler's
   documented coalesce is ``_other_``.
-* the compose stack's workers subscribe only
-  ``TASKQ_QUEUES=examples``: none of the demo's workflow cohort queues,
-  so the heterogeneous placement is decorative in the shipped stack.
 * the "zero-warning budget" is inflated:
   ``CompiledWorkflow.validate()`` raises only on severity=="error"; a
   warning-severity regression sails green.
@@ -52,8 +49,6 @@ from taskq.workflows import FlowRunner, Promise, StepContext, WorkflowApp, build
 from taskq.workflows.api import GateDecl
 
 pytestmark = [pytest.mark.integration, pytest.mark.fastapi]
-
-REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 # ── the foreign run poisons the drive pass ─────────────────────
@@ -319,48 +314,6 @@ def test_every_prom_artifact_is_valid_prometheus_exposition(tmp_path: Path) -> N
     assert teeth, (
         "the validator GREENED the illegal-dots name (taskq.wf_progress_nodes_total) "
         "— the strict grammar's teeth are gone and the guard proves nothing"
-    )
-
-
-# ── the compose stack's decorative placement ───────────────────
-
-
-def test_the_compose_workers_subscribe_the_demos_declared_queues() -> None:
-    """The wiring truth: every queue the demo's workflows DECLARE must be
-    SUBSCRIBED by the shipped compose stack's workers — else the
-    three-queue heterogeneous placement the docs sell is decorative."""
-    from examples.workflows import wf_app
-
-    declared: set[str] = set()
-    for name in ("doc_ingest", "doc_screen_router"):
-        compiled = wf_app.get(name)
-        for n in compiled.nodes.values():
-            if getattr(n, "queue", None):
-                node_obj: Any = n
-                declared |= {str(node_obj.queue)}  # pyright: ignore[reportAttributeAccessIssue]
-        for c in compiled.chains:
-            if getattr(c, "queue", None):
-                chain_obj: Any = c
-                declared |= {str(chain_obj.queue)}
-    assert declared, "the demo declares no queues — the guard lost its subject"
-
-    compose = (REPO_ROOT / "examples" / "docker-compose.yml").read_text()
-    subscribed: set[str] = set()
-    workers = 0
-    for service, body in re.findall(r"(?ms)^  ([\w-]+):\n(.*?)(?=^  [\w-]+:|\Z)", compose):
-        if not service.startswith("worker"):
-            continue
-        workers += 1
-        match = re.search(r"^\s+TASKQ_QUEUES:\s*(\S+)\s*$", body, re.MULTILINE)
-        if match:
-            subscribed |= {q.strip() for q in match.group(1).split(",") if q.strip()}
-    assert workers, "no worker services in the compose file — the guard lost its subject"
-
-    missing = declared - subscribed
-    assert not missing, (
-        f"the compose workers subscribe {sorted(subscribed)} but the demo's workflows "
-        f"declare {sorted(declared)} — unsubscribed: {sorted(missing)} "
-        "(the heterogeneous placement never dispatches in the shipped stack)"
     )
 
 

@@ -763,14 +763,15 @@ class StatementRecordingPool:
     """A recording proxy over a REAL pool (count, never answer).
 
     Every ``acquire`` delegates to the real pool and every statement the
-    connection runs is captured (the real connection executes it). Surfaces
-    driven through this proxy therefore count their own round trips, which is
-    how a pin proves a path is O(1) in its input instead of O(N).
+    connection runs is captured with its positional binds (the real connection
+    executes it). Surfaces driven through this proxy therefore observe their
+    own round trips and parameters without answering for the database.
     """
 
     def __init__(self, pool: asyncpg.Pool) -> None:
         self._pool = pool
         self.scoped_statements: list[tuple[int, str]] = []
+        self.statements: list[tuple[str, tuple[object, ...]]] = []
 
     @asynccontextmanager
     async def acquire(self, **kwargs: object) -> AsyncGenerator[Any]:
@@ -780,24 +781,25 @@ class StatementRecordingPool:
             # pool acquisitions; proxy/object identity would not.
             scope = conn.get_server_pid()
 
-            def _record(sql: str) -> None:
+            def _record(sql: str, args: tuple[object, ...]) -> None:
                 recorder.scoped_statements.append((scope, sql))
+                recorder.statements.append((sql, args))
 
             class _RecordingConn:
                 async def fetch(self, sql: str, *args: object, **kwargs: object) -> Any:
-                    _record(sql)
+                    _record(sql, args)
                     return await conn.fetch(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
 
                 async def fetchval(self, sql: str, *args: object, **kwargs: object) -> Any:
-                    _record(sql)
+                    _record(sql, args)
                     return await conn.fetchval(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
 
                 async def fetchrow(self, sql: str, *args: object, **kwargs: object) -> Any:
-                    _record(sql)
+                    _record(sql, args)
                     return await conn.fetchrow(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
 
                 async def execute(self, sql: str, *args: object, **kwargs: object) -> Any:
-                    _record(sql)
+                    _record(sql, args)
                     return await conn.execute(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
 
                 def __getattr__(self, name: str) -> object:

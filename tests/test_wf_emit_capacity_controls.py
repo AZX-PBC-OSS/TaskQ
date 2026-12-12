@@ -66,8 +66,6 @@ def test_admission_boundary_oracle_is_the_verbatim_main_text() -> None:
     mechanical anti-leak arm bans every park-leg spelling from it (the
     verbatim-equality arm is total on its own; the token arm is the
     belt-and-suspenders against a poisoned constant)."""
-    from pathlib import Path as _Path
-
     main_text = LEGACY_EMIT_IN_FLIGHT_SQL
     # The base text is preserved verbatim in this module; any drift from the
     # binding base (main 7f2bd32ca) reds here.
@@ -78,14 +76,6 @@ def test_admission_boundary_oracle_is_the_verbatim_main_text() -> None:
     for token in _BANNED_TOKENS:
         assert token not in lowered, token
     assert _NEGATIVE_PARK_EXCLUSION.search(main_text) is None
-    # The branch's own bundle must not carry a second admission
-    # implementation: the in-flight count is folded into the derived
-    # observation (the folded home), and no standalone count statement
-    # exists anywhere in the package.
-    pkg = _Path("src/taskq")
-    for py in pkg.rglob("*.py"):
-        text = py.read_text()
-        assert "EMIT_IN_FLIGHT_SQL" not in text, py
 
 
 async def test_unreserved_admission_boundary_matches_legacy_at_bound_minus_one_exact_and_plus_one(

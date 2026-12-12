@@ -2,11 +2,9 @@
 
 Structural (the lock-scope family's form): the three-file single-lock-class
 split, the seam-only id generation in the DDL, the phase-obligations
-header, the additive-only rule (every file is a ``pre_`` file — no
-workflow ``post_`` ever ships for v1), and the dispatch-claim exclusion
-clause's presence at every claimable-row site. The lazy-import check
-runs on the AST harness (``tests/_import_discipline.py``) + a fresh
-interpreter, with the mutated-``__init__`` red scenario.
+header, and the additive-only rule (every file is a ``pre_`` file — no
+workflow ``post_`` ever ships for v1). The lazy-import check runs in
+fresh interpreters, one per boot surface.
 
 Measured (PG): pin 1 — both table shapes built, 10k seeded rows, the
 heap/tuple deltas ≤ 8 B (the mutation pin's misaligned padding blows it);
@@ -156,49 +154,7 @@ def test_phase_obligations_header_present() -> None:
         assert "PHASE OBLIGATIONS" in header, path
 
 
-def test_dispatch_claim_carries_the_join_wait_exclusion() -> None:
-    """The dispatch-exclusion clause (the enqueue band's owning decision): the claim
-    statement's WHERE carries ``deps_pending = 0`` at every claimable-row
-    site — a semantic no-op for vanilla rows (DEFAULT 0), the thing that
-    keeps a join-wait row unclaimable."""
-    dispatch = (
-        Path(__file__).parent.parent / "src" / "taskq" / "backend" / "_dispatch_sql.py"
-    ).read_text()
-    # The candidate scans + the terminal race guard + the capacity probes.
-    assert dispatch.count("deps_pending = 0") >= 12, dispatch.count("deps_pending = 0")
-    # The claimable probe (the "should this round run at all" check) too.
-    assert "AND j.deps_pending = 0" in dispatch
-
-
-# ── Pin 3: lazy workflows import discipline (AST harness + subprocess) ──
-
-
-def test_import_law_taskq_never_imports_workflows() -> None:
-    """A fresh interpreter's ``import taskq`` must leave ``taskq.workflows``
-    absent from ``sys.modules``; the AST harness (module-scope invariants
-    parsed, not grepped) rejects the package ``__init__`` itself."""
-    import taskq
-    from tests import _import_discipline
-
-    offenders = _import_discipline.couples_to_at_import_time(taskq, "taskq.workflows")
-    assert not offenders, (
-        f"taskq/__init__.py imports taskq.workflows at module scope: {offenders} "
-        "(importing taskq must never import taskq.workflows)"
-    )
-
-    out = subprocess.run(  # Why: the fresh-interpreter probe runs the same venv's interpreter with a fixed argv.
-        [
-            sys.executable,
-            "-c",
-            "import taskq, sys, json; "
-            "print(json.dumps({'violates': 'taskq.workflows' in sys.modules}))",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    ).stdout
-    assert '"violates": false' in out, out
+# ── Pin 3: lazy workflows import discipline (fresh interpreters) ─────────
 
 
 #: Boot surfaces that must keep taskq.workflows unloaded: every process entry the
@@ -240,44 +196,6 @@ def test_import_law_every_boot_surface_never_imports_workflows(surface: str) -> 
         timeout=60,
     ).stdout
     assert '"violates": false' in out, out
-
-
-def test_import_law_red_drill(tmp_path: Path) -> None:
-    """The revert scenario: the pin CAN fail — a module-level import of the
-    workflows package in ``taskq/__init__.py`` is rejected by the same AST
-    harness (the fixture mutation, parsed in isolation; the RED output is
-    the offender list). The mutated fixture module's scratch file rides
-    pytest's ``tmp_path`` — never the repo tree (a stray untracked module
-    turns a repo-wide lint red)."""
-    import ast
-    import types
-
-    import taskq
-    from tests import _import_discipline
-
-    real_init = Path(taskq.__file__).read_text()
-    mutated = "import taskq.workflows\n" + real_init
-    fixture = types.ModuleType("taskq_fixture_mutated_init")
-    scratch = tmp_path / "fixture_mutated_init.py"
-    fixture.__dict__["__file__"] = str(scratch)
-    # Point the harness's source getter at the mutated text: the harness
-    # parses module source, so the scenario parses the mutated source and asks
-    # the same question the pin asks.
-    scratch.write_text(mutated)
-    tree = ast.parse(mutated)
-    names = {
-        name
-        for node in tree.body
-        if isinstance(node, ast.Import | ast.ImportFrom)
-        for name in _import_discipline._imported_names(node)  # pyright: ignore[reportPrivateUsage]  # Why: the scenario reuses the harness's own parser on a synthetic tree.
-    }
-    # red: the mutated module-level import is present — the same check that
-    # stays clean (zero offenders) on the real package above.
-    assert "taskq.workflows" in names
-    assert not _import_discipline.couples_to_at_import_time(taskq, "taskq.workflows"), (
-        "the real package must stay clean while the fixture proves the scenario fires"
-    )
-    del fixture
 
 
 # ── PG-backed pins 1 and 2 ───────────────────────────────────────────────

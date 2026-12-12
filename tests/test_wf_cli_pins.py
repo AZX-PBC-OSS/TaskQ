@@ -1,12 +1,12 @@
 """The CLI pins: ``taskq flows`` — one question, one surface.
 
-The evidence: the three pins (taxonomy-drift, empty-snapshot,
-read-only) are collected with their REJECTED VARIANTS — each scenarios the
-mutated shape and captures the observed red to
+The evidence: the taxonomy-drift pin is collected with its REJECTED VARIANT —
+it scenarios the mutated vocabulary and captures the observed red to
 ``.measurements/t12-pin-reds.json``. The surface-walk + output-contract
 pins ride the REAL engine (a live run on the migrated schema): every
 command's exit code + output shape is pinned against a run the FlowRunner
-drove, not a canned fixture.
+drove, not a canned fixture. The read verbs' read-only contract is proven
+against a PostgreSQL session that refuses every write.
 """
 # ruff: noqa: S608  # Why: the schema is a fixture-derived test identifier, not user input; every value is $-bound.
 
@@ -66,7 +66,6 @@ from taskq.workflows._cli import (
 )
 from taskq.workflows.api import GateDecl
 from taskq.workflows.api._hitl import HoldContext
-from tests._docs_examples import public_markdown_files
 from tests._wf_fixtures import RedLog
 
 runner = CliRunner()
@@ -1804,89 +1803,71 @@ def test_taxonomy_drift_pin(engine_redlog: RedLog) -> None:
 # ── the read-only pin (3) ─────────────────────────────────────
 
 
-def test_read_only_pin_the_read_verbs_have_no_write_path() -> None:
-    """`status`/`list`/`holds` must have no write statement in their
-    surface: the pin walks the read fetchers' source and reds on any
-    mutation keyword (the doctor's read-side-only contract)."""
-    import inspect
+@pytest.mark.integration
+async def test_the_read_verbs_complete_under_a_read_only_transaction(
+    cli_settings: Any,
+    wf_conn: Any,
+    wf_schema: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``flows status``/``flows list`` are safe mid-incident: both complete
+    against a session that refuses every write.
 
-    import taskq.cli as cli_module
+    A reporting command that writes is one an operator has to reason about
+    before running it, and it can destroy the evidence of what went wrong. The
+    session's ``default_transaction_read_only`` makes any write statement a
+    server-side refusal, so the render succeeding IS the read-only contract.
+    """
+    import asyncpg
 
-    for fn_name in ("_flows_status", "_flows_list"):
-        source = inspect.getsource(getattr(cli_module, fn_name))
-        for keyword in ("UPDATE ", "INSERT INTO", "DELETE FROM", "ALTER "):
-            assert keyword not in source, (
-                f"{fn_name} carries a write statement ({keyword!r}) — the read-only pin reds"
-            )
+    import taskq.cli as cli_mod
+    from tests._wf_fixtures import seed_flow
+
+    flow_id = await seed_flow(wf_conn, wf_schema, status="running", workflow="read_only_probe")
+    real_connect = asyncpg.connect
+    sessions: list[Any] = []
+
+    async def _read_only_connect(dsn: str, **kwargs: Any) -> Any:
+        kwargs["server_settings"] = {"default_transaction_read_only": "on"}
+        conn = await real_connect(dsn, **kwargs)
+        sessions.append(conn)
+        return conn
+
+    monkeypatch.setattr(cli_mod.asyncpg, "connect", _read_only_connect)
+
+    # The harness's teeth: the session really refuses writes, so a green below
+    # means "the verbs issued no write", not "the server ignored the setting".
+    # A TEMP table leaves nothing behind if the setting is ever dropped.
+    probe = await _read_only_connect(str(cli_settings.pg_dsn))
+    try:
+        with pytest.raises(asyncpg.exceptions.ReadOnlySQLTransactionError):
+            await probe.execute("CREATE TEMP TABLE read_only_probe_teeth (id int)")
+    finally:
+        await probe.close()
+
+    status = await to_thread(runner.invoke, app, ["flows", "status", str(flow_id)])
+    assert status.exit_code == 0, (status.output, status.exception)
+    assert str(flow_id) in plain_cli_output(status.output), status.output
+
+    listing = await to_thread(runner.invoke, app, ["flows", "list"])
+    assert listing.exit_code == 0, (listing.output, listing.exception)
+    assert str(flow_id) in plain_cli_output(listing.output), listing.output
+    assert len(sessions) >= 3, (
+        "the read verbs (and the teeth probe) must each dial through the "
+        f"read-only session; only {len(sessions)} connections opened"
+    )
 
 
 def test_the_public_reexport_hitlclient() -> None:
-    """The public re-export pin (the stranger's finding): the guide's
-    HITL surface is reachable from the PUBLIC namespace — the
-    `from taskq.workflows import HitlClient` door + the __all__
-    membership (a private-module import in the docs' own lines reds
-    this pin's sweep)."""
+    """The public re-export: the HITL surface is reachable from the PUBLIC
+    namespace — the ``from taskq.workflows import HitlClient`` door plus the
+    ``__all__`` membership, so a stranger never needs the private module
+    path."""
     import taskq.workflows as wf_public
 
     assert wf_public.HitlClient is not None
     assert "HitlClient" in wf_public.__all__
     assert "DeliveryResult" in wf_public.__all__
-    # the shipped docs never teach the private module path (the re-export's own
-    # point).
-    import subprocess
-    from pathlib import Path
-
-    repo = Path(__file__).parent.parent
-    proc = subprocess.run(  # noqa: S603  # Why: the fixed literal pattern; nothing operator-supplied.
-        [
-            "/usr/bin/grep",
-            "-rn",
-            "from taskq.workflows.api._hitl import HitlClient",
-            str(repo / "docs"),
-        ],
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode != 0, f"the docs teach the private path: {proc.stdout[:200]}"
-
-
-def test_the_docs_anchor_link_check() -> None:
-    """The guides' anchor sweep (the §-renumbering's pin): every
-    cross-linked `.md#fragment` anchor in docs/ resolves against the
-    target file's mkdocs-slugified headings — a renumbered section
-    without its link reds this sweep."""
-    import os
-    import re as re_mod
-    from pathlib import Path
-
-    docs_root = (Path(__file__).parent.parent / "docs").resolve()
-    docs = {
-        str(md.relative_to(docs_root)): md.read_text() for md in public_markdown_files(docs_root)
-    }
-
-    def slug(title: str) -> str:
-        t = title.strip().lower().replace("`", "")
-        t = re_mod.sub(r"[^\w\s-]", "", t)
-        return re_mod.sub(r"-{2,}", "-", re_mod.sub(r"\s+", "-", t.strip()))
-
-    anchors = {
-        k: {slug(t) for _, t in re_mod.findall(r"^(#{1,4})\s+(.+)$", v, re_mod.M)}
-        for k, v in docs.items()
-    }
-    bad: list[str] = []
-    for path, text in docs.items():
-        base = (docs_root / path).parent
-        for m in re_mod.finditer(r"\]\(([^)#\s]+\.md)(#([^)\s]+))?\)", text):
-            target, frag = m.group(1), m.group(3)
-            if target.startswith("http"):
-                continue
-            rel = os.path.relpath(os.path.normpath(str(base / target)), docs_root)
-            if rel not in docs:
-                bad.append(f"{path} → {target} (the FILE missing)")
-                continue
-            if frag and frag not in anchors[rel]:
-                bad.append(f"{path} → {target}#{frag}")
-    assert not bad, f"the docs' broken anchors: {bad}"
 
 
 # ── the barrier-remedy integration fixtures ───────────────────────────

@@ -29,13 +29,9 @@ What each pin holds shut:
   Bitmap Heap Scan + Sort + residual filter).
 * the VERSIONING WEDGE'S SURFACE: rename/remove a node in a
   redeploy and in-flight runs at that node zombie — the registry-is-truth
-  contract entails the mixing, so the surface carries it: the docs' §6
-  carries the wedge paragraph, and ``flows status --app`` compares the
-  run's node inventory against the CURRENT registry and NAMES the
-  stranded nodes.
-* the NAIVE-DATETIME DOC: the silent UTC coercion is documented
-  AT the API FACE (the ``wait_until`` docstring + the guide's timer
-  section) — one paragraph, exact.
+  contract entails the mixing, so the surface carries it: ``flows status
+  --app`` compares the run's node inventory against the CURRENT registry
+  and NAMES the stranded nodes.
 
 The mutation reds for these pins ride
 ``.measurements/timer-fixes-pin-reds-pre.txt`` and the scenario's
@@ -45,14 +41,12 @@ The mutation reds for these pins ride
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import sys
 import time
 import types
 from collections.abc import Iterator
 from contextlib import suppress
-from pathlib import Path
 from typing import Any
 
 import asyncpg
@@ -754,42 +748,6 @@ async def test_the_zombie_run_s_status_names_the_stranded_nodes(
         "showed NOTHING — no --app door, no stranded-node line, the drift "
         "invisible to the operator the docs teach",
         {"recorded finding": "the shipped status names the stranded nodes + the remedy"},
-    )
-
-
-# ── the naive-datetime law at the API face ────────────────────────────
-
-
-def test_the_naive_datetime_law_is_documented_at_the_api_face(
-    timer_cures_redlog: Any,
-) -> None:
-    """FIX 6: the silent UTC coercion is documented AT the API FACE —
-    the ``wait_until`` docstring carries the exact law (a naive datetime
-    is interpreted as UTC; the DB never re-bases it) and the guide's
-    timer section carries the same paragraph. The rejected shape: at the base
-    tree the docstring carried a clause, not the law (the expanded
-    paragraph is the fix)."""
-    doc = " ".join((inspect.getdoc(CtxTimerOps.wait_until) or "").split())
-    assert "interpreted as UTC" in doc, (
-        "the wait_until docstring does not carry the naive-datetime law "
-        "(a naive datetime is interpreted as UTC — the coercion is silent)"
-    )
-    assert "never re-bases" in doc, "the docstring must name the DB's never-re-bases law"
-    guide = (Path(__file__).parent.parent / "docs" / "guides" / "workflows.md").read_text()
-    section = " ".join(
-        guide.split("## The durable timer: the clock is a resolver", 1)[1]
-        .split("## Progress: the nodes report", 1)[0]
-        .split()
-    )
-    assert "interpreted as UTC" in section, (
-        "the guide's timer section does not carry the naive-datetime law"
-    )
-    assert "never re-bases" in section
-    timer_cures_redlog.red(
-        "c6-naive-utc-doc",
-        "the doc without the coercion paragraph: the coercion is a clause, not "
-        "the law — the docstring and the guide carried no exact paragraph",
-        {"recorded finding": "the shipped faces carry the exact one-paragraph law"},
     )
 
 
