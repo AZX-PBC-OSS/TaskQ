@@ -77,6 +77,7 @@ __all__ = [
     "SMALLINT_MAX",
     "SMALLINT_MIN",
     "TERMINAL_WRITE_BUDGET_SECS",
+    "UI_POOL_MAX",
     "USE_STATIC_CREDENTIALS_REF",
     "WAKE_CHANNEL_FMT",
     "WATCHDOG_METRICS_FLUSH_TIMEOUT_SECS",
@@ -477,6 +478,21 @@ The effective value is ``TaskQSettings.admin_acquire_timeout``
 (``TASKQ_ADMIN_ACQUIRE_TIMEOUT``); this constant is that setting's default and
 the finite fallback used when no settings object is bound on ``app.state``
 (for example, a direct or hand-wired SAML replay store).
+"""
+
+UI_POOL_MAX: Final[int] = 4
+"""Ceiling on the standalone admin UI's PostgreSQL pool (``taskq ui serve``).
+
+Each live UI pool has at most this many connections, shared by the page
+renders and the SSE ``LISTEN`` streams (which may hold at most half of it,
+``UI_POOL_MAX // 2``). It is not an operator knob: no setting raises it, so
+the static-DSN pool clamps a ``TASKQ_POOL_MIN_SIZE`` floor above it at
+startup instead of refusing to boot. A provider-backed credential rotation
+builds the replacement pool before closing the old one, so the transient
+per-process budget is twice this ceiling. The value is public - re-exported
+from :mod:`taskq.cli` and :mod:`taskq.web.admin` too - so capacity and
+connection-budget tooling can count the UI's share of ``max_connections`` by
+importing it instead of restating the number.
 """
 
 DEFAULT_PRUNE_BATCH_SIZE: Final[int] = 10000

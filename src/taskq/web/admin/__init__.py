@@ -4,6 +4,7 @@ Importing this module requires the ``taskq[fastapi]`` optional extra.
 """
 
 from taskq._fire_policy import ActorFirePolicy, ActorFirePolicyLike, project_actor_fire_policy
+from taskq.constants import UI_POOL_MAX
 from taskq.web.admin._factory import (
     AdminBundle,
     create_router,
@@ -23,6 +24,7 @@ from taskq.web.admin._factory import (
 )
 
 __all__ = [
+    "UI_POOL_MAX",
     "ActorFirePolicy",
     "ActorFirePolicyLike",
     "AdminBundle",

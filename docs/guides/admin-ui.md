@@ -58,6 +58,25 @@ The server reads configuration from the standard `TASKQ_` environment variables 
 | `TASKQ_HEALTH_TOKEN` | _(none)_ | Bearer token for machine-to-machine access to `/jobs/health/*` endpoints. When set, must be a non-empty printable ASCII token with no spaces, tabs, or ASCII control characters (`0x00`–`0x1F`, `0x7F`), and health/metrics routes require a matching `Authorization: Bearer <token>` header. Leave empty for unauthenticated cluster-internal access. |
 | `TASKQ_HEALTH_REQUIRE_TOKEN` | `true` | When `true` (the default), `taskq ui serve` raises `RuntimeError` if `TASKQ_HEALTH_TOKEN` is empty in a non-dev environment, failing closed. Set to `false` to allow unauthenticated health/metrics in non-dev (e.g. when relying on network policy). |
 
+### Connection pool sizing
+
+`taskq ui serve` opens one PostgreSQL pool and uses it for everything the process
+does: page renders and the long-lived `LISTEN` streams behind SSE. Its steady-state
+ceiling is `UI_POOL_MAX` (4 connections) from `taskq.constants`; no environment
+variable sizes it, and at most half of it (`UI_POOL_MAX // 2`, so 2) may be held by
+`LISTEN` streams, leaving the rest for page renders (see
+[SSE connection limits](#sse-connection-limits)). On the static-DSN pool a
+`TASKQ_POOL_MIN_SIZE` floor above the ceiling is clamped to it, with a
+`pool-min-size-clamped` warning, rather than aborting startup; a credential-provider
+pool keeps `min_size=0` so idle connections rotate onto fresh credentials. A
+provider-backed credential rotation builds the replacement pool before closing the
+old one, so budget up to `2 × UI_POOL_MAX` (8 connections) per UI process for that
+drain window.
+
+The value is public for capacity and connection-budget tooling: import it from
+`taskq.constants`, from `taskq.cli` when the tool must not pull in the
+`taskq[fastapi]` extra, or from `taskq.web.admin` when mounting the router yourself.
+
 ### Disabling the workflow surface
 
 A deployment that uses TaskQ only as a job queue can switch the workflow UI off
