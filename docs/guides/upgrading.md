@@ -4537,9 +4537,10 @@ release is cut and the generated `CHANGELOG.md` takes over.
   session handling and group/role allowlist); `token_auth()` helper for
   machine-to-machine bearer-token auth; `TASKQ_SSO_BACKEND=none/oidc/saml`
   CLI integration for standalone `taskq ui serve`. The `taskq-py[oidc]` extra
-  no longer installs `httpx`; its `authlib` floor is now `>=1.8.0` (authlib
+  no longer installs `httpx`; its `authlib` floor is now `>=1.9.5,<2` (authlib
   1.8.0's `httpx_client` integration is httpx2-first, the direct OIDC calls
-  use `httpx2`, and nothing under `src/taskq` imports `httpx`).
+  use `httpx2`, and nothing under `src/taskq` imports `httpx`; the upper
+  bound guards against the next major, unvalidated here).
   `OIDCSettings`/`SAMLSettings` are separate DotEnvConfig classes with
   prefix scoping.
 

@@ -139,8 +139,11 @@ oidc = [
     # >=1.8.0: from that release the httpx_client integration is httpx2-first
     # (imports httpx2 directly; httpx is only a deprecated fallback), and 1.7.x
     # imported httpx unconditionally — a range this extra no longer ships httpx
-    # for, hence the floor.
-    "authlib>=1.8.0",
+    # for, hence the floor. >=1.9.5: security floor — known advisories cover
+    # earlier releases in the 1.8.x/1.9.x lines. <2: guard against breaking
+    # changes in the next major, which this extra's discovery/JWKS
+    # integration has not been validated against.
+    "authlib>=1.9.5,<2",
     # Sole HTTP client for the OIDC path: authlib's AsyncOAuth2Client subclasses
     # httpx2.AsyncClient for the OAuth2 token-exchange flow, and the direct
     # OIDC calls (discovery, JWKS fetch) import httpx2 — nothing under
@@ -1088,9 +1091,13 @@ ignore_names = [
 dev = [
     "anyio>=4.14.2",
     "asyncpg-stubs>=0.32.0",
-    "authlib>=1.7.2",
+    # Same authlib floor as the oidc extra: the dev group installs the OIDC
+    # test suite, so a vulnerable authlib must not resolve here either.
+    "authlib>=1.9.5,<2",
     "fakeredis>=2.37.0",
-    "filelock>=3.32.4",
+    # >=4.3.0: security floor — the previous 3.x floor (3.32.4) carries known
+    # advisories.
+    "filelock>=4.3.0",
     "httpx>=0.28.1",
     "httpx2>=2.9.1",
     "hypothesis>=6.157.1",

@@ -61,7 +61,7 @@ uv add "taskq-py[redis,fastapi]"          # full
 | `taskq-py[otel]` | `opentelemetry-sdk`, `opentelemetry-exporter-otlp`, `opentelemetry-instrumentation` | Configuring OTel providers programmatically; in-process test utilities in `taskq.testing.otel` |
 | `taskq-py[fastapi]` | `fastapi`, `jinja2`, `sse-starlette`, `uvicorn`, `humanize`, `python-multipart` | Admin UI (`taskq ui serve`), SSE progress bridge |
 | `taskq-py[prometheus]` | `opentelemetry-exporter-prometheus`, `prometheus-client` | Prometheus metric scrapes via `taskq.contrib.prometheus` |
-| `taskq-py[oidc]` | `authlib>=1.8`, `httpx2`, `itsdangerous` | OIDC/SSO auth backend for the admin UI; see [SSO / SAML](../guides/sso.md). The OIDC path uses `httpx2` as its HTTP client (authlib ≥ 1.8 is httpx2-first); `httpx` is not installed by this extra |
+| `taskq-py[oidc]` | `authlib>=1.9.5,<2`, `httpx2`, `itsdangerous` | OIDC/SSO auth backend for the admin UI; see [SSO / SAML](../guides/sso.md). The OIDC path uses `httpx2` as its HTTP client (authlib ≥ 1.8 is httpx2-first); `httpx` is not installed by this extra |
 | `taskq-py[saml]` | `python3-saml`, `itsdangerous` | SAML/SSO auth backend for the admin UI; see [SSO / SAML](../guides/sso.md) |
 | `taskq-py[aad]` | `azure-identity`, `aiohttp` | Azure Entra ID managed-identity DB auth; see [Managed Identities](../guides/managed-identities.md) |
 | `taskq-py[aws]` | `boto3` | AWS IAM RDS auth for Postgres; see [Managed Identities](../guides/managed-identities.md) |

@@ -128,7 +128,7 @@ Two rules follow from it:
 `taskq-py[oidc]` ships **httpx2** as its HTTP client — nothing under `src/taskq` imports `httpx` — and the dev group keeps `httpx` installed too, so the test environment has both stacks. They cannot see each other's mocks:
 
 - `src/taskq/web/admin/auth/oidc.py` does `import httpx2 as httpx` for the discovery and JWKS fetches.
-- authlib's `AsyncOAuth2Client` (pinned `>=1.8.0`, which prefers `httpx2` whenever it is importable) performs the token exchange.
+- authlib's `AsyncOAuth2Client` (pinned `>=1.9.5,<2`; it has preferred `httpx2` whenever it is importable since 1.8.0) performs the token exchange.
 - `respx` patches `httpcore` only. Out of the box it has no idea `httpx2` exists.
 
 So a bare `respx.mock()` intercepts at most half of the OIDC flow, and the rest escapes the mock entirely — with no error from respx itself. This is not hypothetical. In a sibling repo the same shape (authlib 1.8 preferring `httpx2` whenever it is importable, so its OAuth client silently moved off the stack respx patched) sent unit-lane traffic to the real Microsoft Entra endpoint for months while the suite stayed green, because the fake issuer was a routable Microsoft domain and the live error response happened to satisfy the assertion.

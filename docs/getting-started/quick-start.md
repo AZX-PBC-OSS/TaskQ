@@ -36,7 +36,7 @@ pip install "taskq-py[redis,otel,fastapi]"  # full (add prometheus for scrapes)
 | `taskq-py[otel]` | `opentelemetry-sdk`, `opentelemetry-exporter-otlp` | OTel provider setup, in-process test utilities |
 | `taskq-py[fastapi]` | `fastapi`, `jinja2`, `sse-starlette`, `uvicorn` | Admin UI, SSE progress bridge |
 | `taskq-py[prometheus]` | `opentelemetry-exporter-prometheus` | Prometheus metric scrapes |
-| `taskq-py[oidc]` | `authlib>=1.8`, `httpx2`, `itsdangerous` | OIDC/SSO auth for the admin UI; see [SSO / SAML](../guides/sso.md) |
+| `taskq-py[oidc]` | `authlib>=1.9.5,<2`, `httpx2`, `itsdangerous` | OIDC/SSO auth for the admin UI; see [SSO / SAML](../guides/sso.md) |
 | `taskq-py[saml]` | `python3-saml`, `itsdangerous` | SAML/SSO auth for the admin UI; see [SSO / SAML](../guides/sso.md) |
 | `taskq-py[aad]` | `azure-identity`, `aiohttp` | Azure Entra ID managed-identity DB auth; see [Managed Identities](../guides/managed-identities.md) |
 | `taskq-py[aws]` | `boto3` | AWS IAM RDS auth for Postgres; see [Managed Identities](../guides/managed-identities.md) |
