@@ -728,10 +728,13 @@ If you pass your own `PoolFactory` through `WorkerConnections`
 dispatcher, heartbeat, and worker pools become **three distinct full-sized pools**, not one
 shared pool, and a worker on the per-slot path adds a **fourth, conditional pool**: the
 per-slot transaction pool. That pool deliberately has no `WorkerConnections` slot (it is
-worker-internal, built by TaskQ on the direct DSN), so a fleet whose credentials live in its
-own pool factories must pass `pg_credential_provider` to `worker_main` / `worker_main_async`
-(the worker warns `slot_pool_own_credentials` at boot when caller-supplied pools are in play
-with no provider). Size and count accordingly.
+worker-internal, built by TaskQ on the direct DSN), but it does read the *credential story*
+of the five Postgres roles: when their factories declare one `PgCredentialProvider`, the slot
+pool authenticates with it, and - running that same provider - it also rotates on the one
+`ReloadSchedule` those factories share. A fleet whose credentials live in its own pool objects
+(or whose role factories declare disagreeing providers) must pass `pg_credential_provider` to
+`worker_main` / `worker_main_async` (the worker warns `slot_pool_own_credentials` at boot, on
+the per-slot path only, when nothing could be adopted). Size and count accordingly.
 
 !!! danger "Never hand TaskQ a pool your request handlers already use"
     asyncpg's `Pool.acquire()` has no default timeout. A request that holds one connection from a
@@ -755,8 +758,10 @@ a false success. For the drain window's connection peak see the rotation note in
 
 Cover **all five connection roles** (dispatcher/heartbeat/worker pools, notify, leader) in your
 factories: a partial override yields a worker that starts, dispatches nothing, and never logs
-`leader-elected`. The slot pool is not one of them: it is worker-internal and takes its
-credentials from `pg_credential_provider` or the direct DSN. Full reference:
+`leader-elected`. The slot pool is not one of them - it is worker-internal - but it adopts the
+one provider and the one `ReloadSchedule` those five declare, so a uniform
+`build_worker_connections(...)` result needs no separate `pg_credential_provider`, and a
+declared `cap_by_lease` ceiling reaches the slot pool too. Full reference:
 [managed-identities.md](managed-identities.md).
 
 **The notify reconnect lock's worst-case hold.** A NOTIFY connection reconnect (health-check

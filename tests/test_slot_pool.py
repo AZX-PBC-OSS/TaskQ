@@ -50,13 +50,25 @@ import pytest
 import structlog.testing
 
 from taskq._di import ProviderRegistry, Scope
-from taskq.auth import ReloadSchedule
-from taskq.connections import with_connection_init
+from taskq.auth import (
+    PgCredential,
+    PgCredentialProvider,
+    RedisCredential,
+    ReloadSchedule,
+    _declare_provider,
+    make_dedicated_conn_factory,
+    make_pg_pool_factory,
+    make_redis_client_factory,
+    reload_schedule_of,
+)
+from taskq.connections import PoolFactory, WorkerConnections, with_connection_init
 from taskq.obs import set_slot_pool_occupancy_source
 from taskq.settings import WorkerSettings
+from taskq.worker import _bootstrap
 from taskq.worker._bootstrap import (
     _maybe_open_slot_pool,
     _registered_session_state,
+    _resolve_slot_pool_credentials,
     _slot_pool_factory,
     _startup_log,
 )
@@ -297,6 +309,269 @@ async def test_slot_pool_factory_passes_no_server_settings_when_there_is_nothing
             _slot_pool_factory(settings, provider, session)
         assert "server_settings" not in make_pg_pool_factory.call_args.kwargs
         assert callable(make_pg_pool_factory.call_args.kwargs["init"])
+
+
+# ── Credential provider and cadence derived from WorkerConnections ───────
+#
+# The per-slot pool is worker-internal, but it runs inside a worker whose
+# Postgres role factories already authenticate with a credential provider.
+# An embedder passing a build_worker_connections(...) result must not have
+# to name that provider twice: one provider declared across the role
+# factories is adopted. What must never happen is a silent guess - two
+# disagreeing declarations fall back to the direct DSN with a boot warning -
+# and the pool must join the cadence those factories declared rather than
+# introducing a second ReloadSchedule identity, which would cost the caller
+# the cap_by_lease ceiling it declared.
+
+_FACTORY_DSN = "postgresql://taskq:taskq@localhost:5432/taskq?sslmode=disable"
+_FACTORY_REDIS_URL = "rediss://cache.test.invalid:6380/0"
+
+
+class _StaticPgProvider:
+    """A Postgres credential provider whose credentials are never used here."""
+
+    async def get_pg_credential(self) -> PgCredential:
+        return PgCredential(password="static-test-password")
+
+
+class _RedisOnlyProvider:
+    """A provider issuing Redis credentials only."""
+
+    async def get_redis_credential(self) -> RedisCredential:
+        return RedisCredential(username="static-test-user", password="static-test-password")
+
+
+class _DualProtocolProvider:
+    """A provider issuing both Postgres and Redis credentials."""
+
+    async def get_pg_credential(self) -> PgCredential:
+        return PgCredential(password="static-test-password")
+
+    async def get_redis_credential(self) -> RedisCredential:
+        return RedisCredential(username="static-test-user", password="static-test-password")
+
+
+def _pool_factory_declaring(
+    provider: PgCredentialProvider, schedule: ReloadSchedule | None = None
+) -> PoolFactory:
+    """A real TaskQ pool factory: declares its provider (and schedule)
+    without dialling anything until it is invoked."""
+    return make_pg_pool_factory(_FACTORY_DSN, provider, reload_schedule=schedule)
+
+
+def test_a_unanimous_provider_on_the_role_factories_is_adopted() -> None:
+    """One provider behind any subset of the Postgres roles is the provider
+    the slot pool authenticates with - the redundancy this removes."""
+    provider = _StaticPgProvider()
+    conns = WorkerConnections(
+        dispatcher_pool_factory=_pool_factory_declaring(provider),
+        worker_pool_factory=_pool_factory_declaring(provider),
+    )
+
+    resolved = _resolve_slot_pool_credentials(conns, None)
+
+    assert resolved.provider is provider
+    assert resolved.providers_disagree is False
+
+
+@pytest.mark.parametrize(
+    "role_providers_disagree",
+    [False, True],
+    ids=["unanimous_roles", "disagreeing_roles"],
+)
+def test_an_explicit_provider_wins_over_what_the_connections_declare(
+    role_providers_disagree: bool,
+) -> None:
+    """An explicit provider is the caller naming the credential the slot
+    connections must use; ``connections`` cannot override that, including
+    when its role factories disagree."""
+    declared = _StaticPgProvider()
+    explicit = _StaticPgProvider()
+    conns = WorkerConnections(
+        dispatcher_pool_factory=_pool_factory_declaring(declared),
+        worker_pool_factory=_pool_factory_declaring(
+            _StaticPgProvider() if role_providers_disagree else declared
+        ),
+    )
+
+    resolved = _resolve_slot_pool_credentials(conns, explicit)
+
+    assert resolved.provider is explicit
+    assert resolved.providers_disagree is False, (
+        "an explicit provider resolves the ambiguity; nothing fell back to the DSN"
+    )
+
+
+def test_disagreeing_providers_fall_back_to_the_direct_dsn() -> None:
+    """Two distinct providers leave no single credential to adopt: the pool
+    falls back to the DSN and the disagreement is reported rather than
+    guessed at. Declared on the dedicated connections only, where no pool
+    role is caller-supplied at all - the shape that used to pass silently."""
+    first = _StaticPgProvider()
+    second = _StaticPgProvider()
+    conns = WorkerConnections(
+        notify_conn_factory=make_dedicated_conn_factory(_FACTORY_DSN, first),
+        leader_conn_factory=make_dedicated_conn_factory(_FACTORY_DSN, second),
+    )
+
+    resolved = _resolve_slot_pool_credentials(conns, None)
+
+    assert resolved.provider is None
+    assert resolved.providers_disagree is True
+    assert resolved.reload_schedule is None
+
+
+def test_a_redis_only_connections_supplies_no_postgres_provider() -> None:
+    """A dual-protocol provider on a Redis-only WorkerConnections declares no
+    Postgres credential, so there is nothing to adopt and no disagreement to
+    report - the work is purely Redis."""
+    conns = WorkerConnections(
+        redis_client_factory=make_redis_client_factory(_FACTORY_REDIS_URL, _DualProtocolProvider())
+    )
+
+    resolved = _resolve_slot_pool_credentials(conns, None)
+
+    assert resolved.provider is None
+    assert resolved.providers_disagree is False
+
+
+def test_a_postgres_role_factory_declaring_a_redis_provider_is_ignored() -> None:
+    """A Redis credential is not a Postgres one, whatever role slot its
+    factory sits in: adopting it would hand the slot pool a provider that
+    cannot issue a ``PgCredential``. Hand-stamped, because no TaskQ pool
+    builder produces that wiring."""
+
+    async def _worker_pool_factory() -> asyncpg.Pool:
+        raise AssertionError("the credential derivation never builds a role factory")
+
+    conns = WorkerConnections(
+        worker_pool_factory=_declare_provider(_worker_pool_factory, _RedisOnlyProvider())
+    )
+
+    resolved = _resolve_slot_pool_credentials(conns, None)
+
+    assert resolved.provider is None
+    assert resolved.providers_disagree is False
+
+
+def test_the_unanimous_schedule_is_adopted_with_the_provider_it_belongs_to() -> None:
+    """A slot pool running the same provider as the role factories runs the
+    same cadence too, whether that provider was adopted or passed explicitly:
+    one schedule identity across all six Postgres factories."""
+    provider = _StaticPgProvider()
+    schedule = ReloadSchedule(configured=900.0, cap_by_lease=True)
+    conns = WorkerConnections(
+        dispatcher_pool_factory=_pool_factory_declaring(provider, schedule),
+        leader_conn_factory=make_dedicated_conn_factory(
+            _FACTORY_DSN, provider, reload_schedule=schedule
+        ),
+    )
+
+    adopted = _resolve_slot_pool_credentials(conns, None)
+    explicit_same = _resolve_slot_pool_credentials(conns, provider)
+
+    assert adopted.reload_schedule is schedule
+    assert explicit_same.reload_schedule is schedule
+
+
+def test_a_different_explicit_provider_keeps_the_slot_pools_own_cadence() -> None:
+    """A provider the connections do not declare serves no resource that
+    schedule was declared for, so the slot pool keeps its own cadence rather
+    than inheriting a lease story it is not part of."""
+    declared = _StaticPgProvider()
+    schedule = ReloadSchedule(configured=900.0, cap_by_lease=True)
+    conns = WorkerConnections(dispatcher_pool_factory=_pool_factory_declaring(declared, schedule))
+
+    resolved = _resolve_slot_pool_credentials(conns, _StaticPgProvider())
+
+    assert resolved.reload_schedule is None
+
+
+def test_disagreeing_schedules_are_not_adopted() -> None:
+    """Two schedule identities across the role factories are a hand-assembled
+    worker the worker's own composition already handles; the resolver leaves
+    the slot pool on its independent default rather than adopting either."""
+    provider = _StaticPgProvider()
+    conns = WorkerConnections(
+        dispatcher_pool_factory=_pool_factory_declaring(
+            provider, ReloadSchedule(configured=300.0, cap_by_lease=True)
+        ),
+        worker_pool_factory=_pool_factory_declaring(
+            provider, ReloadSchedule(configured=600.0, cap_by_lease=True)
+        ),
+    )
+
+    resolved = _resolve_slot_pool_credentials(conns, None)
+
+    assert resolved.provider is provider
+    assert resolved.reload_schedule is None
+
+
+def test_slot_pool_factory_adopts_the_supplied_reload_schedule() -> None:
+    """The provider-backed factory records leases on the schedule it is given
+    verbatim, so the sixth Postgres factory joins the identity the other five
+    declare instead of creating one of its own."""
+    settings = _make_settings(max_concurrency=4, pg_dsn_direct="postgresql://u:p@h:5432/db")
+    provider = MagicMock()
+    schedule = ReloadSchedule(configured=900.0, cap_by_lease=True)
+    make_pg_pool_factory = MagicMock()
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("taskq.worker._bootstrap.make_pg_pool_factory", make_pg_pool_factory)
+        _slot_pool_factory(settings, provider, reload_schedule=schedule)
+
+    assert make_pg_pool_factory.call_args.kwargs["reload_schedule"] is schedule
+
+
+async def test_a_session_rebuild_keeps_the_reload_schedule_it_was_built_with() -> None:
+    """Rebuilding the factory to carry the registered connection's session
+    state (or its declared init hook) must not silently re-point the pool at
+    a fresh default schedule: the schedule is part of what the factory is. A
+    rebuild that dropped it would hand the worker a second ReloadSchedule
+    identity and cost the caller a declared lease cap."""
+    settings = _make_settings(max_concurrency=2, pg_dsn_direct="postgresql://u:p@h:5432/db")
+    provider = _StaticPgProvider()
+    schedule = ReloadSchedule(configured=900.0, cap_by_lease=True)
+    builds: list[PoolFactory] = []
+    real_make_pg_pool_factory = _bootstrap.make_pg_pool_factory
+
+    def _recording_make_pg_pool_factory(*args: Any, **kwargs: Any) -> PoolFactory:
+        factory = real_make_pg_pool_factory(*args, **kwargs)
+        builds.append(factory)
+        return factory
+
+    async def fetchval(query: str) -> object:
+        return "app,public" if "search_path" in query else ""
+
+    registered = SimpleNamespace(fetchval=fetchval)
+    deps, loop_scope, stack = await _slot_pool_harness(registered)
+    deps._credential_providers = ()
+    create_pool = AsyncMock(return_value=_FakePool())
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                "taskq.worker._bootstrap.make_pg_pool_factory",
+                _recording_make_pg_pool_factory,
+            )
+            mp.setattr("asyncpg.create_pool", create_pool)
+            opened = await _maybe_open_slot_pool(
+                loop_scope,
+                settings,
+                deps,
+                factory=_slot_pool_factory(settings, provider, reload_schedule=schedule),
+                pg_credential_provider=provider,
+                caller_supplied_pg_pools=False,
+                log=_quiet_log(),
+            )
+    finally:
+        await stack.aclose()
+
+    assert opened, "the per-slot path must activate at max_concurrency > 1"
+    assert [reload_schedule_of(factory) for factory in builds] == [schedule, schedule], (
+        "the session-state rebuild must carry the factory's own schedule"
+    )
+    assert create_pool.call_args.kwargs["server_settings"] == {"search_path": "app,public"}
+    assert deps.slot_pool_factory is builds[1]
 
 
 # ── Registered-connection session state read ─────────────────────────────

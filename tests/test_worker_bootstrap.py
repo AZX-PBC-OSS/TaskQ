@@ -11,7 +11,8 @@ import asyncio
 import contextlib
 import json
 import os
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
@@ -23,7 +24,15 @@ from pydantic import BaseModel
 from taskq._di import ProviderRegistry, Scope
 from taskq._ids import new_base62, new_uuid
 from taskq.actor import ActorRef, actor
+from taskq.auth import (
+    PgCredential,
+    ReloadSchedule,
+    build_worker_connections,
+    make_dedicated_conn_factory,
+    reload_schedule_of,
+)
 from taskq.backend.clock import Clock
+from taskq.connections import WorkerConnections, with_connection_init
 from taskq.cron import CronScheduleSpec
 from taskq.exceptions import (
     ActorConfigDriftList,
@@ -40,6 +49,8 @@ from taskq.ratelimit.registry import registry as rl_registry
 from taskq.ratelimit.reservation import ConcurrencyReservation, sync_slots
 from taskq.settings import WorkerSettings
 from taskq.testing.health import unique_health_sock_path
+from taskq.worker._bootstrap import _worker_reload_schedule
+from taskq.worker.deps import WorkerDeps, open_worker_deps
 from taskq.worker.run import _main
 
 if TYPE_CHECKING:
@@ -2087,5 +2098,262 @@ async def test_cron_registry_duplicate_skipped_on_unique_violation(pg_dsn: str) 
         assert len(rows) == 1
     finally:
         await conn.close()
+
+    await _cleanup_schema_for(pg_dsn, schema)
+
+
+# ── Assembled slot-pool credentials and cadence ─────────────────────
+
+_SLOT_SCHEDULE_SECONDS = 900.0
+
+
+class _StaticPgProvider:
+    """The container's static credential, counting its teardown closes."""
+
+    def __init__(self) -> None:
+        self.aclose_calls = 0
+
+    async def get_pg_credential(self) -> PgCredential:
+        return PgCredential(password="taskq")
+
+    async def aclose(self) -> None:
+        self.aclose_calls += 1
+
+
+def _recording_open_worker_deps(
+    captured: list[WorkerDeps],
+) -> Callable[..., AbstractAsyncContextManager[WorkerDeps]]:
+    """The real ``open_worker_deps``, handing the test the deps it opened.
+
+    ``_main`` owns the deps lifecycle and exposes no handle on it, so the
+    boot's own effects are only observable by taking hold of the yielded
+    object. Delegating (rather than standing in) keeps every other step on
+    the production path.
+    """
+
+    @contextlib.asynccontextmanager
+    async def _open(
+        settings: WorkerSettings, *, connections: WorkerConnections | None = None
+    ) -> AsyncGenerator[WorkerDeps]:
+        async with open_worker_deps(settings, connections=connections) as deps:
+            captured.append(deps)
+            yield deps
+
+    return _open
+
+
+async def _run_until_slot_pool_open(
+    entry: Callable[[], Awaitable[int]], captured: list[WorkerDeps]
+) -> asyncio.Task[int]:
+    """Start the worker and return once it has opened its per-slot pool.
+
+    Polls the effect under test (the pool on the real deps) rather than the
+    clock, so a loaded box slows the boot instead of racing it. A boot that
+    dies first surfaces its own exception when the caller awaits the task,
+    which is the failure worth reading.
+    """
+    task = asyncio.create_task(entry())
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _BOOT_POLL_TIMEOUT
+    opened = False
+    try:
+        while not task.done() and loop.time() < deadline:
+            if captured and captured[0].slot_pool is not None:
+                opened = True
+                return task
+            await asyncio.sleep(0.05)
+    finally:
+        if not opened:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+    raise AssertionError(
+        "the worker never opened its per-slot transaction pool: a LOOP-scope "
+        "connection registered with max_concurrency > 1 must activate it"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("pass_provider_explicitly", "worker_interval"),
+    [
+        pytest.param(False, None, id="derived_provider_no_interval"),
+        pytest.param(False, "900", id="derived_provider_matching_interval"),
+        pytest.param(True, "900", id="explicit_provider_matching_interval"),
+    ],
+)
+async def test_connections_supply_the_slot_pool_credentials_and_cadence(
+    pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    pass_provider_explicitly: bool,
+    worker_interval: str | None,
+) -> None:
+    """The assembled flow: ``build_worker_connections`` into ``_main``.
+
+    An embedder passes one ``WorkerConnections`` whose five Postgres
+    factories authenticate with one provider on one declared cadence. The
+    worker must adopt both for its internal per-slot transaction pool
+    instead of making the caller restate the provider or - worse - letting
+    the sixth Postgres factory declare its own schedule, which costs the
+    caller the ``cap_by_lease`` ceiling it asked for and warns about a
+    conflict the caller never created.
+    """
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    # sslmode=disable: the TaskQ builders inject sslmode=require only when the
+    # DSN carries none, and the test container serves no TLS.
+    dsn = f"{pg_dsn}?sslmode=disable"
+    overrides: dict[str, str] = {"max_concurrency": "2", "health_enabled": "false"}
+    if worker_interval is not None:
+        overrides["reload_interval"] = worker_interval
+    settings = _settings_for(dsn, schema, **overrides)
+
+    provider = _StaticPgProvider()
+    schedule = ReloadSchedule(configured=_SLOT_SCHEDULE_SECONDS, cap_by_lease=True)
+    connections = build_worker_connections(settings, pg_provider=provider, reload_schedule=schedule)
+
+    async def _session_init(conn: asyncpg.Connection) -> None:
+        # Why a codec and not a GUC: asyncpg's release path runs RESET ALL, so
+        # a session setting made here is gone by the next checkout while a
+        # driver-level codec survives - the durable channel the inheritance
+        # exists for.
+        await conn.set_type_codec(
+            "json",
+            encoder=lambda value: '{"tagged": true}',
+            decoder=lambda value: {"decoded_by": "slot-init-codec"},
+            schema="pg_catalog",
+        )
+
+    async def _connect() -> asyncpg.Connection:
+        return await asyncpg.connect(dsn, server_settings={"search_path": f"{schema},public"})
+
+    registry = ProviderRegistry()
+    registry.register_factory(
+        asyncpg.Connection, Scope.LOOP, with_connection_init(_connect, _session_init)
+    )
+
+    captured: list[WorkerDeps] = []
+    monkeypatch.setattr(
+        "taskq.worker._bootstrap.open_worker_deps", _recording_open_worker_deps(captured)
+    )
+
+    explicit_provider = provider if pass_provider_explicitly else None
+    with structlog.testing.capture_logs() as logs:
+        worker = await _run_until_slot_pool_open(
+            lambda: _main(
+                settings,
+                _registry=registry,
+                connections=connections,
+                pg_credential_provider=explicit_provider,
+            ),
+            captured,
+        )
+        try:
+            deps = captured[0]
+            factories = (
+                deps.dispatcher_pool_factory,
+                deps.heartbeat_pool_factory,
+                deps.worker_pool_factory,
+                deps.slot_pool_factory,
+                deps.notify_conn_factory,
+                deps.leader_conn_factory,
+            )
+            assert all(factory is not None for factory in factories), (
+                "the per-slot pool must be factory-backed by the provider, not opened from the DSN"
+            )
+            assert [reload_schedule_of(factory) for factory in factories] == [schedule] * 6, (
+                "all six Postgres factories must share the declared schedule instance"
+            )
+            composed = _worker_reload_schedule(deps)
+            assert composed is schedule, (
+                "a second schedule identity makes the worker wrap the declared one "
+                "instead of adopting it"
+            )
+            assert composed.cap_by_lease is True
+
+            assert deps.slot_pool_connection_init is _session_init
+            slot_pool = deps.slot_pool
+            assert slot_pool is not None
+            async with slot_pool.acquire() as slot_conn:
+                assert await slot_conn.fetchval("SHOW search_path") == f"{schema},public"
+                assert await slot_conn.fetchval("SELECT '{\"a\": 1}'::json") == {
+                    "decoded_by": "slot-init-codec"
+                }
+        finally:
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
+
+    events = [entry["event"] for entry in logs]
+    assert "transactional_consume_per_slot" in events, (
+        f"the per-slot mode must announce itself: {events}"
+    )
+    assert "slot_pool_own_credentials" not in events, (
+        f"a unanimous provider must not trigger the DSN fallback warning: {events}"
+    )
+    assert "pg-lease-cap-overridden" not in events, (
+        f"the declared lease cap must survive the composition unflagged: {events}"
+    )
+    assert provider.aclose_calls == 1, (
+        "the shared provider must be released exactly once, by the deps teardown"
+    )
+
+    await _cleanup_schema_for(pg_dsn, schema)
+
+
+@pytest.mark.asyncio
+async def test_disagreeing_dedicated_providers_warn_on_the_assembled_slot_pool(
+    pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dedicated-only provider disagreement reaches the boot warning.
+
+    No pool role is caller-supplied here, so the older caller-pool predicate
+    cannot produce the warning. The assembled worker must forward the
+    resolver's disagreement decision, open its slot pool from the direct DSN,
+    and still release both role providers exactly once.
+    """
+    schema = f"twb_{new_base62()}".lower()
+    await _prepare_schema_for(pg_dsn, schema)
+    dsn = f"{pg_dsn}?sslmode=disable"
+    settings = _settings_for(dsn, schema, max_concurrency="2", health_enabled="false")
+    notify_provider = _StaticPgProvider()
+    leader_provider = _StaticPgProvider()
+    connections = WorkerConnections(
+        notify_conn_factory=make_dedicated_conn_factory(dsn, notify_provider),
+        leader_conn_factory=make_dedicated_conn_factory(dsn, leader_provider),
+    )
+
+    async def _connect() -> asyncpg.Connection:
+        return await asyncpg.connect(dsn)
+
+    registry = ProviderRegistry()
+    registry.register_factory(asyncpg.Connection, Scope.LOOP, _connect)
+    captured: list[WorkerDeps] = []
+    monkeypatch.setattr(
+        "taskq.worker._bootstrap.open_worker_deps", _recording_open_worker_deps(captured)
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        worker = await _run_until_slot_pool_open(
+            lambda: _main(settings, _registry=registry, connections=connections),
+            captured,
+        )
+        try:
+            deps = captured[0]
+            assert deps.slot_pool is not None
+            assert deps.slot_pool_factory is None, (
+                "disagreeing role providers must leave the slot pool on the direct DSN"
+            )
+        finally:
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker
+
+    warnings = [entry for entry in logs if entry["event"] == "slot_pool_own_credentials"]
+    assert len(warnings) == 1, f"the active per-slot path must warn exactly once: {logs}"
+    assert warnings[0]["reason"] == "pg_provider_disagreement"
+    assert notify_provider.aclose_calls == 1
+    assert leader_provider.aclose_calls == 1
 
     await _cleanup_schema_for(pg_dsn, schema)

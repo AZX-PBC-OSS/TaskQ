@@ -95,6 +95,7 @@ __all__ = [
     "connection_credential_providers",
     "open_dedicated_conn",
     "open_worker_deps",
+    "pg_role_factories",
     "reload_credentials",
 ]
 
@@ -804,19 +805,31 @@ class WorkerDeps:
         self.reload_event.set()
 
 
-def connection_credential_providers(conns: WorkerConnections) -> list[object]:
-    """Providers owned by the factories in *conns*, deduplicated by identity."""
-    factories = (
+def pg_role_factories(
+    conns: WorkerConnections,
+) -> tuple[PoolFactory | ConnFactory | None, ...]:
+    """The five Postgres role factories on *conns*, ``None`` where unset.
+
+    One source of truth for "which factories are the worker's Postgres
+    roles": the credential teardown, the slot pool's provider derivation and
+    its reload-schedule derivation all read the same five attributes, and a
+    new Postgres role added to :class:`~taskq.connections.WorkerConnections`
+    must reach all of them together.
+    """
+    return (
         conns.dispatcher_pool_factory,
         conns.heartbeat_pool_factory,
         conns.worker_pool_factory,
         conns.notify_conn_factory,
         conns.leader_conn_factory,
-        conns.redis_client_factory,
     )
+
+
+def connection_credential_providers(conns: WorkerConnections) -> list[object]:
+    """Providers owned by the factories in *conns*, deduplicated by identity."""
     return dedup_providers_by_identity(
         provider
-        for factory in factories
+        for factory in (*pg_role_factories(conns), conns.redis_client_factory)
         if factory is not None
         for provider in (credential_provider_of(factory),)
         if provider is not None

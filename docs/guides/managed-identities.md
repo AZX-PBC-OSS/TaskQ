@@ -81,7 +81,7 @@ Three consequences:
 | Worker: dispatcher pool | `WorkerConnections.dispatcher_pool` | `dispatcher_pool_factory` | `pg_dsn_direct` role |
 | Worker: heartbeat pool | `WorkerConnections.heartbeat_pool` | `heartbeat_pool_factory` | `command_timeout=2s` is your responsibility when overriding |
 | Worker: worker pool | `WorkerConnections.worker_pool` | `worker_pool_factory` | `pg_dsn_pooled` role |
-| Worker: per-slot transaction pool | n/a (deliberately no `WorkerConnections` slot) | n/a (worker-internal) | Opened when a LOOP-scope `asyncpg.Connection` is registered and `max_concurrency > 1`; built by TaskQ on the direct DSN, or provider-backed via `pg_credential_provider` on `worker_main` / `worker_main_async` |
+| Worker: per-slot transaction pool | n/a (deliberately no `WorkerConnections` slot) | n/a (worker-internal) | Opened when a LOOP-scope `asyncpg.Connection` is registered and `max_concurrency > 1`; built by TaskQ on the direct DSN, or provider-backed with the one `PgCredentialProvider` the five Postgres role factories declare (or an explicit `pg_credential_provider` on `worker_main` / `worker_main_async`, which wins) |
 | Worker: notify conn | `WorkerConnections.notify_conn` | `notify_conn_factory` | LISTEN is issued by TaskQ; a dropped conn is rebuilt through the same factory |
 | Worker: leader conn | `WorkerConnections.leader_conn` | `leader_conn_factory` | Advisory-lock conn |
 | Worker: Redis | `WorkerConnections.redis_client` | `redis_client_factory` | Populates the worker's `redis.asyncio.Redis` DI binding (backing Redis rate limiters and actor injection) without creating a second URL-only client; factory-backed clients refresh the DI binding automatically on credential rotation |
@@ -427,21 +427,26 @@ one-shot and takes no schedule.
 when you have a custom entrypoint and want the same full wiring:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
-from taskq.auth import build_worker_connections
+from taskq.auth import ReloadSchedule, build_worker_connections
 
-connections = build_worker_connections(settings, pg_provider=provider, redis_provider=provider)
-worker_main(
+connections = build_worker_connections(
     settings,
-    actor_registry=ACTORS,
-    connections=connections,
-    pg_credential_provider=provider,  # the per-slot pool does not read WorkerConnections
+    pg_provider=provider,
+    redis_provider=provider,
+    reload_schedule=ReloadSchedule(configured=2400.0, cap_by_lease=True),
 )
+worker_main(settings, actor_registry=ACTORS, connections=connections)
 ```
 
-The `pg_credential_provider` argument exists for the per-slot transaction pool (opened when a
-LOOP-scope `asyncpg.Connection` is registered and `max_concurrency > 1`): the role pools take
-their credentials from `connections`, the slot pool from this parameter, or from the direct
-DSN when omitted. See [Worker: `WorkerConnections`](#worker-workerconnections).
+The per-slot transaction pool (opened when a LOOP-scope `asyncpg.Connection` is registered and
+`max_concurrency > 1`) reads that same story off the five Postgres role factories: exactly one
+`PgCredentialProvider` declared across them is what it authenticates with, and the one
+`ReloadSchedule` they share is what it is rebuilt on. So the provider is named **once**, and a
+`cap_by_lease=True` ceiling reaches the slot pool instead of being dropped by a second
+schedule identity. Pass `pg_credential_provider=` to `worker_main` / `worker_main_async` to
+override what `connections` declares; a fleet whose pools are built some other way (or whose
+factories declare *disagreeing* providers) falls back to the direct DSN and is warned about at
+boot. See [Worker: `WorkerConnections`](#worker-workerconnections).
 
 ---
 
@@ -1169,11 +1174,15 @@ closing caller-owned clients).
 
 The worker's per-slot transaction pool (opened when a LOOP-scope `asyncpg.Connection` is
 registered and `max_concurrency > 1`) has **no** `WorkerConnections` slot, by design: it is
-worker-internal infrastructure, built by TaskQ on the direct DSN. Embedders whose credentials
-live in their own pool factories must **also** pass `pg_credential_provider` to `worker_main` /
-`worker_main_async`: the same provider used to build `connections`, or the slot pool
-authenticates from the DSN (the worker warns `slot_pool_own_credentials` at boot when
-caller-supplied pools are in play with no provider). The `taskq worker` CLI passes the resolved
+worker-internal infrastructure. It does read the credential story the five Postgres role
+factories carry, though. When those factories declare exactly one `PgCredentialProvider`, the
+slot pool authenticates with it - so a `build_worker_connections(...)` result needs no second
+`pg_credential_provider=` argument - and when they share one `ReloadSchedule`, the slot pool is
+rebuilt on that same cadence, keeping a declared `cap_by_lease` ceiling. An explicit
+`pg_credential_provider` on `worker_main` / `worker_main_async` always wins. Embedders whose
+pools are built some other way, or whose role factories declare *disagreeing* providers, get
+the direct DSN (the worker warns `slot_pool_own_credentials` at boot, on the per-slot path only,
+when nothing could be adopted). The `taskq worker` CLI passes the resolved
 `--pg-credential-provider` / `TASKQ_PG_CREDENTIAL_PROVIDER` automatically.
 
 ### `worker_main_async`: when you must own the loop
