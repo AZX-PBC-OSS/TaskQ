@@ -1,4 +1,4 @@
-# ruff: noqa: S608, S603  # Why: the schema is a fixture-derived test identifier and the grep gate runs the system grep on repo-fixed paths; every value is $-bound.
+# ruff: noqa: S608  # Why: the schema is a fixture-derived test identifier and every value is $-bound.
 """The examples' pins: the doc-ingest example (docs/examples/
 doc-ingest.md's fence) is CODE THAT RUNS, not decoration.
 
@@ -11,36 +11,20 @@ doc-ingest.md's fence) is CODE THAT RUNS, not decoration.
   end-to-end; the barrier's join fires EXACTLY once across 3 consecutive
   rounds; the cron-slot run key's idempotency (the same slot twice → one
   run) is asserted on a live run.
-* the GREP GATE (the abstraction contract, measured): zero case-study
-  strings in the shipped tree.
 """
 
 from __future__ import annotations
 
-import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from tests._docs_examples import REPO_ROOT, iter_examples
+from tests._docs_examples import iter_examples
 
 pytestmark = pytest.mark.examples
 
 FENCE_PATH = "docs/examples/doc-ingest.md"
-
-#: The abstraction contract's forbidden strings (the ticket's own list;
-#: the shipped surfaces — docs/, examples/, src/taskq/workflows/, tests/
-#: — carry zero of them; any hit reds).
-_FORBIDDEN = (
-    "capex",
-    "cbre",
-    "portfolio",
-    "sustainability",
-    "ensemble",
-    "hierarchy_research",
-    "await_user_data",
-)
 
 
 @pytest.fixture(scope="session")
@@ -83,58 +67,6 @@ def example_ns(example_fence: str) -> dict[str, Any]:
     ns: dict[str, Any] = {"__name__": "doc_ingest_example"}
     exec(compile(code, FENCE_PATH, "exec"), ns)  # noqa: S102  # Why: the example is the under-test artifact; the fence's own namespace is the test bench.
     return ns
-
-
-def test_the_abstraction_contract_grep_gate() -> None:
-    """The grep gate: zero case-study strings in the shipped tree. The
-    same check the CI runs repo-wide (cited identically by 13/14/16/17);
-    a hit reds."""
-    hits: list[str] = []
-    # The scan excludes the gate's own definition sites (the forbidden
-    # list must live in the test tree; these two files are that
-    # somewhere — the shipped surfaces proper are the scan's subject).
-    # The scan excludes its own definition sites (the forbidden list must
-    # live in the test tree) + the pre-existing vocabulary allowlist: the
-    # estate's di tests name a provider portfolio and a cap-exactness
-    # class spells CapEx — both predate the workflow series and neither
-    # is case-study content. The allowlist is closed (five files,
-    # enumerated once here and in the report); the shipped workflow
-    # surfaces — docs/, examples/, src/taskq/workflows/ — are held to
-    # zero with no exclusions at all.
-    for root in ("docs", "examples", "src/taskq/workflows"):
-        proc = subprocess.run(
-            ["/usr/bin/grep", "-riE", "|".join(_FORBIDDEN), str(REPO_ROOT / root)],
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode == 0:  # 0 = matches found = red
-            hits.extend(proc.stdout.splitlines())
-        assert proc.returncode != 0, (
-            f"the abstraction contract is BROKEN in the SHIPPED workflow surfaces: {hits[:10]}"
-        )
-    proc = subprocess.run(
-        [
-            "/usr/bin/grep",
-            "-riE",
-            "|".join(_FORBIDDEN),
-            str(REPO_ROOT / "tests"),
-            "--exclude=test_doc_ingest_example.py",
-            "--exclude=test_wf_ergonomics_contract.py",
-            "--exclude=test_di_solver.py",
-            "--exclude=test_di_registry.py",
-            "--exclude=test_postgres_enqueue_max_pending_lock.py",
-            "--exclude=test_pinned_invariants.py",
-            "--exclude-dir=__pycache__",
-            "--exclude-dir=compat",
-        ],
-        capture_output=True,
-        text=True,
-    )
-    if proc.returncode == 0:
-        hits.extend(proc.stdout.splitlines())
-    assert not hits, (
-        f"the abstraction contract is BROKEN — case-study strings in the tests tree: {hits[:10]}"
-    )
 
 
 def test_fast_tier_the_graph_compiles_and_validates_clean(

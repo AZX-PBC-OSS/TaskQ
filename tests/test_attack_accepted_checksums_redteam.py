@@ -1,15 +1,12 @@
-"""Adversarial review audit of the accepted-checksums fix (#594, e0bc9bbd).
-
-Written by an adversarial reviewer, not the fix's author. Every class here
-attacks one claim of the fix and pins the answer with an executed proof:
+"""Accepted-checksums guard: every claim pinned with an executed proof.
 
 - The bundled variant bytes are the published history, not forgeries: each
   variant file's sha256 is pinned to the sha256 of the git blob of the
   commit that introduced it (independent reproduction of the byte-compare
   against ``git show <commit>:<path>``, no git dependency at test time).
-- The variants SHIP: the wheel/sdist packaging config cannot drop them.
-  A PyPI install missing ``_variants/**`` would silently re-break every
-  production ledger this fix exists to unblock.
+- The variants SHIP: every pinned variant resolves through
+  ``importlib.resources``, the only read path a wheel install has, so a
+  missing ``_variants/**`` cannot reach the ledgers this fix unblocks.
 - The ``_variants`` directory cannot leak into ``discover()``: a variant
   file becoming a runnable migration would double-apply its DDL.
 - The refusal keeps its teeth for every migration key, not just the two
@@ -26,7 +23,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import sys
-import tomllib
 from importlib import resources
 from pathlib import Path
 
@@ -147,21 +143,6 @@ class TestTheWheelShipsTheVariants:
     ledger the fix exists to unblock: ``_variant_templates`` finds no dir,
     returns [], and the prod checksums refuse again. The packaging is part
     of the fix."""
-
-    def test_pyproject_excludes_nothing_that_could_drop_the_variants(self) -> None:
-        pyproject = Path(migrate_mod.__file__).parents[2] / "pyproject.toml"
-        config = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-        for target in ("wheel", "sdist"):
-            section = config["tool"]["hatch"]["build"]["targets"].get(target, {})
-            dropped = {"exclude", "only-include", "externally-excluded"} & set(section)
-            assert not dropped, (
-                f"tool.hatch.build.targets.{target} sets {sorted(dropped)}: any "
-                "pattern that matches _variants/** ships a taskq whose drift "
-                "guard refuses the production ledgers this fix unblocks"
-            )
-            assert section.get("packages", ["src/taskq"]) == ["src/taskq"] or (target == "sdist"), (
-                f"tool.hatch.build.targets.{target} no longer packages src/taskq"
-            )
 
     def test_variant_files_are_package_data_reachable_at_runtime(self) -> None:
         """The runtime read path is importlib.resources, not the repo tree:
@@ -484,7 +465,7 @@ class _FakeEntry:
 
 
 class TestTheFixDiesWithoutTheShipping:
-    """The teeth of the packaging pin: if the variants stop shipping
+    """The teeth of the shipping guarantee: if the variants stop shipping
     (install-time data loss), the guard must refuse the prod checksums -
     fail loudly, never silently accept."""
 

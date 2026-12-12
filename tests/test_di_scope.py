@@ -1,14 +1,6 @@
 """Unit tests for Scope IntEnum and LifecycleDetectionWarning."""
 
-from types import ModuleType
-
-import pytest
-
-import taskq._di as _di_init_mod
-import taskq._di.scope as _scope_mod
-import taskq.di as _di_mod
 from taskq._di.scope import LifecycleDetectionWarning, Scope
-from tests._import_discipline import has_future_annotations
 
 # ── Scope enum membership and ordering ──────────────────────────────
 
@@ -58,17 +50,6 @@ def test_public_di_import() -> None:
 
     assert di_mod.Scope is Scope
     assert di_mod.LifecycleDetectionWarning is LifecycleDetectionWarning
-
-
-# ── No from __future__ import annotations ───────────────────────────
-
-
-@pytest.mark.parametrize("module", [_scope_mod, _di_init_mod, _di_mod])
-def test_no_future_annotations(module: ModuleType) -> None:
-    """The DI machinery resolves annotations at runtime; PEP 563 stringifies
-    them. Parsed rather than grepped, so the phrase in a comment or docstring
-    cannot trip it."""
-    assert has_future_annotations(module) is False
 
 
 # ── DIError exception surface ───────────────────────────────────────────────

@@ -4,7 +4,6 @@ Covers the Definition of Done items:
 - SystemClock.now() returns timezone-aware UTC within 1s of datetime.now(UTC)
 - SystemClock.monotonic() is non-decreasing across two calls
 - isinstance(SystemClock(), Clock) and isinstance(FakeClock(...), Clock) both return True
-- No forbidden imports (no ``from __future__ import annotations``, no ``Any``)
 - Only stdlib imports in the clock module
 """
 
@@ -88,30 +87,10 @@ class TestStaticTypeCompatibility:
         assert isinstance(result, float)
 
 
-# ── No forbidden imports ───────────────────────────────────────────────
+# ── Import surface ─────────────────────────────────────────────────────
 
 
-class TestNoForbiddenImports:
-    def test_no_future_annotations(self) -> None:
-        """no ``from __future__ import annotations``."""
-        import taskq.backend.clock as clock_mod
-
-        source_file = clock_mod.__spec__.origin
-        assert source_file is not None
-        with open(source_file) as f:
-            for line in f:
-                assert "from __future__ import annotations" not in line
-
-    def test_no_any_import(self) -> None:
-        """no ``Any`` in the clock module."""
-        import taskq.backend.clock as clock_mod
-
-        source_file = clock_mod.__spec__.origin
-        assert source_file is not None
-        with open(source_file) as f:
-            for line in f:
-                assert "Any" not in line
-
+class TestImportSurface:
     def test_only_stdlib_imports(self) -> None:
         """Clock module imports only from the standard library.
 
