@@ -36,6 +36,7 @@ import pytest
 import yaml
 
 from taskq.testing import _shared_containers as sc
+from tests._ns_patch import patch_ns
 
 if TYPE_CHECKING:
     from _pytest.monkeypatch import MonkeyPatch
@@ -1929,7 +1930,7 @@ def test_an_unwritable_diagnostic_stream_does_not_stop_teardown(
     )
     redis = _FakeSweepContainer(container_id="redis-id", status="running")
     monkeypatch.setattr(sc, "_docker_client", lambda: _FakeSweepClient([pg, redis], []))
-    monkeypatch.setattr(sc.sys, "stderr", _ClosedStderr())
+    patch_ns(monkeypatch, sc, "sys", stderr=_ClosedStderr())
 
     sc.stop_shared_services(
         _services_with_ids(pg_container_id="pg-id", redis_container_id="redis-id")
@@ -2414,6 +2415,70 @@ def test_a_failed_state_write_stops_the_fresh_pair_and_leaves_no_state(
     assert "event=pair-started" not in capsys.readouterr().out
 
 
+def test_an_interrupted_pair_undo_preserves_the_publish_error_and_cleans_state(
+    tmp_path: Path,
+    pair_fakes: dict[str, list[object]],
+    monkeypatch: MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A secondary interrupt during pair removal neither replaces the publish
+    failure nor prevents the remaining claim and record cleanup."""
+    _fail_writes_to("taskq-test-services.redis-db.tmp", monkeypatch)
+
+    def interrupted_stop(_info: sc.SharedServices) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sc, "stop_shared_services", interrupted_stop)
+
+    with (
+        pytest.raises(OSError, match="No space left on device"),
+        sc.shared_service_pair(tmp_path),
+    ):
+        pass
+
+    assert _holders(tmp_path) == {}
+    assert not (tmp_path / "taskq-test-services.json").exists()
+    err = capsys.readouterr().err
+    assert "event=teardown-error action=remove-container" in err
+    assert "error=KeyboardInterrupt" in err
+
+
+def test_a_failed_acquire_rolls_back_while_the_invocation_lock_is_still_held(
+    tmp_path: Path,
+    pair_fakes: dict[str, list[object]],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """The rollback must finish before the invocation lock opens: the moment the
+    lock is free a sibling worker can enter, and a still-published record hands it
+    a pair this call is about to stop under it."""
+    import filelock
+
+    seen_at_release: dict[str, object] = {}
+    real_file_lock = filelock.FileLock
+
+    @contextmanager
+    def snapshot_pair_state_at_release(filename: str) -> Generator[filelock.FileLock, None, None]:
+        try:
+            with real_file_lock(filename) as lock:
+                yield lock
+        finally:
+            if Path(filename).name == "taskq-test-services.lock":
+                # The first state a sibling worker could observe once the lock opens.
+                seen_at_release["record"] = (tmp_path / "taskq-test-services.json").exists()
+                seen_at_release["holders"] = _holders(tmp_path)
+
+    monkeypatch.setattr(filelock, "FileLock", snapshot_pair_state_at_release)
+    _fail_writes_to("taskq-test-services.redis-db.tmp", monkeypatch)
+
+    with (
+        pytest.raises(OSError, match="No space left on device"),
+        sc.shared_service_pair(tmp_path),
+    ):
+        pass
+
+    assert seen_at_release == {"record": False, "holders": {}}
+
+
 def test_a_pair_that_could_not_be_announced_is_still_rolled_back(
     tmp_path: Path,
     pair_fakes: dict[str, list[object]],
@@ -2609,7 +2674,7 @@ def test_a_failed_atomic_write_cleans_up_its_temporary(
         def refuse_replace(_src: object, _dst: object) -> None:
             raise OSError(5, "Input/output error")
 
-        monkeypatch.setattr(os, "replace", refuse_replace)
+        patch_ns(monkeypatch, sc, "os", replace=refuse_replace)
 
     with pytest.raises(OSError):
         sc.next_redis_logical_db(tmp_path)

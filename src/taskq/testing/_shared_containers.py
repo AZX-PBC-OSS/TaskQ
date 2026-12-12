@@ -840,9 +840,11 @@ def _undo_acquisition(
 def _acquire_pair(state_dir: Path, *, info_path: Path, redis_db_path: Path) -> SharedServices:
     """Reuse a pair still in use, or start and publish a fresh one, under the invocation lock.
 
-    Lock release is inside the transaction: every failure before the caller receives
-    the pair undoes what this call acquired. The pair event is logged last, so a
-    publish that never became durable is never announced as a started pair.
+    Every failure before the caller receives the pair is undone while the invocation
+    lock is still held: once the lock opens, a sibling worker may adopt whatever this
+    call published, and undoing after the release would tear that pair down under it.
+    The pair event is logged last, so a publish that never became durable is never
+    announced as a started pair.
     """
     from filelock import FileLock
 
@@ -851,52 +853,68 @@ def _acquire_pair(state_dir: Path, *, info_path: Path, redis_db_path: Path) -> S
     fresh_start_reason: str | None = None
     claimed: tuple[str, str] | None = None
     fresh: SharedServices | None = None
+    rolled_back = False
     try:
         with lock:
-            if info_path.exists():
-                try:
-                    candidate = SharedServices(**_json_loads(info_path.read_text(encoding="utf-8")))
-                except (ValueError, TypeError):
-                    candidate = None
-                if candidate is None:
-                    fresh_start_reason = "corrupt-state-file"
-                else:
-                    recorded = (candidate.pg_container_id, candidate.redis_container_id)
-                    already_held = claim_container_holders(recorded, state_dir=state_dir)
-                    claimed = recorded
-                    if not all(container_running(container_id) for container_id in recorded):
-                        # A member died, so the pair can serve nobody: once no live holder
-                        # remains, the survivor goes with it rather than being adopted.
-                        if release_container_holders(recorded, state_dir=state_dir):
-                            stop_shared_services(candidate)
-                        claimed = None  # the release above dropped our claim either way
-                        fresh_start_reason = "recorded-containers-not-running"
-                    elif already_held or services_have_live_owner(candidate):
-                        info = candidate
+            try:
+                if info_path.exists():
+                    try:
+                        candidate = SharedServices(
+                            **_json_loads(info_path.read_text(encoding="utf-8"))
+                        )
+                    except (ValueError, TypeError):
+                        candidate = None
+                    if candidate is None:
+                        fresh_start_reason = "corrupt-state-file"
                     else:
-                        release_container_holders(recorded, state_dir=state_dir)
-                        claimed = None
-                        stop_shared_services(candidate)
-                        info_path.unlink(missing_ok=True)
-                        fresh_start_reason = "recorded-pair-unheld"
-            if info is not None:
-                _log_pair_event("pair-reused", info)
+                        recorded = (candidate.pg_container_id, candidate.redis_container_id)
+                        already_held = claim_container_holders(recorded, state_dir=state_dir)
+                        claimed = recorded
+                        if not all(container_running(container_id) for container_id in recorded):
+                            # A member died, so the pair can serve nobody: once no live holder
+                            # remains, the survivor goes with it rather than being adopted.
+                            if release_container_holders(recorded, state_dir=state_dir):
+                                stop_shared_services(candidate)
+                            claimed = None  # the release above dropped our claim either way
+                            fresh_start_reason = "recorded-containers-not-running"
+                        elif already_held or services_have_live_owner(candidate):
+                            info = candidate
+                        else:
+                            release_container_holders(recorded, state_dir=state_dir)
+                            claimed = None
+                            stop_shared_services(candidate)
+                            info_path.unlink(missing_ok=True)
+                            fresh_start_reason = "recorded-pair-unheld"
+                if info is not None:
+                    _log_pair_event("pair-reused", info)
+                    return info
+                info = start_shared_services()
+                fresh = info
+                claimed = (info.pg_container_id, info.redis_container_id)
+                claim_container_holders(claimed, state_dir=state_dir)
+                _atomic_write_text(info_path, dumps_str(asdict(info)))
+                _atomic_write_text(redis_db_path, "0")
+                _log_pair_event(
+                    "pair-fresh-started" if fresh_start_reason else "pair-started",
+                    info,
+                    state_dir=state_dir,
+                    reason=fresh_start_reason,
+                )
                 return info
-            info = start_shared_services()
-            fresh = info
-            claimed = (info.pg_container_id, info.redis_container_id)
-            claim_container_holders(claimed, state_dir=state_dir)
-            _atomic_write_text(info_path, dumps_str(asdict(info)))
-            _atomic_write_text(redis_db_path, "0")
-            _log_pair_event(
-                "pair-fresh-started" if fresh_start_reason else "pair-started",
-                info,
-                state_dir=state_dir,
-                reason=fresh_start_reason,
-            )
-            return info
+            except BaseException:
+                _undo_acquisition(
+                    claimed=claimed, fresh=fresh, state_dir=state_dir, info_path=info_path
+                )
+                rolled_back = True
+                raise
     except BaseException:
-        _undo_acquisition(claimed=claimed, fresh=fresh, state_dir=state_dir, info_path=info_path)
+        # A lock acquire/release failure also strands the acquisition (the caller
+        # never received the pair); body failures already undid themselves above,
+        # and the undo must never run twice.
+        if not rolled_back:
+            _undo_acquisition(
+                claimed=claimed, fresh=fresh, state_dir=state_dir, info_path=info_path
+            )
         raise
 
 
