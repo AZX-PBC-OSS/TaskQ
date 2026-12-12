@@ -352,7 +352,7 @@ def e2e_worker_image() -> Iterator[BuiltImage]:
             # Python; upstream republishes (digest drift) are accepted.
             ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
             .copy(str(wheel), f"/app/dist/{wheel.name}")
-            .run_commands(f"pip install --no-cache-dir '/app/dist/{wheel.name}[redis]'")
+            .pip_install(f"/app/dist/{wheel.name}[redis]")
             .copy(str(_REPO_ROOT / "tests" / "e2e"), "/app/e2e")
             .env({"PYTHONPATH": "/app"})
             .workdir("/app")

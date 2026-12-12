@@ -83,8 +83,8 @@ The examples Compose stack uses this opt-in today:
 `benchmarks/example_image_spec.py` mirrors `examples/Dockerfile` as a spec
 (same `python:3.14-slim-trixie` base, `UV_PYTHON_PREFERENCE=only-system` and
 `UV_PYTHON=3.14` interpreter binding, pinned `uv`, locked `--no-dev`
-`fastapi`+`redis` sync, `pip` and cache removal, and non-root `taskq` runtime
-user, using containerspec's own `.dockerignore`-aware COPY staging and
+`fastapi`+`redis` sync, `pip` and cache removal, and hardened non-root `taskq`
+runtime user, using containerspec's own `.dockerignore`-aware COPY staging and
 fixed-UID user/chown layers rather than byte-equal Dockerfile output) and
 builds it under a content-hashed tag; `examples/docker-compose.yml` picks that
 tag up from `TASKQ_EXAMPLE_IMAGE`, so repeated compose runs skip the docker

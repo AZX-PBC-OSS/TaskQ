@@ -670,14 +670,14 @@ wheels = [
 
 [[package]]
 name = "containerspec"
-version = "0.3.1"
+version = "0.6.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "tors" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/6a/72/a9fce64f8a0d0be9ed0157231be344e676af07622fd66b52404511720871/containerspec-0.3.1.tar.gz", hash = "sha256:9479d8fc4f3c1af49457173a12da6ac43876ed439b688a0ba2776c9dcbd6662f", size = 363461, upload-time = "2026-12-09T05:47:48.626Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/32/e8/fac0716287c01cdace1f401086572222a2a1609e199356c2b9a91b32eadf/containerspec-0.6.0.tar.gz", hash = "sha256:0fc648396cc8446e37b29193148b7d266b533410b0c894c1a795a8acc4cbc7b5", size = 539789, upload-time = "2026-12-11T14:10:21.363Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/ef/cd/ecb3a2ec91cba5faa62933e97c7045bc44869237d537316ea90a0822e3b1/containerspec-0.3.1-py3-none-any.whl", hash = "sha256:388e4a08ddb5565c22c2773ca9684f9f222c68ca87f755caea8e442f10a3c196", size = 101661, upload-time = "2026-12-09T05:47:47.609Z" },
+    { url = "https://files.pythonhosted.org/packages/fd/ff/a6d4c034debaaed7c8c5c90be80c12a5880c8bf3b93d9736f7ac58acf941/containerspec-0.6.0-py3-none-any.whl", hash = "sha256:e730e8117fa987bafe616feb745140c199ee540daec37ccc3c1a97774de3004a", size = 168120, upload-time = "2026-12-11T14:10:20.077Z" },
 ]
 
 [package.optional-dependencies]
@@ -3494,7 +3494,7 @@ dev = [
     { name = "testcontainers", extras = ["postgres", "redis"], specifier = ">=4.14.2" },
     { name = "vulture", specifier = ">=2.16" },
 ]
-e2e = [{ name = "containerspec", extras = ["build"], specifier = ">=0.3.1" }]
+e2e = [{ name = "containerspec", extras = ["build"], specifier = ">=0.6.0" }]
 typeprobe = [
     { name = "pyright", specifier = "==1.1.414" },
     { name = "ty", specifier = "==0.0.112" },

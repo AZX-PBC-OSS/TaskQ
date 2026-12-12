@@ -1163,5 +1163,5 @@ typeprobe = [
 # non-e2e CI legs don't pull the docker SDK; collection of the tier is
 # gated separately via pytest --e2e (root conftest.py).
 e2e = [
-    "containerspec[build]>=0.3.1",
+    "containerspec[build]>=0.6.0",
 ]
