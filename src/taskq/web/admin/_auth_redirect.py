@@ -21,6 +21,7 @@ from typing import Any
 from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 from fastapi import Request
+from starlette.datastructures import URL
 from starlette.routing import NoMatchFound
 
 #: A return-to value longer than this is dropped rather than echoed. A page URL
@@ -284,6 +285,20 @@ class AuthRedirects:
         return self.home_url
 
 
+def _request_url_path(request: Request) -> str:
+    """The request path with Starlette's URL escaping, even on invalid query bytes.
+
+    Starlette's ``request.url`` decodes ``scope["query_string"]`` as UTF-8 even
+    when only the path is needed. Falling back to a query-free scope preserves
+    Starlette's exact path escaping (``?``, ``#``, ``\\``, and leading ``//``
+    without a host) without mutating ``request.scope``.
+    """
+    try:
+        return request.url.path
+    except UnicodeDecodeError:
+        return URL(scope={**request.scope, "query_string": b""}).path
+
+
 def request_route_path(request: Request) -> str:
     """The path Starlette routes on, with a segment-complete root removed.
 
@@ -293,7 +308,7 @@ def request_route_path(request: Request) -> str:
     ``/edge`` mount and keeps its path unchanged.
     """
     root_path = str(request.scope.get("root_path") or "").rstrip("/")
-    path = request.url.path
+    path = _request_url_path(request)
     if root_path and path == root_path:
         return ""
     if root_path and path.startswith(f"{root_path}/"):
@@ -377,7 +392,7 @@ def _browser_request_path(
     root_path = str(request.scope.get("root_path") or "").rstrip("/")
     if root_path:
         return f"{root_path}{request_route_path(request)}"
-    path = request.url.path
+    path = _request_url_path(request)
     normalized_base = base_path.rstrip("/")
     mount_prefix = resolve_app_mount_prefix(
         request,
@@ -443,7 +458,10 @@ def _return_to(
             index_route_name=index_route_name,
             cache=cache,
         )
-        query = request.url.query
+        try:
+            query = request.url.query
+        except UnicodeDecodeError:
+            return None
         candidate = f"{path}?{query}" if query else path
     else:
         root_path = str(request.scope.get("root_path") or "").rstrip("/")

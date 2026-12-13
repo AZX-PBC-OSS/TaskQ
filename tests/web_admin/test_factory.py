@@ -39,6 +39,7 @@ from tests._sse_asgi import open_sse_stream, settled_sse_shutdown_watcher
 
 from . import (
     RENDER_ONLY_SCRIPTS,
+    CheckoutRecordingPool,
     StubBackend,
     StubPool,
     StubRecord,
@@ -426,23 +427,12 @@ def test_no_auth_dependency_routes_are_accessible(
 
 # ── Router-level dependency scope ───────────────────────────────────────
 #
-# The router's dependencies are attached after the static route is registered,
-# so a static asset answers before the host's auth dependency and the request
-# caches (which is what lets a 401/403 error page load its own stylesheet),
-# while everything registered afterwards - custom host routes included - keeps
-# them.
-
-
-class _CheckoutRecordingPool(_StubPool):
-    """A working pool stub that counts every connection checkout."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.checkouts = 0
-
-    def acquire(self, *, timeout: float | None = None) -> Any:
-        self.checkouts += 1
-        return super().acquire(timeout=timeout)
+# The router's dependencies are attached after the static route and the opt-in
+# bare-prefix redirect are registered, so static assets answer before the
+# host's auth dependency and request caches (letting a 401/403 error page load
+# its own stylesheet) and bare-prefix canonicalization runs without dynamic
+# dependencies, while everything registered afterwards - custom host routes
+# included - keeps them.
 
 
 def test_the_router_exposes_the_static_route_directly(stub_pool: _StubPool) -> None:
@@ -464,7 +454,7 @@ def test_static_assets_answer_before_auth_and_the_request_caches(
     """
     from fastapi import HTTPException
 
-    pool = _CheckoutRecordingPool()
+    pool = CheckoutRecordingPool()
     auth_calls: list[str] = []
 
     def deny_auth() -> None:
@@ -1824,7 +1814,7 @@ def test_host_dependencies_never_run_when_authentication_refuses(
     admin cache dependency, leaving the caller on the pre-auth error page."""
     from fastapi import Depends, HTTPException
 
-    pool = _CheckoutRecordingPool()
+    pool = CheckoutRecordingPool()
     host_calls: list[str] = []
 
     def deny_auth() -> None:
@@ -1953,7 +1943,7 @@ def test_static_assets_run_no_host_dependency_even_when_one_always_refuses(
         events.append(f"host:{auth_passed}")
         raise HTTPException(status_code=503, detail="host guard refuses everything")
 
-    pool = _CheckoutRecordingPool()
+    pool = CheckoutRecordingPool()
     client = make_app(pool=pool, auth_dependency=allow_auth, dependencies=[Depends(refuse)])
 
     for asset_path in ("/static/admin.css", "/static/chrome.js"):
