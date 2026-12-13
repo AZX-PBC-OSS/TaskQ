@@ -270,6 +270,14 @@ class ClientDouble:
         return self.redis
 
 
+def redis_connection_error() -> type[Exception]:
+    """Return ``redis.exceptions.ConnectionError`` lazily for ``@pytest.mark.redis`` tests."""
+    exc_cls: type[Exception] = pytest.importorskip(
+        "redis.exceptions", reason="the [redis] extra"
+    ).ConnectionError
+    return exc_cls
+
+
 # ── Autouse fixtures ──────────────────────────────────────────────────────
 
 

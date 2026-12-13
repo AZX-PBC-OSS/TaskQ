@@ -20,7 +20,6 @@ import pytest
 
 pytest.importorskip("fastapi")
 pytest.importorskip("sse_starlette")
-pytest.importorskip("redis.exceptions", reason="the [redis] extra")
 
 import contextlib
 import functools
@@ -30,7 +29,6 @@ import structlog.testing
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
-from redis.exceptions import ConnectionError as RedisConnectionError
 
 from taskq import TaskQ
 from taskq.constants import progress_channel
@@ -50,6 +48,7 @@ from tests.web_progress.conftest import (
     make_progress_event,
     mock_request,
     pg_row,
+    redis_connection_error,
     redis_progress_msg,
 )
 
@@ -385,8 +384,10 @@ def test_client_close_during_session_admission_suppresses_frames() -> None:
     assert "id: 5\n" in response.text
 
 
+@pytest.mark.redis
 def test_client_close_during_replacement_subscribe_ends_without_done() -> None:
     """Owner loss while a replacement subscribes ends the stream, not with an error."""
+    redis_conn_err = redis_connection_error()
     client = ClientDouble(
         pool=StubPool(pg_row(progress_seq=5)),
         redis_client=None,
@@ -396,7 +397,7 @@ def test_client_close_during_replacement_subscribe_ends_without_done() -> None:
     class _ClosingSubscribePubSub(StubPubSub):
         async def subscribe(self, *channels: str | bytes) -> None:
             client.opened = False
-            raise RedisConnectionError("the owner closed during replacement subscribe")
+            raise redis_conn_err("the owner closed during replacement subscribe")
 
     replacement = _ClosingSubscribePubSub([])
 

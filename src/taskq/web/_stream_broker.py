@@ -20,8 +20,8 @@ ownership) and only name this module's primitives.
 """
 
 import asyncio
+import functools
 import inspect
-import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, Literal, cast, get_type_hints
@@ -29,7 +29,7 @@ from typing import Any, Final, Literal, cast, get_type_hints
 from fastapi import Request
 
 from taskq._close import CLOSE_TIMEOUT_SECS, close_redis_bounded
-from taskq._redis_client import is_redis_connection_error
+from taskq._redis_client import is_redis_connection_error, read_pubsub_message
 from taskq._shield import shield_with_retrieval
 from taskq.obs import get_logger
 from taskq.web._readiness import AdminPoolUnavailableError
@@ -52,12 +52,6 @@ logger = get_logger("taskq.web.progress")
 # itself, plus the same grace the health ping allows.
 BROKER_READ_GRACE_SECS: float = 0.5
 
-# Monotonic clock seam read at call time, so the control-ack skip below is
-# bounded by this read's own deadline rather than by a call count alone. This
-# is the read's clock only; the stream's authorization cadence uses its own
-# seam in ``taskq.web.progress``.
-_read_clock: Callable[[], float] = time.monotonic
-
 type LiveResolver = Callable[[], Awaitable[Any]]
 """A re-invocable live resource resolver, bound once per stream.
 
@@ -76,6 +70,16 @@ type _SubscriptionOutcome = Literal["subscribed", "pool_unavailable", "redis_una
 """Whether subscription succeeded or which required resource is absent."""
 
 
+def _callable_target(func: Callable[..., Any]) -> Any:
+    """Unwrap ``functools.partial`` and callable instances to their underlying function."""
+    target: Any = func
+    while isinstance(target, functools.partial):
+        target = target.func
+    if not (inspect.isfunction(target) or inspect.ismethod(target) or inspect.isclass(target)):
+        target = type(target).__call__
+    return target
+
+
 def bind_stream_resolver(
     request: Request,
     resolver: Callable[..., Any] | None,
@@ -86,10 +90,11 @@ def bind_stream_resolver(
     (``fastapi_function_astack`` is long gone), so a host resolver is re-invoked
     mid-stream only when its own shape makes that unambiguous: zero parameters,
     or exactly one ``Request`` parameter with no default and no ``Annotated``
-    metadata. Everything else - a nested ``Depends``, a yield dependency, an
-    injected header, a defaulted or variadic signature, an unresolvable
-    annotation - answers ``None`` and the stream keeps the handle its request
-    resolved rather than mis-invoking the callable.
+    metadata (plain functions, bound methods, ``functools.partial`` wrappers,
+    and callable objects). Everything else - a nested ``Depends``, a yield
+    dependency, an injected header, a defaulted or variadic signature, an
+    unresolvable annotation - answers ``None`` and the stream keeps the handle
+    its request resolved rather than mis-invoking the callable.
 
     FastAPI's public ``app.dependency_overrides`` is honoured by reading it
     from the request scope, so an override that IS re-invocable follows live
@@ -115,10 +120,10 @@ def bind_stream_resolver(
         if isinstance(overrides, Mapping)
         else resolver
     )
-    effective_call = type(effective).__call__
+    hint_target = _callable_target(effective)
     if any(
         check(candidate)
-        for candidate in (effective, effective_call)
+        for candidate in (effective, hint_target)
         for check in (inspect.isgeneratorfunction, inspect.isasyncgenfunction)
     ):
         return None
@@ -137,7 +142,7 @@ def bind_stream_resolver(
         ):
             return None
         try:
-            hints = get_type_hints(effective, include_extras=True)
+            hints = get_type_hints(hint_target, include_extras=True)
         except Exception:  # Why: an annotation that will not resolve at runtime (a forward reference to a name the host no longer defines) is exactly the ambiguous shape this refuses to re-invoke.
             return None
         if hints.get(parameter.name) is not Request:
@@ -151,9 +156,6 @@ def bind_stream_resolver(
         return await result if inspect.isawaitable(result) else result
 
     return _live
-
-
-_MAX_CONTROL_ACKS_PER_READ: Final[int] = 16
 
 
 async def read_broker_message(
@@ -172,8 +174,9 @@ async def read_broker_message(
     reconnects) rather than silently retrying into another unbounded wait; the
     generator's ``finally`` releases the subscription and the SSE slot.
 
-    When ``ignore_subscribe_messages`` is ``True``, this helper reads with
-    ``ignore_subscribe_messages=False`` and explicitly skips broker control
+    When ``ignore_subscribe_messages`` is ``True``, this helper delegates to
+    :func:`taskq._redis_client.read_pubsub_message`, reading with
+    ``ignore_subscribe_messages=False`` and explicitly skipping broker control
     acks (``subscribe``, ``unsubscribe``, etc.) within the same deadline.
     Passing ``ignore_subscribe_messages=True`` directly to redis-py returns
     ``None`` immediately on each control ack, which would falsely look like a
@@ -188,18 +191,7 @@ async def read_broker_message(
                     ignore_subscribe_messages=False,
                     timeout=heartbeat_secs,
                 )
-            deadline = _read_clock() + heartbeat_secs
-            for _ in range(_MAX_CONTROL_ACKS_PER_READ + 1):
-                remaining = max(0.0, deadline - _read_clock())
-                raw_msg = await pubsub.get_message(
-                    ignore_subscribe_messages=False,
-                    timeout=remaining,
-                )
-                if raw_msg is None or is_publish_message(raw_msg):
-                    return raw_msg
-                if _read_clock() >= deadline:
-                    return None
-            return None
+            return await read_pubsub_message(pubsub, heartbeat_secs)
     except TimeoutError:
         logger.warning(
             "sse-redis-read-timeout",
@@ -207,12 +199,6 @@ async def read_broker_message(
             read_bound_secs=read_bound_secs,
         )
         raise
-
-
-def is_publish_message(raw_msg: Any) -> bool:
-    """Whether a pub/sub dict carries a published payload rather than a control ack."""
-    msg_type: object = raw_msg.get("type")
-    return msg_type is None or msg_type in ("message", "pmessage", "smessage")
 
 
 async def close_broker(
@@ -263,6 +249,9 @@ STREAM_CLOSED: Final = object()
 POOL_UNAVAILABLE: Final = object()
 """A live resolver's answer when the owner it belongs to has no live pool."""
 
+_RESOLVER_TIMED_OUT: Final = object()
+"""A live resolver's answer when an async host resolver exceeded its deadline."""
+
 
 @dataclass(slots=True)
 class StreamBroker:
@@ -277,7 +266,9 @@ class StreamBroker:
     re-reads the live client and is ``None`` when the host wiring cannot be
     re-invoked mid-stream. ``pool_ready`` is the owner's live-pool check: a
     stream whose owner closed follows no rotation and ends without
-    ``event: done``.
+    ``event: done``. ``teardown_pool_ready`` is the silent counterpart used
+    only during final teardown to decide whether to skip ``UNSUBSCRIBE``
+    without re-logging an owner loss that the streaming loop already reported.
 
     Every exit path - the generator's ``finally``, the managed response's
     ``on_close``, and the route's own error arms - names :meth:`close`, which is
@@ -290,6 +281,7 @@ class StreamBroker:
     resolve_client: LiveResolver | None
     pool_ready: Callable[[], bool]
     log_fields: Mapping[str, object]
+    teardown_pool_ready: Callable[[], bool] | None = None
     retired: bool = False
 
     async def live_client(self) -> Any:
@@ -301,13 +293,30 @@ class StreamBroker:
         stream ends cleanly, without ``event: done``, on either. A stream with
         no re-invocable resolver answers the generation it already holds, so
         the identity compares never rotate it.
+
+        Bounded by :data:`CLOSE_TIMEOUT_SECS` so a wedged async host resolver
+        cannot hold the subscription or the SSE slot indefinitely.
         """
         if self.resolve_client is None:
             return self.generation
         try:
-            return await self.resolve_client()
+            async with asyncio.timeout(CLOSE_TIMEOUT_SECS):
+                return await self.resolve_client()
         except AdminPoolUnavailableError:
             return POOL_UNAVAILABLE
+
+    async def _resolve_live_client(self) -> Any:
+        """Re-read the live Redis client, turning a resolver timeout into fail-closed unavailability."""
+        try:
+            return await self.live_client()
+        except TimeoutError:
+            self.retired = True
+            logger.warning(
+                "sse-redis-unavailable",
+                **self.log_fields,
+                error_type="TimeoutError",
+            )
+            return _RESOLVER_TIMED_OUT
 
     async def subscribe(self, client: Any) -> _SubscriptionOutcome:
         """Mint and subscribe *client*'s generation, following supersessions.
@@ -329,7 +338,9 @@ class StreamBroker:
         has always answered.
         """
         if self.resolve_client is not None:
-            latest = await self.live_client()
+            latest = await self._resolve_live_client()
+            if latest is _RESOLVER_TIMED_OUT:
+                return "redis_unavailable"
             if latest is POOL_UNAVAILABLE:
                 self.retired = True
                 logger.warning("sse-pool-unavailable", **self.log_fields, stream_phase="streaming")
@@ -362,7 +373,9 @@ class StreamBroker:
                 hops += 1
                 if hops > _MAX_CONSECUTIVE_ROTATIONS:
                     raise
-                newer = await self.live_client()
+                newer = await self._resolve_live_client()
+                if newer is _RESOLVER_TIMED_OUT:
+                    return "redis_unavailable"
                 if newer is POOL_UNAVAILABLE:
                     self.retired = True
                     logger.warning(
@@ -376,7 +389,9 @@ class StreamBroker:
                 # subscribe the replacement captured before that await.
                 if not self.pool_ready():
                     return "pool_unavailable"
-                newest = await self.live_client()
+                newest = await self._resolve_live_client()
+                if newest is _RESOLVER_TIMED_OUT:
+                    return "redis_unavailable"
                 if newest is POOL_UNAVAILABLE:
                     logger.warning(
                         "sse-pool-unavailable", **self.log_fields, stream_phase="streaming"
@@ -423,7 +438,9 @@ class StreamBroker:
         # subscribing it would open a subscription on a dead pool.
         if not self.pool_ready():
             return False
-        latest = await self.live_client()
+        latest = await self._resolve_live_client()
+        if latest is _RESOLVER_TIMED_OUT:
+            return False
         if latest is POOL_UNAVAILABLE:
             logger.warning("sse-pool-unavailable", **self.log_fields, stream_phase="streaming")
             return False
@@ -451,7 +468,9 @@ class StreamBroker:
             if not self.pool_ready():
                 self.retired = True
                 return False
-            current = await self.live_client()
+            current = await self._resolve_live_client()
+            if current is _RESOLVER_TIMED_OUT:
+                return False
             if current is POOL_UNAVAILABLE:
                 self.retired = True
                 logger.warning("sse-pool-unavailable", **self.log_fields, stream_phase="streaming")
@@ -494,11 +513,33 @@ class StreamBroker:
         must end without it. The tree is already at rest here, so a rotation is
         NOT followed: the retired generation is marked and the stream closes
         without opening a subscription on the replacement it will not read.
+
+        A host resolver that raises an unexpected error during this at-rest
+        drain is treated as retired so an imminent completion is not aborted;
+        an explicit pool outage or resolver timeout still fails closed without
+        ``event: done``.
         """
         if not self.pool_ready():
             self.retired = True
             return STREAM_CLOSED
-        current = await self.live_client()
+        try:
+            current = await self.live_client()
+        except TimeoutError:
+            self.retired = True
+            logger.warning(
+                "sse-redis-unavailable",
+                **self.log_fields,
+                error_type="TimeoutError",
+            )
+            return STREAM_CLOSED
+        except Exception as exc:
+            self.retired = True
+            logger.debug(
+                "sse-redis-close-resolve-failed",
+                **self.log_fields,
+                error_type=type(exc).__name__,
+            )
+            return None
         if current is POOL_UNAVAILABLE:
             self.retired = True
             logger.warning("sse-pool-unavailable", **self.log_fields, stream_phase="streaming")
@@ -526,7 +567,24 @@ class StreamBroker:
                 return STREAM_CLOSED
             if self.resolve_client is None:
                 raise
-            replacement = await self.live_client()
+            try:
+                replacement = await self.live_client()
+            except TimeoutError:
+                self.retired = True
+                logger.warning(
+                    "sse-redis-unavailable",
+                    **self.log_fields,
+                    error_type="TimeoutError",
+                )
+                return STREAM_CLOSED
+            except Exception as resolve_exc:
+                self.retired = True
+                logger.debug(
+                    "sse-redis-close-resolve-failed",
+                    **self.log_fields,
+                    error_type=type(resolve_exc).__name__,
+                )
+                return None
             if replacement is POOL_UNAVAILABLE:
                 self.retired = True
                 logger.warning("sse-pool-unavailable", **self.log_fields, stream_phase="streaming")
@@ -550,7 +608,9 @@ class StreamBroker:
             return False
         if self.resolve_client is None:
             raise exc
-        replacement = await self.live_client()
+        replacement = await self._resolve_live_client()
+        if replacement is _RESOLVER_TIMED_OUT:
+            return False
         if replacement is POOL_UNAVAILABLE:
             self.retired = True
             logger.warning("sse-pool-unavailable", **self.log_fields, stream_phase="streaming")
@@ -586,11 +646,20 @@ class StreamBroker:
         subscribe, before the snapshot read failed) leaves it false. ``UNSUBSCRIBE``
         awaits connect/send, so issuing it there would re-dial the pool the owner
         just retired - the one thing every retirement path in this module avoids -
-        so the live resolver is asked once more. A resolver that cannot answer is
-        treated as retired: teardown must not re-dial on a guess, and it must not
-        mask the failure that ended the stream either.
+        so the live resolver is asked once more. A resolver that cannot answer
+        (or exceeds its timeout) is treated as retired: teardown must not re-dial
+        on a guess, must not hang ahead of SSE slot release, and must not mask
+        the failure that ended the stream.
         """
-        if self.retired or not self.pool_ready():
+        if self.retired:
+            return True
+        ready_probe = (
+            self.teardown_pool_ready if self.teardown_pool_ready is not None else self.pool_ready
+        )
+        try:
+            if not ready_probe():
+                return True
+        except Exception:
             return True
         try:
             return await self.live_client() is not self.generation

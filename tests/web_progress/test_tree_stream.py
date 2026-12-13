@@ -20,12 +20,10 @@ import pytest
 
 pytest.importorskip("fastapi")
 pytest.importorskip("sse_starlette")
-pytest.importorskip("redis.exceptions", reason="the [redis] extra")
 
 import structlog.testing
 from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.routing import APIRoute
-from redis.exceptions import ConnectionError as RedisConnectionError
 from sse_starlette.event import ServerSentEvent
 from starlette.requests import Request
 
@@ -37,7 +35,13 @@ from taskq.progress._tree import MAX_DRAINED_TREE_FRAMES, MAX_TRACKED_TREE_JOBS
 from taskq.web._sse_limit import ManagedEventSourceResponse
 from taskq.web.progress import AdminPoolUnavailableError, create_router
 from tests._sse_asgi import parse_sse_frames, settled_sse_shutdown_watcher
-from tests.web_progress.conftest import ClientDouble, LiveResource, ScriptedGenerations, asgi_client
+from tests.web_progress.conftest import (
+    ClientDouble,
+    LiveResource,
+    ScriptedGenerations,
+    asgi_client,
+    redis_connection_error,
+)
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -1560,7 +1564,11 @@ async def test_tree_stream_rechecks_session_after_reconciliation_before_its_fram
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("drain_error", [False, True], ids=["empty-read", "driver-error"])
+@pytest.mark.parametrize(
+    "drain_error",
+    [False, pytest.param(True, marks=pytest.mark.redis)],
+    ids=["empty-read", "driver-error"],
+)
 async def test_tree_client_close_during_final_drain_suppresses_done(
     drain_error: bool,
 ) -> None:
@@ -1569,6 +1577,7 @@ async def test_tree_client_close_during_final_drain_suppresses_done(
     A caller-owned Redis handle can still answer after its client closes. Its
     driver error is owner loss too, not a live-broker outage to propagate.
     """
+    redis_conn_err = redis_connection_error() if drain_error else RuntimeError
     pool = _TreePool({_ROOT: _row(status="running", seq=1)})
     pool.active_descendants = [False]
     client = ClientDouble(pool=pool, opened=True)
@@ -1577,7 +1586,7 @@ async def test_tree_client_close_during_final_drain_suppresses_done(
     def _close_during_the_drain() -> None:
         client.opened = False
         if drain_error:
-            raise RedisConnectionError("the caller-owned broker closed with the client")
+            raise redis_conn_err("the caller-owned broker closed with the client")
         return None
 
     pubsub = _ScriptedPubSub(
@@ -1602,6 +1611,7 @@ async def test_tree_client_close_during_final_drain_suppresses_done(
 
 
 @pytest.mark.asyncio
+@pytest.mark.redis
 @pytest.mark.parametrize("owner_ready", [False, True], ids=["owner-closed", "owner-ready"])
 async def test_tree_static_redis_driver_error_during_final_drain_follows_owner_readiness(
     owner_ready: bool,
@@ -1611,6 +1621,7 @@ async def test_tree_static_redis_driver_error_during_final_drain_follows_owner_r
     Owner closure ends cleanly without ``done`` or a retired re-dial. A driver
     error with a ready owner remains a real outage and propagates unchanged.
     """
+    redis_conn_err = redis_connection_error()
     ready = True
     pool = _TreePool({_ROOT: _row(status="running", seq=1)})
     pool.active_descendants = [False]
@@ -1618,7 +1629,7 @@ async def test_tree_static_redis_driver_error_during_final_drain_follows_owner_r
     def _fail_drain() -> None:
         nonlocal ready
         ready = owner_ready
-        raise RedisConnectionError("the caller-owned broker read failed")
+        raise redis_conn_err("the caller-owned broker read failed")
 
     pubsub = _ScriptedPubSub(
         [
@@ -1629,7 +1640,7 @@ async def test_tree_static_redis_driver_error_during_final_drain_follows_owner_r
     response = await _open_tree(_endpoint(pool, pubsub, pool_readiness=lambda request: ready))
 
     if owner_ready:
-        with pytest.raises(RedisConnectionError, match="caller-owned broker read failed"):
+        with pytest.raises(redis_conn_err, match="caller-owned broker read failed"):
             await _frames(response)
     else:
         frames = await _frames(response)
@@ -1794,11 +1805,16 @@ async def test_tree_stream_close_drain_skips_a_rotation_landing_after_rest() -> 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("read_error", [False, True], ids=["before-drain", "drain-read-error"])
+@pytest.mark.parametrize(
+    "read_error",
+    [False, pytest.param(True, marks=pytest.mark.redis)],
+    ids=["before-drain", "drain-read-error"],
+)
 async def test_tree_stream_close_drain_skips_unsubscribe_when_owner_closes(
     read_error: bool,
 ) -> None:
     """Owner loss during the final drain ends without ``done`` or a retired re-dial."""
+    redis_conn_err = redis_connection_error() if read_error else RuntimeError
     pool = _TreePool({_ROOT: _row(status="running", seq=1)})
     pool.active_descendants = [False]
     live_redis = LiveResource(None)
@@ -1813,7 +1829,7 @@ async def test_tree_stream_close_drain_skips_unsubscribe_when_owner_closes(
 
     def _fail_drain() -> dict[str, Any]:
         _close_owner()
-        raise RedisConnectionError("the retired pool refused the drain")
+        raise redis_conn_err("the retired pool refused the drain")
 
     gen = _generations([terminal, _fail_drain] if read_error else [_rest_then_close])
     live_redis.client = gen
@@ -1821,6 +1837,28 @@ async def test_tree_stream_close_drain_skips_unsubscribe_when_owner_closes(
     frames = await _frames(await _open_tree(_live_endpoint(pool, live_redis)), limit=10)
 
     assert [frame.event for frame in frames] == ["progress", "terminal"]
+    assert gen.pubsubs[0].closed is True
+    assert gen.pubsubs[0].unsubscribed == []
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_close_drain_treats_host_resolver_error_as_retired() -> None:
+    """A non-pool host resolver error during at-rest drain stops draining without aborting ``done``."""
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    pool.active_descendants = [False]
+    live_redis = LiveResource(None)
+    terminal = _published(job_id=_ROOT, seq=2, status="succeeded", terminal=True)
+
+    def _rest_then_resolver_raises() -> dict[str, Any]:
+        live_redis.client = RuntimeError("resolver closed after tree rested")
+        return terminal
+
+    gen = _generations([_rest_then_resolver_raises])
+    live_redis.client = gen
+
+    frames = await _frames(await _open_tree(_live_endpoint(pool, live_redis)), limit=10)
+
+    assert [frame.event for frame in frames] == ["progress", "terminal", "done"]
     assert gen.pubsubs[0].closed is True
     assert gen.pubsubs[0].unsubscribed == []
 

@@ -23,16 +23,15 @@ import pytest
 
 pytest.importorskip("fastapi")
 pytest.importorskip("sse_starlette")
-pytest.importorskip("redis.exceptions", reason="the [redis] extra")
 
 import structlog.testing
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
-from redis.exceptions import ConnectionError as RedisConnectionError
 from sse_starlette.event import ServerSentEvent
 
 import taskq.web._stream_broker as broker_mod
+import taskq.web.progress as progress_mod
 from taskq.constants import progress_channel
 from taskq.web.progress import AdminPoolUnavailableError, create_router
 from tests.web_progress.conftest import EXHAUST as _EXHAUST
@@ -49,6 +48,7 @@ from tests.web_progress.conftest import StubRedis as _StubRedis
 from tests.web_progress.conftest import make_progress_event as _make_event
 from tests.web_progress.conftest import mock_request as _mock_request
 from tests.web_progress.conftest import pg_row as _pg_row
+from tests.web_progress.conftest import redis_connection_error as _redis_connection_error
 from tests.web_progress.conftest import redis_progress_msg as _redis_msg
 
 pytestmark = [pytest.mark.fastapi]
@@ -147,18 +147,67 @@ def _async_request_resolver(state: dict[str, Any]) -> Any:
     return resolve
 
 
+def _partial_request_resolver(state: dict[str, Any]) -> Any:
+    def resolve(holder: dict[str, Any], request: Request) -> Any:
+        return holder["client"]
+
+    return functools.partial(resolve, state)
+
+
+def _async_partial_request_resolver(state: dict[str, Any]) -> Any:
+    async def resolve(holder: dict[str, Any], request: Request) -> Any:
+        return holder["client"]
+
+    return functools.partial(resolve, state)
+
+
+def _callable_object_request_resolver(state: dict[str, Any]) -> Any:
+    class ResolveWithRequest:
+        def __call__(self, request: Request) -> Any:
+            return state["client"]
+
+    return ResolveWithRequest()
+
+
+def _async_callable_object_request_resolver(state: dict[str, Any]) -> Any:
+    class AsyncResolveWithRequest:
+        async def __call__(self, request: Request) -> Any:
+            return state["client"]
+
+    return AsyncResolveWithRequest()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "make_resolver",
-    [_zero_arg_resolver, _async_zero_arg_resolver, _request_resolver, _async_request_resolver],
-    ids=["no-args", "async-no-args", "request", "async-request"],
+    [
+        _zero_arg_resolver,
+        _async_zero_arg_resolver,
+        _request_resolver,
+        _async_request_resolver,
+        _partial_request_resolver,
+        _async_partial_request_resolver,
+        _callable_object_request_resolver,
+        _async_callable_object_request_resolver,
+    ],
+    ids=[
+        "no-args",
+        "async-no-args",
+        "request",
+        "async-request",
+        "partial-request",
+        "async-partial-request",
+        "callable-object-request",
+        "async-callable-object-request",
+    ],
 )
 async def test_reinvocable_resolver_shapes_follow_a_rotation(make_resolver: Any) -> None:
     """Each re-invocable resolver shape follows a rotation mid-stream.
 
     Zero arguments, a synchronous ``request: Request`` (the shape the admin
-    mount declares), and an ``async`` one all bind; any richer FastAPI shape is
-    refused and keeps the opening handle (pinned separately).
+    mount declares), an ``async`` one, ``functools.partial`` wrappers, and
+    callable objects all bind; any richer FastAPI shape is refused and keeps
+    the opening handle (pinned separately).
     """
     gen2 = _GenerationRedis([_redis_msg(_make_event(seq=7, terminal=True))])
     state: dict[str, Any] = {"client": None}
@@ -177,6 +226,124 @@ async def test_reinvocable_resolver_shapes_follow_a_rotation(make_resolver: Any)
     assert [
         entry["trigger"] for entry in captured if entry["event"] == "sse-redis-rotation-followed"
     ] == ["between_reads"]
+
+
+def _defaulted_request_resolver(state: dict[str, Any]) -> Any:
+    default_request: Any = None
+
+    def resolve(request: Request = default_request) -> Any:
+        return state["client"]
+
+    return resolve
+
+
+def _var_positional_resolver(state: dict[str, Any]) -> Any:
+    def resolve(*args: Any) -> Any:
+        return state["client"]
+
+    return resolve
+
+
+def _var_keyword_resolver(state: dict[str, Any]) -> Any:
+    def resolve(**kwargs: Any) -> Any:
+        return state["client"]
+
+    return resolve
+
+
+def _non_request_annotated_resolver(state: dict[str, Any]) -> Any:
+    def resolve(request: object) -> Any:
+        return state["client"]
+
+    return resolve
+
+
+def _unresolvable_annotation_resolver(state: dict[str, Any]) -> Any:
+    def resolve(request: Any) -> Any:
+        return state["client"]
+
+    resolve.__annotations__ = {"request": "MissingRequestType", "return": Any}
+    return resolve
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "make_resolver",
+    [
+        _defaulted_request_resolver,
+        _var_positional_resolver,
+        _var_keyword_resolver,
+        _non_request_annotated_resolver,
+        _unresolvable_annotation_resolver,
+    ],
+    ids=[
+        "defaulted-parameter",
+        "var-positional",
+        "var-keyword",
+        "non-request-annotation",
+        "unresolvable-annotation",
+    ],
+)
+async def test_unreinvocable_resolver_shapes_stay_request_scoped_and_warn(
+    make_resolver: Any,
+) -> None:
+    """Ambiguous resolver signatures fall back to the request handle and warn once.
+
+    Defaulted parameters, variadic ``*args``/``**kwargs``, non-``Request``
+    annotations, and unresolvable annotations must not be re-invoked after the
+    response starts: the active stream stays on its opening generation, never
+    touches the replacement, and logs ``progress-stream-resolver-not-reinvocable``.
+    """
+    replacement = _UnmintedRedis()
+    state: dict[str, Any] = {"client": None}
+
+    def _rotate_after_first_read() -> dict[str, Any]:
+        state["client"] = replacement
+        return _redis_msg(_make_event(seq=6))
+
+    opening = _GenerationRedis(
+        [_rotate_after_first_read, _redis_msg(_make_event(seq=7, terminal=True))]
+    )
+    state["client"] = opening
+
+    def _placeholder_resolver() -> Any:
+        return None
+
+    app = FastAPI()
+    app.dependency_overrides[_placeholder_resolver] = make_resolver(state)
+    request = Request({"type": "http", "method": "GET", "path": "/", "headers": [], "app": app})
+    router = create_router(
+        _StubPool(_pg_row()),  # pyright: ignore[reportArgumentType]  # Why: duck-typed stub stands in for the pool the route reads.
+        None,
+        schema=_SCHEMA_LABEL,
+        resolve_redis_client=_placeholder_resolver,
+        sse_heartbeat_interval=_HEARTBEAT,
+    )
+    endpoint = next(
+        route.endpoint
+        for route in router.routes
+        if isinstance(route, APIRoute) and route.path.endswith("/progress/stream")
+    )
+
+    with structlog.testing.capture_logs() as captured:
+        response = await endpoint(
+            job_id=_JOB_ID,
+            request=request,
+            last_event_id=None,
+            pg_pool=_StubPool(_pg_row()),
+            redis_client=opening,
+            schema=_SCHEMA_LABEL,
+        )
+        frames = await _read_frames(response)
+
+    assert [frame.event for frame in frames] == ["progress", "progress", "terminal", "done"]
+    assert replacement.pubsub_calls == 0
+    assert opening.pubsubs[0].unsubscribed is True
+    assert opening.pubsubs[0].closed is True
+    warned = [
+        entry for entry in captured if entry["event"] == "progress-stream-resolver-not-reinvocable"
+    ]
+    assert [entry["resolver_kind"] for entry in warned] == ["redis_client"]
 
 
 @pytest.mark.asyncio
@@ -271,13 +438,15 @@ async def test_stream_follows_a_between_reads_redis_rotation() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.redis
 async def test_stream_follows_a_mid_read_driver_error_rotation() -> None:
     """A driver error raised by a read is followed when a replacement is live."""
+    redis_conn_err = _redis_connection_error()
     gen2 = _GenerationRedis([_redis_msg(_make_event(seq=7, terminal=True))])
 
     def _fail_after_the_rotation() -> dict[str, Any]:
         live.client = gen2
-        raise RedisConnectionError("the retired pool refused the read")
+        raise redis_conn_err("the retired pool refused the read")
 
     gen1 = _GenerationRedis([_redis_msg(_make_event(seq=6)), _fail_after_the_rotation])
     live = _LiveRedis(gen1)
@@ -300,20 +469,22 @@ async def test_stream_follows_a_mid_read_driver_error_rotation() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.redis
 async def test_stream_follows_consecutive_mid_read_driver_error_rotations() -> None:
     """A replacement retired during its first read is followed to the next generation."""
+    redis_conn_err = _redis_connection_error()
     gen3 = _GenerationRedis([_redis_msg(_make_event(seq=7, terminal=True))])
     live = _LiveRedis(None)
 
     def _fail_the_replacement_read() -> dict[str, Any]:
         live.client = gen3
-        raise RedisConnectionError("the replacement retired during its first read")
+        raise redis_conn_err("the replacement retired during its first read")
 
     gen2 = _GenerationRedis([_fail_the_replacement_read])
 
     def _fail_the_opening_read() -> dict[str, Any]:
         live.client = gen2
-        raise RedisConnectionError("the opening generation retired during its read")
+        raise redis_conn_err("the opening generation retired during its read")
 
     gen1 = _GenerationRedis([_fail_the_opening_read])
     live.client = gen1
@@ -374,8 +545,10 @@ async def test_retired_close_landing_another_rotation_subscribes_the_newest_gene
 
 
 @pytest.mark.asyncio
+@pytest.mark.redis
 async def test_rotation_during_failed_subscribe_close_skips_the_stale_replacement() -> None:
     """A failed subscribe's close re-resolves before trying the next generation."""
+    redis_conn_err = _redis_connection_error()
     newest = _GenerationRedis([_redis_msg(_make_event(seq=7, terminal=True))])
     stale = _UnmintedRedis()
     live = _LiveRedis(None)
@@ -383,7 +556,7 @@ async def test_rotation_during_failed_subscribe_close_skips_the_stale_replacemen
     class _FailingSubscribePubSub(_StubPubSub):
         async def subscribe(self, *channels: str | bytes) -> None:
             live.client = stale
-            raise RedisConnectionError("the opening generation retired during subscribe")
+            raise redis_conn_err("the opening generation retired during subscribe")
 
         async def aclose(self) -> None:
             live.client = newest
@@ -404,11 +577,15 @@ async def test_rotation_during_failed_subscribe_close_skips_the_stale_replacemen
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("rotation_timing", ["between_reads", "mid_read_error"])
+@pytest.mark.parametrize(
+    "rotation_timing",
+    ["between_reads", pytest.param("mid_read_error", marks=pytest.mark.redis)],
+)
 async def test_rotation_during_replacement_subscribe_reads_only_the_newest_generation(
     rotation_timing: str,
 ) -> None:
     """A successful subscribe does not leave the stream reading a client retired underneath it."""
+    redis_conn_err = _redis_connection_error() if rotation_timing == "mid_read_error" else None
     newest = _GenerationRedis([_redis_msg(_make_event(seq=7, terminal=True))])
     live = _LiveRedis(None)
 
@@ -436,7 +613,8 @@ async def test_rotation_during_replacement_subscribe_reads_only_the_newest_gener
     def _rotate() -> dict[str, Any]:
         live.client = intermediate
         if rotation_timing == "mid_read_error":
-            raise RedisConnectionError("the first generation retired mid-read")
+            assert redis_conn_err is not None
+            raise redis_conn_err("the first generation retired mid-read")
         return _redis_msg(_make_event(seq=6))
 
     live.client = _GenerationRedis([_rotate])
@@ -454,22 +632,24 @@ async def test_rotation_during_replacement_subscribe_reads_only_the_newest_gener
 
 
 @pytest.mark.asyncio
+@pytest.mark.redis
 async def test_same_generation_driver_error_propagates_without_a_rotation() -> None:
     """The live generation failing is an outage, not a rotation.
 
     Nothing was superseded, so the driver error is the stream's own outcome: it
     propagates (the browser reconnects) and no line claims a followed rotation.
     """
+    redis_conn_err = _redis_connection_error()
 
     def _fail() -> dict[str, Any]:
-        raise RedisConnectionError("the live broker dropped the connection")
+        raise redis_conn_err("the live broker dropped the connection")
 
     gen1 = _GenerationRedis([_redis_msg(_make_event(seq=6)), _fail])
     live = _LiveRedis(gen1)
 
     with (
         structlog.testing.capture_logs() as captured,
-        pytest.raises(RedisConnectionError, match="live broker"),
+        pytest.raises(redis_conn_err, match="live broker"),
     ):
         await _read_frames(await _open_stream(_live_stream_endpoint(live)))
 
@@ -480,6 +660,7 @@ async def test_same_generation_driver_error_propagates_without_a_rotation() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.redis
 async def test_replacement_subscribe_failure_is_reported_with_its_trigger() -> None:
     """A replacement generation that will not subscribe fails the stream by name.
 
@@ -487,10 +668,11 @@ async def test_replacement_subscribe_failure_is_reported_with_its_trigger() -> N
     subscribe the REPLACEMENT of a rotation is a different incident (one line
     naming the trigger), and the driver error still reaches the caller.
     """
+    redis_conn_err = _redis_connection_error()
 
     class _RefusingPubSub(_StubPubSub):
         async def subscribe(self, *channels: str | bytes) -> None:
-            raise RedisConnectionError("the replacement refused the subscribe")
+            raise redis_conn_err("the replacement refused the subscribe")
 
     class _RefusingRedis:
         def __init__(self) -> None:
@@ -510,7 +692,7 @@ async def test_replacement_subscribe_failure_is_reported_with_its_trigger() -> N
 
     with (
         structlog.testing.capture_logs() as captured,
-        pytest.raises(RedisConnectionError, match="refused the subscribe"),
+        pytest.raises(redis_conn_err, match="refused the subscribe"),
     ):
         await _read_frames(await _open_stream(_live_stream_endpoint(live)))
 
@@ -562,11 +744,13 @@ async def test_owner_pool_loss_mid_stream_ends_without_done(trigger: str) -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.redis
 @pytest.mark.parametrize("owner_signal", ["resolver", "readiness"])
 async def test_owner_close_during_a_driver_error_skips_retired_unsubscribe(
     owner_signal: str,
 ) -> None:
     """An owner-closed generation is only closed, never re-dialed by UNSUBSCRIBE."""
+    redis_conn_err = _redis_connection_error()
     live = _LiveRedis(None)
     ready = True
 
@@ -574,7 +758,7 @@ async def test_owner_close_during_a_driver_error_skips_retired_unsubscribe(
         nonlocal ready
         ready = False
         live.client = AdminPoolUnavailableError("the client is closed")
-        raise RedisConnectionError("the retired pool refused the read")
+        raise redis_conn_err("the retired pool refused the read")
 
     retired = _GenerationRedis([_owner_closes_during_read])
     live.client = retired
@@ -612,8 +796,33 @@ async def test_owner_close_after_a_successful_read_skips_retired_unsubscribe() -
 
 
 @pytest.mark.asyncio
+async def test_owner_pool_loss_during_a_read_logs_the_anomaly_once() -> None:
+    """One owner-pool loss during a read emits exactly one ``sse-pool-unavailable`` warning."""
+    live = _LiveRedis(None)
+    ready = True
+
+    def _owner_closes_after_read() -> dict[str, Any]:
+        nonlocal ready
+        ready = False
+        return _redis_msg(_make_event(seq=6))
+
+    retired = _GenerationRedis([_owner_closes_after_read])
+    live.client = retired
+    endpoint = _live_stream_endpoint(live, pool_readiness=lambda request: ready)
+
+    with structlog.testing.capture_logs() as captured:
+        frames = await _read_frames(await _open_stream(endpoint))
+
+    assert [frame.event for frame in frames] == ["progress"]
+    assert retired.pubsubs[0].closed is True
+    assert retired.pubsubs[0].unsubscribed is False
+    unavailable = [entry for entry in captured if entry["event"] == "sse-pool-unavailable"]
+    assert len(unavailable) == 1, unavailable
+
+
+@pytest.mark.asyncio
 async def test_readiness_failure_during_stream_still_closes_the_generation() -> None:
-    """A failing readiness callback cannot prevent final pub/sub cleanup."""
+    """A failing readiness callback preserves its cause and still closes the generation."""
     pubsub = _StubPubSub([])
     live = _LiveRedis(_StubRedis(pubsub))
 
@@ -629,6 +838,8 @@ async def test_readiness_failure_during_stream_still_closes_the_generation() -> 
     assert pubsub.unsubscribed is False
     unavailable = [entry for entry in captured if entry["event"] == "sse-pool-unavailable"]
     assert [entry["error_type"] for entry in unavailable] == ["RuntimeError"]
+    assert [entry["error"] for entry in unavailable] == ["readiness failed"]
+    assert isinstance(unavailable[0].get("exc_info"), RuntimeError)
 
 
 @pytest.mark.asyncio
@@ -710,14 +921,16 @@ async def test_replacement_disappearing_before_subscribe_ends_without_done() -> 
 
 
 @pytest.mark.asyncio
+@pytest.mark.redis
 async def test_owner_close_during_opening_subscribe_skips_retired_unsubscribe() -> None:
     """A failed opening subscribe does not re-dial a client its owner just closed."""
+    redis_conn_err = _redis_connection_error()
     live = _LiveRedis(None)
 
     class _RetiringSubscribePubSub(_StubPubSub):
         async def subscribe(self, *channels: str | bytes) -> None:
             live.client = AdminPoolUnavailableError("the client is closed")
-            raise RedisConnectionError("the retired pool refused the subscribe")
+            raise redis_conn_err("the retired pool refused the subscribe")
 
     retired = _GenerationRedis(_RetiringSubscribePubSub([]))
     live.client = retired
@@ -815,6 +1028,7 @@ async def test_stream_ends_when_the_live_resolver_reports_no_redis_client() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.redis
 async def test_consecutive_failed_subscribes_are_bounded_at_the_hop_cap() -> None:
     """A resolver that keeps minting unsubscribable generations is not retried forever.
 
@@ -823,10 +1037,11 @@ async def test_consecutive_failed_subscribes_are_bounded_at_the_hop_cap() -> Non
     driver error reaches the caller as the 503 the opening path has always
     answered.
     """
+    redis_conn_err = _redis_connection_error()
 
     class _RefusingPubSub(_StubPubSub):
         async def subscribe(self, *channels: str | bytes) -> None:
-            raise RedisConnectionError("generation retired before subscribe")
+            raise redis_conn_err("generation retired before subscribe")
 
     class _RefusingRedis:
         def __init__(self) -> None:
@@ -1234,3 +1449,158 @@ async def test_resolver_fastapi_cannot_reinvoke_warns_once_per_router_per_kind()
         entry for entry in captured if entry["event"] == "progress-stream-resolver-not-reinvocable"
     ]
     assert sorted(entry["resolver_kind"] for entry in warned) == ["pg_pool", "redis_client"]
+
+
+@pytest.mark.asyncio
+async def test_hung_async_redis_resolver_mid_stream_times_out_without_done_and_releases_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wedged async Redis resolver mid-stream times out boundedly, omits ``done``, and frees its slot."""
+    monkeypatch.setattr(broker_mod, "CLOSE_TIMEOUT_SECS", 0.02)
+    hang = False
+
+    def _deliver_then_wedge() -> dict[str, Any]:
+        nonlocal hang
+        hang = True
+        return _redis_msg(_make_event(seq=6))
+
+    gen1 = _GenerationRedis([_deliver_then_wedge])
+    healthy = _GenerationRedis([_redis_msg(_make_event(seq=7, terminal=True))])
+    current: Any = gen1
+
+    async def _resolve() -> Any:
+        if hang:
+            await asyncio.Event().wait()
+        return current
+
+    endpoint = _live_stream_endpoint(_resolve, max_sse_connections=1)
+    with structlog.testing.capture_logs() as captured:
+        async with asyncio.timeout(2.0):
+            frames = await _read_frames(await _open_stream(endpoint))
+
+    assert [frame.event for frame in frames] == ["progress", "progress"]
+    assert gen1.pubsubs[0].closed is True
+    assert gen1.pubsubs[0].unsubscribed is False
+    unavailable = [entry for entry in captured if entry["event"] == "sse-redis-unavailable"]
+    assert [entry.get("error_type") for entry in unavailable] == ["TimeoutError"]
+
+    # The single SSE permit was returned: unblocking the resolver lets a fresh stream open.
+    current = healthy
+    hang = False
+    retried = await _open_stream(endpoint)
+    assert retried.status_code == 200
+    assert [frame.event for frame in await _read_frames(retried)] == [
+        "progress",
+        "terminal",
+        "done",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_hung_async_redis_resolver_at_teardown_times_out_and_releases_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wedged async Redis resolver during broker teardown cannot pin the SSE permit."""
+    monkeypatch.setattr(broker_mod, "CLOSE_TIMEOUT_SECS", 0.02)
+    hang_on_teardown = False
+    pubsub = _StubPubSub([_redis_msg(_make_event(seq=6, terminal=True))])
+    redis = _StubRedis(pubsub)
+
+    async def _resolve() -> Any:
+        if hang_on_teardown:
+            await asyncio.Event().wait()
+        return redis
+
+    endpoint = _live_stream_endpoint(_resolve, max_sse_connections=1)
+    response = await _open_stream(endpoint)
+
+    events: list[str] = []
+    async with asyncio.timeout(2.0):
+        async with contextlib.aclosing(response.body_iterator) as body:
+            async for frame in body:
+                events.append(frame.event)
+                if frame.event == "terminal":
+                    hang_on_teardown = True
+
+    assert events == ["progress", "terminal", "done"]
+    assert pubsub.closed is True
+    assert pubsub.unsubscribed is False
+
+    # Teardown completed despite the wedged resolver and released the only permit.
+    hang_on_teardown = False
+    retried = await _open_stream(endpoint)
+    assert retried.status_code == 200
+    await _read_frames(retried, limit=1)
+
+
+@pytest.mark.asyncio
+async def test_hung_async_pg_resolver_during_tree_reconciliation_times_out_without_done_and_releases_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wedged async PG pool resolver during tree reconciliation fails closed and frees its slot."""
+    monkeypatch.setattr(progress_mod, "_STREAM_PG_READ_TIMEOUT_SECS", 0.02)
+    monkeypatch.setattr(broker_mod, "BROKER_READ_GRACE_SECS", 0.01)
+
+    root_row = {**_pg_row(status="running", progress_seq=5), "parent_id": None, "metadata": None}
+    opening_pool = _StubPool(root_row)
+    hang_pool = False
+
+    def _idle_then_wedge_pg() -> None:
+        nonlocal hang_pool
+        hang_pool = True
+        return None
+
+    async def _resolve_pg() -> Any:
+        if hang_pool:
+            await asyncio.Event().wait()
+        return opening_pool
+
+    pubsub = _StubPubSub([_idle_then_wedge_pg])
+    redis = _StubRedis(pubsub)
+    router = create_router(
+        None,
+        redis,
+        schema=_SCHEMA_LABEL,
+        resolve_pg_pool=_resolve_pg,
+        sse_heartbeat_interval=_HEARTBEAT,
+        max_sse_connections=1,
+    )
+    endpoint = next(
+        route.endpoint
+        for route in router.routes
+        if isinstance(route, APIRoute) and route.path.endswith("/progress/stream")
+    )
+
+    with structlog.testing.capture_logs() as captured:
+        async with asyncio.timeout(2.0):
+            response = await endpoint(
+                job_id=_JOB_ID,
+                request=_mock_request(),
+                last_event_id=None,
+                include_children=True,
+                pg_pool=opening_pool,
+                redis_client=redis,
+                schema=_SCHEMA_LABEL,
+            )
+            frames = await _read_frames(response)
+
+    assert [frame.event for frame in frames] == ["progress"]
+    assert pubsub.closed is True
+    unavailable = [
+        entry for entry in captured if entry["event"] == "sse-tree-reconcile-unavailable"
+    ]
+    assert [entry.get("error_type") for entry in unavailable] == ["TimeoutError"]
+
+    # The single SSE permit was released cleanly.
+    hang_pool = False
+    retried = await endpoint(
+        job_id=_JOB_ID,
+        request=_mock_request(),
+        last_event_id=None,
+        include_children=True,
+        pg_pool=opening_pool,
+        redis_client=redis,
+        schema=_SCHEMA_LABEL,
+    )
+    assert retried.status_code == 200
+    await _read_frames(retried, limit=1)

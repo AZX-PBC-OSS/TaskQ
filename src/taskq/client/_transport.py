@@ -23,7 +23,11 @@ from pydantic import ValidationError
 from taskq import _json
 from taskq._close import CLOSE_TIMEOUT_SECS, close_redis_bounded
 from taskq._ids import canonical_job_id
-from taskq._redis_client import is_redis_connection_error
+from taskq._redis_client import (
+    is_publish_message,
+    is_redis_connection_error,
+    read_pubsub_message,
+)
 from taskq.backend._protocol import Backend, JobId, JobRow, JobStatus
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import ROOT_JOB_ID_METADATA_KEY, progress_channel, progress_root_channel
@@ -59,38 +63,6 @@ applies to every other wait on an outside system (the reload factory
 timeout, the notify reconnect back-off ceiling): past it the database is
 not coming back on its own, and a stream that keeps polling forever
 leaves its caller's ``async for`` waiting on nothing with no error."""
-
-_MAX_CONTROL_ACKS_PER_READ: Final[int] = 16
-
-
-def _is_publish_message(raw_msg: Any) -> bool:
-    """Whether a pub/sub dict carries a published payload rather than a control ack."""
-    msg_type: object = raw_msg.get("type")
-    return msg_type is None or msg_type in ("message", "pmessage", "smessage")
-
-
-async def _read_pubsub_message(pubsub: Any, poll_timeout: float) -> Any:
-    """Read one published message within *poll_timeout*, skipping broker control acks.
-
-    Passing ``ignore_subscribe_messages=True`` directly to redis-py returns
-    ``None`` immediately on each ``subscribe``/``unsubscribe`` ack, which looks
-    like a poll timeout right after subscribe and can trigger premature
-    reconciliation and stream closure while live events are queued behind it.
-    """
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + poll_timeout
-    for _ in range(_MAX_CONTROL_ACKS_PER_READ + 1):
-        remaining = max(0.0, deadline - loop.time())
-        msg: Any = await pubsub.get_message(
-            ignore_subscribe_messages=False,
-            timeout=remaining,
-        )
-        if msg is None or _is_publish_message(msg):
-            return msg
-        if loop.time() >= deadline:
-            return None
-    return None
-
 
 PROGRESS_STREAM_POLL_TIMEOUT_SECS: Final[float] = 30.0
 """How long a progress stream waits on Redis before its safety net runs.
@@ -410,12 +382,16 @@ async def redis_event_stream[EventT](
     def _generation_retired(live: Any) -> bool:
         """Whether the owner now serves a Redis generation other than *live*.
 
-        Unlike the read loop's inline check, a missing client counts as
-        retired: the drain runs after the stream ended, so an owner that
-        closed has no tail left worth a read, and only a command could make
-        redis-py reconnect the pool it closed.
+        Unlike the read loop's inline check, a missing client or failing
+        resolver counts as retired: the drain runs after the stream ended, so
+        an owner that closed (whose resolver raises ``ClientNotOpenError`` or
+        returns ``None``) has no tail left worth a read, and only a command
+        could make redis-py reconnect the pool it closed.
         """
-        current = resolve_redis_client()
+        try:
+            current = resolve_redis_client()
+        except Exception:
+            return True
         return current is None or current is not live
 
     # One iteration per Redis generation. The facades choose the Redis
@@ -487,7 +463,7 @@ async def redis_event_stream[EventT](
                     replacement_client = current
                     break
                 raw_msg = await _bounded_broker_call(  # type: ignore[reportUnknownVariableType]  # Why: redis-py async stubs type get_message return as partially unknown.
-                    _read_pubsub_message(pubsub, poll_timeout),
+                    read_pubsub_message(pubsub, poll_timeout),
                     operation="read",
                     # The delegated timeout bounds only the read, not a reconnect
                     # inside redis-py's response parser; the grace covers that work.
@@ -610,8 +586,7 @@ async def redis_event_stream[EventT](
                         break
                     if raw_msg is None:
                         break
-                    msg_type: object = raw_msg.get("type")  # type: ignore[reportUnknownArgumentType,reportUnknownVariableType]  # Why: redis-py stubs model get_message return with Unknown.
-                    if msg_type is not None and msg_type not in ("message", "pmessage", "smessage"):
+                    if not is_publish_message(raw_msg):
                         continue
                     event, decoded_ok = await _decode_raw_message(raw_msg)
                     if not decoded_ok or event is None:

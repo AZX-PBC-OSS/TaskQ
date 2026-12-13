@@ -110,6 +110,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from taskq import _json
 from taskq._ids import canonical_job_id
 from taskq._json_response import orjson_response_class
+from taskq._redis_client import is_publish_message
 from taskq.backend._protocol import JobId
 from taskq.backend._reads import (
     _has_active_descendants,  # pyright: ignore[reportPrivateUsage]  # Why: the root-tree liveness statement and its READ ONLY + statement_timeout guard live once in the backend reads; a copy here would drift from the indexed predicate.
@@ -132,6 +133,7 @@ from taskq.progress._tree import (
     TreeEnvelopeVerdict,
 )
 from taskq.settings import TaskQSettings
+from taskq.web import _stream_broker
 from taskq.web._client_wiring import (
     client_pool_readiness,
     client_pool_resolver,
@@ -151,13 +153,11 @@ from taskq.web._sse_limit import (
     session_gate,
 )
 from taskq.web._stream_broker import (
-    BROKER_READ_GRACE_SECS,
     STREAM_CLOSED,
     LiveResolver,
     ResolverKind,
     StreamBroker,
     bind_stream_resolver,
-    is_publish_message,
 )
 
 if TYPE_CHECKING:
@@ -723,6 +723,20 @@ def _job_authorization_gate(
 # ------------------------------------------------------------------
 
 
+def _probe_pool_readiness(pool_readiness: Callable[[], bool] | None) -> Callable[[], bool]:
+    """Silent liveness probe for broker teardown, deciding ``UNSUBSCRIBE`` without re-logging."""
+
+    def _ready() -> bool:
+        if pool_readiness is None:
+            return True
+        try:
+            return pool_readiness()
+        except Exception:
+            return False
+
+    return _ready
+
+
 def _pool_readiness_gate(
     pool_readiness: Callable[[], bool] | None,
     *,
@@ -746,7 +760,9 @@ def _pool_readiness_gate(
                 "sse-pool-unavailable",
                 **log_fields,
                 stream_phase="streaming",
+                error=str(exc),
                 error_type=type(exc).__name__,
+                exc_info=exc,
             )
             return False
         if ready:
@@ -884,6 +900,7 @@ async def _event_generator(
             resolve_client=None,
             pool_ready=_pool_still_ready,
             log_fields=log_fields,
+            teardown_pool_ready=_probe_pool_readiness(pool_readiness),
         )
     )
 
@@ -943,9 +960,6 @@ async def _event_generator(
         while True:
             raw_msg = await broker.next_message(heartbeat_secs)
             if raw_msg is STREAM_CLOSED:
-                return
-
-            if not _pool_still_ready():
                 return
 
             if not await _admit_streaming_phase(
@@ -1049,14 +1063,19 @@ async def _tree_drained(
     previous read used is followed here rather than surfacing as a closed-pool
     error. ``None`` from the resolver is the same outage as a failed read.
     """
-    pg_pool = await resolve_pg_pool()
-    if pg_pool is None:
-        logger.warning("sse-tree-liveness-unavailable", **log_fields, error_type="no_live_pool")
-        return None
     try:
-        # The app-level deadline covers a wedged socket that the statement's own
-        # server-side timeout cannot reach; the grace matches the broker read.
-        async with asyncio.timeout(_STREAM_PG_READ_TIMEOUT_SECS + BROKER_READ_GRACE_SECS):
+        # The app-level deadline covers live pool resolution as well as a
+        # wedged socket that the statement's own server-side timeout cannot
+        # reach; the grace matches the broker read.
+        async with asyncio.timeout(
+            _STREAM_PG_READ_TIMEOUT_SECS + _stream_broker.BROKER_READ_GRACE_SECS
+        ):
+            pg_pool = await resolve_pg_pool()
+            if pg_pool is None:
+                logger.warning(
+                    "sse-tree-liveness-unavailable", **log_fields, error_type="no_live_pool"
+                )
+                return None
             active = await _has_active_descendants(
                 pg_pool,
                 sql,
@@ -1259,14 +1278,16 @@ async def _tree_event_generator(
         to be terminal, so a busy tree does not turn every tick into a query.
         """
         nonlocal root_status
-        pg_pool = await resolve_pg_pool()
-        if pg_pool is None:
-            logger.warning(
-                "sse-tree-reconcile-unavailable", **log_fields, error_type="no_live_pool"
-            )
-            return _TreeTick(outcome="unavailable", frame=None)
         try:
-            async with asyncio.timeout(_STREAM_PG_READ_TIMEOUT_SECS + BROKER_READ_GRACE_SECS):
+            async with asyncio.timeout(
+                _STREAM_PG_READ_TIMEOUT_SECS + _stream_broker.BROKER_READ_GRACE_SECS
+            ):
+                pg_pool = await resolve_pg_pool()
+                if pg_pool is None:
+                    logger.warning(
+                        "sse-tree-reconcile-unavailable", **log_fields, error_type="no_live_pool"
+                    )
+                    return _TreeTick(outcome="unavailable", frame=None)
                 async with pg_pool.acquire() as conn:
                     row = await conn.fetchrow(sql_text, root_job_id)
         except HTTPException as exc:
@@ -1403,9 +1424,6 @@ async def _tree_event_generator(
         while not tree_at_rest:
             raw_msg = await broker.next_message(heartbeat_secs)
             if raw_msg is STREAM_CLOSED:
-                return
-
-            if not _pool_still_ready():
                 return
 
             if not await _admit_streaming_phase(
@@ -2064,9 +2082,21 @@ def create_router(
         live_redis_resolver = _stream_redis_resolver(request)
         if live_redis_resolver is not None:
             try:
-                redis_client = await live_redis_resolver()
+                async with asyncio.timeout(_stream_broker.CLOSE_TIMEOUT_SECS):
+                    redis_client = await live_redis_resolver()
             except AdminPoolUnavailableError as exc:
                 raise _postgres_unavailable() from exc
+            except TimeoutError:
+                logger.warning(
+                    "sse-redis-unavailable",
+                    job_id=str(job_id),
+                    error_type="TimeoutError",
+                )
+                return _OrjsonJSONResponse(  # pyright: ignore[reportReturnType]  # Why: FastAPI accepts any Response subclass here; the JSON response is returned for the 503 before SSE upgrade.
+                    status_code=503,
+                    content=_REDIS_503_BODY,
+                    headers={"Retry-After": "2"},
+                )
 
         if redis_client is None:
             # One-time degraded-mode log (the operator-side companion of
@@ -2175,6 +2205,7 @@ def create_router(
             resolve_client=live_redis_resolver,
             pool_ready=_pool_readiness_gate(_pool_readiness, log_fields=log_fields),
             log_fields=log_fields,
+            teardown_pool_ready=_probe_pool_readiness(_pool_readiness),
         )
 
         try:
@@ -2216,19 +2247,18 @@ def create_router(
         # exit before the response exists gives it back, and after that the
         # generator's finally and the response's on_close name the same owner.
         try:
-            # The live pool this stream's opening read runs on: a rotation that
-            # landed since the request's dependencies were resolved has closed
-            # the pool they resolved.
-            opening_pool = await resolve_stream_pool()
-            if opening_pool is None:
-                raise _postgres_unavailable()
-
             # Short-lived PG connection, released before any SSE byte is
-            # written. The app deadline covers a wedged socket as well as pool
-            # checkout; without it a dead primary strands the subscription and
-            # the slot before any generator's cleanup owner exists.
+            # written. The app deadline covers live pool resolution, pool
+            # checkout, and a wedged socket; without it a dead primary or a
+            # wedged async resolver strands the subscription and the slot
+            # before any generator's cleanup owner exists.
             try:
-                async with asyncio.timeout(_STREAM_PG_READ_TIMEOUT_SECS + BROKER_READ_GRACE_SECS):
+                async with asyncio.timeout(
+                    _STREAM_PG_READ_TIMEOUT_SECS + _stream_broker.BROKER_READ_GRACE_SECS
+                ):
+                    opening_pool = await resolve_stream_pool()
+                    if opening_pool is None:
+                        raise _postgres_unavailable()
                     async with opening_pool.acquire() as conn:
                         row = await conn.fetchrow(open_sql, job_id)
             except TimeoutError as exc:

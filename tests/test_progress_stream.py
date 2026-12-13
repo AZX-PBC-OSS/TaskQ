@@ -2469,6 +2469,61 @@ async def test_tree_stream_close_drain_ends_on_the_generation_that_ended(
     assert ("error_type" in stopped[0]) is (rotation_timing == "during_drain_read")
 
 
+@pytest.mark.parametrize("closed_shape", ["returns_none", "raises"])
+async def test_tree_stream_close_drain_treats_closed_owner_as_retired(closed_shape: str) -> None:
+    """A closed owner during the at-rest drain ends the stream rather than raising.
+
+    ``TaskQ.progress_stream`` supplies ``lambda: client.redis_client``, which
+    raises ``ClientNotOpenError`` after close (unlike ``JobHandle.progress_stream``
+    whose accessor returns ``None``). Both closed-owner shapes must be treated
+    as retirement during close-time drain, ending iteration cleanly and closing
+    the pub/sub without issuing ``UNSUBSCRIBE``.
+    """
+    from taskq.client._transport import redis_event_stream
+
+    client = MagicMock(spec=["pubsub"])
+    pubsub = _make_pubsub_mock(
+        [
+            {
+                "type": "message",
+                "data": _progress_event_bytes(seq=1, status="succeeded", terminal=True),
+            }
+        ]
+    )
+    client.pubsub.return_value = pubsub
+    owner_open = True
+
+    def _resolve() -> object:
+        if not owner_open:
+            if closed_shape == "raises":
+                raise ClientNotOpenError("TaskQ client is closed")
+            return None
+        return client
+
+    async def _decode(raw: str) -> ProgressEvent:
+        return ProgressEvent.model_validate_json(raw)
+
+    stream = redis_event_stream(
+        _resolve,
+        "chan",
+        0.01,
+        _decode,
+        None,
+        job_id=cast(JobId, _JOB_ID),
+        drain_limit=1,
+    )
+    async with contextlib.aclosing(stream):
+        event = await anext(stream)
+        assert event.terminal is True
+
+        owner_open = False
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)
+
+    pubsub.unsubscribe.assert_not_called()  # type: ignore[union-attr]  # Why: retired close must never re-dial a closed owner's pool.
+    pubsub.aclose.assert_awaited_once()  # type: ignore[union-attr]  # Why: the transport always closes the pubsub it opened.
+
+
 async def test_tree_stream_fails_closed_when_close_drain_exceeds_tracked_job_bound() -> None:
     """Close-time drain enforces the same 4096-job fail-closed cap as the live loop."""
     backend = _tree_backend(

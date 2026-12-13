@@ -137,10 +137,9 @@ def resolve_client_schema(schema: str | None, client: "TaskQ | None", settings_s
     schema while the client writes another; an explicit schema that matches is
     a confirmation of the client's own.
 
-    Why the admin factory carries the same rule instead of importing it: that
-    module owns the admin bundle and its Jinja2 dependency, and importing it
-    here would load the whole admin package into every standalone progress
-    mount. Keep the two in step.
+    Shared by both ``taskq.web.progress`` and ``taskq.web.admin`` so standalone
+    and embedded mounts enforce one schema precedence rule without loading
+    admin-only dependencies into standalone progress mounts.
     """
     if client is not None:
         if schema is not None and schema != client.schema:
