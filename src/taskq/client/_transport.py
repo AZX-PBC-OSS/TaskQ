@@ -23,6 +23,7 @@ from pydantic import ValidationError
 from taskq import _json
 from taskq._close import CLOSE_TIMEOUT_SECS, close_redis_bounded
 from taskq._ids import canonical_job_id
+from taskq._redis_client import is_redis_connection_error
 from taskq.backend._protocol import Backend, JobId, JobRow, JobStatus
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import ROOT_JOB_ID_METADATA_KEY, progress_channel, progress_root_channel
@@ -136,24 +137,6 @@ def _is_infra_error(exc: BaseException) -> bool:
     import asyncpg
 
     return isinstance(exc, (asyncpg.PostgresError, asyncpg.InterfaceError, OSError, TimeoutError))
-
-
-def _is_redis_connection_error(exc: BaseException) -> bool:
-    """Whether *exc* is redis-py's own ``ConnectionError``.
-
-    Lazy import: this module stays importable - and its mock-based tests
-    runnable - without the optional ``[redis]`` extra, and the
-    classification runs on whatever error escapes the broker loop (an
-    asyncio ``TimeoutError`` from the read bound among them, which those
-    tests raise with no driver involved). An absent driver therefore
-    answers ``False`` - nothing can be its ``ConnectionError`` - rather
-    than letting the ``ImportError`` replace the error being classified.
-    """
-    try:
-        from redis.exceptions import ConnectionError as RedisConnectionError
-    except ImportError:
-        return False
-    return isinstance(exc, RedisConnectionError)
 
 
 def _is_terminal(event: Any) -> bool:
@@ -571,7 +554,7 @@ async def redis_event_stream[EventT](
             # is an outage or a closed owner, and the driver error stands -
             # resubscribing on a dead pool would only resurrect the retired
             # credential.
-            if not _is_redis_connection_error(exc):
+            if not is_redis_connection_error(exc):
                 raise
             replacement = resolve_redis_client()
             if replacement is None or replacement is live_client:

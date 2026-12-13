@@ -24,17 +24,19 @@ pytest.importorskip("sse_starlette")
 import structlog.testing
 from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.routing import APIRoute
+from redis.exceptions import ConnectionError as RedisConnectionError
 from sse_starlette.event import ServerSentEvent
 from starlette.requests import Request
 
+import taskq.web._stream_broker as broker_mod
 import taskq.web.progress as progress_mod
 from taskq.constants import progress_channel, progress_root_channel
 from taskq.progress._events import ProgressEvent
 from taskq.progress._tree import MAX_DRAINED_TREE_FRAMES, MAX_TRACKED_TREE_JOBS
 from taskq.web._sse_limit import ManagedEventSourceResponse
-from taskq.web.progress import create_router
+from taskq.web.progress import AdminPoolUnavailableError, create_router
 from tests._sse_asgi import settled_sse_shutdown_watcher
-from tests.web_progress.conftest import asgi_client
+from tests.web_progress.conftest import LiveResource, ScriptedGenerations, asgi_client
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -75,6 +77,8 @@ class _TreeConn:
 
     async def fetchrow(self, query: str, *args: object) -> dict[str, Any] | None:
         self._pool.log.append(("fetchrow", args[0] if args else None))
+        if self._pool.on_fetchrow is not None:
+            self._pool.on_fetchrow()
         if self._pool.snapshot_gate is not None:
             await self._pool.snapshot_gate.wait()
         job_id = args[0]
@@ -103,7 +107,9 @@ class _TreePool:
     ``active_descendants`` is the queue of answers successive
     ``has_active_descendants`` reads receive (default: no live descendant).
     ``acquire_error`` makes the next checkout fail - the shape an unreachable
-    primary takes during a reconciliation tick.
+    primary takes during a reconciliation tick. ``on_fetchrow`` runs inside
+    every root read, the seam a rotation test uses to retire the pool between
+    the root read and the liveness read that follows it.
     """
 
     def __init__(
@@ -119,6 +125,7 @@ class _TreePool:
         self.log: list[tuple[str, object]] = [] if log is None else log
         self.liveness_reads = 0
         self.snapshot_gate: asyncio.Event | None = None
+        self.on_fetchrow: Callable[[], None] | None = None
 
     def acquire(self, *, timeout: float | None = None) -> _TreeCheckout:
         if self.acquire_error is not None:
@@ -328,6 +335,34 @@ async def _open_tree(endpoint: Callable[..., Any], *, job_id: UUID = _ROOT) -> A
         last_event_id=None,
         include_children=True,
     )
+
+
+def _live_endpoint(
+    pool: Any,
+    resolve_redis: Callable[[], Any],
+    *,
+    resolve_pg_pool: Callable[[], Any] | None = None,
+    max_sse_connections: int = 5,
+    heartbeat: timedelta = _HEARTBEAT,
+) -> Callable[..., Any]:
+    """The production stream route with live Redis (and optional live PostgreSQL) resolvers."""
+    router = create_router(
+        pool,  # pyright: ignore[reportArgumentType]  # Why: duck-typed stub satisfies the pool surface the route reads.
+        None,
+        schema=_STREAM_SCHEMA,
+        resolve_redis_client=resolve_redis,
+        resolve_pg_pool=resolve_pg_pool,
+        sse_heartbeat_interval=heartbeat,
+        max_sse_connections=max_sse_connections,
+    )
+    for route in router.routes:
+        if isinstance(route, APIRoute) and route.path.endswith("/progress/stream"):
+            # The Redis dependency's entry value is None: the route re-resolves
+            # the live client before it allocates anything.
+            return functools.partial(
+                route.endpoint, pg_pool=pool, redis_client=None, schema=_STREAM_SCHEMA
+            )
+    raise AssertionError("progress stream route not found")
 
 
 async def _frames(
@@ -931,7 +966,7 @@ async def test_tree_stream_bounds_unsubscribe_before_closing_the_pubsub(
             self.unsubscribe_attempts.append(channels)
             await asyncio.Event().wait()
 
-    monkeypatch.setattr(progress_mod, "CLOSE_TIMEOUT_SECS", 0.02)
+    monkeypatch.setattr(broker_mod, "CLOSE_TIMEOUT_SECS", 0.02)
     pool = _TreePool({_ROOT: _row(status="succeeded", seq=2)})
     pubsub = _BlockedUnsubscribePubSub()
 
@@ -964,7 +999,7 @@ async def test_tree_stream_bounds_subscribe_before_reading_postgres(
             self.subscribed.extend(channels)
             await self.allow_subscribe.wait()
 
-    monkeypatch.setattr(progress_mod, "CLOSE_TIMEOUT_SECS", 0.02)
+    monkeypatch.setattr(broker_mod, "CLOSE_TIMEOUT_SECS", 0.02)
     pool = _TreePool({_ROOT: _row(status="running", seq=1)})
     pubsub = _BlockedSubscribePubSub()
 
@@ -989,7 +1024,7 @@ async def test_tree_stream_bounds_the_initial_snapshot_read(
 ) -> None:
     """A wedged snapshot read returns 503 and hands back the subscription."""
     monkeypatch.setattr(progress_mod, "_STREAM_PG_READ_TIMEOUT_SECS", 0.02)
-    monkeypatch.setattr(progress_mod, "CLOSE_TIMEOUT_SECS", 0.02)
+    monkeypatch.setattr(broker_mod, "CLOSE_TIMEOUT_SECS", 0.02)
     pool = _TreePool({_ROOT: _row(status="running", seq=1)})
     pool.snapshot_gate = asyncio.Event()
     pubsub = _ScriptedPubSub([])
@@ -1268,6 +1303,351 @@ async def test_tree_stream_pre_first_chunk_abort_releases_both_channels_and_the_
     async with settled_sse_shutdown_watcher(), asgi_client(app) as client:
         follow_up = await client.get(path)
         assert follow_up.status_code == 200, follow_up.text
+
+
+# ── Live rotation of Redis and PostgreSQL ────────────────────────────────
+#
+# A credential rotation replaces a tree stream's Redis client and PostgreSQL
+# pool while the stream is open. Redis rotations are followed by the stream's
+# broker (retiring the old subscription without UNSUBSCRIBE); reconciliation
+# and terminal liveness reads resolve the pool on every read, so the stream
+# keeps proving the tree at rest through the live database instead of a pool
+# its owner has closed.
+
+
+def _generations(*generations: Any) -> ScriptedGenerations:
+    """A scripted Redis client double minting one pub/sub per generation."""
+    return ScriptedGenerations(_ScriptedPubSub, *generations)
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_follows_a_redis_rotation_and_drains_the_replacement() -> None:
+    """A tree stream follows a rotation, proves rest on the live pool, and drains
+    the replacement's queued frames before ``done``."""
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    rotated_pool = _TreePool({_ROOT: _row(status="succeeded", seq=2)})
+    rotated_pool.active_descendants = [False]
+    live_pool = LiveResource(pool)
+
+    gen2 = _generations(
+        [
+            _published(job_id=_ROOT, seq=2, status="succeeded", terminal=True),
+            # Queued behind the root's terminal: only the close-time drain
+            # reads it, and only from the replacement generation.
+            _published(job_id=_CHILD, seq=3, status="succeeded", terminal=True, root_job_id=_ROOT),
+        ]
+    )
+    live_redis = LiveResource(None)
+
+    def _rotate_both() -> dict[str, Any]:
+        live_redis.client = gen2
+        live_pool.client = rotated_pool
+        return _published(job_id=_CHILD, seq=2, root_job_id=_ROOT)
+
+    gen1 = _generations([_rotate_both])
+    live_redis.client = gen1
+
+    frames = await _frames(
+        await _open_tree(_live_endpoint(pool, live_redis, resolve_pg_pool=live_pool)),
+        limit=10,
+    )
+
+    assert [frame.event for frame in frames] == [
+        "progress",
+        "progress",
+        "terminal",
+        "terminal",
+        "done",
+    ]
+    _assert_no_resume_ids(frames)
+    first, replacement = gen1.pubsubs[0], gen2.pubsubs[0]
+    assert first.subscribed == [_root_topic(), _tree_topic()]
+    assert first.unsubscribed == [], (
+        "a retired generation is closed without UNSUBSCRIBE: redis-py's unsubscribe re-dials it"
+    )
+    assert first.closed is True
+    assert replacement.subscribed == [_root_topic(), _tree_topic()]
+    assert replacement.unsubscribed == [_root_topic(), _tree_topic()]
+    assert replacement.closed is True
+    assert pool.liveness_reads == 0
+    assert rotated_pool.liveness_reads == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("async_resolver", [False, True], ids=["sync-resolver", "async-resolver"])
+async def test_tree_stream_reconciles_and_proves_rest_through_a_rotated_pool(
+    async_resolver: bool,
+) -> None:
+    """A tick after a pool rotation reads the root and the liveness answer
+    from the live pool, not the one the stream opened with."""
+    pool = _TreePool({_ROOT: _row(status="succeeded", seq=2)})
+    pool.active_descendants = [True]  # at connect the tree is still live
+    rotated = _TreePool({_ROOT: _row(status="succeeded", seq=2)})
+    rotated.active_descendants = [False]
+    live_pool = LiveResource(pool)
+
+    def _rotate_the_pool() -> None:
+        live_pool.client = rotated
+        return None
+
+    gen = _generations([_rotate_the_pool])
+
+    async def _resolve_pool_async() -> Any:
+        return live_pool()
+
+    pool_resolver = _resolve_pool_async if async_resolver else live_pool
+    frames = await _frames(
+        await _open_tree(_live_endpoint(pool, LiveResource(gen), resolve_pg_pool=pool_resolver)),
+        limit=10,
+    )
+
+    assert [frame.event for frame in frames] == ["terminal", "done"]
+    assert pool.log == [("fetchrow", _ROOT), ("fetchval", str(_ROOT))]
+    assert rotated.log == [("fetchrow", _ROOT), ("fetchval", str(_ROOT))]
+    assert pool.liveness_reads == 1
+    assert rotated.liveness_reads == 1
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_liveness_follows_a_rotation_landing_after_the_root_read() -> None:
+    """A pool retired between the root read and the liveness read is followed.
+
+    Reusing the pool from the start of the tick would query a closed pool and
+    end a tree stream that PostgreSQL could still answer for.
+    """
+    pool = _TreePool({_ROOT: _row(status="succeeded", seq=2)})
+    pool.active_descendants = [True]
+    rotated = _TreePool({_ROOT: _row(status="succeeded", seq=2)})
+    rotated.active_descendants = [False]
+    live_pool = LiveResource(pool)
+    root_reads = 0
+
+    def _retire_after_the_tick_read() -> None:
+        nonlocal root_reads
+        root_reads += 1
+        if root_reads == 2:  # the opening snapshot, then the tick's root read
+            live_pool.client = rotated
+
+    pool.on_fetchrow = _retire_after_the_tick_read
+    gen = _generations([lambda: None])
+
+    frames = await _frames(
+        await _open_tree(_live_endpoint(pool, LiveResource(gen), resolve_pg_pool=live_pool)),
+        limit=10,
+    )
+
+    assert [frame.event for frame in frames] == ["terminal", "done"]
+    assert pool.liveness_reads == 1, "only the opening liveness read uses the retired pool"
+    assert rotated.liveness_reads == 1
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_terminal_message_proves_rest_through_the_live_pool() -> None:
+    """The liveness check a terminal message triggers reads the live pool."""
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    rotated = _TreePool({_ROOT: _row(status="succeeded", seq=2)})
+    rotated.active_descendants = [False]
+    live_pool = LiveResource(pool)
+
+    def _root_terminates() -> dict[str, Any]:
+        live_pool.client = rotated
+        return _published(job_id=_ROOT, seq=2, status="succeeded", terminal=True)
+
+    gen = _generations([_root_terminates])
+
+    frames = await _frames(
+        await _open_tree(_live_endpoint(pool, LiveResource(gen), resolve_pg_pool=live_pool)),
+        limit=10,
+    )
+
+    assert [frame.event for frame in frames] == ["progress", "terminal", "done"]
+    assert pool.liveness_reads == 0
+    assert rotated.liveness_reads == 1
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_close_drain_skips_a_rotation_landing_after_rest() -> None:
+    """A rotation after the tree is at rest closes on ``done`` without opening
+    a subscription nothing would read."""
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    pool.active_descendants = [False]
+    gen2 = _generations([])  # must never be minted
+    live_redis = LiveResource(None)
+
+    def _rest_then_rotate() -> dict[str, Any]:
+        live_redis.client = gen2
+        return _published(job_id=_ROOT, seq=2, status="succeeded", terminal=True)
+
+    gen1 = _generations([_rest_then_rotate])
+    live_redis.client = gen1
+
+    with structlog.testing.capture_logs() as captured:
+        frames = await _frames(await _open_tree(_live_endpoint(pool, live_redis)), limit=10)
+
+    assert [frame.event for frame in frames] == ["progress", "terminal", "done"]
+    assert gen2.pubsubs == []
+    first = gen1.pubsubs[0]
+    assert first.unsubscribed == [], "the retired generation is closed without UNSUBSCRIBE"
+    assert first.closed is True
+    assert [entry for entry in captured if entry["event"] == "sse-redis-rotation-followed"] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read_error", [False, True], ids=["before-drain", "drain-read-error"])
+async def test_tree_stream_close_drain_skips_unsubscribe_when_owner_closes(
+    read_error: bool,
+) -> None:
+    """Owner loss during the final drain ends without ``done`` or a retired re-dial."""
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    pool.active_descendants = [False]
+    live_redis = LiveResource(None)
+    terminal = _published(job_id=_ROOT, seq=2, status="succeeded", terminal=True)
+
+    def _close_owner() -> None:
+        live_redis.client = AdminPoolUnavailableError("the client is closed")
+
+    def _rest_then_close() -> dict[str, Any]:
+        _close_owner()
+        return terminal
+
+    def _fail_drain() -> dict[str, Any]:
+        _close_owner()
+        raise RedisConnectionError("the retired pool refused the drain")
+
+    gen = _generations([terminal, _fail_drain] if read_error else [_rest_then_close])
+    live_redis.client = gen
+
+    frames = await _frames(await _open_tree(_live_endpoint(pool, live_redis)), limit=10)
+
+    assert [frame.event for frame in frames] == ["progress", "terminal"]
+    assert gen.pubsubs[0].closed is True
+    assert gen.pubsubs[0].unsubscribed == []
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_cancellation_after_a_rotation_releases_the_slot() -> None:
+    """Cancelling a stream that already followed a rotation frees its permit.
+
+    The replacement generation has to be closed and the one-permit budget
+    handed back, or every rotation plus disconnect loses a stream's capacity.
+    """
+
+    class _BlockedReadPubSub(_ScriptedPubSub):
+        """A replacement generation whose read never returns."""
+
+        def __init__(self) -> None:
+            super().__init__([])
+            self.entered = asyncio.Event()
+
+        async def get_message(
+            self,
+            *,
+            ignore_subscribe_messages: bool = True,
+            timeout: float = 0,  # noqa: ASYNC109  # Why: mirrors redis-py PubSub.get_message's signature.
+        ) -> Any:
+            self.entered.set()
+            await asyncio.Event().wait()
+
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    blocked = _BlockedReadPubSub()
+    gen2 = _generations(blocked, [])
+    live_redis = LiveResource(None)
+
+    def _rotate() -> dict[str, Any]:
+        live_redis.client = gen2
+        return _published(job_id=_CHILD, seq=2, root_job_id=_ROOT)
+
+    gen1 = _generations([_rotate])
+    live_redis.client = gen1
+    endpoint = _live_endpoint(
+        pool, live_redis, max_sse_connections=1, heartbeat=timedelta(seconds=30)
+    )
+
+    response = await _open_tree(endpoint)
+    frames: list[ServerSentEvent] = []
+
+    async def _consume() -> None:
+        async for frame in response.body_iterator:
+            frames.append(frame)
+
+    task = asyncio.create_task(_consume())
+    try:
+        await asyncio.wait_for(blocked.entered.wait(), timeout=2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    assert [frame.event for frame in frames] == ["progress", "progress"]
+    assert blocked.closed is True
+    assert gen1.pubsubs[0].closed is True
+    # The permit came back: the next connection is admitted, not refused 429.
+    retried = await _open_tree(endpoint)
+    assert retried.status_code == 200
+    await _frames(retried, limit=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["no_pool", "closed_owner"])
+async def test_tree_stream_ends_when_reconciliation_finds_no_live_pool(failure: str) -> None:
+    """A tick with no live pool ends the stream without ``event: done``."""
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    live_pool = LiveResource(pool)
+
+    def _pool_goes_away() -> None:
+        live_pool.client = (
+            AdminPoolUnavailableError("the owner closed") if failure == "closed_owner" else None
+        )
+        return None
+
+    gen = _generations([_pool_goes_away])
+
+    with structlog.testing.capture_logs() as captured:
+        frames = await _frames(
+            await _open_tree(_live_endpoint(pool, LiveResource(gen), resolve_pg_pool=live_pool)),
+            limit=10,
+        )
+
+    assert [frame.event for frame in frames] == ["progress"]
+    assert gen.pubsubs[0].closed is True
+    unavailable = [
+        entry for entry in captured if entry["event"] == "sse-tree-reconcile-unavailable"
+    ]
+    assert [entry["error_type"] for entry in unavailable] == ["no_live_pool"]
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_opening_liveness_refuses_a_stream_with_no_live_pool() -> None:
+    """An opening liveness read with no live pool answers 503 and hands the
+    subscription back, the same outage a failed read answers."""
+    pool = _TreePool({_ROOT: _row(status="succeeded", seq=2)})
+    calls = 0
+
+    def _resolve_pool() -> Any:
+        nonlocal calls
+        calls += 1
+        return pool if calls == 1 else None
+
+    gen = _generations([lambda: None])
+    endpoint = _live_endpoint(pool, LiveResource(gen), resolve_pg_pool=_resolve_pool)
+
+    with (
+        structlog.testing.capture_logs() as captured,
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await _open_tree(endpoint)
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail == "postgres_unavailable"
+    assert exc_info.value.headers == {"Retry-After": "2"}
+    subscription = gen.pubsubs[0]
+    assert subscription.unsubscribed == [_root_topic(), _tree_topic()]
+    assert subscription.closed is True
+    unavailable = [entry for entry in captured if entry["event"] == "sse-tree-liveness-unavailable"]
+    assert [entry["error_type"] for entry in unavailable] == ["no_live_pool"]
 
 
 class _ManualClock:

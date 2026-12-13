@@ -107,6 +107,7 @@ from taskq.web.admin import (
 from taskq.web.progress import (
     AdminPoolUnavailableError as ProgressAdminPoolUnavailableError,
 )
+from taskq.web.progress import create_router as create_progress_router
 from taskq.worker import (
     run_worker_to_exit,
     worker_main,
@@ -212,6 +213,28 @@ async def run_worker_async_without_clobbering_logging(
     rc_pkg: int = await worker_main_async(settings, configure_logging=False)
     rc_run: int = await run_worker_main_async(settings, configure_logging=True)
     return rc_pkg, rc_run
+
+
+def wire_live_progress_resolvers(pool: asyncpg.Pool, redis_client: Any) -> None:
+    """Zero-argument and asynchronous live resource resolvers type-check."""
+
+    def resolve_pool() -> asyncpg.Pool:
+        return pool
+
+    async def resolve_pool_async() -> asyncpg.Pool:
+        return pool
+
+    async def resolve_redis() -> Any:
+        return redis_client
+
+    create_progress_router(
+        resolve_pg_pool=resolve_pool,
+        resolve_redis_client=resolve_redis,
+    )
+    create_progress_router(
+        resolve_pg_pool=resolve_pool_async,
+        resolve_redis_client=resolve_redis,
+    )
 
 
 def baseline_pool_unavailable_handler(

@@ -67,6 +67,12 @@ caller-supplied ``redis_client=`` instances and custom non-TaskQ
 ``redis_client_factory=`` callables bypass these defaults — see
 ``docs/guides/managed-identities.md`` for the kwargs a custom factory
 should set on its own clients.
+
+:func:`is_redis_connection_error` is the one classifier every surface that
+follows a live Redis client across a credential rotation shares (the Python
+client's progress transport and the HTTP progress stream). It lives beside
+the builders so the optional ``[redis]`` extra stays lazy at a single leaf
+rather than being re-imported at each call site that needs it.
 """
 
 from __future__ import annotations
@@ -164,6 +170,32 @@ def _redis_import_error(exc: ImportError) -> ImportError:
         "Redis support is configured but the [redis] extra is not installed. "
         "Install it with: pip install 'taskq-py[redis]'"
     )
+
+
+def is_redis_connection_error(exc: BaseException) -> bool:
+    """Whether *exc* is redis-py's own ``ConnectionError``.
+
+    The classification a rotation-follower acts on: a driver connection error
+    means the generation it was reading may have been retired underneath it,
+    so a replacement is worth resolving. It is deliberately strict about what
+    counts. ``redis.exceptions.ConnectionError`` only, never builtin
+    ``ConnectionError``, ``TimeoutError`` or ``CancelledError``: a bound this
+    code armed itself expiring (an ``asyncio`` deadline) or a cancelled task is
+    the stream's own outcome to report, and re-reading it as a broker failure
+    would rotate a stream away from a healthy generation.
+
+    Lazy import: this module stays importable, and its callers runnable,
+    without the optional ``[redis]`` extra, and the classification runs on
+    whatever error escapes a broker loop (a read deadline or a cancelled task
+    among them, with no driver involved at all). An absent driver therefore
+    answers ``False`` - nothing can be its ``ConnectionError`` - rather than
+    letting the ``ImportError`` replace the error being classified.
+    """
+    try:
+        from redis.exceptions import ConnectionError as RedisConnectionError
+    except ImportError:
+        return False
+    return isinstance(exc, RedisConnectionError)
 
 
 def build_redis_resilience_kwargs(

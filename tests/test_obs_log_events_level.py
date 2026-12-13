@@ -98,6 +98,12 @@ _ANOMALY_REPRESENTATIVES = (
     # that failed or hung while the client closed.
     "provider-teardown-close-error",
     "provider-teardown-close-timeout",
+    # The HTTP progress stream's rotation and resolver anomalies: WARNING in
+    # production, so an operator at `warning` or `off` still sees a live stream
+    # that could not follow its Redis resource.
+    "sse-redis-unavailable",
+    "sse-redis-resubscribe-failed",
+    "progress-stream-resolver-not-reinvocable",
     "migration-concurrent-index-failed",
     "migrate-status-invalid-index-check-failed",
     "isolate-pool-unavailable-release",
@@ -459,6 +465,44 @@ def test_cron_conn_family_follows_events_level_at_off(events_level: object) -> N
 
 
 # ── debug: adds the internals ────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "event_name",
+    (
+        "sse-redis-unavailable",
+        "sse-redis-resubscribe-failed",
+        "progress-stream-resolver-not-reinvocable",
+    ),
+)
+def test_progress_stream_anomalies_are_classified_not_merely_passing(
+    events_level: object, event_name: str
+) -> None:
+    """The progress stream's rotation and resolver lines are classified anomalies.
+
+    Production emits all three at WARNING, which survives ``off`` by level
+    alone. The INFO arm proves the NAME is classified rather than passing
+    vacuously through the fail-open path, so a re-levelled call site stays a
+    deliberate choice instead of a silently suppressed one.
+    """
+    assert _capture_with_filter("info", (event_name,)) == [
+        {"event": event_name, "methods": ["info", "warning", "error"]}
+    ], "the INFO precondition must reach the stream before the off assertion can prove suppression"
+
+    obs_mod.set_events_level("off")
+    structlog.configure(
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
+    log = obs_mod.get_logger("taskq.web.progress")
+
+    with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
+        log.info(event_name)
+    assert cap == []
+
+    with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
+        log.warning(event_name)
+    assert [entry["event"] for entry in cap] == [event_name]
 
 
 def test_filter_at_debug_adds_internals(events_level: object) -> None:

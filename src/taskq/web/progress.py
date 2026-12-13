@@ -24,12 +24,29 @@ Design notes
   which has no per-message timeout support).
 - Each broker read carries an app-level deadline: the delegated ``timeout=``
   bounds only the read itself, while a reconnect inside redis-py's
-  ``parse_response`` (broker dropped mid-read) is bounded by nothing, so the
-  loop wraps every read in ``asyncio.wait_for`` and a read that outlives the
-  deadline ends the stream, exactly as broker death does.
-- On client disconnect, ``try/finally`` in the generator calls
-  ``pubsub.unsubscribe()`` and ``pubsub.aclose()`` to prevent stale Redis
-  subscriptions.
+  ``parse_response`` (broker dropped mid-read) is bounded by nothing, so
+  ``taskq.web._stream_broker.read_broker_message`` wraps every read in
+  ``asyncio.timeout`` and a read that outlives the deadline ends the stream,
+  exactly as broker death does.
+- On client disconnect, ``try/finally`` in the generator closes the stream's
+  active Redis generation (unsubscribing it) and releases the SSE slot. A
+  generation retired by a credential rotation is closed without an
+  ``UNSUBSCRIBE``: redis-py's unsubscribe awaits connect/send and would
+  re-dial the pool the owner just retired.
+- Live rotation: one :class:`taskq.web._stream_broker.StreamBroker` per stream
+  owns the current Redis subscription generation. Before every read it
+  re-resolves the live client
+  the request's resolver reports and, when that is a different client, retires
+  the current pub/sub (closed without ``UNSUBSCRIBE``) and subscribes the
+  replacement. A driver error mid-read is followed the same way when the
+  resolver already names a replacement, so a credential rotation
+  (``TaskQ.reload_credentials()``) neither strands an active stream on a
+  retired broker nor lets redis-py resurrect one. Tree-mode reconciliation and
+  terminal liveness reads re-resolve the live PostgreSQL pool on every read for
+  the same reason. A host resolver that FastAPI cannot re-invoke safely (nested
+  ``Depends``, a yield dependency, extra parameters) is not called mid-stream:
+  the stream keeps the handle its request resolved and logs
+  ``progress-stream-resolver-not-reinvocable`` once per router.
 - Session re-check : the router-level ``Depends(auth_dependency)`` runs
   once at request acceptance; a stream that authenticated once would otherwise
   keep delivering frames long after its session was revoked. The generator
@@ -69,7 +86,7 @@ import functools
 import inspect
 import math
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import lru_cache
@@ -84,10 +101,8 @@ from sse_starlette.sse import EventSourceResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from taskq import _json
-from taskq._close import CLOSE_TIMEOUT_SECS, close_redis_bounded
 from taskq._ids import canonical_job_id
 from taskq._json_response import orjson_response_class
-from taskq._shield import shield_with_retrieval
 from taskq.backend._protocol import JobId
 from taskq.backend._reads import (
     _has_active_descendants,  # pyright: ignore[reportPrivateUsage]  # Why: the root-tree liveness statement and its READ ONLY + statement_timeout guard live once in the backend reads; a copy here would drift from the indexed predicate.
@@ -120,6 +135,15 @@ from taskq.web._sse_limit import (
     acquire_sse_permit,
     release_stream_slot,
     session_gate,
+)
+from taskq.web._stream_broker import (
+    BROKER_READ_GRACE_SECS,
+    STREAM_CLOSED,
+    LiveResolver,
+    ResolverKind,
+    StreamBroker,
+    bind_stream_resolver,
+    is_publish_message,
 )
 
 type JobAuthorizer = Callable[[Request, UUID], Coroutine[Any, Any, bool]]
@@ -166,19 +190,6 @@ _REDIS_503_BODY: dict[str, str] = {"error": "redis_not_configured"}
 # sees one contract whether or not the admin mount is present.
 _PG_UNAVAILABLE_DETAIL: str = "postgres_unavailable"
 _PG_UNAVAILABLE_RETRY_AFTER_SECS: str = "2"
-
-# Grace added to the delegated heartbeat timeout to form the app-level
-# deadline on each broker read in the streaming loop. get_message's own
-# ``timeout=`` bounds only the read; redis-py's PubSub.parse_response
-# re-enters the connection when the broker dropped (a reconnect with no
-# connect timeout of its own), so a wedged/tarpitted broker can stall one
-# read far past the heartbeat cadence while the subscription, the asyncio
-# task, and the SSE slot stay pinned. Every TaskQ-initiated wait on a
-# possibly-dead broker is bounded by this codebase (the admin health ping's
-# 0.5 s wait_for in admin/_factory.py, every close via close_redis_bounded);
-# the read gets the same treatment, one heartbeat window for the read
-# itself, plus the same grace the health ping allows.
-_BROKER_READ_GRACE_SECS: float = 0.5
 
 # Wire ceiling for a resume cursor and an envelope's ``seq``. Storage is
 # not the bound: the durable cursor is the jobs table's ``progress_seq``
@@ -689,74 +700,25 @@ def _pool_readiness_gate(
     """
 
     def _pool_still_ready() -> bool:
-        if pool_readiness is None or pool_readiness():
+        if pool_readiness is None:
+            return True
+        try:
+            ready = pool_readiness()
+        except Exception as exc:
+            # Unknown host liveness fails closed; teardown must still run.
+            logger.warning(
+                "sse-pool-unavailable",
+                **log_fields,
+                stream_phase="streaming",
+                error_type=type(exc).__name__,
+            )
+            return False
+        if ready:
             return True
         logger.warning("sse-pool-unavailable", **log_fields, stream_phase="streaming")
         return False
 
     return _pool_still_ready
-
-
-_MAX_CONTROL_ACKS_PER_READ: Final[int] = 16
-
-
-async def _read_broker_message(
-    pubsub: Any,
-    heartbeat_secs: float,
-    *,
-    log_fields: Mapping[str, object],
-    ignore_subscribe_messages: bool = True,
-) -> Any:
-    """One bounded broker read; a read outliving its deadline logs and raises.
-
-    The delegated ``timeout=`` bounds only the read itself, while a reconnect
-    inside redis-py's ``parse_response`` (broker dropped mid-read) is bounded by
-    nothing, so the app wraps the entire read in ``asyncio.timeout``. A read
-    that outlives the deadline ends the stream (the browser ``EventSource``
-    reconnects) rather than silently retrying into another unbounded wait; the
-    generator's ``finally`` releases the subscription and the SSE slot.
-
-    When ``ignore_subscribe_messages`` is ``True``, this helper reads with
-    ``ignore_subscribe_messages=False`` and explicitly skips broker control
-    acks (``subscribe``, ``unsubscribe``, etc.) within the same deadline.
-    Passing ``ignore_subscribe_messages=True`` directly to redis-py returns
-    ``None`` immediately on each control ack, which would falsely look like a
-    heartbeat timeout right after subscribe and trigger spurious reconciliation
-    reads and keepalives.
-    """
-    read_bound_secs = heartbeat_secs + _BROKER_READ_GRACE_SECS
-    try:
-        async with asyncio.timeout(read_bound_secs):
-            if not ignore_subscribe_messages:
-                return await pubsub.get_message(
-                    ignore_subscribe_messages=False,
-                    timeout=heartbeat_secs,
-                )
-            deadline = _monotonic_clock() + heartbeat_secs
-            for _ in range(_MAX_CONTROL_ACKS_PER_READ + 1):
-                remaining = max(0.0, deadline - _monotonic_clock())
-                raw_msg = await pubsub.get_message(
-                    ignore_subscribe_messages=False,
-                    timeout=remaining,
-                )
-                if raw_msg is None or _is_publish_message(raw_msg):
-                    return raw_msg
-                if _monotonic_clock() >= deadline:
-                    return None
-            return None
-    except TimeoutError:
-        logger.warning(
-            "sse-redis-read-timeout",
-            **log_fields,
-            read_bound_secs=read_bound_secs,
-        )
-        raise
-
-
-def _is_publish_message(raw_msg: Any) -> bool:
-    """Whether a pub/sub dict carries a published payload rather than a control ack."""
-    msg_type: object = raw_msg.get("type")
-    return msg_type is None or msg_type in ("message", "pmessage", "smessage")
 
 
 async def _admit_streaming_phase(
@@ -778,39 +740,13 @@ async def _admit_streaming_phase(
     return await job_authorized("streaming")
 
 
-async def _close_broker(
-    pubsub: Any,
-    channels: Sequence[str],
-    *,
-    log_fields: Mapping[str, object],
-) -> None:
-    """Unsubscribe and close with a bound on each broker interaction."""
-    try:
-        # redis-py's unsubscribe awaits connect/send, so it needs its own
-        # deadline rather than relying on the bounded close that follows it.
-        await asyncio.wait_for(pubsub.unsubscribe(*channels), timeout=CLOSE_TIMEOUT_SECS)
-    except TimeoutError:
-        logger.warning(
-            "sse-redis-unsubscribe-timeout",
-            **log_fields,
-            timeout_secs=CLOSE_TIMEOUT_SECS,
-        )
-    except Exception as exc:
-        # A dead broker must not mask the stream's primary outcome.
-        logger.debug("sse-redis-unsubscribe-failed", **log_fields, error_type=type(exc).__name__)
-    await close_redis_bounded(pubsub, "web-progress", CLOSE_TIMEOUT_SECS)
-
-
 async def _release_broker(
-    pubsub: Any,
-    channels: Sequence[str],
+    broker: StreamBroker,
     sse_slot_semaphore: asyncio.Semaphore | SlotLease | None,
-    *,
-    log_fields: Mapping[str, object],
 ) -> None:
     """The streaming generator's exactly-once broker and slot hand-back."""
     try:
-        await _close_broker(pubsub, channels, log_fields=log_fields)
+        await broker.close()
     finally:
         if sse_slot_semaphore is not None:
             # Production's lease owns the gauge decrement idempotently; tests
@@ -858,6 +794,10 @@ async def _event_generator(
     runs at the same cadence so closing the client ends even a stream whose
     ongoing transport is a caller-owned Redis client rather than Postgres.
 
+    ``pubsub`` is normally the route's :class:`StreamBroker`, which owns the
+    live subscription generation; a raw pub/sub (the direct-call shape) is
+    wrapped on entry in a broker that holds it and never rotates.
+
     ``job_authorizer`` is the bound per-job authorization re-check. When given,
     it runs before yielding the initial snapshot or any streamed frame/keepalive
     whenever ``last_authorized_at is None`` or
@@ -883,6 +823,21 @@ async def _event_generator(
         clock=clock_fn,
     )
     _pool_still_ready = _pool_readiness_gate(pool_readiness, log_fields=log_fields)
+    # Normalised once at entry. Production hands the route's broker (one owner
+    # for the whole stream, rotation included); a raw pub/sub gets a broker that
+    # holds exactly it and answers no rotation source.
+    broker: StreamBroker = (
+        pubsub
+        if isinstance(pubsub, StreamBroker)
+        else StreamBroker(
+            pubsub=pubsub,
+            generation=pubsub,
+            channels=(channel,),
+            resolve_client=None,
+            pool_ready=_pool_still_ready,
+            log_fields=log_fields,
+        )
+    )
 
     try:
         if not await _session_still_valid():
@@ -933,9 +888,9 @@ async def _event_generator(
                 last_emitted_seq = max(0, resolved_last_event_id)
 
         while True:
-            if not _pool_still_ready():
+            raw_msg = await broker.next_message(heartbeat_secs)
+            if raw_msg is STREAM_CLOSED:
                 return
-            raw_msg = await _read_broker_message(pubsub, heartbeat_secs, log_fields=log_fields)
 
             if not _pool_still_ready():
                 return
@@ -998,7 +953,7 @@ async def _event_generator(
     finally:
         # Admission returns only after broker cleanup, so a replacement cannot
         # subscribe while this stream's pubsub is still open.
-        await _release_broker(pubsub, (channel,), sse_slot_semaphore, log_fields=log_fields)
+        await _release_broker(broker, sse_slot_semaphore)
 
 
 # ------------------------------------------------------------------
@@ -1021,7 +976,7 @@ class _TreeTick:
 
 
 async def _tree_drained(
-    pg_pool: BoundedPool,
+    resolve_pg_pool: Callable[[], Awaitable[BoundedPool | None]],
     sql: SqlTemplates,
     root_job_id: UUID,
     *,
@@ -1034,11 +989,19 @@ async def _tree_drained(
     its SSE slot and subscription - alive forever. ``None`` is fail-closed, not a
     pass: a tree whose liveness cannot be proven is a tree this stream cannot be
     trusted to end, so the caller ends the stream and lets the client reconnect.
+
+    The pool is resolved per call, so a rotation that retired the pool the
+    previous read used is followed here rather than surfacing as a closed-pool
+    error. ``None`` from the resolver is the same outage as a failed read.
     """
+    pg_pool = await resolve_pg_pool()
+    if pg_pool is None:
+        logger.warning("sse-tree-liveness-unavailable", **log_fields, error_type="no_live_pool")
+        return None
     try:
         # The app-level deadline covers a wedged socket that the statement's own
         # server-side timeout cannot reach; the grace matches the broker read.
-        async with asyncio.timeout(_STREAM_PG_READ_TIMEOUT_SECS + _BROKER_READ_GRACE_SECS):
+        async with asyncio.timeout(_STREAM_PG_READ_TIMEOUT_SECS + BROKER_READ_GRACE_SECS):
             active = await _has_active_descendants(
                 pg_pool,
                 sql,
@@ -1155,7 +1118,7 @@ class _TreeFrameAction:
 
 
 async def _tree_event_generator(
-    pubsub: Any,
+    broker: StreamBroker,
     channels: tuple[str, str],
     root_job_id: UUID,
     root_status: str,
@@ -1163,7 +1126,7 @@ async def _tree_event_generator(
     progress_data: str,
     initial_drained: bool,
     heartbeat_secs: float,
-    pg_pool: BoundedPool,
+    resolve_pg_pool: Callable[[], Awaitable[BoundedPool | None]],
     sql: SqlTemplates,
     sql_text: str,
     sse_slot_semaphore: asyncio.Semaphore | SlotLease | None = None,
@@ -1192,7 +1155,10 @@ async def _tree_event_generator(
     PostgreSQL whether any descendant is still live. A tick whose PostgreSQL read
     cannot complete ends the stream without ``event: done``: the client
     reconnects, and a tree this bridge cannot prove is at rest never keeps a slot
-    and a subscription alive.
+    and a subscription alive. Every read resolves its pool through
+    ``resolve_pg_pool``, so a credential rotation that retired the previous pool
+    (including one landing between the root read and the liveness read) is
+    followed instead of surfacing as a closed pool.
 
     The gates are the single-job stream's own (session re-check, heartbeat-bounded
     per-job authorization, host pool readiness), failing closed on every frame.
@@ -1230,8 +1196,14 @@ async def _tree_event_generator(
         to be terminal, so a busy tree does not turn every tick into a query.
         """
         nonlocal root_status
+        pg_pool = await resolve_pg_pool()
+        if pg_pool is None:
+            logger.warning(
+                "sse-tree-reconcile-unavailable", **log_fields, error_type="no_live_pool"
+            )
+            return _TreeTick(outcome="unavailable", frame=None)
         try:
-            async with asyncio.timeout(_STREAM_PG_READ_TIMEOUT_SECS + _BROKER_READ_GRACE_SECS):
+            async with asyncio.timeout(_STREAM_PG_READ_TIMEOUT_SECS + BROKER_READ_GRACE_SECS):
                 async with pg_pool.acquire() as conn:
                     row = await conn.fetchrow(sql_text, root_job_id)
         except HTTPException as exc:
@@ -1273,7 +1245,7 @@ async def _tree_event_generator(
             )
         if root_status not in TERMINAL_STATUSES:
             return _TreeTick(outcome="live", frame=frame)
-        drained = await _tree_drained(pg_pool, sql, root_job_id, log_fields=log_fields)
+        drained = await _tree_drained(resolve_pg_pool, sql, root_job_id, log_fields=log_fields)
         if drained is None:
             return _TreeTick(outcome="unavailable", frame=frame)
         return _TreeTick(outcome="drained" if drained else "live", frame=frame)
@@ -1364,9 +1336,9 @@ async def _tree_event_generator(
         tree_at_rest = initial_drained
 
         while not tree_at_rest:
-            if not _pool_still_ready():
+            raw_msg = await broker.next_message(heartbeat_secs)
+            if raw_msg is STREAM_CLOSED:
                 return
-            raw_msg = await _read_broker_message(pubsub, heartbeat_secs, log_fields=log_fields)
 
             if not _pool_still_ready():
                 return
@@ -1401,7 +1373,9 @@ async def _tree_event_generator(
             if action.terminal and root_status in TERMINAL_STATUSES:
                 # A root or descendant terminal transition while the root is
                 # terminal may be the last thing the tree does.
-                drained = await _tree_drained(pg_pool, sql, root_job_id, log_fields=log_fields)
+                drained = await _tree_drained(
+                    resolve_pg_pool, sql, root_job_id, log_fields=log_fields
+                )
                 if drained is None:
                     return
                 if drained:
@@ -1413,19 +1387,17 @@ async def _tree_event_generator(
         # commit made ``has_active_descendants`` return False, or a frame queued
         # between subscribe and the opening snapshot). Reading with
         # ignore_subscribe_messages=False steps past subscribe acks sitting
-        # ahead of queued publish frames without stopping early.
+        # ahead of queued publish frames without stopping early. The tree is at
+        # rest here, so a rotation is not followed: the broker marks the retired
+        # generation and answers ``None``, which closes on ``done`` without
+        # opening a subscription nothing would read.
         for _ in range(MAX_DRAINED_TREE_FRAMES):
-            if not _pool_still_ready():
+            raw_msg = await broker.drain_message()
+            if raw_msg is STREAM_CLOSED:
                 return
-            raw_msg = await _read_broker_message(
-                pubsub,
-                0.0,
-                log_fields=log_fields,
-                ignore_subscribe_messages=False,
-            )
             if raw_msg is None:
                 break
-            if not _is_publish_message(raw_msg):
+            if not is_publish_message(raw_msg):
                 continue
             if not _pool_still_ready():
                 return
@@ -1451,7 +1423,7 @@ async def _tree_event_generator(
 
         yield _make_done_event()
     finally:
-        await _release_broker(pubsub, channels, sse_slot_semaphore, log_fields=log_fields)
+        await _release_broker(broker, sse_slot_semaphore)
 
 
 # ------------------------------------------------------------------
@@ -1469,10 +1441,11 @@ def create_router(
     authorize_job: JobAuthorizer | None = None,
     sse_heartbeat_interval: timedelta = timedelta(seconds=15),
     max_sse_connections: int | None = None,
-    resolve_pg_pool: Callable[[Request], asyncpg.Pool | None] | None = None,
+    resolve_pg_pool: Callable[..., asyncpg.Pool | Awaitable[asyncpg.Pool | None] | None]
+    | None = None,
     pool_readiness: Callable[[Request], bool] | None = None,
     resolve_schema: Callable[[Request], str] | None = None,
-    resolve_redis_client: Callable[[Request], Any] | None = None,
+    resolve_redis_client: Callable[..., Any] | None = None,
     session_verifier: Callable[[Request], Awaitable[bool]] | None = None,
     include_in_schema: bool = False,
     route_class: type[HeadForGetRoute] = HeadForGetRoute,
@@ -1566,6 +1539,25 @@ def create_router(
         :class:`~taskq.web.progress.AdminPoolUnavailableError` for a closed
         client) answers the same ``503 postgres_unavailable`` the database
         outage does.
+
+        An **already-open** stream follows the resolver too, so a credential
+        rotation no longer strands it on a retired handle. Their own shape
+        decides whether that is safe and is checked per stream: zero
+        parameters, or exactly one ``request: Request`` parameter with no
+        default, no ``Annotated`` metadata and no generator body (either may be
+        sync or ``async``). A resolver of any other shape - a nested
+        ``Depends``, a yield dependency, an injected header, extra parameters -
+        is never re-invoked mid-stream: the stream keeps the handle its request
+        resolved and logs ``progress-stream-resolver-not-reinvocable`` once per
+        router per resource kind, so a rotation ends that stream at its next
+        broker or database error and the browser reconnects onto the live
+        resource. A re-invocable resolver has its live client re-read before
+        every Redis read (the retired subscription is closed without an
+        ``UNSUBSCRIBE`` and the replacement is subscribed, preserving the
+        stream's dedup cursor, authorization, and SSE slot), and its live pool
+        re-read before every tree-mode reconciliation and liveness read. A
+        FastAPI ``app.dependency_overrides`` entry for the resolver is honoured
+        the same way: the override itself participates in the shape check.
     pool_readiness:
         Optional cheap, synchronous liveness check for an already-started
         stream. The embedded admin checks its live primary pool so closing its
@@ -1749,6 +1741,11 @@ def create_router(
     # flood that gets filtered out, which is the same as being silent).
     _degraded_mode_logged = False
 
+    # Same once-per-router discipline for wiring that cannot follow a live
+    # rotation: one line per resource kind, on the first stream that would
+    # have needed it, rather than one per SSE connection.
+    _not_reinvocable_logged: set[ResolverKind] = set()
+
     def _constructed_redis() -> Any:
         return redis_client
 
@@ -1789,6 +1786,65 @@ def create_router(
                 return False
 
         return _ready
+
+    def _warn_resolver_not_reinvocable(kind: ResolverKind) -> None:
+        """Report, once per router per resource kind, wiring that cannot rotate mid-stream."""
+        if kind in _not_reinvocable_logged:
+            return
+        _not_reinvocable_logged.add(kind)
+        logger.warning(
+            "progress-stream-resolver-not-reinvocable",
+            resolver_kind=kind,
+            detail=(
+                "the host resolver for this resource cannot be re-invoked while a "
+                "progress stream is open, so an active stream keeps the handle its "
+                "request resolved: a credential rotation that lands mid-stream ends "
+                "that stream at its next read error and the browser reconnects onto "
+                "the live resource. Declare the resolver with no parameters, or with "
+                "only ``request: Request``, to follow rotations mid-stream."
+            ),
+        )
+
+    def _stream_redis_resolver(request: Request) -> LiveResolver | None:
+        """Re-invocable live Redis client resolver for this stream, when the host's shape allows it."""
+        if resolve_redis_client is None:
+            return None
+        bound = bind_stream_resolver(request, resolve_redis_client)
+        if bound is None:
+            _warn_resolver_not_reinvocable("redis_client")
+        return bound
+
+    def _stream_pool_resolver(
+        request: Request, fallback: BoundedPool
+    ) -> Callable[[], Awaitable[BoundedPool | None]]:
+        """The stream's PostgreSQL resolver: a fresh bounded pool per read, or ``None`` when none is live.
+
+        A static ``pg_pool`` (no resolver) always answers that same pool: there
+        is nothing live to follow. A re-invocable host resolver is re-read on
+        every call and its raw pool wrapped in a fresh ``BoundedPool``, so no
+        read runs through a pool the owner has since closed - which is exactly
+        what a credential rotation does to the one a stream opened with.
+        """
+        bound = bind_stream_resolver(request, resolve_pg_pool)
+        if bound is None:
+            if resolve_pg_pool is not None:
+                _warn_resolver_not_reinvocable("pg_pool")
+
+            async def _static() -> BoundedPool | None:
+                return fallback
+
+            return _static
+
+        async def _live() -> BoundedPool | None:
+            try:
+                pool = await bound()
+            except AdminPoolUnavailableError:
+                return None
+            if pool is None:
+                return None
+            return BoundedPool(pool, acquire_timeout=_acquire_timeout, role="progress")
+
+        return _live
 
     _get_redis: Callable[..., Any] = (
         resolve_redis_client if resolve_redis_client is not None else _constructed_redis
@@ -1864,6 +1920,20 @@ def create_router(
             # resume cursor is the request's own contract error.
             _reject_tree_cursor(request, last_event_id)
 
+        # Follow the live Redis client before anything is allocated: a rotation
+        # that landed since this request's dependencies were resolved must not
+        # be served by (or subscribed on) the retired generation, and a client
+        # that went away answers the 503 contracts below instead of opening a
+        # subscription its owner is tearing down. The resolver is re-invocable
+        # only when its own shape allows it; otherwise the request's handle
+        # stands, exactly as before.
+        live_redis_resolver = _stream_redis_resolver(request)
+        if live_redis_resolver is not None:
+            try:
+                redis_client = await live_redis_resolver()
+            except AdminPoolUnavailableError as exc:
+                raise _postgres_unavailable() from exc
+
         if redis_client is None:
             # One-time degraded-mode log (the operator-side companion of
             # the factory's ``admin-ui-no-redis-client`` startup warning):
@@ -1910,6 +1980,7 @@ def create_router(
                 slot_lease=slot_lease,
                 pg_pool=pg_pool,
                 redis_client=redis_client,
+                live_redis_resolver=live_redis_resolver,
                 schema=schema,
                 session_verifier=session_verifier,
                 authorize_job=authorize_job,
@@ -1928,6 +1999,7 @@ def create_router(
         slot_lease: SlotLease,
         pg_pool: BoundedPool,
         redis_client: Any,
+        live_redis_resolver: LiveResolver | None,
         schema: str,
         session_verifier: Callable[[Request], Awaitable[bool]] | None,
         authorize_job: JobAuthorizer | None,
@@ -1952,7 +2024,7 @@ def create_router(
         )
 
         # ------------------------------------------------------------------
-        # Phase 1: subscribe-before-query.
+        # Phase 1: subscribe-before-query over live resources.
         #
         # Both the Redis subscribe and the PG query run in the handler body
         # (before the response is constructed) so that 404/503 errors are
@@ -1960,29 +2032,19 @@ def create_router(
         # stream after a 200 has already been sent.
         # ------------------------------------------------------------------
 
-        pubsub = redis_client.pubsub()
-
-        async def _release_pubsub() -> None:
-            """The exactly-once hand-back of the broker subscription.
-
-            The streaming generator's ``finally`` on the exits that started
-            it, the managed response's ``on_close`` on the exits that never
-            did (HEAD, pre-first-chunk aborts) — one closure, so the two
-            owners cannot double-close or skip. Unsubscribe is suppressed (a
-            dead broker must not mask the primary error) and the close is
-            bounded (a hung broker cannot wedge either path). The shield lets
-            cleanup finish when a repeat cancellation interrupts this await.
-            """
-
-            async def _cleanup() -> None:
-                await _close_broker(pubsub, channels, log_fields=log_fields)
-
-            await shield_with_retrieval(_cleanup())
+        _pool_readiness = _stream_pool_readiness(request)
+        resolve_stream_pool = _stream_pool_resolver(request, pg_pool)
+        broker = StreamBroker(
+            pubsub=None,
+            generation=redis_client,
+            channels=channels,
+            resolve_client=live_redis_resolver,
+            pool_ready=_pool_readiness_gate(_pool_readiness, log_fields=log_fields),
+            log_fields=log_fields,
+        )
 
         try:
-            # subscribe awaits connect/send just like unsubscribe: bound it here,
-            # before a dead broker can strand the slot ahead of every cleanup arm.
-            await asyncio.wait_for(pubsub.subscribe(*channels), timeout=CLOSE_TIMEOUT_SECS)
+            await broker.subscribe(redis_client)
         except Exception as exc:
             logger.warning(
                 "sse-redis-subscribe-failed",
@@ -1990,7 +2052,7 @@ def create_router(
                 error=str(exc),
                 error_type=type(exc).__name__,
             )
-            await _release_pubsub()
+            await broker.close()
             slot_lease.release()
             return _OrjsonJSONResponse(
                 status_code=503,
@@ -2000,43 +2062,35 @@ def create_router(
         except BaseException:
             # Cancellation (or any BaseException) between subscribe and the
             # response: the subscription is given back before it propagates.
-            await _release_pubsub()
+            await broker.close()
             raise
 
-        # Short-lived PG connection, released before any SSE byte is written.
-        # The app deadline covers a wedged socket as well as pool checkout;
-        # without it a dead primary strands the subscription and slot before
-        # the response or either generator's cleanup owner exists.
+        # The broker is the single owner of the subscription from here: every
+        # exit before the response exists gives it back, and after that the
+        # generator's finally and the response's on_close name the same owner.
         try:
-            async with asyncio.timeout(_STREAM_PG_READ_TIMEOUT_SECS + _BROKER_READ_GRACE_SECS):
-                async with pg_pool.acquire() as conn:
-                    row = await conn.fetchrow(open_sql, job_id)
-        except TimeoutError as exc:
-            await _release_pubsub()
-            raise _postgres_unavailable() from exc
-        except BaseException:
-            # Cleanup must not mask the original exception from the PG query.
-            await _release_pubsub()
-            raise
+            # The live pool this stream's opening read runs on: a rotation that
+            # landed since the request's dependencies were resolved has closed
+            # the pool they resolved.
+            opening_pool = await resolve_stream_pool()
+            if opening_pool is None:
+                raise _postgres_unavailable()
 
-        if row is None:
-            await _release_pubsub()
-            raise HTTPException(status_code=404, detail="job not found")
+            # Short-lived PG connection, released before any SSE byte is
+            # written. The app deadline covers a wedged socket as well as pool
+            # checkout; without it a dead primary strands the subscription and
+            # the slot before any generator's cleanup owner exists.
+            try:
+                async with asyncio.timeout(_STREAM_PG_READ_TIMEOUT_SECS + BROKER_READ_GRACE_SECS):
+                    async with opening_pool.acquire() as conn:
+                        row = await conn.fetchrow(open_sql, job_id)
+            except TimeoutError as exc:
+                raise _postgres_unavailable() from exc
 
-        # Extract snapshot data from PG row.
-        #
-        # Why the guard: the slot and the pubsub subscription are both live
-        # in this third region - between the 503/PG-error/404 arms above and
-        # the generator's finally taking ownership below. A raise here (a
-        # host-installed custom jsonb codec surfacing through
-        # _serialize_progress_state; unreachable with stock codecs, where
-        # asyncpg hands back a str/dict the serializer never fails on)
-        # propagates to progress_stream's lease release with the subscription
-        # still open: a leaked broker subscription per failed request. Every
-        # early exit between subscribe and the generator has to give it
-        # back, so the same cleanup runs here - suppressed and bounded, the
-        # original exception still propagates.
-        try:
+            if row is None:
+                raise HTTPException(status_code=404, detail="job not found")
+
+            # Extract snapshot data from PG row.
             raw_progress_state: Any = row["progress_state"]
             progress_seq: int = row["progress_seq"]
             status: str = row["status"]
@@ -2045,23 +2099,22 @@ def create_router(
             # ------------------------------------------------------------------
             # Phase 2: build and return the managed response.
             #
-            # The generator owns pubsub from here; its finally ensures
+            # The generator owns the broker from here; its finally ensures
             # cleanup even on client disconnect (CancelledError), and the
             # response's on_close covers the exits that never start it.
             # ------------------------------------------------------------------
 
             # Bind the request into the re-check once: the verifier reads the
             # same cookie (or bearer token) the request arrived with, and a
-            # session revoked mid-stream -- secret rotation, expiry, an
-            # allowlist change -- fails the re-check even though those bytes
-            # are unchanged.
+            # session revoked mid-stream (secret rotation, expiry, an
+            # allowlist change) fails the re-check even though those bytes are
+            # unchanged.
             _session_verifier: Callable[[], Awaitable[bool]] | None = (
                 (lambda: session_verifier(request)) if session_verifier is not None else None
             )
             _job_authorizer: Callable[[], Awaitable[bool]] | None = (
                 (lambda: authorize_job(request, job_id)) if authorize_job is not None else None
             )
-            _pool_readiness = _stream_pool_readiness(request)
 
             if include_children:
                 _refuse_descendant_root(
@@ -2077,12 +2130,14 @@ def create_router(
                     # answer decides whether the opening snapshot is followed by
                     # ``done`` or by the live tail. An unanswerable PostgreSQL
                     # read is the same outage the request entry answers 503 for.
-                    drained = await _tree_drained(pg_pool, sql, job_id, log_fields=log_fields)
+                    drained = await _tree_drained(
+                        resolve_stream_pool, sql, job_id, log_fields=log_fields
+                    )
                     if drained is None:
                         raise _postgres_unavailable()
                     initial_drained = drained
                 body = _tree_event_generator(
-                    pubsub=pubsub,
+                    broker=broker,
                     channels=tree_channels,
                     root_job_id=job_id,
                     root_status=status,
@@ -2091,7 +2146,7 @@ def create_router(
                     initial_drained=initial_drained,
                     sse_slot_semaphore=slot_lease,
                     heartbeat_secs=_effective_heartbeat_secs,
-                    pg_pool=pg_pool,
+                    resolve_pg_pool=resolve_stream_pool,
                     sql=sql,
                     sql_text=reconcile_sql,
                     session_verifier=_session_verifier,
@@ -2102,7 +2157,7 @@ def create_router(
                 )
             else:
                 body = _event_generator(
-                    pubsub=pubsub,
+                    pubsub=broker,
                     channel=progress_topic,
                     job_id=job_id,
                     is_terminal=status in TERMINAL_STATUSES,
@@ -2121,7 +2176,7 @@ def create_router(
             return ManagedEventSourceResponse(
                 body,
                 leases=(slot_lease,),
-                on_close=_release_pubsub,
+                on_close=broker.close,
                 headers=_SSE_HEADERS,
                 # We emit our own keepalive comments via the get_message timeout
                 # loop; sse-starlette's ping is only a fallback. Bounded at twice
@@ -2132,9 +2187,9 @@ def create_router(
                 sep=_SSE_SEPARATOR,
             )
         except BaseException:
-            # Cleanup must not mask the original exception from the snapshot
-            # region.
-            await _release_pubsub()
+            # Cleanup must not mask the original exception from the snapshot or
+            # response-building region.
+            await broker.close()
             raise
 
     # ----------------------------------------------------------------

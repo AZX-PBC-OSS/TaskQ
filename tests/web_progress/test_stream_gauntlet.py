@@ -5,7 +5,7 @@ Unit execution for two defensive families:
 
 1. The READ-TIMEOUT fail-visible arm (``web/progress.py``'s
    ``asyncio.wait_for`` around ``pubsub.get_message``). A broker whose
-   read outlives ``heartbeat_secs + _BROKER_READ_GRACE_SECS`` must RAISE
+   read outlives ``heartbeat_secs + BROKER_READ_GRACE_SECS`` must RAISE
    — the browser's EventSource reconnects — never silently retry into
    another unbounded wait; the ``sse-redis-read-timeout`` warning names
    the incident; and the ``finally`` releases both held resources, the
@@ -46,6 +46,7 @@ pytest.importorskip("sse_starlette")
 import structlog.testing
 from sse_starlette.event import ServerSentEvent
 
+import taskq.web._stream_broker as broker_mod
 import taskq.web.progress as progress_mod
 from taskq.constants import progress_channel
 from taskq.progress._events import ProgressEvent
@@ -178,7 +179,7 @@ async def test_hung_broker_read_raises_fail_visible_and_releases_everything(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A broker whose read hangs past ``heartbeat_secs +
-    _BROKER_READ_GRACE_SECS``: the stream RAISES (fail-visible, the
+    BROKER_READ_GRACE_SECS``: the stream RAISES (fail-visible, the
     browser reconnects), the ``sse-redis-read-timeout`` warning names the
     incident, and the subscription + SSE slot are released — the cap's
     counter is back to 0, a later client can still stream.
@@ -190,7 +191,7 @@ async def test_hung_broker_read_raises_fail_visible_and_releases_everything(
     continuing the loop would pin the same resources behind a retry
     loop that never terminates against a dead broker.
     """
-    monkeypatch.setattr(progress_mod, "_BROKER_READ_GRACE_SECS", _GRACE_SECS)
+    monkeypatch.setattr(broker_mod, "BROKER_READ_GRACE_SECS", _GRACE_SECS)
     slot = asyncio.Semaphore(1)
     await slot.acquire()  # the route's acquire_sse_permit already took the slot
 
