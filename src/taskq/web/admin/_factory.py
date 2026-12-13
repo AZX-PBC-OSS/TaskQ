@@ -1017,11 +1017,12 @@ class AdminBundle:
     ``setup_admin_state`` lives only on ``app.state``. In either shape the
     live pool, backend, and Redis client are read from it on every request.
     A ``pg_pool`` given *alongside* a client is the admin primary pool
-    override: every admin read and pool-backed write goes through it while
-    the client keeps owning the schema, the lifecycle, the mutations, and the
-    rotating Redis handle. Passing the client's own pool as the override is
-    the same wiring as no override at all and normalizes to the client's
-    pool.
+    override: backend-mediated mutations run through the client's pool, while
+    admin reads, pool-mediated mutations, audit rows, cancel-event folds, and
+    the shared SAML replay store run through the read-write override. The
+    client keeps owning the schema, the lifecycle, and the rotating Redis
+    handle. Passing the client's own pool as the override is the same wiring as
+    no override at all and normalizes to the client's pool.
 
     ``settings`` is the resolved :class:`~taskq.settings.TaskQSettings` this
     bundle serves from: the instance the host injected, or the environment
@@ -1387,12 +1388,19 @@ def setup_admin_state(
 
     ``pg_pool`` is the admin primary pool: every admin read (pages, clock
     probes, the bounded read adapter behind ``/dead-letters``, nested progress,
-    workflow polls) and every pool-mediated write (mutations and their audit
-    rows, the shared SAML replay store) goes through it, so it must be
-    read-write on the schema this admin serves. Alongside ``client=`` it is the
-    supported override: the host keeps a dedicated read-sized pool for admin
-    rendering while the client stays authoritative for the schema, the
-    lifecycle, the backend-mediated mutations, and the rotating Redis handle.
+    workflow polls) and every pool-mediated write (schedule/queue/actor/rate-limit
+    mutations, audit rows, cancel-event folds, and the shared SAML replay store)
+    goes through it, so it must be read-write on the schema this admin serves.
+    Alongside ``client=`` it is the supported override: backend-mediated
+    mutations run through the client's pool while admin reads, pool-mediated
+    mutations, audit rows, cancel-event folds, and the shared SAML replay store
+    run through the read-write override, and the client stays authoritative for
+    the schema, the lifecycle, and the rotating Redis handle. Passing
+    ``pg_pool=None`` on a repeated call is omission (keeping the active
+    override), not retirement; to retire an override and return to the client's
+    live pool, assign ``app.state.taskq_pg_pool = None`` or build a new bundle.
+    Attaching ``client=`` to an active pool-only raw bundle promotes that raw
+    pool to the override.
     A closed client fails the whole surface closed even while that pool is
     open, and reopening it restores service without re-wiring; TaskQ never
     closes the pool. Passing the client's live pool as the override is the same
@@ -1920,10 +1928,12 @@ def create_router(
     the router before anything is open and binds the live resources in
     ``setup_admin_state``. The router reads them per request, so nothing is
     captured here. Alongside ``client`` it is the admin primary pool override:
-    every admin read and pool-mediated write goes through it while the client
-    keeps owning the schema, the lifecycle, the mutations, and the rotating
-    Redis handle. It must be read-write on the schema the admin serves, and
-    TaskQ never closes it.
+    backend-mediated mutations run through the client's pool, while admin
+    reads, pool-mediated mutations, audit rows, cancel-event folds, and the
+    shared SAML replay store run through the read-write override. The client
+    keeps owning the schema, the lifecycle, and the rotating Redis handle. It
+    must be read-write on the schema the admin serves, and TaskQ never closes
+    it.
 
     ``client`` wires the admin UI to ``TaskQ``: its schema is inherited (pass
     ``schema`` only to confirm it), and its live backend and Redis client serve

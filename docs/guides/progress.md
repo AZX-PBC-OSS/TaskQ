@@ -433,8 +433,7 @@ primary pool, which is a `pg_pool=` override when the host supplied one beside `
 `resolve_pg_pool` resolver or register a baseline 503 exception handler for it at app
 factory time:
 
-```python no-exec
-# fragment: app and the handler body belong to the host
+```python no-exec - fragment: app and the handler body belong to the host
 from fastapi import Request, Response
 
 from taskq.web.progress import AdminPoolUnavailableError

@@ -45,7 +45,7 @@ import structlog.types
 
 if TYPE_CHECKING:
     import asyncpg
-    from fastapi import FastAPI
+    from fastapi import FastAPI, Request
     from fastapi.testclient import TestClient
 
     from taskq.backend.postgres import PostgresBackend
@@ -607,6 +607,20 @@ async def live_lifespan(app: FastAPI) -> AsyncGenerator[None]:
 # helpers are that construction, once: a suite that drives the served pages
 # over a migrated schema should not grow its own copy of the mount, the CSRF
 # round trip, or the audit-trail read its mutations are asserted on.
+
+
+def request_for(app: FastAPI) -> Request:
+    """A request bound to *app*, so a dependency resolves the app's own state."""
+    from fastapi import Request
+
+    return Request(scope={"type": "http", "app": app})
+
+
+def deferred_bundle(**router_kwargs: Any) -> AdminBundle:
+    """The router a host builds before its lifespan opens anything."""
+    from taskq.web.admin import create_router
+
+    return create_router(base_path="/admin", **router_kwargs)
 
 
 def admin_app(pool: Any, schema: str, **router_kwargs: Any) -> FastAPI:

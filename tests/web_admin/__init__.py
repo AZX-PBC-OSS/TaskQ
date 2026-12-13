@@ -29,6 +29,8 @@ from taskq.dlq import (
 
 __all__ = [
     "CheckoutRecordingPool",
+    "ClosableStubPool",
+    "RedisProbe",
     "ServedPage",
     "SizedPool",
     "StubAcquireContext",
@@ -41,6 +43,7 @@ __all__ = [
     "_stub_job_row",
     "bounded",
     "revision_memo",
+    "script_progress_state",
 ]
 
 
@@ -345,21 +348,96 @@ class StubPool:
 _StubPool = StubPool  # backward-compatible alias used by test modules
 
 
+def script_progress_state(pool: StubPool, progress_seq: int = 1) -> None:
+    """Script the nested progress state query on *pool* with *progress_seq*."""
+    pool.scripts["SELECT progress_state, progress_seq, status"] = [
+        {
+            "progress_state": {"step": progress_seq},
+            "progress_seq": progress_seq,
+            "status": "running",
+        }
+    ]
+
+
 class CheckoutRecordingPool(StubPool):
     """A working pool stub that counts every connection checkout.
 
     The observable a dependency-isolation test asserts on: a route that runs
     before the router's dynamic dependencies shows zero checkouts, and one
     registered after them shows the clock-offset probe's single cold checkout.
+    When *progress_seq* is supplied, also scripts the nested progress read.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, progress_seq: int | None = None) -> None:
         super().__init__()
         self.checkouts = 0
+        if progress_seq is not None:
+            script_progress_state(self, progress_seq)
 
     def acquire(self, *, timeout: float | None = None) -> StubAcquireContext:
         self.checkouts += 1
         return super().acquire(timeout=timeout)
+
+
+class ClosableStubPool(StubPool):
+    """A render-capable pool that refuses checkouts after its owner closes it.
+
+    It also answers asyncpg's size accessors, so a LISTEN-slot acquisition can
+    price its budget against it (a real pool always can).
+    """
+
+    def __init__(self, *, progress_seq: int = 1) -> None:
+        super().__init__()
+        self.closed = False
+        script_progress_state(self, progress_seq)
+
+    def get_max_size(self) -> int:
+        return 4
+
+    def get_size(self) -> int:
+        return 1
+
+    def get_idle_size(self) -> int:
+        return 1
+
+    def acquire(self, *, timeout: float | None = None) -> Any:
+        if self.closed:
+            raise RuntimeError("pool is closed")
+        return super().acquire(timeout=timeout)
+
+    async def close(self) -> None:
+        self.closed = True
+
+    def terminate(self) -> None:
+        self.closed = True
+
+
+class RedisProbe:
+    """Redis-client double whose verdict (and lifecycle calls) the test owns.
+
+    Speaks the two lifecycle calls a TaskQ client makes on a caller-supplied
+    or URL-opened handle: nothing for a probe-only use, ``initialize()`` at
+    open and ``aclose()`` at teardown.
+    """
+
+    def __init__(self, *, reachable: bool) -> None:
+        self._reachable = reachable
+        self.ping_calls = 0
+        self.aclose_calls = 0
+
+    async def ping(self) -> bool:
+        self.ping_calls += 1
+        if not self._reachable:
+            raise ConnectionError("redis unreachable")
+        return True
+
+    async def initialize(self) -> RedisProbe:
+        """The eager first round trip ``JobsClient._open_redis()`` performs."""
+        return self
+
+    async def aclose(self) -> None:
+        """Teardown hook ``close_redis_bounded`` calls."""
+        self.aclose_calls += 1
 
 
 class SizedPool(StubPool):

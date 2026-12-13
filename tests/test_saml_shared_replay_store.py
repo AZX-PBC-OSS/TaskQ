@@ -547,7 +547,7 @@ async def test_store_selection_follows_a_clients_pool_override_and_lifecycle(
 
     fallback = _InProcessSamlReplayStore()
     render = StubPool()
-    tq = TaskQ(pool=StubPool(), schema="taskq")  # type: ignore[arg-type]  # Why: caller-owned pool at construction, the established convention.
+    tq = TaskQ(pool=StubPool(), schema=saml_schema)  # type: ignore[arg-type]  # Why: caller-owned pool at construction, the established convention.
     await tq.open()
     request = _request_with_state(taskq_client=tq, taskq_pg_pool=render, taskq_schema=saml_schema)
     try:

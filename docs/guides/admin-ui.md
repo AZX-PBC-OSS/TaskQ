@@ -1419,8 +1419,7 @@ A host that reports Postgres outages on its own terms registers a baseline handl
 the pool-unavailable refusal at app factory time, before any admin wiring runs. The
 refusal is a public export of the web routers, so the handler names no private module:
 
-```python no-exec
-# fragment: app and the handler body belong to the host
+```python no-exec - fragment: app and the handler body belong to the host
 from fastapi import Request, Response
 
 from taskq.web.admin import AdminPoolUnavailableError
@@ -1488,7 +1487,7 @@ bundle = create_router(
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `pg_pool` | `asyncpg.Pool \| None` | `None` | The admin primary pool: every admin read (pages, clock probes, the bounded read adapter behind `/dead-letters`, nested progress, workflow polls) and every pool-mediated write (mutations and their audit rows, the shared SAML replay store) goes through it, so it must be read-write on the schema the admin serves. Required unless `client` is wired; a bundle built before the pool exists binds the live one in `setup_admin_state()` for that lifespan, without rewriting the bundle. Alongside `client` (or `client=` on `setup_admin_state()`) it is the supported **override**: a dedicated read-sized pool serves the admin while the client keeps the schema, lifecycle, backend mutations, and rotating Redis handle. TaskQ never closes it. |
+| `pg_pool` | `asyncpg.Pool \| None` | `None` | The admin primary pool: every admin read (pages, clock probes, the bounded read adapter behind `/dead-letters`, nested progress, workflow polls) and every pool-mediated write (schedule/queue/actor/rate-limit mutations, audit rows, cancel-event folds, and the shared SAML replay store) goes through it, so it must be read-write on the schema the admin serves. Required unless `client` is wired; a bundle built before the pool exists binds the live one in `setup_admin_state()` for that lifespan, without rewriting the bundle. Alongside `client` (or `client=` on `setup_admin_state()`) it is the supported **override**: backend-mediated mutations run through the client's pool while admin reads, pool-mediated mutations, audit rows, cancel-event folds, and the shared SAML replay store run through the read-write override, and the client keeps the schema, lifecycle, and rotating Redis handle. TaskQ never closes it. |
 | `client` | `TaskQ \| None` | `None` | Serve the admin UI from a `TaskQ` client: its schema is inherited (pass `schema` only to confirm it), its live pool serves admin reads (including `/dead-letters` through the bounded read adapter) unless a distinct `pg_pool` override is given, its live backend serves mutations through the bounded mutation view, and its live Redis client serves progress and rate-limit state — all honoring `TASKQ_ADMIN_ACQUIRE_TIMEOUT` and following `reload_credentials()`. Construction reads only `client.schema`, so it may run before `TaskQ.open()`; the client must be open by `setup_admin_state()`. Cannot be combined with `backend` or `redis_client` (`ValueError`): those are resources it owns. |
 | `schema` | `str \| None` | `None` (`client.schema` with a client; otherwise the resolved settings' `schema_name`, default `"taskq"`) | Postgres schema. Must match `[A-Za-z_][A-Za-z0-9_]*`; raises `ValueError` otherwise. With `client`, omit it to inherit the client's schema; a different value raises `ValueError`. |
 | `redis_client` | `redis.asyncio.Redis \| None` | `None` | Optional Redis client. Enables live Redis state on the rate-limits page. |
@@ -1557,16 +1556,21 @@ app.include_router(bundle.router, prefix="/admin")
 
 ### Serving admin reads from a dedicated pool beside a client
 
-A host that mounts the admin UI beside a `TaskQ` client can keep a dedicated,
-read-sized PostgreSQL pool for admin rendering instead of spending the client's own
-pool. `pg_pool=` is then the admin primary pool override: pages, clock probes, the
-bounded read adapter behind `/dead-letters`, nested progress, workflow polls, and
-pool-mediated mutations with their audit rows all take it, so it must be read-write
-on the same database and schema. The client stays authoritative for everything else
-— its schema, its lifecycle, the backend-mediated mutations, and the rotating Redis
-handle:
+A host that mounts the admin UI beside a `TaskQ` client can keep a dedicated
+PostgreSQL pool for admin rendering instead of spending the client's own pool.
+`pg_pool=` is then the admin primary pool override: backend-mediated mutations
+(job cancel/retry, schedule run-now, dead-letter redrive/discard) run through
+the client's pool, while admin reads (pages, clock probes, the bounded read
+adapter behind `/dead-letters`, nested progress, workflow polls), pool-mediated
+mutations, audit rows, cancel-event folds, and the shared SAML replay store run
+through `pg_pool=`, so it must be read-write on the same database and schema.
+The client stays authoritative for the schema, the lifecycle, and the rotating
+Redis handle. See
+[FastAPI Integration: A dedicated admin render pool beside the client](fastapi.md#a-dedicated-admin-render-pool-beside-the-client)
+for the complete app-factory recipe:
 
-```python no-exec — needs live PostgreSQL and Redis plus the host's own auth dependency
+```python no-exec - needs live PostgreSQL and Redis plus the host's own auth dependency
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
@@ -1574,15 +1578,27 @@ import asyncpg
 from fastapi import FastAPI
 
 from taskq import TaskQ
+from taskq.connections import pool_lifecycle_kwargs, pool_size_kwargs
 from taskq.settings import TaskQSettings
 from taskq.web.admin import create_router, setup_admin_state, teardown_admin_state
+
+POOL_CLOSE_TIMEOUT_SECS = 5.0
+
+
+async def close_pool_bounded(pool: asyncpg.Pool) -> None:
+    try:
+        async with asyncio.timeout(POOL_CLOSE_TIMEOUT_SECS):
+            await pool.close()
+    except TimeoutError:
+        pool.terminate()
+
 
 settings = TaskQSettings.load()
 # Built before anything opens: construction reads client.schema only, and the
 # lifespan binds the live client and the two host-owned pools at readiness.
 tq = TaskQ(settings=settings)
 bundle = create_router(
-    client=tq,  # the client owns the schema, lifecycle, mutations, and Redis
+    client=tq,  # the client owns the schema, lifecycle, backend mutations, and Redis
     base_path="/admin",
     auth_dependency=require_operator,
     settings=settings,
@@ -1596,22 +1612,33 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     render_pool: asyncpg.Pool | None = None
     stream_pool: asyncpg.Pool | None = None
     try:
-        render_pool = await asyncpg.create_pool(str(settings.resolved_pg_dsn_direct))
-        stream_pool = await asyncpg.create_pool(str(settings.resolved_pg_dsn_direct))
+        render_pool = await asyncpg.create_pool(
+            str(settings.resolved_pg_dsn_direct),
+            **pool_lifecycle_kwargs(settings),
+            **pool_size_kwargs(1, 4, min_size=0),
+        )
+        stream_pool = await asyncpg.create_pool(
+            str(settings.resolved_pg_dsn_direct),
+            **pool_lifecycle_kwargs(settings),
+            **pool_size_kwargs(1, settings.admin_max_sse_connections, min_size=0),
+        )
         await tq.open()
         setup_admin_state(app, bundle, pg_pool=render_pool, stream_pool=stream_pool)
         yield
     finally:
         # Close the client first so active LISTEN feeds end and hand back their
-        # stream-pool connections; then close the host pools; teardown last.
+        # stream-pool connections, then close the host pools under a bounded
+        # timeout; teardown is last.
         try:
             await tq.close()
         finally:
             try:
-                if stream_pool is not None:
-                    await stream_pool.close()
-                if render_pool is not None:
-                    await render_pool.close()
+                try:
+                    if stream_pool is not None:
+                        await close_pool_bounded(stream_pool)
+                finally:
+                    if render_pool is not None:
+                        await close_pool_bounded(render_pool)
             finally:
                 teardown_admin_state(app)
 
@@ -1623,16 +1650,20 @@ app.include_router(bundle.router, prefix="/admin")
 Rules that shape this wiring:
 
 - **The client's lifecycle outranks the override.** A closed client fails the whole
-  admin surface closed — pages answer the branded 503 page, `/jobs/count` and
+  admin surface closed (pages answer the branded 503 page, `/jobs/count` and
   nested progress answer `503 {"detail": "postgres_unavailable"}`, active SSE streams
-  end — even while `render_pool` is open. Reopening the client restores service with no
+  end) even while `render_pool` is open. Reopening the client restores service with no
   re-wiring; TaskQ never closes `render_pool`.
 - **Passing the client's own pool is shared mode.** `pg_pool=tq.pg_pool` normalizes to
   no override at all, so `reload_credentials()` keeps flowing through.
-- **Rotation ownership splits.** `TaskQ.reload_credentials()` rotates the client's pool
-  and Redis handle; the host rotates `render_pool` itself by assigning
+- **Rotation and retirement ownership splits.** `TaskQ.reload_credentials()` rotates the
+  client's pool and Redis handle; the host rotates `render_pool` itself by assigning
   `app.state.taskq_pg_pool` (the next repeated `setup_admin_state(app, bundle)` adopts
-  it), and `stream_pool` through `app.state.taskq_stream_pool`.
+  it), and `stream_pool` through `app.state.taskq_stream_pool`. Passing `pg_pool=None`
+  to a repeated `setup_admin_state()` call is omission (keeping the active override),
+  not retirement: to retire an override and revert to the client's live pool, assign
+  `app.state.taskq_pg_pool = None` or install a rebuilt bundle. Attaching `client=` to
+  an active pool-only raw bundle promotes that active raw pool into the override.
 - **Do not name the client's pool as the stream pool beside a distinct override.**
   `pg_pool=render_pool, stream_pool=tq.pg_pool` raises `ValueError` at readiness: the
   client's rotation would strand the override and LISTEN would spend the client pool's

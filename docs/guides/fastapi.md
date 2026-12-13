@@ -188,12 +188,13 @@ Points that are easy to get wrong:
 ## A dedicated admin render pool beside the client
 
 When the admin's page traffic would compete with the application's own job
-load on the client's pool, give the admin its own pool. `pg_pool=` then serves
-every admin read and pool-mediated write (pages, `/dead-letters`, nested
-progress, workflow polls, mutations and their audit rows, the shared SAML
-replay store), so it must be read-write on the same database and schema as the
-client. The client keeps the schema, the lifecycle, the backend-mediated
-mutations, and the rotating Redis handle.
+load on the client's pool, give the admin its own pool. Backend-mediated
+mutations (job cancel/retry, schedule run-now, dead-letter redrive/discard)
+run through the client's pool, while `pg_pool=` serves every admin read
+(pages, `/dead-letters`, nested progress, workflow polls), pool-mediated
+mutations, audit rows, cancel-event folds, and the shared SAML replay store,
+so it must be read-write on the same database and schema as the client. The
+client keeps the schema, the lifecycle, and the rotating Redis handle.
 
 ```python no-exec — needs live PostgreSQL and Redis; reuses close_pool_bounded and require_operator from the fences above
 import asyncpg
@@ -251,10 +252,12 @@ def create_app(settings: TaskQSettings) -> FastAPI:
                 await tq.close()
             finally:
                 try:
-                    if stream_pool is not None:
-                        await close_pool_bounded(stream_pool)
-                    if render_pool is not None:
-                        await close_pool_bounded(render_pool)
+                    try:
+                        if stream_pool is not None:
+                            await close_pool_bounded(stream_pool)
+                    finally:
+                        if render_pool is not None:
+                            await close_pool_bounded(render_pool)
                 finally:
                     teardown_admin_state(app)
 
@@ -267,11 +270,14 @@ def create_app(settings: TaskQSettings) -> FastAPI:
   surface closed (branded 503 pages, `postgres_unavailable` on the JSON routes,
   active streams ended) even while `render_pool` is open, and `await tq.open()`
   restores service with no re-wiring. TaskQ never closes either host pool.
-- **Rotation splits by owner.** `tq.reload_credentials()` rotates the client's
-  pool and Redis handle; a host that rotates its render credential does so on
-  its own schedule by assigning `app.state.taskq_pg_pool` (a later repeated
-  `setup_admin_state(app, bundle)` adopts it), and `taskq_stream_pool` for the
-  LISTEN pool.
+- **Rotation and retirement split by owner.** `tq.reload_credentials()` rotates
+  the client's pool and Redis handle; a host that rotates its render credential
+  does so on its own schedule by assigning `app.state.taskq_pg_pool` (a later
+  repeated `setup_admin_state(app, bundle)` adopts it), and `taskq_stream_pool`
+  for the LISTEN pool. Passing `pg_pool=None` to a repeated `setup_admin_state()`
+  is omission (keeping the active override), not retirement; assign
+  `app.state.taskq_pg_pool = None` (or install a rebuilt bundle) to retire the
+  override and fall back to the client's pool.
 - **Aliases stay in the shared mode they describe.** `pg_pool=tq.pg_pool`
   normalizes to no override, and `stream_pool=render_pool` normalizes to shared
   LISTEN mode under the override. Naming the client's pool as `stream_pool`

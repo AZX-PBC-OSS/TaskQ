@@ -233,7 +233,7 @@ def wire_a_dedicated_admin_pool_beside_a_client(
 
 
 def bind_the_admin_pool_override_at_readiness(
-    app: Any,
+    app: _EmbeddedHostApp,
     bundle: AdminBundle,
     client: TaskQ,
     render_pool: asyncpg.Pool,
