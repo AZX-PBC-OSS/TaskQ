@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import importlib
 import pkgutil
+import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -14,14 +15,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 from urllib.parse import urlsplit
 
 import asyncpg
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request, params
-from fastapi.responses import RedirectResponse, Response
-from fastapi.routing import iter_route_contexts
+from fastapi.responses import JSONResponse, RedirectResponse, Response
+from fastapi.routing import APIRoute, iter_route_contexts
 from jinja2 import Environment, PackageLoader
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware as _GZipMiddleware
@@ -1726,6 +1727,60 @@ def _validate_redirect_base_path(base_path: str) -> str:
     return base_path
 
 
+#: What a bare-prefix redirect must refuse in a query string: a raw CR/LF (a
+#: header-injection spelling that only survives in the raw scope bytes, because
+#: Starlette's ``URL`` strips it) or its percent-encoded form. Only the encoded
+#: form reaches the ``Location`` header, and ``%`` is in Starlette's redirect
+#: safe set, so the source is the only place to stop it.
+_UNSAFE_REDIRECT_QUERY_RE: Final[re.Pattern[bytes]] = re.compile(rb"[\r\n]|%0[adAD]")
+
+_INVALID_REDIRECT_QUERY_DETAIL: Final[str] = "invalid query string"
+
+
+def _register_bare_prefix_redirect(
+    router: APIRouter,
+    *,
+    safe_prefix: str,
+    route_class: type[APIRoute],
+) -> None:
+    """Answer ``safe_prefix`` itself with a 307 to ``safe_prefix`` + ``/``.
+
+    *safe_prefix* has already passed :func:`_validate_redirect_base_path`, and
+    *route_class* must be the framing-only class: the response carries the
+    admin's framing policy but mints no CSRF cookie, because a redirect has no
+    form to submit.
+
+    Callers register this before the router's dynamic dependencies are added,
+    so FastAPI snapshots none onto the route: moving a browser one trailing
+    slash must not authenticate, run the host's post-auth guards, or check out
+    a database connection.
+    """
+
+    async def bare_prefix_redirect(request: Request) -> Response:
+        target = f"{safe_prefix}/"
+        raw_query = request.scope.get("query_string") or b""
+        if raw_query:
+            try:
+                query = raw_query.decode("utf-8")
+            except UnicodeDecodeError:
+                # Answered here instead of raised: the admin's refusal surface
+                # classifies a request by re-reading its URL, which decodes
+                # these same bytes, so an HTTPException would surface as a 500
+                # rather than this 400.
+                return JSONResponse({"detail": _INVALID_REDIRECT_QUERY_DETAIL}, status_code=400)
+            if _UNSAFE_REDIRECT_QUERY_RE.search(raw_query):
+                raise HTTPException(status_code=400, detail=_INVALID_REDIRECT_QUERY_DETAIL)
+            target = f"{target}?{query}"
+        return RedirectResponse(url=target, status_code=307)
+
+    router.add_api_route(
+        "",
+        bare_prefix_redirect,
+        methods=["GET"],
+        route_class_override=route_class,
+    )
+
+
 def _validated_post_auth_dependencies(
     dependencies: Sequence[params.Depends] | None,
 ) -> tuple[params.Depends, ...]:
@@ -1934,6 +1989,13 @@ def create_router(
     string. Requires ``base_path`` to be set, and the prefix is validated
     (same-origin relative path) before any redirect is built from it.
 
+    The redirect is registered ahead of the router's dynamic dependencies, so
+    canonicalizing a URL never authenticates, runs a host post-auth guard, or
+    checks out a database connection; it carries the admin's framing policy
+    and can still answer with the admin's own refusal surface. A query string
+    is refused with a 400 when it carries a raw CR/LF, a percent-encoded CR/LF
+    (``%0d``/``%0a``), or bytes that are not UTF-8.
+
     ``login_url`` and ``home_url`` are the host's own same-origin routes a
     refused caller is handed to: an unauthenticated browser navigation is
     redirected to ``login_url`` (with the caller's page appended under
@@ -2088,30 +2150,43 @@ def create_router(
         # The host's post-auth dependencies, exactly where they belong: after
         # authentication (a failure here renders authenticated chrome, because
         # ``_taskq_auth_passed`` is already set) and before the caches (so a
-        # guard refuses before any pool checkout). Registered after the static
-        # route below, the spliced entries never run for ``/static/*``.
+        # guard refuses before any pool checkout). Registered after the two
+        # dependency-free routes below, the spliced entries never run for
+        # ``/static/*`` or the bare-prefix redirect.
         *host_dependencies,
         Depends(_app_caches_dependency(clock_offset, health_cache, workflows_enabled)),
     ]
 
     # Built without dependencies on purpose: FastAPI snapshots the router's
-    # dependency list onto each route as it is added, so the static route
-    # registered next keeps none. A static asset is what an unauthenticated
+    # dependency list onto each route as it is added, so the two routes
+    # registered next keep none. A static asset is what an unauthenticated
     # 401/403 error page needs in order to render at all, and it carries no
     # CSRF token: running the dependencies above on it leaves the error page
     # unable to load its own stylesheet and mints a cookie beside
-    # ``Cache-Control: public``. Everything registered after the extend below
-    # inherits them, custom host routes included.
+    # ``Cache-Control: public``. The bare-prefix redirect is the same kind of
+    # answer - it moves a browser one trailing slash and reads nothing - so it
+    # must not authenticate, run a host guard, or check out a connection
+    # either. Everything registered after the extend below inherits them,
+    # custom host routes included.
     router = AdminRouter(
         workflows_enabled=workflows_enabled,
         route_class=_csrf_route_class(resolved_settings),
         include_in_schema=include_in_schema,
     )
+    # One class for both dependency-free routes: framing is the whole policy
+    # either of them carries, and `_static.register` documents the same reason.
+    framing_route_class = _framing_route_class(resolved_settings)
     _static.register(
         router,
         _STATIC_DIR,
-        route_class=_framing_route_class(resolved_settings),
+        route_class=framing_route_class,
     )
+    if redirect_bare_prefix and base_path:
+        _register_bare_prefix_redirect(
+            router,
+            safe_prefix=_validate_redirect_base_path(base_path),
+            route_class=framing_route_class,
+        )
     router.dependencies.extend(router_dependencies)
 
     if auth_dependency is None:
@@ -2148,17 +2223,6 @@ def create_router(
                 "the router settings so startup fails closed."
             ),
         )
-
-    if redirect_bare_prefix and base_path:
-        safe_prefix = _validate_redirect_base_path(base_path)
-
-        @router.get("")
-        async def bare_prefix_redirect(request: Request) -> RedirectResponse:  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
-            target = f"{safe_prefix}/"
-            query = request.url.query
-            if query and "\r" not in query and "\n" not in query:
-                target = f"{target}?{query}"
-            return RedirectResponse(url=target, status_code=307)
 
     # Why a mount-stable name rather than the function's own: a host route
     # named "index" (the conventional name for "/") would otherwise answer

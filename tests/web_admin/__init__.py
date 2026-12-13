@@ -28,6 +28,7 @@ from taskq.dlq import (
 )
 
 __all__ = [
+    "CheckoutRecordingPool",
     "ServedPage",
     "SizedPool",
     "StubAcquireContext",
@@ -342,6 +343,23 @@ class StubPool:
 
 
 _StubPool = StubPool  # backward-compatible alias used by test modules
+
+
+class CheckoutRecordingPool(StubPool):
+    """A working pool stub that counts every connection checkout.
+
+    The observable a dependency-isolation test asserts on: a route that runs
+    before the router's dynamic dependencies shows zero checkouts, and one
+    registered after them shows the clock-offset probe's single cold checkout.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.checkouts = 0
+
+    def acquire(self, *, timeout: float | None = None) -> StubAcquireContext:
+        self.checkouts += 1
+        return super().acquire(timeout=timeout)
 
 
 class SizedPool(StubPool):

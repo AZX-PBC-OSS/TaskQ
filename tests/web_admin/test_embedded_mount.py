@@ -9,7 +9,8 @@ Covers:
 - Host exception-handler delegation outside the admin mount
 - Backwards-compatible fallback for manual legacy ``app.state`` wiring
 - OpenAPI schema hygiene (``include_in_schema=False`` default across admin, progress, and SSO)
-- Opt-in bare-prefix redirect (``redirect_bare_prefix=True``) ahead of an SPA catch-all
+- Opt-in bare-prefix redirect (``redirect_bare_prefix=True``) ahead of an SPA catch-all,
+  answered before the mount's dynamic dependencies and refusing unsafe query bytes
 
 The auth boundary's error surfaces and login hand-offs live in
 ``test_auth_rerouting.py``; the one-browser assembled journey in
@@ -25,7 +26,7 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from functools import partial
+from functools import cached_property, partial
 from html import escape
 from typing import Annotated, Any
 
@@ -78,12 +79,13 @@ from taskq.web.admin._state import (  # pyright: ignore[reportPrivateUsage]  # W
 )
 from taskq.web.progress import create_router as create_progress_router
 
-from . import StubBackend, _StubPool
+from . import CheckoutRecordingPool, StubBackend, _StubPool
 from ._fixtures import (
     ADMIN_MOUNT_TOPOLOGIES,
     ADMIN_MOUNT_TOPOLOGY_IDS,
     MountedAdminTopology,
     UnreachablePgPool,
+    assert_branded_minimal_chrome,
     legacy_wired_admin_app,
     live_lifespan,
     mounted_admin_client,
@@ -1304,10 +1306,10 @@ async def test_rebuilt_bundle_schema_reaches_nested_progress_reads() -> None:
 
 # ── Custom CSRF-protected host routes ─────────────────────────────────
 # A host adds its own form routes to the embedded admin by registering them
-# on ``bundle.router`` before ``app.include_router(...)``: every route on the
-# admin router is served through the admin's CSRF route class, so the first
-# GET mints the synchronizer token and its HttpOnly cookie, and the host's
-# POST validates the pair with the public ``validate_csrf`` dependency. The
+# on ``bundle.router`` before ``app.include_router(...)``: every custom route
+# registered after factory construction uses the admin's CSRF route class, so
+# the first GET mints the synchronizer token and its HttpOnly cookie, and the
+# host's POST validates the pair with the public ``validate_csrf`` dependency. The
 # CSRF check is protection only: it is independent of authentication and of
 # ``TASKQ_ADMIN_ACTIONS_ENABLED`` (a host route's policy is the host's own).
 
@@ -2938,10 +2940,12 @@ def test_admin_router_include_in_schema_opt_in(
         schema="taskq",
         base_path="/taskq",
         include_in_schema=True,
+        redirect_bare_prefix=True,
     )
 
     client = TestClient(app)
     paths = set(client.get("/openapi.json").json()["paths"].keys())
+    assert "/taskq" in paths
     assert "/taskq/queues" in paths
     assert "/taskq/sse/{topic}" in paths
     assert "/taskq/static/{path}" in paths
@@ -3038,6 +3042,10 @@ def test_saml_sso_routes_excluded_from_openapi_by_default_and_opt_in() -> None:
 
 
 # ── Opt-in bare-prefix redirect ahead of SPA catch-all ───────────────────
+#
+# The redirect runs before the router's dynamic dependencies, so it is the
+# proof of the static-asset exemption for a second route: no authentication,
+# no host post-auth guard, no pool checkout, no CSRF cookie.
 
 
 def test_bare_prefix_redirect_beats_spa_catchall_and_preserves_query(
@@ -3136,3 +3144,294 @@ def test_bare_prefix_redirect_rejects_unsafe_base_paths(
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     with pytest.raises(ValueError, match="invalid base_path for redirect_bare_prefix"):
         create_router(stub_pool, base_path=bad_prefix, redirect_bare_prefix=True)  # pyright: ignore[reportArgumentType]
+
+
+# The credential the recording gate below accepts. A request without it is
+# refused, so one mount proves both that the bare prefix skips the gate and
+# that the mount root still runs it.
+_ADMIN_CREDENTIAL_HEADER = "x-admin-test-credential"
+_ADMIN_CREDENTIAL_VALUE = "granted"
+
+# The one refusal body both unsafe-query paths answer with.
+_INVALID_QUERY_DETAIL = b'{"detail":"invalid query string"}'
+
+
+@dataclass
+class _BarePrefixMount:
+    """A mounted admin app whose dynamic dependencies record every call."""
+
+    app: FastAPI
+    pool: CheckoutRecordingPool
+    auth_calls: list[str]
+    host_calls: list[str]
+
+    @cached_property
+    def client(self) -> TestClient:
+        """A sync client over the mount, built only where a test asks for one.
+
+        The scope-level tests drive ``app`` through ASGI directly; keeping the
+        sync client lazy keeps it out of their event loop entirely.
+        """
+        return TestClient(self.app)
+
+
+def _mount_bare_prefix_admin() -> _BarePrefixMount:
+    """Mount the admin at ``/taskq`` with the bare-prefix redirect enabled.
+
+    The auth gate passes only for a request carrying the granted credential,
+    so the counters below distinguish "the redirect skipped the dependency"
+    from "the dependency is not wired at all".
+    """
+    pool = CheckoutRecordingPool()
+    auth_calls: list[str] = []
+    host_calls: list[str] = []
+
+    def credential_auth(request: Request) -> None:
+        granted = request.headers.get(_ADMIN_CREDENTIAL_HEADER) == _ADMIN_CREDENTIAL_VALUE
+        auth_calls.append("granted" if granted else "anonymous")
+        if not granted:
+            raise HTTPException(status_code=401, detail="Unauthorized")
+
+    def host_guard() -> None:
+        host_calls.append("host")
+
+    bundle = create_router(
+        pool,  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        base_path="/taskq",
+        redirect_bare_prefix=True,
+        auth_dependency=credential_auth,
+        dependencies=[Depends(host_guard)],
+    )
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router, prefix="/taskq")
+    return _BarePrefixMount(app=app, pool=pool, auth_calls=auth_calls, host_calls=host_calls)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        pytest.param("", id="no-query"),
+        pytest.param("?tab=archived&next=//evil.example", id="parameters-and-doubled-slash"),
+        pytest.param("?a=1&a=2", id="repeated-parameter"),
+        pytest.param("?a=%2F%20x", id="existing-escapes"),
+        pytest.param("?a=%250d", id="double-encoded-cr"),
+        pytest.param(
+            "?a=%C3%A9",
+            id="encoded-non-ascii",
+        ),
+    ],
+)
+def test_bare_prefix_redirect_skips_dynamic_dependencies(query: str) -> None:
+    """The canonicalization answers before authentication, the host's
+    post-auth guards, and the request caches, on both GET and HEAD.
+
+    The exact ``Location`` shows the query survives byte for byte, and the
+    counters show no dynamic work happened while building it.
+    """
+    mount = _mount_bare_prefix_admin()
+
+    for send in (mount.client.get, mount.client.head):
+        response = send(f"/taskq{query}", follow_redirects=False)
+        assert response.status_code == 307
+        assert response.headers["location"] == f"/taskq/{query}"
+        assert response.headers["x-frame-options"] == "DENY"
+        assert response.headers.get_list("content-security-policy") == ["frame-ancestors 'none'"]
+        assert response.headers.get_list("set-cookie") == []
+
+    assert mount.auth_calls == []
+    assert mount.host_calls == []
+    assert mount.pool.checkouts == 0
+
+
+def test_bare_prefix_redirect_exemption_leaves_the_mount_guards_live() -> None:
+    """Non-vacuity: the same mount still refuses a caller the gate never
+    cleared, and still charges the one cold clock-offset checkout below the
+    mount root. The redirect's freedom is an exemption, not an unwired app."""
+    mount = _mount_bare_prefix_admin()
+
+    refused = mount.client.get("/taskq/", follow_redirects=False)
+    assert refused.status_code == 401
+    assert mount.auth_calls == ["anonymous"]
+    assert mount.host_calls == []
+    assert mount.pool.checkouts == 0, "a refused caller never reaches the request caches"
+
+    allowed = mount.client.get(
+        "/taskq/",
+        headers={_ADMIN_CREDENTIAL_HEADER: _ADMIN_CREDENTIAL_VALUE},
+        follow_redirects=False,
+    )
+    assert allowed.status_code == 302
+    assert allowed.headers["location"] == "queues"
+    assert mount.auth_calls == ["anonymous", "granted"]
+    assert mount.host_calls == ["host"]
+    assert mount.pool.checkouts == 1, "the cold clock-offset probe is exactly one checkout"
+
+
+@dataclass(frozen=True)
+class _RawAsgiResponse:
+    """What the app sent for one request driven with bytes a URL cannot carry."""
+
+    status: int
+    headers: httpx.Headers
+    body: bytes
+
+
+async def _drive_raw_query(
+    app: FastAPI, *, method: str, path: str, query_string: bytes
+) -> _RawAsgiResponse:
+    """Drive one ASGI request whose query string is raw bytes.
+
+    ``httpx``/``TestClient`` build a URL from text, so a query carrying invalid
+    UTF-8 or a bare CR cannot be sent through them; the scope below is the only
+    way to reach the route with the bytes a server would hand it.
+    """
+    status = 0
+    raw_headers: list[tuple[bytes, bytes]] = []
+    chunks: list[bytes] = []
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        nonlocal status
+        if message["type"] == "http.response.start":
+            status = int(message["status"])
+            raw_headers.extend(message["headers"])
+        elif message["type"] == "http.response.body":
+            chunks.append(message.get("body", b""))
+
+    await app(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": query_string,
+            "root_path": "",
+            "headers": [(b"host", b"test")],
+            "client": ("127.0.0.1", 1234),
+            "server": ("test", 80),
+        },
+        receive,
+        send,
+    )
+    return _RawAsgiResponse(
+        status=status,
+        headers=httpx.Headers(
+            [(name.decode("latin-1"), value.decode("latin-1")) for name, value in raw_headers]
+        ),
+        body=b"".join(chunks),
+    )
+
+
+async def test_bare_prefix_redirect_accepts_valid_utf8_query_bytes() -> None:
+    """Valid non-ASCII UTF-8 is preserved through the redirect's encoding,
+    rather than being confused with the malformed bytes refused below."""
+    mount = _mount_bare_prefix_admin()
+
+    response = await _drive_raw_query(
+        mount.app, method="GET", path="/taskq", query_string="q=é".encode()
+    )
+
+    assert response.status == 307
+    assert response.headers["location"] == "/taskq/?q=%C3%A9"
+    assert mount.auth_calls == []
+    assert mount.host_calls == []
+    assert mount.pool.checkouts == 0
+
+
+@pytest.mark.parametrize(
+    "query_string",
+    [
+        pytest.param(b"a=1\rX-Injected: 1", id="raw-carriage-return"),
+        pytest.param(b"a=1\nX-Injected: 1", id="raw-line-feed"),
+        pytest.param(b"a=1\r\nX-Injected: 1", id="raw-crlf"),
+        pytest.param(b"a=%0d", id="encoded-cr"),
+        pytest.param(b"a=%0D", id="encoded-cr-uppercase"),
+        pytest.param(b"a=%0a", id="encoded-line-feed"),
+        pytest.param(b"a=%0A", id="encoded-line-feed-uppercase"),
+        pytest.param(b"a=%0D%0A", id="encoded-crlf-mixed-case"),
+        pytest.param(b"a=\xff", id="invalid-utf8"),
+        pytest.param(b"a=1\r\n\xff", id="invalid-utf8-after-crlf"),
+    ],
+)
+async def test_bare_prefix_redirect_rejects_unsafe_query_bytes(query_string: bytes) -> None:
+    """Raw or encoded CR/LF and bytes that are not UTF-8 are refused before a
+    ``Location`` is built and before any dependency runs.
+
+    The 400 is framed and cookie-free like any other admin refusal. The body is
+    asserted on GET only: whether a HEAD response carries one is the server's
+    business, not the app's.
+    """
+    mount = _mount_bare_prefix_admin()
+
+    for method in ("GET", "HEAD"):
+        response = await _drive_raw_query(
+            mount.app, method=method, path="/taskq", query_string=query_string
+        )
+        assert response.status == 400, (method, query_string)
+        assert "location" not in response.headers
+        assert response.headers["x-frame-options"] == "DENY"
+        assert response.headers.get_list("content-security-policy") == ["frame-ancestors 'none'"]
+        assert not any(
+            line.startswith("taskq_csrf_token=") for line in response.headers.get_list("set-cookie")
+        )
+        if method == "GET":
+            assert response.body == _INVALID_QUERY_DETAIL
+
+    assert mount.auth_calls == []
+    assert mount.host_calls == []
+    assert mount.pool.checkouts == 0
+
+
+def test_bare_prefix_redirect_refuses_unsafe_query_in_pre_auth_chrome() -> None:
+    """A browser navigation carrying an encoded CR is refused on the admin's
+    own page, in the minimal chrome of a caller who never got through the
+    mount's authentication."""
+    mount = _mount_bare_prefix_admin()
+
+    response = mount.client.get(
+        "/taskq?a=%0d", headers={"accept": "text/html"}, follow_redirects=False
+    )
+
+    assert response.status_code == 400
+    assert "location" not in response.headers
+    assert response.headers["x-frame-options"] == "DENY"
+    assert not response.headers.get_list("set-cookie")
+    assert_branded_minimal_chrome(response.text, base_path="/taskq")
+    assert mount.auth_calls == []
+    assert mount.pool.checkouts == 0
+
+
+def _cookie_scheme_mismatch_events(
+    logs: list[structlog.types.EventDict],
+) -> list[structlog.types.EventDict]:
+    """The HTTPS cookie-scheme warnings captured during one test."""
+    return [event for event in logs if event.get("event") == "admin-ui-cookie-scheme-mismatch"]
+
+
+def test_bare_prefix_redirect_carries_configured_framing_over_https(
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """GET and HEAD carry the configured framing policy, and neither reaches the
+    CSRF route class that warns about a plaintext cookie over HTTPS."""
+    monkeypatch.setenv("TASKQ_ADMIN_UI_FRAME_ANCESTORS", "self")
+    mount = _mount_bare_prefix_admin()
+
+    for send in (mount.client.get, mount.client.head):
+        response = send("https://testserver/taskq", follow_redirects=False)
+        assert response.status_code == 307
+        assert response.headers["x-frame-options"] == "SAMEORIGIN"
+        assert "frame-ancestors 'self'" in response.headers["content-security-policy"]
+
+    assert _cookie_scheme_mismatch_events(structlog_capture) == []
+
+    # The same scheme over the dynamic route class does warn, so the empty list
+    # above is the redirect's exemption rather than a log that never fires.
+    assert mount.client.get("https://testserver/taskq/").status_code == 401
+    assert len(_cookie_scheme_mismatch_events(structlog_capture)) == 1
