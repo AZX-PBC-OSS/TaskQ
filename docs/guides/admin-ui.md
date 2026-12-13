@@ -1415,6 +1415,30 @@ the host has not claimed. If a host overwrites one of the admin's exception keys
 rebuilds `app.middleware_stack` itself, calling `setup_admin_state()` again reclaims that
 slot for the admin mount.
 
+A host that reports Postgres outages on its own terms registers a baseline handler for
+the pool-unavailable refusal at app factory time, before any admin wiring runs. The
+refusal is a public export of the web routers, so the handler names no private module:
+
+```python no-exec - fragment: app and the handler body belong to the host
+from fastapi import Request, Response
+
+from taskq.web.admin import AdminPoolUnavailableError
+
+
+@app.exception_handler(AdminPoolUnavailableError)
+async def pool_unavailable(
+    request: Request, exc: AdminPoolUnavailableError
+) -> Response: ...  # the host's own 503 shape: metrics, a status page, Retry-After
+```
+
+While the admin wiring is active, `setup_admin_state()` wraps that slot: the branded
+`503 postgres_unavailable` page answers inside the mount, and the host's handler keeps
+every route outside it (nothing outside the mount raises the refusal, so the baseline is
+the safety net, not the answer). `teardown_admin_state()` at shutdown puts the host's
+handler back exactly as it was. The same class is exported from `taskq.web.progress` for
+hosts that mount the standalone progress router and catch the refusal in their own
+`resolve_pg_pool` resolvers.
+
 Repeated `setup_admin_state()` calls (a rebuilt bundle, a new base path, a re-run lifespan)
 update the active base path and templates in place, without reinstalling anything or
 touching a middleware stack that already exists — a Starlette stack rebuild re-instantiates
@@ -1423,7 +1447,10 @@ state. When re-running `setup_admin_state(app, bundle)` for the already-active b
 no replacement resource arguments after a live swap on `app.state` (`taskq_pg_pool`,
 `taskq_stream_pool`, `taskq_redis_client`, or `taskq_backend`), the live handles already
 published on `app.state` are preserved and adopted rather than overwritten
-with retired handles. The stack is rebuilt only when a handler slot must be installed for the first time
+with retired handles. A handle cleared to `None` on `app.state` is adopted as that value
+too: clearing `taskq_pg_pool` under client wiring moves the admin back onto the client's
+own pool, and clearing it under raw wiring makes the next readiness call refuse for want
+of a pool instead of resurrecting the construction-time one. The stack is rebuilt only when a handler slot must be installed for the first time
 after the stack is already built, or reclaimed after the host overwrote one of the admin's
 exception keys. Calling `setup_admin_state()` while constructing the app, before the
 server enters its lifespan, sidesteps even that. The in-lifespan wiring shown below
@@ -1460,8 +1487,8 @@ bundle = create_router(
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `pg_pool` | `asyncpg.Pool \| None` | `None` | Asyncpg connection pool for the read pages. Required unless `client` supplies its own; a bundle built before the pool exists binds the live one in `setup_admin_state()` for that lifespan, without rewriting the bundle. |
-| `client` | `TaskQ \| None` | `None` | Serve the admin UI from a `TaskQ` client: its schema is inherited (pass `schema` only to confirm it), its live pool serves admin reads (including `/dead-letters` through the bounded read adapter), its live backend serves mutations through the bounded mutation view, and its live Redis client serves progress and rate-limit state — all honoring `TASKQ_ADMIN_ACQUIRE_TIMEOUT` and following `reload_credentials()`. Construction reads only `client.schema`, so it may run before `TaskQ.open()`; the client must be open by `setup_admin_state()`. Cannot be combined with `pg_pool`, `backend`, or `redis_client` (`ValueError`). |
+| `pg_pool` | `asyncpg.Pool \| None` | `None` | The admin primary pool: every admin read (pages, clock probes, the bounded read adapter behind `/dead-letters`, nested progress, workflow polls) and every pool-mediated write (schedule/queue/actor/rate-limit mutations, audit rows, cancel-event folds, and the shared SAML replay store) goes through it, so it must be read-write on the schema the admin serves. Required unless `client` is wired; a bundle built before the pool exists binds the live one in `setup_admin_state()` for that lifespan, without rewriting the bundle. Alongside `client` (or `client=` on `setup_admin_state()`) it is the supported **override**: backend-mediated mutations run through the client's pool while admin reads, pool-mediated mutations, audit rows, cancel-event folds, and the shared SAML replay store run through the read-write override, and the client keeps the schema, lifecycle, and rotating Redis handle. TaskQ never closes it. |
+| `client` | `TaskQ \| None` | `None` | Serve the admin UI from a `TaskQ` client: its schema is inherited (pass `schema` only to confirm it), its live pool serves admin reads (including `/dead-letters` through the bounded read adapter) unless a distinct `pg_pool` override is given, its live backend serves mutations through the bounded mutation view, and its live Redis client serves progress and rate-limit state — all honoring `TASKQ_ADMIN_ACQUIRE_TIMEOUT` and following `reload_credentials()`. Construction reads only `client.schema`, so it may run before `TaskQ.open()`; the client must be open by `setup_admin_state()`. Cannot be combined with `backend` or `redis_client` (`ValueError`): those are resources it owns. |
 | `schema` | `str \| None` | `None` (`client.schema` with a client; otherwise the resolved settings' `schema_name`, default `"taskq"`) | Postgres schema. Must match `[A-Za-z_][A-Za-z0-9_]*`; raises `ValueError` otherwise. With `client`, omit it to inherit the client's schema; a different value raises `ValueError`. |
 | `redis_client` | `redis.asyncio.Redis \| None` | `None` | Optional Redis client. Enables live Redis state on the rate-limits page. |
 | `auth_dependency` | `Callable \| None` | `None` | FastAPI dependency applied to every dynamic route (the `/static/*` assets are exempt so an unauthenticated error page can still load its stylesheet and scripts, and the opt-in bare-prefix redirect is exempt so canonicalizing the mount prefix never authenticates or touches the database). If `None` and the resolved settings' environment is not `dev`/`development`, `create_router()` raises `RuntimeError` when their `admin_ui_require_auth` is true (the default fail-closed posture). Set `TASKQ_ADMIN_UI_REQUIRE_AUTH=false` in the environment cascade, or `admin_ui_require_auth=false` on injected settings, only to allow unauthenticated access behind a reverse proxy. |
@@ -1471,7 +1498,7 @@ bundle = create_router(
 | `rate_limit_registry` | `RateLimitRegistry \| None` | `None` | Optional owned `RateLimitRegistry` the admin pages read configured primitives from — pass the API-process instance in a multi-process deployment. Default `None` resolves to the module singleton, so same-process behavior is unchanged. |
 | `actor_fire_policies` | `Mapping[str, object] \| None` | `None` | Optional mapping from actor name to that actor's declared fire defaults — `singleton`, `max_pending`, `priority`, `start_to_close`, and `schedule_to_close_interval` (the `kind="indefinite"` `retry.time_budget`; [`time_budget_as_interval`](../api-reference/retry.md) renders it from a declaration). Build it with [`project_actor_fire_policy`](../api-reference/taskq.md): `{name: project_actor_fire_policy(ref) for name, ref in actors.items()}` produces a full [`ActorFirePolicy`](../api-reference/taskq.md) per declared actor. This is the same mapping the worker bootstrap hands the cron tick. Wired: run-now fires carry those declared values, stamp the `singleton` flag, and apply the registry `max_pending` fallback, exactly like a cron fire. `None` (default): the run-now fire uses the stored `actor_config` row alone — the registry-less residual described on the run-now endpoint above; on a backend-enabled router that gap is announced at startup by the `admin-ui-no-actor-fire-policies` warning, and a router with no Backend never serves run-now at all. |
 | `session_verifier` | `Callable[[Request], Awaitable[bool]] \| None` | `None` | Optional async re-check long-lived SSE streams re-invoke, returning whether the session that opened the stream is still valid. Every admin SSE family calls it — `/sse/{topic}`, the nested per-job progress stream, the flow progress stream, and the workflow run stream — before the first frame and once per poll/keepalive tick, so a revoked (or unverifiable) session ends the stream promptly, idle or active. When omitted, it is derived from the `session_verifier` attribute the taskq auth dependencies (`create_auth_dependency`, `token_auth`) attach to their returned callable. A host supplying its own `auth_dependency` without that attribute must pass `session_verifier` explicitly to keep the re-check; otherwise the admin SSE streams authenticate once at subscribe with no mid-stream re-check, and a one-per-router `admin-sse-no-session-verifier` warning fires at startup. |
-| `stream_pool` | `asyncpg.Pool \| None` | `None` | Optional pool dedicated to the long-lived PostgreSQL `LISTEN` connections behind the admin SSE feeds (`/sse/{topic}`, `/sse/holds`) and the workflow progress stream, so they cannot consume the primary pool's capacity. A dedicated pool may spend its whole `max_size` on LISTEN streams; the shared primary pool keeps half of its `max_size` for page renders. May be combined with `client` (the short-lived reads stay on the client's primary pool), and a host may swap `app.state.taskq_stream_pool` at runtime to move reconnects onto a replacement. Passing the primary pool itself (`stream_pool is pg_pool`) normalizes to shared mode. TaskQ never closes it: the pool belongs to the host. |
+| `stream_pool` | `asyncpg.Pool \| None` | `None` | Optional pool dedicated to the long-lived PostgreSQL `LISTEN` connections behind the admin SSE feeds (`/sse/{topic}`, `/sse/holds`) and the workflow progress stream, so they cannot consume the primary pool's capacity. A dedicated pool may spend its whole `max_size` on LISTEN streams; the shared primary pool keeps half of its `max_size` for page renders. May be combined with `client`, and a host may swap `app.state.taskq_stream_pool` at runtime to move reconnects onto a replacement. Passing the primary pool itself (`stream_pool is pg_pool`, the `pg_pool` override included) normalizes to shared mode; naming the client's own pool while a distinct `pg_pool` override serves the pages raises `ValueError` at readiness. TaskQ never closes it: the pool belongs to the host. |
 | `enable_workflows` | `bool \| None` | `None` (follows `TASKQ_ADMIN_UI_WORKFLOWS_ENABLED`, default `true`) | Workflow surface switch. An explicit boolean wins over the resolved settings. When it resolves `false`, the router serves none of the workflow surface — the **Workflows** tab, `/workflows*`, `/api/runs/*`, `/api/flow/{flow_id}/progress/stream`, and `/sse/holds` — so those paths answer `404`; pages that name a run render its id without a link, while workflow-row cancel/retry/redrive guards stay in force. Passing `workflow_app` with the surface disabled raises `ValueError` at construction. See [Disabling the workflow surface](#disabling-the-workflow-surface). |
 | `workflow_app` | `WorkflowApp \| None` | `None` | Optional mounted `WorkflowApp` (from `taskq.workflows`); the workflow-run page's typed resolve/deliver actions validate operator input through its bound gates. Without one those endpoints answer `501` with the named reason — no untyped deliver surface ships. |
 | `settings` | `TaskQSettings \| Mapping[str, str \| None] \| None` | `None` | Where this router's configuration comes from. See [Programmatic settings injection](#programmatic-settings-injection). |
@@ -1527,6 +1554,121 @@ app = FastAPI(lifespan=lifespan)
 app.include_router(bundle.router, prefix="/admin")
 ```
 
+### Serving admin reads from a dedicated pool beside a client
+
+A host that mounts the admin UI beside a `TaskQ` client can keep a dedicated
+PostgreSQL pool for admin rendering instead of spending the client's own pool.
+`pg_pool=` is then the admin primary pool override: backend-mediated mutations
+(job cancel/retry, schedule run-now, dead-letter redrive/discard) run through
+the client's pool, while admin reads (pages, clock probes, the bounded read
+adapter behind `/dead-letters`, nested progress, workflow polls), pool-mediated
+mutations, audit rows, cancel-event folds, and the shared SAML replay store run
+through `pg_pool=`, so it must be read-write on the same database and schema.
+The client stays authoritative for the schema, the lifecycle, and the rotating
+Redis handle. See
+[FastAPI Integration: A dedicated admin render pool beside the client](fastapi.md#a-dedicated-admin-render-pool-beside-the-client)
+for the complete app-factory recipe:
+
+```python no-exec - needs live PostgreSQL and Redis plus the host's own auth dependency
+import asyncio
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+
+import asyncpg
+from fastapi import FastAPI
+
+from taskq import TaskQ
+from taskq.connections import pool_lifecycle_kwargs, pool_size_kwargs
+from taskq.settings import TaskQSettings
+from taskq.web.admin import create_router, setup_admin_state, teardown_admin_state
+
+POOL_CLOSE_TIMEOUT_SECS = 5.0
+
+
+async def close_pool_bounded(pool: asyncpg.Pool) -> None:
+    try:
+        async with asyncio.timeout(POOL_CLOSE_TIMEOUT_SECS):
+            await pool.close()
+    except TimeoutError:
+        pool.terminate()
+
+
+settings = TaskQSettings.load()
+# Built before anything opens: construction reads client.schema only, and the
+# lifespan binds the live client and the two host-owned pools at readiness.
+tq = TaskQ(settings=settings)
+bundle = create_router(
+    client=tq,  # the client owns the schema, lifecycle, backend mutations, and Redis
+    base_path="/admin",
+    auth_dependency=require_operator,
+    settings=settings,
+)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+    # The admin's read-write primary pool and, optionally, a pool kept for the
+    # long-lived LISTEN connections. Both belong to the host.
+    render_pool: asyncpg.Pool | None = None
+    stream_pool: asyncpg.Pool | None = None
+    try:
+        render_pool = await asyncpg.create_pool(
+            str(settings.resolved_pg_dsn_direct),
+            **pool_lifecycle_kwargs(settings),
+            **pool_size_kwargs(1, 4, min_size=0),
+        )
+        stream_pool = await asyncpg.create_pool(
+            str(settings.resolved_pg_dsn_direct),
+            **pool_lifecycle_kwargs(settings),
+            **pool_size_kwargs(1, settings.admin_max_sse_connections, min_size=0),
+        )
+        await tq.open()
+        setup_admin_state(app, bundle, pg_pool=render_pool, stream_pool=stream_pool)
+        yield
+    finally:
+        # Close the client first so active LISTEN feeds end and hand back their
+        # stream-pool connections, then close the host pools under a bounded
+        # timeout; teardown is last.
+        try:
+            await tq.close()
+        finally:
+            try:
+                try:
+                    if stream_pool is not None:
+                        await close_pool_bounded(stream_pool)
+                finally:
+                    if render_pool is not None:
+                        await close_pool_bounded(render_pool)
+            finally:
+                teardown_admin_state(app)
+
+
+app = FastAPI(lifespan=lifespan)
+app.include_router(bundle.router, prefix="/admin")
+```
+
+Rules that shape this wiring:
+
+- **The client's lifecycle outranks the override.** A closed client fails the whole
+  admin surface closed (pages answer the branded 503 page, `/jobs/count` and
+  nested progress answer `503 {"detail": "postgres_unavailable"}`, active SSE streams
+  end) even while `render_pool` is open. Reopening the client restores service with no
+  re-wiring; TaskQ never closes `render_pool`.
+- **Passing the client's own pool is shared mode.** `pg_pool=tq.pg_pool` normalizes to
+  no override at all, so `reload_credentials()` keeps flowing through.
+- **Rotation and retirement ownership splits.** `TaskQ.reload_credentials()` rotates the
+  client's pool and Redis handle; the host rotates `render_pool` itself by assigning
+  `app.state.taskq_pg_pool` (the next repeated `setup_admin_state(app, bundle)` adopts
+  it), and `stream_pool` through `app.state.taskq_stream_pool`. Passing `pg_pool=None`
+  to a repeated `setup_admin_state()` call is omission (keeping the active override),
+  not retirement: to retire an override and revert to the client's live pool, assign
+  `app.state.taskq_pg_pool = None` or install a rebuilt bundle. Attaching `client=` to
+  an active pool-only raw bundle promotes that active raw pool into the override.
+- **Do not name the client's pool as the stream pool beside a distinct override.**
+  `pg_pool=render_pool, stream_pool=tq.pg_pool` raises `ValueError` at readiness: the
+  client's rotation would strand the override and LISTEN would spend the client pool's
+  whole dedicated budget. Pass a separate pool, or omit it to share `render_pool`.
+
 ### Mounting as a dedicated sub-application
 
 A host that wants the admin isolated can mount it as its own `FastAPI` app
@@ -1573,7 +1715,7 @@ so a pool or client rebound by a later `setup_admin_state()` (or rotated by
 
 | Dependency | Returns | Notes |
 |---|---|---|
-| `get_pg_pool` | `asyncpg.Pool` | The live primary pool. Raw, for callers that manage their own checkouts; the route helpers use a checkout-bounded wrapper instead. Raises `AdminPoolUnavailableError` when no pool is bound or the client is closed, which the error boundary renders as `503 postgres_unavailable`. |
+| `get_pg_pool` | `asyncpg.Pool` | The live primary pool: the client's own pool, or the `pg_pool=` override when the host supplied one. Raw, for callers that manage their own checkouts; the route helpers use a checkout-bounded wrapper instead. Raises `AdminPoolUnavailableError` when no pool is bound or the client is closed, which the error boundary renders as `503 postgres_unavailable`. |
 | `get_stream_pool` | `asyncpg.Pool` | The pool a LISTEN stream should take its dedicated connection from: the host's dedicated `stream_pool` when one was wired, otherwise the live primary pool. Raises `AdminPoolUnavailableError` when no pool is live. |
 | `get_schema` | `str` | The TaskQ schema name, re-validated against the identifier grammar on every read so a runtime `app.state` mutation cannot reach SQL interpolation. |
 | `get_settings` | `TaskQSettings` | The resolved settings the bundle serves from (the injected instance, or the environment cascade). Raises `AttributeError` when nothing is bound, naming `setup_admin_state`. |
@@ -1642,9 +1784,16 @@ programmatic instance overrides. Programmatic SSO configuration constructs
 
 ### Host `app.state` isolation and OpenAPI hygiene
 
-`setup_admin_state()` stores each lifespan's resource bindings under
+`setup_admin_state()` stores each lifespan's readiness-time resource bindings under
 TaskQ-namespaced attributes on `app.state`, never written back onto the bundle.
-The complete inventory of keys the admin wiring uses is: `taskq_pg_pool`,
+Construction-time aliases matching the client's live pool (or the live primary pool
+for `stream_pool`) at setup time are the one normalization written back: their bundle
+fields become `None` in shared mode, so later credential rotation and teardown never
+resurrect a retired pool as a distinct override or dedicated LISTEN pool. When you
+want shared mode, omit `pg_pool=` / `stream_pool=`; passing a snapshot of
+`client.pg_pool` only normalizes when it matches the client's live pool at setup time.
+The complete inventory of keys the admin wiring uses is: `taskq_pg_pool`
+(the `pg_pool=` override, or `None` when the mounted client's own pool serves the admin),
 `taskq_stream_pool` (the host's dedicated LISTEN pool, or `None` in shared mode),
 `taskq_schema`, `taskq_redis_client`, `taskq_client` (the `TaskQ` client when the
 router was wired with `client=`, otherwise `None`), `taskq_templates`,
@@ -1679,9 +1828,11 @@ It never closes a pool, client, backend, or Redis handle: those belong to the
 host, so close them yourself first and tear the admin state down last — a
 pending credential rotation and the pool close both resolve the pool from
 `app.state`. This is what makes a bundle built once at module scope safe to set
-up and tear down across repeated lifespans: the bindings live on `app.state` for
-the life of one lifespan, never written back onto the bundle, so the next
-lifespan binds its own pool without reading as a rebinding of the previous one.
+up and tear down across repeated lifespans: readiness-time bindings live on
+`app.state` for the life of one lifespan, never written back onto the bundle, so
+the next lifespan binds its own pool without reading as a rebinding of the
+previous one. Construction-time aliases already normalized to shared mode stay
+normalized rather than reappearing as retired handles.
 
 `taskq ui serve` runs the same pair: its lifespan sets the admin state up after
 opening the pool and tears it down after the bounded pool close.

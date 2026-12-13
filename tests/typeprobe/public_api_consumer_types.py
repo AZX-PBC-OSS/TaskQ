@@ -95,7 +95,16 @@ from taskq.timescale import (
     retention_policy_floor as timescale_retention_policy_floor,
 )
 from taskq.types import ArchiveExpiryResult, PruneResult
-from taskq.web.admin import teardown_admin_state
+from taskq.web.admin import (
+    AdminBundle,
+    AdminPoolUnavailableError,
+    create_router,
+    setup_admin_state,
+    teardown_admin_state,
+)
+from taskq.web.progress import (
+    AdminPoolUnavailableError as ProgressAdminPoolUnavailableError,
+)
 from taskq.worker import (
     run_worker_to_exit,
     worker_main,
@@ -199,6 +208,39 @@ async def run_worker_async_without_clobbering_logging(
     rc_pkg: int = await worker_main_async(settings, configure_logging=False)
     rc_run: int = await run_worker_main_async(settings, configure_logging=True)
     return rc_pkg, rc_run
+
+
+def baseline_pool_unavailable_handler(
+    exc: AdminPoolUnavailableError,
+) -> tuple[type[Exception], str]:
+    """A host's baseline 503 handler annotates the refusal from the public
+    ``taskq.web.admin`` path and catches what the progress router raises via
+    its own public path: one class, two documented import paths."""
+    try:
+        raise ProgressAdminPoolUnavailableError("no live pool serves this request")
+    except AdminPoolUnavailableError as refusal:
+        return type(refusal), str(refusal)
+
+
+def wire_a_dedicated_admin_pool_beside_a_client(
+    client: TaskQ,
+    render_pool: asyncpg.Pool,
+    stream_pool: asyncpg.Pool,
+) -> AdminBundle:
+    """``pg_pool=`` is the documented admin primary pool override beside
+    ``client=``, and a dedicated ``stream_pool`` may ride the same wiring."""
+    return create_router(client=client, pg_pool=render_pool, stream_pool=stream_pool)
+
+
+def bind_the_admin_pool_override_at_readiness(
+    app: _EmbeddedHostApp,
+    bundle: AdminBundle,
+    client: TaskQ,
+    render_pool: asyncpg.Pool,
+) -> None:
+    """Readiness accepts the same pairing: the client owns the lifecycle and
+    mutations, the pool serves every admin read."""
+    setup_admin_state(app, bundle, client=client, pg_pool=render_pool)
 
 
 def operational_read_dtos_resolve_to_one_class_on_every_import_path(

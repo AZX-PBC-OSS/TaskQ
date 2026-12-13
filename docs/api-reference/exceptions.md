@@ -17,7 +17,9 @@ beside its code, not here: `taskq.migrate`'s `MigrationLockTimeoutError` /
 rather than being converted to a startup `SystemExit` diagnosis — see
 [Watching a migration run](../guides/upgrading.md#watching-a-migration-run)),
 the worker health probes' bind errors, `OtelExporterConfigurationError`,
-`TimescaleDBUnavailableError`. None of them is a job-operation error.
+`TimescaleDBUnavailableError`, and the web routers' `AdminPoolUnavailableError`
+(exported from `taskq.web.admin` and `taskq.web.progress`; see
+[Web API reference](web.md)). None of them is a job-operation error.
 
 Import errors from it (or from `taskq` for the names the package re-exports;
 the [Package Overview](taskq.md) shows which) and catch `TaskQError` as the

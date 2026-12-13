@@ -960,6 +960,42 @@ def test_ui_pool_max_is_public_on_the_admin_module() -> None:
     assert admin_mod.UI_POOL_MAX is constants_mod.UI_POOL_MAX
 
 
+@pytest.mark.fastapi
+def test_admin_pool_unavailable_error_is_public_on_both_web_routers() -> None:
+    """The admin and progress routers' one refusal is importable from both
+    public modules as the canonical class.
+
+    A host registering a baseline FastAPI exception handler before
+    ``setup_admin_state()`` or catching the refusal in a custom dependency
+    must not need a private-module import: both routers name the one class
+    defined in the stdlib-only readiness leaf, so a handler registered against
+    either public path catches what every raise site raises. The export stays
+    off ``taskq``, ``taskq.exceptions``, and the docstring-only ``taskq.web``:
+    the refusal belongs to the optional ``taskq[fastapi]`` web surface, not to
+    the driver-free core.
+    """
+    pytest.importorskip("fastapi")
+    pytest.importorskip("jinja2")
+
+    import taskq.exceptions as exc_mod
+    import taskq.web as web_mod
+    import taskq.web.admin as admin_mod
+    import taskq.web.progress as progress_mod
+    from taskq.web._readiness import AdminPoolUnavailableError as ReadinessAdminPoolUnavailableError
+
+    assert "AdminPoolUnavailableError" in admin_mod.__all__
+    assert progress_mod.__all__ == ["AdminPoolUnavailableError", "JobAuthorizer", "create_router"]
+    assert admin_mod.AdminPoolUnavailableError is ReadinessAdminPoolUnavailableError
+    assert progress_mod.AdminPoolUnavailableError is ReadinessAdminPoolUnavailableError
+    assert ReadinessAdminPoolUnavailableError.__bases__ == (Exception,)
+
+    for module in (taskq, exc_mod, web_mod):
+        assert not hasattr(module, "AdminPoolUnavailableError"), module.__name__
+        all_names = getattr(module, "__all__", None)
+        if all_names is not None:
+            assert "AdminPoolUnavailableError" not in all_names, module.__name__
+
+
 # -- Testing terminal-job prune surface --
 
 

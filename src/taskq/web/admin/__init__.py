@@ -5,6 +5,7 @@ Importing this module requires the ``taskq[fastapi]`` optional extra.
 
 from taskq._fire_policy import ActorFirePolicy, ActorFirePolicyLike, project_actor_fire_policy
 from taskq.constants import UI_POOL_MAX
+from taskq.web._readiness import AdminPoolUnavailableError
 from taskq.web.admin._factory import (
     AdminBundle,
     create_router,
@@ -28,6 +29,7 @@ __all__ = [
     "ActorFirePolicy",
     "ActorFirePolicyLike",
     "AdminBundle",
+    "AdminPoolUnavailableError",
     "create_router",
     "get_base_path",
     "get_csrf_token",

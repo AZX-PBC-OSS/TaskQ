@@ -124,7 +124,7 @@ from taskq.web._sse_limit import (
 
 type JobAuthorizer = Callable[[Request, UUID], Coroutine[Any, Any, bool]]
 
-__all__ = ["JobAuthorizer", "create_router"]
+__all__ = ["AdminPoolUnavailableError", "JobAuthorizer", "create_router"]
 
 logger = get_logger("taskq.web.progress")
 
@@ -1563,8 +1563,9 @@ def create_router(
         constructed with, which that rotation has closed. Each is a
         FastAPI dependency: it may declare ``request: Request``. A resolver
         that reports no pool (``None``, or the admin state's
-        ``AdminPoolUnavailableError`` for a closed client) answers the same
-        ``503 postgres_unavailable`` the database outage does.
+        :class:`~taskq.web.progress.AdminPoolUnavailableError` for a closed
+        client) answers the same ``503 postgres_unavailable`` the database
+        outage does.
     pool_readiness:
         Optional cheap, synchronous liveness check for an already-started
         stream. The embedded admin checks its live primary pool so closing its

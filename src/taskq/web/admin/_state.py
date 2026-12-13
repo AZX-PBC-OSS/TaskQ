@@ -12,7 +12,7 @@ Live resolution, never a cached copy: a host that constructs the admin router
 before its lifespan opens the pool, or that hands over a :class:`TaskQ` client
 which :meth:`TaskQ.reload_credentials` later rotates, has the current resource
 read on every request. A closed client or an unbound deferred pool is reported
-as :class:`~taskq.web._readiness.AdminPoolUnavailableError`, which the error
+as :class:`~taskq.web.admin.AdminPoolUnavailableError`, which the error
 boundary renders as the same ``503 postgres_unavailable`` outage a dead
 database answers.
 
@@ -107,27 +107,37 @@ def is_namespaced_admin_state(state: Any) -> bool:
 def resolve_live_pg_pool(state: Any) -> asyncpg.Pool:
     """The live PostgreSQL pool *state* currently serves from.
 
-    Client wiring resolves the client's live pool on every call, so a
-    credential rotation reaches the admin surface with no second copy of the
-    pool handle here. A closed (or not yet opened) client, and a deferred raw
-    wiring whose readiness was never established, raise
+    Client wiring asks the client first, because its lifecycle is
+    authoritative: a closed (or not yet opened) client fails the whole admin
+    surface closed even while a host-supplied
+    ``app.state.taskq_pg_pool`` override sits open beside it. When the
+    override is set it is the pool every admin read and pool-mediated
+    write takes (a dedicated read-sized pool on the same database and
+    schema); when it is unset the client's own pool serves. Both handles
+    are read on every call,
+    so a credential rotation and a host swapping the override each reach the
+    admin surface with no second copy stored here.
+
+    A deferred raw wiring whose readiness was never established raises
     :class:`AdminPoolUnavailableError` instead of handing back ``None``.
     """
     client: Any = getattr(state, "taskq_client", None)
     if client is not None:
         try:
-            pool: asyncpg.Pool | None = client.pg_pool
+            client_pool: asyncpg.Pool | None = client.pg_pool
         except ClientNotOpenError as exc:
             raise AdminPoolUnavailableError(
                 "the TaskQ client this admin UI was mounted with is not open, so "
-                "no PostgreSQL pool is available: call TaskQ.open() before serving "
-                "admin requests (a closed client fails closed until it is reopened)."
+                "the admin surface is unavailable: call TaskQ.open() before serving "
+                "admin requests (a closed client fails closed until it is reopened, "
+                "even when pg_pool= is set)."
             ) from exc
-        if pool is None:  # pragma: no cover - an open TaskQ always has a pool
+        if client_pool is None:  # pragma: no cover - an open TaskQ always has a pool
             raise AdminPoolUnavailableError(
                 "the TaskQ client this admin UI was mounted with reported no PostgreSQL pool."
             )
-        return pool
+        override_pool: asyncpg.Pool | None = getattr(state, "taskq_pg_pool", None)
+        return client_pool if override_pool is None else override_pool
 
     pool = resolve_state_optional(state, "taskq_pg_pool", "pg_pool", None)
     if pool is None:

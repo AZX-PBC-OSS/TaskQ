@@ -101,7 +101,6 @@ def test_create_router_refuses_a_schema_the_client_disagrees_with() -> None:
 @pytest.mark.parametrize(
     ("resource", "value"),
     [
-        pytest.param("pg_pool", _StubPool(), id="pool"),
         pytest.param("backend", StubBackend(), id="backend"),
         pytest.param("redis_client", object(), id="redis-client"),
     ],
@@ -109,10 +108,44 @@ def test_create_router_refuses_a_schema_the_client_disagrees_with() -> None:
 def test_create_router_refuses_a_client_alongside_resources_it_owns(
     resource: str, value: Any
 ) -> None:
-    """A client brings its own pool, backend, and Redis client: supplying one
-    as well leaves two live resources competing for the same surface."""
+    """A client brings its own backend and Redis client: supplying one as well
+    leaves two live resources competing for the same surface. A pool is not in
+    that family: ``pg_pool=`` is the supported admin primary pool override."""
     with pytest.raises(ValueError, match=f"client= supplies its own {resource}"):
         create_router(client=_unopened_client(), **{resource: value})
+
+
+# ── Dedicated pg_pool override alongside client= ───────────────
+
+
+def test_create_router_accepts_a_pool_override_alongside_an_unopened_client() -> None:
+    """``pg_pool=`` next to ``client=`` is the admin primary pool override, and
+    construction still reads only ``client.schema``: the override is published
+    as the bundle's pool without the client ever being opened."""
+    tq = _unopened_client()
+    render = _StubPool()
+
+    bundle = create_router(client=tq, pg_pool=render)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+
+    assert bundle.client is tq
+    assert bundle.pg_pool is render
+    with pytest.raises(RuntimeError):
+        _ = tq.pg_pool
+
+
+def test_a_stream_pool_matching_the_override_normalizes_to_shared_mode() -> None:
+    """``stream_pool is pg_pool`` is shared mode whichever pool the host named
+    as the primary, the client pairing's ``pg_pool=`` override included; a
+    distinct stream pool stays dedicated."""
+    tq = _unopened_client()
+    render = _StubPool()
+    dedicated = _StubPool()
+
+    shared = create_router(client=tq, pg_pool=render, stream_pool=render)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pools.
+    assert shared.stream_pool is None
+
+    dedicated_bundle = create_router(client=tq, pg_pool=render, stream_pool=dedicated)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pools.
+    assert dedicated_bundle.stream_pool is dedicated
 
 
 # ── Dedicated stream pool wiring ──────────────────────────────────────

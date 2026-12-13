@@ -171,7 +171,9 @@ jobs:
           # itself (its documented contract), and passing it again dies on
           # uv's "the argument '--locked' cannot be used multiple times"
           # before a single probe runs (the d24f17b9 CI conviction).
-          sync-args: --group typeprobe
+          # --extra fastapi is required because public_api_consumer_types.py
+          # checks taskq.web.admin.create_router (fastapi.params.Depends).
+          sync-args: --extra fastapi --group typeprobe
 
       - name: The MUST_ERROR corpus reds on both pinned checkers
         run: uv run --no-sync python tests/typeprobe/_gate.py
