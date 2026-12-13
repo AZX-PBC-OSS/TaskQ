@@ -23,6 +23,7 @@ constraints = [
     { name = "cryptography", specifier = ">=50.0.0" },
     { name = "pip", specifier = ">=26.2" },
     { name = "pyjwt", specifier = ">=2.14.0" },
+    { name = "urllib3", specifier = ">=2.8.0" },
 ]
 excludes = ["orjson"]
 

@@ -242,7 +242,16 @@ exclude-dependencies = ["orjson"]
 # msal (aad extra) and authlib[crypto] (oidc extra). TaskQ never verifies a
 # JWT itself, so the finding is not reachable from this codebase, but the
 # extras hand pyjwt to callers who might.
-constraint-dependencies = ["cryptography>=50.0.0", "pip>=26.2", "pyjwt>=2.14.0"]
+#
+# urllib3>=2.8.0 -- CVE-2026-97687 (HTTPS proxy TLS configuration ignored),
+# CVE-2026-97688 (chunked-Deflate streaming infinite loop) and CVE-2026-97689
+# (unbounded chunk-size line buffered by stream()/read_chunked), all fixed in
+# 2.8.0; transitive via requests (aad, otel and vault extras, plus the docs
+# and audit toolchain), docker and testcontainers (dev group) and botocore
+# (aws extra). TaskQ never imports urllib3 itself, but docker-py drives every
+# testcontainers pull through it, so this floor guards the container-backed
+# integration lanes.
+constraint-dependencies = ["cryptography>=50.0.0", "pip>=26.2", "pyjwt>=2.14.0", "urllib3>=2.8.0"]
 
 [build-system]
 requires = ["hatchling"]

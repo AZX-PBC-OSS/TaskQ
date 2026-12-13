@@ -511,6 +511,17 @@ jobs:
         with:
           node-version: "22"
 
+      # The TimescaleDB image is ~750MB, and the fixtures pull it from inside
+      # the tests through docker-py, whose client abandons a request after 60s
+      # of read timeout. Pulling here puts that wait on the step, where a slow
+      # registry fails the job with the pull in the log instead of inside a
+      # test module.
+      - name: Pre-pull Postgres and TimescaleDB images for integration modules
+        run: |
+          set -euo pipefail
+          docker pull -q postgres:18-alpine
+          docker pull -q timescale/timescaledb:2.32.1-pg18
+
       - name: Run the hypertable family
         env:
           TASKQ_TEST_PG_IMAGE: postgres:18-alpine
