@@ -20,12 +20,10 @@ never REPLACES it — the pipeline is CHAIN → HOOK, unconditionally:
 
 * the asymmetry doctrine — over-redaction is the safe failure;
 * a hook that no-ops still leaves the chain's masks on the row;
-* a hook that REPLACES the chain is the hole where a canary reaches the
-  capture row — and it is structurally impossible here, because the hook
-  receives already-scrubbed text whose masks are irreversible. A
-  replacement-seeking hook (one returning raw fixture text) still lands a
-  MASKED row: the pin asserts the chain's masks are present on the persisted
-  row REGARDLESS of the hook's return.
+* a hook receives already-scrubbed text, so it cannot recover the masked
+  bytes from that input. Its own return value is what persists, though: the
+  hook must preserve the chain's masks and must not introduce sensitive text
+  from elsewhere.
 
 The capture runs on the worker's event loop inside tx1, so every call in the
 pipeline must be GIL-free or short-input by construction (the chain's
@@ -97,10 +95,10 @@ def redact_capture(
     """The CHAIN → HOOK pipeline, unconditionally.
 
     The chain (the vetted mask chain, tors pre-pass included) runs first and
-    always; the user hook receives the chain's already-scrubbed output. A
-    hook that tries to widen visibility is not refused — intent is
-    undetectable — it is structurally POWERLESS: the masks on its input are
-    irreversible, so its replacement attempt still lands masked text.
+    always; the user hook receives the chain's already-scrubbed output and
+    cannot recover the masked bytes from that input. The hook's own return
+    value is what persists, so it must preserve the masks and must not
+    introduce sensitive text from elsewhere.
     """
     chained = mask_credentials(text)
     if redact is None:
@@ -122,7 +120,8 @@ def build_capture(
     (the default) and ``all`` capture input + error on the failure path.
     Every captured field is REDACTED first (chain → hook), then truncated —
     masks are irreversible, so truncating scrubbed text cannot reveal a
-    suffix the mask hid, and the persisted row carries no canary.
+    suffix the mask hid. The hook's returned fields persist, so it must
+    preserve the masks and must not introduce sensitive text from elsewhere.
     """
     if policy not in _CAPTURE_POLICIES:
         raise ValueError(
@@ -273,12 +272,14 @@ def redact_hold_context(
     """the HOLD CONTEXT through the redact pipeline (chain → the
     token-head pass → the workflow's hook), before persistence
     (REDACT-before-PERSIST extended to the hold row — the smuggle
-    fix): reason/tool/args never reach the ``wf_signals`` payload raw,
-    so the default ``HitlClient`` surface cannot leak what the row never
-    carried. The composition is the capture pipeline's own verdict:
-    the vetted chain runs first and always; the
-    token-head pass narrows it for the hold surface; the author's hook
-    receives already-masked values and can only redact more. String object
-    keys take the two built-in passes too (a ``{"sk-…": …}`` key masks like
-    the value it held) but not the hook — see :func:`redact_json_doc`."""
+    fix): reason/tool/args pass the built-in masks before the row is
+    written, and the default ``HitlClient`` applies them again on read.
+    The composition is the capture pipeline's own verdict: the vetted chain
+    runs first and always; the token-head pass narrows it for the hold
+    surface; the author's hook receives already-masked values. Its returned
+    values persist, so it must preserve the masks and must not introduce
+    sensitive text from elsewhere.
+    String object keys take the two built-in passes too (a ``{"sk-…": …}``
+    key masks like the value it held) but not the hook; see
+    :func:`redact_json_doc`."""
     return cast("dict[str, Any]", redact_json_doc(context, redact=redact))

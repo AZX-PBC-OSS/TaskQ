@@ -476,8 +476,8 @@ async def test_the_context_redact_chain_then_hook(
     module_pg_pool: Any, module_pg_schema: ModulePgSchema, held_app: Any
 ) -> None:
     """The redact law's composition: the chain runs always; a hooked
-    client receives the CHAIN's output (the hook can only redact more —
-    it never sees the raw canary)."""
+    client receives the CHAIN's output, never the raw canary. The hook's
+    returned document is what the client serves."""
     from taskq.workflows.api._hitl import HitlClient
 
     schema = held_app["schema"]

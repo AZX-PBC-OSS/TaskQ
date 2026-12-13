@@ -41,11 +41,11 @@ def test_pin_11_redact_before_persist(
     """A canary in the fixture payload, the ``redact=fn`` hook configured,
     the node fails → the capture row must contain no canary. The hook
     composes after the chain (chain → hook, unconditional). the NEGATIVE
-    ARM (TORS-REV-0.16 §G1): a hook that tries to WIDEN visibility is not
-    refused — intent is undetectable — it is structurally powerless on its
-    own input (already scrubbed), and the pin asserts the chain's masks
-    are present on the persisted capture REGARDLESS of an honest hook's
-    return. the RED is a real mutation of the shipped pipeline: the
+    ARM (TORS-REV-0.16 §G1): the hook never receives the raw canary on its
+    own input, and an identity hook preserves the chain's masks on the
+    persisted capture. The hook's own return value persists, so a hook must
+    not reintroduce sensitive text from elsewhere. the RED is a real
+    mutation of the shipped pipeline: the
     chain→hook composer mutated to HOOK-only (the writer variant that lets
     the hook run instead of the chain) — the canary reaches the row."""
     import taskq.workflows._capture as capture_module

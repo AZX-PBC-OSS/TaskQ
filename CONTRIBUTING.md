@@ -21,11 +21,11 @@ Thank you for your interest in contributing to TaskQ! We appreciate your time an
 
 2. **Install dependencies:**
 
-   This project uses `uv` for dependency management, and the Makefile is the supported entry point. Install the complete development environment (all optional extras plus the `dev` and `e2e` dependency groups) with:
+   This project uses `uv` for dependency management, and the Makefile is the supported entry point. Install the complete development environment (all optional extras plus the `dev`, `e2e` and `typeprobe` dependency groups) with:
    ```bash
    make install
    ```
-   which runs `uv sync --locked --all-extras --group dev --group e2e`. `--locked` is deliberate: it refuses to install anything `uv.lock` does not describe, and fails loudly telling you to run `uv lock` if `pyproject.toml` and the lockfile disagree. This creates a virtual environment with pytest, pyright, ruff, testcontainers, hypothesis and every extra the full test suite needs.
+   which runs `uv sync --locked --all-extras --group dev --group e2e --group typeprobe`. `--locked` is deliberate: it refuses to install anything `uv.lock` does not describe, and fails loudly telling you to run `uv lock` if `pyproject.toml` and the lockfile disagree. This creates a virtual environment with pytest, pyright, ty, ruff, testcontainers, hypothesis and every extra the full test suite needs.
 
 ## Running Tests
 
@@ -33,7 +33,7 @@ Thank you for your interest in contributing to TaskQ! We appreciate your time an
 
 The Makefile routes every command through `uv run --no-sync` (`UVRUN` in the Makefile), the same discipline CI runs under. A bare `uv run` re-resolves the interpreter and implicitly re-syncs on every invocation — and when it decides the venv is on the wrong interpreter it *removes* that venv and rebuilds it from the default dependency set, silently dropping every extra and non-default group. Something as innocent as `make lint` on a bare `uv run` can wipe the environment. CI runs the same discipline (every project job uses `uv run --no-sync`), so a local run that bypasses it can pass while CI fails.
 
-- `make install` — build the full environment (`uv sync --locked --all-extras --group dev --group e2e`).
+- `make install`: build the full environment (`uv sync --locked --all-extras --group dev --group e2e --group typeprobe`).
 - `make test` — all tests, parallel (integration tests require Docker).
 - `make test-fast` — non-integration tests only, parallel (no Docker needed).
 - `make lint` — `ruff check .` plus `ruff format --check .`

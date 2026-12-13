@@ -12,6 +12,8 @@ import asyncio
 import json
 import time
 import uuid as uuid_module
+from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import asyncpg
@@ -67,18 +69,21 @@ async def _held_flow(
     wait_body: Any,
     name: str = "hold_flow",
     gates: tuple[GateDecl, ...] | None = None,
+    redact: Callable[[str], str] | None = None,
 ) -> tuple[JobId, FlowRunner, JobId]:
     """A flow whose single node HOLDS: created, driven to the hold.
     ``name`` is UNIQUE PER TEST — the registry is exact (D1): a second
     registration with a DIFFERING body map is the refused shadow.
     ``gates`` is the node's DECLARED gate seat (E14's law — the wait the
     body makes is the declaration's subject; the default declares the
-    Approval hold the default bodies wait on)."""
+    Approval hold the default bodies wait on). ``redact`` is the
+    workflow's own per-value hook, declared on the decorator so the hold
+    write resolves it the way a real workflow does."""
     if gates is None:
         gates = (GateDecl(name="Approval", payload_models=(Approval,), timeout_s=120.0),)
     app = WorkflowApp()
 
-    @app.workflow(name)
+    @app.workflow(name, redact=redact)
     def hold_flow() -> Promise[object]:
         return build(step(wait_body, Ingest(doc_id="d1"), key="review", gates=gates))
 
@@ -91,6 +96,15 @@ async def _held_flow(
         flow_id,
     )
     return flow_id, runner, JobId(node_id)
+
+
+async def _stored_hold_payload(conn: asyncpg.Connection, schema: str, flow_id: JobId) -> str:
+    """The hold row's context as text: the document the persist-time
+    redaction wrote, read before any client-side pass touches it."""
+    stored = await conn.fetchval(
+        f'SELECT payload FROM "{schema}".wf_signals WHERE workflow_id = $1', flow_id
+    )
+    return stored if isinstance(stored, str) else json.dumps(stored)
 
 
 # ── pins 1-2: the late-deliver + double-send (the CAS's teeth) ──────────
@@ -359,6 +373,7 @@ async def test_hold_id_reply_handle_and_context_contract(
                 "doc": "d1",
                 "canary_secret": "sk-canary-never-leak",
                 "dot_canary": "rk.dot-canary-123456",
+                "tenant": "tenant-acme",
                 # A token-shaped OBJECT KEY: the wait context's keys are the
                 # author's free-form ``dict[str, object]``, so a key is as
                 # attacker-controlled as a value and must mask the same way.
@@ -394,11 +409,7 @@ async def test_hold_id_reply_handle_and_context_contract(
         assert canary not in str(hold.payload), (
             "the default client's production chain leaked the wait context"
         )
-    stored_payload = await wf_conn.fetchval(
-        f'SELECT payload FROM "{wf_schema}".wf_signals WHERE workflow_id = $1',
-        flow_id,
-    )
-    stored_text = stored_payload if isinstance(stored_payload, str) else json.dumps(stored_payload)
+    stored_text = await _stored_hold_payload(wf_conn, wf_schema, flow_id)
     assert "sk-canary-never-leak" not in stored_text
     assert "rk.dot-canary-123456" not in stored_text
     assert "sk-canary-key-123456" not in stored_text, (
@@ -409,21 +420,19 @@ async def test_hold_id_reply_handle_and_context_contract(
     # contract's reason field still reads on the served context.
     assert hold.reason == "irreversible redaction", hold.reason
     # pin 11. the canary secret in the wait context must not reach the
-    # enumeration surface — the client's redact hook (the chain-then-hook
-    # composition) scrubs it.
+    # enumeration surface. The plain tenant marker is not a built-in
+    # credential, so replacing the args document proves the client's own
+    # document hook ran after the built-in chain.
     client_redacted = HitlClient(
         wf_pool,
         schema=wf_schema,
-        redact=lambda ctx: (
-            {k: ("***" if "canary" in str(v) else v) for k, v in (ctx or {}).items()}
-            if isinstance(ctx, dict)
-            else ctx
-        ),
+        redact=lambda ctx: {k: ("***" if "tenant-acme" in str(v) else v) for k, v in ctx.items()},
     )
     holds_redacted = await client_redacted.list(run=flow_id)
     assert all("sk-canary-never-leak" not in str(h.payload) for h in holds_redacted), (
         "the canary reached the enumeration surface — the redact law is violated"
     )
+    assert holds_redacted[0].payload["args"] == "***", holds_redacted[0].payload
     # the resolve (by id) + the idempotence (the defined no-op).
     first = await client.resolve(
         hold.hold_id, {"verdict": "approve"}, reason="the operator's click", principal="op-1"
@@ -490,6 +499,177 @@ async def test_hold_context_reason_is_none_after_delivery(
     after = await client.get(holds[0].hold_id)
     assert after is not None and after.status == "delivered", after
     assert after.reason is None, f"the delivered hold's context leaked a reason: {after.reason!r}"
+
+
+# ── the workflow's redactor: compiled-first, registry as fallback ──────
+
+
+def _mask_tenant_names(text: str) -> str:
+    """A per-value hook over a plain canary word: no credential family in
+    the built-in chain matches it, so a row that lost the hook carries the
+    word verbatim."""
+    return text.replace("tenant-acme", "[tenant]")
+
+
+async def test_a_workflow_declared_string_hook_masks_the_persisted_hold_context(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """The workflow's own ``redact=`` hook reaches the hold write.
+
+    ``@app.workflow(redact=...)`` is the per-value string hook, and the
+    hold row's persist-time redaction is one of its consumers: the wait
+    site registers the hold inside the same transaction that stores the
+    payload, and the payload passes chain -> hook before it lands. A
+    custom canary that no built-in credential family matches proves the
+    hook ran: without it the word sits in ``wf_signals.payload`` and every
+    read surface (the default ``HitlClient`` included) serves it.
+    """
+
+    async def hold_body(ctx: StepContext, params: Ingest) -> Any:
+        return await ctx.wait_signal(
+            Approval,
+            timeout_s=120.0,
+            tool="approve_tool",
+            args={"doc": "d1", "tenant": "tenant-acme"},
+        )
+
+    flow_id, _runner, _node = await _held_flow(
+        wf_conn,
+        wf_schema,
+        wf_pool,
+        wait_body=hold_body,
+        name="workflow_hook_hold_flow",
+        redact=_mask_tenant_names,
+    )
+    stored_text = await _stored_hold_payload(wf_conn, wf_schema, flow_id)
+    assert "tenant-acme" not in stored_text, (
+        f"the workflow's declared redact hook never reached the hold write: {stored_text}"
+    )
+    assert "[tenant]" in stored_text, stored_text
+
+    # The read side sees the masked document, so the default client cannot
+    # serve the canary the persisted row never carried.
+    holds = await HitlClient(wf_pool, schema=wf_schema).list(run=flow_id)
+    assert len(holds) == 1
+    assert "tenant-acme" not in str(holds[0].payload), holds[0].payload
+    assert "[tenant]" in str(holds[0].payload), holds[0].payload
+
+
+async def test_the_hold_redactor_comes_from_the_compiled_declaration(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
+) -> None:
+    """An unregistered compiled run redacts its real persisted hold.
+
+    The graph never passes the registration door. Its compiled node supplies
+    the body, and its declaration supplies the hook, so neither the body nor
+    the hold's redaction needs a registry entry. The mirror case is the
+    KeyError arm: a hook-less graph whose name is registered nowhere keeps
+    its context, because no custom hook resolves for it.
+    """
+    gates = (GateDecl(name="Approval", payload_models=(Approval,), timeout_s=120.0),)
+    declared = WorkflowApp()
+
+    async def hold_body(ctx: StepContext, params: Ingest) -> Any:
+        return await ctx.wait_signal(Approval, timeout_s=120.0, args={"tenant": "tenant-acme"})
+
+    @declared.workflow("compiled_only_redact_flow", redact=_mask_tenant_names)
+    def declared_flow() -> Promise[object]:
+        return build(step(hold_body, Ingest(doc_id="d1"), key="review", gates=gates))
+
+    from taskq.workflows.definitions import get_registry
+
+    with pytest.raises(KeyError):
+        get_registry().get("compiled_only_redact_flow")
+
+    runner = FlowRunner(declared._compile("compiled_only_redact_flow"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id, until="held") == "held"
+
+    stored_text = await _stored_hold_payload(wf_conn, wf_schema, flow_id)
+    assert "tenant-acme" not in stored_text, stored_text
+    assert "[tenant]" in stored_text, stored_text
+
+    plain = WorkflowApp()
+
+    @plain.workflow("unregistered_redact_flow")
+    def plain_flow() -> Promise[object]:
+        return build(step(hold_body, Ingest(doc_id="d1"), key="review", gates=gates))
+
+    plain_runner = FlowRunner(plain._compile("unregistered_redact_flow"), wf_pool, wf_schema)
+    plain_flow_id = (await plain_runner.create_flow()).flow_id
+    assert await plain_runner.drive(plain_flow_id, until="held") == "held"
+
+    unmasked_text = await _stored_hold_payload(wf_conn, wf_schema, plain_flow_id)
+    assert "tenant-acme" in unmasked_text, (
+        "a hook-less unregistered graph masked its hold context: "
+        f"no declaration supplied that hook: {unmasked_text}"
+    )
+
+
+async def test_the_compiled_redactor_wins_over_a_registered_namesake(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
+) -> None:
+    """A direct compiled run uses its own hook when a registered namesake
+    has another one. This distinguishes compiled-first resolution from a
+    registry-first implementation while retaining the real hold write."""
+
+    async def hold_body(ctx: StepContext, params: Ingest) -> Any:
+        return await ctx.wait_signal(Approval, timeout_s=120.0, args={"tenant": "tenant-acme"})
+
+    def registered_hook(text: str) -> str:
+        return text.replace("tenant-acme", "[registered]")
+
+    name = "compiled_precedence_redact_flow"
+    registered_app = WorkflowApp()
+
+    @registered_app.workflow(name, redact=registered_hook)
+    def registered_flow() -> Promise[object]:
+        return build(step(hold_body, Ingest(doc_id="d1"), key="review"))
+
+    registered_app.get(name)
+    direct_app = WorkflowApp()
+
+    @direct_app.workflow(name, redact=_mask_tenant_names)
+    def direct_flow() -> Promise[object]:
+        return build(step(hold_body, Ingest(doc_id="d1"), key="review"))
+
+    runner = FlowRunner(direct_app._compile(name), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id, until="held") == "held"
+
+    stored_text = await _stored_hold_payload(wf_conn, wf_schema, flow_id)
+    assert "tenant-acme" not in stored_text, stored_text
+    assert "[tenant]" in stored_text, stored_text
+    assert "[registered]" not in stored_text, stored_text
+
+
+async def test_the_hold_redactor_falls_back_to_the_registered_definition(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
+) -> None:
+    """A compiled graph without its own hook uses the hook registered
+    under the same workflow name. The real registration door supplies the
+    registry entry and bodies; replacing only the compiled field isolates
+    the fallback from the compiled-first case above."""
+
+    async def hold_body(ctx: StepContext, params: Ingest) -> Any:
+        return await ctx.wait_signal(Approval, timeout_s=120.0, args={"tenant": "tenant-acme"})
+
+    app = WorkflowApp()
+
+    @app.workflow("registered_fallback_redact_flow", redact=_mask_tenant_names)
+    def registered_flow() -> Promise[object]:
+        return build(step(hold_body, Ingest(doc_id="d1"), key="review"))
+
+    registered = app.get("registered_fallback_redact_flow")
+    without_declaration = replace(registered, redact=None)
+    runner = FlowRunner(without_declaration, wf_pool, wf_schema)
+
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id, until="held") == "held"
+
+    stored_text = await _stored_hold_payload(wf_conn, wf_schema, flow_id)
+    assert "tenant-acme" not in stored_text, stored_text
+    assert "[tenant]" in stored_text, stored_text
 
 
 async def test_pubsub_knock_is_a_pointer_and_the_consumer_converges(

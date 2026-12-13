@@ -3392,11 +3392,15 @@ reason/tool/args, the provenance (run id, node key, gate name, epoch,
 created_at, the deadline). **The redact law extends before persist:**
 the context passes the chain-then-hook redact
 pipeline (the vetted masks + the hold surface's token-head pass + the
-workflow's own `redact=` hook, wired from the registered definition) IN
-THE SAME TRANSACTION as the hold's insert — the row never carries a
-canary, so the default `HitlClient` (no hook handed, none wired) cannot
-leak it at list/get; the read-side chain pass is the belt over the
-persist-time law.
+workflow's own `redact=` hook, read from the compiled workflow with the
+registered definition as the fallback) IN
+THE SAME TRANSACTION as the hold's insert. The built-in masks land before
+the insert, and the workflow hook must preserve them and must not introduce
+sensitive text from elsewhere. The default `HitlClient` applies the built-in
+chain again at list/get. The two hooks are different shapes: the workflow's
+takes one string and returns one string, while `HitlClient(redact=…)`
+receives the whole decoded payload document on the read side and returns
+the document to render.
 
 **The knob, never the truth:** a hold's appearance is
 NOTIFIABLE (`pg_notify` on the `taskq_wf_holds` channel — the estate's

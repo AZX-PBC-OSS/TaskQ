@@ -2,8 +2,9 @@
 engine's rows and drives them — ``create_flow(spec, input)`` (the
 run carries its input, cross-flow data never dies in a Python closure),
 the dispatch loop whose bodies resolve FROM the REGISTERED DEFINITION
-(D1 — the registry is the only body source; a per-call body map is the
-rejected double-dispatch shape), and the test/demo driver
+when an entry exists and from the compiled node on a direct unregistered
+run. A per-call body map is the rejected double-dispatch shape (D1).
+The test/demo driver is
 ``drive(flow_id, until=…)`` (no consumer hand-rolls a
 dispatch-poll loop).
 
@@ -3099,10 +3100,19 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         return record.version
 
     def _redact_hook(self) -> Callable[[str], str] | None:
-        """The workflow's own redact hook from the REGISTERED DEFINITION
-        (the crash-window fix — nothing wired the workflow's hook into the
-        hold surface): the hold context's chain-then-hook composition
-        reads it from here (the registry is the source, D1)."""
+        """The workflow's own redact hook (the crash-window fix: nothing
+        wired the workflow's hook into the hold surface): the hold
+        context's chain-then-hook composition reads it from here.
+
+        The COMPILED declaration is the source: the decorator stamps it on
+        the graph, so a runner driving a compiled workflow directly (no
+        registration door behind it) still redacts. The registry is the
+        fallback for a graph registered by another process path, and a
+        name registered nowhere yields ``None``. The built-in chain still
+        runs when no custom hook resolves."""
+        declared: Callable[[str], str] | None = getattr(self.compiled, "redact", None)
+        if declared is not None:
+            return declared
         from taskq.workflows.definitions import get_registry
 
         try:
@@ -3130,13 +3140,15 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         return None
 
     def _resolve_body(self, node_key: str, node: Any) -> Any:
-        """D1: the body resolves from the REGISTERED DEFINITION — never
-        from a per-call map (the double-dispatch guard). A node
-        that declares no body (the join/gather kinds) returns ``None`` —
-        the runner's default IDENTITY packer (the join's result IS the
-        decoded parents' list). The registry answers first: the
-        fork-spawned keys (``<src>.item``, the outbox consumers) have no
-        compiled NodeDecl — their bodies live in the definition only.
+        """D1: the body resolves from the REGISTERED DEFINITION when an
+        entry exists, never from a per-call map (the double-dispatch
+        guard). A compiled node with no registered entry uses its declared
+        body for a direct compiled run. A node that declares no body (the
+        join/gather kinds) returns ``None``: the runner's default IDENTITY
+        packer (the join's result IS the decoded parents' list). The
+        registry answers first: the fork-spawned keys (``<src>.item``, the
+        outbox consumers) have no compiled NodeDecl; their bodies live in
+        the definition only.
 
         A key in
         NEITHER the compiled graph nor the registered

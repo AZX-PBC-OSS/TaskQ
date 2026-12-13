@@ -90,8 +90,6 @@ class WorkflowActor:
         queue: str,
         max_attempts: int,
         retry_kind: FiniteRetryKind,
-        capture_policy: str,
-        redact: Callable[[dict[str, object]], dict[str, object]] | None,
         max_concurrent: int | None = None,
         reservations: (
             list[ConcurrencyReservation] | tuple[ConcurrencyReservation, ...] | None
@@ -115,8 +113,6 @@ class WorkflowActor:
         # attribute: the class-level form would shadow the handle's delegated
         # ``__annotations__`` read (E4's face), so it stays on the instance.
         self.retry_kind: FiniteRetryKind = retry_kind
-        self.capture_policy = capture_policy
-        self.redact = redact
         # the capacity terms . The projection carries these into the cohort's
         # ActorConfig — the same seed-only capacity law as vanilla actors: the
         # declaration seeds the row; the operator owns it thereafter
@@ -264,7 +260,7 @@ class CompiledWorkflow:
     # Declared capture/redaction policies — read from the compiled workflow
     # rather than hardcoded in the runner.
     capture: Literal["none", "errors-only", "all"] = "errors-only"
-    redact: Callable[[dict[str, object]], dict[str, object]] | None = None
+    redact: Callable[[str], str] | None = None
     #: the escalation consumer rows' address (D1) and the loop node's fallback
     #: placement. The current defaults ("workflow"/ "default") for non-adopters
     #: — no behavior change.
@@ -456,9 +452,6 @@ class WorkflowApp:
         queue: str = "default",
         max_attempts: int = ACTOR_MAX_ATTEMPTS_DEFAULT,
         retry_kind: FiniteRetryKind = ACTOR_RETRY_KIND_DEFAULT,
-        capture_policy: Literal["none", "errors-only", "all"] | None = None,
-        capture: Literal["none", "errors-only", "all"] | None = None,
-        redact: Callable[[dict[str, object]], dict[str, object]] | None = None,
         max_concurrent: int | None = None,
         reservations: (
             list[ConcurrencyReservation] | tuple[ConcurrencyReservation, ...] | None
@@ -479,9 +472,6 @@ class WorkflowApp:
         queue: str = "default",
         max_attempts: int = ACTOR_MAX_ATTEMPTS_DEFAULT,
         retry_kind: FiniteRetryKind = ACTOR_RETRY_KIND_DEFAULT,
-        capture_policy: Literal["none", "errors-only", "all"] | None = None,
-        capture: Literal["none", "errors-only", "all"] | None = None,
-        redact: Callable[[dict[str, object]], dict[str, object]] | None = None,
         max_concurrent: int | None = None,
         reservations: (
             list[ConcurrencyReservation] | tuple[ConcurrencyReservation, ...] | None
@@ -501,9 +491,6 @@ class WorkflowApp:
         queue: str = "default",
         max_attempts: int = ACTOR_MAX_ATTEMPTS_DEFAULT,
         retry_kind: FiniteRetryKind = ACTOR_RETRY_KIND_DEFAULT,
-        capture_policy: Literal["none", "errors-only", "all"] | None = None,
-        capture: Literal["none", "errors-only", "all"] | None = None,
-        redact: Callable[[dict[str, object]], dict[str, object]] | None = None,
         max_concurrent: int | None = None,
         reservations: (
             list[ConcurrencyReservation] | tuple[ConcurrencyReservation, ...] | None
@@ -515,8 +502,7 @@ class WorkflowApp:
     ) -> WorkflowActor | Callable[[Callable[..., Awaitable[object]]], WorkflowActor]:
         """``@app.actor`` — the workflow step decorator: registers the
         body into the workflow definition registry (D1) and projects the
-        actor-config carrier. The redact hook POST-COMPOSES on the capture chain
-        (chain → hook, never a replacement — pin 11's composed-anyway).
+        actor-config carrier.
         ``priority=`` is the actor's declared enqueue DEFAULT for its
         nodes' rows (the vanilla ``@actor(priority=)`` face; the step's
         own ``priority=`` overrides, the run's per-call overrides both).
@@ -555,35 +541,12 @@ class WorkflowApp:
                 )
                 # the refusal before anything registers.
             check_start_to_close_decl(start_to_close, what=f"the workflow actor {actor_name!r}'s")
-            # ``capture_policy=``; ``capture=`` rides as the alias. Both
-            # spellings carry the None sentinel, so a declared value is visible
-            # as a declared value: two declared values that disagree are
-            # refused (naming both) — never a silent winner decided by which
-            # kwarg the author happened to pass.
-            if capture_policy is not None and capture is not None and capture_policy != capture:
-                raise ValueError(
-                    f"capture_policy={capture_policy!r} and capture={capture!r} are both given "
-                    "and disagree — the capture policy is ONE value; pass capture_policy= only"
-                )
-            resolved_capture_policy = capture_policy if capture_policy is not None else capture
-            if resolved_capture_policy is None:
-                resolved_capture_policy = "errors-only"
-            elif resolved_capture_policy not in ("none", "errors-only", "all"):
-                # A declared value (the empty string included) is a
-                # declaration, not a default: the invalid shape is
-                # refused at the declaration site.
-                raise ValueError(
-                    f"capture_policy={resolved_capture_policy!r} is not one of "
-                    "'none'/'errors-only'/'all'"
-                )
             handle = WorkflowActor(
                 body,
                 name=actor_name,
                 queue=queue,
                 max_attempts=max_attempts,
                 retry_kind=retry_kind,
-                capture_policy=resolved_capture_policy,
-                redact=redact,
                 max_concurrent=max_concurrent,
                 reservations=reservations,
                 result_ttl=result_ttl,
@@ -606,7 +569,7 @@ class WorkflowApp:
         queue: str | None = None,
         capture_policy: Literal["none", "errors-only", "all"] | None = None,
         capture: Literal["none", "errors-only", "all"] | None = None,
-        redact: Callable[[dict[str, object]], dict[str, object]] | None = None,
+        redact: Callable[[str], str] | None = None,
         max_in_flight: int | None = EMIT_MAX_IN_FLIGHT_DEFAULT,
         run_reservations: Sequence[PolicyReservation] | None = None,
         max_active_runs: int | None = None,
@@ -617,9 +580,14 @@ class WorkflowApp:
         """``@app.workflow(name, actor=…, queue=…, capture=…, redact=…,
         max_in_flight=…)`` — the per-workflow declaration (the
         policies). The declaration is what the capture writer and every
-        export surface consume; ``redact=fn`` POST-COMPOSES on the
-        default chain's output (it can only redact more, never less —
-        TORS-REV-0.16 §G1).
+        export surface consume; ``redact=fn`` is a PER-VALUE hook, one
+        string in and one string out, that POST-COMPOSES on the default
+        chain's output. It never receives the raw text the chain masked;
+        its own return value persists, so it must preserve those masks and
+        must not introduce sensitive text from elsewhere. The hold's
+        read-side document hook is a different shape and lives on
+        ``HitlClient(redact=...)``, which receives the whole decoded
+        payload document.
 
         ``actor=``/``queue=`` declare the WORKFLOWDEF's own (actor,
         queue) pair — the address of the rows addressed by the
@@ -902,7 +870,7 @@ class WorkflowApp:
 def _register_bodies(
     compiled: CompiledWorkflow,
     *,
-    redact: object | None = None,
+    redact: Callable[[str], str] | None = None,
 ) -> None:
     """D1: the compiled nodes' bodies go into the DEFINITION REGISTRY —
     the dispatch resolves them from there, never from a per-call map.
@@ -1002,8 +970,7 @@ def _register_bodies(
                 # defaulted to the current values for the non-adopter.
                 actor=compiled.def_actor,
                 queue=compiled.def_queue,
-                capture_policy="errors-only",
-                redact=redact,  # type: ignore[arg-type]  # Why: the app's redact declaration rides the registered definition — the hold-context chain's hook (the same callable the capture path composes).
+                redact=redact,
                 loop_policies=loop_policies,
                 aggregates=aggregates,  # pyright: ignore[reportArgumentType]
             )

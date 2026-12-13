@@ -466,11 +466,14 @@ flow's terminal: a flow's death must not orphan its pages-a-human duty
 a terminal flow's claim still admits). `on_exhausted="fail"`
 terminal-fails the flow and enqueues NOTHING.
 
-The workflow declaration: `@app.workflow(name, *, capture="none" |
-"errors-only" | "all" = "errors-only", redact=None, run_reservations=None,
-max_active_runs=None, unique_for=None, unique_states=("pending",
-"scheduled", "running", "succeeded"), on_terminal=None)`
-— §10.3's policies per workflow, plus bounded admission and windowed dedupe:
+The workflow declaration: `@app.workflow(name, *, actor=None, queue=None,
+capture_policy=None, capture=None, redact=None, max_in_flight=1000,
+run_reservations=None, max_active_runs=None, unique_for=None,
+unique_states=("pending", "scheduled", "running", "succeeded"),
+on_terminal=None)`. `capture_policy=` and `capture=` are two spellings of one
+policy, defaulting to `"errors-only"`; declaring both with different values
+raises `ValueError`. The declaration carries the capture policy, bounded
+admission, and windowed dedupe:
 `max_active_runs=` caps how many non-terminal runs of the workflow may exist
 at once (`None` = unbounded, `0` refuses every fresh run), and
 `unique_for=`/`unique_states=` declare the windowed-dedupe terms a create's
@@ -522,10 +525,17 @@ no retry budget spent) and the child run terminalises failed, which wakes
 the waiting parent's join with `ChildFailed`. The walk is full-depth and
 cycle-safe; a fire-and-forget spawn, a bounded or expired wait, a terminal
 ancestor, or a non-ancestor slot holder are ordinary contention instead.
-The redact hook
-**post-composes on the default chain's
-output** (chain → hook, unconditional): it can only redact MORE, never
-less — a hook that returns raw fixture text still lands a MASKED row.
+The redact hook is a PER-VALUE hook: it takes one string and returns one
+string, and **post-composes on the default chain's
+output** (chain → hook, unconditional), so it never receives the raw text
+that the chain masked. The hook's own return value is what persists: it must
+preserve those masks and must not introduce sensitive text from elsewhere.
+Its signature is `Callable[[str], str]`. The read side's hook is a different
+shape: `HitlClient(pool, schema, redact=…)` receives the whole decoded hold
+payload document (`Callable[[dict[str, Any]], dict[str, Any]]`) after the
+built-in chain has masked it, and returns the document to render. The same
+rule applies there: the document hook must preserve the built-in masks and
+must not introduce sensitive text from elsewhere.
 
 `@app.actor` is a DIFFERENT decorator from `taskq.actor` but projects
 into the SAME registry/config-sync surface (the config-drift machinery,
@@ -535,9 +545,14 @@ invisible actor population). The vanilla path stays byte-identical.
 Its landed signature:
 
 `@app.actor(fn=None, /, *, name=None, queue="default", max_attempts=3,
-retry_kind="transient", capture_policy="none" | "errors-only" | "all" =
-"errors-only", redact=None, max_concurrent=None, reservations=None,
-result_ttl=None, priority=None, capacity_owner="operator")`
+retry_kind="transient", max_concurrent=None, reservations=None,
+result_ttl=None, priority=None, capacity_owner="operator",
+start_to_close=None)`
+
+The capture policy and the redaction hook are WORKFLOW-level declarations
+(`@app.workflow(capture=…, redact=…)`), never per-actor: a step's capture
+rows and error text belong to the run that failed, so the policy is
+declared once for the workflow instead of per actor handle.
 
 The capacity terms are the step surface's own (see the wiring verbs
 table): `max_concurrent` the per-round damper, `reservations` the
@@ -822,9 +837,10 @@ ID-ADDRESSED doors that need no `FlowRunner` in hand):
   no-op): a family of two runs holding 3 and 1 signals returns 6; a
   terminal run returns 0.
 
-The dispatch contract: bodies resolve from the REGISTERED DEFINITION
-(the registry is the only body source); the claim is fenced; the
-finalize is the engine's two-tx shape; a body exception ladders
+The dispatch contract: fleet bodies resolve from the REGISTERED
+DEFINITION, while a direct run of an unregistered compiled graph uses the
+graph's own node bodies. A per-call body map is never accepted. The claim
+is fenced; the finalize is the engine's two-tx shape; a body exception ladders
 (attempt failures emit NO terminal) with `retry_kind`
 routing (`"permanent"` takes no ladder) and per-node `max_attempts`.
 

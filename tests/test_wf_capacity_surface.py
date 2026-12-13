@@ -218,29 +218,52 @@ def test_duration_terms_accept_timedelta_or_seconds() -> None:
     assert node.cache_ttl == 3600.0
 
 
-def test_the_capture_policy_alias_is_accepted_on_both_decorators() -> None:
-    """``capture_policy=`` is the canonical name on ``@app.actor`` and
-    ``@app.workflow``; ``capture=`` rides as the alias on both — one
-    concept, one word, two accepted spellings, and a disagreement
-    between the two is refused."""
+def test_the_capture_policy_alias_is_accepted_on_the_workflow_decorator() -> None:
+    """``capture_policy=`` is the canonical name on ``@app.workflow``;
+    ``capture=`` rides as the alias, and a disagreement between the two is
+    refused. The policy is a WORKFLOW-level declaration (the failing run's
+    capture rows), never a per-actor one."""
     app = WorkflowApp()
 
-    @app.actor(capture="all")
+    @app.actor()
     async def by_alias(
         ctx: StepContext, params: Ingest
     ) -> Report:  # pragma: no cover - the runner drives real bodies
         return Report(ref=params.doc_id)
-
-    assert by_alias.capture_policy == "all"
 
     @app.workflow("capture-alias-flow", capture_policy="all")
     def by_canonical() -> Promise[object]:
         return build(step(by_alias, Ingest(doc_id="d"), key="probe"))
 
     assert app.get("capture-alias-flow").nodes["probe"].body is by_alias
+    assert app.get("capture-alias-flow").capture == "all"
 
     with pytest.raises(ValueError, match="capture policy is ONE value"):
-        app.actor(capture="none", capture_policy="all")(by_alias)
+        app.workflow("capture-alias-refused-flow", capture="none", capture_policy="all")
+
+
+def test_the_actor_decorator_declares_no_capture_policy_or_redact_hook() -> None:
+    """The capture policy and the redaction hook are declared once per
+    workflow and never per actor: no runtime path reads an actor handle's
+    copy, so accepting one would pin an author's belief that a step could
+    opt out of its run's redaction while the run's declaration quietly won.
+    A removed parameter is the surface's truth: all three spellings are the
+    loud TypeError, and the body still decorates once they are gone."""
+    app = WorkflowApp()
+
+    async def body(ctx: StepContext, params: Ingest) -> Report:  # pragma: no cover
+        return Report(ref=params.doc_id)
+
+    # Why the ignores: the removed parameters are the pin's subject, so the
+    # checker's refusal and the runtime TypeError agree.
+    with pytest.raises(TypeError, match="capture_policy"):
+        app.actor(capture_policy="all")  # pyright: ignore[reportCallIssue]
+    with pytest.raises(TypeError, match="capture"):
+        app.actor(capture="all")  # pyright: ignore[reportCallIssue]
+    with pytest.raises(TypeError, match="redact"):
+        app.actor(redact=lambda text: text)  # pyright: ignore[reportCallIssue]
+
+    assert app.actor(body).name == "body"
 
 
 def test_reservations_accept_list_tuple_or_none_on_every_face() -> None:

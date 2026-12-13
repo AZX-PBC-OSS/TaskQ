@@ -684,9 +684,9 @@ async def register_hold(
     — the crash-window's closure): reason/tool/args pass the redact
     pipeline (chain → the token-head pass → the workflow's hook,
     :func:`redact_hold_context`) and land in the same tx as the hold's
-    insert — no second statement after the commit, no context-less hold,
-    and the row never carries a canary (REDACT-before-PERSIST extended
-    to the hold row).
+    insert — no second statement after the commit and no context-less
+    hold. The built-in masks run before the insert; the custom hook's
+    returned values persist and must preserve them.
 
     the LOOP'S BUDGET PAUSE IS DERIVED, never ARGUED (the accept-and-
     ignore hunt's fix): register_hold once took ``is_loop_node=`` — the
@@ -1520,7 +1520,7 @@ class HitlClient:
         self,
         pool: CheckoutPool,
         schema: str,
-        redact: Any = None,
+        redact: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
         """The read face's constructor — one schema convention (the
         teardown round's fix): POSITIONAL, the majority the siblings
@@ -1528,7 +1528,13 @@ class HitlClient:
         ``run(flow, pool, schema)``). The class is unreleased — the
         convention is fixed before it ships; keyword call sites
         (``HitlClient(pool, schema=…)``) keep working, the
-        positional-tolerant seat accepts both."""
+        positional-tolerant seat accepts both.
+
+        ``redact`` is the READ-SIDE document hook: it receives the whole
+        decoded hold payload after the built-in chain has masked it, and
+        returns the document to render. It is not the per-value string
+        hook ``@app.workflow(redact=…)`` declares; that one runs on each
+        string value in the hold context before the row persists."""
         self._pool = pool
         self._schema = schema
         self._redact = redact
@@ -2014,11 +2020,12 @@ class HitlClient:
         REDACT LAW: the payload passes the chain before anything
         leaves). the DEFAULT IS the CHAIN (the belt the attack probes check): a
         client constructed with no hook still runs the vetted chain +
-        the hold-context token pass over the payload — a canary never
-        reaches the enumeration surface verbatim even on a row written
-        before the persist-time redact existed; a HOOKED client
-        composes chain → hook (the hook receives the chain's masked
-        payload — it can only redact more)."""
+        the hold-context token pass over the payload, including on a row
+        written before persist-time redaction existed; a HOOKED client
+        composes chain → hook, so the hook receives the chain's masked
+        payload. Its returned document is what the client serves, so it
+        must preserve the masks and must not introduce sensitive text
+        from elsewhere."""
         payload = _json_loads(row["payload"]) if isinstance(row["payload"], str) else row["payload"]
         schema_ref = (
             _json_loads(row["payload_schema"])
@@ -2028,7 +2035,7 @@ class HitlClient:
         if payload is not None and isinstance(payload, dict):
             # the chain runs always (the vetted masks + the hold
             # surface's token pass); the client's hook POST-COMPOSES on
-            # the chain's output — it can only redact more.
+            # the chain's output, and its returned document is served.
             payload_doc = cast("dict[str, object]", payload)  # pyright: ignore[reportUnknownVariableType]  # Why: the row's jsonb — the isinstance guard above is the runtime shape check.
             chained = redact_hold_context(payload_doc)
             payload = chained if self._redact is None else self._redact(chained)

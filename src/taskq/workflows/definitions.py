@@ -69,7 +69,6 @@ class WorkflowDef:
     queue: str = "default"
     max_attempts: int = 3
     retry_kind: FiniteRetryKind = "transient"
-    capture_policy: str = "errors-only"
     redact: Callable[[str], str] | None = None
     #: The loop nodes' declared ``on_exhausted`` policies, keyed by loop
     #: key: the sweep's arm reads the policy from
@@ -104,10 +103,15 @@ class WorkflowRegistry:
             # module → same graph → the same body map): recompiling the
             # same definition is not a second registration — the registry
             # is keyed by name and the compile is deterministic. Only a
-            # differing re-definition (a shadow) is the coding error.
+            # differing re-definition (a shadow) is the coding error. The
+            # workflow's ``redact`` hook is part of that equality: one
+            # name keeps one redactor, so a second app cannot silently
+            # swap the hook that masks this workflow's captured payloads
+            # and hold contexts for every later run.
             if (
                 existing.bodies == definition.bodies
                 and existing.aggregates == definition.aggregates
+                and existing.redact == definition.redact
             ):
                 return existing
             raise DuplicateWorkflowError(
