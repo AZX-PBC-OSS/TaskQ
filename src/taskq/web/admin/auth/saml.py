@@ -300,13 +300,16 @@ class _PostgresSamlReplayStore:
 
     Closes the cross-replica replay the process-local records could not see:
     a captured, correctly-signed response re-POSTed to a SIBLING process now
-    hits the same rows the accepting process wrote. The pool and schema come
-    from the admin app's per-request state (``app.state.taskq_pg_pool`` /
-    ``app.state.taskq_schema``, with the legacy ``pg_pool`` / ``schema``
-    keys as fallback — the same resolution rule every admin route's
-    dependencies use, shared through ``admin/_state.py``), so a credential
-    rotation that swaps the pool is picked up on the next request and
-    nothing here outlives a request.
+    hits the same rows the accepting process wrote. The pool comes from the
+    app's live primary-pool resolution (``resolve_live_pg_pool``: a mounted
+    ``TaskQ`` client's own pool, or the ``pg_pool=`` override when the host
+    supplied one), and the schema from ``app.state.taskq_schema`` (the legacy
+    ``pg_pool`` / ``schema`` keys are the fallback for manual wiring — the
+    same resolution rule every admin route's dependencies use, shared through
+    ``admin/_state.py``), so a credential rotation that swaps the pool is
+    picked up on the next request and nothing here outlives a request. A
+    closed client refuses the store through that same resolution rather than
+    writing replay rows on a pool the client no longer owns.
 
     Atomicity: the consume and the answered-record write are one statement,
     ``INSERT ... ON CONFLICT (kind, id) DO UPDATE ... WHERE <row expired>

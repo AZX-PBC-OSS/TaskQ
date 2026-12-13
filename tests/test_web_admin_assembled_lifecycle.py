@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
@@ -121,6 +121,7 @@ def _rotating_client(
     max_size: int = 2,
     redis_url: str | None = None,
     redis_client: Any | None = None,
+    redis_factory: Callable[[], Awaitable[Any]] | None = None,
 ) -> tuple[TaskQ, list[asyncpg.Pool]]:
     """A TaskQ client whose pool factory builds the real pools it rotates to."""
     built: list[asyncpg.Pool] = []
@@ -136,6 +137,7 @@ def _rotating_client(
         schema=_SCHEMA_LABEL,
         redis_url=redis_url,
         redis_client=redis_client,
+        redis_factory=redis_factory,
     )
     return client, built
 
@@ -143,14 +145,18 @@ def _rotating_client(
 def _client_wired_admin_app(
     tq: TaskQ,
     *,
+    pg_pool: asyncpg.Pool | None = None,
     stream_pool: asyncpg.Pool | None = None,
     mount_progress: bool = False,
     host_routes: Callable[[AdminBundle], None] | None = None,
 ) -> tuple[FastAPI, AdminBundle]:
     """The host's assembly: router and bundle built before the lifespan opens
     anything, with the live resources bound by ``setup_admin_state`` at startup.
+
+    A ``pg_pool`` is the admin primary pool override beside the client; without
+    one every read resolves the client's own pool.
     """
-    bundle = create_router(client=tq, base_path="/admin", stream_pool=stream_pool)
+    bundle = create_router(client=tq, pg_pool=pg_pool, base_path="/admin", stream_pool=stream_pool)
     app = FastAPI()
     if host_routes is not None:
         host_routes(bundle)
@@ -564,6 +570,160 @@ async def test_dedicated_stream_permits_are_released_on_every_exit(
                 await cancelled
             await _assert_dedicated_stream_budget_available(app)
     finally:
+        await stream_pool.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+async def test_host_render_pool_serves_reads_and_survives_a_client_rotation(
+    pool: asyncpg.Pool, pg_dsn: str, redis_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The three-pool assembly: a real client owns the schema, the backend, and
+    the rotating Redis handle, a host ``render_pool`` serves every admin read
+    and pool-mediated write, and a host ``stream_pool`` carries LISTEN.
+
+    The render pool is created with ``min_size=0``, so a connection existing
+    on it after the first page is proof the page read through it. The client's
+    ``reload_credentials()`` rotates its own pool and Redis handle while both
+    host pools stay the same open objects, an admin mutation still lands
+    through the rotated client while its audit row rides the render pool, and
+    ``TaskQ.close()`` ends an active stream without closing either host pool.
+    """
+    import taskq.client._taskq as taskq_client_module
+    import taskq.web._sse_limit as sse_limit_module
+    import taskq.web.admin.sse as sse_module
+
+    monkeypatch.setattr(taskq_client_module, "CLOSE_TIMEOUT_SECS", 0.2)
+    monkeypatch.setattr(sse_module, "_KEEPALIVE_INTERVAL", 0.2)
+    monkeypatch.setattr(sse_limit_module, "_SEMAPHORES", {})
+
+    redis_clients: list[Any] = []
+
+    async def _build_redis() -> Any:
+        import redis.asyncio as redis_async
+
+        built_redis = redis_async.from_url(redis_url)
+        redis_clients.append(built_redis)
+        return built_redis
+
+    render_pool = await asyncpg.create_pool(pg_dsn, min_size=0, max_size=4)
+    stream_pool = await asyncpg.create_pool(pg_dsn, min_size=0, max_size=4)
+    assert render_pool is not None
+    assert stream_pool is not None
+    tq, built = _rotating_client(pg_dsn, max_size=4, redis_factory=_build_redis)
+    app, bundle = _client_wired_admin_app(
+        tq, pg_pool=render_pool, stream_pool=stream_pool, mount_progress=True
+    )
+    job_id = await _seed_progress_job(pool, progress_seq=5)
+    hold = asyncio.Event()
+    opened = asyncio.Event()
+    survivor: asyncio.Task[int] | None = None
+    try:
+        async with live_lifespan(app), _admin_client(app) as client:
+            assert bundle.pg_pool is render_pool
+            assert app.state.taskq_pg_pool is render_pool
+            assert app.state.taskq_stream_pool is stream_pool
+            assert app.state.taskq_client is tq
+            assert render_pool.get_size() == 0, "the host render pool starts with no connections"
+
+            page = await client.get("/admin/queues")
+            assert page.status_code == 200, page.text[:200]
+            assert "real-time mode" in page.text
+            assert render_pool.get_size() >= 1, (
+                "the page's reads must have opened a connection on the host render pool"
+            )
+
+            await tq.enqueue(_assembled_actor, _AssembledPayload(value=1))
+            counted = await client.get("/admin/jobs/count")
+            assert counted.status_code == 200, counted.text[:200]
+            assert counted.json() == {"count": 2}, (
+                "the render pool must see the seeded job and the job the client enqueued"
+            )
+
+            progress = await client.get(f"/admin/jobs/api/job/{job_id}/state")
+            assert progress.status_code == 200, progress.text[:200]
+            assert progress.json()["progress_seq"] == 5
+
+            dead_letters = await client.get("/admin/dead-letters")
+            assert dead_letters.status_code == 200, dead_letters.text[:200]
+
+            redis_before = tq.redis_client
+            await tq.reload_credentials()
+
+            assert built[0].is_closing(), "the rotation closes the pool it replaced"
+            assert tq.pg_pool is built[1]
+            assert tq.redis_client is not redis_before, "the client's Redis handle rotates too"
+            assert len(redis_clients) == 2
+            assert app.state.taskq_pg_pool is render_pool, "a rotation never moves the override"
+            assert app.state.taskq_stream_pool is stream_pool
+            assert not render_pool.is_closing()
+            assert not stream_pool.is_closing()
+
+            rotated_page = await client.get("/admin/queues")
+            assert rotated_page.status_code == 200, rotated_page.text[:200]
+            assert "real-time mode" in rotated_page.text
+            rotated_progress = await client.get(f"/admin/jobs/api/job/{job_id}/state")
+            assert rotated_progress.status_code == 200, rotated_progress.text[:200]
+            assert rotated_progress.json()["progress_seq"] == 5
+
+            token = client.cookies.get("taskq_csrf_token")
+            assert token is not None, "the page render minted the CSRF cookie"
+            cancelled = await client.post(
+                f"/admin/jobs/{job_id}/cancel",
+                data={"csrf_token": token, "reason": "rotation check"},
+                follow_redirects=False,
+            )
+            assert cancelled.status_code == 303, cancelled.text[:200]
+            async with render_pool.acquire() as conn:
+                stamped = await conn.fetchval(
+                    f"SELECT cancel_requested_at FROM {_SCHEMA_LABEL}.jobs WHERE id = $1",  # noqa: S608  # Why: fixture-owned schema identifier; the job id is $1-bound.
+                    job_id,
+                )
+            assert stamped is not None, (
+                "the backend-mediated mutation must land in the client's schema"
+            )
+
+            survivor = asyncio.create_task(
+                _drive_admin_stream(
+                    app, "/admin/sse/queues", hold_until=hold, opened=opened, timeout=30.0
+                )
+            )
+            await asyncio.wait_for(opened.wait(), timeout=5.0)
+            await wait_for_condition(
+                lambda: stream_pool.get_size() - stream_pool.get_idle_size() >= 1,
+                description="the host stream pool carries the LISTEN connection",
+                timeout=10.0,
+            )
+
+            await tq.close()
+
+            assert await asyncio.wait_for(survivor, timeout=8.0) == 200, (
+                "closing the client must end the active stream cleanly"
+            )
+            assert not stream_pool.is_closing(), "TaskQ must never close the host stream pool"
+            assert not render_pool.is_closing(), "TaskQ must never close the host render pool"
+            assert built[1].is_closing()
+
+            closed_page = await client.get("/admin/queues", headers={"Accept": "text/html"})
+            assert closed_page.status_code == 503, closed_page.text[:200]
+
+            await tq.open()
+            assert (await client.get("/admin/queues")).status_code == 200, (
+                "reopening the client restores service on the untouched host pools"
+            )
+
+            # The surface reads the host render pool and nothing else: closing it
+            # while the client is open fails the pages closed rather than
+            # quietly rerouting them onto the client's own pool.
+            await render_pool.close()
+            orphaned = await client.get("/admin/queues", headers={"Accept": "text/html"})
+            assert orphaned.status_code == 503, orphaned.text[:200]
+    finally:
+        hold.set()
+        if survivor is not None and not survivor.done():
+            survivor.cancel()
+            await asyncio.gather(survivor, return_exceptions=True)
+        await render_pool.close()
         await stream_pool.close()
 
 

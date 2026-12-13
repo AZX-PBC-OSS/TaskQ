@@ -137,11 +137,13 @@ def create_app() -> FastAPI:
 
 Points that are easy to get wrong:
 
-- **`client=` is the whole admin wiring.** `create_router(client=tq, ...)`
+- **`client=` is the whole admin lifecycle.** `create_router(client=tq, ...)`
   inherits the client's schema and serves admin reads and mutations from its
   live pool, backend, and Redis client. It reads only `client.schema` at
   construction, so building the bundle before `tq.open()` is supported; the
-  client must be open by `setup_admin_state()`.
+  client must be open by `setup_admin_state()`. Passing `pg_pool=` alongside
+  it is the supported primary-pool override described below; `backend=` and
+  `redis_client=` stay refused because the client owns them.
 - **`setup_admin_state(app, bundle)` is the readiness boundary.** It fails fast
   when nothing is bound, publishes the `taskq_*` state keys, and installs the
   admin error handlers. The complete key inventory is in
@@ -182,6 +184,98 @@ Points that are easy to get wrong:
   environment or `.env` reads. That is the seam for a process that serves
   several apps, or cannot configure itself through global environment
   variables — see [Programmatic settings injection](admin-ui.md#programmatic-settings-injection).
+
+## A dedicated admin render pool beside the client
+
+When the admin's page traffic would compete with the application's own job
+load on the client's pool, give the admin its own pool. `pg_pool=` then serves
+every admin read and pool-mediated write (pages, `/dead-letters`, nested
+progress, workflow polls, mutations and their audit rows, the shared SAML
+replay store), so it must be read-write on the same database and schema as the
+client. The client keeps the schema, the lifecycle, the backend-mediated
+mutations, and the rotating Redis handle.
+
+```python no-exec — needs live PostgreSQL and Redis; reuses close_stream_pool and require_operator from the fences above
+import asyncpg
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from taskq import TaskQ
+from taskq.connections import pool_lifecycle_kwargs, pool_size_kwargs
+from taskq.settings import TaskQSettings
+from taskq.web.admin import create_router, setup_admin_state, teardown_admin_state
+
+
+def create_app(settings: TaskQSettings) -> FastAPI:
+    # The already-loaded settings keep the factory itself free of I/O.
+    tq = TaskQ(settings=settings)
+    # Built before the pools exist, so the routes are registered once per app
+    # and the lifespan's readiness call binds the live client and host pools.
+    bundle = create_router(
+        client=tq,
+        settings=settings,
+        auth_dependency=require_operator,
+        base_path=ADMIN_BASE_PATH,
+    )
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+        render_pool = stream_pool = None
+        try:
+            await tq.open()
+            # Page-render capacity, sized to your admin concurrency; the admin's
+            # pools dial the direct DSN so long-lived sessions never traverse a
+            # transaction pooler.
+            render_pool = await asyncpg.create_pool(
+                str(settings.resolved_pg_dsn_direct),
+                **pool_lifecycle_kwargs(settings),
+                **pool_size_kwargs(1, 4, min_size=0),
+            )
+            stream_pool = await asyncpg.create_pool(
+                str(settings.resolved_pg_dsn_direct),
+                **pool_lifecycle_kwargs(settings),
+                **pool_size_kwargs(1, settings.admin_max_sse_connections, min_size=0),
+            )
+            assert render_pool is not None
+            assert stream_pool is not None
+
+            setup_admin_state(app, bundle, pg_pool=render_pool, stream_pool=stream_pool)
+            yield
+        finally:
+            # Shutdown order: the client first (its close ends active admin LISTEN
+            # streams and returns their stream-pool connections), then the host
+            # pools under a bounded close, then the synchronous admin teardown.
+            try:
+                await tq.close()
+            finally:
+                try:
+                    if stream_pool is not None:
+                        await close_stream_pool(stream_pool)
+                    if render_pool is not None:
+                        await close_stream_pool(render_pool)
+                finally:
+                    teardown_admin_state(app)
+
+    app = FastAPI(lifespan=lifespan)
+    app.include_router(bundle.router, prefix=ADMIN_BASE_PATH)
+    return app
+```
+
+- **The client still owns the outage.** `tq.close()` fails the whole admin
+  surface closed (branded 503 pages, `postgres_unavailable` on the JSON routes,
+  active streams ended) even while `render_pool` is open, and `await tq.open()`
+  restores service with no re-wiring. TaskQ never closes either host pool.
+- **Rotation splits by owner.** `tq.reload_credentials()` rotates the client's
+  pool and Redis handle; a host that rotates its render credential does so on
+  its own schedule by assigning `app.state.taskq_pg_pool` (a later repeated
+  `setup_admin_state(app, bundle)` adopts it), and `taskq_stream_pool` for the
+  LISTEN pool.
+- **Aliases stay in the shared mode they describe.** `pg_pool=tq.pg_pool`
+  normalizes to no override, and `stream_pool=render_pool` normalizes to shared
+  LISTEN mode under the override. Naming the client's pool as `stream_pool`
+  beside a distinct `pg_pool` raises `ValueError` at readiness.
 
 ## Redis: opt out, or let the client own the credential
 
@@ -586,6 +680,8 @@ SSE-slot release paths.
 - The dedicated `stream_pool` dials the direct DSN, sizes `max_size` to your
   dedicated LISTEN budget via `pool_size_kwargs` / `pool_lifecycle_kwargs`, and
   closes with a bounded timeout (with `terminate()` fallback) after `tq.close()`.
+  A host `pg_pool=` render pool beside the client follows the same sizing and
+  closes in the same shutdown step, after the client and before teardown.
 - Unit tests override only `get_tq` and never enter the production lifespan.
 - Integration tests use a disposable migrated database, a live worker with an
   isolated health socket path, and bounded condition-waits instead of sleeps.

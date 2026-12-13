@@ -106,7 +106,7 @@ Three consequences:
 | Client: Redis | `TaskQ(redis_client=...)` (caller-owned) | `TaskQ(redis_factory=...)` or `TaskQ(redis_url=..., redis_provider=...)` | TaskQ-owned; rotated on `reload_interval=` or with `await tq.reload_credentials()`. `TaskQ(enable_redis=False)` opts a client out of Redis entirely, even when its settings carry `redis_url`. |
 | Client: `watch_reclaims` LISTEN conn | `TaskQ(listen_conn=...)` | `TaskQ(pg_conn_factory=...)` | Replaces the DSN-only LISTEN transport; `stream()` polls through the main pool and needs neither |
 | Migrate: locked apply | `apply_pending_locked(conn=...)` | `apply_pending_locked(conn_factory=...)` | `list_applied` / `apply_pending` take an open conn only; no factory |
-| Admin UI | `create_router(pg_pool=..., redis_client=...)` ✓ existing | n/a | Or `taskq ui serve --pg-credential-provider` / `--redis-credential-provider` |
+| Admin UI | `create_router(pg_pool=..., redis_client=...)` ✓ existing | n/a | Or `taskq ui serve --pg-credential-provider` / `--redis-credential-provider`. Beside a `TaskQ` client, `pg_pool=` is the host-owned admin primary pool: `TaskQ.reload_credentials()` rotates the client's pool and Redis handle, while that pool and a host `stream_pool` stay host-rotated (assign `app.state.taskq_pg_pool` / `app.state.taskq_stream_pool`). |
 | CLI: `taskq worker` | n/a | `--pg-credential-provider` / `--redis-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER` / `TASKQ_REDIS_CREDENTIAL_PROVIDER`) | Builds **every** worker role: all four pools (dispatcher, heartbeat, worker, and the conditional per-slot transaction pool), `notify_conn`, `leader_conn`, Redis |
 | CLI: `taskq workgroup start` | n/a | per-worker `pg_credential_provider` / `redis_credential_provider` in the workgroup TOML, else the same env vars; `[supervisor].health_pg_credential_provider` for the supervisor's own health-check pool | Children are `taskq worker` subprocesses and inherit the environment; the TOML fields are forwarded as the child's flags |
 | CLI: `taskq migrate up` / `status` / `disable-hypertables` | n/a | `--pg-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER`) | One-shot connection through the provider |
@@ -437,7 +437,12 @@ is rebuilt on SIGHUP and on the same `TASKQ_RELOAD_INTERVAL` /
 lease-derived cadence (see
 [Token refresh for long-lived pools](#token-refresh-for-long-lived-pools)).
 Every admin route resolves the live pool per request, so a rotation never
-serves from a closed pool. The migration connection (`--migrate`) is
+serves from a closed pool. A host that wires its own `pg_pool=` render pool
+beside a `TaskQ` client (see
+[FastAPI integration](fastapi.md#a-dedicated-admin-render-pool-beside-the-client))
+owns that pool's rotation: the client's `reload_credentials()` moves the
+client's pool and Redis handle only, and the host swaps its pool through
+`app.state.taskq_pg_pool`. The migration connection (`--migrate`) is
 one-shot and takes no schedule.
 
 **Embedding.** The builder behind the worker option is public: use it

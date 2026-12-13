@@ -95,7 +95,13 @@ from taskq.timescale import (
     retention_policy_floor as timescale_retention_policy_floor,
 )
 from taskq.types import ArchiveExpiryResult, PruneResult
-from taskq.web.admin import AdminPoolUnavailableError, teardown_admin_state
+from taskq.web.admin import (
+    AdminBundle,
+    AdminPoolUnavailableError,
+    create_router,
+    setup_admin_state,
+    teardown_admin_state,
+)
 from taskq.web.progress import (
     AdminPoolUnavailableError as ProgressAdminPoolUnavailableError,
 )
@@ -214,6 +220,27 @@ def baseline_pool_unavailable_handler(
         raise ProgressAdminPoolUnavailableError("no live pool serves this request")
     except AdminPoolUnavailableError as refusal:
         return type(refusal), str(refusal)
+
+
+def wire_a_dedicated_admin_pool_beside_a_client(
+    client: TaskQ,
+    render_pool: asyncpg.Pool,
+    stream_pool: asyncpg.Pool,
+) -> AdminBundle:
+    """``pg_pool=`` is the documented admin primary pool override beside
+    ``client=``, and a dedicated ``stream_pool`` may ride the same wiring."""
+    return create_router(client=client, pg_pool=render_pool, stream_pool=stream_pool)
+
+
+def bind_the_admin_pool_override_at_readiness(
+    app: Any,
+    bundle: AdminBundle,
+    client: TaskQ,
+    render_pool: asyncpg.Pool,
+) -> None:
+    """Readiness accepts the same pairing: the client owns the lifecycle and
+    mutations, the pool serves every admin read."""
+    setup_admin_state(app, bundle, client=client, pg_pool=render_pool)
 
 
 def operational_read_dtos_resolve_to_one_class_on_every_import_path(

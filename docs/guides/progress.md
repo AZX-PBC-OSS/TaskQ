@@ -425,7 +425,10 @@ app.include_router(progress_router, prefix="/jobs")
 **The pool-unavailable refusal is public.** When no PostgreSQL pool is bound, or the
 embedded admin's `TaskQ` client is closed, the router raises
 `AdminPoolUnavailableError` and translates it to `503 {"detail": "postgres_unavailable"}`
-with `Retry-After: 2`. The class is exported from `taskq.web.progress` (and
+with `Retry-After: 2`. The admin mount's nested progress routes read the admin's live
+primary pool, which is a `pg_pool=` override when the host supplied one beside `client=`
+(so it must be read-write on the same database and schema). The class is exported from
+`taskq.web.progress` (and
 `taskq.web.admin`, which names the same object), so a host can catch it in its own
 `resolve_pg_pool` resolver or register a baseline 503 exception handler for it at app
 factory time:

@@ -287,8 +287,10 @@ def get_pg_pool(request: Request) -> asyncpg.Pool:
     """Dependency: the live asyncpg pool from ``app.state``.
 
     Resolved on every request, so a pool the host binds in
-    ``setup_admin_state`` after mounting, or one a ``TaskQ`` client rotates,
-    is the one serving. Raises
+    ``setup_admin_state`` after mounting, a ``pg_pool=`` override the host
+    swaps, or one a ``TaskQ`` client rotates, is the one serving. A client's
+    lifecycle is checked first: a closed client refuses even while a live
+    ``pg_pool=`` override sits beside it. Raises
     :class:`~taskq.web.admin.AdminPoolUnavailableError` when the client
     is closed or no pool was ever bound; the error boundary renders that as
     the ``503 postgres_unavailable`` outage.
@@ -334,9 +336,10 @@ def get_stream_pool(request: Request) -> asyncpg.Pool:
     """Dependency: the pool a LISTEN stream takes its dedicated connection from.
 
     The host's dedicated ``stream_pool`` when it wired one, otherwise the live
-    primary pool. Resolved on every call, so the LISTEN consumers (the admin
-    state feed, the holds feed, the flow progress stream) move onto a
-    replacement pool at their next reconnect — whether the host swapped
+    primary pool (the ``pg_pool=`` override when the host supplied one
+    alongside ``client=``). Resolved on every call, so the LISTEN consumers
+    (the admin state feed, the holds feed, the flow progress stream) move onto
+    a replacement pool at their next reconnect — whether the host swapped
     ``app.state.taskq_stream_pool`` or the primary pool rotated under shared
     mode. Raises :class:`~taskq.web.admin.AdminPoolUnavailableError` when no
     pool is live.
@@ -1007,6 +1010,12 @@ class AdminBundle:
     client at construction, ``client`` is that client; one passed to
     ``setup_admin_state`` lives only on ``app.state``. In either shape the
     live pool, backend, and Redis client are read from it on every request.
+    A ``pg_pool`` given *alongside* a client is the admin primary pool
+    override: every admin read and pool-backed write goes through it while
+    the client keeps owning the schema, the lifecycle, the mutations, and the
+    rotating Redis handle. Passing the client's own pool as the override is
+    the same wiring as no override at all and normalizes to the client's
+    pool.
 
     ``settings`` is the resolved :class:`~taskq.settings.TaskQSettings` this
     bundle serves from: the instance the host injected, or the environment
@@ -1166,7 +1175,6 @@ def _resolve_wiring_schema(schema: str | None, client: "TaskQ | None", settings_
 def _reject_client_resource_conflicts(
     *,
     client: "TaskQ | None",
-    pg_pool: asyncpg.Pool | None,
     backend: Backend | None,
     redis_client: Any | None,
     where: str,
@@ -1177,14 +1185,14 @@ def _reject_client_resource_conflicts(
     rotation would move half the surface and leave the other half on the
     caller's handle. Spelled out at construction and readiness time so a host
     learns at startup, not from a page that reads a different database than
-    the one its mutations write.
+    the one its mutations write. A pool is not in this family: ``pg_pool=``
+    alongside a client is the supported admin primary pool override.
     """
     if client is None:
         return
     supplied = [
         name
         for name, value in (
-            ("pg_pool", pg_pool),
             ("backend", backend),
             ("redis_client", redis_client),
         )
@@ -1351,11 +1359,29 @@ def setup_admin_state(
     ``taskq_backend``) and later re-runs ``setup_admin_state(app, bundle)``
     with no replacement arguments for the same active bundle, the live handles
     already published on ``app.state`` are preserved and adopted rather than
-    overwritten with retired handles. ``client=`` wiring serves
+    overwritten with retired handles; an explicitly cleared handle (a live
+    ``None`` on ``taskq_pg_pool``, ``taskq_stream_pool``, ``taskq_backend``, or
+    ``taskq_redis_client``) is adopted as that value, never replaced by a
+    retired construction-time one. ``client=`` wiring serves
     from a :class:`TaskQ` client (its own pool, backend, and Redis client,
     resolved live on every request); the client must be open. A bundle that
     still has no PostgreSQL pool when this returns refuses to start rather
     than serving a router with nothing to read.
+
+    ``pg_pool`` is the admin primary pool: every admin read (pages, clock
+    probes, the bounded read adapter behind ``/dead-letters``, nested progress,
+    workflow polls) and every pool-mediated write (mutations and their audit
+    rows, the shared SAML replay store) goes through it, so it must be
+    read-write on the schema this admin serves. Alongside ``client=`` it is the
+    supported override: the host keeps a dedicated read-sized pool for admin
+    rendering while the client stays authoritative for the schema, the
+    lifecycle, the backend-mediated mutations, and the rotating Redis handle.
+    A closed client fails the whole surface closed even while that pool is
+    open, and reopening it restores service without re-wiring; TaskQ never
+    closes the pool. Passing the client's own pool as the override is the same
+    wiring as no override at all and is stored as such, so the client's
+    rotation keeps flowing through. ``backend=`` and ``redis_client=`` remain
+    refused alongside a client: those are resources it owns.
     Rebinding an already-bound bundle to a *different* pool or client is a
     wiring bug and raises ``ValueError``; installing a different, rebuilt
     bundle replaces the app's state outright. The one construction-time
@@ -1375,7 +1401,11 @@ def setup_admin_state(
     the primary pool under its half-capacity LISTEN budget; a dedicated pool
     may use its whole ``max_size``. The same conflict rule as ``pg_pool``
     applies: a bundle already bound to one ``stream_pool`` cannot be rebound
-    to a different one. TaskQ never closes a host-supplied ``stream_pool``.
+    to a different one. Naming the client's own pool as the stream pool while
+    a distinct ``pg_pool`` override serves the pages is refused: the client's
+    rotation would strand the override and LISTEN would spend the client
+    pool's full dedicated budget. TaskQ never closes a host-supplied
+    ``stream_pool``.
 
     When *app.state* already carries TaskQ-typed values on the legacy
     un-namespaced keys (a host upgraded from the old manual wiring — see
@@ -1443,17 +1473,21 @@ def setup_admin_state(
     )
     if existing_client is None:
         existing_client = bundle.client
-    existing_pool: asyncpg.Pool | None = (
-        getattr(app.state, "taskq_pg_pool", None) if same_bundle else None
-    )
-    if existing_pool is None:
-        existing_pool = bundle.pg_pool
-    # A live ``None`` is a value here, not an absence: a host that set
-    # ``taskq_stream_pool`` to ``None`` moved its LISTEN streams into shared
-    # mode, and re-running setup must not resurrect the retired dedicated pool.
+    # A live ``None`` is a value here, not an absence: a host that set one of
+    # these to ``None`` retired that handle, and re-running setup must not
+    # resurrect the construction-time one.
+    existing_pool: asyncpg.Pool | None = bundle.pg_pool
+    if same_bundle and hasattr(app.state, "taskq_pg_pool"):
+        existing_pool = app.state.taskq_pg_pool
     existing_stream_pool: asyncpg.Pool | None = bundle.stream_pool
     if same_bundle and hasattr(app.state, "taskq_stream_pool"):
         existing_stream_pool = app.state.taskq_stream_pool
+    existing_backend: Backend | None = bundle.backend
+    if same_bundle and hasattr(app.state, "taskq_backend"):
+        existing_backend = app.state.taskq_backend
+    existing_redis_client: Any | None = bundle.redis_client
+    if same_bundle and hasattr(app.state, "taskq_redis_client"):
+        existing_redis_client = app.state.taskq_redis_client
 
     if existing_client is not None and client is not None and client is not existing_client:
         raise ValueError(
@@ -1489,34 +1523,43 @@ def setup_admin_state(
         )
     _reject_client_resource_conflicts(
         client=resolved_client,
-        pg_pool=pg_pool if pg_pool is not None else existing_pool,
-        backend=backend if backend is not None else bundle.backend,
-        redis_client=redis_client if redis_client is not None else bundle.redis_client,
+        # The adopted live handles, not the construction-time fields: attaching
+        # ``client=`` to an active raw bundle that readiness bound a backend or
+        # Redis client on would leave two live resources split across the mount.
+        backend=backend if backend is not None else existing_backend,
+        redis_client=redis_client if redis_client is not None else existing_redis_client,
         where="setup_admin_state",
     )
 
     bound_pool: asyncpg.Pool | None
     bound_backend: Backend | None
     bound_redis_client: Any | None
-    live_pg_pool: asyncpg.Pool | None
+    live_pg_pool: asyncpg.Pool
+    client_pool: asyncpg.Pool | None = None
     if resolved_client is not None:
         # Readiness: reading the live resources is what proves the client is
         # open (an unopened client raises its own ClientNotOpenError naming open()).
         # They are not stored on the bundle - every request resolves them from
         # the client, so its credential rotation needs no re-wiring here.
-        live_pg_pool = resolved_client.pg_pool
+        client_pool = resolved_client.pg_pool
         resolved_redis_client = resolved_client.redis_client
-        bound_pool = None
+        # A distinct pool alongside the client is the admin primary pool
+        # override; the client's own pool is the same wiring as no override and
+        # is normalized away so the client's rotation keeps flowing through.
+        resolved_override = pg_pool if pg_pool is not None else existing_pool
+        bound_pool = (
+            None
+            if resolved_override is None or resolved_override is client_pool
+            else resolved_override
+        )
+        live_pg_pool = client_pool if bound_pool is None else bound_pool
         bound_backend = None
         bound_redis_client = None
     else:
         # Re-running setup for the already-active bundle with no replacement
         # argument keeps the live binding resolved above (a credential
         # rotation's replacement included) instead of a retired handle.
-        if pg_pool is not None:
-            resolved_pool: asyncpg.Pool | None = pg_pool
-        else:
-            resolved_pool = existing_pool
+        resolved_pool = pg_pool if pg_pool is not None else existing_pool
         if resolved_pool is None:
             raise RuntimeError(
                 "setup_admin_state: this bundle has no PostgreSQL pool. Pass "
@@ -1525,18 +1568,8 @@ def setup_admin_state(
                 "nothing to read without one."
             )
         live_pg_pool = resolved_pool
-        if redis_client is not None:
-            resolved_redis_client = redis_client
-        elif same_bundle and hasattr(app.state, "taskq_redis_client"):
-            resolved_redis_client = app.state.taskq_redis_client
-        else:
-            resolved_redis_client = bundle.redis_client
-        if backend is not None:
-            bound_backend = backend
-        elif same_bundle and hasattr(app.state, "taskq_backend"):
-            bound_backend = app.state.taskq_backend
-        else:
-            bound_backend = bundle.backend
+        resolved_redis_client = redis_client if redis_client is not None else existing_redis_client
+        bound_backend = backend if backend is not None else existing_backend
         _reject_backend_schema_mismatch(bound_backend, bundle.schema, where="setup_admin_state")
         bound_pool = resolved_pool
         bound_redis_client = resolved_redis_client
@@ -1549,6 +1582,13 @@ def setup_admin_state(
     )
     if resolved_stream_pool is live_pg_pool:
         resolved_stream_pool = None
+    if client_pool is not None and bound_pool is not None and resolved_stream_pool is client_pool:
+        raise ValueError(
+            "setup_admin_state: stream_pool=client.pg_pool is unsafe with a distinct "
+            "pg_pool= override: client rotation would strand it and LISTEN would receive "
+            "the client pool's full dedicated budget; pass a separate stream_pool or "
+            "omit it to share pg_pool"
+        )
 
     # Why app.state is the only store: a bundle built before its lifespan is
     # typically built once, at module scope, and set up again by every
@@ -1849,24 +1889,32 @@ def create_router(
     lifespan, or that would rather serve from a :class:`TaskQ` client, builds
     the router before anything is open and binds the live resources in
     ``setup_admin_state``. The router reads them per request, so nothing is
-    captured here.
+    captured here. Alongside ``client`` it is the admin primary pool override:
+    every admin read and pool-mediated write goes through it while the client
+    keeps owning the schema, the lifecycle, the mutations, and the rotating
+    Redis handle. It must be read-write on the schema the admin serves, and
+    TaskQ never closes it.
 
     ``client`` wires the admin UI to ``TaskQ``: its schema is inherited (pass
-    ``schema`` only to confirm it), and its live pool, backend, and Redis
-    client serve every route, following ``reload_credentials()`` with no
-    re-wiring. Constructing with a client touches ``client.schema`` only, so
+    ``schema`` only to confirm it), and its live backend and Redis client serve
+    every route, following ``reload_credentials()`` with no re-wiring. Its pool
+    serves admin reads unless a distinct ``pg_pool`` override is given.
+    Constructing with a client touches ``client.schema`` only, so
     this may be called before ``TaskQ.open()``; the client must be open by
-    ``setup_admin_state``. Combining ``client`` with ``pg_pool``, ``backend``,
-    or ``redis_client`` raises ``ValueError``.
+    ``setup_admin_state``. Combining ``client`` with ``backend`` or
+    ``redis_client`` raises ``ValueError``: those are resources it owns.
 
     ``stream_pool`` dedicates a separate pool to the long-lived LISTEN
     connections behind the admin SSE feeds and the workflow progress stream,
     so they cannot consume the primary pool's capacity. A dedicated pool may
     use its whole ``max_size`` for LISTEN streams; the shared primary pool
     keeps half of its ``max_size`` for page renders. It may be combined with
-    ``client`` (the plain long-lived reads stay on the client's primary pool),
-    and TaskQ never closes it — it belongs to the host. Passing the primary
-    pool itself (``stream_pool is pg_pool``) normalizes to shared mode.
+    ``client``, and TaskQ never closes it — it belongs to the host. Passing
+    the primary pool itself (``stream_pool is pg_pool``) normalizes to shared
+    mode. Naming the client's own pool while a distinct ``pg_pool`` override
+    serves the pages is refused by ``setup_admin_state``: the client's
+    rotation would strand the override and LISTEN would consume the client
+    pool's whole dedicated budget.
 
     ``base_path`` is the browser-visible prefix the admin is served under
     (``"/admin"``). It is injected as a Jinja2 global so templates can build
@@ -2042,7 +2090,6 @@ def create_router(
     resolved_schema = _resolve_wiring_schema(schema, client, resolved_settings.schema_name)
     _reject_client_resource_conflicts(
         client=client,
-        pg_pool=pg_pool,
         backend=backend,
         redis_client=redis_client,
         where="create_router",
