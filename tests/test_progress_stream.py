@@ -3408,3 +3408,72 @@ async def test_taskq_progress_stream_replays_the_live_row_before_the_tail() -> N
 
     assert [event.seq for event in events] == [3, 4]
     assert _subscribed_channels(pubsub) == (progress_channel(_SCHEMA_LABEL, _ROOT_ID),)
+
+
+async def test_tree_stream_skips_subscribe_control_acks_without_premature_close() -> None:
+    """Subscribe control acks sitting ahead of live child events must not look
+    like a poll timeout and trigger premature liveness reconciliation.
+
+    Models redis-py's actual get_message semantics: passing
+    ignore_subscribe_messages=True returns None immediately on each control ack,
+    which would run on_timeout -> has_active_descendants while the child's
+    published frames are still arriving behind the acks.
+    """
+    from taskq.client._taskq import TaskQ
+
+    backend = _tree_backend(
+        root_rows=[_row_for(_ROOT_ID, status="succeeded", progress_seq=1)],
+        active_descendants=[True, False],
+    )
+    queue: list[dict[str, object] | None] = [
+        {"type": "subscribe", "channel": b"root", "data": 1},
+        {"type": "subscribe", "channel": b"root:tree", "data": 2},
+        {
+            "type": "message",
+            "data": _progress_event_bytes(
+                seq=1, kind="progress", job_id=_CHILD_ID, root_job_id=_ROOT_ID
+            ),
+        },
+        {
+            "type": "message",
+            "data": _progress_event_bytes(
+                seq=2,
+                kind="state_change",
+                status="succeeded",
+                terminal=True,
+                job_id=_CHILD_ID,
+                root_job_id=_ROOT_ID,
+            ),
+        },
+    ]
+    pubsub = _make_pubsub_mock([])
+
+    async def _redis_py_get_message(
+        *,
+        ignore_subscribe_messages: bool = False,
+        timeout: float = 0.0,  # noqa: ASYNC109  # Why: mirrors redis-py PubSub.get_message(timeout=...) signature.
+    ) -> dict[str, object] | None:
+        if not queue:
+            return None
+        # Non-blocking drain (timeout=0.0) models frames still in flight over
+        # the broker socket when a premature close drains immediately.
+        if timeout == 0.0 and queue[0] is not None and queue[0].get("type") == "message":
+            return None
+        msg = queue.pop(0)
+        if ignore_subscribe_messages and msg is not None and msg.get("type") == "subscribe":
+            return None
+        return msg
+
+    pubsub.get_message = _redis_py_get_message
+    taskq = cast(TaskQ, _taskq_for(backend, redis_client=_tree_redis_client(pubsub)))
+
+    async with asyncio.timeout(5):
+        events = [
+            event
+            async for event in taskq.progress_stream(cast(JobId, _ROOT_ID), include_children=True)
+        ]
+
+    child_events = [event for event in events if event.job_id == _CHILD_ID]
+    assert any(event.kind == "progress" for event in child_events)
+    assert child_events[-1].status == "succeeded"
+    assert child_events[-1].terminal is True
