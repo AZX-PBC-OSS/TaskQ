@@ -521,6 +521,7 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
             map_index=self._map_index,
             attempt=self._claim_attempt,
             claim_epoch=self.claim_epoch,
+            redact=self._redact,
             legacy_step_key=None if self_named else name,
             legacy_iteration_key=(
                 None if self._loop_iteration is None else f"{iter_prefix}{self._loop_iteration}"

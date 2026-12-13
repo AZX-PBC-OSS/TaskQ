@@ -112,6 +112,12 @@ async def _hang_body(ctx: StepContext, params: Ingest) -> str:
     return "never"
 
 
+def _mark_deadline_message(text: str) -> str:
+    """The deadline's persisted message is machinery text with no user input;
+    rewriting it is how a pin observes that the workflow's hook ran there."""
+    return text.replace("start_to_close", "redacted:start_to_close")
+
+
 async def _poll_node_status(
     pool: asyncpg.Pool, schema: str, flow_id: str, step_key: str, want: str
 ) -> None:
@@ -173,6 +179,30 @@ def demo_app_module() -> Iterator[types.ModuleType]:
 
     @app_obj.workflow("hang_flow_declared")
     def hang_flow_declared() -> Promise[object]:
+        return build(
+            step(
+                _hang_body,
+                Ingest(doc_id="d1"),
+                key="solo",
+                max_attempts=2,
+                start_to_close=timedelta(seconds=BOUND_S),
+            )
+        )
+
+    @app_obj.workflow("hang_flow_redacted", redact=_mark_deadline_message)
+    def hang_flow_redacted() -> Promise[object]:
+        return build(
+            step(
+                _hang_body,
+                Ingest(doc_id="d1"),
+                key="solo",
+                max_attempts=1,
+                start_to_close=timedelta(seconds=BOUND_S),
+            )
+        )
+
+    @app_obj.workflow("hang_flow_redacted_retry", redact=_mark_deadline_message)
+    def hang_flow_redacted_retry() -> Promise[object]:
         return build(
             step(
                 _hang_body,
@@ -336,6 +366,54 @@ async def test_hung_step_past_its_bound_burns_the_attempt_and_retries(
     assert row["error_message"] == "start_to_close", row["error_message"]
     ledger = await _ledger_rows(module_pg_pool, schema, flow_id, "solo")
     assert [r["status"] for r in ledger] == ["failed", "failed"], ledger
+
+
+async def test_the_deadline_terminal_persists_the_hook_redacted_message(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: Any,
+    demo_app_module: Any,
+) -> None:
+    """The deadline's exhausted terminal runs the workflow's redact hook.
+
+    The persisted deadline message is machinery text (`start_to_close`) with
+    no user input, so the hook that rewrites it is the observable proof that
+    the hook reached this failure route at all."""
+    schema = module_pg_schema.schema_name
+    compiled = sys.modules[MODULE_NAME].app.get("hang_flow_redacted")  # type: ignore[attr-defined]
+    runner = FlowRunner(compiled, module_pg_pool, schema)
+    flow_id = str((await runner.create_flow(input=Ingest(doc_id="d1"))).flow_id)
+
+    await _drive_until(module_pg_pool, schema, runner, flow_id, "failed")
+    row = await _node_row(module_pg_pool, schema, flow_id, "solo")
+    assert row["status"] == "failed", row["status"]
+    assert row["error_class"] == "TimeoutError", row["error_class"]
+    assert row["error_message"] == "redacted:start_to_close", row["error_message"]
+    ledger = await _ledger_rows(module_pg_pool, schema, flow_id, "solo")
+    assert [r["status"] for r in ledger] == ["failed"], ledger
+    assert ledger[0]["error_message"] == "redacted:start_to_close", dict(ledger[0])
+
+
+async def test_the_deadline_retry_persists_the_hook_redacted_message(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: Any,
+    demo_app_module: Any,
+) -> None:
+    """A non-exhausted deadline writes its failed attempt through the hook too.
+
+    The terminal finalize is not the only persistence point: the retry arm
+    writes the first attempt's ledger message directly before re-pending.
+    """
+    schema = module_pg_schema.schema_name
+    compiled = sys.modules[MODULE_NAME].app.get("hang_flow_redacted_retry")  # type: ignore[attr-defined]
+    runner = FlowRunner(compiled, module_pg_pool, schema)
+    flow_id = str((await runner.create_flow(input=Ingest(doc_id="d1"))).flow_id)
+
+    assert await runner.tick(flow_id)
+    row = await _node_row(module_pg_pool, schema, flow_id, "solo")
+    assert row["status"] == "scheduled", row["status"]
+    ledger = await _ledger_rows(module_pg_pool, schema, flow_id, "solo")
+    assert [r["status"] for r in ledger] == ["failed"], ledger
+    assert ledger[0]["error_message"] == "redacted:start_to_close", dict(ledger[0])
 
 
 async def test_step_within_its_window_is_untouched(

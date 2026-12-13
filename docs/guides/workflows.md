@@ -175,6 +175,24 @@ row becomes claimable by the claim predicate — no status write.
   statement; rows hitting 0 → the guarded fire → only the guard winner
   runs the reducer body (INSIDE tx2) and writes the outbox rows.
 
+**The failure error text is redacted once, before any of those writes.**
+On a failed terminal, `finalize_node` runs the failure error (and its
+traceback when present) through the chain-then-hook pipeline once, then
+applies the persisted message and traceback bounds, so an expanding hook
+cannot grow the stored text past them. The job row, the ledger terminal, the
+absorbed fan-in envelope and the terminal-effect record all persist that
+same redacted value. The workflow's `redact=` hook applies to that text
+the same way it applies everywhere else: the built-in masks run first and
+the hook post-composes on their output. A `capture_policy="none"`
+declaration suppresses the capture row only; the persisted error text is
+still redacted. If the authoring hook itself raises while a failure is
+being persisted, the write fails closed: it stores
+`[redacted: redaction hook failed]`, emits the
+`workflow-redact-hook-failed` warning naming only the hook exception's
+class, and the node settles instead of being left to reclaim. Finalizers
+requested as succeeded or cancelled never invoke the hook and write no
+capture.
+
 ## The reducer body's boundary
 
 A raising reducer rolls tx2 back — the decrement, the fire row and the

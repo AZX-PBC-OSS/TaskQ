@@ -518,3 +518,83 @@ async def test_resolve_reducer_the_definition_fallback(wf_pool: Any, wf_schema: 
     assert ran.get("join") is not True, (
         "the resolution RAN the step body itself — the claim owns the execution; RE-DERIVE THE PIN"
     )
+
+
+# ── _capture.py: the failure-persistence fail-closed hook ───────────────
+
+
+def test_a_raising_hook_fails_closed_to_the_placeholder_and_names_only_its_class() -> None:
+    """Failure persistence settles instead of crashing the terminal write.
+
+    The hook's own exception text is never emitted or persisted: it may embed
+    the very text the hook was asked to mask."""
+    import json
+
+    import structlog
+
+    from taskq.workflows._capture import redact_capture
+
+    def broken(text: str) -> str:
+        raise RuntimeError(f"the hook could not mask {text}")
+
+    with structlog.testing.capture_logs() as logs:
+        persisted = redact_capture("boom tenant-acme", redact=broken, fail_closed=True)
+
+    assert persisted == "[redacted: redaction hook failed]"
+    events = [entry for entry in logs if entry.get("event") == "workflow-redact-hook-failed"]
+    assert len(events) == 1, logs
+    assert events[0]["log_level"] == "warning"
+    assert events[0]["hook_error_class"] == "RuntimeError"
+    emitted = json.dumps(logs)
+    assert "tenant-acme" not in emitted, emitted
+    assert "the hook could not mask" not in emitted, emitted
+
+
+def test_fail_closed_redaction_lets_a_base_exception_propagate() -> None:
+    """Only ``Exception`` is settled: cancellation and shutdown still unwind."""
+    import asyncio
+
+    from taskq.workflows._capture import redact_capture
+
+    def cancel(text: str) -> str:
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        redact_capture("boom", redact=cancel, fail_closed=True)
+
+
+def test_the_hold_context_pipeline_still_raises_loudly_on_a_broken_hook() -> None:
+    """The default mode is loud: an authoring mistake surfaces while the body
+    still runs, instead of persisting a placeholder the author never sees."""
+    from taskq.workflows._capture import redact_hold_context
+
+    def broken(text: str) -> str:
+        raise RuntimeError("broken authoring hook")
+
+    with pytest.raises(RuntimeError, match="broken authoring hook"):
+        redact_hold_context({"reason": "approve"}, redact=broken)
+
+
+def test_build_capture_never_runs_the_hook_again_over_the_redacted_error() -> None:
+    """A non-idempotent hook runs once per string: the engine hands the capture
+    the error it already redacted for persistence, so the builder re-runs only
+    the built-in chain there while still applying the hook to the raw input."""
+    from taskq.workflows._capture import build_capture
+
+    seen: list[str] = []
+
+    def appending(text: str) -> str:
+        seen.append(text)
+        return f"{text}!"
+
+    capture = build_capture(
+        policy="errors-only",
+        node_input="wired args",
+        error="boom!",
+        redact=appending,
+        fail_closed=True,
+        error_already_redacted=True,
+    )
+
+    assert capture == {"input": "wired args!", "error": "boom!"}, capture
+    assert seen == ["wired args"], seen

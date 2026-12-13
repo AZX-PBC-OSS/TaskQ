@@ -24,14 +24,17 @@ Pins (the ticket's numbering, the ones this suite carries):
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from datetime import timedelta
 from typing import Any
 
 import asyncpg
+import pytest
 from pydantic import BaseModel
 
 from taskq._ids import new_uuid
 from taskq.backend._protocol import JobId
+from taskq.exceptions import RetryAfter
 from taskq.workflows import (
     Done,
     FlowRunner,
@@ -65,10 +68,12 @@ def _loop_app(
     max_iterations: int | None = None,
     budget_s: float | None = None,
     initial: object | None = None,
+    redact: Callable[[str], str] | None = None,
+    name: str = "counter_flow",
 ) -> tuple[WorkflowApp, str]:
     app = WorkflowApp()
 
-    @app.workflow("counter_flow")
+    @app.workflow(name, redact=redact)
     def counter_flow() -> Promise[object]:
         return build(
             loop(
@@ -80,14 +85,20 @@ def _loop_app(
             )
         )
 
-    app.get("counter_flow")  # compile + register
-    return app, "counter_flow"
+    app.get(name)  # compile + register
+    return app, name
 
 
 async def _runner_of(
     app: WorkflowApp, name: str, wf_pool: asyncpg.Pool, wf_schema: str
 ) -> FlowRunner:
     return FlowRunner(app.get(name), wf_pool, wf_schema)
+
+
+def _mask_tenant_acme(text: str) -> str:
+    """A per-value hook over a canary word no built-in mask family matches, so
+    a write that lost the hook carries the word verbatim."""
+    return text.replace("tenant-acme", "[tenant]")
 
 
 # ── pin #3: the carry (frozen at spawn, advanced exactly once) ──────────
@@ -998,12 +1009,22 @@ async def test_wrong_shape_body_is_named_loop_body_shape_error_never_fabricated(
     memo replay re-threaded the raw return AS A REFINE — the ledger
     fabricated."""
     calls = {"n": 0}
+    redacted: list[str] = []
+
+    def mark_shape_error(text: str) -> str:
+        redacted.append(text)
+        return text.replace("the loop body returned", "redacted loop body returned")
 
     async def wrong_shape(ctx: StepContext, carry: object) -> object:
         calls["n"] += 1
         return {"not": "the union"}  # neither Done nor Refine — the shape error
 
-    app, name = _loop_app(wrong_shape, max_iterations=5)
+    app, name = _loop_app(
+        wrong_shape,
+        max_iterations=5,
+        redact=mark_shape_error,
+        name="redacted_shape_failure_loop",
+    )
     runner = await _runner_of(app, name, wf_pool, wf_schema)
     flow_id = (await runner.create_flow()).flow_id
     assert await runner.drive(flow_id) == "terminal"
@@ -1021,22 +1042,25 @@ async def test_wrong_shape_body_is_named_loop_body_shape_error_never_fabricated(
     )
     assert row["error_class"] == "LoopBodyShapeError", row["error_class"]
     assert "Done" in (row["error_message"] or "") and "Refine" in (row["error_message"] or "")
-    # the loop node's own terminal carries the typed class; the flow
-    # terminalized.
+    assert row["error_message"].startswith("redacted loop body returned"), row["error_message"]
+    # the loop node's own terminal carries the typed class and the same
+    # redacted message; the flow terminalized.
     node_row = await wf_conn.fetchrow(
-        f'SELECT status, error_class FROM "{wf_schema}".jobs '
+        f'SELECT status, error_class, error_message FROM "{wf_schema}".jobs '
         "WHERE step_key = 'counter' AND (metadata->>'flow_id')::uuid = $1",
         flow_id,
     )
     assert node_row is not None
     assert node_row["error_class"] == "LoopBodyShapeError", node_row["error_class"]
     assert node_row["status"] == "failed"
+    assert node_row["error_message"] == row["error_message"], node_row["error_message"]
     root = await wf_conn.fetchval(f'SELECT status FROM "{wf_schema}".jobs WHERE id = $1', flow_id)
     assert root == "failed"
     # one invocation per iteration — a re-drive never re-runs the body, never
     # re-threads the raw return.
     assert await runner.drive(flow_id) == "terminal"
     assert calls["n"] == 1, calls["n"]
+    assert len(redacted) == 1, redacted
 
 
 async def test_loop_done_success_writes_its_own_succeeded_ledger(
@@ -1339,3 +1363,163 @@ def _exhaust_loop_compiled(schema: str) -> Any:
 
 async def _exhaust_body(ctx: StepContext, carry: Counter) -> object:
     return Refine(feedback=Counter(acc=carry.acc + 1))
+
+
+# ── the failure routes: the workflow's redact hook reaches the loop ──────
+
+
+async def test_loop_body_failure_redacts_the_canary_on_the_node_and_ledger(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """The loop's body-failure exhaust writes the error through the chain and
+    the workflow's hook: the custom canary never reaches the loop node's row
+    or its claim's ledger terminal."""
+
+    async def doomed(ctx: StepContext, carry: object) -> object:
+        raise RuntimeError("loop body boom tenant-acme")
+
+    app, name = _loop_app(
+        doomed, max_iterations=3, redact=_mask_tenant_acme, name="redacted_body_failure_loop"
+    )
+    runner = await _runner_of(app, name, wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id) == "terminal"
+
+    node = await wf_conn.fetchrow(
+        f'SELECT status, error_class, error_message FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'counter' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node is not None and node["status"] == "failed", dict(node or {})
+    assert node["error_class"] == "LoopBodyFailure", node["error_class"]
+    assert "tenant-acme" not in node["error_message"], node["error_message"]
+    assert "[tenant]" in node["error_message"], node["error_message"]
+
+    ledger = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, error_message FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND step_key = 'counter' AND status = 'failed'",
+        flow_id,
+    )
+    assert ledger is not None, "the loop's exhaust wrote no failed ledger terminal"
+    assert "tenant-acme" not in ledger["error_message"], ledger["error_message"]
+    assert "[tenant]" in ledger["error_message"], ledger["error_message"]
+
+
+async def test_loop_body_failure_bounds_the_full_message_after_an_expanding_hook(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """The loop's prefix shares the terminal bound with the redacted body error.
+
+    Bounding only the hook's output before adding the loop's diagnostic prefix
+    would persist more than the terminal limit. The hook still runs once.
+    """
+    from taskq.workflows._progress import MESSAGE_TERMINAL_MAX
+
+    seen: list[str] = []
+
+    def expanding(text: str) -> str:
+        seen.append(text)
+        return f"{text}!{'y' * 1000}"
+
+    async def doomed(ctx: StepContext, carry: object) -> object:
+        raise RuntimeError("loop body boom")
+
+    app, name = _loop_app(
+        doomed,
+        max_iterations=3,
+        redact=expanding,
+        name="bounded_body_failure_loop",
+    )
+    runner = await _runner_of(app, name, wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id) == "terminal"
+
+    node_message = await wf_conn.fetchval(
+        f'SELECT error_message FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'counter' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert isinstance(node_message, str)
+    assert len(node_message) == MESSAGE_TERMINAL_MAX, len(node_message)
+    assert node_message.startswith("the loop body failed: RuntimeError: loop body boom!")
+    assert seen == ["loop body boom"], seen
+
+    ledger_message = await wf_conn.fetchval(
+        f'SELECT error_message FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND step_key = 'counter' AND status = 'failed'",
+        flow_id,
+    )
+    assert ledger_message == node_message, ledger_message
+
+
+@pytest.mark.parametrize("replacement", ["redacted:retry budget exhausted", ""])
+async def test_loop_deferral_exhaustion_redacts_the_persisted_budget_message(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, replacement: str
+) -> None:
+    """The loop's consuming deferral persists the workflow hook's result,
+    including an empty string that removes the whole machinery message."""
+
+    def mark_budget(text: str) -> str:
+        return text.replace("retry budget exhausted", replacement)
+
+    async def always_defers(ctx: StepContext, carry: object) -> object:
+        raise RetryAfter(timedelta(0), consume_budget=True)
+
+    app, name = _loop_app(
+        always_defers,
+        max_iterations=3,
+        redact=mark_budget,
+        name=f"redacted_deferral_failure_loop_{'empty' if not replacement else 'marked'}",
+    )
+    runner = await _runner_of(app, name, wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id) == "terminal"
+
+    node_message = await wf_conn.fetchval(
+        f'SELECT error_message FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'counter' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node_message == replacement, node_message
+    ledger_message = await wf_conn.fetchval(
+        f'SELECT error_message FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND step_key = 'counter' AND status = 'failed'",
+        flow_id,
+    )
+    assert ledger_message == node_message, ledger_message
+
+
+async def test_loop_reclaim_redacts_the_machinery_error(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """The loop's reclaim write (a machinery fault, never a body failure)
+    carries the workflow's hook, so the injected transport error's canary never
+    reaches the crashed ledger row."""
+    from unittest.mock import patch
+
+    async def done_body(ctx: StepContext, carry: object) -> object:
+        return Done(1)
+
+    app, name = _loop_app(
+        done_body, max_iterations=3, redact=_mask_tenant_acme, name="redacted_reclaim_loop"
+    )
+    runner = await _runner_of(app, name, wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+
+    async def fail_iteration_write(*args: Any, **kwargs: Any) -> None:
+        raise asyncpg.exceptions.InterfaceError("injected tenant-acme machinery fault")
+
+    with patch.object(runner, "_record_iteration_terminal", new=fail_iteration_write):
+        await runner.tick(flow_id)
+
+    crashed = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, error_message FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND status = 'crashed'",
+        flow_id,
+    )
+    assert crashed is not None, "the machinery fault did not reclaim the loop"
+    assert "tenant-acme" not in crashed["error_message"], crashed["error_message"]
+    assert "[tenant]" in crashed["error_message"], crashed["error_message"]
+
+    # the cleared-fault re-drive completes the loop (the reclaim never wedged it)
+    assert await runner.drive(flow_id, max_ticks=10) == "terminal"

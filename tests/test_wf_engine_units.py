@@ -55,7 +55,13 @@ def test_pin_11_redact_before_persist(
     # the composer runs the hook instead of the chain (the rejected writer);
     # the capture is built through the shipped build_capture with the mutation
     # in place — the canary lands.
-    def hook_only(text: str, *, redact: Callable[[str], str] | None = None) -> str:
+    def hook_only(
+        text: str,
+        *,
+        redact: Callable[[str], str] | None = None,
+        fail_closed: bool = False,
+    ) -> str:
+        del fail_closed
         return text if redact is None else redact(text)
 
     monkeypatch.setattr(capture_module, "redact_capture", hook_only)
@@ -90,6 +96,39 @@ def test_pin_11_redact_before_persist(
     # A mask landed: the chain's output differs from its input (the tors
     # correlation-token form <head>~<digest>, or the regex masks).
     assert honest["input"] != f"payload with {canary}", dumped
+
+
+def test_fail_closed_capture_settles_every_field_the_hook_touched() -> None:
+    """The failure-capture writer still persists when the hook breaks.
+
+    Each field the hook was applied to becomes the constant placeholder (the
+    fail-closed mandate is a constant, never a partially masked value), one
+    warning per field names only the hook exception's class, and the persisted
+    capture carries no canary."""
+    import structlog
+
+    canary = "AKIAIOSFODNN7EXAMPLE"
+
+    def broken(text: str) -> str:
+        raise RuntimeError("the authoring hook is broken")
+
+    with structlog.testing.capture_logs() as logs:
+        capture = build_capture(
+            policy="errors-only",
+            node_input=f"payload with {canary}",
+            error=f"boom at {canary}",
+            redact=broken,
+            fail_closed=True,
+        )
+
+    assert capture == {
+        "input": "[redacted: redaction hook failed]",
+        "error": "[redacted: redaction hook failed]",
+    }, capture
+    assert canary not in json.dumps(capture), capture
+    events = [entry for entry in logs if entry.get("event") == "workflow-redact-hook-failed"]
+    assert len(events) == 2, logs
+    assert {entry["hook_error_class"] for entry in events} == {"RuntimeError"}
 
 
 # ── Pin 12: canonical-hash (dict-ordering must not matter) ──────────────

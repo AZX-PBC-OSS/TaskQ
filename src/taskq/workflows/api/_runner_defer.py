@@ -77,6 +77,7 @@ face), never its special case.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
@@ -165,6 +166,10 @@ class _DeferHost(Protocol):
     async def _project_auto(
         self, flow_id: JobId, node_id: JobId, kind: str, payload: dict[str, Any]
     ) -> None: ...
+
+    def _redact_hook(self) -> Callable[[str], str] | None:
+        """The workflow's declared redact hook (the terminal door's supplier)."""
+        ...
 
     def _terminal_effect_for(self, node: Any, row: dict[str, Any]) -> TerminalEffect | None: ...
 
@@ -442,6 +447,7 @@ async def route_defer_terminal(
     ledger_id: JobId | None,
     ledger_claimed_at: Any = None,
     capture_policy: Any,
+    redact: Callable[[str], str] | None,
     project_auto: Any,
     outcome: str,
     error_class: str,
@@ -492,6 +498,7 @@ async def route_defer_terminal(
         error_class=error_class,
         error_message=error_message,
         capture_policy=capture_policy,
+        redact=redact,
         map_index=row["map_index"],
         ledger_id=ledger_id,
         ledger_claimed_at=ledger_claimed_at,
@@ -533,6 +540,7 @@ async def policy_retry_defer(
     exc: Exception,
     delay: timedelta,
     capture_policy: Any,
+    redact: Callable[[str], str] | None,
     project_auto: Any,
     terminal_effect: TerminalEffect | None = None,
 ) -> str:
@@ -574,6 +582,7 @@ async def policy_retry_defer(
         ledger_id=ledger_id,
         ledger_claimed_at=ledger_claimed_at,
         capture_policy=capture_policy,
+        redact=redact,
         project_auto=project_auto,
         outcome="cancelled" if cancelled else "failed",
         error_class=error_class,
@@ -712,6 +721,7 @@ class DeferOps(_DeferHost):
             ledger_id=ledger_id,
             ledger_claimed_at=ledger_claimed_at,
             capture_policy=self.compiled.capture,  # pyright: ignore[reportAttributeAccessIssue]  # Why: the declared capture policy rides the compile (the workflow decorator's declaration); the host protocol's compiled is the runner's Any-typed field — the ladder's own call shape.
+            redact=self._redact_hook(),
             project_auto=self._project_auto,
             outcome=outcome,
             error_class=error_class,

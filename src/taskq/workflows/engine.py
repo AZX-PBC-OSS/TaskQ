@@ -86,13 +86,14 @@ from taskq.backend._txn_gucs import deadlock_backoff_seconds
 from taskq.backend.statemachine import assert_valid_transition
 from taskq.constants import CANCEL_ORIGIN_PEER_FAILURE
 from taskq.obs import get_logger
-from taskq.workflows._capture import build_capture
+from taskq.workflows._capture import build_capture, redact_capture
 from taskq.workflows._fork import insert_fork
 from taskq.workflows._policy import (
     TerminalEffect,
     TerminalEffectReason,
     row_retry_curve,
 )
+from taskq.workflows._progress import MESSAGE_TERMINAL_MAX
 from taskq.workflows._reducers import register_flow_reducers
 from taskq.workflows._sql import (
     BLOCKING_REASON_FAILED_PARENT,
@@ -1137,16 +1138,32 @@ async def finalize_node(
 
     # Failure IO-capture rides tx1 (a row already being updated); the success
     # path writes nothing extra ("all" is reserved and does not capture on
-    # success). Captured fields pass through redaction, then the user hook,
-    # then truncation so masked secrets are never persisted.
+    # success). The failure's error text is redacted ONCE, here, before any
+    # writer reads it: tx1's job + ledger rows, tx2's fan-in envelope and the
+    # terminal-effect record all persist this same value. The message and
+    # traceback bounds apply AFTER redaction, so an expanding hook cannot
+    # exceed them and a secret spanning the cut is masked first.
+    # The capture then re-runs only the built-in chain over that redacted
+    # error and the hook over the still-raw input, so a non-idempotent hook
+    # is never invoked twice on one string.
     capture: dict[str, object] | None = None
     if outcome == "failed":
+        if error_message is not None:
+            error_message = redact_capture(error_message, redact=redact, fail_closed=True)[
+                :MESSAGE_TERMINAL_MAX
+            ]
+        if error_traceback is not None:
+            error_traceback = redact_capture(error_traceback, redact=redact, fail_closed=True)[
+                : ErrorInfo.ERROR_TRACEBACK_MAX_CHARS
+            ]
         capture = build_capture(
             policy=capture_policy,
             node_input=node_input,
             error=error_message,
             max_bytes=capture_max_bytes,
             redact=redact,
+            fail_closed=True,
+            error_already_redacted=True,
         )
 
     async def _tx1() -> _Tx1Outcome:

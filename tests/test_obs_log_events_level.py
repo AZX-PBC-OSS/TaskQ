@@ -555,6 +555,9 @@ def test_classification_table_pins() -> None:
         "migrate-status-invalid-index-check-failed",
         "provider-teardown-close-error",
         "provider-teardown-close-timeout",
+        # A workflow author's redact hook raised while a failure was persisted;
+        # the failure-persistence write settles to a placeholder instead.
+        "workflow-redact-hook-failed",
     ):
         assert name in obs_structlog._ANOMALY_EVENTS
     assert set(_DEBUG_ONLY_REPRESENTATIVES) <= obs_structlog._DEBUG_ONLY_EVENTS

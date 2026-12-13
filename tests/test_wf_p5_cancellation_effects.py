@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import enum
 import json
+from collections.abc import Callable
 from datetime import timedelta
 from typing import Any, cast
 
@@ -142,6 +143,7 @@ async def _effect_fixture(
     effect_body: Any,
     work_body: Any | None = None,
     ordinary_sibling: bool = False,
+    redact: Callable[[str], str] | None = None,
 ) -> tuple[FlowRunner, list[FlowRunner], list[JobId], JobId, str]:
     suffix = new_uuid().hex
     calls: list[int] = []
@@ -197,7 +199,7 @@ async def _effect_fixture(
             cursor={"page": 0},
         )
 
-    @app.workflow(name)
+    @app.workflow(name, redact=redact)
     def flow() -> Promise[object]:
         return build(chain_source(chain, source, key="source"))
 
@@ -366,6 +368,46 @@ async def test_terminal_effect_intent_job_and_bounded_replay_are_idempotent(
         await wf_conn.fetchval(f'SELECT status::text FROM "{wf_schema}".jobs WHERE id=$1', flow_id)
         == "failed"
     )
+
+
+@pytest.mark.integration
+async def test_terminal_effect_preserves_an_empty_redacted_error_message(
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    pg_dsn: str,
+) -> None:
+    """A redactor may remove the entire error. The terminal-effect event
+    must carry that empty result instead of substituting a fallback message."""
+
+    async def effect(ctx: StepContext, event: ExhaustionEvent) -> None:
+        return None
+
+    async def fail_with_sensitive_text(ctx: StepContext, item: object) -> _Outcome:
+        raise RuntimeError("sensitive failure text")
+
+    _creator, runners, workers, flow_id, _suffix = await _effect_fixture(
+        wf_pool,
+        wf_schema,
+        pg_dsn,
+        effect_body=effect,
+        work_body=fail_with_sensitive_text,
+        redact=lambda _text: "",
+    )
+    _, source_outcome = await _execute(wf_pool, wf_schema, workers, runners, "source")
+    assert source_outcome == "succeeded"
+    _failed_claim, failed_outcome = await _execute(wf_pool, wf_schema, workers, runners, "work")
+    assert failed_outcome == "laddered"
+
+    intent = await wf_pool.fetchrow(
+        f'SELECT bindings FROM "{wf_schema}".wf_outbox WHERE flow_id=$1', flow_id
+    )
+    assert intent is not None
+    bindings = _document(intent["bindings"])
+    payload = bindings["payload"]
+    assert isinstance(payload, dict)
+    error = payload["error"]
+    assert isinstance(error, dict)
+    assert error["error_message"] == "", error
 
 
 @pytest.mark.integration

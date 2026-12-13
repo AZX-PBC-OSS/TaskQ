@@ -36,7 +36,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, Final, cast
 
+import structlog
 from tors import CompiledRedactor, Rule, truncate_to_bounds, utf8_byte_len
+
+from taskq.obs import get_logger
 
 # Why: private import -- ``mask_credentials`` (the vetted redact chain, tors
 # pre-pass included) is the public wrapper of the exception-rendering paths'
@@ -47,6 +50,18 @@ from tors import CompiledRedactor, Rule, truncate_to_bounds, utf8_byte_len
 from taskq.obs._redact_exc import mask_credentials  # pyright: ignore[reportPrivateUsage]
 
 __all__ = ["build_capture", "redact_capture"]
+
+logger: structlog.stdlib.BoundLogger = get_logger(__name__)
+
+#: The failure-persistence event a raising user hook emits (anomaly class: it
+#: survives every ``TASKQ_LOG_EVENTS_LEVEL``). The row still settles: a
+#: broken hook must never wedge a failure in reclaim.
+REDACT_HOOK_FAILED_EVENT: Final[str] = "workflow-redact-hook-failed"
+
+#: The exact persisted text a failed hook persists in fail-closed mode. A
+#: constant, never a rendering of the hook's own failure: the exception's
+#: message could itself embed the text the hook was meant to mask.
+REDACT_HOOK_FAILED_TEXT: Final[str] = "[redacted: redaction hook failed]"
 
 CAPTURE_POLICY_NONE: Final[str] = "none"
 CAPTURE_POLICY_ERRORS_ONLY: Final[str] = "errors-only"
@@ -91,6 +106,7 @@ def redact_capture(
     text: str,
     *,
     redact: Callable[[str], str] | None = None,
+    fail_closed: bool = False,
 ) -> str:
     """The CHAIN → HOOK pipeline, unconditionally.
 
@@ -99,11 +115,26 @@ def redact_capture(
     cannot recover the masked bytes from that input. The hook's own return
     value is what persists, so it must preserve the masks and must not
     introduce sensitive text from elsewhere.
+
+    *fail_closed* is the failure-persistence mode. A raising hook there must
+    not crash the terminal write and leave the row to wedge in reclaim, so the
+    hook's ``Exception`` is caught, one anomaly warning naming only the
+    exception's class is emitted, and :data:`REDACT_HOOK_FAILED_TEXT` is
+    returned. ``BaseException`` (cancellation, shutdown) always propagates.
+    The default stays loud, and the hold-context surface (which never persists
+    a failure) leaves it off: a broken authoring hook surfaces there while the
+    body still runs.
     """
     chained = mask_credentials(text)
     if redact is None:
         return chained
-    return redact(chained)
+    if not fail_closed:
+        return redact(chained)
+    try:
+        return redact(chained)
+    except Exception as exc:  # Why: fail-closed failure persistence catches the hook only; BaseException (cancellation, shutdown) must propagate.
+        logger.warning(REDACT_HOOK_FAILED_EVENT, hook_error_class=type(exc).__name__)
+        return REDACT_HOOK_FAILED_TEXT
 
 
 def build_capture(
@@ -113,6 +144,8 @@ def build_capture(
     error: str | None,
     max_bytes: int = DEFAULT_CAPTURE_MAX_BYTES,
     redact: Callable[[str], str] | None = None,
+    fail_closed: bool = False,
+    error_already_redacted: bool = False,
 ) -> dict[str, Any] | None:
     """Build the capture payload for a failure-finalize, or ``None``.
 
@@ -122,6 +155,13 @@ def build_capture(
     masks are irreversible, so truncating scrubbed text cannot reveal a
     suffix the mask hid. The hook's returned fields persist, so it must
     preserve the masks and must not introduce sensitive text from elsewhere.
+
+    *error_already_redacted* is the engine's shape: ``finalize_node`` runs the
+    chain → hook pipeline over the error once (the same value it persists as
+    ``jobs.error_message``), so the capture runs the built-in chain over it
+    again but never the hook, so a non-idempotent hook does not transform one
+    string twice. *fail_closed* is threaded to :func:`redact_capture` for
+    every field the builder still redacts.
     """
     if policy not in _CAPTURE_POLICIES:
         raise ValueError(
@@ -134,9 +174,13 @@ def build_capture(
 
     capture: dict[str, Any] = {}
     if node_input is not None:
-        capture["input"] = redact_capture(node_input, redact=redact)
+        capture["input"] = redact_capture(node_input, redact=redact, fail_closed=fail_closed)
     if error is not None:
-        capture["error"] = redact_capture(error, redact=redact)
+        capture["error"] = redact_capture(
+            error,
+            redact=None if error_already_redacted else redact,
+            fail_closed=fail_closed,
+        )
 
     total = sum(utf8_byte_len(v) for v in capture.values())
     if total > max_bytes:

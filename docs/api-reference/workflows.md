@@ -530,12 +530,25 @@ string, and **post-composes on the default chain's
 output** (chain → hook, unconditional), so it never receives the raw text
 that the chain masked. The hook's own return value is what persists: it must
 preserve those masks and must not introduce sensitive text from elsewhere.
-Its signature is `Callable[[str], str]`. The read side's hook is a different
-shape: `HitlClient(pool, schema, redact=…)` receives the whole decoded hold
-payload document (`Callable[[dict[str, Any]], dict[str, Any]]`) after the
-built-in chain has masked it, and returns the document to render. The same
-rule applies there: the document hook must preserve the built-in masks and
-must not introduce sensitive text from elsewhere.
+Its signature is `Callable[[str], str]`. It runs over the run's persisted
+failure text as well as its hold context: a failed node's `error_message`
+(job row, ledger terminal, absorbed fan-in envelope and terminal-effect
+record) passes the chain and then the hook once, with the persisted message
+and traceback bounds applied after redaction. `capture_policy="none"`
+suppresses the capture row only, never that redaction. If the hook raises
+while a failure is persisted, the write fails closed: it stores
+`[redacted: redaction hook failed]` and emits the
+`workflow-redact-hook-failed` warning carrying only the hook exception's
+class (never its message, which could embed the text being masked).
+Finalizers requested as succeeded or cancelled do not invoke the same hook
+and write no capture.
+
+The read side's hook is a different shape: `HitlClient(pool, schema,
+redact=…)` receives the whole decoded hold payload document
+(`Callable[[dict[str, Any]], dict[str, Any]]`) after the built-in chain has
+masked it, and returns the document to render. The same rule applies there:
+the document hook must preserve the built-in masks and must not introduce
+sensitive text from elsewhere.
 
 `@app.actor` is a DIFFERENT decorator from `taskq.actor` but projects
 into the SAME registry/config-sync surface (the config-drift machinery,
