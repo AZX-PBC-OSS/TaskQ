@@ -231,9 +231,9 @@ async def _terminal_write_with_retry[T](
     outcome; a read-back that raises an infra error enters this same retry
     loop instead of degrading to a fence miss. An exhausted budget gets one
     final read-back bounded by the wall time left, and a read-back that
-    cannot run is logged before the original infra error propagates. The
-    read-back never runs on the first attempt: a first-attempt fence miss
-    means the row moved before this worker ever wrote it.
+    cannot run is logged before the original infra error propagates. A
+    first-attempt fence miss never runs the read-back: it means the row
+    moved before this worker ever wrote it.
 
     Not for ``*_with_conn`` writes: those run on the job's own transaction
     connection, and an infra error there has already aborted the
@@ -250,7 +250,12 @@ async def _terminal_write_with_retry[T](
                 and attempt > 1
                 and is_fence_miss(result)
             ):
-                recovered = await recover_committed()
+                remaining_s = budget_s - (monotonic() - started)
+                if remaining_s <= 0:
+                    raise TimeoutError("terminal write recovery budget exhausted")
+                recovered = await shield_with_retrieval(
+                    asyncio.wait_for(recover_committed(), timeout=remaining_s)
+                )
                 if recovered is not None:
                     _log_ack_lost(log, job, write_name=write_name, attempt=attempt)
                     return recovered
@@ -1066,7 +1071,7 @@ async def _handle_retry_after(
     *,
     error_reporter: ErrorReporter | None = None,
 ) -> AttemptOutcome:
-    ack = retry_after_ack_recovery(backend, job, consume_budget=r.consume_budget)
+    ack = retry_after_ack_recovery(backend, job, consume_budget=r.consume_budget, delay=r.delay)
     tri = await _terminal_write_with_retry(
         lambda: backend.mark_retry_after(
             job.id,

@@ -59,7 +59,11 @@ from taskq.exceptions import (
     UnencodableValue,
     WorkerOwnershipMismatch,
 )
-from taskq.obs import record_job_abandoned
+from taskq.obs import (
+    record_job_abandoned,
+    record_job_interrupted,
+    record_job_interrupted_noop,
+)
 from taskq.testing._reads import _read_copy
 
 if TYPE_CHECKING:
@@ -1419,6 +1423,7 @@ async def _mark_interrupted(
         or _fenced(row, worker_id, attempt, claim_epoch)
         or row.cancel_phase != CancelPhase.NONE
     ):
+        record_job_interrupted_noop(None)
         return "noop"
 
     now = self._clock.now()
@@ -1519,6 +1524,13 @@ async def _mark_interrupted(
         to_state=released_status,
         job_id=str(job_id),
         reason="interrupted",
+    )
+    record_job_interrupted(
+        row.actor,
+        held=released_status == "scheduled",
+        job_id=job_id,
+        attempt=attempt,
+        claim_epoch=claim_epoch,
     )
     return released_status
 

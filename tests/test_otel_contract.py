@@ -543,6 +543,116 @@ def test_an_external_caller_without_a_claim_identity_counts_every_call(
     assert len(beta) == 1 and beta[0].value == 1
 
 
+@pytest.mark.parametrize(
+    ("hold", "expected_status", "expected_hold"),
+    [
+        (timedelta(0), "pending", "0"),
+        (timedelta(seconds=10), "scheduled", ">0"),
+    ],
+    ids=["immediate", "held"],
+)
+async def test_in_memory_mark_interrupted_matches_postgres_counter_contract(
+    meter_reader: Any,
+    hold: timedelta,
+    expected_status: str,
+    expected_hold: str,
+) -> None:
+    """``InMemoryBackend.mark_interrupted`` emits the same claim-deduplicated
+    counters as PostgreSQL for acknowledged, fenced-out, and recovered releases."""
+    from datetime import UTC, datetime
+
+    from taskq._ids import new_job_id
+    from taskq.backend._protocol import EnqueueArgs
+    from taskq.testing.clock import FakeClock
+    from taskq.testing.in_memory import InMemoryBackend
+    from taskq.worker._handlers import _terminal_write_with_retry  # pyright: ignore[reportPrivateUsage]
+    from taskq.worker._terminal_ack_recovery import interrupted_ack_recovery
+
+    start = datetime(2026, 1, 1, tzinfo=UTC)
+    backend = InMemoryBackend(clock=FakeClock(start=start))
+    backend.register_actor_config(actor="alpha")
+    worker_id = backend._worker_id  # pyright: ignore[reportPrivateUsage]  # Why: test-only; matches the runner's registered worker id on InMemoryBackend.
+
+    # Enqueue and claim both jobs up front so an immediate release of the first
+    # job cannot be re-claimed ahead of the second.
+    acked_id, recovered_id = new_job_id(), new_job_id()
+    for jid in (acked_id, recovered_id):
+        await backend.enqueue(
+            EnqueueArgs(
+                id=jid,
+                actor="alpha",
+                queue="default",
+                payload={},
+                max_attempts=3,
+                retry_kind="transient",
+                scheduled_at=start,
+            )
+        )
+    claimed = await backend.dispatch_batch(worker_id, ["default"], 2, timedelta(seconds=60))
+    assert len(claimed) == 2
+    acked_job, recovered_job = claimed
+
+    # 1. Acknowledged release emits taskq.jobs.interrupted once and zero noops.
+    outcome = await backend.mark_interrupted(
+        acked_job.id,
+        worker_id,
+        attempt=acked_job.attempt,
+        claim_epoch=acked_job.claim_epoch,
+        hold=hold,
+    )
+    assert outcome == expected_status
+
+    # 2. A second call on the already-released claim fences out and emits noop.
+    fenced = await backend.mark_interrupted(
+        acked_job.id,
+        worker_id,
+        attempt=acked_job.attempt,
+        claim_epoch=acked_job.claim_epoch,
+        hold=hold,
+    )
+    assert fenced == "noop"
+
+    # 3. A committed release with a lost acknowledgement recovers via read-back
+    # and still counts the claim once (never double-counted by statement + read-back).
+    ack = interrupted_ack_recovery(backend, recovered_job)
+    calls = 0
+
+    async def write_with_lost_ack() -> Literal[
+        "pending", "scheduled", "failed:DeadlineExceeded", "noop"
+    ]:
+        nonlocal calls
+        calls += 1
+        result = await backend.mark_interrupted(
+            recovered_job.id,
+            worker_id,
+            attempt=recovered_job.attempt,
+            claim_epoch=recovered_job.claim_epoch,
+            hold=hold,
+        )
+        if calls == 1:
+            raise OSError("connection reset by peer (after COMMIT)")
+        return result
+
+    recovered_outcome = await _terminal_write_with_retry(
+        write_with_lost_ack,
+        log=structlog.get_logger("test"),
+        job=recovered_job,
+        write_name="mark_interrupted",
+        is_fence_miss=ack.is_fence_miss,
+        recover_committed=ack.recover_committed,
+    )
+    assert recovered_outcome == expected_status
+
+    points = counter_data_points(meter_reader, "taskq.jobs.interrupted")
+    assert len(points) == 1
+    assert points[0].attributes == {"actor": "alpha", "hold": expected_hold}
+    assert points[0].value == 2
+    noop_points = counter_data_points(meter_reader, "taskq.jobs.interrupted_noop")
+    assert len(noop_points) == 1
+    assert noop_points[0].attributes == {"actor": ""}
+    assert noop_points[0].value == 2
+
+
 # ── Real path: the leader prune's archive counters ───────────────────────
 #
 # The counter-contract arms run the real sweeps over the module's real

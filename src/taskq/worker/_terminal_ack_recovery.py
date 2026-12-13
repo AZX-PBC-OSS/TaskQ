@@ -34,6 +34,7 @@ same-epoch rows a reclaim sweep can leave behind.
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Literal, assert_never
 
 from taskq._json import sanitize_surrogates
@@ -373,20 +374,49 @@ def snoozed_ack_recovery(
 # ── mark_retry_after ───────────────────────────────────────────────────
 
 
+async def _has_consuming_retry_after_attempt(backend: Backend, job: JobRow) -> bool:
+    """Confirm the attempt row that ``mark_retry_after_consume_true`` writes atomically.
+
+    A zero-delay consuming ``RetryAfter`` lands ``status = 'pending'``, the same
+    status a reclaim sweep or heartbeat isolate stamps when re-pending a row.
+    Checking the attempt record written in the same statement separates them on
+    both PostgreSQL and ``InMemoryBackend``: a consuming ``RetryAfter`` records
+    ``outcome = 'snoozed'`` with ``error_class = 'RetryAfter'`` for this claim's
+    ``(attempt, started_at)``, whereas reclaim and isolate record
+    ``outcome = 'crashed'``.
+    """
+    if job.started_at is None:
+        return False
+    attempts = await backend.get_attempts(job.id)
+    return any(
+        att.attempt == job.attempt
+        and att.started_at == job.started_at
+        and att.outcome == "snoozed"
+        and att.error_class == "RetryAfter"
+        for att in attempts
+    )
+
+
 def retry_after_ack_recovery(
-    backend: Backend, job: JobRow, *, consume_budget: bool
+    backend: Backend, job: JobRow, *, consume_budget: bool, delay: timedelta
 ) -> AckRecovery[RetryAfterWriteResult]:
     """Read back a committed ``mark_retry_after``.
 
     The consuming arm keeps the attempt epoch and adds an attempt row; the
-    non-consuming arm refunds the epoch and bumps ``snooze_count``. A
+    non-consuming arm refunds the epoch and bumps ``snooze_count``. A positive
+    consuming delay lands ``scheduled``, while a zero consuming delay lands
+    ``pending`` and clears ``last_heartbeat_at`` alongside its ``RetryAfter``
+    attempt row, which separates it from a reclaim sweep's ``pending`` row. A
     consuming retry can also refuse on budget, and only that arm writes
     ``MaxAttemptsExceeded`` with the budget message. The deadline arm fails
     closed: its row shape is byte-identical to the reclaim sweep's and the
     shutdown release's.
     """
 
-    def classify(row: JobRow) -> RetryAfterWriteResult | None:
+    async def recover_committed() -> RetryAfterWriteResult | None:
+        row = await backend.get(job.id)
+        if row is None or not _claim_released(row, job):
+            return None
         if row.status == "failed":
             committed = (
                 _attempt_stands(row, job)
@@ -396,13 +426,22 @@ def retry_after_ack_recovery(
             )
             return "failed:MaxAttemptsExceeded" if committed else None
         if consume_budget:
-            committed = (
-                row.status == "scheduled"
-                and _attempt_stands(row, job)
-                and row.interrupt_count == job.interrupt_count
-                and not _finished(row)
-            )
-            return "scheduled" if committed else None
+            if (
+                not _attempt_stands(row, job)
+                or row.interrupt_count != job.interrupt_count
+                or _finished(row)
+            ):
+                return None
+            if row.status == "scheduled":
+                return "scheduled"
+            if (
+                row.status == "pending"
+                and delay <= timedelta(0)
+                and row.last_heartbeat_at is None
+                and await _has_consuming_retry_after_attempt(backend, job)
+            ):
+                return "scheduled"
+            return None
         committed = (
             row.status in ("scheduled", "pending")
             and row.attempt == job.attempt - 1
@@ -413,7 +452,7 @@ def retry_after_ack_recovery(
 
     return AckRecovery(
         is_fence_miss=_outcome_is_noop,
-        recover_committed=_row_read_back(backend, job, classify),
+        recover_committed=recover_committed,
     )
 
 

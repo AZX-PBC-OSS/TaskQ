@@ -1357,17 +1357,27 @@ Two more states worth naming because they mean *infrastructure*, not your code:
   exception never produces `abandoned`, and **shutdown never produces it either**: a deploy
   releases (interrupts) the job back to the fleet instead, the spent attempt standing.
 
-!!! note "Infra failures during the terminal write leave the job `running`, on purpose"
+!!! note "Infra failures during the terminal write: confirmed recovery vs. lease reclaim"
     If Postgres itself errors while recording the outcome, the write is retried for about a
-    second (waits of 50, 200 and 800 ms, four attempts, within a 5 s wall-time budget); if it
-    still has not landed, the row is left `running` and reclaimed by lease expiry (~90 s worst
-    case with defaults) rather than misclassifying an infrastructure blip as your actor's
-    failure. Don't be alarmed by a short-lived `running` row on a dead worker; the sweep owns
-    it. **The reclaim re-runs the attempt**: the actor's work finished but its outcome was
-    never recorded, so this is the at-least-once delivery case that does not involve a worker
-    crash. Actors whose side effects are not naturally idempotent should guard them with
-    `idempotency_key` / `unique_for` on the jobs they enqueue and idempotent writes of their
-    own ([§5](#5-fan-out-at-scale-chunks-cursors-idempotency)).
+    second (waits of 50, 200 and 800 ms, four attempts, within a 5 s wall-time budget). That
+    ends in one of two ways:
+
+    - **Confirmed recovery (`terminal-write-ack-lost-recovered`)**: an earlier attempt
+      committed on Postgres, only its acknowledgement was lost, and the worker's read-back
+      verified the committed row (either after a retry fenced out or on the one bounded
+      check after the budget ran out). The row is already in its committed terminal or
+      deferred state, the worker runs its post-write hooks, state publication and metrics as
+      usual, and the attempt is **not** reclaimed or re-run.
+    - **Unconfirmed failure (`terminal-write-failed`, preceded by
+      `terminal-write-ack-check-failed` if the final read-back itself errored or timed out)**:
+      no commit was confirmed within the budget, so the worker disowns the job rather than
+      misclassifying an infrastructure blip as your actor's failure. If no attempt committed,
+      the row stays `running` until lease expiry reclaims it (~90 s worst case with
+      defaults), and **the reclaim re-runs the attempt**: the actor's work finished but its
+      outcome was never recorded, so this is the at-least-once delivery case that does not
+      involve a worker crash. Actors whose side effects are not naturally idempotent should
+      guard them with `idempotency_key` / `unique_for` on the jobs they enqueue and
+      idempotent writes of their own ([§5](#5-fan-out-at-scale-chunks-cursors-idempotency)).
 
 !!! warning "A routine SIGTERM drain sets the same cancel event an operator cancel does"
     `ctx.cancel_event` / `ctx.should_abort()` fire during *every* rolling deploy's drain phase.

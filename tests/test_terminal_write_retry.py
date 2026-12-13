@@ -41,6 +41,7 @@ from taskq.backend._protocol import (
 )
 from taskq.backend._sql_fragments import DEADLINE_EXCEEDED_MESSAGE
 from taskq.constants import CANCEL_ORIGIN_COOPERATIVE, CANCEL_ORIGIN_FORCED
+from taskq.exceptions import ReservationUnavailable, RetryAfter, Snooze
 from taskq.retry import RetryPolicy, safe_mark_failed_or_retry
 from taskq.settings import WorkerSettings
 from taskq.testing.actor import EmptyPayload, StubActorConfig
@@ -135,7 +136,10 @@ class _BlippingBackend(InMemoryBackend):
 
 
 async def _running_job(
-    backend: InMemoryBackend, *, retry_kind: RetryKind = "non_retryable"
+    backend: InMemoryBackend,
+    *,
+    retry_kind: RetryKind = "non_retryable",
+    max_attempts: int = 1,
 ) -> tuple[JobRow, UUID]:
     backend.register_actor_config(actor=_ACTOR)
     args = EnqueueArgs(
@@ -143,7 +147,7 @@ async def _running_job(
         actor=_ACTOR,
         queue="default",
         payload={},
-        max_attempts=1,
+        max_attempts=max_attempts,
         retry_kind=retry_kind,
         scheduled_at=_START,
     )
@@ -818,6 +822,128 @@ async def test_a_lost_ack_on_cancellation_runs_the_cancel_path_once() -> None:
     assert len(await backend.get_attempts(job.id)) == 1
 
 
+async def test_a_lost_ack_on_snooze_handler_recovers_through_consume_one_job() -> None:
+    """``_handle_snooze`` recovers a committed snooze whose ack was lost."""
+    backend = _LostAckBackend(clock=FakeClock(start=_START), lost_write="mark_snoozed")
+    job, worker_id = await _running_job(backend)
+
+    async def snoozing_actor(_job: object, _ctx: Any) -> object:
+        raise Snooze(timedelta(seconds=30))
+
+    with structlog.testing.capture_logs() as captured:
+        outcome = await consume_one_job(
+            backend,
+            job,
+            worker_id,
+            run_actor=snoozing_actor,  # type: ignore[arg-type]  # Why: test actor takes (job_row, ctx) positionally.
+            actor_config=StubActorConfig(retry=RetryPolicy(jitter=0.0)),
+            payload_type=EmptyPayload,
+            clock=FakeClock(start=_START),
+        )
+
+    assert outcome == "scheduled"
+    row = await backend.get(job.id)
+    assert row is not None and row.status == "scheduled"
+    assert row.snooze_count == 1
+    assert backend.write_calls == 2
+    assert len(_ack_lost_events(captured)) == 1
+    assert any(e.get("event") == "state-change" and e.get("cause") == "Snooze" for e in captured)
+
+
+@pytest.mark.parametrize(
+    ("delay", "expected_status"),
+    [(timedelta(seconds=5), "scheduled"), (timedelta(0), "pending")],
+    ids=["delayed", "immediate"],
+)
+async def test_a_lost_ack_on_retry_after_handler_recovers_through_consume_one_job(
+    delay: timedelta,
+    expected_status: str,
+) -> None:
+    """``_handle_retry_after`` recovers both delayed and zero-delay consuming retries."""
+    backend = _LostAckBackend(clock=FakeClock(start=_START), lost_write="mark_retry_after")
+    job, worker_id = await _running_job(backend, retry_kind="transient", max_attempts=3)
+
+    async def retry_after_actor(_job: object, _ctx: Any) -> object:
+        raise RetryAfter(delay, consume_budget=True)
+
+    with structlog.testing.capture_logs() as captured:
+        outcome = await consume_one_job(
+            backend,
+            job,
+            worker_id,
+            run_actor=retry_after_actor,  # type: ignore[arg-type]  # Why: test actor takes (job_row, ctx) positionally.
+            actor_config=StubActorConfig(retry=RetryPolicy(jitter=0.0)),
+            payload_type=EmptyPayload,
+            clock=FakeClock(start=_START),
+        )
+
+    assert outcome == "scheduled"
+    row = await backend.get(job.id)
+    assert row is not None and row.status == expected_status
+    assert backend.write_calls == 2
+    assert len(_ack_lost_events(captured)) == 1
+    assert any(
+        e.get("event") == "state-change" and e.get("cause") == "RetryAfter" for e in captured
+    )
+
+
+async def test_a_lost_ack_on_reservation_denied_handler_recovers_through_consume_one_job() -> None:
+    """``_handle_reservation_class_denied`` recovers a committed denial deferral."""
+    backend = _LostAckBackend(clock=FakeClock(start=_START), lost_write="mark_snoozed")
+    job, worker_id = await _running_job(backend)
+
+    async def denied_actor(_job: object, _ctx: Any) -> object:
+        raise ReservationUnavailable("bucket_a", timedelta(seconds=15))
+
+    with structlog.testing.capture_logs() as captured:
+        outcome = await consume_one_job(
+            backend,
+            job,
+            worker_id,
+            run_actor=denied_actor,  # type: ignore[arg-type]  # Why: test actor takes (job_row, ctx) positionally.
+            actor_config=StubActorConfig(retry=RetryPolicy(jitter=0.0)),
+            payload_type=EmptyPayload,
+            clock=FakeClock(start=_START),
+        )
+
+    assert outcome == "scheduled"
+    row = await backend.get(job.id)
+    assert row is not None and row.status == "scheduled"
+    assert row.rate_limit_blocked_count == 1
+    assert backend.write_calls == 2
+    assert len(_ack_lost_events(captured)) == 1
+    assert any(
+        e.get("event") == "state-change" and e.get("cause") == "ReservationUnavailable"
+        for e in captured
+    )
+
+
+async def test_a_lost_ack_on_consumer_shutdown_release_recovers_without_cancelling() -> None:
+    """``consume_one_job`` recovers a shutdown ``mark_interrupted`` and does not fall through."""
+    backend = _LostAckBackend(clock=FakeClock(start=_START), lost_write="mark_interrupted")
+    job, worker_id = await _running_job(backend)
+    redis_client = RecordingStateChangeRedis()
+    deps = _ConsumerDeps()
+    deps.shutdown_phase = ShutdownPhase.CANCELLING
+    deps.redis_client = redis_client
+    deps.settings = _settings()
+
+    captured = await _cancelled_consume(backend, job, worker_id, deps)
+
+    row = await backend.get(job.id)
+    assert row is not None and row.status == "pending"
+    assert row.interrupt_count == 1
+    assert backend.write_calls == 2, "recovered release must not fall through to mark_cancelled"
+    assert len(_ack_lost_events(captured)) == 1
+    assert any(
+        e.get("event") == "state-change" and e.get("reason") == "interrupted" for e in captured
+    )
+    interrupted_publishes = [
+        payload for _, payload in redis_client.published if '"status":"pending"' in payload
+    ]
+    assert interrupted_publishes, "recovered shutdown release must still publish its state change"
+
+
 async def test_a_lost_ack_on_the_final_attempt_runs_the_success_hook() -> None:
     """Recovery with no retry left still reaches the consumer's success hook."""
     backend = _LostAckBackend(clock=FakeClock(start=_START), lost_write="mark_succeeded", blips=3)
@@ -1135,15 +1261,14 @@ async def test_a_failed_final_check_reports_the_original_error() -> None:
     )
 
 
-async def test_a_timed_out_final_check_reports_the_original_error(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_a_timed_out_final_check_reports_the_original_error() -> None:
     """The final read cannot outlive its small remaining budget or hide the write error."""
-    from taskq.worker import _handlers
-
-    monkeypatch.setattr(_handlers, "_TERMINAL_WRITE_BUDGET", timedelta(milliseconds=100))
     job = make_job_row()
     write_error = OSError("connection reset by peer")
+    clock = iter([0.0, 4.98, 4.98])
+
+    def monotonic() -> float:
+        return next(clock, 4.98)
 
     async def failed_write() -> bool:
         raise write_error
@@ -1158,6 +1283,7 @@ async def test_a_timed_out_final_check_reports_the_original_error(
             log=structlog.get_logger("test"),
             job=job,
             write_name="mark_succeeded",
+            monotonic=monotonic,
             is_fence_miss=lambda landed: landed is False,
             recover_committed=slow_read_back,
         )
@@ -1166,6 +1292,106 @@ async def test_a_timed_out_final_check_reports_the_original_error(
     checks = _events(captured, "terminal-write-ack-check-failed")
     assert [event["infra_error_class"] for event in checks] == ["TimeoutError"]
     assert "infra_error_message" not in checks[0]
+
+
+async def test_a_hung_retry_fence_miss_read_back_is_bounded_by_the_terminal_write_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A parked read-back after a retry fence miss times out within the remaining budget."""
+    from taskq.worker import _handlers
+
+    monkeypatch.setattr(
+        _handlers,
+        "_TERMINAL_WRITE_BACKOFF",
+        (timedelta(0), timedelta(0), timedelta(0)),
+    )
+    job = make_job_row()
+    write_calls = 0
+    read_calls = 0
+    # started=0.0, attempt-1 budget check=0.0, attempt-2 fence-miss read-back
+    # remaining=0.02s, post-timeout budget check=5.01s (exhausted), final-check
+    # remaining=-0.01s (skipped).
+    clock = iter([0.0, 0.0, 4.98, 5.01, 5.01])
+
+    def monotonic() -> float:
+        return next(clock, 5.01)
+
+    async def write() -> bool:
+        nonlocal write_calls
+        write_calls += 1
+        if write_calls == 1:
+            raise OSError("connection reset by peer (after COMMIT)")
+        return False
+
+    async def hung_read_back() -> bool | None:
+        nonlocal read_calls
+        read_calls += 1
+        await asyncio.Event().wait()
+        return None
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(
+            _terminal_write_with_retry(
+                write,
+                log=structlog.get_logger("test"),
+                job=job,
+                write_name="mark_succeeded",
+                monotonic=monotonic,
+                is_fence_miss=lambda landed: landed is False,
+                recover_committed=hung_read_back,
+            ),
+            timeout=2.0,
+        )
+
+    assert write_calls == 2
+    assert read_calls == 1
+
+
+async def test_a_retry_fence_miss_with_no_budget_left_fails_closed_instead_of_noop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the wall-time budget is already spent, a retry fence miss raises instead of
+    returning a silent noop or starting an unbounded read-back."""
+    from taskq.worker import _handlers
+
+    monkeypatch.setattr(
+        _handlers,
+        "_TERMINAL_WRITE_BACKOFF",
+        (timedelta(0), timedelta(0), timedelta(0)),
+    )
+    job = make_job_row()
+    write_calls = 0
+    read_calls = 0
+    clock = iter([0.0, 0.0, 6.0, 6.0, 6.0])
+
+    def monotonic() -> float:
+        return next(clock, 6.0)
+
+    async def write() -> bool:
+        nonlocal write_calls
+        write_calls += 1
+        if write_calls == 1:
+            raise OSError("connection reset by peer (after COMMIT)")
+        return False
+
+    async def read_back() -> bool | None:
+        nonlocal read_calls
+        read_calls += 1
+        return True
+
+    with pytest.raises(TimeoutError):
+        await _terminal_write_with_retry(
+            write,
+            log=structlog.get_logger("test"),
+            job=job,
+            write_name="mark_succeeded",
+            monotonic=monotonic,
+            is_fence_miss=lambda landed: landed is False,
+            recover_committed=read_back,
+        )
+
+    assert write_calls == 2
+    assert read_calls == 0
 
 
 async def test_a_lost_ack_is_recovered_after_a_read_back_error() -> None:
@@ -1466,6 +1692,7 @@ async def test_a_lost_ack_on_a_denied_deferrals_deadline_recovers_the_failure() 
 async def test_a_lost_ack_on_a_consuming_retry_after_recovers_the_retry() -> None:
     backend = _LostAckBackend(clock=FakeClock(start=_START), lost_write="mark_retry_after")
     job = _plant(backend, _running())
+    delay = timedelta(seconds=5)
 
     result, captured = await _terminal_write(
         backend,
@@ -1475,21 +1702,51 @@ async def test_a_lost_ack_on_a_consuming_retry_after_recovers_the_retry() -> Non
             backend.mark_retry_after,
             job.id,
             _WRITE_WORKER,
-            timedelta(seconds=5),
+            delay,
             consume_budget=True,
             attempt=job.attempt,
             claim_epoch=job.claim_epoch,
         ),
-        retry_after_ack_recovery(backend, job, consume_budget=True),
+        retry_after_ack_recovery(backend, job, consume_budget=True, delay=delay),
     )
 
     assert result == "scheduled"
     assert len(_ack_lost_events(captured)) == 1
 
 
+async def test_a_lost_ack_on_a_zero_delay_consuming_retry_after_recovers_the_pending_row() -> None:
+    """A zero-delay consuming ``RetryAfter`` commits ``status='pending'`` and still recovers."""
+    backend = _LostAckBackend(clock=FakeClock(start=_START), lost_write="mark_retry_after")
+    job, worker_id = await _running_job(backend, retry_kind="transient", max_attempts=3)
+    delay = timedelta(0)
+
+    result, captured = await _terminal_write(
+        backend,
+        job,
+        "mark_retry_after",
+        partial(
+            backend.mark_retry_after,
+            job.id,
+            worker_id,
+            delay,
+            consume_budget=True,
+            attempt=job.attempt,
+            claim_epoch=job.claim_epoch,
+        ),
+        retry_after_ack_recovery(backend, job, consume_budget=True, delay=delay),
+    )
+
+    assert result == "scheduled"
+    row = await backend.get(job.id)
+    assert row is not None and row.status == "pending"
+    assert row.last_heartbeat_at is None
+    assert len(_ack_lost_events(captured)) == 1
+
+
 async def test_a_lost_ack_on_a_non_consuming_retry_after_recovers_the_deferral() -> None:
     backend = _LostAckBackend(clock=FakeClock(start=_START), lost_write="mark_retry_after")
     job = _plant(backend, _running())
+    delay = timedelta(seconds=5)
 
     result, captured = await _terminal_write(
         backend,
@@ -1499,12 +1756,12 @@ async def test_a_lost_ack_on_a_non_consuming_retry_after_recovers_the_deferral()
             backend.mark_retry_after,
             job.id,
             _WRITE_WORKER,
-            timedelta(seconds=5),
+            delay,
             consume_budget=False,
             attempt=job.attempt,
             claim_epoch=job.claim_epoch,
         ),
-        retry_after_ack_recovery(backend, job, consume_budget=False),
+        retry_after_ack_recovery(backend, job, consume_budget=False, delay=delay),
     )
 
     assert result == "scheduled"
@@ -1516,6 +1773,7 @@ async def test_a_lost_ack_on_a_non_consuming_retry_after_recovers_the_deferral()
 async def test_a_lost_ack_on_the_retry_budget_exhaustion_recovers_the_failure() -> None:
     backend = _LostAckBackend(clock=FakeClock(start=_START), lost_write="mark_retry_after")
     job = _plant(backend, _running(attempt=3, max_attempts=3, retry_kind="transient"))
+    delay = timedelta(seconds=5)
 
     result, captured = await _terminal_write(
         backend,
@@ -1525,12 +1783,12 @@ async def test_a_lost_ack_on_the_retry_budget_exhaustion_recovers_the_failure() 
             backend.mark_retry_after,
             job.id,
             _WRITE_WORKER,
-            timedelta(seconds=5),
+            delay,
             consume_budget=True,
             attempt=job.attempt,
             claim_epoch=job.claim_epoch,
         ),
-        retry_after_ack_recovery(backend, job, consume_budget=True),
+        retry_after_ack_recovery(backend, job, consume_budget=True, delay=delay),
     )
 
     assert result == "failed:MaxAttemptsExceeded"
@@ -1685,6 +1943,7 @@ async def test_an_interruption_is_not_this_writes_consuming_retry_after() -> Non
         claim_epoch=stale.claim_epoch,
         hold=timedelta(seconds=30),
     )
+    delay = timedelta(seconds=5)
 
     result, captured = await _terminal_write(
         backend,
@@ -1695,13 +1954,13 @@ async def test_an_interruption_is_not_this_writes_consuming_retry_after() -> Non
                 backend.mark_retry_after,
                 stale.id,
                 _WRITE_WORKER,
-                timedelta(seconds=5),
+                delay,
                 consume_budget=True,
                 attempt=stale.attempt,
                 claim_epoch=stale.claim_epoch,
             )
         ),
-        retry_after_ack_recovery(backend, stale, consume_budget=True),
+        retry_after_ack_recovery(backend, stale, consume_budget=True, delay=delay),
     )
 
     assert result == "noop"
@@ -1711,9 +1970,8 @@ async def test_an_interruption_is_not_this_writes_consuming_retry_after() -> Non
 async def test_a_sweep_re_pended_row_is_not_this_writes_consuming_retry_after() -> None:
     """A consuming retry keeps its attempt epoch, and so does the reclaim
     sweep's re-pend of this very claim, so a ``pending`` row cannot prove
-    which writer moved it: the consuming arm admits ``scheduled`` only, and
-    the outcome stays a noop rather than crediting a reclaimed row as this
-    attempt's retry."""
+    which writer moved it for a positive delay: the outcome stays a noop
+    rather than crediting a reclaimed row as this attempt's retry."""
     backend = _LostAckBackend(clock=FakeClock(start=_START), lost_write="mark_retry_after", blips=1)
     stale = _running()
     _plant(
@@ -1726,6 +1984,7 @@ async def test_a_sweep_re_pended_row_is_not_this_writes_consuming_retry_after() 
             finished_at=None,
         ),
     )
+    delay = timedelta(seconds=5)
 
     result, captured = await _terminal_write(
         backend,
@@ -1735,12 +1994,48 @@ async def test_a_sweep_re_pended_row_is_not_this_writes_consuming_retry_after() 
             backend.mark_retry_after,
             stale.id,
             _WRITE_WORKER,
-            timedelta(seconds=5),
+            delay,
             consume_budget=True,
             attempt=stale.attempt,
             claim_epoch=stale.claim_epoch,
         ),
-        retry_after_ack_recovery(backend, stale, consume_budget=True),
+        retry_after_ack_recovery(backend, stale, consume_budget=True, delay=delay),
+    )
+
+    assert result == "noop"
+    assert _ack_lost_events(captured) == []
+
+
+async def test_a_sweep_re_pended_row_is_not_this_writes_zero_delay_consuming_retry_after() -> None:
+    """Even for a zero-delay consuming retry, a reclaim-sweep ``pending`` row
+    stays a noop: the sweep leaves ``last_heartbeat_at`` set and records a
+    ``crashed`` attempt rather than a ``RetryAfter`` attempt."""
+    clock = FakeClock(start=_START)
+    backend = _LostAckBackend(clock=clock, lost_write="mark_retry_after", blips=1)
+    stale, worker_id = await _running_job(backend, retry_kind="transient", max_attempts=3)
+    clock.advance(timedelta(seconds=120))
+    reclaimed = await backend.reclaim_expired_locks(
+        cancel_grace=timedelta(seconds=5),
+        cleanup_grace=timedelta(seconds=5),
+    )
+    assert reclaimed == 1
+    re_pended = await backend.get(stale.id)
+    assert re_pended is not None and re_pended.status == "pending"
+
+    result, captured = await _terminal_write(
+        backend,
+        stale,
+        "mark_retry_after",
+        partial(
+            backend.mark_retry_after,
+            stale.id,
+            worker_id,
+            timedelta(0),
+            consume_budget=True,
+            attempt=stale.attempt,
+            claim_epoch=stale.claim_epoch,
+        ),
+        retry_after_ack_recovery(backend, stale, consume_budget=True, delay=timedelta(0)),
     )
 
     assert result == "noop"
@@ -1812,6 +2107,7 @@ async def test_a_plain_snoozes_deadline_failure_stays_a_noop() -> None:
 async def test_a_retry_afters_deadline_failure_stays_a_noop() -> None:
     backend = _LostAckBackend(clock=FakeClock(start=_START), lost_write="mark_retry_after")
     job = _plant(backend, _running(schedule_to_close=_START))
+    delay = timedelta(seconds=30)
 
     result, captured = await _terminal_write(
         backend,
@@ -1821,12 +2117,12 @@ async def test_a_retry_afters_deadline_failure_stays_a_noop() -> None:
             backend.mark_retry_after,
             job.id,
             _WRITE_WORKER,
-            timedelta(seconds=30),
+            delay,
             consume_budget=True,
             attempt=job.attempt,
             claim_epoch=job.claim_epoch,
         ),
-        retry_after_ack_recovery(backend, job, consume_budget=True),
+        retry_after_ack_recovery(backend, job, consume_budget=True, delay=delay),
     )
 
     assert result == "noop"

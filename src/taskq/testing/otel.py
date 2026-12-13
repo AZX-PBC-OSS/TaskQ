@@ -312,10 +312,12 @@ def reset_otel_gauge_caches() -> None:
     heartbeat consecutive failures, disabled schedules, the slot-pool and
     isolated-process-pool sources, the cancel-pending count, the dead-letter
     depth and oldest-episode age, the dead-letter prune-backlog pair, and the
-    wf-progress per-(workflow, state) counts) plus the three label-admission sets and
-    the cron failure-level ledger, emitter-side process globals the
-    cardinality tests were already forced to pin per test because a prior
-    test's admissions widen a later test's boundary.  Deliberately not
+    wf-progress per-(workflow, state) counts) plus the three label-admission sets,
+    the cron failure-level ledger, and the interrupted-release deduplication
+    history, emitter-side process globals the
+    cardinality and contract tests depend on resetting between tests because a
+    prior test's state can widen a later test's boundary or suppress a reused
+    claim identity.  Deliberately not
     reset:
     ``_lazy_counters`` / ``_lazy_histograms`` (memoized per meter
     identity; a stale entry self-replaces on the first call after a meter
@@ -378,6 +380,7 @@ def reset_otel_gauge_caches() -> None:
     otel_mod._cron_actor_label_values.clear()  # pyright: ignore[reportPrivateUsage]  # Why: same seam and same exemption as above.
     otel_mod._bucket_label_values.clear()  # pyright: ignore[reportPrivateUsage]  # Why: same seam and same exemption as above.
     otel_mod._cron_failure_levels.clear()  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
+    otel_mod._interrupted_releases.clear()  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above, checked and mutated only on the event-loop thread, so in-place clear matches the sibling emitter-side ledgers.
 
 
 @pytest.fixture(autouse=True)
