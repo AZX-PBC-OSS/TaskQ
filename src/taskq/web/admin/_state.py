@@ -12,7 +12,7 @@ Live resolution, never a cached copy: a host that constructs the admin router
 before its lifespan opens the pool, or that hands over a :class:`TaskQ` client
 which :meth:`TaskQ.reload_credentials` later rotates, has the current resource
 read on every request. A closed client or an unbound deferred pool is reported
-as :class:`~taskq.web._readiness.AdminPoolUnavailableError`, which the error
+as :class:`~taskq.web.admin.AdminPoolUnavailableError`, which the error
 boundary renders as the same ``503 postgres_unavailable`` outage a dead
 database answers.
 

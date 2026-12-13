@@ -22,7 +22,7 @@ pytest.importorskip("jinja2")
 
 import taskq.web._sse_limit as _sse_limit_mod
 from taskq.testing.assertions import wait_for_condition
-from taskq.web.admin._state import AdminPoolUnavailableError
+from taskq.web.admin import AdminPoolUnavailableError
 from tests._sse_asgi import (
     open_sse_stream as _open_stream_status,
 )

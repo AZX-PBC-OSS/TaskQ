@@ -420,7 +420,7 @@ def _replay_store_for(request: Request, fallback: _SamlReplayStore) -> _SamlRepl
     a replay on that replica. When the wiring is TaskQ's and the pool or schema
     is not resolvable (a deferred binding that was never completed, a closed
     ``TaskQ`` client, or an incomplete manual wiring) this raises
-    :class:`~taskq.web.admin._state.AdminPoolUnavailableError`, which
+    :class:`~taskq.web.admin.AdminPoolUnavailableError`, which
     the callback's error path turns into a refused login - fail closed, never
     a session minted on weaker state.
     """

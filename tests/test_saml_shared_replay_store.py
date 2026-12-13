@@ -437,7 +437,7 @@ def test_store_selection_wires_postgres_only_when_the_admin_pool_is_present(
     a process-local fallback would silently accept a replay on this replica.
     No resolvable live pool there refuses the store instead of falling back.
     """
-    from taskq.web._readiness import AdminPoolUnavailableError  # pyright: ignore[reportPrivateUsage]  # Why: the readiness refusal under test; a private leaf, not a public surface.
+    from taskq.web.admin import AdminPoolUnavailableError
     from taskq.web.admin.auth.saml import (  # pyright: ignore[reportPrivateUsage]  # Why: the selection under test is the wiring; these are not public API.
         _InProcessSamlReplayStore,
         _PostgresSamlReplayStore,
@@ -494,7 +494,7 @@ def test_namespaced_wiring_without_a_live_pool_fails_closed() -> None:
     a closed client both refuse the login instead.
     """
     from taskq.exceptions import ClientNotOpenError
-    from taskq.web._readiness import AdminPoolUnavailableError  # pyright: ignore[reportPrivateUsage]  # Why: the refusal under test; a private leaf, not a public surface.
+    from taskq.web.admin import AdminPoolUnavailableError
     from taskq.web.admin.auth.saml import (  # pyright: ignore[reportPrivateUsage]  # Why: the selection under test is the wiring; not public API.
         _InProcessSamlReplayStore,
         _replay_store_for,

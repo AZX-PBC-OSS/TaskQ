@@ -55,6 +55,7 @@ from taskq.settings import TaskQSettings
 from taskq.web._sse_limit import acquire_pool_listen_slot
 from taskq.web.admin import (
     AdminBundle,
+    AdminPoolUnavailableError,
     create_router,
     get_base_path,
     get_csrf_token,
@@ -74,7 +75,6 @@ from taskq.web.admin._factory import (  # pyright: ignore[reportPrivateUsage]  #
 )
 from taskq.web.admin._state import (  # pyright: ignore[reportPrivateUsage]  # Why: the live-resolution leaf is the contract these tests pin; it is not a public surface.
     _ADMIN_STATE_ATTRS,
-    AdminPoolUnavailableError,
     resolve_live_backend,
 )
 from taskq.web.progress import create_router as create_progress_router
@@ -760,6 +760,51 @@ def test_teardown_restores_the_host_handlers_the_admin_displaced(
     teapot = client.get("/host-teapot")
     assert teapot.status_code == 418
     assert teapot.text == "host http", "the rebuilt stack must dispatch to the host's own handler"
+
+
+def test_pool_unavailable_handler_survives_admin_setup_and_teardown(
+    stub_pool: _StubPool,
+) -> None:
+    """The host's baseline pool-outage handler works before setup, delegates
+    outside the active admin mount, and returns after teardown."""
+
+    def host_pool_handler(_request: Request, _exc: AdminPoolUnavailableError) -> PlainTextResponse:
+        return PlainTextResponse(
+            "host pool unavailable", status_code=503, headers={"Retry-After": "17"}
+        )
+
+    app = FastAPI()
+    app.add_exception_handler(AdminPoolUnavailableError, host_pool_handler)
+
+    @app.get("/host-pool")
+    async def host_pool() -> None:  # pyright: ignore[reportUnusedFunction]  # Why: registered through the FastAPI decorator.
+        raise AdminPoolUnavailableError("host resolver has no live pool")
+
+    client = TestClient(app)
+    bundle = _deferred_bundle()
+    app.include_router(bundle.router, prefix="/admin")
+
+    def assert_host_handler_answers(path: str = "/host-pool") -> None:
+        response = client.get(path)
+        assert response.status_code == 503
+        assert response.text == "host pool unavailable"
+        assert response.headers["retry-after"] == "17"
+
+    assert_host_handler_answers()
+    assert_host_handler_answers("/admin/queues")
+
+    setup_admin_state(app, bundle, pg_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    assert_host_handler_answers()
+
+    app.state.taskq_pg_pool = None
+    admin_response = client.get("/admin/queues", headers={"Accept": "text/html"})
+    assert admin_response.status_code == 503
+    assert "The queue database is unreachable" in admin_response.text
+    assert admin_response.headers["retry-after"] == "5"
+
+    teardown_admin_state(app)
+    assert_host_handler_answers()
+    assert_host_handler_answers("/admin/queues")
 
 
 def test_teardown_drops_the_live_stack_when_host_replaces_every_admin_handler(

@@ -1415,6 +1415,30 @@ the host has not claimed. If a host overwrites one of the admin's exception keys
 rebuilds `app.middleware_stack` itself, calling `setup_admin_state()` again reclaims that
 slot for the admin mount.
 
+A host that reports Postgres outages on its own terms registers a baseline handler for
+the pool-unavailable refusal at app factory time, before any admin wiring runs. The
+refusal is a public export of the web routers, so the handler names no private module:
+
+```python no-exec
+# fragment: app and the handler body belong to the host
+from fastapi import Request, Response
+
+from taskq.web.admin import AdminPoolUnavailableError
+
+
+@app.exception_handler(AdminPoolUnavailableError)
+async def pool_unavailable(request: Request, exc: AdminPoolUnavailableError) -> Response:
+    ...  # the host's own 503 shape: metrics, a status page, Retry-After
+```
+
+While the admin wiring is active, `setup_admin_state()` wraps that slot: the branded
+`503 postgres_unavailable` page answers inside the mount, and the host's handler keeps
+every route outside it (nothing outside the mount raises the refusal, so the baseline is
+the safety net, not the answer). `teardown_admin_state()` at shutdown puts the host's
+handler back exactly as it was. The same class is exported from `taskq.web.progress` for
+hosts that mount the standalone progress router and catch the refusal in their own
+`resolve_pg_pool` resolvers.
+
 Repeated `setup_admin_state()` calls (a rebuilt bundle, a new base path, a re-run lifespan)
 update the active base path and templates in place, without reinstalling anything or
 touching a middleware stack that already exists — a Starlette stack rebuild re-instantiates

@@ -289,7 +289,7 @@ def get_pg_pool(request: Request) -> asyncpg.Pool:
     Resolved on every request, so a pool the host binds in
     ``setup_admin_state`` after mounting, or one a ``TaskQ`` client rotates,
     is the one serving. Raises
-    :class:`~taskq.web.admin._state.AdminPoolUnavailableError` when the client
+    :class:`~taskq.web.admin.AdminPoolUnavailableError` when the client
     is closed or no pool was ever bound; the error boundary renders that as
     the ``503 postgres_unavailable`` outage.
 
@@ -309,9 +309,9 @@ def _is_admin_pool_ready(request: Request) -> bool:
 def get_settings(request: Request) -> TaskQSettings:
     """Dependency: yields the TaskQSettings from ``app.state``.
 
-    Delegates to :func:`~taskq.web.admin._state.resolve_live_settings` so
+    Delegates to the shared live-settings resolution in the admin state leaf so
     direct routes, backend mutations, the bounded read adapter, and the shared
-    SAML replay store share one settings-selection rule.
+    SAML replay store read one settings-selection rule.
     """
     settings = resolve_live_settings(request.app.state)
     if settings is not None:
@@ -338,7 +338,8 @@ def get_stream_pool(request: Request) -> asyncpg.Pool:
     state feed, the holds feed, the flow progress stream) move onto a
     replacement pool at their next reconnect — whether the host swapped
     ``app.state.taskq_stream_pool`` or the primary pool rotated under shared
-    mode. Raises :class:`AdminPoolUnavailableError` when no pool is live.
+    mode. Raises :class:`~taskq.web.admin.AdminPoolUnavailableError` when no
+    pool is live.
     """
     return resolve_live_stream_pool(request.app.state)
 
@@ -1696,8 +1697,8 @@ def get_principal(request: Request) -> Any:
     An :class:`~taskq.web.admin.auth.IdentityClaims` for the shipped SSO
     dependencies, whatever a host's custom ``auth_dependency`` returns, or
     ``None`` on the no-auth dev path (resolved to ``anonymous`` at the
-    audit boundary). Mutation handlers pass it straight through to
-    :func:`taskq.web.admin._audit.record_admin_action`.
+    audit boundary). Mutation handlers pass it straight through to the shared
+    admin audit trail that records every mutation.
     """
     return getattr(request.state, "principal", None)
 

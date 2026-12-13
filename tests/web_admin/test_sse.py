@@ -19,8 +19,7 @@ pytest.importorskip("jinja2")
 import taskq.web._sse_limit as _sse_limit_mod
 import taskq.web.admin.sse as _sse_mod
 from taskq.web._sse_limit import ADMIN_SSE_BUDGET_KEY, SlotLease
-from taskq.web.admin import create_router
-from taskq.web.admin._state import AdminPoolUnavailableError
+from taskq.web.admin import AdminPoolUnavailableError, create_router
 from taskq.web.admin.sse import _sse_generator
 from tests._sse_asgi import (
     abort_before_first_chunk as _abort_before_first_chunk,

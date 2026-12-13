@@ -1322,7 +1322,8 @@ async def test_open_in_flight_resolve_live_redis_client_raises_until_published()
     ``AdminPoolUnavailableError`` while ``open()`` is awaiting Redis
     ``initialize()``, then returns the factory-built handle once open."""
     pytest.importorskip("fastapi")
-    from taskq.web._readiness import AdminPoolUnavailableError
+    pytest.importorskip("jinja2")
+    from taskq.web.admin import AdminPoolUnavailableError
     from taskq.web.admin._state import resolve_live_redis_client
 
     built: list[_RedisClientDouble] = []

@@ -12,7 +12,7 @@ and [Progress & Streaming guide](../guides/progress.md) for task-oriented walkth
 
 ## Admin UI router factory
 
-::: taskq.web.admin._factory
+::: taskq.web.admin
 
 ## Health router
 

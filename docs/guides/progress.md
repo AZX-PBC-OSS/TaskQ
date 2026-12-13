@@ -422,6 +422,32 @@ app.include_router(progress_router, prefix="/jobs")
 #   GET /jobs/api/job/{job_id}/state
 ```
 
+**The pool-unavailable refusal is public.** When no PostgreSQL pool is bound, or the
+embedded admin's `TaskQ` client is closed, the router raises
+`AdminPoolUnavailableError` and translates it to `503 {"detail": "postgres_unavailable"}`
+with `Retry-After: 2`. The class is exported from `taskq.web.progress` (and
+`taskq.web.admin`, which names the same object), so a host can catch it in its own
+`resolve_pg_pool` resolver or register a baseline 503 exception handler for it at app
+factory time:
+
+```python no-exec
+# fragment: app and the handler body belong to the host
+from fastapi import Request, Response
+
+from taskq.web.progress import AdminPoolUnavailableError
+
+
+@app.exception_handler(AdminPoolUnavailableError)
+async def pool_unavailable(request: Request, exc: AdminPoolUnavailableError) -> Response:
+    ...  # the host's own 503 shape: metrics, a status page, Retry-After
+```
+
+This router translates the refusal to the 503 envelope itself, so the handler is the
+safety net, not the answer. When the admin UI embeds this router, its
+`setup_admin_state()` wraps the host's handler while the wiring is active (the branded
+`503 postgres_unavailable` page answers inside the mount) and `teardown_admin_state()`
+restores it at shutdown (see [Error pages](admin-ui.md#error-pages)).
+
 **Fail-closed outside dev.** The `auth_dependency=None` default is not usable
 in a non-dev environment: `create_router()` raises `RuntimeError` when the
 resolved settings' environment is anything other than `dev` or `development`
@@ -464,7 +490,7 @@ yourself at a different prefix. Without Redis configured, the stream endpoint re
 | `session_verifier` | `Callable[[Request], Awaitable[bool]] \| None` | `None` | Async re-check for long-lived streams: invoked before every streamed event and at every keepalive tick, a `False` (or raising) result ends the stream, so a session revoked mid-stream stops receiving frames within one keepalive interval, capped at 60 s. When omitted, the router derives it from the `session_verifier` attribute taskq's `create_auth_dependency`/`token_auth` attach to the callable they return; a custom `auth_dependency` without that attribute logs a `progress-stream-no-session-verifier` warning and streams authenticate once, at subscribe only. |
 | `sse_heartbeat_interval` | `timedelta` | `timedelta(seconds=15)` | Interval for keepalive SSE comments. The keepalive tick is also the session and per-job authorization re-check cadence, so the effective interval is capped at 60 s: a revoked session or tenant grant ends a quiet stream within at most 60 s, whatever this is set to. |
 | `max_sse_connections` | `int \| None` | `None` (the resolved settings' `progress_max_sse_connections`, default 50) | Maximum concurrent progress streams this mounted router will serve; further connections get HTTP 429. Each router owns a separate budget, so mounts never consume one another's permits. Each stream holds a Redis pubsub subscription and an asyncio task for as long as the client stays connected. See [admin-ui.md: SSE connection limits](admin-ui.md#sse-connection-limits). |
-| `resolve_pg_pool` | `Callable[[Request], asyncpg.Pool \| None] \| None` | `None` | Per-request resolver for the pool, used instead of `pg_pool` when given. A host whose pool is replaced while it runs (`taskq ui serve` rebuilds it on a credential rotation) resolves the live one per request. A FastAPI dependency: it may declare `request: Request`. A resolver that reports no pool (`None`, or the admin's `AdminPoolUnavailableError` for a closed `TaskQ` client) answers `503 {"detail": "postgres_unavailable"}` with `Retry-After: 2`. |
+| `resolve_pg_pool` | `Callable[[Request], asyncpg.Pool \| None] \| None` | `None` | Per-request resolver for the pool, used instead of `pg_pool` when given. A host whose pool is replaced while it runs (`taskq ui serve` rebuilds it on a credential rotation) resolves the live one per request. A FastAPI dependency: it may declare `request: Request`. A resolver that reports no pool (`None`, or `AdminPoolUnavailableError` for a closed `TaskQ` client, a public export of both `taskq.web.progress` and `taskq.web.admin`) answers `503 {"detail": "postgres_unavailable"}` with `Retry-After: 2`. |
 | `pool_readiness` | `Callable[[Request], bool] \| None` | `None` | Optional cheap, synchronous liveness check for an already-started stream. The embedded admin checks its live primary pool so closing its client ends the Redis-backed stream at the next keepalive. |
 | `resolve_schema` | `Callable[[Request], str] \| None` | `None` | Per-request schema resolver. The embedded admin uses it so replacing the mounted bundle also moves nested progress reads onto the replacement's schema. A FastAPI dependency: it may declare `request: Request`. |
 | `resolve_redis_client` | `Callable[[Request], Any] \| None` | `None` | Per-request resolver for the Redis client, used instead of `redis_client` when given — same credential-rotation pattern as `resolve_pg_pool`. A FastAPI dependency: it may declare `request: Request`. |
@@ -571,7 +597,8 @@ distinct phases:
 1. **FastAPI dependency resolution (before handler entry):** FastAPI resolves `auth_dependency`,
    `resolve_pg_pool`, `resolve_redis_client` (stream endpoint only), and `resolve_schema` before
    calling either route handler body. When a deferred `resolve_pg_pool` returns `None` (or raises
-   `AdminPoolUnavailableError`), the dependency fails safely with
+   `AdminPoolUnavailableError`, the pool-unavailable refusal exported publicly from both
+   `taskq.web.progress` and `taskq.web.admin`), the dependency fails safely with
    `503 {"detail": "postgres_unavailable"}` and `Retry-After: 2` **before** `authorize_job` runs,
    without exposing job data.
 2. **Handler-body authorization and resource acquisition:** once FastAPI dependencies succeed,
