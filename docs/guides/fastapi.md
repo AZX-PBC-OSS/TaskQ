@@ -169,6 +169,21 @@ Points that are easy to get wrong:
   the current client on each request; capturing `tq.pg_pool` directly would
   leave its first routes using a closed pool after a restart. The admin bundle
   is rebuilt and set up each lifespan, while its routes stay registered once.
+- **A request-only resolver follows an active rotation.** Both callbacks above
+  take exactly `request: Request`, which is the shape the progress router can
+  re-invoke after the response has started. An already-open stream re-reads
+  them before every broker read (Redis) and every tree reconciliation read
+  (PostgreSQL), so `TaskQ.reload_credentials()` moves a live stream onto the
+  replacement resources. A resolver with a nested `Depends`, a yield body, an
+  injected header, or extra parameters keeps the handle its request resolved
+  instead; see [What follows a credential rotation](progress.md#what-follows-a-credential-rotation).
+- **An app that holds one `TaskQ` client should pass `client=tq`** to
+  `create_progress_router` instead of the two callbacks above. The client
+  supplies its live pool, Redis client, readiness check, and schema, which is
+  the same rotation behavior with less wiring. The callbacks remain the right
+  shape when the app builds its client per lifespan or owns the pool outside
+  the client. See
+  [Serving from a live `TaskQ` client](progress.md#serving-from-a-live-taskq-client).
 - **The admin mount already carries a progress router** at
   `{base_path}/jobs` (`/admin/jobs/api/job/{job_id}/progress/stream`). Mount
   the standalone progress router separately only when your own users need

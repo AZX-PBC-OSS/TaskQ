@@ -218,9 +218,11 @@ async def redis_event_stream[EventT](
     above this loop, so a resubscribe cannot double-deliver; events
     published in the swap's brief disconnect are covered by the same
     fire-and-forget safety net as any dropped message (the poll-timeout
-    re-read). A broker error with no replacement - the same client still
-    live, or none at all, an owner that closed - is a genuine outage, and
-    the driver error propagates untouched, as before.
+    re-read). An owner close before a read raises ``ClientNotOpenError``
+    without issuing another command on the retired pub/sub. A broker error
+    with no replacement - the same client still live, or none at all after
+    the read started - is a genuine outage, and the driver error propagates
+    untouched, as before.
 
     Handles subscribe, the get_message loop, malformed message skipping,
     and cleanup (unsubscribe + close). *decode_message* is called for each
@@ -430,10 +432,15 @@ async def redis_event_stream[EventT](
     while True:
         # A replacement captured before the previous pubsub's close may itself
         # have been retired during that await. Re-resolve before subscribing so
-        # consecutive rotations never reopen a stale generation.
+        # consecutive rotations never reopen a stale generation. If the owner
+        # closed during that await, there is no live generation to subscribe.
         latest_client = resolve_redis_client()
-        if latest_client is not None:
-            live_client = latest_client
+        if latest_client is None:
+            raise ClientNotOpenError(
+                "redis_event_stream cannot open a replacement subscription with no live "
+                "Redis client: the client that configured this stream was closed."
+            )
+        live_client = latest_client
         pubsub = live_client.pubsub()
         # Set on every path that knows this pubsub's client was retired by
         # its owner: the read-check below and the mid-read error handler.
@@ -467,11 +474,16 @@ async def redis_event_stream[EventT](
                 # per read cycle (a field read on the owning facade) buys
                 # following the replacement before any such command runs.
                 # No live client at all is the owner-close race, not a
-                # rotation: the read proceeds and redis-py surfaces that
-                # closure however it surfaces it, the pre-rotation
-                # behaviour, which is the caller's lifecycle error to own.
+                # rotation. Do not issue another command redis-py could use
+                # to reconnect the pool its owner just closed.
                 current = resolve_redis_client()
-                if current is not None and current is not live_client:
+                if current is None:
+                    retired_generation = True
+                    raise ClientNotOpenError(
+                        "redis_event_stream cannot read the next message: the client "
+                        "that configured this stream was closed."
+                    )
+                if current is not live_client:
                     replacement_client = current
                     break
                 raw_msg = await _bounded_broker_call(  # type: ignore[reportUnknownVariableType]  # Why: redis-py async stubs type get_message return as partially unknown.

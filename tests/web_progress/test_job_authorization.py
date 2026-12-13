@@ -1228,6 +1228,47 @@ async def test_burst_within_heartbeat_window_triggers_zero_extra_authorizer_call
     assert sem.locked() is False
 
 
+async def test_crossing_heartbeat_between_terminal_and_done_withholds_done() -> None:
+    """Job revocation after the terminal frame still suppresses the completion."""
+    clock = _ManualClock(300.0)
+    job_id = new_uuid()
+    channel = progress_channel(_TEST_SCHEMA, job_id)
+    auth_calls = 0
+
+    async def _authorizer() -> bool:
+        nonlocal auth_calls
+        auth_calls += 1
+        return auth_calls == 1
+
+    pubsub = _ScriptedPubSub([])
+    sem = asyncio.Semaphore(1)
+    await sem.acquire()
+    lease = SlotLease(sem)
+    gen = _event_generator(
+        pubsub=pubsub,
+        channel=channel,
+        job_id=job_id,
+        is_terminal=True,
+        progress_seq=1,
+        progress_data="{}",
+        resolved_last_event_id=None,
+        heartbeat_secs=15.0,
+        sse_slot_semaphore=lease,
+        job_authorizer=_authorizer,
+        last_authorized_at=None,
+        clock=clock,
+    )
+    events = []
+    async for event in gen:
+        events.append(event)
+        clock.advance(15.0)
+
+    assert auth_calls == 2
+    assert [event.event for event in events] == ["terminal"]
+    assert pubsub.unsubscribed and pubsub.closed
+    assert sem.locked() is False
+
+
 async def test_crossing_heartbeat_on_live_event_rechecks_and_revokes_without_done() -> None:
     """Crossing heartbeat_secs on a live event rechecks before yielding and revokes cleanly."""
     clock = _ManualClock(300.0)

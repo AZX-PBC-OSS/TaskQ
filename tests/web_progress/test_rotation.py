@@ -299,6 +299,38 @@ async def test_stream_follows_a_mid_read_driver_error_rotation() -> None:
 
 
 @pytest.mark.asyncio
+async def test_stream_follows_consecutive_mid_read_driver_error_rotations() -> None:
+    """A replacement retired during its first read is followed to the next generation."""
+    gen3 = _GenerationRedis([_redis_msg(_make_event(seq=7, terminal=True))])
+    live = _LiveRedis(None)
+
+    def _fail_the_replacement_read() -> dict[str, Any]:
+        live.client = gen3
+        raise RedisConnectionError("the replacement retired during its first read")
+
+    gen2 = _GenerationRedis([_fail_the_replacement_read])
+
+    def _fail_the_opening_read() -> dict[str, Any]:
+        live.client = gen2
+        raise RedisConnectionError("the opening generation retired during its read")
+
+    gen1 = _GenerationRedis([_fail_the_opening_read])
+    live.client = gen1
+
+    with structlog.testing.capture_logs() as captured:
+        frames = await _read_frames(await _open_stream(_live_stream_endpoint(live)))
+
+    assert [frame.event for frame in frames] == ["progress", "terminal", "done"]
+    assert gen1.pubsubs[0].closed is True
+    assert gen1.pubsubs[0].unsubscribed is False
+    assert gen2.pubsubs[0].closed is True
+    assert gen2.pubsubs[0].unsubscribed is False
+    assert gen3.pubsubs[0].subscribed_channels == [progress_channel(_SCHEMA_LABEL, _JOB_ID)]
+    followed = [entry for entry in captured if entry["event"] == "sse-redis-rotation-followed"]
+    assert [entry["trigger"] for entry in followed] == ["mid_read_error", "mid_read_error"]
+
+
+@pytest.mark.asyncio
 async def test_retired_close_landing_another_rotation_subscribes_the_newest_generation() -> None:
     """A rotation landing during the retired close is resolved again, not reused.
 
@@ -338,6 +370,36 @@ async def test_retired_close_landing_another_rotation_subscribes_the_newest_gene
     assert [
         entry["trigger"] for entry in captured if entry["event"] == "sse-redis-rotation-followed"
     ] == ["between_reads"]
+
+
+@pytest.mark.asyncio
+async def test_rotation_during_failed_subscribe_close_skips_the_stale_replacement() -> None:
+    """A failed subscribe's close re-resolves before trying the next generation."""
+    newest = _GenerationRedis([_redis_msg(_make_event(seq=7, terminal=True))])
+    stale = _UnmintedRedis()
+    live = _LiveRedis(None)
+
+    class _FailingSubscribePubSub(_StubPubSub):
+        async def subscribe(self, *channels: str | bytes) -> None:
+            live.client = stale
+            raise RedisConnectionError("the opening generation retired during subscribe")
+
+        async def aclose(self) -> None:
+            live.client = newest
+            await super().aclose()
+
+    retired = _GenerationRedis(_FailingSubscribePubSub([]))
+    live.client = retired
+
+    response = await _open_stream(_live_stream_endpoint(live))
+    assert response.status_code == 200
+    frames = await _read_frames(response)
+
+    assert [frame.event for frame in frames] == ["progress", "terminal", "done"]
+    assert stale.pubsub_calls == 0
+    assert retired.pubsubs[0].closed is True
+    assert retired.pubsubs[0].unsubscribed is False
+    assert newest.pubsubs[0].subscribed_channels == [progress_channel(_SCHEMA_LABEL, _JOB_ID)]
 
 
 @pytest.mark.asyncio
@@ -566,6 +628,27 @@ async def test_readiness_failure_during_stream_still_closes_the_generation() -> 
     assert pubsub.unsubscribed is False
     unavailable = [entry for entry in captured if entry["event"] == "sse-pool-unavailable"]
     assert [entry["error_type"] for entry in unavailable] == ["RuntimeError"]
+
+
+@pytest.mark.asyncio
+async def test_opening_subscribe_revalidates_the_live_client_before_allocating() -> None:
+    """An owner that closed after request entry is refused before minting pub/sub."""
+    retired = _UnmintedRedis()
+    calls = 0
+
+    def _resolve() -> Any:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise AdminPoolUnavailableError("the client closed after request entry")
+        return retired
+
+    response = await _open_stream(_live_stream_endpoint(_resolve))
+
+    assert response.status_code == 503
+    assert response.body == b'{"detail":"postgres_unavailable"}'
+    assert response.headers["retry-after"] == "2"
+    assert retired.pubsub_calls == 0
 
 
 @pytest.mark.asyncio

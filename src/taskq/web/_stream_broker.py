@@ -311,6 +311,8 @@ class StreamBroker:
 
         Returns ``False`` when the owner closes during the attempt. Other
         subscribe failures propagate to the opening route or active stream.
+        The live resolver is re-read before allocation because request entry
+        or the preceding rotation may have yielded while the owner closed.
 
         The new pub/sub is installed before its subscribe is awaited, so a
         cancellation or an error during it leaves the stream owning exactly the
@@ -322,6 +324,15 @@ class StreamBroker:
         raised to the caller, which for a stream's opening is the 503 the route
         has always answered.
         """
+        if self.resolve_client is not None:
+            latest = await self.live_client()
+            if latest is POOL_UNAVAILABLE:
+                self.retired = True
+                logger.warning("sse-pool-unavailable", **self.log_fields, stream_phase="streaming")
+                return False
+            if latest is not None and latest is not client:
+                client = latest
+
         hops = 0
         while True:
             pubsub = client.pubsub()
@@ -353,7 +364,19 @@ class StreamBroker:
                 if newer is None or newer is client:
                     raise
                 await self.retire_generation()
-                client = newer
+                # The close can yield while another rotation lands. Never
+                # subscribe the replacement captured before that await.
+                if not self.pool_ready():
+                    return False
+                newest = await self.live_client()
+                if newest is POOL_UNAVAILABLE:
+                    logger.warning(
+                        "sse-pool-unavailable", **self.log_fields, stream_phase="streaming"
+                    )
+                    return False
+                if newest is None or newest is client:
+                    raise exc
+                client = newest
 
     async def retire_generation(self) -> None:
         """Retire the active pub/sub and close it without ``UNSUBSCRIBE``.
@@ -442,16 +465,18 @@ class StreamBroker:
         driver error inside this one) is followed before any command runs on the
         retired pub/sub, so redis-py never re-dials the retired pool.
         """
-        if not await self._ensure_live_generation():
-            return STREAM_CLOSED
-        try:
-            return await read_broker_message(
-                self.pubsub, heartbeat_secs, log_fields=self.log_fields
-            )
-        except Exception as exc:  # Why: classified; a deadline or cancellation re-raises.
-            if not is_redis_connection_error(exc):
-                raise
-            return await self._follow_mid_read_error(exc, heartbeat_secs)
+        while True:
+            if not await self._ensure_live_generation():
+                return STREAM_CLOSED
+            try:
+                return await read_broker_message(
+                    self.pubsub, heartbeat_secs, log_fields=self.log_fields
+                )
+            except Exception as exc:  # Why: classified; a deadline or cancellation re-raises.
+                if not is_redis_connection_error(exc):
+                    raise
+                if not await self._follow_mid_read_error(exc):
+                    return STREAM_CLOSED
 
     async def drain_message(self) -> Any:
         """One non-blocking read while a tree stream drains before ``done``.
@@ -503,31 +528,28 @@ class StreamBroker:
             self.retired = True
             return None
 
-    async def _follow_mid_read_error(self, exc: BaseException, heartbeat_secs: float) -> Any:
-        """Rotate past a driver error raised mid-read, then retry the read once.
+    async def _follow_mid_read_error(self, exc: BaseException) -> bool:
+        """Rotate past a driver error raised mid-read, returning whether to read again.
 
         Re-raises *exc* untouched when no rotation cuts it short: the same
         client, or wiring that cannot be re-invoked, means the live generation
         itself failed (an outage, not a rotation), and no log line claims a
-        followed rotation.
+        followed rotation. The caller's loop owns the next read so a replacement
+        retired during that read follows the same rule rather than escaping it.
         """
         if not self.pool_ready():
             self.retired = True
-            return STREAM_CLOSED
+            return False
         if self.resolve_client is None:
             raise exc
         replacement = await self.live_client()
         if replacement is POOL_UNAVAILABLE:
             self.retired = True
             logger.warning("sse-pool-unavailable", **self.log_fields, stream_phase="streaming")
-            return STREAM_CLOSED
+            return False
         if replacement is None or replacement is self.generation:
             raise exc
-        if not await self.rotate(trigger="mid_read_error"):
-            return STREAM_CLOSED
-        if not await self._ensure_live_generation():
-            return STREAM_CLOSED
-        return await read_broker_message(self.pubsub, heartbeat_secs, log_fields=self.log_fields)
+        return await self.rotate(trigger="mid_read_error")
 
     async def close(self) -> None:
         """Close the active generation (a superseded one skips ``UNSUBSCRIBE``)."""

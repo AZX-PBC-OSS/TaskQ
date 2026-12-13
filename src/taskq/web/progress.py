@@ -324,20 +324,19 @@ def _make_done_event() -> ServerSentEvent:
 
 
 async def _completion(
-    owner_ready: Callable[[], bool],
+    admit: Callable[[], Awaitable[bool]],
 ) -> AsyncGenerator[ServerSentEvent, None]:
-    """The ``done`` frame, withheld when the stream's owner has gone away.
+    """The ``done`` frame, withheld when admission fails after the prior frame.
 
     Every completion follows a frame that was already read, and that frame is
     still delivered: the snapshot and the terminal event describe work that has
     happened. ``done`` is different. It is the stream's claim that it finished
-    the way its owner intended, and a browser acts on it by not reconnecting, so
-    an owner that closed in the window between the two frames must leave the
-    browser to reconnect into the lifecycle ``503`` instead. Readiness is checked
-    here, at the point of the claim, because the gate that admitted the previous
+    the way its owner intended, and a browser acts on it by not reconnecting.
+    Session, job authorization, and owner readiness are therefore checked again
+    at the point of that claim, because the gate that admitted the previous
     frame ran one ``yield`` earlier.
     """
-    if owner_ready():
+    if await admit():
         yield _make_done_event()
 
 
@@ -862,6 +861,15 @@ async def _event_generator(
         clock=clock_fn,
     )
     _pool_still_ready = _pool_readiness_gate(pool_readiness, log_fields=log_fields)
+
+    async def _admit_completion() -> bool:
+        return await _admit_streaming_phase(
+            session_valid=_session_still_valid,
+            job_authorized=_job_still_authorized,
+            pool_ready=_pool_still_ready,
+            log_fields=log_fields,
+        )
+
     # Normalised once at entry. Production hands the route's broker (one owner
     # for the whole stream, rotation included); a raw pub/sub gets a broker that
     # holds exactly it and answers no rotation source.
@@ -898,7 +906,7 @@ async def _event_generator(
             yield _make_sse_event(event=event_type, seq=progress_seq, data=progress_data)
             last_emitted_seq = progress_seq
             if is_terminal:
-                async for frame in _completion(_pool_still_ready):
+                async for frame in _completion(_admit_completion):
                     yield frame
                 return
         else:
@@ -911,7 +919,7 @@ async def _event_generator(
                 )
                 last_emitted_seq = progress_seq
                 if is_terminal:
-                    async for frame in _completion(_pool_still_ready):
+                    async for frame in _completion(_admit_completion):
                         yield frame
                     return
             elif is_terminal:
@@ -925,7 +933,7 @@ async def _event_generator(
                 # would receive keepalives forever. The client cannot learn
                 # the job is over from any frame; tell it directly - the
                 # replay contract is "catch up or say done", not "be quiet".
-                async for frame in _completion(_pool_still_ready):
+                async for frame in _completion(_admit_completion):
                     yield frame
                 return
             else:
@@ -986,7 +994,7 @@ async def _event_generator(
                     seq=seq,
                     data=raw_str,
                 )
-                async for frame in _completion(_pool_still_ready):
+                async for frame in _completion(_admit_completion):
                     yield frame
                 return
 
@@ -1232,6 +1240,14 @@ async def _tree_event_generator(
     )
     _pool_still_ready = _pool_readiness_gate(pool_readiness, log_fields=log_fields)
 
+    async def _admit_completion() -> bool:
+        return await _admit_streaming_phase(
+            session_valid=_session_still_valid,
+            job_authorized=_job_still_authorized,
+            pool_ready=_pool_still_ready,
+            log_fields=log_fields,
+        )
+
     async def _reconcile() -> _TreeTick:
         """The tick's safety net: re-read the root row, then prove the tree at rest.
 
@@ -1475,9 +1491,9 @@ async def _tree_event_generator(
                 drain_limit=MAX_DRAINED_TREE_FRAMES,
             )
 
-        # The drain's last frame was yielded one iteration ago; readiness is the
-        # only gate left between it and the completion.
-        async for frame in _completion(_pool_still_ready):
+        # The drain's last frame was yielded one iteration ago; admission is
+        # checked once more at the completion itself.
+        async for frame in _completion(_admit_completion):
             yield frame
     finally:
         await _release_broker(broker, sse_slot_semaphore)

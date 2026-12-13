@@ -1183,6 +1183,84 @@ async def test_transport_re_resolves_after_retired_pubsub_close() -> None:
     third_pubsub.aclose.assert_awaited_once()
 
 
+async def test_transport_does_not_resubscribe_after_owner_closes_during_retired_close() -> None:
+    """An owner close during retired teardown must not reopen the captured replacement."""
+    from taskq.client._transport import redis_event_stream
+
+    first_client = MagicMock(spec=["pubsub"])
+    replacement_client = MagicMock(spec=["pubsub"])
+    live: list[MagicMock | None] = [first_client]
+    first_pubsub = _make_pubsub_mock([{"type": "message", "data": _progress_event_bytes(seq=1)}])
+    first_client.pubsub.return_value = first_pubsub
+
+    async def _close_owner_during_retired_close() -> None:
+        live.append(None)
+
+    first_pubsub.aclose.side_effect = _close_owner_during_retired_close
+    replacement_client.pubsub.side_effect = AssertionError(
+        "a closed owner's last replacement must not be subscribed"
+    )
+
+    async def _decode(raw: str) -> ProgressEvent:
+        if live[-1] is first_client:
+            live.append(replacement_client)
+        return ProgressEvent.model_validate_json(raw)
+
+    with pytest.raises(ClientNotOpenError, match="closed"):
+        async for _ in redis_event_stream(
+            lambda: live[-1],
+            "chan",
+            0.01,
+            _decode,
+            None,
+            job_id=cast(JobId, _JOB_ID),
+        ):
+            pass
+
+    first_pubsub.aclose.assert_awaited_once()
+    replacement_client.pubsub.assert_not_called()
+
+
+async def test_transport_does_not_read_after_owner_closes_between_reads() -> None:
+    """An owner close between reads ends before redis-py can reconnect the old pool."""
+    from taskq.client._transport import redis_event_stream
+
+    client = MagicMock(spec=["pubsub"])
+    live: list[MagicMock | None] = [client]
+    pubsub = _make_pubsub_mock([{"type": "message", "data": _progress_event_bytes(seq=1)}])
+    client.pubsub.return_value = pubsub
+    reads = 0
+    read_message = pubsub.get_message
+
+    async def _counted_read(**kwargs: object) -> object:
+        nonlocal reads
+        reads += 1
+        if reads > 1:
+            raise AssertionError("a closed owner's pubsub was read")
+        return await read_message(**kwargs)
+
+    pubsub.get_message = _counted_read
+
+    async def _decode(raw: str) -> ProgressEvent:
+        live.append(None)
+        return ProgressEvent.model_validate_json(raw)
+
+    with pytest.raises(ClientNotOpenError, match="closed"):
+        async for _ in redis_event_stream(
+            lambda: live[-1],
+            "chan",
+            0.01,
+            _decode,
+            None,
+            job_id=cast(JobId, _JOB_ID),
+        ):
+            pass
+
+    assert reads == 1
+    pubsub.unsubscribe.assert_not_called()
+    pubsub.aclose.assert_awaited_once()
+
+
 @pytest.mark.parametrize(
     "after_error",
     ["same_generation", "no_client"],
