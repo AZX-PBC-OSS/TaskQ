@@ -249,8 +249,8 @@ exclude-dependencies = ["orjson"]
 # 2.8.0; transitive via requests (aad, otel and vault extras, plus the docs
 # and audit toolchain), docker and testcontainers (dev group) and botocore
 # (aws extra). TaskQ never imports urllib3 itself, but docker-py drives every
-# testcontainers pull through it, so this floor guards the container-backed
-# integration lanes.
+# testcontainers pull through it, so this constraint keeps future lock
+# refreshes on 2.8.0+ for the container-backed integration lanes.
 constraint-dependencies = ["cryptography>=50.0.0", "pip>=26.2", "pyjwt>=2.14.0", "urllib3>=2.8.0"]
 
 [build-system]

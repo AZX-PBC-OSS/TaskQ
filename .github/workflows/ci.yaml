@@ -274,12 +274,13 @@ jobs:
       # load_sensitive they run in the load-sensitive lane below,
       # serially. That tier has its own lane for the same wall-clock
       # reason.
-      - name: Pre-pull Postgres and TimescaleDB images for integration modules
+      - name: Pre-pull Postgres, TimescaleDB, and Dragonfly images for integration modules
         if: matrix.scope == 'full'
         run: |
           set -euo pipefail
           docker pull -q postgres:18-alpine
           docker pull -q timescale/timescaledb:2.32.1-pg18
+          docker pull -q docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0
 
       - name: Run the suite (all extras, minus slow and load-sensitive)
         env:
@@ -511,16 +512,17 @@ jobs:
         with:
           node-version: "22"
 
-      # The TimescaleDB image is ~750MB, and the fixtures pull it from inside
-      # the tests through docker-py, whose client abandons a request after 60s
-      # of read timeout. Pulling here puts that wait on the step, where a slow
-      # registry fails the job with the pull in the log instead of inside a
-      # test module.
-      - name: Pre-pull Postgres and TimescaleDB images for integration modules
+      # The TimescaleDB image is ~750MB, and the shared container fixture also
+      # boots Postgres and Dragonfly through docker-py, whose client abandons a
+      # request after 60s of read timeout. Pulling all three here puts that wait
+      # on the step, where a slow registry fails the job with the pull in the
+      # log instead of inside a test module.
+      - name: Pre-pull Postgres, TimescaleDB, and Dragonfly images for integration modules
         run: |
           set -euo pipefail
           docker pull -q postgres:18-alpine
           docker pull -q timescale/timescaledb:2.32.1-pg18
+          docker pull -q docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0
 
       - name: Run the hypertable family
         env:
@@ -749,11 +751,12 @@ jobs:
       # the same code, not exclusive to it). This job stays the one place
       # the fast+integration suite runs with coverage; the slow tier's
       # lane owns the wall-clock families.
-      - name: Pre-pull Postgres and TimescaleDB images for integration modules
+      - name: Pre-pull Postgres, TimescaleDB, and Dragonfly images for integration modules
         run: |
           set -euo pipefail
           docker pull -q postgres:18-alpine
           docker pull -q timescale/timescaledb:2.32.1-pg18
+          docker pull -q docker.dragonflydb.io/dragonflydb/dragonfly:v2.0.0
 
       - name: Run tests with coverage gate
         env:
