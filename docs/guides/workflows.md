@@ -1266,7 +1266,7 @@ the `@app.actor` literal later does NOT update a stored cap** (the
 capacity fields are omitted from the config-sync's `SET` clause; a
 literal-vs-stored mismatch logs, never writes). The opt-out is
 `capacity_owner="code"`: the boot sync REWRITES `result_ttl` on every boot and
-an explicitly declared `max_concurrent` from the literal on every boot — a
+an explicitly declared `max_concurrent` from the literal on every boot, so a
 changed literal deploys by code instead of silently doing nothing after first boot.
 A cohort that declares no `max_concurrent` projects it as omitted (`UNSET`)
 and so keeps whatever cap an operator tuned. On the handle, `None` remains

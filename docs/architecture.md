@@ -481,7 +481,7 @@ obligations:
   (overlapping `owned_actors`/`removed_actors`, an owned actor with no declared
   pair, or a removed actor that is still declared).
 - `get_schedule_by_name` and `delete_schedule_by_name` read and delete the
-  schedule keyed by `(actor, name)` — the table's own unique key — in a single
+  schedule keyed by `(actor, name)`, the table's own unique key, in a single
   statement each, so a caller that knows the key never pays a per-actor list
   scan. `get_schedule_by_name` returns the row or `None`;
   `delete_schedule_by_name` reports whether a row was deleted (derived from the

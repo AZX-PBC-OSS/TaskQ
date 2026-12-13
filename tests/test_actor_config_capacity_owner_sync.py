@@ -857,8 +857,8 @@ async def test_code_owned_uncapping_deploys_null_and_warns(
     structlog_capture: list[structlog.types.EventDict],
 ) -> None:
     """The NULL-out: a code-owned actor whose literal UNCAPS (a numeric cap
-    → an explicit ``None``) deploys the NULL — an explicitly declared
-    ``max_concurrent`` is assigned by the code-owned SET clause — and the
+    to an explicit ``None``) deploys the NULL (an explicitly declared
+    ``max_concurrent`` is assigned by the code-owned SET clause), and the
     deploy announces itself: the ``actor-config-capacity-code-change``
     warning carrying ``registered=None`` against the STORED old value, one
     event per field. A cap-blind sync leaves the stored cap at its

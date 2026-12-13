@@ -29,7 +29,7 @@ SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata,
 # ── The upserts' shared body ────────────────────────────────────────────
 # ONE INSERT…SELECT…unnest statement (the 12-position bind list included)
 # with a ``{capacity_set}`` slot for the ``DO UPDATE SET`` clause's
-# capacity assignments — all rendered statements below share this body,
+# capacity assignments: all rendered statements below share this body,
 # so their bind lists cannot drift. The slot is filled by token replacement
 # (the house convention, never ``.format``): the body keeps ``{schema}``
 # for the caller's ``.format(schema=schema)`` at the boot-time call.
@@ -78,13 +78,13 @@ RETURNING (OLD.actor IS NULL) AS created, NEW.actor AS actor
 # converge every EXPLICITLY DECLARED capacity field on boot while leaving an
 # omitted (``UNSET``) one at its stored value: ``result_ttl`` always converges
 # (it is not tri-state), ``max_concurrent`` and ``max_pending`` converge when
-# declared — including an explicit ``None``, which clears the column to SQL
-# ``NULL`` — and are absent from the ``DO UPDATE SET`` clause when omitted. The
+# declared (including an explicit ``None``, which clears the column to SQL
+# ``NULL``) and are absent from the ``DO UPDATE SET`` clause when omitted. The
 # four independent ``(max_concurrent, max_pending)`` declaration states are
 # four static statements, so each boot's SQL is a fixed string the smoke guard
 # prepares, never a clause assembled from runtime booleans. The queue
-# assignment stays operator-owned for both owners — written only via the
-# ``INSERT`` list or ``taskq actor-config move-queue`` — so a move stays
+# assignment stays operator-owned for both owners (written only via the
+# ``INSERT`` list or ``taskq actor-config move-queue``), so a move stays
 # durable across a rolling deploy: a worker still carrying the old literal
 # boots, logs ``actor-config-queue-override``, and cannot flip the row back.
 # ``metadata`` remains structural: it is always re-written from the

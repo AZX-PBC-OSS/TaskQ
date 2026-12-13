@@ -1388,7 +1388,7 @@ class TestUndeclaredActorCap:
     The stored row mirrors SQL ``NULL`` (unbounded) for an omitted
     declaration, so every dispatch path must read it as no cap; binding the
     undeclared sentinel into the residual arithmetic raises ``TypeError``
-    instead of dispatching — a registration the in-memory harness accepts and
+    instead of dispatching, for a registration the in-memory backend accepts and
     production serves.
     """
 

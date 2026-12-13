@@ -309,8 +309,8 @@ class _CapacityTerms(NamedTuple):
 
 
 #: The projection's default for an actor whose nodes declare no capacity
-#: terms. A 3-tuple is always truthy, so the ``.get() is None`` test — never
-#: an ``or`` — picks it.
+#: terms. A 3-tuple is always truthy, so the ``.get() is None`` test, never
+#: an ``or``, picks it.
 _UNSET_CAPACITY_TERMS = _CapacityTerms(UNSET, None)
 
 
@@ -737,14 +737,14 @@ def _workflow_cohorts(
     omitted_cap_actors: set[str] = set()
     node_conflict_template = (
         "workflow actor {actor!r} is declared with two "
-        "different capacity terms ({differing}) — "
+        "different capacity terms ({differing}); "
         "actor_config is keyed by actor "
         "(one capacity per actor, the estate's own law); give "
         "the differing node its own actor name."
     )
     chain_conflict_template = (
         "workflow actor {actor!r} is declared with two "
-        "different capacity terms ({differing}) — "
+        "different capacity terms ({differing}); "
         "actor_config is keyed by actor (one capacity per actor); "
         "give the differing chain step its own actor name."
     )
@@ -961,17 +961,17 @@ def project_with_failures() -> tuple[list[ActorConfig], list[str]]:
                     "the builder wired no nodes (or returned None)"
                 )
                 continue
-            # the across-workflow capacity merge — deliberately outside the
-            # isolation above, the across-workflow queue merge's own shape: two
+            # the across-workflow capacity merge: deliberately outside the
+            # isolation above, matching the across-workflow queue merge. Two
             # healthy declarations declaring one actor name with different
-            # capacity terms is the drift the guards refuse — skipping one side
+            # capacity terms is the drift the guards refuse; skipping one side
             # silently would project the other side's terms, and the actor
             # would claim under a capacity nobody declared (the segfault guard
             # failing open by another door). Raised, never skipped.
             across_conflict_template = (
                 "workflow actor {actor!r} is declared with two "
                 "different capacity terms across workflows/apps "
-                "({differing}) — "
+                "({differing}); "
                 "actor_config is keyed by actor (one capacity "
                 "per actor, the estate's own law)."
             )
