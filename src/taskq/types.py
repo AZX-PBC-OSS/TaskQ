@@ -73,11 +73,11 @@ class QueueBackpressure(BaseModel):
 
     All halves are ``None``-able on purpose: ``None`` means "this half
     could not be seen". Only the halves the verdict compares are
-    verdict-bearing: an unseen admission half (no resolvable stored cap,
-    no actor count) forces the ``unknown`` state, and a verdict is only
-    ``ok``/``over`` when every admission half it compares was actually
-    read. ``depth`` and ``children_depth`` are informational: they may
-    be ``None`` (logged via ``backpressure-read-failed``) without
+    verdict-bearing. A resolved actor at or above its cap proves ``over``
+    even when another actor's cap is unresolved; otherwise an unseen
+    admission half forces ``unknown``, and ``ok`` requires every routing
+    actor and count to resolve. ``depth`` and ``children_depth`` are
+    informational: they may be ``None`` (logged via ``backpressure-read-failed``) without
     altering ``state`` or ``reason``.
     """
 

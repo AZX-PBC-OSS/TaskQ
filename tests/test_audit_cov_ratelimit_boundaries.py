@@ -179,6 +179,29 @@ async def test_log_acquire_denied_reply_above_reduced_limit_is_an_honest_denial(
     assert decision.retry_after == timedelta(milliseconds=250)
 
 
+@pytest.mark.parametrize(
+    "retry_after_ms",
+    [pytest.param(-1, id="negative"), pytest.param(10_001, id="beyond-ttl")],
+)
+async def test_denied_log_above_reduced_limit_still_validates_retry_hint(
+    retry_after_ms: int,
+) -> None:
+    """Relaxing only the count ceiling leaves the denial hint bounded."""
+    sw = SlidingWindow(
+        name="lowered_limit_bad_hint",
+        limit=5,
+        window=timedelta(seconds=10),
+        ttl=timedelta(seconds=10),
+    )
+    with pytest.raises(RateLimitStoreCorrupt, match="retry hint outside"):
+        await _acquire_redis_log(
+            sw,  # type: ignore[arg-type]
+            new_uuid(),
+            _LyingScriptClient([0, 9, retry_after_ms]),
+            _settings(),
+        )
+
+
 async def test_log_acquire_denied_negative_count_still_raises_the_sentinel() -> None:
     """The denied-log relaxation does not admit a negative cardinality."""
     sw = SlidingWindow(name="denied_negative_count", limit=5, window=timedelta(seconds=10))

@@ -173,7 +173,7 @@ async def test_differential_actor_split_across_queues_is_seen() -> None:
     pending split across two queues — 9 in its assigned queue + 9 via the
     queue= override, cap 10. The cap governs the actor's ALL-QUEUE count
     (18 >= 10, the next enqueue is REFUSED); a queue-local verdict read
-    9 < 10 and said ok — the exact failure the signal exists to predict."""
+    9 < 10 and said ok, the exact failure the signal exists to predict."""
     backend = InMemoryBackend(FakeClock(_NOW))
     backend.register_actor_config(actor="test_actor", queue="q", max_pending=10)
     await _seed_pending(backend, "q", 9)

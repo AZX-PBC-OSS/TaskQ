@@ -38,7 +38,7 @@ The design, stated once here:
   check enforces — the fan-out pressure reaches the verdict through the
   routing actors' admission loads, and the ledger here is the
   parent-attributed view of the same rows.
-* FAIL-OPEN — every unavailable half the verdict NEEDS (the routing
+* FAIL-OPEN: every unavailable half the verdict NEEDS (the routing
   actors' counts, the stored caps) reads as the explicit ``unknown``
   state with a reason (sick database, capability-less backend, no
   capacity snapshot); never a fabricated verdict, the
@@ -47,7 +47,7 @@ The design, stated once here:
   reads may fail to ``None`` (with ``backpressure-read-failed``
   logged) without altering ``state`` or ``reason``. The one exception:
   a missing schema (asyncpg ``UndefinedTableError``) propagates, so the
-  client's ``SchemaNotMigratedError`` translation names the remedy — a
+  client's ``SchemaNotMigratedError`` translation names the remedy, a
   setup defect is not degraded data.
 
 The staged-read pattern (the ``get_actor_queues`` precedent): both
@@ -190,11 +190,12 @@ async def read_backpressure(
     aggregate, caps from the live capacity snapshot, one verdict per queue.
 
     The verdict composes only the halves it compares: the routing
-    actors' own counts against their stored caps. Any of those unseen
-    forces ``unknown`` with the reason named. ``depth`` and
-    ``children_depth`` are reported fields that may be ``None`` (the
-    ``backpressure-read-failed`` posture) without altering ``state`` or
-    ``reason``.
+    actors' own counts against their stored caps. A resolved actor at or
+    above its cap proves ``over`` even when another actor's cap is
+    unresolved; otherwise an unseen admission half forces ``unknown``
+    with the reason named. ``depth`` and ``children_depth`` are reported
+    fields that may be ``None`` (the ``backpressure-read-failed`` posture)
+    without altering ``state`` or ``reason``.
     """
     started_at = time.monotonic()
 
