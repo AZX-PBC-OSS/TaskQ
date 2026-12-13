@@ -41,7 +41,10 @@ The helpers accept any object exposing ``get_token(*scopes) -> AccessToken``
 async counterpart from :mod:`azure.identity.aio` (e.g.
 :class:`azure.identity.aio.DefaultAzureCredential`). See
 :data:`AadCredential`. Sync credentials are offloaded to a thread so
-their blocking HTTP never stalls the event loop. An explicit credential
+their blocking HTTP never stalls the event loop; any enclosing timeout
+bounds the ``await``, not an in-flight synchronous worker-thread call,
+which may outlive the timeout and delay executor or process shutdown. An
+explicit credential
 is **caller-owned** by default: create it once per process (async
 credentials are async context managers, close them in your lifespan),
 or pass ``close_credential=True`` to hand its teardown to the provider.
@@ -74,9 +77,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import inspect
 from typing import Any, Final, Protocol, Self, runtime_checkable
 
+from taskq._close import call_sync_or_async, close_sync_or_async
 from taskq._json import loads as json_loads
 from taskq.auth import (
     DEFAULT_CREDENTIAL_ACQUISITION_TIMEOUT_SECS,
@@ -188,17 +191,17 @@ async def _close_credential(credential: AadCredential) -> None:
 
     Credentials expose one of two release names - ``aclose`` (the asyncio
     idiom) or ``close`` (what ``azure.identity.aio`` uses) - and either may
-    be sync or return an awaitable. A credential with neither (a fake, a
-    token cache) has nothing to release.
+    be sync or return an awaitable. Non-coroutine callables are offloaded
+    to a thread so blocking teardown never stalls the event loop or defeats
+    an enclosing timeout; any awaitable returned by a sync wrapper is then
+    awaited on the event loop. A credential with neither (a fake, a token
+    cache) has nothing to release.
+
+    An enclosing timeout or cancellation bounds the ``await``, not an in-flight
+    synchronous worker-thread call, which may outlive the timeout and delay
+    default-executor or process shutdown.
     """
-    close = getattr(credential, "aclose", None)
-    if not callable(close):
-        close = getattr(credential, "close", None)
-    if not callable(close):
-        return
-    result = close()
-    if inspect.isawaitable(result):
-        await result
+    await close_sync_or_async(credential)
 
 
 class _LazyDefaultCredential:
@@ -282,12 +285,7 @@ async def _get_token(
     deadline = asyncio.timeout(resolved_timeout)
     try:
         async with deadline:
-            if inspect.iscoroutinefunction(get_token):
-                result = await get_token(scope)
-            else:
-                result = await asyncio.to_thread(get_token, scope)
-                if inspect.isawaitable(result):  # sync wrapper returning an awaitable
-                    result = await result
+            result = await call_sync_or_async(get_token, scope)
     except TimeoutError as exc:
         if deadline.expired():
             logger.warning(
@@ -512,7 +510,10 @@ class _EntraIdProviderBase:
 
         The default credential is recreated on a later fetch; a released
         explicit credential is not, so a provider built around one serves
-        exactly one lifecycle.
+        exactly one lifecycle. Synchronous credential releases are offloaded to
+        a worker thread; any enclosing timeout bounds the ``await``, not the
+        underlying thread call, which may outlive it and delay executor or
+        process shutdown.
         """
         credential = self._credential
         if credential is not None and self._owns_credential and not self._credential_closed:

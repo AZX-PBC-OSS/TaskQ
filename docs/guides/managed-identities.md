@@ -776,8 +776,14 @@ you (see [Redis credentials on the client](#redis-credentials-on-the-client)).
 
 The providers accept either an **async** credential
 (`azure.identity.aio`, as above) or a **sync** `azure.identity`
-credential: sync credentials perform blocking HTTP, so their
-`get_token` is offloaded to a thread and never stalls the event loop.
+credential: sync credentials perform blocking HTTP, so both their
+`get_token` and, when TaskQ releases it through a provider or fetcher,
+their `close()` / `aclose()` are offloaded to a thread and never stall
+the event loop. Any enclosing close timeout bounds the `await`, not the
+underlying synchronous worker-thread call: a wedged sync close cannot be
+cancelled mid-flight, may outlive the timeout (logged with `offloaded=True`
+on `provider-teardown-close-timeout`), and can delay default-executor or
+process shutdown until it returns.
 The credential you pass is **caller-owned** (close it in your lifespan,
 or hand that teardown to the provider with `close_credential=True`).
 Pass `credential=None` (the default) and the provider lazily creates
@@ -1443,8 +1449,11 @@ Ownership follows the rule above. A client TaskQ built from `redis_factory=`
 or `redis_provider=` is **TaskQ-owned**: `tq.close()` closes it, and
 `reload_credentials()` builds a fresh one and drains the one it replaced. A
 `redis_client=` you pass stays yours, exactly as before, and the provider
-object itself is never closed by the client - you own its teardown (for the
-Entra ID providers, `await provider.aclose()`). `redis_configured` reports
+object itself stays caller-owned unless you delegate its teardown as described
+below. For a Redis-only provider, that means `close_redis_provider=True`; a
+shared PG/Redis instance is released when either role opts in. Otherwise you own
+its teardown (for the Entra ID providers, `await provider.aclose()`).
+`redis_configured` reports
 `True` from construction for either hook, and `tq.redis_client` /
 `tq.ping_redis()` always observe the live rotated handle. An already-open
 `stream()` / `progress_stream()` subscription follows the rotation too: the
@@ -1462,6 +1471,58 @@ set, `reload_interval=` arms the same background loop the PG sugar uses
 still works). A combined PG + Redis reload is all-or-nothing - a failed or
 cancelled stage leaves the previous generation serving both stores, and the
 replaced resources are drained concurrently before the next rebuild.
+
+**Delegating provider teardown (`close_pg_provider` / `close_redis_provider`)**:
+a provider built solely for one `TaskQ` does not need outer teardown
+scaffolding. Opting in hands its release to `tq.close()`:
+
+```python no-exec — not executed: fragment, `dsn` and `redis_url` are the deployment's own
+provider = EntraIdProvider(close_credential=True)
+tq = TaskQ(
+    dsn=dsn,
+    pg_provider=provider,
+    redis_url=redis_url,
+    redis_provider=provider if redis_url else None,
+    close_pg_provider=True,
+    close_redis_provider=redis_url is not None,
+    schema=settings.schema_name,
+)
+```
+
+`close()` releases every resource built through the providers **first** - the
+current pool and Redis client as well as any generation a rotation retired -
+and only then releases the providers, so no connection still in use loses its
+credential. Distinct providers close concurrently, each bounded by the same
+close timeout as the pool and Redis drains; a failing or hung teardown is
+logged (`provider-teardown-close-error` / `provider-teardown-close-timeout`,
+with `offloaded=True` when an offloaded sync release outlived the `await`
+bound and may still delay executor or process shutdown) and never raised, so
+one wedged provider cannot stop its sibling. Repeated and concurrent `close()`
+calls release each provider once.
+
+One instance serving both stores (`pg_provider is redis_provider`, as above) is
+released exactly once, under any opt-in combination of the two flags.
+Deduplication is by identity, not equality: two distinct providers that compare equal own two
+credential sessions and are each released.
+
+Two fail-closed rules come with the delegation:
+
+- An opted-in client serves **one lifecycle**: `open()` after `close()` raises
+  `RuntimeError` before invoking any factory, because the provider's credential
+  was already released. Build a new provider and client instead. Default
+  clients (both flags `False`) keep their existing reopen behaviour.
+- A failed or cancelled `open()` - a settings error, a refused pool build, a
+  server below the PostgreSQL floor, a refused Redis client, cancellation
+  mid-open - drains everything it acquired and then releases the opted-in
+  providers before the original exception (or cancellation) propagates.
+
+Validation happens at construction: a non-`bool` flag is a `TypeError`, an
+opt-in with no provider behind it is a `ValueError` (ownership is never
+inferred from an opaque `pool_factory` / `redis_factory`), and
+`close_redis_provider=True` beside `enable_redis=False` is refused. Teardown
+prefers a callable `aclose()` and falls back to a callable `close()`, running
+coroutine functions inline and offloading non-coroutine callables to a worker
+thread; a provider with neither has nothing to release and is a clean no-op.
 
 **Opting out (`enable_redis=False`)**: an embedder that shares one
 `TaskQSettings`, or runs where `TASKQ_REDIS_URL` is exported for other
@@ -1558,27 +1619,28 @@ from taskq.aad import EntraIdProvider
 @asynccontextmanager
 async def lifespan(app):
     # close_credential=True hands this credential's teardown to the provider,
-    # so the lifespan closes the credential it opened in one place.
+    # and close_pg_provider / close_redis_provider hand the provider's teardown
+    # to the client, so the whole credential chain closes in one place.
     provider = EntraIdProvider(DefaultAzureCredential(), close_credential=True)
+    redis_url = str(settings.redis_url) if settings.redis_url else None
+    # Pool, Redis client and both providers are TaskQ-owned: pg_provider /
+    # redis_provider build the resources, tq.close() drains them and then
+    # releases the providers, and reload_credentials() swaps both.
+    tq = TaskQ(
+        dsn=str(settings.pg_dsn_direct),
+        pg_provider=provider,
+        redis_url=redis_url,  # None on a Postgres-only deployment
+        redis_provider=provider if redis_url else None,
+        close_pg_provider=True,
+        close_redis_provider=redis_url is not None,
+        schema=settings.schema_name,
+    )
+    await tq.open()
     try:
-        redis_url = str(settings.redis_url) if settings.redis_url else None
-        # Pool and Redis client are TaskQ-owned: pg_provider / redis_provider build
-        # them, tq.close() closes them, and reload_credentials() swaps both.
-        tq = TaskQ(
-            dsn=str(settings.pg_dsn_direct),
-            pg_provider=provider,
-            redis_url=redis_url,  # None on a Postgres-only deployment
-            redis_provider=provider if redis_url else None,
-            schema=settings.schema_name,
-        )
-        try:
-            await tq.open()
-            app.state.tq = tq
-            yield
-        finally:
-            await tq.close()
+        app.state.tq = tq
+        yield
     finally:
-        await provider.aclose()
+        await tq.close()
 ```
 
 A Postgres-only application can pass `enable_redis=False` instead of leaving

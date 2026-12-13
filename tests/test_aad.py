@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -21,6 +23,7 @@ import structlog.testing
 pytest.importorskip("azure.identity.aio", reason="requires taskq[aad]")
 pytest.importorskip("aiohttp", reason="requires taskq[aad]")
 
+from taskq._close import close_provider_bounded
 from taskq.aad import (
     PG_TOKEN_SCOPE,
     REDIS_TOKEN_SCOPE,
@@ -28,6 +31,7 @@ from taskq.aad import (
     EntraIdPgProvider,
     EntraIdProvider,
     EntraIdRedisProvider,
+    _close_credential,
     _decode_jwt_claim,
     _decode_jwt_identity_name,
     _default_credential,
@@ -783,6 +787,393 @@ async def test_close_credential_true_with_a_default_credential_closes_it_once(
     await provider.aclose()
 
     assert counting_credential.closed == 1
+
+
+# ── Sync release offload (credential close/aclose teardown) ───────────
+
+
+class _CloseShapeCredential:
+    """Token-bearing credential whose release shape the subclasses vary."""
+
+    def get_token(self, *scopes: str, **_kw: object) -> _FakeAccessToken:
+        return _FakeAccessToken(_make_jwt())
+
+
+class _SyncCloseOffLoop(_CloseShapeCredential):
+    """Sync ``close`` recording the thread it ran on."""
+
+    def __init__(self) -> None:
+        self.release_thread_id: int | None = None
+        self.released = threading.Event()
+
+    def close(self) -> None:
+        self.release_thread_id = threading.get_ident()
+        self.released.set()
+
+
+class _SyncAcloseOffLoop(_CloseShapeCredential):
+    """The same sync release, under the ``aclose`` name."""
+
+    def __init__(self) -> None:
+        self.release_thread_id: int | None = None
+        self.released = threading.Event()
+
+    aclose = _SyncCloseOffLoop.close
+
+
+class _AsyncCloseOnLoop(_CloseShapeCredential):
+    """Async ``close`` recording the thread its body ran on."""
+
+    def __init__(self) -> None:
+        self.release_thread_id: int | None = None
+        self.released = asyncio.Event()
+
+    async def close(self) -> None:
+        self.release_thread_id = threading.get_ident()
+        self.released.set()
+
+
+class _AsyncAcloseOnLoop(_CloseShapeCredential):
+    """The same async release, under the ``aclose`` name."""
+
+    def __init__(self) -> None:
+        self.release_thread_id: int | None = None
+        self.released = asyncio.Event()
+
+    aclose = _AsyncCloseOnLoop.close
+
+
+class _PartialSyncCloseOffLoop(_CloseShapeCredential):
+    """``close`` is ``functools.partial`` around a sync function."""
+
+    def __init__(self) -> None:
+        self.release_thread_id: int | None = None
+        self.released = threading.Event()
+        self.close = functools.partial(self._release)
+
+    def _release(self) -> None:
+        self.release_thread_id = threading.get_ident()
+        self.released.set()
+
+
+class _PartialAsyncCloseOnLoop(_CloseShapeCredential):
+    """``aclose`` is ``functools.partial`` around an async function."""
+
+    def __init__(self) -> None:
+        self.release_thread_id: int | None = None
+        self.released = asyncio.Event()
+        self.aclose = functools.partial(self._release)
+
+    async def _release(self) -> None:
+        self.release_thread_id = threading.get_ident()
+        self.released.set()
+
+
+class _SyncWrapperClose(_CloseShapeCredential):
+    """Sync ``close`` returning an awaitable, like some transport wrappers."""
+
+    def __init__(self) -> None:
+        self.call_thread_id: int | None = None
+        self.body_thread_id: int | None = None
+        self.released = asyncio.Event()
+
+    def close(self) -> Any:
+        self.call_thread_id = threading.get_ident()
+        return self._release_async()
+
+    async def _release_async(self) -> None:
+        self.body_thread_id = threading.get_ident()
+        self.released.set()
+
+
+class _AsyncCallableRelease:
+    """Callable object whose ``__call__`` is a coroutine function."""
+
+    def __init__(self) -> None:
+        self.body_thread_id: int | None = None
+        self.released = asyncio.Event()
+
+    async def __call__(self) -> None:
+        self.body_thread_id = threading.get_ident()
+        self.released.set()
+
+
+class _AsyncCallableCloseCredential(_CloseShapeCredential):
+    """Releases through an async ``__call__`` object rather than a method."""
+
+    def __init__(self) -> None:
+        self.close = _AsyncCallableRelease()
+
+
+class _BothReleaseNames(_CloseShapeCredential):
+    """Exposes both release names; ``aclose`` must win."""
+
+    def __init__(self) -> None:
+        self.aclose_calls = 0
+        self.close_calls = 0
+
+    def aclose(self) -> None:
+        self.aclose_calls += 1
+
+    def close(self) -> None:
+        self.close_calls += 1
+
+
+class _NonCallableAclose(_CloseShapeCredential):
+    """``aclose`` exists but is not callable, so ``close`` must be used."""
+
+    def __init__(self) -> None:
+        self.release_thread_id: int | None = None
+        self.released = threading.Event()
+        self.aclose: None = None
+
+    def close(self) -> None:
+        self.release_thread_id = threading.get_ident()
+        self.released.set()
+
+
+class _ReleaseLessCredential:
+    """A fake or token-cache credential with no release name at all."""
+
+    def get_token(self, *scopes: str, **_kw: object) -> _FakeAccessToken:
+        return _FakeAccessToken(_make_jwt())
+
+
+class _ParkedSyncClose(_CloseShapeCredential):
+    """Sync ``close`` parking on an event so its worker thread stays busy.
+
+    The park is bounded so a regression can never wedge the suite; tests
+    set ``park`` in a ``finally:`` block.
+    """
+
+    def __init__(self) -> None:
+        self.park = threading.Event()
+        self.parked = threading.Event()
+        self.returned = threading.Event()
+        self.release_thread_id: int | None = None
+
+    def close(self) -> None:
+        self.release_thread_id = threading.get_ident()
+        self.parked.set()
+        self.park.wait(timeout=10.0)
+        self.returned.set()
+
+
+class _RecordingExecutor(ThreadPoolExecutor):
+    """Executor that records whether anything was dispatched to it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.dispatched = threading.Event()
+
+    def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+        self.dispatched.set()
+        return super().submit(fn, *args, **kwargs)
+
+
+async def _await_worker_signal(signal: threading.Event) -> None:
+    """Await a worker-thread signal from off the loop thread, bounded."""
+    assert await asyncio.to_thread(signal.wait, 5.0)
+
+
+@pytest.mark.parametrize(
+    "credential_type",
+    [_SyncCloseOffLoop, _SyncAcloseOffLoop],
+    ids=["sync-close", "sync-aclose"],
+)
+async def test_sync_release_runs_off_the_event_loop(credential_type: Any) -> None:
+    """Blocking sync teardown must never occupy the event loop thread."""
+    credential = credential_type()
+    loop_thread = threading.get_ident()
+
+    await asyncio.wait_for(_close_credential(credential), timeout=5.0)
+
+    assert credential.released.is_set()
+    assert credential.release_thread_id != loop_thread
+
+
+@pytest.mark.parametrize(
+    "credential_type",
+    [_AsyncCloseOnLoop, _AsyncAcloseOnLoop],
+    ids=["async-close", "async-aclose"],
+)
+async def test_async_release_runs_inline_on_the_event_loop(credential_type: Any) -> None:
+    """Coroutine releases run on the loop thread with no executor hop."""
+    credential = credential_type()
+    loop_thread = threading.get_ident()
+
+    await asyncio.wait_for(_close_credential(credential), timeout=5.0)
+
+    assert credential.released.is_set()
+    assert credential.release_thread_id == loop_thread
+
+
+async def test_partial_wrappers_route_like_their_underlying_function() -> None:
+    """functools.partial keeps the wrapped function's routing: async inline, sync off-loop."""
+    loop_thread = threading.get_ident()
+
+    sync_partial = _PartialSyncCloseOffLoop()
+    await asyncio.wait_for(_close_credential(sync_partial), timeout=5.0)
+    assert sync_partial.released.is_set()
+    assert sync_partial.release_thread_id != loop_thread
+
+    async_partial = _PartialAsyncCloseOnLoop()
+    await asyncio.wait_for(_close_credential(async_partial), timeout=5.0)
+    assert async_partial.released.is_set()
+    assert async_partial.release_thread_id == loop_thread
+
+
+async def test_sync_wrapper_returning_awaitable_offloads_call_then_awaits_on_loop() -> None:
+    """The wrapper call itself is offloaded; the awaitable it hands back is awaited on the loop."""
+    credential = _SyncWrapperClose()
+    loop_thread = threading.get_ident()
+
+    await asyncio.wait_for(_close_credential(credential), timeout=5.0)
+
+    assert credential.released.is_set()
+    assert credential.call_thread_id != loop_thread
+    assert credential.body_thread_id == loop_thread
+
+
+async def test_async_callable_object_release_completes_with_body_on_loop() -> None:
+    """An async ``__call__`` object is not a coroutine function, so its call is
+    dispatched to a worker thread and the returned coroutine is awaited on the loop."""
+    credential = _AsyncCallableCloseCredential()
+    loop_thread = threading.get_ident()
+
+    await asyncio.wait_for(_close_credential(credential), timeout=5.0)
+
+    assert credential.close.released.is_set()
+    assert credential.close.body_thread_id == loop_thread
+
+
+async def test_callable_aclose_takes_precedence_over_close() -> None:
+    credential = _BothReleaseNames()
+
+    await asyncio.wait_for(_close_credential(credential), timeout=5.0)
+
+    assert credential.aclose_calls == 1
+    assert credential.close_calls == 0
+
+
+async def test_non_callable_aclose_falls_back_to_callable_close() -> None:
+    credential = _NonCallableAclose()
+
+    await asyncio.wait_for(_close_credential(credential), timeout=5.0)
+
+    assert credential.released.is_set()
+    assert credential.release_thread_id != threading.get_ident()
+
+
+def test_release_less_credential_returns_without_touching_an_executor() -> None:
+    """A credential with neither release name is a clean no-op with zero executor hops."""
+
+    async def exercise_release_less_credential() -> None:
+        loop = asyncio.get_running_loop()
+        executor = _RecordingExecutor()
+        loop.set_default_executor(executor)
+
+        await asyncio.wait_for(_close_credential(_ReleaseLessCredential()), timeout=5.0)
+
+        assert not executor.dispatched.is_set()
+
+    asyncio.run(exercise_release_less_credential())
+
+
+async def test_parked_sync_close_keeps_the_event_loop_responsive() -> None:
+    """While a blocking sync close is parked on a worker thread, a sibling
+    coroutine completes and an outer wait_for deadline still fires."""
+    credential = _ParkedSyncClose()
+    loop_thread = threading.get_ident()
+    sibling_done = asyncio.Event()
+
+    async def sibling() -> None:
+        sibling_done.set()
+
+    close_task = asyncio.create_task(_close_credential(credential))
+    try:
+        await _await_worker_signal(credential.parked)
+        await asyncio.wait_for(sibling(), timeout=5.0)
+        assert sibling_done.is_set()
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(close_task, timeout=0.05)
+    finally:
+        credential.park.set()
+    await _await_worker_signal(credential.returned)
+
+    assert credential.release_thread_id != loop_thread
+
+
+async def test_close_provider_bounded_times_out_a_parked_sync_close_and_logs_it() -> None:
+    """The bounded teardown deadline fires while the sync close stays parked
+    on its worker thread, and the timeout is logged for the label."""
+    credential = _ParkedSyncClose()
+    provider = EntraIdPgProvider(credential, close_credential=True)
+
+    with structlog.testing.capture_logs() as logs:
+        teardown = asyncio.create_task(close_provider_bounded(provider, "client", 0.05))
+        try:
+            await _await_worker_signal(credential.parked)
+            await asyncio.wait_for(teardown, timeout=5.0)
+        finally:
+            credential.park.set()
+        await _await_worker_signal(credential.returned)
+
+    entry = next(e for e in logs if e["event"] == "provider-teardown-close-timeout")
+    assert entry["label"] == "client"
+    assert entry["close_timeout"] == 0.05
+    assert entry["offloaded"] is True
+
+
+async def test_sync_close_exception_propagates_unchanged() -> None:
+    """A sync close that raises fails the teardown loudly, never silently."""
+
+    class _FailingSyncClose(_CloseShapeCredential):
+        def close(self) -> None:
+            raise RuntimeError("session transport is already gone")
+
+    with pytest.raises(RuntimeError, match="session transport is already gone"):
+        await asyncio.wait_for(_close_credential(_FailingSyncClose()), timeout=5.0)
+
+
+async def test_sync_close_cancellation_propagates_unchanged() -> None:
+    """A sync close raising CancelledError surfaces it to the caller."""
+
+    class _CancellingSyncClose(_CloseShapeCredential):
+        def close(self) -> None:
+            raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(_close_credential(_CancellingSyncClose()), timeout=5.0)
+
+
+async def test_one_shot_fetchers_close_a_sync_default_credential_off_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """fetch_pg_access_token and fetch_redis_credentials release their one-shot
+    default credential in the finally path, off the event loop thread."""
+    loop_thread = threading.get_ident()
+    created: list[Any] = []
+
+    class _SyncCloseDefaultCredential(_CloseShapeCredential):
+        def __init__(self) -> None:
+            self.release_thread_id: int | None = None
+            self.released = threading.Event()
+            created.append(self)
+
+        def close(self) -> None:
+            self.release_thread_id = threading.get_ident()
+            self.released.set()
+
+    monkeypatch.setattr("taskq.aad._default_credential", _SyncCloseDefaultCredential)
+
+    await fetch_pg_access_token()
+    await fetch_redis_credentials(username="service-principal")
+
+    assert len(created) == 2
+    for credential in created:
+        assert credential.released.is_set()
+        assert credential.release_thread_id != loop_thread
 
 
 # ── User-assigned managed identity PG username derivation ──────────────

@@ -89,6 +89,11 @@ _ANOMALY_REPRESENTATIVES = (
     "worker-watchdog-trip",
     "cron-tick-failed",
     "sweep-expired-locks-failed",
+    # TaskQ's delegated credential-provider teardown failures: WARNING in
+    # production, so an operator at `warning` or `off` still sees a provider
+    # that failed or hung while the client closed.
+    "provider-teardown-close-error",
+    "provider-teardown-close-timeout",
     "migration-concurrent-index-failed",
     "migrate-status-invalid-index-check-failed",
     "isolate-pool-unavailable-release",
@@ -373,6 +378,8 @@ def test_filter_at_off_keeps_warning_and_above(events_level: object) -> None:
         "worker-watchdog-trip",
         "cron-tick-failed",
         "sweep-expired-locks-failed",
+        "provider-teardown-close-error",
+        "provider-teardown-close-timeout",
     } <= survivors
 
 
@@ -546,6 +553,8 @@ def test_classification_table_pins() -> None:
         "migration-concurrently-downgraded",
         "migration-concurrent-index-failed",
         "migrate-status-invalid-index-check-failed",
+        "provider-teardown-close-error",
+        "provider-teardown-close-timeout",
     ):
         assert name in obs_structlog._ANOMALY_EVENTS
     assert set(_DEBUG_ONLY_REPRESENTATIVES) <= obs_structlog._DEBUG_ONLY_EVENTS

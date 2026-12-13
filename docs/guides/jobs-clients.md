@@ -107,14 +107,16 @@ this table consolidates the constructor surface in one place.
 | `dsn` | `str \| None` | `None` | Explicit Postgres DSN string. Mutually exclusive with `pool` and `pool_factory`. When all three are omitted, a supplied `settings` object or mapping must configure a DSN; construction refuses the implicit localhost default otherwise. |
 | `pool` | `asyncpg.Pool \| None` | `None` | An already-open pool. Caller-owned: `close()` will not close it. |
 | `pool_factory` | `PoolFactory \| None` | `None` | Zero-arg async factory returning an `asyncpg.Pool`, invoked and **owned** by TaskQ at `open()`; `reload_credentials()` re-invokes it to rotate the pool in place. Pair with `taskq.auth.make_pg_pool_factory` for rotating-credential deployments. |
-| `pg_provider` | `PgCredentialProvider \| None` | `None` | Sugar for `pool_factory=make_pg_pool_factory(dsn, pg_provider, init_size=..., max_size=..., reload_schedule=..., lifecycle_kwargs=...)` — requires an explicit `dsn` or a DSN resolved from supplied `settings`, and is mutually exclusive with `pool_factory`. |
+| `pg_provider` | `PgCredentialProvider \| None` | `None` | Sugar for `pool_factory=make_pg_pool_factory(dsn, pg_provider, init_size=..., max_size=..., reload_schedule=..., lifecycle_kwargs=...)` - requires an explicit `dsn` or a DSN resolved from supplied `settings`, and is mutually exclusive with `pool_factory`. The provider stays caller-owned by default; a shared PG/Redis instance is released when either role opts in. |
+| `close_pg_provider` | `bool` | `False` | Delegates the `pg_provider`'s teardown to the client: `close()` releases it once, after every pool built through it has drained. Requires `pg_provider` (never inferred from an opaque `pool_factory`); a non-`bool` raises `TypeError`. An opted-in client serves **one lifecycle**: `open()` after `close()` raises `RuntimeError`. See [Credential-provider ownership](#credential-provider-ownership). |
 | `schema` | `str \| None` | `None` | TaskQ schema name. An explicit value wins; otherwise supplied `settings.schema_name` applies. With `settings=None`, the client resolves `TASKQ_SCHEMA_NAME` from the environment / `.env` cascade, with final default `"taskq"`. |
 | `min_pool_size` | `int` | `1` | Initial connection count; with `TASKQ_POOL_MIN_SIZE=auto`, static-DSN pools maintain `min_size=1` while provider-backed pools keep `min_size=0` so idle connections can expire. Used for every pool TaskQ builds itself — from an explicit `dsn`, a DSN supplied `settings` resolve, or the `pg_provider` sugar; a caller-owned `pool`/`pool_factory` is used as-is. |
 | `max_pool_size` | `int` | `5` | Maximum pool connections. Same scope as `min_pool_size`: every pool TaskQ builds itself, never a caller-owned `pool`/`pool_factory`. |
 | `redis_url` | `str \| None` | `None` | Redis URL for real-time progress fanout. TaskQ creates and owns the client; `close()` closes it. With `redis_provider`, the endpoint goes to the credential-backed factory instead. Otherwise mutually exclusive with `redis_client`, `redis_factory`, and `enable_redis=False`. When omitted, supplied `settings.redis_url` applies. |
 | `redis_client` | `redis.asyncio.Redis \| None` | `None` | An already-open Redis client. Caller-owned; `close()` will not close it. Suppresses any Redis URL/protocol on supplied `settings`. Mutually exclusive with `redis_url`, `redis_factory`, `redis_provider`, and `enable_redis=False`. |
 | `redis_factory` | `RedisFactory \| None` | `None` | Zero-arg async factory returning a Redis client. TaskQ eagerly initializes and owns each result, closes it on `close()`, and replaces it on `reload_credentials()` — an already-open `stream()` / `progress_stream()` subscription follows the replacement generation transparently (its transport resolves the live handle per read), instead of ending with the retired one. Suppresses Redis URL/protocol on supplied `settings`; mutually exclusive with `redis_url`, `redis_client`, `redis_provider`, `redis_protocol`, and `enable_redis=False`. |
-| `redis_provider` | `RedisCredentialProvider \| None` | `None` | Sugar for `redis_factory=make_redis_client_factory(redis_url, redis_provider, protocol=...)`. Requires an explicit `redis_url`, one from supplied `settings`, or `TASKQ_REDIS_URL` when `settings=None`. TaskQ owns and rotates the resulting client; the provider stays caller-owned. Mutually exclusive with `redis_client`, `redis_factory`, and `enable_redis=False`. |
+| `redis_provider` | `RedisCredentialProvider \| None` | `None` | Sugar for `redis_factory=make_redis_client_factory(redis_url, redis_provider, protocol=...)`. Requires an explicit `redis_url`, one from supplied `settings`, or `TASKQ_REDIS_URL` when `settings=None`. TaskQ owns and rotates the resulting client; the provider stays caller-owned by default; a shared PG/Redis instance is released when either role opts in. Mutually exclusive with `redis_client`, `redis_factory`, and `enable_redis=False`. |
+| `close_redis_provider` | `bool` | `False` | The Redis counterpart of `close_pg_provider`: `close()` releases the `redis_provider` once, after every Redis client built through it has drained. Requires `redis_provider`, cannot be combined with `enable_redis=False`, and a non-`bool` raises `TypeError`. |
 | `enable_redis` | `bool` | `True` | `False` opts out of Redis and suppresses Redis URL/protocol from supplied `settings`, a settings mapping, or the ambient environment without mutating the caller's settings. Explicit Redis arguments contradict the opt-out and raise `ValueError`; non-boolean values raise `TypeError`. |
 | `redis_protocol` | `Literal[2, 3] \| None` | `None` | RESP protocol for the TaskQ-built or credential-backed Redis client. Requires an explicit `redis_url` or one from supplied `settings`, cannot be combined with caller-owned `redis_client`, `redis_factory`, or `enable_redis=False`, and overrides the settings' protocol when supplied. An explicit `?protocol=` query parameter on the winning Redis URL retains redis-py's URL precedence. |
 | `pg_conn_factory` | `ConnFactory \| None` | `None` | Zero-arg async factory returning an `asyncpg.Connection` for the LISTEN/NOTIFY transport behind `watch_reclaims()`. For deployments with no DSN (e.g. AAD-managed-identity auth) that still want the reclaim wake-up. Mutually exclusive with `listen_conn`. |
@@ -129,6 +131,75 @@ this table consolidates the constructor surface in one place.
 `TaskQ` is also the actor-management surface: `tq.actors` (an `ActorsClient`)
 exposes `list()` / `get()` / `set_capacity()` / `deregister()`; see
 [Actor deregistration](actors.md#actor-deregistration).
+
+### Credential-provider ownership
+
+A `pg_provider` / `redis_provider` is **caller-owned by default**: the client
+closes every pool and Redis client it built through the provider, never the
+provider itself. A caller whose provider exists solely for this client can hand
+its teardown over with `close_pg_provider=True` / `close_redis_provider=True`
+and drop the outer scaffolding:
+
+```python no-exec — not executed: fragment, `dsn` and `redis_url` are the deployment's own and the provider needs the `aad` extra
+from taskq import TaskQ
+from taskq.aad import EntraIdProvider
+
+provider = EntraIdProvider(close_credential=True)
+tq = TaskQ(
+    dsn=dsn,
+    pg_provider=provider,
+    redis_url=redis_url,
+    redis_provider=provider,
+    close_pg_provider=True,
+    close_redis_provider=True,
+)
+async with tq:  # close() now also releases the provider, exactly once
+    ...
+```
+
+The contract:
+
+- **Validation order.** A non-`bool` flag is a `TypeError`;
+  `close_redis_provider=True` beside `enable_redis=False` is a `ValueError`;
+  then an opt-in with no provider behind it is a `ValueError` (including when
+  the connection comes from `dsn=` / `pool=` / `pool_factory=` / `redis_url=` /
+  `redis_client=` / `redis_factory=` - ownership is never inferred from an
+  opaque source). A provider is never required to expose a release method at
+  construction: teardown prefers a callable `aclose()`, falls back to a
+  callable `close()`, runs coroutine functions inline, offloads non-coroutine
+  callables to a worker thread (awaiting any returned awaitable on the event
+  loop), and treats a provider with neither as a clean no-op.
+- **Shared providers close once.** One instance serving both stores
+  (`pg_provider is redis_provider`) is released exactly once, under any opt-in
+  combination of the two flags. Deduplication is by identity: two distinct
+  providers that compare equal own two credential sessions and are each
+  released, hashable or not.
+- **Two-phase ordering.** `close()` drains every current and retired
+  `JobsClient`, pool and Redis client to completion **before** it starts any
+  provider teardown, so no connection still in use loses its credential.
+  Distinct providers close concurrently, each bounded by
+  `CLOSE_TIMEOUT_SECS`.
+- **Failure isolation.** A failing or hung provider teardown is logged
+  (`provider-teardown-close-error` / `provider-teardown-close-timeout`, with
+  `label="client"`), never raised from `close()`, and never blocks a sibling
+  provider's close. `CLOSE_TIMEOUT_SECS` bounds the `await`, not an in-flight
+  synchronous worker-thread call: when an offloaded sync release outlives the
+  deadline, `provider-teardown-close-timeout` carries `offloaded=True` (versus
+  `offloaded=False` for a cancelled async coroutine) to signal that the
+  background thread may still be running and delay default-executor or process
+  shutdown. Repeated and concurrent `close()` calls release each provider once
+  and join any in-flight provider drain; cancelling `close()` leaves the drains
+  tracked for a retry.
+- **One lifecycle.** A released credential cannot be reopened safely, so an
+  opted-in client refuses `open()` after `close()` with a `RuntimeError`
+  before it invokes any factory. A failed or cancelled `open()` (settings
+  resolution, the pool factory, the PostgreSQL floor probe, Redis setup, or
+  cancellation mid-open) drains what it acquired first, then releases the
+  providers in the same order. Default clients keep their existing reopen and
+  retry semantics untouched.
+- **Rotation is not close.** A failed or cancelled `reload_credentials()`
+  leaves the serving generation and its provider in place; only `close()`
+  releases providers.
 
 **Method parity with `JobsClient`:** `TaskQ` implements every `JobsClient`
 method except one — `invalidate_actor_capacity_cache()`, a knob for

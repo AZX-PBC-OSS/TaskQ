@@ -9,8 +9,10 @@ and without a deps↔shutdown module cycle.
 """
 
 import asyncio
+import inspect
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Literal, Protocol
 
 from taskq.obs import get_logger
@@ -27,10 +29,12 @@ __all__ = [
     "PUBLISH_DRAIN_TIMEOUT_SECS",
     "RATE_LIMIT_CLEANUP_TIMEOUT_SECS",
     "CloseEventFamily",
+    "call_sync_or_async",
     "close_conn_bounded",
     "close_pool_bounded",
     "close_provider_bounded",
     "close_redis_bounded",
+    "close_sync_or_async",
     "isolated_pool_close_timeout",
     "registry_has_isolated_actors",
     "worst_case_teardown_tail",
@@ -339,23 +343,105 @@ async def close_redis_bounded(client: _AsyncCloseable, label: str, close_timeout
         logger.warning("redis-teardown-close-error", label=label, error=repr(exc))
 
 
+_OFFLOAD_IN_FLIGHT: ContextVar[list[bool] | None] = ContextVar(
+    "_taskq_close_offload_in_flight", default=None
+)
+
+
+def _resolve_release_callable(resource: object) -> Callable[[], object] | None:
+    """Return callable ``aclose``, falling back to callable ``close``, or ``None``."""
+    release: object = getattr(resource, "aclose", None)
+    if not callable(release):
+        release = getattr(resource, "close", None)
+    if not callable(release):
+        return None
+    return release
+
+
+async def call_sync_or_async[**P, R](
+    fn: Callable[P, Awaitable[R] | R], *args: P.args, **kwargs: P.kwargs
+) -> R:
+    """Invoke *fn* inline when it is a coroutine function, otherwise offload it.
+
+    Non-coroutine callables run on the default executor via
+    :func:`asyncio.to_thread` so blocking work never stalls the event loop;
+    any awaitable returned by a sync wrapper is then awaited on the event loop.
+
+    An enclosing timeout or cancellation bounds the ``await``, not an in-flight
+    synchronous worker-thread call, which may outlive the timeout and delay
+    default-executor or process shutdown.
+    """
+    if inspect.iscoroutinefunction(fn):
+        return await fn(*args, **kwargs)
+    offload_state = _OFFLOAD_IN_FLIGHT.get()
+    if offload_state is not None:
+        offload_state[0] = True
+    try:
+        result = await asyncio.to_thread(fn, *args, **kwargs)
+    except Exception:
+        if offload_state is not None:
+            offload_state[0] = False
+        raise
+    if offload_state is not None:
+        offload_state[0] = False
+    if inspect.isawaitable(result):
+        return await result  # type: ignore[no-any-return]  # Why: inspect.isawaitable narrows to Awaitable[Any] in typeshed; R is preserved from fn's return union.
+    return result  # type: ignore[return-value]  # Why: narrowed non-awaitable branch of Awaitable[R] | R.
+
+
+async def close_sync_or_async(resource: object) -> None:
+    """Release *resource* through callable ``aclose`` or ``close``, sync or async.
+
+    Prefers callable ``aclose`` and falls back to callable ``close``; returns
+    without touching an executor when neither is callable. Non-coroutine
+    callables are offloaded via :func:`call_sync_or_async` so blocking teardown
+    never stalls the event loop, and any returned awaitable is awaited on the
+    event loop.
+
+    An enclosing timeout or cancellation bounds the ``await``, not an in-flight
+    synchronous worker-thread call, which may outlive the timeout and delay
+    default-executor or process shutdown.
+    """
+    release = _resolve_release_callable(resource)
+    if release is None:
+        return
+    await call_sync_or_async(release)
+
+
 async def close_provider_bounded(provider: object, label: str, close_timeout: float) -> None:
     """Close a credential provider during teardown, bounded by ``close_timeout``.
 
-    A provider that owns a credential - the Entra ID providers' lazily created
-    ``DefaultAzureCredential`` or an explicit credential whose teardown the
-    caller handed over - releases its transport through an async ``aclose()``;
-    a provider without one (a token signer, a Vault client the caller owns)
-    has nothing to release and is left alone. Same
-    log-and-continue contract as :func:`close_redis_bounded`: never raises,
-    a hung close is reported and teardown keeps unwinding.
+    Prefers a callable ``aclose`` and falls back to a callable ``close``; a
+    provider with neither (a token signer, a caller-owned Vault client) has
+    nothing to release and is left alone without touching an executor.
+    Coroutine functions run inline on the event loop; non-coroutine callables
+    are offloaded to a worker thread via :func:`asyncio.to_thread` and any
+    returned awaitable is awaited on the event loop.
+
+    Same log-and-continue contract as :func:`close_redis_bounded`: never
+    raises, a failing or hung close is reported and teardown keeps unwinding.
+    ``close_timeout`` bounds the ``await``, not an in-flight synchronous
+    worker-thread call: when a synchronous release outlives the deadline,
+    ``provider-teardown-close-timeout`` carries ``offloaded=True`` (versus
+    ``offloaded=False`` when an async coroutine was cancelled) to signal that
+    the background thread may still be running and delay default-executor or
+    process shutdown.
     """
-    aclose: Callable[[], Awaitable[None]] | None = getattr(provider, "aclose", None)
-    if not callable(aclose):
+    release = _resolve_release_callable(provider)
+    if release is None:
         return
+    offload_state = [False]
+    token = _OFFLOAD_IN_FLIGHT.set(offload_state)
     try:
-        await asyncio.wait_for(aclose(), timeout=close_timeout)
+        await asyncio.wait_for(call_sync_or_async(release), timeout=close_timeout)
     except TimeoutError:
-        logger.warning("provider-teardown-close-timeout", label=label, close_timeout=close_timeout)
+        logger.warning(
+            "provider-teardown-close-timeout",
+            label=label,
+            close_timeout=close_timeout,
+            offloaded=offload_state[0],
+        )
     except Exception as exc:
         logger.warning("provider-teardown-close-error", label=label, error=repr(exc))
+    finally:
+        _OFFLOAD_IN_FLIGHT.reset(token)
