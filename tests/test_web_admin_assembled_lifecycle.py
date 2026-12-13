@@ -586,8 +586,12 @@ async def test_host_render_pool_serves_reads_and_survives_a_client_rotation(
     on it after the first page is proof the page read through it. The client's
     ``reload_credentials()`` rotates its own pool and Redis handle while both
     host pools stay the same open objects, an admin mutation still lands
-    through the rotated client while its audit row rides the render pool, and
-    ``TaskQ.close()`` ends an active stream without closing either host pool.
+    through the rotated client, and ``TaskQ.close()`` ends an active stream
+    without closing either host pool. The mutation's audit-row ride on the
+    render pool is pinned in the stub-pool suite
+    (``tests/web_admin/test_embedded_mount.py``), where the two pools are
+    distinguishable; this assembly's two pools share one database, so pool
+    attribution is not observable here.
     """
     import taskq.client._taskq as taskq_client_module
     import taskq.web._sse_limit as sse_limit_module

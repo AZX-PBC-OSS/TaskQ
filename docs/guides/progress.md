@@ -441,8 +441,9 @@ from taskq.web.progress import AdminPoolUnavailableError
 
 
 @app.exception_handler(AdminPoolUnavailableError)
-async def pool_unavailable(request: Request, exc: AdminPoolUnavailableError) -> Response:
-    ...  # the host's own 503 shape: metrics, a status page, Retry-After
+async def pool_unavailable(
+    request: Request, exc: AdminPoolUnavailableError
+) -> Response: ...  # the host's own 503 shape: metrics, a status page, Retry-After
 ```
 
 This router translates the refusal to the 503 envelope itself, so the handler is the

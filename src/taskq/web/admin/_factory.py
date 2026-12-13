@@ -1005,8 +1005,14 @@ class AdminBundle:
 
     ``pg_pool`` is the pool the bundle was constructed with, when it had one;
     a bundle built before its lifespan (the deferred shape) keeps ``None``, and
-    ``setup_admin_state`` publishes the live resources on ``app.state``
-    without writing them back here. When the host wired a :class:`TaskQ`
+    ``setup_admin_state`` publishes readiness-time resource bindings on
+    ``app.state`` without writing them back here. A construction-time alias
+    matching the client's live pool at setup time normalizes to ``None`` on both
+    ``bundle`` and ``app.state`` so later rotation and teardown never resurrect
+    it as a distinct override. Callers who want shared mode should omit
+    ``pg_pool=``; passing a snapshot of ``client.pg_pool`` only normalizes when
+    it matches the client's live pool at setup time.
+    When the host wired a :class:`TaskQ`
     client at construction, ``client`` is that client; one passed to
     ``setup_admin_state`` lives only on ``app.state``. In either shape the
     live pool, backend, and Redis client are read from it on every request.
@@ -1025,8 +1031,11 @@ class AdminBundle:
 
     ``stream_pool`` is the dedicated pool for long-lived LISTEN streams
     supplied at construction, or ``None`` when they share the primary pool;
-    one passed to ``setup_admin_state`` lives only on ``app.state``. TaskQ
-    never closes it.
+    one passed to ``setup_admin_state`` lives only on ``app.state``. A
+    construction-time alias matching the live primary pool at setup time
+    normalizes to ``None`` on both ``bundle`` and ``app.state``, so shared mode
+    survives rotation and teardown. Callers who want shared mode should omit
+    ``stream_pool=``. TaskQ never closes it.
 
     ``login_url``, ``login_next_param`` and ``home_url`` are the host's own
     routes a refused caller may be handed to; ``setup_admin_state`` forwards
@@ -1350,9 +1359,17 @@ def setup_admin_state(
 
     This is the readiness boundary: a bundle constructed before its host's
     lifespan (``create_router()`` with no pool) binds its live resources here,
-    and the bindings live on ``app.state`` alone - never written back onto
-    *bundle* - so the same bundle can be set up again by the app's next
-    lifespan. A repeated ``setup_admin_state(app, bundle)`` for the bundle the
+    and readiness-time bindings live on ``app.state`` alone - never written
+    back onto *bundle* - so the same bundle can be set up again by the app's
+    next lifespan. A construction-time alias matching the client's current pool
+    (or the live primary pool for ``stream_pool``) at setup time is the one
+    normalization written back to *bundle*: clearing it on both *bundle* and
+    ``app.state`` keeps later rotation and teardown from resurrecting a retired
+    pool as a distinct override or dedicated stream pool. Callers who want
+    shared mode should omit ``pg_pool=`` / ``stream_pool=``; passing a snapshot
+    of ``client.pg_pool`` only normalizes when it matches the live pool at
+    setup time. A repeated
+    ``setup_admin_state(app, bundle)`` for the bundle the
     app is already serving with no arguments keeps serving the live bindings.
     When a host rotates live handles directly on ``app.state``
     (``taskq_pg_pool``, ``taskq_stream_pool``, ``taskq_redis_client``, or
@@ -1378,9 +1395,11 @@ def setup_admin_state(
     lifecycle, the backend-mediated mutations, and the rotating Redis handle.
     A closed client fails the whole surface closed even while that pool is
     open, and reopening it restores service without re-wiring; TaskQ never
-    closes the pool. Passing the client's own pool as the override is the same
-    wiring as no override at all and is stored as such, so the client's
-    rotation keeps flowing through. ``backend=`` and ``redis_client=`` remain
+    closes the pool. Passing the client's live pool as the override is the same
+    wiring as no override at all and is normalized to shared mode so later
+    rotation keeps flowing through; omit ``pg_pool=`` when you want shared mode
+    rather than passing a snapshot of ``client.pg_pool``. ``backend=`` and
+    ``redis_client=`` remain
     refused alongside a client: those are resources it owns.
     Rebinding an already-bound bundle to a *different* pool or client is a
     wiring bug and raises ``ValueError``; installing a different, rebuilt
@@ -1544,9 +1563,15 @@ def setup_admin_state(
         client_pool = resolved_client.pg_pool
         resolved_redis_client = resolved_client.redis_client
         # A distinct pool alongside the client is the admin primary pool
-        # override; the client's own pool is the same wiring as no override and
-        # is normalized away so the client's rotation keeps flowing through.
+        # override; the client's live pool is the same wiring as no override
+        # and is normalized away so the client's rotation keeps flowing through.
         resolved_override = pg_pool if pg_pool is not None else existing_pool
+        if resolved_override is client_pool and bundle.pg_pool is resolved_override:
+            # Construction-input normalization: clearing the alias on the bundle
+            # as well as app.state prevents later rotation and teardown from
+            # resurrecting the retired pool as a distinct override, whether the
+            # client was wired at construction or arrives at readiness.
+            bundle.pg_pool = None
         bound_pool = (
             None
             if resolved_override is None or resolved_override is client_pool
@@ -1581,6 +1606,11 @@ def setup_admin_state(
         stream_pool if stream_pool is not None else existing_stream_pool
     )
     if resolved_stream_pool is live_pg_pool:
+        if bundle.stream_pool is resolved_stream_pool:
+            # Construction-input normalization: clearing the alias on the bundle
+            # keeps shared mode intact across rotation and teardown, whether the
+            # client was wired at construction or arrives at readiness.
+            bundle.stream_pool = None
         resolved_stream_pool = None
     if client_pool is not None and bound_pool is not None and resolved_stream_pool is client_pool:
         raise ValueError(

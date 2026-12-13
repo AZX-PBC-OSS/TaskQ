@@ -1427,8 +1427,9 @@ from taskq.web.admin import AdminPoolUnavailableError
 
 
 @app.exception_handler(AdminPoolUnavailableError)
-async def pool_unavailable(request: Request, exc: AdminPoolUnavailableError) -> Response:
-    ...  # the host's own 503 shape: metrics, a status page, Retry-After
+async def pool_unavailable(
+    request: Request, exc: AdminPoolUnavailableError
+) -> Response: ...  # the host's own 503 shape: metrics, a status page, Retry-After
 ```
 
 While the admin wiring is active, `setup_admin_state()` wraps that slot: the branded
@@ -1752,8 +1753,14 @@ programmatic instance overrides. Programmatic SSO configuration constructs
 
 ### Host `app.state` isolation and OpenAPI hygiene
 
-`setup_admin_state()` stores each lifespan's resource bindings under
+`setup_admin_state()` stores each lifespan's readiness-time resource bindings under
 TaskQ-namespaced attributes on `app.state`, never written back onto the bundle.
+Construction-time aliases matching the client's live pool (or the live primary pool
+for `stream_pool`) at setup time are the one normalization written back: their bundle
+fields become `None` in shared mode, so later credential rotation and teardown never
+resurrect a retired pool as a distinct override or dedicated LISTEN pool. When you
+want shared mode, omit `pg_pool=` / `stream_pool=`; passing a snapshot of
+`client.pg_pool` only normalizes when it matches the client's live pool at setup time.
 The complete inventory of keys the admin wiring uses is: `taskq_pg_pool`
 (the `pg_pool=` override, or `None` when the mounted client's own pool serves the admin),
 `taskq_stream_pool` (the host's dedicated LISTEN pool, or `None` in shared mode),
@@ -1790,9 +1797,11 @@ It never closes a pool, client, backend, or Redis handle: those belong to the
 host, so close them yourself first and tear the admin state down last — a
 pending credential rotation and the pool close both resolve the pool from
 `app.state`. This is what makes a bundle built once at module scope safe to set
-up and tear down across repeated lifespans: the bindings live on `app.state` for
-the life of one lifespan, never written back onto the bundle, so the next
-lifespan binds its own pool without reading as a rebinding of the previous one.
+up and tear down across repeated lifespans: readiness-time bindings live on
+`app.state` for the life of one lifespan, never written back onto the bundle, so
+the next lifespan binds its own pool without reading as a rebinding of the
+previous one. Construction-time aliases already normalized to shared mode stay
+normalized rather than reappearing as retired handles.
 
 `taskq ui serve` runs the same pair: its lifespan sets the admin state up after
 opening the pool and tears it down after the bounded pool close.

@@ -43,12 +43,12 @@ from taskq.web.admin import setup_admin_state, teardown_admin_state
 from taskq.web.progress import create_router as create_progress_router
 
 ADMIN_BASE_PATH = "/admin"
-STREAM_POOL_CLOSE_TIMEOUT_SECS = 5.0
+POOL_CLOSE_TIMEOUT_SECS = 5.0
 
 
-async def close_stream_pool(pool: asyncpg.Pool) -> None:
+async def close_pool_bounded(pool: asyncpg.Pool) -> None:
     try:
-        async with asyncio.timeout(STREAM_POOL_CLOSE_TIMEOUT_SECS):
+        async with asyncio.timeout(POOL_CLOSE_TIMEOUT_SECS):
             await pool.close()
     except TimeoutError:
         pool.terminate()
@@ -124,7 +124,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         finally:
             try:
                 if stream_pool is not None:
-                    await close_stream_pool(stream_pool)
+                    await close_pool_bounded(stream_pool)
             finally:
                 teardown_admin_state(app)
 
@@ -195,7 +195,7 @@ replay store), so it must be read-write on the same database and schema as the
 client. The client keeps the schema, the lifecycle, the backend-mediated
 mutations, and the rotating Redis handle.
 
-```python no-exec — needs live PostgreSQL and Redis; reuses close_stream_pool and require_operator from the fences above
+```python no-exec — needs live PostgreSQL and Redis; reuses close_pool_bounded and require_operator from the fences above
 import asyncpg
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -252,9 +252,9 @@ def create_app(settings: TaskQSettings) -> FastAPI:
             finally:
                 try:
                     if stream_pool is not None:
-                        await close_stream_pool(stream_pool)
+                        await close_pool_bounded(stream_pool)
                     if render_pool is not None:
-                        await close_stream_pool(render_pool)
+                        await close_pool_bounded(render_pool)
                 finally:
                     teardown_admin_state(app)
 

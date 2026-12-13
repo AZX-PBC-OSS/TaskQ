@@ -79,8 +79,9 @@ from taskq.web.admin._state import (  # pyright: ignore[reportPrivateUsage]  # W
     resolve_live_backend,
 )
 from taskq.web.progress import create_router as create_progress_router
+from tests._job_record import full_record
 
-from . import CheckoutRecordingPool, StubBackend, _StubPool
+from . import CheckoutRecordingPool, StubBackend, StubRecord, _StubPool
 from ._fixtures import (
     ADMIN_MOUNT_TOPOLOGIES,
     ADMIN_MOUNT_TOPOLOGY_IDS,
@@ -508,8 +509,8 @@ def test_setup_publishes_a_dedicated_stream_pool_and_normalizes_the_primary(
 ) -> None:
     """A dedicated ``stream_pool`` reaches ``app.state.taskq_stream_pool`` (the
     LISTEN consumers' normalized input); passing the live primary pool itself
-    is shared mode and publishes ``None``. The bundle is a construction-time
-    input and is never rewritten by readiness."""
+    is shared mode and publishes ``None``. Readiness-time resource bindings
+    stay on ``app.state`` rather than being written back to the bundle."""
     dedicated = _StubPool()
     app = FastAPI()
     bundle = _deferred_bundle()
@@ -1153,6 +1154,53 @@ async def test_client_wiring_publishes_a_dedicated_stream_pool_and_normalizes_th
         await tq.close()
 
 
+@pytest.mark.parametrize(
+    "client_at_construction",
+    [True, False],
+    ids=["client-at-construction", "client-at-readiness"],
+)
+async def test_a_construction_time_client_stream_alias_stays_shared_across_lifespans(
+    client_at_construction: bool,
+) -> None:
+    """A client pool named as the construction-time stream pool remains shared
+    mode after rotation and teardown, rather than returning as a dedicated
+    connection to the retired pool in the next lifespan. The client's own
+    origin does not exempt the alias: the stream pool is the bundle's
+    construction input whether the client was wired at construction or
+    arrives at readiness."""
+    pools = [_ClosableStubPool(progress_seq=1), _ClosableStubPool(progress_seq=2)]
+    built: list[_ClosableStubPool] = []
+
+    async def pool_factory() -> _ClosableStubPool:
+        pool = pools[len(built)]
+        built.append(pool)
+        return pool
+
+    tq = TaskQ(pool_factory=pool_factory, schema="taskq")
+    await tq.open()
+    try:
+        app = FastAPI()
+        bundle = _deferred_bundle(
+            client=tq if client_at_construction else None,
+            stream_pool=tq.pg_pool,
+        )
+        setup_admin_state(app, bundle, client=None if client_at_construction else tq)
+
+        assert app.state.taskq_stream_pool is None
+        assert get_stream_pool(_request_for(app)) is pools[0]
+
+        await tq.reload_credentials()
+        teardown_admin_state(app)
+        setup_admin_state(app, bundle, client=None if client_at_construction else tq)
+
+        assert app.state.taskq_stream_pool is None, (
+            "a new lifespan must not resurrect the retired pool as a dedicated stream pool"
+        )
+        assert get_stream_pool(_request_for(app)) is pools[1]
+    finally:
+        await tq.close()
+
+
 async def test_client_wiring_serves_redis_opened_from_the_clients_url(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1426,11 +1474,101 @@ async def test_every_wiring_shape_routes_admin_reads_through_the_pool_override(
         await tq.close()
 
 
-async def test_a_client_pool_override_normalizes_and_follows_credential_rotation() -> None:
+async def test_a_cancel_writes_its_audit_row_through_the_pool_override_not_the_clients_pool(
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """An audited mutation under a ``pg_pool=`` override keeps the two owners
+    split: the cancel's job read and write go through the mounted client's own
+    backend (its pool), while the audit row and the cancel-event fold ride the
+    override.
+
+    The attribution is observable here and not in the assembled
+    real-PostgreSQL lifecycle test, whose two pools share one database: the
+    mutation statements are scripted on the client's pool only and the audit
+    statements on the override only, so the stub's fail-closed rule means
+    neither write could have landed on the other pool. An audit writer
+    regressed onto the client's pool degrades loudly
+    (``admin-audit-record-failed``) instead of landing unattributed.
+    """
+    render = CheckoutRecordingPool()
+    client_pool = CheckoutRecordingPool()
+    job_id = new_uuid()
+    client_pool.scripts['SELECT * FROM "taskq".jobs WHERE id = $1'] = StubRecord(
+        full_record(job_id=job_id)
+    )
+    client_pool.scripts["FROM prev p LEFT JOIN upd u ON TRUE"] = StubRecord(
+        {"applied_status": "pending"}
+    )
+    # The audit row's INSERT and the cancel-event fold's UPDATE are scripted
+    # on the override only: the client's pool fails them closed, so a writer
+    # regressed there degrades loudly instead of landing unattributed.
+    render.scripts['INSERT INTO "taskq".admin_audit'] = "INSERT 0 1"
+    render.scripts['UPDATE "taskq".job_events'] = "UPDATE 1"
+    redis_probe = _RedisProbe(reachable=False)
+    tq = TaskQ(pool=client_pool, schema="taskq", redis_client=redis_probe)  # type: ignore[arg-type]  # Why: caller-owned resources at construction, the established convention.
+    await tq.open()
+    app = FastAPI()
+    try:
+        bundle = _deferred_bundle(client=tq)
+        setup_admin_state(app, bundle, pg_pool=render)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        app.include_router(bundle.router, prefix="/admin")
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test", follow_redirects=False
+        ) as client:
+            page = await client.get("/admin/queues")
+            assert page.status_code == 200, page.text[:200]
+            token = client.cookies.get("taskq_csrf_token")
+            assert token is not None, "the page render minted the CSRF cookie"
+
+            client_checkouts = client_pool.checkouts
+            render_checkouts = render.checkouts
+            cancelled = await client.post(
+                f"/admin/jobs/{job_id}/cancel",
+                data={"csrf_token": token, "reason": "attribution check"},
+            )
+
+        assert cancelled.status_code == 303, cancelled.text[:200]
+        assert client_pool.checkouts > client_checkouts, (
+            "the cancel's job read and write must go through the client's own pool"
+        )
+        assert render.checkouts > render_checkouts, (
+            "the audit row and the cancel-event fold must check out the override"
+        )
+        audit_degradations = [
+            event
+            for event in structlog_capture
+            if event["event"] in ("admin-audit-record-failed", "admin-audit-cancel-fold-failed")
+        ]
+        assert not audit_degradations, (
+            "the audit row and the fold must land on the override rather than degrade: "
+            f"{audit_degradations}"
+        )
+    finally:
+        await tq.close()
+
+
+@pytest.mark.parametrize(
+    "client_at_construction",
+    [True, False],
+    ids=["client-at-construction", "client-at-readiness"],
+)
+@pytest.mark.parametrize(
+    "alias_at_construction",
+    [True, False],
+    ids=["alias-at-construction", "alias-at-readiness"],
+)
+async def test_a_client_pool_override_normalizes_and_follows_credential_rotation(
+    client_at_construction: bool,
+    alias_at_construction: bool,
+) -> None:
     """Passing the client's own pool as the override is the same wiring as no
     override at all: it is stored as shared mode, so a later
-    ``reload_credentials()`` reaches the admin surface through a repeated
-    no-argument setup instead of holding the retired pool."""
+    ``reload_credentials()`` reaches the admin surface through repeated setup
+    and a fresh lifespan instead of holding the retired pool. The client's own
+    origin does not exempt a construction-time alias: the pool is the bundle's
+    construction input whether the client was wired at construction or
+    arrives at readiness."""
     pools = [_ClosableStubPool(progress_seq=1), _ClosableStubPool(progress_seq=2)]
     built: list[_ClosableStubPool] = []
 
@@ -1443,8 +1581,16 @@ async def test_a_client_pool_override_normalizes_and_follows_credential_rotation
     await tq.open()
     try:
         app = FastAPI()
-        bundle = _deferred_bundle(client=tq)
-        setup_admin_state(app, bundle, pg_pool=tq.pg_pool)
+        bundle = _deferred_bundle(
+            client=tq if client_at_construction else None,
+            pg_pool=tq.pg_pool if alias_at_construction else None,
+        )
+        setup_admin_state(
+            app,
+            bundle,
+            client=None if client_at_construction else tq,
+            pg_pool=None if alias_at_construction else tq.pg_pool,
+        )
         app.include_router(bundle.router, prefix="/admin")
 
         assert app.state.taskq_pg_pool is None, (
@@ -1466,6 +1612,14 @@ async def test_a_client_pool_override_normalizes_and_follows_credential_rotation
             progress = await client.get(f"/admin/jobs/api/job/{new_uuid()}/state")
         assert progress.status_code == 200, progress.text[:200]
         assert progress.json()["progress_seq"] == 2
+
+        teardown_admin_state(app)
+        setup_admin_state(app, bundle, client=None if client_at_construction else tq)
+
+        assert app.state.taskq_pg_pool is None
+        assert get_pg_pool(_request_for(app)) is pools[1], (
+            "a new lifespan must not resurrect the retired construction-time alias"
+        )
     finally:
         await tq.close()
 
