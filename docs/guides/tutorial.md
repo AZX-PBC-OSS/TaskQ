@@ -659,7 +659,7 @@ uv run pytest tests/test_digest.py -v
 |---|---|
 | `InMemoryBackend` | In-process backend simulating the full enqueue-dispatch-execute cycle. |
 | `FakeClock` | Deterministic clock (`advance()` and `move_to()` control time). |
-| `register_stub(actor, fn)` | Register `(payload, ctx) -> dict` that `run_until_drained` executes. Pass the `ActorRef`, not its name, so the stub validates payloads against the actor's declared model. |
+| `register_stub(actor, fn)` | Register `(payload, ctx) -> dict` that `run_until_drained` executes. Pass the `ActorRef`, not its name, so the stub validates payloads against the actor's declared model and inherits its retry policy, hooks, and result TTL. |
 | `run_until_drained()` | Drive the dispatch loop to completion, auto-advancing through snoozes. |
 
 !!! note "Stubs receive payload as `dict`"

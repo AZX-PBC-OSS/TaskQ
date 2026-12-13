@@ -4,17 +4,22 @@ import asyncio
 import time
 from datetime import UTC, datetime, timedelta
 from typing import cast
+from uuid import UUID
 
 import structlog
 from pydantic import BaseModel
 
 import taskq.obs as obs_mod
 from taskq._ids import new_uuid
+from taskq.actor import actor
+from taskq.backend._protocol import JobRow
 from taskq.backend.clock import Clock
+from taskq.client import JobsClient
 from taskq.context import JobContext
-from taskq.retry import RetryPolicy, invoke_on_success
+from taskq.retry import OnSuccess, RetryPolicy, invoke_on_success
 from taskq.testing.actor import EmptyPayload, FakeBackend, StubActorConfig, as_backend
 from taskq.testing.clock import FakeClock
+from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.jobs import make_job_row
 from taskq.worker._consumer import consume_one_job
 
@@ -424,3 +429,156 @@ async def test_on_success_receives_none_result_for_none_returning_actor() -> Non
     assert result == "succeeded"
     assert len(calls) == 1
     assert calls[0][1] is None
+
+
+# ── ActorRef inheritance through register_stub ──────────────────────────
+
+
+def _record_success(calls: list[tuple[UUID, object]]) -> OnSuccess:
+    """A success hook recording the row it fired for and the result."""
+
+    def hook(job_row: JobRow, result: object) -> None:
+        calls.append((job_row.id, result))
+
+    return hook
+
+
+async def test_on_success_inherited_from_ref_fires_on_success_path() -> None:
+    """An omitted ``on_success`` inherits the ref's hook, which fires with
+    the row it ran for and the stub's result."""
+    calls: list[tuple[UUID, object]] = []
+
+    @actor(on_success=_record_success(calls))
+    async def succeeding_actor(payload: EmptyPayload) -> None: ...
+
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    client = JobsClient(backend)
+
+    backend.register_stub(succeeding_actor, lambda payload, ctx: {"ok": True})
+
+    handle = await client.enqueue(succeeding_actor, EmptyPayload())
+    await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "succeeded"
+    assert calls == [(handle.job_id, {"ok": True})], f"got {calls}"
+
+
+async def test_explicit_none_disables_inherited_on_success() -> None:
+    """An explicit ``on_success=None`` disables the ref's hook, so a test
+    can run the success path without the actor's side effect."""
+    calls: list[tuple[UUID, object]] = []
+
+    @actor(on_success=_record_success(calls))
+    async def succeeding_actor(payload: EmptyPayload) -> None: ...
+
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    client = JobsClient(backend)
+
+    backend.register_stub(
+        succeeding_actor,
+        lambda payload, ctx: {"ok": True},
+        on_success=None,
+    )
+
+    handle = await client.enqueue(succeeding_actor, EmptyPayload())
+    await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "succeeded"
+    assert calls == []
+
+
+def _yielding_success_hook(completed: list[str]) -> OnSuccess:
+    """A success hook that yields once before recording completion."""
+
+    async def hook(job_row: JobRow, result: object) -> None:
+        await asyncio.sleep(0)
+        completed.append("completed")
+
+    return hook
+
+
+async def test_explicit_on_success_replaces_the_inherited_hook() -> None:
+    """An explicit success hook wins over the ref's declared hook and
+    receives the stub's result instead of merely disabling both hooks."""
+    declared_calls: list[tuple[UUID, object]] = []
+    override_calls: list[tuple[UUID, object]] = []
+
+    @actor(on_success=_record_success(declared_calls))
+    async def succeeding_actor(payload: EmptyPayload) -> None: ...
+
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    client = JobsClient(backend)
+    backend.register_stub(
+        succeeding_actor,
+        lambda payload, ctx: {"ok": True},
+        on_success=_record_success(override_calls),
+    )
+
+    handle = await client.enqueue(succeeding_actor, EmptyPayload())
+    await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "succeeded"
+    assert declared_calls == []
+    assert override_calls == [(handle.job_id, {"ok": True})]
+
+
+async def test_on_success_timeout_inherited_from_ref_is_zero() -> None:
+    """An omitted ``on_success_timeout`` inherits the ref's zero bound:
+    the async hook is abandoned before its first yield and the timeout is
+    logged with the inherited value."""
+    completed: list[str] = []
+
+    @actor(on_success=_yielding_success_hook(completed), on_success_timeout=0.0)
+    async def succeeding_actor(payload: EmptyPayload) -> None: ...
+
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    client = JobsClient(backend)
+
+    backend.register_stub(succeeding_actor, lambda payload, ctx: {"ok": True})
+
+    handle = await client.enqueue(succeeding_actor, EmptyPayload())
+    with structlog.testing.capture_logs() as captured:
+        await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "succeeded"
+    timeouts = [e for e in captured if e.get("event") == "on-success-hook-timeout"]
+    assert len(timeouts) == 1, f"expected one timeout warning; captured={captured}"
+    assert timeouts[0]["timeout_seconds"] == 0.0
+    assert completed == []
+
+
+async def test_explicit_on_success_timeout_override_lets_inherited_hook_complete() -> None:
+    """An explicit ``on_success_timeout=3.0`` overrides the ref's zero
+    bound while the inherited hook still fires to completion."""
+    completed: list[str] = []
+
+    @actor(on_success=_yielding_success_hook(completed), on_success_timeout=0.0)
+    async def succeeding_actor(payload: EmptyPayload) -> None: ...
+
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    client = JobsClient(backend)
+
+    backend.register_stub(
+        succeeding_actor,
+        lambda payload, ctx: {"ok": True},
+        on_success_timeout=3.0,
+    )
+
+    handle = await client.enqueue(succeeding_actor, EmptyPayload())
+    with structlog.testing.capture_logs() as captured:
+        await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "succeeded"
+    assert completed == ["completed"]
+    timeouts = [e for e in captured if e.get("event") == "on-success-hook-timeout"]
+    assert timeouts == []

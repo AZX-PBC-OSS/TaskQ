@@ -7,9 +7,10 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 import structlog
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from taskq._ids import new_job_id
+from taskq.actor import actor
 from taskq.backend._protocol import EnqueueArgs
 from taskq.exceptions import (
     PayloadValidationError,
@@ -28,9 +29,13 @@ from taskq.retry import (
 )
 from taskq.testing.actor import StubActorConfig
 from taskq.testing.clock import FakeClock
-from taskq.testing.in_memory import InMemoryBackend
+from taskq.testing.in_memory import InMemoryBackend, StubFn
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+class _EmptyPayload(BaseModel):
+    pass
 
 
 def _job_state(
@@ -518,3 +523,129 @@ def test_rate_limit_cost_error_wins_over_hook_in_adapter() -> None:
     assert not hook_called, "hook must not be called for RateLimitCostError"
     assert isinstance(decision, Fail)
     assert decision.error_class == "RateLimitCostExceededError"
+
+
+# ── ActorRef inheritance through register_stub ───────────────────────
+
+
+def _reject_immediately(exc: BaseException, attempt: int) -> RetryOverride:
+    """A declared classifier that leaves every failure unretried."""
+    return RetryOverride(kind="non_retryable")
+
+
+def _always_fails(calls: list[int]) -> StubFn:
+    """A stub recording each attempt and failing every time."""
+
+    def failing(payload: object, ctx: object) -> None:
+        calls.append(1)
+        raise RuntimeError("always fails")
+
+    return failing
+
+
+async def test_register_stub_inherits_actor_ref_retry_classifier() -> None:
+    """An omitted ``retry_classifier`` inherits the ref's hook: the
+    classifier that declares every failure non-retryable fails the job on
+    its first attempt despite a multi-attempt row budget."""
+
+    @actor(retry=RetryPolicy(max_attempts=4, jitter=0.0), retry_classifier=_reject_immediately)
+    async def declared_classifier(payload: _EmptyPayload) -> None: ...
+
+    clock = FakeClock(start=_NOW)
+    backend = InMemoryBackend(clock=clock)
+    calls: list[int] = []
+
+    backend.register_stub(declared_classifier, _always_fails(calls))
+
+    args = EnqueueArgs(
+        id=new_job_id(),
+        actor=declared_classifier.name,
+        queue="default",
+        payload={},
+        max_attempts=4,
+        retry_kind="transient",
+        scheduled_at=_NOW,
+    )
+    await backend.enqueue(args)
+    await backend.run_until_drained()
+
+    row = await backend.get(args.id)
+    assert row is not None
+    assert row.status == "failed"
+    assert row.attempt == 1
+    assert len(calls) == 1, (
+        f"the inherited classifier must stop after one attempt; got {len(calls)}"
+    )
+
+
+async def test_register_stub_explicit_none_disables_inherited_retry_classifier() -> None:
+    """An explicit ``retry_classifier=None`` disables the ref's hook, so
+    the same failure now runs the row's budget to exhaustion."""
+
+    @actor(retry=RetryPolicy(max_attempts=3, jitter=0.0), retry_classifier=_reject_immediately)
+    async def declared_classifier(payload: _EmptyPayload) -> None: ...
+
+    clock = FakeClock(start=_NOW)
+    backend = InMemoryBackend(clock=clock)
+    calls: list[int] = []
+
+    backend.register_stub(declared_classifier, _always_fails(calls), retry_classifier=None)
+
+    args = EnqueueArgs(
+        id=new_job_id(),
+        actor=declared_classifier.name,
+        queue="default",
+        payload={},
+        max_attempts=3,
+        retry_kind="transient",
+        scheduled_at=_NOW,
+    )
+    await backend.enqueue(args)
+    await backend.run_until_drained()
+
+    row = await backend.get(args.id)
+    assert row is not None
+    assert row.status == "failed"
+    assert len(calls) == 3, f"the disabled classifier retries to the row's budget; got {len(calls)}"
+
+
+async def test_register_stub_explicit_classifier_replaces_inherited_one() -> None:
+    """An explicit classifier replaces the inherited one: its 10h delay is
+    the observed backoff, where the ref's classifier would have stopped the
+    job on the first attempt."""
+
+    @actor(retry=RetryPolicy(max_attempts=3, jitter=0.0), retry_classifier=_reject_immediately)
+    async def declared_classifier(payload: _EmptyPayload) -> None: ...
+
+    def delay_ten_hours(exc: BaseException, attempt: int) -> RetryOverride:
+        return RetryOverride(delay=timedelta(hours=10))
+
+    clock = FakeClock(start=_NOW)
+    backend = InMemoryBackend(clock=clock)
+    calls: list[int] = []
+
+    backend.register_stub(
+        declared_classifier,
+        _always_fails(calls),
+        retry_classifier=delay_ten_hours,
+    )
+
+    args = EnqueueArgs(
+        id=new_job_id(),
+        actor=declared_classifier.name,
+        queue="default",
+        payload={},
+        max_attempts=3,
+        retry_kind="transient",
+        scheduled_at=_NOW,
+    )
+    await backend.enqueue(args)
+    await backend.run_until_drained()
+
+    assert len(calls) == 3
+    attempts = await backend.get_attempts(args.id)
+    assert [a.started_at for a in attempts] == [
+        _NOW,
+        _NOW + timedelta(hours=10),
+        _NOW + timedelta(hours=20),
+    ], "the explicit classifier supplies the retry delay"

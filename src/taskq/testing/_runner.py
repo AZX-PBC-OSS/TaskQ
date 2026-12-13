@@ -24,7 +24,7 @@ from pydantic import BaseModel
 
 from taskq._json import dumps_jsonb_str, loads
 from taskq._reaper import reap_cancelled_child
-from taskq.actor_config import ActorConfig, actor_config_from_ref
+from taskq.actor_config import UNSET, ActorConfig, Unset, actor_config_from_ref
 from taskq.backend._protocol import (
     ErrorInfo,
     EventRow,
@@ -277,12 +277,6 @@ class _InMemoryActorConfig:
     """
 
     retry: RetryPolicy
-    # Why the separate override: an omitted ``retry=`` keeps the historical
-    # RetryPolicy(jitter=0.0) default for backoff classification and must
-    # not restamp rows (a ref-declared budget stands), while an explicit
-    # ``retry=`` is the test's declared budget for the actor and stamps
-    # max_attempts/retry fields onto every row dispatched for it, exactly
-    # like an ActorRef's retry stamps rows at enqueue time.
     non_retryable_exceptions: tuple[type[BaseException], ...] = ()
     retry_classifier: RetryClassifierHook | None = None
     on_retry_exhausted: OnRetryExhausted | None = None
@@ -293,6 +287,12 @@ class _InMemoryActorConfig:
     on_cancel_timeout: float = 3.0
     result_ttl: timedelta | None = None
     payload_type: type[BaseModel] = PassthroughPayload
+
+
+# The execution policy a stub runs under when nothing declares one: the
+# historical stub defaults. One carrier, so the registration path and the
+# drain's no-config fallback cannot drift apart.
+_STUB_DEFAULT_POLICY = _InMemoryActorConfig(retry=RetryPolicy(jitter=0.0))
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,21 +424,26 @@ def _actor_config_with_jsonb_metadata(ref: "ActorRef[Any, Any]") -> ActorConfig:
     )
 
 
+def _inherit[T](explicit: T | Unset, declared: T) -> T:
+    """*explicit* when the caller passed one, otherwise the declared value."""
+    return declared if isinstance(explicit, Unset) else explicit
+
+
 def register_stub(
     backend: "InMemoryBackend",
     actor_name: "str | ActorRef[Any, Any]",
     fn: StubFn,
     *,
     retry: RetryPolicy | None = None,
-    non_retryable_exceptions: tuple[type[BaseException], ...] = (),
-    retry_classifier: RetryClassifierHook | None = None,
-    on_retry_exhausted: OnRetryExhausted | None = None,
-    on_retry_exhausted_timeout: float = 3.0,
-    on_success: OnSuccess | None = None,
-    on_success_timeout: float = 3.0,
-    on_cancel: OnCancel | None = None,
-    on_cancel_timeout: float = 3.0,
-    result_ttl: timedelta | None = None,
+    non_retryable_exceptions: tuple[type[BaseException], ...] | Unset = UNSET,
+    retry_classifier: RetryClassifierHook | Unset | None = UNSET,
+    on_retry_exhausted: OnRetryExhausted | Unset | None = UNSET,
+    on_retry_exhausted_timeout: float | Unset = UNSET,
+    on_success: OnSuccess | Unset | None = UNSET,
+    on_success_timeout: float | Unset = UNSET,
+    on_cancel: OnCancel | Unset | None = UNSET,
+    on_cancel_timeout: float | Unset = UNSET,
+    result_ttl: timedelta | Unset | None = UNSET,
     payload_type: type[BaseModel] | None = None,
 ) -> None:
     """Record a stub function for *actor_name*. Re-registration overwrites
@@ -448,10 +453,12 @@ def register_stub(
 
     *actor_name* is the actor's registered name or its
     :class:`~taskq.actor.ActorRef`. Passing the ref is the fidelity-safe
-    form: the runner then knows the actor's declared contract,
-    auto-resolves ``payload_type`` from it (below), and seeds any missing
-    actor-config entry from :func:`~taskq.actor_config.actor_config_from_ref`
-    with JSONB-materialized metadata (matching :meth:`InMemoryBackend.register_actor`).
+    form: the runner then knows the actor's declared contract, inherits
+    its execution policy (below), auto-resolves ``payload_type`` from it,
+    and seeds any missing actor-config entry from
+    :func:`~taskq.actor_config.actor_config_from_ref` with
+    JSONB-materialized metadata (matching
+    :meth:`InMemoryBackend.register_actor`).
 
     The stub receives ``(payload, ctx)`` where *ctx* is a
     :class:`_StubContext` - see its docstring for the duck-typed field
@@ -471,29 +478,34 @@ def register_stub(
     Pass ``payload_type=PassthroughPayload`` explicitly to opt into the
     permissive behaviour deliberately, without the warning.
 
-    Actor config fields (retry, non_retryable_exceptions,
-    retry_classifier, on_retry_exhausted, on_retry_exhausted_timeout,
-    on_success, on_success_timeout, on_cancel, on_cancel_timeout,
-    result_ttl) are stored alongside the stub and used by
-    ``run_until_drained`` when calling ``decide_after_failure`` and the
-    terminal writes. ``result_ttl`` is the worker-side literal passed as
-    the terminal write's ``fallback_result_ttl`` (applied when no stored
-    override exists).
+    The remaining arguments are the actor's execution policy, stored
+    alongside the stub and read by ``run_until_drained`` when it calls
+    ``decide_after_failure`` and the terminal writes. Each one inherits
+    the :class:`~taskq.actor.ActorRef`'s declared value when omitted and
+    can be overridden on its own: ``retry``, ``non_retryable_exceptions``
+    (``()`` clears them), ``retry_classifier``, ``on_retry_exhausted``,
+    ``on_retry_exhausted_timeout``, ``on_success``,
+    ``on_success_timeout``, ``on_cancel``, ``on_cancel_timeout``, and
+    ``result_ttl`` (``None`` suppresses the worker-side fallback). A hook
+    passed as ``None`` disables it, so a test can opt out of policy the
+    actor declares. A bare actor name inherits from nothing and keeps the
+    historical stub defaults: ``RetryPolicy(jitter=0.0)``, no
+    non-retryable exceptions, no hooks, 3-second hook timeouts, and no
+    ``result_ttl`` fallback.
 
-    An explicit ``retry=`` is the test's declared retry budget for the
-    actor and stamps ``max_attempts`` and the retry scalars onto every
-    row enqueued or dispatched for it, exactly like an ActorRef's own
-    retry policy stamps rows at enqueue time; the twin's exhaustion
-    check reads the row, so the stub budget is the budget the job runs
-    under. Omitting ``retry=`` keeps the historical
-    ``RetryPolicy(jitter=0.0)`` default for backoff classification and
-    leaves the row's enqueue-time stamp alone: a stub registered via the
-    ActorRef keeps the actor's declared budget (an actor declaring
-    ``max_attempts=5`` runs 5 attempts, not the default 3), and a bare
-    name keeps whatever the row was enqueued with.
-    The default ``RetryPolicy(jitter=0.0)`` matches the historical inline
-    ``5 * 2^(attempt-1)`` backoff formula exactly, preserving existing
-    test behaviour.
+    An explicit ``retry`` supplies the curve scalars (``backoff``,
+    ``base``, ``cap``, ``jitter``, ``time_budget``) the failure classifier
+    uses; it never moves the row's ``max_attempts`` or ``retry_kind``,
+    which the enqueuing call stamps and the exhaustion check reads. The
+    inherited ``jitter`` is the actor's declared jitter, so pass
+    ``retry=RetryPolicy(jitter=0.0, ...)`` for deterministic backoff.
+
+    ``result_ttl`` owns only the worker-side fallback arm of the terminal
+    write, the ``@actor(result_ttl=...)`` literal's role in production:
+    it applies when the stored ``actor_config`` row declares no TTL, and
+    never rewrites that stored row. To change the stored arm, derive a
+    variant with ``my_actor.with_options(result_ttl=...)`` or pre-register
+    it via :meth:`InMemoryBackend.register_actor_configs`.
     """
     # Why the Any-parameterized ref: ActorRef is invariant in its payload
     # and result type parameters, so no narrower parameterization accepts
@@ -549,20 +561,34 @@ def register_stub(
             fallback="PassthroughPayload",
         )
 
-    backend._actor_stubs[name] = fn  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
-    backend._actor_configs[name] = _InMemoryActorConfig(  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
-        retry=retry if retry is not None else RetryPolicy(jitter=0.0),
-        non_retryable_exceptions=non_retryable_exceptions,
-        retry_classifier=retry_classifier,
-        on_retry_exhausted=on_retry_exhausted,
-        on_retry_exhausted_timeout=on_retry_exhausted_timeout,
-        on_success=on_success,
-        on_success_timeout=on_success_timeout,
-        on_cancel=on_cancel,
-        on_cancel_timeout=on_cancel_timeout,
-        result_ttl=result_ttl,
+    # Everything below resolves before the first registry write, so a
+    # rejected metadata value or a resolution mistake cannot leave a stub
+    # registered under half a policy.
+    declared: ActorRef[Any, Any] | _InMemoryActorConfig = (
+        _STUB_DEFAULT_POLICY if actor_ref is None else actor_ref
+    )
+    resolved_config = _InMemoryActorConfig(
+        # None is this argument's omitted value (it predates the UNSET
+        # sentinels), and means the same thing: inherit the declaration.
+        retry=declared.retry if retry is None else retry,
+        non_retryable_exceptions=_inherit(
+            non_retryable_exceptions, declared.non_retryable_exceptions
+        ),
+        retry_classifier=_inherit(retry_classifier, declared.retry_classifier),
+        on_retry_exhausted=_inherit(on_retry_exhausted, declared.on_retry_exhausted),
+        on_retry_exhausted_timeout=_inherit(
+            on_retry_exhausted_timeout, declared.on_retry_exhausted_timeout
+        ),
+        on_success=_inherit(on_success, declared.on_success),
+        on_success_timeout=_inherit(on_success_timeout, declared.on_success_timeout),
+        on_cancel=_inherit(on_cancel, declared.on_cancel),
+        on_cancel_timeout=_inherit(on_cancel_timeout, declared.on_cancel_timeout),
+        result_ttl=_inherit(result_ttl, declared.result_ttl),
         payload_type=resolved_payload_type,
     )
+
+    backend._actor_stubs[name] = fn  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
+    backend._actor_configs[name] = resolved_config  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
     # Ensure the stub-registered actor can dispatch: the dispatch gate
     # requires _actor_configs_meta entries when any actor_config is
     # registered.
@@ -1177,7 +1203,7 @@ async def run_until_drained(backend: "InMemoryBackend", *, cancel_polling: bool 
 
             actor_cfg = backend._actor_configs.get(job.actor)  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
             if actor_cfg is None:
-                actor_cfg = _InMemoryActorConfig(retry=RetryPolicy(jitter=0.0))
+                actor_cfg = _STUB_DEFAULT_POLICY
 
             # The row's retry budget is a bound stamped by the enqueuing
             # call (the client stamps it from the ActorRef): no stub

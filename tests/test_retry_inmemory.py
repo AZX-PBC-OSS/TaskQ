@@ -1082,3 +1082,385 @@ async def test_noop_terminal_write_publishes_no_state_change_event() -> None:
         json.loads(call.args[1])["status"] for call in redis_mock.publish.call_args_list
     ]
     assert "scheduled" not in published_statuses
+
+
+# ── ActorRef execution-policy inheritance via register_stub ──────────
+
+
+async def test_register_stub_inherits_actor_ref_non_retryable_exceptions() -> None:
+    """An omitted ``non_retryable_exceptions`` inherits the ref's declared
+    tuple: the ValueError the actor declares non-retryable fails the job on
+    its first attempt instead of running the row's whole budget."""
+
+    @actor(
+        retry=RetryPolicy(max_attempts=4, jitter=0.0),
+        non_retryable_exceptions=(ValueError,),
+    )
+    async def rejects_value_error(payload: _TestPayload) -> None: ...
+
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+    client = JobsClient(backend)
+    calls: list[int] = []
+
+    def failing(payload: object, ctx: object) -> None:
+        calls.append(1)
+        raise ValueError("the actor declares this non-retryable")
+
+    backend.register_stub(rejects_value_error, failing)
+
+    handle = await client.enqueue(rejects_value_error, _TestPayload())
+    await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "failed", f"got status={row.status} error={row.error_class}"
+    assert row.error_class == "ValueError"
+    assert len(calls) == 1, f"the inherited tuple must fail the first attempt; got {len(calls)}"
+
+
+async def test_register_stub_explicit_empty_tuple_clears_inherited_non_retryable() -> None:
+    """An explicit ``non_retryable_exceptions=()`` clears the ref's tuple,
+    so the same ValueError now runs the row's budget to exhaustion."""
+
+    @actor(
+        retry=RetryPolicy(max_attempts=3, jitter=0.0),
+        non_retryable_exceptions=(ValueError,),
+    )
+    async def rejects_value_error(payload: _TestPayload) -> None: ...
+
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+    client = JobsClient(backend)
+    calls: list[int] = []
+
+    def failing(payload: object, ctx: object) -> None:
+        calls.append(1)
+        raise ValueError("retryable once the stub clears the tuple")
+
+    backend.register_stub(rejects_value_error, failing, non_retryable_exceptions=())
+
+    handle = await client.enqueue(rejects_value_error, _TestPayload())
+    await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "failed", f"got status={row.status} error={row.error_class}"
+    assert row.error_class == "ValueError"
+    assert len(calls) == 3, f"the cleared tuple retries to the row's budget; got {len(calls)}"
+
+
+async def test_register_stub_inherits_actor_ref_on_retry_exhausted() -> None:
+    """An omitted ``on_retry_exhausted`` inherits the ref's hook, which
+    fires once on the post-write failed row."""
+    fired: list[tuple[str, str | None]] = []
+
+    def on_exhausted(job_row: JobRow, exc: BaseException) -> None:
+        fired.append((job_row.status, job_row.error_class))
+
+    @actor(retry=RetryPolicy(max_attempts=2, jitter=0.0), on_retry_exhausted=on_exhausted)
+    async def always_fails(payload: _TestPayload) -> None: ...
+
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+    client = JobsClient(backend)
+
+    def failing(payload: object, ctx: object) -> None:
+        raise RuntimeError("always fails")
+
+    backend.register_stub(always_fails, failing)
+
+    handle = await client.enqueue(always_fails, _TestPayload())
+    await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "failed"
+    assert fired == [("failed", "RuntimeError")], f"got {fired}"
+
+
+async def test_register_stub_explicit_none_disables_inherited_on_retry_exhausted() -> None:
+    """An explicit ``on_retry_exhausted=None`` disables the ref's hook, so
+    a test can run the failure path without the actor's side effect."""
+    fired: list[str] = []
+
+    def on_exhausted(job_row: JobRow, exc: BaseException) -> None:
+        fired.append(job_row.status)
+
+    @actor(retry=RetryPolicy(max_attempts=2, jitter=0.0), on_retry_exhausted=on_exhausted)
+    async def always_fails(payload: _TestPayload) -> None: ...
+
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+    client = JobsClient(backend)
+
+    def failing(payload: object, ctx: object) -> None:
+        raise RuntimeError("always fails")
+
+    backend.register_stub(always_fails, failing, on_retry_exhausted=None)
+
+    handle = await client.enqueue(always_fails, _TestPayload())
+    await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "failed"
+    assert fired == []
+
+
+async def test_register_stub_explicit_on_retry_exhausted_replaces_inherited_hook() -> None:
+    """An explicit exhaustion hook wins over the ref's declared hook and
+    receives the terminal row instead of disabling both callbacks."""
+    declared_calls: list[str] = []
+    override_calls: list[tuple[str, str | None]] = []
+
+    def declared_hook(job_row: JobRow, exc: BaseException) -> None:
+        declared_calls.append(job_row.status)
+
+    def override_hook(job_row: JobRow, exc: BaseException) -> None:
+        override_calls.append((job_row.status, job_row.error_class))
+
+    @actor(retry=RetryPolicy(max_attempts=1, jitter=0.0), on_retry_exhausted=declared_hook)
+    async def always_fails(payload: _TestPayload) -> None: ...
+
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+    client = JobsClient(backend)
+
+    def failing(payload: object, ctx: object) -> None:
+        raise RuntimeError("always fails")
+
+    backend.register_stub(always_fails, failing, on_retry_exhausted=override_hook)
+
+    handle = await client.enqueue(always_fails, _TestPayload())
+    await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "failed"
+    assert declared_calls == []
+    assert override_calls == [("failed", "RuntimeError")]
+
+
+async def test_register_stub_inherits_actor_ref_on_retry_exhausted_timeout() -> None:
+    """An omitted ``on_retry_exhausted_timeout`` inherits the ref's zero
+    bound: the async hook is abandoned before its first yield and the
+    timeout is logged with the inherited value."""
+    completed: list[str] = []
+
+    async def yielding_on_exhausted(job_row: JobRow, exc: BaseException) -> None:
+        await asyncio.sleep(0)
+        completed.append(job_row.status)
+
+    @actor(
+        retry=RetryPolicy(max_attempts=1, jitter=0.0),
+        on_retry_exhausted=yielding_on_exhausted,
+        on_retry_exhausted_timeout=0.0,
+    )
+    async def always_fails(payload: _TestPayload) -> None: ...
+
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+    client = JobsClient(backend)
+
+    def failing(payload: object, ctx: object) -> None:
+        raise RuntimeError("always fails")
+
+    backend.register_stub(always_fails, failing)
+
+    handle = await client.enqueue(always_fails, _TestPayload())
+    with structlog.testing.capture_logs() as captured:
+        await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "failed"
+    timeouts = [e for e in captured if e.get("event") == "on-retry-exhausted-hook-timeout"]
+    assert len(timeouts) == 1, f"expected one timeout warning; captured={captured}"
+    assert timeouts[0]["timeout_seconds"] == 0.0
+    assert completed == []
+
+
+async def test_register_stub_explicit_timeout_lets_inherited_hook_complete() -> None:
+    """An explicit ``on_retry_exhausted_timeout=3.0`` overrides the ref's
+    zero bound while the inherited hook still fires to completion."""
+    completed: list[str] = []
+
+    async def yielding_on_exhausted(job_row: JobRow, exc: BaseException) -> None:
+        await asyncio.sleep(0)
+        completed.append(job_row.status)
+
+    @actor(
+        retry=RetryPolicy(max_attempts=1, jitter=0.0),
+        on_retry_exhausted=yielding_on_exhausted,
+        on_retry_exhausted_timeout=0.0,
+    )
+    async def always_fails(payload: _TestPayload) -> None: ...
+
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+    client = JobsClient(backend)
+
+    def failing(payload: object, ctx: object) -> None:
+        raise RuntimeError("always fails")
+
+    backend.register_stub(always_fails, failing, on_retry_exhausted_timeout=3.0)
+
+    handle = await client.enqueue(always_fails, _TestPayload())
+    with structlog.testing.capture_logs() as captured:
+        await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "failed"
+    assert completed == ["failed"], "the overridden timeout lets the inherited hook finish"
+    timeouts = [e for e in captured if e.get("event") == "on-retry-exhausted-hook-timeout"]
+    assert timeouts == []
+
+
+async def test_bare_name_stub_keeps_legacy_retry_and_exception_defaults() -> None:
+    """A bare actor name inherits nothing: the historical zero-jitter
+    exponential curve (5s then 10s), no non-retryable exceptions, no hooks,
+    under a three-attempt row budget."""
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+    calls: list[int] = []
+
+    def failing(payload: object, ctx: object) -> None:
+        calls.append(1)
+        raise ValueError("retried: a bare name declares nothing non-retryable")
+
+    backend.register_stub("legacy_defaults_actor", failing, payload_type=_TestPayload)
+
+    args = EnqueueArgs(
+        id=new_job_id(),
+        actor="legacy_defaults_actor",
+        queue="default",
+        payload={},
+        max_attempts=3,
+        retry_kind="transient",
+        scheduled_at=_START,
+    )
+    await backend.enqueue(args)
+    with structlog.testing.capture_logs() as captured:
+        await backend.run_until_drained()
+
+    row = await backend.get(args.id)
+    assert row is not None
+    assert row.status == "failed", f"got status={row.status} error={row.error_class}"
+    assert len(calls) == 3
+    attempts = await backend.get_attempts(args.id)
+    assert [a.started_at for a in attempts] == [
+        _START,
+        _START + timedelta(seconds=5),
+        _START + timedelta(seconds=15),
+    ], "the historical curve is 5s * 2^(attempt-1) with no jitter"
+    hook_events = [
+        e for e in captured if str(e.get("event", "")).startswith("on-retry-exhausted-hook")
+    ]
+    assert hook_events == [], f"a bare name declares no hook to inherit; got {hook_events}"
+
+
+async def test_bare_name_stub_hook_timeout_keeps_its_three_second_default() -> None:
+    """A bare name's omitted hook timeout is the historical 3.0, so a
+    caller-supplied async hook still completes rather than being abandoned
+    at a zero bound."""
+    completed: list[str] = []
+
+    async def yielding_on_exhausted(job_row: JobRow, exc: BaseException) -> None:
+        await asyncio.sleep(0)
+        completed.append(job_row.status)
+
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+
+    def failing(payload: object, ctx: object) -> None:
+        raise RuntimeError("always fails")
+
+    backend.register_stub(
+        "legacy_hook_defaults_actor",
+        failing,
+        retry=RetryPolicy(max_attempts=1, jitter=0.0),
+        on_retry_exhausted=yielding_on_exhausted,
+        payload_type=_TestPayload,
+    )
+
+    args = EnqueueArgs(
+        id=new_job_id(),
+        actor="legacy_hook_defaults_actor",
+        queue="default",
+        payload={},
+        max_attempts=1,
+        retry_kind="transient",
+        scheduled_at=_START,
+    )
+    await backend.enqueue(args)
+    await backend.run_until_drained()
+
+    assert completed == ["failed"]
+
+
+async def test_reregistering_ref_discards_prior_execution_policy_overrides() -> None:
+    """Re-registration starts from the ref and the new call, not the old stub.
+
+    The first registration makes every exercised policy field differ from
+    the declaration. The second omits them all, so the declared curve,
+    exception tuple, hook, and hook timeout must all return.
+    """
+    completed: list[str] = []
+
+    async def on_exhausted(job_row: JobRow, exc: BaseException) -> None:
+        await asyncio.sleep(0)
+        completed.append(job_row.status)
+
+    @actor(
+        retry=RetryPolicy(
+            max_attempts=2,
+            backoff="fixed",
+            base=timedelta(seconds=7),
+            jitter=0.0,
+        ),
+        non_retryable_exceptions=(ValueError,),
+        on_retry_exhausted=on_exhausted,
+    )
+    async def declared_policy(payload: _TestPayload) -> None: ...
+
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+    client = JobsClient(backend)
+    calls: list[int] = []
+
+    def failing(payload: object, ctx: object) -> None:
+        calls.append(1)
+        raise RuntimeError("retryable under the restored declaration")
+
+    backend.register_stub(
+        declared_policy,
+        failing,
+        retry=RetryPolicy(
+            max_attempts=1,
+            backoff="fixed",
+            base=timedelta(seconds=11),
+            jitter=0.0,
+        ),
+        non_retryable_exceptions=(RuntimeError,),
+        on_retry_exhausted=None,
+        on_retry_exhausted_timeout=0.0,
+    )
+    backend.register_stub(declared_policy, failing)
+
+    handle = await client.enqueue(declared_policy, _TestPayload())
+    await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "failed"
+    assert len(calls) == 2, "the prior non-retryable override must not leak"
+    attempts = await backend.get_attempts(handle.job_id)
+    assert [attempt.started_at for attempt in attempts] == [
+        _START,
+        _START + timedelta(seconds=7),
+    ], "the prior 11s curve must not leak into re-registration"
+    assert completed == ["failed"], (
+        "the declared hook and its default timeout must return on re-registration"
+    )

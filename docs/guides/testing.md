@@ -143,10 +143,53 @@ accepts payload shapes the actor's real model would reject. Pass
 `payload_type=MyPayload` explicitly, or `payload_type=PassthroughPayload`
 to opt into the permissive behaviour deliberately and silence the warning.
 
-`register_stub` also accepts `retry`, `non_retryable_exceptions`, `retry_classifier`,
-`on_retry_exhausted`, `on_retry_exhausted_timeout`, `on_success` (+ `on_success_timeout`),
-`on_cancel` (+ `on_cancel_timeout`), `result_ttl`, and `payload_type` to
-match the actor's configured behaviour.
+#### Inheriting the actor's execution policy
+
+A stub registered from an `ActorRef` also inherits the actor's execution
+policy, so the in-memory run classifies failures and fires lifecycle hooks
+exactly as production would. Each argument inherits the ref's declared value
+when omitted and can be overridden on its own:
+
+| Argument | Inherited from | Override |
+|---|---|---|
+| `retry` | the actor's `retry=` | A `RetryPolicy` replaces the backoff curve (`backoff`, `base`, `cap`, `jitter`, `time_budget`); `None` means inherit. |
+| `non_retryable_exceptions` | the actor's declaration | An explicit tuple replaces it; `()` clears it. |
+| `retry_classifier` | the actor's hook | A hook replaces it; `None` disables it. |
+| `on_retry_exhausted`, `on_success`, `on_cancel` | the actor's hooks | A hook replaces one; `None` disables it. |
+| `on_retry_exhausted_timeout`, `on_success_timeout`, `on_cancel_timeout` | the actor's timeouts | A float overrides one; `0.0` times out an async hook immediately. |
+| `result_ttl` | the actor's `result_ttl=` | A timedelta replaces the worker-side fallback; `None` suppresses it. See below. |
+
+A bare actor name inherits nothing and keeps the historical stub defaults: a
+zero-jitter retry curve, no non-retryable exceptions, no hooks, 3-second hook
+timeouts, and no `result_ttl` fallback.
+
+The attempt budget and retry kind belong to the job row, stamped when the job
+was enqueued, so `register_stub(retry=...)` never moves them: an actor
+declaring `max_attempts=5` keeps that five-attempt budget however its stub is
+registered. Only the curve and the classification inputs come from the
+registration. An `@actor` with no `retry=` declares the `RetryPolicy` defaults,
+`jitter=0.2` included, so pass `retry=RetryPolicy(jitter=0.0, ...)` when a test
+needs deterministic zero-jitter backoff.
+
+`result_ttl` fills only the worker-side arm of the terminal write's resolution,
+the role `@actor(result_ttl=...)` plays in production. At completion
+`result_expires_at` resolves in three arms, first non-NULL value wins:
+
+1. a non-NULL stored `actor_config.result_ttl` value,
+2. the worker-side literal, which is the stub's `result_ttl` under
+   `run_until_drained`,
+3. the value pinned at enqueue time.
+
+On a fresh backend with no stored `actor_config` row yet, the first
+`register_stub(ref, ...)` call also seeds that stored row from `ref.result_ttl`,
+so when `ref` declares a non-`None` `result_ttl` that seeded stored arm takes
+precedence over a stub-level `result_ttl=` fallback. `register_stub` never
+rewrites an existing stored row, so a test that needs to change the stored TTL
+either derives a variant with `my_actor.with_options(result_ttl=...)` or
+pre-registers the row with `register_actor_configs([ActorConfig(...)])`
+(`register_actor_config` has no `result_ttl` parameter). Re-registering a stub
+replaces the actor's stub and its whole policy from that call, the ref, and the
+defaults, so no earlier override leaks into a later registration.
 
 ### Direct invocation (no queue)
 
@@ -185,9 +228,11 @@ JSONB-materialized `metadata` (rejecting non-JSON-serializable values and NUL
 bytes, normalizing JSON shapes, and preventing post-registration mutations from
 aliasing backend state). Re-registering an actor overwrites its stored
 configuration (last-write-wins). Execution stubs remain separate: install them
-via `register_stub`, and pass `register_stub(retry=...)` when testing
-drain-time retry backoff (stored actor config does not drive
-`run_until_drained()` backoff automatically).
+via `register_stub`, which inherits the ref's execution policy, while the
+stored row keeps precedence over the stub's `result_ttl` fallback (see
+[Inheriting the actor's execution policy](#inheriting-the-actors-execution-policy)).
+Stored actor-config retry fields do not drive `run_until_drained()` backoff;
+the stub registration supplies that policy.
 
 You can also register individual actor names or override fields with
 `register_actor_config`:

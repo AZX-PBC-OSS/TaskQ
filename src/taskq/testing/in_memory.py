@@ -74,7 +74,7 @@ from pydantic import BaseModel
 
 from taskq._ids import new_uuid
 from taskq._json import dumps_jsonb_str, loads, sanitize_nul_str, sanitize_surrogates
-from taskq.actor_config import ActorConfig
+from taskq.actor_config import UNSET, ActorConfig, Unset
 from taskq.backend._claim_cursor import ClaimCursor
 from taskq.backend._cursor import (
     decode_batch_cursor,
@@ -515,17 +515,44 @@ class InMemoryBackend:
         fn: StubFn,
         *,
         retry: RetryPolicy | None = None,
-        non_retryable_exceptions: tuple[type[BaseException], ...] = (),
-        retry_classifier: RetryClassifierHook | None = None,
-        on_retry_exhausted: OnRetryExhausted | None = None,
-        on_retry_exhausted_timeout: float = 3.0,
-        on_success: OnSuccess | None = None,
-        on_success_timeout: float = 3.0,
-        on_cancel: OnCancel | None = None,
-        on_cancel_timeout: float = 3.0,
-        result_ttl: timedelta | None = None,
+        non_retryable_exceptions: tuple[type[BaseException], ...] | Unset = UNSET,
+        retry_classifier: RetryClassifierHook | Unset | None = UNSET,
+        on_retry_exhausted: OnRetryExhausted | Unset | None = UNSET,
+        on_retry_exhausted_timeout: float | Unset = UNSET,
+        on_success: OnSuccess | Unset | None = UNSET,
+        on_success_timeout: float | Unset = UNSET,
+        on_cancel: OnCancel | Unset | None = UNSET,
+        on_cancel_timeout: float | Unset = UNSET,
+        result_ttl: timedelta | Unset | None = UNSET,
         payload_type: type[BaseModel] | None = None,
     ) -> None:
+        """Register the stub ``run_until_drained`` executes for an actor.
+
+        ``fn`` is called as ``fn(payload, ctx)`` with the job row's raw
+        payload dict and a duck-typed context (``job_id``, ``attempt``,
+        ``worker_id``, ``span``, cancellation and progress members); it may
+        be ``async def`` or plain ``def`` and returns the job's result.
+
+        Pass the :class:`~taskq.actor.ActorRef` rather than its name: the
+        runner then validates payloads against the actor's declared model
+        and inherits its full execution policy (``retry``,
+        ``non_retryable_exceptions``, ``retry_classifier``, the three
+        hooks with their timeouts, and the worker-side ``result_ttl``
+        fallback). Every policy argument can be overridden on its own, so
+        a test can replace the actor's retry curve or silence a hook with
+        ``None``. A bare actor name inherits nothing and keeps the
+        historical stub defaults: a zero-jitter retry curve, no
+        non-retryable exceptions, no hooks, 3-second hook timeouts, and
+        no ``result_ttl`` fallback.
+
+        The retry attempt budget and retry kind always come from the job
+        row, stamped when the job was enqueued; ``retry`` only supplies
+        the curve scalars the failure classifier reads. ``result_ttl``
+        mirrors the ``@actor(result_ttl=...)`` literal: it applies when no
+        stored ``actor_config`` TTL exists and never rewrites stored
+        configuration; explicit ``None`` suppresses that fallback.
+        Re-registration replaces the actor's stub and policy wholesale.
+        """
         _register_stub(
             self,
             actor_name,

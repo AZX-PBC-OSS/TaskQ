@@ -16,6 +16,7 @@ import pytest
 from pydantic import BaseModel, TypeAdapter
 
 from taskq._ids import new_job_id, new_uuid
+from taskq.actor import actor
 from taskq.actor_config import ActorConfig
 from taskq.backend._protocol import CancelPhase, EnqueueArgs, ErrorInfo, JobId, RetryKind
 from taskq.client import JobHandle, JobsClient
@@ -2074,6 +2075,258 @@ class TestMarkSucceededResultExpiryFallback:
         done = await backend.get(row.id)
         assert done is not None
         assert done.result_expires_at == _START + timedelta(days=7)
+
+
+class _TtlPayload(BaseModel):
+    """Payload model for the ``ActorRef`` result-TTL inheritance tests."""
+
+
+@actor(result_ttl=timedelta(seconds=5))
+async def declared_ttl_actor(payload: _TtlPayload) -> None: ...
+
+
+@actor
+async def undeclared_ttl_actor(payload: _TtlPayload) -> None: ...
+
+
+def _succeeding_stub(payload: object, ctx: object) -> dict[str, object]:
+    return {"ok": True}
+
+
+class TestRegisterStubActorRefResultTtl:
+    """``register_stub(ActorRef, ...)`` owns only the worker-side arm of the
+    terminal write's result-TTL COALESCE.
+
+    Postgres resolves ``result_expires_at`` at completion from the stored
+    ``actor_config.result_ttl`` first, then the worker's declared
+    ``@actor(result_ttl=...)`` literal, then the enqueue-pinned value. A
+    stub registered from an ``ActorRef`` inherits the ref's literal for
+    that middle arm and never overwrites an existing stored actor_config
+    row, so pre-registered rows keep winning and registration order stays
+    irrelevant. On a fresh backend with no stored row yet, the first
+    ``register_stub(ActorRef, ...)`` call seeds ``actor_config`` from the
+    ref (including a non-None ``ref.result_ttl``), so that
+    registration-seeded stored arm takes precedence over stub-level
+    ``result_ttl`` overrides or suppression.
+    """
+
+    async def _drain_aged_job(
+        self,
+        backend: InMemoryBackend,
+        clock: FakeClock,
+        *,
+        actor_name: str,
+        queue_wait: timedelta = timedelta(seconds=45),
+    ) -> JobId:
+        """Enqueue a job with a 5s pinned expiry, age it past that, drain."""
+        args = EnqueueArgs(
+            id=new_job_id(),
+            actor=actor_name,
+            queue="default",
+            payload={},
+            max_attempts=3,
+            retry_kind="transient",
+            scheduled_at=clock.now(),
+            result_ttl=timedelta(seconds=5),
+        )
+        await backend.enqueue(args)
+        clock.advance(queue_wait)
+        await backend.run_until_drained()
+        return args.id
+
+    def _backend_with_null_stored_ttl(self, actor_name: str) -> tuple[InMemoryBackend, FakeClock]:
+        """A backend whose stored actor config declares no result TTL."""
+        clock = FakeClock(_START)
+        backend = InMemoryBackend(clock=clock)
+        backend.register_actor_configs(
+            [ActorConfig(actor=actor_name, max_concurrent=None, queue="default")]
+        )
+        return backend, clock
+
+    async def test_omitted_result_ttl_inherits_the_ref_declared_fallback(self) -> None:
+        """Omitted ``result_ttl`` inherits the ref's declared 5s, applied
+        from the completion timestamp rather than the enqueue one."""
+        backend, clock = self._backend_with_null_stored_ttl(declared_ttl_actor.name)
+        backend.register_stub(declared_ttl_actor, _succeeding_stub)
+
+        job_id = await self._drain_aged_job(backend, clock, actor_name=declared_ttl_actor.name)
+
+        row = await backend.get(job_id)
+        assert row is not None
+        assert row.status == "succeeded"
+        assert row.result == {"ok": True}
+        assert row.result_expires_at == _START + timedelta(seconds=50), (
+            "the inherited fallback applies from the completion stamp, not the enqueue pin"
+        )
+
+    async def test_explicit_none_suppresses_the_inherited_fallback(self) -> None:
+        """An explicit ``result_ttl=None`` suppresses the worker-side
+        fallback, leaving the enqueue-pinned expiry to stand - already in
+        the past at completion, so the result reads back expired."""
+        backend, clock = self._backend_with_null_stored_ttl(declared_ttl_actor.name)
+        backend.register_stub(declared_ttl_actor, _succeeding_stub, result_ttl=None)
+
+        job_id = await self._drain_aged_job(backend, clock, actor_name=declared_ttl_actor.name)
+
+        row = await backend.get(job_id)
+        assert row is not None
+        assert row.status == "succeeded"
+        assert row.result is None
+        assert row.result_expires_at == _START + timedelta(seconds=5)
+
+    async def test_explicit_timedelta_overrides_the_inherited_fallback(self) -> None:
+        """An explicit ``result_ttl`` replaces the ref's 5s with its own 20s,
+        applied from completion."""
+        backend, clock = self._backend_with_null_stored_ttl(declared_ttl_actor.name)
+        backend.register_stub(
+            declared_ttl_actor, _succeeding_stub, result_ttl=timedelta(seconds=20)
+        )
+
+        job_id = await self._drain_aged_job(backend, clock, actor_name=declared_ttl_actor.name)
+
+        row = await backend.get(job_id)
+        assert row is not None
+        assert row.result == {"ok": True}
+        assert row.result_expires_at == _START + timedelta(seconds=65)
+
+    async def test_stored_ttl_beats_an_explicit_stub_fallback(self) -> None:
+        """The operator-owned stored TTL wins over a stub's explicit
+        fallback, which only ever fills the worker-side arm."""
+        clock = FakeClock(_START)
+        backend = InMemoryBackend(clock=clock)
+        backend.register_actor_configs(
+            [
+                ActorConfig(
+                    actor=declared_ttl_actor.name,
+                    max_concurrent=None,
+                    queue="default",
+                    result_ttl=300.0,
+                )
+            ]
+        )
+        backend.register_stub(
+            declared_ttl_actor, _succeeding_stub, result_ttl=timedelta(seconds=10)
+        )
+
+        job_id = await self._drain_aged_job(backend, clock, actor_name=declared_ttl_actor.name)
+
+        row = await backend.get(job_id)
+        assert row is not None
+        assert row.result_expires_at == _START + timedelta(seconds=345)
+
+    async def test_stored_ttl_beats_an_explicit_none_fallback(self) -> None:
+        """Suppressing the stub's fallback cannot suppress the stored TTL."""
+        clock = FakeClock(_START)
+        backend = InMemoryBackend(clock=clock)
+        backend.register_actor_configs(
+            [
+                ActorConfig(
+                    actor=declared_ttl_actor.name,
+                    max_concurrent=None,
+                    queue="default",
+                    result_ttl=300.0,
+                )
+            ]
+        )
+        backend.register_stub(declared_ttl_actor, _succeeding_stub, result_ttl=None)
+
+        job_id = await self._drain_aged_job(backend, clock, actor_name=declared_ttl_actor.name)
+
+        row = await backend.get(job_id)
+        assert row is not None
+        assert row.result_expires_at == _START + timedelta(seconds=345)
+
+    async def test_reregistration_matches_a_single_explicit_call(self) -> None:
+        """Re-registering replaces the stub's policy wholesale: an inherited
+        round followed by an explicit ``None`` round leaves the same state a
+        single ``None`` registration produces, with no leaked fallback."""
+        reregistered, reregistered_clock = self._backend_with_null_stored_ttl(
+            declared_ttl_actor.name
+        )
+        reregistered.register_stub(declared_ttl_actor, _succeeding_stub)
+        reregistered.register_stub(declared_ttl_actor, _succeeding_stub, result_ttl=None)
+        reregistered_job = await self._drain_aged_job(
+            reregistered, reregistered_clock, actor_name=declared_ttl_actor.name
+        )
+
+        single, single_clock = self._backend_with_null_stored_ttl(declared_ttl_actor.name)
+        single.register_stub(declared_ttl_actor, _succeeding_stub, result_ttl=None)
+        single_job = await self._drain_aged_job(
+            single, single_clock, actor_name=declared_ttl_actor.name
+        )
+
+        reregistered_row = await reregistered.get(reregistered_job)
+        single_row = await single.get(single_job)
+        assert reregistered_row is not None
+        assert single_row is not None
+        assert reregistered_row.result_expires_at == single_row.result_expires_at
+        assert reregistered_row.result is None
+
+    async def test_registration_order_with_register_actor_is_irrelevant(self) -> None:
+        """``register_actor`` and ``register_stub`` can run in either order:
+        the stub never rewrites stored configuration, so the stored NULL TTL
+        and the stub's 20s fallback resolve to the same expiry either way."""
+        actor_name = undeclared_ttl_actor.name
+
+        config_first, config_first_clock = self._backend_with_null_stored_ttl(actor_name)
+        config_first.register_actor(undeclared_ttl_actor)
+        config_first.register_stub(
+            undeclared_ttl_actor, _succeeding_stub, result_ttl=timedelta(seconds=20)
+        )
+        config_first_job = await self._drain_aged_job(
+            config_first, config_first_clock, actor_name=actor_name
+        )
+
+        stub_first, stub_first_clock = self._backend_with_null_stored_ttl(actor_name)
+        stub_first.register_stub(
+            undeclared_ttl_actor, _succeeding_stub, result_ttl=timedelta(seconds=20)
+        )
+        stub_first.register_actor(undeclared_ttl_actor)
+        stub_first_job = await self._drain_aged_job(
+            stub_first, stub_first_clock, actor_name=actor_name
+        )
+
+        config_first_row = await config_first.get(config_first_job)
+        stub_first_row = await stub_first.get(stub_first_job)
+        assert config_first_row is not None
+        assert stub_first_row is not None
+        assert config_first_row.result_expires_at == _START + timedelta(seconds=65)
+        assert stub_first_row.result_expires_at == config_first_row.result_expires_at
+
+    @pytest.mark.parametrize(
+        ("pass_result_ttl", "stub_result_ttl"),
+        [
+            (False, None),
+            (True, None),
+            (True, timedelta(seconds=20)),
+        ],
+        ids=["omitted", "explicit_none", "explicit_timedelta"],
+    )
+    async def test_fresh_backend_registration_seeds_stored_ttl_from_ref(
+        self,
+        pass_result_ttl: bool,
+        stub_result_ttl: timedelta | None,
+    ) -> None:
+        """On a fresh backend, the first ``register_stub(ActorRef, ...)``
+        seeds the missing stored ``actor_config`` row from ``ref.result_ttl``,
+        so that registration-seeded stored arm (5s) wins over omitted,
+        ``None``, or explicit stub-level ``result_ttl`` fallbacks."""
+        clock = FakeClock(_START)
+        backend = InMemoryBackend(clock=clock)
+        if pass_result_ttl:
+            backend.register_stub(declared_ttl_actor, _succeeding_stub, result_ttl=stub_result_ttl)
+        else:
+            backend.register_stub(declared_ttl_actor, _succeeding_stub)
+
+        job_id = await self._drain_aged_job(backend, clock, actor_name=declared_ttl_actor.name)
+
+        row = await backend.get(job_id)
+        assert row is not None
+        assert row.status == "succeeded"
+        assert row.result == {"ok": True}
+        assert row.result_expires_at == _START + timedelta(seconds=50), (
+            "first registration from the ref seeds the stored 5s TTL arm"
+        )
 
 
 class _ProbeResult(BaseModel):
