@@ -1,18 +1,18 @@
-"""The worker's exit stack releases the credential providers its factories declare.
+"""Worker teardown ownership of declared and explicit credential providers.
 
-``open_worker_deps`` closes every pool and client built through a
-credential-provider factory; the provider itself - the Entra ID providers
-hold a lazily created credential session - stayed open after shutdown. These
-tests pin the wiring: closed once (one provider may serve both the PG and
-the Redis role), after every resource built through it, never for a factory
-that declares no provider, and for the per-slot pool's provider only when
-the role factories do not already track it. A provider passed explicitly as
-``pg_credential_provider`` stays caller-owned until the worker attempts to
-open the per-slot pool through it.
+Covers every worker provider-close path: ``open_worker_deps`` (normal exit and
+preflight refusal), ``_main``'s pre-deps bootstrap guards, and
+``_maybe_open_slot_pool``. Providers declared on ``WorkerConnections`` factories
+close once (deduplicated by identity across Postgres and Redis roles) after
+every resource built through them, never for a factory that declares no
+provider, and without a duplicate close when the per-slot pool shares a
+role-factory provider. An explicit ``pg_credential_provider`` not declared on
+``WorkerConnections`` stays caller-owned until the worker attempts to open the
+per-slot pool through it.
 
-Docker-free: hand-rolled fakes wired through the REAL ``open_worker_deps``
-and ``_maybe_open_slot_pool``, mirroring ``tests/test_worker_deps_teardown.py``'s
-fake conventions.
+Docker-free: hand-rolled fakes wired through the real ``open_worker_deps``,
+``_maybe_open_slot_pool``, and ``_main``, mirroring
+``tests/test_worker_deps_teardown.py``'s fake conventions.
 
 No ``pytestmark`` - must run under ``pytest -m "not integration"``.
 """
@@ -20,7 +20,8 @@ No ``pytestmark`` - must run under ``pytest -m "not integration"``.
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack
+from collections.abc import AsyncGenerator
+from contextlib import AsyncExitStack, asynccontextmanager
 from types import SimpleNamespace
 from typing import Any, Self
 
@@ -251,6 +252,44 @@ async def test_a_factory_that_declares_no_provider_is_left_alone() -> None:
     assert pool.closed
 
 
+def _unreadable_loop_connection() -> SimpleNamespace:
+    """LOOP-scope connection that cannot answer session-state probes.
+
+    ``_registered_session_state`` degrades to ``{}``, so
+    ``_maybe_open_slot_pool`` invokes the passed factory directly.
+    """
+
+    async def unreadable(_query: str) -> object:
+        raise RuntimeError("unreadable session")
+
+    return SimpleNamespace(fetchval=unreadable)
+
+
+@asynccontextmanager
+async def _slot_pool_harness(
+    *,
+    registered_connection: object | None,
+    tracked_providers: tuple[object, ...] = (),
+) -> AsyncGenerator[tuple[Any, Any, Any], None]:
+    """Minimal deps, LOOP scope, and quiet logger for ``_maybe_open_slot_pool``."""
+    async with AsyncExitStack() as stack:
+        deps = SimpleNamespace(
+            slot_pool=None,
+            slot_pool_factory=None,
+            _exit_stack=stack,
+            _credential_providers=tracked_providers,
+        )
+        cache: dict[object, object] = (
+            {} if registered_connection is None else {asyncpg.Connection: registered_connection}
+        )
+        loop_scope = SimpleNamespace(resolved_cache=lambda: cache)
+        quiet_log = SimpleNamespace(
+            info=lambda *_a, **_k: None,
+            warning=lambda *_a, **_k: None,
+        )
+        yield deps, loop_scope, quiet_log
+
+
 async def test_slot_pool_provider_closes_after_the_slot_pool() -> None:
     """A provider reachable only through the per-slot pool closes after the
     slot pool, on the same incremental stack that owns the pool's teardown."""
@@ -263,25 +302,9 @@ async def test_slot_pool_provider_closes_after_the_slot_pool() -> None:
 
     _declare_provider(slot_factory, provider)  # pyright: ignore[reportArgumentType]
 
-    # A registered connection that cannot answer the session-state queries:
-    # _registered_session_state degrades to {} and the factory is used as
-    # passed - the fake above, whose declared provider is what this test pins.
-    async def unreadable(_query: str) -> object:
-        raise RuntimeError("unreadable session")
-
-    stack = AsyncExitStack()
-    await stack.__aenter__()
-    deps = SimpleNamespace(
-        slot_pool=None,
-        slot_pool_factory=None,
-        _exit_stack=stack,
-        _credential_providers=(),
-    )
-    loop_scope = SimpleNamespace(
-        resolved_cache=lambda: {asyncpg.Connection: SimpleNamespace(fetchval=unreadable)}
-    )
-
-    try:
+    async with _slot_pool_harness(
+        registered_connection=_unreadable_loop_connection(),
+    ) as (deps, loop_scope, quiet_log):
         opened = await _maybe_open_slot_pool(
             loop_scope,
             _make_settings(max_concurrency=4),
@@ -289,13 +312,11 @@ async def test_slot_pool_provider_closes_after_the_slot_pool() -> None:
             factory=slot_factory,
             pg_credential_provider=provider,  # type: ignore[arg-type]
             caller_supplied_pg_pools=False,
-            log=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None),
+            log=quiet_log,
         )
         assert opened, "the per-slot path must activate at max_concurrency > 1"
         assert provider.aclose_calls == 0, "the provider closes at unwind, not at open"
         assert slot_pool.closed is False, "the slot pool is still open"
-    finally:
-        await stack.aclose()
 
     assert provider.aclose_calls == 1
     assert events.index("provider:slot") > events.index("pool:slot"), (
@@ -318,24 +339,12 @@ async def test_slot_pool_provider_already_tracked_by_the_role_factories_is_not_c
 
     _declare_provider(slot_factory, provider)  # pyright: ignore[reportArgumentType]
 
-    async def unreadable(_query: str) -> object:
-        raise RuntimeError("unreadable session")
-
-    stack = AsyncExitStack()
-    await stack.__aenter__()
-    deps = SimpleNamespace(
-        slot_pool=None,
-        slot_pool_factory=None,
-        _exit_stack=stack,
-        # What open_worker_deps recorded: the role factories declare the
-        # same provider object.
-        _credential_providers=(provider,),
-    )
-    loop_scope = SimpleNamespace(
-        resolved_cache=lambda: {asyncpg.Connection: SimpleNamespace(fetchval=unreadable)}
-    )
-
-    try:
+    # tracked_providers mirrors what open_worker_deps records when the role
+    # factories declare the same provider object.
+    async with _slot_pool_harness(
+        registered_connection=_unreadable_loop_connection(),
+        tracked_providers=(provider,),
+    ) as (deps, loop_scope, quiet_log):
         opened = await _maybe_open_slot_pool(
             loop_scope,
             _make_settings(max_concurrency=4),
@@ -343,11 +352,9 @@ async def test_slot_pool_provider_already_tracked_by_the_role_factories_is_not_c
             factory=slot_factory,
             pg_credential_provider=provider,  # type: ignore[arg-type]
             caller_supplied_pg_pools=False,
-            log=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None),
+            log=quiet_log,
         )
         assert opened
-    finally:
-        await stack.aclose()
 
     assert provider.aclose_calls == 0, (
         "the provider is tracked on the base stack (closed after the role "
@@ -377,21 +384,9 @@ async def test_explicit_provider_stays_caller_owned_when_the_slot_pool_path_does
     async def slot_factory() -> asyncpg.Pool:
         raise AssertionError("the slot pool must not be built when the path does not activate")
 
-    stack = AsyncExitStack()
-    await stack.__aenter__()
-    deps = SimpleNamespace(
-        slot_pool=None,
-        slot_pool_factory=None,
-        _exit_stack=stack,
-        _credential_providers=(),
-    )
-    loop_scope = SimpleNamespace(
-        resolved_cache=lambda: (
-            {} if registered_connection is None else {asyncpg.Connection: registered_connection}
-        )
-    )
-
-    try:
+    async with _slot_pool_harness(
+        registered_connection=registered_connection,
+    ) as (deps, loop_scope, quiet_log):
         opened = await _maybe_open_slot_pool(
             loop_scope,
             _make_settings(max_concurrency=max_concurrency),
@@ -399,11 +394,9 @@ async def test_explicit_provider_stays_caller_owned_when_the_slot_pool_path_does
             factory=slot_factory,
             pg_credential_provider=provider,  # type: ignore[arg-type]
             caller_supplied_pg_pools=False,
-            log=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None),
+            log=quiet_log,
         )
         assert opened is False
-    finally:
-        await stack.aclose()
 
     assert provider.aclose_calls == 0, (
         "the worker must not close a provider it built nothing through"
@@ -423,22 +416,9 @@ async def test_explicit_provider_closes_when_the_slot_pool_open_fails() -> None:
 
     _declare_provider(failing_slot_factory, provider)  # pyright: ignore[reportArgumentType]
 
-    async def unreadable(_query: str) -> object:
-        raise RuntimeError("unreadable session")
-
-    stack = AsyncExitStack()
-    await stack.__aenter__()
-    deps = SimpleNamespace(
-        slot_pool=None,
-        slot_pool_factory=None,
-        _exit_stack=stack,
-        _credential_providers=(),
-    )
-    loop_scope = SimpleNamespace(
-        resolved_cache=lambda: {asyncpg.Connection: SimpleNamespace(fetchval=unreadable)}
-    )
-
-    try:
+    async with _slot_pool_harness(
+        registered_connection=_unreadable_loop_connection(),
+    ) as (deps, loop_scope, quiet_log):
         with pytest.raises(RuntimeError, match="slot pool failed to open"):
             await _maybe_open_slot_pool(
                 loop_scope,
@@ -447,10 +427,8 @@ async def test_explicit_provider_closes_when_the_slot_pool_open_fails() -> None:
                 factory=failing_slot_factory,
                 pg_credential_provider=provider,  # type: ignore[arg-type]
                 caller_supplied_pg_pools=False,
-                log=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None),
+                log=quiet_log,
             )
-    finally:
-        await stack.aclose()
 
     assert events == ["slot-open", "provider:explicit"]
     assert deps.slot_pool is None

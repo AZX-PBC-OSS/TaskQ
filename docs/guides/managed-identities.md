@@ -1236,8 +1236,8 @@ closes once; two distinct instances close separately even when they compare
 equal. `worker_main` and `worker_main_async` reach the same code, so all three
 entry points behave identically.
 
-The close covers normal shutdown, failure or cancellation after
-`open_worker_deps` is entered, and bootstrap-guard refusal:
+The close covers normal shutdown, failure or cancellation once
+`open_worker_deps` attempts entry, and bootstrap-guard refusal:
 
 * a normal shutdown after the consumers drained, drain mode included;
 * a startup failure inside `open_worker_deps`: the preflight checks that refuse
@@ -1246,10 +1246,12 @@ The close covers normal shutdown, failure or cancellation after
 * a startup failure in the bootstrap guards that run before `open_worker_deps`
   assumes ownership.
 
-For `open_worker_deps`, ownership transfers at context entry. The public worker
-entry points additionally close providers when their bootstrap guards refuse
-startup. Any other failure before context entry, including cron discovery or
-logging setup, leaves the provider caller-owned.
+For `open_worker_deps`, ownership applies as soon as
+`async with open_worker_deps(...)` attempts entry, including preflight refusal;
+constructing the context manager without entering it closes nothing. The public
+worker entry points additionally close providers when their bootstrap guards
+refuse startup. Failures in public-entry-point work before `_main` runs,
+including cron discovery or logging setup, leave providers caller-owned.
 
 A credential reload never closes a provider: it rebuilds pools and connections
 through the same factories and provider instance, and the single close stays at
@@ -1321,7 +1323,8 @@ async def main() -> int:
         stack.push_async_callback(tq.close)  # also covers a failed open
         await tq.open()
         # The worker closes worker_provider, and only that instance, when it
-        # returns, when bootstrap guards refuse startup, or startup fails after deps entry.
+        # returns, when bootstrap guards refuse startup, or when
+        # open_worker_deps fails during or after entry (including preflight).
         # The stack then closes tq, client_provider, and the shared credential.
         return await worker_main_async(
             settings,

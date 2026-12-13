@@ -4277,8 +4277,8 @@ def worker_main(
     factory-built role is TaskQ-owned, and so is the credential provider that
     factory declares: the worker closes every provider declared on
     ``connections``' factories once, after every resource built through it,
-    on every exit after ``open_worker_deps`` is entered and when the
-    bootstrap guards refuse startup.
+    on every exit once ``open_worker_deps`` attempts entry (including
+    preflight refusal) and when the bootstrap guards refuse startup.
     One provider therefore serves exactly one worker run: do not share a
     ``WorkerConnections`` provider with a :class:`taskq.TaskQ` client (which
     keeps providers caller-owned unless
@@ -4519,9 +4519,10 @@ async def worker_main_async(
     behaviour. The caller owns whatever it built, and the resources TaskQ
     built through ``connections`` stay TaskQ's to close - including every
     credential provider declared on a ``connections`` factory, which closes
-    once on every exit after ``open_worker_deps`` is entered and when the
-    bootstrap guards refuse startup. A provider therefore serves exactly one
-    worker run (see :func:`worker_main`'s ``connections`` paragraph).
+    once on every exit once ``open_worker_deps`` attempts entry (including
+    preflight refusal) and when the bootstrap guards refuse startup. A provider
+    therefore serves exactly one worker run (see :func:`worker_main`'s
+    ``connections`` paragraph).
 
     ``ignore_sigterm_on_exit`` follows :func:`worker_main`'s contract with
     one difference that matters here: the loop belongs to the caller, so
