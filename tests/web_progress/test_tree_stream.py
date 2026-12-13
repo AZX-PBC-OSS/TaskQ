@@ -20,6 +20,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 pytest.importorskip("sse_starlette")
+pytest.importorskip("redis.exceptions", reason="the [redis] extra")
 
 import structlog.testing
 from fastapi import APIRouter, FastAPI, HTTPException
@@ -1503,6 +1504,59 @@ async def test_tree_client_close_during_reconciliation_suppresses_the_frame() ->
     assert [frame["event"] for frame in parse_sse_frames(response.text.splitlines())] == [
         "progress"
     ]
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_rechecks_session_after_reconciliation_before_its_frame() -> None:
+    """Revocation during the PostgreSQL read suppresses the frame it produced."""
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    reconcile_started = asyncio.Event()
+    session_valid = True
+    checks = 0
+    root_reads = 0
+
+    def _pause_reconciliation() -> None:
+        nonlocal root_reads
+        root_reads += 1
+        if root_reads == 2:
+            pool.rows[_ROOT] = _row(status="running", seq=2)
+            pool.snapshot_gate = asyncio.Event()
+            reconcile_started.set()
+
+    async def _verify_session(request: Any) -> bool:
+        nonlocal checks
+        checks += 1
+        return session_valid
+
+    pool.on_fetchrow = _pause_reconciliation
+    response = await _open_tree(
+        _endpoint(pool, _ScriptedPubSub([None]), session_verifier=_verify_session)
+    )
+    events: list[str] = []
+    async with contextlib.aclosing(response.body_iterator) as body:
+        events.append((await anext(body)).event)
+        next_frame = asyncio.create_task(anext(body))
+        try:
+            await asyncio.wait_for(reconcile_started.wait(), timeout=2.0)
+            session_valid = False
+            assert pool.snapshot_gate is not None
+            pool.snapshot_gate.set()
+            async with asyncio.timeout(2.0):
+                try:
+                    events.append((await next_frame).event)
+                    while True:
+                        events.append((await anext(body)).event)
+                except StopAsyncIteration:
+                    pass
+        finally:
+            if pool.snapshot_gate is not None:
+                pool.snapshot_gate.set()
+            if not next_frame.done():
+                next_frame.cancel()
+            await asyncio.gather(next_frame, return_exceptions=True)
+
+    assert events == ["progress"]
+    assert checks == 3
 
 
 @pytest.mark.asyncio

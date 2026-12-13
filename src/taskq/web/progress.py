@@ -51,8 +51,9 @@ Design notes
   passes it instead of the pool, Redis client, readiness check, and schema.
   The router reads the client's live handles per request and per keepalive and
   never closes them, so a pool or Redis rotation needs no
-  re-wiring, a closed client fails closed until the host reopens it, and a
-  client that was never opened answers the same ``503`` a dead primary does.
+  re-wiring, a closed client fails closed until the host reopens a client that
+  supports reopening, and a client that was never opened answers the same
+  ``503`` a dead primary does.
 - Session re-check : the router-level ``Depends(auth_dependency)`` runs
   once at request acceptance; a stream that authenticated once would otherwise
   keep delivering frames long after its session was revoked. The generator
@@ -326,9 +327,9 @@ def _make_done_event() -> ServerSentEvent:
 async def _completion(
     admit: Callable[[], Awaitable[bool]],
 ) -> AsyncGenerator[ServerSentEvent, None]:
-    """The ``done`` frame, withheld when admission fails after the prior frame.
+    """The ``done`` frame, emitted only while stream admission still holds.
 
-    Every completion follows a frame that was already read, and that frame is
+    When a completion follows a frame that was already read, that frame is
     still delivered: the snapshot and the terminal event describe work that has
     happened. ``done`` is different. It is the stream's claim that it finished
     the way its owner intended, and a browser acts on it by not reconnecting.
@@ -1418,8 +1419,13 @@ async def _tree_event_generator(
             if raw_msg is None:
                 tick = await _reconcile()
                 # Reconciliation awaits PostgreSQL after the admission gates;
-                # owner loss during that wait wins over the frame it produced.
-                if not _pool_still_ready():
+                # revocation or owner loss during that wait wins over its frame.
+                if not await _admit_streaming_phase(
+                    session_valid=_session_still_valid,
+                    job_authorized=_job_still_authorized,
+                    pool_ready=_pool_still_ready,
+                    log_fields=log_fields,
+                ):
                     return
                 if tick.frame is not None:
                     yield tick.frame
@@ -1585,8 +1591,10 @@ def create_router(
         ``Retry-After: 2``, and an active stream ends without ``event: done``
         so its browser reconnects. An open client with no Redis configured
         still serves the poll-state endpoint and answers the stream with
-        ``503`` ``{"error": "redis_not_configured"}``. Reopening the client
-        restores both without re-wiring the router.
+        ``503`` ``{"error": "redis_not_configured"}``. Reopening a client
+        that supports reopening restores both without re-wiring the router.
+        A client that delegates credential-provider teardown serves one
+        lifecycle instead and requires a new client and router after close.
     auth_dependency:
         Optional FastAPI dependency callable; if provided it is injected via
         ``Depends()`` on all routes (same pattern as
@@ -2170,7 +2178,7 @@ def create_router(
         )
 
         try:
-            subscribed = await broker.subscribe(redis_client)
+            subscription = await broker.subscribe(redis_client)
         except Exception as exc:
             logger.warning(
                 "sse-redis-subscribe-failed",
@@ -2191,12 +2199,16 @@ def create_router(
             await broker.close()
             raise
 
-        if not subscribed:
+        if subscription != "subscribed":
             await broker.close()
             slot_lease.release()
             return _OrjsonJSONResponse(
                 status_code=503,
-                content={"detail": _PG_UNAVAILABLE_DETAIL},
+                content=(
+                    _REDIS_503_BODY
+                    if subscription == "redis_unavailable"
+                    else {"detail": _PG_UNAVAILABLE_DETAIL}
+                ),
                 headers={"Retry-After": _PG_UNAVAILABLE_RETRY_AFTER_SECS},
             )
 

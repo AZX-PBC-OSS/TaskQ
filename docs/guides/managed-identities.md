@@ -1616,7 +1616,8 @@ re-read its live PostgreSQL pool before every tree reconciliation read, so a
 long-lived browser `EventSource` moves onto the replacement resources instead
 of dying with the retired ones. A stream whose client is closed ends without
 `event: done`, and its reconnect gets `503 postgres_unavailable` until the host
-reopens the client. See
+reopens a client that supports reopening. A client with delegated provider teardown
+cannot reopen; mount its replacement with a new router. See
 [What follows a credential rotation](progress.md#what-follows-a-credential-rotation).
 
 Rotation covers both stores: with only `redis_factory=` / `redis_provider=`

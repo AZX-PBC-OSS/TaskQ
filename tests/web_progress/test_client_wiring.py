@@ -20,6 +20,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 pytest.importorskip("sse_starlette")
+pytest.importorskip("redis.exceptions", reason="the [redis] extra")
 
 import contextlib
 import functools

@@ -14,9 +14,9 @@ Two properties settle the shape:
 - Construction reads ``client.schema`` only. The pool and the Redis handle are
   read per request, so a router built before ``await client.open()`` starts
   serving when the host opens the client, and one whose client is later closed
-  fails closed until the host reopens it. Nothing here copies a handle, closes
-  one, or keeps one alive past its owner: the client owns its resources and
-  this module only reads them.
+  fails closed until the host reopens a client whose provider ownership permits
+  reopening. Nothing here copies a handle, closes one, or keeps one alive past
+  its owner: the client owns its resources and this module only reads them.
 - A closed client's accessors raise
   :class:`~taskq.exceptions.ClientNotOpenError`, and the single translation
   here is the web surfaces' own
@@ -59,7 +59,8 @@ def _client_not_open() -> AdminPoolUnavailableError:
     return AdminPoolUnavailableError(
         "the TaskQ client this progress router was mounted with is not open, so its "
         "PostgreSQL pool and Redis client are unavailable: call TaskQ.open() before "
-        "serving progress requests (a closed client fails closed until it is reopened)."
+        "serving progress requests. A client closed after opening fails closed; reopen "
+        "it only when its provider ownership permits reopening."
     )
 
 

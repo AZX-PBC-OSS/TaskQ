@@ -72,6 +72,9 @@ type ResolverKind = Literal["pg_pool", "redis_client"]
 type _RotationTrigger = Literal["between_reads", "mid_read_error"]
 """Why a stream followed a Redis rotation: seen before a read, or raised by one."""
 
+type _SubscriptionOutcome = Literal["subscribed", "pool_unavailable", "redis_unavailable"]
+"""Whether subscription succeeded or which required resource is absent."""
+
 
 def bind_stream_resolver(
     request: Request,
@@ -306,11 +309,12 @@ class StreamBroker:
         except AdminPoolUnavailableError:
             return POOL_UNAVAILABLE
 
-    async def subscribe(self, client: Any) -> bool:
+    async def subscribe(self, client: Any) -> _SubscriptionOutcome:
         """Mint and subscribe *client*'s generation, following supersessions.
 
-        Returns ``False`` when the owner closes during the attempt. Other
-        subscribe failures propagate to the opening route or active stream.
+        Returns which resource is absent when the owner closes or its Redis
+        client disappears during the attempt. Other subscribe failures
+        propagate to the opening route or active stream.
         The live resolver is re-read before allocation because request entry
         or the preceding rotation may have yielded while the owner closed.
 
@@ -329,8 +333,12 @@ class StreamBroker:
             if latest is POOL_UNAVAILABLE:
                 self.retired = True
                 logger.warning("sse-pool-unavailable", **self.log_fields, stream_phase="streaming")
-                return False
-            if latest is not None and latest is not client:
+                return "pool_unavailable"
+            if latest is None:
+                self.retired = True
+                logger.warning("sse-redis-unavailable", **self.log_fields)
+                return "redis_unavailable"
+            if latest is not client:
                 client = latest
 
         hops = 0
@@ -344,13 +352,13 @@ class StreamBroker:
                 # before a dead broker can strand the slot ahead of every
                 # cleanup arm.
                 await asyncio.wait_for(pubsub.subscribe(*self.channels), timeout=CLOSE_TIMEOUT_SECS)
-                return True
+                return "subscribed"
             except Exception as exc:  # Why: a superseding generation retries; else re-raise.
                 if not is_redis_connection_error(exc):
                     raise
                 if not self.pool_ready():
                     self.retired = True
-                    return False
+                    return "pool_unavailable"
                 hops += 1
                 if hops > _MAX_CONSECUTIVE_ROTATIONS:
                     raise
@@ -360,20 +368,20 @@ class StreamBroker:
                     logger.warning(
                         "sse-pool-unavailable", **self.log_fields, stream_phase="streaming"
                     )
-                    return False
+                    return "pool_unavailable"
                 if newer is None or newer is client:
                     raise
                 await self.retire_generation()
                 # The close can yield while another rotation lands. Never
                 # subscribe the replacement captured before that await.
                 if not self.pool_ready():
-                    return False
+                    return "pool_unavailable"
                 newest = await self.live_client()
                 if newest is POOL_UNAVAILABLE:
                     logger.warning(
                         "sse-pool-unavailable", **self.log_fields, stream_phase="streaming"
                     )
-                    return False
+                    return "pool_unavailable"
                 if newest is None or newest is client:
                     raise exc
                 client = newest
@@ -423,7 +431,7 @@ class StreamBroker:
             logger.warning("sse-redis-unavailable", **self.log_fields)
             return False
         try:
-            subscribed = await self.subscribe(latest)
+            outcome = await self.subscribe(latest)
         except Exception as exc:  # Why: logged with its trigger, then re-raised untouched.
             logger.warning(
                 "sse-redis-resubscribe-failed",
@@ -432,7 +440,7 @@ class StreamBroker:
                 error_type=type(exc).__name__,
             )
             raise
-        if not subscribed:
+        if outcome != "subscribed":
             return False
         logger.info("sse-redis-rotation-followed", **self.log_fields, trigger=trigger)
         return True

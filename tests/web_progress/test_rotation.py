@@ -23,6 +23,7 @@ import pytest
 
 pytest.importorskip("fastapi")
 pytest.importorskip("sse_starlette")
+pytest.importorskip("redis.exceptions", reason="the [redis] extra")
 
 import structlog.testing
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -649,6 +650,63 @@ async def test_opening_subscribe_revalidates_the_live_client_before_allocating()
     assert response.body == b'{"detail":"postgres_unavailable"}'
     assert response.headers["retry-after"] == "2"
     assert retired.pubsub_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_opening_subscribe_stops_when_live_redis_disappears() -> None:
+    """A client disowned between request entry and allocation is never subscribed."""
+    retired = _UnmintedRedis()
+    calls = 0
+
+    def _resolve() -> Any:
+        nonlocal calls
+        calls += 1
+        return retired if calls == 1 else None
+
+    response = await _open_stream(_live_stream_endpoint(_resolve))
+
+    assert response.status_code == 503
+    assert response.body == b'{"error":"redis_not_configured"}'
+    assert response.headers["retry-after"] == "2"
+    assert retired.pubsub_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_replacement_disappearing_before_subscribe_ends_without_done() -> None:
+    """A replacement disowned at the final revalidation is never allocated."""
+    replacement = _GenerationRedis([])
+    live = _LiveRedis(None)
+    retired_closed = False
+    post_close_resolutions = 0
+
+    def _resolve() -> Any:
+        nonlocal post_close_resolutions
+        if not retired_closed:
+            return live.client
+        post_close_resolutions += 1
+        # The first post-close answer selects the replacement. Its own
+        # subscribe revalidation is where the host withdraws Redis.
+        return live.client if post_close_resolutions == 1 else None
+
+    def _rotate() -> dict[str, Any]:
+        live.client = replacement
+        return _redis_msg(_make_event(seq=6))
+
+    class _ClosingPubSub(_StubPubSub):
+        async def aclose(self) -> None:
+            nonlocal retired_closed
+            retired_closed = True
+            await super().aclose()
+
+    retired = _GenerationRedis(_ClosingPubSub([_rotate]))
+    live.client = retired
+
+    frames = await _read_frames(await _open_stream(_live_stream_endpoint(_resolve)))
+
+    assert [frame.event for frame in frames] == ["progress", "progress"]
+    assert retired.pubsubs[0].closed is True
+    assert retired.pubsubs[0].unsubscribed is False
+    assert replacement.pubsubs == []
 
 
 @pytest.mark.asyncio
