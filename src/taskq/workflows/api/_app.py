@@ -648,7 +648,7 @@ class WorkflowApp:
         if name in self._workflows:
             raise DuplicateWorkflowError(f"workflow {name!r} is already declared on this app")
 
-            # ``capture_policy=``; ``capture=`` rides as the alias. Both spellings
+        # ``capture_policy=``; ``capture=`` rides as the alias. Both spellings
         # carry the None sentinel: two declared values that disagree are
         # refused (naming both) — never a silent winner decided by argument
         # order. The refusal precedes the registration: a caught ValueError
@@ -737,9 +737,7 @@ class WorkflowApp:
         from taskq.workflows.api._validate import validate_compiled
 
         validate_compiled(compiled)
-        build_fn = self._workflows.get(name)
-        assert build_fn is not None  # _compile raised on a missing name already
-        _register_bodies(compiled, redact=getattr(build_fn, "__wf_redact__", None))
+        _register_bodies(compiled)
         # the compiled graph is recorded under its registered name — the same
         # global namespace the definition registry keys.
         from taskq.workflows._worker_execution import record_compiled
@@ -810,11 +808,7 @@ class WorkflowApp:
         return frozenset(queues)
 
 
-def _register_bodies(
-    compiled: CompiledWorkflow,
-    *,
-    redact: Callable[[str], str] | None = None,
-) -> None:
+def _register_bodies(compiled: CompiledWorkflow) -> None:
     """D1: the compiled nodes' bodies go into the DEFINITION REGISTRY —
     the dispatch resolves them from there, never from a per-call map.
     The map's CHILDREN resolve under their own step keys
@@ -913,7 +907,7 @@ def _register_bodies(
                 # defaulted to the current values for the non-adopter.
                 actor=compiled.def_actor,
                 queue=compiled.def_queue,
-                redact=redact,
+                redact=compiled.redact,
                 loop_policies=loop_policies,
                 aggregates=aggregates,  # pyright: ignore[reportArgumentType]
             )

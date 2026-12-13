@@ -33,6 +33,7 @@ measured house shape).
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable
 from typing import Any, Final, cast
 
@@ -102,25 +103,45 @@ def _truncate_to_byte_cap(text: str, max_bytes: int) -> tuple[str, int | None]:
         chars //= 2
 
 
+def _apply_redact_hook(text: str, redact: Callable[[str], str]) -> str:
+    """Invoke *redact* and require a ``str`` return value.
+
+    A non-string return (``None``, an integer, or an unawaited coroutine) is
+    rejected with ``TypeError`` naming only the returned type, never the value.
+    Any unawaited coroutine is closed before raising so Python emits no
+    unawaited-coroutine warning.
+    """
+    result: object = cast("object", redact(text))
+    if not isinstance(result, str):
+        if inspect.iscoroutine(result):
+            result.close()
+        raise TypeError(f"redact hook must return str, got {type(result).__name__}")
+    return result
+
+
 def redact_capture(
     text: str,
     *,
     redact: Callable[[str], str] | None = None,
     fail_closed: bool = False,
+    flow_id: str | None = None,
+    step_key: str | None = None,
 ) -> str:
     """The CHAIN → HOOK pipeline, unconditionally.
 
     The chain (the vetted mask chain, tors pre-pass included) runs first and
     always; the user hook receives the chain's already-scrubbed output and
     cannot recover the masked bytes from that input. The hook's own return
-    value is what persists, so it must preserve the masks and must not
-    introduce sensitive text from elsewhere.
+    value must be a ``str`` and is what persists, so it must preserve the
+    masks and must not introduce sensitive text from elsewhere.
 
-    *fail_closed* is the failure-persistence mode. A raising hook there must
-    not crash the terminal write and leave the row to wedge in reclaim, so the
-    hook's ``Exception`` is caught, one anomaly warning naming only the
-    exception's class is emitted, and :data:`REDACT_HOOK_FAILED_TEXT` is
-    returned. ``BaseException`` (cancellation, shutdown) always propagates.
+    *fail_closed* is the failure-persistence mode. A raising hook or a hook
+    returning a non-``str`` value must not crash the terminal write and leave
+    the row to wedge in reclaim, so the hook's ``Exception`` (including
+    ``TypeError`` for a non-string return) is caught, one anomaly warning
+    naming only the exception's class plus any safe correlation identifiers
+    (*flow_id*, *step_key*) is emitted, and :data:`REDACT_HOOK_FAILED_TEXT`
+    is returned. ``BaseException`` (cancellation, shutdown) always propagates.
     The default stays loud, and the hold-context surface (which never persists
     a failure) leaves it off: a broken authoring hook surfaces there while the
     body still runs.
@@ -129,11 +150,16 @@ def redact_capture(
     if redact is None:
         return chained
     if not fail_closed:
-        return redact(chained)
+        return _apply_redact_hook(chained, redact)
     try:
-        return redact(chained)
-    except Exception as exc:  # Why: fail-closed failure persistence catches the hook only; BaseException (cancellation, shutdown) must propagate.
-        logger.warning(REDACT_HOOK_FAILED_EVENT, hook_error_class=type(exc).__name__)
+        return _apply_redact_hook(chained, redact)
+    except Exception as exc:  # Why: fail-closed failure persistence catches hook errors (including non-str returns) only; BaseException (cancellation, shutdown) must propagate.
+        fields: dict[str, str] = {"hook_error_class": type(exc).__name__}
+        if flow_id is not None:
+            fields["flow_id"] = flow_id
+        if step_key is not None:
+            fields["step_key"] = step_key
+        logger.warning(REDACT_HOOK_FAILED_EVENT, **fields)
         return REDACT_HOOK_FAILED_TEXT
 
 
@@ -146,6 +172,8 @@ def build_capture(
     redact: Callable[[str], str] | None = None,
     fail_closed: bool = False,
     error_already_redacted: bool = False,
+    flow_id: str | None = None,
+    step_key: str | None = None,
 ) -> dict[str, Any] | None:
     """Build the capture payload for a failure-finalize, or ``None``.
 
@@ -160,8 +188,9 @@ def build_capture(
     chain → hook pipeline over the error once (the same value it persists as
     ``jobs.error_message``), so the capture runs the built-in chain over it
     again but never the hook, so a non-idempotent hook does not transform one
-    string twice. *fail_closed* is threaded to :func:`redact_capture` for
-    every field the builder still redacts.
+    string twice. *fail_closed* and optional correlation identifiers
+    (*flow_id*, *step_key*) are threaded to :func:`redact_capture` for every
+    field the builder still redacts.
     """
     if policy not in _CAPTURE_POLICIES:
         raise ValueError(
@@ -174,12 +203,20 @@ def build_capture(
 
     capture: dict[str, Any] = {}
     if node_input is not None:
-        capture["input"] = redact_capture(node_input, redact=redact, fail_closed=fail_closed)
+        capture["input"] = redact_capture(
+            node_input,
+            redact=redact,
+            fail_closed=fail_closed,
+            flow_id=flow_id,
+            step_key=step_key,
+        )
     if error is not None:
         capture["error"] = redact_capture(
             error,
             redact=None if error_already_redacted else redact,
             fail_closed=fail_closed,
+            flow_id=flow_id,
+            step_key=step_key,
         )
 
     total = sum(utf8_byte_len(v) for v in capture.values())
@@ -287,7 +324,7 @@ def redact_json_doc(
     def _walk(value: object) -> object:
         if isinstance(value, str):
             masked = _mask_document_string(value)
-            return masked if redact is None else redact(masked)
+            return masked if redact is None else _apply_redact_hook(masked, redact)
         if isinstance(value, dict):
             # The cast is the jsonb boundary's declared contract (RFC 8259:
             # the wire's object keys are strings) — the decode's shape.

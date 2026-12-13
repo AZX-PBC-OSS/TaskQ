@@ -147,6 +147,7 @@ async def test_pin1_fail_closed_join_resolves_never_hangs(
         outcome="failed",  # the ladder exhausted: a terminal failure
         error_class="ValueError",
         error_message="boom",
+        redact=None,
         ledger_id=ledger_id,
         ledger_claimed_at=claimed_at,
     )
@@ -232,6 +233,7 @@ async def test_pin1_fail_closed_join_resolves_never_hangs(
         claim_epoch=0,
         outcome="failed",
         error_class="ValueError",
+        redact=None,
         ledger_id=ledger_id2,
         ledger_claimed_at=claimed_at2,
     )
@@ -297,6 +299,7 @@ async def test_pin2_peer_cancel_record(
         claim_epoch=0,
         outcome="failed",
         error_class="ValueError",
+        redact=None,
         ledger_id=ledger_id,
         ledger_claimed_at=claimed_at,
     )
@@ -428,6 +431,7 @@ async def test_pin3_collect_exhaustion_fans_in_fires_partial(
         outcome="failed",
         error_class="ValueError",
         error_message="boom-2",
+        redact=None,
         ledger_id=c2_ledger,
         ledger_claimed_at=c2_claimed_at,
     )
@@ -721,6 +725,7 @@ async def test_pin8_mixed_policy_node_the_fence_is_not_absorption(
         outcome="failed",
         error_class="ValueError",
         error_message="the mixed node",
+        redact=None,
         ledger_id=x_ledger,
         ledger_claimed_at=x_claimed_at,
     )

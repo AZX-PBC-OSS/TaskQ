@@ -946,6 +946,7 @@ async def test_the_finalize_fence_writes_the_ledger_by_claim_identity(
         claim_epoch=epoch2,
         outcome="failed",
         error_class="ValueError",
+        redact=None,
         ledger_id=None,
     )
     job_state2 = await clean_pg_conn.fetchval(

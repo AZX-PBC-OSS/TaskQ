@@ -869,26 +869,31 @@ routing (`"permanent"` takes no ladder) and per-node `max_attempts`.
 
 ## The read-side progress surface (`run_display`, `read_map_aggregate`)
 
-Both readers are views over the same progress rows (never a second
+Both readers are read-only views over the run's own rows (never a second
 model), re-exported at `taskq.workflows`:
 
 - `run_display(pool, wsql, flow_id) → dict[str, dict]`: the
   ledger-derived display with the latest progress state inside;
   `keyed_display(display)` re-keys it by node name.
 - `read_map_aggregate(pool, wsql, flow_id, parent_id, fn=None) →
-  AggregateRead`: the map's (or typed route's) DECLARED `aggregate=`
-  fn, evaluated AT READ TIME over the children's decoded RESULT rows.
-  `parent_id` is the map/route SOURCE row's id (the id the children's
-  `parent_id` points at). `pool` takes the same `CheckoutPool` surface
-  `run_display` does (a bare `asyncpg.Pool` or a bounded adapter).
-  With neither a declared aggregate nor an explicit `fn`, `value` is
-  the raw decoded rows and `children` their count. `read_ms` is the
-  ELAPSED read (the DB fetch + the row filtering + the envelope
-  decode), `fn_ms` the user fn's own slice. The read WRITES NOTHING:
-  progress aggregation is observability, never a blocking node (the
-  join node is for dataflow).
+  AggregateRead`: evaluates the map's (or typed route's) declared
+  `aggregate=` function at read time over the succeeded children's
+  decoded `result` rows ordered deterministically by `id` (matching the
+  join's ordered collect). `parent_id` is the map/route source row's id
+  (the id the children's `parent_id` points at). `pool` takes the same
+  `CheckoutPool` surface `run_display` does (a bare `asyncpg.Pool` or a
+  bounded adapter). This is a whole-list in-memory read up to the
+  32,768-child map ceiling; for large maps, check progress counts first
+  (via `run_display` or `map_progress_line`, or inspect `children`)
+  before polling it repeatedly. With neither a declared aggregate nor an
+  explicit `fn`, `value` is the list of decoded child results and
+  `children` is their count. `read_ms` is the elapsed read (database
+  fetch, row filtering, and canonical envelope decode), and `fn_ms` is
+  the user function's own runtime. The read writes nothing: progress
+  aggregation is observability, never a blocking node (the join node is
+  for dataflow).
 
-```python no-exec — not executed: fragment; pool and runner names bound by an earlier fence
+```python no-exec (standalone call fragment; pool, runner, flow_id, and source_id come from the caller)
 from taskq.workflows import AggregateRead, read_map_aggregate
 
 read: AggregateRead = await read_map_aggregate(pool, runner.wsql, flow_id, source_id)

@@ -233,6 +233,7 @@ async def test_missing_root_direct_rolls_back_before_any_write(
             outcome="failed",
             error_class="ValueError",
             error_message="exhausted",
+            redact=None,
             ledger_id=child_ledger,
             ledger_claimed_at=child_claimed_at,
         )

@@ -545,8 +545,12 @@ class LadderOps(_LadderHost):
                     ),
                     error_class=type(exc).__name__,
                     error_message=redact_capture(
-                        safe_str(exc), redact=self._redact_hook(), fail_closed=True
-                    )[:500],
+                        safe_str(exc),
+                        redact=self._redact_hook(),
+                        fail_closed=True,
+                        flow_id=str(flow_id),
+                        step_key=str(row["step_key"]),
+                    )[:MESSAGE_TERMINAL_MAX],
                     failures_before=failed_count,
                     max_attempts=max_attempts,
                     retry_kind=retry_kind,
@@ -766,6 +770,8 @@ class LadderOps(_LadderHost):
                             DEADLINE_ERROR_MESSAGE,
                             redact=self._redact_hook(),
                             fail_closed=True,
+                            flow_id=str(flow_id),
+                            step_key=str(row["step_key"]),
                         )[:MESSAGE_TERMINAL_MAX],
                         None,
                         ledger_claimed_at,
@@ -917,8 +923,12 @@ class LadderOps(_LadderHost):
                 ),
                 error_class=type(exc).__name__,
                 error_message=redact_capture(
-                    safe_str(exc), redact=self._redact_hook(), fail_closed=True
-                )[:500],
+                    safe_str(exc),
+                    redact=self._redact_hook(),
+                    fail_closed=True,
+                    flow_id=str(flow_id),
+                    step_key=str(row["step_key"]),
+                )[:MESSAGE_TERMINAL_MAX],
                 failures_before=0,
                 max_attempts=1,
                 retry_kind="transient",

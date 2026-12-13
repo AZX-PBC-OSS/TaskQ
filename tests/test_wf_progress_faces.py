@@ -567,19 +567,117 @@ async def test_read_map_aggregate_times_the_elapsed_read_excluding_the_fn(
 
 async def test_read_map_aggregate_handles_already_decoded_jsonb_results() -> None:
     """A connection JSONB codec may hand ``r['result']`` back already
-    decoded (a dict, not a string). The read must unwrap the runner's
-    envelope either way: the rejected variant crashed on
-    ``json.loads(dict)``."""
+    decoded (a dict, not a string), or as raw JSON bytes/bytearray.
+    Both one-key and three-key bounded-collect envelopes unwrap through
+    the canonical result decoder."""
     rows = [
-        {"step_key": "fetch.item", "result": json.dumps({"value": {"risk": 1}})},
-        {"step_key": "fetch.item", "result": {"value": {"risk": 2}}},
+        {"id": "row-1", "step_key": "fetch.item", "result": json.dumps({"value": {"risk": 1}})},
+        {"id": "row-2", "step_key": "fetch.item", "result": {"value": {"risk": 2}}},
+        {
+            "id": "row-3",
+            "step_key": "fetch.item",
+            "result": json.dumps(
+                {
+                    "value": [{"risk": 3}],
+                    "__truncated__": 2,
+                    "detail_home": "parent_rows",
+                }
+            ).encode("utf-8"),
+        },
+        {
+            "id": "row-4",
+            "step_key": "fetch.item",
+            "result": bytearray(json.dumps({"value": {"risk": 4}}).encode("utf-8")),
+        },
     ]
 
     read = await read_map_aggregate(_FakePool(rows), _FAKE_SQL, _FAKE_FLOW_ID, _FAKE_SOURCE_ID)
 
-    assert read.children == 2
-    assert read.value == [{"risk": 1}, {"risk": 2}]
+    assert read.children == 4
+    assert read.value == [{"risk": 1}, {"risk": 2}, [{"risk": 3}], {"risk": 4}]
     assert read.fn_ms == 0.0
+
+
+@pytest.mark.parametrize("bad_result", ["[1, 2, 3]", "42", [1, 2, 3]])
+async def test_read_map_aggregate_refuses_non_object_result_with_typed_error(
+    bad_result: object,
+) -> None:
+    """A non-object child result raises WorkflowResultDetailUnavailableError
+    (from canonical decode_result) rather than an assertion or attribute error."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    rows = [{"id": "bad-row-id", "step_key": "fetch.item", "result": bad_result}]
+
+    with pytest.raises(WorkflowResultDetailUnavailableError) as exc_info:
+        await read_map_aggregate(_FakePool(rows), _FAKE_SQL, _FAKE_FLOW_ID, _FAKE_SOURCE_ID)
+
+    assert exc_info.value.node_id == "bad-row-id"
+    assert exc_info.value.step_key == "fetch.item"
+
+
+async def test_read_map_aggregate_orders_child_results_deterministically_by_id(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+) -> None:
+    """``read_map_aggregate`` passes child results to ``fn`` in deterministic
+    ``ORDER BY id`` order (matching join order) even when rows are inserted in
+    reverse id order."""
+    flow_id = UUID("01900000-0000-7000-8000-000000000100")
+    source_id = UUID("01900000-0000-7000-8000-000000000101")
+    child_ids = [
+        UUID("01900000-0000-7000-8000-000000000201"),
+        UUID("01900000-0000-7000-8000-000000000202"),
+        UUID("01900000-0000-7000-8000-000000000203"),
+    ]
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".jobs (id, actor, queue, payload, max_attempts, '
+        "retry_kind, status, step_key, metadata, fairness_key) "
+        "VALUES ($1, 'wf', 'default', '{}', 3, 'transient', 'running', '__flow__', "
+        "'{}'::jsonb, $2)",
+        flow_id,
+        str(flow_id),
+    )
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".jobs (id, actor, queue, payload, max_attempts, '
+        "retry_kind, status, step_key, metadata, fairness_key) "
+        "VALUES ($1, 'wf', 'default', '{}', 3, 'transient', 'succeeded', 'fetch', "
+        "$2::jsonb, $3)",
+        source_id,
+        json.dumps({"flow_id": str(flow_id)}),
+        str(flow_id),
+    )
+    # Insert children in reverse id order and update the middle row last so
+    # heap/ctid order differs from id order.
+    for label, cid in reversed(list(zip(["first", "second", "third"], child_ids, strict=True))):
+        await wf_conn.execute(
+            f'INSERT INTO "{wf_schema}".jobs (id, actor, queue, payload, max_attempts, '
+            "retry_kind, status, step_key, parent_id, result, metadata, fairness_key) "
+            "VALUES ($1, 'wf', 'default', '{}', 3, 'transient', 'succeeded', 'fetch.item', "
+            "$2, $3::jsonb, $4::jsonb, $5)",
+            cid,
+            source_id,
+            json.dumps({"value": label}),
+            json.dumps({"flow_id": str(flow_id)}),
+            str(flow_id),
+        )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET result = $2::jsonb WHERE id = $1',
+        child_ids[1],
+        json.dumps({"value": "second"}),
+    )
+
+    read = await read_map_aggregate(
+        wf_pool,
+        wf_sql,
+        JobId(flow_id),
+        JobId(source_id),
+        fn=lambda items: "|".join(str(x) for x in items),
+    )
+
+    assert read.children == 3
+    assert read.value == "first|second|third"
 
 
 async def test_gauge_cardinality_stays_workflow_dimensioned(

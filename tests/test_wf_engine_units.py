@@ -60,8 +60,10 @@ def test_pin_11_redact_before_persist(
         *,
         redact: Callable[[str], str] | None = None,
         fail_closed: bool = False,
+        flow_id: str | None = None,
+        step_key: str | None = None,
     ) -> str:
-        del fail_closed
+        del fail_closed, flow_id, step_key
         return text if redact is None else redact(text)
 
     monkeypatch.setattr(capture_module, "redact_capture", hook_only)

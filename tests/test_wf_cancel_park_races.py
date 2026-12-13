@@ -191,6 +191,7 @@ async def test_cancel_before_park_and_after_park_never_reenters_and_spares_sibli
         claim_epoch=1,
         outcome="failed",
         error_class="RuntimeError",
+        redact=None,
         ledger_id=sibling_claim.ledger_id,
         ledger_claimed_at=sibling_claim.claimed_at,
     )

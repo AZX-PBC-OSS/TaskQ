@@ -1527,6 +1527,7 @@ async def test_a_cancel_committing_inside_the_loop_exhaust_read_still_owns_the_v
                 worker_id=holder,
                 attempt=attempt,
                 claim_epoch=int(claim["claim_epoch"]),
+                redact=None,
             )
         )
         deadline = asyncio.get_running_loop().time() + 10.0

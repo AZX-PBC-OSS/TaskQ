@@ -183,6 +183,7 @@ class _DeferHost(Protocol):
         worker_id: JobId,
         attempt: int,
         claim_epoch: int,
+        redact: Callable[[str], str] | None,
     ) -> str | None:
         """the LOOP'S own EXHAUSTION DOOR (the exhausted verdict's route
         for the loop's deferral — the loop's named state + STRANDED-FLOW

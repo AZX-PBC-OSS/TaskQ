@@ -425,6 +425,7 @@ async def test_guard_the_progress_lie_never_flips_the_terminal_state(
         outcome="failed",
         error_class="Boom",
         error_message="the body failed at 100%",
+        redact=None,
         ledger_id=node_ledger,
         ledger_claimed_at=node_claimed_at,
     )

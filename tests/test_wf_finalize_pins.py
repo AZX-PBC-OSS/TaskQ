@@ -1447,6 +1447,7 @@ async def test_the_durable_effect_stamp_is_read_off_the_terminal_node_not_the_ro
             outcome="failed",
             error_class="BodyBoom",
             error_message="boom",
+            redact=None,
             ledger_id=ledger_id,
             ledger_claimed_at=claimed_at,
         )

@@ -218,9 +218,10 @@ identity packer assembles its output from the parents' decoded
 results), and a step's body executes at the row's CLAIM (the wired
 args), never at the fire. No shipped `finalize_node` caller passes
 `reducers=`, so the memo is never warmed and the healer never runs a
-reducer body inside its transaction: the fire delivers, and every body
-resolves from the registered definition at the fired row's CLAIM — the
-durable leg (the BODY-FROM-DEFINITION discipline). The memo, when a
+reducer body inside its transaction: the fire delivers, and each body
+resolves at the fired row's CLAIM from the registered definition when
+present, falling back to the compiled workflow's own node body (and
+raising `VanishedNodeError` if neither has the key). The memo, when a
 caller warms it, answers only in the process whose finalize warmed it;
 it is bounded — the phantom reaper drops a terminal flow's entry at the
 reap (a terminal flow's joins can never fire). A body that does run

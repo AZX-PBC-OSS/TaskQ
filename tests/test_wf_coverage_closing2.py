@@ -526,8 +526,9 @@ async def test_resolve_reducer_the_definition_fallback(wf_pool: Any, wf_schema: 
 def test_a_raising_hook_fails_closed_to_the_placeholder_and_names_only_its_class() -> None:
     """Failure persistence settles instead of crashing the terminal write.
 
-    The hook's own exception text is never emitted or persisted: it may embed
-    the very text the hook was asked to mask."""
+    The anomaly warning carries safe correlation identifiers and the hook
+    exception's class only; the hook's own exception text and source payload
+    are never emitted or persisted."""
     import json
 
     import structlog
@@ -538,16 +539,105 @@ def test_a_raising_hook_fails_closed_to_the_placeholder_and_names_only_its_class
         raise RuntimeError(f"the hook could not mask {text}")
 
     with structlog.testing.capture_logs() as logs:
-        persisted = redact_capture("boom tenant-acme", redact=broken, fail_closed=True)
+        persisted = redact_capture(
+            "boom tenant-acme",
+            redact=broken,
+            fail_closed=True,
+            flow_id="00000000-0000-0000-0000-000000000042",
+            step_key="charge_card",
+        )
 
     assert persisted == "[redacted: redaction hook failed]"
     events = [entry for entry in logs if entry.get("event") == "workflow-redact-hook-failed"]
     assert len(events) == 1, logs
     assert events[0]["log_level"] == "warning"
     assert events[0]["hook_error_class"] == "RuntimeError"
+    assert events[0]["flow_id"] == "00000000-0000-0000-0000-000000000042"
+    assert events[0]["step_key"] == "charge_card"
     emitted = json.dumps(logs)
     assert "tenant-acme" not in emitted, emitted
     assert "the hook could not mask" not in emitted, emitted
+
+
+@pytest.mark.parametrize("bad_kind", ["none", "int", "coroutine"])
+def test_a_non_string_hook_return_fails_closed_in_failure_mode(bad_kind: str) -> None:
+    """A hook returning a non-str fails closed to the placeholder with TypeError
+    and closes any unawaited coroutine without emitting RuntimeWarning."""
+    import gc
+    import json
+    import warnings
+
+    import structlog
+
+    from taskq.workflows._capture import REDACT_HOOK_FAILED_TEXT, redact_capture
+
+    async def _async_return(text: str) -> str:
+        return f"secret-coro-{text}"
+
+    def bad_hook(text: str) -> Any:
+        if bad_kind == "none":
+            return None
+        if bad_kind == "int":
+            return 42
+        return _async_return(text)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with structlog.testing.capture_logs() as logs:
+            persisted = redact_capture(
+                "boom tenant-acme",
+                redact=bad_hook,
+                fail_closed=True,
+                flow_id="00000000-0000-0000-0000-000000000099",
+                step_key="notify",
+            )
+        gc.collect()
+
+    assert persisted == REDACT_HOOK_FAILED_TEXT
+    events = [entry for entry in logs if entry.get("event") == "workflow-redact-hook-failed"]
+    assert len(events) == 1, logs
+    assert events[0]["hook_error_class"] == "TypeError"
+    assert events[0]["flow_id"] == "00000000-0000-0000-0000-000000000099"
+    assert events[0]["step_key"] == "notify"
+    emitted = json.dumps(logs)
+    assert "tenant-acme" not in emitted, emitted
+    assert "42" not in emitted, emitted
+    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert not runtime_warnings, [str(w.message) for w in runtime_warnings]
+
+
+@pytest.mark.parametrize("bad_kind", ["none", "int", "coroutine"])
+def test_a_non_string_hook_return_raises_type_error_in_loud_and_document_modes(
+    bad_kind: str,
+) -> None:
+    """In loud mode and document redaction, a non-str return raises TypeError
+    rather than substituting a non-string into the payload, and closes any
+    unawaited coroutine cleanly."""
+    import gc
+    import warnings
+
+    from taskq.workflows._capture import redact_capture, redact_json_doc
+
+    async def _async_return(text: str) -> str:
+        return f"secret-coro-{text}"
+
+    def bad_hook(text: str) -> Any:
+        if bad_kind == "none":
+            return None
+        if bad_kind == "int":
+            return 999
+        return _async_return(text)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(TypeError, match="redact hook must return str"):
+            redact_capture("boom tenant-acme", redact=bad_hook, fail_closed=False)
+        with pytest.raises(TypeError, match="redact hook must return str"):
+            redact_json_doc({"reason": "approve tenant-acme"}, redact=bad_hook)
+        gc.collect()
+
+    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert not runtime_warnings, [str(w.message) for w in runtime_warnings]
 
 
 def test_fail_closed_redaction_lets_a_base_exception_propagate() -> None:

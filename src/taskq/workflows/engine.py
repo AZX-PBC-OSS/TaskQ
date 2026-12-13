@@ -1049,6 +1049,15 @@ async def fan_in_skip(
     return len(fanin_rows)
 
 
+class _Unset:
+    """Private sentinel distinguishing an omitted ``redact=`` from explicit ``None``."""
+
+    __slots__ = ()
+
+
+_UNSET: Final[_Unset] = _Unset()
+
+
 async def finalize_node(
     pool: asyncpg.Pool,
     wsql: WorkflowSql,
@@ -1068,7 +1077,7 @@ async def finalize_node(
     reducers: dict[str, Callable[[], Awaitable[None]]] | None = None,
     capture_policy: str = "errors-only",
     capture_max_bytes: int = 8 * 1024,
-    redact: Callable[[str], str] | None = None,
+    redact: Callable[[str], str] | _Unset | None = _UNSET,
     node_input: str | None = None,
     map_index: int | None = None,
     ledger_id: JobId | None = None,
@@ -1109,6 +1118,13 @@ async def finalize_node(
     terminalize in the same tx1 as the exited node, so neither a barrier nor
     an ordinary consumer can run in a terminal-to-skip gap; a cancelled or
     fenced exit writes no skips."""
+    if outcome == "failed" and isinstance(redact, _Unset):
+        raise TypeError(
+            "finalize_node(..., outcome='failed') requires an explicit redact= "
+            "argument (pass redact=None when no custom hook is declared)"
+        )
+    effective_redact: Callable[[str], str] | None = None if isinstance(redact, _Unset) else redact
+
     # THE LEDGER-TRUTH LAW, fail closed at the door: an APPLIED terminal
     # must carry its claim's ledger identity. The history write keys the
     # claim's own RETURNING id (LEDGER_TERMINAL_BY_ID_SQL) — a finalize
@@ -1148,22 +1164,33 @@ async def finalize_node(
     # is never invoked twice on one string.
     capture: dict[str, object] | None = None
     if outcome == "failed":
+        flow_id_str = str(flow_id)
         if error_message is not None:
-            error_message = redact_capture(error_message, redact=redact, fail_closed=True)[
-                :MESSAGE_TERMINAL_MAX
-            ]
+            error_message = redact_capture(
+                error_message,
+                redact=effective_redact,
+                fail_closed=True,
+                flow_id=flow_id_str,
+                step_key=step_key,
+            )[:MESSAGE_TERMINAL_MAX]
         if error_traceback is not None:
-            error_traceback = redact_capture(error_traceback, redact=redact, fail_closed=True)[
-                : ErrorInfo.ERROR_TRACEBACK_MAX_CHARS
-            ]
+            error_traceback = redact_capture(
+                error_traceback,
+                redact=effective_redact,
+                fail_closed=True,
+                flow_id=flow_id_str,
+                step_key=step_key,
+            )[: ErrorInfo.ERROR_TRACEBACK_MAX_CHARS]
         capture = build_capture(
             policy=capture_policy,
             node_input=node_input,
             error=error_message,
             max_bytes=capture_max_bytes,
-            redact=redact,
+            redact=effective_redact,
             fail_closed=True,
             error_already_redacted=True,
+            flow_id=flow_id_str,
+            step_key=step_key,
         )
 
     async def _tx1() -> _Tx1Outcome:

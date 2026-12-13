@@ -1247,6 +1247,7 @@ async def test_loop_exhaustion_ledger_is_claim_exact_and_never_touches_a_substep
         worker_id=row_worker,
         attempt=row_attempt,
         claim_epoch=row_epoch,
+        redact=None,
     )
 
     after = await wf_conn.fetch(
@@ -1442,7 +1443,7 @@ async def test_loop_body_failure_bounds_the_full_message_after_an_expanding_hook
     assert isinstance(node_message, str)
     assert len(node_message) == MESSAGE_TERMINAL_MAX, len(node_message)
     assert node_message.startswith("the loop body failed: RuntimeError: loop body boom!")
-    assert seen == ["loop body boom"], seen
+    assert seen == ["the loop body failed: RuntimeError: loop body boom"], seen
 
     ledger_message = await wf_conn.fetchval(
         f'SELECT error_message FROM "{wf_schema}".wf_step_ledger '
@@ -1523,3 +1524,67 @@ async def test_loop_reclaim_redacts_the_machinery_error(
 
     # the cleared-fault re-drive completes the loop (the reclaim never wedged it)
     assert await runner.drive(flow_id, max_ticks=10) == "terminal"
+
+
+async def test_exhaust_loop_requires_explicit_redact_and_redacts_caller_message(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """``_exhaust_loop`` refuses omitted ``redact=`` and redacts raw caller
+    messages itself before writing jobs and ledger rows."""
+    from taskq.workflows.api._sql_loop import LOOP_ERROR_BODY
+    from taskq.workflows.ledger import claim_step_ledger
+    from tests._wf_fixtures import claim_view, seed_flow, seed_running_node
+
+    flow_id = await seed_flow(wf_conn, wf_schema, status="running")
+    node_id = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="counter")
+    worker, attempt, epoch = await claim_view(wf_conn, wf_schema, node_id)
+    row_worker, row_attempt, row_epoch = worker, int(attempt), int(epoch)
+
+    await claim_step_ledger(
+        wf_conn,
+        runner_wsql(wf_schema),
+        flow_id=flow_id,
+        job_id=node_id,
+        step_key="counter",
+        map_index=None,
+        attempt=row_attempt,
+        claim_epoch=row_epoch,
+    )
+
+    compiled = _exhaust_loop_compiled(wf_schema)
+    runner = FlowRunner(compiled, wf_pool, wf_schema, worker_id=row_worker)
+
+    exhaust_fn: Any = runner._exhaust_loop  # pyright: ignore[reportPrivateUsage]  # Why: verify runtime TypeError when redact= is omitted.
+    with pytest.raises(TypeError, match="redact"):
+        await exhaust_fn(
+            flow_id,
+            {"id": node_id, "step_key": "counter", "map_index": None},
+            LOOP_ERROR_BODY,
+            "raw secret tenant-acme",
+            worker_id=row_worker,
+            attempt=row_attempt,
+            claim_epoch=row_epoch,
+        )
+
+    await runner._exhaust_loop(  # pyright: ignore[reportPrivateUsage]  # Why: verify _exhaust_loop owns redaction of caller-supplied messages.
+        flow_id,
+        {"id": node_id, "step_key": "counter", "map_index": None},
+        LOOP_ERROR_BODY,
+        "raw secret tenant-acme",
+        worker_id=row_worker,
+        attempt=row_attempt,
+        claim_epoch=row_epoch,
+        redact=_mask_tenant_acme,
+    )
+
+    job_msg = await wf_conn.fetchval(
+        f'SELECT error_message FROM "{wf_schema}".jobs WHERE id = $1', node_id
+    )
+    ledger_msg = await wf_conn.fetchval(
+        f'SELECT error_message FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND job_id = $2 AND step_key = 'counter'",
+        flow_id,
+        node_id,
+    )
+    assert job_msg == "raw secret [tenant]", job_msg
+    assert ledger_msg == "raw secret [tenant]", ledger_msg

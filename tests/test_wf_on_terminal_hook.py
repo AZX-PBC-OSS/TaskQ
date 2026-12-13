@@ -520,13 +520,16 @@ def test_static_hook_admission_terms_reach_boot_projection_and_run_binding() -> 
         "max_active_runs",
         "unique_for",
         "unique_states",
+        "capture",
+        "max_in_flight",
     ],
 )
 def test_a_second_compile_cannot_replace_producer_policy(declaration: str) -> None:
-    """One registered name keeps one producer policy, not just one body map.
+    """One registered name keeps one compiled execution and producer policy.
 
     A same-bodied second app must not silently add, remove, or rewrite the run's
-    hook, admission cap, or dedupe terms for later spawns and executions.
+    hook, admission cap, dedupe terms, capture policy, or max_in_flight bound
+    for later spawns and executions.
     """
     from taskq.workflows._worker_execution import get_compiled_workflow, record_compiled
     from taskq.workflows.definitions import DuplicateWorkflowError
@@ -538,6 +541,8 @@ def test_a_second_compile_cannot_replace_producer_policy(declaration: str) -> No
         "max_active_runs": 1,
         "unique_for": timedelta(minutes=5),
         "unique_states": ("failed",),
+        "capture": "none",
+        "max_in_flight": 7,
     }
     mutated = replace(compiled, **{declaration: changed[declaration]})
 
@@ -545,6 +550,47 @@ def test_a_second_compile_cannot_replace_producer_policy(declaration: str) -> No
         record_compiled(hook.name, mutated)
 
     assert get_compiled_workflow(hook.name) is compiled
+
+
+def test_two_apps_cannot_shadow_capture_none_or_max_in_flight_via_get() -> None:
+    """Recompiling the same workflow name and body map with a different
+    capture policy or max_in_flight via a second WorkflowApp is refused loudly
+    and preserves the first compiled graph."""
+    from taskq.workflows._worker_execution import get_compiled_workflow
+    from taskq.workflows.definitions import DuplicateWorkflowError
+
+    wf_name = f"capture_shadow_{_suffix()}"
+
+    async def work(ctx: StepContext) -> str:
+        return "ok"
+
+    app1 = WorkflowApp()
+
+    @app1.workflow(wf_name, capture="none", max_in_flight=10)
+    def flow1() -> Promise[str]:
+        return build(step(work, key="work"))
+
+    original = app1.get(wf_name)
+
+    app2 = WorkflowApp()
+
+    @app2.workflow(wf_name, capture="all", max_in_flight=10)
+    def flow2() -> Promise[str]:
+        return build(step(work, key="work"))
+
+    with pytest.raises(DuplicateWorkflowError, match=wf_name):
+        app2.get(wf_name)
+    assert get_compiled_workflow(wf_name) is original
+
+    app3 = WorkflowApp()
+
+    @app3.workflow(wf_name, capture="none", max_in_flight=25)
+    def flow3() -> Promise[str]:
+        return build(step(work, key="work"))
+
+    with pytest.raises(DuplicateWorkflowError, match=wf_name):
+        app3.get(wf_name)
+    assert get_compiled_workflow(wf_name) is original
 
 
 def test_the_outcome_map_covers_the_state_machine_terminal_vocabulary() -> None:

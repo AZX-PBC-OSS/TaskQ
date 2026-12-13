@@ -1802,6 +1802,7 @@ async def test_reconstruction_real_manual_retry_reopen_stays_pending(
         outcome="failed",
         error_class="ValueError",
         error_message="the first attempt failed",
+        redact=None,
         # The claim's OWN identity (the ledger-truth law: a won terminal
         # CAS records its own ledger row; no by-attempt fallback exists).
         ledger_id=JobId(claimed["id"]),

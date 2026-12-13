@@ -325,14 +325,17 @@ children's decoded results on the compiled workflow definition (writing
 nothing during execution). The declared fn is evaluated by the public
 read face `read_map_aggregate(pool, wsql, flow_id, parent_id)`
 (exported from `taskq.workflows` with its `AggregateRead` result;
-`parent_id` is the map/route source row's id), which answers mid-flight
-and unblocked. For live dashboards, the per-node display face is
-`run_display(pool, runner.wsql, flow_id)` paired with
-`keyed_display(display)` — combining each node's authoritative ledger
-status with its latest `wf_node_progress` state (a separate view over
-the same rows; it does not evaluate the declared aggregate). Results
-arrive as decoded JSON values, so the example counts `Summary` results
-by their `text` field rather than expecting model instances:
+`parent_id` is the map/route source row's id), which reads all succeeded
+child results ordered by `id` into memory as a single list before calling
+`fn`. Because a map can fan out up to 32,768 children, inspect progress
+counts via `run_display` or `map_progress_line` first before polling
+`read_map_aggregate` on large maps. For live dashboards, the per-node
+display face is `run_display(pool, runner.wsql, flow_id)` paired with
+`keyed_display(display)` (combining each node's authoritative ledger
+status with its latest `wf_node_progress` state; it does not evaluate
+the declared aggregate). Results arrive as decoded JSON values, so the
+example counts `Summary` results by their `text` field rather than
+expecting model instances:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 from taskq.workflows import AggregateRead, keyed_display, read_map_aggregate, run_display

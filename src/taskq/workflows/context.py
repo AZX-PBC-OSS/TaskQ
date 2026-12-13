@@ -40,6 +40,7 @@ from taskq._json import dumps_jsonb_str
 from taskq.backend._protocol import JobId
 from taskq.obs import get_logger, safe_str
 from taskq.workflows._capture import redact_capture
+from taskq.workflows._progress import MESSAGE_TERMINAL_MAX
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows.api._runner_errors import WorkflowRunError
 from taskq.workflows.ledger import (
@@ -179,9 +180,13 @@ class WorkflowSteps:
         try:
             result = await fn(*args, **kwargs)
         except Exception as exc:
-            error_message = redact_capture(safe_str(exc), redact=self._redact, fail_closed=True)[
-                :500
-            ]
+            error_message = redact_capture(
+                safe_str(exc),
+                redact=self._redact,
+                fail_closed=True,
+                flow_id=str(self._flow_id),
+                step_key=claim.step_key,
+            )[:MESSAGE_TERMINAL_MAX]
             await self._record_terminal(
                 name, claim, "failed", None, type(exc).__name__, error_message
             )

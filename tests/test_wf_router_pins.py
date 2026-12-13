@@ -437,6 +437,7 @@ async def test_router_not_total_fails_the_row_loudly(
                 outcome="failed",
                 error_class="RouterNotTotal",
                 error_message=str(exc)[:500],
+                redact=None,
                 map_index=int(rec["map_index"]),
                 ledger_id=ledger_claim.ledger_id,
                 ledger_claimed_at=ledger_claim.claimed_at,

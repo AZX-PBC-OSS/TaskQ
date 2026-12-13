@@ -306,6 +306,7 @@ async def test_awaited_same_attempt_keeps_its_claim_for_retry_and_terminal(
                 error_class="BodyFailedAfterAwait",
                 error_message="the current awaited body retains its claim",
                 capture_policy="none",
+                redact=None,
                 ledger_id=claim.ledger_id,
                 ledger_claimed_at=claim.ledger_claimed_at,
             )
@@ -693,6 +694,7 @@ async def test_permanent_and_exhausted_wait_for_the_engine_terminal(
             error_class="RejectedInput",
             error_message="terminal policy failure",
             capture_policy="none",
+            redact=None,
             ledger_id=claim.ledger_id,
             ledger_claimed_at=claim.ledger_claimed_at,
         )
@@ -938,9 +940,139 @@ async def test_a_raising_redact_hook_settles_the_failed_node_with_the_placeholde
     events = [entry for entry in logs if entry.get("event") == "workflow-redact-hook-failed"]
     assert len(events) == 1, logs
     assert events[0]["hook_error_class"] == "RuntimeError"
+    assert events[0]["flow_id"] == str(flow_id)
+    assert events[0]["step_key"] == "work"
     emitted = json.dumps(logs)
     assert "tenant-acme" not in emitted, emitted
     assert "the hook could not mask" not in emitted, emitted
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("bad_kind", ["none", "int", "coroutine"])
+async def test_a_non_string_returning_redact_hook_settles_failed_node_cleanly(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+    bad_kind: str,
+) -> None:
+    """A hook returning None, an int, or an unawaited coroutine must not crash
+    terminal persistence or leave the node wedged in reclaim."""
+    import gc
+    import warnings
+
+    from taskq.workflows._capture import REDACT_HOOK_FAILED_TEXT
+
+    flow_id, node_id, claim = await _claimed(wf_conn, wf_schema, wf_sql)
+
+    async def _async_return(text: str) -> str:
+        return f"coro-{text}"
+
+    def bad_hook(text: str) -> Any:
+        if bad_kind == "none":
+            return None
+        if bad_kind == "int":
+            return 777
+        return _async_return(text)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with structlog.testing.capture_logs() as logs:
+            final = await finalize_node(
+                wf_pool,
+                wf_sql,
+                flow_id=flow_id,
+                job_id=claim.job_id,
+                step_key="work",
+                worker_id=claim.worker_id,
+                attempt=claim.attempt,
+                claim_epoch=claim.claim_epoch,
+                outcome="failed",
+                error_class="BodyFailed",
+                error_message="boom tenant-acme",
+                capture_policy="errors-only",
+                redact=bad_hook,
+                ledger_id=claim.ledger_id,
+                ledger_claimed_at=claim.ledger_claimed_at,
+            )
+        gc.collect()
+
+    assert final.applied and final.outcome == "failed"
+    job = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, error_message FROM "{wf_schema}".jobs WHERE id = $1',
+        node_id,
+    )
+    assert job is not None and job["status"] == "failed", dict(job or {})
+    assert job["error_message"] == REDACT_HOOK_FAILED_TEXT, job["error_message"]
+    ledger = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, error_message, capture FROM "{wf_schema}".wf_step_ledger '
+        "WHERE id = $1",
+        claim.ledger_id,
+    )
+    assert ledger is not None and ledger["status"] == "failed", dict(ledger or {})
+    assert ledger["error_message"] == REDACT_HOOK_FAILED_TEXT, ledger["error_message"]
+    assert _decode_jsonb(ledger["capture"]) == {"error": REDACT_HOOK_FAILED_TEXT}
+
+    events = [entry for entry in logs if entry.get("event") == "workflow-redact-hook-failed"]
+    assert len(events) == 1, logs
+    assert events[0]["hook_error_class"] == "TypeError"
+    assert events[0]["flow_id"] == str(flow_id)
+    assert events[0]["step_key"] == "work"
+    emitted = json.dumps(logs)
+    assert "tenant-acme" not in emitted, emitted
+    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert not runtime_warnings, [str(w.message) for w in runtime_warnings]
+
+
+@pytest.mark.integration
+async def test_finalize_node_failed_outcome_refuses_omitted_redact(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+) -> None:
+    """Failed finalizes must make an explicit redactor decision (pass a hook
+    or explicit redact=None); non-failed outcomes may omit redact."""
+    flow_id, node_id, claim = await _claimed(wf_conn, wf_schema, wf_sql)
+
+    with pytest.raises(TypeError, match="requires an explicit redact="):
+        await finalize_node(
+            wf_pool,
+            wf_sql,
+            flow_id=flow_id,
+            job_id=claim.job_id,
+            step_key="work",
+            worker_id=claim.worker_id,
+            attempt=claim.attempt,
+            claim_epoch=claim.claim_epoch,
+            outcome="failed",
+            error_class="BodyFailed",
+            error_message="boom tenant-acme",
+            ledger_id=claim.ledger_id,
+            ledger_claimed_at=claim.ledger_claimed_at,
+        )
+
+    # The refused call did not alter the running row, and non-failed outcomes
+    # remain ergonomic without passing redact=.
+    status = await wf_conn.fetchval(
+        f'SELECT status::text FROM "{wf_schema}".jobs WHERE id = $1', node_id
+    )
+    assert status == "running"
+    final = await finalize_node(
+        wf_pool,
+        wf_sql,
+        flow_id=flow_id,
+        job_id=claim.job_id,
+        step_key="work",
+        worker_id=claim.worker_id,
+        attempt=claim.attempt,
+        claim_epoch=claim.claim_epoch,
+        outcome="succeeded",
+        result={"value": "ok"},
+        ledger_id=claim.ledger_id,
+        ledger_claimed_at=claim.ledger_claimed_at,
+    )
+    assert final.applied and final.outcome == "succeeded"
 
 
 @pytest.mark.integration

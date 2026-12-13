@@ -195,6 +195,7 @@ async def test_attack_maybe_child_never_cascades(
         outcome="failed",
         error_class="ValueError",
         error_message="the maybe child's terminal",
+        redact=None,
         ledger_id=m0_ledger,
         ledger_claimed_at=m0_claimed_at,
     )
@@ -260,6 +261,7 @@ async def test_attack_cascade_racing_a_normal_finalize(
             claim_epoch=0,
             outcome="failed",
             error_class="ValueError",
+            redact=None,
             ledger_id=c0_ledger,
             ledger_claimed_at=c0_claimed_at,
         )
@@ -363,6 +365,7 @@ async def test_attack_two_cascades_overlapping_peer_sets(
             claim_epoch=0,
             outcome="failed",
             error_class="ValueError",
+            redact=None,
             ledger_id=f0_ledger,
             ledger_claimed_at=f0_claimed_at,
         ),
@@ -377,6 +380,7 @@ async def test_attack_two_cascades_overlapping_peer_sets(
             claim_epoch=0,
             outcome="failed",
             error_class="ValueError",
+            redact=None,
             ledger_id=f1_ledger,
             ledger_claimed_at=f1_claimed_at,
         ),
@@ -474,6 +478,7 @@ async def test_attack_mixed_policy_node_the_collect_join_hangs(
         outcome="failed",
         error_class="ValueError",
         error_message="the mixed node",
+        redact=None,
         ledger_id=x_ledger,
         ledger_claimed_at=x_claimed_at,
     )
