@@ -71,10 +71,14 @@ class QueueBackpressure(BaseModel):
     """One queue's backpressure verdict, the entry type of
     :class:`BackpressureSnapshot`.
 
-    All depth/cap halves are ``None``-able on purpose: ``None`` always
-    means "this half could not be seen", and any ``None`` half forces
-    the ``unknown`` state. A verdict is only ``ok``/``over`` when every
-    half it compares was actually read.
+    All halves are ``None``-able on purpose: ``None`` means "this half
+    could not be seen". Only the halves the verdict compares are
+    verdict-bearing: an unseen admission half (no resolvable stored cap,
+    no actor count) forces the ``unknown`` state, and a verdict is only
+    ``ok``/``over`` when every admission half it compares was actually
+    read. ``depth`` and ``children_depth`` are informational: they may
+    be ``None`` (logged via ``backpressure-read-failed``) without
+    altering ``state`` or ``reason``.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -85,8 +89,8 @@ class QueueBackpressure(BaseModel):
     the queue-local, ops view. NOT the verdict's basis: the admission
     cap governs the ACTOR's count across ALL queues (see
     :attr:`admission_load`); a queue-local count against an actor cap
-    would false-OK exactly when an actor's traffic splits across queues
-    (the F1 review finding). ``None``: the depth read was unavailable."""
+    would false-OK exactly when an actor's traffic splits across queues.
+    ``None``: the depth read was unavailable."""
     children_depth: int | None = None
     """The fan-out parent's pending children OUTSIDE this queue — the
     exact ``parent_id`` ledger, REPORTED not verdict-bearing: every

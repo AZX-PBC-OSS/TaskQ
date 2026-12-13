@@ -1,6 +1,6 @@
 """The backpressure read: ``await client.backpressure(queues) -> BackpressureSnapshot``.
 
-LIB-2 (issue #670). A read-only typed read mirroring the reader-method
+A read-only typed read mirroring the reader-method
 precedent (``get_row`` / ``list``), not an enqueue kwarg: ``enqueue`` is
 generic ``JobHandle[R]`` and no flag may flip the reply type.
 
@@ -18,18 +18,23 @@ The pins here are the honest-verdict contract:
   stamp; the pending children OUTSIDE the queried queue are the
   parent's ``children_depth`` inflow (they are the binding actor's own
   rows, so its all-queue load already includes them).
-* FAIL-OPEN: any unavailable half reads as the explicit ``unknown``
+* FAIL-OPEN: any unavailable half the verdict NEEDS (the routing
+  actors' counts, the stored caps) reads as the explicit ``unknown``
   state with a reason — never a fabricated verdict (the
-  ``maybe_warn_unserved_queue`` posture).
+  ``maybe_warn_unserved_queue`` posture). ``depth`` and
+  ``children_depth`` are reported fields, not verdict halves: their
+  reads may fail to ``None`` (with ``backpressure-read-failed``
+  logged) without altering ``state`` or ``reason``.
 """
 
 from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import pytest
+import structlog
 
 from taskq._ids import new_job_id
 from taskq.client._enqueuer import (
@@ -147,7 +152,7 @@ async def test_tightest_cap_wins_when_multiple_actors_route() -> None:
 
 
 async def test_queue_local_depth_of_an_unrelated_actor_never_falses_over() -> None:
-    """The F1 differential's mirror face: the queue's depth counts rows
+    """The actor-scoped verdict's mirror face: the queue's depth counts rows
     whose admission is governed by a DIFFERENT actor's cap. The verdict
     must not read them against this queue's routing actor."""
     backend = InMemoryBackend(FakeClock(_NOW))
@@ -164,12 +169,11 @@ async def test_queue_local_depth_of_an_unrelated_actor_never_falses_over() -> No
 
 
 async def test_differential_actor_split_across_queues_is_seen() -> None:
-    """The F1 differential (the false-ok the first design had): one actor's
+    """The split-traffic differential (the false-ok the first design had): one actor's
     pending split across two queues — 9 in its assigned queue + 9 via the
     queue= override, cap 10. The cap governs the actor's ALL-QUEUE count
     (18 >= 10, the next enqueue is REFUSED); a queue-local verdict read
-    9 < 10 and said ok — the exact failure the signal exists to predict.
-    Red on the pre-F1 design, green here."""
+    9 < 10 and said ok — the exact failure the signal exists to predict."""
     backend = InMemoryBackend(FakeClock(_NOW))
     backend.register_actor_config(actor="test_actor", queue="q", max_pending=10)
     await _seed_pending(backend, "q", 9)
@@ -265,6 +269,81 @@ async def test_unknown_when_actor_count_read_fails() -> None:
     assert "count_pending_jobs" in (entry.reason or "")
 
 
+class _JunkActorCountBackend(InMemoryBackend):
+    """A reader that answers with malformed count values or reply shapes."""
+
+    def __init__(self, clock: FakeClock, counts: object) -> None:
+        super().__init__(clock)
+        self._counts = counts
+
+    async def count_pending_jobs(self, actors: list[str]) -> dict[str, int]:
+        return cast("dict[str, int]", self._counts)  # the wrong type is the scenario
+
+
+@pytest.mark.parametrize(
+    "junk_counts",
+    [
+        pytest.param({"test_actor": "not-a-number"}, id="non-integer-string"),
+        pytest.param({"test_actor": None}, id="none"),
+        pytest.param({"test_actor": True}, id="bool"),
+        pytest.param({"test_actor": float("inf")}, id="non-finite"),
+        pytest.param({"test_actor": -1}, id="negative"),
+        pytest.param(["not-a-mapping"], id="non-dict-reply"),
+    ],
+)
+async def test_malformed_actor_counts_degrade_cleanly_with_a_warning(
+    junk_counts: object,
+) -> None:
+    """Malformed grouped counts degrade to ``unknown`` with a warning.
+
+    Invalid values and reply shapes must neither crash the read nor supply
+    a verdict built from junk.
+    """
+    backend = _JunkActorCountBackend(FakeClock(_NOW), junk_counts)
+    backend.register_actor_config(actor="test_actor", queue="q", max_pending=5)
+    await _seed_pending(backend, "q", 1)
+
+    client = JobsClient(backend)
+    with structlog.testing.capture_logs() as logs:
+        entry = (await client.backpressure(["q"])).queues["q"]
+    assert entry.state == "unknown"
+    assert entry.admission_load is None
+    assert "count_pending_jobs" in (entry.reason or "")
+    failures = [e for e in logs if e["event"] == "backpressure-read-failed"]
+    assert len(failures) == 1
+    assert failures[0]["read"] == "count_pending_jobs"
+
+
+async def test_actor_count_failure_reason_scopes_to_queues_with_resolvable_actors() -> None:
+    """A failed ``count_pending_jobs`` read is the verdict's basis only
+    where a routing actor with a stored cap exists: those queues carry
+    the failed-read reason, while queues with no resolvable actors
+    (unserved, or the cap is the ``@actor`` literal only) stay on their
+    own reasons. The read could not have changed those queues' verdicts,
+    so its failure is noise there."""
+    backend = _SickActorCountBackend(FakeClock(_NOW))
+    backend.register_actor_config(actor="served", queue="served", max_pending=5)
+    backend.register_actor_config(actor="literal_only", queue="literal", max_pending=None)
+    await _seed_pending(backend, "served", 1)
+
+    client = JobsClient(backend)
+    snapshot = await client.backpressure(["served", "literal", "unserved"])
+
+    served = snapshot.queues["served"]
+    assert served.state == "unknown"
+    assert "count_pending_jobs" in (served.reason or "")
+
+    literal = snapshot.queues["literal"]
+    assert literal.state == "unknown"
+    assert "count_pending_jobs" not in (literal.reason or "")
+    assert "@actor literal" in (literal.reason or "")
+
+    unserved = snapshot.queues["unserved"]
+    assert unserved.state == "unknown"
+    assert "count_pending_jobs" not in (unserved.reason or "")
+    assert "assignment" in (unserved.reason or "")
+
+
 async def test_depth_read_failure_leaves_depth_none_but_the_verdict_stands() -> None:
     """A sick database mid-depth-read: depth is None, the verdict still
     computes from the actor counts (the verdict never needed the queue's
@@ -280,6 +359,28 @@ async def test_depth_read_failure_leaves_depth_none_but_the_verdict_stands() -> 
     assert entry.admission_load == 5
 
 
+async def test_depth_read_failure_is_informational_only_and_warns() -> None:
+    """A failed depth read is reported, never verdict-bearing: ``depth``
+    reads ``None`` with a ``backpressure-read-failed`` warning, and the
+    verdict still computes from the actor counts. Below the cap the
+    verdict stays ``ok`` with ``reason`` ``None``: the depth half does
+    not touch ``state`` or ``reason``."""
+    backend = _SickDepthBackend(FakeClock(_NOW))
+    backend.register_actor_config(actor="test_actor", queue="q", max_pending=5)
+    await _seed_pending(backend, "q", 1)
+
+    client = JobsClient(backend)
+    with structlog.testing.capture_logs() as logs:
+        entry = (await client.backpressure(["q"])).queues["q"]
+    assert entry.depth is None
+    assert entry.state == "ok"
+    assert entry.reason is None
+    assert entry.admission_load == 1
+    failures = [e for e in logs if e["event"] == "backpressure-read-failed"]
+    assert len(failures) == 1
+    assert failures[0]["read"] == "count_pending_jobs_by_queue"
+
+
 async def test_unknown_when_capacity_snapshot_unavailable() -> None:
     """No successful capacity refresh -> no cap -> unknown (never a fabricated ok)."""
     backend = _SickCapBackend(FakeClock(_NOW))
@@ -290,6 +391,7 @@ async def test_unknown_when_capacity_snapshot_unavailable() -> None:
     assert entry.state == "unknown"
     assert entry.effective_max_pending is None
     assert entry.reason is not None
+    assert "count_pending_jobs" not in entry.reason
 
 
 async def test_unknown_when_queue_is_unserved() -> None:
@@ -439,10 +541,15 @@ async def test_children_read_failure_leaves_children_none_but_the_verdict_stands
     await _seed_pending(backend, "q", 1)
 
     client = JobsClient(backend)
-    entry = (await client.backpressure(["q"], parent_id=new_job_id())).queues["q"]
+    with structlog.testing.capture_logs() as logs:
+        entry = (await client.backpressure(["q"], parent_id=new_job_id())).queues["q"]
     assert entry.children_depth is None
     assert entry.state == "ok"
+    assert entry.reason is None
     assert entry.admission_load == 1
+    failures = [e for e in logs if e["event"] == "backpressure-read-failed"]
+    assert len(failures) == 1
+    assert failures[0]["read"] == "count_pending_children_by_queue"
 
 
 async def test_actor_body_read_via_the_sub_job_enqueuer() -> None:
@@ -647,7 +754,7 @@ def test_current_parent_id_defaults_to_none() -> None:
     assert current_parent_id() is None
 
 
-# ── The as-of story's honesty under sustained failure (the F3 fix) ──────
+# ── The as-of story's honesty under sustained failure ──────────────────
 
 
 class _FailsAfterFirstBackend(InMemoryBackend):
@@ -697,7 +804,63 @@ async def test_cap_age_grows_through_sustained_failures() -> None:
     assert snapshot.cap_age_seconds is not None and snapshot.cap_age_seconds >= 0.1
 
 
-# ── The F5 fix: the actor-body read reports a missing schema actionably ──
+# ── A missing schema is a setup defect: the actionable translation ──────
+
+
+def _undefined_table_error() -> Exception:
+    """A missing-schema asyncpg error, lazily built (asyncpg may be
+    absent; then no schema errors exist)."""
+    import asyncpg
+
+    return asyncpg.exceptions.UndefinedTableError("relation missing")
+
+
+class _UnmigratedStagedReadBackend(InMemoryBackend):
+    """The staged read named at construction meets a missing schema; the
+    other staged reads answer normally (every stage of one read must be
+    able to reach the defect)."""
+
+    def __init__(self, clock: FakeClock, raising_read: str) -> None:
+        super().__init__(clock)
+        self._raising_read = raising_read
+
+    async def count_pending_jobs_by_queue(self, queues: list[str]) -> dict[str, int]:
+        if self._raising_read == "count_pending_jobs_by_queue":
+            raise _undefined_table_error()
+        return await super().count_pending_jobs_by_queue(queues)
+
+    async def count_pending_children_by_queue(self, parent_id: JobId) -> dict[str, int]:
+        if self._raising_read == "count_pending_children_by_queue":
+            raise _undefined_table_error()
+        return await super().count_pending_children_by_queue(parent_id)
+
+    async def count_pending_jobs(self, actors: list[str]) -> dict[str, int]:
+        if self._raising_read == "count_pending_jobs":
+            raise _undefined_table_error()
+        return await super().count_pending_jobs(actors)
+
+
+@pytest.mark.parametrize(
+    "raising_read",
+    [
+        pytest.param("count_pending_jobs_by_queue", id="depth-read"),
+        pytest.param("count_pending_children_by_queue", id="children-read"),
+        pytest.param("count_pending_jobs", id="actor-count-read"),
+    ],
+)
+async def test_missing_schema_propagates_from_every_staged_read(raising_read: str) -> None:
+    """A missing schema is a setup defect, not degraded data: whichever
+    staged read meets it, the error propagates out of the read and the
+    client translates it to ``SchemaNotMigratedError``."""
+    from taskq.exceptions import SchemaNotMigratedError
+
+    backend = _UnmigratedStagedReadBackend(FakeClock(_NOW), raising_read)
+    backend.register_actor_config(actor="test_actor", queue="q", max_pending=5)
+    await _seed_pending(backend, "q", 1)
+
+    client = JobsClient(backend)
+    with pytest.raises(SchemaNotMigratedError):
+        await client.backpressure(["q"], parent_id=new_job_id())
 
 
 async def test_sub_job_enqueuer_backpressure_translates_missing_schema() -> None:
