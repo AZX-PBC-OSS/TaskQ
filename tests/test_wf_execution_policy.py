@@ -805,3 +805,44 @@ def test_chain_arity_and_unbound_deps_are_named_build_refusals(with_deps: bool) 
         app.get(name)
     expected = "E12-deps-contract" if with_deps else "E10-arity"
     assert expected in str(caught.value)
+
+
+def test_resolved_execution_policy_derives_max_concurrent_from_single_declaration() -> None:
+    """``ResolvedExecutionPolicy.max_concurrent`` is derived from
+    ``declared_max_concurrent`` across omitted, cleared, and numeric states,
+    and cannot be constructed independently to drift from projection."""
+    from taskq.actor_config import UNSET, Unset
+    from taskq.workflows._policy import ResolvedExecutionPolicy, resolve_execution_policy
+
+    omitted = resolve_execution_policy(step_policy=None)
+    assert isinstance(omitted.declared_max_concurrent, Unset)
+    assert omitted.max_concurrent is None
+
+    inherited = resolve_execution_policy(
+        step_policy=ExecutionPolicy(max_concurrent=None),
+        default_policy=ExecutionPolicy(max_concurrent=3),
+    )
+    assert inherited.declared_max_concurrent == 3
+    assert inherited.max_concurrent == 3
+
+    cleared = resolve_execution_policy(
+        step_policy=ExecutionPolicy(max_concurrent=CLEAR_POLICY),
+        default_policy=ExecutionPolicy(max_concurrent=3),
+    )
+    assert cleared.declared_max_concurrent is None
+    assert cleared.max_concurrent is None
+
+    drained = resolve_execution_policy(
+        step_policy=ExecutionPolicy(max_concurrent=0),
+        default_policy=ExecutionPolicy(max_concurrent=3),
+    )
+    assert drained.declared_max_concurrent == 0
+    assert drained.max_concurrent == 0
+
+    with pytest.raises(TypeError, match="max_concurrent"):
+        ResolvedExecutionPolicy(
+            actor="wf",
+            queue="default",
+            max_concurrent=5,  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]  # Why: proves max_concurrent is a derived property, not an independent constructor field.
+            declared_max_concurrent=UNSET,
+        )

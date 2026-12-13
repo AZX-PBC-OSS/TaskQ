@@ -31,6 +31,7 @@ Pins here:
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -1025,3 +1026,200 @@ async def test_the_seed_insert_writes_null_for_an_undeclared_cap(
     assert (await _read_row(pg_conn, schema, "cleared"))["max_concurrent"] is None
     assert (await _read_row(pg_conn, schema, "seeded"))["max_concurrent"] == 4
     assert (await _read_row(pg_conn, schema, "omitted_operator"))["max_concurrent"] is None
+
+
+@pytest.mark.asyncio
+async def test_sync_orders_statements_globally_by_actor_across_mixed_owners_and_faces() -> None:
+    """Upsert runs execute in global ascending actor order (codepoint /
+    ``COLLATE "C"``) while batching consecutive rows that share a statement,
+    so concurrent rolling deploys lock rows in one total order and homogeneous
+    runs stay batched."""
+    fake_conn = FakeAsyncpgConnection()
+    configs = [
+        _make_config("d", max_concurrent=UNSET, capacity_owner="operator"),
+        _make_config("b", max_concurrent=4, capacity_owner="code"),
+        _make_config("a", max_concurrent=UNSET, max_pending=20, capacity_owner="code"),
+        _make_config("c", max_concurrent=8, capacity_owner="operator"),
+        _make_config("B", max_concurrent=2, capacity_owner="code"),
+    ]
+    fake_conn.set_select_rows([_make_record(cfg.actor) for cfg in configs])
+
+    await sync_actor_config(
+        fake_conn,  # pyright: ignore[reportArgumentType]  # Why: unit-test double, see the sibling sync pins.
+        configs,
+    )
+
+    batches = [list(params[0]) for _sql, params in fake_conn._execute_calls]
+    assert batches == [["B"], ["a"], ["b"], ["c", "d"]], (
+        "actors must execute in strict codepoint order, with consecutive "
+        "operator-owned actors batched into a single statement"
+    )
+    for sql, _params in fake_conn._execute_calls:
+        assert 'ORDER BY actor COLLATE "C"' in sql
+
+
+class _SynchronizedUpsertConn:
+    """Proxy over a real ``asyncpg.Connection`` that synchronizes two concurrent
+    ``sync_actor_config`` boots at their first upsert statement without
+    replacing PostgreSQL execution or transaction semantics."""
+
+    def __init__(
+        self,
+        conn: asyncpg.Connection,
+        *,
+        ready_for_upsert: asyncio.Event,
+        peer_ready_for_upsert: asyncio.Event,
+        first_upsert_done: asyncio.Event,
+        proceed_to_second_upsert: asyncio.Event,
+    ) -> None:
+        self._conn = conn
+        self._ready_for_upsert = ready_for_upsert
+        self._peer_ready_for_upsert = peer_ready_for_upsert
+        self._first_upsert_done = first_upsert_done
+        self._proceed_to_second_upsert = proceed_to_second_upsert
+        self._upsert_count = 0
+
+    def transaction(self) -> Any:
+        return self._conn.transaction()
+
+    async def fetch(self, query: str, *args: object) -> list[asyncpg.Record]:
+        if query.lstrip().startswith("INSERT"):
+            self._upsert_count += 1
+            if self._upsert_count == 1:
+                self._ready_for_upsert.set()
+                await self._peer_ready_for_upsert.wait()
+                rows = await self._conn.fetch(query, *args)
+                self._first_upsert_done.set()
+                await self._proceed_to_second_upsert.wait()
+                return rows
+        return await self._conn.fetch(query, *args)
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_overlapping_boots_with_swapped_faces_commit_without_deadlock(
+    pg_conn: asyncpg.Connection,
+    settings: object,
+) -> None:
+    """Two workers booting concurrently during a mixed-version rolling deploy
+    that swaps two actors across code-owned faces must acquire ``actor_config``
+    row locks in one global ascending actor order, both commit cleanly without
+    ``DeadlockDetectedError``, and converge both rows."""
+    schema = f"tacs_{new_base62()}".lower()
+    await _ensure_schema(pg_conn, schema)
+    await sync_actor_config(
+        pg_conn,
+        [
+            _make_config("x", max_concurrent=UNSET, max_pending=UNSET, capacity_owner="code"),
+            _make_config("y", max_concurrent=UNSET, max_pending=UNSET, capacity_owner="code"),
+        ],
+        schema=schema,
+    )
+
+    dsn = str(settings.pg_dsn)  # pyright: ignore[reportAttributeAccessIssue]
+    conn_old = await asyncpg.connect(dsn)
+    conn_new = await asyncpg.connect(dsn)
+    try:
+        pid_old: int = await conn_old.fetchval("SELECT pg_backend_pid()")
+        pid_new: int = await conn_new.fetchval("SELECT pg_backend_pid()")
+
+        old_ready = asyncio.Event()
+        new_ready = asyncio.Event()
+        old_first_done = asyncio.Event()
+        new_first_done = asyncio.Event()
+        old_proceed = asyncio.Event()
+        new_proceed = asyncio.Event()
+        both_finished = asyncio.Event()
+
+        old_proxy = _SynchronizedUpsertConn(
+            conn_old,
+            ready_for_upsert=old_ready,
+            peer_ready_for_upsert=new_ready,
+            first_upsert_done=old_first_done,
+            proceed_to_second_upsert=old_proceed,
+        )
+        new_proxy = _SynchronizedUpsertConn(
+            conn_new,
+            ready_for_upsert=new_ready,
+            peer_ready_for_upsert=old_ready,
+            first_upsert_done=new_first_done,
+            proceed_to_second_upsert=new_proceed,
+        )
+
+        async def _release_once_peer_progresses_or_waits(
+            *,
+            self_done: asyncio.Event,
+            peer_done: asyncio.Event,
+            peer_pid: int,
+            release: asyncio.Event,
+        ) -> None:
+            await self_done.wait()
+            while not release.is_set() and not both_finished.is_set():
+                if peer_done.is_set():
+                    release.set()
+                    return
+                waiting = await pg_conn.fetchval(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE pid = $1 AND NOT granted)",
+                    peer_pid,
+                )
+                if waiting:
+                    release.set()
+                    return
+                await asyncio.sleep(0.01)
+
+        old_configs = [
+            _make_config("x", max_concurrent=UNSET, max_pending=20, capacity_owner="code"),
+            _make_config("y", max_concurrent=5, max_pending=UNSET, capacity_owner="code"),
+        ]
+        new_configs = [
+            _make_config("x", max_concurrent=5, max_pending=UNSET, capacity_owner="code"),
+            _make_config("y", max_concurrent=UNSET, max_pending=20, capacity_owner="code"),
+        ]
+
+        async with asyncio.timeout(20):
+            watchers = [
+                asyncio.create_task(
+                    _release_once_peer_progresses_or_waits(
+                        self_done=old_first_done,
+                        peer_done=new_first_done,
+                        peer_pid=pid_new,
+                        release=old_proceed,
+                    )
+                ),
+                asyncio.create_task(
+                    _release_once_peer_progresses_or_waits(
+                        self_done=new_first_done,
+                        peer_done=old_first_done,
+                        peer_pid=pid_old,
+                        release=new_proceed,
+                    )
+                ),
+            ]
+            try:
+                await asyncio.gather(
+                    sync_actor_config(
+                        old_proxy,  # pyright: ignore[reportArgumentType]  # Why: thin real-PG proxy implementing ConnLike.
+                        old_configs,
+                        schema=schema,
+                    ),
+                    sync_actor_config(
+                        new_proxy,  # pyright: ignore[reportArgumentType]  # Why: thin real-PG proxy implementing ConnLike.
+                        new_configs,
+                        schema=schema,
+                    ),
+                )
+            finally:
+                both_finished.set()
+                old_first_done.set()
+                new_first_done.set()
+                old_proceed.set()
+                new_proceed.set()
+                await asyncio.gather(*watchers, return_exceptions=True)
+    finally:
+        await conn_old.close()
+        await conn_new.close()
+
+    row_x = await _read_row(pg_conn, schema, "x")
+    row_y = await _read_row(pg_conn, schema, "y")
+    assert (row_x["max_concurrent"], row_x["max_pending"]) == (5, 20)
+    assert (row_y["max_concurrent"], row_y["max_pending"]) == (5, 20)

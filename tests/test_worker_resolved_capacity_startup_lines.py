@@ -38,7 +38,7 @@ import structlog.testing
 from pydantic import BaseModel, TypeAdapter
 
 from taskq.actor import ActorRef
-from taskq.actor_config import UNSET, Unset
+from taskq.actor_config import UNSET, CapacityOwner, Unset
 from taskq.actor_config_ops import ActorConfigRow
 from taskq.retry import RetryPolicy
 from taskq.settings import WorkerSettings
@@ -103,6 +103,7 @@ def _make_actor_ref(
     name: str,
     queue: str = "default",
     max_concurrent: int | Unset | None = UNSET,
+    capacity_owner: CapacityOwner = "operator",
     singleton: bool = False,
     reservations: list[str] | None = None,
 ) -> ActorRef[_Payload, _Result]:
@@ -121,6 +122,7 @@ def _make_actor_ref(
         result_ttl=None,
         singleton=singleton,
         max_concurrent=max_concurrent,
+        capacity_owner=capacity_owner,
         unique_for=None,
         max_pending=None,
         reservations=list(reservations) if reservations is not None else None,
@@ -326,6 +328,30 @@ def test_stored_capacity_below_declared_literal_logs_a_divergence_warning() -> N
     assert entry["actor"] == "alpha"
     assert entry["declared"] == 6
     assert entry["stored"] == 1
+    assert "operator-owned" in str(entry["note"])
+
+
+def test_code_owned_divergence_note_reflects_code_ownership() -> None:
+    """When a code-owned actor's stored row differs from its declared literal
+    at read-back (for example, a concurrent peer boot wrote in between), the
+    divergence warning must identify the actor as code-owned rather than
+    misreporting operator ownership."""
+    settings = _make_settings(max_concurrency=8)
+    registry = {"alpha": _make_actor_ref(name="alpha", max_concurrent=6, capacity_owner="code")}
+
+    with structlog.testing.capture_logs() as logs:
+        _emit(settings, registry, stored_rows={"alpha": _stored_row("alpha", max_concurrent=1)})
+
+    matches = [entry for entry in logs if entry["event"] == _DIVERGENCE_EVENT]
+    assert len(matches) == 1, f"exactly one divergence line expected: {logs}"
+    entry = matches[0]
+    assert entry["log_level"] == "warning"
+    assert entry["actor"] == "alpha"
+    assert entry["declared"] == 6
+    assert entry["stored"] == 1
+    note = str(entry["note"])
+    assert "code-owned" in note
+    assert "operator-owned" not in note
 
 
 def test_matching_stored_and_declared_capacity_logs_no_divergence() -> None:

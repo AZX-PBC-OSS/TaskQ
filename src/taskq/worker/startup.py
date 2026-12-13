@@ -1,5 +1,6 @@
 """Worker bootstrap utilities: config sync, startup sequencing, and pre-flight checks."""
 
+import itertools
 from collections.abc import Sequence
 from datetime import timedelta
 from typing import Final
@@ -55,6 +56,7 @@ SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata::jsonb,
   ) AS t(actor, max_concurrent, max_pending, queue, result_ttl, metadata,
          retry_base, retry_cap, retry_backoff, retry_jitter,
          max_attempts, retry_kind)
+ ORDER BY actor COLLATE "C"
 ON CONFLICT (actor) DO UPDATE SET
     metadata       = EXCLUDED.metadata,
 {capacity_set}    max_attempts   = EXCLUDED.max_attempts,
@@ -162,6 +164,13 @@ def _declared_capacity_face(cfg: ActorConfig) -> tuple[bool, bool]:
     )
 
 
+def _upsert_sql_for(cfg: ActorConfig) -> str:
+    """Select the static upsert statement for *cfg*'s owner and declared face."""
+    if cfg.capacity_owner == CAPACITY_OWNER_CODE:
+        return _CODE_OWNED_UPSERTS[_declared_capacity_face(cfg)]
+    return _UPSERT_ACTOR_CONFIG_SQL
+
+
 _STRUCTURAL_FIELDS = ("metadata",)
 
 
@@ -264,8 +273,12 @@ async def sync_actor_config(
            Each converging mismatch is logged at
            ``actor-config-capacity-code-change`` (warning level). The queue
            assignment stays operator-owned for both owners.
-      3. Upsert registered rows in up to five disjoint statements inside the
-         same transaction:
+      3. Sort registered rows globally by ``actor`` (codepoint /
+         ``COLLATE "C"`` order) and group consecutive runs that share an
+         upsert statement inside the same transaction, so concurrent boots
+         across mixed-version rolling deploys acquire ``actor_config`` row
+         locks in one total order without deadlocking while homogeneous
+         fleets still run a single statement:
 
          - **Operator-owned actors** run ``_UPSERT_ACTOR_CONFIG_SQL`` (omits
            ``max_concurrent``, ``max_pending``, ``result_ttl``, and ``queue``
@@ -436,12 +449,10 @@ async def sync_actor_config(
         updated_actors: list[str] = []
 
         async def _upsert(statements: list[tuple[str, list[ActorConfig]]]) -> None:
-            """One upsert per (statement, rows) pair, IN ORDER: the
-            operator rows ride the operator statement, the code-owned rows
-            ride the statement matching their declared tri-states (whose SET
-            clause adds the capacity columns the declaration set). Same
-            transaction, disjoint actors (the partition's own key), so the
-            order is inert.
+            """Execute consecutive same-statement runs in global ascending
+            ``actor`` (``COLLATE "C"``) order so concurrent boots acquire
+            ``actor_config`` row locks in one consistent order and cannot
+            deadlock across mixed-version rolling deploys.
 
             Each statement reports every row it wrote, and ``created`` is
             the statement's own verdict on that row (see the shared body's
@@ -499,24 +510,14 @@ async def sync_actor_config(
                     else:
                         updated_actors.append(row["actor"])
 
-        operator_configs = [
-            cfg for cfg in actor_configs if cfg.capacity_owner != CAPACITY_OWNER_CODE
+        # Sort globally by actor name (UTF-8 codepoint order = PG COLLATE "C")
+        # and batch only consecutive runs with the same upsert statement so
+        # concurrent rolling deploys lock actor_config rows in one total order.
+        ordered_configs = sorted(actor_configs, key=lambda cfg: cfg.actor)
+        statements: list[tuple[str, list[ActorConfig]]] = [
+            (sql, list(group))
+            for sql, group in itertools.groupby(ordered_configs, key=_upsert_sql_for)
         ]
-        code_owned_by_face: dict[tuple[bool, bool], list[ActorConfig]] = {
-            face: [] for face in _CODE_OWNED_UPSERTS
-        }
-        for cfg in actor_configs:
-            if cfg.capacity_owner == CAPACITY_OWNER_CODE:
-                code_owned_by_face[_declared_capacity_face(cfg)].append(cfg)
-
-        statements: list[tuple[str, list[ActorConfig]]] = []
-        if operator_configs:
-            statements.append((_UPSERT_ACTOR_CONFIG_SQL, operator_configs))
-        statements.extend(
-            (_CODE_OWNED_UPSERTS[face], configs)
-            for face, configs in code_owned_by_face.items()
-            if configs
-        )
         await _upsert(statements)
 
     logger.info(

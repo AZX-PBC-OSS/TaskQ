@@ -174,7 +174,11 @@ class WorkflowActor:
         materialization). The pre-fix carrier spoke a SECOND vocabulary
         (a workflow-namespaced actor name, the ``ActorRef``'s
         max_attempts/retry_kind fields, a ``workflow_name`` parameter) —
-        a tests-only divergence from the projection it mirrored."""
+        a tests-only divergence from the projection it mirrored.
+        ``max_concurrent`` carries the handle's own ``int | None`` authoring
+        value where ``None`` is the handle's omission spelling, not an
+        explicit projection clear (boot projection maps omitted handle caps
+        to ``UNSET``)."""
         return {
             "actor": self.name,
             "queue": self.queue,

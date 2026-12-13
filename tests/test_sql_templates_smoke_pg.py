@@ -207,11 +207,11 @@ def _render_extra(placeholder: str, owning_module: str, body: str) -> object:
         return RECLAIM_OUTBOX_RETENTION_MULTIPLIER
     if placeholder == "capacity_set":
         # taskq.worker.startup renders its shared actor_config upsert
-        # body's {capacity_set} slot by token replacement with its own
-        # face constants (the operator face fills it empty, the
-        # code-owned face fills it from _CODE_OWNED_CAPACITY_SET);
-        # rendering with the owning module's constant is that module's
-        # own render path.
+        # body's {capacity_set} slot by token replacement with one of five
+        # static face constants (empty for operator-owned, plus the four
+        # code-owned tri-state faces, each also prepared directly via
+        # constant discovery); _CODE_OWNED_CAPACITY_SET fills the raw body
+        # template from the module's own render path.
         value = getattr(importlib.import_module(owning_module), "_CODE_OWNED_CAPACITY_SET", None)
         if not isinstance(value, str):
             raise AssertionError(

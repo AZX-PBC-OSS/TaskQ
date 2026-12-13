@@ -774,11 +774,10 @@ def actor[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTy
             logs ``actor-config-capacity-override`` without writing, while
             omitting ``max_concurrent`` or ``max_pending`` preserves the
             stored value with no drift log. ``"code"``: the startup upsert
-            rewrites an explicitly declared ``max_concurrent`` and
-            ``result_ttl`` from the literal on every boot, and converges
-            ``max_pending`` whenever explicitly declared
-            (``max_pending=N`` writes ``N``, ``max_pending=None``
-            clears the stored cap to SQL ``NULL``), while omitting
+            converges ``result_ttl`` unconditionally on every boot and
+            rewrites ``max_concurrent`` and ``max_pending`` whenever
+            explicitly declared (numeric ``N`` writes ``N``, explicit
+            ``None`` clears the stored cap to SQL ``NULL``), while omitting
             ``max_concurrent`` or ``max_pending`` preserves whatever value
             is currently stored without emitting drift logs. The queue
             assignment stays operator-owned for both owners (moved by

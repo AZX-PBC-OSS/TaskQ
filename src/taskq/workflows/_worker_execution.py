@@ -66,7 +66,11 @@ from taskq.obs import get_logger
 from taskq.ratelimit.refs import KeyedRateLimitRef, KeyedReservationRef
 from taskq.ratelimit.registry import RateLimitRegistry, rate_limit_config_diff
 from taskq.ratelimit.reservation import ConcurrencyReservation
-from taskq.workflows._policy import FiniteReservationCohort, iter_reservation_declaration_sites
+from taskq.workflows._policy import (
+    FiniteReservationCohort,
+    ResolvedExecutionPolicy,
+    iter_reservation_declaration_sites,
+)
 from taskq.workflows._sql_claim import current_claim_join
 from taskq.workflows._worker_deps import (
     prepare_worker_deps,
@@ -310,17 +314,28 @@ class _CapacityTerms(NamedTuple):
 _UNSET_CAPACITY_TERMS = _CapacityTerms(UNSET, None)
 
 
+def _capacity_terms_from_resolved(resolved: ResolvedExecutionPolicy) -> _CapacityTerms:
+    """Extract projected capacity terms from a single resolved execution policy."""
+    return _CapacityTerms(
+        resolved.declared_max_concurrent,
+        resolved.result_ttl,
+        resolved.capacity_owner,
+    )
+
+
 def _capacity_terms_of(node: object) -> _CapacityTerms:
-    """One node's declared terms, read through the decl surface (the
-    ``getattr`` walk is the projection's own contract with the decl)."""
+    """One node or route arm's declared terms from a single authoritative source.
+
+    When a node carries a resolved ``execution_policy``, all capacity fields
+    are read from that policy rather than mixing policy and mirrored node
+    attributes.
+    """
     resolved = getattr(node, "execution_policy", None)
     if resolved is not None:
-        max_concurrent = resolved.declared_max_concurrent
-    else:
-        declared = getattr(node, "max_concurrent", None)
-        max_concurrent = UNSET if declared is None else declared
+        return _capacity_terms_from_resolved(resolved)
+    declared = getattr(node, "max_concurrent", None)
     return _CapacityTerms(
-        max_concurrent,
+        UNSET if declared is None else declared,
         getattr(node, "result_ttl", None),
         getattr(node, "capacity_owner", "operator"),
     )
@@ -335,6 +350,53 @@ def _capacity_conflict_fields(existing: _CapacityTerms, declared: _CapacityTerms
         if a != b:
             differing.append(f"{name}: {a!r} vs {b!r}")
     return differing
+
+
+def _record_capacity_terms(
+    actor: str,
+    terms: _CapacityTerms,
+    caps: dict[str, _CapacityTerms],
+    omitted_cap_actors: set[str],
+    *,
+    error_template: str,
+) -> None:
+    """Apply the one-capacity-per-actor law to one cohort declaration.
+
+    All-default terms (no explicit cap, TTL, or code ownership) do not conflict
+    with a numeric cap or owner opt-in declared on another node sharing the
+    same actor (such as a map source and its derived join node). Omission
+    (``UNSET``) and an explicit clear (``CLEAR_POLICY`` -> ``None``) always
+    conflict on the same actor regardless of ``capacity_owner``: one preserves
+    any stored cap while the other clears it to SQL ``NULL``.
+    """
+    existing = caps.get(actor)
+    if terms == _UNSET_CAPACITY_TERMS:
+        omitted_cap_actors.add(actor)
+        if existing is not None and existing.max_concurrent is None:
+            raise WorkflowActorCapacityConflictError(
+                error_template.format(
+                    actor=actor,
+                    differing="max_concurrent: None vs UNSET",
+                )
+            )
+        return
+
+    if isinstance(terms.max_concurrent, Unset):
+        omitted_cap_actors.add(actor)
+    elif terms.max_concurrent is None and existing is None and actor in omitted_cap_actors:
+        raise WorkflowActorCapacityConflictError(
+            error_template.format(
+                actor=actor,
+                differing="max_concurrent: UNSET vs None",
+            )
+        )
+
+    if existing is not None and existing != terms:
+        differing = "; ".join(_capacity_conflict_fields(existing, terms))
+        raise WorkflowActorCapacityConflictError(
+            error_template.format(actor=actor, differing=differing)
+        )
+    caps.setdefault(actor, terms)
 
 
 class WorkflowQueueUnconsumedError(RuntimeError):
@@ -672,21 +734,32 @@ def _workflow_cohorts(
     # declaring its own terms (the RouteArm passthrough) carries those onto the
     # arm's effective cohort.
     caps: dict[str, _CapacityTerms] = {}
+    omitted_cap_actors: set[str] = set()
+    node_conflict_template = (
+        "workflow actor {actor!r} is declared with two "
+        "different capacity terms ({differing}) — "
+        "actor_config is keyed by actor "
+        "(one capacity per actor, the estate's own law); give "
+        "the differing node its own actor name."
+    )
+    chain_conflict_template = (
+        "workflow actor {actor!r} is declared with two "
+        "different capacity terms ({differing}) — "
+        "actor_config is keyed by actor (one capacity per actor); "
+        "give the differing chain step its own actor name."
+    )
+    terminal_conflict_template = (
+        "terminal effect actor {actor!r} conflicts with an existing cohort: {differing}"
+    )
     for node in compiled.nodes.values():
         cohorts.add((node.actor, node.queue))
-        declared = _capacity_terms_of(node)
-        if declared != _UNSET_CAPACITY_TERMS:  # the all-default terms never enter the law
-            existing = caps.get(node.actor)
-            if existing is not None and existing != declared:
-                differing = _capacity_conflict_fields(existing, declared)
-                raise WorkflowActorCapacityConflictError(
-                    f"workflow actor {node.actor!r} is declared with two "
-                    f"different capacity terms ({'; '.join(differing)}) — "
-                    "actor_config is keyed by actor "
-                    "(one capacity per actor, the estate's own law); give "
-                    "the differing node its own actor name."
-                )
-            caps.setdefault(node.actor, declared)
+        _record_capacity_terms(
+            node.actor,
+            _capacity_terms_of(node),
+            caps,
+            omitted_cap_actors,
+            error_template=node_conflict_template,
+        )
         if node.map_item is not None or node.map_arms is not None:
             cohorts.add((node.actor, node.map_queue))
         if node.map_arms is not None:
@@ -696,44 +769,24 @@ def _workflow_cohorts(
                 cohorts.add((arm_actor, arm.queue or node.map_queue))
                 # the arm's terms project onto the arm's effective cohort — the
                 # same one-cap law, the same refusal shape.
-                arm_cap = getattr(arm, "max_concurrent", None)
-                arm_terms = _CapacityTerms(
-                    UNSET if arm_cap is None else arm_cap,
-                    getattr(arm, "result_ttl", None),
-                    getattr(arm, "capacity_owner", "operator"),
+                _record_capacity_terms(
+                    arm_actor,
+                    _capacity_terms_of(arm),
+                    caps,
+                    omitted_cap_actors,
+                    error_template=node_conflict_template,
                 )
-                if arm_terms != _UNSET_CAPACITY_TERMS:  # the all-default terms never enter the law
-                    existing = caps.get(arm_actor)
-                    if existing is not None and existing != arm_terms:
-                        differing = _capacity_conflict_fields(existing, arm_terms)
-                        raise WorkflowActorCapacityConflictError(
-                            f"workflow actor {arm_actor!r} is declared with two "
-                            f"different capacity terms ({'; '.join(differing)}) — "
-                            "actor_config is keyed by actor "
-                            "(one capacity per actor, the estate's own law); give "
-                            "the differing node its own actor name."
-                        )
-                    caps.setdefault(arm_actor, arm_terms)
     for chain in getattr(compiled, "chains", ()):
         for step_key in chain.steps:
             target = chain.resolved_policy(step_key, resolve_names=False)
             cohorts.add((target.actor, target.queue))
-            chain_terms = _CapacityTerms(
-                target.declared_max_concurrent,
-                target.result_ttl,
-                target.capacity_owner,
+            _record_capacity_terms(
+                target.actor,
+                _capacity_terms_from_resolved(target),
+                caps,
+                omitted_cap_actors,
+                error_template=chain_conflict_template,
             )
-            if chain_terms != _UNSET_CAPACITY_TERMS:
-                existing = caps.get(target.actor)
-                if existing is not None and existing != chain_terms:
-                    differing = _capacity_conflict_fields(existing, chain_terms)
-                    raise WorkflowActorCapacityConflictError(
-                        f"workflow actor {target.actor!r} is declared with two "
-                        f"different capacity terms ({'; '.join(differing)}) — "
-                        "actor_config is keyed by actor (one capacity per actor); "
-                        "give the differing chain step its own actor name."
-                    )
-                caps.setdefault(target.actor, chain_terms)
     from taskq.workflows._effects import collect_terminal_effects
 
     for registered in collect_terminal_effects(compiled).values():
@@ -750,19 +803,13 @@ def _workflow_cohorts(
             compatibility_queue=queue,
             resolve_names=False,
         )
-        terms = _CapacityTerms(
-            target.declared_max_concurrent,
-            target.result_ttl,
-            target.capacity_owner,
+        _record_capacity_terms(
+            actor,
+            _capacity_terms_from_resolved(target),
+            caps,
+            omitted_cap_actors,
+            error_template=terminal_conflict_template,
         )
-        if terms != _UNSET_CAPACITY_TERMS:
-            existing = caps.get(actor)
-            if existing is not None and existing != terms:
-                raise WorkflowActorCapacityConflictError(
-                    f"terminal effect actor {actor!r} conflicts with an existing cohort: "
-                    + "; ".join(_capacity_conflict_fields(existing, terms))
-                )
-            caps.setdefault(actor, terms)
         # an ``on_exhausted="escalate"`` loop enqueues its escalation through the
     # outbox, addressed to the registered definition's own (actor, queue) — the
     # WorkflowDef's placement fields ("workflow"/"default"). The projection
@@ -854,6 +901,7 @@ def project_with_failures() -> tuple[list[ActorConfig], list[str]]:
         return list(_projection_cache[0]), list(_projection_cache[1])
     totals: dict[str, tuple[str, set[str]]] = {}
     capacity_totals: dict[str, _CapacityTerms] = {}
+    omitted_cap_totals: set[str] = set()
     failures: list[str] = []
     for app in iter_imported_apps():
         workflow_app = cast("WorkflowAppFace", app)
@@ -902,25 +950,6 @@ def project_with_failures() -> tuple[list[ActorConfig], list[str]]:
                     ),
                 )
                 continue
-                # the across-workflow capacity merge — deliberately outside the
-            # isolation above, the across-workflow queue merge's own shape: two
-            # healthy declarations declaring one actor name with different
-            # capacity terms is the drift the guards refuse — skipping one side
-            # silently would project the other side's terms, and the actor
-            # would claim under a capacity nobody declared (the segfault guard
-            # failing open by another door). Raised, never skipped.
-            for actor, terms in _caps.items():
-                existing_terms = capacity_totals.get(actor)
-                if existing_terms is not None and existing_terms != terms:
-                    differing = _capacity_conflict_fields(existing_terms, terms)
-                    raise WorkflowActorCapacityConflictError(
-                        f"workflow actor {actor!r} is declared with two "
-                        f"different capacity terms across workflows/apps "
-                        f"({'; '.join(differing)}) — "
-                        "actor_config is keyed by actor (one capacity "
-                        "per actor, the estate's own law)."
-                    )
-                capacity_totals.setdefault(actor, terms)
             if not workflow_cohorts:
                 # the compile succeeded and produced nothing dispatchable (the
                 # app declares no workflows, or this workflow's builder wired
@@ -932,6 +961,28 @@ def project_with_failures() -> tuple[list[ActorConfig], list[str]]:
                     "the builder wired no nodes (or returned None)"
                 )
                 continue
+            # the across-workflow capacity merge — deliberately outside the
+            # isolation above, the across-workflow queue merge's own shape: two
+            # healthy declarations declaring one actor name with different
+            # capacity terms is the drift the guards refuse — skipping one side
+            # silently would project the other side's terms, and the actor
+            # would claim under a capacity nobody declared (the segfault guard
+            # failing open by another door). Raised, never skipped.
+            across_conflict_template = (
+                "workflow actor {actor!r} is declared with two "
+                "different capacity terms across workflows/apps "
+                "({differing}) — "
+                "actor_config is keyed by actor (one capacity "
+                "per actor, the estate's own law)."
+            )
+            for actor in sorted(workflow_cohorts):
+                _record_capacity_terms(
+                    actor,
+                    _caps.get(actor, _UNSET_CAPACITY_TERMS),
+                    capacity_totals,
+                    omitted_cap_totals,
+                    error_template=across_conflict_template,
+                )
             for actor, seen in workflow_cohorts.items():
                 queues = totals.get(actor)
                 if queues is None:

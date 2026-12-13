@@ -605,10 +605,19 @@ def handle_policy(body: object) -> ExecutionPolicy | None:
     )
 
 
+class _SameAsFallback:
+    __slots__ = ()
+
+
+_SAME_AS_FALLBACK: Final = _SameAsFallback()
+
+
 def _chosen[T](
     layers: Sequence[ExecutionPolicy | None],
     name: str,
     fallback: T,
+    *,
+    cleared: T | _SameAsFallback = _SAME_AS_FALLBACK,
 ) -> T:
     for layer in layers:
         if layer is None:
@@ -617,26 +626,9 @@ def _chosen[T](
         if value is _UNSET or value is None:
             continue
         if value is CLEAR_POLICY:
-            return fallback
+            return fallback if isinstance(cleared, _SameAsFallback) else cleared
         return cast("T", value)
     return fallback
-
-
-def _resolve_max_concurrent(
-    layers: Sequence[ExecutionPolicy | None],
-) -> tuple[int | None, int | Unset | None]:
-    """Resolve the runtime cap without losing an explicit CLEAR_POLICY."""
-    for layer in layers:
-        if layer is None:
-            continue
-        value = layer.max_concurrent
-        if value is _UNSET or value is None:
-            continue
-        if value is CLEAR_POLICY:
-            return None, None
-        declared = cast("int", value)
-        return declared, declared
-    return None, UNSET
 
 
 @dataclass(frozen=True, slots=True)
@@ -649,7 +641,6 @@ class ResolvedExecutionPolicy:
     reservation_decls: tuple[PolicyReservation, ...] = ()
     rate_limits: tuple[str, ...] = ()
     reservations: tuple[str, ...] = ()
-    max_concurrent: int | None = None
     result_ttl: float | None = None
     capacity_owner: CapacityOwner = "operator"
     priority: int | None = None
@@ -659,9 +650,18 @@ class ResolvedExecutionPolicy:
     # legacy public source keeps its original fixed ladder when retry is absent.
     legacy_max_attempts: int = 3
     legacy_retry_kind: StoredFiniteRetryKind = "transient"
-    #: The declaration projected into actor_config. Unlike the resolved cap,
-    #: this preserves the difference between omission and CLEAR_POLICY.
+    #: The declaration projected into actor_config. Unlike :attr:`max_concurrent`,
+    #: this preserves the difference between omission (``UNSET``) and
+    #: ``CLEAR_POLICY`` (``None``).
     declared_max_concurrent: int | Unset | None = UNSET
+
+    @property
+    def max_concurrent(self) -> int | None:
+        return (
+            None
+            if isinstance(self.declared_max_concurrent, Unset)
+            else self.declared_max_concurrent
+        )
 
     @property
     def max_attempts(self) -> int:
@@ -847,7 +847,6 @@ def resolve_execution_policy(
     priority = _chosen(layers, "priority", None)
     if run_priority is not None:
         priority = run_priority
-    max_concurrent, declared_max_concurrent = _resolve_max_concurrent(layers)
     return ResolvedExecutionPolicy(
         actor=actor,
         queue=queue,
@@ -855,8 +854,7 @@ def resolve_execution_policy(
         reservation_decls=reservation_decl_tuple,
         rate_limits=rates,
         reservations=reservations,
-        max_concurrent=max_concurrent,
-        declared_max_concurrent=declared_max_concurrent,
+        declared_max_concurrent=_chosen(layers, "max_concurrent", UNSET, cleared=None),
         result_ttl=_chosen(layers, "result_ttl", None),
         capacity_owner=_chosen(layers, "capacity_owner", "operator"),
         priority=priority,

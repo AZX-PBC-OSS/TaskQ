@@ -46,6 +46,7 @@ from taskq._forkguard import take_parent_fork_event
 from taskq._ids import new_uuid
 from taskq._shield import shield_until_complete, shield_with_retrieval
 from taskq.actor import ActorRef
+from taskq.actor_config import CAPACITY_OWNER_CODE
 from taskq.actor_config_ops import ActorConfigRow
 from taskq.backend._protocol import Backend, DenialReason, JobId, JobRow, SnoozeOutcome
 from taskq.backend._sql import WORKER_REGISTRATION_SQL_TEMPLATE
@@ -3320,18 +3321,27 @@ def _emit_resolved_capacity_startup_lines(
         )
 
         if capacity_field_diverges(ref.declared_max_concurrent, stored.max_concurrent):
-            log.warning(
-                "actor-config-capacity-divergence",
-                actor=name,
-                declared=ref.declared_max_concurrent,
-                stored=_UNCAPPED if stored.max_concurrent is None else stored.max_concurrent,
-                note=(
+            if ref.capacity_owner == CAPACITY_OWNER_CODE:
+                divergence_note = (
+                    "the stored actor_config capacity differs from this code-owned "
+                    "actor's declared value (for example, a concurrent peer boot "
+                    "wrote between sync and read-back); this worker enforces the "
+                    "stored row until a subsequent code-owned sync converges it"
+                )
+            else:
+                divergence_note = (
                     "the stored actor_config capacity wins for this operator-owned "
                     "actor: the startup upsert leaves the capacity columns alone "
                     "once a row exists, so "
                     "the declared value has no effect until the stored row is "
                     "changed"
-                ),
+                )
+            log.warning(
+                "actor-config-capacity-divergence",
+                actor=name,
+                declared=ref.declared_max_concurrent,
+                stored=_UNCAPPED if stored.max_concurrent is None else stored.max_concurrent,
+                note=divergence_note,
             )
 
     # Zero-extra-query per-queue boot-time capacity diagnostics using the
