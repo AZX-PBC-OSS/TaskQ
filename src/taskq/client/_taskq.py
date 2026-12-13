@@ -78,6 +78,7 @@ from taskq._close import (
     CLOSE_TIMEOUT_SECS,
     close_conn_bounded,
     close_pool_bounded,
+    close_provider_bounded,
     close_redis_bounded,
 )
 from taskq._forkguard import guarded_connection_class, install_fork_guard
@@ -957,6 +958,16 @@ class TaskQ:
         ``lifecycle_kwargs`` reach this factory call; use ``pool_factory``
         directly when you need its other hooks (``init``, ``server_settings``,
         ``command_timeout``).
+    close_pg_provider:
+        ``True`` delegates this provider's teardown to the client: ``close()``
+        releases it after every pool built through it has drained, and an
+        already-closed client releases it once. A provider without a callable
+        ``aclose`` has nothing to release. Requires ``pg_provider`` - ownership
+        is never inferred from an opaque ``pool_factory`` - and a ``TypeError``
+        for a non-``bool``. The
+        client then serves exactly one lifecycle: ``open()`` after ``close()``
+        fails closed, because a released credential cannot be reopened safely.
+        Defaults to ``False``: the provider stays caller-owned.
     schema:
         TaskQ schema name. When omitted, resolved the way the worker and
         CLI resolve it - a supplied ``settings`` object's ``schema_name``
@@ -1013,6 +1024,13 @@ class TaskQ:
         object resolves, or ``TASKQ_REDIS_URL`` from the process environment
         (or the ``.env`` cascade) when neither is given. Mutually exclusive
         with ``redis_client``, ``redis_factory`` and ``enable_redis=False``.
+    close_redis_provider:
+        The Redis counterpart of ``close_pg_provider``: ``close()`` releases
+        this provider once every Redis client built through it has drained.
+        Requires ``redis_provider`` - never inferred from an opaque
+        ``redis_factory`` - and cannot be combined with ``enable_redis=False``.
+        A ``TypeError`` for a non-``bool``, and the same single-lifecycle rule
+        as ``close_pg_provider``. Defaults to ``False``.
     enable_redis:
         ``False`` opts this client out of Redis entirely, so an embedder can
         share one ``TaskQSettings`` (or run in an environment exporting
@@ -1139,6 +1157,7 @@ class TaskQ:
         pool: "asyncpg.Pool | None" = None,
         pool_factory: "PoolFactory | None" = None,
         pg_provider: "PgCredentialProvider | None" = None,
+        close_pg_provider: bool = False,
         schema: str | None = None,
         min_pool_size: int = 1,
         max_pool_size: int = 5,
@@ -1146,6 +1165,7 @@ class TaskQ:
         redis_client: Any | None = None,
         redis_factory: "RedisFactory | None" = None,
         redis_provider: "RedisCredentialProvider | None" = None,
+        close_redis_provider: bool = False,
         enable_redis: bool = True,
         redis_protocol: "RedisProtocol | None" = None,
         pg_conn_factory: "ConnFactory | None" = None,
@@ -1157,18 +1177,19 @@ class TaskQ:
         lifecycle_kwargs: "Callable[[], PoolLifecycleKwargs] | None" = None,
         settings: "TaskQSettings | Mapping[str, str | None] | None" = None,
     ) -> None:
-        has_redis_factory = redis_factory is not None or redis_provider is not None
-        _validate_credential_rotation(
-            reload_interval=reload_interval,
-            reload_schedule=reload_schedule,
-            lifecycle_kwargs=lifecycle_kwargs,
-            has_provider=pg_provider is not None,
-            has_factory=pool_factory is not None or pg_provider is not None or has_redis_factory,
-        )
-        if pg_provider is not None and pool_factory is not None:
-            raise ValueError("TaskQ accepts 'pg_provider' or 'pool_factory', not both")
-        if pg_conn_factory is not None and listen_conn is not None:
-            raise ValueError("TaskQ accepts 'pg_conn_factory' or 'listen_conn', not both")
+        # Ownership flags first, before any other resolution: a truthy non-bool
+        # must never silently transfer a provider's teardown to this client, an
+        # opt-in with no provider behind it is a misconfiguration rather than a
+        # no-op, and provider ownership beside the Redis opt-out is refused by
+        # name.
+        if not isinstance(close_pg_provider, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime boundary guard; untyped truthy values must not silently transfer ownership.
+            raise TypeError(
+                f"TaskQ 'close_pg_provider' must be a bool, got {type(close_pg_provider).__name__}"
+            )
+        if not isinstance(close_redis_provider, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime boundary guard; untyped truthy values must not silently transfer ownership.
+            raise TypeError(
+                f"TaskQ 'close_redis_provider' must be a bool, got {type(close_redis_provider).__name__}"
+            )
         if not isinstance(enable_redis, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the annotation is caller guidance, not a runtime gate; an untyped ``enable_redis=1`` must be refused rather than silently read as a decision.
             # Why strict: ``enable_redis=1`` or a truthy string would opt in
             # or out silently, and the whole point of the argument is an
@@ -1188,6 +1209,7 @@ class TaskQ:
                     ("redis_factory", redis_factory),
                     ("redis_provider", redis_provider),
                     ("redis_protocol", redis_protocol),
+                    ("close_redis_provider", True if close_redis_provider else None),
                 )
                 if value is not None
             ]
@@ -1196,6 +1218,23 @@ class TaskQ:
                     "TaskQ 'enable_redis=False' cannot be combined with "
                     f"{', '.join(conflicting)}: it opts the client out of Redis"
                 )
+        if close_pg_provider and pg_provider is None:
+            raise ValueError("TaskQ 'close_pg_provider=True' requires 'pg_provider'")
+        if close_redis_provider and redis_provider is None:
+            raise ValueError("TaskQ 'close_redis_provider=True' requires 'redis_provider'")
+
+        has_redis_factory = redis_factory is not None or redis_provider is not None
+        _validate_credential_rotation(
+            reload_interval=reload_interval,
+            reload_schedule=reload_schedule,
+            lifecycle_kwargs=lifecycle_kwargs,
+            has_provider=pg_provider is not None,
+            has_factory=pool_factory is not None or pg_provider is not None or has_redis_factory,
+        )
+        if pg_provider is not None and pool_factory is not None:
+            raise ValueError("TaskQ accepts 'pg_provider' or 'pool_factory', not both")
+        if pg_conn_factory is not None and listen_conn is not None:
+            raise ValueError("TaskQ accepts 'pg_conn_factory' or 'listen_conn', not both")
         if redis_url is not None and redis_client is not None:
             raise ValueError("TaskQ accepts 'redis_url' or 'redis_client', not both")
         if redis_factory is not None and redis_provider is not None:
@@ -1461,6 +1500,28 @@ class TaskQ:
         # caller-supplied one never is. Same ownership rule as
         # taskq.connections.WorkerConnections.
         self._owns_pool = pool is None
+        # Delegated provider teardown: the opted-in providers, deduplicated by
+        # identity so one instance serving both stores is released once. The
+        # lazy import keeps taskq.auth's provider machinery out of the import
+        # graph for the clients that never opt in. `aclose` is deliberately not
+        # required here: a provider without one is a clean no-op in
+        # close_provider_bounded.
+        selected: list[object] = []
+        if close_pg_provider and pg_provider is not None:
+            selected.append(pg_provider)
+        if close_redis_provider and redis_provider is not None:
+            selected.append(redis_provider)
+        if selected:
+            from taskq.auth import dedup_providers_by_identity
+
+            providers: tuple[object, ...] = tuple(dedup_providers_by_identity(selected))
+        else:
+            providers = ()
+        self._provider_close_configured: bool = bool(providers)
+        # Latched by close() before its first await, so a client that delegated
+        # provider teardown serves exactly one lifecycle.
+        self._provider_close_started: bool = False
+        self._providers_pending_close: tuple[object, ...] = providers
         self._client: JobsClient | None = None
         self._actors_client: ActorsClient | None = None
         # Held so reload_credentials can swap the pool into the live backend
@@ -1526,77 +1587,92 @@ class TaskQ:
 
         Called automatically by ``__aenter__``. Safe to call explicitly
         for frameworks that manage lifecycle outside an ``async with`` block.
-        Raises :class:`RuntimeError` if already open.
+        Raises :class:`RuntimeError` if already open, or if this client
+        delegated credential-provider teardown and was already closed: such a
+        client serves exactly one lifecycle, because the providers it was given
+        are released.
+
+        A failed or cancelled open leaves nothing partially built behind:
+        everything this call acquired drains before the providers it opted in to
+        close, and the original exception or cancellation still propagates.
         """
         if self._client is not None:
             raise RuntimeError("TaskQ is already open")
+        if self._provider_close_started:
+            raise RuntimeError(
+                "TaskQ cannot be opened after close() when credential-provider teardown "
+                "is delegated; construct a new provider and TaskQ instance"
+            )
 
-        # The fork guard pins this process as the resource owner before any
-        # socket exists: the preload-in-master-then-fork embedding shape
-        # (gunicorn --preload, a multiprocessing fork context) leaves every
-        # child holding this pool's sockets, and the guard is what turns a
-        # child's use of them from silent wire corruption into a typed
-        # refusal. Idempotent; a no-op on platforms without fork.
-        install_fork_guard()
+        # Held outside the block below so the failure handler can release a
+        # JobsClient that was built but never published: only its own exit stack
+        # reaches the resources it opened.
+        provisional_client: JobsClient | None = None
+        try:
+            # The fork guard pins this process as the resource owner before any
+            # socket exists: the preload-in-master-then-fork embedding shape
+            # (gunicorn --preload, a multiprocessing fork context) leaves every
+            # child holding this pool's sockets, and the guard is what turns a
+            # child's use of them from silent wire corruption into a typed
+            # refusal. Idempotent; a no-op on platforms without fork.
+            install_fork_guard()
 
-        # Lazy imports keep the driver and backend plumbing out of the
-        # module-level import graph so taskq.testing can be imported without
-        # pulling in asyncpg.
-        from taskq.auth import rollback_unpublished_lease
-        from taskq.backend.clock import SystemClock
-        from taskq.backend.postgres import PostgresBackend
+            # Lazy imports keep the driver and backend plumbing out of the
+            # module-level import graph so taskq.testing can be imported without
+            # pulling in asyncpg.
+            from taskq.auth import rollback_unpublished_lease
+            from taskq.backend.clock import SystemClock
+            from taskq.backend.postgres import PostgresBackend
 
-        # The settings this client operates on. A caller-supplied settings
-        # object was validated and snapshotted at construction, so this is a
-        # zero-read lookup and an open/retry/reopen cycle cannot observe an
-        # environment that moved underneath it. With no supplied settings the
-        # env/.env cascade is resolved here, the historical layer timing, by
-        # the same helper the constructor uses.
-        if self._settings_snapshot is not None:
-            settings = self._settings_snapshot
-        else:
-            settings = _resolve_client_settings(
-                None,
-                dsn=self._settings_dsn,
-                schema=self._schema,
-                redis_url=self._redis_url,
-                redis_protocol=self._redis_protocol,
-                suppress_redis=self._redis_client is not None or self._redis_factory is not None,
-                caller_owned_connections=not self._pool_bound_is_ours,
-            ).settings
-        # The TLS mode the settings resolved: the pool below and the LISTEN
-        # connection watch_reclaims opens must ride it identically, never a
-        # split negotiation.
-        self._pg_direct_tls = settings.pg_direct_tls
-        self._pg_tcp_keepalive = settings.pg_tcp_keepalive
-        self._pg_connect_timeout = settings.pg_connect_timeout
+            # The settings this client operates on. A caller-supplied settings
+            # object was validated and snapshotted at construction, so this is a
+            # zero-read lookup and an open/retry/reopen cycle cannot observe an
+            # environment that moved underneath it. With no supplied settings the
+            # env/.env cascade is resolved here, the historical layer timing, by
+            # the same helper the constructor uses.
+            if self._settings_snapshot is not None:
+                settings = self._settings_snapshot
+            else:
+                settings = _resolve_client_settings(
+                    None,
+                    dsn=self._settings_dsn,
+                    schema=self._schema,
+                    redis_url=self._redis_url,
+                    redis_protocol=self._redis_protocol,
+                    suppress_redis=(
+                        self._redis_client is not None or self._redis_factory is not None
+                    ),
+                    caller_owned_connections=not self._pool_bound_is_ours,
+                ).settings
+            # The TLS mode the settings resolved: the pool below and the LISTEN
+            # connection watch_reclaims opens must ride it identically, never a
+            # split negotiation.
+            self._pg_direct_tls = settings.pg_direct_tls
+            self._pg_tcp_keepalive = settings.pg_tcp_keepalive
+            self._pg_connect_timeout = settings.pg_connect_timeout
 
-        # The per-query bound the enqueue lock budgets must fit inside,
-        # derived before the pool is built: at the shipped defaults it is
-        # exactly _CLIENT_POOL_COMMAND_TIMEOUT_SECS (the floor), and a
-        # budget widened past its default re-derives the bound upward so
-        # the widened server-side lock_timeout still fires first, the
-        # clamp below then never silently caps an operator's widening.
-        # Known only for pools TaskQ builds itself (the DSN pool below and
-        # the pg_provider sugar's factory, which __init__ derived the same
-        # way); a caller-supplied pool or factory is caller-owned, its
-        # timeouts are its choice, and guessing one would clamp a budget
-        # against a bound that is not there.
-        pool_command_timeout = (
-            _client_pool_command_timeout_secs(settings) if self._pool_bound_is_ours else None
-        )
+            # The per-query bound the enqueue lock budgets must fit inside,
+            # derived before the pool is built: at the shipped defaults it is
+            # exactly _CLIENT_POOL_COMMAND_TIMEOUT_SECS (the floor), and a
+            # budget widened past its default re-derives the bound upward so
+            # the widened server-side lock_timeout still fires first, the
+            # clamp below then never silently caps an operator's widening.
+            # Known only for pools TaskQ builds itself (the DSN pool below and
+            # the pg_provider sugar's factory, which __init__ derived the same
+            # way); a caller-supplied pool or factory is caller-owned, its
+            # timeouts are its choice, and guessing one would clamp a budget
+            # against a bound that is not there.
+            pool_command_timeout = (
+                _client_pool_command_timeout_secs(settings) if self._pool_bound_is_ours else None
+            )
 
-        # A pool built here is provisional until ``self._client`` is set below:
-        # the open can still refuse it over the PostgreSQL floor, fail on Redis
-        # setup, or be cancelled in between. The rejected pool is closed, and the
-        # lease its factory recorded is rolled back with it, so a retried open
-        # does not inherit a cadence from a pool nothing serves. Nothing is rolled
-        # back after publication: the live pool's lease is the one in service.
-        with rollback_unpublished_lease(self._pool_factory):
-            # The provisional JobsClient, held here until it is published: any
-            # failure below must release what only it owns (its exit stack).
-            provisional_client: JobsClient | None = None
-            try:
+            # A pool built here is provisional until ``self._client`` is set below:
+            # the open can still refuse it over the PostgreSQL floor, fail on Redis
+            # setup, or be cancelled in between. The rejected pool is closed, and the
+            # lease its factory recorded is rolled back with it, so a retried open
+            # does not inherit a cadence from a pool nothing serves. Nothing is rolled
+            # back after publication: the live pool's lease is the one in service.
+            with rollback_unpublished_lease(self._pool_factory):
                 pool = await self._build_opening_pool(
                     settings=settings, pool_command_timeout=pool_command_timeout
                 )
@@ -1686,19 +1762,21 @@ class TaskQ:
                 self._client = client
                 provisional_client = None  # published: close() owns it now
                 self._start_credential_rotation()
-            except BaseException:
-                # __aexit__ never runs when __aenter__ fails here. Release what
-                # this open built - and only that: close() deliberately leaves a
-                # caller-owned pool and Redis client alone. An unpublished
-                # JobsClient is released through its own exit stack: a
-                # static-URL Redis client it opened is registered there and
-                # ``self._client`` cannot reach it yet.
-                try:
-                    await self.close()
-                finally:
-                    if provisional_client is not None:
-                        await provisional_client.close()
-                raise
+        except BaseException:
+            # __aexit__ never runs when __aenter__ fails, so the failed or
+            # cancelled open releases what it built here. An unpublished
+            # JobsClient is drained through its own exit stack - a static-URL
+            # Redis client it opened lives there and ``self._client`` cannot
+            # reach it - and close() then releases every owned resource plus the
+            # providers this client opted in to close, in that order. The
+            # original exception (or cancellation) is preserved.
+            if provisional_client is not None:
+                self._spawn_drain(
+                    self._close_jobs_client(provisional_client),
+                    name="taskq.client.jobs_drain",
+                )
+            await self.close()
+            raise
 
     async def _build_owned_redis(self, *, operation: Literal["open", "reload_credentials"]) -> Any:
         """Build and eagerly open one factory-built Redis client.
@@ -1933,18 +2011,35 @@ class TaskQ:
         """Close the client and release the resources TaskQ owns.
 
         Called automatically by ``__aexit__``. Safe to call explicitly.
-        No-op if already closed. Detaches live handles before awaiting
-        teardown so cancellation mid-close leaves a coherent closed state
-        and a subsequent :meth:`open` cleanly rebuilds owned resources. Every
-        factory-built resource (the pool and the Redis client) is closed
+        No-op once closed; a client that never opened still releases the
+        providers whose teardown it was given. Detaches live handles before
+        awaiting teardown so cancellation mid-close leaves a coherent closed
+        state and a subsequent :meth:`open` cleanly rebuilds owned resources.
+        Every factory-built resource (the pool and the Redis client) is closed
         exactly once here; a factory-built pool's active lease is released too,
         so a schedule shared with other clients stops accounting for it.
-        Caller-owned resources - a ``pool``, a ``redis_client``, and the
-        ``pg_provider`` / ``redis_provider`` objects themselves - are never
-        closed; every resource TaskQ built (from a DSN, or through
-        ``pool_factory`` / ``pg_provider`` / ``redis_factory`` /
+        Caller-owned resources - a ``pool``, a ``redis_client``, and a
+        ``pg_provider`` / ``redis_provider`` object the caller did not opt in
+        to - are never closed; every resource TaskQ built (from a DSN, or
+        through ``pool_factory`` / ``pg_provider`` / ``redis_factory`` /
         ``redis_provider``) is.
+
+        Providers opted in with ``close_pg_provider`` / ``close_redis_provider``
+        are released last, once every current and retired resource has drained,
+        so no pool or Redis client still holds a credential the provider is
+        about to release. Each close is bounded by ``CLOSE_TIMEOUT_SECS`` and a
+        failing or hung provider is logged
+        (``provider-teardown-close-error`` / ``provider-teardown-close-timeout``)
+        rather than raised, without blocking its siblings. Repeated and
+        concurrent calls release each provider once; cancelling a call leaves
+        the in-flight drains tracked for a retry.
         """
+        # Latched before any await: a close that is cancelled, and a retry close
+        # racing this one, must both leave the client unable to open() again on
+        # a released credential.
+        if self._provider_close_configured:
+            self._provider_close_started = True
+
         # Cancel the rotation before taking the lock, so a scheduled rebuild
         # already inside reload_credentials is cut instead of holding the lock
         # against this teardown.
@@ -1983,14 +2078,26 @@ class TaskQ:
                         close_pool_bounded(pool, "client", CLOSE_TIMEOUT_SECS),
                         name="taskq.client.pool_drain",
                     )
-            while pending := tuple(task for task in self._drain_tasks if not task.done()):
-                # Current and replaced resources alike stay owned until their
-                # bounded closes finish. Cancelling close() leaves every drain
-                # running and tracked for a retry close().
-                await asyncio.gather(
-                    *(asyncio.shield(task) for task in pending),
-                    return_exceptions=True,
-                )
+            # One tracked set, two phases: every resource drain - current and
+            # retired - settles to completion before a single provider close is
+            # started, so no connection still in use loses its credential.
+            # Cancelling during phase one leaves the providers pending for a
+            # retry; cancelling during phase two leaves their shielded, tracked
+            # drains joinable by that retry without a second invocation.
+            while True:
+                while pending := tuple(task for task in self._drain_tasks if not task.done()):
+                    await asyncio.gather(
+                        *(asyncio.shield(task) for task in pending),
+                        return_exceptions=True,
+                    )
+                providers, self._providers_pending_close = self._providers_pending_close, ()
+                if not providers:
+                    break
+                for provider in providers:
+                    self._spawn_drain(
+                        close_provider_bounded(provider, "client", CLOSE_TIMEOUT_SECS),
+                        name="taskq.client.provider_drain",
+                    )
         finally:
             if pool is not None:
                 # A caller-supplied schedule can outlive this client and serve

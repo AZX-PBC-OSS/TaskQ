@@ -145,34 +145,35 @@ async def _serve(settings: WorkerSettings) -> None:
     # both Protocols), and close_credential=True hands its teardown to the
     # provider so a single aclose() releases what this process opened.
     provider = EntraIdProvider(DefaultAzureCredential(), close_credential=True)
+    redis_url = str(settings.redis_url) if settings.redis_url else None
+    # The client owns the whole chain: close_pg_provider / close_redis_provider
+    # delegate the provider's teardown to tq.close(), which drains the pool and
+    # the Redis client (whose AAD token rotates on every reconnect) before
+    # releasing the provider - no outer teardown scaffolding needed. No reload is
+    # needed for ordinary token refresh; add reload_interval= to drop sessions
+    # opened under a revoked token on a fixed cadence.
+    # Redis provides pub/sub for tq.stream(); without it, stream() polls PG.
+    tq = TaskQ(
+        dsn=str(settings.pg_dsn_direct),
+        pg_provider=provider,
+        redis_url=redis_url,
+        redis_provider=provider if redis_url else None,
+        close_pg_provider=True,
+        close_redis_provider=redis_url is not None,
+        schema=settings.schema_name,
+    )
+    await tq.open()
     try:
-        redis_url = str(settings.redis_url) if settings.redis_url else None
-        # The client owns what the providers build: tq.close() closes the pool and
-        # the Redis client (whose AAD token rotates on every reconnect), and no
-        # reload is needed for ordinary token refresh. Add reload_interval= to drop
-        # sessions opened under a revoked token on a fixed cadence.
-        # Redis provides pub/sub for tq.stream(); without it, stream() polls PG.
-        tq = TaskQ(
-            dsn=str(settings.pg_dsn_direct),
-            pg_provider=provider,
-            redis_url=redis_url,
-            redis_provider=provider if redis_url else None,
-            schema=settings.schema_name,
+        app = _build_app(tq)
+        config = uvicorn.Config(  # type: ignore[union-attr]
+            app,
+            host="0.0.0.0",  # noqa: S104  # Why: demo app; production deployments override.
+            port=8000,
         )
-        await tq.open()
-        try:
-            app = _build_app(tq)
-            config = uvicorn.Config(  # type: ignore[union-attr]
-                app,
-                host="0.0.0.0",  # noqa: S104  # Why: demo app; production deployments override.
-                port=8000,
-            )
-            server = uvicorn.Server(config)  # type: ignore[union-attr]
-            await server.serve()
-        finally:
-            await tq.close()
+        server = uvicorn.Server(config)  # type: ignore[union-attr]
+        await server.serve()
     finally:
-        await provider.aclose()
+        await tq.close()
 
 
 def _build_app(tq: Any) -> FastAPI:

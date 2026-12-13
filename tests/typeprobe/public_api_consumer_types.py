@@ -626,6 +626,44 @@ def reject_a_string_as_the_redis_opt_out() -> None:
     )  # MUST_ERROR(reportArgumentType, invalid-argument-type): enable_redis is bool
 
 
+def delegate_credential_provider_teardown(
+    pg_provider: PgCredentialProvider, redis_provider: RedisCredentialProvider
+) -> TaskQ:
+    """Delegated provider teardown is typed on both doors.
+
+    One instance may serve both stores; the client deduplicates it by identity
+    at construction.
+    """
+    return TaskQ(
+        dsn="postgresql://taskq@localhost/taskq",
+        pg_provider=pg_provider,
+        redis_url="rediss://cache.test.invalid:6380/0",
+        redis_provider=redis_provider,
+        close_pg_provider=True,
+        close_redis_provider=True,
+    )
+
+
+def reject_a_string_as_the_pg_provider_ownership_flag(provider: PgCredentialProvider) -> None:
+    """The ownership flags are bools, not truthy environment strings."""
+    TaskQ(
+        dsn="postgresql://taskq@localhost/taskq",
+        pg_provider=provider,
+        close_pg_provider="always",
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): close_pg_provider is bool
+
+
+def reject_a_string_as_the_redis_provider_ownership_flag(
+    provider: RedisCredentialProvider,
+) -> None:
+    TaskQ(
+        dsn="postgresql://taskq@localhost/taskq",
+        redis_url="rediss://cache.test.invalid:6380/0",
+        redis_provider=provider,
+        close_redis_provider="always",
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): close_redis_provider is bool
+
+
 def build_entra_id_providers(
     credential: AadCredential,
 ) -> tuple[EntraIdPgProvider, EntraIdRedisProvider, EntraIdProvider]:

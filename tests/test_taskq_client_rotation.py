@@ -17,6 +17,11 @@ A ``redis_factory`` / ``redis_provider`` client rotates on the same machinery:
 open() publishes it only once its eager setup completes, a rotation swaps the
 handle without touching the pool beside it, and the replaced clients drain
 behind tracked tasks that ``close()`` joins.
+
+The client may also take ownership of the credential providers themselves:
+``close_pg_provider`` / ``close_redis_provider`` release them once every
+resource built through them has drained, a failed or cancelled open tears down
+what it acquired before it does, and an opted-in client serves one lifecycle.
 """
 
 from __future__ import annotations
@@ -24,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
+import threading
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any, cast
@@ -31,6 +37,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 import structlog.testing
+from dotenvmodel import DotEnvModelError
 
 from taskq import TaskQ
 from taskq.auth import (
@@ -2095,3 +2102,1101 @@ class TestClientAccessors:
             assert tq.redis_client is None
         finally:
             await tq.close()
+
+
+# ── Delegated credential-provider teardown ───────────────────────────
+#
+# ``close_pg_provider`` / ``close_redis_provider`` hand a provider's teardown
+# to the client: validation at the boundary, one release per distinct
+# provider, and a strict two-phase close - every resource built through a
+# provider drains before that provider is released.
+
+_DSN = "postgresql://u:p@h/db"
+_REDIS_URL = "redis://localhost:6379/0"
+
+
+class _LifecycleProvider:
+    """A provider for both stores whose teardown is observable.
+
+    ``on_close`` runs inside ``aclose()`` after the call is recorded, so a
+    test can gate, hang or fail the teardown; ``events`` receives
+    ``"provider:<role>"`` so the two-phase boundary is assertable.
+    """
+
+    def __init__(
+        self,
+        role: str = "pg",
+        *,
+        events: list[str] | None = None,
+        on_close: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        self.role = role
+        self.events = events
+        self.on_close = on_close
+        self.close_calls = 0
+        self.close_entered = asyncio.Event()
+
+    async def get_pg_credential(self) -> PgCredential:
+        return PgCredential(password="provider-token")
+
+    async def get_redis_credential(self) -> RedisCredential:
+        # Why commented: test fixture credential, never a real secret.
+        return RedisCredential(username="cache-user", password="cache-token")
+
+    async def aclose(self) -> None:
+        self.close_calls += 1
+        if self.events is not None:
+            self.events.append(f"provider:{self.role}")
+        self.close_entered.set()
+        if self.on_close is not None:
+            await self.on_close()
+
+
+class _RecordingPool(_FakePool):
+    """A fake pool that records its close start and completion, and can be gated.
+
+    ``close()`` appends ``"<name>"`` when it starts and ``"<name>:closed"``
+    once it returns, so a test can prove a drain *finished* before the next
+    phase began. *close_gate* parks ``close()`` until the test releases it;
+    *probe_entered* parks the capability probe until the caller is cancelled.
+    """
+
+    def __init__(
+        self,
+        events: list[str],
+        name: str = "pool",
+        *,
+        close_gate: asyncio.Event | None = None,
+        probe_entered: asyncio.Event | None = None,
+        server_version_num: int = SUITE_PG_SERVER_VERSION_NUM,
+    ) -> None:
+        super().__init__(server_version_num=server_version_num)
+        self._events = events
+        self._name = name
+        self._close_gate = close_gate
+        self._probe_entered = probe_entered
+        self.close_entered = asyncio.Event()
+
+    def acquire(self, timeout: float | None = None) -> Any:
+        entered = self._probe_entered
+        if entered is None:
+            return super().acquire(timeout)
+
+        @contextlib.asynccontextmanager
+        async def _checkout() -> AsyncGenerator[Any]:
+            entered.set()
+            await asyncio.Event().wait()  # parked until the caller is cancelled
+            yield pg_capability_checkout()
+
+        return _checkout()
+
+    async def close(self) -> None:
+        self._events.append(self._name)
+        self.close_entered.set()
+        if self._close_gate is not None:
+            await self._close_gate.wait()
+        self._events.append(f"{self._name}:closed")
+        self.closed.set()
+
+
+class _RecordingRedisClient(_RedisClientDouble):
+    """A factory-built Redis double recording its close start and completion."""
+
+    def __init__(
+        self,
+        events: list[str],
+        name: str = "redis",
+        *,
+        close_gate: asyncio.Event | None = None,
+    ) -> None:
+        super().__init__()
+        self._events = events
+        self._name = name
+        self._close_gate = close_gate
+        self.close_entered = asyncio.Event()
+
+    async def aclose(self) -> None:
+        self._events.append(self._name)
+        self.close_entered.set()
+        if self._close_gate is not None:
+            await self._close_gate.wait()
+        self._events.append(f"{self._name}:closed")
+        self.close_calls += 1
+
+
+def _stub_redis_provider_factory(
+    monkeypatch: pytest.MonkeyPatch, factory: Callable[[], Awaitable[Any]]
+) -> None:
+    """Make the ``redis_provider`` sugar build *factory* instead of a real client."""
+    from taskq import auth as auth_module
+
+    def _make_factory(_url: str, _provider: Any, **_kwargs: Any) -> Callable[[], Awaitable[Any]]:
+        return factory
+
+    monkeypatch.setattr(auth_module, "make_redis_client_factory", _make_factory)
+
+
+class _EqualUnhashableProvider(_LifecycleProvider):
+    """Equal by value and unhashable, like a plain ``@dataclass(eq=True)``."""
+
+    __hash__ = None  # type: ignore[assignment]  # Why: the unhashability is the behaviour under test.
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _EqualUnhashableProvider)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "argument"),
+    [
+        pytest.param({"close_pg_provider": 1}, "close_pg_provider", id="pg-int"),
+        pytest.param({"close_pg_provider": "yes"}, "close_pg_provider", id="pg-str"),
+        pytest.param({"close_pg_provider": None}, "close_pg_provider", id="pg-none"),
+        pytest.param({"close_redis_provider": 1}, "close_redis_provider", id="redis-int"),
+        pytest.param({"close_redis_provider": "no"}, "close_redis_provider", id="redis-str"),
+        pytest.param({"close_redis_provider": None}, "close_redis_provider", id="redis-none"),
+    ],
+)
+def test_the_provider_ownership_flags_must_be_bools(kwargs: dict[str, Any], argument: str) -> None:
+    """A truthy non-bool must never silently transfer a provider's teardown."""
+    with pytest.raises(TypeError, match=argument):
+        TaskQ(dsn=_DSN, **kwargs)  # type: ignore[arg-type]  # Why: the refused values are the behaviour under test.
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error", "message"),
+    [
+        pytest.param(
+            {"close_pg_provider": 1},
+            TypeError,
+            "close_pg_provider",
+            id="strict-type-before-rotation",
+        ),
+        pytest.param(
+            {"enable_redis": False, "close_redis_provider": True},
+            ValueError,
+            "enable_redis=False",
+            id="redis-opt-out-before-provider-presence",
+        ),
+        pytest.param(
+            {"close_pg_provider": True},
+            ValueError,
+            "requires 'pg_provider'",
+            id="provider-presence-before-rotation",
+        ),
+    ],
+)
+def test_provider_ownership_validation_precedes_rotation_validation(
+    kwargs: dict[str, Any], error: type[Exception], message: str
+) -> None:
+    with pytest.raises(error, match=message):
+        TaskQ(dsn=_DSN, reload_interval=0, **kwargs)  # type: ignore[arg-type]  # Why: the refused ownership values are the behaviour under test.
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param({"dsn": _DSN}, id="dsn"),
+        pytest.param({"pool": _FakePool()}, id="pool"),
+        pytest.param({"pool_factory": AsyncMock(return_value=_FakePool())}, id="pool-factory"),
+    ],
+)
+def test_close_pg_provider_requires_a_pg_provider(source: dict[str, Any]) -> None:
+    """Ownership is never inferred from an opaque pool source."""
+    with pytest.raises(ValueError, match="close_pg_provider=True' requires 'pg_provider'"):
+        TaskQ(close_pg_provider=True, **source)  # type: ignore[arg-type]  # Why: duck-typed caller-owned pool.
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param({}, id="no-redis"),
+        pytest.param({"redis_url": _REDIS_URL}, id="redis-url"),
+        pytest.param({"redis_client": _RedisClientDouble()}, id="redis-client"),
+        pytest.param({"redis_factory": _redis_factory([])}, id="redis-factory"),
+    ],
+)
+def test_close_redis_provider_requires_a_redis_provider(source: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="close_redis_provider=True' requires 'redis_provider'"):
+        TaskQ(dsn=_DSN, close_redis_provider=True, **source)
+
+
+def test_the_redis_opt_out_refuses_delegated_provider_teardown() -> None:
+    """``enable_redis=False`` and provider ownership contradict each other, while
+    the same opt-out with the flag off stays a valid Postgres-only client."""
+    with pytest.raises(ValueError, match=r"enable_redis=False.*close_redis_provider"):
+        TaskQ(
+            dsn=_DSN,
+            enable_redis=False,
+            redis_url=_REDIS_URL,
+            redis_provider=_LifecycleProvider("redis"),
+            close_redis_provider=True,
+        )
+
+    postgres_only = TaskQ(dsn=_DSN, enable_redis=False, close_redis_provider=False)
+    assert postgres_only.redis_configured is False
+
+
+async def test_close_pg_provider_closes_only_the_opted_in_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Selective opt-in: only the provider whose flag is set is released, after
+    the pool and Redis client built through the two providers drained."""
+    events: list[str] = []
+    pg_provider = _LifecycleProvider("pg", events=events)
+    redis_provider = _LifecycleProvider("redis", events=events)
+    built_redis: list[_RedisClientDouble] = []
+    _stub_redis_provider_factory(monkeypatch, _redis_factory(built_redis))
+    built_pools, create_pool = _pools()
+
+    with patch("asyncpg.create_pool", new=create_pool):
+        tq = TaskQ(
+            dsn=_DSN,
+            pg_provider=pg_provider,
+            redis_url=_REDIS_URL,
+            redis_provider=redis_provider,
+            close_pg_provider=True,
+            schema="taskq",
+        )
+        await tq.open()
+        await tq.close()
+
+    assert pg_provider.close_calls == 1
+    assert redis_provider.close_calls == 0
+    assert built_pools[0].closed.is_set()
+    assert built_redis[0].close_calls == 1
+    assert events == ["provider:pg"]
+
+
+async def test_close_redis_provider_closes_only_the_opted_in_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    pg_provider = _LifecycleProvider("pg", events=events)
+    redis_provider = _LifecycleProvider("redis", events=events)
+    built_redis: list[_RedisClientDouble] = []
+    _stub_redis_provider_factory(monkeypatch, _redis_factory(built_redis))
+    built_pools, create_pool = _pools()
+
+    with patch("asyncpg.create_pool", new=create_pool):
+        tq = TaskQ(
+            dsn=_DSN,
+            pg_provider=pg_provider,
+            redis_url=_REDIS_URL,
+            redis_provider=redis_provider,
+            close_redis_provider=True,
+            schema="taskq",
+        )
+        await tq.open()
+        await tq.close()
+
+    assert pg_provider.close_calls == 0
+    assert redis_provider.close_calls == 1
+    assert built_pools[0].closed.is_set()
+    assert built_redis[0].close_calls == 1
+    assert events == ["provider:redis"]
+
+
+@pytest.mark.parametrize(
+    ("close_pg", "close_redis"),
+    [
+        pytest.param(True, True, id="both"),
+        pytest.param(True, False, id="pg-only"),
+        pytest.param(False, True, id="redis-only"),
+    ],
+)
+async def test_a_provider_serving_both_stores_is_released_once(
+    monkeypatch: pytest.MonkeyPatch, close_pg: bool, close_redis: bool
+) -> None:
+    """``pg_provider is redis_provider`` must not double-release the one
+    credential session, whichever combination opted in."""
+    events: list[str] = []
+    shared = _LifecycleProvider("shared", events=events)
+    built_redis: list[_RedisClientDouble] = []
+    _stub_redis_provider_factory(monkeypatch, _redis_factory(built_redis))
+    built_pools, create_pool = _pools()
+
+    with patch("asyncpg.create_pool", new=create_pool):
+        tq = TaskQ(
+            dsn=_DSN,
+            pg_provider=shared,
+            redis_url=_REDIS_URL,
+            redis_provider=shared,
+            close_pg_provider=close_pg,
+            close_redis_provider=close_redis,
+            schema="taskq",
+        )
+        await tq.open()
+        await tq.close()
+
+    assert shared.close_calls == 1
+    assert events == ["provider:shared"]
+    assert built_pools[0].closed.is_set()
+    assert built_redis[0].close_calls == 1
+
+
+async def test_equal_unhashable_providers_are_each_released_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Identity, not equality, decides deduplication: two equal providers own two
+    credential sessions, and an unhashable provider must not break the close."""
+    events: list[str] = []
+    pg_provider = _EqualUnhashableProvider("pg", events=events)
+    redis_provider = _EqualUnhashableProvider("redis", events=events)
+    assert pg_provider is not redis_provider
+    assert pg_provider == redis_provider
+    with pytest.raises(TypeError):
+        hash(pg_provider)
+    built_redis: list[_RedisClientDouble] = []
+    _stub_redis_provider_factory(monkeypatch, _redis_factory(built_redis))
+    _built_pools, create_pool = _pools()
+
+    with patch("asyncpg.create_pool", new=create_pool):
+        tq = TaskQ(
+            dsn=_DSN,
+            pg_provider=pg_provider,
+            redis_url=_REDIS_URL,
+            redis_provider=redis_provider,
+            close_pg_provider=True,
+            close_redis_provider=True,
+            schema="taskq",
+        )
+        await tq.open()
+        await tq.close()
+
+    assert pg_provider.close_calls == 1
+    assert redis_provider.close_calls == 1
+    assert sorted(events) == ["provider:pg", "provider:redis"]
+
+
+@pytest.mark.parametrize("teardown", ["absent", "non-callable"])
+async def test_a_provider_without_a_callable_aclose_is_a_clean_noop(teardown: str) -> None:
+    """Nothing to release is not a failure: the provider was never required to
+    expose ``aclose``, and the client's own resources still close."""
+    provider: Any
+    if teardown == "non-callable":
+
+        class _NonCallableAclose(_LeaseProvider):
+            aclose = None
+
+        provider = _NonCallableAclose(lease_duration=None)
+    else:
+        provider = _LeaseProvider(lease_duration=None)
+    built, create_pool = _pools()
+
+    with patch("asyncpg.create_pool", new=create_pool):
+        tq = TaskQ(dsn=_DSN, pg_provider=provider, close_pg_provider=True, schema="taskq")
+        await tq.open()
+        await tq.close()
+
+    assert built[0].closed.is_set()
+
+
+async def test_provider_teardown_starts_only_after_every_resource_drained(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Strict two-phase ordering: the current generation and the one a rotation
+    retired both drain to completion before a single provider close starts."""
+    events: list[str] = []
+    release = asyncio.Event()
+    pools: list[_RecordingPool] = []
+    redis_clients: list[_RecordingRedisClient] = []
+
+    async def create_pool(**_: Any) -> _RecordingPool:
+        pool = _RecordingPool(events, name=f"pool:{len(pools)}", close_gate=release)
+        pools.append(pool)
+        return pool
+
+    async def redis_factory() -> _RecordingRedisClient:
+        client = _RecordingRedisClient(
+            events, name=f"redis:{len(redis_clients)}", close_gate=release
+        )
+        redis_clients.append(client)
+        return client
+
+    _stub_redis_provider_factory(monkeypatch, redis_factory)
+    pg_provider = _LifecycleProvider("pg", events=events)
+    redis_provider = _LifecycleProvider("redis", events=events)
+
+    with patch("asyncpg.create_pool", new=AsyncMock(side_effect=create_pool)):
+        tq = TaskQ(
+            dsn=_DSN,
+            pg_provider=pg_provider,
+            redis_url=_REDIS_URL,
+            redis_provider=redis_provider,
+            close_pg_provider=True,
+            close_redis_provider=True,
+            schema="taskq",
+        )
+        await tq.open()
+        reload_task = asyncio.create_task(tq.reload_credentials())
+        await asyncio.wait_for(pools[0].close_entered.wait(), timeout=5.0)
+        close_task = asyncio.create_task(tq.close())
+        try:
+            await asyncio.sleep(0)
+            assert [event for event in events if event.startswith("provider:")] == []
+            release.set()
+            await asyncio.wait_for(reload_task, timeout=5.0)
+            await asyncio.wait_for(close_task, timeout=5.0)
+        finally:
+            release.set()
+            for task in (reload_task, close_task):
+                await asyncio.gather(task, return_exceptions=True)
+
+    provider_entries = [event for event in events if event.startswith("provider:")]
+    assert sorted(provider_entries) == ["provider:pg", "provider:redis"]
+    resources = events[: len(events) - len(provider_entries)]
+    assert [event for event in resources if event.startswith("provider:")] == [], (
+        "a provider close started before the resource drains settled"
+    )
+    # Every drain finished - not merely started - before the first provider close.
+    assert sorted(resources) == [
+        "pool:0",
+        "pool:0:closed",
+        "pool:1",
+        "pool:1:closed",
+        "redis:0",
+        "redis:0:closed",
+        "redis:1",
+        "redis:1:closed",
+    ]
+    assert all(pool.closed.is_set() for pool in pools)
+    assert [client.close_calls for client in redis_clients] == [1, 1]
+
+
+async def test_closing_an_unopened_client_releases_the_opted_in_provider_once() -> None:
+    """A client that never opened still owns the provider it was handed."""
+    provider = _LifecycleProvider("pg")
+    _built, create_pool = _pools()
+    tq = TaskQ(dsn=_DSN, pg_provider=provider, close_pg_provider=True, schema="taskq")
+
+    with patch("asyncpg.create_pool", new=create_pool):
+        await tq.close()
+        assert provider.close_calls == 1
+        with pytest.raises(RuntimeError, match="cannot be opened after close"):
+            await tq.open()
+
+    assert create_pool.await_count == 0
+
+
+async def test_repeated_close_releases_each_provider_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    built_redis: list[_RedisClientDouble] = []
+    _stub_redis_provider_factory(monkeypatch, _redis_factory(built_redis))
+    pg_provider = _LifecycleProvider("pg")
+    redis_provider = _LifecycleProvider("redis")
+    _built_pools, create_pool = _pools()
+
+    with patch("asyncpg.create_pool", new=create_pool):
+        tq = TaskQ(
+            dsn=_DSN,
+            pg_provider=pg_provider,
+            redis_url=_REDIS_URL,
+            redis_provider=redis_provider,
+            close_pg_provider=True,
+            close_redis_provider=True,
+            schema="taskq",
+        )
+        await tq.open()
+        await tq.close()
+        await tq.close()
+
+    assert pg_provider.close_calls == 1
+    assert redis_provider.close_calls == 1
+
+
+async def test_concurrent_close_calls_release_each_provider_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    built_redis: list[_RedisClientDouble] = []
+    _stub_redis_provider_factory(monkeypatch, _redis_factory(built_redis))
+    pg_provider = _LifecycleProvider("pg")
+    redis_provider = _LifecycleProvider("redis")
+    _built_pools, create_pool = _pools()
+
+    with patch("asyncpg.create_pool", new=create_pool):
+        tq = TaskQ(
+            dsn=_DSN,
+            pg_provider=pg_provider,
+            redis_url=_REDIS_URL,
+            redis_provider=redis_provider,
+            close_pg_provider=True,
+            close_redis_provider=True,
+            schema="taskq",
+        )
+        await tq.open()
+        await asyncio.gather(tq.close(), tq.close())
+
+    assert pg_provider.close_calls == 1
+    assert redis_provider.close_calls == 1
+
+
+async def test_concurrent_close_calls_both_join_the_provider_drain() -> None:
+    """Every concurrent caller waits for the shared provider release to finish."""
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def _park() -> None:
+        await release.wait()
+        finished.set()
+
+    provider = _LifecycleProvider("pg", on_close=_park)
+    _built, create_pool = _pools()
+
+    with patch("asyncpg.create_pool", new=create_pool):
+        tq = TaskQ(dsn=_DSN, pg_provider=provider, close_pg_provider=True, schema="taskq")
+        await tq.open()
+        first = asyncio.create_task(tq.close())
+        second = asyncio.create_task(tq.close())
+        try:
+            await asyncio.wait_for(provider.close_entered.wait(), timeout=5.0)
+            await asyncio.sleep(0)
+            assert not first.done()
+            assert not second.done()
+            release.set()
+            await asyncio.wait_for(asyncio.gather(first, second), timeout=5.0)
+        finally:
+            release.set()
+            await asyncio.gather(first, second, return_exceptions=True)
+            await tq.close()
+
+    assert finished.is_set()
+    assert provider.close_calls == 1
+
+
+async def test_an_opted_in_client_serves_one_lifecycle() -> None:
+    """Reopening would hand a released credential to a fresh generation, so it
+    fails closed before any factory runs."""
+    provider = _LifecycleProvider("pg")
+    built_pools, create_pool = _pools()
+
+    with patch("asyncpg.create_pool", new=create_pool):
+        tq = TaskQ(dsn=_DSN, pg_provider=provider, close_pg_provider=True, schema="taskq")
+        await tq.open()
+        await tq.close()
+        with pytest.raises(RuntimeError, match="cannot be opened after close"):
+            await tq.open()
+
+    assert len(built_pools) == 1
+    assert provider.close_calls == 1
+
+
+async def test_cancelling_close_during_the_resource_drain_leaves_the_provider_for_the_retry() -> (
+    None
+):
+    """Phase one is retryable: the provider is neither started nor released by a
+    cancelled close, and the retried close finishes it exactly once."""
+    events: list[str] = []
+    release = asyncio.Event()
+    pools: list[_RecordingPool] = []
+
+    async def create_pool(**_: Any) -> _RecordingPool:
+        pool = _RecordingPool(events, name=f"pool:{len(pools)}", close_gate=release)
+        pools.append(pool)
+        return pool
+
+    provider = _LifecycleProvider("pg", events=events)
+    tq = TaskQ(dsn=_DSN, pg_provider=provider, close_pg_provider=True, schema="taskq")
+
+    with patch("asyncpg.create_pool", new=AsyncMock(side_effect=create_pool)):
+        await tq.open()
+        close_task = asyncio.create_task(tq.close())
+        try:
+            await asyncio.wait_for(pools[0].close_entered.wait(), timeout=5.0)
+            close_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await close_task
+            assert provider.close_calls == 0
+            release.set()
+            await asyncio.wait_for(tq.close(), timeout=5.0)
+        finally:
+            release.set()
+            await asyncio.gather(close_task, return_exceptions=True)
+            await tq.close()
+
+    assert provider.close_calls == 1
+    # The drain finished before the provider close started, so the retried
+    # close() joined it rather than racing ahead.
+    assert events == ["pool:0", "pool:0:closed", "provider:pg"]
+
+
+async def test_cancelling_close_during_the_provider_drain_joins_it_once() -> None:
+    """Phase two is shielded: a cancelled close never starts a second provider
+    close, and the retried close joins the one already in flight."""
+    release = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def _park() -> None:
+        await release.wait()
+        finished.set()
+
+    provider = _LifecycleProvider("pg", on_close=_park)
+    built, create_pool = _pools()
+
+    with patch("asyncpg.create_pool", new=create_pool):
+        tq = TaskQ(dsn=_DSN, pg_provider=provider, close_pg_provider=True, schema="taskq")
+        await tq.open()
+        close_task = asyncio.create_task(tq.close())
+        try:
+            await asyncio.wait_for(provider.close_entered.wait(), timeout=5.0)
+            close_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await close_task
+            assert provider.close_calls == 1
+            release.set()
+            await asyncio.wait_for(tq.close(), timeout=5.0)
+            assert finished.is_set(), (
+                "the retried close() returned before the in-flight provider drain finished"
+            )
+        finally:
+            release.set()
+            await asyncio.gather(close_task, return_exceptions=True)
+            await tq.close()
+
+    assert provider.close_calls == 1
+    assert built[0].closed.is_set()
+
+
+async def test_a_failing_provider_close_is_logged_and_does_not_block_its_sibling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _boom() -> None:
+        raise RuntimeError("provider teardown failed")
+
+    pg_provider = _LifecycleProvider("pg", on_close=_boom)
+    redis_provider = _LifecycleProvider("redis")
+    built_redis: list[_RedisClientDouble] = []
+    _stub_redis_provider_factory(monkeypatch, _redis_factory(built_redis))
+    _built_pools, create_pool = _pools()
+
+    with patch("asyncpg.create_pool", new=create_pool):
+        tq = TaskQ(
+            dsn=_DSN,
+            pg_provider=pg_provider,
+            redis_url=_REDIS_URL,
+            redis_provider=redis_provider,
+            close_pg_provider=True,
+            close_redis_provider=True,
+            schema="taskq",
+        )
+        await tq.open()
+        with structlog.testing.capture_logs() as logs:
+            await tq.close()
+
+    errors = [entry for entry in logs if entry["event"] == "provider-teardown-close-error"]
+    assert len(errors) == 1
+    assert errors[0]["log_level"] == "warning"
+    assert errors[0]["label"] == "client"
+    assert "provider teardown failed" in str(errors[0]["error"])
+    assert pg_provider.close_calls == 1
+    assert redis_provider.close_calls == 1
+
+
+async def test_a_hung_provider_close_times_out_without_blocking_its_sibling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("taskq.client._taskq.CLOSE_TIMEOUT_SECS", 0.05)
+    hang = asyncio.Event()
+    pg_parked = asyncio.Event()
+    pg_finished = asyncio.Event()
+    sibling_started_while_pg_parked: list[bool] = []
+
+    async def _hang() -> None:
+        pg_parked.set()
+        try:
+            await hang.wait()
+        finally:
+            pg_finished.set()
+
+    async def _sibling() -> None:
+        # Recorded from inside the second teardown: a sequential close would
+        # only reach it after the parked one had timed out.
+        sibling_started_while_pg_parked.append(pg_parked.is_set() and not pg_finished.is_set())
+
+    pg_provider = _LifecycleProvider("pg", on_close=_hang)
+    redis_provider = _LifecycleProvider("redis", on_close=_sibling)
+    built_redis: list[_RedisClientDouble] = []
+    _stub_redis_provider_factory(monkeypatch, _redis_factory(built_redis))
+    _built_pools, create_pool = _pools()
+
+    with patch("asyncpg.create_pool", new=create_pool):
+        tq = TaskQ(
+            dsn=_DSN,
+            pg_provider=pg_provider,
+            redis_url=_REDIS_URL,
+            redis_provider=redis_provider,
+            close_pg_provider=True,
+            close_redis_provider=True,
+            schema="taskq",
+        )
+        await tq.open()
+        with structlog.testing.capture_logs() as logs:
+            await asyncio.wait_for(tq.close(), timeout=5.0)
+
+    timeouts = [entry for entry in logs if entry["event"] == "provider-teardown-close-timeout"]
+    assert len(timeouts) == 1
+    assert timeouts[0]["log_level"] == "warning"
+    assert timeouts[0]["label"] == "client"
+    assert timeouts[0]["close_timeout"] == 0.05
+    assert redis_provider.close_calls == 1
+    assert sibling_started_while_pg_parked == [True]
+
+
+# ── A failed or cancelled open releases what it acquired first ────────
+
+
+async def test_a_settings_failure_during_open_releases_the_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With ``settings=None`` the environment is read at ``open()``; a
+    configuration error there closes the providers before it propagates."""
+    provider = _LifecycleProvider("pg")
+    _built, create_pool = _pools()
+    monkeypatch.delenv("TASKQ_PG_DIRECT_TLS", raising=False)
+    tq = TaskQ(dsn=_DSN, pg_provider=provider, close_pg_provider=True, schema="taskq")
+    monkeypatch.setenv("TASKQ_PG_DIRECT_TLS", "true")
+
+    with (
+        patch("asyncpg.create_pool", new=create_pool),
+        pytest.raises(DotEnvModelError, match="TASKQ_PG_DIRECT_TLS"),
+    ):
+        await tq.open()
+
+    assert create_pool.await_count == 0
+    assert provider.close_calls == 1
+    with pytest.raises(RuntimeError, match="cannot be opened after close"):
+        await tq.open()
+
+
+async def test_a_failed_pool_factory_open_releases_the_provider() -> None:
+    async def create_pool(**_: Any) -> Any:
+        raise RuntimeError("pool build refused")
+
+    provider = _LifecycleProvider("pg")
+    tq = TaskQ(dsn=_DSN, pg_provider=provider, close_pg_provider=True, schema="taskq")
+
+    with (
+        patch("asyncpg.create_pool", new=AsyncMock(side_effect=create_pool)),
+        pytest.raises(RuntimeError, match="pool build refused"),
+    ):
+        await tq.open()
+
+    assert provider.close_calls == 1
+    with pytest.raises(RuntimeError, match="cannot be opened after close"):
+        await tq.open()
+
+
+async def test_a_refused_pg_floor_open_drains_the_pool_before_the_provider() -> None:
+    events: list[str] = []
+    pools: list[_RecordingPool] = []
+
+    async def create_pool(**_: Any) -> _RecordingPool:
+        pool = _RecordingPool(events, name=f"pool:{len(pools)}", server_version_num=160000)
+        pools.append(pool)
+        return pool
+
+    provider = _LifecycleProvider("pg", events=events)
+    tq = TaskQ(dsn=_DSN, pg_provider=provider, close_pg_provider=True, schema="taskq")
+
+    with (
+        patch("asyncpg.create_pool", new=AsyncMock(side_effect=create_pool)),
+        pytest.raises(UnsupportedPostgresVersionError),
+    ):
+        await tq.open()
+
+    assert events == ["pool:0", "pool:0:closed", "provider:pg"]
+    assert pools[0].closed.is_set()
+    assert provider.close_calls == 1
+
+
+async def test_a_refused_redis_build_open_drains_the_resources_before_the_providers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    pools: list[_RecordingPool] = []
+
+    async def create_pool(**_: Any) -> _RecordingPool:
+        pool = _RecordingPool(events, name=f"pool:{len(pools)}")
+        pools.append(pool)
+        return pool
+
+    async def redis_factory() -> _RecordingRedisClient:
+        raise RuntimeError("broker credential refused")
+
+    _stub_redis_provider_factory(monkeypatch, redis_factory)
+    pg_provider = _LifecycleProvider("pg", events=events)
+    redis_provider = _LifecycleProvider("redis", events=events)
+    tq = TaskQ(
+        dsn=_DSN,
+        pg_provider=pg_provider,
+        redis_url=_REDIS_URL,
+        redis_provider=redis_provider,
+        close_pg_provider=True,
+        close_redis_provider=True,
+        schema="taskq",
+    )
+
+    with (
+        patch("asyncpg.create_pool", new=AsyncMock(side_effect=create_pool)),
+        pytest.raises(RuntimeError, match="broker credential refused"),
+    ):
+        await tq.open()
+
+    assert events[:2] == ["pool:0", "pool:0:closed"]
+    assert sorted(events[2:]) == ["provider:pg", "provider:redis"]
+    assert pg_provider.close_calls == 1
+    assert redis_provider.close_calls == 1
+
+
+async def test_a_refused_redis_initialize_open_drains_the_client_before_the_providers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    redis_clients: list[_RecordingRedisClient] = []
+
+    class _UninitializableRedis(_RecordingRedisClient):
+        async def initialize(self) -> _RedisClientDouble:
+            raise RuntimeError("broker unreachable")
+
+    async def redis_factory() -> _RecordingRedisClient:
+        client = _UninitializableRedis(events, name=f"redis:{len(redis_clients)}")
+        redis_clients.append(client)
+        return client
+
+    _stub_redis_provider_factory(monkeypatch, redis_factory)
+    redis_provider = _LifecycleProvider("redis", events=events)
+    built_pools, create_pool = _pools()
+    tq = TaskQ(
+        dsn=_DSN,
+        pg_provider=_LifecycleProvider("pg"),
+        redis_url=_REDIS_URL,
+        redis_provider=redis_provider,
+        close_redis_provider=True,
+        schema="taskq",
+    )
+
+    with (
+        patch("asyncpg.create_pool", new=create_pool),
+        pytest.raises(RuntimeError, match="broker unreachable"),
+    ):
+        await tq.open()
+
+    assert events == ["redis:0", "redis:0:closed", "provider:redis"]
+    assert redis_clients[0].close_calls == 1
+    assert built_pools[0].closed.is_set()
+    assert redis_provider.close_calls == 1
+
+
+async def test_a_failed_static_redis_open_drains_the_provisional_client_before_the_providers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The static-URL Redis client lives on the unpublished JobsClient's exit
+    stack, which only its own drain reaches - and that drain must finish before
+    the opted-in provider is released."""
+    pytest.importorskip("redis")
+    import redis.asyncio as redis_async
+
+    events: list[str] = []
+
+    class _UninitializableStaticRedis(_RecordingRedisClient):
+        async def initialize(self) -> _RedisClientDouble:
+            raise RuntimeError("broker unreachable")
+
+    redis_client = _UninitializableStaticRedis(events, name="redis:static")
+    monkeypatch.setattr(redis_async, "from_url", lambda *_args, **_kwargs: redis_client)
+    provider = _LifecycleProvider("pg", events=events)
+    pools: list[_RecordingPool] = []
+
+    async def create_pool(**_: Any) -> _RecordingPool:
+        pool = _RecordingPool(events, name=f"pool:{len(pools)}")
+        pools.append(pool)
+        return pool
+
+    tq = TaskQ(
+        dsn=_DSN,
+        pg_provider=provider,
+        redis_url=_REDIS_URL,
+        close_pg_provider=True,
+        schema="taskq",
+    )
+
+    with (
+        patch("asyncpg.create_pool", new=AsyncMock(side_effect=create_pool)),
+        pytest.raises(RuntimeError, match="broker unreachable"),
+    ):
+        await tq.open()
+
+    assert events[-1] == "provider:pg"
+    assert sorted(events[:-1]) == [
+        "pool:0",
+        "pool:0:closed",
+        "redis:static",
+        "redis:static:closed",
+    ]
+    assert redis_client.close_calls == 1
+    assert pools[0].closed.is_set()
+    assert provider.close_calls == 1
+
+
+async def test_async_with_entry_failure_releases_the_opted_in_provider() -> None:
+    async def create_pool(**_: Any) -> Any:
+        raise RuntimeError("pool build refused")
+
+    provider = _LifecycleProvider("pg")
+    with (
+        patch("asyncpg.create_pool", new=AsyncMock(side_effect=create_pool)),
+        pytest.raises(RuntimeError, match="pool build refused"),
+    ):
+        async with TaskQ(dsn=_DSN, pg_provider=provider, close_pg_provider=True, schema="taskq"):
+            pass
+
+    assert provider.close_calls == 1
+
+
+async def test_cancelling_open_during_the_pool_probe_drains_the_pool_before_the_provider() -> None:
+    events: list[str] = []
+    probe_entered = asyncio.Event()
+    pools: list[_RecordingPool] = []
+
+    async def create_pool(**_: Any) -> _RecordingPool:
+        pool = _RecordingPool(events, name=f"pool:{len(pools)}", probe_entered=probe_entered)
+        pools.append(pool)
+        return pool
+
+    provider = _LifecycleProvider("pg", events=events)
+    tq = TaskQ(dsn=_DSN, pg_provider=provider, close_pg_provider=True, schema="taskq")
+
+    with patch("asyncpg.create_pool", new=AsyncMock(side_effect=create_pool)):
+        open_task = asyncio.create_task(tq.open())
+        try:
+            await asyncio.wait_for(probe_entered.wait(), timeout=5.0)
+            open_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await open_task
+        finally:
+            await asyncio.gather(open_task, return_exceptions=True)
+
+    assert events == ["pool:0", "pool:0:closed", "provider:pg"]
+    assert pools[0].closed.is_set()
+    assert provider.close_calls == 1
+    with pytest.raises(RuntimeError, match="cannot be opened after close"):
+        await tq.open()
+
+
+async def test_a_failed_rotation_keeps_the_providers_open_until_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rotation builds replacements while the serving generation stays live:
+    failing it must not release the provider the live generation still uses."""
+    built_redis: list[_RedisClientDouble] = []
+    _stub_redis_provider_factory(monkeypatch, _redis_factory(built_redis))
+    provider = _LifecycleProvider("pg")
+    pools: list[_FakePool] = []
+
+    async def create_pool(**_: Any) -> _FakePool:
+        if pools:
+            raise RuntimeError("replacement refused")
+        pool = _FakePool()
+        pools.append(pool)
+        return pool
+
+    with patch("asyncpg.create_pool", new=AsyncMock(side_effect=create_pool)):
+        tq = TaskQ(dsn=_DSN, pg_provider=provider, close_pg_provider=True, schema="taskq")
+        await tq.open()
+        with pytest.raises(RuntimeError, match="replacement refused"):
+            await tq.reload_credentials()
+        assert provider.close_calls == 0
+        await tq.close()
+
+    assert provider.close_calls == 1
+    assert pools[0].closed.is_set()
+
+
+async def test_a_cancelled_rotation_keeps_the_providers_open_until_close() -> None:
+    probe_entered = asyncio.Event()
+    pools: list[_FakePool] = []
+
+    async def create_pool(**_: Any) -> _FakePool:
+        pool: _FakePool
+        if pools:
+            pool = _RecordingPool([], name="replacement", probe_entered=probe_entered)
+        else:
+            pool = _FakePool()
+        pools.append(pool)
+        return pool
+
+    provider = _LifecycleProvider("pg")
+    with patch("asyncpg.create_pool", new=AsyncMock(side_effect=create_pool)):
+        tq = TaskQ(dsn=_DSN, pg_provider=provider, close_pg_provider=True, schema="taskq")
+        await tq.open()
+        reload_task = asyncio.create_task(tq.reload_credentials())
+        try:
+            await asyncio.wait_for(probe_entered.wait(), timeout=5.0)
+            reload_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await reload_task
+            assert provider.close_calls == 0
+        finally:
+            await asyncio.gather(reload_task, return_exceptions=True)
+        await tq.close()
+
+    assert provider.close_calls == 1
+    assert pools[0].closed.is_set()
+
+
+# ── Delegated teardown of a synchronous AAD credential ────────────────
+
+
+class _BlockingSyncCredential:
+    """Sync Entra credential whose blocking ``close`` parks on a thread event."""
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.parked = threading.Event()
+        self.close_thread_id: int | None = None
+
+    def get_token(self, *scopes: str, **_kwargs: object) -> Any:
+        return SimpleNamespace(token="aad-access-token")
+
+    def close(self) -> None:
+        self.close_thread_id = threading.get_ident()
+        self.parked.set()
+        self.release.wait(timeout=10.0)
+
+
+async def test_a_delegated_aad_provider_closes_its_credential_off_the_event_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The assembled client/provider lifecycle: the provider's owned sync
+    credential closes on a worker thread, so the loop stays responsive and the
+    bounded teardown still fires on time."""
+    from taskq.aad import EntraIdPgProvider
+
+    monkeypatch.setattr("taskq.client._taskq.CLOSE_TIMEOUT_SECS", 0.05)
+    credential = _BlockingSyncCredential()
+    provider = EntraIdPgProvider(credential, close_credential=True)
+    loop_thread = threading.get_ident()
+    built, create_pool = _pools()
+
+    with patch("asyncpg.create_pool", new=create_pool):
+        tq = TaskQ(dsn=_DSN, pg_provider=provider, close_pg_provider=True, schema="taskq")
+        await tq.open()
+        with structlog.testing.capture_logs() as logs:
+            close_task = asyncio.create_task(tq.close())
+            try:
+                assert await asyncio.wait_for(asyncio.to_thread(credential.parked.wait, 5.0), 5.0)
+                # The loop is still free while the credential teardown parks.
+                progressed = asyncio.Event()
+                asyncio.get_running_loop().call_soon(progressed.set)
+                await asyncio.wait_for(progressed.wait(), timeout=5.0)
+                await asyncio.wait_for(close_task, timeout=5.0)
+            finally:
+                credential.release.set()
+                await asyncio.gather(close_task, return_exceptions=True)
+
+    assert credential.close_thread_id is not None
+    assert credential.close_thread_id != loop_thread
+    assert built[0].closed.is_set()
+    timeouts = [entry for entry in logs if entry["event"] == "provider-teardown-close-timeout"]
+    assert len(timeouts) == 1
+    assert timeouts[0]["label"] == "client"
