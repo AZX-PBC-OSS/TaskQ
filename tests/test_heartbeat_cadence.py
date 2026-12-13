@@ -72,6 +72,7 @@ import time
 import pytest
 from pydantic import BaseModel
 
+from taskq._reaper import reap_cancelled_child
 from taskq.actor import actor
 from taskq.settings import WorkerSettings
 from taskq.testing.fixtures import ModulePgSchema
@@ -216,8 +217,7 @@ async def test_heartbeat_cadence_holds_the_bound_and_does_not_drift(
             window_end = time.monotonic()
         finally:
             worker_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await worker_task
+            await reap_cancelled_child(worker_task)
     finally:
         hb_mod.record_lock_expires_in_seconds = real_record  # pyright: ignore[reportPrivateImportUsage]
 

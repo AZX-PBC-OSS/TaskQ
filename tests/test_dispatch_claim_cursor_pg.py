@@ -121,13 +121,24 @@ async def test_a_lower_id_job_is_claimed_within_one_reset_window(
     rows = await app.backend.dispatch_batch(new_uuid(), ["default"], 10, _LEASE)
     assert len(rows) == 3, "the first (cursor-free) round claims the whole seed"
 
-    skewed = _skewed_args("skew", "default", behind_seconds=10.0)
-    await app.backend.enqueue(skewed)
+    # Hold the cursor's injected clock still across the enqueue and immediate
+    # round: a slow real-PG round trip must not expire the premise before the
+    # assertion runs. The reset poll below restores the live clock, so its
+    # deadline still measures the real jittered reset.
+    cursor = app.backend._claim_cursor  # pyright: ignore[reportPrivateUsage] # Why: this is the cursor's explicit clock-injection seam, used only to make the immediate-exclusion premise deterministic.
+    live_clock = cursor._clock  # pyright: ignore[reportPrivateUsage] # Why: see above.
+    frozen_at = live_clock()
+    cursor._clock = lambda: frozen_at  # pyright: ignore[reportPrivateUsage] # Why: see above.
+    try:
+        skewed = _skewed_args("skew", "default", behind_seconds=10.0)
+        await app.backend.enqueue(skewed)
 
-    # While the cursor is live the skewed row is invisible: an immediate
-    # round must come back empty. This is the initial exclusion the reset
-    # window exists to bound - a cursor that never binds would claim here.
-    excluded = await app.backend.dispatch_batch(new_uuid(), ["default"], 10, _LEASE)
+        # While the cursor is live the skewed row is invisible: an immediate
+        # round must come back empty. This is the initial exclusion the reset
+        # window exists to bound - a cursor that never binds would claim here.
+        excluded = await app.backend.dispatch_batch(new_uuid(), ["default"], 10, _LEASE)
+    finally:
+        cursor._clock = live_clock  # pyright: ignore[reportPrivateUsage] # Why: see above.
     assert not excluded, "a live cursor must exclude the below-cursor row immediately"
 
     # Poll in rounds: empty while the cursor is live, then it claims.

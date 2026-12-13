@@ -58,6 +58,7 @@ import asyncpg
 import pytest
 import pytest_asyncio
 
+from taskq._reaper import reap_cancelled_child
 from taskq.workflows import FlowRunner
 from taskq.workflows.ledger import run_idempotency_scope
 from tests.system_e2e._harness import (
@@ -541,21 +542,21 @@ async def test_cron_slot_fires_twice_one_run(
         # The holds' resolver stops once the run is terminal; teardown
         # stops it too if any assertion above failed first.
         resolver.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await resolver
+        await reap_cancelled_child(resolver)
         resolver = None
         print(f"[cell-7] terminal: measured={measured:.2f}s bound={MARCH_SETTLE_BOUND_S * 2}s")
         assert status == "complete", f"the run derived {status!r}"
         await tag_run_rows(matrix_pool, schema, first, _TAG)
         await assert_balanced(sys_ledger, schema, _TAG)
     finally:
-        if resolver is not None:
-            resolver.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await resolver
-        for pod in fleet.values():
-            reap(pod)
-        await conn.close()
+        try:
+            if resolver is not None:
+                resolver.cancel()
+                await reap_cancelled_child(resolver)
+        finally:
+            for pod in fleet.values():
+                reap(pod)
+            await conn.close()
 
 
 async def _resolve_holds(pool: asyncpg.Pool, schema: str, flow_id: str) -> None:

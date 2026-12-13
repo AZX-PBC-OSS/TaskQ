@@ -31,13 +31,13 @@ matrix scenarios the CELLS; this march walks the DAY):
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import time
 from typing import Any
 
 import asyncpg
 import pytest
 
+from taskq._reaper import reap_cancelled_child
 from tests.system_e2e._harness import (
     TIER_LOAD_STRETCH,
     WorkerProc,
@@ -209,8 +209,7 @@ async def test_the_operators_march_deploy_to_rollback(
         # The holds' resolver stops once the run is terminal; teardown stops
         # it too if any assertion above failed first.
         resolver.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await resolver
+        await reap_cancelled_child(resolver)
         resolver = None
         print(f"[operator] the upgraded fleet's run: {status} in {measured:.2f}s")
         assert status == "complete", f"the upgraded fleet's run derived {status!r}"
@@ -266,15 +265,16 @@ async def test_the_operators_march_deploy_to_rollback(
         fires = await join_fires(conn, schema, str(rollback_id))
         assert all(f["fires"] == 1 for f in fires), f"a join fired twice: {fires}"
     finally:
-        if resolver is not None:
-            resolver.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await resolver
-        for pod in extras:
-            reap(pod)
-        for pod in fleet.values():
-            reap(pod)
-        await conn.close()
+        try:
+            if resolver is not None:
+                resolver.cancel()
+                await reap_cancelled_child(resolver)
+        finally:
+            for pod in extras:
+                reap(pod)
+            for pod in fleet.values():
+                reap(pod)
+            await conn.close()
 
 
 async def _resolve_holds(pool: asyncpg.Pool, schema: str, flow_id: str) -> None:

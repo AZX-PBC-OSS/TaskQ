@@ -26,6 +26,7 @@ from typing import Any, Final, cast
 import asyncpg
 import pytest
 
+from taskq._reaper import reap_cancelled_child
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.health import unique_health_sock_path
@@ -180,15 +181,15 @@ async def _stop_unclaimed_spawn(spawn_task: asyncio.Task[Any] | None) -> None:
     if not spawn_task.done():
         spawn_task.cancel()
     try:
-        pod = await spawn_task
-    except asyncio.CancelledError:
-        return
+        await reap_cancelled_child(spawn_task)
     except Exception as exc:
         # The spawn's failure is reported, never raised over the error the
         # test is already unwinding.
         print(f"[emit-capacity] an abandoned pod spawn failed: {exc!r}", flush=True)
         return
-    await _stop(pod)
+    if spawn_task.cancelled():
+        return
+    await _stop(spawn_task.result())
 
 
 async def test_cancelling_a_spawn_during_connection_release_reaps_the_worker(
@@ -255,6 +256,19 @@ async def test_cancelling_a_spawn_during_connection_release_reaps_the_worker(
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+
+async def test_cancelling_the_caller_during_unclaimed_spawn_reap_is_preserved() -> None:
+    """Cancellation of the scenario itself is not mistaken for the spawn's."""
+    spawn_task = asyncio.create_task(asyncio.Event().wait())
+    driver = asyncio.create_task(_stop_unclaimed_spawn(spawn_task))
+    await asyncio.sleep(0)
+
+    driver.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await driver
+
+    assert spawn_task.cancelled()
 
 
 async def _spawn_pod(
@@ -544,14 +558,16 @@ async def test_committed_threshold_survives_kill_and_recovers_on_second_pid(
             flush=True,
         )
     finally:
-        if victim is not None:
-            await _stop(victim)
-        elif spawn_task is not None:
-            await _stop_unclaimed_spawn(spawn_task)
-        if replacement is not None:
-            await _stop(replacement)
-        await conn.close()
-        await pool.close()
+        try:
+            if victim is not None:
+                await _stop(victim)
+            elif spawn_task is not None:
+                await _stop_unclaimed_spawn(spawn_task)
+            if replacement is not None:
+                await _stop(replacement)
+        finally:
+            await conn.close()
+            await pool.close()
 
 
 async def test_park_before_ack_kill_preserves_marker_and_promotes_once(
@@ -736,16 +752,18 @@ async def test_park_before_ack_kill_preserves_marker_and_promotes_once(
             flush=True,
         )
     finally:
-        if blocker_tx is not None:
-            await blocker_tx.rollback()
-        if victim is not None:
-            await _stop(victim)
-        elif spawn_task is not None:
-            await _stop_unclaimed_spawn(spawn_task)
-        if replacement is not None:
-            await _stop(replacement)
-        await conn.close()
-        await pool.close()
+        try:
+            if blocker_tx is not None:
+                await blocker_tx.rollback()
+            if victim is not None:
+                await _stop(victim)
+            elif spawn_task is not None:
+                await _stop_unclaimed_spawn(spawn_task)
+            if replacement is not None:
+                await _stop(replacement)
+        finally:
+            await conn.close()
+            await pool.close()
 
 
 async def test_emit_rollback_kill_never_parks_and_reclaims_once(
@@ -861,14 +879,16 @@ async def test_emit_rollback_kill_never_parks_and_reclaims_once(
             flush=True,
         )
     finally:
-        if victim is not None:
-            await _stop(victim)
-        elif spawn_task is not None:
-            await _stop_unclaimed_spawn(spawn_task)
-        if replacement is not None:
-            await _stop(replacement)
-        await conn.close()
-        await pool.close()
+        try:
+            if victim is not None:
+                await _stop(victim)
+            elif spawn_task is not None:
+                await _stop_unclaimed_spawn(spawn_task)
+            if replacement is not None:
+                await _stop(replacement)
+        finally:
+            await conn.close()
+            await pool.close()
 
 
 @pytest.mark.load_sensitive  # 437 s of a 240 s wait when co-tenanted (45123557316, 45278245099);

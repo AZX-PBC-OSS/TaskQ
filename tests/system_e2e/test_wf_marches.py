@@ -45,7 +45,6 @@ perf-evidence files' corpus).
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import signal
 import time
@@ -56,6 +55,7 @@ import asyncpg
 import pytest
 import pytest_asyncio
 
+from taskq._reaper import reap_cancelled_child
 from tests.system_e2e._harness import (
     TIER_LOAD_STRETCH,
     WorkerProc,
@@ -268,8 +268,7 @@ async def test_the_deep_research_march_kick_to_explorer(
         # The holds' resolver stops once the run is terminal; teardown
         # stops it too if any assertion above failed first.
         resolver.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await resolver
+        await reap_cancelled_child(resolver)
         resolver = None
         _note("march-terminal", measured, MARCH_SETTLE_BOUND_S * 2)
         if status != "complete":
@@ -395,13 +394,14 @@ async def test_the_deep_research_march_kick_to_explorer(
         fires = await join_fires(conn, schema, flow_id)
         assert all(f["fires"] == 1 for f in fires), f"a join fired twice: {fires}"
     finally:
-        if resolver is not None:
-            resolver.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await resolver
-        for pod in fleet.values():
-            reap(pod)
-        await conn.close()
+        try:
+            if resolver is not None:
+                resolver.cancel()
+                await reap_cancelled_child(resolver)
+        finally:
+            for pod in fleet.values():
+                reap(pod)
+            await conn.close()
 
 
 @pytest.mark.load_sensitive

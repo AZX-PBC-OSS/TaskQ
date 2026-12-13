@@ -11,7 +11,6 @@ participates.  Real production bootstraps claim every source/leaf/probe row.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import signal
 import subprocess
@@ -29,6 +28,7 @@ import pytest
 from asyncpg.transaction import Transaction
 
 from taskq import TaskQ
+from taskq._reaper import reap_cancelled_child
 from taskq.constants import wake_channel
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.health import unique_health_sock_path
@@ -210,8 +210,7 @@ async def test_cancelling_a_spawn_during_connection_release_reaps_the_worker(
         finish_release.set()
         if not spawn_task.done():
             spawn_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await spawn_task
+        await reap_cancelled_child(spawn_task)
         if proc.poll() is None:
             proc.kill()
             proc.wait()
@@ -465,18 +464,20 @@ async def _run_probe_batch(
     raise TimeoutError(f"ordinary baseline offered={expected} completed={latest}")
 
 
-async def _stop_task(task: asyncio.Task[Any], what: str) -> None:
+async def _stop_task(task: asyncio.Task[Any], what: str) -> asyncio.CancelledError | None:
     """Cancel a background helper and wait for the cancellation to land.
 
     The helper's own failure is reported, never raised over the failure the
-    test is unwinding."""
+    test is unwinding. A fresh cancellation of the caller is returned so the
+    outer teardown can finish before propagating it."""
     task.cancel()
     try:
-        await task
-    except asyncio.CancelledError:
-        pass
+        await reap_cancelled_child(task)
+    except asyncio.CancelledError as exc:
+        return exc
     except Exception as exc:
         print(f"[emit-saturation] {what} failed while stopping: {exc!r}", flush=True)
+    return None
 
 
 async def _stop_background_tasks(
@@ -488,28 +489,40 @@ async def _stop_background_tasks(
 ) -> BaseException | None:
     """Settle both background helpers before their client and pool close.
 
-    Return a listener failure for the caller to raise after the fleet and pool
-    are released. When the scenario is already failing, report the listener
-    failure instead and preserve the scenario's own exception. A failed
+    Return a listener failure or fresh caller cancellation for the caller to
+    raise after the fleet and pool are released. When the scenario is already
+    failing, report the listener failure instead and preserve the scenario's
+    own exception. A failed
     listener must not abort this teardown and strand the producer, including
     when the listener's failure is cancellation.
     """
     listener_stop.set()
     listener_failure: BaseException | None = None
+    caller_cancellation: asyncio.CancelledError | None = None
     if listener_task is not None:
         try:
-            await asyncio.wait_for(listener_task, timeout=15)
-        except TimeoutError:
-            listener_failure = AssertionError(
-                "the notification listener never drained within 15s of its stop signal: "
-                "the notices it held are missing from every assertion above"
-            )
-            await _stop_task(listener_task, "the notification listener")
+            # Shield the task so the outer deadline leaves it pending; a
+            # TimeoutError from the listener itself must remain distinguishable
+            # from the teardown deadline expiring.
+            await asyncio.wait_for(asyncio.shield(listener_task), timeout=15)
+        except TimeoutError as exc:
+            if listener_task.done():
+                listener_failure = exc
+            else:
+                listener_failure = AssertionError(
+                    "the notification listener never drained within 15s of its stop signal: "
+                    "the notices it held are missing from every assertion above"
+                )
+            caller_cancellation = await _stop_task(listener_task, "the notification listener")
         except BaseException as exc:
             listener_failure = exc
-            await _stop_task(listener_task, "the notification listener")
+            caller_cancellation = await _stop_task(listener_task, "the notification listener")
     if producer is not None:
-        await _stop_task(producer, "the ordinary producer")
+        producer_cancellation = await _stop_task(producer, "the ordinary producer")
+        if producer_cancellation is not None:
+            caller_cancellation = producer_cancellation
+    if caller_cancellation is not None:
+        return caller_cancellation
     if listener_failure is not None and primary_failure:
         print(
             f"[emit-saturation] the notification listener failed during teardown: "
@@ -560,8 +573,38 @@ async def test_a_listener_failure_does_not_strand_the_producer(
     finally:
         if not producer.done():
             producer.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await producer
+        await reap_cancelled_child(producer)
+
+
+async def test_cancelling_the_caller_during_producer_reap_is_preserved() -> None:
+    """Cancellation of the scenario itself is not mistaken for the producer's."""
+    producer = asyncio.create_task(asyncio.Event().wait())
+    driver = asyncio.create_task(
+        _stop_background_tasks(asyncio.Event(), None, producer, primary_failure=False)
+    )
+    await asyncio.sleep(0)
+
+    driver.cancel()
+    failure = await driver
+
+    assert isinstance(failure, asyncio.CancelledError), (
+        "the caller's cancellation was swallowed as though it were only the producer's"
+    )
+
+
+async def test_a_listener_timeout_error_is_preserved() -> None:
+    """A listener's own timeout is not mistaken for the teardown deadline."""
+    listener_error = TimeoutError("the notification connection timed out")
+
+    async def _listener() -> None:
+        raise listener_error
+
+    listener_task = asyncio.create_task(_listener())
+    failure = await _stop_background_tasks(
+        asyncio.Event(), listener_task, None, primary_failure=False
+    )
+
+    assert failure is listener_error
 
 
 async def test_a_listener_drain_timeout_is_reported_after_cancellation(
@@ -586,8 +629,7 @@ async def test_a_listener_drain_timeout_is_reported_after_cancellation(
     finally:
         if not listener_task.done():
             listener_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await listener_task
+        await reap_cancelled_child(listener_task)
 
 
 async def _ordinary_producer(

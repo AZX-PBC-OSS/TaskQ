@@ -18,7 +18,9 @@ machinery, not by inspecting its source:
 * the SSE library-watcher settle (``tests/_sse_asgi.py``), which ends
   sse-starlette's shutdown watcher inside the call that minted it;
 * the lost-job soak's stage-2 residue reap, which must name a survivor, surface
-  a reaped crash, and stay quiet when residue honours its cancellation.
+  a reaped crash, and stay quiet when residue honours its cancellation;
+* the system ledger fixture's connection closure and failure precedence when
+  setup, scenario execution, table dropping, or connection closing fails.
 
 The deliberately-leaking bodies here run under tightened drain bounds (see
 ``_tight_drain_bounds``): the guard reads its bounds at call time, so a pin
@@ -1172,10 +1174,15 @@ async def test_soak_stage2_stays_silent_when_residue_honours_cancel() -> None:
 
 class _LedgerConnection:
     def __init__(
-        self, *, setup_error: Exception | None = None, drop_error: Exception | None = None
+        self,
+        *,
+        setup_error: Exception | None = None,
+        drop_error: BaseException | None = None,
+        close_error: Exception | None = None,
     ):
         self.setup_error = setup_error
         self.drop_error = drop_error
+        self.close_error = close_error
         self.closed = False
 
     async def execute(self, statement: str) -> None:
@@ -1186,6 +1193,8 @@ class _LedgerConnection:
 
     async def close(self) -> None:
         self.closed = True
+        if self.close_error is not None:
+            raise self.close_error
 
 
 def _raw_sys_ledger(connection: _LedgerConnection, monkeypatch: pytest.MonkeyPatch) -> Any:
@@ -1227,5 +1236,55 @@ async def test_sys_ledger_drop_failure_preserves_the_primary_outcome(
     else:
         with pytest.raises(RuntimeError, match="drop failed"):
             await fixture.__anext__()
+
+    assert connection.closed
+
+
+@pytest.mark.parametrize("body_fails", [True, False], ids=["body-failure", "body-success"])
+async def test_sys_ledger_close_failure_preserves_the_primary_outcome(
+    body_fails: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection = _LedgerConnection(close_error=RuntimeError("close failed"))
+    fixture = _raw_sys_ledger(connection, monkeypatch)
+    await fixture.__anext__()
+
+    if body_fails:
+        with pytest.raises(RuntimeError, match="scenario failed"):
+            await fixture.athrow(RuntimeError("scenario failed"))
+    else:
+        with pytest.raises(RuntimeError, match="close failed"):
+            await fixture.__anext__()
+
+    assert connection.closed
+
+
+async def test_sys_ledger_close_failure_does_not_replace_drop_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = _LedgerConnection(
+        drop_error=asyncio.CancelledError(),
+        close_error=RuntimeError("close failed"),
+    )
+    fixture = _raw_sys_ledger(connection, monkeypatch)
+    await fixture.__anext__()
+
+    with pytest.raises(asyncio.CancelledError):
+        await fixture.__anext__()
+
+    assert connection.closed
+
+
+async def test_sys_ledger_close_failure_does_not_replace_a_drop_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = _LedgerConnection(
+        drop_error=RuntimeError("drop failed"),
+        close_error=RuntimeError("close failed"),
+    )
+    fixture = _raw_sys_ledger(connection, monkeypatch)
+    await fixture.__anext__()
+
+    with pytest.raises(RuntimeError, match="drop failed"):
+        await fixture.__anext__()
 
     assert connection.closed

@@ -74,15 +74,23 @@ async def sys_ledger(
         yield conn
     finally:
         primary_failure = sys.exc_info()[0] is not None
+        drop_failed = True
         try:
             await conn.execute(f'DROP TABLE IF EXISTS "{module_pg_schema.schema_name}".sys_effects')
+            drop_failed = False
         except Exception as exc:
             if not primary_failure:
                 raise
             # A teardown failure must not replace the scenario's own failure.
             print(f"[sys-ledger] dropping the effects table failed: {exc!r}", flush=True)
         finally:
-            await conn.close()
+            try:
+                await conn.close()
+            except Exception as exc:
+                if not (primary_failure or drop_failed):
+                    raise
+                # Closing must not replace an earlier scenario or teardown failure.
+                print(f"[sys-ledger] closing the connection failed: {exc!r}", flush=True)
 
 
 @pytest_asyncio.fixture
