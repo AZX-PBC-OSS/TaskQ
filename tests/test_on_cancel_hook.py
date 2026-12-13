@@ -24,15 +24,22 @@ from any other cancel, which makes "why did this job stop" unanswerable without
 worker logs that may already have rolled off.
 """
 
+import asyncio
 from datetime import UTC, datetime
+from uuid import UUID
 
 import pytest
+import structlog
 from pydantic import BaseModel
 
 from taskq._ids import new_uuid
 from taskq.actor import actor
+from taskq.backend._protocol import JobRow
 from taskq.backend._sql_templates import render
-from taskq.retry import RetryPolicy
+from taskq.client import JobsClient
+from taskq.retry import OnCancel, RetryPolicy
+from taskq.testing.clock import FakeClock
+from taskq.testing.in_memory import InMemoryBackend
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 _WORKER_ID = new_uuid()
@@ -539,3 +546,130 @@ async def test_a_hanging_on_cancel_hook_is_bounded_by_its_timeout_end_to_end() -
         "a hanging on_cancel hook prevented the terminal cancel write; the "
         "hook must be best-effort and never block the row going terminal"
     )
+
+
+# ── ActorRef inheritance through register_stub ──────────────────────────
+
+
+def _recording_cancel_hook(fired: list[UUID]) -> OnCancel:
+    """A cancel hook recording the row it fired for."""
+
+    def hook(job_row: JobRow) -> None:
+        fired.append(job_row.id)
+
+    return hook
+
+
+def _yielding_cancel_hook(completed: list[str]) -> OnCancel:
+    """A cancel hook that yields once before recording completion."""
+
+    async def hook(job_row: JobRow) -> None:
+        await asyncio.sleep(0)
+        completed.append("completed")
+
+    return hook
+
+
+def _self_cancelling_stub(payload: object, ctx: object) -> None:
+    """A stub whose actor body ends itself with CancelledError."""
+    raise asyncio.CancelledError
+
+
+async def test_on_cancel_inherited_from_ref_fires_when_the_actor_ends_cancelled() -> None:
+    """An omitted ``on_cancel`` inherits the ref's hook, which fires once
+    the job reaches the cancelled outcome."""
+    fired: list[UUID] = []
+
+    @actor(on_cancel=_recording_cancel_hook(fired))
+    async def cancelling_actor(payload: _Payload) -> _Result:
+        return _Result()
+
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    client = JobsClient(backend)
+
+    backend.register_stub(cancelling_actor, _self_cancelling_stub)
+
+    handle = await client.enqueue(cancelling_actor, _Payload())
+    await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "cancelled"
+    assert fired == [handle.job_id], f"got {fired}"
+
+
+async def test_explicit_none_disables_inherited_on_cancel() -> None:
+    """An explicit ``on_cancel=None`` disables the ref's hook, so a test
+    can exercise the cancel path without the actor's cleanup side effect."""
+    fired: list[UUID] = []
+
+    @actor(on_cancel=_recording_cancel_hook(fired))
+    async def cancelling_actor(payload: _Payload) -> _Result:
+        return _Result()
+
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    client = JobsClient(backend)
+
+    backend.register_stub(cancelling_actor, _self_cancelling_stub, on_cancel=None)
+
+    handle = await client.enqueue(cancelling_actor, _Payload())
+    await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "cancelled"
+    assert fired == []
+
+
+async def test_on_cancel_timeout_inherited_from_ref_is_zero() -> None:
+    """An omitted ``on_cancel_timeout`` inherits the ref's zero bound: the
+    async hook is abandoned before its first yield and the timeout is
+    logged with the inherited value."""
+    completed: list[str] = []
+
+    @actor(on_cancel=_yielding_cancel_hook(completed), on_cancel_timeout=0.0)
+    async def cancelling_actor(payload: _Payload) -> _Result:
+        return _Result()
+
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    client = JobsClient(backend)
+
+    backend.register_stub(cancelling_actor, _self_cancelling_stub)
+
+    handle = await client.enqueue(cancelling_actor, _Payload())
+    with structlog.testing.capture_logs() as captured:
+        await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "cancelled"
+    timeouts = [e for e in captured if e.get("event") == "on-cancel-hook-timeout"]
+    assert len(timeouts) == 1, f"expected one timeout warning; captured={captured}"
+    assert timeouts[0]["timeout_seconds"] == 0.0
+    assert completed == []
+
+
+async def test_explicit_on_cancel_timeout_override_lets_inherited_hook_complete() -> None:
+    """An explicit ``on_cancel_timeout=3.0`` overrides the ref's zero bound
+    while the inherited hook still fires to completion."""
+    completed: list[str] = []
+
+    @actor(on_cancel=_yielding_cancel_hook(completed), on_cancel_timeout=0.0)
+    async def cancelling_actor(payload: _Payload) -> _Result:
+        return _Result()
+
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    client = JobsClient(backend)
+
+    backend.register_stub(cancelling_actor, _self_cancelling_stub, on_cancel_timeout=3.0)
+
+    handle = await client.enqueue(cancelling_actor, _Payload())
+    with structlog.testing.capture_logs() as captured:
+        await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "cancelled"
+    assert completed == ["completed"]
+    timeouts = [e for e in captured if e.get("event") == "on-cancel-hook-timeout"]
+    assert timeouts == []

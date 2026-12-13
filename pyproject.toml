@@ -1091,13 +1091,15 @@ paths = ["src/taskq"]
 min_confidence = 80
 # Structural-protocol parameters. A Protocol method's signature IS its
 # contract: the names must match the external callable's keyword surface
-# (Azure's TokenCredential.get_token, docker-py's with_tmpfs_mount, Starlette's
-# add_exception_handler), and the stub body that would "use" them does not
-# exist. Three entries, each a signature vulture cannot see a consumer for.
+# (Azure's TokenCredential.get_token, docker-py's with_tmpfs_mount and
+# ContainerCollection.list, Starlette's add_exception_handler), and the stub
+# body that would "use" them does not exist. Four entries, each a signature
+# vulture cannot see a consumer for.
 ignore_names = [
     "tenant_id",
     "container_path",
     "exc_class_or_status_code",
+    "ignore_removed",
 ]
 
 [dependency-groups]

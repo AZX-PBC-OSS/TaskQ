@@ -1,23 +1,27 @@
-"""A stub's explicit ``retry=`` is the actor's in-memory retry budget.
+"""The job row's retry budget and the stub's backoff curve are separate knobs.
 
-The twin's retry-exhaustion check reads the ROW's stamped budget
-(``mark_failed_or_retry``'s ``row.attempt >= row.max_attempts`` arm), and
-rows are stamped from the ActorRef's retry policy at enqueue time. So an
-explicit ``register_stub(..., retry=RetryPolicy(max_attempts=2))`` must
-stamp the rows enqueued or dispatched for that actor, exactly like a ref
-stamp: the job fails after 2 attempts, not after the ref's declared
-budget and not after the stub default's 3. Omitting ``retry=`` must
-leave the enqueue-time stamp alone, so a stub registered via the
-ActorRef keeps the actor's declared budget.
+The twin's retry-exhaustion check reads the ROW: ``mark_failed_or_retry``
+fails the job once ``row.attempt >= row.max_attempts``, and every row
+carries the budget its enqueuing call stamped from the ActorRef. A stub
+registration never moves that budget, whatever order it lands in, so a
+job fails on the attempt ceiling the enqueue declared.
+
+``register_stub(retry=...)`` configures the failure classifier's curve
+scalars instead (``backoff``, ``base``, ``cap``, ``jitter``,
+``time_budget``). Omitted, the stub inherits the ActorRef's declared
+curve; explicit, the policy replaces it. The row's ``max_attempts`` and
+``retry_kind`` stay authoritative either way, so a stub's ``retry=``
+cannot raise or lower the attempt ceiling.
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
+import pytest
 from pydantic import BaseModel
 
 from taskq._ids import new_job_id
 from taskq.actor import actor
-from taskq.backend._protocol import EnqueueArgs
+from taskq.backend._protocol import EnqueueArgs, JobId
 from taskq.client import JobsClient
 from taskq.retry import RetryPolicy
 from taskq.testing.clock import FakeClock
@@ -35,6 +39,18 @@ async def budget_actor(payload: BudgetPayload) -> BudgetPayload:
     return payload
 
 
+@actor(
+    retry=RetryPolicy(
+        max_attempts=4,
+        backoff="fixed",
+        base=timedelta(seconds=7),
+        jitter=0.0,
+    )
+)
+async def fixed_curve_actor(payload: BudgetPayload) -> BudgetPayload:
+    return payload
+
+
 def _failing_stub(calls: list[int]) -> "object":
     """Build a stub that records each attempt's number and always fails."""
 
@@ -43,6 +59,12 @@ def _failing_stub(calls: list[int]) -> "object":
         raise RuntimeError("always fails")
 
     return failing
+
+
+async def _attempt_start_times(backend: InMemoryBackend, job_id: JobId) -> list[datetime]:
+    """The clock time each attempt started, one entry per attempt."""
+    attempts = await backend.get_attempts(job_id)
+    return [attempt.started_at for attempt in attempts]
 
 
 async def test_row_budget_is_the_enqueue_declaration_the_stub_never_moves() -> None:
@@ -81,11 +103,7 @@ async def test_row_budget_is_the_enqueue_declaration_the_stub_never_moves() -> N
 async def test_stub_registered_after_enqueue_never_moves_the_row_budget() -> None:
     """The row's budget is a bound: a stub registered after the enqueue
     cannot move it. The row carries the ref's enqueue-time stamp (5) and
-    runs to it; only a stub registered before the enqueue stamps the row
-    (at enqueue time, via _apply_stub_retry_override). Re-stamping at
-    dispatch would let a test-side registration overwrite a ceiling a
-    test deliberately seeded, breaking the max_attempts-never-moves
-    invariant the denial-budget pins assert."""
+    runs to it, however late the stub lands."""
     clock = FakeClock(start=_START)
     backend = InMemoryBackend(clock=clock)
     client = JobsClient(backend)
@@ -175,3 +193,141 @@ async def test_bare_name_stub_with_retry_does_not_move_the_row_budget() -> None:
     assert row.status == "failed", f"got status={row.status} error={row.error_class}"
     assert row.max_attempts == 5, "the enqueue's declaration is the budget"
     assert len(calls) == 5, f"got {len(calls)} attempts"
+
+
+async def test_omitted_retry_inherits_the_ref_backoff_curve() -> None:
+    """Without ``retry=`` the stub runs the actor's declared curve: a
+    fixed 7s backoff between attempts, under the row's 4-attempt budget."""
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+    client = JobsClient(backend)
+    calls: list[int] = []
+
+    backend.register_stub(fixed_curve_actor, _failing_stub(calls))
+
+    handle = await client.enqueue(fixed_curve_actor, BudgetPayload())
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.max_attempts == 4, "the ref stamps the row's budget at enqueue"
+
+    await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "failed", f"got status={row.status} error={row.error_class}"
+    assert len(calls) == 4
+    assert await _attempt_start_times(backend, handle.job_id) == [
+        _START,
+        _START + timedelta(seconds=7),
+        _START + timedelta(seconds=14),
+        _START + timedelta(seconds=21),
+    ], "the stub inherits the ref's fixed 7s curve"
+
+
+async def test_explicit_retry_none_still_inherits_the_ref_backoff_curve() -> None:
+    """``retry=None`` means omitted, not "use the stub default": the ref's
+    declared curve still governs the observed backoff."""
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+    client = JobsClient(backend)
+    calls: list[int] = []
+
+    backend.register_stub(fixed_curve_actor, _failing_stub(calls), retry=None)
+
+    handle = await client.enqueue(fixed_curve_actor, BudgetPayload())
+    await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "failed", f"got status={row.status} error={row.error_class}"
+    assert len(calls) == 4
+    assert await _attempt_start_times(backend, handle.job_id) == [
+        _START,
+        _START + timedelta(seconds=7),
+        _START + timedelta(seconds=14),
+        _START + timedelta(seconds=21),
+    ], "retry=None inherits the ref's fixed 7s curve"
+
+
+async def test_explicit_retry_replaces_the_curve_and_leaves_the_row_budget() -> None:
+    """An explicit ``retry=`` replaces the curve scalars the classifier
+    reads (11s fixed instead of the ref's 7s) while the row's enqueue-time
+    budget still governs how many attempts run."""
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+    client = JobsClient(backend)
+    calls: list[int] = []
+
+    backend.register_stub(
+        fixed_curve_actor,
+        _failing_stub(calls),
+        retry=RetryPolicy(
+            max_attempts=1,
+            backoff="fixed",
+            base=timedelta(seconds=11),
+            jitter=0.0,
+        ),
+    )
+
+    handle = await client.enqueue(fixed_curve_actor, BudgetPayload())
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.max_attempts == 4, "an explicit stub retry= never moves the row's budget"
+
+    await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "failed", f"got status={row.status} error={row.error_class}"
+    assert row.max_attempts == 4
+    assert len(calls) == 4, f"the row's 4-attempt budget governs; got {len(calls)} attempts"
+    assert await _attempt_start_times(backend, handle.job_id) == [
+        _START,
+        _START + timedelta(seconds=11),
+        _START + timedelta(seconds=22),
+        _START + timedelta(seconds=33),
+    ], "the explicit policy supplies the curve"
+
+
+async def test_omitted_retry_inherits_ref_cap_and_jitter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The inherited curve includes its cap and jitter, not just its base.
+
+    A lower-bound draw makes the expected delays deterministic: 8s raw
+    becomes 4s, then the 16s raw value caps at 9s and draws 4.5s.
+    """
+
+    class LowerBoundDraw:
+        def random(self) -> float:
+            return 0.0
+
+    monkeypatch.setattr("taskq.retry._production_rng", LowerBoundDraw())
+
+    @actor(
+        retry=RetryPolicy(
+            max_attempts=3,
+            backoff="exponential",
+            base=timedelta(seconds=8),
+            cap=timedelta(seconds=9),
+            jitter=0.5,
+        )
+    )
+    async def capped_jitter_actor(payload: BudgetPayload) -> BudgetPayload:
+        return payload
+
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+    client = JobsClient(backend)
+    calls: list[int] = []
+    backend.register_stub(capped_jitter_actor, _failing_stub(calls))
+
+    handle = await client.enqueue(capped_jitter_actor, BudgetPayload())
+    await backend.run_until_drained()
+
+    assert len(calls) == 3
+    assert await _attempt_start_times(backend, handle.job_id) == [
+        _START,
+        _START + timedelta(seconds=4),
+        _START + timedelta(seconds=8.5),
+    ]
