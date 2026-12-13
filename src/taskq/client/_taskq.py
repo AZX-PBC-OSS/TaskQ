@@ -960,12 +960,12 @@ class TaskQ:
         ``command_timeout``).
     close_pg_provider:
         ``True`` delegates this provider's teardown to the client: ``close()``
-        releases it after every pool built through it has drained, and an
-        already-closed client releases it once. A provider without a callable
+        releases it after every pool built through it has drained, and a client
+        that never opened still releases it once. A provider without a callable
         ``aclose`` has nothing to release. Requires ``pg_provider`` - ownership
         is never inferred from an opaque ``pool_factory`` - and a ``TypeError``
-        for a non-``bool``. The
-        client then serves exactly one lifecycle: ``open()`` after ``close()``
+        for a non-``bool``. The client then serves exactly one lifecycle:
+        ``open()`` after ``close()``
         fails closed, because a released credential cannot be reopened safely.
         Defaults to ``False``: the provider stays caller-owned.
     schema:
@@ -1531,10 +1531,10 @@ class TaskQ:
             pool_factory, redis_factory, reload_interval
         )
         self._reload_task: asyncio.Task[None] | None = None
-        # Every close a rotation leaves running: the replaced pool and Redis
-        # client draining behind a published replacement, plus anything rolled
-        # back before publication. They stay owned until their bounded close
-        # finishes, including when the rotation caller is cancelled.
+        # Every tracked teardown: current and retired JobsClient, pool and Redis
+        # drains, resources rolled back before publication, and provider closes.
+        # They stay owned until their bounded close finishes, including when the
+        # triggering caller is cancelled.
         self._drain_tasks: set[asyncio.Task[None]] = set()
         # Serializes reload_credentials: the scheduled rotation and an
         # explicit call racing each other would each build a pool and one
@@ -2014,9 +2014,10 @@ class TaskQ:
         No-op once closed; a client that never opened still releases the
         providers whose teardown it was given. Detaches live handles before
         awaiting teardown so cancellation mid-close leaves a coherent closed
-        state and a subsequent :meth:`open` cleanly rebuilds owned resources.
-        Every factory-built resource (the pool and the Redis client) is closed
-        exactly once here; a factory-built pool's active lease is released too,
+        state and, when provider teardown was not delegated, a subsequent
+        :meth:`open` cleanly rebuilds owned resources. Every factory-built
+        resource (the pool and the Redis client) is closed exactly once here;
+        a factory-built pool's active lease is released too,
         so a schedule shared with other clients stops accounting for it.
         Caller-owned resources - a ``pool``, a ``redis_client``, and a
         ``pg_provider`` / ``redis_provider`` object the caller did not opt in

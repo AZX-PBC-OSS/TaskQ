@@ -3053,6 +3053,36 @@ async def test_async_with_entry_failure_releases_the_opted_in_provider() -> None
     assert provider.close_calls == 1
 
 
+async def test_a_default_client_retries_a_failed_open_without_closing_the_provider() -> None:
+    """Failed-open cleanup preserves the default retry and ownership contract."""
+    provider = _LifecycleProvider("pg")
+    pools: list[_FakePool] = []
+
+    async def create_pool(**_: Any) -> _FakePool:
+        server_version = 160000 if not pools else SUITE_PG_SERVER_VERSION_NUM
+        pool = _FakePool(server_version_num=server_version)
+        pools.append(pool)
+        return pool
+
+    tq = TaskQ(dsn=_DSN, pg_provider=provider, schema="taskq")
+    with patch("asyncpg.create_pool", new=AsyncMock(side_effect=create_pool)):
+        with pytest.raises(UnsupportedPostgresVersionError):
+            await tq.open()
+
+        assert pools[0].closed.is_set()
+        assert provider.close_calls == 0
+
+        await tq.open()
+        try:
+            assert tq.pg_pool is pools[1]
+            assert provider.close_calls == 0
+        finally:
+            await tq.close()
+
+    assert pools[1].closed.is_set()
+    assert provider.close_calls == 0
+
+
 async def test_cancelling_open_during_the_pool_probe_drains_the_pool_before_the_provider() -> None:
     events: list[str] = []
     probe_entered = asyncio.Event()

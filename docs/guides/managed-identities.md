@@ -1444,9 +1444,10 @@ Ownership follows the rule above. A client TaskQ built from `redis_factory=`
 or `redis_provider=` is **TaskQ-owned**: `tq.close()` closes it, and
 `reload_credentials()` builds a fresh one and drains the one it replaced. A
 `redis_client=` you pass stays yours, exactly as before, and the provider
-object itself is never closed by the client unless you opt in with
-`close_pg_provider=True` / `close_redis_provider=True` - otherwise you own its
-teardown (for the Entra ID providers, `await provider.aclose()`).
+object itself stays caller-owned unless you delegate its teardown as described
+below. For a Redis-only provider, that means `close_redis_provider=True`; a
+shared PG/Redis instance is released when either role opts in. Otherwise you own
+its teardown (for the Entra ID providers, `await provider.aclose()`).
 `redis_configured` reports
 `True` from construction for either hook, and `tq.redis_client` /
 `tq.ping_redis()` always observe the live rotated handle. An already-open
@@ -1493,8 +1494,8 @@ and never raised, so one wedged provider cannot stop its sibling. Repeated and
 concurrent `close()` calls release each provider once.
 
 One instance serving both stores (`pg_provider is redis_provider`, as above) is
-released exactly once, under any combination of the two flags. Deduplication is
-by identity, not equality: two distinct providers that compare equal own two
+released exactly once, under any opt-in combination of the two flags.
+Deduplication is by identity, not equality: two distinct providers that compare equal own two
 credential sessions and are each released.
 
 Two fail-closed rules come with the delegation:
