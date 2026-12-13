@@ -502,11 +502,11 @@ def test_release_deduplication_evicts_oldest_completed_claims(
 
     def release(job_id: UUID) -> None:
         otel_mod.record_job_interrupted(
-            job_id,
+            "alpha",
+            held=False,
+            job_id=job_id,
             attempt=1,
             claim_epoch=1,
-            actor="alpha",
-            held=False,
         )
 
     release(oldest)
@@ -517,6 +517,30 @@ def test_release_deduplication_evicts_oldest_completed_claims(
     points = counter_data_points(meter_reader, "taskq.jobs.interrupted")
     assert len(points) == 1
     assert points[0].value == 4098
+
+
+def test_an_external_caller_without_a_claim_identity_counts_every_call(
+    meter_reader: Any,
+) -> None:
+    """The published call shape predates the claim key and still counts.
+
+    ``record_job_interrupted(actor, held=...)`` is the documented surface an
+    embedder or downstream tool calls; the claim identity is optional, and a
+    caller that cannot present it increments per call, the contract the
+    helper always had. A job id alone is not a claim identity either (the
+    attempt is what separates one release of a job from the next), so it
+    counts per call too.
+    """
+    otel_mod.record_job_interrupted("alpha", held=True)
+    otel_mod.record_job_interrupted("alpha", held=True)
+    otel_mod.record_job_interrupted("beta", held=False, job_id=new_uuid())
+
+    points = counter_data_points(meter_reader, "taskq.jobs.interrupted")
+    assert len(points) == 2
+    alpha = [p for p in points if p.attributes == {"actor": "alpha", "hold": ">0"}]
+    beta = [p for p in points if p.attributes == {"actor": "beta", "hold": "0"}]
+    assert len(alpha) == 1 and alpha[0].value == 2
+    assert len(beta) == 1 and beta[0].value == 1
 
 
 # ── Real path: the leader prune's archive counters ───────────────────────

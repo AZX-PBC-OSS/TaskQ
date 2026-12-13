@@ -955,8 +955,7 @@ async def notify_listener_loop(
         deps.notify_reconnect_fn = None
         # Publish the health record as down before the unlistens start, so the
         # registry never claims a listener is connected while its channels are
-        # being unregistered. The record is removed once they finish, which
-        # makes the gauge fall back to its not-connected default.
+        # being unregistered. Removing the backend afterwards ends its gauge series.
         _set_listener_connected(backend, False)
         try:
             for entry in channels:

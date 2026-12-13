@@ -447,11 +447,11 @@ def interrupted_ack_recovery(backend: Backend, job: JobRow) -> AckRecovery[Inter
 
     def account(row: JobRow) -> None:
         record_job_interrupted(
-            job.id,
+            row.actor,
+            held=row.status == "scheduled",
+            job_id=job.id,
             attempt=job.attempt,
             claim_epoch=job.claim_epoch,
-            actor=row.actor,
-            held=row.status == "scheduled",
         )
 
     return AckRecovery(

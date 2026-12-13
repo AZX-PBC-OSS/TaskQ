@@ -2862,8 +2862,8 @@ These invariants must remain true across all changes.
    against the row the commit moved, so the worker reads the row back by id
    and, when it proves the transition, answers with the committed outcome
    (`terminal-write-ack-lost-recovered`) instead of the fence-miss no-op: the
-   success hook, the terminal publication and the consumed-message metrics of
-   a job that really finished are not skipped. The same bounded read-back runs
+   recovered outcome's hooks, state publication and metrics are not skipped.
+   The same bounded read-back runs
    once on an exhausted budget, bounded by the wall time left; a read-back that
    cannot run is reported as `terminal-write-ack-check-failed` and the write's
    failure stands. That failure means the outcome is unconfirmed, not proof

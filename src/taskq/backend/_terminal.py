@@ -1061,11 +1061,11 @@ async def _mark_interrupted(
             # release, and only one of the two observers may count it
             # (see record_job_interrupted).
             record_job_interrupted(
-                job_id,
+                rec["actor"],
+                held=row_status == "scheduled",
+                job_id=job_id,
                 attempt=attempt,
                 claim_epoch=claim_epoch,
-                actor=rec["actor"],
-                held=row_status == "scheduled",
             )
             log_state_change(
                 logger,

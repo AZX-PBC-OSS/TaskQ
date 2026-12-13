@@ -30,8 +30,17 @@ from structlog.typing import EventDict
 
 from taskq._ids import new_job_id, new_uuid
 from taskq._json import sanitize_surrogates
-from taskq.backend._protocol import EnqueueArgs, ErrorInfo, JobId, JobRow, RetryKind, SnoozeOutcome
+from taskq.backend._protocol import (
+    CancelPhase,
+    EnqueueArgs,
+    ErrorInfo,
+    JobId,
+    JobRow,
+    RetryKind,
+    SnoozeOutcome,
+)
 from taskq.backend._sql_fragments import DEADLINE_EXCEEDED_MESSAGE
+from taskq.constants import CANCEL_ORIGIN_COOPERATIVE, CANCEL_ORIGIN_FORCED
 from taskq.retry import RetryPolicy, safe_mark_failed_or_retry
 from taskq.settings import WorkerSettings
 from taskq.testing.actor import EmptyPayload, StubActorConfig
@@ -651,6 +660,20 @@ def _ack_lost_events(captured: list[EventDict]) -> list[EventDict]:
     return _events(captured, "terminal-write-ack-lost-recovered")
 
 
+def _infra_failure_once[T](write: Callable[[], Awaitable[T]]) -> Callable[[], Awaitable[T]]:
+    """Fail the first call before its statement runs, then delegate normally."""
+    calls = 0
+
+    async def attempt() -> T:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("connection reset before the statement ran")
+        return await write()
+
+    return attempt
+
+
 # ── The full consumer path: recovered success, and the honest noop ─────
 
 
@@ -1040,7 +1063,7 @@ async def test_wall_time_exhaustion_reads_back_the_committed_write() -> None:
     clock = iter([0.0, 0.0, 4.9, 4.9])
 
     def monotonic() -> float:
-        return next(clock, 4.0)
+        return next(clock, 4.9)
 
     with structlog.testing.capture_logs() as captured:
         result = await _terminal_write_with_retry(
@@ -1259,6 +1282,42 @@ async def test_a_lost_ack_on_the_retry_write_recovers_the_scheduled_row() -> Non
     assert len(_ack_lost_events(captured)) == 1
 
 
+async def test_an_archived_success_row_still_proves_the_write_committed() -> None:
+    """Pruning the hot row does not erase the evidence of a lost success ack."""
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+    job = _plant(backend, _running())
+    await backend.mark_succeeded(
+        job.id,
+        _WRITE_WORKER,
+        attempt=job.attempt,
+        claim_epoch=job.claim_epoch,
+    )
+    clock.advance(timedelta(seconds=1))
+    backend.archive_terminal_jobs(timedelta(0), timedelta(days=1))
+    archived = await backend.get(job.id)
+    assert archived is not None and archived.archived
+
+    result, captured = await _terminal_write(
+        backend,
+        job,
+        "mark_succeeded",
+        _infra_failure_once(
+            partial(
+                backend.mark_succeeded,
+                job.id,
+                _WRITE_WORKER,
+                attempt=job.attempt,
+                claim_epoch=job.claim_epoch,
+            )
+        ),
+        succeeded_ack_recovery(backend, job),
+    )
+
+    assert result is True
+    assert len(_ack_lost_events(captured)) == 1
+
+
 async def test_a_lost_ack_on_the_retry_deadline_arm_recovers_the_failed_row() -> None:
     """The retry the backend's deadline refused committed, and the read-back
     recognises it by the deadline message only ``mark_retry`` writes."""
@@ -1301,6 +1360,44 @@ async def test_a_lost_ack_on_the_cancel_write_recovers_the_cancelled_row() -> No
     assert result is True
     row = await backend.get(job.id)
     assert row is not None and row.status == "cancelled"
+    assert len(_ack_lost_events(captured)) == 1
+
+
+@pytest.mark.parametrize(
+    ("cancel_phase", "expected_origin"),
+    [
+        (CancelPhase.COOPERATIVE, CANCEL_ORIGIN_COOPERATIVE),
+        (CancelPhase.FORCED, CANCEL_ORIGIN_FORCED),
+    ],
+    ids=["cooperative", "forced"],
+)
+async def test_a_lost_ack_on_an_operator_requested_cancel_recovers_the_cancelled_row(
+    cancel_phase: CancelPhase, expected_origin: str
+) -> None:
+    """An operator's cancel request that arrived mid-execution is the row's
+    own evidence, not the dispatch-time snapshot's: the committed cancel
+    carries the cooperative or the forced origin, and the read-back recovers
+    both, not only the worker runtime's own unrequested cancel."""
+    backend = _LostAckBackend(clock=FakeClock(start=_START), lost_write="mark_cancelled")
+    job = _plant(backend, _running(cancel_requested_at=_START, cancel_phase=cancel_phase))
+
+    result, captured = await _terminal_write(
+        backend,
+        job,
+        "mark_cancelled",
+        partial(
+            backend.mark_cancelled,
+            job.id,
+            _WRITE_WORKER,
+            attempt=job.attempt,
+            claim_epoch=job.claim_epoch,
+        ),
+        cancelled_ack_recovery(backend, job),
+    )
+
+    assert result is True
+    row = await backend.get(job.id)
+    assert row is not None and row.error_class == expected_origin
     assert len(_ack_lost_events(captured)) == 1
 
 
@@ -1543,6 +1640,110 @@ async def test_a_sweep_re_pended_row_is_not_this_writes_retry() -> None:
     )
 
     assert result is None
+    assert _ack_lost_events(captured) == []
+
+
+async def test_an_interruption_is_not_this_writes_retry() -> None:
+    """A shutdown release can resemble a retry, except for its interrupt bump.
+
+    The original retry failed before committing, then the shutdown writer
+    released the same claim behind a hold. The row keeps the actor's prior
+    error class, so the interrupt counter is what prevents the stale retry
+    from claiming that release as its own outcome.
+    """
+    backend = InMemoryBackend(clock=FakeClock(start=_START))
+    stale = _plant(backend, _running(error_class="ValueError"))
+    await backend.mark_interrupted(
+        stale.id,
+        _WRITE_WORKER,
+        attempt=stale.attempt,
+        claim_epoch=stale.claim_epoch,
+        hold=timedelta(seconds=30),
+    )
+    error_info = _error_info()
+
+    result, captured = await _terminal_write(
+        backend,
+        stale,
+        "mark_failed_or_retry",
+        _infra_failure_once(_retry_write(backend, stale, error_info, timedelta(seconds=5))),
+        retry_ack_recovery(backend, stale, error_info),
+    )
+
+    assert result is None
+    assert _ack_lost_events(captured) == []
+
+
+async def test_an_interruption_is_not_this_writes_consuming_retry_after() -> None:
+    """A held shutdown release is not proof that RetryAfter scheduled the row."""
+    backend = InMemoryBackend(clock=FakeClock(start=_START))
+    stale = _plant(backend, _running())
+    await backend.mark_interrupted(
+        stale.id,
+        _WRITE_WORKER,
+        attempt=stale.attempt,
+        claim_epoch=stale.claim_epoch,
+        hold=timedelta(seconds=30),
+    )
+
+    result, captured = await _terminal_write(
+        backend,
+        stale,
+        "mark_retry_after",
+        _infra_failure_once(
+            partial(
+                backend.mark_retry_after,
+                stale.id,
+                _WRITE_WORKER,
+                timedelta(seconds=5),
+                consume_budget=True,
+                attempt=stale.attempt,
+                claim_epoch=stale.claim_epoch,
+            )
+        ),
+        retry_after_ack_recovery(backend, stale, consume_budget=True),
+    )
+
+    assert result == "noop"
+    assert _ack_lost_events(captured) == []
+
+
+async def test_a_sweep_re_pended_row_is_not_this_writes_consuming_retry_after() -> None:
+    """A consuming retry keeps its attempt epoch, and so does the reclaim
+    sweep's re-pend of this very claim, so a ``pending`` row cannot prove
+    which writer moved it: the consuming arm admits ``scheduled`` only, and
+    the outcome stays a noop rather than crediting a reclaimed row as this
+    attempt's retry."""
+    backend = _LostAckBackend(clock=FakeClock(start=_START), lost_write="mark_retry_after", blips=1)
+    stale = _running()
+    _plant(
+        backend,
+        replace(
+            stale,
+            status="pending",
+            locked_by_worker=None,
+            error_class="WorkerCrashed",
+            finished_at=None,
+        ),
+    )
+
+    result, captured = await _terminal_write(
+        backend,
+        stale,
+        "mark_retry_after",
+        partial(
+            backend.mark_retry_after,
+            stale.id,
+            _WRITE_WORKER,
+            timedelta(seconds=5),
+            consume_budget=True,
+            attempt=stale.attempt,
+            claim_epoch=stale.claim_epoch,
+        ),
+        retry_after_ack_recovery(backend, stale, consume_budget=True),
+    )
+
+    assert result == "noop"
     assert _ack_lost_events(captured) == []
 
 

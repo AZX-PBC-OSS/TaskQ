@@ -2059,9 +2059,9 @@ async def _release_flow_shutdown_claim(
     ``mark_interrupted``'s ``cancel_phase = 0`` fence is the operator's win: a
     ``"noop"`` there means an operator cancel (or a reclaim) reached the row
     first, so the row — not this attempt — is the arbiter, and the operator's
-    own workflow-aware terminal is written instead. A failed write leaves the
-    row running and disowned, the same lease-expiry backstop every terminal
-    write's infra failure takes.
+    own workflow-aware terminal is written instead. An unconfirmed write is
+    disowned; a row still running then has the same lease-expiry backstop as
+    every terminal write's infra failure.
     """
     hold = await _interrupted_actor_hold(ctx, deps=deps, settings=deps.settings)
     ack = interrupted_ack_recovery(backend, job)

@@ -2647,7 +2647,12 @@ below, so the pair needs no lock.
 
 
 def record_job_interrupted(
-    job_id: UUID, *, attempt: int, claim_epoch: int | None, actor: str, held: bool
+    actor: str,
+    *,
+    held: bool,
+    job_id: UUID | None = None,
+    attempt: int | None = None,
+    claim_epoch: int | None = None,
 ) -> None:
     """Bump the jobs.interrupted counter, once per released claim.
 
@@ -2659,25 +2664,31 @@ def record_job_interrupted(
     unresponsive actors. Attributes: actor, hold ("0" | ">0").
     Respects ``_otel_enabled``, no-op when False.
 
-    The claim key is what makes the counter count releases rather than
-    observations. Two writers can observe one release: the statement that
-    closed it (the consumer's arm or the shutdown's RELEASING phase,
-    whichever won the fence) and the read-back that proves a committed
-    write whose acknowledgement was lost
+    The claim identity (``job_id``, ``attempt``, ``claim_epoch``) is
+    optional, and the published call shape ``record_job_interrupted(actor,
+    held=...)`` keeps working without it: such a caller counts every call,
+    the contract this helper always had. With the identity the counter
+    counts releases, not observations: a release has two writers, the
+    statement that closed it (the consumer's arm or the shutdown's
+    RELEASING phase, whichever won the fence) and the read-back that
+    proves a committed write whose acknowledgement was lost
     (``worker/_terminal_ack_recovery.py``). Both derive the same
-    ``actor``/``held`` pair from the row, so whichever arrives first is the
-    single increment for that claim and the second is dropped. Without the
-    key the lost-acknowledgement read-back would double-count the releases
-    the fence race also reports.
+    ``actor``/``held`` pair from the row, so whichever arrives first is
+    the single increment for that claim and the second is dropped;
+    without the key the read-back would double-count the releases the
+    fence race also reports. ``claim_epoch`` may be ``None`` (a row with
+    no epoch); ``job_id`` and ``attempt`` together are the identity, the
+    pair that separates one release of a job from the next.
     """
     if not _otel_enabled:
         return
-    key = (job_id, attempt, claim_epoch)
-    if key in _interrupted_releases:
-        return
-    _interrupted_releases[key] = None
-    while len(_interrupted_releases) > _INTERRUPTED_RELEASE_HISTORY_LIMIT:
-        _interrupted_releases.popitem(last=False)
+    if job_id is not None and attempt is not None:
+        key = (job_id, attempt, claim_epoch)
+        if key in _interrupted_releases:
+            return
+        _interrupted_releases[key] = None
+        while len(_interrupted_releases) > _INTERRUPTED_RELEASE_HISTORY_LIMIT:
+            _interrupted_releases.popitem(last=False)
     _lazy_counter(
         "taskq.jobs.interrupted",
         description=(
