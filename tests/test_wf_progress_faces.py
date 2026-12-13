@@ -471,7 +471,7 @@ async def test_gauge_cardinality_stays_workflow_dimensioned(
 async def test_sunk_join_for_progress_warns_at_validate(
     wf_schema: str, wf_pool: asyncpg.Pool
 ) -> None:
-    """W2 (DH8's build-phase obligation): a join whose only reader is the
+    """W7 (DH8's build-phase obligation): a join whose only reader is the
     explorer's display — the SUNK join — warns at validate; the aggregate
     door is named in the warning."""
     from taskq.workflows.api._validate import validate_compiled
@@ -484,18 +484,18 @@ async def test_sunk_join_for_progress_warns_at_validate(
     async def item(ctx: StepContext, value: int) -> int:
         return value
 
-    @app.workflow("progress_w2_flow")
-    def w2_flow() -> Promise[object]:
+    @app.workflow("progress_w7_flow")
+    def w7_flow() -> Promise[object]:
         source = step(fetch, Ingest(doc_id="d1"), key="fetch")
         items = map_source(source, item)
         sink(items)  # the display-only reader, declared
         return build(source)
 
-    compiled = app.get("progress_w2_flow")
+    compiled = app.get("progress_w7_flow")
     diagnostics = validate_compiled(compiled)
-    w2 = [d for d in diagnostics if d.rule == "W2-join-for-progress"]
-    assert w2, "the sunk join did not warn"
-    assert "aggregate=" in w2[0].message
+    w7 = [d for d in diagnostics if d.rule == "W7-join-for-progress"]
+    assert w7, "the sunk join did not warn"
+    assert "aggregate=" in w7[0].message
     _ = wf_pool, wf_schema
 
 

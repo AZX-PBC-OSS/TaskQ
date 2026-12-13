@@ -127,7 +127,7 @@ async def test_declared_schema_door_refuses_wrong_shape(
     wf_schema: str,
     wf_pool: asyncpg.Pool,
 ) -> None:
-    """The typed door (decision a — the TypedGate-door pattern): a node
+    """The typed door (decision a — the gate-declaration pattern): a node
     that declared ``progress_schema=Page`` refuses a wrong-shaped data
     emission with :class:`ProgressRefusedError` — raised into the body,
     which is the authoring error's place. The refusal ladders like any

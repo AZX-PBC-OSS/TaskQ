@@ -540,7 +540,7 @@ def starts_with_timer(signal_name: str) -> bool:
 
 
 def refuse_reserved_timer_name(name: str, *, mint: str) -> None:
-    """E17 — the RESERVED NAMESPACE AT the MINT (the timer hardening's
+    """E27 — the RESERVED NAMESPACE AT the MINT (the timer hardening's
     fix 1): a HAND-facing mint may not name a hold inside the durable
     timer's reserved ``__timer__`` prefix. A payload model named
     ``__timer__Approval`` (or a ``wait_until`` key beginning with the
@@ -555,7 +555,7 @@ def refuse_reserved_timer_name(name: str, *, mint: str) -> None:
     and never passes through here."""
     if starts_with_timer(name):
         raise ReservedTimerNamespaceError(
-            f"E17-reserved-timer-prefix: {mint} refuses to mint a hold named "
+            f"E27-reserved-timer-prefix: {mint} refuses to mint a hold named "
             f"{name!r} — the __timer__ prefix is the DURABLE TIMER's reserved "
             "namespace, and a hold named inside it is a hold every reader "
             "mis-identifies as the clock's: invisible to HitlClient.list(), "

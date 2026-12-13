@@ -17,7 +17,7 @@ SQL statements, wire specs, ledger claims, progress plumbing) is an
 engine internal and stays in its submodule:
 
 * ``api._graph`` owns the recorder and wiring verbs; ``api._app`` owns the
-  app/decorators/compiled-workflow/channel; ``api._validate`` owns
+  app/decorators/compiled-workflow; ``api._validate`` owns
   ``validate()``; ``api._mermaid`` owns Mermaid emission; ``api._run`` owns
   the packaged one-call run; ``api._runner`` and its concern modules
   (``_sql_runner``/``_runner_codec``/``_runner_errors``/``_ctx``/

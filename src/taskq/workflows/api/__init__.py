@@ -17,7 +17,7 @@ taskq`` never imports this package). The wiring:
         return build(consume(both))                   # the completeness point
 
 Module homes: ``_graph`` owns the recorder + the wiring verbs; ``_app``
-owns the app/decorators/compiled-workflow/channel; ``_validate`` owns
+owns the app/decorators/compiled-workflow; ``_validate`` owns
 ``validate()``; ``_mermaid`` owns the emission; ``_runner`` owns
 create/drive/result — split by concern into ``_sql_runner`` (the
 named statements), ``_runner_codec`` (the row-codec seam),
@@ -30,8 +30,6 @@ and ``_runner_exit`` (typed early-exit + manual resume).
 
 from taskq.workflows.api._app import (
     CompiledWorkflow,
-    SignalChannel,
-    TypedGate,
     WorkflowActor,
     WorkflowApp,
 )
@@ -62,8 +60,6 @@ __all__ = [
     "Promise",
     "Refine",
     "RouteArm",
-    "SignalChannel",
-    "TypedGate",
     "WorkflowActor",
     "WorkflowApp",
     "WorkflowBuildError",

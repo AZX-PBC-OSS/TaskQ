@@ -50,6 +50,7 @@ from pydantic import BaseModel
 
 from taskq._json import loads as _json_loads
 from taskq.workflows.api._ctx_wait import (
+    UNIFORM_LOOP_WAIT_RULE,
     HoldMintFencedError,
     LoopWaitShapeError,
     NodeHeldError,
@@ -180,7 +181,7 @@ class CtxTimerOps(WaitHost):
         the iteration counter as the cursor — the loop's
         one-wait-per-iteration shape law reads both the same way. A
         key beginning with the reserved ``__timer__`` prefix is the
-        typed E17 refusal (the reserved namespace is the clock's own —
+        typed E27 refusal (the reserved namespace is the clock's own —
         no caller names a timer inside it).
 
         A worker death mid-wait
@@ -206,7 +207,7 @@ class CtxTimerOps(WaitHost):
         )
 
         absolute, relative = normalize_timer_when(when)
-        # E17 — the caller's key (the timer hardening's fix 1): a key
+        # E27 — the caller's key (the timer hardening's fix 1): a key
         # beginning with the reserved prefix would mint a double-prefixed
         # row (this method composes the prefix itself) whose wake's
         # key-strip mis-names it — the caller's key stays outside the
@@ -228,7 +229,7 @@ class CtxTimerOps(WaitHost):
             # answer queue is this site's own — the timer's reserved
             # name filters the queue; the loop's counter is the advance
             # statement's own write). the per-site cursor (the per-site cursor fix
-            # — E13's discipline generalized to the plain kind): the
+            # — E26's discipline generalized to the plain kind): the
             # timer counts its own consumptions under its own key, never
             # a per-attempt key shared with the body's signal sites —
             # the shared cursor let the timer's documented re-consume
@@ -282,12 +283,12 @@ class CtxTimerOps(WaitHost):
                 self._map_index,
             )
             if is_loop_kind and cursor > len(queue):
-                # the E13 rule, the timer's leg: the same uniform-wait law the
+                # the E26 rule, the timer's leg: the same uniform-wait law the
                 # human hold takes (the cursor is shared; a conditional timer
                 # in a loop strands answers exactly as a conditional
                 # signal-wait does).
                 raise LoopWaitShapeError(
-                    f"E13-uniform-loop-wait: this loop body's timer is CONDITIONAL "
+                    f"{UNIFORM_LOOP_WAIT_RULE}: this loop body's timer is CONDITIONAL "
                     f"(the iteration cursor {cursor} runs past the {len(queue)}-wake "
                     f"queue on {signal_name}) — a loop body must declare ONE wait per "
                     "iteration: the answer-queue cursor IS the iteration counter. "

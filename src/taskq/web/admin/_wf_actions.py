@@ -23,8 +23,9 @@ behind the auth gate and a wasted poll task per probe). A run that
 exists but whose node rows are not inserted yet still streams (the
 generator's not-started state).
 
-The typed door: deliver + resolve validate through the bound
-``TypedGate``s of the WorkflowApp the host mounted (``create_router(
+The typed door: deliver + resolve validate the payload against the
+``GateDecl`` payload models the mounted WorkflowApp's compiled nodes
+declare (``create_router(
 workflow_app=...)``). Without one the endpoints answer ``501`` with the
 named reason — no untyped deliver surface ships. The audited refusal:
 the gate's 422 is an operator action — the refusal writes

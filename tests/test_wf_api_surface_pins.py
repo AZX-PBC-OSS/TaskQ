@@ -1,5 +1,5 @@
 """The api-surface pins: the decorator's composition contract
-(F3 — no second, invisible actor population), the channel/gate
+(F3 — no second, invisible actor population), the gate
 declaration doors, and the Mermaid emission's shape vocabulary (the
 golden's grammar).
 
@@ -95,6 +95,24 @@ def asyncio_run(coro: Any) -> Any:
 # ── the declaration doors ───────────────────────────────────────────────
 
 
+def test_the_removed_channel_registry_is_absent_from_the_public_surface() -> None:
+    """The live ``GateDecl`` graph has no second channel registry on the
+    modules, app, or compiled workflow."""
+    import taskq.workflows as workflows_surface
+    import taskq.workflows.api as api_surface
+    from taskq.workflows import CompiledWorkflow
+
+    for module in (workflows_surface, api_surface):
+        for name in ("SignalChannel", "TypedGate"):
+            assert not hasattr(module, name)
+            assert name not in module.__all__
+
+    app = WorkflowApp()
+    compiled = CompiledWorkflow("without_channel", {}, (), None)
+    assert not hasattr(app, "channel")
+    assert not hasattr(compiled, "channel")
+
+
 def test_duplicate_declaration_refused() -> None:
     """Two declarations of one workflow name on one app — a coding
     error, refused (the same no-shadow law the registry enforces)."""
@@ -132,21 +150,6 @@ def test_non_promise_build_return_refused() -> None:
 
     with pytest.raises(TypeError, match="terminal promise"):
         app.get("bad_return")
-
-
-def test_channel_gate_binding_doors() -> None:
-    """The channel's gates: a gate binds at least one payload model
-    (the empty binding refused); the registry is keyed by the bound
-    gate's own name; a second gate with the same model REPLACES (the
-    channel is the workflow definition's lifetime)."""
-    channel = WorkflowApp().channel()
-    with pytest.raises(TypeError, match="at least one payload model"):
-        channel.gate()
-    approval = channel.gate(Approval)
-    assert channel._gates["Approval"] is approval  # pyright: ignore[reportPrivateUsage]  # Why: the registry is the door's backing map — the pin reads it.
-    escalate = channel.gate(Escalate)
-    assert channel._gates["Escalate"] is escalate  # pyright: ignore[reportPrivateUsage]
-    _ = approval, escalate
 
 
 def test_gate_declaration_rides_the_compile() -> None:

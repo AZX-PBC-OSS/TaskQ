@@ -15,11 +15,10 @@ The behaviors held:
 * ``reap_nodeless_roots`` returns ``int(fetchval(RETURNING
   f.id))`` — the first reaped row's UUID as a 128-bit int — as the
   "reaped count" metric.
-* ``step(gates=(<a TypedGate from channel.gate(...)>,))``
-  (the natural door-confusion: ``TypedGate`` instead of ``GateDecl``)
-  crashes ``validate_compiled`` with a raw ``AttributeError``
-  (``_rule_eternal_wait`` reads ``gate.timeout_s``) instead of a NAMED
-  E-rule refusal.
+* ``step(gates=(<an object that is not a GateDecl>,))``
+  (the door-confusion: any non-declaration where the ``GateDecl`` belongs)
+  is refused by NAME (the ``E13-gate-door`` report), never a raw
+  ``AttributeError`` out of the validator's own rule walk.
 * ``taskq.audit.record_admin_action`` binds ``reason`` /
   ``detail`` VERBATIM into the never-pruned ``admin_audit`` (a 5MB
   reason lands whole); and a NUL byte in the reason on the workflow
@@ -260,28 +259,47 @@ async def test_2_the_nodeless_reap_returns_the_reaped_count(
     )
 
 
-# ── a TypedGate in step(gates=...) is a named refusal ──────────
+# ── a non-GateDecl object in step(gates=...) is a named refusal ──────────
 
 
 async def _hold_body(ctx: StepContext, params: _Ingest) -> Any:
     return await ctx.wait_signal(_Approval, timeout_s=120.0)
 
 
-def test_3_a_typed_gate_in_step_gates_is_a_named_refusal() -> None:
-    """The author's mistake — ``gates=(app.channel().gate(Model),)``,
-    the BOUND-DOOR object where the declaration (``GateDecl``) belongs —
-    must be refused by NAME (the validator's report, or the wiring
-    door's build refusal), never a raw ``AttributeError`` traceback out
-    of the validator's own rule walk."""
+async def _unheld_body(ctx: StepContext, params: _Ingest) -> _Report:
+    return _Report(ref=params.doc_id)
+
+
+def test_3_a_non_gate_decl_in_step_gates_is_a_named_refusal() -> None:
+    """The author's mistake: ``gates=(_Approval,)`` (the payload model
+    where the declaration belongs), or any non-``GateDecl`` object in
+    the declaration seat, must be refused by NAME (the validator's
+    ``E13-gate-door`` report, or the wiring door's build refusal),
+    never a raw ``AttributeError`` traceback out of the validator's own
+    rule walk."""
     app = WorkflowApp()
-    gate = app.channel().gate(_Approval)  # the TypedGate — the wrong door's object
 
-    @app.workflow("typed_gate_mistak")
+    @app.workflow("non_decl_gate_mistake")
     def _wf() -> object:
-        return build(step(_hold_body, _Ingest(doc_id="d"), key="review", gates=(gate,)))
+        return build(step(_hold_body, _Ingest(doc_id="d"), key="review", gates=(_Approval,)))
 
-    with pytest.raises((WorkflowValidationError, WorkflowBuildError)):
-        app.get("typed_gate_mistak")
+    with pytest.raises((WorkflowValidationError, WorkflowBuildError), match="E13-gate-door"):
+        app.get("non_decl_gate_mistake")
+
+
+def test_non_gate_decl_without_a_wait_is_still_a_named_refusal() -> None:
+    """E13 owns every foreign gate object, including when E14 cannot
+    pair the declaration with a wait in the body."""
+    app = WorkflowApp()
+
+    @app.workflow("non_decl_gate_without_wait")
+    def _wf() -> object:
+        return build(step(_unheld_body, _Ingest(doc_id="d"), key="review", gates=(_Approval,)))
+
+    with pytest.raises(WorkflowValidationError, match="E13-gate-door") as exc_info:
+        app.get("non_decl_gate_without_wait")
+    # The refusal names the intruder the author wrote, never its metaclass.
+    assert "_Approval" in str(exc_info.value), str(exc_info.value)
 
 
 # ── the audit trail's bounds + the NUL-proof cancel ────────────

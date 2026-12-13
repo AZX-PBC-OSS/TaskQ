@@ -602,7 +602,7 @@ one-pass report as a tuple of validation errors, EMPTY when clean (the
 zero-warning budget a doc example claims is assertable against the
 return); the ERROR-class diagnostics also raise. The THIRTY-ONE rules
 shipped (each registered in the validator's own rule table — E1–E20,
-E22–E25, W1, the two W2 faces, W3, W4, W5, and W6), each classified —
+E22–E25, W1, W2, W3, W4, W5, W6, and W7), each classified —
 **the zero-false-positive doctrine: over-refusing valid graphs is the
 compile's version of over-rejection.**
 
@@ -620,7 +620,7 @@ compile's version of over-rejection.**
 | `E10-arity` | error | a body's params (beyond `ctx`) not matching the wired sources' count — the wiring's own promise, refused at compile, never a mid-flow ladder discovery |
 | `E11-loop-promise-carry` | error | a promise handle wired as the loop's `initial=` — the initial carry is a VALUE, never a handle (the handle cannot ride the row; wire the parent's result through a first step's return, or read it in the body) |
 | `E12-deps-contract` | error | a body declaring the deps shape (one param beyond `ctx` + the wired sources — the DI capability's opt-in) where the app binds NO deps (`WorkflowApp(deps=…)` never ran), or whose declared deps type the bound instance does not satisfy — under a `deps_factory=` binding the check reads the factory's PRODUCT TYPE from its return annotation WITHOUT invoking it (`() -> T`, `() -> Awaitable[T]`, `-> AsyncContextManager[T]` / `-> AsyncIterator[T]` / `-> AsyncGenerator[T, None]`, a class factory, a concrete async-CM class via its `__aenter__` result); unverifiable products (`Any`, `object`, unannotated, a union, a non-runtime-checkable protocol) SKIP the check — the zero-false-positive doctrine — the message names the fix (and, on the factory arm, both type names): bind ONE instance at the door, or drop the parameter (it is never a fourth data source) |
-| `E13-gate-door` | error | a node's `gates=` carrying the channel's BOUND-DOOR object (`app.channel().gate(Model)`'s `TypedGate` — the runtime delivery handle) where the DECLARATION (`GateDecl(name=…, payload_models=…, timeout_s=…)`) belongs — the declaration is what the compile's hold nodes, the timeout warning and the delivery runtime read |
+| `E13-gate-door` | error | a node's `gates=` carrying an object that is not the DECLARATION (`GateDecl(name=…, payload_models=…, timeout_s=…)` — the compile-visible shape) in the declaration seat — the declaration is what the compile's hold nodes, the timeout warning and the delivery runtime read |
 | `E14-gate-wiring` | error | the gate seat and the bodies' waits, walked against each other (E2's analog for the hold wiring), BOTH provable directions: a DECLARED gate whose body carries no `wait_signal` reference at all (the hold seat with no waiter), and a body's `wait_signal` with NO declared gate (the hold the compile's surfaces cannot see — the Mermaid hold nodes, W1's read, the admin's resolve/deliver doors). The conditional-interior wait is not statically provable — the loop-kind mis-index face is W5's |
 | `E15-route-totality` | error | THE TOTALITY FENCE AT THE GRAPH LEVEL: the typed route's arms walked against the source's declared union, BOTH provable directions — the arms' keys must cover the union's members EXACTLY (a MISSING member would route NOTHING — the silent drop the route exists to refuse: the skipped-both-arms run that terminalized succeeded-having-routed-nothing; an UNKNOWN member would never fire), and every arm body declares its arm's MODEL on the item param (the decode's target — a duck-typed arm (`dict`/unannotated/`Any`) consumes the element UNVALIDATED; the declared model must be the EXACT union member — a superclass passes the old issubclass fence and the runtime decode drops the subclass's own fields (`extra='ignore'`, the silent data loss); an unrelated model is the wiring promising data the arm cannot accept). The wiring verbs refuse the same breaches at the wiring site; this rule re-proves the fence from the compiled graph itself (public, mutable data — E3's precedent). The runtime door for the body that LIED about its union is `RouterNotTotal` |
 | `E16-union-discriminator` | error/warning | THE CONSUMER DISCRIMINATOR LAW: a body param decoded as a UNION of models (the typed sum's consumer face — the join's downstream reads `list[ImageResult \| AudioResult]`) is decoded by the codec's left-to-right smart union — the FIRST member whose required fields the payload satisfies WINS. Picked by the reads (the members' declared fields are the only evidence): FIELD-IDENTICAL required faces are the hard refusal (the mispick is guaranteed and silent — every payload decodes as the first member); the one-directional SUBSET relation is the warning naming the mispick risk; distinct members (each requires a field the other lacks) are clean — the thinner validation fails, the union falls through to the true member. The fix either way: a `Literal` discriminator field on each member (`kind: Literal['image']`), so the union decodes by the tag, never by field-count luck |
@@ -635,13 +635,23 @@ compile's version of over-rejection.**
 | `W6-actor-queue-cohort` | warning | THE DERIVED JOIN'S COHORT LAW: a ROUTE attachment whose derived join (the verb's `queue=`, default `default`) differs from the SOURCE NODE's own queue under the SAME actor splits one actor name over two queues — `actor_config` is keyed by actor (one queue per actor), so a FLEET deployment's boot projection will refuse the graph (or strand its rows) at 3am. This rule reports the conflict AT THE WIRING instead (the W2 precedent's severity: probably wrong, never a refusal — the boot projection's one-queue law stays the refusal door). The remedy for a fleet deployment: DISTINCT actor names per queue (the arm's `RouteArm(actor=..., queue=...)`), or wire the route's `queue=` to the source's own. The plain map's explicit `queue=` (the doc-ingest guide's Shape-4 knob) is an explicit author placement, not the ambush — it stays silent here |
 | `W1-eternal-wait` | warning | a gate with no declared timeout — "a workflow that waits forever on a human is a support ticket" |
 | `W2-unknown-queue` | warning | a node projected onto a queue this app cannot see (the actor-not-found parking shape, named at validate) |
-| `W2-join-for-progress` | warning | a join SUNK for display only — the DAG still blocks on it; declare the map's `aggregate=` fn instead |
+| `W7-join-for-progress` | warning | a join SUNK for display only — the DAG still blocks on it; declare the map's `aggregate=` fn instead |
 | `W3-eternal-loop` | warning | a loop with no `until=` and neither wall set (`max_iterations`/`budget_s`) — a loop that can never stop on its own; declare the bound explicitly |
 | `W4-gate-timeout-split` | warning | the double-sourced gate timeout cross-checked where it is cross-checkable: the `GateDecl.timeout_s` and the body's statically-readable literal wait `timeout_s=` DISAGREE — both values named in the message. The precedence: the WAIT SITE's value arms the runtime (the hold's expiry), the DECLARATION feeds the compile surfaces (the Mermaid face, W1) and never arms the runtime |
 | `W5-loop-wait-shape` | warning | the loop's shape law, NAMED (never prose): a LOOP body whose `wait_signal` sits in a conditional interior mis-indexes the answer cursor (the row's iteration counter IS the cursor — an iteration that does not wait drifts the sequence). The unconditional wait is the shape kept — a plain STEP's conditional wait is the claim-scoped cursor's honest replay |
 
 The report is ONE-PASS (tsc-style): every rule's verdict, not the first
 failure alone.
+
+**Runtime refusals (not validator rules).** Two diagnostic codes fire
+while a body runs, not at compile time, and never in the table above:
+`E26-uniform-loop-wait` is the runtime
+face of the static `W5-loop-wait-shape` rule: a LOOP body whose
+conditional wait or timer only some iterations run mis-indexes the
+answer/wake queue (the iteration cursor IS the counter), so the wait
+site refuses the mis-aligned state by name. `E27-reserved-timer-prefix`
+is the mint-time refusal of a hold named inside the durable timer's
+reserved `__timer__` namespace, before any row exists.
 
 ## The Mermaid emission
 

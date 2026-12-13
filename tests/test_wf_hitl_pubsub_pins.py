@@ -1506,13 +1506,13 @@ async def test_wait_signals_timeout_arms_the_sweep_not_the_gate_declaration(
     )
 
 
-# ── C9/E13: the loop's uniform-wait law (the conditional-wait shape) ────
+# ── C9/E26: the loop's uniform-wait law (the conditional-wait shape) ────
 
 
 async def test_loop_conditional_wait_is_the_named_shape_error(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
 ) -> None:
-    """Pin (C9/E13): the loop's answer-queue cursor IS the iteration
+    """Pin (C9/E26): the loop's answer-queue cursor IS the iteration
     counter — a body that CONDITIONALLY waits (some iterations, not
     others) mis-indexes the queue SILENTLY: the iteration
     counter advances past answers that were never consumed, the stranded
@@ -1563,7 +1563,7 @@ async def test_loop_conditional_wait_is_the_named_shape_error(
     resolved = await client.resolve(holds[0].hold_id, {"verdict": "approve"})
     assert resolved.status == "delivered"
     # The loop continues: iteration 1 skips the wait, iteration 2 waits
-    # — cursor 2 past a 1-answer queue: the E13 refusal, named.
+    # — cursor 2 past a 1-answer queue: the E26 refusal, named.
     await runner.drive(flow_id, max_ticks=40)
     node_row = await wf_conn.fetchrow(
         f'SELECT status, error_class, error_message FROM "{wf_schema}".jobs '
@@ -1573,14 +1573,14 @@ async def test_loop_conditional_wait_is_the_named_shape_error(
     assert node_row is not None
     assert node_row["status"] == "failed", (
         f"the conditional-wait loop was never refused: {dict(node_row)} — "
-        "E13's teeth are gone (the mis-index is silent again)"
+        "E26's teeth are gone (the mis-index is silent again)"
     )
     # The loop's failure-class rules route the body's exceptions through
-    # the LOOP_BODY_FAILURE class — the E13 name rides the message.
+    # the LOOP_BODY_FAILURE class — the E26 name rides the message.
     assert node_row["error_class"] == "LoopBodyFailure", dict(node_row)
     assert (
         node_row["error_message"] is not None
-        and "E13-uniform-loop-wait" in (node_row["error_message"])
+        and "E26-uniform-loop-wait" in (node_row["error_message"])
     )
     # And the stranded answer is still on the rows (the row is the
     # truth — the refusal named the shape, it destroyed nothing).
@@ -1593,7 +1593,7 @@ async def test_loop_conditional_wait_is_the_named_shape_error(
 
 
 async def test_loop_wait_shape_error_is_the_typed_seam() -> None:
-    """E13's unit face: the rule fires on the cursor-past-queue state
+    """E26's unit face: the rule fires on the cursor-past-queue state
     only for loop-kind nodes — a plain step's claim-scoped cursor is
     consumption-ordered (conditional waits are legal there) and never
     sees this rule. The typed seam named: the body failure the loop's
@@ -1605,7 +1605,7 @@ async def test_loop_wait_shape_error_is_the_typed_seam() -> None:
 
     assert issubclass(LoopWaitShapeError, RuntimeError)
     doc = inspect.getdoc(LoopWaitShapeError) or ""
-    assert "E13" in doc, doc
+    assert "E26" in doc, doc
 
 
 async def test_holds_accepts_the_id_spelling_the_list_doors_accept(

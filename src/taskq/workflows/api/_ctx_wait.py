@@ -12,7 +12,7 @@ cheap.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 import asyncpg
 from pydantic import BaseModel
@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from taskq.workflows._sql import WorkflowSql
 
 __all__ = [
+    "UNIFORM_LOOP_WAIT_RULE",
     "CtxWaitOps",
     "HoldMintFencedError",
     "LoopWaitShapeError",
@@ -209,7 +210,7 @@ class SignalUnavailableError(RuntimeError):
 
 
 class LoopWaitShapeError(RuntimeError):
-    """E13: a LOOP-kind body's wait site found the iteration cursor past
+    """E26: a LOOP-kind body's wait site found the iteration cursor past
     the answer queue — the state a conditional wait mints (some
     iterations wait, others don't). The loop's answer-queue cursor is
     the iteration counter (the advance statement's own write), so the
@@ -228,6 +229,12 @@ class LoopWaitShapeError(RuntimeError):
     answer; this docstring is that shape's only guard. A plain
     (non-loop) step never sees this rule: its claim-scoped cursor is
     consumption-ordered, so conditional waits are legal there."""
+
+
+#: E26's code, shared by BOTH wait legs (the human-signal leg in this
+#: module and the timer leg in ``_ctx_timer``): one constant so the two
+#: sites cannot drift back to colliding prefixes.
+UNIFORM_LOOP_WAIT_RULE: Final[str] = "E26-uniform-loop-wait"
 
 
 class Expired(BaseModel):
@@ -403,7 +410,7 @@ class CtxWaitOps(WaitHost):
             register_signal_models,
         )
 
-        # E17 — the reserved namespace at the mint: a payload model named
+        # E27 — the reserved namespace at the mint: a payload model named
         # inside the durable
         # timer's reserved ``__timer__`` prefix would mint a hold every
         # reader mis-identifies as the clock's (invisible to
@@ -532,7 +539,7 @@ class CtxWaitOps(WaitHost):
                 # slot. Named, loud, at the wait site: never a silent
                 # mis-index.
                 raise LoopWaitShapeError(
-                    f"E13-uniform-loop-wait: this loop body's wait is CONDITIONAL "
+                    f"{UNIFORM_LOOP_WAIT_RULE}: this loop body's wait is CONDITIONAL "
                     f"(the iteration cursor {cursor} runs past the {len(queue)}-answer "
                     f"queue on {signal_name}) — a loop body must declare ONE wait per "
                     "iteration: the answer-queue cursor IS the iteration counter, so a "

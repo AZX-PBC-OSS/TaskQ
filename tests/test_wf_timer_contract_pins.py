@@ -74,7 +74,7 @@ the pack's acceptance law — each marker left only when its fix landed,
 and the pin's assertion outlives the fix:
 
 * T1, T2, T3a — green here (the
-  timer-fixes lane's landed shapes: the E17 mint refusal, the broadcast
+  timer-fixes lane's landed shapes: the E27 mint refusal, the broadcast
   + backfill prefix filters, the drain cascade — the pins were xpass-
   strict at the reconciliation ground; the receipt rows name the fix
   commits).

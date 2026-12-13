@@ -1,6 +1,5 @@
 """The flow API's app surface: ``WorkflowApp`` — the authoring
-entry — ``@app.actor`` / ``@app.workflow``, the compiled workflow, and the
-signal channel's TYPED-GATE door.
+entry — ``@app.actor`` / ``@app.workflow``, and the compiled workflow.
 
 ``@app.actor`` is a DIFFERENT decorator from ``taskq.actor`` but composes
 with the same machinery: the decorated function is registered into the
@@ -13,13 +12,9 @@ fail-fast all SEE workflow actors — no second, invisible actor population
 registrations, it never edits an existing one (the byte-identity pin
 holds).
 
-The channel is a PER-WORKFLOW object created by :meth:`WorkflowApp.channel`
-— its registry is the declared gates (keyed by gate name); its lifetime is
-the workflow definition's (module-level through the app, never a global
-singleton). ``channel.gate(Model) → TypedGate[Model]`` binds the payload
-type once at the gate; the wrong model is simply not assignable at the
-deliver call site (the classic ``(type[P], P)`` signature is the documented
-dead door — both solvers unify ``P = A | B``).
+Holds are declared with ``GateDecl`` directly in ``step(..., gates=...)``.
+The declaration IS the gate registry: the compile's hold nodes, the
+W1 timeout warning and the delivery runtime all read it.
 """
 
 from __future__ import annotations
@@ -28,8 +23,6 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Final, Literal, cast, overload
-
-from pydantic import BaseModel
 
 from taskq.actor_config import (
     CAPACITY_OWNER_OPERATOR,
@@ -61,8 +54,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CompiledWorkflow",
-    "SignalChannel",
-    "TypedGate",
     "WorkflowActor",
     "WorkflowApp",
 ]
@@ -185,40 +176,6 @@ class WorkflowActor:
         }
 
 
-class TypedGate[G: BaseModel]:
-    """Typed signal gate: the payload type is bound once at the gate so an
-    incompatible model is rejected at the deliver call site. Supports delivery
-    either by ``(run, node, gate)`` or by hold id."""
-
-    def __init__(self, channel: SignalChannel, *payload_models: type[BaseModel]) -> None:
-        self._channel = channel
-        self.payload_models = payload_models
-        self.name = payload_models[0].__name__
-
-
-class SignalChannel:
-    """The per-workflow signal channel: the declared gates' registry. Its
-    runtime delivery is wired by the HITL module (the row is the truth);
-    the DECLARATION is the compile's — mermaid's hold nodes and the
-    validate warnings read it from here."""
-
-    def __init__(self, workflow_name: str) -> None:
-        self.workflow_name = workflow_name
-        self._gates: dict[str, TypedGate[BaseModel]] = {}
-
-    def gate[G: BaseModel](self, *payload_models: type[G]) -> TypedGate[G]:
-        """Bind the payload type(s) once at the gate. The delivery
-        runtime (the CAS'd resume, the refusal shape) is the HITL
-        module — the DECLARATION is the compile's: this registry is what
-        the mermaid render's hold nodes, the validate warnings and the
-        typed delivery all read."""
-        if not payload_models:
-            raise TypeError("a gate binds at least one payload model")
-        declared = TypedGate[G](self, *payload_models)
-        self._gates[declared.name] = declared  # pyright: ignore[reportArgumentType]  # Why: the registry is keyed by the bound gate's own name; the variance is the door's deliberate shape (one channel, many gates).
-        return declared
-
-
 @dataclass(frozen=True, slots=True, weakref_slot=True)
 class CompiledWorkflow:
     """The compile's product: the spelled graph, lowered-ready — the same
@@ -232,7 +189,6 @@ class CompiledWorkflow:
     nodes: dict[str, NodeDecl]
     sunk: tuple[str, ...]
     terminal: str | None
-    channel: SignalChannel
     #: the app's one instance, bound at the door (``WorkflowApp(deps=…)``) and
     #: carried by the compile — validate's E12-deps-contract rule reads it (the
     #: bodies' declared deps parameters are checked against the binding), and
@@ -639,13 +595,6 @@ class WorkflowApp:
         worker execution schema 3, so a pre-upgrade worker cannot silently
         ignore the run's exclusion during a rolling deploy.
 
-        The signal channel is not a declaration param: a ``channel=``
-        declaration would be accepted and silently
-        DROPPED — a declaration that does nothing is a lie wearing the
-        signature. The signal channel is the app's own method:
-        :meth:`channel` (the declared gates' registry) — one name, one
-        surface.
-
         ``max_active_runs=`` bounds how many NON-TERMINAL runs of this
         workflow may exist at once (``pending``, ``scheduled`` and
         ``running`` — a HITL-held or backpressure-parked run still holds its
@@ -751,10 +700,6 @@ class WorkflowApp:
 
         return decorate
 
-    def channel(self) -> SignalChannel:
-        """The per-workflow signal channel (the declared gates' registry)."""
-        return SignalChannel(self._actor)
-
     @property
     def deps(self) -> object | None:
         """The app's STATIC deps instance (``None`` when none is bound —
@@ -828,13 +773,11 @@ class WorkflowApp:
                     f"{type(returned).__name__!r} — the return IS the "
                     "terminal promise (wire one, or return build(p))"
                 )
-        channel = SignalChannel(name)
         return CompiledWorkflow(
             name=name,
             nodes=graph.nodes,
             sunk=graph.sunk,
             terminal=graph.terminal,
-            channel=channel,
             deps=self._deps,
             deps_factory=self._deps_factory,
             smuggled=graph.smuggles,

@@ -1104,7 +1104,7 @@ def step[R](
     inside the join's finalize tx with the DECODED parent results); plain
     arguments ride the node payload. ``skip=`` is the dispatch-time
     predicate. ``progress_schema=`` is the node's DECLARED
-    progress payload schema (the TypedGate-door pattern): the
+    progress payload schema (the gate-declaration pattern): the
     body's ``ctx.progress`` data emissions are validated against it, a
     wrong shape refused (the declaration is what makes a separate UI
     render the emission — the context-contract law).

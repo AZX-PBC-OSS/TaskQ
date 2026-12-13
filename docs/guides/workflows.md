@@ -3803,7 +3803,7 @@ The user's aggregate of intermediate results WITHOUT a join node: declare
 AT READ TIME over the children's decoded result rows (mid-flight,
 unblocked, writing nothing). **The join node is for DATAFLOW; progress
 aggregation is OBSERVABILITY** — a join whose only reader is the display
-is the W2 validate warning (the join-for-progress anti-pattern: the DAG
+is the W7 validate warning (the join-for-progress anti-pattern: the DAG
 would block on a display question).
 
 **The faces** (every face a view over the same rows):
