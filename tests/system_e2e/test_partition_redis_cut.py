@@ -230,6 +230,12 @@ async def test_redis_cut_mid_stream_ends_bounded_and_reconnects_past_cursor(
     worker: WorkerProc | None = None
     pg_pool: asyncpg.Pool | None = None
     router_redis: redis_async.Redis | None = None
+    # The task baseline taken before the first stream. It is the earliest of
+    # the two phases', so reaping against it in teardown cancels every task
+    # either stream minted: an assertion or frame failure can land between a
+    # stream starting and its own end/reap below, and those tasks read the
+    # pool and the Redis client that teardown closes.
+    baseline_1: frozenset[asyncio.Task[object]] | None = None
     try:
         worker = spawn_worker(pg_dsn, schema, redis_url=proxied_redis_url, tag="part-redis")
         wait_worker_ready(worker)
@@ -336,6 +342,8 @@ async def test_redis_cut_mid_stream_ends_bounded_and_reconnects_past_cursor(
         counts = await assert_balanced(conn, schema, _TAG)
         assert set(counts) == {"succeeded"}, f"the cut manufactured outcomes: {counts}"
     finally:
+        if baseline_1 is not None:
+            await _reap_new_tasks(baseline_1)
         if router_redis is not None:
             with contextlib.suppress(Exception):
                 await router_redis.aclose()

@@ -40,6 +40,11 @@ from taskq.worker._watchdog import (
     build_actor_code_names,
 )
 
+#: Every pin here leans on real wall-clock thread sampling (a 20ms watchdog
+#: cadence against a 50ms warn budget), so the module runs in the serial
+#: load_sensitive lane where CPU contention cannot flake it.
+pytestmark = [pytest.mark.load_sensitive]
+
 
 class _Payload(BaseModel):
     value: int = 0
@@ -71,6 +76,36 @@ async def _gil_probe(payload: _Payload) -> None:
 
 
 _PROBES = {ref.name: ref for ref in (_blocking_probe, _gil_probe)}
+
+
+class _StartupSyncedWatchdog(LoopLagWatchdog):
+    """A probe watchdog that signals when its first beat lands on the loop.
+
+    ``_beat`` runs on the watched loop (via ``call_soon_threadsafe``), so
+    the event doubles as proof the loop scheduled after the watchdog
+    started: exactly the startup synchronization the probes need.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.first_beat_landed = asyncio.Event()
+
+    def _beat(self) -> None:
+        super()._beat()
+        self.first_beat_landed.set()
+
+
+async def _wait_for_first_beat(watchdog: _StartupSyncedWatchdog) -> None:
+    """Hold the caller until the watchdog's first beat has landed.
+
+    A startup poll measures lag from the watchdog's construction, so if
+    the loop has not scheduled since then (a CPU scheduling hiccup before
+    the probe's block begins), the poll can latch the warn before the
+    probe runs and the probe's own stall is then never re-emitted. Once
+    the first beat has been processed the watchdog's view is fresh, so
+    the only stall it can attribute inside the capture is the probe's.
+    """
+    await asyncio.wait_for(watchdog.first_beat_landed.wait(), timeout=5.0)
 
 
 @pytest.fixture
@@ -106,7 +141,7 @@ async def _run_probe(
     """
     tally = StallAttributionTally()
     code_map = {id(ref.fn.__code__): ref.name for ref in _PROBES.values()}
-    watchdog = LoopLagWatchdog(
+    watchdog = _StartupSyncedWatchdog(
         asyncio.get_running_loop(),
         LoopLiveness(),
         budget=100.0,
@@ -117,9 +152,13 @@ async def _run_probe(
         stall_tally=tally,
         list_running_jobs=lambda: running_jobs or [],
     )
-    watchdog.start()
     try:
         with structlog.testing.capture_logs() as logs:
+            # Capture opens before the watchdog thread can warn into the
+            # void, and the probe waits out startup so no pre-probe
+            # transient can latch the warn ahead of it.
+            watchdog.start()
+            await _wait_for_first_beat(watchdog)
             await _PROBES[probe_name](_Payload())
     finally:
         watchdog.stop()
@@ -281,7 +320,7 @@ async def test_shared_code_object_parent_and_clone_disambiguate_by_active_job(
     clone = parent.with_options(name="stall_blocking_probe_variant")
     code_map = build_actor_code_names({parent.name: parent, clone.name: clone})
     tally = StallAttributionTally()
-    watchdog = LoopLagWatchdog(
+    watchdog = _StartupSyncedWatchdog(
         asyncio.get_running_loop(),
         LoopLiveness(),
         budget=100.0,
@@ -292,9 +331,12 @@ async def test_shared_code_object_parent_and_clone_disambiguate_by_active_job(
         stall_tally=tally,
         list_running_jobs=lambda: running_jobs,
     )
-    watchdog.start()
     try:
         with structlog.testing.capture_logs() as logs:
+            # Same startup synchronization as _run_probe: capture first,
+            # then start, then hold behind the first beat.
+            watchdog.start()
+            await _wait_for_first_beat(watchdog)
             await parent(_Payload())
     finally:
         watchdog.stop()

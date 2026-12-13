@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import time
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, timedelta
@@ -23,6 +22,7 @@ from taskq.worker._transient import is_transient_pg_error
 from taskq.worker.cancel import CancelController
 from taskq.worker.deps import WorkerDeps
 from taskq.worker.heartbeat import heartbeat_loop, isolate_self
+from tests._virtual_clock import VirtualClockLoop, run_virtual
 from tests.conftest import _FakePool
 
 # ── Test helpers ─────────────────────────────────────────────────────────
@@ -768,15 +768,15 @@ class _OneShotFastFailPool(FakePool):
         yield conn
 
 
-async def test_one_fast_transient_failure_is_one_miss_retried_promptly() -> None:
-    """Behavior pin for the failed-tick pacing contract.
+def test_one_fast_transient_failure_is_one_miss_retried_promptly() -> None:
+    """Behavior pin for the failed-tick pacing contract, on a virtual clock.
 
     one fast transient tick failure - its prompt retry succeeding - must
     cost the ledger exactly one miss, leave the consecutive-failure count
     reset to zero (the isolate budget is not consumed: at
     max_heartbeat_failures=1 a second counted failure would isolate, and
-    none does), and the recovery beat must land PROMPTLY - well inside
-    the interval, not a full interval after the failure.
+    none does), and the recovery beat must land one retry backoff after the
+    failure rather than a full interval after it.
 
     The pacing half is the regression that motivated the pin: a loop that
     sleeps the FULL remaining interval after a tick that failed
@@ -785,145 +785,148 @@ async def test_one_fast_transient_failure_is_one_miss_retried_promptly() -> None
     the ops guidance calls safe at ``heartbeat_timeout = 2x interval``.
     A failed tick is not a beat: it stamps nothing, so the one-beat-per-
     interval cadence promise does not spend a full inter-beat sleep on
-    it. The margins are wide (the retry waits a quarter interval; the
-    assert allows under three quarters) so scheduler jitter under
-    parallel test load cannot flip a correct pacing, while the old
-    full-interval sleep fails the assert on every run.
+    it. The virtual clock puts the whole recovery on an exact timeline: the
+    retry lands one quarter interval after the failure, which a full-
+    interval sleep and a hot spin each miss in opposite directions.
     """
-    import taskq.worker.heartbeat as hb_mod
-
-    await _patch_tick_duration(lambda v: None)
-    isolate_calls: list[tuple[WorkerDeps, UUID, asyncio.Event]] = []
-
-    async def fake_isolate(deps: WorkerDeps, worker_id: UUID, shutdown: asyncio.Event) -> None:
-        isolate_calls.append((deps, worker_id, shutdown))
-        shutdown.set()
-
-    hb_mod.isolate_self = fake_isolate  # type: ignore[method-assign] # Why: restored by _restore_heartbeat_module_globals autouse fixture.
-
-    misses: list[float] = []
-    prev_miss = hb_mod.record_heartbeat_miss
-
-    def _record_miss(worker_id: str) -> None:
-        prev_miss(worker_id)
-        misses.append(time.monotonic())
-
-    hb_mod.record_heartbeat_miss = _record_miss  # type: ignore[method-assign] # Why: restored by _restore_heartbeat_module_globals autouse fixture.
-
     interval = 1.0  # the retry backoff is a quarter of this; the old pacing slept it all
-    pool = _OneShotFastFailPool(asyncpg.PostgresConnectionError("boom"))
-    deps = _make_deps(heartbeat_pool=pool, heartbeat_interval=interval, max_heartbeat_failures=1)
-    shutdown = asyncio.Event()
-    task = asyncio.create_task(heartbeat_loop(deps, new_uuid(), shutdown))
 
-    # Event-driven, on the counter-flip hook: the failure signal fires in
-    # the same event-loop turn as the increment (before the retry's
-    # backoff sleep can start), the success signal on the retry's reset.
-    await _wait_for_heartbeat_failures(deps, at_least=1)
-    failed_at = time.monotonic()
-    await _wait_for_heartbeat_failures(deps, exactly=0)
-    recovered_at = time.monotonic()
-    # The isolate observation must land before the test's own
-    # shutdown.set(): the loop is parked in its inter-tick wait, and
-    # nothing but a threshold trip could have isolated it.
-    assert not isolate_calls, (
-        "one transient failure plus a successful prompt retry must not "
-        "consume the isolate threshold (max_heartbeat_failures=1 here: any "
-        "second counted failure would have isolated the worker)"
-    )
+    async def scenario() -> None:
+        import taskq.worker.heartbeat as hb_mod
 
-    shutdown.set()
-    await task
+        loop = asyncio.get_running_loop()
+        await _patch_tick_duration(lambda v: None)
+        isolate_calls: list[tuple[WorkerDeps, UUID, asyncio.Event]] = []
 
-    assert len(misses) == 1, (
-        f"one fast transient failure must cost exactly one heartbeat miss, "
-        f"got {len(misses)} (the prompt retry is a normal tick, its success "
-        f"resets the ledger - it must not record a second miss)"
-    )
-    assert deps.heartbeat_failures == 0
-    retry_gap = recovered_at - failed_at
-    assert retry_gap < 0.75 * interval, (
-        f"the recovery beat after one fast transient failure landed "
-        f"{retry_gap:.3f}s after the failure - at {retry_gap / interval:.2f}x the "
-        f"interval. A failed tick is not a beat: sleeping the full remaining "
-        f"interval after a tick that failed instantly pushes the gap between "
-        f"good beats to 2x interval, the reclaim deadline the "
-        f"heartbeat_timeout >= 2x interval sizing calls safe. The retry must "
-        f"be prompt (a bounded fraction of the interval) so the recovery beat "
-        f"lands well inside that floor."
-    )
-    assert retry_gap > 0.1, (
-        f"the retry backoff must be a real bounded wait, not a hot spin (gap was {retry_gap:.3f}s)"
-    )
+        async def fake_isolate(deps: WorkerDeps, worker_id: UUID, shutdown: asyncio.Event) -> None:
+            isolate_calls.append((deps, worker_id, shutdown))
+            shutdown.set()
+
+        hb_mod.isolate_self = fake_isolate  # type: ignore[method-assign] # Why: restored by _restore_heartbeat_module_globals autouse fixture.
+
+        misses: list[float] = []
+        prev_miss = hb_mod.record_heartbeat_miss
+
+        def _record_miss(worker_id: str) -> None:
+            prev_miss(worker_id)
+            misses.append(loop.time())
+
+        hb_mod.record_heartbeat_miss = _record_miss  # type: ignore[method-assign] # Why: restored by _restore_heartbeat_module_globals autouse fixture.
+
+        pool = _OneShotFastFailPool(asyncpg.PostgresConnectionError("boom"))
+        deps = _make_deps(
+            heartbeat_pool=pool, heartbeat_interval=interval, max_heartbeat_failures=1
+        )
+        shutdown = asyncio.Event()
+        task = asyncio.create_task(heartbeat_loop(deps, new_uuid(), shutdown))
+
+        # Event-driven, on the counter-flip hook: the failure signal fires in
+        # the same event-loop turn as the increment (before the retry's
+        # backoff wait can start), the success signal on the retry's reset.
+        await _wait_for_heartbeat_failures(deps, at_least=1)
+        failed_at = loop.time()
+        await _wait_for_heartbeat_failures(deps, exactly=0)
+        recovered_at = loop.time()
+        # The isolate observation must land before the test's own
+        # shutdown.set(): the loop is parked in its inter-tick wait, and
+        # nothing but a threshold trip could have isolated it.
+        assert not isolate_calls, (
+            "one transient failure plus a successful prompt retry must not "
+            "consume the isolate threshold (max_heartbeat_failures=1 here: any "
+            "second counted failure would have isolated the worker)"
+        )
+
+        shutdown.set()
+        await task
+
+        assert len(misses) == 1, (
+            f"one fast transient failure must cost exactly one heartbeat miss, "
+            f"got {len(misses)} (the prompt retry is a normal tick, its success "
+            f"resets the ledger - it must not record a second miss)"
+        )
+        assert deps.heartbeat_failures == 0
+        retry_gap = recovered_at - failed_at
+        assert retry_gap == pytest.approx(0.25 * interval, abs=1e-6), (
+            f"the recovery beat after one fast transient failure landed "
+            f"{retry_gap:.6f}s after the failure, not the documented quarter-"
+            f"interval retry backoff. A failed tick is not a beat: sleeping the "
+            f"full remaining interval after a tick that failed instantly pushes "
+            f"the gap between good beats to 2x interval, the reclaim deadline "
+            f"the heartbeat_timeout >= 2x interval sizing calls safe, while a hot "
+            f"spin would re-enter with no backoff at all."
+        )
+
+    run_virtual(scenario)
 
 
-async def test_repeated_failures_isolate_at_the_documented_tick_without_hammering() -> None:
+def test_repeated_failures_isolate_at_the_documented_tick_without_hammering() -> None:
     """The backoff applies PER FAILURE, and the isolate contract is
     unchanged: a tick that fails repeatedly still isolates on the
     (max_heartbeat_failures + 1)-th consecutive failure.
 
     The prompt retry shortens each failed cycle (failure -> backoff ->
     next failure), so the same tick-count contract arrives in less
-    wall-clock time; the pacing bounds here pin that the cycles are
-    neither a hot spin (each failure still pays a real backoff) nor the
-    old full-interval wait (the cascade no longer drags the isolate
-    decision toward the lease deadline it must stay inside - see
-    _lease_renewal_threshold's cascade floor, which bounds from above and
-    is only satisfied more comfortably by shorter cycles).
+    virtual time; the exact slice pins that the cycles are neither a hot
+    spin (each failure still pays a real backoff) nor the old
+    full-interval wait (the cascade no longer drags the isolate decision
+    toward the lease deadline it must stay inside - see
+    _lease_renewal_threshold's cascade floor, which bounds from above and is
+    only satisfied more comfortably by shorter cycles).
     """
-    import taskq.worker.heartbeat as hb_mod
-
-    await _patch_tick_duration(lambda v: None)
-    isolate_calls: list[tuple[WorkerDeps, UUID, asyncio.Event]] = []
-
-    async def fake_isolate(deps: WorkerDeps, worker_id: UUID, shutdown: asyncio.Event) -> None:
-        isolate_calls.append((deps, worker_id, shutdown))
-        shutdown.set()
-
-    hb_mod.isolate_self = fake_isolate  # type: ignore[method-assign] # Why: restored by _restore_heartbeat_module_globals autouse fixture.
-
     interval = 1.0
-    pool = FakePool(fail_acquire_with=asyncpg.PostgresConnectionError("boom"))
-    # 20.0 >= the cascade floor at this interval:
-    # max(1.0, 2.0) + 4 * (1.0 + 2.0) = 14.
-    deps = _make_deps(
-        heartbeat_pool=pool,
-        heartbeat_interval=interval,
-        lock_lease=20.0,
-        max_heartbeat_failures=3,
-    )
-    shutdown = asyncio.Event()
-    started_at = time.monotonic()
-    task = asyncio.create_task(heartbeat_loop(deps, new_uuid(), shutdown))
 
-    # The loop isolates on the 4th consecutive failure (3 + 1); the hook
-    # fires in the same turn as that increment, before the loop can
-    # cycle again.
-    await _wait_for_heartbeat_failures(deps, at_least=4)
-    isolated_at = time.monotonic()
-    assert deps.heartbeat_failures == 4, (
-        f"isolation must fire on exactly the (max + 1)-th consecutive "
-        f"failure, got {deps.heartbeat_failures}"
-    )
-    await task
-    assert len(isolate_calls) == 1
+    async def scenario() -> None:
+        import taskq.worker.heartbeat as hb_mod
 
-    cascade_span = isolated_at - started_at
-    # Four failed cycles at a quarter-interval backoff each: ~1s of
-    # waits. A hot spin would land far under half a second; the old
-    # full-interval-sleep pacing needed ~4s.
-    assert cascade_span > 0.5 * interval, (
-        f"four consecutive failed ticks completed in {cascade_span:.3f}s - "
-        f"the retry backoff must be a real bounded wait per failure, not a "
-        f"hot spin against the pool"
-    )
-    assert cascade_span < 2.5 * interval, (
-        f"the isolate decision on the 4th consecutive failure took "
-        f"{cascade_span:.3f}s ({cascade_span / interval:.2f}x the interval) - "
-        f"failed ticks must retry promptly on a bounded backoff, not sleep "
-        f"the full interval after each failure, which drags the cascade "
-        f"toward the lease deadline the (F+1)-gap floor has to stay inside"
-    )
+        loop = asyncio.get_running_loop()
+        await _patch_tick_duration(lambda v: None)
+        isolate_calls: list[tuple[WorkerDeps, UUID, asyncio.Event]] = []
+
+        async def fake_isolate(deps: WorkerDeps, worker_id: UUID, shutdown: asyncio.Event) -> None:
+            isolate_calls.append((deps, worker_id, shutdown))
+            shutdown.set()
+
+        hb_mod.isolate_self = fake_isolate  # type: ignore[method-assign] # Why: restored by _restore_heartbeat_module_globals autouse fixture.
+
+        pool = FakePool(fail_acquire_with=asyncpg.PostgresConnectionError("boom"))
+        # 20.0 >= the cascade floor at this interval:
+        # max(1.0, 2.0) + 4 * (1.0 + 2.0) = 14.
+        deps = _make_deps(
+            heartbeat_pool=pool,
+            heartbeat_interval=interval,
+            lock_lease=20.0,
+            max_heartbeat_failures=3,
+        )
+        shutdown = asyncio.Event()
+        started_at = loop.time()
+        task = asyncio.create_task(heartbeat_loop(deps, new_uuid(), shutdown))
+
+        # The loop isolates on the 4th consecutive failure (3 + 1); the hook
+        # fires in the same turn as that increment, before the loop can
+        # cycle again.
+        await _wait_for_heartbeat_failures(deps, at_least=4)
+        isolated_at = loop.time()
+        assert deps.heartbeat_failures == 4, (
+            f"isolation must fire on exactly the (max + 1)-th consecutive "
+            f"failure, got {deps.heartbeat_failures}"
+        )
+        await task
+        assert len(isolate_calls) == 1
+
+        cascade_span = isolated_at - started_at
+        # Four failed ticks, three quarter-interval backoffs between them:
+        # the fourth failure isolates instead of waiting. A hot spin would
+        # land at zero; the old full-interval-sleep pacing needed ~3s here.
+        assert cascade_span == pytest.approx(0.75 * interval, abs=1e-6), (
+            f"the isolate decision on the 4th consecutive failure landed at "
+            f"{cascade_span:.6f}s, not the three quarter-interval backoffs a "
+            f"repeatedly failing tick pays. A shorter span means the backoff was "
+            f"skipped (a hot spin against the pool); a longer one means each "
+            f"failure slept the full interval, which drags the cascade toward "
+            f"the lease deadline the (F+1)-gap floor has to stay inside"
+        )
+
+    run_virtual(scenario)
 
 
 # ── Isolation after max_heartbeat_failures+1 failures ──────────────
@@ -1056,71 +1059,108 @@ async def test_transient_failure_control_unchanged() -> None:
     assert isolate_calls[0][2] is shutdown
 
 
-async def test_unexpected_failure_counter_resets_after_success() -> None:
+def _unexpected_failure_reset_timeline(
+    *, heartbeat_interval: float, stall_on_failure: float | None = None
+) -> list[tuple[int, float]]:
+    """Drive two unexpected tick failures, swap in a healthy pool, and return
+    the ``(consecutive failures, loop time)`` of every ledger flip observed.
+
+    ``stall_on_failure`` freezes the loop for that long on every failure from
+    the second on, so those failed ticks outrun the interval and take the
+    loop's zero-wait path (one cooperative yield before it re-enters) instead
+    of the inter-tick wait.
+    """
+
+    async def scenario() -> list[tuple[int, float]]:
+        import taskq.worker.heartbeat as hb_mod
+
+        loop = asyncio.get_running_loop()
+        assert isinstance(loop, VirtualClockLoop), "the helper runs on run_virtual's loop"
+        await _patch_tick_duration(lambda v: None)
+        observed: list[tuple[int, float]] = []
+        prev_update = hb_mod.update_heartbeat_consecutive_failures
+
+        def _record_and_stall(worker_id: str, count: int) -> None:
+            prev_update(worker_id, count)
+            observed.append((count, loop.time()))
+            if stall_on_failure is not None and count >= 2:
+                loop.inject_stall(stall_on_failure)
+
+        pool = FakePool(
+            fail_execute_with=asyncpg.InsufficientPrivilegeError("permission denied for table jobs")
+        )
+        deps = _make_deps(heartbeat_pool=pool, heartbeat_interval=heartbeat_interval)
+        shutdown = asyncio.Event()
+        hb_mod.update_heartbeat_consecutive_failures = _record_and_stall  # type: ignore[method-assign] # Why: restored by _restore_heartbeat_module_globals autouse fixture.
+        task = asyncio.create_task(heartbeat_loop(deps, new_uuid(), shutdown))
+        await _wait_for_heartbeat_failures(deps, at_least=2)
+        assert deps.heartbeat_failures >= 2
+
+        healthy = FakePool()
+        deps.heartbeat_pool = healthy  # type: ignore[arg-type]
+        # The swap is synchronous, so the hook is installed before the loop's
+        # next tick can run; the wait fires on that first successful tick,
+        # the exact point the counter resets to 0.
+        await _wait_for_heartbeat_failures(deps, exactly=0)
+        assert deps.heartbeat_failures == 0
+        shutdown.set()
+        await task
+        return observed
+
+    return run_virtual(scenario)
+
+
+def test_unexpected_failure_counter_resets_after_success() -> None:
     """A successful tick resets the count after unexpected failures too.
 
     The unexpected arm must carry the transient arm's full ledger
     semantics, not just the increment: an isolated surprise (one bad
     statement shape, a transient driver hiccup outside the set) must be
     forgiven by the next good tick, the same reset-on-success contract
-    UnexpectedLoopErrorGuard enforces for the leader loops.
+    UnexpectedLoopErrorGuard enforces for the leader loops. The observed
+    ledger timeline pins that the reset follows the second failure directly,
+    so no third counted failure raced ahead of the pool swap.
     """
-    await _patch_tick_duration(lambda v: None)
-    pool = FakePool(
-        fail_execute_with=asyncpg.InsufficientPrivilegeError("permission denied for table jobs")
+    observed = _unexpected_failure_reset_timeline(heartbeat_interval=0.5)
+
+    assert [count for count, _ in observed] == [1, 2, 0], (
+        f"the ledger must read 1, 2, then the reset to 0; got "
+        f"{[count for count, _ in observed]}. A third counted failure means the "
+        f"loop ran a tick ahead of the pool swap, so the recovery never got its "
+        f"chance to forgive the blip"
     )
-    deps = _make_deps(heartbeat_pool=pool)
-    shutdown = asyncio.Event()
-    worker_id = new_uuid()
-    task = asyncio.create_task(heartbeat_loop(deps, worker_id, shutdown))
-    await _wait_for_heartbeat_failures(deps, at_least=2)
-    assert deps.heartbeat_failures >= 2
-
-    healthy = FakePool()
-    deps.heartbeat_pool = healthy  # type: ignore[arg-type]
-    # The swap is synchronous, so the hook is installed before the loop's
-    # next tick can run; the wait fires on that first successful tick -
-    # the exact point the counter resets to 0.
-    await _wait_for_heartbeat_failures(deps, exactly=0)
-    assert deps.heartbeat_failures == 0
-    shutdown.set()
-    await task
 
 
-async def test_unexpected_failure_counter_resets_after_success_under_tick_overrun(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Deterministic pin for the tick-ahead race in
-    ``test_unexpected_failure_counter_resets_after_success``: when CI
-    scheduling stalls push failure ticks 2 and 3 past ``heartbeat_interval``
-    (driving ``remaining == 0.0`` so the loop skips its inter-tick sleep), a
-    free-running unbounded failing pool races through failures 3 and 4 into
-    ``isolate_self`` before the test coroutine can swap in the healthy pool."""
-    import taskq.worker.heartbeat as hb_mod
-    from tests._ns_patch import patch_ns
+def test_unexpected_failure_counter_resets_after_success_under_tick_overrun() -> None:
+    """The reset holds when the failed tick overruns the heartbeat interval.
 
-    real_monotonic = time.monotonic
-    stall_offset = 0.0
+    A failed tick that outruns the interval owes no inter-tick wait
+    (``remaining`` is already zero), so the loop re-enters after a single
+    cooperative yield. That yield is what lets the caller's pool swap land
+    between two ticks: without it a free-running unbounded failing pool would
+    race through the next failures into ``isolate_self`` before the swap
+    could happen. The virtual timeline makes both halves exact: the stall is
+    injected into the loop clock, the ledger still reads 1, 2, 0, and the
+    recovery lands on the far side of the injected stall with no cadence wait
+    in between.
+    """
+    stall = 0.6  # longer than the interval, so the failed tick overruns it
+    observed = _unexpected_failure_reset_timeline(heartbeat_interval=0.5, stall_on_failure=stall)
 
-    def _stalling_monotonic() -> float:
-        return real_monotonic() + stall_offset
-
-    prev_update = hb_mod.update_heartbeat_consecutive_failures
-
-    def _stall_on_failure_ticks(worker_id: str, count: int) -> None:
-        nonlocal stall_offset
-        prev_update(worker_id, count)
-        if count in (2, 3):
-            stall_offset += 0.6
-
-    async def _fake_isolate(deps: WorkerDeps, worker_id: UUID, shutdown: asyncio.Event) -> None:
-        shutdown.set()
-
-    patch_ns(monkeypatch, hb_mod, "time", monotonic=_stalling_monotonic)
-    hb_mod.update_heartbeat_consecutive_failures = _stall_on_failure_ticks
-    hb_mod.isolate_self = _fake_isolate  # type: ignore[method-assign] # Why: restored by the autouse fixtures.
-
-    await test_unexpected_failure_counter_resets_after_success()
+    assert [count for count, _ in observed] == [1, 2, 0], (
+        f"the ledger must read 1, 2, then the reset to 0; got "
+        f"{[count for count, _ in observed]}. A third counted failure means the "
+        f"overrunning tick re-entered without yielding, so the swap lost the race "
+        f"and the worker isolated on a blip it would have forgiven"
+    )
+    second_failure_at = observed[1][1]
+    reset_at = observed[2][1]
+    assert reset_at - second_failure_at == pytest.approx(stall, abs=1e-6), (
+        f"the recovery landed {reset_at - second_failure_at:.6f}s after the "
+        f"overrunning failure, not {stall}s. The stall is when the loop "
+        f"re-entered, so a longer span means the overrun tick also waited out "
+        f"cadence it had already spent"
+    )
 
 
 # ── TRANSIENT_PG_ERRORS membership is the load-bearing classification ──
@@ -1539,49 +1579,55 @@ class _SlowSecondAcquirePool(FakePool):
             yield conn
 
 
-async def test_lock_ttl_sample_is_the_lease_minus_the_gap_between_renewals() -> None:
+def test_lock_ttl_sample_is_the_lease_minus_the_gap_between_renewals() -> None:
     """The histogram must never record ``lock_lease`` (the
     configured constant) - a heartbeat running late could never move
     that. It must record the lease the previous renewal stamped minus the
     time until this one landed: nothing on the first renewal (no reference
-    yet), and a sample below the lease by at least the delay on a delayed
-    tick."""
+    yet), the lease minus the stall on the delayed tick, and the lease minus
+    the shortened gap on the tick that follows it.
+
+    The virtual clock makes both samples exact: the stalled acquire costs
+    precisely the stall, and the tick cadence is anchored to the tick's start
+    rather than its end.
+    """
     import taskq.worker.heartbeat as hb_mod
 
     interval, lease, stall = 0.5, 18.0, 0.3
-    samples: list[float] = []
-    two_samples = asyncio.Event()
 
-    def _capture(worker_id: str, remaining: float) -> None:
-        samples.append(remaining)
-        if len(samples) >= 2:
-            two_samples.set()
+    async def scenario() -> None:
+        samples: list[float] = []
+        two_samples = asyncio.Event()
 
-    saved = hb_mod.record_lock_expires_in_seconds
-    hb_mod.record_lock_expires_in_seconds = _capture
-    try:
-        pool = _SlowSecondAcquirePool(stall)
-        deps = _make_deps(heartbeat_pool=pool, heartbeat_interval=interval, lock_lease=lease)
-        shutdown = asyncio.Event()
-        task = asyncio.create_task(heartbeat_loop(deps, new_uuid(), shutdown))
+        def _capture(worker_id: str, remaining: float) -> None:
+            samples.append(remaining)
+            if len(samples) >= 2:
+                two_samples.set()
+
+        saved = hb_mod.record_lock_expires_in_seconds
+        hb_mod.record_lock_expires_in_seconds = _capture
         try:
-            await wait_for(two_samples, timeout=5.0)
-        finally:
-            shutdown.set()
-            await task
-    finally:
-        hb_mod.record_lock_expires_in_seconds = saved
+            pool = _SlowSecondAcquirePool(stall)
+            deps = _make_deps(heartbeat_pool=pool, heartbeat_interval=interval, lock_lease=lease)
+            shutdown = asyncio.Event()
+            task = asyncio.create_task(heartbeat_loop(deps, new_uuid(), shutdown))
+            try:
+                await wait_for(two_samples, timeout=5.0)
+            finally:
+                shutdown.set()
+                await task
 
-    delayed, recovered = samples[0], samples[1]
-    assert delayed <= lease - (interval + stall) + 0.05, (
-        f"the delayed renewal must report the lease minus its gap, got {delayed}"
-    )
-    assert 0.0 < delayed < lease
-    # Three renewals landed, two samples: the first renewal measures nothing.
-    assert pool.acquire_count >= 3
-    # The cadence is anchored to tick start, so the renewal after a late
-    # one lands early and its sample climbs back toward the lease.
-    assert delayed < recovered < lease
+            # Three renewals landed, two samples: the first renewal has no
+            # reference to measure against.
+            assert pool.acquire_count == 3
+            assert samples == pytest.approx(
+                [lease - (interval + stall), lease - (interval - stall)], abs=1e-6
+            ), f"the samples must be the lease minus each renewal gap, got {samples}"
+            assert all(0.0 < sample < lease for sample in samples)
+        finally:
+            hb_mod.record_lock_expires_in_seconds = saved
+
+    run_virtual(scenario)
 
 
 # ── OTel consecutive_failures gauge callback wired ──────────────
@@ -2488,7 +2534,7 @@ class _SharedConnPool(FakePool):
 
 class _DrainController(_RecordingController):
     """Cancel controller whose post-tx drain takes ``drain`` seconds;
-    records whether the drain started."""
+    records the loop time the drain started."""
 
     def __init__(self, drain: float) -> None:
         super().__init__()
@@ -2496,7 +2542,7 @@ class _DrainController(_RecordingController):
         self.post_tx_calls: list[float] = []
 
     async def run_post_tx(self) -> None:
-        self.post_tx_calls.append(time.monotonic())
+        self.post_tx_calls.append(asyncio.get_running_loop().time())
         await asyncio.sleep(self._drain)
 
 
@@ -2506,10 +2552,11 @@ async def _run_budget_tick(
     heartbeat_command_timeout: float,
     cancel_controller: object | None = None,
 ) -> tuple[WorkerDeps, float]:
-    """One heartbeat tick with a configurable command budget.
+    """One heartbeat tick with a configurable command budget, on the caller's
+    loop (the budget tests drive it through ``run_virtual``).
 
     Returns (deps, the tick's own recorded duration - the histogram
-    value, not wall clock around the loop's post-tick wait)."""
+    value, not the loop's post-tick wait)."""
     import taskq.worker.heartbeat as hb_mod
 
     deps = _make_deps(
@@ -2542,9 +2589,9 @@ async def _run_budget_tick(
     return deps, recorded[0]
 
 
-async def test_the_tick_command_budget_cuts_a_brownout_tick() -> None:
-    """The reproduced attack shape, at unit speed: a tick whose
-    statements each take just under the per-query timeout would, under
+def test_the_tick_command_budget_cuts_a_brownout_tick() -> None:
+    """The reproduced brownout shape, on an exact virtual timeline: a tick
+    whose statements each take just under the per-query timeout would, under
     the OLD per-statement accounting, run two of them and cut on the
     third - ~3x the command timeout in total, the gap the tail-less
     floor assumed away. Under the single budget the tick is CUT at one command
@@ -2552,13 +2599,15 @@ async def test_the_tick_command_budget_cuts_a_brownout_tick() -> None:
     rollback and close SHARE the budget's remainder (never a second full
     budget) - terminates the connection immediately, the server rolling
     the transaction back on disconnect. The tick counts as exactly one
-    transient failure."""
+    transient failure and costs exactly one budget."""
     budget = 0.06
     # Three statements at 0.8x the budget each: per-statement, all three
     # are legal (2.4x the budget in total before the tick is done).
     conn = _SlowConn(per_statement=budget * 0.8)
     pool = _SharedConnPool(conn)
-    deps, tick_duration = await _run_budget_tick(pool, heartbeat_command_timeout=budget)
+    deps, tick_duration = run_virtual(
+        lambda: _run_budget_tick(pool, heartbeat_command_timeout=budget)
+    )
 
     assert deps.heartbeat_failures == 1, "the cut tick must count as exactly one failure"
     # The budget cut the tick inside its second statement (the first
@@ -2570,7 +2619,7 @@ async def test_the_tick_command_budget_cuts_a_brownout_tick() -> None:
         "timeout"
     )
     # The teardown found the budget exhausted (the close's bound is the
-    # remainder, shared with the rollback - here ~zero), so it did not
+    # remainder, shared with the rollback - here zero), so it did not
     # wait for a graceful close: it terminated, and the server rolls the
     # transaction back on disconnect. The unguarded teardown hands the
     # close a second full budget; the shared remainder is what holds the
@@ -2580,24 +2629,27 @@ async def test_the_tick_command_budget_cuts_a_brownout_tick() -> None:
         "close may not burn a second command budget the rollback's "
         "remainder cannot cover"
     )
-    # And the whole tick stayed inside the model's bound: acquire (~0
+    # And the whole tick stayed inside the model's bound: acquire (zero
     # here) + one budget covering the sequence and the teardown.
-    assert tick_duration < 2 * budget, (
-        f"the brownout tick took {tick_duration:.3f}s - more than the "
-        "single shared budget; the per-statement shape (2.4x the budget "
-        "before even reaching the third statement) escaped again, or the "
-        "teardown spent a second budget"
+    assert tick_duration == pytest.approx(budget, abs=1e-6), (
+        f"the brownout tick took {tick_duration:.6f}s, not the single shared "
+        "budget. A longer span means the per-statement shape escaped again or "
+        "the teardown spent a second budget; a shorter one means the cut fired "
+        "early"
     )
 
 
-async def test_an_ordinary_statement_failure_rolls_back_within_the_budget() -> None:
+def test_an_ordinary_statement_failure_rolls_back_within_the_budget() -> None:
     """A statement that fails on its own (a PG error, not the budget)
     takes the rollback path - bounded by the budget's REMAINDER - and
     the connection stays pooled (not closed)."""
     budget = 0.06
-    conn = _SlowConn(per_statement=0.001, fail_on=2)
+    per_statement = 0.001
+    conn = _SlowConn(per_statement=per_statement, fail_on=2)
     pool = _SharedConnPool(conn)
-    deps, _tick = await _run_budget_tick(pool, heartbeat_command_timeout=budget)
+    deps, tick_duration = run_virtual(
+        lambda: _run_budget_tick(pool, heartbeat_command_timeout=budget)
+    )
 
     # asyncpg.PostgresSyntaxError is not transient: it takes the
     # unexpected-error arm, which counts toward the same isolate threshold
@@ -2606,9 +2658,12 @@ async def test_an_ordinary_statement_failure_rolls_back_within_the_budget() -> N
     assert deps.heartbeat_failures == 1
     assert not conn.closed, "an ordinary failure must roll back and pool the conn"
     assert len(conn.statement_calls) == 2
+    # The rollback fit the remainder: the tick cost only the statement it
+    # waited on, with no extra budget spent on teardown.
+    assert tick_duration == pytest.approx(per_statement, abs=1e-6)
 
 
-async def test_post_tx_is_deferred_when_the_budget_is_exhausted() -> None:
+def test_post_tx_is_deferred_when_the_budget_is_exhausted() -> None:
     """When the tick's budget is spent, the post-tx drain is DEFERRED to
     the next tick (the controller's deque persists) rather than running
     unbudgeted - an expired asyncio.timeout does not re-cancel an await
@@ -2618,11 +2673,14 @@ async def test_post_tx_is_deferred_when_the_budget_is_exhausted() -> None:
     conn = _SlowConn(per_statement=budget * 0.8)  # the tx is cut mid-statement
     pool = _SharedConnPool(conn)
     ctrl = _DrainController(drain=0.2)
-    deps, _tick = await _run_budget_tick(
-        pool, heartbeat_command_timeout=budget, cancel_controller=ctrl
+    deps, tick_duration = run_virtual(
+        lambda: _run_budget_tick(pool, heartbeat_command_timeout=budget, cancel_controller=ctrl)
     )
 
     assert deps.heartbeat_failures == 1
+    assert tick_duration == pytest.approx(budget, abs=1e-6), (
+        "the tick must end at the budget, not later: the deferred drain spent nothing"
+    )
     # The cut landed before the tick even reached the hook (it runs
     # after the three writes) - and the drain is deferred rather than
     # run unbudgeted: the controller's deque keeps the entry for the
@@ -2633,7 +2691,7 @@ async def test_post_tx_is_deferred_when_the_budget_is_exhausted() -> None:
     )
 
 
-async def test_a_post_tx_cut_is_one_conservative_failure_after_a_committed_tx() -> None:
+def test_a_post_tx_cut_is_one_conservative_failure_after_a_committed_tx() -> None:
     """A healthy transaction whose post-tx drain outruns the budget's
     remainder counts the tick as one failure (conservative: the failure
     counter moves even though the committed transaction's renewals have
@@ -2642,14 +2700,18 @@ async def test_a_post_tx_cut_is_one_conservative_failure_after_a_committed_tx() 
     conn = _SlowConn(per_statement=0.001)  # the tx commits almost instantly
     pool = _SharedConnPool(conn)
     ctrl = _DrainController(drain=5.0)  # the drain outruns the remainder
-    deps, _tick = await _run_budget_tick(
-        pool, heartbeat_command_timeout=budget, cancel_controller=ctrl
+    deps, tick_duration = run_virtual(
+        lambda: _run_budget_tick(pool, heartbeat_command_timeout=budget, cancel_controller=ctrl)
     )
 
     assert ctrl.post_tx_calls, "the drain started (the budget had remainder)"
     assert deps.heartbeat_failures == 1, (
         "a post-tx budget cut is one transient failure (the TimeoutError "
         "propagates on the healthy-tick path), not zero and not two"
+    )
+    assert tick_duration == pytest.approx(budget, abs=1e-6), (
+        "the committed tick plus its cut drain must end exactly at the budget: "
+        "the drain rides the remainder the transaction left"
     )
 
 

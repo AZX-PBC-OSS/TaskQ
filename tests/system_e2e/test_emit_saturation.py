@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import signal
+import subprocess
 import sys
 import time
 import uuid
@@ -27,11 +28,18 @@ import pytest
 from asyncpg.transaction import Transaction
 
 from taskq import TaskQ
+from taskq._reaper import reap_cancelled_child
 from taskq.constants import wake_channel
 from taskq.testing.fixtures import ModulePgSchema
+from taskq.testing.health import unique_health_sock_path
 from taskq.workflows import FlowRunner, cancel_workflow_run
 from tests.system_e2e import _emit_saturation_worker as sample
-from tests.system_e2e._harness import WorkerProc, graceful_stop, reap, spawn_joined_worker
+from tests.system_e2e._harness import (
+    WorkerProc,
+    graceful_stop,
+    reap,
+    spawn_joined_worker_from_pool,
+)
 from tests.system_e2e._wf_harness import row_lock_waiters
 
 pytestmark = [pytest.mark.system, pytest.mark.integration]
@@ -80,31 +88,27 @@ async def _spawn_one(
     queues: str = _QUEUES,
     concurrency: int = 2,
 ) -> WorkerProc:
-    conn = await pool.acquire()
-    try:
-        return await spawn_joined_worker(
-            conn,
-            dsn,
-            schema,
-            tag=f"emit-saturation-{scenario}-{label}",
-            entry=_ENTRY,
-            log_sink=str(log_dir / f"emit-saturation-system-{scenario}-{label}.worker.log"),
-            extra_env={
-                "EMIT_SATURATION_SCENARIO": scenario,
-                "TASKQ_PG_DSN": _named_dsn(dsn, schema, label),
-                "TASKQ_QUEUES": queues,
-                "TASKQ_MAX_CONCURRENCY": str(concurrency),
-                "TASKQ_LEADER_LEASE": "20",
-                "TASKQ_LOCK_LEASE": "15",
-                "TASKQ_MAX_HEARTBEAT_FAILURES": "10",
-                "TASKQ_POLL_INTERVAL": "0.05",
-                "TASKQ_SWEEP_INTERVAL": "1",
-                "TASKQ_HEARTBEAT_INTERVAL": "0.5",
-                "TASKQ_TERMINATION_GRACE_PERIOD": "15",
-            },
-        )
-    finally:
-        await pool.release(conn)
+    return await spawn_joined_worker_from_pool(
+        pool,
+        dsn,
+        schema,
+        tag=f"emit-saturation-{scenario}-{label}",
+        entry=_ENTRY,
+        log_sink=str(log_dir / f"emit-saturation-system-{scenario}-{label}.worker.log"),
+        extra_env={
+            "EMIT_SATURATION_SCENARIO": scenario,
+            "TASKQ_PG_DSN": _named_dsn(dsn, schema, label),
+            "TASKQ_QUEUES": queues,
+            "TASKQ_MAX_CONCURRENCY": str(concurrency),
+            "TASKQ_LEADER_LEASE": "20",
+            "TASKQ_LOCK_LEASE": "15",
+            "TASKQ_MAX_HEARTBEAT_FAILURES": "10",
+            "TASKQ_POLL_INTERVAL": "0.05",
+            "TASKQ_SWEEP_INTERVAL": "1",
+            "TASKQ_HEARTBEAT_INTERVAL": "0.5",
+            "TASKQ_TERMINATION_GRACE_PERIOD": "15",
+        },
+    )
 
 
 async def _spawn_pair_fixed(
@@ -118,18 +122,24 @@ async def _spawn_pair_fixed(
     concurrency: tuple[int, int] = (2, 2),
 ) -> dict[str, WorkerProc]:
     fleet: dict[str, WorkerProc] = {}
-    for index, label in enumerate(("a", "b")):
-        fleet[label] = await _spawn_one(
-            pool,
-            dsn,
-            schema,
-            scenario,
-            label,
-            log_dir=log_dir,
-            queues=queues[index],
-            concurrency=concurrency[index],
-        )
-    return fleet
+    try:
+        for index, label in enumerate(("a", "b")):
+            fleet[label] = await _spawn_one(
+                pool,
+                dsn,
+                schema,
+                scenario,
+                label,
+                log_dir=log_dir,
+                queues=queues[index],
+                concurrency=concurrency[index],
+            )
+        return fleet
+    except BaseException:
+        # The caller cannot stop a pair it never received.
+        for worker in fleet.values():
+            reap(worker)
+        raise
 
 
 async def _stop_fleet(fleet: dict[str, WorkerProc]) -> dict[str, int]:
@@ -141,6 +151,44 @@ async def _stop_fleet(fleet: dict[str, WorkerProc]) -> dict[str, int]:
             reap(worker)
             codes[label] = int(worker.proc.returncode or 0)
     return codes
+
+
+async def test_a_failed_second_spawn_reaps_the_first_worker(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A partial pair is reaped when its second spawn fails."""
+    proc = subprocess.Popen(  # noqa: ASYNC220  # Why: the real child proves ownership of the first pair member; no loop wait depends on spawning it.
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    worker = WorkerProc(proc=proc, sock_path=unique_health_sock_path("spawn-pair-reap"))
+    attempts = 0
+
+    async def _spawn(*_args: object, **_kwargs: object) -> WorkerProc:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return worker
+        raise RuntimeError("the second worker failed to join")
+
+    import tests.system_e2e.test_emit_saturation as saturation
+
+    monkeypatch.setattr(saturation, "_spawn_one", _spawn)
+    try:
+        with pytest.raises(RuntimeError, match="second worker"):
+            await _spawn_pair_fixed(
+                cast("asyncpg.Pool", None),
+                "postgresql://unused",
+                "unused",
+                "partial-pair",
+                log_dir=tmp_path,
+            )
+        assert proc.poll() is not None, "a partial pair left its first worker running"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
 
 
 async def _source(pool: asyncpg.Pool, schema: str, flow_id: str) -> dict[str, Any]:
@@ -351,6 +399,174 @@ async def _run_probe_batch(
             }
         await asyncio.sleep(0.1)
     raise TimeoutError(f"ordinary baseline offered={expected} completed={latest}")
+
+
+async def _stop_task(task: asyncio.Task[Any], what: str) -> asyncio.CancelledError | None:
+    """Cancel a background helper and wait for the cancellation to land.
+
+    The helper's own failure is reported, never raised over the failure the
+    test is unwinding. A fresh cancellation of the caller is returned so the
+    outer teardown can finish before propagating it."""
+    task.cancel()
+    try:
+        await reap_cancelled_child(task)
+    except asyncio.CancelledError as exc:
+        return exc
+    except Exception as exc:
+        print(f"[emit-saturation] {what} failed while stopping: {exc!r}", flush=True)
+    return None
+
+
+async def _stop_background_tasks(
+    listener_stop: asyncio.Event,
+    listener_task: asyncio.Task[None] | None,
+    producer: asyncio.Task[dict[str, int]] | None,
+    *,
+    primary_failure: bool,
+) -> BaseException | None:
+    """Settle both background helpers before their client and pool close.
+
+    Return a listener failure or fresh caller cancellation for the caller to
+    raise after the fleet and pool are released. When the scenario is already
+    failing, report the listener failure instead and preserve the scenario's
+    own exception. A failed
+    listener must not abort this teardown and strand the producer, including
+    when the listener's failure is cancellation.
+    """
+    listener_stop.set()
+    listener_failure: BaseException | None = None
+    caller_cancellation: asyncio.CancelledError | None = None
+    if listener_task is not None:
+        try:
+            # Shield the task so the outer deadline leaves it pending; a
+            # TimeoutError from the listener itself must remain distinguishable
+            # from the teardown deadline expiring.
+            await asyncio.wait_for(asyncio.shield(listener_task), timeout=15)
+        except TimeoutError as exc:
+            if listener_task.done():
+                listener_failure = exc
+            else:
+                listener_failure = AssertionError(
+                    "the notification listener never drained within 15s of its stop signal: "
+                    "the notices it held are missing from every assertion above"
+                )
+            caller_cancellation = await _stop_task(listener_task, "the notification listener")
+        except BaseException as exc:
+            listener_failure = exc
+            caller_cancellation = await _stop_task(listener_task, "the notification listener")
+    if producer is not None:
+        producer_cancellation = await _stop_task(producer, "the ordinary producer")
+        if producer_cancellation is not None:
+            caller_cancellation = producer_cancellation
+    if caller_cancellation is not None:
+        return caller_cancellation
+    if listener_failure is not None and primary_failure:
+        print(
+            f"[emit-saturation] the notification listener failed during teardown: "
+            f"{listener_failure!r}",
+            flush=True,
+        )
+        return None
+    return listener_failure
+
+
+@pytest.mark.parametrize("primary_failure", [False, True], ids=["green-body", "failed-body"])
+async def test_a_listener_failure_does_not_strand_the_producer(
+    primary_failure: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Both helpers settle, and the scenario's own failure keeps precedence."""
+    listener_error = RuntimeError("the notification insert failed")
+
+    async def _listener() -> None:
+        raise listener_error
+
+    producer_started = asyncio.Event()
+    producer_stopped = asyncio.Event()
+
+    async def _producer() -> dict[str, int]:
+        producer_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            producer_stopped.set()
+        raise AssertionError("the producer only returns after its release gate")
+
+    listener_task = asyncio.create_task(_listener())
+    producer = asyncio.create_task(_producer())
+    try:
+        async with asyncio.timeout(5.0):
+            await producer_started.wait()
+        failure = await _stop_background_tasks(
+            asyncio.Event(), listener_task, producer, primary_failure=primary_failure
+        )
+
+        if primary_failure:
+            assert failure is None
+            assert "the notification listener failed during teardown" in capsys.readouterr().out
+        else:
+            assert failure is listener_error
+        assert producer_stopped.is_set()
+        assert producer.cancelled()
+    finally:
+        if not producer.done():
+            producer.cancel()
+        await reap_cancelled_child(producer)
+
+
+async def test_cancelling_the_caller_during_producer_reap_is_preserved() -> None:
+    """Cancellation of the scenario itself is not mistaken for the producer's."""
+    producer = asyncio.create_task(asyncio.Event().wait())
+    driver = asyncio.create_task(
+        _stop_background_tasks(asyncio.Event(), None, producer, primary_failure=False)
+    )
+    await asyncio.sleep(0)
+
+    driver.cancel()
+    failure = await driver
+
+    assert isinstance(failure, asyncio.CancelledError), (
+        "the caller's cancellation was swallowed as though it were only the producer's"
+    )
+
+
+async def test_a_listener_timeout_error_is_preserved() -> None:
+    """A listener's own timeout is not mistaken for the teardown deadline."""
+    listener_error = TimeoutError("the notification connection timed out")
+
+    async def _listener() -> None:
+        raise listener_error
+
+    listener_task = asyncio.create_task(_listener())
+    failure = await _stop_background_tasks(
+        asyncio.Event(), listener_task, None, primary_failure=False
+    )
+
+    assert failure is listener_error
+
+
+async def test_a_listener_drain_timeout_is_reported_after_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A listener that misses its drain is cancelled and named."""
+
+    async def _expire(_awaitable: object, **kwargs: object) -> None:
+        assert kwargs["timeout"] == 15
+        raise TimeoutError
+
+    monkeypatch.setattr(asyncio, "wait_for", _expire)
+    listener_task = asyncio.create_task(asyncio.Event().wait())
+    try:
+        failure = await _stop_background_tasks(
+            asyncio.Event(), listener_task, None, primary_failure=False
+        )
+
+        assert isinstance(failure, AssertionError)
+        assert "never drained within 15s" in str(failure)
+        assert listener_task.cancelled()
+    finally:
+        if not listener_task.done():
+            listener_task.cancel()
+        await reap_cancelled_child(listener_task)
 
 
 async def _ordinary_producer(
@@ -975,6 +1191,7 @@ async def test_two_workers_saturation_window_and_healthy_wake(
     fleet: dict[str, WorkerProc] = {}
     listener_stop = asyncio.Event()
     listener_task: asyncio.Task[None] | None = None
+    producer: asyncio.Task[dict[str, int]] | None = None
     flow_id: str | None = None
     facts: dict[str, Any] | None = None
     stopped_a = False
@@ -1115,22 +1332,59 @@ async def test_two_workers_saturation_window_and_healthy_wake(
             _save(f"{scenario}-failure-state", await _flow_facts(pool, schema, flow_id))
         raise
     finally:
+        primary_failure = sys.exc_info()[0] is not None
         if stopped_a and "a" in fleet:
             fleet["a"].proc.send_signal(signal.SIGCONT)
-        listener_stop.set()
-        if listener_task is not None:
-            await asyncio.wait_for(listener_task, timeout=15)
-        # Healthy products close only during graceful worker shutdown, after all
-        # body finalization.  Capture and prove that exact owned lifecycle now.
-        if facts is not None:
-            codes = await _stop_fleet(fleet)
-            assert all(code == 0 for code in codes.values()), codes
-            facts["shutdown"] = await _resource_closure_facts(pool, schema, scenario, fleet)
-            facts["shutdown"]["graceful_returncodes"] = codes
-            _save(f"{scenario}-facts", facts)
-        else:
-            await _stop_fleet(fleet)
-        await pool.close()
+        # The producer stops itself only once the gate is released, so a
+        # failure before that leaves it running against a closing pool.
+        # Settle it even when the listener has already failed.
+        listener_failure = await _stop_background_tasks(
+            listener_stop, listener_task, producer, primary_failure=primary_failure
+        )
+        teardown_failed = True
+        try:
+            # Healthy products close only during graceful worker shutdown, after all
+            # body finalization.  Capture and prove that exact owned lifecycle now.
+            if facts is not None:
+                codes = await _stop_fleet(fleet)
+                assert all(code == 0 for code in codes.values()), codes
+                facts["shutdown"] = await _resource_closure_facts(pool, schema, scenario, fleet)
+                facts["shutdown"]["graceful_returncodes"] = codes
+                _save(f"{scenario}-facts", facts)
+            else:
+                await _stop_fleet(fleet)
+            teardown_failed = False
+        except Exception as exc:
+            if listener_failure is not None:
+                print(
+                    "[emit-saturation] the notification listener also failed during teardown: "
+                    f"{listener_failure!r}",
+                    flush=True,
+                )
+            if not primary_failure:
+                raise
+            print(
+                f"[emit-saturation] stopping the fleet failed during teardown: {exc!r}",
+                flush=True,
+            )
+        finally:
+            try:
+                await pool.close()
+            except Exception as exc:
+                if not (primary_failure or teardown_failed):
+                    if listener_failure is not None:
+                        print(
+                            "[emit-saturation] the notification listener also failed during teardown: "
+                            f"{listener_failure!r}",
+                            flush=True,
+                        )
+                    raise
+                print(
+                    f"[emit-saturation] closing the pool failed during teardown: {exc!r}",
+                    flush=True,
+                )
+        if listener_failure is not None and not teardown_failed:
+            raise listener_failure
 
 
 async def _release_children(pool: asyncpg.Pool, schema: str, scenario: str) -> datetime:

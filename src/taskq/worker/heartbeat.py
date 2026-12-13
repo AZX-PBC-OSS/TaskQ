@@ -612,6 +612,11 @@ async def heartbeat_loop(
     cancel_controller: CancelController | None = None,
     cancel_wake_event: asyncio.Event | None = None,
 ) -> None:
+    # Every elapsed time this loop measures comes from the loop's own clock,
+    # the same clock asyncio.timeout and asyncio.sleep wait on: one clock
+    # domain means the command budget's deadline and the timer that enforces
+    # it can never disagree, and the cadence is drivable in tests.
+    loop = asyncio.get_running_loop()
     interval = deps.settings.heartbeat_interval
     lock_lease = timedelta(seconds=deps.settings.lock_lease)
     schema = deps.settings.schema_name
@@ -663,11 +668,11 @@ async def heartbeat_loop(
     # them, and only the count shows it happened.
     observed_holds_released: int = deps.active_jobs.holds_released()
 
-    # Monotonic stamp of the last jobs-lock renewal that landed: the
+    # Loop-clock stamp of the last jobs-lock renewal that landed: the
     # reference the next tick measures its remaining lease against. None
     # until the first renewal, there is nothing to measure before it.
     last_renewal_at: float | None = None
-    # Monotonic stamp of the last at-risk-skip WARNING. A caller hold that
+    # Loop-clock stamp of the last at-risk-skip WARNING. A caller hold that
     # outlives many beats would otherwise warn on every beat; the warning
     # fires on entry and then at most once per reminder interval while the
     # hold persists, and re-arms as soon as a committed beat sees no at-risk
@@ -704,7 +709,7 @@ async def heartbeat_loop(
         # commit confirms, so a rolled-back repair never reports a
         # durability that did not happen.
         restored_registration = False
-        tick_start = time.monotonic()
+        tick_start = loop.time()
         # Whether this tick owes the job statements (lock and reservation-lease
         # renewal, the still-held probe, the claim-loss reconcile, the cancel
         # poll). Skipping them is only safe when this process provably holds
@@ -735,7 +740,7 @@ async def heartbeat_loop(
             budget_deadline: float | None = None
             try:
                 async with deps.heartbeat_pool.acquire(timeout=interval) as conn:
-                    budget_deadline = time.monotonic() + tick_command_budget
+                    budget_deadline = loop.time() + tick_command_budget
                     tx = conn.transaction()
                     try:
                         # one command-timeout for the tick's whole command
@@ -831,7 +836,7 @@ async def heartbeat_loop(
                                     tick_metadata=metadata_payload,
                                 )
                                 restored_registration = True
-                            renewal_at = time.monotonic()
+                            renewal_at = loop.time()
                             # The two statement results the post-commit block
                             # reads, empty when this tick skipped the job DML.
                             jobs_renewed = 0
@@ -983,7 +988,7 @@ async def heartbeat_loop(
                                 # owns these facts. Rolled-back ticks published
                                 # nothing above, so nothing is published here
                                 # either.
-                                now = time.monotonic()
+                                now = loop.time()
                                 if skipped_at_risk:
                                     warn = (
                                         skipped_warning_at is None
@@ -1047,7 +1052,7 @@ async def heartbeat_loop(
                         # tail - measurably past the very cascade floor
                         # the settings validator enforces (the
                         # attack test pins the observed overrun).
-                        left = budget_deadline - time.monotonic()
+                        left = budget_deadline - loop.time()
                         rolled_back = False
                         if left > 0:
                             try:
@@ -1074,7 +1079,7 @@ async def heartbeat_loop(
                             await close_conn_bounded(
                                 conn,  # type: ignore[arg-type]  # Why: PoolConnectionProxy delegates close()/terminate() to the underlying Connection at runtime; pyright's stubs model the proxy as unrelated, the same delegation the run_in_tx call below relies on.
                                 "heartbeat-tick-budget",
-                                max(0.0, budget_deadline - time.monotonic()),
+                                max(0.0, budget_deadline - loop.time()),
                                 family="mid_run",
                             )
                         # Re-raise the tick's original exception (a bare
@@ -1109,7 +1114,7 @@ async def heartbeat_loop(
                     # own (the acquire's own timeout already bounds that
                     # tick).
                     left = (
-                        budget_deadline - time.monotonic()
+                        budget_deadline - loop.time()
                         if budget_deadline is not None
                         else tick_command_budget
                     )
@@ -1141,7 +1146,7 @@ async def heartbeat_loop(
                             )
             deps.heartbeat_failures = 0
             update_heartbeat_consecutive_failures(str(worker_id), 0)
-            tick_duration_s = time.monotonic() - tick_start
+            tick_duration_s = loop.time() - tick_start
             _tick_duration.record(tick_duration_s)
             # The lease the previous beat's UPDATE stamped had this much
             # left when this one landed: lease minus the gap between the
@@ -1182,7 +1187,7 @@ async def heartbeat_loop(
                 is_leader=deps.is_leader.is_set(),
             )
         except TRANSIENT_PG_ERRORS as e:
-            tick_duration_s = time.monotonic() - tick_start
+            tick_duration_s = loop.time() - tick_start
             _tick_duration.record(tick_duration_s)
             _tick_failed = True
             if not _in_tx_failed:
@@ -1202,7 +1207,7 @@ async def heartbeat_loop(
             # as the transient arm (see _failed_tick_ledger): a persistent
             # non-transient error must isolate the worker, not loop
             # forever as a functional zombie whose counter never moves.
-            tick_duration_s = time.monotonic() - tick_start
+            tick_duration_s = loop.time() - tick_start
             _tick_duration.record(tick_duration_s)
             _tick_failed = True
             deps.heartbeat_failures += 1
@@ -1249,7 +1254,7 @@ async def heartbeat_loop(
         # one (each failed cycle is now shorter, which only moves that
         # decision earlier inside the lease the cascade floor sizes -
         # see _lease_renewal_threshold).
-        remaining = max(0.0, interval - (time.monotonic() - tick_start))
+        remaining = max(0.0, interval - (loop.time() - tick_start))
         if _tick_failed:
             remaining = min(remaining, _FAILED_TICK_RETRY_FRACTION * interval)
         if remaining > 0.0 and not shutdown.is_set():

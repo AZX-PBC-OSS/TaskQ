@@ -1,15 +1,26 @@
 """Integration tests for heartbeat live-loop fail-point recovery, isolation
-cadence, claim-crash races, and CPU contention degradation.
+cadence, claim-crash races, and event-loop stall degradation.
+
+The fake-pool scenarios run on the virtual clock (``tests/_virtual_clock``):
+the loop's clock only moves when the loop has nothing left to run, so every
+timeline asserted here is exact. No wall-clock sleep, no tolerance window, and
+no dependence on CI load; a pacing regression fails on the instant it shifts.
+The real-clock proofs live where the real clock is the subject:
+``tests/test_heartbeat_cadence.py`` measures the beat cadence against real
+Postgres under real scheduling, and
+test_the_isolate_decision_fits_the_validator_floor_and_beats_the_lease below
+keeps its cascade on real time against a real lease.
 
 These tests verify behavior across the seams of the heartbeat loop:
 
 1. Beat-gap bounds. Across every tick failure point (pool acquire timeout,
    instant acquire error, mid-tick SQL command failure inside the transaction,
    in-transaction cancel hook failure, and post-transaction drain failure) and
-   subsequent recovery, the worst gap between good beats must remain within
-   ``heartbeat_interval + 2 * heartbeat_command_timeout`` (the bound
-   ``_lease_renewal_threshold`` sizes the renewal gate against), and the
-   recovery beat after a fast failed tick must land within
+   subsequent recovery, the worst failed cycle must stay within
+   ``heartbeat_interval + heartbeat_command_timeout`` (the worst beat gap
+   ``_lease_renewal_threshold`` sizes the renewal gate against), the worst
+   renewal-to-renewal span within ``2 * (interval + command_timeout)``, and
+   the renewal after a fast failed tick must land within
    ``(1 + _FAILED_TICK_RETRY_FRACTION) * interval`` so a single transient blip
    is tolerated under the ``heartbeat_timeout >= 2 * interval`` floor.
 
@@ -23,10 +34,11 @@ These tests verify behavior across the seams of the heartbeat loop:
    interrupt-origin stamp window must leave zero phantom operator cancels,
    zero lost interrupts, and every job in a single legal state.
 
-4. Event-loop CPU contention. Under sustained event-loop contention where
-   every tick still succeeds, the failure counter must not advance, the live
-   worker must never self-isolate, and beat gaps must hold modulo the observed
-   scheduling lag.
+4. Event-loop starvation. When the loop thread is held for a stretch (CPU
+   contention, a GIL-holding body) while every tick still succeeds, the
+   failure counter must not advance, the live worker must never self-isolate,
+   and the beat that was held must be the only late one: the next beat is
+   anchored to the tick's start, so the cadence returns to the interval.
 """
 
 import asyncio
@@ -34,6 +46,7 @@ import contextlib
 import time
 from collections.abc import AsyncGenerator
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 from uuid import UUID
@@ -43,7 +56,7 @@ import pytest
 
 from taskq._ids import new_uuid
 from taskq.settings import WorkerSettings
-from taskq.testing.assertions import wait_for_condition
+from taskq.testing.assertions import pg_now, wait_for_condition
 from taskq.testing.clock import FakeClock
 from taskq.testing.jobs import make_job_row
 from taskq.worker._bootstrap import (  # pyright: ignore[reportPrivateUsage]  # Why: the crash site under test is the spawner's own guard; this test drives it through the real spawner.
@@ -54,6 +67,7 @@ from taskq.worker._consumer import consume_one_job
 from taskq.worker.cancel import ActiveJobRegistry
 from taskq.worker.deps import JobDmlWindow, WorkerDeps
 from taskq.worker.heartbeat import heartbeat_loop
+from tests._virtual_clock import VirtualClockLoop, run_virtual
 from tests.conftest import (  # type: ignore[attr-defined]  # Why: the consumer harness's fakes live in conftest.
     EmptyPayload,
     FakeBackend,
@@ -67,14 +81,35 @@ if TYPE_CHECKING:
 _NOW = datetime(2025, 1, 1, tzinfo=UTC)
 _WORKER_ID = new_uuid()
 
-# Tick timing for the fake-pool runs: small enough that a full scenario
-# finishes in a second or two, large enough that the bounds under assert
-# are not eaten by scheduler jitter.
+# Tick timing for the fake-pool runs. On the virtual clock these are exact
+# spans, so any values work; they stay at settings-plausible magnitudes so
+# the arithmetic under assertion reads like production.
 _I = 0.5  # heartbeat_interval (the settings floor)
 _C = 0.15  # heartbeat_command_timeout
-_EPS = 0.08  # event-loop jitter allowance on every measured bound
-_BEAT_BOUND = _I + 2 * _C + _EPS  # the lease arithmetic's worst beat gap
-_RECOVERY_BOUND = (1 + 0.25) * _I + _EPS  # the prompt-retry promise
+
+#: The only tolerance the migrated timelines allow: the float representation
+#: of the sums they assert (0.1 + 0.2 style drift), never scheduling slack.
+_FLOAT_EPS = 1e-6
+#: The worst failed cycle, tick start to tick start: the pool acquire bounded
+#: by the interval, plus the one command budget its statement sequence and its
+#: teardown share (see _lease_renewal_threshold).
+_CYCLE_BOUND = _I + _C + _FLOAT_EPS
+#: The worst renewal-to-renewal span one failed tick can leave between two good
+#: beats: the last good beat's tail plus one failed cycle.
+_RENEWAL_BOUND = 2 * (_I + _C) + _FLOAT_EPS
+#: The prompt-retry promise: after a fast failed tick, the next renewal lands
+#: within this span of the last one. 0.25 is _FAILED_TICK_RETRY_FRACTION in the
+#: loop; it is spelled out here on purpose, so a change to the retry pacing
+#: fails these timelines instead of moving the expectation with it.
+_RECOVERY_BOUND = (1 + 0.25) * _I + _FLOAT_EPS
+#: The fraction of the interval a ``max_cost`` tick's stalled-but-successful
+#: pool create burns: just under the acquire's own timeout, which is what makes
+#: it the worst tick the enforced budget admits.
+_MAX_COST_ACQUIRE_FRACTION = 0.9
+#: The stretch of loop-thread starvation the ``loop_stalled`` tick shape models.
+#: It stays under the interval so the held beat is late but still catches up on
+#: the grid; a longer stall models a tick that overruns its own interval.
+_STALLED_LOOP_SECONDS = 0.3
 
 
 # ── The scripted-tick harness ────────────────────────────────────────────
@@ -97,12 +132,16 @@ _RECOVERY_BOUND = (1 + 0.25) * _I + _EPS  # the prompt-retry promise
 #: - ``hook_fail``: the in-tx cancel hook raises (its own carve-out).
 #: - ``post_tx_fail``: the tick commits, then the post-ledger post-tx
 #:   drain raises - the last failure point before the wait block.
+#: - ``loop_stalled``: the tick itself is clean, but the loop thread is
+#:   held for ``_STALLED_LOOP_SECONDS`` while it runs (a GIL-holding body,
+#:   CPU contention), so the clock moves without any task running.
 OK = "ok"
 _ACQUIRE_ERROR = "acquire_error"
 _ACQUIRE_TIMEOUT = "acquire_timeout"
 _MAX_COST = "max_cost"
 _HOOK_FAIL = "hook_fail"
 _POST_TX_FAIL = "post_tx_fail"
+_LOOP_STALLED = "loop_stalled"
 
 
 class _ScriptedConn:
@@ -179,8 +218,8 @@ class _ScriptedTx:
     async def commit(self) -> None:
         # The good-beat observation point: the moment the tick's renewal
         # became durable. The lease arithmetic's beat gap is measured
-        # between these.
-        self._commits.append(time.monotonic())
+        # between these, on the loop clock the loop itself paces by.
+        self._commits.append(asyncio.get_running_loop().time())
 
     async def rollback(self) -> None:
         # The teardown's rollback round trip on a hung server: it stalls
@@ -193,7 +232,7 @@ class _ScriptedTx:
 class _ScriptedController:
     """Cancel-controller double scripting ``hook_fail`` / ``post_tx_fail``.
 
-    one script entry per tick: ``run_in_tx`` pops the tick's shape (or,
+    One script entry per tick: ``run_in_tx`` pops the tick's shape (or,
     when the acquire itself failed and ``run_in_tx`` never ran,
     ``run_post_tx`` pops it) so the pool's and the controller's scripts
     stay aligned tick for tick."""
@@ -223,44 +262,69 @@ class _ScriptedPool:
     """One scripted shape per acquire: one tick of the loop per entry.
 
     After the script runs out, ticks succeed (the recovery the scenarios
-    end on). Records every acquire so the tests can count ticks.
+    end on). Records every acquire and every commit so a scenario can read
+    the tick timeline off the loop clock, and sets ``script_done`` when the
+    last scripted tick's connection is released, so the driver stops the loop
+    at the end of the scenario instead of polling for it.
     """
 
     def __init__(self, script: list[str]) -> None:
         self._script = list(script)
-        self._script_length = len(script)
-        self.acquires = 0
+        self._scripted = bool(script)
         self.commits: list[float] = []
         self.starts: list[float] = []
+        #: Set by the last scripted tick's acquire exit (or by the driver when
+        #: the loop ends or isolates early): the scenario has been observed.
+        self.script_done = asyncio.Event()
+        #: One entry per started tick, so a scenario can hand the loop its
+        #: inter-tick wakeup one tick at a time instead of sleeping.
+        self.tick_started: asyncio.Queue[None] = asyncio.Queue()
 
     @property
-    def script_length(self) -> int:
-        return self._script_length
+    def acquires(self) -> int:
+        """How many ticks have started: the isolate record and the assertions
+        both count ticks, so they read the start timeline rather than a
+        counter that could drift from it."""
+        return len(self.starts)
 
     @contextlib.asynccontextmanager
     async def acquire(self, *, timeout: float | None = None) -> AsyncGenerator[_ScriptedConn]:
-        self.starts.append(time.monotonic())
+        loop = asyncio.get_running_loop()
+        self.starts.append(loop.time())
+        self.tick_started.put_nowait(None)
         caller_timeout = timeout if timeout is not None else _I
-        self.acquires += 1
         shape = self._script.pop(0) if self._script else OK
-        if shape == _ACQUIRE_ERROR:
-            raise asyncpg.PostgresConnectionError("simulated: instant connection blip")
-        if shape == _ACQUIRE_TIMEOUT:
-            # Burn the caller's whole acquire allowance: the caller
-            # acquires with timeout=interval, so a sleep just past that
-            # raises TimeoutError (a TRANSIENT_PG_ERRORS member) at
-            # exactly the bound the lease arithmetic sizes against.
-            await asyncio.wait_for(asyncio.sleep(_I * 10), timeout=caller_timeout)
-        if shape == _MAX_COST:
-            # The compound-brownout acquire: a stalled pool create that
-            # still succeeds, just under the caller's timeout (a failover
-            # gray window: accepts connections, answers nothing).
-            await asyncio.sleep(_I * 0.9)
-        stall = shape == _MAX_COST
-        fail_on_call = 0
-        if shape.startswith("mid_command_"):
-            fail_on_call = int(shape.rsplit("_", 1)[1])
-        yield _ScriptedConn(self.commits, fail_on_call, stall)
+        is_last_scripted_tick = self._scripted and not self._script
+        try:
+            if shape == _ACQUIRE_ERROR:
+                raise asyncpg.PostgresConnectionError("simulated: instant connection blip")
+            if shape == _ACQUIRE_TIMEOUT:
+                # Burn the caller's whole acquire allowance: the caller
+                # acquires with timeout=interval, so a sleep just past that
+                # raises TimeoutError (a TRANSIENT_PG_ERRORS member) at
+                # exactly the bound the lease arithmetic sizes against.
+                await asyncio.wait_for(asyncio.sleep(_I * 10), timeout=caller_timeout)
+            if shape == _MAX_COST:
+                # The compound-brownout acquire: a stalled pool create that
+                # still succeeds, just under the caller's timeout (a failover
+                # gray window: accepts connections, answers nothing).
+                await asyncio.sleep(_MAX_COST_ACQUIRE_FRACTION * _I)
+            if shape == _LOOP_STALLED:
+                # The loop thread is held while this tick runs: the clock moves
+                # and no task gets to run in between, which a wall-clock sleep
+                # cannot reproduce deterministically.
+                assert isinstance(loop, VirtualClockLoop), (
+                    "the loop_stalled shape needs run_virtual's clock"
+                )
+                loop.inject_stall(_STALLED_LOOP_SECONDS)
+            stall = shape == _MAX_COST
+            fail_on_call = 0
+            if shape.startswith("mid_command_"):
+                fail_on_call = int(shape.rsplit("_", 1)[1])
+            yield _ScriptedConn(self.commits, fail_on_call, stall)
+        finally:
+            if is_last_scripted_tick:
+                self.script_done.set()
 
 
 def _settings(max_heartbeat_failures: int = 5) -> WorkerSettings:
@@ -269,9 +333,10 @@ def _settings(max_heartbeat_failures: int = 5) -> WorkerSettings:
             "TASKQ_SCHEMA_NAME": "taskq_test",
             "TASKQ_HEARTBEAT_INTERVAL": str(_I),
             "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": str(_C),
-            # The lease must cover the cascade floor the validator
-            # enforces: (F+1) * (I + 2c) at F=5 is 6 * 0.7 = 4.2, and the
-            # lag-watchdog knobs must sit inside the lease beside it.
+            # The lease must cover the cascade floor the settings validator
+            # enforces (see WorkerSettings' lock_lease invariant):
+            # max(I, c) + (F+1) * (I + c) at F=5 is 0.5 + 6 * 0.65 = 4.4, and
+            # the lag-watchdog knobs must sit inside the lease beside it.
             "TASKQ_LOCK_LEASE": "18.0",
             "TASKQ_WATCHDOG_LOOP_LAG_BUDGET": "1.2",
             "TASKQ_WATCHDOG_LOOP_LAG_WARN_BUDGET": "0.5",
@@ -321,10 +386,16 @@ async def _drive(
     isolate_sink: list[int] | None = None,
     isolate_times: list[float] | None = None,
 ) -> MagicMock:
-    """Run the heartbeat loop until the script is exhausted, then a
-    settle beat, and return the deps. Isolation is recorded, never run."""
+    """Run the heartbeat loop through the pool's script, then shut it down.
+
+    The loop runs until the last scripted tick has been observed (or it
+    isolates, or it ends on its own), and every observation is stamped on the
+    loop clock, so the caller reads an exact virtual timeline. Isolation is
+    recorded, never run.
+    """
     import taskq.worker.heartbeat as hb_mod
 
+    loop = asyncio.get_running_loop()
     deps = _deps(pool, max_heartbeat_failures)
     shutdown = asyncio.Event()
 
@@ -334,120 +405,187 @@ async def _drive(
         if isolate_sink is not None:
             isolate_sink.append(pool.acquires)
         if isolate_times is not None:
-            isolate_times.append(time.monotonic())
+            isolate_times.append(loop.time())
         _shutdown.set()
+        pool.script_done.set()
 
     saved = hb_mod.isolate_self
     hb_mod.isolate_self = _recording_isolate  # type: ignore[method-assign]
     task = asyncio.create_task(
         heartbeat_loop(deps, _WORKER_ID, shutdown, cancel_controller=controller)
     )
+    # A loop that ends before the script does (an isolate, an unexpected
+    # death) ends the scenario too: waiting on the script alone would park the
+    # virtual clock and hide how the loop finished.
+    task.add_done_callback(lambda _task: pool.script_done.set())
     try:
-        await wait_for_condition(
-            lambda: pool.acquires >= pool.script_length or shutdown.is_set(),
-            description="scripted heartbeat ticks to execute",
-            timeout=30.0,
-            poll_interval=0.005,
-        )
-        # One settle beat: the final scripted tick's ledger decision and
-        # its commit record land inside the same tick.
-        if not shutdown.is_set():
-            await asyncio.sleep(2.5 * _I)
+        await pool.script_done.wait()
     finally:
         shutdown.set()
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.wait_for(task, timeout=5.0)
-        hb_mod.isolate_self = saved  # type: ignore[method-assign]
+        try:
+            await task
+        finally:
+            hb_mod.isolate_self = saved  # type: ignore[method-assign]
     return deps
 
 
-def _gaps(commits: list[float]) -> list[float]:
-    from itertools import pairwise
+def _gaps(beats: list[float]) -> list[float]:
+    return [b - a for a, b in pairwise(beats)]
 
-    return [b - a for a, b in pairwise(commits)]
+
+def _run_script(
+    script: list[str],
+    *,
+    max_heartbeat_failures: int = 5,
+    isolate_sink: list[int] | None = None,
+    isolate_times: list[float] | None = None,
+) -> tuple[_ScriptedPool, MagicMock]:
+    """Run one scripted tick scenario to the end of its script.
+
+    Builds the pool and the cancel-controller double from the same script, so
+    the hook script can never drift out of step with the pool's ticks, and
+    returns the pool (whose ``starts`` and ``commits`` are the timeline) with
+    the deps (whose failure ledger the tests read).
+    """
+    pool = _ScriptedPool(script)
+    deps = run_virtual(
+        lambda: _drive(
+            pool,
+            max_heartbeat_failures=max_heartbeat_failures,
+            controller=_ScriptedController(script),
+            isolate_sink=isolate_sink,
+            isolate_times=isolate_times,
+        )
+    )
+    return pool, deps
 
 
 # ── 1. Beat-gap bounds across failure and recovery transitions ──────────
+#
+# A tick's whole timeline is a function of its own awaits, so each script
+# below has one exact answer, in virtual seconds from the first tick's start.
+# A fast failure (an instant acquire error, a statement that dies instantly,
+# the cancel hook, the post-tx drain) costs nothing and then waits the
+# quarter-interval prompt retry; an acquire that burns its whole interval
+# allowance overruns the interval and retries at once, so all three fail-point
+# families land on different timelines.
 
 
-def _recovery_gap(commits: list[float]) -> float:
-    """The gap between the last good beat before the failure and the
-    first good beat after it (the first commit gap in a 4-tick script
-    ``[OK, shape, OK, OK]``: commit → recovery-commit)."""
-    gaps = _gaps(commits)
-    assert len(gaps) >= 2
-    return gaps[0]
-
-
-@pytest.mark.load_sensitive  # Why: asserts tight real wall-clock beat-gap and 0.705s prompt-retry recovery bounds (80ms jitter budget).
 @pytest.mark.parametrize(
-    ("shape", "fast"),
+    ("shape", "expected_starts", "expected_commits", "recovery_bound"),
     [
-        (_ACQUIRE_ERROR, True),
-        (_ACQUIRE_TIMEOUT, False),
-        ("mid_command_2", True),
-        ("mid_command_3", True),
-        (_HOOK_FAIL, True),
-        (_POST_TX_FAIL, True),
+        # A fast failure costs nothing, then waits the quarter-interval retry.
+        pytest.param(
+            _ACQUIRE_ERROR,
+            [0.0, 0.5, 0.625, 1.125],
+            [0.0, 0.625, 1.125],
+            _RECOVERY_BOUND,
+            id=_ACQUIRE_ERROR,
+        ),
+        # An acquire that burns its whole allowance overruns the interval, so
+        # the renewal after it lands a full interval later instead.
+        pytest.param(
+            _ACQUIRE_TIMEOUT,
+            [0.0, 0.5, 1.0, 1.5],
+            [0.0, 1.0, 1.5],
+            2 * _I + _FLOAT_EPS,
+            id=_ACQUIRE_TIMEOUT,
+        ),
+        pytest.param(
+            "mid_command_2",
+            [0.0, 0.5, 0.625, 1.125],
+            [0.0, 0.625, 1.125],
+            _RECOVERY_BOUND,
+            id="mid_command_2",
+        ),
+        pytest.param(
+            "mid_command_3",
+            [0.0, 0.5, 0.625, 1.125],
+            [0.0, 0.625, 1.125],
+            _RECOVERY_BOUND,
+            id="mid_command_3",
+        ),
+        pytest.param(
+            _HOOK_FAIL,
+            [0.0, 0.5, 0.625, 1.125],
+            [0.0, 0.625, 1.125],
+            _RECOVERY_BOUND,
+            id=_HOOK_FAIL,
+        ),
+        # The post-tx failure lands after the tick committed, so this tick
+        # contributes a beat as well as a failure and leaves no gap to recover.
+        pytest.param(
+            _POST_TX_FAIL,
+            [0.0, 0.5, 0.625, 1.125],
+            [0.0, 0.5, 0.625, 1.125],
+            _I + _FLOAT_EPS,
+            id=_POST_TX_FAIL,
+        ),
     ],
 )
-async def test_every_fail_point_recovers_inside_the_beat_gap_bound(shape: str, fast: bool) -> None:
+def test_every_fail_point_recovers_inside_the_beat_gap_bound(
+    shape: str,
+    expected_starts: list[float],
+    expected_commits: list[float],
+    recovery_bound: float,
+) -> None:
     """Fail at every point the loop can fail, recover at that point, and
-    hold both bounds: every beat gap ≤ interval + 2*command_timeout, and
-    the recovery beat after a FAST failed tick lands inside
-    (1 + retry fraction) * interval. The first bound is what
-    _lease_renewal_threshold sizes the renewal gate against; the second
-    is the pacing promise that makes the 2x-interval heartbeat_timeout
-    floor tolerate one transient blip."""
-    pool_script = [OK, shape, OK, OK]
-    controller = _ScriptedController(pool_script)
-    pool = _ScriptedPool(pool_script)
-    deps = await _drive(pool, controller=controller)
+    hold every bound on the exact virtual timeline: the failed cycle is
+    within interval + command_timeout (what _lease_renewal_threshold sizes
+    the renewal gate against), renewals stay within
+    2 * (interval + command_timeout), and the recovery gap stays inside the
+    bound for its shape: (1 + retry fraction) * interval after a fast
+    failure, 2 * interval after a full acquire timeout, and interval after
+    a committed post-tx failure.
 
-    assert len(pool.commits) >= 3, (
-        f"expected at least 3 good beats, got {len(pool.commits)} (commits={pool.commits})"
+    The exact starts and commits are the regression pin: a full-interval
+    sleep after a fast failure pushes the recovery beat to 1.0s, and a hot
+    spin (no retry backoff at all) pulls it to 0.5s. Neither can pass here.
+    """
+    script = [OK, shape, OK, OK]
+    pool, deps = _run_script(script)
+
+    assert pool.starts == pytest.approx(expected_starts, abs=_FLOAT_EPS), (
+        f"[{shape}] the tick starts landed at {pool.starts!r}, not the exact "
+        f"timeline {expected_starts!r} the loop's pacing produces"
     )
-    commits = pool.commits[:3]
-    starts = pool.starts[:4]
-    gaps = _gaps(commits)
-    # The tick-start to tick-start cycle bound: max(interval, tick duration),
-    # a failed tick's duration bounded by acquire + budget + teardown.
-    cycle_bound = _I + 2 * _C + _EPS
-    cycle_gaps = _gaps(starts)
-    assert max(cycle_gaps) <= cycle_bound, (
+    assert pool.commits == pytest.approx(expected_commits, abs=_FLOAT_EPS), (
+        f"[{shape}] the renewals landed at {pool.commits!r}, not the exact "
+        f"timeline {expected_commits!r} the loop's pacing produces"
+    )
+
+    cycle_gaps = _gaps(pool.starts)
+    assert max(cycle_gaps) <= _CYCLE_BOUND, (
         f"[{shape}] tick cycle gap of {max(cycle_gaps):.3f}s exceeded the "
-        f"lease arithmetic's worst beat gap {_I + 2 * _C}s "
+        f"lease arithmetic's worst failed cycle {_I + _C}s "
         f"(cycle gaps={cycle_gaps!r}) - the renewal gate's floor no longer "
         "covers what the loop can actually gap"
     )
-    # The renewal-to-renewal bound (what the lease actually consumes): the
-    # last good beat's tail (its cadence sleep, from the renewal point to
-    # the next tick's start) plus one failed cycle.
-    renewal_bound = 2 * (_I + _C) + _EPS
-    assert max(gaps) <= renewal_bound, (
-        f"[{shape}] renewal-to-renewal gap of {max(gaps):.3f}s exceeded "
-        f"the enforced worst renewal span {2 * (_I + _C)}s (gaps={gaps!r}) - "
-        "the lease is consumed faster between good renewals than the floor "
-        "arithmetic accounts for"
+    renewal_gaps = _gaps(pool.commits)
+    assert max(renewal_gaps) <= _RENEWAL_BOUND, (
+        f"[{shape}] renewal-to-renewal gap of {max(renewal_gaps):.3f}s exceeded "
+        f"the enforced worst renewal span {2 * (_I + _C)}s "
+        f"(gaps={renewal_gaps!r}) - the lease is consumed faster between good "
+        "renewals than the floor arithmetic accounts for"
     )
-    if fast:
-        recovery = _recovery_gap(pool.commits)
-        assert recovery <= _RECOVERY_BOUND, (
-            f"[{shape}] recovery beat landed {recovery:.3f}s after the "
-            f"last good beat, past the (1 + retry fraction) * interval promise "
-            f"{_RECOVERY_BOUND:.3f}s (gaps={gaps!r}) - a failed tick is not a "
-            "beat, it must not also consume the inter-beat wait"
-        )
+    assert pool.commits[1] - pool.commits[0] <= recovery_bound, (
+        f"[{shape}] the renewal after the failed tick landed "
+        f"{pool.commits[1] - pool.commits[0]:.3f}s after the last good one, past "
+        f"the pacing promise {recovery_bound:.3f}s (commits={pool.commits!r}) - a "
+        "failed tick is not a beat, it must not also consume the inter-beat "
+        "wait the promise exists to spare it"
+    )
     assert deps.heartbeat_failures == 0, (
         "the recovery beat must reset the ledger - the scenario ends healthy"
     )
 
 
-@pytest.mark.load_sensitive  # Why: asserts tight real wall-clock beat-gap bounds across an 11-tick failure chain (80ms jitter budget).
-async def test_a_failure_chain_holds_the_bound_at_every_link() -> None:
+def test_a_failure_chain_holds_the_bound_at_every_link() -> None:
     """One run, every fail point in sequence, each followed by its
-    recovery: every consecutive good-beat gap holds the bound."""
-    pool_script = [
+    recovery: every consecutive good-beat gap holds the bound, on an exact
+    timeline, so a link that over-waits or hot-spins cannot hide behind an
+    average."""
+    script = [
         OK,
         _ACQUIRE_ERROR,
         OK,
@@ -460,70 +598,76 @@ async def test_a_failure_chain_holds_the_bound_at_every_link() -> None:
         _HOOK_FAIL,
         OK,
     ]
-    controller = _ScriptedController(pool_script)
-    pool = _ScriptedPool(pool_script)
-    await _drive(pool, controller=controller)
+    pool, deps = _run_script(script)
 
-    gaps = _gaps(pool.commits[:7])
-    assert len(gaps) == 6, (
-        f"expected 6 renewal gaps across the failure chain, got {len(gaps)} ({gaps!r})"
+    assert pool.starts == pytest.approx(
+        [0.0, 0.5, 0.625, 1.125, 1.25, 1.75, 1.875, 2.375, 2.875, 3.375, 3.5],
+        abs=_FLOAT_EPS,
+    ), f"the failure chain ran the ticks at {pool.starts!r}"
+    assert pool.commits == pytest.approx(
+        [0.0, 0.625, 1.25, 1.75, 1.875, 2.875, 3.5], abs=_FLOAT_EPS
+    ), f"the failure chain landed its renewals at {pool.commits!r}"
+
+    worst_cycle = max(_gaps(pool.starts))
+    assert worst_cycle <= _CYCLE_BOUND, (
+        f"failure chain tick cycle gap of {worst_cycle:.3f}s exceeded the worst "
+        f"failed cycle {_I + _C}s (starts={pool.starts!r}) - the bound must hold "
+        "at every link, not on average"
     )
-    cycle_gaps = _gaps(pool.starts[:11])
-    worst_cycle = max(cycle_gaps)
-    assert worst_cycle <= _I + 2 * _C + _EPS, (
-        f"failure chain tick cycle gap of {worst_cycle:.3f}s "
-        f"exceeded the worst beat gap {_I + 2 * _C}s "
-        f"(cycle gaps={cycle_gaps!r}) - the bound must hold at every link, "
-        "not on average"
+    worst_renewal = max(_gaps(pool.commits))
+    assert worst_renewal <= _RENEWAL_BOUND, (
+        f"failure chain renewal-to-renewal gap of {worst_renewal:.3f}s exceeded "
+        f"the enforced worst renewal span {2 * (_I + _C)}s "
+        f"(commits={pool.commits!r})"
     )
-    worst_renewal = max(gaps)
-    assert worst_renewal <= 2 * (_I + _C) + _EPS, (
-        f"failure chain renewal-to-renewal gap of "
-        f"{worst_renewal:.3f}s exceeded the enforced worst renewal span "
-        f"{2 * (_I + _C)}s (gaps={gaps!r})"
-    )
+    assert deps.heartbeat_failures == 0
 
 
-@pytest.mark.load_sensitive  # Why: asserts tight real wall-clock beat-gap bounds across consecutive fast failures (80ms jitter budget).
-async def test_consecutive_fast_failures_still_hold_the_bound() -> None:
+def test_consecutive_fast_failures_still_hold_the_bound() -> None:
     """Two consecutive fast failed ticks between good beats: the failed
-    cycles stack, the bound must still hold across the whole outage."""
-    pool_script = [OK, _ACQUIRE_ERROR, "mid_command_2", OK, OK]
-    controller = _ScriptedController(pool_script)
-    pool = _ScriptedPool(pool_script)
-    await _drive(pool, controller=controller)
+    cycles stack, each with its own prompt retry, and the bound must still
+    hold across the whole outage."""
+    script = [OK, _ACQUIRE_ERROR, "mid_command_2", OK, OK]
+    pool, deps = _run_script(script)
 
-    gaps = _gaps(pool.commits[:3])
-    assert len(gaps) == 2, (
-        f"expected 2 renewal gaps across consecutive fast failures, got {len(gaps)} ({gaps!r})"
+    assert pool.starts == pytest.approx([0.0, 0.5, 0.625, 0.75, 1.25], abs=_FLOAT_EPS), (
+        f"two consecutive fast failures ran the ticks at {pool.starts!r}"
     )
-    cycle_gaps = _gaps(pool.starts[:5])
-    worst_cycle = max(cycle_gaps)
-    assert worst_cycle <= _I + 2 * _C + _EPS, (
-        f"two consecutive fast failures cycled {worst_cycle:.3f}s past "
-        f"the worst beat gap {_I + 2 * _C}s (cycle gaps={cycle_gaps!r})"
-    )
-    worst = max(gaps)
-    assert worst <= 2 * (_I + _C) + _EPS, (
-        f"two consecutive fast failures gapped {worst:.3f}s past the "
-        f"enforced worst renewal span {2 * (_I + _C)}s (gaps={gaps!r})"
+    assert pool.commits == pytest.approx([0.0, 0.75, 1.25], abs=_FLOAT_EPS), (
+        f"two consecutive fast failures landed the renewals at {pool.commits!r}"
     )
 
+    worst_cycle = max(_gaps(pool.starts))
+    assert worst_cycle <= _CYCLE_BOUND, (
+        f"two consecutive fast failures cycled {worst_cycle:.3f}s past the worst "
+        f"failed cycle {_I + _C}s (starts={pool.starts!r})"
+    )
+    worst_renewal = max(_gaps(pool.commits))
+    assert worst_renewal <= _RENEWAL_BOUND, (
+        f"two consecutive fast failures gapped {worst_renewal:.3f}s past the "
+        f"enforced worst renewal span {2 * (_I + _C)}s "
+        f"(commits={pool.commits!r})"
+    )
+    assert deps.heartbeat_failures == 0
 
-# ── 2. Ledger honesty: the prompt retry must not double-count ───────────
+
+# ── 2. Ledger honesty and the enforced worst-cost tick ──────────────────
 
 
-async def test_the_prompt_retry_counts_a_blip_exactly_once() -> None:
+def test_the_prompt_retry_counts_a_blip_exactly_once() -> None:
     """One failed tick followed by its prompt-retried recovery: the blip
-    counts exactly once (the recovery resets the ledger to zero), the
-    loop consumes exactly two ticks for the two shapes, and the halfway
-    early warning never fires for a run that peaked at one failure."""
-    pool_script = [_ACQUIRE_ERROR, OK, OK]
-    pool = _ScriptedPool(pool_script)
-    deps = await _drive(pool)
+    counts exactly once (the recovery resets the ledger to zero), the retry
+    lands one quarter interval after the failure, and the beat after it is
+    back on the interval grid."""
+    pool, deps = _run_script([_ACQUIRE_ERROR, OK, OK])
 
-    assert pool.acquires >= 3, f"expected at least 3 scripted acquires, got {pool.acquires}"
-    assert len(pool.commits) >= 2, "expected recovery beat to commit"
+    assert pool.starts == pytest.approx([0.0, 0.125, 0.625], abs=_FLOAT_EPS), (
+        f"the retried tick started at {pool.starts!r}, not one quarter interval "
+        "after the failed tick on the grid of the good beat before it"
+    )
+    assert pool.commits == pytest.approx([0.125, 0.625], abs=_FLOAT_EPS), (
+        f"the recovery beat and its successor committed at {pool.commits!r}"
+    )
     assert deps.heartbeat_failures == 0, (
         "prompt retry double-counted the blip - the failed tick "
         "incremented and its retry left the counter non-zero, so repeated "
@@ -531,85 +675,92 @@ async def test_the_prompt_retry_counts_a_blip_exactly_once() -> None:
     )
 
 
-async def test_post_tx_failures_count_toward_the_isolate_threshold() -> None:
+def test_post_tx_failures_count_toward_the_isolate_threshold() -> None:
     """A post-ledger pre-sleep failure (the post-tx drain raising on an
     otherwise-committed tick) is a failed tick: F consecutive ones must
     isolate on the (F+1)-th, exactly like any other failure point."""
-    pool_script = [_POST_TX_FAIL] * 3
-    controller = _ScriptedController(pool_script)
-    pool = _ScriptedPool(pool_script)
     isolate_sink: list[int] = []
-    await _drive(pool, max_heartbeat_failures=2, controller=controller, isolate_sink=isolate_sink)
+    pool, _ = _run_script([_POST_TX_FAIL] * 3, max_heartbeat_failures=2, isolate_sink=isolate_sink)
 
-    assert isolate_sink, (
-        "post-tx drain failures never reached the isolate threshold - "
-        "the ledger missed the last failure point before the wait block"
+    assert pool.starts == pytest.approx([0.0, 0.125, 0.25], abs=_FLOAT_EPS), (
+        f"each committed-then-failed tick retried a quarter interval later: {pool.starts!r}"
     )
-    assert isolate_sink[0] == 3, (
-        f"post-tx failures isolated at tick {isolate_sink[0]}, "
-        "expected tick 3 (the (F+1)-th consecutive failure)"
+    assert isolate_sink == [3], (
+        f"post-tx failures isolated at ticks {isolate_sink!r}, expected tick 3 "
+        "(the (F+1)-th consecutive failure) - the ledger missed the last "
+        "failure point before the wait block"
     )
 
 
-@pytest.mark.load_sensitive  # Why: asserts tight real wall-clock renewal span across a max-cost brownout tick (80ms jitter budget).
-async def test_a_max_cost_brownout_tick_holds_the_renewal_span() -> None:
+def test_a_max_cost_brownout_tick_holds_the_renewal_span() -> None:
     """The compound-brownout blip - a stalled-but-successful acquire, a
     budget-cut command sequence, a teardown close that stalls to its
     bound - is the worst tick the ENFORCED budget admits. One such blip
     between two good beats must gap the renewals by at most the last
     good beat's tail plus the blip's own enforced cost: two
     (interval + command_timeout) spans."""
-    pool_script = [OK, _MAX_COST, OK]
-    pool = _ScriptedPool(pool_script)
-    await _drive(pool)
+    pool, _ = _run_script([OK, _MAX_COST, OK])
 
-    assert len(pool.commits) >= 2, "expected recovery beat to commit"
+    # The blip's own enforced cost: the stalled-but-successful acquire and the
+    # one command budget its sequence and its teardown share.
+    blip_ends = _I + _MAX_COST_ACQUIRE_FRACTION * _I + _C
+    assert pool.commits == pytest.approx([0.0, blip_ends], abs=_FLOAT_EPS), (
+        f"the recovery beat committed at {pool.commits!r}, not at {_I} + "
+        f"{_MAX_COST_ACQUIRE_FRACTION} * {_I} + {_C} (the interval to the blip's "
+        "start, its stalled acquire, and one command budget it shares with its "
+        "own teardown) - a longer span means the teardown found a second budget "
+        "to spend, a shorter one means the sequence was not cut"
+    )
+    assert pool.starts == pytest.approx([0.0, _I, blip_ends], abs=_FLOAT_EPS)
     renewal_gap = pool.commits[1] - pool.commits[0]
-    assert renewal_gap <= 2 * (_I + _C) + _EPS, (
+    assert renewal_gap <= _RENEWAL_BOUND, (
         f"one max-cost brownout tick gapped renewals by "
         f"{renewal_gap:.3f}s - past the enforced worst renewal span "
         f"{2 * (_I + _C)}s (the last good beat's tail + the blip's own "
-        "acquire + budget + teardown). The teardown's bounded close must "
-        "share the tick's remaining command budget instead of consuming a "
-        "second full command timeout."
+        "acquire + budget + teardown)"
     )
 
 
-@pytest.mark.load_sensitive  # Why: asserts tight real wall-clock cascade duration against the validator floor (80ms jitter budget).
-async def test_the_max_cost_cascade_fits_the_validator_floor() -> None:
+def test_the_max_cost_cascade_fits_the_validator_floor() -> None:
     """F+1 max-cost failed ticks (the validator's own worst cascade, each
     term enforced) from the last good renewal: the isolate decision must
     land inside the cascade floor the settings validator computes from
     the same settings - the lease the validator accepts must outlive the
     cascade its own arithmetic describes. Measured, not modelled: the
     loop runs the real pacing against the scripted worst-case ticks and
-    the decision's wall clock is compared to the floor."""
+    the decision's loop-clock time is compared to the floor."""
     max_failures = 2
-    pool_script = [OK, _MAX_COST, _MAX_COST, _MAX_COST]
-    pool = _ScriptedPool(pool_script)
     isolate_times: list[float] = []
     isolate_sink: list[int] = []
-    deps = await _drive(
-        pool,
+    pool, _ = _run_script(
+        [OK, _MAX_COST, _MAX_COST, _MAX_COST],
         max_heartbeat_failures=max_failures,
         isolate_sink=isolate_sink,
         isolate_times=isolate_times,
     )
-    del deps
 
-    assert isolate_sink, "max-cost cascade never triggered isolation"
-    assert isolate_sink[0] == max_failures + 2, (
-        f"cascade isolated at tick {isolate_sink[0]}; with the seed "
+    assert pool.starts == pytest.approx([0.0, 0.5, 1.1, 1.7], abs=_FLOAT_EPS), (
+        f"the worst-cost cascade ran its ticks at {pool.starts!r}, not back to "
+        "back at the enforced cost with no wait to reclaim"
+    )
+    assert isolate_sink == [max_failures + 2], (
+        f"cascade isolated at tick {isolate_sink!r}; with the seed "
         f"beat first, the (F+1)-th = {max_failures + 1} consecutive failure "
         f"is tick {max_failures + 2}"
     )
     # The last good renewal (the seed tick's commit) -> the isolate decision.
     cascade = isolate_times[0] - pool.commits[0]
+    assert cascade == pytest.approx(
+        _I + (max_failures + 1) * (_MAX_COST_ACQUIRE_FRACTION * _I + _C), abs=_FLOAT_EPS
+    ), (
+        f"the max-cost cascade took {cascade:.3f}s, not the seed beat's tail "
+        f"plus {max_failures + 1} enforced failed cycles"
+    )
     # The settings validator's own floor math, mirrored from post_load:
     # the last good beat's tail plus (F+1) enforced failed cycles
     # (acquire + one budget, the sequence and its teardown sharing it).
     floor = max(_I, _C) + (max_failures + 1) * (_I + _C)
-    assert cascade <= floor + _EPS, (
+    assert cascade <= floor + _FLOAT_EPS, (
         f"observed max-cost cascade took {cascade:.3f}s from the "
         f"last good renewal to the isolate decision, past the settings "
         f"validator's own floor {floor:.3f}s - the validator accepts a "
@@ -619,49 +770,65 @@ async def test_the_max_cost_cascade_fits_the_validator_floor() -> None:
     )
 
 
-async def test_a_wake_storm_never_advances_the_ledger() -> None:
-    """A cancel-NOTIFY storm (the wake event set continuously) wakes every
-    wait early: the ticks all succeed, the ledger never advances, and a
-    healthy worker is never isolated by the wake path."""
-    pool = _ScriptedPool([])
-    deps = _deps(pool, max_heartbeat_failures=2)
-    shutdown = asyncio.Event()
-    wake = asyncio.Event()
-    isolate_sink: list[int] = []
+def test_a_wake_storm_never_advances_the_ledger() -> None:
+    """A cancel-NOTIFY storm wakes every inter-tick wait early, one tick at
+    a time: the ticks all succeed without ever waiting out the interval, the
+    ledger never advances, and a healthy worker is never isolated by the wake
+    path."""
+    stormed_beats = 5
 
-    import taskq.worker.heartbeat as hb_mod
+    async def scenario() -> tuple[_ScriptedPool, MagicMock, list[int]]:
+        import taskq.worker.heartbeat as hb_mod
 
-    async def _recording_isolate(
-        _deps: WorkerDeps, _worker_id: object, _shutdown: asyncio.Event
-    ) -> None:
-        isolate_sink.append(pool.acquires)
-        _shutdown.set()
+        pool = _ScriptedPool([])  # every tick succeeds, nothing scripted
+        deps = _deps(pool, max_heartbeat_failures=2)
+        shutdown = asyncio.Event()
+        wake = asyncio.Event()
+        isolate_sink: list[int] = []
 
-    async def _storm() -> None:
-        while not shutdown.is_set():
-            wake.set()
-            await asyncio.sleep(0.005)
+        async def _recording_isolate(
+            _deps: WorkerDeps, _worker_id: object, _shutdown: asyncio.Event
+        ) -> None:
+            isolate_sink.append(pool.acquires)
+            _shutdown.set()
 
-    saved = hb_mod.isolate_self
-    hb_mod.isolate_self = _recording_isolate  # type: ignore[method-assign]
-    storm = asyncio.create_task(_storm())
-    task = asyncio.create_task(heartbeat_loop(deps, _WORKER_ID, shutdown, cancel_wake_event=wake))
-    try:
-        await asyncio.sleep(10 * _I)
-    finally:
-        shutdown.set()
-        storm.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.wait_for(task, timeout=5.0)
-            await asyncio.wait_for(storm, timeout=5.0)
-        hb_mod.isolate_self = saved  # type: ignore[method-assign]
+        async def _wake_each_tick(ticks: int) -> None:
+            # One wake per tick, handed over on the tick that just started:
+            # the wake lands after the loop cleared the previous one, so each
+            # round buys exactly the next beat and no round is lost.
+            for _ in range(ticks):
+                await pool.tick_started.get()
+                wake.set()
+
+        saved = hb_mod.isolate_self
+        hb_mod.isolate_self = _recording_isolate  # type: ignore[method-assign]
+        storm = asyncio.create_task(_wake_each_tick(stormed_beats))
+        task = asyncio.create_task(
+            heartbeat_loop(deps, _WORKER_ID, shutdown, cancel_wake_event=wake)
+        )
+        try:
+            await storm
+        finally:
+            shutdown.set()
+            try:
+                await task
+            finally:
+                hb_mod.isolate_self = saved  # type: ignore[method-assign]
+        return pool, deps, isolate_sink
+
+    pool, deps, isolate_sink = run_virtual(scenario)
 
     assert not isolate_sink, "wake storm isolated a healthy worker"
     assert deps.heartbeat_failures == 0, (
         "wake storm advanced the failure ledger without any failed tick"
     )
-    assert pool.acquires >= 5, (
-        f"expected at least 5 heartbeat ticks during wake storm, got {pool.acquires}"
+    assert pool.acquires >= stormed_beats, (
+        f"expected at least {stormed_beats} heartbeat ticks during the wake "
+        f"storm, got {pool.acquires}"
+    )
+    assert pool.starts == pytest.approx([0.0] * pool.acquires, abs=_FLOAT_EPS), (
+        f"every storm-woken beat must land on the instant the wake fired, with "
+        f"no interval wait in between; got {pool.starts!r}"
     )
 
 
@@ -731,7 +898,11 @@ async def test_the_isolate_decision_fits_the_validator_floor_and_beats_the_lease
                 conn,
                 schema,
                 worker_id,
-                lock_expires_at=datetime.now(UTC) + timedelta(seconds=_PG_LEASE),
+                # Seeded from the server's own clock: the lease is compared
+                # against PG's clock_timestamp(), so a host clock skewed from
+                # the container's would silently move the deadline the test
+                # means to pin.
+                lock_expires_at=await pg_now(conn) + timedelta(seconds=_PG_LEASE),
             )
 
         class _DeadPool:
@@ -973,106 +1144,41 @@ async def test_a_crash_racing_fresh_claims_never_phantom_cancels(gate_at: str) -
         )
 
 
-# ── 5. The noisy neighbor: CPU starvation while the loop runs ────────────
+# ── 5. Event-loop starvation: a held loop thread is a slow beat, not a ───
+# ── failed one ──────────────────────────────────────────────────────────
 
 
-class _ContendedPool:
-    """A real-shaped pool whose every tick succeeds, slowly: each acquire
-    waits out a bounded contention stall (well under the interval) before
-    handing out a clean connection. The event loop itself is contended
-    separately, by the busy-loop competitors the test spawns."""
+def test_a_stalled_loop_never_isolates_a_live_worker() -> None:
+    """When the loop thread is held long enough to starve the beat, every
+    tick still SUCCEEDS: the ledger never advances and no isolate fires.
 
-    def __init__(self, stall: float) -> None:
-        self._stall = stall
-        self.commits: list[float] = []
-        self.isolates = 0
-
-    @contextlib.asynccontextmanager
-    async def acquire(self, *, timeout: float | None = None) -> AsyncGenerator[_ScriptedConn]:
-        del timeout
-        await asyncio.sleep(self._stall)
-        yield _ScriptedConn(self.commits)
-
-
-async def _spin_contended(seconds: float, stop: asyncio.Event) -> None:
-    """CI-like CPU contention: busy-spin slices with breaths, so the
-    event loop is heavily loaded but still functions (the documented
-    graceful-degradation regime, not a total wedge)."""
-    deadline = time.monotonic() + seconds
-    while not stop.is_set() and time.monotonic() < deadline:
-        spin_until = time.monotonic() + 0.02
-        while time.monotonic() < spin_until:
-            pass  # the noisy neighbor eating the loop's slices
-        await asyncio.sleep(0.005)
-
-
-@pytest.mark.load_sensitive  # Why: asserts real wall-clock beat-gap bound modulo measured event-loop lag under synthetic CPU contention.
-async def test_starvation_never_isolates_a_live_worker_and_degrades_gracefully() -> None:
-    """Under CI-like CPU contention (busy-loop neighbors spinning through
-    the whole run) every heartbeat tick still SUCCEEDS: the ledger never
-    advances, no isolate fires, and the beat-gap bound holds modulo the
-    starvation the contention actually inflicts - measured, not assumed,
-    by a monitor task that records every event-loop stall. The bound may
-    degrade by exactly the observed stalls (the documented graceful
-    degradation), never by the loop's own arithmetic."""
-    stall = _I * 0.5  # every tick is slow, but every tick lands
-    pool = _ContendedPool(stall)
-    deps = _deps(pool, max_heartbeat_failures=2)
-    shutdown = asyncio.Event()
+    The stall is injected into the loop clock while a tick is in flight, which
+    is what CPU contention does to the loop: time passes and no task runs. The
+    stalled beat is late by exactly the injected stall, and the next beat is
+    anchored to its start, so the cadence catches up on the interval grid
+    instead of drifting. The real-clock form of this claim (scheduling lag
+    against real Postgres) lives in ``tests/test_heartbeat_cadence.py``.
+    """
     isolate_sink: list[int] = []
-    stalls: list[float] = []
-
-    async def _monitor() -> None:
-        # Record the worst event-loop scheduling lag the contention
-        # inflicts on a 10ms timer.
-        while not shutdown.is_set():
-            t0 = time.monotonic()
-            await asyncio.sleep(0.01)
-            stalls.append(time.monotonic() - t0 - 0.01)
-
-    import taskq.worker.heartbeat as hb_mod
-
-    async def _recording_isolate(
-        _deps: WorkerDeps, _worker_id: object, _shutdown: asyncio.Event
-    ) -> None:
-        isolate_sink.append(pool.isolates)
-        _shutdown.set()
-
-    saved = hb_mod.isolate_self
-    hb_mod.isolate_self = _recording_isolate  # type: ignore[method-assign]
-    run_seconds = 8 * _I
-    stop = asyncio.Event()
-    neighbors = [asyncio.create_task(_spin_contended(run_seconds + 1.0, stop)) for _ in range(3)]
-    monitor = asyncio.create_task(_monitor())
-    task = asyncio.create_task(heartbeat_loop(deps, _WORKER_ID, shutdown))
-    try:
-        await asyncio.sleep(run_seconds)
-    finally:
-        shutdown.set()
-        stop.set()
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.wait_for(task, timeout=5.0)
-            await asyncio.gather(*neighbors, return_exceptions=True)
-            await asyncio.wait_for(monitor, timeout=5.0)
-        hb_mod.isolate_self = saved  # type: ignore[method-assign]
-
-    assert not isolate_sink, (
-        "CPU starvation isolated a live worker - every tick succeeded, "
-        "the ledger must never have reached the isolate threshold"
+    pool, deps = _run_script(
+        [OK, _LOOP_STALLED, OK, OK], max_heartbeat_failures=2, isolate_sink=isolate_sink
     )
+
+    assert pool.starts == pytest.approx([0.0, 0.5, 1.0, 1.5], abs=_FLOAT_EPS), (
+        f"the stalled loop ran its ticks at {pool.starts!r}, not on the interval grid"
+    )
+    beat_gaps = _gaps(pool.commits)
+    assert beat_gaps == pytest.approx(
+        [_I + _STALLED_LOOP_SECONDS, _I - _STALLED_LOOP_SECONDS, _I], abs=_FLOAT_EPS
+    ), (
+        f"the held beat gapped the renewals by {beat_gaps!r}: it must be "
+        f"late by exactly the injected stall {_STALLED_LOOP_SECONDS}s, and the beat "
+        "after it must be anchored to the stalled beat's start, so the cadence "
+        "catches up on the interval grid instead of the stall being added to every "
+        "following beat"
+    )
+    assert not isolate_sink, "a held loop thread isolated a live worker"
     assert deps.heartbeat_failures == 0, (
-        "starvation advanced the failure ledger though every tick "
-        "eventually succeeded - slow beats are not failed beats"
-    )
-    assert len(pool.commits) >= 4, (
-        f"contended loop only landed {len(pool.commits)} "
-        "good beats - it starved outright instead of degrading gracefully"
-    )
-    worst_stall = max(stalls) if stalls else 0.0
-    worst_gap = max(_gaps(pool.commits))
-    assert worst_gap <= _I + 2 * _C + worst_stall + _EPS, (
-        f"under starvation a beat gap of {worst_gap:.3f}s exceeded the "
-        f"worst beat gap {_I + 2 * _C}s plus the observed worst event-loop "
-        f"stall {worst_stall:.3f}s - the loop's own arithmetic, not the "
-        "neighbor's contention, broke the bound"
+        "starvation advanced the failure ledger though every tick succeeded - "
+        "slow beats are not failed beats"
     )

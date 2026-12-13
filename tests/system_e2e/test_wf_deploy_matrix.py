@@ -58,6 +58,7 @@ import asyncpg
 import pytest
 import pytest_asyncio
 
+from taskq._reaper import reap_cancelled_child
 from taskq.workflows import FlowRunner
 from taskq.workflows.ledger import run_idempotency_scope
 from tests.system_e2e._harness import (
@@ -509,6 +510,7 @@ async def test_cron_slot_fires_twice_one_run(
     schema = module_pg_schema.schema_name
     conn = await asyncpg.connect(module_pg_schema.pg_dsn)
     fleet: dict[str, WorkerProc] = {}
+    resolver: asyncio.Task[None] | None = None
     try:
         fleet = await spawn_wf_fleet(conn, module_pg_schema.pg_dsn, schema, ["c1"])
         slot = f"deep-research:{datetime.now(UTC).strftime('%Y%m%dT%H%M')}"
@@ -537,15 +539,24 @@ async def test_cron_slot_fires_twice_one_run(
         # holds need decisions — resolve them all as they appear).
         resolver = asyncio.create_task(_resolve_holds(matrix_pool, schema, first))
         status, measured = await wait_flow_terminal(conn, schema, first)
+        # The holds' resolver stops once the run is terminal; teardown
+        # stops it too if any assertion above failed first.
         resolver.cancel()
+        await reap_cancelled_child(resolver)
+        resolver = None
         print(f"[cell-7] terminal: measured={measured:.2f}s bound={MARCH_SETTLE_BOUND_S * 2}s")
         assert status == "complete", f"the run derived {status!r}"
         await tag_run_rows(matrix_pool, schema, first, _TAG)
         await assert_balanced(sys_ledger, schema, _TAG)
     finally:
-        for pod in fleet.values():
-            reap(pod)
-        await conn.close()
+        try:
+            if resolver is not None:
+                resolver.cancel()
+                await reap_cancelled_child(resolver)
+        finally:
+            for pod in fleet.values():
+                reap(pod)
+            await conn.close()
 
 
 async def _resolve_holds(pool: asyncpg.Pool, schema: str, flow_id: str) -> None:

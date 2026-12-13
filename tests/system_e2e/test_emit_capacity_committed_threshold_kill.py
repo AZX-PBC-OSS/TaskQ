@@ -24,9 +24,11 @@ from typing import Any, Final
 import asyncpg
 import pytest
 
+from taskq._reaper import reap_cancelled_child
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.testing.fixtures import ModulePgSchema
 from tests.system_e2e import _emit_saturation_worker as entry
+from tests.system_e2e._harness import WorkerProc, spawn_joined_worker_from_pool
 
 pytestmark = [pytest.mark.system, pytest.mark.integration]
 
@@ -163,17 +165,52 @@ async def _stop(proc: Any) -> None:
         await asyncio.to_thread(proc.proc.wait)
 
 
+async def _stop_unclaimed_spawn(spawn_task: asyncio.Task[Any] | None) -> None:
+    """Teardown for the victim's spawn when the test never claimed its pod.
+
+    A spawn still booting when the test fails is cancelled; the harness
+    reaps its subprocess on the way out. A spawn that completed after the
+    test stopped looking returns a pod nobody holds, and that pod is
+    stopped here. Its own failure is reported rather than raised over the
+    failure the test is already unwinding."""
+    if spawn_task is None or spawn_task.cancelled():
+        return
+    if not spawn_task.done():
+        spawn_task.cancel()
+    try:
+        await reap_cancelled_child(spawn_task)
+    except Exception as exc:
+        # The spawn's failure is reported, never raised over the error the
+        # test is already unwinding.
+        print(f"[emit-capacity] an abandoned pod spawn failed: {exc!r}", flush=True)
+        return
+    if spawn_task.cancelled():
+        return
+    await _stop(spawn_task.result())
+
+
+async def test_cancelling_the_caller_during_unclaimed_spawn_reap_is_preserved() -> None:
+    """Cancellation of the scenario itself is not mistaken for the spawn's."""
+    spawn_task = asyncio.create_task(asyncio.Event().wait())
+    driver = asyncio.create_task(_stop_unclaimed_spawn(spawn_task))
+    await asyncio.sleep(0)
+
+    driver.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await driver
+
+    assert spawn_task.cancelled()
+
+
 async def _spawn_pod(
-    conn: asyncpg.Connection,
+    pool: asyncpg.Pool,
     pg_dsn: str,
     schema: str,
     log_dir: Any,
     tag: str,
     *,
     chunk_pause: bool = False,
-) -> Any:
-    from tests.system_e2e._harness import spawn_joined_worker
-
+) -> WorkerProc:
     extra_env = {
         "TASKQ_QUEUES": _QUEUES,
         "TASKQ_MAX_CONCURRENCY": "8" if not chunk_pause else "32",
@@ -182,8 +219,8 @@ async def _spawn_pod(
         # THE CONTRACT'S TEST-ONLY FAULT INJECTION POINT (the mid-chunk
         # window's seam): never a production default.
         extra_env["TASKQ_TEST_DRAIN_CHUNK_PAUSE_S"] = "45"
-    return await spawn_joined_worker(
-        conn,
+    return await spawn_joined_worker_from_pool(
+        pool,
         pg_dsn,
         schema,
         tag=tag,
@@ -249,6 +286,7 @@ async def test_committed_threshold_survives_kill_and_recovers_on_second_pid(
     pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=8)
     conn = await asyncpg.connect(pg_dsn)
     victim = replacement = None
+    spawn_task: asyncio.Task[Any] | None = None
     try:
         runner = FlowRunner(
             entry.emit_saturation_app.get("emit_capacity_kill_recovery_flow"), pool, schema
@@ -267,7 +305,7 @@ async def test_committed_threshold_survives_kill_and_recovers_on_second_pid(
         # the control must hold the admission lock BEFORE the children's
         # terminals fire their drains.
         spawn_task = asyncio.create_task(
-            _spawn_pod(conn, pg_dsn, schema, log_dir, "emit-capacity-kill-victim")
+            _spawn_pod(pool, pg_dsn, schema, log_dir, "emit-capacity-kill-victim")
         )
 
         # The source parks on its page-1 emit (page 0's two children hold
@@ -330,7 +368,7 @@ async def test_committed_threshold_survives_kill_and_recovers_on_second_pid(
         # THE SECOND PID: release the lock; the replacement recovers.
         await conn.execute(_admission_unlock_sql(), flow_id)
         replacement = await _spawn_pod(
-            conn, pg_dsn, schema, log_dir, "emit-capacity-kill-replacement"
+            pool, pg_dsn, schema, log_dir, "emit-capacity-kill-replacement"
         )
         assert replacement.proc.pid != victim_pid, "the replacement must be a DIFFERENT real PID"
 
@@ -434,12 +472,16 @@ async def test_committed_threshold_survives_kill_and_recovers_on_second_pid(
             flush=True,
         )
     finally:
-        if victim is not None:
-            await _stop(victim)
-        if replacement is not None:
-            await _stop(replacement)
-        await conn.close()
-        await pool.close()
+        try:
+            if victim is not None:
+                await _stop(victim)
+            elif spawn_task is not None:
+                await _stop_unclaimed_spawn(spawn_task)
+            if replacement is not None:
+                await _stop(replacement)
+        finally:
+            await conn.close()
+            await pool.close()
 
 
 async def test_park_before_ack_kill_preserves_marker_and_promotes_once(
@@ -459,6 +501,7 @@ async def test_park_before_ack_kill_preserves_marker_and_promotes_once(
     conn = await asyncpg.connect(pg_dsn)
     blocker_tx: Any = None
     victim = replacement = None
+    spawn_task: asyncio.Task[Any] | None = None
     try:
         runner = FlowRunner(
             entry.emit_saturation_app.get("emit_capacity_park_kill_flow"), pool, schema
@@ -469,7 +512,7 @@ async def test_park_before_ack_kill_preserves_marker_and_promotes_once(
         _print_r(pre_registered_r)
 
         spawn_task = asyncio.create_task(
-            _spawn_pod(conn, pg_dsn, schema, log_dir, "emit-capacity-park-victim")
+            _spawn_pod(pool, pg_dsn, schema, log_dir, "emit-capacity-park-victim")
         )
 
         async def _parked() -> bool:
@@ -520,7 +563,7 @@ async def test_park_before_ack_kill_preserves_marker_and_promotes_once(
         assert [int(r["attempt"]) for r in ledgers] == [1], ledgers
 
         replacement = await _spawn_pod(
-            conn, pg_dsn, schema, log_dir, "emit-capacity-park-replacement"
+            pool, pg_dsn, schema, log_dir, "emit-capacity-park-replacement"
         )
         assert replacement.proc.pid != victim_pid
 
@@ -623,14 +666,18 @@ async def test_park_before_ack_kill_preserves_marker_and_promotes_once(
             flush=True,
         )
     finally:
-        if blocker_tx is not None:
-            await blocker_tx.rollback()
-        if victim is not None:
-            await _stop(victim)
-        if replacement is not None:
-            await _stop(replacement)
-        await conn.close()
-        await pool.close()
+        try:
+            if blocker_tx is not None:
+                await blocker_tx.rollback()
+            if victim is not None:
+                await _stop(victim)
+            elif spawn_task is not None:
+                await _stop_unclaimed_spawn(spawn_task)
+            if replacement is not None:
+                await _stop(replacement)
+        finally:
+            await conn.close()
+            await pool.close()
 
 
 async def test_emit_rollback_kill_never_parks_and_reclaims_once(
@@ -647,6 +694,7 @@ async def test_emit_rollback_kill_never_parks_and_reclaims_once(
     pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=8)
     conn = await asyncpg.connect(pg_dsn)
     victim = replacement = None
+    spawn_task: asyncio.Task[Any] | None = None
     try:
         runner = FlowRunner(
             entry.emit_saturation_app.get("emit_capacity_kill_recovery_flow"), pool, schema
@@ -662,7 +710,7 @@ async def test_emit_rollback_kill_never_parks_and_reclaims_once(
         await conn.execute(_admission_lock_sql(), flow_id)
 
         spawn_task = asyncio.create_task(
-            _spawn_pod(conn, pg_dsn, schema, log_dir, "emit-rollback-victim")
+            _spawn_pod(pool, pg_dsn, schema, log_dir, "emit-rollback-victim")
         )
 
         async def _claimed() -> bool:
@@ -692,7 +740,7 @@ async def test_emit_rollback_kill_never_parks_and_reclaims_once(
         )
         assert int(children_after_kill) == 0, children_after_kill
 
-        replacement = await _spawn_pod(conn, pg_dsn, schema, log_dir, "emit-rollback-replacement")
+        replacement = await _spawn_pod(pool, pg_dsn, schema, log_dir, "emit-rollback-replacement")
         assert replacement.proc.pid != victim_pid
 
         # THE READINESS LAW: the source
@@ -745,12 +793,16 @@ async def test_emit_rollback_kill_never_parks_and_reclaims_once(
             flush=True,
         )
     finally:
-        if victim is not None:
-            await _stop(victim)
-        if replacement is not None:
-            await _stop(replacement)
-        await conn.close()
-        await pool.close()
+        try:
+            if victim is not None:
+                await _stop(victim)
+            elif spawn_task is not None:
+                await _stop_unclaimed_spawn(spawn_task)
+            if replacement is not None:
+                await _stop(replacement)
+        finally:
+            await conn.close()
+            await pool.close()
 
 
 @pytest.mark.load_sensitive  # 437 s of a 240 s wait when co-tenanted (45123557316, 45278245099);
@@ -886,7 +938,7 @@ async def test_mid_chunk_kill_completes_from_committed_wins_and_real_rows(
             # THE VICTIM carries the test-only chunk-pause hook (the seam the
             # product lacked; documented in taskq.workflows._emit).
             victim = await _spawn_pod(
-                conn,
+                pool,
                 pg_dsn,
                 schema,
                 log_dir,
@@ -932,7 +984,7 @@ async def test_mid_chunk_kill_completes_from_committed_wins_and_real_rows(
         assert after["parked"] == 200, after
         assert after["failed"] == 0, after
 
-        replacement = await _spawn_pod(conn, pg_dsn, schema, log_dir, "mid-chunk-drain-replacement")
+        replacement = await _spawn_pod(pool, pg_dsn, schema, log_dir, "mid-chunk-drain-replacement")
         assert replacement.proc.pid != victim_pid
 
         # THE READINESS LAW: the assertions below read the intent's
@@ -1095,7 +1147,7 @@ async def test_two_worker_healthy_lane_counters_within_the_preregistered_pin(
         # THE TWO OS WORKERS: both consume the flow's queues; the first
         # to assume leadership counts the lane's own R=1.
         for tag in ("c3-two-worker-a", "c3-two-worker-b"):
-            pods.append(await _spawn_pod(conn, pg_dsn, schema, log_dir, tag))
+            pods.append(await _spawn_pod(pool, pg_dsn, schema, log_dir, tag))
 
         async def _done() -> bool:
             root = await pool.fetchval(

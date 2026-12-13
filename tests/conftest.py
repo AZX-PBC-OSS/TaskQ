@@ -1610,17 +1610,19 @@ def _clear_workflow_schema_caches(schema: str) -> None:
     Because template-cloned modules share the schema name ``tq_mod`` within a
     single xdist worker, schema-keyed caches such as emit sweep cursors and
     emit capability verdicts must be cleared across module boundaries.
+
+    The lazy ``sys.modules.get`` keeps non-workflow test modules from forcing
+    the ``taskq.workflows`` import, but once a module is loaded its cache seam
+    is accessed directly: a rename or signature drift must raise here (this
+    clear runs between xdist modules) rather than silently leave the stale
+    schema's caches in place for the next module.
     """
     emit_mod = sys.modules.get("taskq.workflows._emit")
     if emit_mod is not None:
-        cursors = getattr(emit_mod, "_SWEEP_CURSORS", None)
-        if isinstance(cursors, dict):
-            cursors.pop(schema, None)
+        emit_mod._SWEEP_CURSORS.pop(schema, None)
     cap_mod = sys.modules.get("taskq.workflows._capability")
     if cap_mod is not None:
-        reset_fn = getattr(cap_mod, "reset_emit_capability_cache", None)
-        if callable(reset_fn):
-            reset_fn(schema)
+        cap_mod.reset_emit_capability_cache(schema)
 
 
 @pytest_asyncio.fixture(scope="module")

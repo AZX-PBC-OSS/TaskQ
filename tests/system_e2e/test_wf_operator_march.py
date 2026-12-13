@@ -37,6 +37,7 @@ from typing import Any
 import asyncpg
 import pytest
 
+from taskq._reaper import reap_cancelled_child
 from tests.system_e2e._harness import (
     TIER_LOAD_STRETCH,
     WorkerProc,
@@ -77,6 +78,7 @@ async def test_the_operators_march_deploy_to_rollback(
     conn = await asyncpg.connect(module_pg_schema.pg_dsn)
     fleet: dict[str, WorkerProc] = {}
     extras: list[WorkerProc] = []
+    resolver: asyncio.Task[None] | None = None
     try:
         # ══ 1. deploy ════════════════════════════════════════════════
         fleet = await spawn_wf_fleet(conn, module_pg_schema.pg_dsn, schema, ["op1", "op2"])
@@ -204,7 +206,11 @@ async def test_the_operators_march_deploy_to_rollback(
         status, measured = await wait_flow_terminal(
             conn, schema, str(upgrade_id), bound_s=MARCH_SETTLE_BOUND_S * 2
         )
+        # The holds' resolver stops once the run is terminal; teardown stops
+        # it too if any assertion above failed first.
         resolver.cancel()
+        await reap_cancelled_child(resolver)
+        resolver = None
         print(f"[operator] the upgraded fleet's run: {status} in {measured:.2f}s")
         assert status == "complete", f"the upgraded fleet's run derived {status!r}"
         stamped = await conn.fetchval(
@@ -259,11 +265,16 @@ async def test_the_operators_march_deploy_to_rollback(
         fires = await join_fires(conn, schema, str(rollback_id))
         assert all(f["fires"] == 1 for f in fires), f"a join fired twice: {fires}"
     finally:
-        for pod in extras:
-            reap(pod)
-        for pod in fleet.values():
-            reap(pod)
-        await conn.close()
+        try:
+            if resolver is not None:
+                resolver.cancel()
+                await reap_cancelled_child(resolver)
+        finally:
+            for pod in extras:
+                reap(pod)
+            for pod in fleet.values():
+                reap(pod)
+            await conn.close()
 
 
 async def _resolve_holds(pool: asyncpg.Pool, schema: str, flow_id: str) -> None:

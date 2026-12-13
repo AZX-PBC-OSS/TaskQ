@@ -317,37 +317,80 @@ async def spawn_joined_worker(
         worker = spawn_worker(
             dsn, schema, tag=tag, extra_env=extra_env, entry=entry, log_sink=log_sink
         )
-        wait_worker_ready(worker)
-        pid = worker.proc.pid
-
-        async def _registered(pid: int = pid) -> bool:
-            row = await conn.fetchval(
-                f'SELECT last_seen_at FROM "{schema}".workers WHERE pid = $1',  # noqa: S608  # Why: every query's schema identifier comes from the settings boundary the caller validated, and every value is $-bound.
-                pid,
-            )
-            return row is not None
-
         try:
-            await asyncio.wait_for(_registered(), timeout=BOOT_READY_BOUND_S)
-            seen_1 = await conn.fetchval(
-                f'SELECT last_seen_at FROM "{schema}".workers WHERE pid = $1',  # noqa: S608  # Why: every query's schema identifier comes from the settings boundary the caller validated, and every value is $-bound.
-                pid,
-            )
-            await asyncio.sleep(5.0)  # two and a half beats at the fleet's cadence
-            seen_2 = await conn.fetchval(
-                f'SELECT last_seen_at FROM "{schema}".workers WHERE pid = $1',  # noqa: S608  # Why: every query's schema identifier comes from the settings boundary the caller validated, and every value is $-bound.
-                pid,
-            )
-            if seen_2 is not None and seen_1 is not None and seen_2 > seen_1:
-                return worker
-            last_error = (
-                f"replica {tag}'s heartbeat never advanced its registered row "
-                f"(booted green, never joined the fleet); restarted"
-            )
-        except TimeoutError as exc:
-            last_error = f"replica {tag} never registered its fleet row: {exc!r}"
+            wait_worker_ready(worker)
+            pid = worker.proc.pid
+
+            async def _registered(pid: int = pid) -> bool:
+                row = await conn.fetchval(
+                    f'SELECT last_seen_at FROM "{schema}".workers WHERE pid = $1',  # noqa: S608  # Why: every query's schema identifier comes from the settings boundary the caller validated, and every value is $-bound.
+                    pid,
+                )
+                return row is not None
+
+            try:
+                await asyncio.wait_for(_registered(), timeout=BOOT_READY_BOUND_S)
+                seen_1 = await conn.fetchval(
+                    f'SELECT last_seen_at FROM "{schema}".workers WHERE pid = $1',  # noqa: S608  # Why: every query's schema identifier comes from the settings boundary the caller validated, and every value is $-bound.
+                    pid,
+                )
+                await asyncio.sleep(5.0)  # two and a half beats at the fleet's cadence
+                seen_2 = await conn.fetchval(
+                    f'SELECT last_seen_at FROM "{schema}".workers WHERE pid = $1',  # noqa: S608  # Why: every query's schema identifier comes from the settings boundary the caller validated, and every value is $-bound.
+                    pid,
+                )
+                if seen_2 is not None and seen_1 is not None and seen_2 > seen_1:
+                    return worker
+                last_error = (
+                    f"replica {tag}'s heartbeat never advanced its registered row "
+                    f"(booted green, never joined the fleet); restarted"
+                )
+            except TimeoutError as exc:
+                last_error = f"replica {tag} never registered its fleet row: {exc!r}"
+        except BaseException:
+            # The subprocess is ours from spawn_worker on, so whatever ended
+            # the join (a cancelled caller, a readiness crash, a ledger
+            # error) it is reaped before the caller sees the failure.
+            reap(worker)
+            raise
         reap(worker)
     raise AssertionError(f"the replica never joined the fleet in 3 spawns: {last_error}")
+
+
+async def spawn_joined_worker_from_pool(
+    pool: asyncpg.Pool,
+    dsn: str,
+    schema: str,
+    tag: str,
+    extra_env: dict[str, str] | None = None,
+    entry: str = _WORKER_ENTRY,
+    log_sink: str | None = None,
+) -> WorkerProc:
+    """Acquire a dedicated pooled connection, join one worker, and reap on release failure.
+
+    Each join reads the workers table on its own pooled connection so it never
+    shares a connection with concurrent scenario queries or open control
+    transactions. Returning that connection to the pool is itself an await
+    after the join succeeds, so any error or cancellation there must still reap
+    the spawned subprocess before the caller loses the handle.
+    """
+    worker: WorkerProc | None = None
+    try:
+        async with pool.acquire() as conn:
+            worker = await spawn_joined_worker(
+                conn,
+                dsn,
+                schema,
+                tag=tag,
+                extra_env=extra_env,
+                entry=entry,
+                log_sink=log_sink,
+            )
+            return worker
+    except BaseException:
+        if worker is not None:
+            reap(worker)
+        raise
 
 
 #: The crash record's tail bound: the readiness gate's failure report

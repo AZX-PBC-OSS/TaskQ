@@ -68,10 +68,32 @@ async def sys_ledger(
     import asyncpg as _asyncpg
 
     conn = await _asyncpg.connect(pg_dsn, server_settings={"statement_timeout": "30000"})
-    await conn.execute(_EFFECTS_DDL.format(schema=module_pg_schema.schema_name))
-    yield conn
-    await conn.execute(f'DROP TABLE IF EXISTS "{module_pg_schema.schema_name}".sys_effects')
-    await conn.close()
+    try:
+        await conn.execute(_EFFECTS_DDL.format(schema=module_pg_schema.schema_name))
+    except BaseException:
+        try:
+            await conn.close()
+        except Exception as exc:
+            print(
+                f"[sys-ledger] closing the connection after setup failed: {exc!r}",
+                flush=True,
+            )
+        raise
+    try:
+        yield conn
+    finally:
+        drop_failed = True
+        try:
+            await conn.execute(f'DROP TABLE IF EXISTS "{module_pg_schema.schema_name}".sys_effects')
+            drop_failed = False
+        finally:
+            try:
+                await conn.close()
+            except Exception as exc:
+                if not drop_failed:
+                    raise
+                # Closing must not replace a DROP TABLE failure or cancellation.
+                print(f"[sys-ledger] closing the connection failed: {exc!r}", flush=True)
 
 
 @pytest_asyncio.fixture
