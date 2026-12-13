@@ -8,7 +8,9 @@ the target line makes the test fail).
 Closed arms:
   - ``_sliding_window_redis._validate_script_reply``: the non-sequence,
     short-reply, impossible-verdict and out-of-range-count script-reply
-    lies (the acquire path's trust boundary — only the peek paths had lie
+    lies, plus the mirror edge: a denied log reply's pre-insert ZCARD
+    honestly above a rolling-deploy-lowered limit is a denial, not a lie
+    (the acquire path's trust boundary - only the peek paths had lie
     pins before).
   - ``_sliding_window_redis._peek_redis_log``: the negative-ZCARD lie.
   - ``_sliding_window_redis._peek_redis_gcra``: the non-finite TAT lie.
@@ -158,6 +160,59 @@ async def test_log_acquire_out_of_range_count_raises_the_sentinel() -> None:
             sw,  # type: ignore[arg-type]
             new_uuid(),
             _LyingScriptClient([1, 9, 0]),
+            _settings(),
+        )
+
+
+async def test_log_acquire_denied_reply_above_reduced_limit_is_an_honest_denial() -> None:
+    """A pre-insert count above a reduced limit returns a Redis denial."""
+    sw = SlidingWindow(name="lowered_limit_denial", limit=5, window=timedelta(seconds=10))
+    decision = await _acquire_redis_log(
+        sw,  # type: ignore[arg-type]
+        new_uuid(),
+        _LyingScriptClient([0, 9, 250]),
+        _settings(),
+    )
+    assert decision.allowed is False
+    assert decision.remaining == 0.0
+    assert decision.backend == "redis"
+    assert decision.retry_after == timedelta(milliseconds=250)
+
+
+async def test_log_acquire_denied_negative_count_still_raises_the_sentinel() -> None:
+    """The denied-log relaxation does not admit a negative cardinality."""
+    sw = SlidingWindow(name="denied_negative_count", limit=5, window=timedelta(seconds=10))
+    with pytest.raises(RateLimitStoreCorrupt, match="negative count"):
+        await _acquire_redis_log(
+            sw,  # type: ignore[arg-type]
+            new_uuid(),
+            _LyingScriptClient([0, -1, 0]),
+            _settings(),
+        )
+
+
+async def test_gcra_acquire_allowed_out_of_range_remaining_raises_the_sentinel() -> None:
+    """An allowed GCRA reply retains the strict remaining-estimate bound."""
+    sw = SlidingWindow(
+        name="gcra_allowed_remaining", limit=5, window=timedelta(seconds=10), style="gcra"
+    )
+    with pytest.raises(RateLimitStoreCorrupt, match="outside"):
+        await _acquire_redis_gcra(
+            sw,  # type: ignore[arg-type]
+            _LyingScriptClient([1, 0, 9]),
+            _settings(),
+        )
+
+
+async def test_gcra_acquire_denied_out_of_range_remaining_raises_the_sentinel() -> None:
+    """A denied GCRA reply retains the strict remaining-estimate bound."""
+    sw = SlidingWindow(
+        name="gcra_denied_remaining", limit=5, window=timedelta(seconds=10), style="gcra"
+    )
+    with pytest.raises(RateLimitStoreCorrupt, match="outside"):
+        await _acquire_redis_gcra(
+            sw,  # type: ignore[arg-type]
+            _LyingScriptClient([0, 0, 9]),
             _settings(),
         )
 

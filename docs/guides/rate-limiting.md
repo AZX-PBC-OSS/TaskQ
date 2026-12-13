@@ -7,7 +7,7 @@ TaskQ provides three rate-limiting primitives backed by Redis, Postgres, or an i
 | Primitive | Controls | Typical use |
 |---|---|---|
 | `TokenBucket` | Throughput with burst tolerance | API calls where a short burst is acceptable |
-| `SlidingWindow` | Throughput with a rolling time window | Strict per-minute/per-hour limits |
+| `SlidingWindow` | Throughput with a rolling time window | Per-minute/per-hour limits (`"log"` is a hard `<= limit` ceiling; deployed GCRA admits up to `limit + 1` at a window boundary) |
 | `ConcurrencyReservation` | Slot-based concurrency | Limiting how many jobs run simultaneously |
 
 ---
@@ -126,7 +126,7 @@ class SlidingWindow:
 | Parameter | Description |
 |---|---|
 | `name` | Unique bucket name. |
-| `limit` | Maximum requests within `window`. Must be an integer `>= 1`. |
+| `limit` | Maximum requests within `window`. Must be an integer `>= 1`. `style="log"` enforces this as a hard ceiling; deployed Redis and Postgres GCRA admit up to `limit + 1` at a window boundary (see `SlidingWindowStyle` below). |
 | `window` | The rolling time window. Must be a `timedelta` of at least 1 millisecond (the backends' storage resolution). |
 | `backend` | Storage backend. Default `"redis"`. **`"memory"` is per-process only; state is not shared across worker processes. Not suitable for multi-worker deployments.** |
 | `style` | Algorithm. `"log"` tracks individual request timestamps; `"gcra"` uses a single theoretical-arrival-time cell. |
@@ -139,6 +139,14 @@ Raises `ValueError` if `limit` is not an integer `>= 1`, `window` is not a `time
 **`"log"` (timestamp log):** Stores a timestamped entry for every accepted request in a Redis sorted set (or Postgres `rate_limit_window_entries` table). On each acquire, entries older than the window boundary are evicted, and the remaining count is checked against `limit`. Exact, but memory scales with request volume. Log-style decisions carry a `request_id` that enables rollback via `refund()` (removes the entry: `ZREM` on Redis, a `DELETE` on Postgres).
 
 **`"gcra"` (Generic Cell Rate Algorithm):** Stores a single value (the theoretical arrival time, TAT) in Redis or Postgres. No per-request log. More memory-efficient for high-throughput buckets. `refund()` restores the pre-acquire TAT from `decision.previous_state` (a no-op when the decision carries none). The `request_id` field is `None` on GCRA decisions.
+
+!!! note "Window boundary counts differ by style and backend"
+
+    `style="log"` enforces a hard ceiling: at most `limit` requests sit inside the window, exactly, and a denial carries the pre-insert count even when a rolling deploy has just lowered `limit` below the entries still live in the store. That over-limit denial is honest store state, not a corrupt reply.
+
+    Deployed Redis and Postgres pure-GCRA intentionally admit up to `limit + 1` requests at a window boundary: the algorithm's burst bound is `(window + arrival spread) / emission_interval + 1`, so the boundary cell admits one extra request. Do not assert an exact `limit` ceiling against GCRA-backed buckets in tests or alerting; assert `<= limit + 1`.
+
+    `backend="memory"` is a stricter test twin: its GCRA also caps the in-window count at `limit`, so memory-backed runs can deny one request earlier than a deployed Redis or Postgres run at the same boundary.
 
 !!! note "Postgres log-style acquire: bounded lock wait, fail-closed denial"
 

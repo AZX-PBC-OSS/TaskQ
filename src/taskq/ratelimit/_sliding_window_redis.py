@@ -62,9 +62,13 @@ def _validate_script_reply(
     The reply contract per the script docs, a 3-element list where
     ``allowed`` is exactly 0 or 1:
 
-    * log style: ``{allowed, count, retry_after_ms}``, the count after
-      the operation inside ``[0, limit]`` (the ZADD is gated on
-      ``count < limit``);
+    * log style: ``{allowed, count, retry_after_ms}``. An allowed
+      reply's count is the post-ZADD window count inside ``[0, limit]``
+      (the ZADD is gated on ``count < limit``). A denied reply's count
+      is the pre-insert ZCARD, and a rolling deploy that lowers the
+      limit while entries are live leaves that count honestly above the
+      new limit, so a denied reply accepts any non-negative count and
+      only a negative cardinality is corrupt;
     * GCRA style: ``{allowed, retry_after_ms, remaining_estimate}``, the
       estimate floored at 0 by the script and bounded above by
       ``limit - 1``.
@@ -117,7 +121,14 @@ def _validate_script_reply(
         count_or_remaining, retry_after_ms = third, second
     else:
         count_or_remaining, retry_after_ms = second, third
-    if not (0 <= count_or_remaining <= limit):
+    if not gcra and not allowed:
+        # The pre-insert ZCARD can honestly exceed a newly lowered limit
+        # while entries recorded under the old limit remain live.
+        if count_or_remaining < 0:
+            raise RateLimitStoreCorrupt(
+                f"sliding-window script reply reports a negative count: {raw!r}"
+            )
+    elif not (0 <= count_or_remaining <= limit):
         raise RateLimitStoreCorrupt(
             f"sliding-window script reply reports a count outside [0, limit={limit}]: {raw!r}"
         )

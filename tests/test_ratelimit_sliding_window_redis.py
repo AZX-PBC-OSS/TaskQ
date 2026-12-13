@@ -18,6 +18,9 @@ EVALSHA caching - register_script called exactly once across acquires.
 Sub-ms collision - 10 rapid acquires; unique request_id members; ZCARD == 10.
 PEXPIRE on Redis key - TTL within expected range after one acquire.
 PEXPIRE refreshed on denial - TTL still close to 2*window_ms + 60_000 after denied acquire.
+Lowered-limit rolling deploy - entries recorded under a higher limit, then the
+bucket reloaded with a lower one: the honest denial returns allowed=False from
+redis, zero PG window rows, zero fallback warnings.
 
 Steady-state acceptance - 60-burst all allowed, 61st denied, retry_after ≈ 1 s.
 Even-spacing enforcement - after burst, 1 s gap → allowed; immediate → denied.
@@ -27,7 +30,9 @@ PEXPIRE refreshed on denial - PTTL close to window_ms + 60_000 after denied acqu
 
 import asyncio
 from datetime import timedelta
+from typing import Any
 
+import asyncpg
 import pytest
 import redis.asyncio as redis_async
 
@@ -37,6 +42,7 @@ from taskq.ratelimit import SlidingWindow
 from taskq.ratelimit._sliding_window_redis import _acquire_redis_log
 from taskq.ratelimit.decision import RateLimitDecision
 from taskq.settings import WorkerSettings
+from taskq.testing.fixtures import ModulePgSchema
 
 pytestmark = [pytest.mark.integration, pytest.mark.redis]
 
@@ -102,6 +108,67 @@ async def test_log_burst_deny_wait_allows(redis_url: str) -> None:
         r = await sw.acquire(redis_client=client, clock=clock, settings=settings)
         assert r.allowed is True
         assert r.retry_after == timedelta(0)
+    finally:
+        await client.aclose()
+
+
+# ── lowered-limit rolling deploy - honest denial, no PG fallback ──
+
+
+async def test_log_lowered_limit_honest_denial_without_pg_fallback(
+    redis_url: str,
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+    structlog_capture: list[Any],
+) -> None:
+    """Entries above a reduced limit deny through the public acquire
+    without falling back to PostgreSQL or writing its window table."""
+    settings = WorkerSettings.load_from_dict(
+        {
+            "pg_dsn": module_pg_schema.pg_dsn,
+            "schema_name": module_pg_schema.schema_name,
+            "redis_url": redis_url,
+        },
+    )
+    client = await _make_client(redis_url)
+    clock = SystemClock()
+    # Keep entries live across shared-broker stalls while separate
+    # instances model the same bucket before and after the deploy.
+    window = timedelta(seconds=60)
+    before_deploy = SlidingWindow(
+        name=_unique_name(), limit=10, window=window, backend="redis", style="log"
+    )
+    after_deploy = SlidingWindow(
+        name=before_deploy.name, limit=5, window=window, backend="redis", style="log"
+    )
+
+    try:
+        for _ in range(10):
+            r = await before_deploy.acquire(
+                redis_client=client, pg_pool=module_pg_pool, clock=clock, settings=settings
+            )
+            assert r.allowed is True, "the higher limit must admit its full burst"
+            assert r.backend == "redis"
+
+        r = await after_deploy.acquire(
+            redis_client=client, pg_pool=module_pg_pool, clock=clock, settings=settings
+        )
+        assert r.allowed is False
+        assert r.backend == "redis"
+        assert r.remaining == 0.0
+        assert r.retry_after is not None
+        assert r.retry_after > timedelta(0)
+
+        row_count = await module_pg_pool.fetchval(
+            f'SELECT count(*) FROM "{module_pg_schema.schema_name}".rate_limit_window_entries'  # noqa: S608  # Why: schema is the fixture-derived test identifier; no caller value is interpolated.
+        )
+        assert row_count == 0, "an honest Redis denial must never write PG window rows"
+        fallback_warnings = [
+            e for e in structlog_capture if e.get("event") == "rate-limit-redis-fallback"
+        ]
+        assert fallback_warnings == [], (
+            f"a healthy Redis denial must not fall back to PG; got {fallback_warnings}"
+        )
     finally:
         await client.aclose()
 
