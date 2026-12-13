@@ -1041,7 +1041,7 @@ async def test_a_loop_iteration_replays_its_substep_across_a_hold_resume(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
 ) -> None:
     """Each iteration records ``ctx.substep("tick", i)`` and waits once
-    (E13). The resume of iteration n replays iteration n's record, and
+    (E26). The resume of iteration n replays iteration n's record, and
     every iteration runs its own ``tick`` exactly once."""
     calls: list[int] = []
 

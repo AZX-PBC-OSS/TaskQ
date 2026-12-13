@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
+import json
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -552,7 +554,10 @@ async def test_progress_resets_the_idle_backoff_to_tick(
 
     Two real timer-backed steps force an idle pass before each completion. The
     sleep boundary records the requested intervals: the second hold's ramp must
-    restart at tick, not continue the first hold's ramp.
+    restart at tick, not continue the first hold's ramp. How MANY waits a hold
+    takes is machine-dependent (a slow pass can cover several intervals before
+    the timer's due time), so the pin asserts the restart and the ramp's
+    doubling shape, never a fixed wait count.
     """
     import taskq.workflows.api._runner as runner_module
 
@@ -581,16 +586,26 @@ async def test_progress_resets_the_idle_backoff_to_tick(
 
     assert await runner.drive(flow_id, tick=tick, max_ticks=30) == "terminal"
     assert await runner.result(flow_id) == "first awake; second awake"
-    assert len(sleeps) >= 3 and any(delay > tick for delay in sleeps[:-1]), (
-        f"the timer holds produced no backoff ramp to reset: {sleeps}"
-    )
+    # One idle pass per hold is deterministic: a hold's first pass has nothing
+    # to claim, so it waits. (A pass that runs work never waits at all, so the
+    # recorded list is the idle waits only.)
+    assert len(sleeps) >= 2, f"the timer holds produced no idle wait to observe: {sleeps}"
+    # The reset shows as `tick` reappearing after a longer wait. A build that
+    # carried the first hold's backoff forward would leave the first hold's
+    # ramp start alone in the list, because the waits only grow within a hold.
     ramp_starts = [index for index, delay in enumerate(sleeps) if delay == tick]
-    assert len(ramp_starts) >= 2, f"no post-progress ramp restarted at tick: {sleeps}"
+    assert len(ramp_starts) >= 2, f"no post-progress idle wait restarted at tick: {sleeps}"
     second_start = ramp_starts[1]
-    assert sleeps[second_start : second_start + 2] == [tick, tick * 2], (
-        f"the post-progress idle waits were {sleeps}; the second hold inherited "
-        "the first hold's backoff instead of restarting at tick"
-    )
+    # Within one hold the waits double from tick until the ceiling, then hold
+    # at it; the hold's wake ends the prefix. Nothing else can interrupt it:
+    # a pass that runs this flow's work waits not at all.
+    ramp = sleeps[second_start:]
+    for previous, current in itertools.pairwise(ramp):
+        # Each step doubles, clamped once at the 0.25 s ceiling and flat after.
+        assert previous <= current <= previous * 2, (
+            f"the post-progress idle waits were {sleeps}; the second hold inherited "
+            "the first hold's backoff instead of restarting at tick"
+        )
 
 
 async def test_drive_until_held_bound(
@@ -668,3 +683,130 @@ async def test_substep_ledger_carries_the_owning_claim_epoch(
         f"the substep's ledger claim must carry the owning claim's epoch, "
         f"got {dict(substep_rows[0])}"
     )
+
+
+# ── failure persistence: the workflow's redact hook reaches every write ──
+
+
+def _mask_tenant_acme(text: str) -> str:
+    """A per-value hook over a canary word no built-in mask family matches, so
+    a write that lost the hook carries the word verbatim."""
+    return text.replace("tenant-acme", "[tenant]")
+
+
+async def test_failure_persistence_redacts_the_error_on_the_retry_and_terminal_writes(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """The retry/re-pend write and the terminal failure write both carry the
+    workflow's chain-then-hook redaction: the custom canary and a built-in
+    credential family are masked in the job row, every attempt's ledger row
+    and the terminal capture."""
+    credential = "AKIAIOSFODNN7EXAMPLE"
+
+    async def always_fails_with_canary(ctx: StepContext, params: Ingest) -> dict[str, int]:
+        raise RuntimeError(f"boom tenant-acme key={credential}")
+
+    app = WorkflowApp()
+
+    @app.workflow("redacted_runner_failure_flow", redact=_mask_tenant_acme)
+    def redacted_runner_failure_flow() -> Promise[object]:
+        return build(
+            step(
+                always_fails_with_canary,
+                Ingest(doc_id="d"),
+                key="boom",
+                max_attempts=2,
+            )
+        )
+
+    runner = FlowRunner(app.get("redacted_runner_failure_flow"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id) == "terminal"
+
+    job = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, error_message FROM "{wf_schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'boom'",
+        flow_id,
+    )
+    assert job is not None and job["status"] == "failed", dict(job or {})
+    _assert_redacted(job["error_message"], credential)
+
+    ledger = await wf_conn.fetch(
+        f"SELECT status::text AS status, error_message, capture "
+        f'FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND step_key = 'boom' ORDER BY attempt",
+        flow_id,
+    )
+    # attempt 1 re-pended (the retry write), attempt 2 exhausted (the terminal).
+    assert [row["status"] for row in ledger] == ["failed", "failed"], [dict(row) for row in ledger]
+    for row in ledger:
+        _assert_redacted(row["error_message"], credential)
+    raw_capture = ledger[-1]["capture"]
+    capture = json.loads(raw_capture) if isinstance(raw_capture, str) else raw_capture
+    assert capture is not None, "the failure capture was not written"
+    assert capture["error"] == job["error_message"], capture
+    _assert_redacted(capture["error"], credential)
+
+
+def _assert_redacted(message: object, credential: str) -> None:
+    assert isinstance(message, str) and message, message
+    assert "tenant-acme" not in message, message
+    assert credential not in message, message
+    assert "[tenant]" in message, message
+
+
+async def test_terminal_failure_masks_a_credential_before_applying_the_message_bound(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """A credential crossing the 500-character cut is masked while whole.
+
+    Truncating the body's raw exception first would leave a live credential
+    prefix that no longer matches the built-in rule. The engine must receive
+    the whole message, redact it, and only then apply the terminal bound.
+    """
+    from taskq.workflows._capture import redact_capture
+    from taskq.workflows._progress import MESSAGE_TERMINAL_MAX
+
+    credential = "AKIAIOSFODNN7EXAMPLE"
+    raw_message = f"{'x' * (MESSAGE_TERMINAL_MAX - 8)} {credential}"
+
+    async def fails_at_the_boundary(ctx: StepContext, params: Ingest) -> None:
+        raise RuntimeError(raw_message)
+
+    app = WorkflowApp()
+
+    @app.workflow("redacted_boundary_failure_flow")
+    def redacted_boundary_failure_flow() -> Promise[object]:
+        return build(
+            step(
+                fails_at_the_boundary,
+                Ingest(doc_id="d"),
+                key="boom",
+                max_attempts=1,
+            )
+        )
+
+    runner = FlowRunner(app.get("redacted_boundary_failure_flow"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id) == "terminal"
+
+    expected = redact_capture(raw_message)[:MESSAGE_TERMINAL_MAX]
+    job = await wf_conn.fetchrow(
+        f'SELECT error_message FROM "{wf_schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'boom'",
+        flow_id,
+    )
+    assert job is not None
+    assert job["error_message"] == expected, job["error_message"]
+    assert credential[:8] not in job["error_message"], job["error_message"]
+
+    ledger = await wf_conn.fetchrow(
+        f'SELECT error_message, capture FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND step_key = 'boom'",
+        flow_id,
+    )
+    assert ledger is not None and ledger["error_message"] == expected
+    capture = (
+        json.loads(ledger["capture"]) if isinstance(ledger["capture"], str) else ledger["capture"]
+    )
+    assert capture == {"error": expected}, capture

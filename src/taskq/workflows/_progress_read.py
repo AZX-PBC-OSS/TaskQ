@@ -270,10 +270,17 @@ async def run_display(
 
 @dataclass(frozen=True, slots=True)
 class AggregateRead:
-    """One read-side aggregate's outcome (the PoC's measured shape — the
-    fn's time is ON the RECORD: a read-side user fn runs user code at
-    read time, bounded by the result cap; the GIL/short-input discipline
-    is the docs' note)."""
+    """Result returned by :func:`read_map_aggregate`.
+
+    Attributes:
+        value: Output of the declared or explicit aggregate function, or the
+            list of decoded child results when neither is provided.
+        children: Number of succeeded child results included in this read.
+        read_ms: Elapsed time in milliseconds for the database fetch, row
+            filtering, and result-envelope decoding (excluding ``fn``).
+        fn_ms: Elapsed time in milliseconds spent running ``fn`` (``0.0`` when
+            no aggregate function ran).
+    """
 
     value: object
     children: int
@@ -282,57 +289,55 @@ class AggregateRead:
 
 
 async def read_map_aggregate(
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     wsql: WorkflowSql,
     flow_id: JobId,
     parent_id: JobId,
     fn: Callable[[list[Any]], object] | None = None,
 ) -> AggregateRead:
-    """The user's DECLARED ``aggregate=`` fn (or the explicit *fn*), over
-    the map's children's RESULT rows — AT READ TIME, writing NOTHING (the
-    PoC's proof: row counts identical before/after).
+    """Evaluate a read-only aggregate over succeeded map or route child results.
 
-    The declared fn resolves from the REGISTERED DEFINITION (the durable
-    leg — the flow root's stamped workflow name, the same doctrine the
-    fired join's body uses); an explicit *fn* is the read-side caller's
-    own door. A map with no declared aggregate and no explicit fn reads
-    the raw rows' count only (``value`` is the rows)."""
+    Reads succeeded child rows for *parent_id* (the map or route source row's
+    id) without writing any workflow state. Child results are ordered
+    deterministically by ``id`` (matching the map join's ordered collect),
+    excluding the map's own auto-join row, and decoded through the canonical
+    result-envelope decoder.
+
+    Whole-list memory contract: this function fetches and decodes all
+    succeeded child results into a single Python list in memory before calling
+    *fn*. A map can fan out up to the 32,768-child ceiling, so for large maps
+    or large per-child results, check progress counts first (for example via
+    :func:`map_progress_line` or :func:`run_display`, or inspect ``children``)
+    before calling this on a polling dashboard.
+
+    When *fn* is omitted, the aggregate declared on the workflow definition is
+    resolved from the definition registry by the flow root's workflow name.
+    When neither a declared aggregate nor an explicit *fn* is available,
+    ``value`` is the list of decoded child results and ``fn_ms`` is ``0.0``.
+
+    ``read_ms`` measures the elapsed database fetch, row filtering, and
+    envelope decoding; ``fn_ms`` measures the synchronous *fn* call alone.
+    """
+    from taskq.workflows.api._runner_codec import decode_result
+
+    t_read = time.perf_counter()
     async with pool.acquire() as conn:
         rows = await conn.fetch(wsql.progress_child_results, parent_id)
         if fn is None:
             fn = await _resolve_declared_aggregate(conn, wsql, flow_id, parent_id)
 
-    # the map's items are the input, never the map's own auto-join: the join
-    # row rides the same parent and its result is the collected list (the items
-    # again — doubly counted). The items' step key is the parent's own
-    # ``<parent>.item`` (or the typed route's per-arm
-    # ``<parent>.item:<type-tag>``); the fork's join is the parent's
-    # ``<parent>.join`` — excluded by name (the runner's fork names them).
-    def _is_item_key(key: str) -> bool:
-        return key.endswith(".item") or ".item:" in key
-
-    def _item_parent(key: str) -> str:
-        return key[: -len(".item")] if key.endswith(".item") else key.split(".item:", 1)[0]
-
-    item_keys = {r["step_key"] for r in rows if _is_item_key(str(r["step_key"]))}
-    parents = {_item_parent(str(k)) for k in item_keys}
+    # Exclude the map's auto-join row (<parent>.join), which rides the same
+    # parent_id and holds the collected list. Keep all item rows (including
+    # route arms <parent>.item:<type-tag>, even if a route type is named join).
     rows = [
         r
         for r in rows
-        if _is_item_key(str(r["step_key"]))
-        or str(r["step_key"]) not in {p + ".join" for p in parents}
+        if ".item:" in str(r["step_key"]) or not str(r["step_key"]).endswith(".join")
     ]
-    read_ms = time.perf_counter() * 1000
-    results: list[Any] = []
-    for r in rows:
-        # the runner's own envelope ({"value": …}) unwraps — the fn sees
-        # exactly what the body returned, decoded once
-        raw: Any = _loads(r["result"])
-        assert isinstance(raw, dict)  # the Any-contract walk: the envelope's shape
-        envelope: dict[str, Any] = {str(k): v for k, v in raw.items()}  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # Why: the Any-contract walk's boundary — the parse hands back Unknown members; the assert above is the runtime guard.
-        if "value" in envelope and len(envelope) == 1:
-            raw = envelope["value"]
-        results.append(raw)
+    results: list[Any] = [
+        decode_result(r["result"], node_id=r.get("id"), step_key=str(r["step_key"])) for r in rows
+    ]
+    read_ms = (time.perf_counter() - t_read) * 1000
     value: object = results
     fn_ms = 0.0
     if fn is not None:

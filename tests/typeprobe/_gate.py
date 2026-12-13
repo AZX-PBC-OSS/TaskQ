@@ -35,7 +35,9 @@ Pyright and must produce zero errors. The public-API consumer checks
 consumer usage must be clean, while marked invalid usage must red on both.
 
 Run: ``uv run --no-sync python tests/typeprobe/_gate.py`` (the CI
-``type-probes`` job's single step).
+``type-probes`` job's single step). Both checkers arrive with the
+``typeprobe`` dependency group, which ``make install`` syncs into the
+development environment.
 """
 
 from __future__ import annotations

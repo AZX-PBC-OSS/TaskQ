@@ -133,6 +133,103 @@ async def test_same_attempt_substep_recall_after_failure_records_success_and_rep
     ], [dict(r) for r in rows]
 
 
+async def test_substep_failure_redacts_its_persisted_error_with_the_workflow_hook(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """A caught substep failure still persists through the workflow redactor.
+
+    The body can recover without hiding the substep's failed ledger record;
+    that record must not retain the custom canary or built-in credential.
+    """
+    credential = "AKIAIOSFODNN7EXAMPLE"
+
+    def mask_tenant(text: str) -> str:
+        return text.replace("tenant-acme", "[tenant]")
+
+    async def fail() -> None:
+        raise RuntimeError(f"substep tenant-acme key={credential}")
+
+    async def body(ctx: StepContext) -> str:
+        with contextlib.suppress(RuntimeError):
+            await ctx.substep("x", fail)
+        return "recovered"
+
+    app = WorkflowApp()
+
+    @app.workflow("substep_failure_redaction", redact=mask_tenant)
+    def wf() -> Promise[object]:
+        return build(step(body, key="solo"))
+
+    runner = FlowRunner(app.get("substep_failure_redaction"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id) == "terminal"
+    assert await runner.result(flow_id) == "recovered"
+
+    job_id = await wf_conn.fetchval(
+        f'SELECT id FROM "{wf_schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'solo'",
+        flow_id,
+    )
+    row = await wf_conn.fetchrow(
+        f'SELECT status, error_message FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND step_key = $2",
+        flow_id,
+        f"{job_id}/x",
+    )
+    assert row is not None and row["status"] == "failed", dict(row or {})
+    assert "substep [tenant]" in row["error_message"], row["error_message"]
+    assert "tenant-acme" not in row["error_message"], row["error_message"]
+    assert credential not in row["error_message"], row["error_message"]
+
+
+async def test_substep_failure_settles_to_the_placeholder_when_the_hook_raises(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """A broken hook cannot turn a recoverable substep failure into a raw
+    persistence error or leave its claim running."""
+
+    def broken(text: str) -> str:
+        raise RuntimeError(f"could not mask {text}")
+
+    async def fail() -> None:
+        raise ValueError("substep tenant-acme")
+
+    async def body(ctx: StepContext) -> str:
+        with contextlib.suppress(ValueError):
+            await ctx.substep("x", fail)
+        return "recovered"
+
+    app = WorkflowApp()
+
+    @app.workflow("substep_failure_redaction_fail_closed", redact=broken)
+    def wf() -> Promise[object]:
+        return build(step(body, key="solo"))
+
+    runner = FlowRunner(app.get("substep_failure_redaction_fail_closed"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    with structlog.testing.capture_logs() as logs:
+        assert await runner.drive(flow_id) == "terminal"
+    assert await runner.result(flow_id) == "recovered"
+
+    job_id = await wf_conn.fetchval(
+        f'SELECT id FROM "{wf_schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'solo'",
+        flow_id,
+    )
+    row = await wf_conn.fetchrow(
+        f'SELECT status, error_message FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND step_key = $2",
+        flow_id,
+        f"{job_id}/x",
+    )
+    assert row is not None and row["status"] == "failed", dict(row or {})
+    assert row["error_message"] == "[redacted: redaction hook failed]", row["error_message"]
+    events = [entry for entry in logs if entry.get("event") == "workflow-redact-hook-failed"]
+    assert len(events) == 1, logs
+    assert events[0]["hook_error_class"] == "RuntimeError"
+    assert "tenant-acme" not in str(logs), logs
+
+
 async def test_same_attempt_substep_recall_replays_within_same_attempt(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
 ) -> None:

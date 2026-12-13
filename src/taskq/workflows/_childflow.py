@@ -588,7 +588,8 @@ class ChildHandle[G: BaseModel]:
             result = self._result_model.model_validate(decoded)
         except ValidationError as exc:
             # the summary names WHERE and WHAT KIND of mismatch, never the
-            # child's values: this text is persisted unredacted.
+            # child's values: the text is persisted through the redaction
+            # pipeline, but a custom hook need not know these values.
             fields = ", ".join(
                 f"{'.'.join(str(part) for part in error['loc']) or '<root>'}: {error['type']}"
                 for error in exc.errors(include_input=False, include_url=False)
@@ -649,8 +650,9 @@ def _display_spawn_name(name: str) -> str:
 def _offending_value_name(value: object) -> str:
     """Name a refused ``result=`` value. Only a type or a typing/union alias
     keeps its ``repr`` (the repr IS the diagnosis); every other value is
-    named by class, because the message is persisted unredacted into
-    ``jobs.error_message`` and ``wf_step_ledger.error_message``."""
+    named by class, because the message is persisted into
+    ``jobs.error_message`` and ``wf_step_ledger.error_message`` and an
+    arbitrary value's repr may carry text no redaction rule knows."""
     if (
         isinstance(value, (type, types.GenericAlias, types.UnionType))
         or get_origin(value) is not None
@@ -759,7 +761,8 @@ class CtxSpawnOps(_SpawnHost):
         scheduler's, the author's identity is the caller's)."""
         if not (isinstance(result, type) and issubclass(result, BaseModel)) or result is BaseModel:  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the type[G] bound is checker-only; this is its runtime half.
             # an offending value is named by class: the message is persisted
-            # unredacted.
+            # through the redaction pipeline, but an arbitrary value's repr may
+            # carry text no redaction rule knows.
             got = _offending_value_name(result)
             # remedy before the value: the loop boundary keeps only
             # MESSAGE_TERMINAL_MAX chars (`_progress`), and the name is

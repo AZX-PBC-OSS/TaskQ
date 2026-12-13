@@ -433,7 +433,7 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
         chars-capped; ``data`` is jsonb, capped with the
         ``__truncated__`` marker (the truncation shape) and — when the node
         DECLARED a payload schema (``step(body, ..., progress_schema=
-        Model)``, the TypedGate-door pattern) — validated against it, a
+        Model)``, the gate-declaration pattern) — validated against it, a
         wrong shape refused with :class:`taskq.workflows.ProgressRefusedError`.
 
         BEST-EFFORT BY CONSTRUCTION (decision e — the LAW: observability
@@ -521,6 +521,7 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
             map_index=self._map_index,
             attempt=self._claim_attempt,
             claim_epoch=self.claim_epoch,
+            redact=self._redact,
             legacy_step_key=None if self_named else name,
             legacy_iteration_key=(
                 None if self._loop_iteration is None else f"{iter_prefix}{self._loop_iteration}"

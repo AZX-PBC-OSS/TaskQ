@@ -24,12 +24,15 @@ from pydantic import BaseModel
 
 from taskq.backend._protocol import JobId
 from taskq.workflows import (
+    Done,
     FlowRunner,
     Promise,
+    Refine,
     StepContext,
     TimerWake,
     WorkflowApp,
     build,
+    loop,
     step,
 )
 from taskq.workflows.api._ctx_wait import Expired
@@ -378,11 +381,11 @@ async def test_hand_delivery_cannot_resolve_a_timer_hold(
 # the timer's documented re-consume ("a replay/retry re-consumes it from
 # the answer queue") ran on the shared per-attempt cursor — it inflated
 # the cursor past the signal site's own queue, the delivered answer fell
-# behind forever, the wait re-held silently (the plain kind has no E13
+# behind forever, the wait re-held silently (the plain kind has no E26
 # teeth), the deadline swept the row to 'abandoned', the body returned
 # the fail-close arm, and the run terminalized `succeeded` with the
 # operator's decision a dead letter (the family's face on an
-# unwritten boundary). the contract — E13's per-site discipline generalized:
+# unwritten boundary). the contract — E26's per-site discipline generalized:
 # the answer queue's cursor is keyed to the wait site (its own signal
 # name, under the attempt and scoped to the executing claim), so every site
 # counts its own consumptions; the loop kind keeps the iteration counter
@@ -531,3 +534,66 @@ async def test_two_signal_sites_one_plain_step_stays_green(
     )
     abandoned = [dict(r) for r in rows if r["status"] == "abandoned"]
     assert abandoned == [], abandoned
+
+
+# ── pin 8: the conditional timer in a loop is the named E26 refusal ─────
+
+
+async def test_conditional_timer_in_a_loop_is_the_named_shape_error(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """E26's timer leg: the same uniform-wait law the human hold takes.
+    The wake queue's cursor IS the loop's iteration counter, so a body
+    that CONDITIONALLY runs its timer strands earlier wakes and replays
+    the wrong slot on retry. The timer site refuses the mis-aligned
+    state (the iteration cursor PAST the wake queue) with the same named
+    typed error the signal leg raises, routed by the loop's
+    failure-class rules. The rejected shape: the loop silently mints a
+    second hold and the mis-index stays silent."""
+    app = WorkflowApp()
+
+    async def conditional_timer(ctx: StepContext, carry: int) -> Done[int] | Refine[int]:
+        # iteration 1 skips the timer (carry==1); iteration 2 waits again:
+        # the cursor/wake-queue mis-index.
+        if carry == 1:
+            return Refine(carry + 1)
+        await ctx.wait_until(120.0, key="iteration-tick")
+        return Refine(carry + 1)
+
+    @app.workflow("conditional_timer_loop")
+    def conditional_timer_flow() -> Promise[object]:
+        return build(
+            loop(
+                "timer-review",
+                conditional_timer,
+                initial=0,
+                max_iterations=6,
+                on_exhausted="fail",
+            )
+        )
+
+    runner = FlowRunner(app.get("conditional_timer_loop"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    # iteration 0 waits: the timer hold is minted, then the clock fires it.
+    await runner.drive(flow_id, until="held")
+    await expire_holds(wf_conn, wf_schema, flow_id)
+    # The wake fires; iteration 1 skips the timer; iteration 2 waits again,
+    # cursor 2 past a 1-wake queue: the E26 refusal, named.
+    await runner.drive(flow_id, max_ticks=40)
+    node_row = await wf_conn.fetchrow(
+        f'SELECT status, error_class, error_message FROM "{wf_schema}".jobs '  # noqa: S608
+        "WHERE step_key = 'timer-review' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node_row is not None
+    assert node_row["status"] == "failed", (
+        f"the conditional-timer loop was never refused: {dict(node_row)} — "
+        "E26's timer leg is gone (the mis-index is silent again)"
+    )
+    # The loop's failure-class rules route the body's exceptions through
+    # the LOOP_BODY_FAILURE class — the E26 name rides the message.
+    assert node_row["error_class"] == "LoopBodyFailure", dict(node_row)
+    assert (
+        node_row["error_message"] is not None
+        and "E26-uniform-loop-wait" in (node_row["error_message"])
+    )

@@ -221,6 +221,7 @@ async def _fail_terminal_now(
         outcome="failed",
         error_class="ValueError",
         error_message=err,
+        redact=None,
         ledger_id=child_ledger,
         ledger_claimed_at=child_claimed_at,
     )

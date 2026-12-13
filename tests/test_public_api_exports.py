@@ -884,6 +884,23 @@ def test_actor_exports_keep_option_sentinel_distinct_from_unset_and_none() -> No
     assert KEEP is not None
 
 
+def test_wf_aggregate_read_surfaces_are_public_on_workflows_only() -> None:
+    """``AggregateRead`` and ``read_map_aggregate``, the declared map
+    ``aggregate=`` fn's read-side reader and its result type, are public
+    on ``taskq.workflows`` (the surface the ``aggregate=`` docs point
+    to), and stay off the top-level package: ``import taskq`` must remain
+    free of ``taskq.workflows``."""
+    import taskq.workflows as workflows_mod
+    import taskq.workflows._progress_read as progress_read_mod
+
+    for name in ("AggregateRead", "read_map_aggregate"):
+        assert name in workflows_mod.__all__, f"taskq.workflows.{name} missing from __all__"
+        assert not hasattr(taskq, name), f"taskq.{name} must stay workflows-scoped"
+        assert name not in taskq.__all__
+    assert workflows_mod.AggregateRead is progress_read_mod.AggregateRead
+    assert workflows_mod.read_map_aggregate is progress_read_mod.read_map_aggregate
+
+
 def test_migration_start_callback_error_is_public_on_the_migrate_module_only() -> None:
     """The ``on_migration_start`` failure type is part of the public
     ``taskq.migrate`` surface, matching every sibling migrate exception, and is

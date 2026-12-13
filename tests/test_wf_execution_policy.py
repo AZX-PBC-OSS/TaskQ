@@ -57,6 +57,13 @@ class _PermanentProviderError(_ProviderError):
     pass
 
 
+def _mark_non_consuming_limit(text: str) -> str:
+    """The policy terminal's persisted message is machinery text with no user
+    input; rewriting it is how a pin observes that the workflow's hook ran
+    there."""
+    return text.replace("non_consuming_limit", "non_consuming_limit[redacted]")
+
+
 def _body(
     calls: list[int],
     failure: Callable[[], BaseException] | None = None,
@@ -92,6 +99,7 @@ async def _drive(
     *,
     source_policy: ExecutionPolicy | None = None,
     expect_deferral: bool = False,
+    redact: Callable[[str], str] | None = None,
 ) -> tuple[JobId, JobId, JobId]:
     suffix = new_uuid().hex
     app = WorkflowApp()
@@ -104,7 +112,7 @@ async def _drive(
             cursor={"page": 0},
         )
 
-    @app.workflow(name)
+    @app.workflow(name, redact=redact)
     def flow() -> Promise[object]:
         return build(chain_source(chain, source, key="source", policy=source_policy))
 
@@ -530,6 +538,49 @@ async def test_non_consuming_counter_is_bounded_and_never_consumes_attempt_budge
             "terminal_failed_ledger": failed,
         },
     )
+
+
+@pytest.mark.integration
+async def test_the_non_consuming_terminal_persists_the_hook_redacted_message(
+    wf_pool: asyncpg.Pool, wf_schema: str
+) -> None:
+    """The exhausted advertised-retry terminal routes through the workflow's
+    redact hook. Its persisted message is machinery text with no user input,
+    so the hook that rewrites it is the observable proof that the hook reached
+    this terminal route."""
+
+    async def always_fails(ctx: StepContext, item: object) -> _Outcome:
+        raise _ProviderError("wait")
+
+    def advertised(_exc: BaseException, _attempt: int) -> WorkflowRetryOverride:
+        return WorkflowRetryOverride(delay=timedelta(0), consume_budget=False)
+
+    flow_id, job_id, _ = await _drive(
+        _chain(
+            always_fails,
+            policy=ExecutionPolicy(
+                retry=RetrySpec(
+                    policy=RetryPolicy(max_attempts=2),
+                    classifier=advertised,
+                    non_consuming_limit=1,
+                )
+            ),
+        ),
+        wf_pool,
+        wf_schema,
+        redact=_mark_non_consuming_limit,
+    )
+    row = await _job(wf_pool, wf_schema, job_id)
+    assert row["status"] == "failed"
+    assert row["error_class"] == "RetryDeferralBudgetExceeded"
+    assert "non_consuming_limit[redacted]" in row["error_message"], row["error_message"]
+    ledger = await wf_pool.fetchrow(
+        f'SELECT status::text AS status, error_message FROM "{wf_schema}".wf_step_ledger '  # noqa: S608  # Why: validated fixture schema
+        "WHERE flow_id = $1 AND step_key = 'work' AND status = 'failed'",
+        flow_id,
+    )
+    assert ledger is not None, "the exhausted terminal wrote no failed ledger row"
+    assert "non_consuming_limit[redacted]" in ledger["error_message"], ledger["error_message"]
 
 
 @pytest.mark.integration

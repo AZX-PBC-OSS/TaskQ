@@ -26,7 +26,8 @@ from taskq.backend._protocol import JobId
 from taskq.constants import CANCEL_ORIGIN_PEER_FAILURE, ERROR_CLASS_MAX_ATTEMPTS_EXCEEDED
 from taskq.context import CancelOrigin
 from taskq.exceptions import RetryAfter, Snooze
-from taskq.obs import get_logger
+from taskq.obs import get_logger, safe_str
+from taskq.workflows._capture import redact_capture
 from taskq.workflows._emit import EmitBackpressure
 from taskq.workflows._progress import MESSAGE_TERMINAL_MAX, ProgressEmitter
 from taskq.workflows._types import FinalizeResult
@@ -114,7 +115,7 @@ class _LoopHost(Protocol):
 
     async def _flow_input(self, flow_id: JobId) -> object: ...
 
-    def _redact_hook(self) -> Any: ...
+    def _redact_hook(self) -> Callable[[str], str] | None: ...
 
     async def _project_auto(
         self, flow_id: JobId, node_id: JobId, kind: str, payload: dict[str, Any]
@@ -266,6 +267,7 @@ class LoopOps(_LoopHost):
                 ledger_id=ledger_id,
                 ledger_claimed_at=ledger_claimed_at,
                 capture_policy=self.compiled.capture,  # pyright: ignore[reportAttributeAccessIssue]  # Why: the ladder's own call shape (the declared capture policy rides the compile).
+                redact=self._redact_hook(),
                 project_auto=self._project_auto,
                 outcome="cancelled",
                 error_class=WORKFLOW_CANCELLED_CLASS,
@@ -297,6 +299,7 @@ class LoopOps(_LoopHost):
             worker_id=self._worker_id,
             attempt=attempt,
             claim_epoch=claim_epoch,
+            redact=self._redact_hook(),
         )
         logger.info(
             "loop.defer-terminal",
@@ -556,6 +559,7 @@ class LoopOps(_LoopHost):
                     worker_id=self._worker_id,
                     attempt=attempt,
                     claim_epoch=claim_epoch,
+                    redact=self._redact_hook(),
                 )
 
             iter_key = f"{row['step_key']}.iter{iteration}"
@@ -605,6 +609,10 @@ class LoopOps(_LoopHost):
                 # and the raw return is never re-threaded as A refine —
                 # that would launder a wrong-shape return into a
                 # succeeded row.
+                # ``memo.error_message`` was already redacted through the hook
+                # when persisted to the iteration ledger; passing ``redact=None``
+                # keeps the built-in chain running without double-invoking a
+                # non-idempotent hook.
                 return await self._exhaust_loop(
                     flow_id,
                     row,
@@ -613,6 +621,7 @@ class LoopOps(_LoopHost):
                     worker_id=self._worker_id,
                     attempt=attempt,
                     claim_epoch=claim_epoch,
+                    redact=None,
                 )
             else:
                 async with self.pool.acquire() as conn:
@@ -790,18 +799,21 @@ class LoopOps(_LoopHost):
                         and find_embedded_exception(exc, (EmitBackpressure,)) is not None
                     ):
                         recorded = EmitOutsideChainSourceError(row["step_key"], cause=exc)
+                    message = (
+                        f"the loop body failed: {type(recorded).__name__}: {safe_str(recorded)}"
+                    )
                     return await self._exhaust_loop(
                         flow_id,
                         row,
                         LOOP_ERROR_BODY,
-                        f"the loop body failed: {type(recorded).__name__}: "
-                        f"{str(recorded)[:MESSAGE_TERMINAL_MAX]}",
+                        message,
                         worker_id=self._worker_id,
                         attempt=attempt,
                         claim_epoch=claim_epoch,
+                        redact=self._redact_hook(),
                     )
                 try:
-                    await self._record_iteration_terminal(
+                    iteration_error = await self._record_iteration_terminal(
                         flow_id,
                         iter_key,
                         attempt,
@@ -848,15 +860,18 @@ class LoopOps(_LoopHost):
                     # named class so the diagnosis names it; a bare assert
                     # would launder the wrong-shape return into a
                     # succeeded iteration whose memo replays as A refine.
+                    # ``iteration_error`` was already redacted when persisted to
+                    # the iteration ledger; pass ``redact=None`` so the built-in
+                    # chain runs without invoking a non-idempotent hook twice.
                     return await self._exhaust_loop(
                         flow_id,
                         row,
                         LOOP_ERROR_SHAPE,
-                        f"the loop body returned {type(outcome).__name__!r} — "
-                        "the body must return Done(...) or Refine(...)",
+                        iteration_error,
                         worker_id=self._worker_id,
                         attempt=attempt,
                         claim_epoch=claim_epoch,
+                        redact=None,
                     )
                 carry = cast(object, outcome.feedback)  # the walk's boundary
                 # the body's ``Refine`` is the committed carry the
@@ -887,6 +902,7 @@ class LoopOps(_LoopHost):
                     worker_id=self._worker_id,
                     attempt=attempt,
                     claim_epoch=claim_epoch,
+                    redact=self._redact_hook(),
                 )
             iteration += 1
 
@@ -983,7 +999,7 @@ class LoopOps(_LoopHost):
         attempt: int,
         outcome: object,
         iteration_claim: LedgerClaim | None = None,
-    ) -> None:
+    ) -> str | None:
         """Record an iteration's ledger terminal (iteration index plus
         Done/Refine kind per iteration).
 
@@ -996,7 +1012,8 @@ class LoopOps(_LoopHost):
         …}`` with its computed kind deleted). The write keys the
         iteration claim's EXACT identity (its own row id + instant) —
         the epoch arbiter's rows are never keyed by the four-expression
-        fallback."""
+        fallback. A shape failure returns its redacted message so the outer
+        loop terminal persists it without invoking the hook again."""
         from taskq.workflows.api._loop import Done, Refine
         from taskq.workflows.api._sql_loop import LOOP_ERROR_SHAPE
 
@@ -1016,6 +1033,13 @@ class LoopOps(_LoopHost):
                 "body must return Done(...) or Refine(...); the iteration "
                 "is the shape error it is, never a replayable refine"
             )
+            error_message = redact_capture(
+                error_message,
+                redact=self._redact_hook(),
+                fail_closed=True,
+                flow_id=str(flow_id),
+                step_key=iter_key,
+            )[:MESSAGE_TERMINAL_MAX]
             payload = {"shape": jsonable(outcome)}
         if iteration_claim is None or iteration_claim.ledger_id is None:
             # No actual claim in hand — this is a replay/legacy face with no
@@ -1037,6 +1061,7 @@ class LoopOps(_LoopHost):
                 None,
                 iteration_claim.claimed_at,
             )
+        return error_message
 
     async def _reclaim_loop(
         self,
@@ -1073,7 +1098,13 @@ class LoopOps(_LoopHost):
                     map_index=row["map_index"],
                 ),
                 error_class=type(exc).__name__,
-                error_message=str(exc)[:500],
+                error_message=redact_capture(
+                    safe_str(exc),
+                    redact=self._redact_hook(),
+                    fail_closed=True,
+                    flow_id=str(flow_id),
+                    step_key=str(row["step_key"]),
+                )[:MESSAGE_TERMINAL_MAX],
                 failures_before=0,
                 max_attempts=1,
                 retry_kind="transient",
@@ -1091,6 +1122,7 @@ class LoopOps(_LoopHost):
         worker_id: JobId,
         attempt: int,
         claim_epoch: int,
+        redact: Callable[[str], str] | None,
     ) -> LoopEchoOutcome | None:
         """The NAMED exhaustion (the driver's own arms — the cap check
         and the body failure; the SWEEP's arm runs the same statement):
@@ -1155,6 +1187,18 @@ class LoopOps(_LoopHost):
             loop_spec = node_spec.loop_spec
             if loop_spec is not None:
                 policy = loop_spec.on_exhausted
+        raw_message = (
+            message
+            if message is not None
+            else f"the loop's wall fired (the named state: {state_name})"
+        )
+        persisted_message = redact_capture(
+            raw_message,
+            redact=redact,
+            fail_closed=True,
+            flow_id=str(flow_id),
+            step_key=str(row["step_key"]),
+        )[:MESSAGE_TERMINAL_MAX]
         async with self.pool.acquire() as conn, conn.transaction():
             # THE ROOT-FIRST SNAPSHOT: take the run root's arbitration lock
             # before the exhaust statement, so any child a concurrent fork
@@ -1168,7 +1212,7 @@ class LoopOps(_LoopHost):
                 row["id"],
                 error_class,
                 f'{{"iteration_state": "{state_name}", "kind": "loop"}}',
-                message or f"the loop's wall fired (the named state: {state_name})",
+                persisted_message,
                 worker_id,
                 attempt,
                 claim_epoch,

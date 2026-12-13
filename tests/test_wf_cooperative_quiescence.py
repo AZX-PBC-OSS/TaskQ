@@ -237,6 +237,7 @@ async def test_fail_closed_cascade_cooperatively_cancels_running_peer_and_withho
         outcome="failed",
         error_class="ValueError",
         error_message="peer branch failed",
+        redact=None,
         ledger_id=failed_ledger,
         ledger_claimed_at=failed_claimed_at,
     )
@@ -550,6 +551,7 @@ async def test_fail_closed_running_peer_unwind_preserves_peer_failure_origin(
         outcome="failed",
         error_class="RuntimeError",
         error_message="peer branch failed",
+        redact=None,
         ledger_id=failed_ledger,
         ledger_claimed_at=failed_claimed_at,
     )
@@ -1527,6 +1529,7 @@ async def test_deferred_root_failure_reports_unabsorbed_while_the_cause_stays_at
         outcome="failed",
         error_class="ValueError",
         error_message="peer branch failed",
+        redact=None,
         ledger_id=failed_ledger,
         ledger_claimed_at=failed_claimed_at,
     )
@@ -1618,6 +1621,7 @@ async def test_a_rearmed_peer_cancelled_row_runs_a_fresh_episode(
         outcome="failed",
         error_class="ValueError",
         error_message="peer branch failed",
+        redact=None,
         ledger_id=failed_ledger,
         ledger_claimed_at=failed_claimed_at,
     )

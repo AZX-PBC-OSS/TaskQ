@@ -73,10 +73,10 @@ module → same compile, byte-stable).
 | --- | --- | --- |
 | `step(body, *args, key=None, actor="wf", queue="default", on_failure="fail_closed", max_attempts=None, retry_kind=None, skip=None, gates=(), progress_schema=None, rate_limits=(), max_concurrent=None, reservations=(), result_ttl=None, priority=None, start_to_close=None, cache=False, cache_ttl=None)` | `→ Promise[R]` where `R` is the body's declared return | promise args become the node's incoming edges (several = the fan-in); plain args are the node's data (in signature order). `max_attempts=None` is the UNSET sentinel: the wired actor handle's DECLARED `max_attempts` applies (the decorator's own default is not a declaration), else the three-attempt default — omitting and explicitly passing 3 are different declarations, and the step's explicit count overrides the handle's. `skip` is the DISPATCH-TIME predicate (refused on a fan-out source — `map_source` / `route` — as `E22-skip-fan-out-source`: skipping it never spawns the fork, so return `[]` from the source body instead). `progress_schema=` is the node's DECLARED progress payload schema (the body's `ctx.progress` emissions are validated against it). `priority=` is the node rows' claim ORDER (the value stamped into the `jobs.priority` column, which the dispatch claim's `priority DESC` orders by; `None` = the actor's declaration applies, or the column default `0` — the precedence law: the per-call run/create_flow override > the step's declaration > the actor's declaration > the default). THE CAPACITY TERMS (the same surface `@app.actor` declares — the explicit step param overrides the handle's, never the reverse): `rate_limits=` stamps the node's bucket names onto the row's metadata (honored at the fleet's dispatch claim; a denial snoozes the row budget-free); `max_concurrent=` is the per-round admission DAMPER seeded on the cohort's `actor_config` — NOT a strict cap (declare `reservations=` when the bound must hold); `reservations=` is the STRICT slots (a list of `ConcurrencyReservation` — the boot materializes their slot rows in the ensure-slots pass; an unnamed/malformed entry parks the row fail-closed, LOUD); `result_ttl=` is the node result's in-DB TTL in seconds (stamped on the SUCCEEDED terminal row from the cohort's stored term). `max_pending` is deliberately absent — the engine's inserts bypass the enqueue admission and a claim-side gate would wedge the backlog, so the knob stays vanilla-actor-only (never a dead knob). `cache=True` is the CROSS-RUN CACHE opt-in (see the guide's cache section): the result serves a later run over the same body + input; `cache_ttl` is the in-DB expiry's seconds (default 24h). THE CACHE HAZARDS (each refused at the wiring — E17/E18/E19/E20): the address covers the body's OWN source + the WIRED args — a changed HELPER is invisible to it (bump the body's own source when the closure changes); the FLOW input (`ctx.input`) never enters it (a body reading `ctx.input` is refused — the cross-tenant leak); a typed-route SOURCE carrying `cache=True` is refused (the hit path cannot rebuild the route fork — the wedged-forever run); an Exit-returning body is refused (the silent no-op); an unverifiable body source is refused (the silently-uncached step). |
 | `gather(promises, *, on_failure="fail_closed")` | `list[Promise[A]] → Promise[list[A]]` | the ALL-upstream join, the FLAT shape — the ELEMENT TYPE PRESERVED (a homogeneous join over `Promise[Report]`s is a `Promise[list[Report]]`; a heterogeneous join upcasts to `Promise[list[object]]` honestly). `gather([])` is refused at the verb (the stranded invisible join). |
-| `route(source, arms, *, queue="default", on_failure="fail_closed", max_attempts=3, aggregate=None, child_driven=False)` | `Promise[list[S]] × Mapping[type, RouteArm[R] \| Callable] → Promise[list[R]]` | the TYPED ROUTE: the source's body returns the elements' list (`list[Image \| Audio]`), and *arms* keys the union MEMBERS' types to the arm bodies — each element runs ITS type's arm as a FRESH job (`<source>.item:<module.qualname>`), the arm's placement stamps its children's queue/actor, and the derived `<source>.join` packs the arms' returns VERBATIM (the typed sum — an arm returning `list[X]` packs that list as ONE element; see the guide's nesting note). Totality is fenced at three doors: the verb refuses a non-total route (`RouterNotTotal` at runtime for a body that lied), `E15-route-totality` re-proves it from the compiled graph, and the runtime door raises. Takes a LIST source — a single-value `Promise[A\|B]` is refused at build ("the route is a MAP face"; the chain step's in-body `Route` is the single-value routing face). `aggregate=` is the user's DECLARED read-side fn over the children's decoded results (progress aggregation — recorded on the workflow definition and evaluated at read time without writing; the supported public progress read face exported from `taskq.workflows` is `run_display` / `keyed_display`). `child_driven=True` is the fan-in bound's escape (the join counts its terminal children from the edge ledger). Per-arm placement/admission: `RouteArm(body=fn, actor=None, queue=None, rate_limits=(), max_concurrent=None, reservations=(), result_ttl=None, priority=None, start_to_close=None, capacity_owner="operator")` — `queue=None` inherits the route's `queue=`, `actor=None` the source's actor; a bare `Callable` arm normalizes to `RouteArm(body=fn)`; the capacity fields are the arm's OWN declaration (a capped handle wired under this arm's actor override has its terms re-declared here, and an override that would silently drop a capped handle's terms is refused at the wiring); `priority=None` = the arm does not override (the SOURCE node's resolution applies — the arm overrides DOWN from the source, graph-DIRECTION, not a value ceiling: the arm's value may raise or lower freely, and the JOIN keeps the source's resolution); `capacity_owner` is the arm's own owner declaration — an overriding arm whose body handle carries `capacity_owner="code"` must re-declare it HERE (per-arm: the other arms and the join never inherit it). |
+| `route(source, arms, *, queue="default", on_failure="fail_closed", max_attempts=3, aggregate=None, child_driven=False)` | `Promise[list[S]] × Mapping[type, RouteArm[R] \| Callable] → Promise[list[R]]` | the TYPED ROUTE: the source's body returns the elements' list (`list[Image \| Audio]`), and *arms* keys the union MEMBERS' types to the arm bodies — each element runs ITS type's arm as a FRESH job (`<source>.item:<module.qualname>`), the arm's placement stamps its children's queue/actor, and the derived `<source>.join` packs the arms' returns VERBATIM (the typed sum — an arm returning `list[X]` packs that list as ONE element; see the guide's nesting note). Totality is fenced at three doors: the verb refuses a non-total route (`RouterNotTotal` at runtime for a body that lied), `E15-route-totality` re-proves it from the compiled graph, and the runtime door raises. Takes a LIST source — a single-value `Promise[A\|B]` is refused at build ("the route is a MAP face"; the chain step's in-body `Route` is the single-value routing face). `aggregate=` is the user's DECLARED read-side fn over the children's decoded results (progress aggregation — recorded on the workflow definition and evaluated at read time without writing; the public read face is `read_map_aggregate(pool, wsql, flow_id, parent_id)` exported from `taskq.workflows`, answering as `AggregateRead`). `child_driven=True` is the fan-in bound's escape (the join counts its terminal children from the edge ledger). Per-arm placement/admission: `RouteArm(body=fn, actor=None, queue=None, rate_limits=(), max_concurrent=None, reservations=(), result_ttl=None, priority=None, start_to_close=None, capacity_owner="operator")` — `queue=None` inherits the route's `queue=`, `actor=None` the source's actor; a bare `Callable` arm normalizes to `RouteArm(body=fn)`; the capacity fields are the arm's OWN declaration (a capped handle wired under this arm's actor override has its terms re-declared here, and an override that would silently drop a capped handle's terms is refused at the wiring); `priority=None` = the arm does not override (the SOURCE node's resolution applies — the arm overrides DOWN from the source, graph-DIRECTION, not a value ceiling: the arm's value may raise or lower freely, and the JOIN keeps the source's resolution); `capacity_owner` is the arm's own owner declaration — an overriding arm whose body handle carries `capacity_owner="code"` must re-declare it HERE (per-arm: the other arms and the join never inherit it). |
 | `chain_source(chain, source_body, *args, key=None, actor="wf", queue="default", max_attempts=3, policy=None)` | `Chain × BodyFn → Promise[None]` | the streaming chain's source: *source_body* is the paged generator (each `ctx.emit_batch` yield = one page's emit tx); the chain's step rows exist only from the emit onward (never graph nodes — the runner routes them from the compiled chain). |
 | `chain_barrier(source, *, actor=None, queue=None)` | `Promise[ChainBarrierSummary]` | the ALL-EMITTED barrier over a `chain_source`: the derived `<source.key>.barrier` node arms at create with its dependency reserved (no edge from the source), and hands a `ChainBarrierSummary` (`source_key`, `emitted_records`, `succeeded_records`, `failed_records`, `cancelled_records`, `cursor`) downstream once the source has finished emitting and every emitted record's chain branch is terminal. Fail-closed only (no `on_failure` collection mode). `actor=None` / `queue=None` inherit the source's resolved placement; an explicit value overrides that field alone, and empty values are refused at build. The barrier and every static node downstream do not occupy the run's in-flight budget while their dependencies are pending, so a barrier behind a full-capacity page cannot deadlock its own chain. |
-| `map_source(source, body, *, queue="default", on_failure="fail_closed", max_attempts=3, aggregate=None, rate_limits=(), child_driven=False)` | `Promise[list[T]] × body → Promise[list[R]]` | the map: the source's finalize forks N children (fresh jobs, per-item ledger identity); the join collects. One map per source (a node finalizes once). The join key is DERIVED (`<source>.join`) — the engine's fork addresses the map join by the source's own key; a custom join key is refused, never silently ignored. `aggregate=` is the user's DECLARED read-side fn over the children's decoded results (progress aggregation — recorded on the workflow definition and evaluated at read time without writing; the supported public progress read face exported from `taskq.workflows` is `run_display` / `keyed_display`). `rate_limits=` stamps the CHILDREN's admission terms (the buckets' names ride each child row's metadata — honored at the FLEET's dispatch claim, see the rate-limiting guide's doors note). `child_driven=True` is the fan-in bound's escape (the join counts its terminal children from the edge ledger). The DICT form (`{Type: arm}`) is the typed route — the same lowering as `route`. |
+| `map_source(source, body, *, queue="default", on_failure="fail_closed", max_attempts=3, aggregate=None, rate_limits=(), child_driven=False)` | `Promise[list[T]] × body → Promise[list[R]]` | the map: the source's finalize forks N children (fresh jobs, per-item ledger identity); the join collects. One map per source (a node finalizes once). The join key is DERIVED (`<source>.join`) — the engine's fork addresses the map join by the source's own key; a custom join key is refused, never silently ignored. `aggregate=` is the user's DECLARED read-side fn over the children's decoded results (progress aggregation — recorded on the workflow definition and evaluated at read time without writing; the public read face is `read_map_aggregate(pool, wsql, flow_id, parent_id)` exported from `taskq.workflows`, answering as `AggregateRead`). `rate_limits=` stamps the CHILDREN's admission terms (the buckets' names ride each child row's metadata — honored at the FLEET's dispatch claim, see the rate-limiting guide's doors note). `child_driven=True` is the fan-in bound's escape (the join counts its terminal children from the edge ledger). The DICT form (`{Type: arm}`) is the typed route — the same lowering as `route`. |
 | `sink(*promises)` | `→ None` | explicit fire-and-forget — RECORDED in the compiled metadata, never silent. |
 | `build(result, *residuals)` | `Promise[R] × Promise[Never] → Promise[R]` | the terminal completeness point: names the result and accounts for every residual. The residual slot is `Promise[Never]` — a produces-nothing body's handle (`-> NoReturn`); because `Promise` is covariant, every REAL data handle in the slot is the checker's error (the static half of `E2-produced-never-consumed`). |
 | `loop(name, body, *, initial=None, carry_type=None, until=None, max_iterations=None, budget_s=None, on_exhausted="escalate", escalates_to=None, gates=())` | `→ Promise[Any]` | the LOOP node (see the section below — the carry contract, the two walls, the named exhaustion). `initial=` is the initial carry VALUE, `carry_type=` the DECLARED carrier-type (derived from the instance when `initial=` is a model); `until` is AWAITED per iteration (`Callable[[], Awaitable[bool]]`); `gates=` declares the body's HOLD gates for the admin's resolve/deliver doors. |
@@ -466,11 +466,14 @@ flow's terminal: a flow's death must not orphan its pages-a-human duty
 a terminal flow's claim still admits). `on_exhausted="fail"`
 terminal-fails the flow and enqueues NOTHING.
 
-The workflow declaration: `@app.workflow(name, *, capture="none" |
-"errors-only" | "all" = "errors-only", redact=None, run_reservations=None,
-max_active_runs=None, unique_for=None, unique_states=("pending",
-"scheduled", "running", "succeeded"), on_terminal=None)`
-— §10.3's policies per workflow, plus bounded admission and windowed dedupe:
+The workflow declaration: `@app.workflow(name, *, actor=None, queue=None,
+capture_policy=None, capture=None, redact=None, max_in_flight=1000,
+run_reservations=None, max_active_runs=None, unique_for=None,
+unique_states=("pending", "scheduled", "running", "succeeded"),
+on_terminal=None)`. `capture_policy=` and `capture=` are two spellings of one
+policy, defaulting to `"errors-only"`; declaring both with different values
+raises `ValueError`. The declaration carries the capture policy, bounded
+admission, and windowed dedupe:
 `max_active_runs=` caps how many non-terminal runs of the workflow may exist
 at once (`None` = unbounded, `0` refuses every fresh run), and
 `unique_for=`/`unique_states=` declare the windowed-dedupe terms a create's
@@ -522,10 +525,30 @@ no retry budget spent) and the child run terminalises failed, which wakes
 the waiting parent's join with `ChildFailed`. The walk is full-depth and
 cycle-safe; a fire-and-forget spawn, a bounded or expired wait, a terminal
 ancestor, or a non-ancestor slot holder are ordinary contention instead.
-The redact hook
-**post-composes on the default chain's
-output** (chain → hook, unconditional): it can only redact MORE, never
-less — a hook that returns raw fixture text still lands a MASKED row.
+The redact hook is a PER-VALUE hook: it takes one string and returns one
+string, and **post-composes on the default chain's
+output** (chain → hook, unconditional), so it never receives the raw text
+that the chain masked. The hook's own return value is what persists: it must
+preserve those masks and must not introduce sensitive text from elsewhere.
+Its signature is `Callable[[str], str]`. It runs over the run's persisted
+failure text as well as its hold context: a failed node's `error_message`
+(job row, ledger terminal, absorbed fan-in envelope and terminal-effect
+record) passes the chain and then the hook once, with the persisted message
+and traceback bounds applied after redaction. `capture_policy="none"`
+suppresses the capture row only, never that redaction. If the hook raises
+while a failure is persisted, the write fails closed: it stores
+`[redacted: redaction hook failed]` and emits the
+`workflow-redact-hook-failed` warning carrying only the hook exception's
+class (never its message, which could embed the text being masked).
+Finalizers requested as succeeded or cancelled do not invoke the same hook
+and write no capture.
+
+The read side's hook is a different shape: `HitlClient(pool, schema,
+redact=…)` receives the whole decoded hold payload document
+(`Callable[[dict[str, Any]], dict[str, Any]]`) after the built-in chain has
+masked it, and returns the document to render. The same rule applies there:
+the document hook must preserve the built-in masks and must not introduce
+sensitive text from elsewhere.
 
 `@app.actor` is a DIFFERENT decorator from `taskq.actor` but projects
 into the SAME registry/config-sync surface (the config-drift machinery,
@@ -535,9 +558,14 @@ invisible actor population). The vanilla path stays byte-identical.
 Its landed signature:
 
 `@app.actor(fn=None, /, *, name=None, queue="default", max_attempts=3,
-retry_kind="transient", capture_policy="none" | "errors-only" | "all" =
-"errors-only", redact=None, max_concurrent=None, reservations=None,
-result_ttl=None, priority=None, capacity_owner="operator")`
+retry_kind="transient", max_concurrent=None, reservations=None,
+result_ttl=None, priority=None, capacity_owner="operator",
+start_to_close=None)`
+
+The capture policy and the redaction hook are WORKFLOW-level declarations
+(`@app.workflow(capture=…, redact=…)`), never per-actor: a step's capture
+rows and error text belong to the run that failed, so the policy is
+declared once for the workflow instead of per actor handle.
 
 The capacity terms are the step surface's own (see the wiring verbs
 table): `max_concurrent` the per-round damper, `reservations` the
@@ -574,7 +602,7 @@ one-pass report as a tuple of validation errors, EMPTY when clean (the
 zero-warning budget a doc example claims is assertable against the
 return); the ERROR-class diagnostics also raise. The THIRTY-ONE rules
 shipped (each registered in the validator's own rule table — E1–E20,
-E22–E25, W1, the two W2 faces, W3, W4, W5, and W6), each classified —
+E22–E25, W1, W2, W3, W4, W5, W6, and W7), each classified —
 **the zero-false-positive doctrine: over-refusing valid graphs is the
 compile's version of over-rejection.**
 
@@ -592,7 +620,7 @@ compile's version of over-rejection.**
 | `E10-arity` | error | a body's params (beyond `ctx`) not matching the wired sources' count — the wiring's own promise, refused at compile, never a mid-flow ladder discovery |
 | `E11-loop-promise-carry` | error | a promise handle wired as the loop's `initial=` — the initial carry is a VALUE, never a handle (the handle cannot ride the row; wire the parent's result through a first step's return, or read it in the body) |
 | `E12-deps-contract` | error | a body declaring the deps shape (one param beyond `ctx` + the wired sources — the DI capability's opt-in) where the app binds NO deps (`WorkflowApp(deps=…)` never ran), or whose declared deps type the bound instance does not satisfy — under a `deps_factory=` binding the check reads the factory's PRODUCT TYPE from its return annotation WITHOUT invoking it (`() -> T`, `() -> Awaitable[T]`, `-> AsyncContextManager[T]` / `-> AsyncIterator[T]` / `-> AsyncGenerator[T, None]`, a class factory, a concrete async-CM class via its `__aenter__` result); unverifiable products (`Any`, `object`, unannotated, a union, a non-runtime-checkable protocol) SKIP the check — the zero-false-positive doctrine — the message names the fix (and, on the factory arm, both type names): bind ONE instance at the door, or drop the parameter (it is never a fourth data source) |
-| `E13-gate-door` | error | a node's `gates=` carrying the channel's BOUND-DOOR object (`app.channel().gate(Model)`'s `TypedGate` — the runtime delivery handle) where the DECLARATION (`GateDecl(name=…, payload_models=…, timeout_s=…)`) belongs — the declaration is what the compile's hold nodes, the timeout warning and the delivery runtime read |
+| `E13-gate-door` | error | a node's `gates=` carrying an object that is not the DECLARATION (`GateDecl(name=…, payload_models=…, timeout_s=…)` — the compile-visible shape) in the declaration seat — the declaration is what the compile's hold nodes, the timeout warning and the delivery runtime read |
 | `E14-gate-wiring` | error | the gate seat and the bodies' waits, walked against each other (E2's analog for the hold wiring), BOTH provable directions: a DECLARED gate whose body carries no `wait_signal` reference at all (the hold seat with no waiter), and a body's `wait_signal` with NO declared gate (the hold the compile's surfaces cannot see — the Mermaid hold nodes, W1's read, the admin's resolve/deliver doors). The conditional-interior wait is not statically provable — the loop-kind mis-index face is W5's |
 | `E15-route-totality` | error | THE TOTALITY FENCE AT THE GRAPH LEVEL: the typed route's arms walked against the source's declared union, BOTH provable directions — the arms' keys must cover the union's members EXACTLY (a MISSING member would route NOTHING — the silent drop the route exists to refuse: the skipped-both-arms run that terminalized succeeded-having-routed-nothing; an UNKNOWN member would never fire), and every arm body declares its arm's MODEL on the item param (the decode's target — a duck-typed arm (`dict`/unannotated/`Any`) consumes the element UNVALIDATED; the declared model must be the EXACT union member — a superclass passes the old issubclass fence and the runtime decode drops the subclass's own fields (`extra='ignore'`, the silent data loss); an unrelated model is the wiring promising data the arm cannot accept). The wiring verbs refuse the same breaches at the wiring site; this rule re-proves the fence from the compiled graph itself (public, mutable data — E3's precedent). The runtime door for the body that LIED about its union is `RouterNotTotal` |
 | `E16-union-discriminator` | error/warning | THE CONSUMER DISCRIMINATOR LAW: a body param decoded as a UNION of models (the typed sum's consumer face — the join's downstream reads `list[ImageResult \| AudioResult]`) is decoded by the codec's left-to-right smart union — the FIRST member whose required fields the payload satisfies WINS. Picked by the reads (the members' declared fields are the only evidence): FIELD-IDENTICAL required faces are the hard refusal (the mispick is guaranteed and silent — every payload decodes as the first member); the one-directional SUBSET relation is the warning naming the mispick risk; distinct members (each requires a field the other lacks) are clean — the thinner validation fails, the union falls through to the true member. The fix either way: a `Literal` discriminator field on each member (`kind: Literal['image']`), so the union decodes by the tag, never by field-count luck |
@@ -607,13 +635,23 @@ compile's version of over-rejection.**
 | `W6-actor-queue-cohort` | warning | THE DERIVED JOIN'S COHORT LAW: a ROUTE attachment whose derived join (the verb's `queue=`, default `default`) differs from the SOURCE NODE's own queue under the SAME actor splits one actor name over two queues — `actor_config` is keyed by actor (one queue per actor), so a FLEET deployment's boot projection will refuse the graph (or strand its rows) at 3am. This rule reports the conflict AT THE WIRING instead (the W2 precedent's severity: probably wrong, never a refusal — the boot projection's one-queue law stays the refusal door). The remedy for a fleet deployment: DISTINCT actor names per queue (the arm's `RouteArm(actor=..., queue=...)`), or wire the route's `queue=` to the source's own. The plain map's explicit `queue=` (the doc-ingest guide's Shape-4 knob) is an explicit author placement, not the ambush — it stays silent here |
 | `W1-eternal-wait` | warning | a gate with no declared timeout — "a workflow that waits forever on a human is a support ticket" |
 | `W2-unknown-queue` | warning | a node projected onto a queue this app cannot see (the actor-not-found parking shape, named at validate) |
-| `W2-join-for-progress` | warning | a join SUNK for display only — the DAG still blocks on it; declare the map's `aggregate=` fn instead |
+| `W7-join-for-progress` | warning | a join SUNK for display only — the DAG still blocks on it; declare the map's `aggregate=` fn instead |
 | `W3-eternal-loop` | warning | a loop with no `until=` and neither wall set (`max_iterations`/`budget_s`) — a loop that can never stop on its own; declare the bound explicitly |
 | `W4-gate-timeout-split` | warning | the double-sourced gate timeout cross-checked where it is cross-checkable: the `GateDecl.timeout_s` and the body's statically-readable literal wait `timeout_s=` DISAGREE — both values named in the message. The precedence: the WAIT SITE's value arms the runtime (the hold's expiry), the DECLARATION feeds the compile surfaces (the Mermaid face, W1) and never arms the runtime |
 | `W5-loop-wait-shape` | warning | the loop's shape law, NAMED (never prose): a LOOP body whose `wait_signal` sits in a conditional interior mis-indexes the answer cursor (the row's iteration counter IS the cursor — an iteration that does not wait drifts the sequence). The unconditional wait is the shape kept — a plain STEP's conditional wait is the claim-scoped cursor's honest replay |
 
 The report is ONE-PASS (tsc-style): every rule's verdict, not the first
 failure alone.
+
+**Runtime refusals (not validator rules).** Two diagnostic codes fire
+while a body runs, not at compile time, and never in the table above:
+`E26-uniform-loop-wait` is the runtime
+face of the static `W5-loop-wait-shape` rule: a LOOP body whose
+conditional wait or timer only some iterations run mis-indexes the
+answer/wake queue (the iteration cursor IS the counter), so the wait
+site refuses the mis-aligned state by name. `E27-reserved-timer-prefix`
+is the mint-time refusal of a hold named inside the durable timer's
+reserved `__timer__` namespace, before any row exists.
 
 ## The Mermaid emission
 
@@ -822,11 +860,45 @@ ID-ADDRESSED doors that need no `FlowRunner` in hand):
   no-op): a family of two runs holding 3 and 1 signals returns 6; a
   terminal run returns 0.
 
-The dispatch contract: bodies resolve from the REGISTERED DEFINITION
-(the registry is the only body source); the claim is fenced; the
-finalize is the engine's two-tx shape; a body exception ladders
+The dispatch contract: fleet bodies resolve from the REGISTERED
+DEFINITION, while a direct run of an unregistered compiled graph uses the
+graph's own node bodies. A per-call body map is never accepted. The claim
+is fenced; the finalize is the engine's two-tx shape; a body exception ladders
 (attempt failures emit NO terminal) with `retry_kind`
 routing (`"permanent"` takes no ladder) and per-node `max_attempts`.
+
+## The read-side progress surface (`run_display`, `read_map_aggregate`)
+
+Both readers are read-only views over the run's own rows (never a second
+model), re-exported at `taskq.workflows`:
+
+- `run_display(pool, wsql, flow_id) → dict[str, dict]`: the
+  ledger-derived display with the latest progress state inside;
+  `keyed_display(display)` re-keys it by node name.
+- `read_map_aggregate(pool, wsql, flow_id, parent_id, fn=None) →
+  AggregateRead`: evaluates the map's (or typed route's) declared
+  `aggregate=` function at read time over the succeeded children's
+  decoded `result` rows ordered deterministically by `id` (matching the
+  join's ordered collect). `parent_id` is the map/route source row's id
+  (the id the children's `parent_id` points at). `pool` takes the same
+  `CheckoutPool` surface `run_display` does (a bare `asyncpg.Pool` or a
+  bounded adapter). This is a whole-list in-memory read up to the
+  32,768-child map ceiling; for large maps, check progress counts first
+  (via `run_display` or `map_progress_line`, or inspect `children`)
+  before polling it repeatedly. With neither a declared aggregate nor an
+  explicit `fn`, `value` is the list of decoded child results and
+  `children` is their count. `read_ms` is the elapsed read (database
+  fetch, row filtering, and canonical envelope decode), and `fn_ms` is
+  the user function's own runtime. The read writes nothing: progress
+  aggregation is observability, never a blocking node (the join node is
+  for dataflow).
+
+```python no-exec (standalone call fragment; pool, runner, flow_id, and source_id come from the caller)
+from taskq.workflows import AggregateRead, read_map_aggregate
+
+read: AggregateRead = await read_map_aggregate(pool, runner.wsql, flow_id, source_id)
+print(read.value, read.children, read.read_ms, read.fn_ms)
+```
 
 ## The body context's cancellation surface (`StepContext`)
 

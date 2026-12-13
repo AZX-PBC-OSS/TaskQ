@@ -8,6 +8,7 @@ terminal-fail cascade) in ``taskq.workflows.engine``.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
 
 import asyncpg
@@ -17,6 +18,7 @@ from opentelemetry import trace
 from taskq.backend._protocol import JobId
 from taskq.obs import get_logger, safe_str
 from taskq.retry import compute_backoff
+from taskq.workflows._capture import redact_capture
 from taskq.workflows._obs import record_step_laddered
 from taskq.workflows._policy import (
     RetrySpec,
@@ -276,6 +278,11 @@ class _LadderHost(Protocol):
 
     async def _drain_created_intent(self, flow_id: JobId, intent_created: bool) -> None: ...
 
+    def _redact_hook(self) -> Callable[[str], str] | None:
+        """The workflow's declared redact hook (the capture writer's and the
+        failure-persistence paths' supplier)."""
+        ...
+
     async def _project_auto(
         self, flow_id: JobId, node_id: JobId, kind: str, payload: dict[str, Any]
     ) -> None: ...
@@ -490,6 +497,7 @@ class LadderOps(_LadderHost):
                 exc=exc,
                 delay=override.delay,
                 capture_policy=self.compiled.capture,
+                redact=self._redact_hook(),
                 project_auto=self._project_auto,
                 terminal_effect=self._terminal_effect_for(node, row),
             )
@@ -536,7 +544,13 @@ class LadderOps(_LadderHost):
                         map_index=row["map_index"],
                     ),
                     error_class=type(exc).__name__,
-                    error_message=safe_str(exc)[:500],
+                    error_message=redact_capture(
+                        safe_str(exc),
+                        redact=self._redact_hook(),
+                        fail_closed=True,
+                        flow_id=str(flow_id),
+                        step_key=str(row["step_key"]),
+                    )[:MESSAGE_TERMINAL_MAX],
                     failures_before=failed_count,
                     max_attempts=max_attempts,
                     retry_kind=retry_kind,
@@ -593,8 +607,11 @@ class LadderOps(_LadderHost):
             # (the refusal the remedy names), never the group's own
             # wrapper name.
             error_class=recorded_class,
-            error_message=safe_str(leaf)[:MESSAGE_TERMINAL_MAX],
+            # The engine redacts before applying the terminal bound. Cutting
+            # here first could leave an unrecognizable credential prefix.
+            error_message=safe_str(leaf),
             capture_policy=self.compiled.capture,  # pyright: ignore[reportAttributeAccessIssue]  # Why: the declared capture policy rides the compile (the workflow decorator's declaration); the host protocol's compiled is the runner's Any-typed field.
+            redact=self._redact_hook(),
             map_index=row["map_index"],
             ledger_id=ledger_id,
             ledger_claimed_at=ledger_claimed_at,
@@ -749,7 +766,13 @@ class LadderOps(_LadderHost):
                         "failed",
                         None,
                         DEADLINE_ERROR_CLASS,
-                        DEADLINE_ERROR_MESSAGE,
+                        redact_capture(
+                            DEADLINE_ERROR_MESSAGE,
+                            redact=self._redact_hook(),
+                            fail_closed=True,
+                            flow_id=str(flow_id),
+                            step_key=str(row["step_key"]),
+                        )[:MESSAGE_TERMINAL_MAX],
                         None,
                         ledger_claimed_at,
                     )
@@ -776,6 +799,7 @@ class LadderOps(_LadderHost):
                 ledger_id=ledger_id,
                 ledger_claimed_at=ledger_claimed_at,
                 capture_policy=self.compiled.capture,  # pyright: ignore[reportAttributeAccessIssue]  # Why: the declared capture policy rides the compile (the ladder's own call shape — the host's compiled is Any-typed).
+                redact=self._redact_hook(),
                 project_auto=self._project_auto,
                 outcome="cancelled",
                 error_class=WORKFLOW_CANCELLED_CLASS,
@@ -811,6 +835,7 @@ class LadderOps(_LadderHost):
                 error_class=DEADLINE_ERROR_CLASS,
                 error_message=DEADLINE_ERROR_MESSAGE,
                 capture_policy=self.compiled.capture,  # pyright: ignore[reportAttributeAccessIssue]
+                redact=self._redact_hook(),
                 map_index=row["map_index"],
                 ledger_id=ledger_id,
                 ledger_claimed_at=ledger_claimed_at,
@@ -897,7 +922,13 @@ class LadderOps(_LadderHost):
                     map_index=row["map_index"],
                 ),
                 error_class=type(exc).__name__,
-                error_message=safe_str(exc)[:500],
+                error_message=redact_capture(
+                    safe_str(exc),
+                    redact=self._redact_hook(),
+                    fail_closed=True,
+                    flow_id=str(flow_id),
+                    step_key=str(row["step_key"]),
+                )[:MESSAGE_TERMINAL_MAX],
                 failures_before=0,
                 max_attempts=1,
                 retry_kind="transient",

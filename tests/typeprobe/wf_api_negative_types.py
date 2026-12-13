@@ -15,8 +15,7 @@ checkers do not flag is a finding: the Any leak the probe demonstrates.
 the typed API's doors probed here: the Promise is WIRING, not a future (awaiting
 it — the wrong-nesting mistake — reds); a promise does not satisfy a
 plain-data parameter (the direct unit-call form wants the DATA —
-passing the wiring handle reds). The TypedGate's wrong-model delivery
-door ships with the hold machinery's runtime (its probe lands with that surface).
+passing the wiring handle reds).
 """
 
 from __future__ import annotations

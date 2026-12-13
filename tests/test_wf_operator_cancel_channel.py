@@ -1527,6 +1527,7 @@ async def test_a_cancel_committing_inside_the_loop_exhaust_read_still_owns_the_v
                 worker_id=holder,
                 attempt=attempt,
                 claim_epoch=int(claim["claim_epoch"]),
+                redact=None,
             )
         )
         deadline = asyncio.get_running_loop().time() + 10.0
@@ -2274,6 +2275,7 @@ async def test_a_policy_deferral_racing_cancel_reports_the_committed_cancel(
         exc=RuntimeError("the provider advertised one last free retry"),
         delay=timedelta(0),
         capture_policy=runner.compiled.capture,
+        redact=runner._redact_hook(),  # pyright: ignore[reportPrivateUsage]  # Why: the real hook supplier is part of the terminal route.
         project_auto=runner._project_auto,  # pyright: ignore[reportPrivateUsage]  # Why: the real projection is part of the terminal route.
     )
 
@@ -2388,6 +2390,7 @@ async def test_a_policy_deferral_whose_terminal_fence_closes_reports_fenced(
         exc=RuntimeError("the provider advertised one last free retry"),
         delay=timedelta(0),
         capture_policy=runner.compiled.capture,
+        redact=runner._redact_hook(),  # pyright: ignore[reportPrivateUsage]  # Why: the real hook supplier is part of the terminal route.
         project_auto=runner._project_auto,  # pyright: ignore[reportPrivateUsage]  # Why: the real projection is part of the terminal route.
     )
 

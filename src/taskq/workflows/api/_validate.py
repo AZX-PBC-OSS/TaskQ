@@ -45,8 +45,7 @@ over-rejected).
   does not SATISFY the body's declared deps type) is the build refusal,
   the message naming the fix.
 * E13 gate-door — a node's ``gates=`` must carry ``GateDecl``
-  declarations: the channel.gate(...) bound-door object wired into the
-  declaration seat is the build refusal — a bound-door object refuses
+  declarations: any other object wired into the declaration seat refuses
   by name, never a raw AttributeError.
 * E14 gate-wiring — the gate seat and
   the bodies' waits are walked against each other, both provable
@@ -1731,24 +1730,24 @@ def _rule_union_discriminator(compiled: CompiledWorkflow) -> list[WorkflowValida
 def _rule_gate_door(compiled: CompiledWorkflow) -> list[WorkflowValidationError]:
     """E13 (the gate door): a node's ``gates=``
     must carry DECLARATIONS (``GateDecl`` — the compile-visible shape the
-    Mermaid render, the W1 timeout warning and the hold machinery read), not
-    the channel's BOUND-DOOR object. ``app.channel().gate(Model)`` returns
-    a ``TypedGate`` — the runtime delivery handle. A bound-door object
-    wired into ``step(gates=(…,))`` refuses by NAME (the message names
-    both doors and the fix), never a raw ``AttributeError`` out of W1's
-    ``gate.timeout_s`` read."""
+    Mermaid render, the W1 timeout warning and the hold machinery read).
+    Any other object wired into the declaration seat refuses by NAME (the
+    message names the intruder and the fix), never a raw
+    ``AttributeError`` out of W1's ``gate.timeout_s`` read."""
     diagnostics: list[WorkflowValidationError] = []
     for node in compiled.nodes.values():
         for gate in node.gates:
-            if isinstance(gate, GateDecl):  # pyright: ignore[reportUnnecessaryIsInstance] — a TypedGate rides the tuple at runtime, so the isinstance is the check; statically the tuple claims GateDecl.
+            if isinstance(gate, GateDecl):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: a non-declaration object can ride the tuple at runtime (the graph is public, mutable data), so the isinstance is the check; statically the tuple claims GateDecl.
                 continue
+            # The natural intruder is the payload model CLASS itself; name
+            # what the author wrote, never its metaclass.
+            intruder = gate.__name__ if isinstance(gate, type) else type(gate).__name__  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: same public-mutable-graph lie as the check above; at runtime a class or any object rides the tuple.
             diagnostics.append(
                 WorkflowValidationError(
                     "E13-gate-door",
                     "error",
-                    f"node {node.key!r} holds a {type(gate).__name__} in its "
-                    "gates= — that is the channel.gate(...) BOUND-DOOR object "
-                    "(the runtime delivery handle), not a gate declaration. "
+                    f"node {node.key!r} holds {intruder} in its "
+                    "gates= — that is not a gate declaration. "
                     "Declare the hold with GateDecl(name=…, payload_models=(…), "
                     "timeout_s=…) — the declaration is what the compile's hold "
                     "nodes, the timeout warning and the delivery runtime read.",
@@ -1929,7 +1928,14 @@ def _rule_gate_wiring(compiled: CompiledWorkflow) -> list[WorkflowValidationErro
         if node.gates:
             if any_wait or any_unreadable:
                 continue  # a reference exists (or the walk cannot prove the absence) — not the provable case
-            names = ", ".join(repr(gate.name) for gate in node.gates)
+            declared = [
+                gate
+                for gate in node.gates
+                if isinstance(gate, GateDecl)  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the public mutable graph can carry a foreign object past its annotation.
+            ]
+            if not declared:
+                continue  # E13 owns the foreign object; E14 reads declarations only.
+            names = ", ".join(repr(gate.name) for gate in declared)
             diagnostics.append(
                 WorkflowValidationError(
                     "E14-gate-wiring",
@@ -2048,7 +2054,7 @@ def _rule_gate_timeout_split(compiled: CompiledWorkflow) -> list[WorkflowValidat
             continue
         timeout_by_name: dict[str, float] = {}
         for gate in node.gates:
-            if not isinstance(gate, GateDecl) or gate.timeout_s is None:  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the declaration's type is a lie a runtime gate can break (E13's subject — a TypedGate rides the tuple); the isinstance is the check, statically it reads unnecessary.
+            if not isinstance(gate, GateDecl) or gate.timeout_s is None:  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the declaration's type is a lie a runtime object can break (E13's subject, a non-declaration riding the tuple); the isinstance is the check, statically it reads unnecessary.
                 continue
             # the match key is the payload model's name (the runtime's
             # own identity — the wait site's tuple names the models;
@@ -2440,7 +2446,7 @@ def _nested_promise(value: object, depth: int = 0) -> object | None:
 
 
 def _rule_join_for_progress(compiled: CompiledWorkflow) -> list[WorkflowValidationError]:
-    """W2 (the display-only warning class): a join whose only reader is the explorer's display —
+    """W7 (the display-only warning class): a join whose only reader is the explorer's display —
     the JOIN-FOR-PROGRESS anti-pattern — warns at validate. The
     detectable shape: a join node (a gather, or the map's auto-join)
     whose promise the wiring SUNK (``sink(...)`` — the declared
@@ -2456,7 +2462,7 @@ def _rule_join_for_progress(compiled: CompiledWorkflow) -> list[WorkflowValidati
         if node.key in compiled.sunk:
             diagnostics.append(
                 WorkflowValidationError(
-                    "W2-join-for-progress",
+                    "W7-join-for-progress",
                     "warning",
                     f"join {node.key!r} is sunk — its only reader is the "
                     "explorer's display, and the DAG still blocks on it (a "

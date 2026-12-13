@@ -17,14 +17,15 @@ SQL statements, wire specs, ledger claims, progress plumbing) is an
 engine internal and stays in its submodule:
 
 * ``api._graph`` owns the recorder and wiring verbs; ``api._app`` owns the
-  app/decorators/compiled-workflow/channel; ``api._validate`` owns
+  app/decorators/compiled-workflow; ``api._validate`` owns
   ``validate()``; ``api._mermaid`` owns Mermaid emission; ``api._run`` owns
   the packaged one-call run; ``api._runner`` and its concern modules
   (``_sql_runner``/``_runner_codec``/``_runner_errors``/``_ctx``/
   ``_ctx_wait``/``_runner_loop``/``_runner_chain``/``_runner_ladder``/
   ``_runner_exit``) own create/drive/result; ``api._loop`` owns loop verbs;
   ``_childflow`` owns child flows (spawn face + join handle); the progress
-  read surface (``run_display``/``keyed_display``) is re-exported here from
+  read surface (``run_display``/``keyed_display`` and the map aggregate's
+  ``read_map_aggregate`` + ``AggregateRead``) is re-exported here from
   ``_progress_read``.
 * ``chain`` owns the chain surface; ``context`` owns ``WorkflowSteps.step``
   (the substep ledger machinery ``StepContext.substep`` delegates to);
@@ -66,7 +67,12 @@ from taskq.workflows._policy import (
     WorkflowPolicyError,
     WorkflowRetryOverride,
 )
-from taskq.workflows._progress_read import keyed_display, run_display
+from taskq.workflows._progress_read import (
+    AggregateRead,
+    keyed_display,
+    read_map_aggregate,
+    run_display,
+)
 from taskq.workflows._types import MapIndexSchemaError
 from taskq.workflows.api import (
     CompiledWorkflow,
@@ -137,6 +143,7 @@ __all__ = [
     "CLEAR_POLICY",
     "DEFAULT_SPAWN_MAX_DEPTH",
     "DONE",
+    "AggregateRead",
     "Backfilled",
     "CancelOrigin",
     "CancelState",
@@ -218,6 +225,7 @@ __all__ = [
     "keyed_display",
     "loop",
     "map_source",
+    "read_map_aggregate",
     "retry_workflow_node",
     "route",
     "run",

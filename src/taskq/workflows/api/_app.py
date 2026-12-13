@@ -1,10 +1,9 @@
 """The flow API's app surface: ``WorkflowApp`` — the authoring
-entry — ``@app.actor`` / ``@app.workflow``, the compiled workflow, and the
-signal channel's TYPED-GATE door.
+entry — ``@app.actor`` / ``@app.workflow``, and the compiled workflow.
 
 ``@app.actor`` is a DIFFERENT decorator from ``taskq.actor`` but composes
 with the same machinery: the decorated function is registered into the
-workflow definition registry (D1 — the only body source), and
+workflow definition registry (D1, the fleet's body source), and
 :meth:`WorkflowActor.actor_config` projects it into the estate's
 ``ActorConfig`` carrier so the config-sync, the drift guards, the
 deregistration guards, the admin's actors page and ``TASKQ_QUEUES_STRICT``'s
@@ -13,13 +12,9 @@ fail-fast all SEE workflow actors — no second, invisible actor population
 registrations, it never edits an existing one (the byte-identity pin
 holds).
 
-The channel is a PER-WORKFLOW object created by :meth:`WorkflowApp.channel`
-— its registry is the declared gates (keyed by gate name); its lifetime is
-the workflow definition's (module-level through the app, never a global
-singleton). ``channel.gate(Model) → TypedGate[Model]`` binds the payload
-type once at the gate; the wrong model is simply not assignable at the
-deliver call site (the classic ``(type[P], P)`` signature is the documented
-dead door — both solvers unify ``P = A | B``).
+Holds are declared with ``GateDecl`` directly in ``step(..., gates=...)``.
+The declaration IS the gate registry: the compile's hold nodes, the
+W1 timeout warning and the delivery runtime all read it.
 """
 
 from __future__ import annotations
@@ -28,8 +23,6 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Final, Literal, cast, overload
-
-from pydantic import BaseModel
 
 from taskq.actor_config import (
     CAPACITY_OWNER_OPERATOR,
@@ -61,8 +54,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CompiledWorkflow",
-    "SignalChannel",
-    "TypedGate",
     "WorkflowActor",
     "WorkflowApp",
 ]
@@ -90,8 +81,6 @@ class WorkflowActor:
         queue: str,
         max_attempts: int,
         retry_kind: FiniteRetryKind,
-        capture_policy: str,
-        redact: Callable[[dict[str, object]], dict[str, object]] | None,
         max_concurrent: int | None = None,
         reservations: (
             list[ConcurrencyReservation] | tuple[ConcurrencyReservation, ...] | None
@@ -115,8 +104,6 @@ class WorkflowActor:
         # attribute: the class-level form would shadow the handle's delegated
         # ``__annotations__`` read (E4's face), so it stays on the instance.
         self.retry_kind: FiniteRetryKind = retry_kind
-        self.capture_policy = capture_policy
-        self.redact = redact
         # the capacity terms . The projection carries these into the cohort's
         # ActorConfig — the same seed-only capacity law as vanilla actors: the
         # declaration seeds the row; the operator owns it thereafter
@@ -189,40 +176,6 @@ class WorkflowActor:
         }
 
 
-class TypedGate[G: BaseModel]:
-    """Typed signal gate: the payload type is bound once at the gate so an
-    incompatible model is rejected at the deliver call site. Supports delivery
-    either by ``(run, node, gate)`` or by hold id."""
-
-    def __init__(self, channel: SignalChannel, *payload_models: type[BaseModel]) -> None:
-        self._channel = channel
-        self.payload_models = payload_models
-        self.name = payload_models[0].__name__
-
-
-class SignalChannel:
-    """The per-workflow signal channel: the declared gates' registry. Its
-    runtime delivery is wired by the HITL module (the row is the truth);
-    the DECLARATION is the compile's — mermaid's hold nodes and the
-    validate warnings read it from here."""
-
-    def __init__(self, workflow_name: str) -> None:
-        self.workflow_name = workflow_name
-        self._gates: dict[str, TypedGate[BaseModel]] = {}
-
-    def gate[G: BaseModel](self, *payload_models: type[G]) -> TypedGate[G]:
-        """Bind the payload type(s) once at the gate. The delivery
-        runtime (the CAS'd resume, the refusal shape) is the HITL
-        module — the DECLARATION is the compile's: this registry is what
-        the mermaid render's hold nodes, the validate warnings and the
-        typed delivery all read."""
-        if not payload_models:
-            raise TypeError("a gate binds at least one payload model")
-        declared = TypedGate[G](self, *payload_models)
-        self._gates[declared.name] = declared  # pyright: ignore[reportArgumentType]  # Why: the registry is keyed by the bound gate's own name; the variance is the door's deliberate shape (one channel, many gates).
-        return declared
-
-
 @dataclass(frozen=True, slots=True, weakref_slot=True)
 class CompiledWorkflow:
     """The compile's product: the spelled graph, lowered-ready — the same
@@ -236,7 +189,6 @@ class CompiledWorkflow:
     nodes: dict[str, NodeDecl]
     sunk: tuple[str, ...]
     terminal: str | None
-    channel: SignalChannel
     #: the app's one instance, bound at the door (``WorkflowApp(deps=…)``) and
     #: carried by the compile — validate's E12-deps-contract rule reads it (the
     #: bodies' declared deps parameters are checked against the binding), and
@@ -264,7 +216,7 @@ class CompiledWorkflow:
     # Declared capture/redaction policies — read from the compiled workflow
     # rather than hardcoded in the runner.
     capture: Literal["none", "errors-only", "all"] = "errors-only"
-    redact: Callable[[dict[str, object]], dict[str, object]] | None = None
+    redact: Callable[[str], str] | None = None
     #: the escalation consumer rows' address (D1) and the loop node's fallback
     #: placement. The current defaults ("workflow"/ "default") for non-adopters
     #: — no behavior change.
@@ -456,9 +408,6 @@ class WorkflowApp:
         queue: str = "default",
         max_attempts: int = ACTOR_MAX_ATTEMPTS_DEFAULT,
         retry_kind: FiniteRetryKind = ACTOR_RETRY_KIND_DEFAULT,
-        capture_policy: Literal["none", "errors-only", "all"] | None = None,
-        capture: Literal["none", "errors-only", "all"] | None = None,
-        redact: Callable[[dict[str, object]], dict[str, object]] | None = None,
         max_concurrent: int | None = None,
         reservations: (
             list[ConcurrencyReservation] | tuple[ConcurrencyReservation, ...] | None
@@ -479,9 +428,6 @@ class WorkflowApp:
         queue: str = "default",
         max_attempts: int = ACTOR_MAX_ATTEMPTS_DEFAULT,
         retry_kind: FiniteRetryKind = ACTOR_RETRY_KIND_DEFAULT,
-        capture_policy: Literal["none", "errors-only", "all"] | None = None,
-        capture: Literal["none", "errors-only", "all"] | None = None,
-        redact: Callable[[dict[str, object]], dict[str, object]] | None = None,
         max_concurrent: int | None = None,
         reservations: (
             list[ConcurrencyReservation] | tuple[ConcurrencyReservation, ...] | None
@@ -501,9 +447,6 @@ class WorkflowApp:
         queue: str = "default",
         max_attempts: int = ACTOR_MAX_ATTEMPTS_DEFAULT,
         retry_kind: FiniteRetryKind = ACTOR_RETRY_KIND_DEFAULT,
-        capture_policy: Literal["none", "errors-only", "all"] | None = None,
-        capture: Literal["none", "errors-only", "all"] | None = None,
-        redact: Callable[[dict[str, object]], dict[str, object]] | None = None,
         max_concurrent: int | None = None,
         reservations: (
             list[ConcurrencyReservation] | tuple[ConcurrencyReservation, ...] | None
@@ -515,8 +458,7 @@ class WorkflowApp:
     ) -> WorkflowActor | Callable[[Callable[..., Awaitable[object]]], WorkflowActor]:
         """``@app.actor`` — the workflow step decorator: registers the
         body into the workflow definition registry (D1) and projects the
-        actor-config carrier. The redact hook POST-COMPOSES on the capture chain
-        (chain → hook, never a replacement — pin 11's composed-anyway).
+        actor-config carrier.
         ``priority=`` is the actor's declared enqueue DEFAULT for its
         nodes' rows (the vanilla ``@actor(priority=)`` face; the step's
         own ``priority=`` overrides, the run's per-call overrides both).
@@ -555,35 +497,12 @@ class WorkflowApp:
                 )
                 # the refusal before anything registers.
             check_start_to_close_decl(start_to_close, what=f"the workflow actor {actor_name!r}'s")
-            # ``capture_policy=``; ``capture=`` rides as the alias. Both
-            # spellings carry the None sentinel, so a declared value is visible
-            # as a declared value: two declared values that disagree are
-            # refused (naming both) — never a silent winner decided by which
-            # kwarg the author happened to pass.
-            if capture_policy is not None and capture is not None and capture_policy != capture:
-                raise ValueError(
-                    f"capture_policy={capture_policy!r} and capture={capture!r} are both given "
-                    "and disagree — the capture policy is ONE value; pass capture_policy= only"
-                )
-            resolved_capture_policy = capture_policy if capture_policy is not None else capture
-            if resolved_capture_policy is None:
-                resolved_capture_policy = "errors-only"
-            elif resolved_capture_policy not in ("none", "errors-only", "all"):
-                # A declared value (the empty string included) is a
-                # declaration, not a default: the invalid shape is
-                # refused at the declaration site.
-                raise ValueError(
-                    f"capture_policy={resolved_capture_policy!r} is not one of "
-                    "'none'/'errors-only'/'all'"
-                )
             handle = WorkflowActor(
                 body,
                 name=actor_name,
                 queue=queue,
                 max_attempts=max_attempts,
                 retry_kind=retry_kind,
-                capture_policy=resolved_capture_policy,
-                redact=redact,
                 max_concurrent=max_concurrent,
                 reservations=reservations,
                 result_ttl=result_ttl,
@@ -606,7 +525,7 @@ class WorkflowApp:
         queue: str | None = None,
         capture_policy: Literal["none", "errors-only", "all"] | None = None,
         capture: Literal["none", "errors-only", "all"] | None = None,
-        redact: Callable[[dict[str, object]], dict[str, object]] | None = None,
+        redact: Callable[[str], str] | None = None,
         max_in_flight: int | None = EMIT_MAX_IN_FLIGHT_DEFAULT,
         run_reservations: Sequence[PolicyReservation] | None = None,
         max_active_runs: int | None = None,
@@ -617,9 +536,14 @@ class WorkflowApp:
         """``@app.workflow(name, actor=…, queue=…, capture=…, redact=…,
         max_in_flight=…)`` — the per-workflow declaration (the
         policies). The declaration is what the capture writer and every
-        export surface consume; ``redact=fn`` POST-COMPOSES on the
-        default chain's output (it can only redact more, never less —
-        TORS-REV-0.16 §G1).
+        export surface consume; ``redact=fn`` is a PER-VALUE hook, one
+        string in and one string out, that POST-COMPOSES on the default
+        chain's output. It never receives the raw text the chain masked;
+        its own return value persists, so it must preserve those masks and
+        must not introduce sensitive text from elsewhere. The hold's
+        read-side document hook is a different shape and lives on
+        ``HitlClient(redact=...)``, which receives the whole decoded
+        payload document.
 
         ``actor=``/``queue=`` declare the WORKFLOWDEF's own (actor,
         queue) pair — the address of the rows addressed by the
@@ -670,13 +594,6 @@ class WorkflowApp:
         wait on a bucket it holds itself. A workflow declaring them requires
         worker execution schema 3, so a pre-upgrade worker cannot silently
         ignore the run's exclusion during a rolling deploy.
-
-        The signal channel is not a declaration param: a ``channel=``
-        declaration would be accepted and silently
-        DROPPED — a declaration that does nothing is a lie wearing the
-        signature. The signal channel is the app's own method:
-        :meth:`channel` (the declared gates' registry) — one name, one
-        surface.
 
         ``max_active_runs=`` bounds how many NON-TERMINAL runs of this
         workflow may exist at once (``pending``, ``scheduled`` and
@@ -731,7 +648,7 @@ class WorkflowApp:
         if name in self._workflows:
             raise DuplicateWorkflowError(f"workflow {name!r} is already declared on this app")
 
-            # ``capture_policy=``; ``capture=`` rides as the alias. Both spellings
+        # ``capture_policy=``; ``capture=`` rides as the alias. Both spellings
         # carry the None sentinel: two declared values that disagree are
         # refused (naming both) — never a silent winner decided by argument
         # order. The refusal precedes the registration: a caught ValueError
@@ -783,10 +700,6 @@ class WorkflowApp:
 
         return decorate
 
-    def channel(self) -> SignalChannel:
-        """The per-workflow signal channel (the declared gates' registry)."""
-        return SignalChannel(self._actor)
-
     @property
     def deps(self) -> object | None:
         """The app's STATIC deps instance (``None`` when none is bound —
@@ -824,9 +737,7 @@ class WorkflowApp:
         from taskq.workflows.api._validate import validate_compiled
 
         validate_compiled(compiled)
-        build_fn = self._workflows.get(name)
-        assert build_fn is not None  # _compile raised on a missing name already
-        _register_bodies(compiled, redact=getattr(build_fn, "__wf_redact__", None))
+        _register_bodies(compiled)
         # the compiled graph is recorded under its registered name — the same
         # global namespace the definition registry keys.
         from taskq.workflows._worker_execution import record_compiled
@@ -860,13 +771,11 @@ class WorkflowApp:
                     f"{type(returned).__name__!r} — the return IS the "
                     "terminal promise (wire one, or return build(p))"
                 )
-        channel = SignalChannel(name)
         return CompiledWorkflow(
             name=name,
             nodes=graph.nodes,
             sunk=graph.sunk,
             terminal=graph.terminal,
-            channel=channel,
             deps=self._deps,
             deps_factory=self._deps_factory,
             smuggled=graph.smuggles,
@@ -899,11 +808,7 @@ class WorkflowApp:
         return frozenset(queues)
 
 
-def _register_bodies(
-    compiled: CompiledWorkflow,
-    *,
-    redact: object | None = None,
-) -> None:
+def _register_bodies(compiled: CompiledWorkflow) -> None:
     """D1: the compiled nodes' bodies go into the DEFINITION REGISTRY —
     the dispatch resolves them from there, never from a per-call map.
     The map's CHILDREN resolve under their own step keys
@@ -1002,8 +907,7 @@ def _register_bodies(
                 # defaulted to the current values for the non-adopter.
                 actor=compiled.def_actor,
                 queue=compiled.def_queue,
-                capture_policy="errors-only",
-                redact=redact,  # type: ignore[arg-type]  # Why: the app's redact declaration rides the registered definition — the hold-context chain's hook (the same callable the capture path composes).
+                redact=compiled.redact,
                 loop_policies=loop_policies,
                 aggregates=aggregates,  # pyright: ignore[reportArgumentType]
             )

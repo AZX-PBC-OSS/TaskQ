@@ -507,11 +507,11 @@ def stranded_lines(
 ) -> list[str]:
     """the VERSIONING WEDGE'S SURFACE (the timer hardening's fix 5 —
     the surface, not the semantics): the run's node inventory vs the
-    CURRENT registry's compiled graph — a run node the current registry
-    does not declare can never claim a body again, so an in-flight run
-    at it is a ZOMBIE (never terminal, nothing fails it — the
+    CURRENT registry's compiled graph — a run node neither the registry
+    nor the compiled graph declares cannot resolve a body. An in-flight
+    node that reaches it terminal-fails with ``VanishedNodeError`` (the
     rename/remove redeploy wedge). The lines NAME the stranded nodes,
-    state the zombie law and the mid-map mixing read (a redeploy
+    state the terminal-failure law and the mid-map mixing read (a redeploy
     mid-map provably mixes v1+v2 results in one run — the
     registry-is-truth contract; the per-node ``jobs.code_version``
     stamps name which side each attempt ran), and give the cancel-then-restart
@@ -534,9 +534,9 @@ def stranded_lines(
         f"versioning drift: {len(stranded)} node(s) of this run are NOT in the "
         f"current registry's graph for workflow {workflow!r}: {shown} "
         "(source: the run's node rows vs the --app module's compiled graph)",
-        "  a node the current registry does not declare can never claim a body "
-        "again — an in-flight run stuck at it is a ZOMBIE: never terminal, "
-        "nothing fails it (the rename/remove redeploy wedge)",
+        "  a node neither the current registry nor the compiled graph declares "
+        "cannot resolve a body; when claimed it terminal-fails with "
+        "VanishedNodeError (the rename/remove redeploy wedge)",
         "  a mid-map redeploy also MIXES code versions in one run (the "
         "registry-is-truth contract): the per-node stamps (jobs.code_version) "
         "name which side of the drift each attempt ran",

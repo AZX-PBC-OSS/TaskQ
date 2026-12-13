@@ -1989,7 +1989,7 @@ class SignalPayloadAmbiguousError(SignalPayloadError):
 
 
 class ReservedTimerNamespaceError(TaskQError):
-    """E17 — the RESERVED TIMER NAMESPACE (the timer hardening's fix
+    """E27 — the RESERVED TIMER NAMESPACE (the timer hardening's fix
     1): a HAND-facing mint named its hold inside the durable timer's
     reserved ``__timer__`` signal prefix — a payload model named
     ``__timer__Approval``, or a ``wait_until`` key beginning with the

@@ -19,7 +19,7 @@ import pytest
 import structlog
 
 from taskq._ids import new_uuid
-from taskq.backend._protocol import ConnLike, JobId
+from taskq.backend._protocol import ConnLike, ErrorInfo, JobId
 from taskq.workflows._types import NodeSpec
 from taskq.workflows.api._attempt import AttemptClaim, repend_attempt
 from taskq.workflows.api._runner_defer import WORKFLOW_CANCELLED_CLASS
@@ -306,6 +306,7 @@ async def test_awaited_same_attempt_keeps_its_claim_for_retry_and_terminal(
                 error_class="BodyFailedAfterAwait",
                 error_message="the current awaited body retains its claim",
                 capture_policy="none",
+                redact=None,
                 ledger_id=claim.ledger_id,
                 ledger_claimed_at=claim.ledger_claimed_at,
             )
@@ -693,6 +694,7 @@ async def test_permanent_and_exhausted_wait_for_the_engine_terminal(
             error_class="RejectedInput",
             error_message="terminal policy failure",
             capture_policy="none",
+            redact=None,
             ledger_id=claim.ledger_id,
             ledger_claimed_at=claim.ledger_claimed_at,
         )
@@ -866,3 +868,413 @@ async def test_deferral_spends_the_caller_page_mark(
     assert row["status"] == "scheduled", row
     assert ledger["status"] == "awaited", ledger
     assert "wf_caller_emit_hold" not in _metadata(row), _metadata(row)
+
+
+# ── failure persistence: the workflow's redact hook on the engine write ──
+
+
+def _mask_tenant_acme(text: str) -> str:
+    """A per-value hook over a canary word no built-in mask family matches, so
+    a write that lost the hook carries the word verbatim."""
+    return text.replace("tenant-acme", "[tenant]")
+
+
+def _decode_jsonb(raw: object) -> object:
+    return json.loads(raw) if isinstance(raw, str) else raw
+
+
+@pytest.mark.integration
+async def test_a_raising_redact_hook_settles_the_failed_node_with_the_placeholder(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+) -> None:
+    """A broken authoring hook must not crash the terminal write.
+
+    The failure settles in place with the constant placeholder in the job row,
+    the ledger terminal and the capture, and one anomaly names only the hook
+    exception's class: the hook's own message could embed the very text it was
+    asked to mask."""
+    flow_id, node_id, claim = await _claimed(wf_conn, wf_schema, wf_sql)
+
+    def broken(text: str) -> str:
+        raise RuntimeError(f"the hook could not mask {text}")
+
+    with structlog.testing.capture_logs() as logs:
+        final = await finalize_node(
+            wf_pool,
+            wf_sql,
+            flow_id=flow_id,
+            job_id=claim.job_id,
+            step_key="work",
+            worker_id=claim.worker_id,
+            attempt=claim.attempt,
+            claim_epoch=claim.claim_epoch,
+            outcome="failed",
+            error_class="BodyFailed",
+            error_message="boom tenant-acme",
+            capture_policy="errors-only",
+            redact=broken,
+            ledger_id=claim.ledger_id,
+            ledger_claimed_at=claim.ledger_claimed_at,
+        )
+
+    assert final.applied and final.outcome == "failed"
+    job = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, error_message FROM "{wf_schema}".jobs WHERE id = $1',
+        node_id,
+    )
+    assert job is not None and job["status"] == "failed", dict(job or {})
+    assert job["error_message"] == "[redacted: redaction hook failed]", job["error_message"]
+    ledger = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, error_message, capture FROM "{wf_schema}".wf_step_ledger '
+        "WHERE id = $1",
+        claim.ledger_id,
+    )
+    assert ledger is not None and ledger["status"] == "failed", dict(ledger or {})
+    assert ledger["error_message"] == "[redacted: redaction hook failed]", ledger["error_message"]
+    capture = _decode_jsonb(ledger["capture"])
+    assert capture == {"error": "[redacted: redaction hook failed]"}, capture
+
+    events = [entry for entry in logs if entry.get("event") == "workflow-redact-hook-failed"]
+    assert len(events) == 1, logs
+    assert events[0]["hook_error_class"] == "RuntimeError"
+    assert events[0]["flow_id"] == str(flow_id)
+    assert events[0]["step_key"] == "work"
+    emitted = json.dumps(logs)
+    assert "tenant-acme" not in emitted, emitted
+    assert "the hook could not mask" not in emitted, emitted
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("bad_kind", ["none", "int", "coroutine"])
+async def test_a_non_string_returning_redact_hook_settles_failed_node_cleanly(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+    bad_kind: str,
+) -> None:
+    """A hook returning None, an int, or an unawaited coroutine must not crash
+    terminal persistence or leave the node wedged in reclaim."""
+    import gc
+    import warnings
+
+    from taskq.workflows._capture import REDACT_HOOK_FAILED_TEXT
+
+    flow_id, node_id, claim = await _claimed(wf_conn, wf_schema, wf_sql)
+
+    async def _async_return(text: str) -> str:
+        return f"coro-{text}"
+
+    def bad_hook(text: str) -> Any:
+        if bad_kind == "none":
+            return None
+        if bad_kind == "int":
+            return 777
+        return _async_return(text)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with structlog.testing.capture_logs() as logs:
+            final = await finalize_node(
+                wf_pool,
+                wf_sql,
+                flow_id=flow_id,
+                job_id=claim.job_id,
+                step_key="work",
+                worker_id=claim.worker_id,
+                attempt=claim.attempt,
+                claim_epoch=claim.claim_epoch,
+                outcome="failed",
+                error_class="BodyFailed",
+                error_message="boom tenant-acme",
+                capture_policy="errors-only",
+                redact=bad_hook,
+                ledger_id=claim.ledger_id,
+                ledger_claimed_at=claim.ledger_claimed_at,
+            )
+        gc.collect()
+
+    assert final.applied and final.outcome == "failed"
+    job = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, error_message FROM "{wf_schema}".jobs WHERE id = $1',
+        node_id,
+    )
+    assert job is not None and job["status"] == "failed", dict(job or {})
+    assert job["error_message"] == REDACT_HOOK_FAILED_TEXT, job["error_message"]
+    ledger = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, error_message, capture FROM "{wf_schema}".wf_step_ledger '
+        "WHERE id = $1",
+        claim.ledger_id,
+    )
+    assert ledger is not None and ledger["status"] == "failed", dict(ledger or {})
+    assert ledger["error_message"] == REDACT_HOOK_FAILED_TEXT, ledger["error_message"]
+    assert _decode_jsonb(ledger["capture"]) == {"error": REDACT_HOOK_FAILED_TEXT}
+
+    events = [entry for entry in logs if entry.get("event") == "workflow-redact-hook-failed"]
+    assert len(events) == 1, logs
+    assert events[0]["hook_error_class"] == "TypeError"
+    assert events[0]["flow_id"] == str(flow_id)
+    assert events[0]["step_key"] == "work"
+    emitted = json.dumps(logs)
+    assert "tenant-acme" not in emitted, emitted
+    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert not runtime_warnings, [str(w.message) for w in runtime_warnings]
+
+
+@pytest.mark.integration
+async def test_finalize_node_failed_outcome_refuses_omitted_redact(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+) -> None:
+    """Failed finalizes must make an explicit redactor decision (pass a hook
+    or explicit redact=None); non-failed outcomes may omit redact."""
+    flow_id, node_id, claim = await _claimed(wf_conn, wf_schema, wf_sql)
+
+    with pytest.raises(TypeError, match="requires an explicit redact="):
+        await finalize_node(
+            wf_pool,
+            wf_sql,
+            flow_id=flow_id,
+            job_id=claim.job_id,
+            step_key="work",
+            worker_id=claim.worker_id,
+            attempt=claim.attempt,
+            claim_epoch=claim.claim_epoch,
+            outcome="failed",
+            error_class="BodyFailed",
+            error_message="boom tenant-acme",
+            ledger_id=claim.ledger_id,
+            ledger_claimed_at=claim.ledger_claimed_at,
+        )
+
+    # The refused call did not alter the running row, and non-failed outcomes
+    # remain ergonomic without passing redact=.
+    status = await wf_conn.fetchval(
+        f'SELECT status::text FROM "{wf_schema}".jobs WHERE id = $1', node_id
+    )
+    assert status == "running"
+    final = await finalize_node(
+        wf_pool,
+        wf_sql,
+        flow_id=flow_id,
+        job_id=claim.job_id,
+        step_key="work",
+        worker_id=claim.worker_id,
+        attempt=claim.attempt,
+        claim_epoch=claim.claim_epoch,
+        outcome="succeeded",
+        result={"value": "ok"},
+        ledger_id=claim.ledger_id,
+        ledger_claimed_at=claim.ledger_claimed_at,
+    )
+    assert final.applied and final.outcome == "succeeded"
+
+
+@pytest.mark.integration
+async def test_capture_policy_none_suppresses_only_the_capture_not_the_error_redaction(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+) -> None:
+    """``capture_policy="none"`` is a capture-policy decision only: the
+    persisted error text still passes the chain and the workflow's hook."""
+    _, node_id, claim = await _claimed(wf_conn, wf_schema, wf_sql)
+    credential = "AKIAIOSFODNN7EXAMPLE"
+
+    final = await finalize_node(
+        wf_pool,
+        wf_sql,
+        flow_id=claim.flow_id,
+        job_id=claim.job_id,
+        step_key="work",
+        worker_id=claim.worker_id,
+        attempt=claim.attempt,
+        claim_epoch=claim.claim_epoch,
+        outcome="failed",
+        error_class="BodyFailed",
+        error_message=f"boom tenant-acme key={credential}",
+        capture_policy="none",
+        redact=_mask_tenant_acme,
+        ledger_id=claim.ledger_id,
+        ledger_claimed_at=claim.ledger_claimed_at,
+    )
+
+    assert final.applied and final.outcome == "failed"
+    job = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, error_message FROM "{wf_schema}".jobs WHERE id = $1',
+        node_id,
+    )
+    assert job is not None and job["status"] == "failed", dict(job or {})
+    assert job["error_message"] is not None
+    assert "boom [tenant]" in job["error_message"], job["error_message"]
+    assert credential not in job["error_message"], job["error_message"]
+    ledger = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, error_message, capture FROM "{wf_schema}".wf_step_ledger '
+        "WHERE id = $1",
+        claim.ledger_id,
+    )
+    assert ledger is not None and ledger["status"] == "failed", dict(ledger or {})
+    assert ledger["error_message"] == job["error_message"], ledger["error_message"]
+    assert credential not in ledger["error_message"], ledger["error_message"]
+    assert ledger["capture"] is None, ledger["capture"]
+
+
+@pytest.mark.integration
+async def test_failure_finalize_redacts_and_bounds_the_traceback_on_terminal_rows(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+) -> None:
+    """The optional traceback receives the same chain-then-hook treatment as
+    the message on both terminal records that persist it. Its existing bound
+    applies after the hook, so an expanding hook cannot grow the stored rows."""
+    _, node_id, claim = await _claimed(wf_conn, wf_schema, wf_sql)
+
+    def redact_and_expand_traceback(text: str) -> str:
+        masked = _mask_tenant_acme(text)
+        if text.startswith("traceback"):
+            return masked + "x" * ErrorInfo.ERROR_TRACEBACK_MAX_CHARS
+        return masked
+
+    final = await finalize_node(
+        wf_pool,
+        wf_sql,
+        flow_id=claim.flow_id,
+        job_id=claim.job_id,
+        step_key="work",
+        worker_id=claim.worker_id,
+        attempt=claim.attempt,
+        claim_epoch=claim.claim_epoch,
+        outcome="failed",
+        error_class="BodyFailed",
+        error_message="boom tenant-acme",
+        error_traceback="traceback contains tenant-acme",
+        redact=redact_and_expand_traceback,
+        ledger_id=claim.ledger_id,
+        ledger_claimed_at=claim.ledger_claimed_at,
+    )
+
+    assert final.applied and final.outcome == "failed"
+    job = await wf_conn.fetchrow(
+        f'SELECT error_message, error_traceback FROM "{wf_schema}".jobs WHERE id = $1',
+        node_id,
+    )
+    assert job is not None
+    assert job["error_message"] == "boom [tenant]"
+    assert isinstance(job["error_traceback"], str)
+    assert len(job["error_traceback"]) == ErrorInfo.ERROR_TRACEBACK_MAX_CHARS
+    assert job["error_traceback"].startswith("traceback contains [tenant]")
+    attempt = await wf_conn.fetchrow(
+        f'SELECT error_message, error_traceback FROM "{wf_schema}".job_attempts '
+        "WHERE job_id = $1 AND attempt = $2",
+        node_id,
+        claim.attempt,
+    )
+    assert attempt is not None
+    assert attempt["error_message"] == "boom [tenant]"
+    assert attempt["error_traceback"] == job["error_traceback"]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("outcome", "error_class", "error_message"),
+    [
+        ("succeeded", None, None),
+        ("cancelled", WORKFLOW_CANCELLED_CLASS, "cancelled by an operator"),
+    ],
+)
+async def test_success_and_cancel_finalizers_never_invoke_the_redact_hook(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+    outcome: str,
+    error_class: str | None,
+    error_message: str | None,
+) -> None:
+    """Only the failure finalizer redacts: a succeeded or cancelled terminal
+    invokes no authoring hook and writes no capture."""
+    _, _, claim = await _claimed(wf_conn, wf_schema, wf_sql)
+
+    def must_not_run(text: str) -> str:
+        raise AssertionError(f"a {outcome} finalizer invoked the redact hook")
+
+    final = await finalize_node(
+        wf_pool,
+        wf_sql,
+        flow_id=claim.flow_id,
+        job_id=claim.job_id,
+        step_key="work",
+        worker_id=claim.worker_id,
+        attempt=claim.attempt,
+        claim_epoch=claim.claim_epoch,
+        outcome=outcome,  # type: ignore[arg-type]  # Why: the parametrized non-failure terminal members.
+        error_class=error_class,
+        error_message=error_message,
+        redact=must_not_run,
+        ledger_id=claim.ledger_id,
+        ledger_claimed_at=claim.ledger_claimed_at,
+    )
+
+    assert final.applied and final.outcome == outcome
+    ledger = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, capture FROM "{wf_schema}".wf_step_ledger WHERE id = $1',
+        claim.ledger_id,
+    )
+    assert ledger is not None and ledger["capture"] is None, dict(ledger or {})
+
+
+@pytest.mark.integration
+async def test_the_ladder_reclaim_write_redacts_the_machinery_error(
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_sql: WorkflowSql,
+) -> None:
+    """The ladder's reclaim write (a machinery fault escaped a finalize
+    statement) carries the workflow's chain-then-hook redaction, so the
+    crashed attempt's record holds no canary."""
+    from taskq.workflows import FlowRunner, Promise, WorkflowApp, build, step
+
+    flow_id, node_id, claim = await _claimed(wf_conn, wf_schema, wf_sql)
+
+    async def body(ctx: Any) -> str:
+        return "ok"
+
+    app = WorkflowApp()
+
+    @app.workflow("attempt_reclaim_redaction_flow", redact=_mask_tenant_acme)
+    def _flow() -> Promise[object]:
+        return build(step(body, key="work"))
+
+    runner = FlowRunner(
+        app.get("attempt_reclaim_redaction_flow"),
+        wf_pool,
+        wf_schema,
+        worker_id=claim.worker_id,
+    )
+    await runner._reclaim_step(  # pyright: ignore[reportPrivateUsage]  # Why: the reclaim write is the unit under test; the real fault is injected at its call site by the runner's machinery boundary.
+        flow_id,
+        {"id": node_id, "step_key": "work", "map_index": None},
+        claim.attempt,
+        RuntimeError("transport tenant-acme failure"),
+        claim_epoch=claim.claim_epoch,
+        ledger_id=claim.ledger_id,
+        ledger_claimed_at=claim.ledger_claimed_at,
+    )
+
+    ledger = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, error_message FROM "{wf_schema}".wf_step_ledger '
+        "WHERE id = $1",
+        claim.ledger_id,
+    )
+    assert ledger is not None and ledger["status"] == "crashed", dict(ledger or {})
+    assert "tenant-acme" not in ledger["error_message"], ledger["error_message"]
+    assert "[tenant]" in ledger["error_message"], ledger["error_message"]

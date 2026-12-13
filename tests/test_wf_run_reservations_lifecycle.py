@@ -1301,6 +1301,7 @@ async def test_the_loop_exhaustion_door_releases_the_seat(
             worker_id=worker,
             attempt=1,
             claim_epoch=0,
+            redact=None,
         )
         assert await _root_status(wf_conn, wf_schema, claim.flow_id) == "failed"
         assert await _run_shape(wf_conn, wf_schema, claim.flow_id) == [], (

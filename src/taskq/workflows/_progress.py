@@ -7,7 +7,7 @@ DECISION (a) — the EMISSION OP: typed + bounded. ``pct`` is an int in
 chars-capped (the ErrorInfo chars discipline); ``data`` is jsonb, capped
 the truncation shape (truncated WITH the ``__truncated__`` marker, never
 silent), optionally validated against the node's DECLARED payload schema
-(the TypedGate-door pattern — the declaration is what makes a separate UI
+(the gate-declaration pattern — the declaration is what makes a separate UI
 render the emission, the context-contract law applied to progress).
 
 DECISION (d) — the PERSISTENCE the flush serves: the STATE channel (the
@@ -170,7 +170,7 @@ def validate_emission(
     shape the flush writes. A wrong shape is :class:`ProgressRefusedError`.
 
     ``schema_decl`` is the node's DECLARED payload schema (the
-    TypedGate-door pattern): a pydantic model the ``data`` must satisfy —
+    gate-declaration pattern): a pydantic model the ``data`` must satisfy —
     the declaration is what makes a separate UI render the emission (the
     context-contract law). A declaration the data violates is a typed
     refusal, never a silent pass.
@@ -284,7 +284,7 @@ class ProgressEmitter:
 
     @property
     def schema_decl(self) -> type[Any] | None:
-        """The node's DECLARED payload schema (the TypedGate-door pattern)
+        """The node's DECLARED payload schema (the gate-declaration pattern)
         — the validation contract ``ctx.progress``'s typed gate enforces."""
         return self._schema_decl
 

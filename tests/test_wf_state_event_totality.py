@@ -216,6 +216,7 @@ async def test_state_event_totality_zero_undefined_cells(
                     outcome=event,  # pyright: ignore[reportArgumentType]  # Why: the event is the terminal outcome vocabulary's own member.
                     result={"t": True} if event == "succeeded" else None,
                     error_class="Tot" if event == "failed" else None,
+                    redact=None,
                     ledger_id=tot_ledger,
                     ledger_claimed_at=tot_claimed_at,
                 )

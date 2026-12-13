@@ -68,8 +68,10 @@ from taskq.backend import (
 from taskq.backend import (
     retention_policy_floor as backend_retention_policy_floor,
 )
+from taskq.backend._protocol import JobId
 from taskq.client import NotFinished as ClientNotFinished
 from taskq.connections import (
+    CheckoutPool,
     PoolLifecycleKwargs,
     RedisFactory,
     WorkerConnections,
@@ -117,6 +119,8 @@ from taskq.worker.run import (
 from taskq.worker.run import (
     worker_main_async as run_worker_main_async,
 )
+from taskq.workflows import AggregateRead, read_map_aggregate
+from taskq.workflows._sql import WorkflowSql
 
 
 def accept_job_row(row: JobRow) -> BackendJobRow:
@@ -779,3 +783,16 @@ def reject_a_number_as_the_worker_reload_schedule(
         pg_provider=provider,
         reload_schedule=3600.0,
     )  # MUST_ERROR(reportArgumentType, invalid-argument-type): reload_schedule is ReloadSchedule | None
+
+
+# -- Workflow progress read surface (taskq.workflows) --
+
+
+async def read_the_declared_map_aggregate(
+    pool: CheckoutPool, wsql: WorkflowSql, flow_id: JobId, parent_id: JobId
+) -> AggregateRead:
+    """The declared ``aggregate=`` fn's public read door types like its
+    siblings: a ``CheckoutPool`` (a bare ``asyncpg.Pool`` or a bounded
+    adapter) and the runner's statement bag in, the ``AggregateRead``
+    out (the declared fn omitted, the registered definition's own)."""
+    return await read_map_aggregate(pool, wsql, flow_id, parent_id)

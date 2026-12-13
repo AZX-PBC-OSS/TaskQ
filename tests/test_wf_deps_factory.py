@@ -439,9 +439,7 @@ def test_compiled_workflow_preserves_existing_positional_fields() -> None:
     existing positional ``input_type=`` field."""
     input_type = object()
 
-    compiled = CompiledWorkflow(
-        "positional", {}, (), None, WorkflowApp().channel(), None, input_type
-    )
+    compiled = CompiledWorkflow("positional", {}, (), None, None, input_type)
 
     assert compiled.input_type is input_type
     assert compiled.deps_factory is None

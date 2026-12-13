@@ -621,13 +621,14 @@ def record_compiled(name: str, compiled: object) -> None:
     the graph the deterministic spawn verdict reads ("one name, one graph; a
     second registration is a coding error, never a shadow").
 
-    The same guard covers every declaration that changes a run's execution or
-    producer policy: run reservations, the run-level terminal hook, active-run
-    admission, and windowed dedupe. Equal bodies and terminal wiring must not
-    let a second app silently change those terms for a spawn target or an
-    already-registered run. A re-record whose body map differs is the registry's
-    own case: a real redeploy is a new process with no prior entry, and a
-    same-process graph swap (the versioning pins' seam) is not a shadow of one
+    The same guard covers the compiled execution and producer-policy
+    declarations that live outside ``WorkflowDef``: terminal wiring,
+    ``run_reservations``, ``on_terminal``, ``max_active_runs``,
+    ``unique_for``, ``unique_states``, ``capture``, and ``max_in_flight``.
+    Equal bodies must not let a second app silently change those declarations
+    for a spawn target or an already-registered run. A re-record whose body
+    map differs is the registry's own case: a real redeploy is a new process
+    with no prior entry, and a same-process graph swap is not a shadow of one
     graph.
 
     Raises :class:`DuplicateWorkflowError` — the projection's boot loop
@@ -644,7 +645,14 @@ def record_compiled(name: str, compiled: object) -> None:
         )
         producer_policy_changed = any(
             getattr(existing, field, None) != getattr(compiled, field, None)
-            for field in ("on_terminal", "max_active_runs", "unique_for", "unique_states")
+            for field in (
+                "on_terminal",
+                "max_active_runs",
+                "unique_for",
+                "unique_states",
+                "capture",
+                "max_in_flight",
+            )
         )
         if (
             existing_bodies is not None

@@ -175,6 +175,24 @@ row becomes claimable by the claim predicate — no status write.
   statement; rows hitting 0 → the guarded fire → only the guard winner
   runs the reducer body (INSIDE tx2) and writes the outbox rows.
 
+**The failure error text is redacted once, before any of those writes.**
+On a failed terminal, `finalize_node` runs the failure error (and its
+traceback when present) through the chain-then-hook pipeline once, then
+applies the persisted message and traceback bounds, so an expanding hook
+cannot grow the stored text past them. The job row, the ledger terminal, the
+absorbed fan-in envelope and the terminal-effect record all persist that
+same redacted value. The workflow's `redact=` hook applies to that text
+the same way it applies everywhere else: the built-in masks run first and
+the hook post-composes on their output. A `capture_policy="none"`
+declaration suppresses the capture row only; the persisted error text is
+still redacted. If the authoring hook itself raises while a failure is
+being persisted, the write fails closed: it stores
+`[redacted: redaction hook failed]`, emits the
+`workflow-redact-hook-failed` warning naming only the hook exception's
+class, and the node settles instead of being left to reclaim. Finalizers
+requested as succeeded or cancelled never invoke the hook and write no
+capture.
+
 ## The reducer body's boundary
 
 A raising reducer rolls tx2 back — the decrement, the fire row and the
@@ -200,9 +218,10 @@ identity packer assembles its output from the parents' decoded
 results), and a step's body executes at the row's CLAIM (the wired
 args), never at the fire. No shipped `finalize_node` caller passes
 `reducers=`, so the memo is never warmed and the healer never runs a
-reducer body inside its transaction: the fire delivers, and every body
-resolves from the registered definition at the fired row's CLAIM — the
-durable leg (the BODY-FROM-DEFINITION discipline). The memo, when a
+reducer body inside its transaction: the fire delivers, and each body
+resolves at the fired row's CLAIM from the registered definition when
+present, falling back to the compiled workflow's own node body (and
+raising `VanishedNodeError` if neither has the key). The memo, when a
 caller warms it, answers only in the process whose finalize warmed it;
 it is bounded — the phantom reaper drops a terminal flow's entry at the
 reap (a terminal flow's joins can never fire). A body that does run
@@ -3392,11 +3411,15 @@ reason/tool/args, the provenance (run id, node key, gate name, epoch,
 created_at, the deadline). **The redact law extends before persist:**
 the context passes the chain-then-hook redact
 pipeline (the vetted masks + the hold surface's token-head pass + the
-workflow's own `redact=` hook, wired from the registered definition) IN
-THE SAME TRANSACTION as the hold's insert — the row never carries a
-canary, so the default `HitlClient` (no hook handed, none wired) cannot
-leak it at list/get; the read-side chain pass is the belt over the
-persist-time law.
+workflow's own `redact=` hook, read from the compiled workflow with the
+registered definition as the fallback) IN
+THE SAME TRANSACTION as the hold's insert. The built-in masks land before
+the insert, and the workflow hook must preserve them and must not introduce
+sensitive text from elsewhere. The default `HitlClient` applies the built-in
+chain again at list/get. The two hooks are different shapes: the workflow's
+takes one string and returns one string, while `HitlClient(redact=…)`
+receives the whole decoded payload document on the read side and returns
+the document to render.
 
 **The knob, never the truth:** a hold's appearance is
 NOTIFIABLE (`pg_notify` on the `taskq_wf_holds` channel — the estate's
@@ -3781,7 +3804,7 @@ The user's aggregate of intermediate results WITHOUT a join node: declare
 AT READ TIME over the children's decoded result rows (mid-flight,
 unblocked, writing nothing). **The join node is for DATAFLOW; progress
 aggregation is OBSERVABILITY** — a join whose only reader is the display
-is the W2 validate warning (the join-for-progress anti-pattern: the DAG
+is the W7 validate warning (the join-for-progress anti-pattern: the DAG
 would block on a display question).
 
 **The faces** (every face a view over the same rows):
@@ -3807,6 +3830,15 @@ would block on a display question).
   `wsql` is the runner's own statement bag (`runner.wsql` — the
   `FlowRunner` builds it from the schema). See
   `docs/guides/progress.md`'s executable fence.
+- the declared aggregate's read: `read_map_aggregate(pool, wsql,
+  flow_id, parent_id)`: the map's (or route's) `aggregate=` fn,
+  evaluated at read time over the children's decoded result rows,
+  answering as `AggregateRead` (`parent_id` is the map/route SOURCE
+  row's id). Public API of the workflows package:
+  `from taskq.workflows import AggregateRead, read_map_aggregate`.
+  Writing nothing, mid-flight, unblocked: the `aggregate=`
+  declaration's own face (the run display does NOT evaluate it; the
+  two faces are separate views over the same rows).
 - the gauge: workflow-dimensioned ONLY (the `_other_` collapse) —
   **per-child progress is NEVER a metric label series**; it lives in the
   rows (the map line / the display), read on demand.
@@ -3887,7 +3919,7 @@ same claim-time resolution):
   rule.
 - **A run mid-WAIT**: the timer's wake or the human
   delivery's resume re-enters the NEW body — a wake is a resume like
-  any other, and the claim-time resolution is the only body source.
+  any other, and claim-time resolution supplies the body.
   The answer queue's replay law holds ACROSS the deploy: the new
   body's wait site consumes the already-delivered answer (the
   operator's re-run never re-sleeps, the operator never re-answers).
@@ -3905,17 +3937,17 @@ registry-is-truth contract above is THE behavior — rely on the stamps
 to see it, and on cancel-restart to escape it.
 
 **The versioning wedge** (know it before you
-rename): because the CURRENT registry is the only body source, a
-redeploy that RENAMES or REMOVES a node wedges every in-flight run
-sitting at it: the run's node row still exists (the create-time
-structure snapshot), but the current graph no longer declares the key,
-so the node can never claim a body again — the run is a ZOMBIE: never
-terminal, nothing fails it, and nothing else in the CLI or the admin
-surface said so. The drift is now VISIBLE: `taskq flows status <run_id>
+rename): body resolution needs the key in the CURRENT registry or the
+compiled graph. A redeploy that RENAMES or REMOVES a node therefore
+terminal-fails an in-flight node that reaches the missing key with
+`VanishedNodeError`, and the run's root follows through failure
+propagation. The run's node row still exists (the create-time structure
+snapshot), but neither body source carries its key. The failure is
+VISIBLE: `taskq flows status <run_id>
 --app yourapp.workflows:app` compares the run's node inventory against
-the current registry's compiled graph and names the stranded nodes (a
-node the current registry does not declare), the zombie law, and the
-remedy (cancel + re-run). Related, and equally entailed by the
+the current registry's compiled graph and names the affected nodes (a
+node the current registry does not declare) and the remedy (cancel +
+re-run). Related, and equally entailed by the
 contract: a mid-map redeploy provably MIXES v1+v2 results in one run —
 the fan-out's children claim the body one at a time, and the code
 changed between claims (the registry-is-truth contract IS the mixing;

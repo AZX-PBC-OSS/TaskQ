@@ -2,7 +2,7 @@
 
 help:
 	@echo "Available commands:"
-	@echo "  make install      - Install package, all extras, dev and e2e dependencies"
+	@echo "  make install      - Install package, all extras, and all development dependency groups"
 	@echo "  make test         - Run all tests (parallel)"
 	@echo "  make test-fast    - Run non-integration tests (parallel)"
 	@echo "  make test-e2e      - Run e2e tests (containerized workers; serial)"
@@ -50,8 +50,11 @@ help:
 # environment contains. `--group e2e` is included because `type-check` and
 # `test-e2e` both need containerspec; keeping it out of the shared definition
 # is what would make those two targets the only ones that quietly re-sync.
+# `--group typeprobe` is the same argument for the negative type checks: the
+# gate invokes both of its pinned checkers by name, and the `dev` group carries
+# only pyright, so without this group a complete environment cannot run it.
 UVRUN := uv run --no-sync
-SYNC_ARGS := --locked --all-extras --group dev --group e2e
+SYNC_ARGS := --locked --all-extras --group dev --group e2e --group typeprobe
 
 # `--locked`, never `--frozen`: both refuse to re-resolve, so neither can
 # install a version uv.lock never described. They differ on what happens when

@@ -41,11 +41,11 @@ def test_pin_11_redact_before_persist(
     """A canary in the fixture payload, the ``redact=fn`` hook configured,
     the node fails → the capture row must contain no canary. The hook
     composes after the chain (chain → hook, unconditional). the NEGATIVE
-    ARM (TORS-REV-0.16 §G1): a hook that tries to WIDEN visibility is not
-    refused — intent is undetectable — it is structurally powerless on its
-    own input (already scrubbed), and the pin asserts the chain's masks
-    are present on the persisted capture REGARDLESS of an honest hook's
-    return. the RED is a real mutation of the shipped pipeline: the
+    ARM (TORS-REV-0.16 §G1): the hook never receives the raw canary on its
+    own input, and an identity hook preserves the chain's masks on the
+    persisted capture. The hook's own return value persists, so a hook must
+    not reintroduce sensitive text from elsewhere. the RED is a real
+    mutation of the shipped pipeline: the
     chain→hook composer mutated to HOOK-only (the writer variant that lets
     the hook run instead of the chain) — the canary reaches the row."""
     import taskq.workflows._capture as capture_module
@@ -55,7 +55,15 @@ def test_pin_11_redact_before_persist(
     # the composer runs the hook instead of the chain (the rejected writer);
     # the capture is built through the shipped build_capture with the mutation
     # in place — the canary lands.
-    def hook_only(text: str, *, redact: Callable[[str], str] | None = None) -> str:
+    def hook_only(
+        text: str,
+        *,
+        redact: Callable[[str], str] | None = None,
+        fail_closed: bool = False,
+        flow_id: str | None = None,
+        step_key: str | None = None,
+    ) -> str:
+        del fail_closed, flow_id, step_key
         return text if redact is None else redact(text)
 
     monkeypatch.setattr(capture_module, "redact_capture", hook_only)
@@ -90,6 +98,39 @@ def test_pin_11_redact_before_persist(
     # A mask landed: the chain's output differs from its input (the tors
     # correlation-token form <head>~<digest>, or the regex masks).
     assert honest["input"] != f"payload with {canary}", dumped
+
+
+def test_fail_closed_capture_settles_every_field_the_hook_touched() -> None:
+    """The failure-capture writer still persists when the hook breaks.
+
+    Each field the hook was applied to becomes the constant placeholder (the
+    fail-closed mandate is a constant, never a partially masked value), one
+    warning per field names only the hook exception's class, and the persisted
+    capture carries no canary."""
+    import structlog
+
+    canary = "AKIAIOSFODNN7EXAMPLE"
+
+    def broken(text: str) -> str:
+        raise RuntimeError("the authoring hook is broken")
+
+    with structlog.testing.capture_logs() as logs:
+        capture = build_capture(
+            policy="errors-only",
+            node_input=f"payload with {canary}",
+            error=f"boom at {canary}",
+            redact=broken,
+            fail_closed=True,
+        )
+
+    assert capture == {
+        "input": "[redacted: redaction hook failed]",
+        "error": "[redacted: redaction hook failed]",
+    }, capture
+    assert canary not in json.dumps(capture), capture
+    events = [entry for entry in logs if entry.get("event") == "workflow-redact-hook-failed"]
+    assert len(events) == 2, logs
+    assert {entry["hook_error_class"] for entry in events} == {"RuntimeError"}
 
 
 # ── Pin 12: canonical-hash (dict-ordering must not matter) ──────────────

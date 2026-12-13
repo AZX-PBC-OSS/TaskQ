@@ -92,6 +92,16 @@ async def _tail_body(ctx: Any, params: Any) -> str:
     return "tail-ok"
 
 
+async def _canary_doomed(ctx: Any, params: Any) -> str:
+    raise RuntimeError("panel boom tenant-acme")
+
+
+def _mask_tenant(text: str) -> str:
+    """A per-value hook over a canary word no built-in mask family matches, so
+    a served row that lost the hook carries the word verbatim."""
+    return text.replace("tenant-acme", "[tenant]")
+
+
 @pytest.fixture
 def r2_app_module() -> Iterator[types.ModuleType]:
     module = types.ModuleType(MODULE_NAME)
@@ -124,6 +134,10 @@ def r2_app_module() -> Iterator[types.ModuleType]:
         f3 = step(_doomed_mid, src, key="f3", max_attempts=1)
         sink(f1, f2)
         return build(f3)
+
+    @app_obj.workflow("r2_redacted_failure_flow", redact=_mask_tenant)
+    def redacted_failure_flow() -> Promise[object]:
+        return build(step(_canary_doomed, IngestDoc(doc_id="d1"), key="canary", max_attempts=1))
 
     module.app = app_obj  # type: ignore[attr-defined]
     sys.modules[MODULE_NAME] = module
@@ -403,6 +417,34 @@ async def test_the_capture_face_masks_the_raw_canary_at_display(
     # the labels survive the mask (the chain masks the strings, not
     # the attempt's identity).
     assert resp.json()["io"]["capture_attempt"] == 1
+
+
+async def test_a_real_failed_node_serves_the_redacted_error_and_capture(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    r2_app_module: Any,
+) -> None:
+    """The node-detail JSON serves what the failure write persisted: a real
+    failed node of a workflow declaring ``redact=`` carries no custom canary in
+    its error text or its capture."""
+    schema = module_pg_schema.schema_name
+    run_id = await _seed_run(module_pg_pool, schema, name="r2_redacted_failure_flow")
+
+    app = _make_admin_app(module_pg_pool, schema)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        resp = await client.get(f"/api/runs/{run_id}/nodes/canary")
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["error_message"] is not None
+    assert "[tenant]" in payload["error_message"], payload["error_message"]
+    served = json.dumps(payload)
+    assert "tenant-acme" not in served, (
+        f"the node detail served a canary the failure write should have masked: {served}"
+    )
+    assert payload["io"]["capture"] is not None
+    assert "[tenant]" in json.dumps(payload["io"]["capture"]), payload["io"]["capture"]
 
 
 # ── R2-3: the bounded walk ───────────────────────────────────────────────

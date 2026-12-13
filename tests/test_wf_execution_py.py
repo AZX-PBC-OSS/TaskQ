@@ -89,6 +89,18 @@ async def _exec_body(ctx: Any, params: ExecIngest) -> ExecReport:
     return ExecReport(ref=params.doc_id)
 
 
+_DOOR_CANARY = "tenant-acme"
+
+
+async def _exec_failing_body(ctx: Any, params: ExecIngest) -> ExecReport:
+    """The door's failing body: a custom canary no built-in mask matches."""
+    raise RuntimeError(f"door boom {_DOOR_CANARY}")
+
+
+def _mask_door_canary(text: str) -> str:
+    return text.replace(_DOOR_CANARY, "[tenant]")
+
+
 def _exec_app(workflow_name: str) -> WorkflowApp:
     """One healthy app: one step, the placement on the default pair.
     The build function is COMPILED here (``app.get`` — the compile
@@ -284,6 +296,7 @@ def _job_row(
     metadata: dict[str, object],
     attempt: int = 1,
     claim_epoch: int = 1,
+    max_attempts: int = 3,
     payload_override: dict[str, object] | None = None,
 ) -> JobRow:
     """A claimed workflow row's dispatch read-model (the decode's own
@@ -302,7 +315,7 @@ def _job_row(
         status="running",
         priority=0,
         attempt=attempt,
-        max_attempts=3,
+        max_attempts=max_attempts,
         retry_kind="transient",
         created_at=datetime(2025, 1, 1, tzinfo=UTC),
         scheduled_at=datetime(2025, 1, 1, tzinfo=UTC),
@@ -402,6 +415,70 @@ async def test_the_door_executes_the_fleet_claimed_row(
         node["id"],
     )
     assert ledger == "succeeded", f"the ledger carries the attempt's own terminal; got {ledger}"
+
+
+async def test_the_door_redacts_the_persisted_failure_with_the_workflow_hook(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: Any
+) -> None:
+    """The fleet execution door's failure writes carry the workflow's
+    chain-then-hook redaction: the custom canary never reaches the job row,
+    the attempt ledger or the capture the run page reads."""
+    del wf_conn
+    app = WorkflowApp()
+
+    @app.workflow("wf-exec-door-redacted", redact=_mask_door_canary)
+    def _redacted_failure_workflow() -> Promise[object]:
+        return build(step(_exec_failing_body, ExecIngest(doc_id="d1"), key="only", max_attempts=1))
+
+    runner = FlowRunner(app.get("wf-exec-door-redacted"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    node = await wf_pool.fetchrow(
+        f"SELECT id, payload FROM \"{wf_schema}\".jobs WHERE step_key = 'only' "  # noqa: S608  # Why: the schema identifier is the fixture's own (validated against _IDENT_RE); asyncpg cannot bind identifiers as parameters.
+        "AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node is not None
+    await wf_pool.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'running', attempt = 1, "  # noqa: S608  # Why: the schema identifier is the fixture's own (validated against _IDENT_RE); asyncpg cannot bind identifiers as parameters.
+        "claim_epoch = 1, locked_by_worker = $2, "
+        "lock_expires_at = now() + interval '60 seconds' WHERE id = $1",
+        node["id"],
+        CAPABLE_WORKER,
+    )
+
+    execution = await execute_flow_job(
+        pool=wf_pool,
+        schema=wf_schema,
+        worker_id=CAPABLE_WORKER,
+        job=_job_row(
+            JobId(node["id"]),
+            metadata={"flow_id": str(flow_id)},
+            max_attempts=1,
+            payload_override=json.loads(node["payload"])
+            if isinstance(node["payload"], str)
+            else node["payload"],
+        ),
+    )
+    assert isinstance(execution, FlowExecution)
+    assert execution.outcome == "laddered"
+    row = await wf_pool.fetchrow(
+        f'SELECT status::text AS status, error_message FROM "{wf_schema}".jobs WHERE id = $1',  # noqa: S608  # Why: the schema identifier is the fixture's own (validated against _IDENT_RE); asyncpg cannot bind identifiers as parameters.
+        node["id"],
+    )
+    assert row is not None and row["status"] == "failed"
+    assert _DOOR_CANARY not in row["error_message"], row["error_message"]
+    assert "[tenant]" in row["error_message"], row["error_message"]
+    ledger = await wf_pool.fetchrow(
+        f'SELECT status::text AS status, error_message, capture FROM "{wf_schema}".wf_step_ledger '  # noqa: S608  # Why: the schema identifier is the fixture's own (validated against _IDENT_RE); asyncpg cannot bind identifiers as parameters.
+        "WHERE job_id = $1 AND attempt = 1",
+        node["id"],
+    )
+    assert ledger is not None and ledger["status"] == "failed"
+    assert _DOOR_CANARY not in ledger["error_message"], ledger["error_message"]
+    raw_capture = ledger["capture"]
+    capture = json.loads(raw_capture) if isinstance(raw_capture, str) else raw_capture
+    assert capture is not None and _DOOR_CANARY not in json.dumps(capture), capture
+    assert "[tenant]" in json.dumps(capture), capture
 
 
 async def test_the_door_fence_the_wrong_epoch_never_lands(

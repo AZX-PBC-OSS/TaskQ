@@ -449,6 +449,9 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "terminal-write-failed",
         "terminal-hook-row-reread-failed",
         "terminal-hook-row-reread-missing",
+        # A workflow author's redact hook raised while a failure was being
+        # persisted; the write fails closed to a placeholder instead.
+        "workflow-redact-hook-failed",
         "job_timeout",
         "job_exception",
         "rate-limit-dependency-failure",

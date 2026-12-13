@@ -192,6 +192,7 @@ async def test_a_failure_converted_to_cancelled_never_runs_the_failed_parent_cas
         outcome="failed",
         error_class="RuntimeError",
         error_message="the body failed as the operator cancel committed",
+        redact=None,
         ledger_id=ledger_id,
         ledger_claimed_at=claimed_at,
     )

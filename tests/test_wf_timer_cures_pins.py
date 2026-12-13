@@ -8,7 +8,7 @@ What each pin holds shut:
   ``__timer__Approval`` must never mint a hold readers mistake for the
   CLOCK's. The refusal is at the MINT —
   ``wait_signal`` (and ``wait_until``'s key) raise the typed
-  E17-reserved-timer-prefix error naming the rule, no row is written.
+  E27-reserved-timer-prefix error naming the rule, no row is written.
 * the TIMER LEAK into the APPROVAL BROADCAST: the expiry-as-value
   create-broadcast skips a timer hold (the leg is the APPROVAL
   broadcast; the wake's RESOLVED leg already announces the fire), and
@@ -138,7 +138,7 @@ async def trojan_body(ctx: StepContext, params: TrojannParams) -> str:
 
 
 class MintProbe(CtxWaitOps, CtxTimerOps):
-    """A minimal WaitHost: enough context for the mint paths — the E17
+    """A minimal WaitHost: enough context for the mint paths — the E27
     refusal fires before any pool use, so the probe proves the refusal's
     ORDER (at the mint, pre-pool)."""
 
@@ -221,11 +221,11 @@ def _make_admin_app(pool: asyncpg.Pool, schema: str) -> Any:
 # ── the trojan prefix is refused at the mint ──────────────────────────
 
 
-async def test_e17_the_trojan_prefix_is_refused_at_the_wait_signal_mint(
+async def test_e27_the_trojan_prefix_is_refused_at_the_wait_signal_mint(
     wf_pool: asyncpg.Pool, wf_schema: str, timer_cures_redlog: Any
 ) -> None:
     """The mint's direct face: a payload model whose NAME collides
-    with the reserved ``__timer__`` namespace is the typed E17 refusal at
+    with the reserved ``__timer__`` namespace is the typed E27 refusal at
     the mint — LOUDLY, with the fix named, and no hold row written (the
     invisible/unanswerable/unfail-closing/deadly hold is
     unrepresentable).
@@ -236,7 +236,7 @@ async def test_e17_the_trojan_prefix_is_refused_at_the_wait_signal_mint(
     with pytest.raises(ReservedTimerNamespaceError) as exc_info:
         await probe.wait_signal((__timer__Approval,), timeout_s=1.0)
     message = str(exc_info.value)
-    assert "E17-reserved-timer-prefix" in message, message
+    assert "E27-reserved-timer-prefix" in message, message
     assert "__timer__Approval" in message, "the refusal must name the offending model"
     assert "rename" in message.lower(), "the refusal must name the fix"
     # no trojan hold exists to mis-read.
@@ -246,7 +246,7 @@ async def test_e17_the_trojan_prefix_is_refused_at_the_wait_signal_mint(
     )
     assert not rows, f"the refusal is at the mint — no hold row may be written: {rows}"
     timer_cures_redlog.red(
-        "e17-mint-refusal",
+        "e27-mint-refusal",
         "the mint without the reserved-prefix refusal: a payload model named "
         "__timer__Approval minted a hold invisible to HitlClient.list(), "
         "unanswerable, never fail-closing, fired at the deadline into a "
@@ -258,11 +258,11 @@ async def test_e17_the_trojan_prefix_is_refused_at_the_wait_signal_mint(
     )
 
 
-async def test_e17_the_run_dies_named_and_no_trojan_hold_is_minted(
+async def test_e27_the_run_dies_named_and_no_trojan_hold_is_minted(
     wf_pool: asyncpg.Pool, wf_schema: str, timer_cures_redlog: Any
 ) -> None:
     """The runner's face: the trojan
-    flow's node terminal-fails with the E17 class on the record — the
+    flow's node terminal-fails with the E27 class on the record — the
     run DIES NAMED (never silent, never hanging, never firing a trojan
     wake), and no trojan hold is ever minted."""
     app = WorkflowApp()
@@ -273,7 +273,7 @@ async def test_e17_the_run_dies_named_and_no_trojan_hold_is_minted(
 
     runner = FlowRunner(app.get("cures_trojan_flow"), wf_pool, wf_schema)
     flow_id = (await runner.create_flow()).flow_id
-    await runner.tick(flow_id)  # one tick: the claim + the E17 death
+    await runner.tick(flow_id)  # one tick: the claim + the E27 death
     node = await wf_pool.fetchrow(
         render_sql(
             "SELECT status, error_class, error_message FROM {schema}.jobs "
@@ -287,7 +287,7 @@ async def test_e17_the_run_dies_named_and_no_trojan_hold_is_minted(
         f"the run must die NAMED (the deterministic authoring route), got "
         f"{node['error_class']}: {node['error_message']}"
     )
-    assert "E17-reserved-timer-prefix" in str(node["error_message"])
+    assert "E27-reserved-timer-prefix" in str(node["error_message"])
     holds = await wf_pool.fetchval(
         render_sql(
             "SELECT count(*) FROM {schema}.wf_signals WHERE workflow_id = $1",
@@ -297,31 +297,31 @@ async def test_e17_the_run_dies_named_and_no_trojan_hold_is_minted(
     )
     assert holds == 0, f"no trojan hold may ever be minted: {holds}"
     timer_cures_redlog.red(
-        "e17-run-dies-named",
+        "e27-run-dies-named",
         "the mint without the refusal: the trojan mint succeeds, the wake fires at the "
         "deadline and the run died SignalPayloadError (UnabsorbedNodeFailure on "
         "the root) — the scenario's capture",
         {
             "recorded finding": "the shipped node dies on the FIRST attempt with the "
-            "E17 class on the record, zero holds minted",
+            "E27 class on the record, zero holds minted",
         },
     )
 
 
-async def test_e17_wait_until_refuses_a_key_in_the_reserved_namespace(
+async def test_e27_wait_until_refuses_a_key_in_the_reserved_namespace(
     wf_pool: asyncpg.Pool, wf_schema: str, timer_cures_redlog: Any
 ) -> None:
     """The caller's key: ``wait_until(…, key='__timer__…')``
     collides with the reserved namespace the same way (the mint would
-    double-prefix the row into a mis-named wake) — the same typed E17
+    double-prefix the row into a mis-named wake) — the same typed E27
     refusal, the fix named."""
     probe = MintProbe(wf_pool, wf_schema)
     with pytest.raises(ReservedTimerNamespaceError) as exc_info:
         await probe.wait_until(1.0, key=f"{TIMER_SIGNAL_PREFIX}evil")
     message = str(exc_info.value)
-    assert "E17-reserved-timer-prefix" in message, message
+    assert "E27-reserved-timer-prefix" in message, message
     timer_cures_redlog.red(
-        "e17-key-refusal",
+        "e27-key-refusal",
         "the key face without the refusal: wait_until accepts a key inside the reserved "
         "namespace (a double-prefixed row the wake's key-strip mis-names)",
         {"recorded finding": "the shipped mint refuses the caller's key too"},
@@ -669,7 +669,7 @@ async def test_the_drain_empties_the_due_set_in_one_tick(
 # ── fix 5: the versioning wedge's surface ──────────────────────────────
 
 
-async def test_the_zombie_run_s_status_names_the_stranded_nodes(
+async def test_the_redeployed_run_s_status_names_the_missing_nodes(
     wf_pool: asyncpg.Pool,
     wf_schema: str,
     module_pg_schema: Any,
@@ -678,10 +678,10 @@ async def test_the_zombie_run_s_status_names_the_stranded_nodes(
     timer_cures_redlog: Any,
 ) -> None:
     """FIX 5: the wedge's surface. A run mid-flight at a node the
-    CURRENT registry no longer declares (a rename/remove redeploy) is a
-    ZOMBIE: never terminal, nothing fails it, and the plain ``flows
-    status`` shows NOTHING — the surface makes the drift VISIBLE: the
-    status names the stranded nodes, the zombie law, and the remedy.
+    CURRENT registry no longer declares terminal-fails with
+    ``VanishedNodeError`` when that node is claimed. The status surface
+    makes the drift VISIBLE: it names the stranded nodes, the
+    terminal-failure law, and the remedy.
 
     The rejected shape:"""
     from taskq.cli import app as cli_app
@@ -734,7 +734,7 @@ async def test_the_zombie_run_s_status_names_the_stranded_nodes(
         f"invisible to the operator the docs teach:\n{out}"
     )
     assert "second" in out, f"the drift line must NAME the stranded node:\n{out}"
-    assert "ZOMBIE" in out.upper(), f"the drift line must name the zombie law:\n{out}"
+    assert "VanishedNodeError" in out, f"the drift line must name the terminal failure:\n{out}"
     assert "flows cancel" in out, f"the drift line must name the remedy:\n{out}"
     # The un-drifted control: a node the current registry still declares
     # ('first') is never named stranded.

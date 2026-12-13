@@ -92,6 +92,12 @@ class Ingest(BaseModel):
     doc_id: str
 
 
+def _mark_budget_message(text: str) -> str:
+    """The budget's persisted message is machinery text with no user input;
+    rewriting it is how a pin observes that the workflow's hook ran there."""
+    return text.replace("retry budget exhausted", "redacted:retry budget exhausted")
+
+
 def _snooze_once_then_ok(snoozes: list[int], delay: timedelta) -> Any:
     """The one-snooze body factory: a closure counter (the refund re-claims
     the same attempt ordinal, so ``ctx.attempt`` cannot count — the pins'
@@ -151,6 +157,13 @@ def demo_app_module() -> Iterator[types.ModuleType]:
 
     @app_obj.workflow("retry_consuming_exhausted_flow")
     def retry_consuming_exhausted() -> Promise[object]:
+        async def _body(ctx: Any, params: Ingest) -> str:
+            raise RetryAfter(timedelta(seconds=0), consume_budget=True)
+
+        return build(step(_body, Ingest(doc_id="d1"), key="solo", max_attempts=1))
+
+    @app_obj.workflow("retry_consuming_exhausted_redacted_flow", redact=_mark_budget_message)
+    def retry_consuming_exhausted_redacted() -> Promise[object]:
         async def _body(ctx: Any, params: Ingest) -> str:
             raise RetryAfter(timedelta(seconds=0), consume_budget=True)
 
@@ -312,7 +325,7 @@ async def _ledger_rows(
     pool: asyncpg.Pool, schema: str, flow_id: str, step_key: str
 ) -> list[asyncpg.Record]:
     return await pool.fetch(
-        f'SELECT attempt, claim_epoch, status, result, error_class FROM "{schema}".wf_step_ledger '
+        f'SELECT attempt, claim_epoch, status, result, error_class, error_message FROM "{schema}".wf_step_ledger '
         f"WHERE flow_id = $1 AND step_key = $2 "
         "ORDER BY attempt, claim_epoch, created_at, id",
         uuid.UUID(flow_id),
@@ -481,6 +494,32 @@ async def test_retry_after_consuming_past_max_attempts_terminals_max_attempts(
     assert ledger_rows[0]["status"] == "failed"
     assert ledger_rows[0]["error_class"] == "MaxAttemptsExceeded"
     assert await _root_status(module_pg_pool, schema, flow_id) == "failed"
+
+
+async def test_the_consuming_deferral_terminal_persists_the_hook_redacted_message(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: Any,
+    demo_app_module: Any,
+) -> None:
+    """The exhausting consuming deferral routes through the workflow's
+    redact hook. The persisted budget message is machinery text with no user
+    input, so the hook that rewrites it is the observable proof that the hook
+    reached this terminal route."""
+    schema = module_pg_schema.schema_name
+    compiled = sys.modules[MODULE_NAME].app.get("retry_consuming_exhausted_redacted_flow")  # type: ignore[attr-defined]
+    runner = FlowRunner(compiled, module_pg_pool, schema)
+    flow_id = str((await runner.create_flow(input=Ingest(doc_id="d1"))).flow_id)
+
+    assert await runner.tick(flow_id)
+    row = await _node_row(module_pg_pool, schema, flow_id, "solo")
+    assert row["status"] == "failed", row["status"]
+    assert row["error_class"] == "MaxAttemptsExceeded", row["error_class"]
+    assert row["error_message"] == "redacted:retry budget exhausted", row["error_message"]
+    ledger_rows = await _ledger_rows(module_pg_pool, schema, flow_id, "solo")
+    assert ledger_rows[0]["status"] == "failed"
+    assert ledger_rows[0]["error_message"] == "redacted:retry budget exhausted", dict(
+        ledger_rows[0]
+    )
 
 
 # ── (3) the non-consuming RetryAfter is snooze semantics ─────────────────

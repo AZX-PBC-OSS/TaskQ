@@ -101,9 +101,8 @@ def rehydrate_carry(declared: object, raw: object, *, committed: bool) -> object
     reads a plain dict back), so the driver re-hydrates through the
     declared type's own validator at the one point a carry reaches a
     body. The declared initial rides the compiled definition's spec, so
-    the validator is resolvable in any process that runs the body (the
-    registry is the only body source, D1) — no wire-format tag is needed
-    and the canonical dump stays a plain jsonb value. Rehydration is
+    the validator is resolvable in any process that runs the body. No
+    wire-format tag is needed and the canonical dump stays a plain jsonb value. Rehydration is
     idempotent: an already-typed carry (the in-process ``Refine``
     feedback) passes through untouched.
 
@@ -263,7 +262,7 @@ def decode_result(
     # house style _types.py's decoders use): every branch asserts the
     # runtime shape it consumes, and each use of an Unknown member carries
     # the targeted ignore with the Why.
-    decoded: Any = _json_loads(raw) if isinstance(raw, str) else raw
+    decoded: Any = _json_loads(raw) if isinstance(raw, str | bytes | bytearray) else raw
     if not isinstance(decoded, dict):  # pyright: ignore[reportUnknownArgumentType]  # Why: the Any-contract walk.
         raise WorkflowResultDetailUnavailableError(
             node_id=node_id,
@@ -315,7 +314,7 @@ def node_kind_from_metadata(raw: object) -> str | None:
     both faces walk the same typed seam."""
     if raw is None:
         return None
-    decoded: Any = _json_loads(raw) if isinstance(raw, str) else raw
+    decoded: Any = _json_loads(raw) if isinstance(raw, str | bytes | bytearray) else raw
     if not isinstance(decoded, dict):  # pyright: ignore[reportUnknownArgumentType]  # Why: the Any-contract walk.
         return None
     stamped = decoded.get(WF_NODE_KIND_KEY)  # pyright: ignore[reportUnknownMemberType,reportAttributeTypeIssue,reportUnknownVariableType]  # Why: the same walk.
@@ -516,7 +515,7 @@ def truncation_marker(raw: object) -> tuple[bool, object]:
     """
     if raw is None:
         return False, None
-    decoded: Any = _json_loads(raw) if isinstance(raw, str) else raw
+    decoded: Any = _json_loads(raw) if isinstance(raw, str | bytes | bytearray) else raw
     if not isinstance(decoded, dict):  # pyright: ignore[reportUnknownArgumentType]  # Why: the Any-contract walk.
         return False, None
     mapping = cast("dict[str, object]", decoded)

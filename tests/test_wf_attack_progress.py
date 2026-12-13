@@ -55,7 +55,7 @@ pytestmark = pytest.mark.integration
 
 
 class _PageDecl(BaseModel):
-    """The node's DECLARED progress payload schema (the TypedGate door's
+    """The node's DECLARED progress payload schema (the gate door's
     declaration — the finding's subject declares ``page: int``)."""
 
     page: int
@@ -67,7 +67,7 @@ class _PageDecl(BaseModel):
 async def test_f_prog_1_the_stored_payload_is_the_validated_dump(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
 ) -> None:
-    """The law (the TypedGate-door pattern, the context-contract law): what
+    """The law (the gate-declaration pattern, the context-contract law): what
     the gate ADMITS is what the record STORES — the validated model dump,
     never the raw pre-validation dict. Rejected shape: the gate's own
     return carries the string '42' and the undeclared extra; the stored
@@ -425,6 +425,7 @@ async def test_guard_the_progress_lie_never_flips_the_terminal_state(
         outcome="failed",
         error_class="Boom",
         error_message="the body failed at 100%",
+        redact=None,
         ledger_id=node_ledger,
         ledger_claimed_at=node_claimed_at,
     )

@@ -327,7 +327,9 @@ async def insert_terminal_effect(
         trace_id=trace_id,
         error=ErrorInfo(
             error_class=error_class or "WorkflowExhausted",
-            error_message=error_message or "workflow retry policy exhausted",
+            error_message=(
+                error_message if error_message is not None else "workflow retry policy exhausted"
+            ),
             error_traceback=error_traceback,
         ),
         record=record,

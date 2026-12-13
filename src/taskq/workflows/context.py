@@ -38,7 +38,9 @@ from pydantic import BaseModel
 
 from taskq._json import dumps_jsonb_str
 from taskq.backend._protocol import JobId
-from taskq.obs import get_logger
+from taskq.obs import get_logger, safe_str
+from taskq.workflows._capture import redact_capture
+from taskq.workflows._progress import MESSAGE_TERMINAL_MAX
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows.api._runner_errors import WorkflowRunError
 from taskq.workflows.ledger import (
@@ -72,6 +74,7 @@ class WorkflowSteps:
         map_index: int | None = None,
         attempt: int = 1,
         claim_epoch: int = 0,
+        redact: Callable[[str], str] | None = None,
         legacy_step_key: str | None = None,
         legacy_iteration_key: str | None = None,
     ) -> None:
@@ -82,6 +85,7 @@ class WorkflowSteps:
         self._map_index = map_index
         self._attempt = attempt
         self._claim_epoch = claim_epoch
+        self._redact = redact
         self._legacy_step_key = legacy_step_key
         self._legacy_iteration_key = legacy_iteration_key
 
@@ -176,8 +180,15 @@ class WorkflowSteps:
         try:
             result = await fn(*args, **kwargs)
         except Exception as exc:
+            error_message = redact_capture(
+                safe_str(exc),
+                redact=self._redact,
+                fail_closed=True,
+                flow_id=str(self._flow_id),
+                step_key=claim.step_key,
+            )[:MESSAGE_TERMINAL_MAX]
             await self._record_terminal(
-                name, claim, "failed", None, type(exc).__name__, str(exc)[:500]
+                name, claim, "failed", None, type(exc).__name__, error_message
             )
             raise
         # the memoized replay reads terminal rows — a claim left 'running'

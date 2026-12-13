@@ -156,10 +156,9 @@ class VanishedNodeError(WorkflowRunError):
     resolves NOWHERE in the new process — not in the compiled graph, not
     in the registered definition.
 
-    The registered definition is the
-    only body source. A key the registry does not carry has no body —
-    no re-run, no retry, no later tick can ever resolve it: the failure
-    is DETERMINISTIC BY CONSTRUCTION (the ladder's deterministic route
+    Neither the registered definition nor the compiled graph carries a
+    body for the key. No re-run, retry, or later tick can resolve it: the
+    failure is DETERMINISTIC BY CONSTRUCTION (the ladder's deterministic route
     — the retry budget is never spent on it).
 
     Cancel this run

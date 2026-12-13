@@ -16,20 +16,25 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from typing import Any
+from uuid import UUID
 
 import asyncpg
+import meteorjson
 import pytest
 from pydantic import BaseModel
 
 from taskq.backend._protocol import JobId
 from taskq.workflows import (
+    AggregateRead,
     FlowRunner,
     Promise,
     StepContext,
     WorkflowApp,
     build,
     map_source,
+    read_map_aggregate,
     sink,
     step,
 )
@@ -37,7 +42,6 @@ from taskq.workflows._progress import ProgressEmitter
 from taskq.workflows._progress_read import (
     map_progress_line,
     progress_sse_face,
-    read_map_aggregate,
     rebuild_display,
     run_display,
 )
@@ -424,6 +428,258 @@ async def test_midflight_read_side_aggregate_writes_nothing(
     assert raw.value == done
 
 
+async def test_empty_map_aggregate_excludes_the_auto_join_result(
+    wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
+) -> None:
+    """An empty map has no item rows from which to derive the join's name.
+
+    Its completed auto-join still carries the collected empty list, but that
+    row is not a child result and must not become one aggregate input.
+    """
+    flow_id, runner, source = await _map_flow(
+        wf_schema,
+        wf_pool,
+        children=0,
+        aggregate=len,
+        name="progress_empty_aggregate_flow",
+    )
+    assert await runner.drive(flow_id) == "terminal"
+
+    read = await read_map_aggregate(wf_pool, wf_sql, flow_id, source)
+
+    assert read.children == 0
+    assert read.value == 0
+
+
+class _FakeConn:
+    """A connection double serving one canned result-row list.
+
+    The declared-aggregate resolution is a cold registry miss (fetchval
+    → None), so an explicit-fn caller never touches it and the no-fn
+    caller reads the raw rows: the doors the fake needs, nothing more.
+    """
+
+    def __init__(
+        self, rows: list[dict[str, Any]], on_fetch: Callable[[], None] | None = None
+    ) -> None:
+        self._rows = rows
+        self._on_fetch = on_fetch
+
+    async def fetch(self, _sql: str, *_args: object) -> list[dict[str, Any]]:
+        if self._on_fetch is not None:
+            self._on_fetch()
+        return self._rows
+
+    async def fetchval(self, _sql: str, *_args: object) -> None:
+        return None
+
+
+class _FakeAcquire:
+    """The acquire context manager ``async with pool.acquire()`` unwraps."""
+
+    def __init__(self, conn: _FakeConn) -> None:
+        self._conn = conn
+
+    async def __aenter__(self) -> _FakeConn:
+        return self._conn
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+
+class _FakePool:
+    """A CheckoutPool double handing back the canned connection."""
+
+    def __init__(
+        self, rows: list[dict[str, Any]], on_fetch: Callable[[], None] | None = None
+    ) -> None:
+        self._conn = _FakeConn(rows, on_fetch)
+
+    def acquire(self) -> _FakeAcquire:
+        return _FakeAcquire(self._conn)
+
+
+class _ScriptedClock:
+    """A ``time.perf_counter`` double answering a scripted reading list.
+
+    The readings are milliseconds of clock time; each call pops the next
+    one (converted to seconds, perf_counter's unit). A call past the
+    script is a loud IndexError, not a silent zero.
+    """
+
+    def __init__(self, readings_ms: list[float]) -> None:
+        self._readings_ms = list(readings_ms)
+
+    def perf_counter(self) -> float:
+        return self._readings_ms.pop(0) / 1000
+
+    def elapse(self, milliseconds: float) -> None:
+        """Advance every remaining reading without adding a clock call."""
+        self._readings_ms = [reading + milliseconds for reading in self._readings_ms]
+
+
+_FAKE_SQL = WorkflowSql.build("taskq_test")
+_FAKE_FLOW_ID = JobId(UUID("aaaaaaaa-bbbb-cccc-dddd-000000000001"))
+_FAKE_SOURCE_ID = JobId(UUID("aaaaaaaa-bbbb-cccc-dddd-000000000002"))
+
+
+async def test_read_map_aggregate_times_the_elapsed_read_excluding_the_fn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``read_ms`` is the ELAPSED read (the DB fetch, the item/join row
+    filtering, and the envelope decode) and ``fn_ms`` the user fn's own
+    slice. The rejected variant reported raw ``perf_counter`` uptime (the
+    process's whole lifetime) as ``read_ms``; the scripted clock's
+    readings are pinned so that variant reds and the elapsed math greens
+    exactly, with zero wall-clock time passing."""
+    rows = [
+        {"step_key": "fetch.item", "result": json.dumps({"value": {"risk": i}})} for i in range(3)
+    ]
+    # The fetch adds 31.25ms, the base script spends another 31.25ms
+    # before decoding, three decode calls add 15.625ms each, and the fn
+    # takes 125ms. All readings are binary-exact, so the pinned
+    # differences carry no float dust.
+    clock = _ScriptedClock([1000.0, 1031.25, 1031.25, 1156.25])
+    monkeypatch.setattr("taskq.workflows._progress_read.time", clock, raising=True)
+
+    real_loads = meteorjson.loads
+
+    def decode_with_elapsed_cost(raw: Any) -> Any:
+        clock.elapse(15.625)
+        return real_loads(raw)
+
+    monkeypatch.setattr(meteorjson, "loads", decode_with_elapsed_cost)
+
+    read = await read_map_aggregate(
+        _FakePool(rows, on_fetch=lambda: clock.elapse(31.25)),
+        _FAKE_SQL,
+        _FAKE_FLOW_ID,
+        _FAKE_SOURCE_ID,
+        fn=lambda _rows: len(_rows),
+    )
+
+    assert isinstance(read, AggregateRead)
+    assert read.read_ms == 109.375
+    assert read.fn_ms == 125.0
+    assert read.children == 3
+    assert read.value == 3
+
+
+async def test_read_map_aggregate_handles_already_decoded_jsonb_results() -> None:
+    """A connection JSONB codec may hand ``r['result']`` back already
+    decoded (a dict, not a string), or as raw JSON bytes/bytearray.
+    Both one-key and three-key bounded-collect envelopes unwrap through
+    the canonical result decoder."""
+    rows = [
+        {"id": "row-1", "step_key": "fetch.item", "result": json.dumps({"value": {"risk": 1}})},
+        {"id": "row-2", "step_key": "fetch.item", "result": {"value": {"risk": 2}}},
+        {
+            "id": "row-3",
+            "step_key": "fetch.item",
+            "result": json.dumps(
+                {
+                    "value": [{"risk": 3}],
+                    "__truncated__": 2,
+                    "detail_home": "parent_rows",
+                }
+            ).encode("utf-8"),
+        },
+        {
+            "id": "row-4",
+            "step_key": "fetch.item",
+            "result": bytearray(json.dumps({"value": {"risk": 4}}).encode("utf-8")),
+        },
+    ]
+
+    read = await read_map_aggregate(_FakePool(rows), _FAKE_SQL, _FAKE_FLOW_ID, _FAKE_SOURCE_ID)
+
+    assert read.children == 4
+    assert read.value == [{"risk": 1}, {"risk": 2}, [{"risk": 3}], {"risk": 4}]
+    assert read.fn_ms == 0.0
+
+
+@pytest.mark.parametrize("bad_result", ["[1, 2, 3]", "42", [1, 2, 3]])
+async def test_read_map_aggregate_refuses_non_object_result_with_typed_error(
+    bad_result: object,
+) -> None:
+    """A non-object child result raises WorkflowResultDetailUnavailableError
+    (from canonical decode_result) rather than an assertion or attribute error."""
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+
+    rows = [{"id": "bad-row-id", "step_key": "fetch.item", "result": bad_result}]
+
+    with pytest.raises(WorkflowResultDetailUnavailableError) as exc_info:
+        await read_map_aggregate(_FakePool(rows), _FAKE_SQL, _FAKE_FLOW_ID, _FAKE_SOURCE_ID)
+
+    assert exc_info.value.node_id == "bad-row-id"
+    assert exc_info.value.step_key == "fetch.item"
+
+
+async def test_read_map_aggregate_orders_child_results_deterministically_by_id(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+) -> None:
+    """``read_map_aggregate`` passes child results to ``fn`` in deterministic
+    ``ORDER BY id`` order (matching join order) even when rows are inserted in
+    reverse id order."""
+    flow_id = UUID("01900000-0000-7000-8000-000000000100")
+    source_id = UUID("01900000-0000-7000-8000-000000000101")
+    child_ids = [
+        UUID("01900000-0000-7000-8000-000000000201"),
+        UUID("01900000-0000-7000-8000-000000000202"),
+        UUID("01900000-0000-7000-8000-000000000203"),
+    ]
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".jobs (id, actor, queue, payload, max_attempts, '
+        "retry_kind, status, step_key, metadata, fairness_key) "
+        "VALUES ($1, 'wf', 'default', '{}', 3, 'transient', 'running', '__flow__', "
+        "'{}'::jsonb, $2)",
+        flow_id,
+        str(flow_id),
+    )
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".jobs (id, actor, queue, payload, max_attempts, '
+        "retry_kind, status, step_key, metadata, fairness_key) "
+        "VALUES ($1, 'wf', 'default', '{}', 3, 'transient', 'succeeded', 'fetch', "
+        "$2::jsonb, $3)",
+        source_id,
+        json.dumps({"flow_id": str(flow_id)}),
+        str(flow_id),
+    )
+    # Insert children in reverse id order and update the middle row last so
+    # heap/ctid order differs from id order.
+    for label, cid in reversed(list(zip(["first", "second", "third"], child_ids, strict=True))):
+        await wf_conn.execute(
+            f'INSERT INTO "{wf_schema}".jobs (id, actor, queue, payload, max_attempts, '
+            "retry_kind, status, step_key, parent_id, result, metadata, fairness_key) "
+            "VALUES ($1, 'wf', 'default', '{}', 3, 'transient', 'succeeded', 'fetch.item', "
+            "$2, $3::jsonb, $4::jsonb, $5)",
+            cid,
+            source_id,
+            json.dumps({"value": label}),
+            json.dumps({"flow_id": str(flow_id)}),
+            str(flow_id),
+        )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET result = $2::jsonb WHERE id = $1',
+        child_ids[1],
+        json.dumps({"value": "second"}),
+    )
+
+    read = await read_map_aggregate(
+        wf_pool,
+        wf_sql,
+        JobId(flow_id),
+        JobId(source_id),
+        fn=lambda items: "|".join(str(x) for x in items),
+    )
+
+    assert read.children == 3
+    assert read.value == "first|second|third"
+
+
 async def test_gauge_cardinality_stays_workflow_dimensioned(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, progress_redlog: RedLog
 ) -> None:
@@ -471,7 +727,7 @@ async def test_gauge_cardinality_stays_workflow_dimensioned(
 async def test_sunk_join_for_progress_warns_at_validate(
     wf_schema: str, wf_pool: asyncpg.Pool
 ) -> None:
-    """W2 (DH8's build-phase obligation): a join whose only reader is the
+    """W7 (DH8's build-phase obligation): a join whose only reader is the
     explorer's display — the SUNK join — warns at validate; the aggregate
     door is named in the warning."""
     from taskq.workflows.api._validate import validate_compiled
@@ -484,18 +740,18 @@ async def test_sunk_join_for_progress_warns_at_validate(
     async def item(ctx: StepContext, value: int) -> int:
         return value
 
-    @app.workflow("progress_w2_flow")
-    def w2_flow() -> Promise[object]:
+    @app.workflow("progress_w7_flow")
+    def w7_flow() -> Promise[object]:
         source = step(fetch, Ingest(doc_id="d1"), key="fetch")
         items = map_source(source, item)
         sink(items)  # the display-only reader, declared
         return build(source)
 
-    compiled = app.get("progress_w2_flow")
+    compiled = app.get("progress_w7_flow")
     diagnostics = validate_compiled(compiled)
-    w2 = [d for d in diagnostics if d.rule == "W2-join-for-progress"]
-    assert w2, "the sunk join did not warn"
-    assert "aggregate=" in w2[0].message
+    w7 = [d for d in diagnostics if d.rule == "W7-join-for-progress"]
+    assert w7, "the sunk join did not warn"
+    assert "aggregate=" in w7[0].message
     _ = wf_pool, wf_schema
 
 

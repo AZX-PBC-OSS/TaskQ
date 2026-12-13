@@ -1447,6 +1447,7 @@ async def test_the_durable_effect_stamp_is_read_off_the_terminal_node_not_the_ro
             outcome="failed",
             error_class="BodyBoom",
             error_message="boom",
+            redact=None,
             ledger_id=ledger_id,
             ledger_claimed_at=claimed_at,
         )
@@ -1485,3 +1486,76 @@ async def test_the_durable_effect_stamp_is_read_off_the_terminal_node_not_the_ro
         "a child carrying a committed durable-effect obligation keeps its real "
         f"failure on a cancelled run: {status!r}/{error_class!r}"
     )
+
+
+# ── the failure finalize: one hook invocation, bounds applied after ──────
+
+
+async def test_the_failure_finalize_runs_a_non_idempotent_hook_once_and_bounds_after_redaction(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    module_pg_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+) -> None:
+    """The error text passes the hook exactly once, and the ledger's message
+    bound applies AFTER redaction: an expanding hook cannot grow the persisted
+    message past the terminal bound, and the capture re-uses the same string
+    instead of running the hook over it again."""
+    from taskq.workflows._progress import MESSAGE_TERMINAL_MAX
+
+    flow_id = await seed_flow(wf_conn, wf_schema)
+    node = await seed_running_node(wf_conn, wf_schema, flow_id)
+    worker_id, attempt, epoch = await claim_view(wf_conn, wf_schema, node)
+    ledger_id, claimed_at = await seed_ledger_claim(
+        wf_conn,
+        wf_schema,
+        flow_id=flow_id,
+        job_id=node,
+        step_key="a",
+        attempt=attempt,
+        epoch=epoch,
+    )
+    seen: list[str] = []
+
+    def expanding(text: str) -> str:
+        seen.append(text)
+        return f"{text}!" + "y" * 1000
+
+    final = await finalize_node(
+        module_pg_pool,
+        wf_sql,
+        flow_id=flow_id,
+        job_id=node,
+        step_key="a",
+        worker_id=worker_id,
+        attempt=attempt,
+        claim_epoch=epoch,
+        outcome="failed",
+        error_class="BodyBoom",
+        error_message="boom",
+        capture_policy="errors-only",
+        redact=expanding,
+        ledger_id=ledger_id,
+        ledger_claimed_at=claimed_at,
+    )
+    assert final.applied and final.outcome == "failed"
+    assert seen == ["boom"], seen
+
+    job_message = await wf_conn.fetchval(
+        f'SELECT error_message FROM "{wf_schema}".jobs WHERE id = $1', node
+    )
+    assert isinstance(job_message, str)
+    assert len(job_message) == MESSAGE_TERMINAL_MAX, len(job_message)
+    assert job_message.startswith("boom!"), job_message[:8]
+    assert job_message.count("!") == 1, job_message
+
+    ledger = await wf_conn.fetchrow(
+        f'SELECT error_message, capture FROM "{wf_schema}".wf_step_ledger WHERE id = $1',
+        ledger_id,
+    )
+    assert ledger is not None
+    assert ledger["error_message"] == job_message, ledger["error_message"]
+    raw_capture = ledger["capture"]
+    capture = json.loads(raw_capture) if isinstance(raw_capture, str) else raw_capture
+    assert capture == {"error": job_message}, capture
+    assert len(seen) == 1, seen

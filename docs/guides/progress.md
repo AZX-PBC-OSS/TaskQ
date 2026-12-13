@@ -830,7 +830,10 @@ Both read faces are views over these rows: the admin UI's
 `GET /api/flow/{flow_id}/progress/stream` SSE endpoint — the seq-cursor replay, with a named
 partial mode when the ring has pruned past a reconnecting cursor (see
 [The push transport](#the-push-transport-the-sse-streams-primary-leg)) — and
-`taskq.workflows.run_display` for your own UI.
+`taskq.workflows.run_display` for your own UI. A map (or typed route) that declared an
+`aggregate=` fn reads its results with `taskq.workflows.read_map_aggregate` instead:
+the declared fn evaluated over the children's decoded result rows, answering as
+`AggregateRead` (`parent_id` is the map/route source row's id).
 
 Progress is **advisory**: the node's status always comes from the run's ledger. A node that
 reported 99% and then failed renders as **failed**, with `pct=99` inside — never as
@@ -846,6 +849,12 @@ run explorer's fold consumes.
 `keyed_display(display)` re-keys the same dict by node name — the shape a consumer renders,
 with no separate ledger join and no second model: the values are the very entry dicts the
 uuid view holds.
+
+The display face does not evaluate a declared `aggregate=` fn; that is
+`read_map_aggregate(pool, wsql, flow_id, parent_id)`'s own read (the map's or route's
+`aggregate=` fn over the children's decoded result rows, answering as `AggregateRead`,
+from `taskq.workflows`). Both faces are views over the same rows: the display renders
+per-node progress, the aggregate read answers the map's combined question.
 
 Two rules govern the keys:
 

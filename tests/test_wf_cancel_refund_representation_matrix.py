@@ -370,6 +370,7 @@ async def _drive_non_consuming(
         exc=FlakyProviderError("the provider advertised a retry"),
         delay=timedelta(seconds=5),
         capture_policy=None,
+        redact=None,
         project_auto=_project_auto,
     )
     assert verdict == "deferred", verdict

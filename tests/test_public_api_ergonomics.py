@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, cast, get_type_hints
 from unittest.mock import AsyncMock, MagicMock
 from uuid import UUID
 
@@ -318,3 +318,25 @@ def test_every_public_export_is_documented() -> None:
     """
     undocumented = [name for name in taskq.__all__ if not inspect.getdoc(getattr(taskq, name))]
     assert not undocumented, f"Undocumented public exports: {undocumented}"
+
+
+# ── The workflow read surface: the aggregate reader types like its siblings ─
+
+
+def test_read_map_aggregate_types_like_its_sibling_read_faces() -> None:
+    """``read_map_aggregate``'s pool door accepts what the sibling read
+    faces accept, and its result type is importable where the fn is.
+
+    Confusion prevented: the reader was annotated ``asyncpg.Pool``,
+    rejecting the bounded pool adapters every other workflow read face
+    accepts, and its result type lived only in the private
+    ``_progress_read`` module. The declared door takes the shared
+    ``CheckoutPool`` protocol (the same ``run_display`` takes) and
+    answers as ``AggregateRead``.
+    """
+    from taskq.connections import CheckoutPool
+    from taskq.workflows import AggregateRead, read_map_aggregate
+
+    hints = get_type_hints(read_map_aggregate)
+    assert hints["pool"] is CheckoutPool
+    assert hints["return"] is AggregateRead
