@@ -85,7 +85,7 @@ from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator
 from dataclasses import dataclass, field
 from types import CoroutineType
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast, runtime_checkable
-from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse, urlsplit, urlunparse
 
 from taskq._forkguard import (
     guarded_or_own_connection_class,
@@ -1951,6 +1951,40 @@ def make_dedicated_conn_factory(
     return _declare_provider(_declare_reload_schedule(factory, schedule, source=source), provider)
 
 
+# Matches redis-py's `redis.connection.parse_url` supported scheme set.
+_REDIS_URL_SCHEMES: Final[tuple[str, ...]] = ("redis://", "rediss://", "unix://")
+
+
+def _strip_redis_url_userinfo(url: str) -> tuple[str, bool]:
+    """Return *url* without its authority userinfo and whether it had any.
+
+    redis-py rejects a URL carrying ``username``/``password`` together with
+    the ``CredentialProvider`` this factory installs, so a shared URL that
+    still embeds static credentials must be cleaned before ``from_url``. The
+    netloc splits on its last ``@`` (the RFC 3986 delimiter, matching
+    ``urllib``'s own split), and the URL is rebuilt from components because
+    ``urlunsplit`` drops the ``//`` authority marker for schemes outside
+    ``uses_netloc`` - an empty-hostspec ``redis://user:pass@/0`` would become
+    ``redis:/0`` and redis-py would refuse it. Only the Redis scheme set is
+    rewritten; every other URL is returned verbatim so redis-py's own
+    fail-closed validation remains the arbiter.
+    """
+    # Why str(): callers may pass a str subclass such as dotenvmodel.types.RedisDsn.
+    raw = str(url)
+    if not raw.lower().startswith(_REDIS_URL_SCHEMES):
+        return raw, False
+    parsed = urlsplit(raw)
+    _userinfo, separator, hostspec = parsed.netloc.rpartition("@")
+    if not separator:
+        return raw, False
+    cleaned = f"{parsed.scheme}://{hostspec}{parsed.path}"
+    if parsed.query:
+        cleaned = f"{cleaned}?{parsed.query}"
+    if parsed.fragment:
+        cleaned = f"{cleaned}#{parsed.fragment}"
+    return cleaned, bool(parsed.username or parsed.password)
+
+
 def make_redis_client_factory(
     url: str | None,
     provider: RedisCredentialProvider,
@@ -1961,11 +1995,20 @@ def make_redis_client_factory(
 ) -> RedisFactory:
     """Build a :data:`~taskq.connections.RedisFactory` backed by *provider*.
 
-    ``url`` is the Redis URL **without** credentials. The factory attaches
-    a redis-py ``CredentialProvider`` that delegates to *provider*, so
-    reconnects re-fetch the credential automatically. Use a ``rediss://``
-    (TLS) URL - with a plain ``redis://`` URL the bearer token is sent
-    unencrypted, and the factory logs a warning.
+    ``url`` is the Redis URL. When it still embeds static authority userinfo
+    (``redis://user:password@host``), the factory strips it once because
+    redis-py rejects a URL that carries ``username``/``password`` together
+    with the ``CredentialProvider`` this factory installs, and logs
+    ``redis-url-userinfo-stripped`` once with the scheme and static
+    remediation guidance - never the URL or the removed material. The factory
+    then attaches a redis-py ``CredentialProvider`` that delegates to
+    *provider*, so reconnects re-fetch the credential automatically. Use a
+    ``rediss://`` (TLS) URL - with a plain ``redis://`` URL the bearer token
+    is sent unencrypted, and the factory logs a warning. Query-string
+    credentials (``?username=``/``?password=``) and explicit
+    ``username=``/``password=`` client kwargs are left untouched, so
+    redis-py's own fail-closed ``DataError`` still reports those as a caller
+    mistake.
 
     Every call acquires and validates one credential **before** it builds
     the client, so a provider that issues a malformed one (an empty or
@@ -2059,13 +2102,32 @@ def make_redis_client_factory(
 
     adapter = _CredentialProviderAdapter()
 
+    effective_url: str | None = None
+    stripped_static_userinfo = False
+    if url is not None:
+        effective_url, stripped_static_userinfo = _strip_redis_url_userinfo(url)
+    warned_static_userinfo = False
+
     async def factory() -> Any:
-        if url is None:
+        nonlocal warned_static_userinfo
+        if effective_url is None:
             raise RuntimeError(
                 "Redis URL is not configured but a Redis credential-provider "
                 "factory was provided. Set TASKQ_REDIS_URL or pass url= explicitly."
             )
-        if urlparse(url).scheme == "redis":
+        effective_scheme = urlsplit(effective_url).scheme
+        if stripped_static_userinfo and not warned_static_userinfo:
+            warned_static_userinfo = True
+            logger.warning(
+                "redis-url-userinfo-stripped",
+                scheme=effective_scheme,
+                note=(
+                    "static credentials embedded in the Redis URL were stripped "
+                    "because a RedisCredentialProvider is configured; remove the "
+                    "unused credentials from TASKQ_REDIS_URL or url=."
+                ),
+            )
+        if effective_scheme == "redis":
             logger.warning(
                 "redis-credential-over-plaintext",
                 scheme="redis",
@@ -2083,7 +2145,9 @@ def make_redis_client_factory(
         # Fresh kwargs per call, never mutating client_kwargs: this factory
         # runs on initial open and every credential reload, so each reload
         # gets a fresh Retry instance and identical caller overrides.
-        resilience_kwargs = build_redis_resilience_kwargs(url, protocol=validated_protocol)
+        resilience_kwargs = build_redis_resilience_kwargs(
+            effective_url, protocol=validated_protocol
+        )
         caller_kwargs = {
             key: value for key, value in client_kwargs.items() if key != "connection_class"
         }
@@ -2093,13 +2157,13 @@ def make_redis_client_factory(
             **caller_kwargs,
         }
         return redis_async.Redis.from_url(  # noqa: TID251  # Why: the credential-backed factory must inject `credential_provider=adapter`, which build_redis_client does not expose; it resolves its own fork-guard connection class for the reload contract above.
-            url,
+            effective_url,
             credential_provider=adapter,
             # connection_class is excluded from the splat and resolved here:
             # passing it twice would be a TypeError, and the caller's class
             # must win over the guard's scheme-aware default either way.
             connection_class=guarded_or_own_redis_connection_class(
-                client_kwargs.get("connection_class"), url=url
+                client_kwargs.get("connection_class"), url=effective_url
             ),
             **per_call_kwargs,
         )
