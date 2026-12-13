@@ -1122,6 +1122,7 @@ async def test_close_provider_bounded_times_out_a_parked_sync_close_and_logs_it(
     entry = next(e for e in logs if e["event"] == "provider-teardown-close-timeout")
     assert entry["label"] == "client"
     assert entry["close_timeout"] == 0.05
+    assert entry["offloaded"] is True
 
 
 async def test_sync_close_exception_propagates_unchanged() -> None:

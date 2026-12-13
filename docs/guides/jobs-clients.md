@@ -140,7 +140,7 @@ provider itself. A caller whose provider exists solely for this client can hand
 its teardown over with `close_pg_provider=True` / `close_redis_provider=True`
 and drop the outer scaffolding:
 
-```python no-exec - not executed: fragment, `dsn` and `redis_url` are the deployment's own and the provider needs the `aad` extra
+```python no-exec — not executed: fragment, `dsn` and `redis_url` are the deployment's own and the provider needs the `aad` extra
 from taskq import TaskQ
 from taskq.aad import EntraIdProvider
 
@@ -164,9 +164,11 @@ The contract:
   then an opt-in with no provider behind it is a `ValueError` (including when
   the connection comes from `dsn=` / `pool=` / `pool_factory=` / `redis_url=` /
   `redis_client=` / `redis_factory=` - ownership is never inferred from an
-  opaque source). A provider is never required to expose `aclose()` at
-  construction; one without a callable `aclose` has nothing to release and is a
-  clean no-op.
+  opaque source). A provider is never required to expose a release method at
+  construction: teardown prefers a callable `aclose()`, falls back to a
+  callable `close()`, runs coroutine functions inline, offloads non-coroutine
+  callables to a worker thread (awaiting any returned awaitable on the event
+  loop), and treats a provider with neither as a clean no-op.
 - **Shared providers close once.** One instance serving both stores
   (`pg_provider is redis_provider`) is released exactly once, under any opt-in
   combination of the two flags. Deduplication is by identity: two distinct
@@ -174,15 +176,20 @@ The contract:
   released, hashable or not.
 - **Two-phase ordering.** `close()` drains every current and retired
   `JobsClient`, pool and Redis client to completion **before** it starts any
-  provider `aclose()`, so no connection still in use loses its credential.
+  provider teardown, so no connection still in use loses its credential.
   Distinct providers close concurrently, each bounded by
   `CLOSE_TIMEOUT_SECS`.
 - **Failure isolation.** A failing or hung provider teardown is logged
   (`provider-teardown-close-error` / `provider-teardown-close-timeout`, with
   `label="client"`), never raised from `close()`, and never blocks a sibling
-  provider's close. Repeated and concurrent `close()` calls release each
-  provider once and join any in-flight provider drain; cancelling `close()`
-  leaves the drains tracked for a retry.
+  provider's close. `CLOSE_TIMEOUT_SECS` bounds the `await`, not an in-flight
+  synchronous worker-thread call: when an offloaded sync release outlives the
+  deadline, `provider-teardown-close-timeout` carries `offloaded=True` (versus
+  `offloaded=False` for a cancelled async coroutine) to signal that the
+  background thread may still be running and delay default-executor or process
+  shutdown. Repeated and concurrent `close()` calls release each provider once
+  and join any in-flight provider drain; cancelling `close()` leaves the drains
+  tracked for a retry.
 - **One lifecycle.** A released credential cannot be reopened safely, so an
   opted-in client refuses `open()` after `close()` with a `RuntimeError`
   before it invokes any factory. A failed or cancelled `open()` (settings

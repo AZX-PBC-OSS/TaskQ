@@ -777,8 +777,13 @@ you (see [Redis credentials on the client](#redis-credentials-on-the-client)).
 The providers accept either an **async** credential
 (`azure.identity.aio`, as above) or a **sync** `azure.identity`
 credential: sync credentials perform blocking HTTP, so both their
-`get_token` and their `close()` are offloaded to a thread and never stall
-the event loop.
+`get_token` and, when TaskQ releases it through a provider or fetcher,
+their `close()` / `aclose()` are offloaded to a thread and never stall
+the event loop. Any enclosing close timeout bounds the `await`, not the
+underlying synchronous worker-thread call: a wedged sync close cannot be
+cancelled mid-flight, may outlive the timeout (logged with `offloaded=True`
+on `provider-teardown-close-timeout`), and can delay default-executor or
+process shutdown until it returns.
 The credential you pass is **caller-owned** (close it in your lifespan,
 or hand that teardown to the provider with `close_credential=True`).
 Pass `credential=None` (the default) and the provider lazily creates
@@ -1471,7 +1476,7 @@ replaced resources are drained concurrently before the next rebuild.
 a provider built solely for one `TaskQ` does not need outer teardown
 scaffolding. Opting in hands its release to `tq.close()`:
 
-```python no-exec - not executed: fragment, `dsn` and `redis_url` are the deployment's own
+```python no-exec — not executed: fragment, `dsn` and `redis_url` are the deployment's own
 provider = EntraIdProvider(close_credential=True)
 tq = TaskQ(
     dsn=dsn,
@@ -1489,9 +1494,11 @@ current pool and Redis client as well as any generation a rotation retired -
 and only then releases the providers, so no connection still in use loses its
 credential. Distinct providers close concurrently, each bounded by the same
 close timeout as the pool and Redis drains; a failing or hung teardown is
-logged (`provider-teardown-close-error` / `provider-teardown-close-timeout`)
-and never raised, so one wedged provider cannot stop its sibling. Repeated and
-concurrent `close()` calls release each provider once.
+logged (`provider-teardown-close-error` / `provider-teardown-close-timeout`,
+with `offloaded=True` when an offloaded sync release outlived the `await`
+bound and may still delay executor or process shutdown) and never raised, so
+one wedged provider cannot stop its sibling. Repeated and concurrent `close()`
+calls release each provider once.
 
 One instance serving both stores (`pg_provider is redis_provider`, as above) is
 released exactly once, under any opt-in combination of the two flags.
@@ -1512,8 +1519,10 @@ Two fail-closed rules come with the delegation:
 Validation happens at construction: a non-`bool` flag is a `TypeError`, an
 opt-in with no provider behind it is a `ValueError` (ownership is never
 inferred from an opaque `pool_factory` / `redis_factory`), and
-`close_redis_provider=True` beside `enable_redis=False` is refused. A provider
-without a callable `aclose()` has nothing to release and is a clean no-op.
+`close_redis_provider=True` beside `enable_redis=False` is refused. Teardown
+prefers a callable `aclose()` and falls back to a callable `close()`, running
+coroutine functions inline and offloading non-coroutine callables to a worker
+thread; a provider with neither has nothing to release and is a clean no-op.
 
 **Opting out (`enable_redis=False`)**: an embedder that shares one
 `TaskQSettings`, or runs where `TASKQ_REDIS_URL` is exported for other

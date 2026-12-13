@@ -961,13 +961,14 @@ class TaskQ:
     close_pg_provider:
         ``True`` delegates this provider's teardown to the client: ``close()``
         releases it after every pool built through it has drained, and a client
-        that never opened still releases it once. A provider without a callable
-        ``aclose`` has nothing to release. Requires ``pg_provider`` - ownership
-        is never inferred from an opaque ``pool_factory`` - and a ``TypeError``
-        for a non-``bool``. The client then serves exactly one lifecycle:
-        ``open()`` after ``close()``
-        fails closed, because a released credential cannot be reopened safely.
-        Defaults to ``False``: the provider stays caller-owned.
+        that never opened still releases it once. Teardown prefers callable
+        ``aclose`` and falls back to callable ``close`` (non-coroutine callables
+        are offloaded to a worker thread); a provider with neither has nothing
+        to release. Requires ``pg_provider`` - ownership is never inferred from
+        an opaque ``pool_factory`` - and a ``TypeError`` for a non-``bool``.
+        The client then serves exactly one lifecycle: ``open()`` after
+        ``close()`` fails closed, because a released credential cannot be
+        reopened safely. Defaults to ``False``: the provider stays caller-owned.
     schema:
         TaskQ schema name. When omitted, resolved the way the worker and
         CLI resolve it - a supplied ``settings`` object's ``schema_name``
@@ -1503,9 +1504,10 @@ class TaskQ:
         # Delegated provider teardown: the opted-in providers, deduplicated by
         # identity so one instance serving both stores is released once. The
         # lazy import keeps taskq.auth's provider machinery out of the import
-        # graph for the clients that never opt in. `aclose` is deliberately not
-        # required here: a provider without one is a clean no-op in
-        # close_provider_bounded.
+        # graph for the clients that never opt in. A release method is
+        # deliberately not required here: close_provider_bounded prefers
+        # callable aclose, falls back to callable close, and treats neither as
+        # a clean no-op.
         selected: list[object] = []
         if close_pg_provider and pg_provider is not None:
             selected.append(pg_provider)
@@ -2028,12 +2030,16 @@ class TaskQ:
         Providers opted in with ``close_pg_provider`` / ``close_redis_provider``
         are released last, once every current and retired resource has drained,
         so no pool or Redis client still holds a credential the provider is
-        about to release. Each close is bounded by ``CLOSE_TIMEOUT_SECS`` and a
-        failing or hung provider is logged
-        (``provider-teardown-close-error`` / ``provider-teardown-close-timeout``)
-        rather than raised, without blocking its siblings. Repeated and
-        concurrent calls release each provider once; cancelling a call leaves
-        the in-flight drains tracked for a retry.
+        about to release. Teardown prefers callable ``aclose`` and falls back
+        to callable ``close``, offloading non-coroutine callables to a worker
+        thread. Each close is bounded by ``CLOSE_TIMEOUT_SECS`` (which bounds
+        the ``await``, not an in-flight synchronous thread call) and a failing
+        or hung provider is logged (``provider-teardown-close-error`` /
+        ``provider-teardown-close-timeout``, with ``offloaded=True`` when a
+        worker-thread call outlived the deadline) rather than raised, without
+        blocking its siblings. Repeated and concurrent calls release each
+        provider once; cancelling a call leaves the in-flight drains tracked
+        for a retry.
         """
         # Latched before any await: a close that is cancelled, and a retry close
         # racing this one, must both leave the client unable to open() again on
@@ -2087,10 +2093,7 @@ class TaskQ:
             # drains joinable by that retry without a second invocation.
             while True:
                 while pending := tuple(task for task in self._drain_tasks if not task.done()):
-                    await asyncio.gather(
-                        *(asyncio.shield(task) for task in pending),
-                        return_exceptions=True,
-                    )
+                    await self._await_drains(pending)
                 providers, self._providers_pending_close = self._providers_pending_close, ()
                 if not providers:
                     break
