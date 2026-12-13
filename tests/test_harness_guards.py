@@ -12,6 +12,9 @@ machinery, not by inspecting its source:
   which keep two overlapping serial runs off each other's state;
 * the warn-once stamp reset, which keeps a warning-existence pin from being
   suppressed by a stamp a previous test left behind;
+* the workflow schema cache clear, which must evict a cleared schema's entries
+  from the emit sweep-cursor and emit capability caches between xdist modules
+  and must fail loudly when either cache's seam drifts;
 * the SSE library-watcher settle (``tests/_sse_asgi.py``), which ends
   sse-starlette's shutdown watcher inside the call that minted it;
 * the lost-job soak's stage-2 residue reap, which must name a survivor, surface
@@ -869,6 +872,70 @@ def test_warn_once_stamp_reset_clears_every_module_stamp_in_place() -> None:
             f"{module.__name__}.{attr} was rebound instead of cleared in place - "
             "importers holding the dict by value keep the stale stamps"
         )
+
+
+# ── The workflow schema cache clear ─────────────────────────────────
+#
+# Template-cloned PG modules share the schema name ``tq_mod`` within one
+# xdist worker, so ``_clear_workflow_schema_caches`` must evict the
+# schema's entries from every workflow process-global cache between
+# modules. Its lazy ``sys.modules.get`` keeps non-workflow test modules
+# from forcing the ``taskq.workflows`` import, but once a module IS
+# loaded the clear must hit its real seams and fail loudly on drift -
+# a silent no-op here leaves the stale schema's caches poisoning the
+# next module in the same worker.
+
+
+def test_schema_cache_clear_evicts_the_schema_and_leaves_others_intact() -> None:
+    """A populated emit sweep cursor and a populated emit capability verdict
+    for the cleared schema are gone after the clear, while entries for an
+    unrelated schema in the same caches survive untouched."""
+    import taskq.workflows._capability as cap_mod
+    import taskq.workflows._emit as emit_mod
+    from taskq._ids import new_uuid
+
+    schema, other = "tq_cleared_by_the_pin", "tq_left_alone_by_the_pin"
+    cursors = emit_mod._SWEEP_CURSORS
+    verdicts_by_scope = cap_mod._EMIT_OBJECTS_OK
+
+    class _WeakRefableScope:
+        """A stand-in connection scope: the capability cache keys its verdict
+        dicts by one, and a bare ``object()`` instance is not weakref-able."""
+
+    scope = _WeakRefableScope()
+    other_cursor = str(new_uuid())
+    cursors[schema] = str(new_uuid())
+    cursors[other] = other_cursor
+    verdicts_by_scope[scope] = {schema: "smallint", other: "bigint"}
+    try:
+        harness_conftest._clear_workflow_schema_caches(schema)
+
+        assert schema not in cursors, "the sweep cursor survived the schema clear"
+        assert cursors[other] == other_cursor, "the clear ate an unrelated schema's cursor"
+        assert verdicts_by_scope[scope] == {other: "bigint"}, (
+            "the clear must evict only the cleared schema's capability verdicts"
+        )
+    finally:
+        cursors.pop(schema, None)
+        cursors.pop(other, None)
+        verdicts_by_scope.pop(scope, None)
+
+
+def test_schema_cache_clear_fails_loudly_when_a_cache_seam_is_renamed() -> None:
+    """A renamed or removed cache seam must raise out of the clear, not
+    silently no-op and leave the stale schema's caches in place across the
+    xdist module boundary."""
+    import taskq.workflows._capability as cap_mod
+    import taskq.workflows._emit as emit_mod
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.delattr(emit_mod, "_SWEEP_CURSORS")
+        with pytest.raises(AttributeError):
+            harness_conftest._clear_workflow_schema_caches("tq_mod")
+    with pytest.MonkeyPatch.context() as patched:
+        patched.delattr(cap_mod, "reset_emit_capability_cache")
+        with pytest.raises(AttributeError):
+            harness_conftest._clear_workflow_schema_caches("tq_mod")
 
 
 # ── The SSE library watcher settle ──────────────────────────────────

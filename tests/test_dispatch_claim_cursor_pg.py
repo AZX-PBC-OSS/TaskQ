@@ -124,9 +124,15 @@ async def test_a_lower_id_job_is_claimed_within_one_reset_window(
     skewed = _skewed_args("skew", "default", behind_seconds=10.0)
     await app.backend.enqueue(skewed)
 
+    # While the cursor is live the skewed row is invisible: an immediate
+    # round must come back empty. This is the initial exclusion the reset
+    # window exists to bound - a cursor that never binds would claim here.
+    excluded = await app.backend.dispatch_batch(new_uuid(), ["default"], 10, _LEASE)
+    assert not excluded, "a live cursor must exclude the below-cursor row immediately"
+
     # Poll in rounds: empty while the cursor is live, then it claims.
     started = time.monotonic()
-    deadline = _SHORT_RESET * 1.5 + 10.0  # the bound + poll slack
+    deadline = _SHORT_RESET * 1.5 + 1.5  # the bound + poll slack
     claimed: list[JobRow] = []
     while time.monotonic() - started < deadline:
         claimed = await app.backend.dispatch_batch(new_uuid(), ["default"], 10, _LEASE)
