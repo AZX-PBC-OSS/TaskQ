@@ -37,6 +37,7 @@ from tests.system_e2e._harness import (
     SWEEP_INTERVAL_S,
     TIER_LOAD_STRETCH,
     WorkerProc,
+    reap,
     spawn_joined_worker,
 )
 from tests.system_e2e._wf_app import MARCH_WORKER_QUEUES, PUBLISH_APPROVAL_TIMEOUT_S
@@ -122,17 +123,23 @@ async def spawn_wf_fleet(
     if extra_env:
         env.update(extra_env)
     fleet: dict[str, WorkerProc] = {}
-    for name in names:
-        fleet[name] = await spawn_joined_worker(
-            conn,
-            pg_dsn,
-            schema,
-            tag=f"wf-{name}",
-            extra_env=env,
-            entry=WF_ENTRY,
-            log_sink=f"{log_sink}-{name}" if log_sink else None,
-        )
-    return fleet
+    try:
+        for name in names:
+            fleet[name] = await spawn_joined_worker(
+                conn,
+                pg_dsn,
+                schema,
+                tag=f"wf-{name}",
+                extra_env=env,
+                entry=WF_ENTRY,
+                log_sink=f"{log_sink}-{name}" if log_sink else None,
+            )
+        return fleet
+    except BaseException:
+        # The caller cannot reap a fleet it never received.
+        for worker in fleet.values():
+            reap(worker)
+        raise
 
 
 async def flow_root(conn: asyncpg.Connection, schema: str, flow_id: str) -> dict[str, Any]:

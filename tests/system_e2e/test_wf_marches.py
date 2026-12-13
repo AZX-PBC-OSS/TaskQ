@@ -45,6 +45,7 @@ perf-evidence files' corpus).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import signal
 import time
@@ -169,6 +170,7 @@ async def test_the_deep_research_march_kick_to_explorer(
     conn = await asyncpg.connect(module_pg_schema.pg_dsn)
     fleet: dict[str, WorkerProc] = {}
     audited: list[dict[str, Any]] = []
+    resolver: asyncio.Task[None] | None = None
     try:
         fleet = await spawn_wf_fleet(conn, module_pg_schema.pg_dsn, schema, ["r1", "r2"])
 
@@ -263,7 +265,12 @@ async def test_the_deep_research_march_kick_to_explorer(
         )
 
         status, measured = await wait_flow_terminal(conn, schema, flow_id)
+        # The holds' resolver stops once the run is terminal; teardown
+        # stops it too if any assertion above failed first.
         resolver.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await resolver
+        resolver = None
         _note("march-terminal", measured, MARCH_SETTLE_BOUND_S * 2)
         if status != "complete":
             # a failed march names its failed nodes (the debug's own
@@ -388,6 +395,10 @@ async def test_the_deep_research_march_kick_to_explorer(
         fires = await join_fires(conn, schema, flow_id)
         assert all(f["fires"] == 1 for f in fires), f"a join fired twice: {fires}"
     finally:
+        if resolver is not None:
+            resolver.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await resolver
         for pod in fleet.values():
             reap(pod)
         await conn.close()

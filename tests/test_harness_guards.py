@@ -1101,3 +1101,64 @@ async def test_soak_stage2_stays_silent_when_residue_honours_cancel() -> None:
     honest = asyncio.create_task(_parked_forever(), name="soak-reap-honest")
     await stop_worker_and_reap_bootstrap(worker_task, baseline, reap_timeout=0.05)
     assert honest.cancelled() or honest.done()
+
+
+class _LedgerConnection:
+    def __init__(
+        self, *, setup_error: Exception | None = None, drop_error: Exception | None = None
+    ):
+        self.setup_error = setup_error
+        self.drop_error = drop_error
+        self.closed = False
+
+    async def execute(self, statement: str) -> None:
+        if statement.lstrip().startswith("CREATE TABLE") and self.setup_error is not None:
+            raise self.setup_error
+        if statement.lstrip().startswith("DROP TABLE") and self.drop_error is not None:
+            raise self.drop_error
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def _raw_sys_ledger(connection: _LedgerConnection, monkeypatch: pytest.MonkeyPatch) -> Any:
+    import asyncpg
+
+    from tests.system_e2e import conftest as system_conftest
+
+    async def _connect(*_args: object, **_kwargs: object) -> _LedgerConnection:
+        return connection
+
+    monkeypatch.setattr(asyncpg, "connect", _connect)
+    raw_fixture = inspect.unwrap(system_conftest.sys_ledger)
+    return raw_fixture("postgresql://unused", SimpleNamespace(schema_name="ledger_test"))
+
+
+async def test_sys_ledger_closes_the_connection_when_setup_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = _LedgerConnection(setup_error=RuntimeError("setup failed"))
+    fixture = _raw_sys_ledger(connection, monkeypatch)
+
+    with pytest.raises(RuntimeError, match="setup failed"):
+        await fixture.__anext__()
+
+    assert connection.closed
+
+
+@pytest.mark.parametrize("body_fails", [True, False], ids=["body-failure", "body-success"])
+async def test_sys_ledger_drop_failure_preserves_the_primary_outcome(
+    body_fails: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    connection = _LedgerConnection(drop_error=RuntimeError("drop failed"))
+    fixture = _raw_sys_ledger(connection, monkeypatch)
+    await fixture.__anext__()
+
+    if body_fails:
+        with pytest.raises(RuntimeError, match="scenario failed"):
+            await fixture.athrow(RuntimeError("scenario failed"))
+    else:
+        with pytest.raises(RuntimeError, match="drop failed"):
+            await fixture.__anext__()
+
+    assert connection.closed

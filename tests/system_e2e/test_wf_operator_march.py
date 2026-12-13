@@ -31,6 +31,7 @@ matrix scenarios the CELLS; this march walks the DAY):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from typing import Any
 
@@ -77,6 +78,7 @@ async def test_the_operators_march_deploy_to_rollback(
     conn = await asyncpg.connect(module_pg_schema.pg_dsn)
     fleet: dict[str, WorkerProc] = {}
     extras: list[WorkerProc] = []
+    resolver: asyncio.Task[None] | None = None
     try:
         # ══ 1. deploy ════════════════════════════════════════════════
         fleet = await spawn_wf_fleet(conn, module_pg_schema.pg_dsn, schema, ["op1", "op2"])
@@ -204,7 +206,12 @@ async def test_the_operators_march_deploy_to_rollback(
         status, measured = await wait_flow_terminal(
             conn, schema, str(upgrade_id), bound_s=MARCH_SETTLE_BOUND_S * 2
         )
+        # The holds' resolver stops once the run is terminal; teardown stops
+        # it too if any assertion above failed first.
         resolver.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await resolver
+        resolver = None
         print(f"[operator] the upgraded fleet's run: {status} in {measured:.2f}s")
         assert status == "complete", f"the upgraded fleet's run derived {status!r}"
         stamped = await conn.fetchval(
@@ -259,6 +266,10 @@ async def test_the_operators_march_deploy_to_rollback(
         fires = await join_fires(conn, schema, str(rollback_id))
         assert all(f["fires"] == 1 for f in fires), f"a join fired twice: {fires}"
     finally:
+        if resolver is not None:
+            resolver.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await resolver
         for pod in extras:
             reap(pod)
         for pod in fleet.values():

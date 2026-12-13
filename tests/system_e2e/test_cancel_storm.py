@@ -99,6 +99,22 @@ _STORM_WORKER_SLOTS = _SLOW_COHORT + _FLAKY_COHORT
 # live.
 _RETRIER_TICK_ROWS = _FAST_COHORT
 
+# The operators' tick cadences (scenario knobs, not product constants).
+# The retrier must beat the archiver to a terminal row often enough
+# for a retry to fire, so the archiver ticks slower: a faster archiver
+# consumed every terminal row before the retrier saw one on loaded
+# runners. Each tick waits on the storm's stop event with its cadence as
+# the timeout, so a stop wakes every operator instead of making the
+# storm wait out its sleep.
+_CANCELLER_TICK_SECS = 0.7
+_RETRIER_TICK_SECS = 0.5
+_ARCHIVER_TICK_SECS = 0.9
+
+# The hang bound on the operators' natural exit, not a wait. Cancelling an
+# operator mid-query instead mints asyncpg's own fire-and-forget
+# `Connection._cancel` task, which then races this test's post-storm reads.
+_STORM_STOP_GRACE_SECS = 10.0
+
 
 @pytest.mark.timeout(300)
 async def test_cancel_storm_racing_retries_racing_archive_prune_conserves(
@@ -137,21 +153,28 @@ async def test_cancel_storm_racing_retries_racing_archive_prune_conserves(
             tick (an operator storm singles jobs out; a fleet-wide cancel
             every tick would swamp the retry ladder and the race would
             never fire). Mixes the direct arm (pending/scheduled) and the
-            cooperative arm (running) through the same client surface."""
+            cooperative arm (running) through the same client surface.
+            Owns its own connection: concurrent tasks must never share an
+            asyncpg connection (see the retrier)."""
+            cconn = await asyncpg.connect(pg_dsn)
             requested = 0
-            while not stop.is_set():
-                rows = await conn.fetch(
-                    f'SELECT id FROM "{schema}".jobs '
-                    "WHERE tags @> ARRAY[$1::text] AND status IN "
-                    "('pending', 'scheduled', 'running') "
-                    "ORDER BY random() LIMIT 2",
-                    _TAG,
-                )
-                for row in rows:
-                    with contextlib.suppress(Exception):
-                        await sys_client.cancel(row["id"], reason="storm")
-                        requested += 1
-                await asyncio.sleep(0.7)
+            try:
+                while not stop.is_set():
+                    rows = await cconn.fetch(
+                        f'SELECT id FROM "{schema}".jobs '
+                        "WHERE tags @> ARRAY[$1::text] AND status IN "
+                        "('pending', 'scheduled', 'running') "
+                        "ORDER BY random() LIMIT 2",
+                        _TAG,
+                    )
+                    for row in rows:
+                        with contextlib.suppress(Exception):
+                            await sys_client.cancel(row["id"], reason="storm")
+                            requested += 1
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stop.wait(), timeout=_CANCELLER_TICK_SECS)
+            finally:
+                await cconn.close()
             return requested
 
         async def retrier() -> int:
@@ -199,7 +222,8 @@ async def test_cancel_storm_racing_retries_racing_archive_prune_conserves(
                         with contextlib.suppress(Exception):
                             if await sys_client.retry_job(row["id"]):
                                 retried += 1
-                    await asyncio.sleep(0.5)
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stop.wait(), timeout=_RETRIER_TICK_SECS)
             finally:
                 await rconn.close()
             return retried
@@ -225,34 +249,29 @@ async def test_cancel_storm_racing_retries_racing_archive_prune_conserves(
                         batch_size=2,
                         schema=schema,
                     )
-                    # The tick is a scenario knob, not a product constant, and
-                    # it must be slower than the retrier's 0.5s: the retrier
-                    # has to beat the archiver to a terminal row often enough
-                    # for a retry to fire (the scenario's premise, here by
-                    # construction rather than by runner weather - a faster
-                    # tick let the archiver consume every terminal row before
-                    # the retrier ever saw one on loaded runners). The
-                    # archiver still archives plenty (its cohort is the 6
-                    # sys_fast jobs) and the storm deadline bounds failure.
-                    await asyncio.sleep(0.9)
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(stop.wait(), timeout=_ARCHIVER_TICK_SECS)
             finally:
                 await aconn.close()
 
-        storm = [asyncio.create_task(canceller()), asyncio.create_task(retrier())]
-        prune_task = asyncio.create_task(archiver())
-        # The premise poll owns its own connection: the ledger connection
-        # is the canceller task's while the storm runs (concurrent tasks
-        # must never share an asyncpg connection - the retrier's and the
-        # archiver's comments up top are this module's own rule).
-        pconn = await asyncpg.connect(pg_dsn)
-        try:
+        # The three operators run under one supervisor, and the premise
+        # poll is its body: an operator crash cancels this coroutine, and a
+        # poll exit stops and joins every operator before the group exits.
+        # Each operator holds its own connection, so ``conn`` is this
+        # coroutine's for the whole storm.
+        async with asyncio.TaskGroup() as storm:
+            operators = [
+                storm.create_task(canceller()),
+                storm.create_task(retrier()),
+                storm.create_task(archiver()),
+            ]
             try:
                 async with asyncio.timeout(_STORM_DEADLINE_SECS):
                     while True:
                         # The vacuousness premises, read from the ledger the
                         # assertions below re-read: the race is provably fired in
                         # every direction before the storm stops.
-                        premises = await pconn.fetchrow(
+                        premises = await conn.fetchrow(
                             "SELECT ("
                             f'SELECT max(attempt)::int FROM "{schema}".jobs '
                             "WHERE tags @> ARRAY[$1::text]) AS max_live_attempt, ("
@@ -279,18 +298,27 @@ async def test_cancel_storm_racing_retries_racing_archive_prune_conserves(
                             and premises["archived"] > 0
                         ):
                             break
-                        await asyncio.sleep(0.25)
+                        await asyncio.sleep(_PREMISE_POLL_SECS)
             except TimeoutError:
                 # The premises never landed in the deadline: the
-                # assertions below red with the vacuous-race message -
-                # but the storm's tasks still get their stop, exactly the
-                # normal teardown path. The TimeoutError must not
-                # propagate up past stop.set(): it would skip the
-                # cancel/gather and leak every operator task.
+                # assertions below red with the vacuous-race message, but
+                # the storm still gets its normal stop, exactly as it
+                # would on the success path.
                 pass
-        finally:
-            await pconn.close()
-        stop.set()
+            finally:
+                # The stop wakes every operator's tick wait; each one then
+                # finishes whatever statement it has in flight and returns.
+                # Only a genuinely hung operator is cancelled, and only as
+                # the fallback that keeps the deadline from becoming a
+                # leak.
+                stop.set()
+                _, pending = await asyncio.wait(operators, timeout=_STORM_STOP_GRACE_SECS)
+                for task in pending:
+                    task.cancel()
+
+        # Post-storm work runs with zero operators alive: the prune is a
+        # single writer over the same rows, and every audit read below
+        # sees a quiescent ledger.
         await prune_terminal_jobs(
             conn,
             retention_per_status={
@@ -301,13 +329,6 @@ async def test_cancel_storm_racing_retries_racing_archive_prune_conserves(
             batch_size=2,
             schema=schema,
         )
-        for task in storm:
-            task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await asyncio.gather(*storm, return_exceptions=True)
-        prune_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await prune_task
 
         # Cancel audit truthfulness, per the path that produced each
         # cancelled row: the cooperative path (running jobs) stamps the

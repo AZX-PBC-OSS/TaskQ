@@ -17,6 +17,7 @@ containers the fixtures below already own.
 
 from __future__ import annotations
 
+import sys
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -68,10 +69,20 @@ async def sys_ledger(
     import asyncpg as _asyncpg
 
     conn = await _asyncpg.connect(pg_dsn, server_settings={"statement_timeout": "30000"})
-    await conn.execute(_EFFECTS_DDL.format(schema=module_pg_schema.schema_name))
-    yield conn
-    await conn.execute(f'DROP TABLE IF EXISTS "{module_pg_schema.schema_name}".sys_effects')
-    await conn.close()
+    try:
+        await conn.execute(_EFFECTS_DDL.format(schema=module_pg_schema.schema_name))
+        yield conn
+    finally:
+        primary_failure = sys.exc_info()[0] is not None
+        try:
+            await conn.execute(f'DROP TABLE IF EXISTS "{module_pg_schema.schema_name}".sys_effects')
+        except Exception as exc:
+            if not primary_failure:
+                raise
+            # A teardown failure must not replace the scenario's own failure.
+            print(f"[sys-ledger] dropping the effects table failed: {exc!r}", flush=True)
+        finally:
+            await conn.close()
 
 
 @pytest_asyncio.fixture

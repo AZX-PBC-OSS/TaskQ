@@ -260,18 +260,24 @@ async def _spawn_joined_fleet(
     beat) can never strand a scenario on a pod that booted green but
     never joined."""
     fleet: dict[str, WorkerProc] = {}
-    for name in names:
-        fleet[name] = await spawn_joined_worker(
-            conn,
-            pg_dsn,
-            schema,
-            tag=f"roll-{name}",
-            extra_env={
-                "TASKQ_QUEUES": _QUEUES,
-                "TASKQ_LEADER_LEASE": str(_LEADER_LEASE),
-            },
-        )
-    return fleet
+    try:
+        for name in names:
+            fleet[name] = await spawn_joined_worker(
+                conn,
+                pg_dsn,
+                schema,
+                tag=f"roll-{name}",
+                extra_env={
+                    "TASKQ_QUEUES": _QUEUES,
+                    "TASKQ_LEADER_LEASE": str(_LEADER_LEASE),
+                },
+            )
+        return fleet
+    except BaseException:
+        # The caller cannot reap a fleet it never received.
+        for worker in fleet.values():
+            reap(worker)
+        raise
 
 
 async def _pid_to_worker_id(conn: asyncpg.Connection, schema: str) -> dict[int, str]:
