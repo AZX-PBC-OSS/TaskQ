@@ -26,7 +26,7 @@ import os
 import subprocess
 import sys
 import warnings
-from collections.abc import Generator, Iterable, Iterator, Mapping
+from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
@@ -1206,17 +1206,39 @@ class _FakeSweepVolumes:
 
 class _FakeSweepContainers:
     def __init__(
-        self, containers: list[_FakeSweepContainer], *, list_error: BaseException | None = None
+        self,
+        containers: list[_FakeSweepContainer],
+        *,
+        list_error: BaseException | None = None,
+        listed_ids: Sequence[str] | None = None,
     ) -> None:
         self._containers = containers
         self._list_error = list_error
+        self._listed_ids = listed_ids
+        self.list_calls: list[dict[str, bool]] = []
 
     def list(
-        self, *, all: bool = True
-    ) -> list[_FakeSweepContainer]:  # Why: mirrors the docker-sdk keyword the sweep passes.
+        self, *, all: bool = False, ignore_removed: bool = False
+    ) -> list[_FakeSweepContainer]:  # Why: mirrors the docker-sdk keywords the sweep passes.
+        self.list_calls.append({"all": all, "ignore_removed": ignore_removed})
         if self._list_error is not None:
             raise self._list_error
-        return self._containers
+        if self._listed_ids is None:
+            return self._containers
+        # docker 7.2.0 lists container IDs, then reloads each one via get(); a
+        # container that vanished in between raises NotFound, dropped only when
+        # ignore_removed is set. Model that loop so callers cannot pass tests by
+        # skipping it.
+        from docker.errors import NotFound
+
+        resolved: list[_FakeSweepContainer] = []
+        for container_id in self._listed_ids:
+            try:
+                resolved.append(self.get(container_id))
+            except NotFound:
+                if not ignore_removed:
+                    raise
+        return resolved
 
     def get(self, container_id: str) -> _FakeSweepContainer:
         for container in self._containers:
@@ -1252,8 +1274,11 @@ class _FakeSweepClient:
         container_list_error: BaseException | None = None,
         network_list_error: BaseException | None = None,
         volume_list_error: BaseException | None = None,
+        listed_container_ids: Sequence[str] | None = None,
     ) -> None:
-        self.containers = _FakeSweepContainers(containers, list_error=container_list_error)
+        self.containers = _FakeSweepContainers(
+            containers, list_error=container_list_error, listed_ids=listed_container_ids
+        )
         self.networks = _FakeSweepNetworks(networks, list_error=network_list_error)
         self.volumes = _FakeSweepVolumes(volumes or [], list_error=volume_list_error)
 
@@ -2087,6 +2112,56 @@ def test_missing_resources_during_sweep_listing_are_not_reported(
     assert recorded == []
     assert captured.err == ""
     assert "event=swept containers=0 networks=0 volumes=0" in captured.out
+
+
+def test_container_disappearing_during_listing_does_not_strand_stale_siblings(
+    monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A vanished ID between stale siblings must not abort the remaining sweep."""
+    dead_pid = _dead_pid()
+    dead_owner = {
+        sc.MANAGED_LABEL: "true",
+        sc.CREATOR_PID_LABEL: str(dead_pid),
+        sc.CONTROLLER_PID_LABEL: str(dead_pid),
+    }
+    stale_before = _FakeSweepContainer(container_id="stale-before-vanish", labels=dead_owner)
+    stale_after = _FakeSweepContainer(container_id="stale-after-vanish", labels=dead_owner)
+    live = _FakeSweepContainer(
+        container_id="live-session",
+        labels={sc.MANAGED_LABEL: "true", sc.CREATOR_PID_LABEL: str(os.getpid())},
+        status="running",
+    )
+    stale_network = _FakeSweepNetwork(name=f"taskq-e2e-net-{dead_pid}")
+    stale_volume = _FakeSweepVolume(
+        name=f"{sc.VOLUME_NAME_PREFIX}pg-restart-{dead_pid}-abcd",
+        labels=dead_owner,
+    )
+    client = _FakeSweepClient(
+        [stale_before, stale_after, live],
+        [stale_network],
+        [stale_volume],
+        # The daemon returned these IDs before the co-tenant disappeared.
+        listed_container_ids=[
+            "stale-before-vanish",
+            "vanished-co-tenant",
+            "stale-after-vanish",
+            "live-session",
+        ],
+    )
+    monkeypatch.setattr(sc, "_docker_client", lambda: client)
+
+    with pytest.warns(RuntimeWarning, match=r"event=swept containers=2 networks=1 volumes=1"):
+        sc.cleanup_stale_testcontainers()
+
+    assert client.containers.list_calls == [{"all": True, "ignore_removed": True}]
+    assert stale_before.remove_kwargs == {"force": True, "v": True}
+    assert stale_after.remove_kwargs == {"force": True, "v": True}
+    assert live.removed is False
+    assert stale_network.removed is True
+    assert stale_volume.remove_kwargs == {"force": True}
+    captured = capsys.readouterr()
+    assert "event=swept containers=2 networks=1 volumes=1" in captured.out
+    assert "teardown-error" not in captured.err
 
 
 def test_the_sweep_reports_a_refused_removal_and_keeps_going(

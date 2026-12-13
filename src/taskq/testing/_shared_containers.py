@@ -234,7 +234,9 @@ class _DockerNetworkLike(Protocol):
 
 class _DockerContainersLike(Protocol):
     def get(self, container_id: str) -> _DockerContainerLike: ...
-    def list(self, *, all: bool = ...) -> list[_DockerContainerLike]: ...
+    def list(
+        self, *, all: bool = ..., ignore_removed: bool = ...
+    ) -> list[_DockerContainerLike]: ...
 
 
 class _DockerImageLike(Protocol):
@@ -562,7 +564,10 @@ def cleanup_stale_testcontainers() -> None:
         _log_teardown_error(action="connect", target="sweep", exc=exc)
         return
     try:
-        containers = client.containers.list(all=True)
+        # ignore_removed: docker 7.2.0 resolves each listed ID with get(), so a
+        # co-tenant container vanishing mid-listing raises NotFound and would
+        # otherwise abort the sweep, stranding the surviving stale TaskQ containers.
+        containers = client.containers.list(all=True, ignore_removed=True)
     except NotFound:
         containers = []
     except (*_docker_errors(), OSError) as exc:
