@@ -885,6 +885,18 @@ async def open_worker_deps(
     :class:`~taskq.connections.WorkerConnections` for the ownership
     model and :mod:`taskq.aad` for Azure managed-identity factory
     builders.
+
+    Credential providers declared on those factories are owned from the
+    moment this context is entered: each unique instance (deduplicated by
+    identity, so one provider may serve the Postgres and the Redis role) is
+    released once through :func:`taskq._close.close_provider_bounded`, after
+    every pool, connection and Redis client built through it, both on normal
+    exit and when the validation above refuses to start.  A factory built
+    some other way declares no provider, and a pre-constructed resource has
+    no factory at all, so neither is closed here.  A provider therefore
+    belongs to one worker run: a reload rebuilds resources through the same
+    factories and never closes it, and nothing re-uses it after this context
+    exits.
     """
     conns = connections if connections is not None else WorkerConnections()
     providers = connection_credential_providers(conns)

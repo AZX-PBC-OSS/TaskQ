@@ -2573,7 +2573,12 @@ async def _main(
     :class:`~taskq.auth.ReloadSchedule` whenever it runs the same provider
     those pool factories authenticate with, so all six Postgres factories of a
     worker built uniformly share one cadence and a declared ``cap_by_lease``
-    ceiling survives the composition.
+    ceiling survives the composition. Once the provider-backed slot-pool open
+    is attempted, its provider closes after the pool or during a failed open's
+    unwind: an instance the role factories declare is already tracked and
+    closed once by :func:`taskq.worker.deps.open_worker_deps`, and an instance
+    only this argument named is registered here. When the per-slot path stays
+    closed, an explicit provider is never reached and remains caller-owned.
 
     ``actor_registry`` is a mapping from short name to :class:`ActorRef`
     containing every ``@actor``-decorated handler this worker intends to
@@ -4265,6 +4270,21 @@ def worker_main(
     containing every ``@actor``-decorated handler this worker intends to
     run. Forwarded to :func:`_main` for the  bootstrap config sync.
 
+    ``connections`` replaces any subset of the connection roles TaskQ would
+    otherwise build from the DSNs; see
+    :class:`~taskq.connections.WorkerConnections`. A pre-constructed pool,
+    connection or Redis client is caller-owned and never closed. A
+    factory-built role is TaskQ-owned, and so is the credential provider that
+    factory declares: the worker closes every provider declared on
+    ``connections``' factories once, after every resource built through it,
+    on every exit after ``open_worker_deps`` is entered and when the
+    bootstrap guards refuse startup.
+    One provider therefore serves exactly one worker run: do not share a
+    ``WorkerConnections`` provider with a :class:`taskq.TaskQ` client (which
+    keeps providers caller-owned unless
+    ``close_pg_provider`` / ``close_redis_provider`` opts in) or with a
+    second worker run.
+
     ``pg_credential_provider`` is the resolved Postgres credential
     provider for the worker-internal per-slot transaction pool (see
     :func:`_main`). Omit it and the worker adopts the one provider
@@ -4273,7 +4293,11 @@ def worker_main(
     same provider twice is no longer necessary. Pass it explicitly to
     override what ``connections`` declares; ``None`` with no unanimous
     provider on ``connections`` authenticates the slot pool from the
-    direct DSN.
+    direct DSN. Once the worker attempts the provider-backed slot-pool open,
+    it closes the explicit provider after the pool or during a failed open's
+    unwind; an instance the ``connections`` factories also declare is closed
+    once with that set instead. When the per-slot path never activates the
+    worker attempts nothing through it, so it stays caller-owned.
 
     ``di_registry`` is an optional pre-configured :class:`ProviderRegistry`
     containing application-specific provider registrations (database pools,
@@ -4492,9 +4516,12 @@ async def worker_main_async(
 
     Signal handling, logging setup and cron auto-discovery are identical to
     :func:`worker_main`; nothing about running here changes the worker's
-    behaviour. The caller owns whatever it built - TaskQ closes only the
-    resources it created itself (see :class:`~taskq.connections.WorkerConnections`
-    for the ownership rule that governs anything passed via ``connections``).
+    behaviour. The caller owns whatever it built, and the resources TaskQ
+    built through ``connections`` stay TaskQ's to close - including every
+    credential provider declared on a ``connections`` factory, which closes
+    once on every exit after ``open_worker_deps`` is entered and when the
+    bootstrap guards refuse startup. A provider therefore serves exactly one
+    worker run (see :func:`worker_main`'s ``connections`` paragraph).
 
     ``ignore_sigterm_on_exit`` follows :func:`worker_main`'s contract with
     one difference that matters here: the loop belongs to the caller, so

@@ -6,7 +6,9 @@ hold a lazily created credential session - stayed open after shutdown. These
 tests pin the wiring: closed once (one provider may serve both the PG and
 the Redis role), after every resource built through it, never for a factory
 that declares no provider, and for the per-slot pool's provider only when
-the role factories do not already track it.
+the role factories do not already track it. A provider passed explicitly as
+``pg_credential_provider`` stays caller-owned until the worker attempts to
+open the per-slot pool through it.
 
 Docker-free: hand-rolled fakes wired through the REAL ``open_worker_deps``
 and ``_maybe_open_slot_pool``, mirroring ``tests/test_worker_deps_teardown.py``'s
@@ -24,14 +26,16 @@ from typing import Any, Self
 
 import asyncpg
 import pytest
+from pydantic import BaseModel
 
+from taskq.actor import actor
 from taskq.auth import (  # pyright: ignore[reportPrivateUsage]  # Why: the declared attribute is internal by design; the pin needs the same stamping path the make_*_factory helpers use.
     PgCredential,
     _declare_provider,
 )
 from taskq.connections import WorkerConnections
 from taskq.settings import WorkerSettings
-from taskq.worker._bootstrap import _maybe_open_slot_pool
+from taskq.worker._bootstrap import _main, _maybe_open_slot_pool
 from taskq.worker.deps import open_worker_deps
 from tests._pg_capability_stub import pg_capability_checkout
 
@@ -47,6 +51,10 @@ def _make_settings(max_concurrency: int = 8) -> WorkerSettings:
             "TASKQ_NOTIFY_ENABLED": "false",
         }
     )
+
+
+class _Payload(BaseModel):
+    pass
 
 
 class _FakeProvider:
@@ -347,6 +355,133 @@ async def test_slot_pool_provider_already_tracked_by_the_role_factories_is_not_c
         "pools, while connections that authenticate through it still open"
     )
     assert slot_pool.closed, "the slot pool's own teardown guard still runs"
+
+
+@pytest.mark.parametrize(
+    ("max_concurrency", "registered_connection"),
+    [
+        pytest.param(4, None, id="no_loop_connection"),
+        pytest.param(1, object(), id="single_slot"),
+    ],
+)
+async def test_explicit_provider_stays_caller_owned_when_the_slot_pool_path_does_not_activate(
+    max_concurrency: int,
+    registered_connection: object | None,
+) -> None:
+    """An explicit provider stays caller-owned when the worker never attempts
+    the per-slot open, whether activation lacks a LOOP connection or has only
+    one consumer slot."""
+    events: list[str] = []
+    provider = _FakeProvider("explicit", events)
+
+    async def slot_factory() -> asyncpg.Pool:
+        raise AssertionError("the slot pool must not be built when the path does not activate")
+
+    stack = AsyncExitStack()
+    await stack.__aenter__()
+    deps = SimpleNamespace(
+        slot_pool=None,
+        slot_pool_factory=None,
+        _exit_stack=stack,
+        _credential_providers=(),
+    )
+    loop_scope = SimpleNamespace(
+        resolved_cache=lambda: (
+            {} if registered_connection is None else {asyncpg.Connection: registered_connection}
+        )
+    )
+
+    try:
+        opened = await _maybe_open_slot_pool(
+            loop_scope,
+            _make_settings(max_concurrency=max_concurrency),
+            deps,
+            factory=slot_factory,
+            pg_credential_provider=provider,  # type: ignore[arg-type]
+            caller_supplied_pg_pools=False,
+            log=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None),
+        )
+        assert opened is False
+    finally:
+        await stack.aclose()
+
+    assert provider.aclose_calls == 0, (
+        "the worker must not close a provider it built nothing through"
+    )
+
+
+async def test_explicit_provider_closes_when_the_slot_pool_open_fails() -> None:
+    """Once the worker attempts the provider-backed slot-pool open, a failed
+    attempt still transfers teardown: the factory may have fetched a credential
+    or opened some warm connections before refusing the boot."""
+    events: list[str] = []
+    provider = _FakeProvider("explicit", events)
+
+    async def failing_slot_factory() -> asyncpg.Pool:
+        events.append("slot-open")
+        raise RuntimeError("credential endpoint refused")
+
+    _declare_provider(failing_slot_factory, provider)  # pyright: ignore[reportArgumentType]
+
+    async def unreadable(_query: str) -> object:
+        raise RuntimeError("unreadable session")
+
+    stack = AsyncExitStack()
+    await stack.__aenter__()
+    deps = SimpleNamespace(
+        slot_pool=None,
+        slot_pool_factory=None,
+        _exit_stack=stack,
+        _credential_providers=(),
+    )
+    loop_scope = SimpleNamespace(
+        resolved_cache=lambda: {asyncpg.Connection: SimpleNamespace(fetchval=unreadable)}
+    )
+
+    try:
+        with pytest.raises(RuntimeError, match="slot pool failed to open"):
+            await _maybe_open_slot_pool(
+                loop_scope,
+                _make_settings(max_concurrency=4),
+                deps,
+                factory=failing_slot_factory,
+                pg_credential_provider=provider,  # type: ignore[arg-type]
+                caller_supplied_pg_pools=False,
+                log=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None),
+            )
+    finally:
+        await stack.aclose()
+
+    assert events == ["slot-open", "provider:explicit"]
+    assert deps.slot_pool is None
+
+
+async def test_provider_closes_when_a_bootstrap_guard_refuses_startup() -> None:
+    """The pre-deps guard path owns and releases factory providers even though
+    ``open_worker_deps`` is never entered."""
+    events: list[str] = []
+    provider = _FakeProvider("guard", events)
+
+    async def dispatcher_factory() -> asyncpg.Pool:
+        raise AssertionError("a bootstrap guard refusal must precede pool opening")
+
+    _declare_provider(dispatcher_factory, provider)  # pyright: ignore[reportArgumentType]
+    conns = WorkerConnections(
+        dispatcher_pool_factory=dispatcher_factory,  # type: ignore[arg-type]
+    )
+
+    @actor(name="declared")  # type: ignore[call-overload]  # Why: test-only stub; the guard needs a real ActorRef, not its handler signature.
+    async def declared(payload: _Payload) -> None:
+        pass
+
+    with pytest.raises(ValueError, match="actor_registry keys must equal"):
+        await _main(
+            _make_settings(),
+            actor_registry={"different": declared},
+            connections=conns,
+        )
+
+    assert provider.aclose_calls == 1
 
 
 def test_no_event_loop_dependencies_in_the_provider_close_path() -> None:

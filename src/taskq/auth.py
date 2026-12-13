@@ -2223,6 +2223,18 @@ def build_worker_connections(
     ``dispatcher_pool_size`` / ``heartbeat_pool_size`` / ``worker_pool_size``.
     Overriding the endpoint keeps the budget.
 
+    Provider ownership
+    ------------------
+
+    The providers wired into the returned :class:`~taskq.connections.WorkerConnections`
+    belong to the worker that runs it: each unique instance is closed once,
+    after every pool, connection and Redis client built through it, on normal
+    exit or on a startup failure after ownership transfers. Build one set per
+    worker run; the same provider instance must not be shared with a
+    :class:`taskq.TaskQ` client
+    (caller-owned there unless ``close_pg_provider`` / ``close_redis_provider``
+    opts in) or re-used by a second worker run.
+
     Shared reload cadence
     ---------------------
 

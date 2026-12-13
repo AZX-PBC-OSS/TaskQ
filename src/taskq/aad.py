@@ -467,7 +467,12 @@ class _EntraIdProviderBase:
     ``DefaultAzureCredential`` is created lazily and reused for the
     provider's lifetime, see :class:`_LazyDefaultCredential`, and released
     by :meth:`aclose`, which the provider's owner calls at shutdown (or
-    uses the provider as an async context manager).
+    uses the provider as an async context manager). A provider wired into a
+    worker through a ``WorkerConnections`` factory has the worker as its
+    owner: it closes at the end of that worker run, so the provider belongs
+    to one run and must not be shared with a :class:`taskq.TaskQ` client or
+    re-used by a second run (see
+    :class:`~taskq.connections.WorkerConnections`).
     """
 
     def __init__(
@@ -549,7 +554,16 @@ class EntraIdPgProvider(_EntraIdProviderBase, PgCredentialProvider):
     ``credential`` defaults to a lazily-created, provider-reused async
     ``DefaultAzureCredential``; pass a process-wide credential to own its
     lifecycle (recommended in production), or ``close_credential=True`` to
-    let the provider close it. ``managed_identity_client_id`` selects a
+    let the provider close it. A provider declared by a
+    ``WorkerConnections`` factory is closed by that worker when the run ends
+    or startup fails after ownership transfers. An explicit per-slot
+    ``pg_credential_provider`` transfers ownership only once the worker
+    attempts that pool's open, and is released after the pool or during a
+    failed open's unwind. With ``close_credential=True`` an explicit
+    credential therefore cannot back a second worker run or a sibling
+    :class:`taskq.TaskQ` client after that close (see
+    :class:`~taskq.connections.WorkerConnections`).
+    ``managed_identity_client_id`` selects a
     user-assigned managed identity within the managed-identity stage of the
     provider's default ``DefaultAzureCredential`` chain (pass an explicit
     credential such as ``ManagedIdentityCredential`` or
