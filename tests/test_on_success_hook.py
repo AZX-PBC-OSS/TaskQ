@@ -501,6 +501,33 @@ def _yielding_success_hook(completed: list[str]) -> OnSuccess:
     return hook
 
 
+async def test_explicit_on_success_replaces_the_inherited_hook() -> None:
+    """An explicit success hook wins over the ref's declared hook and
+    receives the stub's result instead of merely disabling both hooks."""
+    declared_calls: list[tuple[UUID, object]] = []
+    override_calls: list[tuple[UUID, object]] = []
+
+    @actor(on_success=_record_success(declared_calls))
+    async def succeeding_actor(payload: EmptyPayload) -> None: ...
+
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    client = JobsClient(backend)
+    backend.register_stub(
+        succeeding_actor,
+        lambda payload, ctx: {"ok": True},
+        on_success=_record_success(override_calls),
+    )
+
+    handle = await client.enqueue(succeeding_actor, EmptyPayload())
+    await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "succeeded"
+    assert declared_calls == []
+    assert override_calls == [(handle.job_id, {"ok": True})]
+
+
 async def test_on_success_timeout_inherited_from_ref_is_zero() -> None:
     """An omitted ``on_success_timeout`` inherits the ref's zero bound:
     the async hook is abandoned before its first yield and the timeout is

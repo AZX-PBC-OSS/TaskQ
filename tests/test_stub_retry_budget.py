@@ -289,6 +289,62 @@ async def test_explicit_retry_replaces_the_curve_and_leaves_the_row_budget() -> 
     ], "the explicit policy supplies the curve"
 
 
+async def test_explicit_retry_kind_does_not_replace_the_row_retry_kind() -> None:
+    """The row's retry kind is authoritative like its attempt budget.
+
+    An indefinite row still retries after an explicit stub policy says
+    transient with one attempt; the explicit policy supplies only the curve.
+    """
+
+    @actor(
+        retry=RetryPolicy(
+            kind="indefinite",
+            time_budget=timedelta(hours=2),
+            backoff="fixed",
+            base=timedelta(seconds=7),
+            jitter=0.0,
+        )
+    )
+    async def indefinite_row_actor(payload: BudgetPayload) -> BudgetPayload:
+        return payload
+
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+    client = JobsClient(backend)
+    calls: list[int] = []
+
+    def fail_once(payload: object, ctx: object) -> object:
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("the indefinite row must retry this")
+        return {"ok": True}
+
+    backend.register_stub(
+        indefinite_row_actor,
+        fail_once,
+        retry=RetryPolicy(
+            kind="transient",
+            max_attempts=1,
+            backoff="fixed",
+            base=timedelta(seconds=7),
+            jitter=0.0,
+        ),
+    )
+
+    handle = await client.enqueue(indefinite_row_actor, BudgetPayload())
+    await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "succeeded"
+    assert row.retry_kind == "indefinite"
+    assert len(calls) == 2
+    assert await _attempt_start_times(backend, handle.job_id) == [
+        _START,
+        _START + timedelta(seconds=7),
+    ]
+
+
 async def test_omitted_retry_inherits_ref_cap_and_jitter(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

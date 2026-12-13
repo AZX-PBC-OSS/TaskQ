@@ -1034,3 +1034,4 @@ async def test_register_stub_actor_ref_jsonb_materializes_nested_metadata() -> N
         backend.register_stub(stub_unencodable_actor, lambda payload, ctx: None)
     assert "stub_unencodable_actor" not in backend._actor_configs_meta  # pyright: ignore[reportPrivateUsage]  # Why: verifies rejected registration leaves actor-config storage untouched.
     assert "stub_unencodable_actor" not in backend._actor_stubs  # pyright: ignore[reportPrivateUsage]  # Why: verifies rejected registration leaves stub registry untouched.
+    assert "stub_unencodable_actor" not in backend._actor_configs  # pyright: ignore[reportPrivateUsage]  # Why: verifies rejected registration leaves execution-policy storage untouched too.

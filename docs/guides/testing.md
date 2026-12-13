@@ -165,11 +165,11 @@ timeouts, and no `result_ttl` fallback.
 
 The attempt budget and retry kind belong to the job row, stamped when the job
 was enqueued, so `register_stub(retry=...)` never moves them: an actor
-declaring `max_attempts=5` runs five attempts however its stub is registered.
-Only the curve and the classification inputs come from the registration. An
-`@actor` with no `retry=` declares the `RetryPolicy` defaults, `jitter=0.2`
-included, so pass `retry=RetryPolicy(jitter=0.0, ...)` when a test needs
-deterministic zero-jitter backoff.
+declaring `max_attempts=5` keeps that five-attempt budget however its stub is
+registered. Only the curve and the classification inputs come from the
+registration. An `@actor` with no `retry=` declares the `RetryPolicy` defaults,
+`jitter=0.2` included, so pass `retry=RetryPolicy(jitter=0.0, ...)` when a test
+needs deterministic zero-jitter backoff.
 
 `result_ttl` fills only the worker-side arm of the terminal write's resolution,
 the role `@actor(result_ttl=...)` plays in production. At completion
@@ -228,6 +228,8 @@ configuration (last-write-wins). Execution stubs remain separate: install them
 via `register_stub`, which inherits the ref's execution policy, while the
 stored row keeps precedence over the stub's `result_ttl` fallback (see
 [Inheriting the actor's execution policy](#inheriting-the-actors-execution-policy)).
+Stored actor-config retry fields do not drive `run_until_drained()` backoff;
+the stub registration supplies that policy.
 
 You can also register individual actor names or override fields with
 `register_actor_config`:

@@ -621,6 +621,34 @@ async def test_explicit_none_disables_inherited_on_cancel() -> None:
     assert fired == []
 
 
+async def test_explicit_on_cancel_replaces_the_inherited_hook() -> None:
+    """An explicit cancel hook wins over the ref's declared hook rather
+    than disabling cleanup or running both callbacks."""
+    declared_calls: list[UUID] = []
+    override_calls: list[UUID] = []
+
+    @actor(on_cancel=_recording_cancel_hook(declared_calls))
+    async def cancelling_actor(payload: _Payload) -> _Result:
+        return _Result()
+
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    client = JobsClient(backend)
+    backend.register_stub(
+        cancelling_actor,
+        _self_cancelling_stub,
+        on_cancel=_recording_cancel_hook(override_calls),
+    )
+
+    handle = await client.enqueue(cancelling_actor, _Payload())
+    await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "cancelled"
+    assert declared_calls == []
+    assert override_calls == [handle.job_id]
+
+
 async def test_on_cancel_timeout_inherited_from_ref_is_zero() -> None:
     """An omitted ``on_cancel_timeout`` inherits the ref's zero bound: the
     async hook is abandoned before its first yield and the timeout is

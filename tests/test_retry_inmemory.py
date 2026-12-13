@@ -1208,6 +1208,40 @@ async def test_register_stub_explicit_none_disables_inherited_on_retry_exhausted
     assert fired == []
 
 
+async def test_register_stub_explicit_on_retry_exhausted_replaces_inherited_hook() -> None:
+    """An explicit exhaustion hook wins over the ref's declared hook and
+    receives the terminal row instead of disabling both callbacks."""
+    declared_calls: list[str] = []
+    override_calls: list[tuple[str, str | None]] = []
+
+    def declared_hook(job_row: JobRow, exc: BaseException) -> None:
+        declared_calls.append(job_row.status)
+
+    def override_hook(job_row: JobRow, exc: BaseException) -> None:
+        override_calls.append((job_row.status, job_row.error_class))
+
+    @actor(retry=RetryPolicy(max_attempts=1, jitter=0.0), on_retry_exhausted=declared_hook)
+    async def always_fails(payload: _TestPayload) -> None: ...
+
+    clock = FakeClock(start=_START)
+    backend = InMemoryBackend(clock=clock)
+    client = JobsClient(backend)
+
+    def failing(payload: object, ctx: object) -> None:
+        raise RuntimeError("always fails")
+
+    backend.register_stub(always_fails, failing, on_retry_exhausted=override_hook)
+
+    handle = await client.enqueue(always_fails, _TestPayload())
+    await backend.run_until_drained()
+
+    row = await backend.get(handle.job_id)
+    assert row is not None
+    assert row.status == "failed"
+    assert declared_calls == []
+    assert override_calls == [("failed", "RuntimeError")]
+
+
 async def test_register_stub_inherits_actor_ref_on_retry_exhausted_timeout() -> None:
     """An omitted ``on_retry_exhausted_timeout`` inherits the ref's zero
     bound: the async hook is abandoned before its first yield and the
