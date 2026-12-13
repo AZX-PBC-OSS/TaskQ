@@ -3191,6 +3191,543 @@ async def test_make_redis_client_factory_preserves_explicit_connection_class_acr
         await second.aclose()
 
 
+def _userinfo_strip_warnings(captured: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The ``redis-url-userinfo-stripped`` entries in a ``capture_logs()`` result."""
+    return [entry for entry in captured if entry.get("event") == "redis-url-userinfo-stripped"]
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_url", "connection_class_name", "endpoint"),
+    [
+        pytest.param(
+            "redis://user:pass@cache.test.invalid:6379/0",
+            "redis://cache.test.invalid:6379/0",
+            "Connection",
+            {"host": "cache.test.invalid", "port": 6379, "db": 0},
+            id="tcp",
+        ),
+        pytest.param(
+            "rediss://user:pass@cache.test.invalid:6380/0",
+            "rediss://cache.test.invalid:6380/0",
+            "SSLConnection",
+            {"host": "cache.test.invalid", "port": 6380, "db": 0},
+            id="tls",
+        ),
+        pytest.param(
+            "rediss://:pass@cache.test.invalid:6380/0",
+            "rediss://cache.test.invalid:6380/0",
+            "SSLConnection",
+            {"host": "cache.test.invalid", "port": 6380, "db": 0},
+            id="password_only",
+        ),
+        pytest.param(
+            "rediss://user@cache.test.invalid:6380/0",
+            "rediss://cache.test.invalid:6380/0",
+            "SSLConnection",
+            {"host": "cache.test.invalid", "port": 6380, "db": 0},
+            id="username_only",
+        ),
+        pytest.param(
+            "REDISS://user:pass@cache.test.invalid:6380/0",
+            "rediss://cache.test.invalid:6380/0",
+            "SSLConnection",
+            {"host": "cache.test.invalid", "port": 6380, "db": 0},
+            id="uppercase_scheme",
+        ),
+        pytest.param(
+            "rediss://user:pass@[::1]:6380/0",
+            "rediss://[::1]:6380/0",
+            "SSLConnection",
+            {"host": "::1", "port": 6380, "db": 0},
+            id="ipv6",
+        ),
+        pytest.param(
+            "rediss://user:pass@[fe80::1%25eth0]:6380/0",
+            "rediss://[fe80::1%25eth0]:6380/0",
+            "SSLConnection",
+            {"host": "fe80::1%eth0", "port": 6380, "db": 0},
+            id="scoped_ipv6",
+        ),
+        pytest.param(
+            "redis://user:p@ss@cache.test.invalid:6379/0",
+            "redis://cache.test.invalid:6379/0",
+            "Connection",
+            {"host": "cache.test.invalid", "port": 6379, "db": 0},
+            id="raw_at_in_password",
+        ),
+        pytest.param(
+            "redis://us@er:pass@cache.test.invalid:6379/0",
+            "redis://cache.test.invalid:6379/0",
+            "Connection",
+            {"host": "cache.test.invalid", "port": 6379, "db": 0},
+            id="raw_at_in_username",
+        ),
+        pytest.param(
+            "rediss://%20@cache.test.invalid:6380/0",
+            "rediss://cache.test.invalid:6380/0",
+            "SSLConnection",
+            {"host": "cache.test.invalid", "port": 6380, "db": 0},
+            id="encoded_whitespace_userinfo",
+        ),
+        pytest.param(
+            "rediss://user:pass\t@cache.test.invalid:6380/0",
+            "rediss://cache.test.invalid:6380/0",
+            "SSLConnection",
+            {"host": "cache.test.invalid", "port": 6380, "db": 0},
+            id="tab_in_userinfo",
+        ),
+        pytest.param(
+            "rediss://user:pass\r@cache.test.invalid:6380/0",
+            "rediss://cache.test.invalid:6380/0",
+            "SSLConnection",
+            {"host": "cache.test.invalid", "port": 6380, "db": 0},
+            id="carriage_return_in_userinfo",
+        ),
+        pytest.param(
+            "rediss://user:pass\n@cache.test.invalid:6380/0",
+            "rediss://cache.test.invalid:6380/0",
+            "SSLConnection",
+            {"host": "cache.test.invalid", "port": 6380, "db": 0},
+            id="newline_in_userinfo",
+        ),
+        pytest.param(
+            "unix://user@/var/run/redis/redis.sock?db=2",
+            "unix:///var/run/redis/redis.sock?db=2",
+            "UnixDomainSocketConnection",
+            {"path": "/var/run/redis/redis.sock", "db": 2},
+            id="unix_empty_hostspec",
+        ),
+        pytest.param(
+            "unix://user:p%40ss@/var/run/taskq/redis%20sock?db=3&protocol=2",
+            "unix:///var/run/taskq/redis%20sock?db=3&protocol=2",
+            "UnixDomainSocketConnection",
+            {"path": "/var/run/taskq/redis sock", "db": 3, "protocol": 2},
+            id="unix_encoded_userinfo",
+        ),
+        pytest.param(
+            "unix://user@//var/run/redis/redis.sock?db=0",
+            "unix:////var/run/redis/redis.sock?db=0",
+            "UnixDomainSocketConnection",
+            {"path": "//var/run/redis/redis.sock", "db": 0},
+            id="unix_absolute_double_slash_path",
+        ),
+        pytest.param(
+            "unix://user:p@ss@/var/run/dir@1/redis;1.sock?db=1",
+            "unix:///var/run/dir@1/redis;1.sock?db=1",
+            "UnixDomainSocketConnection",
+            {"path": "/var/run/dir@1/redis;1.sock", "db": 1},
+            id="unix_at_signs_in_path",
+        ),
+        pytest.param(
+            "redis://user:pass@/4",
+            "redis:///4",
+            "Connection",
+            {"host": "localhost", "port": 6379, "db": 4},
+            id="tcp_empty_hostspec",
+        ),
+        pytest.param(
+            "rediss://:pass@?db=1",
+            "rediss://?db=1",
+            "SSLConnection",
+            {"host": "localhost", "port": 6379, "db": 1},
+            id="tls_empty_hostspec",
+        ),
+        pytest.param(
+            "rediss://user:pass@cache.test.invalid:6380/0?protocol=2#fragment",
+            "rediss://cache.test.invalid:6380/0?protocol=2#fragment",
+            "SSLConnection",
+            {"host": "cache.test.invalid", "port": 6380, "db": 0, "protocol": 2},
+            id="query_and_fragment_preserved",
+        ),
+    ],
+)
+async def test_make_redis_client_factory_strips_static_url_userinfo(
+    url: str,
+    expected_url: str,
+    connection_class_name: str,
+    endpoint: dict[str, Any],
+) -> None:
+    """Static authority userinfo is removed before redis-py sees the URL, so the
+    installed CredentialProvider is the only credential source while the scheme,
+    host, port, path, query, fragment and wire protocol survive verbatim.
+
+    ``make_connection()`` is the assertion boundary: redis-py raises DataError
+    there, not in ``from_url``, so calling the factory alone proves nothing.
+    """
+    import redis.asyncio as redis_async
+    from redis.asyncio import Connection, SSLConnection, UnixDomainSocketConnection
+
+    provider = _FakeRedisProvider(username="url-user", password="url-token")
+    factory = make_redis_client_factory(url, provider)
+
+    with (
+        patch("redis.asyncio.Redis.from_url", wraps=redis_async.Redis.from_url) as mock_from_url,
+        structlog.testing.capture_logs() as captured,
+    ):
+        client = await factory()
+        try:
+            connection = client.connection_pool.make_connection()
+            assert mock_from_url.call_args.args[0] == expected_url
+            connection_class = type(connection)
+            if connection_class_name == "SSLConnection":
+                assert issubclass(connection_class, SSLConnection)
+            elif connection_class_name == "UnixDomainSocketConnection":
+                assert issubclass(connection_class, UnixDomainSocketConnection)
+            else:
+                assert issubclass(connection_class, Connection)
+                assert not issubclass(connection_class, SSLConnection)
+                assert not issubclass(connection_class, UnixDomainSocketConnection)
+            for attribute, value in endpoint.items():
+                assert getattr(connection, attribute) == value
+            assert connection.username is None
+            assert connection.password is None
+            assert connection.credential_provider is not None
+            assert await connection.credential_provider.get_credentials_async() == (
+                "url-user",
+                "url-token",
+            )
+            events = _userinfo_strip_warnings(captured)
+            assert len(events) == 1
+            assert events[0]["scheme"] == expected_url.split("://", 1)[0]
+        finally:
+            await client.aclose()
+
+
+@pytest.mark.parametrize(
+    ("url", "endpoint"),
+    [
+        pytest.param(
+            "rediss://cache.test.invalid:6380/0",
+            {"host": "cache.test.invalid", "port": 6380, "db": 0},
+            id="clean_tls",
+        ),
+        pytest.param(
+            "unix:///var/run/redis/redis.sock?db=0",
+            {"path": "/var/run/redis/redis.sock", "db": 0},
+            id="clean_unix",
+        ),
+        pytest.param(
+            "rediss://cache.test.invalid:6380/0?client_name=app@prod",
+            {"host": "cache.test.invalid", "port": 6380, "db": 0},
+            id="at_sign_in_query",
+        ),
+        pytest.param(
+            "unix:///var/run/dir@1/redis.sock?db=0",
+            {"path": "/var/run/dir@1/redis.sock", "db": 0},
+            id="at_sign_in_unix_path",
+        ),
+        pytest.param(
+            "rediss://user%40host:6380/0",
+            {"host": "user@host", "port": 6380, "db": 0},
+            id="percent_encoded_at_in_host",
+        ),
+    ],
+)
+async def test_make_redis_client_factory_leaves_urls_without_static_userinfo_untouched(
+    url: str, endpoint: dict[str, Any]
+) -> None:
+    """A URL with no authority userinfo (a clean URL, or an ``@`` that is not a
+    userinfo delimiter: query, unix path, percent-encoded in the host) reaches
+    redis-py verbatim and no strip warning fires."""
+    import redis.asyncio as redis_async
+
+    factory = make_redis_client_factory(url, _FakeRedisProvider())
+
+    with (
+        patch("redis.asyncio.Redis.from_url", wraps=redis_async.Redis.from_url) as mock_from_url,
+        structlog.testing.capture_logs() as captured,
+    ):
+        client = await factory()
+        try:
+            connection = client.connection_pool.make_connection()
+            assert mock_from_url.call_args.args[0] == url
+            for attribute, value in endpoint.items():
+                assert getattr(connection, attribute) == value
+            assert connection.username is None
+            assert connection.password is None
+            assert _userinfo_strip_warnings(captured) == []
+        finally:
+            await client.aclose()
+
+
+@pytest.mark.parametrize(
+    ("url", "expected_url"),
+    [
+        pytest.param(
+            "rediss://@cache.test.invalid:6380/0",
+            "rediss://cache.test.invalid:6380/0",
+            id="empty_userinfo",
+        ),
+        pytest.param(
+            "rediss://:@cache.test.invalid:6380/0",
+            "rediss://cache.test.invalid:6380/0",
+            id="empty_delimiters",
+        ),
+        pytest.param(
+            "unix://@/var/run/redis/redis.sock?db=0",
+            "unix:///var/run/redis/redis.sock?db=0",
+            id="unix_empty_userinfo",
+        ),
+    ],
+)
+async def test_make_redis_client_factory_strips_empty_userinfo_delimiters_silently(
+    url: str, expected_url: str
+) -> None:
+    """An empty ``@`` delimiter carries no credential material, so the URL is
+    cleaned without a false-positive removal warning."""
+    import redis.asyncio as redis_async
+
+    factory = make_redis_client_factory(url, _FakeRedisProvider())
+
+    with (
+        patch("redis.asyncio.Redis.from_url", wraps=redis_async.Redis.from_url) as mock_from_url,
+        structlog.testing.capture_logs() as captured,
+    ):
+        client = await factory()
+        try:
+            connection = client.connection_pool.make_connection()
+            assert mock_from_url.call_args.args[0] == expected_url
+            assert connection.username is None
+            assert connection.password is None
+            assert _userinfo_strip_warnings(captured) == []
+        finally:
+            await client.aclose()
+
+
+async def test_make_redis_client_factory_warns_once_about_stripped_static_userinfo() -> None:
+    """The first client build warns once (the worker and client re-invoke the
+    same factory on credential reload) with only the scheme and a static remedy,
+    never the URL or the removed material."""
+    username = "sentinel-user-value"
+    password = "sentinel-pass-value"
+    host = "stripped-host.invalid"
+    factory = make_redis_client_factory(
+        f"rediss://{username}:{password}@{host}:6380/7", _FakeRedisProvider()
+    )
+
+    with (
+        patch("redis.asyncio.Redis.from_url", return_value=MagicMock()),
+        structlog.testing.capture_logs() as captured,
+    ):
+        await factory()
+        await factory()
+
+    events = _userinfo_strip_warnings(captured)
+    assert len(events) == 1
+    assert set(events[0]) == {"event", "log_level", "scheme", "note"}
+    assert events[0]["log_level"] == "warning"
+    assert events[0]["scheme"] == "rediss"
+    assert "TASKQ_REDIS_URL" in events[0]["note"]
+    rendered = repr(captured)
+    for secret in (username, password, host, "://"):
+        assert secret not in rendered
+
+
+async def test_make_redis_client_factory_stripped_userinfo_still_warns_over_plaintext() -> None:
+    """Stripping does not hide the separate plaintext-transport warning: a
+    ``redis://`` URL emits both events on the first build."""
+    factory = make_redis_client_factory(
+        "redis://user:pass@cache.test.invalid:6379/0", _FakeRedisProvider()
+    )
+
+    with (
+        patch("redis.asyncio.Redis.from_url", return_value=MagicMock()),
+        structlog.testing.capture_logs() as captured,
+    ):
+        await factory()
+
+    warnings = [entry["event"] for entry in captured if entry.get("log_level") == "warning"]
+    assert "redis-url-userinfo-stripped" in warnings
+    assert "redis-credential-over-plaintext" in warnings
+
+
+async def test_stripped_userinfo_warning_is_secret_free_through_the_real_log_chain(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The strip warning goes through the real processor chain, so what a vendor
+    handler and TaskQ's own stderr read carries neither the removed credentials
+    nor the endpoint."""
+    from taskq.obs import setup_logging
+
+    username = "chain-sentinel-user"
+    password = "chain-sentinel-pass"
+    host = "chain-sentinel-host.invalid"
+    setup_logging(level="INFO", log_format="json")
+    foreign = _ForeignHandler()
+    logging_module.root.handlers.insert(0, foreign)
+    try:
+        factory = make_redis_client_factory(
+            f"rediss://{username}:{password}@{host}:6380/0", _FakeRedisProvider()
+        )
+        with patch("redis.asyncio.Redis.from_url", return_value=MagicMock()):
+            await factory()
+    finally:
+        logging_module.root.removeHandler(foreign)
+
+    rendered = "\n".join(foreign.seen)
+    assert "redis-url-userinfo-stripped" in rendered
+    own_output = capsys.readouterr().err
+    for secret in (username, password, host, "://"):
+        assert secret not in rendered
+        assert secret not in own_output
+
+
+@pytest.mark.parametrize(
+    ("url", "client_kwargs"),
+    [
+        pytest.param(
+            "rediss://cache.test.invalid:6380/0?password=query-secret",
+            {},
+            id="query_password",
+        ),
+        pytest.param(
+            "rediss://cache.test.invalid:6380/0?username=query-user",
+            {},
+            id="query_username",
+        ),
+        pytest.param(
+            "rediss://cache.test.invalid:6380/0",
+            {"password": "kwarg-secret"},
+            id="kwarg_password",
+        ),
+        pytest.param(
+            "rediss://cache.test.invalid:6380/0",
+            {"username": "kwarg-user"},
+            id="kwarg_username",
+        ),
+    ],
+)
+async def test_make_redis_client_factory_leaves_query_and_kwarg_credentials_fail_closed(
+    url: str, client_kwargs: dict[str, Any]
+) -> None:
+    """Query-string and explicit-kwarg credentials are a different input channel:
+    they are passed through untouched and keep redis-py's own DataError, so the
+    strip never masks a caller's mistake."""
+    import redis.asyncio as redis_async
+    from redis.exceptions import DataError
+
+    factory = make_redis_client_factory(url, _FakeRedisProvider(), **client_kwargs)
+
+    with (
+        patch("redis.asyncio.Redis.from_url", wraps=redis_async.Redis.from_url) as mock_from_url,
+        structlog.testing.capture_logs() as captured,
+    ):
+        client = await factory()
+        try:
+            with pytest.raises(DataError):
+                client.connection_pool.make_connection()
+            assert mock_from_url.call_args.args[0] == url
+            assert _userinfo_strip_warnings(captured) == []
+        finally:
+            await client.aclose()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        pytest.param("http://user:pass@cache.test.invalid:6379/0", id="non_redis_scheme"),
+        pytest.param("//user:pass@cache.test.invalid:6379/0", id="scheme_less"),
+    ],
+)
+async def test_make_redis_client_factory_preserves_redis_py_scheme_rejection(url: str) -> None:
+    """A URL outside the Redis scheme set is returned untouched, so redis-py's
+    own ValueError remains the fail-closed answer and no strip warning fires."""
+    import redis.asyncio as redis_async
+
+    factory = make_redis_client_factory(url, _FakeRedisProvider())
+
+    with (
+        patch("redis.asyncio.Redis.from_url", wraps=redis_async.Redis.from_url) as mock_from_url,
+        structlog.testing.capture_logs() as captured,
+        pytest.raises(ValueError, match="schemes"),
+    ):
+        await factory()
+
+    assert mock_from_url.call_args.args[0] == url
+    assert _userinfo_strip_warnings(captured) == []
+
+
+async def test_build_worker_connections_strips_static_userinfo_from_the_settings_url() -> None:
+    """The worker entry point reaches the strip through the settings layer: a
+    TASKQ_REDIS_URL that still carries static credentials builds a client whose
+    only credential source is the provider, warning once across reloads."""
+    from taskq.auth import build_worker_connections
+    from taskq.settings import WorkerSettings
+
+    username = "worker-static-user"
+    password = "worker-static-pass"
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://taskq:taskq@localhost:5432/taskq",
+            "TASKQ_REDIS_URL": f"rediss://{username}:{password}@cache.test.invalid:6380/0",
+        }
+    )
+
+    connections = build_worker_connections(settings, redis_provider=_FakeRedisProvider())
+    assert connections.redis_client_factory is not None
+    with structlog.testing.capture_logs() as captured:
+        first = await connections.redis_client_factory()
+        second = None
+        try:
+            second = await connections.redis_client_factory()
+            connection = first.connection_pool.make_connection()
+            assert connection.username is None
+            assert connection.password is None
+            assert connection.host == "cache.test.invalid"
+            assert first.connection_pool.connection_kwargs["port"] == 6380
+            assert connection.credential_provider is not None
+        finally:
+            await first.aclose()
+            if second is not None:
+                await second.aclose()
+
+    events = _userinfo_strip_warnings(captured)
+    assert len(events) == 1
+    assert events[0]["scheme"] == "rediss"
+    rendered = repr(captured)
+    assert username not in rendered
+    assert password not in rendered
+
+
+async def test_taskq_redis_provider_strips_static_userinfo_from_the_settings_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The client entry point reaches the strip through the same factory: TaskQ's
+    redis_provider sugar builds a client whose only credential source is the
+    provider, even when the settings URL still carries static credentials."""
+    from taskq.client._taskq import TaskQ
+    from taskq.settings import TaskQSettings
+    from tests.test_taskq_programmatic_settings import _record_create_pool
+
+    _record_create_pool(monkeypatch)
+    username = "client-static-user"
+    password = "client-static-pass"
+    settings = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://taskq:taskq@localhost:5432/taskq",
+            "TASKQ_REDIS_URL": f"rediss://{username}:{password}@cache.test.invalid:6380/0",
+        }
+    )
+
+    with structlog.testing.capture_logs() as captured:
+        async with TaskQ(settings=settings, redis_provider=_FakeRedisProvider()) as taskq:
+            client = taskq.redis_client
+            assert client is not None
+            connection = client.connection_pool.make_connection()
+            assert connection.username is None
+            assert connection.password is None
+            assert connection.host == "cache.test.invalid"
+            assert client.connection_pool.connection_kwargs["port"] == 6380
+            assert connection.credential_provider is not None
+
+    events = _userinfo_strip_warnings(captured)
+    assert len(events) == 1
+    assert events[0]["scheme"] == "rediss"
+    rendered = repr(captured)
+    assert username not in rendered
+    assert password not in rendered
+
+
 class _HttpResponseShapedError(Exception):
     """Mimics azure.core's ``HttpResponseError``: ``str(exc)`` appends the
     HTTP response body, which is where a managed-identity token lives.
