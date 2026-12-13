@@ -237,6 +237,20 @@ def wire_live_progress_resolvers(pool: asyncpg.Pool, redis_client: Any) -> None:
     )
 
 
+def wire_the_progress_router_from_a_held_client(
+    client: TaskQ, request_dependency: Callable[..., Any]
+) -> None:
+    """A held ``TaskQ`` client supplies the progress routes' pool, Redis client,
+    schema, and live resolvers, and composes with the auth and stream options."""
+    create_progress_router(
+        client=client,
+        auth_dependency=request_dependency,
+        sse_heartbeat_interval=timedelta(seconds=30),
+        max_sse_connections=4,
+        include_in_schema=True,
+    )
+
+
 def baseline_pool_unavailable_handler(
     exc: AdminPoolUnavailableError,
 ) -> tuple[type[Exception], str]:

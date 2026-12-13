@@ -15,7 +15,8 @@ The doubles are ordinary objects rather than fixtures because the tests build
 them mid-test (a rotation is scripted into one) and inspect their state after
 the stream ends: a PostgreSQL pool answering one fixed row per checkout, a
 redis PubSub serving a scripted message list, the Redis client that mints one,
-the progress-envelope builders, and one scripted pub/sub per Redis generation.
+the progress-envelope builders, one scripted pub/sub per Redis generation, and
+a ``TaskQ`` client double for the routers wired with ``client=``.
 """
 
 import contextlib
@@ -29,6 +30,7 @@ import httpx
 import pytest
 
 from taskq.constants import progress_channel
+from taskq.exceptions import ClientNotOpenError
 from taskq.progress._events import ProgressEvent
 
 # ── Shared helpers ────────────────────────────────────────────────────────
@@ -223,6 +225,49 @@ class LiveResource:
         if isinstance(self.client, BaseException):
             raise self.client
         return self.client
+
+
+class ClientDouble:
+    """A ``TaskQ`` client double for a router wired with ``client=``.
+
+    Its accessors answer the handles assigned to it, so a rotation is an
+    assignment, and they refuse exactly as the real client does once it is
+    closed: ``ClientNotOpenError``, raised before anything is returned.
+
+    ``serve_redis_while_closed`` models the caller-owned Redis shape, where the
+    handle outlives the client: every other accessor of the closed client still
+    refuses while ``redis_client`` keeps answering.
+    """
+
+    def __init__(
+        self,
+        *,
+        schema: str = SCHEMA_LABEL,
+        pool: Any = None,
+        redis_client: Any = None,
+        opened: bool = False,
+    ) -> None:
+        self.schema = schema
+        self.pool = pool
+        self.redis = redis_client
+        self.opened = opened
+        self.serve_redis_while_closed = False
+        self.pg_pool_reads = 0
+        self.redis_reads = 0
+
+    @property
+    def pg_pool(self) -> Any:
+        if not self.opened:
+            raise ClientNotOpenError("TaskQ is not open. Call 'await tq.open()'")
+        self.pg_pool_reads += 1
+        return self.pool
+
+    @property
+    def redis_client(self) -> Any:
+        if not (self.opened or self.serve_redis_while_closed):
+            raise ClientNotOpenError("TaskQ is not open. Call 'await tq.open()'")
+        self.redis_reads += 1
+        return self.redis
 
 
 # ── Autouse fixtures ──────────────────────────────────────────────────────

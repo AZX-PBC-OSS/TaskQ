@@ -247,7 +247,11 @@ async def redis_event_stream[EventT](
     *on_subscribed*, after *on_timeout*, or after a live message), already-
     buffered pub/sub frames are drained non-blockingly through *decode_message*
     before returning, up to *drain_limit* reads so a continuously speaking
-    channel can never prevent closure.
+    channel can never prevent closure. The drain belongs to the generation the
+    stream ended on: a rotation that lands while it runs - before a read, or as
+    the driver error of one - ends the stream rather than being followed, since
+    the replacement has no queued tail and resubscribing would replay the
+    terminal frame the consumer already has.
 
     An infrastructure error out of *on_timeout*, *decode_message*, or
     *ends_after* (a Postgres pool or connection failure, an OSError, a
@@ -401,6 +405,17 @@ async def redis_event_stream[EventT](
             return None, False
         return event, True
 
+    def _generation_retired(live: Any) -> bool:
+        """Whether the owner now serves a Redis generation other than *live*.
+
+        Unlike the read loop's inline check, a missing client counts as
+        retired: the drain runs after the stream ended, so an owner that
+        closed has no tail left worth a read, and only a command could make
+        redis-py reconnect the pool it closed.
+        """
+        current = resolve_redis_client()
+        return current is None or current is not live
+
     # One iteration per Redis generation. The facades choose the Redis
     # transport only while the resolver hands back a live client, but the
     # consumer's awaits between that decision and this body can straddle an
@@ -517,35 +532,6 @@ async def redis_event_stream[EventT](
                 # The finally releases the retired pubsub; the loop's next
                 # pass resubscribes on the replacement generation.
                 continue
-            if drain_limit > 0:
-                # Non-blocking bounded drain of already-queued frames before
-                # closing. Reading with ignore_subscribe_messages=False lets the
-                # drain step past subscribe acks sitting ahead of queued publishes
-                # (e.g. immediately after on_subscribed) instead of stopping on
-                # redis-py's None return for an ignored subscribe confirmation.
-                for _ in range(drain_limit):
-                    raw_msg = await _bounded_broker_call(  # type: ignore[reportUnknownVariableType]  # Why: redis-py async stubs type get_message return as partially unknown.
-                        pubsub.get_message(ignore_subscribe_messages=False, timeout=0.0),
-                        operation="drain",
-                        timeout_secs=CLOSE_TIMEOUT_SECS,
-                    )
-                    if raw_msg is None:
-                        break
-                    msg_type: object = raw_msg.get("type")  # type: ignore[reportUnknownArgumentType,reportUnknownVariableType]  # Why: redis-py stubs model get_message return with Unknown.
-                    if msg_type is not None and msg_type not in ("message", "pmessage", "smessage"):
-                        continue
-                    event, decoded_ok = await _decode_raw_message(raw_msg)
-                    if not decoded_ok or event is None:
-                        continue
-                    yield event
-                else:
-                    logger.warning(
-                        "stream-close-drain-limit-reached",
-                        job_id=str(job_id),
-                        drain_limit=drain_limit,
-                        **channel_log_fields,
-                    )
-            return
         except Exception as exc:
             # The retired generation of a credential rotation can also die
             # mid-read, the driver error escaping redis-py's own retry: a
@@ -566,7 +552,78 @@ async def redis_event_stream[EventT](
                 job_id=str(job_id),
                 **channel_log_fields,
             )
+        else:
+            # Only a clean end reaches the drain, and that is the point: it
+            # ships the tail of a stream that has already ended, so a rotation
+            # here must end the stream, never reach the handler above and
+            # resubscribe a replacement that would replay the terminal frame.
+            if drain_limit > 0:
+                # Non-blocking bounded drain of already-queued frames before
+                # closing. Reading with ignore_subscribe_messages=False lets the
+                # drain step past subscribe acks sitting ahead of queued publishes
+                # (e.g. immediately after on_subscribed) instead of stopping on
+                # redis-py's None return for an ignored subscribe confirmation.
+                for _ in range(drain_limit):
+                    # The read loop's rotation check, with the opposite
+                    # outcome: skip the read on a generation the owner no
+                    # longer serves rather than following it.
+                    if _generation_retired(live_client):
+                        retired_generation = True
+                        logger.debug(
+                            "stream-close-drain-generation-retired",
+                            job_id=str(job_id),
+                            **channel_log_fields,
+                        )
+                        break
+                    # A live generation's driver error propagates untouched;
+                    # only a superseded generation ends the drain.
+                    try:
+                        raw_msg = await _bounded_broker_call(  # type: ignore[reportUnknownVariableType]  # Why: redis-py async stubs type get_message return as partially unknown.
+                            pubsub.get_message(ignore_subscribe_messages=False, timeout=0.0),
+                            operation="drain",
+                            timeout_secs=CLOSE_TIMEOUT_SECS,
+                        )
+                    except Exception as exc:
+                        if not is_redis_connection_error(exc):
+                            raise
+                        if not _generation_retired(live_client):
+                            raise
+                        retired_generation = True
+                        logger.debug(
+                            "stream-close-drain-generation-retired",
+                            job_id=str(job_id),
+                            **channel_log_fields,
+                            error_type=type(exc).__name__,
+                        )
+                        break
+                    if raw_msg is None:
+                        break
+                    msg_type: object = raw_msg.get("type")  # type: ignore[reportUnknownArgumentType,reportUnknownVariableType]  # Why: redis-py stubs model get_message return with Unknown.
+                    if msg_type is not None and msg_type not in ("message", "pmessage", "smessage"):
+                        continue
+                    event, decoded_ok = await _decode_raw_message(raw_msg)
+                    if not decoded_ok or event is None:
+                        continue
+                    yield event
+                else:
+                    logger.warning(
+                        "stream-close-drain-limit-reached",
+                        job_id=str(job_id),
+                        drain_limit=drain_limit,
+                        **channel_log_fields,
+                    )
+            return
         finally:
+            if not retired_generation:
+                try:
+                    # A rotation can land after the last read, including while
+                    # the consumer handles the terminal event. Never UNSUBSCRIBE
+                    # through a generation the owner no longer serves.
+                    retired_generation = resolve_redis_client() is not live_client
+                except Exception:
+                    # An unknown owner must not re-dial on a guess or mask the
+                    # stream's outcome; the close below still releases the pubsub.
+                    retired_generation = True
             if not retired_generation:
                 with contextlib.suppress(Exception):
                     # unsubscribe awaits connect/send too, so it needs the same bound

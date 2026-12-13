@@ -25,7 +25,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("sse_starlette")
 
 import structlog.testing
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -176,6 +176,27 @@ async def test_reinvocable_resolver_shapes_follow_a_rotation(make_resolver: Any)
     assert [
         entry["trigger"] for entry in captured if entry["event"] == "sse-redis-rotation-followed"
     ] == ["between_reads"]
+
+
+@pytest.mark.asyncio
+async def test_rotation_during_opening_authorization_subscribes_only_the_live_generation() -> None:
+    """Authorization runs before allocation, so its rotation leaves nothing retired to close."""
+    retired = _UnmintedRedis()
+    replacement = _GenerationRedis([_redis_msg(_make_event(seq=7, terminal=True))])
+    live = _LiveRedis(retired)
+
+    async def _authorize(request: Request, job_id: Any) -> bool:
+        live.client = replacement
+        return True
+
+    frames = await _read_frames(
+        await _open_stream(_live_stream_endpoint(live, authorize_job=_authorize))
+    )
+
+    assert [frame.event for frame in frames] == ["progress", "terminal", "done"]
+    assert retired.pubsub_calls == 0
+    assert replacement.pubsubs[0].subscribed_channels == [progress_channel(_SCHEMA_LABEL, _JOB_ID)]
+    assert replacement.pubsubs[0].closed is True
 
 
 @pytest.mark.asyncio
@@ -563,8 +584,73 @@ async def test_owner_close_during_opening_subscribe_skips_retired_unsubscribe() 
     response = await _open_stream(_live_stream_endpoint(live))
 
     assert response.status_code == 503
+    assert response.body == b'{"detail":"postgres_unavailable"}'
+    assert response.headers["retry-after"] == "2"
     assert retired.pubsubs[0].closed is True
     assert retired.pubsubs[0].unsubscribed is False
+
+
+@pytest.mark.asyncio
+async def test_opening_read_failure_after_a_rotation_skips_the_retired_unsubscribe() -> None:
+    """A rotation that landed during the opening subscribe is not re-dialled at teardown.
+
+    The broker's own ``retired`` flag only records rotations it has followed, so
+    the final close reads the live client once more: the subscription it holds
+    belongs to the generation its owner retired, and an ``UNSUBSCRIBE`` on it
+    would reconnect through that retired pool.
+    """
+    live = _LiveRedis(None)
+    replacement = _GenerationRedis([])
+
+    class _RotatingSubscribePubSub(_StubPubSub):
+        async def subscribe(self, *channels: str | bytes) -> None:
+            live.client = replacement
+
+    retired = _GenerationRedis(_RotatingSubscribePubSub([]))
+    live.client = retired
+
+    def _no_live_pool() -> Any:
+        raise AdminPoolUnavailableError("the pool resolver is closed")
+
+    endpoint = _live_stream_endpoint(live, resolve_pg_pool=_no_live_pool)
+
+    with pytest.raises(HTTPException) as excinfo:
+        await _open_stream(endpoint)
+
+    assert excinfo.value.status_code == 503
+    assert retired.pubsubs[0].closed is True
+    assert retired.pubsubs[0].unsubscribed is False
+    assert replacement.pubsubs == [], "teardown must not subscribe or re-dial the replacement"
+
+
+@pytest.mark.asyncio
+async def test_teardown_resolver_failure_still_closes_the_generation() -> None:
+    """A live resolver that fails at teardown cannot strand the subscription.
+
+    Skipping ``UNSUBSCRIBE`` re-reads the resolver, so that read failing must fall
+    back to the plain close rather than masking the stream's own outcome.
+    """
+    pubsub = _StubPubSub([_redis_msg(_make_event(seq=6, terminal=True))])
+    redis = _StubRedis(pubsub)
+    fail_at_teardown = False
+
+    def _resolve() -> Any:
+        if fail_at_teardown:
+            raise RuntimeError("the resolver failed at teardown")
+        return redis
+
+    response = await _open_stream(_live_stream_endpoint(_resolve))
+
+    events: list[str] = []
+    async with contextlib.aclosing(response.body_iterator) as body:
+        async for frame in body:
+            events.append(frame.event)
+            if frame.event == "terminal":
+                fail_at_teardown = True
+
+    assert events == ["progress", "terminal", "done"]
+    assert pubsub.closed is True
+    assert pubsub.unsubscribed is False
 
 
 @pytest.mark.asyncio
@@ -623,9 +709,12 @@ async def test_consecutive_failed_subscribes_are_bounded_at_the_hop_cap() -> Non
         response = await _open_stream(endpoint)
 
     assert response.status_code == 503
-    assert len(generations) == 5, "four hops plus the opening try is the bound"
-    pubsubs = [generation.pubsubs[0] for generation in generations]
-    assert [pubsub.unsubscribed for pubsub in pubsubs] == [False] * 4 + [True]
+    attempts = [generation for generation in generations if generation.pubsubs]
+    assert len(attempts) == 5, "four hops plus the opening try is the bound"
+    pubsubs = [generation.pubsubs[0] for generation in attempts]
+    # The resolver named a newer client before each retry and again at teardown,
+    # so no failed attempt is re-dialled by UNSUBSCRIBE; all of them are closed.
+    assert [pubsub.unsubscribed for pubsub in pubsubs] == [False] * 5
     assert all(pubsub.closed is True for pubsub in pubsubs)
     assert [entry for entry in captured if entry["event"] == "sse-redis-subscribe-failed"] != []
 

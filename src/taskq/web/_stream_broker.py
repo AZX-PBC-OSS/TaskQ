@@ -306,8 +306,11 @@ class StreamBroker:
         except AdminPoolUnavailableError:
             return POOL_UNAVAILABLE
 
-    async def subscribe(self, client: Any) -> None:
+    async def subscribe(self, client: Any) -> bool:
         """Mint and subscribe *client*'s generation, following supersessions.
+
+        Returns ``False`` when the owner closes during the attempt. Other
+        subscribe failures propagate to the opening route or active stream.
 
         The new pub/sub is installed before its subscribe is awaited, so a
         cancellation or an error during it leaves the stream owning exactly the
@@ -330,20 +333,23 @@ class StreamBroker:
                 # before a dead broker can strand the slot ahead of every
                 # cleanup arm.
                 await asyncio.wait_for(pubsub.subscribe(*self.channels), timeout=CLOSE_TIMEOUT_SECS)
-                return
+                return True
             except Exception as exc:  # Why: a superseding generation retries; else re-raise.
                 if not is_redis_connection_error(exc):
                     raise
                 if not self.pool_ready():
                     self.retired = True
-                    raise
+                    return False
                 hops += 1
                 if hops > _MAX_CONSECUTIVE_ROTATIONS:
                     raise
                 newer = await self.live_client()
                 if newer is POOL_UNAVAILABLE:
                     self.retired = True
-                    raise
+                    logger.warning(
+                        "sse-pool-unavailable", **self.log_fields, stream_phase="streaming"
+                    )
+                    return False
                 if newer is None or newer is client:
                     raise
                 await self.retire_generation()
@@ -394,7 +400,7 @@ class StreamBroker:
             logger.warning("sse-redis-unavailable", **self.log_fields)
             return False
         try:
-            await self.subscribe(latest)
+            subscribed = await self.subscribe(latest)
         except Exception as exc:  # Why: logged with its trigger, then re-raised untouched.
             logger.warning(
                 "sse-redis-resubscribe-failed",
@@ -403,6 +409,8 @@ class StreamBroker:
                 error_type=type(exc).__name__,
             )
             raise
+        if not subscribed:
+            return False
         logger.info("sse-redis-rotation-followed", **self.log_fields, trigger=trigger)
         return True
 
@@ -476,7 +484,14 @@ class StreamBroker:
                 ignore_subscribe_messages=False,
             )
         except Exception as exc:  # Why: classify the driver error; everything else re-raises.
-            if not is_redis_connection_error(exc) or self.resolve_client is None:
+            if not is_redis_connection_error(exc):
+                raise
+            # The handle may outlive its owner (caller-owned Redis). Owner loss
+            # during the read still ends the stream rather than becoming an outage.
+            if not self.pool_ready():
+                self.retired = True
+                return STREAM_CLOSED
+            if self.resolve_client is None:
                 raise
             replacement = await self.live_client()
             if replacement is POOL_UNAVAILABLE:
@@ -515,17 +530,44 @@ class StreamBroker:
         return await read_broker_message(self.pubsub, heartbeat_secs, log_fields=self.log_fields)
 
     async def close(self) -> None:
-        """Close the active generation (retired generations skip ``UNSUBSCRIBE``)."""
+        """Close the active generation (a superseded one skips ``UNSUBSCRIBE``)."""
         active = self.pubsub
         if active is None:
             return
-        skip_unsubscribe = self.retired or not self.pool_ready()
         self.pubsub = None
-        await shield_with_retrieval(
-            close_broker(
-                active,
-                self.channels,
-                log_fields=self.log_fields,
-                skip_unsubscribe=skip_unsubscribe,
-            )
+        # Shielded as one unit with its staleness decision: a cancellation between
+        # the two would otherwise leave the generation open.
+        await shield_with_retrieval(self._close_active(active))
+
+    async def _close_active(self, active: Any) -> None:
+        """Final teardown of *active*, deciding ``UNSUBSCRIBE`` from the live owner."""
+        await close_broker(
+            active,
+            self.channels,
+            log_fields=self.log_fields,
+            skip_unsubscribe=await self._teardown_is_retired(),
         )
+
+    async def _teardown_is_retired(self) -> bool:
+        """Whether the generation teardown holds is not the one the owner serves.
+
+        ``retired`` records only the rotations this broker has already followed,
+        so a rotation that landed after the last read (or after the opening
+        subscribe, before the snapshot read failed) leaves it false. ``UNSUBSCRIBE``
+        awaits connect/send, so issuing it there would re-dial the pool the owner
+        just retired - the one thing every retirement path in this module avoids -
+        so the live resolver is asked once more. A resolver that cannot answer is
+        treated as retired: teardown must not re-dial on a guess, and it must not
+        mask the failure that ended the stream either.
+        """
+        if self.retired or not self.pool_ready():
+            return True
+        try:
+            return await self.live_client() is not self.generation
+        except Exception as exc:  # Why: reported, then the safe close; never masks the failure.
+            logger.debug(
+                "sse-redis-close-resolve-failed",
+                **self.log_fields,
+                error_type=type(exc).__name__,
+            )
+            return True

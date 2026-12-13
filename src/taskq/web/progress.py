@@ -47,6 +47,12 @@ Design notes
   ``Depends``, a yield dependency, extra parameters) is not called mid-stream:
   the stream keeps the handle its request resolved and logs
   ``progress-stream-resolver-not-reinvocable`` once per router.
+- Standalone ``client=`` wiring: a host that already holds a ``TaskQ`` client
+  passes it instead of the pool, Redis client, readiness check, and schema.
+  The router reads the client's live handles per request and per keepalive and
+  never closes them, so a pool or Redis rotation needs no
+  re-wiring, a closed client fails closed until the host reopens it, and a
+  client that was never opened answers the same ``503`` a dead primary does.
 - Session re-check : the router-level ``Depends(auth_dependency)`` runs
   once at request acceptance; a stream that authenticated once would otherwise
   keep delivering frames long after its session was revoked. The generator
@@ -90,7 +96,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapp
 from dataclasses import dataclass
 from datetime import timedelta
 from functools import lru_cache
-from typing import Any, Final, Literal, assert_never, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, assert_never, cast
 from uuid import UUID
 
 import asyncpg
@@ -125,6 +131,13 @@ from taskq.progress._tree import (
     TreeEnvelopeVerdict,
 )
 from taskq.settings import TaskQSettings
+from taskq.web._client_wiring import (
+    client_pool_readiness,
+    client_pool_resolver,
+    client_redis_resolver,
+    reject_client_resource_conflicts,
+    resolve_client_schema,
+)
 from taskq.web._pool import BoundedPool
 from taskq.web._readiness import AdminPoolUnavailableError
 from taskq.web._routing import HeadForGetRoute
@@ -145,6 +158,11 @@ from taskq.web._stream_broker import (
     bind_stream_resolver,
     is_publish_message,
 )
+
+if TYPE_CHECKING:
+    # Why: a standalone progress mount must import without the TaskQ client (and
+    # the worker it builds); the client is named for typing only.
+    from taskq.client import TaskQ
 
 type JobAuthorizer = Callable[[Request, UUID], Coroutine[Any, Any, bool]]
 
@@ -303,6 +321,24 @@ def _make_sse_event(*, event: str, seq: int | None, data: str) -> ServerSentEven
 def _make_done_event() -> ServerSentEvent:
     """Return the ``event: done`` closing signal (no id, no data)."""
     return ServerSentEvent(event="done", sep=_SSE_SEPARATOR)
+
+
+async def _completion(
+    owner_ready: Callable[[], bool],
+) -> AsyncGenerator[ServerSentEvent, None]:
+    """The ``done`` frame, withheld when the stream's owner has gone away.
+
+    Every completion follows a frame that was already read, and that frame is
+    still delivered: the snapshot and the terminal event describe work that has
+    happened. ``done`` is different. It is the stream's claim that it finished
+    the way its owner intended, and a browser acts on it by not reconnecting, so
+    an owner that closed in the window between the two frames must leave the
+    browser to reconnect into the lifecycle ``503`` instead. Readiness is checked
+    here, at the point of the claim, because the gate that admitted the previous
+    frame ran one ``yield`` earlier.
+    """
+    if owner_ready():
+        yield _make_done_event()
 
 
 def _make_keepalive() -> ServerSentEvent:
@@ -725,19 +761,22 @@ async def _admit_streaming_phase(
     *,
     session_valid: Callable[[], Awaitable[bool]],
     job_authorized: Callable[[Literal["initial", "streaming"]], Awaitable[bool]],
+    pool_ready: Callable[[], bool],
     log_fields: Mapping[str, object],
 ) -> bool:
     """The per-iteration gates that run after every broker read.
 
     Order matters and is the contract: session first (the cheap cookie/token
-    re-check), then per-job authorization. Both are heartbeat-bounded, so a
-    revoked session or job principal loses the stream within one keepalive
-    interval and never receives another frame.
+    re-check), then per-job authorization, then owner readiness immediately
+    before frame admission. The asynchronous checks can yield while the owner
+    closes, so the earlier pre-read readiness check cannot speak for this one.
     """
     if not await session_valid():
         logger.warning("sse-session-revoked", **log_fields, stream_phase="streaming")
         return False
-    return await job_authorized("streaming")
+    if not await job_authorized("streaming"):
+        return False
+    return pool_ready()
 
 
 async def _release_broker(
@@ -851,13 +890,16 @@ async def _event_generator(
         if not await _job_still_authorized("initial"):
             return
 
+        # The opening snapshot was read before response creation and is still
+        # delivered when readiness fails; readiness governs subsequent frames.
         last_emitted_seq: int
         if resolved_last_event_id is None:
             event_type = "terminal" if is_terminal else "progress"
             yield _make_sse_event(event=event_type, seq=progress_seq, data=progress_data)
             last_emitted_seq = progress_seq
             if is_terminal:
-                yield _make_done_event()
+                async for frame in _completion(_pool_still_ready):
+                    yield frame
                 return
         else:
             if progress_seq > resolved_last_event_id:
@@ -869,7 +911,8 @@ async def _event_generator(
                 )
                 last_emitted_seq = progress_seq
                 if is_terminal:
-                    yield _make_done_event()
+                    async for frame in _completion(_pool_still_ready):
+                        yield frame
                     return
             elif is_terminal:
                 # The reconnect blackhole: the row went terminal while the
@@ -882,7 +925,8 @@ async def _event_generator(
                 # would receive keepalives forever. The client cannot learn
                 # the job is over from any frame; tell it directly - the
                 # replay contract is "catch up or say done", not "be quiet".
-                yield _make_done_event()
+                async for frame in _completion(_pool_still_ready):
+                    yield frame
                 return
             else:
                 last_emitted_seq = max(0, resolved_last_event_id)
@@ -898,6 +942,7 @@ async def _event_generator(
             if not await _admit_streaming_phase(
                 session_valid=_session_still_valid,
                 job_authorized=_job_still_authorized,
+                pool_ready=_pool_still_ready,
                 log_fields=log_fields,
             ):
                 return
@@ -941,7 +986,8 @@ async def _event_generator(
                     seq=seq,
                     data=raw_str,
                 )
-                yield _make_done_event()
+                async for frame in _completion(_pool_still_ready):
+                    yield frame
                 return
 
             yield _make_sse_event(
@@ -1323,6 +1369,8 @@ async def _tree_event_generator(
         if not await _job_still_authorized("initial"):
             return
 
+        # As in single-job mode, the already-read opening snapshot is delivered
+        # even when the first streaming readiness check fails.
         # The route's opening row is the first frame and the tracker's first
         # observation, so the live tail cannot re-deliver it.
         tracker.admit(
@@ -1346,12 +1394,17 @@ async def _tree_event_generator(
             if not await _admit_streaming_phase(
                 session_valid=_session_still_valid,
                 job_authorized=_job_still_authorized,
+                pool_ready=_pool_still_ready,
                 log_fields=log_fields,
             ):
                 return
 
             if raw_msg is None:
                 tick = await _reconcile()
+                # Reconciliation awaits PostgreSQL after the admission gates;
+                # owner loss during that wait wins over the frame it produced.
+                if not _pool_still_ready():
+                    return
                 if tick.frame is not None:
                     yield tick.frame
                 if tick.outcome == "drained":
@@ -1395,18 +1448,19 @@ async def _tree_event_generator(
             raw_msg = await broker.drain_message()
             if raw_msg is STREAM_CLOSED:
                 return
+            # The non-blocking drain still awaits the broker. Re-admit after
+            # every read, including an empty one, before any frame or ``done``.
+            if not await _admit_streaming_phase(
+                session_valid=_session_still_valid,
+                job_authorized=_job_still_authorized,
+                pool_ready=_pool_still_ready,
+                log_fields=log_fields,
+            ):
+                return
             if raw_msg is None:
                 break
             if not is_publish_message(raw_msg):
                 continue
-            if not _pool_still_ready():
-                return
-            if not await _admit_streaming_phase(
-                session_valid=_session_still_valid,
-                job_authorized=_job_still_authorized,
-                log_fields=log_fields,
-            ):
-                return
             action = _process_tree_message(raw_msg)
             if action is None:
                 continue
@@ -1421,7 +1475,10 @@ async def _tree_event_generator(
                 drain_limit=MAX_DRAINED_TREE_FRAMES,
             )
 
-        yield _make_done_event()
+        # The drain's last frame was yielded one iteration ago; readiness is the
+        # only gate left between it and the completion.
+        async for frame in _completion(_pool_still_ready):
+            yield frame
     finally:
         await _release_broker(broker, sse_slot_semaphore)
 
@@ -1437,6 +1494,7 @@ def create_router(
     *,
     schema: str | None = None,
     settings: TaskQSettings | Mapping[str, str | None] | None = None,
+    client: "TaskQ | None" = None,
     auth_dependency: Callable[..., Any] | None = None,
     authorize_job: JobAuthorizer | None = None,
     sse_heartbeat_interval: timedelta = timedelta(seconds=15),
@@ -1462,15 +1520,17 @@ def create_router(
     pg_pool:
         asyncpg connection pool for snapshot reads and poll-state queries.
         May be ``None`` when *resolve_pg_pool* supplies the live pool per
-        request (the admin router always does); one of the two is required.
+        request (the admin router always does) or when *client* supplies it;
+        one of ``pg_pool``, *resolve_pg_pool*, or *client* is required.
     redis_client:
         ``redis.asyncio.Redis`` instance, or ``None`` when Redis is not
         configured.  If ``None``, the SSE endpoint returns HTTP 503.
     schema:
         PostgreSQL schema name. Defaults to *settings*' ``schema_name``
-        (``"taskq"`` unless configured), so an embedded host that supplies
-        settings does not repeat the schema here. ``resolve_schema``, when
-        given, remains the runtime authority per request.
+        (``"taskq"`` unless configured), or to *client*'s own schema when one
+        is given, so an embedded host that supplies settings does not repeat
+        the schema here. ``resolve_schema``, when given, remains the runtime
+        authority per request.
     settings:
         Where the router's settings come from: a loaded
         :class:`~taskq.settings.TaskQSettings` (used as given, with no
@@ -1482,6 +1542,35 @@ def create_router(
         ``progress_max_sse_connections`` all come from the resolved settings,
         so an injected instance - not a conflicting ambient
         ``TASKQ_ENVIRONMENT`` - decides what this router enforces.
+    client:
+        A :class:`taskq.client.TaskQ` the router should serve from, for an
+        embedded host that already holds one. The client supplies the live
+        PostgreSQL pool, the live Redis client, the per-keepalive readiness
+        check, and the schema, so none of *pg_pool*, *redis_client*,
+        *resolve_pg_pool*, *resolve_redis_client*, *pool_readiness*, or
+        *resolve_schema* may be passed alongside it: two live sources for one
+        resource leave no rule for which the routes read, so combining them
+        raises ``ValueError`` naming every conflicting argument.
+        *auth_dependency*, *authorize_job*, *session_verifier*,
+        *sse_heartbeat_interval*, *max_sse_connections*, *include_in_schema*,
+        and *route_class* compose freely with it.
+
+        Construction reads only ``client.schema``, so the router may be built
+        before ``await client.open()``: the pool and the Redis handle are read
+        per request and, while a stream is open, before every broker read. That
+        is what makes an active stream follow
+        ``TaskQ.reload_credentials()``. An omitted *schema* inherits the
+        client's; passing the same schema confirms it, and passing a different
+        one raises ``ValueError``.
+
+        The router never closes the client or anything the client owns. While
+        the client is not open (never opened, or closed by its owner) both
+        routes answer ``503`` ``{"detail": "postgres_unavailable"}`` with
+        ``Retry-After: 2``, and an active stream ends without ``event: done``
+        so its browser reconnects. An open client with no Redis configured
+        still serves the poll-state endpoint and answers the stream with
+        ``503`` ``{"error": "redis_not_configured"}``. Reopening the client
+        restores both without re-wiring the router.
     auth_dependency:
         Optional FastAPI dependency callable; if provided it is injected via
         ``Depends()`` on all routes (same pattern as
@@ -1597,21 +1686,20 @@ def create_router(
         cannot answer an admin request before the admin's boundary.
     """
     settings_to_resolve = settings
-    if isinstance(settings, Mapping) and (schema is not None or max_sse_connections is not None):
+    if isinstance(settings, Mapping) and (
+        schema is not None or max_sse_connections is not None or client is not None
+    ):
         # Explicit factory arguments win before the mapping's raw values are
         # validated. None removes the superseded value from both the mapping
         # and its ambient cascade; the explicit argument is then applied below
         # with its own established validation semantics.
         mapping_settings = dict(settings)
-        if schema is not None:
+        if schema is not None or client is not None:
             mapping_settings["schema_name"] = None
         if max_sse_connections is not None:
             mapping_settings["progress_max_sse_connections"] = None
         settings_to_resolve = mapping_settings
     resolved_settings = resolve_router_settings(settings_to_resolve)
-    effective_schema = require_schema(
-        schema if schema is not None else resolved_settings.schema_name
-    )
 
     if authorize_job is not None and not _is_async_callable(authorize_job):
         raise TypeError(
@@ -1652,6 +1740,28 @@ def create_router(
                 "startup fails closed."
             ),
         )
+
+    # Resource wiring is validated after the auth gate, because an app served
+    # to anonymous callers is the more serious mistake and gets reported first.
+    # A ``TaskQ`` client owns its pool, Redis handle, and schema, so it cannot
+    # be combined with a second source for the same
+    # resource; ``client`` mode then binds the client's own live accessors in
+    # place of those parameters, which is the single seam every consumer below
+    # already reads (request dependencies, mid-stream rotation, readiness).
+    reject_client_resource_conflicts(
+        client=client,
+        pg_pool=pg_pool,
+        redis_client=redis_client,
+        resolve_pg_pool=resolve_pg_pool,
+        resolve_redis_client=resolve_redis_client,
+        pool_readiness=pool_readiness,
+        resolve_schema=resolve_schema,
+    )
+    effective_schema = resolve_client_schema(schema, client, resolved_settings.schema_name)
+    if client is not None:
+        resolve_pg_pool = client_pool_resolver(client)
+        resolve_redis_client = client_redis_resolver(client)
+        pool_readiness = client_pool_readiness(client)
 
     router_kwargs: dict[str, Any] = {
         "tags": ["progress"],
@@ -2044,7 +2154,7 @@ def create_router(
         )
 
         try:
-            await broker.subscribe(redis_client)
+            subscribed = await broker.subscribe(redis_client)
         except Exception as exc:
             logger.warning(
                 "sse-redis-subscribe-failed",
@@ -2064,6 +2174,15 @@ def create_router(
             # response: the subscription is given back before it propagates.
             await broker.close()
             raise
+
+        if not subscribed:
+            await broker.close()
+            slot_lease.release()
+            return _OrjsonJSONResponse(
+                status_code=503,
+                content={"detail": _PG_UNAVAILABLE_DETAIL},
+                headers={"Retry-After": _PG_UNAVAILABLE_RETRY_AFTER_SECS},
+            )
 
         # The broker is the single owner of the subscription from here: every
         # exit before the response exists gives it back, and after that the

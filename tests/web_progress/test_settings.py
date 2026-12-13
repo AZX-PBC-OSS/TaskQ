@@ -34,6 +34,7 @@ from taskq.constants import progress_channel
 from taskq.settings import TaskQSettings, WorkerSettings
 from taskq.web.progress import create_router
 from tests._sse_asgi import settled_sse_shutdown_watcher
+from tests.web_progress.conftest import ClientDouble
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -369,6 +370,71 @@ def test_a_per_request_schema_resolver_stays_authoritative() -> None:
     TestClient(_mounted(("/jobs", router))).get(f"/jobs/api/job/{_JOB_ID}/state")
 
     assert '"request_schema".jobs' in pool.queries[0]
+
+
+# ── A client's schema beside the settings ───────────────────────────────
+#
+# A ``TaskQ`` client outranks the settings: its pool, enqueues, and work all
+# target the schema it was built with, so inheriting it is the only answer that
+# keeps reads and writes on the same one.
+
+
+def test_a_client_schema_replaces_an_unused_mapping_schema(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unused mapping or ambient schema cannot reject the client's own before
+    a request reaches SQL."""
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", "also-invalid")
+    pool = _RecordingPool(_pg_row())
+    client = ClientDouble(pool=pool, opened=True)
+    router = create_router(
+        client=client,  # pyright: ignore[reportArgumentType]  # Why: duck-typed client double.
+        settings={"schema_name": "invalid-schema"},
+    )
+
+    TestClient(_mounted(("/jobs", router))).get(f"/jobs/api/job/{_JOB_ID}/state")
+
+    assert '"taskq".jobs' in pool.queries[0]
+
+
+def test_the_client_schema_outranks_a_loaded_settings_schema() -> None:
+    """A loaded settings instance supplies everything except the schema: the SQL
+    the route runs targets the client's own."""
+    pool = _RecordingPool(_pg_row())
+    client = ClientDouble(pool=pool, opened=True)
+    router = create_router(
+        client=client,  # pyright: ignore[reportArgumentType]  # Why: duck-typed client double.
+        settings=_loaded(TASKQ_SCHEMA_NAME="settings_schema"),
+    )
+
+    TestClient(_mounted(("/jobs", router))).get(f"/jobs/api/job/{_JOB_ID}/state")
+
+    assert '"taskq".jobs' in pool.queries[0]
+
+
+def test_an_explicit_schema_matching_the_client_confirms_it() -> None:
+    pool = _RecordingPool(_pg_row())
+    client = ClientDouble(schema="client_schema", pool=pool, opened=True)
+    router = create_router(
+        client=client,  # pyright: ignore[reportArgumentType]  # Why: duck-typed client double.
+        schema="client_schema",
+    )
+
+    TestClient(_mounted(("/jobs", router))).get(f"/jobs/api/job/{_JOB_ID}/state")
+
+    assert '"client_schema".jobs' in pool.queries[0]
+
+
+def test_an_explicit_schema_that_disagrees_with_the_client_is_refused() -> None:
+    """Two schemas would mean the routes read one database and the client write
+    another, so the disagreement is refused at construction."""
+    client = ClientDouble(schema="client_schema", pool=_RecordingPool(_pg_row()))
+
+    with pytest.raises(ValueError, match="does not match the TaskQ client's schema"):
+        create_router(
+            client=client,  # pyright: ignore[reportArgumentType]  # Why: duck-typed client double.
+            schema="other_schema",
+        )
 
 
 # ── Injected limits ────────────────────────────────────────────────────

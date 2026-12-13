@@ -35,8 +35,8 @@ from taskq.progress._events import ProgressEvent
 from taskq.progress._tree import MAX_DRAINED_TREE_FRAMES, MAX_TRACKED_TREE_JOBS
 from taskq.web._sse_limit import ManagedEventSourceResponse
 from taskq.web.progress import AdminPoolUnavailableError, create_router
-from tests._sse_asgi import settled_sse_shutdown_watcher
-from tests.web_progress.conftest import LiveResource, ScriptedGenerations, asgi_client
+from tests._sse_asgi import parse_sse_frames, settled_sse_shutdown_watcher
+from tests.web_progress.conftest import ClientDouble, LiveResource, ScriptedGenerations, asgi_client
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -277,6 +277,7 @@ def _router(
     max_sse_connections: int = 5,
     authorize_job: Any | None = None,
     session_verifier: Any | None = None,
+    pool_readiness: Any | None = None,
     heartbeat: timedelta = _HEARTBEAT,
 ) -> APIRouter:
     return create_router(
@@ -285,6 +286,7 @@ def _router(
         schema=_STREAM_SCHEMA,
         authorize_job=authorize_job,
         session_verifier=session_verifier,
+        pool_readiness=pool_readiness,
         sse_heartbeat_interval=heartbeat,
         max_sse_connections=max_sse_connections,
     )
@@ -296,10 +298,17 @@ def _endpoint(
     *,
     authorize_job: Any | None = None,
     session_verifier: Any | None = None,
+    pool_readiness: Any | None = None,
 ) -> Callable[..., Any]:
     """The raw ``progress_stream`` endpoint, with its dependencies bound."""
     redis = _StubRedis(pubsub)
-    router = _router(pool, redis, authorize_job=authorize_job, session_verifier=session_verifier)
+    router = _router(
+        pool,
+        redis,
+        authorize_job=authorize_job,
+        session_verifier=session_verifier,
+        pool_readiness=pool_readiness,
+    )
     for route in router.routes:
         if isinstance(route, APIRoute) and route.path.endswith("/progress/stream"):
             return functools.partial(
@@ -326,6 +335,35 @@ def _app(
         prefix="/jobs",
     )
     return app
+
+
+def _client_router(client: Any) -> APIRouter:
+    """The production router wired from a held ``TaskQ`` client."""
+    return create_router(
+        client=client,  # pyright: ignore[reportArgumentType]  # Why: duck-typed client double stands in for the held client.
+        sse_heartbeat_interval=_HEARTBEAT,
+        max_sse_connections=5,
+    )
+
+
+def _client_app(client: Any) -> FastAPI:
+    """The production router mounted on a held ``TaskQ`` client, as a host does."""
+    app = FastAPI()
+    app.include_router(_client_router(client), prefix="/jobs")
+    return app
+
+
+def _client_endpoint(client: Any) -> Callable[..., Any]:
+    """The production stream route wired from *client*, for frame-by-frame driving."""
+    for route in _client_router(client).routes:
+        if isinstance(route, APIRoute) and route.path.endswith("/progress/stream"):
+            return functools.partial(
+                route.endpoint,
+                pg_pool=client.pool,
+                redis_client=None,
+                schema=_STREAM_SCHEMA,
+            )
+    raise AssertionError("progress stream route not found")
 
 
 async def _open_tree(endpoint: Callable[..., Any], *, job_id: UUID = _ROOT) -> Any:
@@ -771,6 +809,39 @@ async def test_tree_stream_ends_without_done_when_authorizer_revokes_during_clos
         )
 
     pubsub = _ScriptedPubSub([finished_root, _revoke_before_queued_child])
+
+    frames = await _frames(
+        await _open_tree(_endpoint(pool, pubsub, authorize_job=_authorize)), limit=10
+    )
+
+    assert [frame.event for frame in frames] == ["progress", "terminal"]
+    assert len(authorizations) == 2
+    assert pubsub.unsubscribed == [_root_topic(), _tree_topic()]
+    assert pubsub.closed is True
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_rechecks_authorization_when_close_drain_is_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty final read still re-checks authorization before emitting ``done``."""
+    clock = _ManualClock(1000.0)
+    monkeypatch.setattr(progress_mod, "_monotonic_clock", clock)
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    pool.active_descendants = [False]
+    authorizations: list[UUID] = []
+
+    async def _authorize(request: Any, job_id: UUID) -> bool:
+        authorizations.append(job_id)
+        return len(authorizations) == 1
+
+    finished_root = _published(job_id=_ROOT, seq=1, status="succeeded", terminal=True)
+
+    def _revoke_before_empty_drain() -> None:
+        clock.advance(10.0)
+        return None
+
+    pubsub = _ScriptedPubSub([finished_root, _revoke_before_empty_drain])
 
     frames = await _frames(
         await _open_tree(_endpoint(pool, pubsub, authorize_job=_authorize)), limit=10
@@ -1371,6 +1442,182 @@ async def test_tree_stream_follows_a_redis_rotation_and_drains_the_replacement()
     assert replacement.closed is True
     assert pool.liveness_reads == 0
     assert rotated_pool.liveness_reads == 1
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_reads_a_rotated_pool_through_the_client() -> None:
+    """A tree stream wired to a held client follows the client's pool rotation.
+
+    The keepalive tick's root read and the liveness read that ends the stream
+    both come from the pool the client holds then, which is what makes
+    ``TaskQ.reload_credentials()`` transparent to an open tree stream.
+    """
+    opening = _TreePool({_ROOT: _row(status="running", seq=1)})
+    rotated = _TreePool({_ROOT: _row(status="succeeded", seq=2)})
+    rotated.active_descendants = [False]
+    client = ClientDouble(pool=opening, opened=True)
+
+    def _rotate_the_clients_pool() -> None:
+        client.pool = rotated
+        return None
+
+    client.redis = _StubRedis(_ScriptedPubSub([_rotate_the_clients_pool]))
+    path = f"/jobs/api/job/{_ROOT}/progress/stream?include_children=true"
+
+    async with settled_sse_shutdown_watcher(), asgi_client(_client_app(client)) as http:
+        response = await http.get(path)
+
+    assert response.status_code == 200, response.text
+    assert [frame["event"] for frame in parse_sse_frames(response.text.splitlines())] == [
+        "progress",
+        "terminal",
+        "done",
+    ]
+    # The root row the tick reads is the replacement's: the opening pool still
+    # reports the job as running.
+    assert opening.log == [("fetchrow", _ROOT)]
+    assert rotated.log == [("fetchrow", _ROOT), ("fetchval", str(_ROOT))]
+
+
+@pytest.mark.asyncio
+async def test_tree_client_close_during_reconciliation_suppresses_the_frame() -> None:
+    """A root row read before the close is not emitted after reconciliation resumes."""
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    client = ClientDouble(pool=pool, redis_client=_StubRedis(_ScriptedPubSub([None])), opened=True)
+    root_reads = 0
+
+    def _close_during_the_tick() -> None:
+        nonlocal root_reads
+        root_reads += 1
+        if root_reads == 2:
+            pool.rows[_ROOT] = _row(status="succeeded", seq=2)
+            client.opened = False
+
+    pool.on_fetchrow = _close_during_the_tick
+    path = f"/jobs/api/job/{_ROOT}/progress/stream?include_children=true"
+
+    async with settled_sse_shutdown_watcher(), asgi_client(_client_app(client)) as http:
+        response = await http.get(path)
+
+    assert response.status_code == 200, response.text
+    assert [frame["event"] for frame in parse_sse_frames(response.text.splitlines())] == [
+        "progress"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drain_error", [False, True], ids=["empty-read", "driver-error"])
+async def test_tree_client_close_during_final_drain_suppresses_done(
+    drain_error: bool,
+) -> None:
+    """Owner loss during the last non-blocking read must not be followed by ``done``.
+
+    A caller-owned Redis handle can still answer after its client closes. Its
+    driver error is owner loss too, not a live-broker outage to propagate.
+    """
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    pool.active_descendants = [False]
+    client = ClientDouble(pool=pool, opened=True)
+    client.serve_redis_while_closed = True
+
+    def _close_during_the_drain() -> None:
+        client.opened = False
+        if drain_error:
+            raise RedisConnectionError("the caller-owned broker closed with the client")
+        return None
+
+    pubsub = _ScriptedPubSub(
+        [
+            _published(job_id=_ROOT, seq=2, status="succeeded", terminal=True),
+            _close_during_the_drain,
+        ]
+    )
+    client.redis = _StubRedis(pubsub)
+    path = f"/jobs/api/job/{_ROOT}/progress/stream?include_children=true"
+
+    async with settled_sse_shutdown_watcher(), asgi_client(_client_app(client)) as http:
+        response = await http.get(path)
+
+    assert response.status_code == 200, response.text
+    assert [frame["event"] for frame in parse_sse_frames(response.text.splitlines())] == [
+        "progress",
+        "terminal",
+    ]
+    assert pubsub.closed is True
+    assert pubsub.unsubscribed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("owner_ready", [False, True], ids=["owner-closed", "owner-ready"])
+async def test_tree_static_redis_driver_error_during_final_drain_follows_owner_readiness(
+    owner_ready: bool,
+) -> None:
+    """A static caller-owned handle obeys the same final-drain lifecycle rule.
+
+    Owner closure ends cleanly without ``done`` or a retired re-dial. A driver
+    error with a ready owner remains a real outage and propagates unchanged.
+    """
+    ready = True
+    pool = _TreePool({_ROOT: _row(status="running", seq=1)})
+    pool.active_descendants = [False]
+
+    def _fail_drain() -> None:
+        nonlocal ready
+        ready = owner_ready
+        raise RedisConnectionError("the caller-owned broker read failed")
+
+    pubsub = _ScriptedPubSub(
+        [
+            _published(job_id=_ROOT, seq=2, status="succeeded", terminal=True),
+            _fail_drain,
+        ]
+    )
+    response = await _open_tree(_endpoint(pool, pubsub, pool_readiness=lambda request: ready))
+
+    if owner_ready:
+        with pytest.raises(RedisConnectionError, match="caller-owned broker read failed"):
+            await _frames(response)
+    else:
+        frames = await _frames(response)
+        assert [frame.event for frame in frames] == ["progress", "terminal"]
+
+    assert pubsub.closed is True
+    assert pubsub.unsubscribed == ([_root_topic(), _tree_topic()] if owner_ready else [])
+
+
+@pytest.mark.asyncio
+async def test_tree_client_close_after_the_drain_limit_withholds_done(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The drain limit is the one exit that reaches the completion with no broker
+    read in between, so only the check at the completion itself can see the close.
+
+    The cap is patched down so the boundary costs two frames rather than the full
+    buffer bound; the generator reads the constant at call time.
+    """
+    monkeypatch.setattr(progress_mod, "MAX_DRAINED_TREE_FRAMES", 2)
+    pool = _TreePool({_ROOT: _row(status="succeeded", seq=1)})
+    pool.active_descendants = [False]
+    client = ClientDouble(pool=pool, opened=True)
+    client.redis = _StubRedis(
+        _ScriptedPubSub(
+            [
+                _published(job_id=_CHILD, seq=2, root_job_id=_ROOT),
+                _published(job_id=_CHILD, seq=3, root_job_id=_ROOT),
+            ]
+        )
+    )
+
+    async with settled_sse_shutdown_watcher():
+        response = await _open_tree(_client_endpoint(client))
+        events: list[str] = []
+        async with contextlib.aclosing(response.body_iterator) as body:
+            async for frame in body:
+                events.append(frame.event)
+                if len(events) == 3:  # the opening snapshot and both drained frames
+                    client.opened = False
+
+    assert events == ["terminal", "progress", "progress"]
 
 
 @pytest.mark.asyncio

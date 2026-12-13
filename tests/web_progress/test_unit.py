@@ -10,8 +10,10 @@ terminal scenarios where the generator exits naturally, or read until a
 specific marker and then close the connection.
 
 Rotation and resolver re-invocation under an open stream are pinned in
-``tests/web_progress/test_rotation.py``; this module keeps the wire format,
-cursors, polling, authorization, cleanup, and bounded-close coverage.
+``tests/web_progress/test_rotation.py``, and a router wired from a held ``TaskQ``
+client in ``tests/web_progress/test_client_wiring.py``; this module keeps the
+wire format, cursors, polling, authorization, cleanup, and bounded-close
+coverage.
 """
 
 import asyncio
