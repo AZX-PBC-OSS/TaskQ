@@ -409,8 +409,8 @@ def _reset_notify_module_globals() -> Iterator[None]:  # pyright: ignore[reportU
 
     ``taskq.worker.notify`` keeps two module-level registries - the active
     listener set and the per-backend connected lookup - that production
-    code writes whenever a real notify listener runs, and that five test
-    files read directly.  Each of those files carried an identical
+    code writes whenever a real notify listener runs, and that test files
+    read directly. Each of those files carried an identical
     file-local copy of this reset; the copies are promoted here as one
     shared fixture (the same promotion used for the admin run-now cooldown)
     so the globals are isolated for every test -
@@ -420,17 +420,26 @@ def _reset_notify_module_globals() -> Iterator[None]:  # pyright: ignore[reportU
     Cleared IN PLACE, never rebound: the test files import the two
     objects by value (``from taskq.worker.notify import _active_listeners``),
     so they hold direct references - a rebind would leave their held
-    objects stale while the module moved on.
+    objects stale while the module moved on. The clears take the module's
+    registry lock so they honour the same mutation discipline production
+    uses (the OTel reader thread can observe these registries mid-test).
     """
-    from taskq.worker.notify import _active_listeners, _connected_lookup
+    from taskq.worker.notify import (
+        _active_listeners,
+        _active_listeners_lock,
+        _connected_lookup,
+    )
 
-    _active_listeners.clear()  # pyright: ignore[reportPrivateUsage]  # Why: test isolation seam for module-global registries with no other reset surface.
-    _connected_lookup.clear()  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
+    def _clear_registries() -> None:
+        with _active_listeners_lock:  # pyright: ignore[reportPrivateUsage]  # Why: test isolation seam for module-global registries with no other reset surface.
+            _active_listeners.clear()  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
+            _connected_lookup.clear()  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
+
+    _clear_registries()
     try:
         yield
     finally:
-        _active_listeners.clear()  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
-        _connected_lookup.clear()  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
+        _clear_registries()
 
 
 @pytest.fixture(autouse=True)

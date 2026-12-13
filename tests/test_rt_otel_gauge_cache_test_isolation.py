@@ -32,6 +32,8 @@ construction state for every gauge-read global.
 
 from __future__ import annotations
 
+from uuid import UUID
+
 import pytest
 
 import taskq.obs as obs_mod
@@ -109,6 +111,7 @@ def test_gauge_caches_are_at_construction_state_for_each_reader() -> None:
     assert otel_mod._cron_actor_label_values == set()  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._bucket_label_values == set()  # pyright: ignore[reportPrivateUsage]
     assert len(otel_mod._cron_failure_levels) == 0  # pyright: ignore[reportPrivateUsage]
+    assert len(otel_mod._interrupted_releases) == 0  # pyright: ignore[reportPrivateUsage]
 
 
 def test_reset_otel_gauge_caches_restores_construction_state() -> None:
@@ -170,6 +173,13 @@ def test_reset_otel_gauge_caches_restores_construction_state() -> None:
     obs_mod.record_published_message("actor_a", "queue_a")
     obs_mod.record_cron_failure("actor_a", 1)
     obs_mod.record_ratelimit_refund_failure("sixtyfour:tenant-1", "redis", "TimeoutError")
+    obs_mod.record_job_interrupted(
+        "actor_a",
+        held=False,
+        job_id=UUID("00000000-0000-0000-0000-000000000001"),
+        attempt=1,
+        claim_epoch=1,
+    )
 
     reset_otel_gauge_caches()
 
@@ -219,6 +229,7 @@ def test_reset_otel_gauge_caches_restores_construction_state() -> None:
     assert otel_mod._cron_actor_label_values == set()  # pyright: ignore[reportPrivateUsage]
     assert otel_mod._bucket_label_values == set()  # pyright: ignore[reportPrivateUsage]
     assert len(otel_mod._cron_failure_levels) == 0  # pyright: ignore[reportPrivateUsage]
+    assert len(otel_mod._interrupted_releases) == 0  # pyright: ignore[reportPrivateUsage]
 
 
 def test_reset_otel_gauge_caches_clears_bucket_label_admissions(
@@ -239,6 +250,24 @@ def test_reset_otel_gauge_caches_clears_bucket_label_admissions(
         for point in counter_data_points(reader, "taskq.ratelimit.refund_failures")
     ]
     assert labels == ["sixtyfour:tenant-7"]
+
+
+def test_reset_otel_gauge_caches_clears_interrupted_release_dedup_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A deterministic claim identity recorded before reset must not be suppressed after reset."""
+    claim_id = UUID("00000000-0000-0000-0000-000000000042")
+    obs_mod.record_job_interrupted("alpha", held=True, job_id=claim_id, attempt=1, claim_epoch=1)
+
+    reset_otel_gauge_caches()
+
+    reader = setup_meter(monkeypatch)
+    obs_mod.record_job_interrupted("alpha", held=True, job_id=claim_id, attempt=1, claim_epoch=1)
+
+    points = counter_data_points(reader, "taskq.jobs.interrupted")
+    assert len(points) == 1
+    assert points[0].attributes == {"actor": "alpha", "hold": ">0"}
+    assert points[0].value == 1
 
 
 class _NeverPool:

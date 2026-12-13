@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import inspect
 import random
+import threading
 import uuid
 from collections.abc import Callable
 from datetime import timedelta
@@ -19,6 +20,7 @@ from unittest.mock import AsyncMock, Mock
 
 import asyncpg
 import pytest
+from opentelemetry.metrics import CallbackOptions
 
 from taskq._json import dumps_str
 from taskq.auth import ReloadSchedule, make_dedicated_conn_factory
@@ -33,6 +35,7 @@ from taskq.constants import (
     worker_channel,
 )
 from taskq.testing.assertions import wait_for, wait_for_condition
+from taskq.testing.otel import attribute_str
 from taskq.worker.notify import (
     _active_listeners,
     _connected_lookup,
@@ -42,6 +45,10 @@ from taskq.worker.notify import (
     _make_leader_wake_callback,
     _make_worker_events_callback,
     _NotifyEntry,
+    _observe_connected,
+    _register_listener,
+    _set_listener_connected,
+    _unregister_listener,
     notify_listener_loop,
     reconnect_notify_conn,
 )
@@ -105,9 +112,9 @@ def _make_mock_deps(
     return deps
 
 
-def _make_backend() -> PostgresBackend:
+def _make_backend(schema_name: str = "taskq_test") -> PostgresBackend:
     mock_deps = Mock()
-    mock_deps.settings.schema_name = "taskq_test"
+    mock_deps.settings.schema_name = schema_name
     mock_deps.worker_pool = Mock()
     mock_clock = Mock(spec=Clock)
     mock_clock.now.return_value = NotImplemented
@@ -733,6 +740,95 @@ class TestGaugeCallbackRegistryCleanup:
         )
 
 
+# ---- Connected gauge observations ----------------------------------------------------------------------------------
+
+
+class TestConnectedGaugeObservation:
+    def test_open_observation_keeps_the_snapshot_it_started_with(self) -> None:
+        """The gauge callback must snapshot the registries, never iterate
+        them live.
+
+        The OTel reader can hold the returned generator open while the
+        listener loop registers and removes backends. An iterator over the
+        live set raises ``RuntimeError: Set changed size during iteration``
+        in the reader thread, which drops the ``taskq.notify.connected``
+        series exactly when a listener is starting or stopping.
+        """
+        connected = _make_backend("taskq_connected")
+        disconnected = _make_backend("taskq_disconnected")
+        _register_listener(connected)
+        _set_listener_connected(connected, True)
+        _register_listener(disconnected)
+
+        observations = _observe_connected(CallbackOptions())
+        first = next(observations)
+
+        # The listener loop keeps running while the reader drains: health
+        # changes, two new backends register, and the connected one goes away.
+        _set_listener_connected(connected, False)
+        _set_listener_connected(disconnected, True)
+        _register_listener(_make_backend("taskq_late_one"))
+        _register_listener(_make_backend("taskq_late_two"))
+        _unregister_listener(connected)
+
+        yielded_by_schema = {
+            attribute_str(dict(observation.attributes or {})["schema"]): observation.value
+            for observation in [first, *observations]
+        }
+        assert yielded_by_schema == {
+            "taskq_connected": 1,
+            "taskq_disconnected": 0,
+        }, "the open observation must yield the exact state it saw when it began"
+
+
+# ---- Connected gauge read from the OTel reader thread ----------------------------------------------------------------
+
+
+class TestConcurrentGaugeReader:
+    async def test_listener_start_stop_cycles_with_an_off_loop_reader_leave_no_residue(
+        self,
+    ) -> None:
+        """An off-loop reader scraping the gauge must never fail while real
+        listener loops start and stop, and the last stop must leave both
+        registries empty.
+
+        The OTel metric reader calls the gauge callback from its own thread,
+        not from the worker's event loop, so the registries are read and
+        mutated at the same time.
+        """
+        scrape_errors: list[Exception] = []
+        stop = threading.Event()
+
+        def _scrape_until_stopped() -> None:
+            try:
+                while not stop.is_set():
+                    for _ in _observe_connected(CallbackOptions()):
+                        pass
+            except Exception as exc:
+                # Recorded and asserted on the test thread so a reader crash
+                # surfaces as a test failure instead of a silent thread exit.
+                scrape_errors.append(exc)
+
+        reader = threading.Thread(target=_scrape_until_stopped, name="notify-gauge-reader")
+        reader.start()
+        try:
+            for _ in range(25):
+                shutdown = asyncio.Event()
+                shutdown.set()
+                await asyncio.wait_for(
+                    notify_listener_loop(_make_mock_deps(), _make_backend(), shutdown, _WORKER_ID),
+                    timeout=2.0,
+                )
+        finally:
+            stop.set()
+            reader.join(timeout=5.0)
+
+        assert not reader.is_alive(), "the gauge reader thread did not stop within its bound"
+        assert scrape_errors == [], f"the gauge reader raised: {scrape_errors!r}"
+        assert _active_listeners == set(), "a stopped listener leaked into _active_listeners"
+        assert _connected_lookup == {}, "a stopped listener leaked into _connected_lookup"
+
+
 # ---- Teardown race guard --------------------------------------------------------------------------------------------
 
 
@@ -755,6 +851,71 @@ class TestShutdownTeardownRace:
             notify_listener_loop(deps, backend, shutdown, _WORKER_ID),
             timeout=2.0,
         )
+
+    async def test_forced_second_cancellation_during_unlisten_clears_registries(self) -> None:
+        """A stop cancelled while unlistening must propagate CancelledError
+        and still remove the backend from both registries.
+
+        A second cancellation lands while the teardown is already unwinding.
+        If the unlisten loop can skip the bookkeeping, the dead backend stays
+        in ``_active_listeners`` and ``taskq.notify.connected`` reports a
+        listener that no longer exists until the process restarts.
+        """
+        deps = _make_mock_deps(listener_setup_timeout=2.0)
+        backend = _make_backend()
+        shutdown = asyncio.Event()
+
+        unlisten_started = asyncio.Event()
+        never = asyncio.Event()  # the unlisten round trip never completes
+
+        async def _blocking_remove_listener(channel: str, callback: object) -> None:
+            unlisten_started.set()
+            await never.wait()
+
+        deps.notify_conn.remove_listener = _blocking_remove_listener
+
+        task = asyncio.create_task(notify_listener_loop(deps, backend, shutdown, _WORKER_ID))
+        try:
+            await wait_for_condition(
+                lambda: _connected_lookup.get(backend) is True,
+                description="notify listener became connected",
+            )
+            task.cancel()
+            await asyncio.wait_for(unlisten_started.wait(), timeout=2.0)
+            # The first cancellation is unwinding through teardown when the
+            # forced second cancellation interrupts the unlisten round trip.
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+        assert _active_listeners == set(), (
+            "the aborted teardown leaked the backend into _active_listeners"
+        )
+        assert _connected_lookup == {}, "the aborted teardown leaked the backend's health record"
+
+    async def test_unlisten_failure_propagates_and_clears_registries(self) -> None:
+        """An unexpected unlisten error must not strand a stopped listener
+        in the connected gauge's registries or disappear during teardown."""
+        deps = _make_mock_deps()
+        backend = _make_backend()
+        shutdown = asyncio.Event()
+        shutdown.set()
+        deps.notify_conn.remove_listener = AsyncMock(
+            side_effect=asyncpg.ConnectionDoesNotExistError("connection lost during unlisten")
+        )
+
+        with pytest.raises(asyncpg.ConnectionDoesNotExistError, match="connection lost"):
+            await asyncio.wait_for(
+                notify_listener_loop(deps, backend, shutdown, _WORKER_ID),
+                timeout=2.0,
+            )
+
+        assert _active_listeners == set()
+        assert _connected_lookup == {}
 
     async def test_shutdown_teardown_survives_runtime_error(self) -> None:
         """guard handles RuntimeError from remove_listener."""

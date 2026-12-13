@@ -1056,7 +1056,17 @@ async def _mark_interrupted(
     match branch:
         case "released":
             row_status: str = rec["status"]
-            record_job_interrupted(rec["actor"], held=row_status == "scheduled")
+            # Claim-keyed, not call-keyed: the read-back that recovers a
+            # committed write whose acknowledgement died credits the same
+            # release, and only one of the two observers may count it
+            # (see record_job_interrupted).
+            record_job_interrupted(
+                rec["actor"],
+                held=row_status == "scheduled",
+                job_id=job_id,
+                attempt=attempt,
+                claim_epoch=claim_epoch,
+            )
             log_state_change(
                 logger,
                 from_state="running",

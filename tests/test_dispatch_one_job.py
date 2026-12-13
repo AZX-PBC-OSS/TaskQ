@@ -1173,6 +1173,95 @@ def _timeouts(reader: Any) -> dict[tuple[str, str], int]:
     }
 
 
+class _LostAckSuccessBackend(FakeBackend):
+    """The success write's commit outlives its acknowledgement.
+
+    The first write raises the connection error. With ``moved`` unset it
+    commits first, the lost-acknowledgement shape, and ``get`` serves the row
+    it wrote; with ``moved`` set a peer had already terminalised the row, so
+    every write here matches nothing and ``get`` serves the peer's row.
+    """
+
+    def __init__(self, *, committed: JobRow | None, moved: bool) -> None:
+        super().__init__()
+        self._committed = committed
+        self._moved = moved
+        self.write_calls = 0
+
+    async def mark_succeeded(self, *args: Any, **kwargs: Any) -> bool:
+        self.write_calls += 1
+        if self.write_calls == 1:
+            if not self._moved:
+                await super().mark_succeeded(*args, **kwargs)
+            raise OSError("connection reset by peer (after COMMIT)")
+        if self._moved:
+            return False
+        return await super().mark_succeeded(*args, **kwargs)
+
+    async def get(self, job_id: UUID) -> JobRow | None:
+        return self._committed
+
+
+async def test_a_lost_ack_success_records_the_consumed_metrics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A success write whose acknowledgement was lost, but whose commit the
+    read-back confirms, is recorded as a consumed message and as a process
+    duration sample labelled ``succeeded``: the job really did finish, so the
+    throughput and latency series must show it."""
+    from taskq.testing.otel import counter_data_points, histogram_points
+
+    async def ok_actor(payload: _Payload, ctx: JobContext[_Payload]) -> dict[str, object]:
+        return {"ok": True}
+
+    job = make_job_row(payload={"value": 42})
+    committed = replace(
+        job,
+        status="succeeded",
+        finished_at=_NOW,
+        locked_by_worker=None,
+        lock_expires_at=None,
+    )
+    backend = _LostAckSuccessBackend(committed=committed, moved=False)
+
+    reader, outcome = await _dispatch_with(monkeypatch, ok_actor, backend=backend, job=job)
+
+    assert outcome == "succeeded"
+    consumed = counter_data_points(reader, "messaging.client.consumed.messages")
+    assert [dp.attributes.get("outcome") for dp in consumed if dp.attributes] == ["succeeded"]
+    durations = histogram_points(reader, "messaging.process.duration")
+    assert [p.attributes.get("outcome") for p in durations if p.attributes] == ["succeeded"]
+
+
+async def test_a_row_a_peer_owns_records_no_consumed_metrics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The mirror case: the row moved to a peer's claim, so the read-back
+    refuses it, the dispatch reports ``noop``, and neither job-outcome metric
+    is recorded. The peer's own dispatch records the real message."""
+    from taskq.testing.otel import counter_data_points, histogram_points
+
+    async def ok_actor(payload: _Payload, ctx: JobContext[_Payload]) -> dict[str, object]:
+        return {"ok": True}
+
+    job = make_job_row(payload={"value": 42})
+    peer = replace(
+        job,
+        status="succeeded",
+        claim_epoch=job.claim_epoch + 1,
+        finished_at=_NOW,
+        locked_by_worker=None,
+        lock_expires_at=None,
+    )
+    backend = _LostAckSuccessBackend(committed=peer, moved=True)
+
+    reader, outcome = await _dispatch_with(monkeypatch, ok_actor, backend=backend, job=job)
+
+    assert outcome == "noop"
+    assert counter_data_points(reader, "messaging.client.consumed.messages") == []
+    assert histogram_points(reader, "messaging.process.duration") == []
+
+
 async def test_start_to_close_timeout_is_counted_and_its_duration_labelled(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

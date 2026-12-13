@@ -2850,12 +2850,25 @@ These invariants must remain true across all changes.
    that into the `None` its handlers treat as a no-op.
    A pool-path terminal write that fails with an infrastructure error is
    retried a bounded number of times (`terminal-write-retry`); when the budget
-   is spent the row stays `running` and the worker **disowns** it
-   (`WorkerDeps.disowned_jobs`): the heartbeat's lease renewal excludes
-   disowned ids, so lock-lease expiry, not the process's lifetime, bounds how
-   long the row stays orphaned, and the reclaim sweep hands it back to the
-   fleet. The producer re-owns an id it claims again; the heartbeat drops ids
+   is spent without a confirmed committed outcome, the worker **disowns** the
+   job (`WorkerDeps.disowned_jobs`). The row ordinarily stays `running`: the
+   heartbeat's lease renewal excludes disowned ids, so lock-lease expiry, not
+   the process's lifetime, bounds how long the row stays orphaned, and the
+   reclaim sweep hands it back to the fleet. The producer re-owns an id it
+   claims again; the heartbeat drops ids
    whose row is no longer this worker's running row.
+   A write can also commit while its acknowledgement is lost (the socket dies
+   after the server processed the statement). Its retry then fences out
+   against the row the commit moved, so the worker reads the row back by id
+   and, when it proves the transition, answers with the committed outcome
+   (`terminal-write-ack-lost-recovered`) instead of the fence-miss no-op: the
+   recovered outcome's hooks, state publication and metrics are not skipped.
+   The same bounded read-back runs
+   once on an exhausted budget, bounded by the wall time left; a read-back that
+   cannot run is reported as `terminal-write-ack-check-failed` and the write's
+   failure stands. That failure means the outcome is unconfirmed, not proof
+   that no attempt committed: an inconclusive check never runs success-side
+   work on a maybe-committed row.
 
 4. **Schema identifier validation is defence-in-depth, not single-point**:
    `PostgresBackend.__init__` validates `schema_name` against `_IDENT_RE` once

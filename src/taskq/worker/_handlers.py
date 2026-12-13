@@ -15,6 +15,12 @@ emitted, alert on them verbatim:
   handlers after the terminal write persists.
 - ``terminal-write-retry``, WARNING, one per retried attempt of a
   terminal write that hit an infra error (attempt number, wait, cause).
+- ``terminal-write-ack-lost-recovered``, WARNING, the write whose
+  acknowledgement was lost had in fact committed, and the read-back
+  answered with its outcome instead of the fence-miss sentinel.
+- ``terminal-write-ack-check-failed``, WARNING, the one bounded read-back
+  that follows an exhausted retry budget could not run (timeout or infra
+  error), so the write is reported failed with that uncertainty visible.
 - ``terminal-write-failed``, ERROR, infra write failure after the retry
   budget is spent.
 
@@ -91,6 +97,13 @@ from taskq.retry import (
     safe_mark_failed_or_retry,
 )
 from taskq.settings import WorkerSettings
+from taskq.worker._terminal_ack_recovery import (
+    AckRecovery,
+    failed_ack_recovery,
+    retry_ack_recovery,
+    retry_after_ack_recovery,
+    snoozed_ack_recovery,
+)
 
 if TYPE_CHECKING:
     import redis.asyncio as redis_async
@@ -170,14 +183,15 @@ reset needs."""
 
 _TERMINAL_WRITE_BUDGET: Final[timedelta] = timedelta(seconds=TERMINAL_WRITE_BUDGET_SECS)
 """Wall time, from the first attempt, within which a retry may still be
-started. Attempts alone do not bound the window: against a black-holed
-Postgres each attempt costs a full statement timeout, and counting to
-four would hold the consumer slot for four of them. A retry whose wait
-would end past the budget is not made. One statement timeout at the
-default settings, a write still failing after that long is an outage,
-not a blip. The seconds are canonical in taskq.constants: the settings
-layer's release-park lease floor reserves exactly this much of the
-termination budget for this write, and the two must not drift."""
+started, and the bound on the acknowledgement read-back that follows an
+exhausted budget. Attempts alone do not bound the window: against a
+black-holed Postgres each attempt costs a full statement timeout, and
+counting to four would hold the consumer slot for four of them. A retry
+whose wait would end past the budget is not made. One statement timeout
+at the default settings, a write still failing after that long is an
+outage, not a blip. The seconds are canonical in taskq.constants: the
+settings layer's release-park lease floor reserves exactly this much of
+the termination budget for this write, and the two must not drift."""
 
 _TERMINAL_WRITE_JITTER: Final[float] = 0.25
 """Spread on each backoff wait, so every consumer slot that hit the same
@@ -191,6 +205,8 @@ async def _terminal_write_with_retry[T](
     job: JobRow,
     write_name: str,
     monotonic: Callable[[], float] = time.monotonic,
+    is_fence_miss: Callable[[T], bool] | None = None,
+    recover_committed: Callable[[], Awaitable[T | None]] | None = None,
 ) -> T:
     """Run one pool-path terminal write, retrying the infra-failure family.
 
@@ -206,6 +222,19 @@ async def _terminal_write_with_retry[T](
     unchanged, so every caller's existing ``terminal-write-failed``
     handling is the terminal outcome of an exhausted budget.
 
+    *is_fence_miss* and *recover_committed* are the recovery pair for the
+    lost-acknowledgement shape (see
+    :mod:`taskq.worker._terminal_ack_recovery`), and both are optional so a
+    caller without them keeps the plain retry contract. When both are
+    given, a fence miss on an attempt after the first asks the read-back
+    whether the earlier attempt actually committed and answers with its
+    outcome; a read-back that raises an infra error enters this same retry
+    loop instead of degrading to a fence miss. An exhausted budget gets one
+    final read-back bounded by the wall time left, and a read-back that
+    cannot run is logged before the original infra error propagates. A
+    first-attempt fence miss never runs the read-back: it means the row
+    moved before this worker ever wrote it.
+
     Not for ``*_with_conn`` writes: those run on the job's own transaction
     connection, and an infra error there has already aborted the
     transaction, re-issuing the statement on it cannot land.
@@ -214,25 +243,55 @@ async def _terminal_write_with_retry[T](
     budget_s = _TERMINAL_WRITE_BUDGET.total_seconds()
     for attempt in range(1, _TERMINAL_WRITE_ATTEMPTS + 1):
         try:
-            return await shield_with_retrieval(write())
-        except _TERMINAL_WRITE_INFRA_EXCEPTIONS as infra_exc:
-            if attempt >= _TERMINAL_WRITE_ATTEMPTS:
-                raise
-            wait = apply_jitter(_TERMINAL_WRITE_BACKOFF[attempt - 1], _TERMINAL_WRITE_JITTER)
-            elapsed = monotonic() - started
-            if elapsed + wait.total_seconds() > budget_s:
-                log.warning(
-                    "terminal-write-retry-budget-exhausted",
-                    kind="terminal_write_retry_budget_exhausted",
-                    job_id=str(job.id),
-                    actor=job.actor,
-                    write=write_name,
-                    attempt=attempt,
-                    elapsed_ms=int(elapsed * 1000),
-                    budget_ms=int(budget_s * 1000),
-                    infra_error_class=safe_type_name(infra_exc),
-                    infra_error_message=str(infra_exc),
+            result = await shield_with_retrieval(write())
+            if (
+                is_fence_miss is not None
+                and recover_committed is not None
+                and attempt > 1
+                and is_fence_miss(result)
+            ):
+                remaining_s = budget_s - (monotonic() - started)
+                if remaining_s <= 0:
+                    raise TimeoutError("terminal write recovery budget exhausted")
+                recovered = await shield_with_retrieval(
+                    asyncio.wait_for(recover_committed(), timeout=remaining_s)
                 )
+                if recovered is not None:
+                    _log_ack_lost(log, job, write_name=write_name, attempt=attempt)
+                    return recovered
+            return result
+        except _TERMINAL_WRITE_INFRA_EXCEPTIONS as infra_exc:
+            wait: timedelta | None = None
+            if attempt < _TERMINAL_WRITE_ATTEMPTS:
+                wait = apply_jitter(_TERMINAL_WRITE_BACKOFF[attempt - 1], _TERMINAL_WRITE_JITTER)
+                elapsed = monotonic() - started
+                if elapsed + wait.total_seconds() > budget_s:
+                    log.warning(
+                        "terminal-write-retry-budget-exhausted",
+                        kind="terminal_write_retry_budget_exhausted",
+                        job_id=str(job.id),
+                        actor=job.actor,
+                        write=write_name,
+                        attempt=attempt,
+                        elapsed_ms=int(elapsed * 1000),
+                        budget_ms=int(budget_s * 1000),
+                        infra_error_class=safe_type_name(infra_exc),
+                        infra_error_message=str(infra_exc),
+                    )
+                    wait = None
+            if wait is None:
+                if recover_committed is not None:
+                    recovered = await _read_back_after_exhausted_budget(
+                        recover_committed,
+                        log=log,
+                        job=job,
+                        write_name=write_name,
+                        attempt=attempt,
+                        remaining_s=budget_s - (monotonic() - started),
+                    )
+                    if recovered is not None:
+                        _log_ack_lost(log, job, write_name=write_name, attempt=attempt)
+                        return recovered
                 raise
             log.warning(
                 "terminal-write-retry",
@@ -250,6 +309,64 @@ async def _terminal_write_with_retry[T](
     raise AssertionError("unreachable: the attempt loop returns or raises")
 
 
+def _log_ack_lost(
+    log: structlog.stdlib.BoundLogger,
+    job: JobRow,
+    *,
+    write_name: str,
+    attempt: int,
+) -> None:
+    """Report a terminal write whose lost acknowledgement the read-back recovered."""
+    log.warning(
+        "terminal-write-ack-lost-recovered",
+        kind="terminal_write_ack_lost_recovered",
+        job_id=str(job.id),
+        actor=job.actor,
+        write=write_name,
+        attempt=attempt,
+    )
+
+
+async def _read_back_after_exhausted_budget[T](
+    recover_committed: Callable[[], Awaitable[T | None]],
+    *,
+    log: structlog.stdlib.BoundLogger,
+    job: JobRow,
+    write_name: str,
+    attempt: int,
+    remaining_s: float,
+) -> T | None:
+    """The one bounded read-back a terminal write gets once its retry budget is spent.
+
+    The write that just failed may have committed with its acknowledgement
+    lost, the one case where reporting it failed would skip the work the
+    commit implies (the success hook, the terminal publication, the consumed
+    metrics). The read is bounded by what is left of the wall-time budget, so
+    the check can never extend the window the budget exists to bound; a spent
+    budget skips the check rather than overrunning it. A check that cannot
+    run, by timeout or infrastructure error, is logged with the exception
+    class only and answers ``None``, leaving the caller's failure path with
+    the original error as its cause.
+    """
+    if remaining_s <= 0:
+        return None
+    try:
+        return await shield_with_retrieval(
+            asyncio.wait_for(recover_committed(), timeout=remaining_s)
+        )
+    except _TERMINAL_WRITE_INFRA_EXCEPTIONS as check_exc:
+        log.warning(
+            "terminal-write-ack-check-failed",
+            kind="terminal_write_ack_check_failed",
+            job_id=str(job.id),
+            actor=job.actor,
+            write=write_name,
+            attempt=attempt,
+            infra_error_class=safe_type_name(check_exc),
+        )
+        return None
+
+
 class _TerminalWriteFailed(BaseException):
     """Control-flow sentinel: a success-path terminal write failed with an infra error.
 
@@ -260,8 +377,9 @@ class _TerminalWriteFailed(BaseException):
     without being re-dispatched into ``_handle_generic_exception``, which
     would misclassify the infra error as the actor's failure.
 
-    The actor already succeeded; the job stays ``running`` and is reclaimed
-    via lock-lease expiry.
+    The actor already succeeded. Usually the job stays ``running`` and is
+    reclaimed via lock-lease expiry; after a lost acknowledgement its row
+    may instead be committed without the worker having confirmed that.
     """
 
     def __init__(self, infra_exc: BaseException) -> None:
@@ -334,7 +452,17 @@ async def _failed_or_retry_write(
 ) -> JobRow | None:
     """The mark_failed_or_retry terminal write under the retry budget
     (see :func:`_terminal_write_with_retry`); returns the persisted row,
-    or None when the write fenced out."""
+    or None when the write fenced out.
+
+    *retry_delay* selects the read-back predicate the write's own retrying
+    arm needs, so both direct callers (the timeout and generic-exception
+    handlers) share one recovery-aware write rather than restating it.
+    """
+    ack: AckRecovery[JobRow | None] = (
+        retry_ack_recovery(backend, job, error_info)
+        if retry_delay is not None
+        else failed_ack_recovery(backend, job, error_info)
+    )
     return await _terminal_write_with_retry(
         lambda: safe_mark_failed_or_retry(
             backend,
@@ -351,6 +479,8 @@ async def _failed_or_retry_write(
         log=log,
         job=job,
         write_name="mark_failed_or_retry",
+        is_fence_miss=ack.is_fence_miss,
+        recover_committed=ack.recover_committed,
     )
 
 
@@ -362,10 +492,10 @@ def _log_terminal_write_failed(
 ) -> None:
     """Log a terminal-write infra failure without mutating job state.
 
-    The job row is left in ``running``, none of the write's attempts
-    landed (see :func:`_terminal_write_with_retry`), so lock-lease
-    expiry and the crash sweep reclaim it for retry. This is intentionally
-    not re-dispatched into
+    No committed outcome was confirmed. Ordinarily the row is left in
+    ``running`` for lock-lease expiry and the crash sweep, but a lost
+    acknowledgement can leave it committed when the final read-back is
+    inconclusive or fails. This is intentionally not re-dispatched into
     ``_handle_generic_exception`` (that would classify the *infra*
     exception as the actor's failure, discarding the real one and
     re-running the retry decision against the wrong exception type).
@@ -408,11 +538,13 @@ def _log_terminal_write_failed(
 def _disown_job(disowned_jobs: "set[UUID] | None", job: JobRow) -> None:
     """Record that this worker is done with *job* but could not move its row.
 
-    Called wherever a terminal write's retry budget is spent and the row
-    is left ``running`` under this worker's lock. The heartbeat excludes
-    the recorded ids from lease renewal (see ``WorkerDeps.disowned_jobs``),
-    which is what turns "lock-lease expiry reclaims it" from a promise
-    into the actual recovery. ``None`` is a caller with no worker deps ,
+    Called wherever a terminal write's retry budget is spent without a
+    confirmed committed outcome. The row is ordinarily left ``running``
+    under this worker's lock, but a lost acknowledgement can leave it
+    committed. The heartbeat excludes the recorded ids from lease renewal
+    (see ``WorkerDeps.disowned_jobs``), which is what turns "lock-lease
+    expiry reclaims it" from a promise into the actual recovery when the
+    row is still running. ``None`` is a caller with no worker deps ,
     a direct test invocation, and nothing to record into.
     """
     if disowned_jobs is not None:
@@ -680,22 +812,15 @@ async def _handle_timeout(
             # the release hold, the same exit window the interrupt path's
             # release is parked behind.
             retry_delay = exit_hold
-        updated_row = await _terminal_write_with_retry(
-            lambda: safe_mark_failed_or_retry(
-                backend,
-                job.id,
-                worker_id,
-                error_info,
-                retry_delay,
-                progress_seq=progress_seq,
-                progress_state=progress_state,
-                log=log,
-                attempt=job.attempt,
-                claim_epoch=job.claim_epoch,
-            ),
+        updated_row = await _failed_or_retry_write(
+            backend,
+            job,
+            worker_id,
+            error_info,
+            retry_delay,
+            progress_seq=progress_seq,
+            progress_state=progress_state,
             log=log,
-            job=job,
-            write_name="mark_failed_or_retry",
         )
         if updated_row is None:
             # Fenced out: the row moved underneath this attempt (a reclaim
@@ -878,6 +1003,7 @@ async def _handle_snooze(
     # The row's snooze_count column is the deferral counter, the
     # backend's snooze arm increments it; no metadata mirror is merged
     # here (one source of truth).
+    ack = snoozed_ack_recovery(backend, job, outcome="snoozed")
     tri = await _terminal_write_with_retry(
         lambda: backend.mark_snoozed(
             job.id,
@@ -891,6 +1017,8 @@ async def _handle_snooze(
         log=log,
         job=job,
         write_name="mark_snoozed",
+        is_fence_miss=ack.is_fence_miss,
+        recover_committed=ack.recover_committed,
     )
     if tri == "scheduled":
         span.add_event(
@@ -943,6 +1071,7 @@ async def _handle_retry_after(
     *,
     error_reporter: ErrorReporter | None = None,
 ) -> AttemptOutcome:
+    ack = retry_after_ack_recovery(backend, job, consume_budget=r.consume_budget, delay=r.delay)
     tri = await _terminal_write_with_retry(
         lambda: backend.mark_retry_after(
             job.id,
@@ -957,6 +1086,8 @@ async def _handle_retry_after(
         log=log,
         job=job,
         write_name="mark_retry_after",
+        is_fence_miss=ack.is_fence_miss,
+        recover_committed=ack.recover_committed,
     )
     if tri == "scheduled":
         span.add_event(
@@ -1061,6 +1192,7 @@ async def _handle_reservation_class_denied(
     # floor still applies downstream. Timing-only: retry_after is
     # advisory, never an admission or budget decision.
     retry_after = apply_jitter(e.retry_after, actor_config.retry.jitter)
+    ack = snoozed_ack_recovery(backend, job, outcome=outcome)
     tri = await _terminal_write_with_retry(
         lambda: backend.mark_snoozed(
             job.id,
@@ -1077,6 +1209,8 @@ async def _handle_reservation_class_denied(
         log=log,
         job=job,
         write_name="mark_snoozed",
+        is_fence_miss=ack.is_fence_miss,
+        recover_committed=ack.recover_committed,
     )
     if tri == "scheduled":
         span.add_event(
@@ -1189,22 +1323,15 @@ async def _handle_generic_exception(
     decision = decide_after_failure(actor_config, e, job_state, max_retry_backoff=max_retry_backoff)
     record_attempt_failure(job.actor, error_info.error_class, retryable=isinstance(decision, Retry))
     if isinstance(decision, Retry):
-        updated_row = await _terminal_write_with_retry(
-            lambda: safe_mark_failed_or_retry(
-                backend,
-                job.id,
-                worker_id,
-                error_info,
-                decision.retry_delay,
-                progress_seq=progress_seq,
-                progress_state=progress_state,
-                log=log,
-                attempt=job.attempt,
-                claim_epoch=job.claim_epoch,
-            ),
+        updated_row = await _failed_or_retry_write(
+            backend,
+            job,
+            worker_id,
+            error_info,
+            decision.retry_delay,
+            progress_seq=progress_seq,
+            progress_state=progress_state,
             log=log,
-            job=job,
-            write_name="mark_failed_or_retry",
         )
         if updated_row is None:
             # Fenced out: the row moved underneath this attempt (a reclaim

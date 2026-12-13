@@ -173,6 +173,10 @@ class _RaisingBackend:
         self.calls += 1
         raise self._exc
 
+    async def get(self, _job_id: object) -> None:
+        """The exhausted-budget acknowledgement check reads the row back."""
+        return None
+
 
 @pytest.mark.asyncio
 async def test_handle_generic_exception_propagates_infra_write_failure() -> None:
@@ -250,6 +254,10 @@ async def test_dispatch_exception_swallows_infra_failure_all_handlers(
         async def mark_snoozed(self, *_args: object, **_kwargs: object) -> str:
             self.calls += 1
             raise infra_exc
+
+        async def get(self, _job_id: object) -> None:
+            """The exhausted-budget acknowledgement check reads the row back."""
+            return None
 
     backend = _RaisingTerminalBackend()
     job = make_job_row(attempt=1, max_attempts=3)

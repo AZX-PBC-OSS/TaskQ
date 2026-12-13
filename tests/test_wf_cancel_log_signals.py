@@ -17,7 +17,8 @@ import contextlib
 import json
 import uuid
 from collections.abc import AsyncGenerator
-from datetime import timedelta
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -28,6 +29,7 @@ from pydantic import BaseModel
 
 from taskq._ids import new_uuid
 from taskq.backend._protocol import Backend, CancelPhase, JobId
+from taskq.constants import CANCEL_ORIGIN_UNREQUESTED
 from taskq.context import CancelOrigin, JobContext
 from taskq.testing.in_memory import PassthroughPayload
 from taskq.worker import run as run_mod
@@ -142,6 +144,78 @@ async def test_shutdown_release_logs_the_released_outcome() -> None:
     assert records and records[0]["log_level"] == "info"
     assert records[0]["job_id"] == str(job_id)
     assert records[0]["outcome"] == "scheduled"
+
+
+async def test_shutdown_release_recovers_a_committed_write_whose_acknowledgement_was_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The workflow shutdown arm carries the release through a lost ack.
+
+    The first transport call commits and raises, the retry fences, and the
+    read-back proves the release. The arm must report that release instead
+    of falling through to the operator-cancel writer.
+    """
+    job_id = new_uuid()
+    worker_id = new_uuid()
+    job = make_job(job_id=job_id, actor="flow", attempt=1)
+    committed = replace(
+        job,
+        status="scheduled",
+        interrupt_count=job.interrupt_count + 1,
+    )
+    backend = MagicMock(spec=Backend)
+    backend.mark_interrupted = AsyncMock(
+        side_effect=[OSError("connection reset after COMMIT"), "noop"]
+    )
+    backend.get = AsyncMock(return_value=committed)
+    terminal = AsyncMock(return_value=WorkflowCancelVerdict.FENCED)
+    monkeypatch.setattr(run_mod, "terminalize_workflow_operator_cancel", terminal)
+
+    with structlog.testing.capture_logs() as logs:
+        await _release_flow_shutdown_claim(
+            backend=cast(Any, backend),
+            deps=Mock(),
+            job=job,
+            worker_id=worker_id,
+            ctx=_job_context(job_id, worker_id),
+        )
+
+    assert backend.mark_interrupted.await_count == 2
+    terminal.assert_not_awaited()
+    records = _events(logs, "terminal-write-ack-lost-recovered")
+    assert [record["attempt"] for record in records] == [2]
+    assert _events(logs, "flow-shutdown-released")[0]["outcome"] == "scheduled"
+
+
+async def test_generic_cancel_recovers_a_committed_write_whose_acknowledgement_was_lost() -> None:
+    """The generic fallback returns the committed cancel, not a disown."""
+    job_id = new_uuid()
+    worker_id = new_uuid()
+    job = make_job(job_id=job_id, actor="flow", attempt=1)
+    committed = replace(
+        job,
+        status="cancelled",
+        finished_at=datetime(2026, 1, 1, tzinfo=UTC),
+        error_class=CANCEL_ORIGIN_UNREQUESTED,
+    )
+    backend = MagicMock(spec=Backend)
+    backend.mark_cancelled = AsyncMock(
+        side_effect=[OSError("connection reset after COMMIT"), False]
+    )
+    backend.get = AsyncMock(return_value=committed)
+    deps = Mock(disowned_jobs=set())
+
+    with structlog.testing.capture_logs() as logs:
+        landed = await run_mod._terminalize_generic_claim(  # pyright: ignore[reportPrivateUsage]  # Why: the generic fallback's recovery wiring is the behaviour under test.
+            deps, cast(Any, backend), job, worker_id
+        )
+
+    assert landed is True
+    assert deps.disowned_jobs == set()
+    assert backend.mark_cancelled.await_count == 2
+    assert [record["attempt"] for record in _events(logs, "terminal-write-ack-lost-recovered")] == [
+        2
+    ]
 
 
 async def test_shutdown_release_logs_the_fenced_verdict(monkeypatch: pytest.MonkeyPatch) -> None:

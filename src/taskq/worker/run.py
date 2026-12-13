@@ -102,6 +102,10 @@ from taskq.worker._handlers import (  # pyright: ignore[reportPrivateUsage]  # W
 from taskq.worker._registration import (
     worker_registration_params,
 )
+from taskq.worker._terminal_ack_recovery import (
+    cancelled_ack_recovery,
+    interrupted_ack_recovery,
+)
 from taskq.worker._transient import (
     TRANSIENT_PG_ERRORS,
     UnexpectedLoopErrorGuard,
@@ -650,23 +654,12 @@ async def producer_loop(
                         # otherwise never leave (see the guard construction
                         # above and taskq.worker._transient).
                         guard.unexpected(exc)
-                        # the poll's sleep suppresses the CancelledError + continues —
-                    # the worker's own cancel never lands here (the documented
-                    # absorbed-cancel shape, the uncancel accounting below).
-                    # Removing the suppress (letting the cancel propagate) shifted
-                    # the e2e tier's leg2 timing (the kill-and-resume's reclaim did
-                    # not land within its bound) — the behavioral shift is
-                    # un-verified against the tier's own record, so the seat
-                    # remains until that verification lands (the pin carries the
-                    # seat's name).
+                    # The poll sleep intentionally absorbs a delivered cancellation
+                    # (this loop's documented contract), and the absorbed request is
+                    # then uncancelled so cancelling() stays a truthful own-versus-child
+                    # signal for the reaper's later decisions.
                     with contextlib.suppress(asyncio.CancelledError):
                         await asyncio.sleep(poll_interval)
-                        # the suppress absorbed a delivered cancel request — the loop's
-                    # documented contract here — and an un-uncancelled request is a
-                    # stale count: every later reaper decision (me.cancelling() as
-                    # the own-vs-child discriminator) misreads the loop as
-                    # cancelled and tears it down. The request was consumed by the
-                    # absorb; the count says so.
                     _me = asyncio.current_task()
                     if _me is not None and _me.cancelling():
                         _me.uncancel()
@@ -1904,6 +1897,7 @@ async def _terminalize_generic_claim(
     failed and the row was disowned.
     """
     try:
+        ack = cancelled_ack_recovery(backend, job)
         return await _terminal_write_with_retry(
             lambda: backend.mark_cancelled(
                 job.id,
@@ -1914,6 +1908,8 @@ async def _terminalize_generic_claim(
             log=_consumer_log,
             job=job,
             write_name="mark_cancelled",
+            is_fence_miss=ack.is_fence_miss,
+            recover_committed=ack.recover_committed,
         )
     except _TERMINAL_WRITE_INFRA_EXCEPTIONS as infra_exc:
         _log_terminal_write_failed(_consumer_log, job, None, infra_exc)
@@ -2063,11 +2059,12 @@ async def _release_flow_shutdown_claim(
     ``mark_interrupted``'s ``cancel_phase = 0`` fence is the operator's win: a
     ``"noop"`` there means an operator cancel (or a reclaim) reached the row
     first, so the row — not this attempt — is the arbiter, and the operator's
-    own workflow-aware terminal is written instead. A failed write leaves the
-    row running and disowned, the same lease-expiry backstop every terminal
-    write's infra failure takes.
+    own workflow-aware terminal is written instead. An unconfirmed write is
+    disowned; a row still running then has the same lease-expiry backstop as
+    every terminal write's infra failure.
     """
     hold = await _interrupted_actor_hold(ctx, deps=deps, settings=deps.settings)
+    ack = interrupted_ack_recovery(backend, job)
     try:
         outcome = await _terminal_write_with_retry(
             lambda: backend.mark_interrupted(
@@ -2080,6 +2077,8 @@ async def _release_flow_shutdown_claim(
             log=_consumer_log,
             job=job,
             write_name="mark_interrupted",
+            is_fence_miss=ack.is_fence_miss,
+            recover_committed=ack.recover_committed,
         )
     except _TERMINAL_WRITE_INFRA_EXCEPTIONS as infra_exc:
         # Best-effort, exactly like the vanilla release arm: the row stays

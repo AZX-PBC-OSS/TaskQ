@@ -1,4 +1,4 @@
-"""adversarial-review pin: NOTIFY listener lifecycle under spontaneous connection loss.
+"""NOTIFY listener lifecycle under spontaneous connection loss.
 
 The reload-triggered rebuild (test_reload_credentials.py), the
 reconnect-re-fires-wake invariant, the backoff jitter sequence, and the
@@ -30,6 +30,8 @@ from taskq.worker.notify import (
     _make_events_callback,
     _make_worker_events_callback,
     _NotifyEntry,
+    _register_listener,
+    _set_listener_connected,
 )
 
 _GRACE = timedelta(seconds=30)
@@ -149,7 +151,10 @@ async def test_spontaneous_loss_flips_connected_gauge_then_recovers() -> None:
         return new_conn
 
     deps.notify_conn_factory = gated_factory
-    _connected_lookup[backend] = True
+    # Seed the state a live listener reaches before a health check fails: the
+    # backend is registered and healthy, so the gauge callback reads it.
+    _register_listener(backend)
+    _set_listener_connected(backend, True)
 
     task = await _run_health_loop(deps, backend, shutdown, channels)
     try:

@@ -50,6 +50,7 @@ import asyncio
 import contextlib
 import logging
 import random
+import threading
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import cast
@@ -121,13 +122,49 @@ _notify_payload_parse_failed_counter = _meter.create_counter(
 _active_listeners: set[PostgresBackend] = set()
 _connected_lookup: dict[PostgresBackend, bool] = {}
 
+# The OTel metric reader invokes the gauge callback on its own thread while
+# the listener loop registers, updates, and removes backends on the event
+# loop thread. Every mutation of the two registries runs under this lock, in
+# place (never rebinding them: other modules hold the live objects), and no
+# critical section awaits, logs, or does I/O.
+_active_listeners_lock = threading.Lock()
+
+
+def _register_listener(backend: PostgresBackend) -> None:
+    """Mark *backend*'s listener loop as running but not yet connected."""
+    with _active_listeners_lock:
+        _active_listeners.add(backend)
+        _connected_lookup[backend] = False
+
+
+def _set_listener_connected(backend: PostgresBackend, connected: bool) -> None:
+    """Publish *backend*'s listener health for the connected gauge."""
+    with _active_listeners_lock:
+        _connected_lookup[backend] = connected
+
+
+def _unregister_listener(backend: PostgresBackend) -> None:
+    """Forget *backend* entirely: remove it and its health record together.
+
+    Runs in a ``finally``, so it must stay free of awaits: a teardown that
+    is aborted by a second cancellation still clears both registries.
+    """
+    with _active_listeners_lock:
+        _connected_lookup.pop(backend, None)
+        _active_listeners.discard(backend)
+
 
 def _observe_connected(options: CallbackOptions) -> Iterable[Observation]:
-    for backend in _active_listeners:
-        yield Observation(
-            1 if _connected_lookup.get(backend, False) else 0,
-            {"schema": backend._schema_name},  # pyright: ignore[reportPrivateUsage]  # Why: otel gauge callback reads schema_name from the backend instance; the field is private by convention but accessible from module scope by design.
-        )
+    # Snapshot under the lock, then yield outside it: an observation
+    # generator the reader drains slowly must neither hold the lock nor read
+    # registries the loop is mutating.
+    with _active_listeners_lock:
+        snapshot = [
+            (backend._schema_name, _connected_lookup.get(backend, False))  # pyright: ignore[reportPrivateUsage]  # Why: otel gauge callback reads schema_name from the backend instance; the field is private by convention but accessible from module scope by design.
+            for backend in _active_listeners
+        ]
+    for schema_name, connected in snapshot:
+        yield Observation(1 if connected else 0, {"schema": schema_name})
 
 
 _connected_gauge = _meter.create_observable_gauge(
@@ -600,7 +637,7 @@ async def reconnect_notify_conn(
             if entry.reconnect_backfill:
                 entry.callback(new_conn, 0, entry.channel, "")
         _notify_reconnects_counter.add(1)
-        _connected_lookup[backend] = True
+        _set_listener_connected(backend, True)
         logger.info(
             "notify-listener-connect",
             kind="notify_listener_connect",
@@ -650,7 +687,7 @@ async def _recover_notify_conn(
     poll-based dispatch remains as the fallback in that case, and the
     caller returns cleanly instead of crashing the worker.
     """
-    _connected_lookup[backend] = False
+    _set_listener_connected(backend, False)
     logger.warning(
         "notify-conn-error",
         kind="notify_conn_error",
@@ -839,8 +876,7 @@ async def notify_listener_loop(
         ),
     ]
 
-    _active_listeners.add(backend)
-    _connected_lookup[backend] = False
+    _register_listener(backend)
 
     # Store a reconnect closure on deps so reload_credentials can trigger
     # a callback-aware reconnect (re-registers LISTEN + callbacks on the
@@ -907,7 +943,7 @@ async def notify_listener_loop(
                 # as the health check's listener-disabled return:
                 # poll-based dispatch remains as the fallback.
                 return
-        _connected_lookup[backend] = True
+        _set_listener_connected(backend, True)
 
         async with asyncio.TaskGroup() as tg:
             tg.create_task(
@@ -917,32 +953,39 @@ async def notify_listener_loop(
             await shutdown.wait()
     finally:
         deps.notify_reconnect_fn = None
-        _connected_lookup[backend] = False
-        _connected_lookup.pop(backend, None)
-        for entry in channels:
-            channel, on_notify_callback = entry.channel, entry.callback
-            # Why bounded + TimeoutError suppressed: the teardown unlisten
-            # is a best-effort network round trip, unbounded, a wedged
-            # notify conn stalls the listener's shutdown past every
-            # shutdown budget and the ShutdownWatchdog force-exits the
-            # process for it. notify_listener_setup_timeout is the loop
-            # family's existing execute bound; a timeout is another
-            # suppressed failure, not a crash.
-            with contextlib.suppress(
-                asyncpg.InterfaceError,
-                RuntimeError,
-                AttributeError,
-                TimeoutError,
-                asyncpg.QueryCanceledError,  # Why: the shutdown unlisten is best-effort on a conn being dropped; a server cancel or role-level statement_timeout racing it must not escape this finally - a raise here would replace the in-flight shutdown exception and read as a listener crash instead of a suppressed teardown round trip.
-                OSError,  # Why: same best-effort contract, the socket can die mid-unlisten (the conn-loss family the teardown close already owns).
-            ):
-                await asyncio.wait_for(
-                    deps.notify_conn.remove_listener(channel, on_notify_callback),  # pyright: ignore[reportArgumentType, reportOptionalMemberAccess]  # Why: stubs over-narrow callback type; notify_conn is non-None after open_worker_deps
-                    timeout=float(deps.settings.notify_listener_setup_timeout),
-                )
-        logger.info(
-            "notify-listener-stop",
-            kind="notify_listener_stop",
-            channels=[entry.channel for entry in channels],
-        )
-        _active_listeners.discard(backend)
+        # Publish the health record as down before the unlistens start, so the
+        # registry never claims a listener is connected while its channels are
+        # being unregistered. Removing the backend afterwards ends its gauge series.
+        _set_listener_connected(backend, False)
+        try:
+            for entry in channels:
+                channel, on_notify_callback = entry.channel, entry.callback
+                # Why bounded + TimeoutError suppressed: the teardown unlisten
+                # is a best-effort network round trip, unbounded, a wedged
+                # notify conn stalls the listener's shutdown past every
+                # shutdown budget and the ShutdownWatchdog force-exits the
+                # process for it. notify_listener_setup_timeout is the loop
+                # family's existing execute bound; a timeout is another
+                # suppressed failure, not a crash.
+                with contextlib.suppress(
+                    asyncpg.InterfaceError,
+                    RuntimeError,
+                    AttributeError,
+                    TimeoutError,
+                    asyncpg.QueryCanceledError,  # Why: the shutdown unlisten is best-effort on a conn being dropped; a server cancel or role-level statement_timeout racing it must not escape this finally - a raise here would replace the in-flight shutdown exception and read as a listener crash instead of a suppressed teardown round trip.
+                    OSError,  # Why: same best-effort contract, the socket can die mid-unlisten (the conn-loss family the teardown close already owns).
+                ):
+                    await asyncio.wait_for(
+                        deps.notify_conn.remove_listener(channel, on_notify_callback),  # pyright: ignore[reportArgumentType, reportOptionalMemberAccess]  # Why: stubs over-narrow callback type; notify_conn is non-None after open_worker_deps
+                        timeout=float(deps.settings.notify_listener_setup_timeout),
+                    )
+            logger.info(
+                "notify-listener-stop",
+                kind="notify_listener_stop",
+                channels=[entry.channel for entry in channels],
+            )
+        finally:
+            # A forced second cancellation or an escaped unlisten failure
+            # aborts the loop above; the bookkeeping still runs so a stopped
+            # listener never lingers in either registry.
+            _unregister_listener(backend)
