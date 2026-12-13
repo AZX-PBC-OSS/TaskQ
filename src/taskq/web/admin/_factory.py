@@ -34,11 +34,11 @@ from taskq.backend._protocol import Backend
 from taskq.backend.postgres import PostgresBackend
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: canonical identifier regex; reusing the shared validation pattern rather than redefining it.
-    require_schema,
 )
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.registry import registry as _rl_singleton
 from taskq.settings import TaskQSettings
+from taskq.web._client_wiring import resolve_client_schema
 from taskq.web._pool import BoundedPool
 from taskq.web._settings import resolve_router_settings
 from taskq.web.admin import _static
@@ -1160,26 +1160,8 @@ def _legacy_taskq_keys_being_shadowed(state: Any, bundle: AdminBundle) -> list[s
 
 
 def _resolve_wiring_schema(schema: str | None, client: "TaskQ | None", settings_schema: str) -> str:
-    """The schema the whole wiring agrees on, validated as a SQL identifier.
-
-    ``None`` is the omitted-value sentinel: a client's own schema when one is
-    given, otherwise the resolved settings' ``schema_name`` (``"taskq"`` when
-    the settings never configured one). An explicit schema that disagrees with
-    the client is refused here rather than discovered on the first page view,
-    because the two halves would then read one schema and write another.
-
-    The client outranks the settings: a client may itself have been built from
-    settings, and its schema is the one its pool, backend, and enqueues use, so
-    inheriting it is the only answer that keeps reads and writes together.
-    """
-    if client is not None:
-        if schema is not None and schema != client.schema:
-            raise ValueError(
-                f"schema={schema!r} does not match the TaskQ client's schema "
-                f"{client.schema!r}; omit schema to inherit the client's"
-            )
-        return require_schema(client.schema)
-    return require_schema(schema if schema is not None else settings_schema)
+    """Resolve and validate the wiring schema via the shared client-wiring helper."""
+    return resolve_client_schema(schema, client, settings_schema)
 
 
 def _reject_client_resource_conflicts(

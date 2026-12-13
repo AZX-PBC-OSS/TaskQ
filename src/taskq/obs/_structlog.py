@@ -205,6 +205,12 @@ preserved``,
 ``pool-drain-error``, ``client-teardown-close-error``,
 ``provider-teardown-close-error``,
 ``provider-teardown-close-timeout``,
+``sse-redis-unavailable``,             ANOMALY     A live HTTP progress
+``sse-redis-resubscribe-failed``,                   stream could not follow
+``progress-stream-resolver-``                       the Redis resource its
+``not-reinvocable``                                 owner reports (or cannot
+                                                   re-invoke the host's
+                                                   resolver mid-stream).
 ``dev-worker-exit``,
 ``dev-import-failed``,
 ``*-handler-unavailable``,
@@ -511,6 +517,14 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "client-teardown-close-error",
         "provider-teardown-close-error",
         "provider-teardown-close-timeout",
+        # A live HTTP progress stream that could not follow the Redis resource
+        # its owner reports, or whose host resolver cannot be re-invoked. All
+        # three are emitted at WARNING today, so they survive every level by the
+        # level rule alone; classification is what keeps a re-levelled call
+        # site deliberate rather than silently suppressed.
+        "sse-redis-unavailable",
+        "sse-redis-resubscribe-failed",
+        "progress-stream-resolver-not-reinvocable",
         "pool-release-failed",
         "pool-conn-dead-on-acquire",
         "slot-pool-acquire-failed",

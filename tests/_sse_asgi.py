@@ -42,6 +42,7 @@ import asyncio
 import contextlib
 from collections.abc import AsyncGenerator, Iterable, Set
 from typing import Any
+from urllib.parse import urlsplit
 
 import pytest
 from sse_starlette.sse import AppStatus
@@ -146,16 +147,22 @@ async def settled_sse_shutdown_watcher(
 
 
 def _asgi_http_scope(path: str, *, method: str = "GET") -> dict[str, Any]:
-    """A minimal ASGI 2.3 HTTP scope matching uvicorn's advertised spec version."""
+    """A minimal ASGI 2.3 HTTP scope matching uvicorn's advertised spec version.
+
+    A query string in *path* is split into ``query_string`` the way a server
+    does, so a drive can exercise a route's query parameters; ``raw_path``
+    carries the path alone, as the ASGI spec defines it.
+    """
+    split = urlsplit(path)
     return {
         "type": "http",
         "asgi": {"version": "3.0", "spec_version": "2.3"},
         "http_version": "1.1",
         "method": method,
         "scheme": "http",
-        "path": path,
-        "raw_path": path.encode("ascii"),
-        "query_string": b"",
+        "path": split.path,
+        "raw_path": split.path.encode("ascii"),
+        "query_string": split.query.encode("ascii"),
         "root_path": "",
         "headers": [(b"host", b"test")],
         "client": ("127.0.0.1", 1234),

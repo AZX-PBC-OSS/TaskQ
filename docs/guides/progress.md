@@ -480,23 +480,88 @@ paths shown above, which only apply when you mount `taskq.web.progress.create_ro
 yourself at a different prefix. Without Redis configured, the stream endpoint returns
 `503 {"error": "redis_not_configured"}` while the `/state` poll endpoint still works.
 
+### Serving from a live `TaskQ` client
+
+An app that already holds a `TaskQ` client can pass it instead of wiring the pool, the Redis
+client, the readiness check, and the schema by hand:
+
+```python no-exec - fragment: tq, app, and auth_dependency belong to the host
+progress_router = create_router(
+    client=tq,  # the taskq.TaskQ instance this app already owns
+    auth_dependency=require_authenticated_user,  # still required outside dev
+)
+
+app.include_router(progress_router, prefix="/jobs")
+```
+
+The client is the single owner of its pool, its Redis client, and its schema, so `client=` is
+mutually exclusive with all six resource parameters: `pg_pool`, `redis_client`,
+`resolve_pg_pool`, `resolve_redis_client`, `pool_readiness`, and `resolve_schema`. Passing any
+of them alongside `client=` raises `ValueError` at construction and names every conflicting
+argument. An explicit `None` is the omitted value, so forwarding an optional setting is fine.
+`auth_dependency`, `authorize_job`, `session_verifier`, `sse_heartbeat_interval`,
+`max_sse_connections`, `include_in_schema`, and `route_class` compose freely with it.
+
+Construction reads only `client.schema`, so the router may be built before `await tq.open()`.
+An explicit `schema` that matches the client's is accepted as confirmation; a different one
+raises `ValueError`. While the client is not open, both routes answer
+`503 {"detail": "postgres_unavailable"}` with `Retry-After: 2`, and an active stream ends
+without `event: done` so its browser reconnects. An open client without Redis still serves
+`/state` and answers the stream with `503 {"error": "redis_not_configured"}`. Reopening a
+client that supports reopening restores both without re-wiring the router. A client that
+delegates credential-provider teardown serves one lifecycle instead; replace that client and
+its router rather than calling `open()` after `close()`. The router never closes the client or
+anything the client owns.
+
+### What follows a credential rotation
+
+`TaskQ.reload_credentials()` swaps the client's PostgreSQL pool and Redis client in place. An
+active stream follows both:
+
+- The live Redis client is re-read before every broker read. When it is a different client, the
+  retired subscription is closed without `UNSUBSCRIBE` (redis-py's unsubscribe would dial the
+  pool the owner just retired) and the replacement is subscribed, preserving the stream's dedup
+  cursor, authorization, and SSE slot.
+- In tree mode (`include_children=true`) the live PostgreSQL pool is re-read before every
+  reconciliation read and every descendant liveness read. A rotation that lands between the
+  root read and the liveness read is followed by the next read rather than surfacing as a
+  closed-pool error.
+
+A host resolver is re-invoked mid-stream only when its own shape permits it: zero parameters,
+or exactly one `request: Request` parameter with no default and no `Annotated` metadata, sync
+or async. That is the boundary between FastAPI's request-entry dependency injection and the
+direct live resolver an already-open stream calls. A resolver with a nested `Depends`, a yield
+body, an injected header, or extra parameters is never re-invoked after the response starts:
+the stream keeps the handle its request resolved, logs
+`progress-stream-resolver-not-reinvocable` once per router per resource kind, and ends at its
+next broker or database error so the browser reconnects onto the live resource. An
+`app.dependency_overrides` entry is honoured, and the override itself participates in the
+shape check.
+
+The Redis publish is fire-and-forget, so a publish that lands while a stream is resubscribing
+is not replayed to that stream. A single-job stream simply shows the next published event, and
+a dropped terminal publish leaves that stream open until the browser disconnects, while
+`/state` still returns the durable terminal row. Tree mode narrows the gap because its
+heartbeat reconciliation re-reads the root row and the descendant liveness from PostgreSQL.
+
 ### `create_router()` parameters
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `pg_pool` | `asyncpg.Pool \| None` | `None` | Connection pool for snapshot reads. May be omitted when `resolve_pg_pool` supplies the live pool per request; one of the two is required (`ValueError` otherwise). |
-| `redis_client` | `redis.asyncio.Redis \| None` | `None` | Redis client. Pass `None` to disable streaming (SSE returns 503). |
-| `schema` | `str \| None` | `None` (the resolved settings' `schema_name`, `"taskq"` unless configured) | PostgreSQL schema; must match the backend. When omitted, derived from the resolved settings' `schema_name` so a host that supplies settings does not repeat the schema here. `resolve_schema`, when given, remains the per-request runtime authority. |
+| `pg_pool` | `asyncpg.Pool \| None` | `None` | Connection pool for snapshot reads. May be omitted when `resolve_pg_pool` or `client` supplies the live pool per request; one of the three is required (`ValueError` otherwise). Rejected alongside `client=`. |
+| `redis_client` | `redis.asyncio.Redis \| None` | `None` | Redis client. Pass `None` to disable streaming (SSE returns 503). Rejected alongside `client=`, which supplies its own live handle. |
+| `schema` | `str \| None` | `None` (the client's schema when `client=` is given, otherwise the resolved settings' `schema_name`, `"taskq"` unless configured) | PostgreSQL schema; must match the backend. When omitted, inherited from `client=` or derived from the resolved settings' `schema_name`, so a host that supplies either does not repeat the schema here. An explicit value that disagrees with the client's raises `ValueError`. `resolve_schema`, when given, remains the per-request runtime authority. |
 | `settings` | `TaskQSettings \| Mapping[str, str \| None] \| None` | `None` | Where the router's settings come from: a loaded `TaskQSettings` (used as given, zero `os.environ`/`.env` reads), a mapping of settings field names to raw values (resolved through `load_with_overrides`, so unknown field names raise `ValueError` and unnamed fields keep their ambient values), or `None` (default) for the environment/`.env` cascade. Drives the schema default, fail-closed auth gate, pool-checkout timeout, and SSE connection cap. See [Programmatic settings](#programmatic-settings). |
+| `client` | `TaskQ \| None` | `None` | A `TaskQ` client the router should serve from. It supplies the live pool, the live Redis client, the per-keepalive readiness check, and the schema, so it cannot be combined with `pg_pool`, `redis_client`, `resolve_pg_pool`, `resolve_redis_client`, `pool_readiness`, or `resolve_schema` (`ValueError` naming every conflict). Construction reads only `client.schema`, so the router may be built before `await client.open()`. A closed or never-opened client answers `503 postgres_unavailable` until the host reopens a client that supports reopening. See [Serving from a live `TaskQ` client](#serving-from-a-live-taskq-client). |
 | `auth_dependency` | `Callable \| None` | `None` | FastAPI `Depends`-compatible callable applied to all routes. Outside dev (the resolved settings' environment is not `dev`/`development`) the factory raises `RuntimeError` when omitted: the default is not usable in non-dev unless `progress_require_auth` is false on the resolved settings (`TASKQ_PROGRESS_REQUIRE_AUTH=false` through the environment or an injected instance) — only for mounts behind an authenticating ingress. Serving without auth always logs a `progress-router-no-auth` warning. |
 | `authorize_job` | `JobAuthorizer \| None` | `None` | Optional async per-job authorization hook (`Callable[[Request, UUID], Coroutine[Any, Any, bool]]`) for multi-tenant deployments. Validated at `create_router()` time: must be an `async def` callable (`async def` function, bound async method, `functools.partial` wrapping one, or callable object with `async def __call__`); non-callables and synchronous callables raise `TypeError`. Runs at handler entry on both endpoints (after FastAPI dependency resolution) before checking Redis availability, acquiring SSE slots, subscribing to Redis, or querying Postgres, and re-runs on live SSE streams on a heartbeat-bounded cadence. Does not replace or bypass `auth_dependency`. See [Per-job authorization (multi-tenant)](#per-job-authorization-multi-tenant). |
 | `session_verifier` | `Callable[[Request], Awaitable[bool]] \| None` | `None` | Async re-check for long-lived streams: invoked before every streamed event and at every keepalive tick, a `False` (or raising) result ends the stream, so a session revoked mid-stream stops receiving frames within one keepalive interval, capped at 60 s. When omitted, the router derives it from the `session_verifier` attribute taskq's `create_auth_dependency`/`token_auth` attach to the callable they return; a custom `auth_dependency` without that attribute logs a `progress-stream-no-session-verifier` warning and streams authenticate once, at subscribe only. |
 | `sse_heartbeat_interval` | `timedelta` | `timedelta(seconds=15)` | Interval for keepalive SSE comments. The keepalive tick is also the session and per-job authorization re-check cadence, so the effective interval is capped at 60 s: a revoked session or tenant grant ends a quiet stream within at most 60 s, whatever this is set to. |
 | `max_sse_connections` | `int \| None` | `None` (the resolved settings' `progress_max_sse_connections`, default 50) | Maximum concurrent progress streams this mounted router will serve; further connections get HTTP 429. Each router owns a separate budget, so mounts never consume one another's permits. Each stream holds a Redis pubsub subscription and an asyncio task for as long as the client stays connected. See [admin-ui.md: SSE connection limits](admin-ui.md#sse-connection-limits). |
-| `resolve_pg_pool` | `Callable[[Request], asyncpg.Pool \| None] \| None` | `None` | Per-request resolver for the pool, used instead of `pg_pool` when given. A host whose pool is replaced while it runs (`taskq ui serve` rebuilds it on a credential rotation) resolves the live one per request. A FastAPI dependency: it may declare `request: Request`. A resolver that reports no pool (`None`, or `AdminPoolUnavailableError` for a closed `TaskQ` client, a public export of both `taskq.web.progress` and `taskq.web.admin`) answers `503 {"detail": "postgres_unavailable"}` with `Retry-After: 2`. |
-| `pool_readiness` | `Callable[[Request], bool] \| None` | `None` | Optional cheap, synchronous liveness check for an already-started stream. The embedded admin checks its live primary pool so closing its client ends the Redis-backed stream at the next keepalive. |
-| `resolve_schema` | `Callable[[Request], str] \| None` | `None` | Per-request schema resolver. The embedded admin uses it so replacing the mounted bundle also moves nested progress reads onto the replacement's schema. A FastAPI dependency: it may declare `request: Request`. |
-| `resolve_redis_client` | `Callable[[Request], Any] \| None` | `None` | Per-request resolver for the Redis client, used instead of `redis_client` when given — same credential-rotation pattern as `resolve_pg_pool`. A FastAPI dependency: it may declare `request: Request`. |
+| `resolve_pg_pool` | `Callable[..., asyncpg.Pool \| Awaitable[asyncpg.Pool \| None] \| None] \| None` | `None` | Per-request resolver for the pool, used instead of `pg_pool` when given. A host whose pool is replaced while it runs (`taskq ui serve` rebuilds it on a credential rotation) resolves the live one per request. A FastAPI dependency: it may declare zero parameters or `request: Request`, sync or `async`. A resolver that reports no pool (`None`, or `AdminPoolUnavailableError` for a closed `TaskQ` client, a public export of both `taskq.web.progress` and `taskq.web.admin`) answers `503 {"detail": "postgres_unavailable"}` with `Retry-After: 2`. Rejected alongside `client=`, and an already-open stream re-invokes it only when its shape allows the mid-stream call described under [What follows a credential rotation](#what-follows-a-credential-rotation). |
+| `pool_readiness` | `Callable[[Request], bool] \| None` | `None` | Optional cheap, synchronous liveness check for an already-started stream. The embedded admin checks its live primary pool so closing its client ends the Redis-backed stream at the next keepalive. Rejected alongside `client=`, whose lifecycle is the readiness check. |
+| `resolve_schema` | `Callable[[Request], str] \| None` | `None` | Per-request schema resolver. The embedded admin uses it so replacing the mounted bundle also moves nested progress reads onto the replacement's schema. A FastAPI dependency: it may declare `request: Request`. Rejected alongside `client=`. |
+| `resolve_redis_client` | `Callable[..., Any] \| None` | `None` | Per-request resolver for the Redis client, used instead of `redis_client` when given, following the same credential-rotation pattern as `resolve_pg_pool`. A FastAPI dependency: it may declare zero parameters or `request: Request`, sync or `async`, and an already-open stream re-invokes it under the same shape rules as `resolve_pg_pool`. Rejected alongside `client=`. |
 | `include_in_schema` | `bool` | `False` | Whether this router's routes appear in the host app's OpenAPI schema. Streaming endpoints make poor codegen targets (the SSE wire shape is not expressible as a JSON schema), so the routes stay out unless a host explicitly opts in. |
 | `route_class` | `type[HeadForGetRoute]` | `HeadForGetRoute` | The `APIRoute` subclass every route is built with. The admin bundle passes its own subclass so an admin progress request renders the admin's error surfaces ahead of a host exception handler; leave the default when mounting the router yourself. |
 

@@ -11,6 +11,7 @@ doubled internal collaborators.
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -30,7 +31,9 @@ from taskq import TaskQ
 from taskq._ids import new_base62, new_job_id, new_uuid
 from taskq._json import dumps_str
 from taskq.actor import actor
+from taskq.constants import progress_channel
 from taskq.migrate import apply_pending
+from taskq.progress import ProgressEvent
 from taskq.testing.assertions import wait_for_condition
 from taskq.web.admin import (
     AdminBundle,
@@ -47,6 +50,9 @@ from tests._sse_asgi import (
 )
 from tests._sse_asgi import (
     open_sse_stream as _drive_admin_stream,
+)
+from tests._sse_asgi import (
+    parse_sse_frames as _parse_sse_frames,
 )
 from tests.web_admin._fixtures import live_lifespan
 
@@ -268,6 +274,90 @@ async def _seed_progress_job(pool: asyncpg.Pool, *, progress_seq: int) -> uuid.U
             dumps_str({"step": progress_seq}),
         )
     return job_id
+
+
+async def _set_job_progress(
+    pool: asyncpg.Pool,
+    job_id: uuid.UUID,
+    *,
+    progress_seq: int,
+    status: str,
+    progress_state: dict[str, object],
+) -> None:
+    """Move one seeded job's durable row, the way a consumer's flush would."""
+    async with pool.acquire() as conn:
+        await conn.execute(
+            f"UPDATE {_SCHEMA_LABEL}.jobs SET status = $2, progress_seq = $3, "  # noqa: S608  # Why: fixture-owned schema identifier; values are $N-bound.
+            "progress_state = $4::jsonb WHERE id = $1",
+            job_id,
+            status,
+            progress_seq,
+            dumps_str(progress_state),
+        )
+
+
+def _recording_redis_factory(redis_url: str, built: list[Any]) -> Callable[[], Awaitable[Any]]:
+    """A Redis factory that records every handle it builds, so a rotation is observable."""
+
+    async def _build() -> Any:
+        import redis.asyncio as redis_async
+
+        client = redis_async.from_url(redis_url)
+        built.append(client)
+        return client
+
+    return _build
+
+
+async def _publish_progress(
+    redis_client: Any,
+    *,
+    channel: str,
+    job_id: uuid.UUID,
+    seq: int,
+    status: str = "running",
+    terminal: bool = False,
+) -> None:
+    """Publish one progress envelope the way a running consumer does."""
+    event = ProgressEvent(
+        kind="state_change" if terminal else "progress",
+        job_id=job_id,
+        actor="assembled_progress_actor",
+        ts=datetime.now(UTC),
+        seq=seq,
+        status=status,
+        terminal=terminal,
+    )
+    await redis_client.publish(channel, event.model_dump_json(exclude_none=True))
+
+
+def _event_frames(frames: list[str]) -> list[dict[str, str]]:
+    """The event frames a drive collected, keepalive comments dropped."""
+    return [frame for frame in _parse_sse_frames("".join(frames).splitlines()) if "event" in frame]
+
+
+def _keepalive_count(frames: list[str]) -> int:
+    """How many keepalive comments a drive has collected so far."""
+    return sum(1 for frame in frames if ": keepalive" in frame)
+
+
+async def _wait_for_rotated_subscription(
+    frames: list[str], *, settled: int, description: str
+) -> None:
+    """Wait until the stream has completed two read cycles on its new subscription.
+
+    A keepalive follows a full broker read cycle, and a cycle begins by settling
+    the live Redis generation. Two keepalives past the count observed when the
+    rotation returned therefore cannot be a frame that was already in flight:
+    the stream has resubscribed on the replacement handle and is reading from it.
+    Publishing only after this point keeps a fire-and-forget publish from racing
+    the resubscribe, which would drop the event rather than prove anything.
+    """
+    await wait_for_condition(
+        lambda: _keepalive_count(frames) >= settled + 2,
+        description=description,
+        timeout=15.0,
+    )
 
 
 @pytest.mark.asyncio
@@ -853,13 +943,14 @@ async def test_closing_client_ends_nested_progress_stream(
     Redis ownership mode, without relying on the broker handle being closed."""
     import redis.asyncio as redis_async
 
+    import taskq.web._stream_broker as broker_module
     import taskq.web.progress as progress_module
 
     monkeypatch.setattr(progress_module, "_SSE_HEARTBEAT_CAP_SECS", 0.05)
     # Keep the 50ms heartbeat cadence so closing the client ends the stream
     # promptly, while widening broker-read grace so parallel coverage shards
     # do not trip sse-redis-read-timeout on scheduling jitter mid-stream.
-    monkeypatch.setattr(progress_module, "_BROKER_READ_GRACE_SECS", 2.0)
+    monkeypatch.setattr(broker_module, "BROKER_READ_GRACE_SECS", 2.0)
     supplied_redis = redis_async.from_url(redis_url) if redis_shape == "client" else None
     tq, _built = _rotating_client(
         pg_dsn,
@@ -895,6 +986,421 @@ async def test_closing_client_ends_nested_progress_stream(
             await asyncio.gather(drive, return_exceptions=True)
         if supplied_redis is not None:
             await supplied_redis.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+async def test_standalone_client_router_follows_rotation_and_client_lifecycle(
+    pool: asyncpg.Pool, pg_dsn: str, redis_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A standalone ``create_router(client=tq)`` built before ``open()`` answers
+    503 until the client opens, keeps an active single-job stream alive across
+    a real rotation of both the PostgreSQL pool and the Redis client, ends a
+    second stream without ``event: done`` when the client closes, and serves
+    again when it reopens without re-wiring.
+
+    The opening read goes through the client's live pool, and the post-rotation
+    event is published through the client's replacement Redis handle. The
+    rotation closes both handles the stream opened on, so the frames before
+    ``done`` are what prove the stream followed them.
+    """
+    import taskq.web.progress as progress_module
+
+    monkeypatch.setattr(progress_module, "_SSE_HEARTBEAT_CAP_SECS", 0.2)
+
+    redis_clients: list[Any] = []
+    tq, built = _rotating_client(
+        pg_dsn,
+        max_size=4,
+        redis_factory=_recording_redis_factory(redis_url, redis_clients),
+    )
+    app = FastAPI()
+    app.include_router(create_progress_router(client=tq), prefix="/jobs")
+    first_job = await _seed_progress_job(pool, progress_seq=1)
+    frames: list[str] = []
+    hold = asyncio.Event()
+    opened = asyncio.Event()
+    second_frames: list[str] = []
+    second_hold = asyncio.Event()
+    second_opened = asyncio.Event()
+    drive: asyncio.Task[int] | None = None
+    closing_drive: asyncio.Task[int] | None = None
+    try:
+        async with _admin_client(app) as client:
+            unopened = await client.get(f"/jobs/api/job/{first_job}/state")
+            assert unopened.status_code == 503, unopened.text[:200]
+            assert unopened.json() == {"detail": "postgres_unavailable"}
+            assert unopened.headers["retry-after"] == "2"
+
+            await tq.open()
+            ready = await client.get(f"/jobs/api/job/{first_job}/state")
+            assert ready.status_code == 200, ready.text[:200]
+            assert ready.json()["progress_seq"] == 1
+
+            drive = asyncio.create_task(
+                _drive_admin_stream(
+                    app,
+                    f"/jobs/api/job/{first_job}/progress/stream",
+                    hold_until=hold,
+                    opened=opened,
+                    frames=frames,
+                    timeout=60.0,
+                )
+            )
+            await asyncio.wait_for(opened.wait(), timeout=5.0)
+            retired_pool = built[0]
+            retired_redis = tq.redis_client
+
+            await tq.reload_credentials()
+
+            assert retired_pool.is_closing(), "the rotation must close the pool it replaced"
+            assert tq.pg_pool is built[1]
+            assert tq.redis_client is not retired_redis
+            assert redis_clients == [retired_redis, tq.redis_client]
+
+            channel = progress_channel(_SCHEMA_LABEL, first_job)
+            keepalives = _keepalive_count(frames)
+            await _wait_for_rotated_subscription(
+                frames,
+                settled=keepalives,
+                description="the stream resubscribed on the replacement Redis handle",
+            )
+            await _publish_progress(tq.redis_client, channel=channel, job_id=first_job, seq=2)
+            await wait_for_condition(
+                lambda: any("event: progress" in frame and '"seq":2' in frame for frame in frames),
+                description="the rotated stream delivered the post-rotation progress event",
+                timeout=15.0,
+            )
+
+            await _set_job_progress(
+                tq.pg_pool,
+                first_job,
+                progress_seq=3,
+                status="succeeded",
+                progress_state={"step": 3},
+            )
+            await _publish_progress(
+                tq.redis_client,
+                channel=channel,
+                job_id=first_job,
+                seq=3,
+                status="succeeded",
+                terminal=True,
+            )
+            await wait_for_condition(
+                lambda: any("event: done" in frame for frame in frames),
+                description="the rotated stream completed after its terminal event",
+                timeout=15.0,
+            )
+            assert await asyncio.wait_for(drive, timeout=10.0) == 200
+            drive = None
+
+            first_events = _event_frames(frames)
+            assert [frame["event"] for frame in first_events] == [
+                "progress",
+                "progress",
+                "terminal",
+                "done",
+            ], first_events
+
+            second_job = await _seed_progress_job(tq.pg_pool, progress_seq=1)
+            closing_drive = asyncio.create_task(
+                _drive_admin_stream(
+                    app,
+                    f"/jobs/api/job/{second_job}/progress/stream",
+                    hold_until=second_hold,
+                    opened=second_opened,
+                    frames=second_frames,
+                    timeout=60.0,
+                )
+            )
+            await asyncio.wait_for(second_opened.wait(), timeout=5.0)
+
+            await tq.close()
+
+            assert await asyncio.wait_for(closing_drive, timeout=10.0) == 200
+            closing_drive = None
+            assert [frame["event"] for frame in _event_frames(second_frames)] == ["progress"], (
+                "closing the client must end the stream without event: done"
+            )
+
+            closed = await client.get(f"/jobs/api/job/{second_job}/state")
+            assert closed.status_code == 503, closed.text[:200]
+            assert closed.json() == {"detail": "postgres_unavailable"}
+
+            await tq.open()
+            reopened = await client.get(f"/jobs/api/job/{second_job}/state")
+            assert reopened.status_code == 200, reopened.text[:200]
+            assert (
+                await _drive_admin_stream(
+                    app, f"/jobs/api/job/{second_job}/progress/stream", timeout=10.0
+                )
+                == 200
+            ), "reopening the client must restore the stream on the same router"
+    finally:
+        hold.set()
+        second_hold.set()
+        for pending in (drive, closing_drive):
+            if pending is not None and not pending.done():
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+        await tq.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+async def test_nested_admin_tree_stream_reconciles_on_the_replacement_pool(
+    pool: asyncpg.Pool, pg_dsn: str, redis_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A nested admin tree stream follows a real credential rotation on both
+    stores: a live progress event arrives through the replacement Redis handle,
+    and a root that goes terminal only in the replacement PostgreSQL pool, with
+    no terminal publish, is caught by the heartbeat reconciliation.
+
+    The reconciliation answer is the frame whose payload is the row's
+    ``progress_state``, so a terminal frame carrying the new step proves the
+    stream read the replacement pool rather than a published message.
+    """
+    import taskq.web.progress as progress_module
+
+    monkeypatch.setattr(progress_module, "_SSE_HEARTBEAT_CAP_SECS", 0.2)
+
+    redis_clients: list[Any] = []
+    tq, built = _rotating_client(
+        pg_dsn,
+        max_size=4,
+        redis_factory=_recording_redis_factory(redis_url, redis_clients),
+    )
+    app, _bundle = _client_wired_admin_app(tq)
+    frames: list[str] = []
+    hold = asyncio.Event()
+    opened = asyncio.Event()
+    drive: asyncio.Task[int] | None = None
+    try:
+        async with live_lifespan(app), _admin_client(app):
+            root_job = await _seed_progress_job(tq.pg_pool, progress_seq=1)
+            drive = asyncio.create_task(
+                _drive_admin_stream(
+                    app,
+                    f"/admin/jobs/api/job/{root_job}/progress/stream?include_children=true",
+                    hold_until=hold,
+                    opened=opened,
+                    frames=frames,
+                    timeout=60.0,
+                )
+            )
+            await asyncio.wait_for(opened.wait(), timeout=5.0)
+            retired_redis = tq.redis_client
+
+            await tq.reload_credentials()
+
+            assert built[0].is_closing(), "the rotation must close the pool it replaced"
+            assert tq.pg_pool is built[1]
+            assert tq.redis_client is not retired_redis
+            assert redis_clients == [retired_redis, tq.redis_client]
+
+            keepalives = _keepalive_count(frames)
+            await _wait_for_rotated_subscription(
+                frames,
+                settled=keepalives,
+                description="the tree stream resubscribed on the replacement Redis handle",
+            )
+            await _publish_progress(
+                tq.redis_client,
+                channel=progress_channel(_SCHEMA_LABEL, root_job),
+                job_id=root_job,
+                seq=2,
+            )
+            await wait_for_condition(
+                lambda: any('"seq":2' in frame for frame in frames),
+                description="the tree stream delivered an event from the replacement Redis client",
+                timeout=15.0,
+            )
+
+            await _set_job_progress(
+                tq.pg_pool,
+                root_job,
+                progress_seq=3,
+                status="succeeded",
+                progress_state={"step": 3},
+            )
+            await wait_for_condition(
+                lambda: any("event: done" in frame for frame in frames),
+                description="reconciliation read the replacement pool and closed the tree",
+                timeout=15.0,
+            )
+            assert await asyncio.wait_for(drive, timeout=10.0) == 200
+            drive = None
+
+            events = _event_frames(frames)
+            kinds = [frame["event"] for frame in events]
+            assert kinds[-1] == "done", kinds
+            assert kinds.count("terminal") == 1, kinds
+            published = [
+                position
+                for position, frame in enumerate(events)
+                if frame["event"] == "progress" and '"seq":2' in frame["data"]
+            ]
+            assert len(published) == 1, kinds
+            assert published[0] < kinds.index("terminal"), (
+                "the event from the replacement Redis client must arrive before the reconciled terminal"
+            )
+            terminal = next(frame for frame in events if frame["event"] == "terminal")
+            assert json.loads(terminal["data"]) == {"step": 3}, (
+                "the terminal frame must carry the row the replacement pool read"
+            )
+    finally:
+        hold.set()
+        if drive is not None and not drive.done():
+            drive.cancel()
+            await asyncio.gather(drive, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+async def test_stacked_host_pool_override_survives_rotation_and_follows_a_swap(
+    pool: asyncpg.Pool, pg_dsn: str, redis_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The three-source admin stack: the client rotates its own pool and Redis
+    handle while a host ``pg_pool=`` override keeps serving the nested tree
+    stream.
+
+    The stream follows the client's replacement Redis client, keeps reading the
+    override across the rotation, moves onto a replacement override the host
+    assigns, and ends cleanly on ``TaskQ.close()`` without TaskQ closing either
+    host pool.
+    """
+    import taskq.web.progress as progress_module
+
+    monkeypatch.setattr(progress_module, "_SSE_HEARTBEAT_CAP_SECS", 0.2)
+
+    redis_clients: list[Any] = []
+    render_one = await asyncpg.create_pool(pg_dsn, min_size=0, max_size=4)
+    render_two = await asyncpg.create_pool(pg_dsn, min_size=0, max_size=4)
+    assert render_one is not None
+    assert render_two is not None
+    tq, built = _rotating_client(
+        pg_dsn,
+        max_size=4,
+        redis_factory=_recording_redis_factory(redis_url, redis_clients),
+    )
+    app, bundle = _client_wired_admin_app(tq, pg_pool=render_one)
+    frames: list[str] = []
+    hold = asyncio.Event()
+    opened = asyncio.Event()
+    second_frames: list[str] = []
+    second_hold = asyncio.Event()
+    second_opened = asyncio.Event()
+    drive: asyncio.Task[int] | None = None
+    try:
+        async with live_lifespan(app), _admin_client(app):
+            assert bundle.pg_pool is render_one
+            assert app.state.taskq_pg_pool is render_one
+            root_job = await _seed_progress_job(tq.pg_pool, progress_seq=1)
+            drive = asyncio.create_task(
+                _drive_admin_stream(
+                    app,
+                    f"/admin/jobs/api/job/{root_job}/progress/stream?include_children=true",
+                    hold_until=hold,
+                    opened=opened,
+                    frames=frames,
+                    timeout=60.0,
+                )
+            )
+            await asyncio.wait_for(opened.wait(), timeout=5.0)
+            assert render_one.get_size() >= 1, (
+                "the opening read must go through the host's primary pool override"
+            )
+
+            retired_redis = tq.redis_client
+            await tq.reload_credentials()
+
+            assert built[0].is_closing(), "the rotation must close the pool it replaced"
+            assert tq.redis_client is not retired_redis
+            assert redis_clients == [retired_redis, tq.redis_client]
+            assert app.state.taskq_pg_pool is render_one, (
+                "a credential rotation must not move the host's primary pool override"
+            )
+            assert not render_one.is_closing()
+            assert render_two.get_size() == 0, (
+                "no read may reach the swapped-in pool before the host assigns it"
+            )
+
+            keepalives = _keepalive_count(frames)
+            await _wait_for_rotated_subscription(
+                frames,
+                settled=keepalives,
+                description="the stacked tree stream resubscribed on the replacement Redis handle",
+            )
+            await _publish_progress(
+                tq.redis_client,
+                channel=progress_channel(_SCHEMA_LABEL, root_job),
+                job_id=root_job,
+                seq=2,
+            )
+            await wait_for_condition(
+                lambda: any('"seq":2' in frame for frame in frames),
+                description="the stacked tree stream followed the client's Redis rotation",
+                timeout=15.0,
+            )
+
+            app.state.taskq_pg_pool = render_two
+            await _set_job_progress(
+                built[1],
+                root_job,
+                progress_seq=3,
+                status="succeeded",
+                progress_state={"step": 3},
+            )
+            await wait_for_condition(
+                lambda: (
+                    render_two.get_size() >= 1 and any("event: done" in frame for frame in frames)
+                ),
+                description="the tree stream reconciled on the swapped-in pool and closed",
+                timeout=20.0,
+            )
+            assert await asyncio.wait_for(drive, timeout=10.0) == 200
+            drive = None
+            assert [frame["event"] for frame in _event_frames(frames)][-2:] == [
+                "terminal",
+                "done",
+            ], _event_frames(frames)
+            assert not render_one.is_closing()
+            assert not render_two.is_closing()
+
+            still_running = await _seed_progress_job(built[1], progress_seq=1)
+            drive = asyncio.create_task(
+                _drive_admin_stream(
+                    app,
+                    f"/admin/jobs/api/job/{still_running}/progress/stream?include_children=true",
+                    hold_until=second_hold,
+                    opened=second_opened,
+                    frames=second_frames,
+                    timeout=60.0,
+                )
+            )
+            await asyncio.wait_for(second_opened.wait(), timeout=5.0)
+
+            await tq.close()
+
+            assert await asyncio.wait_for(drive, timeout=10.0) == 200, (
+                "closing the client must end the active tree stream cleanly"
+            )
+            drive = None
+            assert "done" not in [frame["event"] for frame in _event_frames(second_frames)]
+            assert not render_one.is_closing(), "TaskQ must never close a host primary pool"
+            assert not render_two.is_closing(), "TaskQ must never close the swapped-in host pool"
+            for host_pool in (render_one, render_two):
+                async with host_pool.acquire() as conn:
+                    assert await conn.fetchval("SELECT 1") == 1
+    finally:
+        hold.set()
+        second_hold.set()
+        if drive is not None and not drive.done():
+            drive.cancel()
+            await asyncio.gather(drive, return_exceptions=True)
+        await render_one.close()
+        await render_two.close()
 
 
 @pytest.mark.asyncio

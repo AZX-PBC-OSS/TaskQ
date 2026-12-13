@@ -8,6 +8,12 @@ Most tests exercise the generator directly via ``async for`` to avoid blocking
 the TestClient with an infinite SSE keepalive loop.  HTTP-layer tests use only
 terminal scenarios where the generator exits naturally, or read until a
 specific marker and then close the connection.
+
+Rotation and resolver re-invocation under an open stream are pinned in
+``tests/web_progress/test_rotation.py``, and a router wired from a held ``TaskQ``
+client in ``tests/web_progress/test_client_wiring.py``; this module keeps the
+wire format, cursors, polling, authorization, cleanup, and bounded-close
+coverage.
 """
 
 import asyncio
@@ -22,7 +28,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
 from unittest.mock import MagicMock
-from uuid import UUID
 
 import pytest
 
@@ -35,6 +40,7 @@ from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from sse_starlette.event import ServerSentEvent
 
+import taskq.web._stream_broker as broker_mod
 import taskq.web.progress as progress_mod
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.client._taskq import orjson_response_class
@@ -48,130 +54,25 @@ from taskq.web.progress import (
     create_router,
 )
 from tests._sse_asgi import settled_sse_shutdown_watcher
+from tests.web_progress.conftest import EXHAUST as _EXHAUST
+from tests.web_progress.conftest import HEARTBEAT as _HEARTBEAT
+from tests.web_progress.conftest import JOB_ID as _JOB_ID
+from tests.web_progress.conftest import SCHEMA_LABEL as _SCHEMA_LABEL
+from tests.web_progress.conftest import StubAcquireCtx as _AcquireCtx
+from tests.web_progress.conftest import StubConn as _FakeConn
+from tests.web_progress.conftest import StubPool as _StubPool
+from tests.web_progress.conftest import StubPubSub as _StubPubSub
+from tests.web_progress.conftest import StubRedis as _StubRedis
+from tests.web_progress.conftest import make_progress_event as _make_event
+from tests.web_progress.conftest import mock_request as _mock_request
+from tests.web_progress.conftest import pg_row as _pg_row
+from tests.web_progress.conftest import redis_progress_msg as _redis_msg
 
 pytestmark = [pytest.mark.fastapi]
-_SCHEMA_LABEL = "taskq"
-_JOB_ID = UUID("00000000-0000-0000-0000-000000000001")
-_HEARTBEAT = timedelta(milliseconds=10)
 
 
-class _FakeConn:
-    def __init__(self, row: dict[str, Any] | None) -> None:
-        self._row = row
-
-    async def fetchrow(self, query: str, *args: object) -> dict[str, Any] | None:
-        return self._row
-
-
-class _AcquireCtx:
-    def __init__(self, conn: _FakeConn) -> None:
-        self._conn = conn
-
-    async def __aenter__(self) -> _FakeConn:
-        return self._conn
-
-    async def __aexit__(self, *args: object) -> None:
-        pass
-
-
-class _StubPool:
-    def __init__(self, row: dict[str, Any] | None) -> None:
-        self._row = row
-
-    def acquire(self, *, timeout: float | None = None) -> _AcquireCtx:
-        return _AcquireCtx(_FakeConn(self._row))
-
-
-def _pg_row(
-    *,
-    status: str = "running",
-    progress_seq: int = 5,
-    progress_state: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    return {
-        "status": status,
-        "progress_seq": progress_seq,
-        "progress_state": progress_state or {"step": 1},
-    }
-
-
-def _make_event(
-    *,
-    seq: int,
-    terminal: bool = False,
-    step: int = 1,
-) -> ProgressEvent:
-    return ProgressEvent(
-        v=1,
-        kind="progress" if not terminal else "state_change",
-        job_id=_JOB_ID,
-        actor="test_actor",
-        ts=datetime(2026, 1, 1, tzinfo=UTC),
-        seq=seq,
-        status="succeeded" if terminal else "running",
-        step=step,
-        percent=float(step * 10),
-        terminal=terminal,
-    )
-
-
-def _redis_msg(event: ProgressEvent) -> dict[str, Any]:
-    return {
-        "type": "message",
-        "channel": b"taskq:taskq:progress:" + str(_JOB_ID).encode(),
-        "data": event.model_dump_json(exclude_none=True).encode(),
-    }
-
-
-_EXHAUST = object()
-
-
-class _StubPubSub:
-    """Minimal redis PubSub duck-type for unit tests.
-
-    ``messages`` is a list of items:
-      - ``dict`` - a Redis message returned by get_message
-      - ``None`` - simulate a timeout (keepalive emitted)
-      - ``_EXHAUST`` - signals end-of-stream: subsequent calls return None
-    """
-
-    def __init__(self, messages: list[dict[str, Any] | object | None]) -> None:
-        self._messages = list(messages)
-        self._pos = 0
-        self.subscribed_channels: list[str | bytes] = []
-        self.unsubscribed = False
-        self.closed = False
-
-    async def subscribe(self, channel: str | bytes) -> None:
-        self.subscribed_channels.append(channel)
-
-    async def get_message(
-        self,
-        *,
-        ignore_subscribe_messages: bool = True,
-        timeout: float = 0,  # noqa: ASYNC109  # Why: mirrors redis-py PubSub.get_message signature; not a missing asyncio.timeout pattern.
-    ) -> dict[str, Any] | None:
-        if self._pos < len(self._messages):
-            item = self._messages[self._pos]
-            self._pos += 1
-            if item is _EXHAUST:
-                return None
-            return item  # type: ignore[return-value]  # Why: item is dict|None here; _EXHAUST was already handled.
-        return None
-
-    async def unsubscribe(self, channel: str | bytes) -> None:
-        self.unsubscribed = True
-
-    async def aclose(self) -> None:
-        self.closed = True
-
-
-class _StubRedis:
-    def __init__(self, pubsub: _StubPubSub) -> None:
-        self._pubsub = pubsub
-
-    def pubsub(self) -> _StubPubSub:
-        return self._pubsub
+# The shared PG, Redis, and envelope doubles live in conftest.py; the aliases
+# above keep this module's historical private names reading the same seams.
 
 
 class _HungPubSub(_StubPubSub):
@@ -189,10 +90,10 @@ class _HungPubSub(_StubPubSub):
         self._aclose_wait = asyncio.Event()  # never set - aclose() hangs forever
         self._subscribe_error = subscribe_error
 
-    async def subscribe(self, channel: str | bytes) -> None:
+    async def subscribe(self, *channels: str | bytes) -> None:
         if self._subscribe_error is not None:
             raise self._subscribe_error
-        await super().subscribe(channel)
+        await super().subscribe(*channels)
 
     async def aclose(self) -> None:
         self.aclose_calls += 1
@@ -238,12 +139,6 @@ def _make_stream_endpoint(
                 route.endpoint, pg_pool=pg_pool, redis_client=redis, schema=_SCHEMA_LABEL
             )
     raise AssertionError("progress stream route not found")
-
-
-def _mock_request() -> MagicMock:
-    request = MagicMock()
-    request.headers.get.return_value = None  # no Last-Event-ID header
-    return request
 
 
 def _assert_web_progress_timeout_event(captured: list[dict[str, Any]]) -> None:
@@ -886,7 +781,7 @@ async def test_subscribe_failure_503_uses_orjson_response_class(
 ) -> None:
     """Subscribe-failure 503 returns the shared orjson response class -
     status, Retry-After and body semantics unchanged."""
-    monkeypatch.setattr(progress_mod, "CLOSE_TIMEOUT_SECS", 0.05, raising=False)
+    monkeypatch.setattr(broker_mod, "CLOSE_TIMEOUT_SECS", 0.05)
     pubsub = _HungPubSub([], subscribe_error=ConnectionError("broker down"))
     endpoint = _make_stream_endpoint(_StubPool(_pg_row()), pubsub)
 
@@ -1157,9 +1052,9 @@ async def test_generator_releases_sse_slot_only_after_pubsub_cleanup() -> None:
     events: list[str] = []
 
     class _RecordingPubSub(_StubPubSub):
-        async def unsubscribe(self, channel: str | bytes) -> None:
+        async def unsubscribe(self, *channels: str | bytes) -> None:
             events.append("unsubscribe")
-            await super().unsubscribe(channel)
+            await super().unsubscribe(*channels)
 
         async def aclose(self) -> None:
             events.append("close")
@@ -1582,13 +1477,10 @@ async def test_sse_missing_terminal_key_defaults_to_progress() -> None:
 # Every pubsub close the SSE bridge initiates (generator finally :233,
 # subscribe-failed :342, PG-error :359, 404 :366) is bounded via
 # close_redis_bounded - the "every TaskQ-initiated close is bounded" claim
-# has no counterexamples. The shrink seam is the same module-global
-# monkeypatch convention as the other teardown tests. Why raising=False on
-# the setattr: unguarded the module has no CLOSE_TIMEOUT_SECS seam, so the
-# red state must demonstrate the cleanup wedge (outer timeout), not an
-# AttributeError from the shrink. Why the outer asyncio.timeout(5): unguarded
-# each path awaited pubsub.aclose() unbounded, so the red state wedges
-# instead of failing fast.
+# has no counterexamples. The shrink seam is the broker module's own
+# CLOSE_TIMEOUT_SECS global, patched where the close reads it.
+# Why the outer asyncio.timeout(5): unguarded each path awaited
+# pubsub.aclose() unbounded, so the red state wedges instead of failing fast.
 
 
 @pytest.mark.asyncio
@@ -1597,7 +1489,7 @@ async def test_generator_finally_bounds_hung_pubsub_close(
 ) -> None:
     """Generator finally (:233): a hung pubsub aclose() is bounded - the
     stream finalizer logs and completes instead of wedging."""
-    monkeypatch.setattr(progress_mod, "CLOSE_TIMEOUT_SECS", 0.05, raising=False)
+    monkeypatch.setattr(broker_mod, "CLOSE_TIMEOUT_SECS", 0.05)
     terminal_event = _make_event(seq=6, terminal=True)
     pubsub = _HungPubSub([_redis_msg(terminal_event)])
 
@@ -1616,7 +1508,7 @@ async def test_subscribe_failed_bounds_hung_pubsub_close(
 ) -> None:
     """Subscribe-failed path (:342): cleanup after a failed subscribe is
     bounded - the 503 response is returned instead of wedging."""
-    monkeypatch.setattr(progress_mod, "CLOSE_TIMEOUT_SECS", 0.05, raising=False)
+    monkeypatch.setattr(broker_mod, "CLOSE_TIMEOUT_SECS", 0.05)
     pubsub = _HungPubSub([], subscribe_error=ConnectionError("broker down"))
     endpoint = _make_stream_endpoint(_StubPool(_pg_row()), pubsub)
 
@@ -1635,7 +1527,7 @@ async def test_pg_error_bounds_hung_pubsub_close(
 ) -> None:
     """PG-error path (:359): cleanup is bounded and the original PG error is
     re-raised (bounded cleanup must not mask the primary exception)."""
-    monkeypatch.setattr(progress_mod, "CLOSE_TIMEOUT_SECS", 0.05, raising=False)
+    monkeypatch.setattr(broker_mod, "CLOSE_TIMEOUT_SECS", 0.05)
     pubsub = _HungPubSub([])
     endpoint = _make_stream_endpoint(_RaisingPool(ConnectionError("pg down")), pubsub)
 
@@ -1655,7 +1547,7 @@ async def test_job_not_found_bounds_hung_pubsub_close(
 ) -> None:
     """404 path (:366): cleanup is bounded and the 404 HTTPException is
     raised instead of wedging."""
-    monkeypatch.setattr(progress_mod, "CLOSE_TIMEOUT_SECS", 0.05, raising=False)
+    monkeypatch.setattr(broker_mod, "CLOSE_TIMEOUT_SECS", 0.05)
     pubsub = _HungPubSub([])
     endpoint = _make_stream_endpoint(_StubPool(None), pubsub)
 
@@ -1682,14 +1574,14 @@ async def test_pre_response_cleanup_bounds_hung_pubsub_unsubscribe(
             self.allow_unsubscribe = asyncio.Event()
             self.close_finished = asyncio.Event()
 
-        async def unsubscribe(self, channel: str | bytes) -> None:
+        async def unsubscribe(self, *channels: str | bytes) -> None:
             await self.allow_unsubscribe.wait()
 
         async def aclose(self) -> None:
             await super().aclose()
             self.close_finished.set()
 
-    monkeypatch.setattr(progress_mod, "CLOSE_TIMEOUT_SECS", 0.02)
+    monkeypatch.setattr(broker_mod, "CLOSE_TIMEOUT_SECS", 0.02)
     pubsub = _BlockedUnsubscribePubSub()
     endpoint = _make_stream_endpoint(_RaisingPool(ConnectionError("pg down")), pubsub)
 
@@ -1717,7 +1609,7 @@ class _BlockedFirstSubscribePubSub(_StubPubSub):
         self.entered = asyncio.Event()
         self._blocked = False
 
-    async def subscribe(self, channel: str | bytes) -> None:
+    async def subscribe(self, *channels: str | bytes) -> None:
         # One-shot by flag, not by ``subscribed_channels``: a cancelled first
         # subscribe never records its channel, so a channel-count guard would
         # park every later subscribe too and the retry could never proceed.
@@ -1725,7 +1617,7 @@ class _BlockedFirstSubscribePubSub(_StubPubSub):
             self._blocked = True
             self.entered.set()
             await asyncio.Event().wait()  # parks until the cancellation lands
-        await super().subscribe(channel)
+        await super().subscribe(*channels)
 
 
 class _BlockedFirstCheckoutPool(_StubPool):
@@ -1829,10 +1721,10 @@ async def test_repeat_cancellation_during_pre_response_cleanup_still_closes_pubs
             self.allow_unsubscribe = asyncio.Event()
             self.close_finished = asyncio.Event()
 
-        async def unsubscribe(self, channel: str | bytes) -> None:
+        async def unsubscribe(self, *channels: str | bytes) -> None:
             self.unsubscribe_started.set()
             await self.allow_unsubscribe.wait()
-            await super().unsubscribe(channel)
+            await super().unsubscribe(*channels)
 
         async def aclose(self) -> None:
             await super().aclose()
@@ -1877,9 +1769,9 @@ class _SpyClosePubSub(_StubPubSub):
         self.unsubscribe_calls = 0
         self.aclose_calls = 0
 
-    async def unsubscribe(self, channel: str | bytes) -> None:
+    async def unsubscribe(self, *channels: str | bytes) -> None:
         self.unsubscribe_calls += 1
-        await super().unsubscribe(channel)
+        await super().unsubscribe(*channels)
 
     async def aclose(self) -> None:
         self.aclose_calls += 1

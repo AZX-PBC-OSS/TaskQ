@@ -67,8 +67,8 @@ from sse_starlette.event import ServerSentEvent
 from taskq._ids import new_uuid
 from taskq.constants import progress_channel
 from taskq.testing.assertions import wait_for_condition
+from taskq.web._stream_broker import BROKER_READ_GRACE_SECS
 from taskq.web.progress import (
-    _BROKER_READ_GRACE_SECS,  # pyright: ignore[reportPrivateUsage]  # Why: the pin derives its budget from the loop's own read deadline.
     _event_generator,  # pyright: ignore[reportPrivateUsage]  # Why: adversarial review tests exercise the production generator directly rather than reimplementing it.
     _resolve_last_event_id,  # pyright: ignore[reportPrivateUsage]  # Why: pins the malformed Last-Event-ID branch, which no existing test covers.
     create_router,
@@ -289,7 +289,7 @@ async def test_wedged_broker_read_must_be_app_bounded() -> None:
     task = asyncio.create_task(_drain(gen))
     try:
         # Poll-asserted, not a fixed sleep: the loop's own app-level read
-        # deadline is heartbeat_secs + _BROKER_READ_GRACE_SECS = 0.05 + 0.5
+        # deadline is heartbeat_secs + BROKER_READ_GRACE_SECS = 0.05 + 0.5
         # = 0.55s (progress.py); the pin allows 3x that deadline (1.65s) for
         # the done-state to land — scheduling slack on top of the loop's own
         # bound. The unbounded shape this pins is still caught: a generator
@@ -309,7 +309,7 @@ async def test_wedged_broker_read_must_be_app_bounded() -> None:
                 "pending after 15 heartbeat intervals, pinning the Redis subscription, "
                 "the asyncio task and the SSE slot."
             ),
-            timeout=3 * (0.05 + _BROKER_READ_GRACE_SECS),
+            timeout=3 * (0.05 + BROKER_READ_GRACE_SECS),
         )
         assert task.done() and not task.cancelled(), (
             "CONTRACT: the SSE streaming loop must own an app-level deadline around "

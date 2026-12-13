@@ -10,6 +10,11 @@ and [Progress & Streaming guide](../guides/progress.md) for task-oriented walkth
 
 ::: taskq.web.progress
 
+The rendered `create_router` entry carries the full parameter contract, including the `client=`
+wiring rules and the six resource parameters it makes mutually exclusive. For the rotation
+behaviour an already-open stream follows, see
+[What follows a credential rotation](../guides/progress.md#what-follows-a-credential-rotation).
+
 ## Admin UI router factory
 
 ::: taskq.web.admin

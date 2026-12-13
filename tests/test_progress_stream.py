@@ -1077,6 +1077,51 @@ async def test_transport_resubscribes_when_a_rotation_retires_the_client(
     assert len(followed) == 1, captured
 
 
+async def test_transport_skips_unsubscribe_when_rotation_lands_after_the_terminal_frame() -> None:
+    """Final teardown re-checks the owner after the terminal event reaches its consumer."""
+    from taskq.client._transport import redis_event_stream
+
+    retired_client = MagicMock(spec=["pubsub"])
+    replacement_client = MagicMock(spec=["pubsub"])
+    retired_pubsub = _make_pubsub_mock(
+        [
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=1, kind="state_change", status="succeeded", terminal=True
+                ),
+            }
+        ]
+    )
+    retired_client.pubsub.return_value = retired_pubsub
+    live = [retired_client]
+
+    async def _decode(raw: str) -> ProgressEvent:
+        return ProgressEvent.model_validate_json(raw)
+
+    stream = redis_event_stream(
+        lambda: live[-1],
+        "chan",
+        0.01,
+        _decode,
+        None,
+        job_id=cast(JobId, _JOB_ID),
+    )
+    async with contextlib.aclosing(stream):
+        event = await anext(stream)
+        assert event.terminal is True
+
+        # The owner publishes a replacement and retires the opening generation
+        # while the consumer handles the terminal event, before the finally runs.
+        live.append(replacement_client)
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)
+
+    assert retired_pubsub.unsubscribe.await_count == 0  # type: ignore[union-attr]  # Why: UNSUBSCRIBE would re-dial the retired pool.
+    retired_pubsub.aclose.assert_awaited_once()
+    replacement_client.pubsub.assert_not_called()
+
+
 async def test_transport_re_resolves_after_retired_pubsub_close() -> None:
     """A second rotation during the first pubsub's close is followed too.
 
@@ -1138,6 +1183,84 @@ async def test_transport_re_resolves_after_retired_pubsub_close() -> None:
     third_pubsub.aclose.assert_awaited_once()
 
 
+async def test_transport_does_not_resubscribe_after_owner_closes_during_retired_close() -> None:
+    """An owner close during retired teardown must not reopen the captured replacement."""
+    from taskq.client._transport import redis_event_stream
+
+    first_client = MagicMock(spec=["pubsub"])
+    replacement_client = MagicMock(spec=["pubsub"])
+    live: list[MagicMock | None] = [first_client]
+    first_pubsub = _make_pubsub_mock([{"type": "message", "data": _progress_event_bytes(seq=1)}])
+    first_client.pubsub.return_value = first_pubsub
+
+    async def _close_owner_during_retired_close() -> None:
+        live.append(None)
+
+    first_pubsub.aclose.side_effect = _close_owner_during_retired_close
+    replacement_client.pubsub.side_effect = AssertionError(
+        "a closed owner's last replacement must not be subscribed"
+    )
+
+    async def _decode(raw: str) -> ProgressEvent:
+        if live[-1] is first_client:
+            live.append(replacement_client)
+        return ProgressEvent.model_validate_json(raw)
+
+    with pytest.raises(ClientNotOpenError, match="closed"):
+        async for _ in redis_event_stream(
+            lambda: live[-1],
+            "chan",
+            0.01,
+            _decode,
+            None,
+            job_id=cast(JobId, _JOB_ID),
+        ):
+            pass
+
+    first_pubsub.aclose.assert_awaited_once()
+    replacement_client.pubsub.assert_not_called()
+
+
+async def test_transport_does_not_read_after_owner_closes_between_reads() -> None:
+    """An owner close between reads ends before redis-py can reconnect the old pool."""
+    from taskq.client._transport import redis_event_stream
+
+    client = MagicMock(spec=["pubsub"])
+    live: list[MagicMock | None] = [client]
+    pubsub = _make_pubsub_mock([{"type": "message", "data": _progress_event_bytes(seq=1)}])
+    client.pubsub.return_value = pubsub
+    reads = 0
+    read_message = pubsub.get_message
+
+    async def _counted_read(**kwargs: object) -> object:
+        nonlocal reads
+        reads += 1
+        if reads > 1:
+            raise AssertionError("a closed owner's pubsub was read")
+        return await read_message(**kwargs)
+
+    pubsub.get_message = _counted_read
+
+    async def _decode(raw: str) -> ProgressEvent:
+        live.append(None)
+        return ProgressEvent.model_validate_json(raw)
+
+    with pytest.raises(ClientNotOpenError, match="closed"):
+        async for _ in redis_event_stream(
+            lambda: live[-1],
+            "chan",
+            0.01,
+            _decode,
+            None,
+            job_id=cast(JobId, _JOB_ID),
+        ):
+            pass
+
+    assert reads == 1
+    pubsub.unsubscribe.assert_not_called()
+    pubsub.aclose.assert_awaited_once()
+
+
 @pytest.mark.parametrize(
     "after_error",
     ["same_generation", "no_client"],
@@ -1149,7 +1272,8 @@ async def test_transport_propagates_a_connection_error_without_a_replacement(
     """A broker ``ConnectionError`` with no replacement generation is a real
     outage, not a rotation: the resolver hands back the same client (or none,
     an owner that closed), and the driver error propagates untouched - the
-    documented raw-error contract for a broker that is genuinely down."""
+    documented raw-error contract for a broker that is genuinely down. A closed
+    owner is still closed without an ``UNSUBSCRIBE`` that would re-dial it."""
     from taskq.client._transport import redis_event_stream
 
     pytest.importorskip("redis.exceptions", reason="the [redis] extra")
@@ -1190,9 +1314,53 @@ async def test_transport_propagates_a_connection_error_without_a_replacement(
         ):
             pytest.fail("a dead broker yields no events")
 
-    assert retired_pubsub.unsubscribed is True
+    assert retired_pubsub.unsubscribed is (after_error == "same_generation")
     assert retired_pubsub.aclose_calls == 1
     assert not [entry for entry in captured if entry["event"] == "stream-redis-rotation-followed"]
+
+
+async def test_transport_close_drain_propagates_a_live_generation_error() -> None:
+    """A drain failure on the generation still owned by the client is a real outage."""
+    from taskq.client._transport import redis_event_stream
+
+    pytest.importorskip("redis.exceptions", reason="the [redis] extra")
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    broker_error = RedisConnectionError("Connection closed by server.")
+    pubsub = _RetiringPubSub(
+        [
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=1, kind="state_change", status="succeeded", terminal=True
+                ),
+            }
+        ],
+        broker_error,
+        on_retired=lambda: None,
+    )
+    redis_client = MagicMock(spec=["pubsub"])
+    redis_client.pubsub.return_value = pubsub
+
+    async def _decode(raw: str) -> ProgressEvent:
+        return ProgressEvent.model_validate_json(raw)
+
+    stream = redis_event_stream(
+        lambda: redis_client,
+        "chan",
+        0.01,
+        _decode,
+        None,
+        job_id=cast(JobId, _JOB_ID),
+        drain_limit=1,
+    )
+    assert (await anext(stream)).terminal is True
+    with pytest.raises(RedisConnectionError) as raised:
+        await anext(stream)
+
+    assert raised.value is broker_error
+    assert pubsub.unsubscribed is True
+    assert pubsub.aclose_calls == 1
 
 
 @pytest.mark.parametrize(
@@ -2209,6 +2377,151 @@ async def test_tree_stream_bounds_close_drain_against_a_continuously_speaking_ch
     assert len(warnings) == 1
     assert warnings[0]["drain_limit"] == MAX_DRAINED_TREE_FRAMES
     assert pubsub.aclose.await_count == 1  # type: ignore[union-attr] # Why: the transport always closes the pubsub it opened.
+
+
+@pytest.mark.parametrize(
+    "rotation_timing",
+    ["before_drain_read", "during_drain_read", "owner_close_before_drain"],
+    ids=lambda timing: timing,
+)
+async def test_tree_stream_close_drain_ends_on_the_generation_that_ended(
+    rotation_timing: str,
+) -> None:
+    """A tree that has already ended drains its queued tail and stops there.
+
+    The drain ships frames queued behind the terminal event, so a rotation that
+    lands while it runs must end the stream: following the replacement
+    resubscribes, replays the root's opening event from the generation that now
+    owns it, and holds a subscription the stream will never read; reading on the
+    retired pubsub instead would let redis-py reconnect through the pool the
+    rotation retired. ``before_drain_read`` lands the rotation while the consumer
+    holds the terminal frame, before it asks for the drain; ``during_drain_read``
+    lands it as the drain read's own driver error. ``owner_close_before_drain``
+    removes the client entirely in that first window.
+    """
+    pytest.importorskip("redis.exceptions", reason="the [redis] extra")
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    backend = _tree_backend(
+        root_rows=[_row_for(), _row_for(status="succeeded", progress_seq=3)],
+        active_descendants=[False],
+    )
+    replacement_client = MagicMock(spec=["pubsub"])
+    replacement_pubsub = _make_pubsub_mock([])
+    replacement_client.pubsub.return_value = replacement_pubsub
+    retired_pubsub = _RetiringPubSub(
+        [
+            {
+                "type": "message",
+                "data": _progress_event_bytes(
+                    seq=2, kind="state_change", status="succeeded", terminal=True, job_id=_ROOT_ID
+                ),
+            }
+        ],
+        RedisConnectionError("Connection closed by server."),
+        # The rotation is turned by the read wrapper below, not by this hook.
+        on_retired=lambda: None,
+    )
+    handle = _tree_handle(backend, pubsub=retired_pubsub)
+    owner = handle._client  # pyright: ignore[reportPrivateUsage]  # Why: the handle streams through the JobsClient it holds; the test rotates that owner.
+    assert owner is not None
+
+    def _rotate() -> None:
+        owner._redis_client = (  # pyright: ignore[reportPrivateUsage]  # Why: the same field _adopt_redis_client writes on rotation.
+            None if rotation_timing == "owner_close_before_drain" else replacement_client
+        )
+
+    reads = 0
+    read_retired_pubsub = retired_pubsub.get_message
+
+    async def _counted_read(**kwargs: object) -> object:
+        nonlocal reads
+        reads += 1
+        if rotation_timing == "during_drain_read" and reads == 2:
+            # The second read is the drain's first, and the rotation lands while
+            # it is parked on the socket: the close retires the pool and the
+            # read answers with the driver error.
+            _rotate()
+        message = await read_retired_pubsub(**kwargs)
+        if rotation_timing != "during_drain_read" and reads == 1:
+            # The owner changes while the consumer holds the terminal frame,
+            # before it asks for the drain.
+            _rotate()
+        return message
+
+    retired_pubsub.get_message = _counted_read  # Why: the wrapper counts the retired generation's reads and lands the rotation.
+
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(10):
+            events = [event async for event in handle.progress_stream(include_children=True)]
+
+    assert [(event.job_id, event.terminal) for event in events] == [(_ROOT_ID, True)]
+    # The stream had already ended, so the rotation has no tail to follow and
+    # no reason to open a subscription on the replacement.
+    replacement_client.pubsub.assert_not_called()
+    assert reads == (2 if rotation_timing == "during_drain_read" else 1)
+    # The retired generation is released without UNSUBSCRIBE, which would only
+    # re-dial the pool the rotation retired.
+    assert retired_pubsub.unsubscribed is False
+    assert retired_pubsub.aclose_calls == 1
+    stopped = [entry for entry in logs if entry["event"] == "stream-close-drain-generation-retired"]
+    assert len(stopped) == 1, logs
+    assert ("error_type" in stopped[0]) is (rotation_timing == "during_drain_read")
+
+
+@pytest.mark.parametrize("closed_shape", ["returns_none", "raises"])
+async def test_tree_stream_close_drain_treats_closed_owner_as_retired(closed_shape: str) -> None:
+    """A closed owner during the at-rest drain ends the stream rather than raising.
+
+    ``TaskQ.progress_stream`` supplies ``lambda: client.redis_client``, which
+    raises ``ClientNotOpenError`` after close (unlike ``JobHandle.progress_stream``
+    whose accessor returns ``None``). Both closed-owner shapes must be treated
+    as retirement during close-time drain, ending iteration cleanly and closing
+    the pub/sub without issuing ``UNSUBSCRIBE``.
+    """
+    from taskq.client._transport import redis_event_stream
+
+    client = MagicMock(spec=["pubsub"])
+    pubsub = _make_pubsub_mock(
+        [
+            {
+                "type": "message",
+                "data": _progress_event_bytes(seq=1, status="succeeded", terminal=True),
+            }
+        ]
+    )
+    client.pubsub.return_value = pubsub
+    owner_open = True
+
+    def _resolve() -> object:
+        if not owner_open:
+            if closed_shape == "raises":
+                raise ClientNotOpenError("TaskQ client is closed")
+            return None
+        return client
+
+    async def _decode(raw: str) -> ProgressEvent:
+        return ProgressEvent.model_validate_json(raw)
+
+    stream = redis_event_stream(
+        _resolve,
+        "chan",
+        0.01,
+        _decode,
+        None,
+        job_id=cast(JobId, _JOB_ID),
+        drain_limit=1,
+    )
+    async with contextlib.aclosing(stream):
+        event = await anext(stream)
+        assert event.terminal is True
+
+        owner_open = False
+        with pytest.raises(StopAsyncIteration):
+            await anext(stream)
+
+    pubsub.unsubscribe.assert_not_called()  # type: ignore[union-attr]  # Why: retired close must never re-dial a closed owner's pool.
+    pubsub.aclose.assert_awaited_once()  # type: ignore[union-attr]  # Why: the transport always closes the pubsub it opened.
 
 
 async def test_tree_stream_fails_closed_when_close_drain_exceeds_tracked_job_bound() -> None:

@@ -43,8 +43,38 @@ from taskq._redis_client import (
     SOCKET_TIMEOUT_SECS,
     build_redis_client,
     build_redis_resilience_kwargs,
+    is_redis_connection_error,
     validate_redis_protocol,
 )
+
+# ── the shared driver-error classifier ───────────────────────────
+
+
+def test_is_redis_connection_error_classifies_the_driver_error() -> None:
+    """The driver's own connection error is what a rotation follower acts on."""
+    assert is_redis_connection_error(RedisConnectionError("pool exhausted")) is True
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        ConnectionError("builtin"),
+        TimeoutError("deadline"),
+        asyncio.CancelledError(),
+        RedisTimeoutError("socket read"),
+        OSError("socket"),
+        ValueError("not a driver error"),
+    ],
+)
+def test_is_redis_connection_error_rejects_everything_else(exc: BaseException) -> None:
+    """Only the driver's ``ConnectionError`` counts.
+
+    A bound this tree armed itself expiring, a cancelled task, or the driver's
+    separate socket ``TimeoutError`` are the stream's own outcomes to report:
+    rotating away from a healthy generation because one of them fired would
+    trade a clean end for a subscription on a pool nobody retired.
+    """
+    assert is_redis_connection_error(exc) is False
 
 
 def test_build_redis_client_sets_resilience_kwargs() -> None:
@@ -395,7 +425,10 @@ def test_import_discipline_redis_extra_is_optional_in_fresh_interpreter() -> Non
     time. The proof is real runtime import behaviour - a transitive
     module-scope import an AST scan of single files cannot see fails here
     the same way a direct one does - and the closing ``sys.modules`` sweep
-    catches a suppressed import that still left the module loaded.
+    catches a suppressed import that still left the module loaded. The same
+    interpreter proves the shared driver-error classifier answers ``False``
+    with no driver installed, rather than replacing the error it was asked
+    about with an ``ImportError``.
     """
     import_check = textwrap.dedent(
         """\
@@ -421,6 +454,10 @@ def test_import_discipline_redis_extra_is_optional_in_fresh_interpreter() -> Non
         import taskq.ratelimit._provider
         import taskq.worker._bootstrap
         import taskq.worker.deps
+
+        assert taskq._redis_client.is_redis_connection_error(ConnectionError("x")) is False, (
+            "without the driver nothing can be its ConnectionError"
+        )
 
         loaded = sorted(
             name

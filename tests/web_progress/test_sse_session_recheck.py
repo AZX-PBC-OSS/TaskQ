@@ -395,6 +395,38 @@ async def test_generator_recheck_flip_ends_stream_at_next_tick() -> None:
     assert slot.locked() is False
 
 
+async def test_generator_recheck_between_terminal_and_done_withholds_done() -> None:
+    """The completion is an event too: revocation after the terminal frame suppresses it."""
+    pubsub = _KeepalivePubSub()
+    slot = asyncio.Semaphore(1)
+    await slot.acquire()
+    calls = 0
+
+    async def _revoke_after_the_terminal_check() -> bool:
+        nonlocal calls
+        calls += 1
+        return calls == 1
+
+    gen = _event_generator(
+        pubsub=pubsub,  # pyright: ignore[reportArgumentType]  # Why: duck-typed pubsub double.
+        channel="chan",
+        job_id=new_uuid(),
+        is_terminal=True,
+        progress_seq=5,
+        progress_data="{}",
+        resolved_last_event_id=None,
+        heartbeat_secs=0.02,
+        sse_slot_semaphore=slot,
+        session_verifier=_revoke_after_the_terminal_check,
+    )
+    events = [event async for event in gen]
+
+    assert calls == 2
+    assert [event.event for event in events] == ["terminal"]
+    assert pubsub.unsubscribed and pubsub.closed
+    assert slot.locked() is False
+
+
 async def test_generator_recheck_error_fails_closed() -> None:
     """A verifier that raises is treated as revoked: the stream ends rather
     than continuing on an unknown session state."""
