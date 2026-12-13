@@ -320,16 +320,10 @@ async def read_map_aggregate(
     def _is_item_key(key: str) -> bool:
         return key.endswith(".item") or ".item:" in key
 
-    def _item_parent(key: str) -> str:
-        return key[: -len(".item")] if key.endswith(".item") else key.split(".item:", 1)[0]
-
-    item_keys = {r["step_key"] for r in rows if _is_item_key(str(r["step_key"]))}
-    parents = {_item_parent(str(k)) for k in item_keys}
     rows = [
         r
         for r in rows
-        if _is_item_key(str(r["step_key"]))
-        or str(r["step_key"]) not in {p + ".join" for p in parents}
+        if _is_item_key(str(r["step_key"])) or not str(r["step_key"]).endswith(".join")
     ]
     results: list[Any] = []
     for r in rows:

@@ -428,6 +428,29 @@ async def test_midflight_read_side_aggregate_writes_nothing(
     assert raw.value == done
 
 
+async def test_empty_map_aggregate_excludes_the_auto_join_result(
+    wf_schema: str, wf_pool: asyncpg.Pool, wf_sql: WorkflowSql
+) -> None:
+    """An empty map has no item rows from which to derive the join's name.
+
+    Its completed auto-join still carries the collected empty list, but that
+    row is not a child result and must not become one aggregate input.
+    """
+    flow_id, runner, source = await _map_flow(
+        wf_schema,
+        wf_pool,
+        children=0,
+        aggregate=len,
+        name="progress_empty_aggregate_flow",
+    )
+    assert await runner.drive(flow_id) == "terminal"
+
+    read = await read_map_aggregate(wf_pool, wf_sql, flow_id, source)
+
+    assert read.children == 0
+    assert read.value == 0
+
+
 class _FakeConn:
     """A connection double serving one canned result-row list.
 

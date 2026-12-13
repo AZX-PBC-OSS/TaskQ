@@ -669,7 +669,7 @@ async def test_the_drain_empties_the_due_set_in_one_tick(
 # ── fix 5: the versioning wedge's surface ──────────────────────────────
 
 
-async def test_the_zombie_run_s_status_names_the_stranded_nodes(
+async def test_the_redeployed_run_s_status_names_the_missing_nodes(
     wf_pool: asyncpg.Pool,
     wf_schema: str,
     module_pg_schema: Any,
@@ -678,10 +678,10 @@ async def test_the_zombie_run_s_status_names_the_stranded_nodes(
     timer_cures_redlog: Any,
 ) -> None:
     """FIX 5: the wedge's surface. A run mid-flight at a node the
-    CURRENT registry no longer declares (a rename/remove redeploy) is a
-    ZOMBIE: never terminal, nothing fails it, and the plain ``flows
-    status`` shows NOTHING — the surface makes the drift VISIBLE: the
-    status names the stranded nodes, the zombie law, and the remedy.
+    CURRENT registry no longer declares terminal-fails with
+    ``VanishedNodeError`` when that node is claimed. The status surface
+    makes the drift VISIBLE: it names the stranded nodes, the
+    terminal-failure law, and the remedy.
 
     The rejected shape:"""
     from taskq.cli import app as cli_app
@@ -734,7 +734,7 @@ async def test_the_zombie_run_s_status_names_the_stranded_nodes(
         f"invisible to the operator the docs teach:\n{out}"
     )
     assert "second" in out, f"the drift line must NAME the stranded node:\n{out}"
-    assert "ZOMBIE" in out.upper(), f"the drift line must name the zombie law:\n{out}"
+    assert "VanishedNodeError" in out, f"the drift line must name the terminal failure:\n{out}"
     assert "flows cancel" in out, f"the drift line must name the remedy:\n{out}"
     # The un-drifted control: a node the current registry still declares
     # ('first') is never named stranded.

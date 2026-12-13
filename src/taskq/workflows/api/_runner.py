@@ -3171,9 +3171,9 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 f"{self.compiled.name!r}'s compiled graph nor in its "
                 "registered definition — THE VANISHED-NODE REDEPLOY "
                 "WEDGE: a redeploy renamed or removed this node while "
-                "the run was in flight (the registry is the truth — the "
-                "only body source, D1; a re-run can never resolve a key "
-                "it does not carry). The remedy is cancel-then-restart: "
+                "the run was in flight. Neither the registered definition "
+                "nor this compiled graph carries the key, so a re-run cannot "
+                "resolve it. The remedy is cancel-then-restart: "
                 "cancel this run and restart the work on the new deploy "
                 "under a fresh run key"
             )

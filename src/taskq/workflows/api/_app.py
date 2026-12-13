@@ -3,7 +3,7 @@ entry — ``@app.actor`` / ``@app.workflow``, and the compiled workflow.
 
 ``@app.actor`` is a DIFFERENT decorator from ``taskq.actor`` but composes
 with the same machinery: the decorated function is registered into the
-workflow definition registry (D1 — the only body source), and
+workflow definition registry (D1, the fleet's body source), and
 :meth:`WorkflowActor.actor_config` projects it into the estate's
 ``ActorConfig`` carrier so the config-sync, the drift guards, the
 deregistration guards, the admin's actors page and ``TASKQ_QUEUES_STRICT``'s

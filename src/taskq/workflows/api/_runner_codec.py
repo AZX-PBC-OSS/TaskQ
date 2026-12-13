@@ -101,9 +101,8 @@ def rehydrate_carry(declared: object, raw: object, *, committed: bool) -> object
     reads a plain dict back), so the driver re-hydrates through the
     declared type's own validator at the one point a carry reaches a
     body. The declared initial rides the compiled definition's spec, so
-    the validator is resolvable in any process that runs the body (the
-    registry is the only body source, D1) — no wire-format tag is needed
-    and the canonical dump stays a plain jsonb value. Rehydration is
+    the validator is resolvable in any process that runs the body. No
+    wire-format tag is needed and the canonical dump stays a plain jsonb value. Rehydration is
     idempotent: an already-typed carry (the in-process ``Refine``
     feedback) passes through untouched.
 

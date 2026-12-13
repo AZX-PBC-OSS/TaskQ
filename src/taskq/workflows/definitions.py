@@ -1,12 +1,12 @@
 """The registered-definition registry (D1 — dispatch resolves bodies
 from the REGISTERED definition).
 
-DISPATCH RESOLVES BODIES FROM the REGISTERED DEFINITION: per-call body maps
-must not exist in the public API — two overlapping dispatches with
-different body maps double-task a pending node and the claim-CAS loser
-runs the WRONG body (the observed hazard; pin 16). The registry is the
-only body source: a body resolved here is the definition's body, whatever
-the caller passed.
+Fleet dispatch resolves bodies from the REGISTERED definition; a direct
+unregistered compiled run uses the compiled node. Per-call body maps must
+not exist in the public API: two overlapping dispatches with different
+body maps double-task a pending node and the claim-CAS loser runs the
+WRONG body (the observed hazard; pin 16). A body resolved here is the
+definition's body, whatever the caller passed.
 
 The registry is a module-level map keyed by the workflow's registered
 name — the same shape the actor registry uses (one registry, the estate's

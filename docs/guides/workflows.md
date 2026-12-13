@@ -3918,7 +3918,7 @@ same claim-time resolution):
   rule.
 - **A run mid-WAIT**: the timer's wake or the human
   delivery's resume re-enters the NEW body — a wake is a resume like
-  any other, and the claim-time resolution is the only body source.
+  any other, and claim-time resolution supplies the body.
   The answer queue's replay law holds ACROSS the deploy: the new
   body's wait site consumes the already-delivered answer (the
   operator's re-run never re-sleeps, the operator never re-answers).
@@ -3936,17 +3936,17 @@ registry-is-truth contract above is THE behavior — rely on the stamps
 to see it, and on cancel-restart to escape it.
 
 **The versioning wedge** (know it before you
-rename): because the CURRENT registry is the only body source, a
-redeploy that RENAMES or REMOVES a node wedges every in-flight run
-sitting at it: the run's node row still exists (the create-time
-structure snapshot), but the current graph no longer declares the key,
-so the node can never claim a body again — the run is a ZOMBIE: never
-terminal, nothing fails it, and nothing else in the CLI or the admin
-surface said so. The drift is now VISIBLE: `taskq flows status <run_id>
+rename): body resolution needs the key in the CURRENT registry or the
+compiled graph. A redeploy that RENAMES or REMOVES a node therefore
+terminal-fails an in-flight node that reaches the missing key with
+`VanishedNodeError`, and the run's root follows through failure
+propagation. The run's node row still exists (the create-time structure
+snapshot), but neither body source carries its key. The failure is
+VISIBLE: `taskq flows status <run_id>
 --app yourapp.workflows:app` compares the run's node inventory against
-the current registry's compiled graph and names the stranded nodes (a
-node the current registry does not declare), the zombie law, and the
-remedy (cancel + re-run). Related, and equally entailed by the
+the current registry's compiled graph and names the affected nodes (a
+node the current registry does not declare) and the remedy (cancel +
+re-run). Related, and equally entailed by the
 contract: a mid-map redeploy provably MIXES v1+v2 results in one run —
 the fan-out's children claim the body one at a time, and the code
 changed between claims (the registry-is-truth contract IS the mixing;
