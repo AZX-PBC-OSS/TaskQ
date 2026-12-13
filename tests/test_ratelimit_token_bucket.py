@@ -615,7 +615,7 @@ class _FakePgConn:
         self._pool = pool
 
     async def fetchrow(self, sql: str, *args: object) -> Any:
-        return self._pool.fetchrow_result
+        return self._pool.next_fetchrow()
 
     async def fetchval(self, sql: str, *args: object) -> Any:
         return self._pool.fetchval_result
@@ -642,14 +642,28 @@ class _FakeFullPgPool:
     """Fake asyncpg.Pool supporting both ``pool.acquire()`` and
     direct ``pool.execute()`` (used by ``_reset_pg``). ``fetchrow_result``
     controls what ``conn.fetchrow`` returns regardless of what SQL is
-    executed beforehand (e.g. simulating a row disappearing after preseed)."""
+    executed beforehand (e.g. simulating a row disappearing after preseed);
+    ``fetchrow_results`` queues one answer per call for paths that read twice
+    (the fused acquire, then the no-row follow-up)."""
 
-    def __init__(self, fetchrow_result: object = None, fetchval_result: object = None) -> None:
+    def __init__(
+        self,
+        fetchrow_result: object = None,
+        fetchval_result: object = None,
+        fetchrow_results: list[object] | None = None,
+    ) -> None:
         self.fetchrow_result = fetchrow_result
+        self._queued_fetchrows: list[object] = list(fetchrow_results or [])
         self.fetchval_result = (
             fetchval_result if fetchval_result is not None else _START.timestamp()
         )
         self.execute_calls: list[tuple[str, tuple[object, ...]]] = []
+
+    def next_fetchrow(self) -> object:
+        """The next queued answer, or the constant one once the queue drains."""
+        if self._queued_fetchrows:
+            return self._queued_fetchrows.pop(0)
+        return self.fetchrow_result
 
     def acquire(self) -> _FakeAcquireCtx:
         return _FakeAcquireCtx(self)
@@ -1301,6 +1315,21 @@ async def test_acquire_pg_defensive_row_none_denies_never_admits() -> None:
     did not happen, and never an admission."""
     pool = _FakeFullPgPool(fetchrow_result=None)
     tb = _pg_bucket(capacity=10, refill=1, name="pg-row-none")
+
+    r = await tb.acquire(count=3, pg_pool=pool, clock=FakeClock(_START), settings=_FakeSettings())
+
+    assert r.allowed is False
+    assert r.remaining == 0.0
+    assert r.backend == "postgres"
+
+
+async def test_acquire_pg_no_returning_row_of_our_own_kind_still_denies() -> None:
+    """The no-row follow-up discriminates: a row of this primitive's own kind
+    that the statement did not return (a trigger swallowing RETURNING) stays
+    the defensive denial. Only a foreign kind is the loud refusal, so the guard
+    cannot turn an existing token bucket into an error."""
+    pool = _FakeFullPgPool(fetchrow_results=[None, {"kind": "token_bucket"}])
+    tb = _pg_bucket(capacity=10, refill=1, name="pg-row-none-own-kind")
 
     r = await tb.acquire(count=3, pg_pool=pool, clock=FakeClock(_START), settings=_FakeSettings())
 

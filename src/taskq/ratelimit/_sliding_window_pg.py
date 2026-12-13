@@ -673,8 +673,9 @@ async def _acquire_pg_gcra(
             deny_row = await conn.fetchrow(deny_read_sql, self._name)
         if deny_row is not None and deny_row["kind"] != "gcra":
             raise RuntimeError(
-                f"bucket_name {self._name!r} is already registered with kind != 'gcra'; "
-                f"refusing to corrupt prior state. Rename one of the colliding registrations."
+                f"bucket_name {self._name!r} is already registered with "
+                f"kind={deny_row['kind']!r}; refusing to corrupt prior state. "
+                f"Rename one of the colliding registrations."
             )
         if deny_row is not None:
             now_seconds = float(deny_row["now_s"])

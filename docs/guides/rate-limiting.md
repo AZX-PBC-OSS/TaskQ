@@ -142,7 +142,7 @@ Raises `ValueError` if `limit` is not an integer `>= 1`, `window` is not a `time
 
 !!! note "Window boundary counts differ by style and backend"
 
-    `style="log"` enforces a hard ceiling: at most `limit` requests sit inside the window, exactly, and a denial carries the pre-insert count even when a rolling deploy has just lowered `limit` below the entries still live in the store. That over-limit denial is honest store state, not a corrupt reply.
+    `style="log"` enforces a hard admission ceiling: it records a new request only when fewer than `limit` entries are live. After a rolling deploy lowers `limit`, entries recorded under the old limit can remain live above the new ceiling; acquires deny normally until enough entries age out, rather than treating the stored count as corruption.
 
     Deployed Redis and Postgres pure-GCRA intentionally admit up to `limit + 1` requests at a window boundary: the algorithm's burst bound is `(window + arrival spread) / emission_interval + 1`, so the boundary cell admits one extra request. Do not assert an exact `limit` ceiling against GCRA-backed buckets in tests or alerting; assert `<= limit + 1`.
 
@@ -869,6 +869,15 @@ For full `FakeClock` walkthroughs, see
 | Redis | `"redis"` | Redis sorted set / hash | Fastest. Requires `taskq-py[redis]` extra and `TASKQ_REDIS_URL`. Atomic Lua scripts prevent race conditions. |
 | Postgres | `"postgres"` | `rate_limit_buckets`, `rate_limit_window_entries` | No extra dependencies. Each acquire is a single fused `INSERT … ON CONFLICT DO UPDATE … RETURNING` (token bucket, GCRA) or one CTE statement (log-style window) doing the arithmetic server-side under a bounded lock: 4 round trips in bounded mode (BEGIN + `set_config` + statement + COMMIT), 1 in indefinite mode. Lock waits are bounded (`FOR UPDATE` row lock for token bucket/GCRA, `TASKQ_TOKEN_BUCKET_LOCK_TIMEOUT_MS` / `TASKQ_SLIDING_WINDOW_LOCK_TIMEOUT_MS`; per-bucket advisory lock, log-style, same setting as GCRA). Also serves as fallback when Redis is unavailable. |
 | Memory | `"memory"` | Per-process `asyncio.Lock`-guarded data structure | No external dependencies. State is lost on restart and **not shared across worker processes**. Use in tests and single-process development only. |
+
+!!! warning "One bucket name, one Postgres row kind"
+    `TokenBucket` and the GCRA `SlidingWindow` share the `rate_limit_buckets`
+    table on `backend="postgres"` (and on either primitive's Redis-to-Postgres
+    fallback), discriminated by a `kind` column. Give each primitive its own
+    name: a `TokenBucket` acquiring a name a GCRA window already owns, or the
+    reverse, raises `RuntimeError` naming the colliding kind instead of touching
+    the other primitive's row, and `peek`, `refund`, and `reset` never read,
+    overwrite, or delete a row of the other kind.
 
 !!! warning "Redis backend without the `[redis]` extra"
     Creating a `TokenBucket(backend="redis")` or `SlidingWindow(backend="redis")`
