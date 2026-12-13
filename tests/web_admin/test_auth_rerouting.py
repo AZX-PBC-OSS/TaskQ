@@ -35,7 +35,11 @@ from fastapi.testclient import TestClient
 
 from taskq._ids import new_uuid
 from taskq.web.admin import create_router, setup_admin_state
-from taskq.web.admin._auth_redirect import AuthRedirects, resolve_app_mount_prefix
+from taskq.web.admin._auth_redirect import (
+    AuthRedirects,
+    request_route_path,
+    resolve_app_mount_prefix,
+)
 from taskq.web.admin.auth import (  # pyright: ignore[reportPrivateUsage]  # Why: a real auth dependency arms this per-request logout token, so a test dependency arms it the same way to keep the sign-out assertions non-vacuous.
     _session as _sso_session,
 )
@@ -523,6 +527,100 @@ def test_a_root_path_match_respects_the_path_segment_boundary() -> None:
 
     assert target is not None
     assert parse_qs(urlsplit(target).query) == {"next": ["/edge/edgeology/admin/queues"]}
+
+
+@pytest.mark.parametrize(
+    ("path", "root_path", "headers", "expected"),
+    [
+        pytest.param("/admin/queues", "", [(b"host", b"test")], "/admin/queues", id="plain"),
+        pytest.param(
+            "/admin/a?b#c\\d",
+            "",
+            [(b"host", b"test")],
+            "/admin/a%3Fb%23c%5Cd",
+            id="starlette-escaped-delimiters",
+        ),
+        pytest.param("//evil/admin", "", [], "/%2Fevil/admin", id="leading-double-slash-no-host"),
+        pytest.param(
+            "/edge/admin/queues",
+            "/edge",
+            [(b"host", b"test")],
+            "/admin/queues",
+            id="root-path-stripped",
+        ),
+        pytest.param("/edge", "/edge", [(b"host", b"test")], "", id="exact-root-path"),
+        pytest.param(
+            "/edgeology/admin/queues",
+            "/edge",
+            [(b"host", b"test")],
+            "/edgeology/admin/queues",
+            id="sibling-prefix-not-stripped",
+        ),
+    ],
+)
+def test_request_route_path_survives_undecodable_query_bytes(
+    path: str,
+    root_path: str,
+    headers: list[tuple[bytes, bytes]],
+    expected: str,
+) -> None:
+    """Undecodable query bytes must not break route-path extraction or diverge
+    from Starlette's URL path escaping and ``root_path`` segment rules."""
+    base_scope: dict[str, Any] = {
+        "type": "http",
+        "method": "GET",
+        "path": path,
+        "root_path": root_path,
+        "headers": headers,
+    }
+    valid_request = Request({**base_scope, "query_string": b"a=1"})
+    invalid_request = Request({**base_scope, "query_string": b"a=\xff"})
+
+    assert request_route_path(valid_request) == expected
+    assert request_route_path(invalid_request) == expected
+
+
+def test_auth_redirects_survive_undecodable_query_bytes() -> None:
+    """Undecodable query bytes drop ``return_to`` on sign-in targets and keep
+    self-target loop suppression working for both ``login_url`` and ``home_url``."""
+    redirects = AuthRedirects.validated(
+        login_url="/login", login_next_param="next", home_url="/home", base_path="/admin"
+    )
+    admin_request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/admin/queues",
+            "root_path": "",
+            "headers": [(b"host", b"test")],
+            "query_string": b"a=\xff",
+        }
+    )
+    login_self_request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/login",
+            "root_path": "",
+            "headers": [(b"host", b"test")],
+            "query_string": b"a=\xff",
+        }
+    )
+    home_self_request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/home",
+            "root_path": "",
+            "headers": [(b"host", b"test")],
+            "query_string": b"a=\xff",
+        }
+    )
+
+    assert redirects.sign_in_target(admin_request) == "/login"
+    assert redirects.home_target(admin_request) == "/home"
+    assert redirects.sign_in_target(login_self_request) is None
+    assert redirects.home_target(home_self_request) is None
 
 
 def test_the_return_param_name_is_configurable_and_can_be_disabled(

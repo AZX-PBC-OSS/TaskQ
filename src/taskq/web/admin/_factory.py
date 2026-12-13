@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 import asyncpg
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request, params
-from fastapi.responses import JSONResponse, RedirectResponse, Response
+from fastapi.responses import RedirectResponse, Response
 from fastapi.routing import APIRoute, iter_route_contexts
 from jinja2 import Environment, PackageLoader
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -42,7 +42,7 @@ from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
 from taskq.web._settings import resolve_router_settings
 from taskq.web.admin import _static
-from taskq.web.admin._auth_redirect import AuthRedirects
+from taskq.web.admin._auth_redirect import AuthRedirects, request_route_path
 from taskq.web.admin._constants import (
     BADGE_CHIP_BASE,
     STATUS_CHIP_CLASSES,
@@ -413,7 +413,9 @@ def _app_caches_dependency(
     """
 
     def _clock_probe_pool(request: Request) -> BoundedPool | None:
-        if "flow_id" in request.path_params and request.url.path.endswith("/progress/stream"):
+        if "flow_id" in request.path_params and request_route_path(request).endswith(
+            "/progress/stream"
+        ):
             return None
         if not workflows_enabled and request.path_params.get("topic") == "holds":
             return None
@@ -867,12 +869,16 @@ class _CsrfRoute(_FramingHeadersRoute):
         """
         if self.scheme_mismatch_warned or self.secure_cookies:
             return
-        if request.url.scheme != "https":
+        try:
+            scheme = request.url.scheme
+        except UnicodeDecodeError:
+            scheme = str(request.scope.get("scheme") or "")
+        if scheme != "https":
             return
         type(self).scheme_mismatch_warned = True
         logger.warning(
             "admin-ui-cookie-scheme-mismatch",
-            scheme=request.url.scheme,
+            scheme=scheme,
             secure_cookies=self.secure_cookies,
             detail=(
                 "TASKQ_ADMIN_UI_SECURE_COOKIES is false but this request "
@@ -1763,11 +1769,9 @@ def _register_bare_prefix_redirect(
             try:
                 query = raw_query.decode("utf-8")
             except UnicodeDecodeError:
-                # Answered here instead of raised: the admin's refusal surface
-                # classifies a request by re-reading its URL, which decodes
-                # these same bytes, so an HTTPException would surface as a 500
-                # rather than this 400.
-                return JSONResponse({"detail": _INVALID_REDIRECT_QUERY_DETAIL}, status_code=400)
+                raise HTTPException(
+                    status_code=400, detail=_INVALID_REDIRECT_QUERY_DETAIL
+                ) from None
             if _UNSAFE_REDIRECT_QUERY_RE.search(raw_query):
                 raise HTTPException(status_code=400, detail=_INVALID_REDIRECT_QUERY_DETAIL)
             target = f"{target}?{query}"
@@ -1939,8 +1943,10 @@ def create_router(
     routes - run strictly after authentication (so ``request.state.principal``
     and ``_taskq_auth_passed`` are already set; a tenant or role check reads
     the principal via :func:`get_principal`) and before the admin cache
-    dependencies, in the order given. ``/static/*`` runs none of them, so a
-    failed check never takes down the stylesheet an error page needs. Every
+    dependencies, in the order given. ``/static/*`` and the opt-in
+    bare-prefix redirect run none of them: a failed check never takes down
+    the stylesheet an error page needs, and canonicalizing a bare prefix
+    never runs host guards. Every
     entry must be ``fastapi.Depends(...)`` or ``fastapi.Security(...)``;
     anything else raises ``TypeError`` here, before a router exists. For a
     lazy-binding host, a failure one of these dependencies raises on the very

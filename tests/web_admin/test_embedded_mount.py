@@ -22,7 +22,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -3175,7 +3175,11 @@ class _BarePrefixMount:
         return TestClient(self.app)
 
 
-def _mount_bare_prefix_admin() -> _BarePrefixMount:
+def _mount_bare_prefix_admin(
+    *,
+    login_url: str | None = None,
+    home_url: str | None = None,
+) -> _BarePrefixMount:
     """Mount the admin at ``/taskq`` with the bare-prefix redirect enabled.
 
     The auth gate passes only for a request carrying the granted credential,
@@ -3201,6 +3205,8 @@ def _mount_bare_prefix_admin() -> _BarePrefixMount:
         redirect_bare_prefix=True,
         auth_dependency=credential_auth,
         dependencies=[Depends(host_guard)],
+        login_url=login_url,
+        home_url=home_url,
     )
     app = FastAPI()
     setup_admin_state(app, bundle)
@@ -3278,7 +3284,12 @@ class _RawAsgiResponse:
 
 
 async def _drive_raw_query(
-    app: FastAPI, *, method: str, path: str, query_string: bytes
+    app: FastAPI,
+    *,
+    method: str,
+    path: str,
+    query_string: bytes,
+    headers: Sequence[tuple[bytes, bytes]] = (),
 ) -> _RawAsgiResponse:
     """Drive one ASGI request whose query string is raw bytes.
 
@@ -3312,7 +3323,7 @@ async def _drive_raw_query(
             "raw_path": path.encode("ascii"),
             "query_string": query_string,
             "root_path": "",
-            "headers": [(b"host", b"test")],
+            "headers": [(b"host", b"test"), *headers],
             "client": ("127.0.0.1", 1234),
             "server": ("test", 80),
         },
@@ -3388,23 +3399,113 @@ async def test_bare_prefix_redirect_rejects_unsafe_query_bytes(query_string: byt
     assert mount.pool.checkouts == 0
 
 
-def test_bare_prefix_redirect_refuses_unsafe_query_in_pre_auth_chrome() -> None:
-    """A browser navigation carrying an encoded CR is refused on the admin's
-    own page, in the minimal chrome of a caller who never got through the
-    mount's authentication."""
+@pytest.mark.parametrize(
+    "query_string",
+    [
+        pytest.param(b"a=%0d", id="encoded-cr"),
+        pytest.param(b"a=1\r\nX-Injected: 1", id="raw-crlf"),
+        pytest.param(b"a=\xff", id="invalid-utf8"),
+        pytest.param(b"a=1\r\n\xff", id="invalid-utf8-after-crlf"),
+    ],
+)
+async def test_bare_prefix_redirect_refuses_unsafe_query_in_pre_auth_chrome(
+    query_string: bytes,
+) -> None:
+    """A browser navigation carrying any refused query input receives the
+    admin's branded 400 page in pre-auth minimal chrome: authentication is
+    never consulted on the bare-prefix redirect, so the refusal runs no
+    dependencies and mints no CSRF cookie."""
     mount = _mount_bare_prefix_admin()
 
-    response = mount.client.get(
-        "/taskq?a=%0d", headers={"accept": "text/html"}, follow_redirects=False
+    response = await _drive_raw_query(
+        mount.app,
+        method="GET",
+        path="/taskq",
+        query_string=query_string,
+        headers=[(b"accept", b"text/html")],
     )
 
-    assert response.status_code == 400
+    assert response.status == 400
     assert "location" not in response.headers
     assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers.get_list("content-security-policy") == ["frame-ancestors 'none'"]
     assert not response.headers.get_list("set-cookie")
-    assert_branded_minimal_chrome(response.text, base_path="/taskq")
+    assert "text/html" in response.headers["content-type"]
+    assert_branded_minimal_chrome(response.body.decode("utf-8"), base_path="/taskq")
     assert mount.auth_calls == []
+    assert mount.host_calls == []
     assert mount.pool.checkouts == 0
+
+
+async def test_undecodable_query_bytes_preserve_admin_and_host_error_responses() -> None:
+    """Undecodable query bytes must not turn wrapped admin or host HTTP errors
+    into 500s when the error boundary classifies or renders the refusal."""
+    mount = _mount_bare_prefix_admin()
+
+    admin_json = await _drive_raw_query(
+        mount.app,
+        method="GET",
+        path="/taskq/queues",
+        query_string=b"a=\xff",
+    )
+    assert admin_json.status == 401
+    assert admin_json.headers["x-frame-options"] == "DENY"
+    assert admin_json.headers.get_list("content-security-policy") == ["frame-ancestors 'none'"]
+    assert admin_json.body == b'{"detail":"Unauthorized"}'
+
+    admin_html = await _drive_raw_query(
+        mount.app,
+        method="GET",
+        path="/taskq/queues",
+        query_string=b"a=\xff",
+        headers=[(b"accept", b"text/html")],
+    )
+    assert admin_html.status == 401
+    assert admin_html.headers["x-frame-options"] == "DENY"
+    assert "text/html" in admin_html.headers["content-type"]
+    assert_branded_minimal_chrome(admin_html.body.decode("utf-8"), base_path="/taskq")
+
+    host_404 = await _drive_raw_query(
+        mount.app,
+        method="GET",
+        path="/no-such-host-route",
+        query_string=b"a=\xff",
+    )
+    assert host_404.status == 404
+    assert host_404.body == b'{"detail":"Not Found"}'
+    assert mount.auth_calls == ["anonymous", "anonymous"]
+    assert mount.host_calls == []
+    assert mount.pool.checkouts == 0
+
+
+async def test_undecodable_query_bytes_survive_auth_redirect_and_home_links() -> None:
+    """With ``login_url`` and ``home_url`` configured, undecodable query bytes
+    still answer the intended 302 login hand-off (dropping the unsafe return-to
+    query) and branded bare-prefix 400 rather than raising a 500."""
+    mount = _mount_bare_prefix_admin(login_url="/login", home_url="/")
+
+    login_handoff = await _drive_raw_query(
+        mount.app,
+        method="GET",
+        path="/taskq/queues",
+        query_string=b"a=\xff",
+        headers=[(b"accept", b"text/html")],
+    )
+    assert login_handoff.status == 302
+    assert login_handoff.headers["location"] == "/login"
+
+    bare_refusal = await _drive_raw_query(
+        mount.app,
+        method="GET",
+        path="/taskq",
+        query_string=b"a=\xff",
+        headers=[(b"accept", b"text/html")],
+    )
+    assert bare_refusal.status == 400
+    assert "text/html" in bare_refusal.headers["content-type"]
+    body = bare_refusal.body.decode("utf-8")
+    assert_branded_minimal_chrome(body, base_path="/taskq")
+    assert 'href="/"' in body
 
 
 def _cookie_scheme_mismatch_events(
