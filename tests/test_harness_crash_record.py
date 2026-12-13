@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 
+from taskq._reaper import reap_cancelled_child
 from taskq.testing.health import unique_health_sock_path
 from tests.system_e2e import _harness
 from tests.system_e2e._crash_entry import BANNER, BANNER_LINES, CRASH_RC
@@ -196,6 +197,69 @@ async def test_a_failed_fleet_spawn_reaps_the_replicas_already_started(
             )
         assert proc.poll() is not None, "a partial fleet left its first replica running"
     finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+async def test_cancelling_a_spawn_during_connection_release_reaps_the_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation while returning the pooled connection still reaps the worker.
+
+    Returning the pooled connection is an await after ``spawn_joined_worker``
+    returns. If the caller is cancelled there, the caller never receives the
+    handle, so ``spawn_joined_worker_from_pool`` must retain ownership through
+    that release and reap the subprocess.
+    """
+    proc = subprocess.Popen(  # noqa: ASYNC220  # Why: the real child proves subprocess ownership; no loop wait depends on spawning it.
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    worker = WorkerProc(proc=proc, sock_path=unique_health_sock_path("pool-spawn-release"))
+    release_started = asyncio.Event()
+    finish_release = asyncio.Event()
+
+    class _Acquire:
+        async def __aenter__(self) -> object:
+            return object()
+
+        async def __aexit__(self, *_exc: object) -> None:
+            release_started.set()
+            await finish_release.wait()
+
+    class _Pool:
+        def acquire(self) -> _Acquire:
+            return _Acquire()
+
+    async def _joined(*_args: object, **_kwargs: object) -> WorkerProc:
+        return worker
+
+    monkeypatch.setattr(_harness, "spawn_joined_worker", _joined)
+    spawn_task = asyncio.create_task(
+        _harness.spawn_joined_worker_from_pool(
+            cast("asyncpg.Pool", _Pool()),
+            _BAD_DSN,
+            _PROBE_SCHEMA,
+            tag="pool-spawn-release",
+        )
+    )
+    try:
+        async with asyncio.timeout(5.0):
+            await release_started.wait()
+        spawn_task.cancel()
+        finish_release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await spawn_task
+        assert proc.poll() is not None, (
+            "cancellation during pooled connection release left the worker running"
+        )
+    finally:
+        finish_release.set()
+        if not spawn_task.done():
+            spawn_task.cancel()
+        await reap_cancelled_child(spawn_task)
         if proc.poll() is None:
             proc.kill()
             proc.wait()

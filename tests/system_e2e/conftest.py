@@ -17,7 +17,6 @@ containers the fixtures below already own.
 
 from __future__ import annotations
 
-import sys
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -71,25 +70,29 @@ async def sys_ledger(
     conn = await _asyncpg.connect(pg_dsn, server_settings={"statement_timeout": "30000"})
     try:
         await conn.execute(_EFFECTS_DDL.format(schema=module_pg_schema.schema_name))
+    except BaseException:
+        try:
+            await conn.close()
+        except Exception as exc:
+            print(
+                f"[sys-ledger] closing the connection after setup failed: {exc!r}",
+                flush=True,
+            )
+        raise
+    try:
         yield conn
     finally:
-        primary_failure = sys.exc_info()[0] is not None
         drop_failed = True
         try:
             await conn.execute(f'DROP TABLE IF EXISTS "{module_pg_schema.schema_name}".sys_effects')
             drop_failed = False
-        except Exception as exc:
-            if not primary_failure:
-                raise
-            # A teardown failure must not replace the scenario's own failure.
-            print(f"[sys-ledger] dropping the effects table failed: {exc!r}", flush=True)
         finally:
             try:
                 await conn.close()
             except Exception as exc:
-                if not (primary_failure or drop_failed):
+                if not drop_failed:
                     raise
-                # Closing must not replace an earlier scenario or teardown failure.
+                # Closing must not replace a DROP TABLE failure or cancellation.
                 print(f"[sys-ledger] closing the connection failed: {exc!r}", flush=True)
 
 

@@ -17,11 +17,9 @@ from __future__ import annotations
 
 import asyncio
 import json as _json
-import subprocess
-import sys
 import time
 from pathlib import Path
-from typing import Any, Final, cast
+from typing import Any, Final
 
 import asyncpg
 import pytest
@@ -29,9 +27,8 @@ import pytest
 from taskq._reaper import reap_cancelled_child
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.testing.fixtures import ModulePgSchema
-from taskq.testing.health import unique_health_sock_path
 from tests.system_e2e import _emit_saturation_worker as entry
-from tests.system_e2e._harness import WorkerProc
+from tests.system_e2e._harness import WorkerProc, spawn_joined_worker_from_pool
 
 pytestmark = [pytest.mark.system, pytest.mark.integration]
 
@@ -192,72 +189,6 @@ async def _stop_unclaimed_spawn(spawn_task: asyncio.Task[Any] | None) -> None:
     await _stop(spawn_task.result())
 
 
-async def test_cancelling_a_spawn_during_connection_release_reaps_the_worker(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Cancellation after the join but before the spawn returns still reaps.
-
-    Returning the pooled connection is an await. If the caller is cancelled
-    there, the join has already produced a worker but the caller has not
-    received it, so the spawn must retain ownership through that release.
-    """
-    from tests.system_e2e import _harness
-
-    proc = subprocess.Popen(  # noqa: ASYNC220  # Why: the real child is the resource whose ownership this test pins; no loop wait depends on spawning it.
-        [sys.executable, "-c", "import time; time.sleep(60)"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    worker = WorkerProc(proc=proc, sock_path=unique_health_sock_path("spawn-release"))
-    release_started = asyncio.Event()
-    finish_release = asyncio.Event()
-
-    class _Acquire:
-        async def __aenter__(self) -> object:
-            return object()
-
-        async def __aexit__(self, *_exc: object) -> None:
-            release_started.set()
-            await finish_release.wait()
-
-    class _Pool:
-        def acquire(self) -> _Acquire:
-            return _Acquire()
-
-    async def _joined(*_args: object, **_kwargs: object) -> WorkerProc:
-        return worker
-
-    monkeypatch.setattr(_harness, "spawn_joined_worker", _joined)
-    spawn_task = asyncio.create_task(
-        _spawn_pod(
-            cast("asyncpg.Pool", _Pool()),
-            "postgresql://unused",
-            "unused",
-            tmp_path,
-            "spawn-release",
-        )
-    )
-    try:
-        async with asyncio.timeout(5.0):
-            await release_started.wait()
-        spawn_task.cancel()
-        finish_release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await spawn_task
-        assert proc.poll() is not None, (
-            "cancellation during connection release left the worker running"
-        )
-    finally:
-        finish_release.set()
-        if not spawn_task.done():
-            spawn_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await spawn_task
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
-
-
 async def test_cancelling_the_caller_during_unclaimed_spawn_reap_is_preserved() -> None:
     """Cancellation of the scenario itself is not mistaken for the spawn's."""
     spawn_task = asyncio.create_task(asyncio.Event().wait())
@@ -279,9 +210,7 @@ async def _spawn_pod(
     tag: str,
     *,
     chunk_pause: bool = False,
-) -> Any:
-    from tests.system_e2e._harness import reap, spawn_joined_worker
-
+) -> WorkerProc:
     extra_env = {
         "TASKQ_QUEUES": _QUEUES,
         "TASKQ_MAX_CONCURRENCY": "8" if not chunk_pause else "32",
@@ -290,30 +219,15 @@ async def _spawn_pod(
         # THE CONTRACT'S TEST-ONLY FAULT INJECTION POINT (the mid-chunk
         # window's seam): never a production default.
         extra_env["TASKQ_TEST_DRAIN_CHUNK_PAUSE_S"] = "45"
-    # The join's own ledger reads take a dedicated pooled connection: the
-    # spawn runs concurrently with the control's statements (and, in the
-    # park window, with an open control transaction) on the test's own
-    # connection, and asyncpg forbids two concurrent users of one
-    # connection.
-    worker: Any = None
-    try:
-        async with pool.acquire() as spawn_conn:
-            worker = await spawn_joined_worker(
-                spawn_conn,
-                pg_dsn,
-                schema,
-                tag=tag,
-                entry="tests.system_e2e._emit_saturation_worker",
-                log_sink=str(log_dir / f"emit-saturation-system-{tag}.worker.log"),
-                extra_env=extra_env,
-            )
-            return worker
-    except BaseException:
-        if worker is not None:
-            # The join has returned, but releasing its pooled connection is
-            # still an await where cancellation can strand the new worker.
-            reap(worker)
-        raise
+    return await spawn_joined_worker_from_pool(
+        pool,
+        pg_dsn,
+        schema,
+        tag=tag,
+        entry="tests.system_e2e._emit_saturation_worker",
+        log_sink=str(log_dir / f"emit-saturation-system-{tag}.worker.log"),
+        extra_env=extra_env,
+    )
 
 
 async def _census_of(log_path: Any) -> dict[str, int]:

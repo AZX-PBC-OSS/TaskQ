@@ -246,6 +246,12 @@ async def test_heartbeat_cadence_holds_the_bound_and_does_not_drift(
         return beat_times[index + 1] >= block_start and beat_times[index] <= block_end
 
     steady_gaps = [delta for index, delta in deltas.items() if not _spans_the_block(index)]
+    assert len(steady_gaps) >= _MIN_MEASURED_INTERVALS, (
+        f"only {len(steady_gaps)} steady-state intervals remained outside the "
+        f"injected block out of {len(deltas)} measured (at least "
+        f"{_MIN_MEASURED_INTERVALS} expected) - the steady cadence sample "
+        f"collapsed. Raw deltas: {[round(d, 3) for d in deltas.values()]}"
+    )
     median_gap = statistics.median(steady_gaps)
     median_lower_bound = _INTERVAL / _CADENCE_MEDIAN_BOUND_FRACTION
     median_upper_bound = _INTERVAL * _CADENCE_MEDIAN_BOUND_FRACTION

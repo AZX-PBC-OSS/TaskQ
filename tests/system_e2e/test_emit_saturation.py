@@ -34,7 +34,12 @@ from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.health import unique_health_sock_path
 from taskq.workflows import FlowRunner, cancel_workflow_run
 from tests.system_e2e import _emit_saturation_worker as sample
-from tests.system_e2e._harness import WorkerProc, graceful_stop, reap, spawn_joined_worker
+from tests.system_e2e._harness import (
+    WorkerProc,
+    graceful_stop,
+    reap,
+    spawn_joined_worker_from_pool,
+)
 from tests.system_e2e._wf_harness import row_lock_waiters
 
 pytestmark = [pytest.mark.system, pytest.mark.integration]
@@ -83,36 +88,27 @@ async def _spawn_one(
     queues: str = _QUEUES,
     concurrency: int = 2,
 ) -> WorkerProc:
-    worker: WorkerProc | None = None
-    try:
-        async with pool.acquire() as conn:
-            worker = await spawn_joined_worker(
-                conn,
-                dsn,
-                schema,
-                tag=f"emit-saturation-{scenario}-{label}",
-                entry=_ENTRY,
-                log_sink=str(log_dir / f"emit-saturation-system-{scenario}-{label}.worker.log"),
-                extra_env={
-                    "EMIT_SATURATION_SCENARIO": scenario,
-                    "TASKQ_PG_DSN": _named_dsn(dsn, schema, label),
-                    "TASKQ_QUEUES": queues,
-                    "TASKQ_MAX_CONCURRENCY": str(concurrency),
-                    "TASKQ_LEADER_LEASE": "20",
-                    "TASKQ_LOCK_LEASE": "15",
-                    "TASKQ_MAX_HEARTBEAT_FAILURES": "10",
-                    "TASKQ_POLL_INTERVAL": "0.05",
-                    "TASKQ_SWEEP_INTERVAL": "1",
-                    "TASKQ_HEARTBEAT_INTERVAL": "0.5",
-                    "TASKQ_TERMINATION_GRACE_PERIOD": "15",
-                },
-            )
-            return worker
-    except BaseException:
-        if worker is not None:
-            # Releasing the connection is an await after the join returns.
-            reap(worker)
-        raise
+    return await spawn_joined_worker_from_pool(
+        pool,
+        dsn,
+        schema,
+        tag=f"emit-saturation-{scenario}-{label}",
+        entry=_ENTRY,
+        log_sink=str(log_dir / f"emit-saturation-system-{scenario}-{label}.worker.log"),
+        extra_env={
+            "EMIT_SATURATION_SCENARIO": scenario,
+            "TASKQ_PG_DSN": _named_dsn(dsn, schema, label),
+            "TASKQ_QUEUES": queues,
+            "TASKQ_MAX_CONCURRENCY": str(concurrency),
+            "TASKQ_LEADER_LEASE": "20",
+            "TASKQ_LOCK_LEASE": "15",
+            "TASKQ_MAX_HEARTBEAT_FAILURES": "10",
+            "TASKQ_POLL_INTERVAL": "0.05",
+            "TASKQ_SWEEP_INTERVAL": "1",
+            "TASKQ_HEARTBEAT_INTERVAL": "0.5",
+            "TASKQ_TERMINATION_GRACE_PERIOD": "15",
+        },
+    )
 
 
 async def _spawn_pair_fixed(
@@ -155,65 +151,6 @@ async def _stop_fleet(fleet: dict[str, WorkerProc]) -> dict[str, int]:
             reap(worker)
             codes[label] = int(worker.proc.returncode or 0)
     return codes
-
-
-async def test_cancelling_a_spawn_during_connection_release_reaps_the_worker(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """The spawn owns its worker until the pooled connection is released."""
-    proc = subprocess.Popen(  # noqa: ASYNC220  # Why: the real child proves subprocess ownership; no loop wait depends on spawning it.
-        [sys.executable, "-c", "import time; time.sleep(60)"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    worker = WorkerProc(proc=proc, sock_path=unique_health_sock_path("spawn-one-release"))
-    release_started = asyncio.Event()
-    finish_release = asyncio.Event()
-
-    class _Acquire:
-        async def __aenter__(self) -> object:
-            return object()
-
-        async def __aexit__(self, *_exc: object) -> None:
-            release_started.set()
-            await finish_release.wait()
-
-    class _Pool:
-        def acquire(self) -> _Acquire:
-            return _Acquire()
-
-    async def _joined(*_args: object, **_kwargs: object) -> WorkerProc:
-        return worker
-
-    import tests.system_e2e.test_emit_saturation as saturation
-
-    monkeypatch.setattr(saturation, "spawn_joined_worker", _joined)
-    spawn_task = asyncio.create_task(
-        _spawn_one(
-            cast("asyncpg.Pool", _Pool()),
-            "postgresql://unused",
-            "unused",
-            "spawn-release",
-            "worker",
-            log_dir=tmp_path,
-        )
-    )
-    try:
-        async with asyncio.timeout(5.0):
-            await release_started.wait()
-        spawn_task.cancel()
-        finish_release.set()
-        with pytest.raises(asyncio.CancelledError):
-            await spawn_task
-        assert proc.poll() is not None, "connection release stranded the spawned worker"
-    finally:
-        finish_release.set()
-        if not spawn_task.done():
-            spawn_task.cancel()
-        await reap_cancelled_child(spawn_task)
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
 
 
 async def test_a_failed_second_spawn_reaps_the_first_worker(
@@ -1399,23 +1336,54 @@ async def test_two_workers_saturation_window_and_healthy_wake(
         if stopped_a and "a" in fleet:
             fleet["a"].proc.send_signal(signal.SIGCONT)
         # The producer stops itself only once the gate is released, so a
-        # failure before that leaves it running against a closing client and
-        # pool. Settle it even when the listener has already failed.
+        # failure before that leaves it running against a closing pool.
+        # Settle it even when the listener has already failed.
         listener_failure = await _stop_background_tasks(
             listener_stop, listener_task, producer, primary_failure=primary_failure
         )
-        # Healthy products close only during graceful worker shutdown, after all
-        # body finalization.  Capture and prove that exact owned lifecycle now.
-        if facts is not None:
-            codes = await _stop_fleet(fleet)
-            assert all(code == 0 for code in codes.values()), codes
-            facts["shutdown"] = await _resource_closure_facts(pool, schema, scenario, fleet)
-            facts["shutdown"]["graceful_returncodes"] = codes
-            _save(f"{scenario}-facts", facts)
-        else:
-            await _stop_fleet(fleet)
-        await pool.close()
-        if listener_failure is not None:
+        teardown_failed = True
+        try:
+            # Healthy products close only during graceful worker shutdown, after all
+            # body finalization.  Capture and prove that exact owned lifecycle now.
+            if facts is not None:
+                codes = await _stop_fleet(fleet)
+                assert all(code == 0 for code in codes.values()), codes
+                facts["shutdown"] = await _resource_closure_facts(pool, schema, scenario, fleet)
+                facts["shutdown"]["graceful_returncodes"] = codes
+                _save(f"{scenario}-facts", facts)
+            else:
+                await _stop_fleet(fleet)
+            teardown_failed = False
+        except Exception as exc:
+            if listener_failure is not None:
+                print(
+                    "[emit-saturation] the notification listener also failed during teardown: "
+                    f"{listener_failure!r}",
+                    flush=True,
+                )
+            if not primary_failure:
+                raise
+            print(
+                f"[emit-saturation] stopping the fleet failed during teardown: {exc!r}",
+                flush=True,
+            )
+        finally:
+            try:
+                await pool.close()
+            except Exception as exc:
+                if not (primary_failure or teardown_failed):
+                    if listener_failure is not None:
+                        print(
+                            "[emit-saturation] the notification listener also failed during teardown: "
+                            f"{listener_failure!r}",
+                            flush=True,
+                        )
+                    raise
+                print(
+                    f"[emit-saturation] closing the pool failed during teardown: {exc!r}",
+                    flush=True,
+                )
+        if listener_failure is not None and not teardown_failed:
             raise listener_failure
 
 

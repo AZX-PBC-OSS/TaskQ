@@ -357,6 +357,42 @@ async def spawn_joined_worker(
     raise AssertionError(f"the replica never joined the fleet in 3 spawns: {last_error}")
 
 
+async def spawn_joined_worker_from_pool(
+    pool: asyncpg.Pool,
+    dsn: str,
+    schema: str,
+    tag: str,
+    extra_env: dict[str, str] | None = None,
+    entry: str = _WORKER_ENTRY,
+    log_sink: str | None = None,
+) -> WorkerProc:
+    """Acquire a dedicated pooled connection, join one worker, and reap on release failure.
+
+    Each join reads the workers table on its own pooled connection so it never
+    shares a connection with concurrent scenario queries or open control
+    transactions. Returning that connection to the pool is itself an await
+    after the join succeeds, so any error or cancellation there must still reap
+    the spawned subprocess before the caller loses the handle.
+    """
+    worker: WorkerProc | None = None
+    try:
+        async with pool.acquire() as conn:
+            worker = await spawn_joined_worker(
+                conn,
+                dsn,
+                schema,
+                tag=tag,
+                extra_env=extra_env,
+                entry=entry,
+                log_sink=log_sink,
+            )
+            return worker
+    except BaseException:
+        if worker is not None:
+            reap(worker)
+        raise
+
+
 #: The crash record's tail bound: the readiness gate's failure report
 #: carries the worker's log tail, bounded at the same 20,000 chars the
 #: ``taskq ui serve`` startup diagnostic ships - the whole output for a

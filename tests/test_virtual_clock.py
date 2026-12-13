@@ -8,6 +8,8 @@ checking the run fails loudly instead of hanging or passing.
 """
 
 import asyncio
+import time
+import warnings
 
 import pytest
 
@@ -152,3 +154,64 @@ def test_inject_stall_advances_the_clock_without_yielding() -> None:
         await scheduled
 
     run_virtual(scenario)
+
+
+def _blocking_call() -> int:
+    """A short real blocking call of the shape ``asyncio.to_thread`` carries."""
+    time.sleep(0.05)
+    return 42
+
+
+def test_a_thread_backed_await_completes_instead_of_reporting_a_deadlock() -> None:
+    """``asyncio.to_thread`` wakes the loop via the self-pipe instead of deadlocking."""
+
+    async def scenario() -> int:
+        return await asyncio.to_thread(_blocking_call)
+
+    assert run_virtual(scenario) == 42
+
+
+def test_a_thread_backed_await_inside_timeout_completes_before_deadline() -> None:
+    """A real executor call inside ``asyncio.timeout`` is not cut immediately by virtual jumps."""
+
+    async def scenario() -> int:
+        async with asyncio.timeout(5.0):
+            return await asyncio.to_thread(_blocking_call)
+
+    assert run_virtual(scenario) == 42
+
+
+def test_the_default_executor_shutdown_does_not_eat_the_virtual_time_ceiling() -> None:
+    """Joining the default executor belongs to real time, not the virtual clock."""
+
+    async def scenario() -> int:
+        return await asyncio.to_thread(lambda: 1)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert run_virtual(scenario, max_virtual_time=5.0) == 1
+    executor_warnings = [w for w in caught if "executor" in str(w.message)]
+    assert not executor_warnings, (
+        f"teardown warned about the default executor: {[str(w.message) for w in caught]}"
+    )
+
+
+def test_a_failing_scenario_keeps_its_own_exception_and_names_leaked_tasks() -> None:
+    """A leaked task whose cleanup parks untimed never masks the scenario's own error."""
+
+    async def scenario() -> None:
+        async def leaked() -> None:
+            try:
+                await asyncio.sleep(60.0)
+            finally:
+                await asyncio.Event().wait()
+
+        asyncio.get_running_loop().create_task(leaked(), name="leaked")
+        await asyncio.sleep(0)
+        raise AssertionError("the scenario's real diagnostic")
+
+    with pytest.raises(AssertionError, match="the scenario's real diagnostic") as exc_info:
+        run_virtual(scenario)
+
+    notes = "\n".join(getattr(exc_info.value, "__notes__", []))
+    assert "leaked" in notes, f"expected leaked task note on scenario exception, got: {notes!r}"
