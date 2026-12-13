@@ -856,6 +856,10 @@ async def test_closing_client_ends_nested_progress_stream(
     import taskq.web.progress as progress_module
 
     monkeypatch.setattr(progress_module, "_SSE_HEARTBEAT_CAP_SECS", 0.05)
+    # Keep the 50ms heartbeat cadence so closing the client ends the stream
+    # promptly, while widening broker-read grace so parallel coverage shards
+    # do not trip sse-redis-read-timeout on scheduling jitter mid-stream.
+    monkeypatch.setattr(progress_module, "_BROKER_READ_GRACE_SECS", 2.0)
     supplied_redis = redis_async.from_url(redis_url) if redis_shape == "client" else None
     tq, _built = _rotating_client(
         pg_dsn,
@@ -882,7 +886,7 @@ async def test_closing_client_ends_nested_progress_stream(
 
             await tq.close()
 
-            assert await asyncio.wait_for(drive, timeout=2.0) == 200
+            assert await asyncio.wait_for(drive, timeout=5.0) == 200
     finally:
         hold.set()
         if drive is not None:
