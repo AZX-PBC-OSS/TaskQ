@@ -16,20 +16,25 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Callable
 from typing import Any
+from uuid import UUID
 
 import asyncpg
+import meteorjson
 import pytest
 from pydantic import BaseModel
 
 from taskq.backend._protocol import JobId
 from taskq.workflows import (
+    AggregateRead,
     FlowRunner,
     Promise,
     StepContext,
     WorkflowApp,
     build,
     map_source,
+    read_map_aggregate,
     sink,
     step,
 )
@@ -37,7 +42,6 @@ from taskq.workflows._progress import ProgressEmitter
 from taskq.workflows._progress_read import (
     map_progress_line,
     progress_sse_face,
-    read_map_aggregate,
     rebuild_display,
     run_display,
 )
@@ -422,6 +426,137 @@ async def test_midflight_read_side_aggregate_writes_nothing(
     # the declared fn — the same rows, the caller's question
     raw = await read_map_aggregate(wf_pool, wf_sql, flow_id, source, fn=lambda rows: len(rows))
     assert raw.value == done
+
+
+class _FakeConn:
+    """A connection double serving one canned result-row list.
+
+    The declared-aggregate resolution is a cold registry miss (fetchval
+    → None), so an explicit-fn caller never touches it and the no-fn
+    caller reads the raw rows: the doors the fake needs, nothing more.
+    """
+
+    def __init__(
+        self, rows: list[dict[str, Any]], on_fetch: Callable[[], None] | None = None
+    ) -> None:
+        self._rows = rows
+        self._on_fetch = on_fetch
+
+    async def fetch(self, _sql: str, *_args: object) -> list[dict[str, Any]]:
+        if self._on_fetch is not None:
+            self._on_fetch()
+        return self._rows
+
+    async def fetchval(self, _sql: str, *_args: object) -> None:
+        return None
+
+
+class _FakeAcquire:
+    """The acquire context manager ``async with pool.acquire()`` unwraps."""
+
+    def __init__(self, conn: _FakeConn) -> None:
+        self._conn = conn
+
+    async def __aenter__(self) -> _FakeConn:
+        return self._conn
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+
+class _FakePool:
+    """A CheckoutPool double handing back the canned connection."""
+
+    def __init__(
+        self, rows: list[dict[str, Any]], on_fetch: Callable[[], None] | None = None
+    ) -> None:
+        self._conn = _FakeConn(rows, on_fetch)
+
+    def acquire(self) -> _FakeAcquire:
+        return _FakeAcquire(self._conn)
+
+
+class _ScriptedClock:
+    """A ``time.perf_counter`` double answering a scripted reading list.
+
+    The readings are milliseconds of clock time; each call pops the next
+    one (converted to seconds, perf_counter's unit). A call past the
+    script is a loud IndexError, not a silent zero.
+    """
+
+    def __init__(self, readings_ms: list[float]) -> None:
+        self._readings_ms = list(readings_ms)
+
+    def perf_counter(self) -> float:
+        return self._readings_ms.pop(0) / 1000
+
+    def elapse(self, milliseconds: float) -> None:
+        """Advance every remaining reading without adding a clock call."""
+        self._readings_ms = [reading + milliseconds for reading in self._readings_ms]
+
+
+_FAKE_SQL = WorkflowSql.build("taskq_test")
+_FAKE_FLOW_ID = JobId(UUID("aaaaaaaa-bbbb-cccc-dddd-000000000001"))
+_FAKE_SOURCE_ID = JobId(UUID("aaaaaaaa-bbbb-cccc-dddd-000000000002"))
+
+
+async def test_read_map_aggregate_times_the_elapsed_read_excluding_the_fn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``read_ms`` is the ELAPSED read (the DB fetch, the item/join row
+    filtering, and the envelope decode) and ``fn_ms`` the user fn's own
+    slice. The rejected variant reported raw ``perf_counter`` uptime (the
+    process's whole lifetime) as ``read_ms``; the scripted clock's
+    readings are pinned so that variant reds and the elapsed math greens
+    exactly, with zero wall-clock time passing."""
+    rows = [
+        {"step_key": "fetch.item", "result": json.dumps({"value": {"risk": i}})} for i in range(3)
+    ]
+    # The fetch adds 31.25ms, the base script spends another 31.25ms
+    # before decoding, three decode calls add 15.625ms each, and the fn
+    # takes 125ms. All readings are binary-exact, so the pinned
+    # differences carry no float dust.
+    clock = _ScriptedClock([1000.0, 1031.25, 1031.25, 1156.25])
+    monkeypatch.setattr("taskq.workflows._progress_read.time", clock, raising=True)
+
+    real_loads = meteorjson.loads
+
+    def decode_with_elapsed_cost(raw: Any) -> Any:
+        clock.elapse(15.625)
+        return real_loads(raw)
+
+    monkeypatch.setattr(meteorjson, "loads", decode_with_elapsed_cost)
+
+    read = await read_map_aggregate(
+        _FakePool(rows, on_fetch=lambda: clock.elapse(31.25)),
+        _FAKE_SQL,
+        _FAKE_FLOW_ID,
+        _FAKE_SOURCE_ID,
+        fn=lambda _rows: len(_rows),
+    )
+
+    assert isinstance(read, AggregateRead)
+    assert read.read_ms == 109.375
+    assert read.fn_ms == 125.0
+    assert read.children == 3
+    assert read.value == 3
+
+
+async def test_read_map_aggregate_handles_already_decoded_jsonb_results() -> None:
+    """A connection JSONB codec may hand ``r['result']`` back already
+    decoded (a dict, not a string). The read must unwrap the runner's
+    envelope either way: the rejected variant crashed on
+    ``json.loads(dict)``."""
+    rows = [
+        {"step_key": "fetch.item", "result": json.dumps({"value": {"risk": 1}})},
+        {"step_key": "fetch.item", "result": {"value": {"risk": 2}}},
+    ]
+
+    read = await read_map_aggregate(_FakePool(rows), _FAKE_SQL, _FAKE_FLOW_ID, _FAKE_SOURCE_ID)
+
+    assert read.children == 2
+    assert read.value == [{"risk": 1}, {"risk": 2}]
+    assert read.fn_ms == 0.0
 
 
 async def test_gauge_cardinality_stays_workflow_dimensioned(

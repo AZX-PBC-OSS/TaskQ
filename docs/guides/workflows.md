@@ -3829,6 +3829,15 @@ would block on a display question).
   `wsql` is the runner's own statement bag (`runner.wsql` — the
   `FlowRunner` builds it from the schema). See
   `docs/guides/progress.md`'s executable fence.
+- the declared aggregate's read: `read_map_aggregate(pool, wsql,
+  flow_id, parent_id)`: the map's (or route's) `aggregate=` fn,
+  evaluated at read time over the children's decoded result rows,
+  answering as `AggregateRead` (`parent_id` is the map/route SOURCE
+  row's id). Public API of the workflows package:
+  `from taskq.workflows import AggregateRead, read_map_aggregate`.
+  Writing nothing, mid-flight, unblocked: the `aggregate=`
+  declaration's own face (the run display does NOT evaluate it; the
+  two faces are separate views over the same rows).
 - the gauge: workflow-dimensioned ONLY (the `_other_` collapse) —
   **per-child progress is NEVER a metric label series**; it lives in the
   rows (the map line / the display), read on demand.

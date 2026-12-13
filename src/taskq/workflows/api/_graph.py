@@ -1500,11 +1500,12 @@ def map_source[S, R](
     is GONE. To name the node, name the SOURCE (``step(source_body,
     key=…)``) — the join's key follows.
 
-    ``aggregate=`` is the map's DECLARED READ-SIDE aggregate (the
-    TypedGate-door pattern's own shape): a PURE fn over the children's decoded result rows,
-    evaluated AT READ TIME by the aggregation surfaces
-    (:func:`taskq.workflows._progress_read.read_map_aggregate`) — never a
-    blocking fan-in (the dataflow-only fence: the join node is for DATAFLOW; a
+    ``aggregate=`` is the map's DECLARED READ-SIDE aggregate: a PURE fn
+    over the children's decoded result rows, evaluated AT READ TIME by
+    the public aggregation reader
+    (:func:`taskq.workflows.read_map_aggregate`, answering as
+    :class:`taskq.workflows.AggregateRead`) — never a blocking fan-in (the
+    dataflow-only fence: the join node is for DATAFLOW; a
     progress question is answered at read, unblocked, mid-flight).
 
     ``rate_limits=`` is the CHILDREN's admission terms (the admission terms — the

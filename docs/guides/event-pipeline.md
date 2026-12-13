@@ -322,20 +322,31 @@ records settled. The two-channel persistence answers it:
 
 A map can also declare a pure read-side `aggregate=` function over its
 children's decoded results on the compiled workflow definition (writing
-nothing during execution). For live dashboards and mid-flight progress
-inspection, the supported public read face exported from `taskq.workflows`
-is `run_display(pool, runner.wsql, flow_id)` paired with
+nothing during execution). The declared fn is evaluated by the public
+read face `read_map_aggregate(pool, wsql, flow_id, parent_id)`
+(exported from `taskq.workflows` with its `AggregateRead` result;
+`parent_id` is the map/route source row's id), which answers mid-flight
+and unblocked. For live dashboards, the per-node display face is
+`run_display(pool, runner.wsql, flow_id)` paired with
 `keyed_display(display)` — combining each node's authoritative ledger
-status with its latest `wf_node_progress` state:
+status with its latest `wf_node_progress` state (a separate view over
+the same rows; it does not evaluate the declared aggregate). Results
+arrive as decoded JSON values, so the example counts `Summary` results
+by their `text` field rather than expecting model instances:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
-from taskq.workflows import keyed_display, run_display
+from taskq.workflows import AggregateRead, keyed_display, read_map_aggregate, run_display
 
 enriched = map_source(
     ingested,
     enrich_item,
-    aggregate=lambda rows: {"readable": sum(1 for r in rows if isinstance(r, Summary))},
+    aggregate=lambda rows: {
+        "readable": sum(1 for r in rows if isinstance(r, dict) and "text" in r)
+    },
 )
+
+# The declared aggregate's read face (mid-flight, writes nothing):
+read: AggregateRead = await read_map_aggregate(pool, runner.wsql, flow_id, source_id)
 
 # Live run/progress read face (authoritative ledger status + latest progress state):
 display = await run_display(pool, runner.wsql, flow_id)

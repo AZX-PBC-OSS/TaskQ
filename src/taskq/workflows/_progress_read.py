@@ -282,7 +282,7 @@ class AggregateRead:
 
 
 async def read_map_aggregate(
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     wsql: WorkflowSql,
     flow_id: JobId,
     parent_id: JobId,
@@ -292,11 +292,20 @@ async def read_map_aggregate(
     the map's children's RESULT rows — AT READ TIME, writing NOTHING (the
     PoC's proof: row counts identical before/after).
 
+    *parent_id* is the map (or route) SOURCE row's id: the id the
+    children's ``parent_id`` points at, the same id the map's progress
+    line and the join address by.
+
     The declared fn resolves from the REGISTERED DEFINITION (the durable
     leg — the flow root's stamped workflow name, the same doctrine the
     fired join's body uses); an explicit *fn* is the read-side caller's
     own door. A map with no declared aggregate and no explicit fn reads
-    the raw rows' count only (``value`` is the rows)."""
+    the raw rows' count only (``value`` is the rows).
+
+    ``read_ms`` covers the whole read: the DB fetch, the item/join row
+    filtering, and the envelope decode, everything up to (never
+    including) the user fn, whose own cost is ``fn_ms``."""
+    t_read = time.perf_counter()
     async with pool.acquire() as conn:
         rows = await conn.fetch(wsql.progress_child_results, parent_id)
         if fn is None:
@@ -322,17 +331,21 @@ async def read_map_aggregate(
         if _is_item_key(str(r["step_key"]))
         or str(r["step_key"]) not in {p + ".join" for p in parents}
     ]
-    read_ms = time.perf_counter() * 1000
     results: list[Any] = []
     for r in rows:
         # the runner's own envelope ({"value": …}) unwraps — the fn sees
-        # exactly what the body returned, decoded once
-        raw: Any = _loads(r["result"])
+        # exactly what the body returned, decoded once. A connection JSONB
+        # codec may have already decoded the result column; use it as-is.
+        raw_result: Any = r["result"]
+        raw: Any = (
+            _loads(raw_result) if isinstance(raw_result, str | bytes | bytearray) else raw_result
+        )
         assert isinstance(raw, dict)  # the Any-contract walk: the envelope's shape
         envelope: dict[str, Any] = {str(k): v for k, v in raw.items()}  # pyright: ignore[reportUnknownArgumentType, reportUnknownVariableType]  # Why: the Any-contract walk's boundary — the parse hands back Unknown members; the assert above is the runtime guard.
         if "value" in envelope and len(envelope) == 1:
             raw = envelope["value"]
         results.append(raw)
+    read_ms = (time.perf_counter() - t_read) * 1000
     value: object = results
     fn_ms = 0.0
     if fn is not None:
