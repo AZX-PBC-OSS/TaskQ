@@ -564,7 +564,7 @@ def cleanup_stale_testcontainers() -> None:
         _log_teardown_error(action="connect", target="sweep", exc=exc)
         return
     try:
-        # ignore_removed: docker 7.2.0 resolves each listed ID with get(), so a
+        # ignore_removed: docker-py resolves each listed ID with get(), so a
         # co-tenant container vanishing mid-listing raises NotFound and would
         # otherwise abort the sweep, stranding the surviving stale TaskQ containers.
         containers = client.containers.list(all=True, ignore_removed=True)

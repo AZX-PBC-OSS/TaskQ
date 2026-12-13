@@ -180,13 +180,16 @@ the role `@actor(result_ttl=...)` plays in production. At completion
    `run_until_drained`,
 3. the value pinned at enqueue time.
 
-`register_stub` never rewrites the stored row, so a test that needs the stored
-arm changed either derives a variant with
-`my_actor.with_options(result_ttl=...)` or pre-registers the row with
-`register_actor_configs([ActorConfig(...)])` (`register_actor_config` has no
-`result_ttl` parameter). Re-registering a stub replaces the actor's stub and
-its whole policy from that call, the ref, and the defaults, so no earlier
-override leaks into a later registration.
+On a fresh backend with no stored `actor_config` row yet, the first
+`register_stub(ref, ...)` call also seeds that stored row from `ref.result_ttl`,
+so when `ref` declares a non-`None` `result_ttl` that seeded stored arm takes
+precedence over a stub-level `result_ttl=` fallback. `register_stub` never
+rewrites an existing stored row, so a test that needs to change the stored TTL
+either derives a variant with `my_actor.with_options(result_ttl=...)` or
+pre-registers the row with `register_actor_configs([ActorConfig(...)])`
+(`register_actor_config` has no `result_ttl` parameter). Re-registering a stub
+replaces the actor's stub and its whole policy from that call, the ref, and the
+defaults, so no earlier override leaks into a later registration.
 
 ### Direct invocation (no queue)
 

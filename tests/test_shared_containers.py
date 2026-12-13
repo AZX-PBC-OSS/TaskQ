@@ -1225,7 +1225,7 @@ class _FakeSweepContainers:
             raise self._list_error
         if self._listed_ids is None:
             return self._containers
-        # docker 7.2.0 lists container IDs, then reloads each one via get(); a
+        # docker-py lists container IDs, then reloads each one via get(); a
         # container that vanished in between raises NotFound, dropped only when
         # ignore_removed is set. Model that loop so callers cannot pass tests by
         # skipping it.

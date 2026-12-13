@@ -2101,9 +2101,13 @@ class TestRegisterStubActorRefResultTtl:
     ``actor_config.result_ttl`` first, then the worker's declared
     ``@actor(result_ttl=...)`` literal, then the enqueue-pinned value. A
     stub registered from an ``ActorRef`` inherits the ref's literal for
-    that middle arm and nothing else: it never rewrites stored actor
-    configuration, so pre-registered rows keep winning and registration
-    order stays irrelevant.
+    that middle arm and never overwrites an existing stored actor_config
+    row, so pre-registered rows keep winning and registration order stays
+    irrelevant. On a fresh backend with no stored row yet, the first
+    ``register_stub(ActorRef, ...)`` call seeds ``actor_config`` from the
+    ref (including a non-None ``ref.result_ttl``), so that
+    registration-seeded stored arm takes precedence over stub-level
+    ``result_ttl`` overrides or suppression.
     """
 
     async def _drain_aged_job(
@@ -2288,6 +2292,41 @@ class TestRegisterStubActorRefResultTtl:
         assert stub_first_row is not None
         assert config_first_row.result_expires_at == _START + timedelta(seconds=65)
         assert stub_first_row.result_expires_at == config_first_row.result_expires_at
+
+    @pytest.mark.parametrize(
+        ("pass_result_ttl", "stub_result_ttl"),
+        [
+            (False, None),
+            (True, None),
+            (True, timedelta(seconds=20)),
+        ],
+        ids=["omitted", "explicit_none", "explicit_timedelta"],
+    )
+    async def test_fresh_backend_registration_seeds_stored_ttl_from_ref(
+        self,
+        pass_result_ttl: bool,
+        stub_result_ttl: timedelta | None,
+    ) -> None:
+        """On a fresh backend, the first ``register_stub(ActorRef, ...)``
+        seeds the missing stored ``actor_config`` row from ``ref.result_ttl``,
+        so that registration-seeded stored arm (5s) wins over omitted,
+        ``None``, or explicit stub-level ``result_ttl`` fallbacks."""
+        clock = FakeClock(_START)
+        backend = InMemoryBackend(clock=clock)
+        if pass_result_ttl:
+            backend.register_stub(declared_ttl_actor, _succeeding_stub, result_ttl=stub_result_ttl)
+        else:
+            backend.register_stub(declared_ttl_actor, _succeeding_stub)
+
+        job_id = await self._drain_aged_job(backend, clock, actor_name=declared_ttl_actor.name)
+
+        row = await backend.get(job_id)
+        assert row is not None
+        assert row.status == "succeeded"
+        assert row.result == {"ok": True}
+        assert row.result_expires_at == _START + timedelta(seconds=50), (
+            "first registration from the ref seeds the stored 5s TTL arm"
+        )
 
 
 class _ProbeResult(BaseModel):
