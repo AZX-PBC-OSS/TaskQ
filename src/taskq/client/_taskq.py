@@ -2890,6 +2890,19 @@ class TaskQ:
         """List cron schedules.  Delegates to :meth:`JobsClient.list_schedules`."""
         return await self._require_open().list_schedules(actor=actor, enabled=enabled)
 
+    async def get_schedule_by_name[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: str | ActorRef[P, R],
+        name: str = "",
+    ) -> ScheduleRecord | None:
+        """Read the schedule keyed by ``(actor, name)``, ``None`` when absent.
+
+        Delegates to :meth:`JobsClient.get_schedule_by_name`, the one indexed
+        by-key read. ``name=""`` is the canonical default schedule name, not
+        a wildcard.
+        """
+        return await self._require_open().get_schedule_by_name(actor, name)
+
     async def update_schedule(
         self,
         schedule_id: UUID,
@@ -2917,6 +2930,19 @@ class TaskQ:
     async def delete_schedule(self, schedule_id: UUID) -> None:
         """Delete a cron schedule.  Delegates to :meth:`JobsClient.delete_schedule`."""
         await self._require_open().delete_schedule(schedule_id)
+
+    async def delete_schedule_by_name[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: str | ActorRef[P, R],
+        name: str = "",
+    ) -> bool:
+        """Delete the schedule keyed by ``(actor, name)`` in one round trip.
+
+        Returns whether a row was deleted, so a repeated call reports the
+        second as a no-op. Delegates to
+        :meth:`JobsClient.delete_schedule_by_name`.
+        """
+        return await self._require_open().delete_schedule_by_name(actor, name)
 
     async def disable_schedules_for_actors(
         self,

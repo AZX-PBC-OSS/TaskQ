@@ -18,6 +18,8 @@ Covers:
 - Singleton actor + caller-supplied singleton=False is overridden.
 - Non-mutation regression: caller metadata dict is not mutated.
 - Schedule CRUD: create_schedule, list_schedules, update_schedule, delete_schedule.
+- Schedule by key: get_schedule_by_name / delete_schedule_by_name, including
+  actor-ref keys and boundary validation that never reaches the backend.
 - JobsClient.redis_configured: the zero-I/O configuration predicate.
 - JobsClient.ping_redis(): the bounded broker probe — happy paths, fail-closed
   unconfigured refusal, invalid timeouts, chained timeout, driver-error and
@@ -1641,7 +1643,7 @@ class TestUpdateSchedule:
         record = records[0].model_copy(
             update={"consecutive_failures": 3, "last_fire_error": "boom", "enabled": False}
         )
-        _backend._schedules[schedule_id] = record
+        _backend._put_schedule(record)
 
         updated = await client.update_schedule(schedule_id, enabled=True)
 
@@ -1716,6 +1718,104 @@ class TestDeleteSchedule:
         handle = await client.create_schedule("my_actor", "0 * * * *")
         await client.delete_schedule(handle.schedule_id)
         await client.delete_schedule(handle.schedule_id)
+
+
+class TestScheduleByName:
+    """JobsClient lookups and deletes keyed by (actor, name)."""
+
+    @staticmethod
+    def _make_client() -> tuple[InMemoryBackend, JobsClient]:
+        backend = InMemoryBackend(clock=FakeClock(_START))
+        return backend, JobsClient(backend)
+
+    async def test_get_returns_the_named_schedule(self) -> None:
+        """The default name and a named schedule of one actor are distinct keys."""
+        _backend, client = self._make_client()
+        await client.create_schedule("schedule_actor", "0 * * * *")
+        named = await client.create_schedule("schedule_actor", "0 3 * * *", name="nightly")
+
+        fetched = await client.get_schedule_by_name("schedule_actor", "nightly")
+        assert fetched is not None
+        assert fetched.id == named.schedule_id
+        assert fetched.cron_expr == "0 3 * * *"
+
+        default_named = await client.get_schedule_by_name("schedule_actor")
+        assert default_named is not None
+        assert default_named.id != named.schedule_id
+
+    async def test_get_accepts_an_actor_ref(self) -> None:
+        _backend, client = self._make_client()
+        await client.create_schedule(_fresh_actor, "0 * * * *")
+
+        fetched = await client.get_schedule_by_name(_fresh_actor)
+
+        assert fetched is not None
+        assert fetched.actor == "_fresh_actor"
+
+    async def test_get_returns_none_for_an_absent_key(self) -> None:
+        _backend, client = self._make_client()
+        await client.create_schedule("schedule_actor", "0 * * * *")
+
+        assert await client.get_schedule_by_name("schedule_actor", "nightly") is None
+        assert await client.get_schedule_by_name("other_actor") is None
+
+    async def test_delete_reports_whether_a_row_went_and_frees_the_key(self) -> None:
+        _backend, client = self._make_client()
+        await client.create_schedule("schedule_actor", "0 3 * * *", name="nightly")
+        kept = await client.create_schedule("schedule_actor", "0 * * * *")
+
+        assert await client.delete_schedule_by_name("schedule_actor", "nightly") is True
+        assert await client.delete_schedule_by_name("schedule_actor", "nightly") is False
+        assert await client.get_schedule_by_name("schedule_actor", "nightly") is None
+
+        survivor = await client.get_schedule_by_name("schedule_actor")
+        assert survivor is not None
+        assert survivor.id == kept.schedule_id
+
+        recreated = await client.create_schedule("schedule_actor", "0 5 * * *", name="nightly")
+        refetched = await client.get_schedule_by_name("schedule_actor", "nightly")
+        assert refetched is not None
+        assert refetched.id == recreated.schedule_id
+
+    @pytest.mark.parametrize(
+        ("actor", "name", "error", "match"),
+        [
+            pytest.param(7, "", TypeError, "must be str", id="non_str_actor"),
+            pytest.param("schedule_actor", 7, TypeError, "must be str", id="non_str_name"),
+            pytest.param("   ", "", ValueError, "must be non-blank", id="blank_actor"),
+            pytest.param("bad\x00actor", "", ValueError, "actor contains a NUL", id="nul_actor"),
+            pytest.param(
+                "schedule_actor",
+                "  ",
+                ValueError,
+                "must be '' or a non-blank name",
+                id="whitespace_name",
+            ),
+            pytest.param(
+                "schedule_actor",
+                "bad\x00name",
+                ValueError,
+                "schedule name contains a NUL",
+                id="nul_name",
+            ),
+        ],
+    )
+    async def test_invalid_keys_never_reach_the_backend(
+        self, actor: Any, name: Any, error: type[Exception], match: str
+    ) -> None:
+        """The key is validated at the client boundary, before any read or delete."""
+        backend, client = self._make_client()
+
+        async def fail_call(*_args: object, **_kwargs: object) -> object:
+            raise AssertionError("backend must not be reached for an invalid schedule key")
+
+        object.__setattr__(backend, "get_schedule_by_name", fail_call)
+        object.__setattr__(backend, "delete_schedule_by_name", fail_call)
+
+        with pytest.raises(error, match=match):
+            await client.get_schedule_by_name(actor, name)
+        with pytest.raises(error, match=match):
+            await client.delete_schedule_by_name(actor, name)
 
 
 # ── Bounded Redis close at client teardown ──────────────────────────────

@@ -1380,3 +1380,85 @@ class TestRegisterStubActorRefConfigParity:
 
         assert await backend.get_actor_queues() == {"bare_stub_actor": "default"}
         assert await backend.get_actor_max_pending() == {"bare_stub_actor": None}
+
+
+class TestUndeclaredActorCap:
+    """An actor registered without declaring ``max_concurrent`` dispatches.
+
+    The stored row mirrors SQL ``NULL`` (unbounded) for an omitted
+    declaration, so every dispatch path must read it as no cap; binding the
+    undeclared sentinel into the residual arithmetic raises ``TypeError``
+    instead of dispatching, for a registration the in-memory backend accepts and
+    production serves.
+    """
+
+    @staticmethod
+    def _registered_backend() -> InMemoryBackend:
+        from taskq.actor import actor
+
+        class _Payload(BaseModel):
+            value: int = 1
+
+        @actor(name="undeclared_cap_actor")
+        async def undeclared_cap_actor(payload: _Payload) -> dict[str, bool]:
+            return {"ok": True}
+
+        backend = InMemoryBackend(clock=FakeClock(_START))
+        backend.register_actor(undeclared_cap_actor)
+        backend.register_stub(undeclared_cap_actor, lambda payload, ctx: {"ok": True})
+        return backend
+
+    async def test_ordinary_dispatch_claims_every_job(self) -> None:
+        backend = self._registered_backend()
+        enqueued = [
+            await backend.enqueue(_enqueue_args(actor="undeclared_cap_actor")) for _ in range(3)
+        ]
+
+        claimed = await backend.dispatch_batch(new_uuid(), ["default"], 3, _GRACE)
+
+        assert {row.id for row in claimed} == {row.id for row in enqueued}
+
+    async def test_run_until_drained_runs_every_job(self) -> None:
+        backend = self._registered_backend()
+        enqueued = [
+            await backend.enqueue(_enqueue_args(actor="undeclared_cap_actor")) for _ in range(3)
+        ]
+
+        await backend.run_until_drained()
+
+        for row in enqueued:
+            final = await backend.get(row.id)
+            assert final is not None
+            assert final.status == "succeeded", (
+                "an undeclared cap is unbounded, so every enqueued job must run"
+            )
+
+    async def test_budgeted_dispatch_claims_every_job(self) -> None:
+        from taskq.queue_capacity import (
+            BudgetedDispatchState,
+            QueueCapacityBudgets,
+            QueueCapacityPolicy,
+        )
+
+        backend = self._registered_backend()
+        enqueued = [
+            await backend.enqueue(_enqueue_args(actor="undeclared_cap_actor")) for _ in range(3)
+        ]
+        policy = QueueCapacityPolicy.from_values(
+            queues=["default"],
+            max_concurrency=4,
+            reserved={"default": 2},
+            weights={},
+        )
+        assert policy is not None
+
+        claimed = await backend.dispatch_budgeted(
+            new_uuid(),
+            capacity=4,
+            budgets=QueueCapacityBudgets.from_occupancy(policy, {}),
+            state=BudgetedDispatchState(),
+            candidate_queues=None,
+            lock_lease=_GRACE,
+        )
+
+        assert {row.id for row in claimed} == {row.id for row in enqueued}

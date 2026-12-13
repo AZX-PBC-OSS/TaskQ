@@ -1605,6 +1605,39 @@ class TestSchedules:
             await tq.delete_schedule(created.schedule_id)
             await tq.delete_schedule(created.schedule_id)  # must not raise
 
+    async def test_get_schedule_by_name_returns_the_stored_row(self, pg_dsn: str) -> None:
+        """get_schedule_by_name() delegates to JobsClient's by-key read."""
+        await _migrate(pg_dsn)
+        async with TaskQ(dsn=pg_dsn, schema=_SCHEMA_LABEL) as tq:
+            await tq.create_schedule(_test_actor, "0 * * * *", name="tq-by-name-default")
+            named = await tq.create_schedule(_test_actor, "0 3 * * *", name="tq-by-name")
+
+            fetched = await tq.get_schedule_by_name(_test_actor, "tq-by-name")
+            missing = await tq.get_schedule_by_name(_test_actor, "tq-by-name-absent")
+
+        assert fetched is not None
+        assert fetched.id == named.schedule_id
+        assert fetched.cron_expr == "0 3 * * *"
+        assert missing is None
+
+    async def test_delete_schedule_by_name_reports_and_frees_the_key(self, pg_dsn: str) -> None:
+        """delete_schedule_by_name() delegates to JobsClient and reports whether
+        a row went, so the redeclared schedule can be created again."""
+        await _migrate(pg_dsn)
+        async with TaskQ(dsn=pg_dsn, schema=_SCHEMA_LABEL) as tq:
+            await tq.create_schedule(_test_actor, "0 3 * * *", name="tq-delete-by-name")
+
+            first = await tq.delete_schedule_by_name(_test_actor, "tq-delete-by-name")
+            second = await tq.delete_schedule_by_name(_test_actor, "tq-delete-by-name")
+            recreated = await tq.create_schedule(_test_actor, "0 4 * * *", name="tq-delete-by-name")
+            refetched = await tq.get_schedule_by_name(_test_actor, "tq-delete-by-name")
+
+        assert first is True
+        assert second is False
+        assert refetched is not None
+        assert refetched.id == recreated.schedule_id
+        assert refetched.cron_expr == "0 4 * * *"
+
 
 # ---------------------------------------------------------------------------
 # TestStream

@@ -550,13 +550,17 @@ overrides both — the precedence law in the wiring verbs table).
 `capacity_owner=` is the stored-capacity ownership: `"operator"` (the
 default) is the seed-only law — the operator owns the row thereafter, a
 later literal change logs a mismatch, never writes; `"code"` hands
-`max_concurrent`/`result_ttl` to the declaration — the boot sync
-REWRITES them from the literal on every boot. The queue stays
-operator-owned under both owners, and because `max_pending` is not on
-the workflow surface, workflow cohorts project it as omitted (`UNSET`)
-so any stored `max_pending` is preserved untouched (on vanilla `@actor`,
-explicit `max_pending=N` or `None` converges under `capacity_owner="code"`,
-while omitted `max_pending` preserves stored state).
+`result_ttl` and an explicitly declared `max_concurrent` to the declaration:
+the boot sync REWRITES them from the literal on every boot, while a cohort that
+declares no `max_concurrent` projects it as omitted (`UNSET`) and keeps the
+stored value. On this handle, `None` remains the omitted default; a chain
+policy's explicit `CLEAR_POLICY` instead projects a clear to SQL `NULL`.
+The queue stays operator-owned under both owners, and because `max_pending`
+is not on the workflow surface, workflow cohorts project it as omitted
+(`UNSET`) so any stored `max_pending` is preserved untouched (on vanilla
+`@actor`, explicit `max_pending=N` or `None` converges under
+`capacity_owner="code"`, while omitted `max_pending` preserves stored
+state).
 `max_pending` is not on the surface (the engine's inserts bypass the
 enqueue admission; a claim-side gate would wedge the backlog). The
 declaration seeds the cohort's `actor_config` row and the

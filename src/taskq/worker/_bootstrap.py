@@ -1780,9 +1780,7 @@ async def _warn_on_cron_drift(backend: Backend, spec: CronScheduleSpec) -> Sched
     cadence, not a broken worker.
     """
     try:
-        stored = [
-            rec for rec in await backend.list_schedules(actor=spec.actor) if rec.name == spec.name
-        ]
+        row = await backend.get_schedule_by_name(spec.actor, spec.name)
     except Exception as exc:
         _startup_log.debug(
             "cron-schedule-drift-check-failed",
@@ -1792,10 +1790,9 @@ async def _warn_on_cron_drift(backend: Backend, spec: CronScheduleSpec) -> Sched
         )
         return None
 
-    if not stored:
+    if row is None:
         # Raced with a delete, or the conflict came from another constraint.
         return None
-    row = stored[0]
 
     drifted: dict[str, dict[str, str]] = {}
     for field, code_value in (

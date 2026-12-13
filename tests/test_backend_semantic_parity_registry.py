@@ -148,8 +148,10 @@ _NO_SEMANTIC_SURFACE: dict[str, str] = {
     "increment_batch_failures": "keyed single batch row",
     "reset_batch_failures": "keyed single batch row",
     "create_schedule": "caller supplies the schedule row",
+    "get_schedule_by_name": "caller supplies the schedule's (actor, name) key; no selection or ordering",
     "update_schedule": "keyed single schedule row",
     "delete_schedule": "keyed single schedule row",
+    "delete_schedule_by_name": "keyed single schedule row named by the caller",
     "set_queue_paused": (
         "keyed single queue row named by the caller. The two implementations "
         "differ in HOW they remember the state (PG stores the pause instant, "

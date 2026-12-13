@@ -1196,8 +1196,9 @@ class ActorConfigDriftError(TaskQError):
     ``taskq actor-config move-queue``): a differing literal never raises,
     it logs ``actor-config-queue-override`` at boot and the stored
     assignment wins. Capacity fields (``max_concurrent``,
-    ``max_pending``, ``result_ttl``) are likewise operator-owned and never
-    raise this error; see :func:`taskq.worker.startup.sync_actor_config`.
+    ``max_pending``, ``result_ttl``) never raise this error either: their
+    boot-time convergence follows each actor's ``capacity_owner``; see
+    :func:`taskq.worker.startup.sync_actor_config`.
     """
 
     hint = _ACTOR_CONFIG_DRIFT_HINT

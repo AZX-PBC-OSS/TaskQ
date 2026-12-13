@@ -149,6 +149,7 @@ from taskq.backend._protocol import (
     validate_has_active_descendants_bounds,
     validate_list_workers_bounds,
     validate_queue_summary_bounds,
+    validate_schedule_key,
 )
 from taskq.backend._reads import (
     _check_reclaim_visibility_risk,
@@ -184,7 +185,13 @@ from taskq.backend._schedules import (
     delete_schedule as _delete_schedule,
 )
 from taskq.backend._schedules import (
+    delete_schedule_by_name as _delete_schedule_by_name,
+)
+from taskq.backend._schedules import (
     disable_schedules_for_actors as _disable_schedules_for_actors,
+)
+from taskq.backend._schedules import (
+    get_schedule_by_name as _get_schedule_by_name,
 )
 from taskq.backend._schedules import (
     list_schedules as _list_schedules,
@@ -2229,6 +2236,16 @@ class PostgresBackend:
             self._worker_pool, self._schedule_sql, actor=actor, enabled=enabled
         )
 
+    async def get_schedule_by_name(self, actor: str, name: str = "") -> ScheduleRecord | None:
+        actor, name = validate_schedule_key(actor, name)
+        return await _get_schedule_by_name(
+            self._worker_pool,
+            self._schedule_sql,
+            actor,
+            name,
+            acquire_timeout=self._deps.settings.dispatcher_command_timeout,
+        )
+
     async def update_schedule(
         self,
         schedule_id: UUID,
@@ -2247,6 +2264,16 @@ class PostgresBackend:
             self._worker_pool,
             self._schedule_sql,
             schedule_id,
+            acquire_timeout=self._deps.settings.dispatcher_command_timeout,
+        )
+
+    async def delete_schedule_by_name(self, actor: str, name: str = "") -> bool:
+        actor, name = validate_schedule_key(actor, name)
+        return await _delete_schedule_by_name(
+            self._worker_pool,
+            self._schedule_sql,
+            actor,
+            name,
             acquire_timeout=self._deps.settings.dispatcher_command_timeout,
         )
 

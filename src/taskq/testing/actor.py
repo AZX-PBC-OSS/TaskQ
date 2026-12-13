@@ -503,6 +503,12 @@ class FakeBackend:
     async def delete_schedule(self, schedule_id: UUID) -> None:
         raise NotImplementedError
 
+    async def get_schedule_by_name(self, actor: str, name: str = "") -> object:
+        raise NotImplementedError
+
+    async def delete_schedule_by_name(self, actor: str, name: str = "") -> bool:
+        raise NotImplementedError
+
     async def disable_schedules_for_actors(
         self,
         actors: Collection[str],

@@ -1,17 +1,23 @@
 # ruff: noqa: S608
 """Integration tests for PostgresBackend schedule CRUD methods.
 
-Covers ``create_schedule``, ``list_schedules``, ``update_schedule``,
-and ``delete_schedule`` at the backend level against real PG.
+Covers ``create_schedule``, ``list_schedules``, ``get_schedule_by_name``,
+``update_schedule``, ``delete_schedule``, and ``delete_schedule_by_name`` at
+the backend level against real PG, plus the plan pins proving the by-name pair
+drives the ``(actor, name)`` unique index.
 """
 
+import json
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import asyncpg
 import pytest
 from asyncpg.exceptions import UniqueViolationError
 
+from taskq._ids import new_uuid
 from taskq.backend._protocol import ScheduleCreateArgs, ScheduleUpdateArgs
+from taskq.backend._schedules import ScheduleSql
 from taskq.testing.fixtures import JobsApp
 
 pytestmark = pytest.mark.integration
@@ -458,6 +464,173 @@ class TestClearPayloadFactory:
         row = await _fetch_schedule_raw(clean_pg_conn, schema, record.id)
         assert row is not None
         assert row["payload_factory"] is None
+
+
+# ── get_schedule_by_name / delete_schedule_by_name ─────────────────────────
+
+
+def _args(actor: str, name: str = "", **overrides: Any) -> ScheduleCreateArgs:
+    base: dict[str, Any] = {
+        "actor": actor,
+        "name": name,
+        "cron_expr": "0 0 * * *",
+        "timezone": "UTC",
+        "next_fire_at": datetime.now(UTC) + timedelta(minutes=5),
+    }
+    base.update(overrides)
+    return ScheduleCreateArgs(**base)
+
+
+class TestScheduleByNamePostgres:
+    """The by-key read and delete against the real table."""
+
+    async def test_get_by_name_matches_the_stored_row(
+        self, clean_jobs_app: JobsApp, clean_pg_conn: asyncpg.Connection
+    ) -> None:
+        backend = clean_jobs_app.backend
+        schema = clean_jobs_app.deps.settings.schema_name
+        named = await backend.create_schedule(
+            _args("actor_a", "nightly", payload_factory="my.module:factory", metadata={"k": 1})
+        )
+        await backend.create_schedule(_args("actor_a"))
+
+        fetched = await backend.get_schedule_by_name("actor_a", "nightly")
+        assert fetched is not None
+        assert fetched.id == named.id
+        assert fetched.cron_expr == "0 0 * * *"
+        assert fetched.payload_factory == "my.module:factory"
+        assert fetched.metadata == {"k": 1}
+        assert fetched == await backend.get_schedule_by_name("actor_a", "nightly")
+
+        row = await _fetch_schedule_raw(clean_pg_conn, schema, str(named.id))
+        assert row is not None
+        assert row["name"] == "nightly"
+
+        # "" is the canonical default name, not a wildcard.
+        default_named = await backend.get_schedule_by_name("actor_a")
+        assert default_named is not None
+        assert default_named.id != named.id
+        assert await backend.get_schedule_by_name("actor_a", "hourly") is None
+        assert await backend.get_schedule_by_name("actor_b") is None
+
+    async def test_delete_by_name_removes_the_row_and_reports_whether_it_did(
+        self, clean_jobs_app: JobsApp, clean_pg_conn: asyncpg.Connection
+    ) -> None:
+        backend = clean_jobs_app.backend
+        schema = clean_jobs_app.deps.settings.schema_name
+        named = await backend.create_schedule(_args("actor_a", "nightly"))
+        kept = await backend.create_schedule(_args("actor_a"))
+
+        assert await backend.delete_schedule_by_name("actor_a", "nightly") is True
+        assert await _fetch_schedule_raw(clean_pg_conn, schema, str(named.id)) is None
+        assert await backend.delete_schedule_by_name("actor_a", "nightly") is False
+
+        assert await _fetch_schedule_raw(clean_pg_conn, schema, str(kept.id)) is not None
+
+    async def test_recreating_a_deleted_key_inserts_a_new_row(
+        self, clean_jobs_app: JobsApp, clean_pg_conn: asyncpg.Connection
+    ) -> None:
+        """The unique index frees the key on delete, so a redeclared schedule
+        can be created again rather than colliding with a ghost row."""
+        backend = clean_jobs_app.backend
+        schema = clean_jobs_app.deps.settings.schema_name
+        first = await backend.create_schedule(_args("actor_a", "tenant:acme"))
+        assert await backend.delete_schedule_by_name("actor_a", "tenant:acme") is True
+
+        recreated = await backend.create_schedule(_args("actor_a", "tenant:acme"))
+        assert recreated.id != first.id
+        fetched = await backend.get_schedule_by_name("actor_a", "tenant:acme")
+        assert fetched is not None
+        assert fetched.id == recreated.id
+        assert await _fetch_schedule_raw(clean_pg_conn, schema, str(first.id)) is None
+
+
+# ── Plan pins: the by-name pair drives the (actor, name) unique index ───────
+
+_SEEDED_SCHEDULES = 2000
+"""Seeded population: enough pages that a sequential scan of
+``cron_schedules`` is visibly the wrong plan for a one-row key."""
+
+
+async def _seed_schedules(conn: asyncpg.Connection, schema: str) -> None:
+    fire = datetime.now(UTC) + timedelta(minutes=30)
+    await conn.executemany(
+        f'INSERT INTO "{schema}".cron_schedules (id, actor, name, cron_expr, next_fire_at) '  # Why: the schema identifier is this suite's own fixture schema; the values are $-bound.
+        "VALUES ($1, $2, $3, '0 3 * * *', $4)",
+        [
+            (new_uuid(), f"seeded_actor_{index // 4}", f"slot_{index}", fire)
+            for index in range(_SEEDED_SCHEDULES)
+        ],
+    )
+    # Real plan statistics, the state autovacuum leaves behind in production.
+    await conn.execute(f'ANALYZE "{schema}".cron_schedules')
+
+
+async def _explain(conn: asyncpg.Connection, statement: str, *params: object) -> dict[str, Any]:
+    rows = await conn.fetch(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {statement}", *params)
+    plan: dict[str, Any] = json.loads(rows[0][0])[0]
+    return plan
+
+
+def _scan_nodes(plan: dict[str, Any], relation: str) -> list[dict[str, Any]]:
+    """Every scan node over *relation* in *plan*."""
+    nodes: list[dict[str, Any]] = []
+
+    def walk(node: dict[str, Any]) -> None:
+        if node.get("Relation Name") == relation and str(node.get("Node Type", "")).endswith(
+            "Scan"
+        ):
+            nodes.append(node)
+        for child in node.get("Plans", []):
+            walk(child)
+
+    walk(plan["Plan"])
+    return nodes
+
+
+class TestScheduleByNamePlan:
+    """Both by-key statements are index scans on cron_schedules_actor_name_key."""
+
+    async def test_get_by_name_uses_the_actor_name_index(
+        self, clean_jobs_app: JobsApp, clean_pg_conn: asyncpg.Connection
+    ) -> None:
+        schema = clean_jobs_app.deps.settings.schema_name
+        await _seed_schedules(clean_pg_conn, schema)
+        sql = ScheduleSql.build(schema)
+
+        plan = await _explain(clean_pg_conn, sql.select_by_actor_name, "seeded_actor_7", "slot_29")
+
+        scans = _scan_nodes(plan, "cron_schedules")
+        assert scans, f"no scan node over cron_schedules in the by-key read plan: {plan}"
+        for node in scans:
+            assert node["Node Type"] in ("Index Scan", "Index Only Scan"), node
+            assert node.get("Index Name") == "cron_schedules_actor_name_key", node
+        assert [node.get("Actual Rows") for node in scans] == [1], plan
+
+    async def test_delete_by_name_uses_the_actor_name_index(
+        self, clean_jobs_app: JobsApp, clean_pg_conn: asyncpg.Connection
+    ) -> None:
+        schema = clean_jobs_app.deps.settings.schema_name
+        await _seed_schedules(clean_pg_conn, schema)
+        sql = ScheduleSql.build(schema)
+
+        # EXPLAIN ANALYZE really runs the DELETE, so this both proves the plan
+        # and removes exactly the seeded row it targets.
+        plan = await _explain(clean_pg_conn, sql.delete_by_actor_name, "seeded_actor_7", "slot_29")
+
+        scans = _scan_nodes(plan, "cron_schedules")
+        assert scans, f"no scan node over cron_schedules in the by-key delete plan: {plan}"
+        for node in scans:
+            assert node["Node Type"] in ("Index Scan", "Index Only Scan"), node
+            assert node.get("Index Name") == "cron_schedules_actor_name_key", node
+
+        remaining = await clean_pg_conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".cron_schedules '  # Why: this suite's own fixture schema identifier.
+            "WHERE actor = $1 AND name = $2",
+            "seeded_actor_7",
+            "slot_29",
+        )
+        assert remaining == 0
 
 
 # ── create_schedule duplicate actor ────────────────────────────────────────

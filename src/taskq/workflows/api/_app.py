@@ -141,10 +141,12 @@ class WorkflowActor:
         self.start_to_close = start_to_close
         # "operator" (the default) keeps the estate's seed-only law — the
         # stored row wins every conflict after first boot. "code" hands
-        # max_concurrent/result_ttl to the declaration: the config sync's
-        # upsert rewrites them from the projected literal on every boot. The
-        # declaration rides the handle into the wiring (the decl), the
-        # projection's capacity terms, and the ActorConfig the sync consumes.
+        # result_ttl and an explicitly declared max_concurrent to the declaration:
+        # the config sync's upsert rewrites them from the projected literal on
+        # every boot (an undeclared max_concurrent projects UNSET and preserves
+        # the stored value). The declaration rides the handle into the wiring (the
+        # decl), the projection's capacity terms, and the ActorConfig the sync
+        # consumes.
         self.capacity_owner = capacity_owner
 
     @property
@@ -172,7 +174,11 @@ class WorkflowActor:
         materialization). The pre-fix carrier spoke a SECOND vocabulary
         (a workflow-namespaced actor name, the ``ActorRef``'s
         max_attempts/retry_kind fields, a ``workflow_name`` parameter) —
-        a tests-only divergence from the projection it mirrored."""
+        a tests-only divergence from the projection it mirrored.
+        ``max_concurrent`` carries the handle's own ``int | None`` authoring
+        value where ``None`` is the handle's omission spelling, not an
+        explicit projection clear (boot projection maps omitted handle caps
+        to ``UNSET``)."""
         return {
             "actor": self.name,
             "queue": self.queue,

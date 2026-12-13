@@ -27,16 +27,16 @@ type CapacityOwner = Literal["operator", "code"]
 ``"operator"`` (the default): the stored row wins on every conflict; the
 ``@actor(...)`` literal only seeds the row on first creation, and a later
 explicit literal change logs ``actor-config-capacity-override`` without
-writing. Omitting ``max_pending`` (``UNSET``) preserves the stored value and
-emits no drift log.
+writing. Omitting ``max_concurrent`` or ``max_pending`` (``UNSET``) preserves
+the stored value and emits no drift log.
 
 ``"code"`` (the opt-in): the declaration of record is the code literal — the
-startup upsert's ``DO UPDATE SET`` rewrites ``max_concurrent`` and
-``result_ttl`` on every boot, and converges ``max_pending`` whenever explicitly
-declared (numeric ``N`` writes ``N``; explicit ``None`` clears to SQL
-``NULL``), while omitting ``max_pending`` (``UNSET``) preserves the stored cap
-without emitting drift logs. The ``queue`` assignment stays operator-owned
-under both owners.
+startup upsert's ``DO UPDATE SET`` rewrites ``result_ttl`` on every boot and
+rewrites ``max_concurrent`` whenever explicitly declared, and converges
+``max_pending`` whenever explicitly declared (numeric ``N`` writes ``N``;
+explicit ``None`` clears to SQL ``NULL``), while omitting ``max_concurrent``
+or ``max_pending`` (``UNSET``) preserves the stored value without emitting
+drift logs. The ``queue`` assignment stays operator-owned under both owners.
 """
 
 CAPACITY_OWNER_OPERATOR: Final[CapacityOwner] = "operator"
@@ -92,7 +92,13 @@ class ActorConfig:
     """
 
     actor: str
-    max_concurrent: int | None
+    # Tri-state like ``max_pending``: ``UNSET`` (omitted on the declaration)
+    # seeds SQL ``NULL`` and, under ``capacity_owner="code"``, preserves
+    # whatever the operator tuned; explicit ``None`` declares unbounded and
+    # converges the column to SQL ``NULL``; an ``int`` declares the cap.
+    # ``max_concurrent`` stays required so the following required ``queue``
+    # field needs no default.
+    max_concurrent: int | Unset | None
     queue: str
     max_pending: int | Unset | None = UNSET
     result_ttl: float | None = None
@@ -119,12 +125,13 @@ class ActorConfig:
     retry_kind: str = "transient"
     # Who owns the capacity columns once this row exists. "operator" (the
     # default) leaves stored capacity untouched on conflict; "code" rewrites
-    # max_concurrent and result_ttl on every boot, and converges max_pending
-    # whenever explicitly declared (numeric or explicit None) while preserving
-    # stored max_pending when omitted (UNSET). The queue assignment stays
-    # operator-owned for both owners. Plain ``str`` (the retry_kind shape):
-    # the two owner names are the decorators' static door (``CapacityOwner``)
-    # plus their shared runtime validation; the carrier just carries.
+    # result_ttl on every boot and max_concurrent whenever explicitly declared,
+    # and converges max_pending whenever explicitly declared (numeric or explicit
+    # None) while preserving stored capacity when omitted (UNSET). The queue
+    # assignment stays operator-owned for both owners. Plain ``str`` (the
+    # retry_kind shape): the two owner names are the decorators' static door
+    # (``CapacityOwner``) plus their shared runtime validation; the carrier
+    # just carries.
     capacity_owner: str = "operator"
 
     def __post_init__(self) -> None:
@@ -142,7 +149,7 @@ def actor_config_from_ref(ref: "ActorRef[Any, Any]") -> ActorConfig:
     """
     return ActorConfig(
         actor=ref.name,
-        max_concurrent=ref.max_concurrent,
+        max_concurrent=ref.declared_max_concurrent,
         max_pending=ref.declared_max_pending,
         queue=ref.queue,
         result_ttl=ref.result_ttl.total_seconds() if ref.result_ttl is not None else None,

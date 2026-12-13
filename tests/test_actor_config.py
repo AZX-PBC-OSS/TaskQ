@@ -100,3 +100,25 @@ def test_actor_config_max_pending_explicit_none_round_trips() -> None:
     """ActorConfig(max_pending=None, ...) distinguishes explicit clear from UNSET."""
     cfg = ActorConfig(actor="a", max_concurrent=None, queue="q", max_pending=None)
     assert cfg.max_pending is None
+
+
+# ── max_concurrent field ───────────────────────────────────────────────────
+
+
+def test_actor_config_max_concurrent_is_tri_state() -> None:
+    """``max_concurrent`` carries the undeclared sentinel like ``max_pending``.
+
+    ``UNSET`` (the declaration omitted the cap) is distinct from an explicit
+    ``None`` (the declaration clears it), so the startup sync can preserve an
+    operator-tuned stored cap instead of overwriting it with SQL ``NULL``.
+    """
+    from taskq.actor_config import UNSET, Unset
+
+    declared = ActorConfig(actor="a", max_concurrent=4, queue="q")
+    assert declared.max_concurrent == 4
+
+    omitted = ActorConfig(actor="a", max_concurrent=UNSET, queue="q")
+    assert isinstance(omitted.max_concurrent, Unset)
+
+    cleared = ActorConfig(actor="a", max_concurrent=None, queue="q")
+    assert cleared.max_concurrent is None

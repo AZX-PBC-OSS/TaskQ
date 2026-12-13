@@ -218,6 +218,12 @@ async def schedule_operations_preserve_their_types(
     schedules = await client.list_schedules(actor=produce.name, enabled=True)
     assert_type(schedules, list[ScheduleRecord])
 
+    fetched = await client.get_schedule_by_name(produce, "hourly")
+    assert_type(fetched, ScheduleRecord | None)
+
+    fetched_by_name = await client.get_schedule_by_name(produce.name)
+    assert_type(fetched_by_name, ScheduleRecord | None)
+
     converged = await client.converge_schedule(
         produce.name,
         "0 * * * *",
@@ -245,6 +251,9 @@ async def schedule_operations_preserve_their_types(
     assert_type(updated, ScheduleRecord)
 
     await client.delete_schedule(new_uuid())
+
+    deleted = await client.delete_schedule_by_name(produce, "hourly")
+    assert_type(deleted, bool)
 
     disabled = await client.disable_schedules_for_actors([produce.name], batch_size=100)
     assert_type(disabled, int)
@@ -366,8 +375,10 @@ class SurfaceWithoutScheduleRecovery:
     create_schedule: Any = None
     converge_schedule: Any = None
     list_schedules: Any = None
+    get_schedule_by_name: Any = None
     update_schedule: Any = None
     delete_schedule: Any = None
+    delete_schedule_by_name: Any = None
     disable_schedules_for_actors: Any = None
     prune_orphan_schedules: Any = None
     get_dead_letter: Any = None

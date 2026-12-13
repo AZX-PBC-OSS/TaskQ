@@ -30,7 +30,7 @@ import asyncpg
 import pytest
 from pydantic import BaseModel
 
-from taskq.actor_config import UNSET, ActorConfig
+from taskq.actor_config import UNSET, ActorConfig, CapacityOwner, Unset
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.settings import WorkerSettings
 from taskq.workflows import (
@@ -412,7 +412,8 @@ def test_projection_rows_carry_the_declared_caps() -> None:
 
 def test_projection_rows_default_the_unset_caps() -> None:
     """A cohort whose nodes declare no terms projects the undeclared defaults —
-    None for max_concurrent/result_ttl and UNSET for max_pending."""
+    UNSET for max_concurrent and max_pending (so a code-owned boot preserves
+    any operator-tuned stored value) and None for result_ttl."""
     app = WorkflowApp()
 
     @app.workflow("plain-flow")
@@ -420,13 +421,79 @@ def test_projection_rows_default_the_unset_caps() -> None:
         return build(step(_plain_body, Ingest(doc_id="d"), key="plain", actor="wf-plain"))
 
     row = next(c for c in project_workflow_actor_configs() if c.actor == "wf-plain")
-    assert row.max_concurrent is None
+    assert isinstance(row.max_concurrent, Unset)
     assert row.max_pending is UNSET
     assert row.result_ttl is None
 
 
+def test_projection_distinguishes_explicit_clears_from_an_omitted_source_cap() -> None:
+    """CLEAR_POLICY explicitly uncaps chain and terminal-effect cohorts.
+
+    Independent actor names keep those clears from masking one another or the
+    source's omitted cap: under code ownership a clear converges the stored
+    column to NULL while omission preserves it.
+    """
+    from taskq.workflows import (
+        CLEAR_POLICY,
+        Chain,
+        ExecutionPolicy,
+        RunTerminalEvent,
+        Step,
+        TerminalEffect,
+    )
+
+    app = WorkflowApp()
+    chain = Chain(
+        name="cleared-cap-chain",
+        start="work",
+        actor="chain-leaf",
+        steps={
+            "work": Step(
+                body=_plain_body,
+                outcomes=Report,
+                policy=ExecutionPolicy(max_concurrent=CLEAR_POLICY),
+            )
+        },
+        default_policy=ExecutionPolicy(actor="chain-leaf", max_concurrent=3, capacity_owner="code"),
+    )
+
+    @app.actor(capacity_owner="code")
+    async def source(ctx: StepContext) -> None:
+        return None  # pragma: no cover - the declaration is projected, not driven
+
+    async def on_terminal(ctx: StepContext, event: RunTerminalEvent) -> None:
+        return None  # pragma: no cover - the declaration is projected, not driven
+
+    effect = TerminalEffect(
+        body=on_terminal,
+        policy=ExecutionPolicy(
+            actor="terminal-effect",
+            queue="default",
+            max_concurrent=CLEAR_POLICY,
+            capacity_owner="code",
+        ),
+    )
+
+    @app.workflow("cleared-cap-flow", on_terminal=effect)
+    def cleared_cap_flow() -> Promise[object]:
+        return build(
+            chain_source(
+                chain,
+                source,
+                key="source",
+                actor="chain-source",
+                policy=ExecutionPolicy(capacity_owner="code"),
+            )
+        )
+
+    rows = {c.actor: c for c in project_workflow_actor_configs()}
+    assert isinstance(rows["chain-source"].max_concurrent, Unset)
+    assert rows["chain-leaf"].max_concurrent is None
+    assert rows["terminal-effect"].max_concurrent is None
+
+
 async def _plain_body(ctx: StepContext, params: Ingest) -> Report:
-    """The uncapped body (the default-cohort probe)."""
+    """The uncapped body used by the default-cohort declarations."""
     return Report(ref=params.doc_id)  # pragma: no cover - the runner drives real bodies
 
 
@@ -2271,4 +2338,248 @@ def test_the_code_only_step_flows_the_owner_into_the_decl() -> None:
     assert node.capacity_owner == "code"
     rows = {c.actor: c for c in project_workflow_actor_configs()}
     assert rows["wf-only"].capacity_owner == "code"
-    assert rows["wf-only"].max_concurrent is None
+    assert isinstance(rows["wf-only"].max_concurrent, Unset)
+
+
+@pytest.mark.parametrize("owner", ["operator", "code"])
+def test_omitted_vs_clear_policy_conflicts_within_workflow_regardless_of_owner(
+    owner: CapacityOwner,
+) -> None:
+    """Omission (UNSET) and CLEAR_POLICY (explicit None) conflict on the same
+    actor under both ``operator`` and ``code`` ownership."""
+    from taskq.workflows import CLEAR_POLICY, Chain, ExecutionPolicy, Step
+    from taskq.workflows._worker_execution import WorkflowActorCapacityConflictError
+
+    app = WorkflowApp()
+    chain = Chain(
+        name=f"omitted-vs-clear-chain-{owner}",
+        start="work",
+        actor="shared-cap-actor",
+        steps={
+            "work": Step(
+                body=_plain_body,
+                outcomes=Report,
+                policy=ExecutionPolicy(max_concurrent=CLEAR_POLICY, capacity_owner=owner),
+            )
+        },
+        default_policy=ExecutionPolicy(actor="shared-cap-actor", max_concurrent=3),
+    )
+
+    async def source(ctx: StepContext) -> None:
+        return None  # pragma: no cover
+
+    @app.workflow(f"omitted-vs-clear-flow-{owner}")
+    def flow() -> Promise[object]:
+        return build(
+            chain_source(
+                chain,
+                source,
+                key="source",
+                actor="shared-cap-actor",
+                policy=ExecutionPolicy(capacity_owner=owner),
+            )
+        )
+
+    with pytest.raises(WorkflowActorCapacityConflictError, match="max_concurrent"):
+        project_workflow_actor_configs()
+
+
+@pytest.mark.parametrize("owner", ["operator", "code"])
+@pytest.mark.parametrize("clear_first", [False, True], ids=["omitted_first", "clear_first"])
+def test_omitted_vs_clear_policy_conflicts_across_workflows_regardless_of_owner(
+    owner: CapacityOwner,
+    clear_first: bool,
+) -> None:
+    """Omitted max_concurrent vs CLEAR_POLICY refuses across workflows in
+    either declaration order for both ``operator`` and ``code`` ownership."""
+    from taskq.workflows import CLEAR_POLICY, ExecutionPolicy, RunTerminalEvent, TerminalEffect
+    from taskq.workflows._worker_execution import WorkflowActorCapacityConflictError
+
+    app = WorkflowApp()
+
+    @app.actor(capacity_owner=owner)
+    async def omitted_body(ctx: StepContext, params: Ingest) -> Report:
+        return Report(ref=params.doc_id)  # pragma: no cover
+
+    async def on_terminal(ctx: StepContext, event: RunTerminalEvent) -> None:
+        return None  # pragma: no cover
+
+    effect = TerminalEffect(
+        body=on_terminal,
+        policy=ExecutionPolicy(
+            actor="shared-cross-wf",
+            queue="default",
+            max_concurrent=CLEAR_POLICY,
+            capacity_owner=owner,
+        ),
+    )
+
+    # Workflow names sort alphabetically during projection; choose prefixes to
+    # test both orderings deterministically and include owner to keep D1 names unique.
+    omitted_wf_name = f"{'b' if clear_first else 'a'}-omitted-flow-{owner}"
+    clear_wf_name = f"{'a' if clear_first else 'b'}-clear-flow-{owner}"
+
+    @app.workflow(omitted_wf_name)
+    def omitted_flow() -> Promise[object]:
+        return build(step(omitted_body, Ingest(doc_id="d"), key="one", actor="shared-cross-wf"))
+
+    @app.workflow(clear_wf_name, on_terminal=effect)
+    def clear_flow() -> Promise[object]:
+        return build(step(_plain_body, Ingest(doc_id="d"), key="leaf", actor="other-leaf"))
+
+    with pytest.raises(WorkflowActorCapacityConflictError, match="max_concurrent"):
+        project_workflow_actor_configs()
+
+
+@pytest.mark.parametrize("owner", ["operator", "code"])
+def test_equivalent_clear_policy_cohorts_merge_for_both_owners(
+    owner: CapacityOwner,
+) -> None:
+    """Two cohorts that both declare CLEAR_POLICY with identical owner/TTL
+    merge cleanly into a single cleared ActorConfig row."""
+    from taskq.workflows import (
+        CLEAR_POLICY,
+        Chain,
+        ExecutionPolicy,
+        RunTerminalEvent,
+        Step,
+        TerminalEffect,
+    )
+
+    app = WorkflowApp()
+    chain = Chain(
+        name=f"clear-merge-chain-{owner}",
+        start="work",
+        actor="shared-cleared",
+        steps={
+            "work": Step(
+                body=_plain_body,
+                outcomes=Report,
+                policy=ExecutionPolicy(max_concurrent=CLEAR_POLICY, capacity_owner=owner),
+            )
+        },
+        default_policy=ExecutionPolicy(actor="shared-cleared", max_concurrent=4),
+    )
+
+    async def source(ctx: StepContext) -> None:
+        return None  # pragma: no cover
+
+    async def on_terminal(ctx: StepContext, event: RunTerminalEvent) -> None:
+        return None  # pragma: no cover
+
+    effect = TerminalEffect(
+        body=on_terminal,
+        policy=ExecutionPolicy(
+            actor="shared-cleared",
+            queue="default",
+            max_concurrent=CLEAR_POLICY,
+            capacity_owner=owner,
+        ),
+    )
+
+    @app.workflow(f"clear-merge-flow-{owner}", on_terminal=effect)
+    def flow() -> Promise[object]:
+        return build(chain_source(chain, source, key="src", actor="distinct-source"))
+
+    rows = {c.actor: c for c in project_workflow_actor_configs()}
+    assert rows["shared-cleared"].max_concurrent is None
+    assert rows["shared-cleared"].capacity_owner == owner
+
+
+def test_route_arm_and_resolved_policy_cohorts_share_one_capacity_law() -> None:
+    """Route arms and nodes with ``execution_policy`` project through one
+    unified capacity-term extraction: equivalent declarations merge cleanly,
+    while conflicting declarations refuse."""
+    from dataclasses import replace
+
+    from taskq.workflows import CLEAR_POLICY, ExecutionPolicy, RunTerminalEvent, TerminalEffect
+    from taskq.workflows._policy import resolve_execution_policy
+    from taskq.workflows._worker_execution import (
+        WorkflowActorCapacityConflictError,
+        _capacity_terms_of,
+    )
+    from taskq.workflows.api._graph import NodeDecl, RouteArm
+
+    # Equivalent route arm (omitted cap, code owner) and step merge cleanly.
+    app = WorkflowApp()
+
+    @app.actor(capacity_owner="code")
+    async def code_only_step(ctx: StepContext, params: Ingest) -> Report:
+        return Report(ref=params.doc_id)  # pragma: no cover
+
+    @app.actor(capacity_owner="code")
+    async def code_only_arm(ctx: StepContext, item: ImageItem) -> Report:
+        return Report(ref=item.kind_id)  # pragma: no cover
+
+    @app.workflow("route-arm-equivalent-flow")
+    def equivalent_flow() -> Promise[object]:
+        src = step(_route_source, Ingest(doc_id="d"), key="src")
+        routed = route(
+            src,
+            {
+                ImageItem: RouteArm(code_only_arm, actor="wf-arm-shared", capacity_owner="code"),
+                AudioItem: RouteArm(_audio_arm, actor="wf-audio-other"),
+            },
+        )
+        tail = step(code_only_step, Ingest(doc_id="d"), key="tail", actor="wf-arm-shared")
+        return build(routed, tail)
+
+    rows = {c.actor: c for c in project_workflow_actor_configs()}
+    assert rows["wf-arm-shared"].capacity_owner == "code"
+    assert isinstance(rows["wf-arm-shared"].max_concurrent, Unset)
+
+    # Conflicting route arm (omitted cap) vs terminal effect (CLEAR_POLICY) refuses.
+    app_conflict = WorkflowApp()
+
+    async def on_terminal(ctx: StepContext, event: RunTerminalEvent) -> None:
+        return None  # pragma: no cover
+
+    effect = TerminalEffect(
+        body=on_terminal,
+        policy=ExecutionPolicy(
+            actor="wf-arm-conflict",
+            queue="default",
+            max_concurrent=CLEAR_POLICY,
+            capacity_owner="code",
+        ),
+    )
+
+    @app_conflict.workflow("route-arm-conflict-flow", on_terminal=effect)
+    def conflict_flow() -> Promise[object]:
+        src = step(_route_source, Ingest(doc_id="d"), key="src")
+        return build(
+            route(
+                src,
+                {
+                    ImageItem: RouteArm(
+                        code_only_arm, actor="wf-arm-conflict", capacity_owner="code"
+                    ),
+                    AudioItem: RouteArm(_audio_arm, actor="wf-audio-other-2"),
+                },
+            )
+        )
+
+    with pytest.raises(WorkflowActorCapacityConflictError, match="max_concurrent"):
+        project_workflow_actor_configs()
+
+    # A node carrying execution_policy reads all capacity fields from that
+    # policy rather than mixing policy fields with mirrored node attributes.
+    resolved = resolve_execution_policy(
+        step_policy=ExecutionPolicy(max_concurrent=2, result_ttl=45.0, capacity_owner="code"),
+        compatibility_actor="wf-policy",
+        compatibility_queue="default",
+        resolve_names=False,
+    )
+    node = NodeDecl(
+        key="src",
+        actor="wf-policy",
+        queue="default",
+        body=_plain_body,
+        parents=(),
+        args=(),
+        execution_policy=resolved,
+    )
+    # Deliberately diverge mirrored node attributes to prove execution_policy is authoritative.
+    diverged_mirror = replace(node, max_concurrent=99, result_ttl=1.0, capacity_owner="operator")
+    terms = _capacity_terms_of(diverged_mirror)
+    assert (terms.max_concurrent, terms.result_ttl, terms.capacity_owner) == (2, 45.0, "code")

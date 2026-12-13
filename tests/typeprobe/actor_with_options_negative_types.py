@@ -133,7 +133,7 @@ def clone_rejects_a_wrongly_typed_option() -> None:
     """Red face: an option's declared type is a real door."""
     produce.with_options(
         max_concurrent="many"
-    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): max_concurrent is int | KeepOption | None, not str
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): max_concurrent is int | Unset | KeepOption | None, not str
 
 
 def clone_rejects_wrong_payload_specialization() -> None:

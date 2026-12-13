@@ -146,6 +146,7 @@ __all__ = [
     "validate_list_workers_bounds",
     "validate_queue_summary_bounds",
     "validate_schedule_definition_fields",
+    "validate_schedule_key",
     "validate_snooze_outcome",
     "validate_timezone",
 ]
@@ -312,6 +313,10 @@ __all__ = [
 #     orphan-schedule prune. A pre-v3 implementation lacks the method and
 #     raises AttributeError when called (loud, not silent), so this is an
 #     additive fold into the unreleased v3 contract.
+#     get_schedule_by_name and delete_schedule_by_name added (required), the
+#     O(1) by-key read and delete. A pre-v3 implementation lacks both and
+#     raises AttributeError when called (loud, not silent), so they fold into
+#     the same unreleased v3 contract.
 BACKEND_PROTOCOL_VERSION: Final[int] = 3
 
 # ── Type aliases (PEP 695) ─────────────────────────────────────────────
@@ -1871,6 +1876,25 @@ def validate_schedule_definition_fields(
     validate_cron_owner(owner)
 
 
+def validate_schedule_key(actor: str, name: str) -> tuple[str, str]:
+    """Validate the ``(actor, name)`` key a by-name schedule operation targets.
+
+    Returns the validated key so callers bind exactly what was checked. The
+    two halves are the :meth:`Backend.prune_orphan_schedules` key rules: a
+    non-blank, NUL-free actor name and a NUL-free schedule name where ``""``
+    (the canonical default name) is legal and a whitespace-only name is not.
+
+    Shared by every layer that accepts the key (both backends and both client
+    classes) so an invalid key fails identically wherever it enters, with
+    :class:`TypeError` for a non-string and :class:`ValueError` for an invalid
+    string, before any storage is touched.
+    """
+    return (
+        _require_actor_name(actor, what="actor"),
+        _require_schedule_name(name, what="schedule name"),
+    )
+
+
 def initial_schedule_disabled_by(args: "ScheduleCreateArgs") -> ScheduleDisabledBy | None:
     """Create-time ``disabled_by`` provenance shared across create and converge.
 
@@ -2647,10 +2671,10 @@ class BackendDeps(Protocol):
 class Backend(Protocol):
     """Contract that both PostgresBackend and InMemoryBackend satisfy.
 
-    64 async methods plus five sync methods (``subscribe_wake``,
+    67 async methods plus five sync methods (``subscribe_wake``,
     ``subscribe_cancel_wake``, ``subscribe_leader_wake``,
     ``subscribe_wf_emit_capacity``, and ``subscribe_queue_control_wake``) and
-    two class-level capability flags (71 public members) covering enqueue,
+    two class-level capability flags (74 public members) covering enqueue,
     dispatch, budgeted dispatch, queue pause/resume, heartbeat, terminal writes,
     attempt history, cancel signals, scheduling / sweeps, read, NOTIFY hooks,
     schedule CRUD, batch operations, the event cursor, the dead-letter queue,
@@ -3917,6 +3941,16 @@ class Backend(Protocol):
         enabled: bool | None = None,
     ) -> list[ScheduleRecord]: ...
 
+    async def get_schedule_by_name(self, actor: str, name: str = "") -> ScheduleRecord | None:
+        """Read the schedule keyed by ``(actor, name)``, ``None`` when absent.
+
+        One indexed statement against the ``(actor, name)`` unique index;
+        the caller who knows the key never pays a per-actor list scan and
+        filter. ``name=""`` is the canonical default schedule name, not a
+        wildcard.
+        """
+        ...
+
     async def update_schedule(
         self,
         schedule_id: UUID,
@@ -3928,6 +3962,16 @@ class Backend(Protocol):
         ...
 
     async def delete_schedule(self, schedule_id: UUID) -> None: ...
+
+    async def delete_schedule_by_name(self, actor: str, name: str = "") -> bool:
+        """Delete the schedule keyed by ``(actor, name)`` in one statement.
+
+        Returns ``True`` when a row was deleted and ``False`` when none
+        existed, so a repeated call reports the second call as a no-op rather
+        than an error. ``name=""`` is the canonical default schedule name,
+        not a wildcard.
+        """
+        ...
 
     async def disable_schedules_for_actors(
         self,

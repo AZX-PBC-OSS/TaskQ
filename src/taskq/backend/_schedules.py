@@ -59,7 +59,9 @@ __all__ = [
     "converge_schedule",
     "create_schedule",
     "delete_schedule",
+    "delete_schedule_by_name",
     "disable_schedules_for_actors",
+    "get_schedule_by_name",
     "list_schedules",
     "prune_orphan_schedules",
     "recover_auto_disabled_schedules",
@@ -187,6 +189,16 @@ UPDATE "{schema}".cron_schedules SET"""
 _SCHEDULE_DELETE_SQL = """\
 DELETE FROM "{schema}".cron_schedules WHERE id = $1"""
 
+# The by-name pair reads and deletes straight off the
+# cron_schedules_actor_name_key UNIQUE (actor, name) index
+# (01.00.01_01_pre_per_property_cron.sql), so both are single-index-entry
+# statements with no per-actor scan to filter in Python.
+_SCHEDULE_SELECT_BY_ACTOR_NAME_SQL = """\
+SELECT * FROM "{schema}".cron_schedules WHERE actor = $1 AND name = $2"""
+
+_SCHEDULE_DELETE_BY_ACTOR_NAME_SQL = """\
+DELETE FROM "{schema}".cron_schedules WHERE actor = $1 AND name = $2 RETURNING id"""
+
 _SCHEDULE_SELECT_BY_ID_SQL = """\
 SELECT * FROM "{schema}".cron_schedules WHERE id = $1"""
 
@@ -297,6 +309,8 @@ class ScheduleSql:
     list_where_actor_enabled: str
     update: str
     delete: str
+    select_by_actor_name: str
+    delete_by_actor_name: str
     select_by_id: str
     select_for_update: str
     disable_for_actors_batch: str
@@ -314,6 +328,8 @@ class ScheduleSql:
             list_where_actor_enabled=_SCHEDULE_LIST_WHERE_ACTOR_ENABLED_SQL.format(schema=schema),
             update=_SCHEDULE_UPDATE_SQL.format(schema=schema),
             delete=_SCHEDULE_DELETE_SQL.format(schema=schema),
+            select_by_actor_name=_SCHEDULE_SELECT_BY_ACTOR_NAME_SQL.format(schema=schema),
+            delete_by_actor_name=_SCHEDULE_DELETE_BY_ACTOR_NAME_SQL.format(schema=schema),
             select_by_id=_SCHEDULE_SELECT_BY_ID_SQL.format(schema=schema),
             select_for_update=_SCHEDULE_SELECT_FOR_UPDATE_SQL.format(schema=schema),
             disable_for_actors_batch=_SCHEDULE_DISABLE_BATCH_SQL.format(schema=schema),
@@ -445,6 +461,50 @@ async def list_schedules(
         else:
             rows = await conn.fetch(sql.list_all)
     return [schedule_record_from_record(r) for r in rows]
+
+
+async def get_schedule_by_name(
+    pool: "asyncpg.Pool",
+    sql: ScheduleSql,
+    actor: str,
+    name: str = "",
+    *,
+    acquire_timeout: float = DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
+) -> ScheduleRecord | None:
+    """Read the schedule keyed by ``(actor, name)``, or ``None`` when absent.
+
+    One statement against the ``(actor, name)`` unique index; the caller's
+    validated key reaches the index unchanged, so this never degrades into a
+    per-actor list the caller must filter.
+    """
+    _validate_acquire_timeout(acquire_timeout)
+    async with _bounded_checkout(
+        pool, "get_schedule_by_name", acquire_timeout=acquire_timeout
+    ) as conn:
+        row = await conn.fetchrow(sql.select_by_actor_name, actor, name)
+    return None if row is None else schedule_record_from_record(row)
+
+
+async def delete_schedule_by_name(
+    pool: "asyncpg.Pool",
+    sql: ScheduleSql,
+    actor: str,
+    name: str = "",
+    *,
+    acquire_timeout: float = DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
+) -> bool:
+    """Delete the schedule keyed by ``(actor, name)``.
+
+    Returns whether a row was deleted, derived from the DELETE's own
+    ``RETURNING id`` rather than a preceding read, so the check and the
+    deletion are one atomic statement and a repeat call reports ``False``.
+    """
+    _validate_acquire_timeout(acquire_timeout)
+    async with _bounded_checkout(
+        pool, "delete_schedule_by_name", acquire_timeout=acquire_timeout
+    ) as conn:
+        deleted_id = await conn.fetchval(sql.delete_by_actor_name, actor, name)
+    return deleted_id is not None
 
 
 def _build_update_clause(

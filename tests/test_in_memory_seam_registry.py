@@ -127,6 +127,10 @@ _PINNED_BY_TEST: dict[str, tuple[str, str]] = {
         "tests.test_in_memory_read_isolation",
         "test_list_schedules_rows_do_not_alias_storage",
     ),
+    "get_schedule_by_name": (
+        "tests.test_in_memory_read_isolation",
+        "test_get_schedule_by_name_does_not_alias_storage",
+    ),
     "update_schedule": (
         "tests.test_in_memory_read_isolation",
         "test_update_schedule_does_not_alias_storage",
@@ -217,6 +221,7 @@ _NO_STORED_STATE_ESCAPES: dict[str, str] = {
     "create_batch": "returns None; builds its own metadata dict, scalar arguments",
     "deadline_sweep": "returns a count",
     "delete_schedule": "returns None",
+    "delete_schedule_by_name": "returns bool",
     "disable_schedules_for_actors": "returns a count; scalar string-collection input",
     "event_prune_watermark": (
         "returns a scalar int watermark - a count of events pruned through, "

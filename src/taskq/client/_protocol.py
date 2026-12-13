@@ -245,6 +245,14 @@ class TaskQClient(Protocol):
         """List cron schedules, optionally filtered by actor or enabled status."""
         ...
 
+    async def get_schedule_by_name[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: str | ActorRef[P, R],
+        name: str = "",
+    ) -> ScheduleRecord | None:
+        """Read the schedule keyed by ``(actor, name)``, ``None`` when absent."""
+        ...
+
     async def update_schedule(
         self,
         schedule_id: UUID,
@@ -262,6 +270,14 @@ class TaskQClient(Protocol):
 
     async def delete_schedule(self, schedule_id: UUID) -> None:
         """Delete a cron schedule; idempotent when it is already gone."""
+        ...
+
+    async def delete_schedule_by_name[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: str | ActorRef[P, R],
+        name: str = "",
+    ) -> bool:
+        """Delete the schedule keyed by ``(actor, name)``, reporting whether one existed."""
         ...
 
     async def disable_schedules_for_actors(

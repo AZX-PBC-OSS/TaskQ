@@ -31,7 +31,12 @@ import structlog.testing
 
 from taskq._ids import new_uuid
 from taskq.backend._reads import _get
-from taskq.backend._schedules import ScheduleSql, delete_schedule
+from taskq.backend._schedules import (
+    ScheduleSql,
+    delete_schedule,
+    delete_schedule_by_name,
+    get_schedule_by_name,
+)
 
 _TEST_BUDGET_S = 2.0
 _PARK_SECS = 10.0
@@ -47,6 +52,9 @@ class _ParkedConn:
         self.terminated = True
 
     async def fetchrow(self, *args: object) -> None:
+        return None
+
+    async def fetchval(self, *args: object) -> None:
         return None
 
     async def execute(self, *args: object) -> str:
@@ -216,3 +224,36 @@ async def test_schedules_delete_release_is_bounded_against_a_silently_dead_serve
     warnings = [e for e in logs if e.get("event") == "pool-release-failed"]
     assert len(warnings) == 1, "the swallowed timeout is the operator's signal"
     assert warnings[0]["operation"] == "delete_schedule"
+
+
+@pytest.mark.parametrize(
+    ("operation", "expected"),
+    [
+        pytest.param(get_schedule_by_name, None, id="read"),
+        pytest.param(delete_schedule_by_name, False, id="delete"),
+    ],
+)
+async def test_by_name_schedule_release_is_bounded_against_a_silently_dead_server(
+    operation: Any,
+    expected: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both by-key operations retain the schedule family's release bound."""
+    from taskq import connections as connections_mod
+
+    shrunk_bound = 0.2
+    monkeypatch.setattr(connections_mod, "_POOL_RELEASE_RESET_TIMEOUT_SECS", shrunk_bound)
+    pool = _DeadServerPool(park_secs=_PARK_SECS)
+    sql = ScheduleSql.build("test_schema")
+
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(_TEST_BUDGET_S):
+            result = await operation(pool, sql, "actor_a", "nightly")
+
+    assert result is expected
+    assert pool.release_timeouts == [shrunk_bound]
+    assert pool.in_use == 0
+    assert len(pool.terminated_conns) == 1
+    warnings = [e for e in logs if e.get("event") == "pool-release-failed"]
+    assert len(warnings) == 1
+    assert warnings[0]["operation"] == operation.__name__

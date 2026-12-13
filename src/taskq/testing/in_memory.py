@@ -114,6 +114,7 @@ from taskq.backend._protocol import (
     normalize_orphan_schedule_prune_scope,
     normalize_schedule_text_collection,
     validate_list_workers_bounds,
+    validate_schedule_key,
 )
 from taskq.backend.clock import Clock
 from taskq.backend.statemachine import ACTIVE_STATUSES
@@ -467,6 +468,12 @@ class InMemoryBackend:
         self._archive: dict[JobId, _ArchivedJobRow] = {}
         self._archive_attempts: dict[JobId, list[AttemptRow]] = {}
         self._schedules: dict[UUID, ScheduleRecord] = {}
+        # Secondary index over the store's ``(actor, name)`` uniqueness key,
+        # the twin of PG's cron_schedules_actor_name_key. Every schedule write
+        # and delete goes through _put_schedule / _pop_schedule so the two
+        # tables cannot drift; the by-key read, delete, create, and converge
+        # then cost one dict lookup instead of a per-actor scan.
+        self._schedules_by_key: dict[tuple[str, str], UUID] = {}
         self._queues: dict[str, QueueMode] = {}
         # Every queue name that has a `queues` row in the twin: a mode, pause,
         # or cap write creates one and a resume or cleared cap leaves it in
@@ -1548,27 +1555,42 @@ class InMemoryBackend:
             metadata=stored_meta,
         )
 
-    async def create_schedule(self, args: ScheduleCreateArgs) -> ScheduleRecord:
-        for rec in self._schedules.values():
-            if rec.actor == args.actor and rec.name == args.name:
-                raise ValueError(
-                    f"schedule for actor {args.actor!r} name {args.name!r} already exists"
-                )
-        record = self._build_schedule_record(args)
+    def _put_schedule(self, record: ScheduleRecord) -> None:
+        """Store *record* under its id and its ``(actor, name)`` key.
+
+        The one write seam for the schedule store: every create, converge,
+        and in-place update goes through here so ``_schedules`` and
+        ``_schedules_by_key`` cannot drift apart.
+        """
         self._schedules[record.id] = record
+        self._schedules_by_key[(record.actor, record.name)] = record.id
+
+    def _pop_schedule(self, schedule_id: UUID) -> ScheduleRecord | None:
+        """Remove and return the schedule stored under *schedule_id*.
+
+        The one delete seam; ``None`` when no such row exists, so callers can
+        report an idempotent no-op instead of raising.
+        """
+        record = self._schedules.pop(schedule_id, None)
+        if record is not None:
+            self._schedules_by_key.pop((record.actor, record.name), None)
+        return record
+
+    async def create_schedule(self, args: ScheduleCreateArgs) -> ScheduleRecord:
+        if (args.actor, args.name) in self._schedules_by_key:
+            raise ValueError(f"schedule for actor {args.actor!r} name {args.name!r} already exists")
+        record = self._build_schedule_record(args)
+        self._put_schedule(record)
         return _schedule_read_copy(record)
 
     async def converge_schedule(self, args: ScheduleCreateArgs) -> ScheduleConvergenceResult:
         incoming_meta: dict[str, object] = loads(dumps_jsonb_str(args.metadata))
-        existing: ScheduleRecord | None = None
-        for rec in self._schedules.values():
-            if rec.actor == args.actor and rec.name == args.name:
-                existing = rec
-                break
+        existing_id = self._schedules_by_key.get((args.actor, args.name))
+        existing = self._schedules.get(existing_id) if existing_id is not None else None
 
         if existing is None:
             record = self._build_schedule_record(args, metadata=incoming_meta)
-            self._schedules[record.id] = record
+            self._put_schedule(record)
             return ScheduleConvergenceResult(schedule=_schedule_read_copy(record), created=True)
 
         merged_meta: dict[str, object] = loads(dumps_jsonb_str(existing.metadata))
@@ -1594,7 +1616,7 @@ class InMemoryBackend:
                 "next_fire_at": next_fire_at,
             }
         )
-        self._schedules[existing.id] = updated
+        self._put_schedule(updated)
         return ScheduleConvergenceResult(schedule=_schedule_read_copy(updated), created=False)
 
     async def list_schedules(
@@ -1611,6 +1633,12 @@ class InMemoryBackend:
                 continue
             results.append(_schedule_read_copy(rec))
         return results
+
+    async def get_schedule_by_name(self, actor: str, name: str = "") -> ScheduleRecord | None:
+        actor, name = validate_schedule_key(actor, name)
+        schedule_id = self._schedules_by_key.get((actor, name))
+        record = self._schedules.get(schedule_id) if schedule_id is not None else None
+        return None if record is None else _schedule_read_copy(record)
 
     async def update_schedule(
         self,
@@ -1671,11 +1699,18 @@ class InMemoryBackend:
             updates["last_fire_error"] = args.last_fire_error
 
         updated = rec.model_copy(update=updates)
-        self._schedules[schedule_id] = updated
+        self._put_schedule(updated)
         return _schedule_read_copy(updated)
 
     async def delete_schedule(self, schedule_id: UUID) -> None:
-        self._schedules.pop(schedule_id, None)
+        self._pop_schedule(schedule_id)
+
+    async def delete_schedule_by_name(self, actor: str, name: str = "") -> bool:
+        actor, name = validate_schedule_key(actor, name)
+        schedule_id = self._schedules_by_key.get((actor, name))
+        if schedule_id is None:
+            return False
+        return self._pop_schedule(schedule_id) is not None
 
     async def disable_schedules_for_actors(
         self,
@@ -1711,15 +1746,17 @@ class InMemoryBackend:
             return 0
         actor_set = set(actor_list)
         disabled = 0
-        for sid, rec in list(self._schedules.items()):
+        for rec in list(self._schedules.values()):
             if rec.actor in actor_set and rec.enabled:
-                self._schedules[sid] = rec.model_copy(
-                    update={
-                        "enabled": False,
-                        "disabled_by": "auto",
-                        "consecutive_failures": 0,
-                        "last_fire_error": None,
-                    }
+                self._put_schedule(
+                    rec.model_copy(
+                        update={
+                            "enabled": False,
+                            "disabled_by": "auto",
+                            "consecutive_failures": 0,
+                            "last_fire_error": None,
+                        }
+                    )
                 )
                 disabled += 1
         return disabled
@@ -1750,20 +1787,22 @@ class InMemoryBackend:
         actor_set = set(actor_list)
         name_set = set(name_list) if name_list is not None else None
         recovered = 0
-        for sid, rec in list(self._schedules.items()):
+        for rec in list(self._schedules.values()):
             if (
                 rec.actor in actor_set
                 and (name_set is None or rec.name in name_set)
                 and not rec.enabled
                 and rec.disabled_by == "auto"
             ):
-                self._schedules[sid] = rec.model_copy(
-                    update={
-                        "enabled": True,
-                        "disabled_by": None,
-                        "consecutive_failures": 0,
-                        "last_fire_error": None,
-                    }
+                self._put_schedule(
+                    rec.model_copy(
+                        update={
+                            "enabled": True,
+                            "disabled_by": None,
+                            "consecutive_failures": 0,
+                            "last_fire_error": None,
+                        }
+                    )
                 )
                 recovered += 1
         return recovered
@@ -1800,7 +1839,7 @@ class InMemoryBackend:
             if rec.actor in candidates and (rec.actor, rec.name) not in keep
         ]
         for sid in doomed:
-            del self._schedules[sid]
+            self._pop_schedule(sid)
         return len(doomed)
 
     # ── Batch operations ──────────────────────────────────────────────

@@ -779,8 +779,9 @@ Probe these from a Kubernetes sidecar or `taskq health live` / `taskq health rea
 At startup, after `register_worker`, the worker calls `sync_actor_config` for every registered actor. This writes (or updates) rows in `{schema}.actor_config`, and treats the row's fields as two different kinds of state:
 
 - **Capacity fields** (`max_concurrent`, `max_pending`, `result_ttl`) follow `capacity_owner`:
-  - Under the default **`capacity_owner="operator"`**, all three columns are **operator-owned**. The `@actor(...)` literal only *seeds* the value the first time a row is created for that actor (an omitted `max_pending` seeds SQL `NULL`). On every subsequent startup, the stored value wins: a differing explicit literal is expected (an operator tuned it), is never an error, and is logged at info level as `actor-config-capacity-override`, while omitting `max_pending` (`UNSET`) emits no drift log. The operator UPSERT omits these columns from `DO UPDATE SET`, so nothing a worker does at startup can clobber an operator's change.
-  - Under the opt-in **`capacity_owner="code"`**, the startup UPSERT converges declared capacity on every boot and logs each change at WARNING (`actor-config-capacity-code-change`): `max_concurrent` and `result_ttl` always converge to the code literal; an explicit `max_pending=N` converges to `N`, an explicit `max_pending=None` clears the stored column to SQL `NULL`, and omitting `max_pending` (`UNSET`) leaves whatever cap is currently stored untouched with no drift log.
+  - Under the default **`capacity_owner="operator"`**, all three columns are **operator-owned**. The `@actor(...)` literal only *seeds* the value the first time a row is created for that actor (an omitted `max_concurrent` or `max_pending` seeds SQL `NULL`). On every subsequent startup, the stored value wins: a differing explicit literal is expected (an operator tuned it), is never an error, and is logged at info level as `actor-config-capacity-override`, while omitting `max_concurrent` or `max_pending` (`UNSET`) emits no drift log. The operator UPSERT omits these columns from `DO UPDATE SET`, so nothing a worker does at startup can clobber an operator's change.
+  - Under the opt-in **`capacity_owner="code"`**, the startup UPSERT converges declared capacity on every boot and logs each change at WARNING (`actor-config-capacity-code-change`): `result_ttl` always converges to the code literal; an explicit `max_concurrent=N` / `max_pending=N` converges to `N`, an explicit `max_concurrent=None` / `max_pending=None` clears the stored column to SQL `NULL`, and omitting either cap (`UNSET`) leaves whatever is currently stored untouched with no drift log. Omitting a cap is how a code-owned actor hands that one knob back to the operator while the rest deploys by code.
+  - **Omission and `None` are different declarations.** `@actor(max_concurrent=4)` is a declaration that converges; `@actor()` carries no declaration, so the stored cap survives every boot. Only the explicit `None` clears a column, which is why `taskq actor-config diff` renders an omitted `max_concurrent` as `literal=<unset>` and an explicit one as `literal=None`.
 - **The queue assignment** is operator-owned the same way, moved by `taskq actor-config move-queue`, never by a boot. A registered literal that differs from the stored queue is the rolling-deploy window of a move (or a literal that has not followed the assignment yet): the worker logs `actor-config-queue-override` at WARNING and boots, and the UPSERT never writes the column back on conflict, so a stale-literal pod cannot undo the move. Set [`TASKQ_ACTOR_QUEUE_DRIFT_POLICY=error`](#actor-queue-assignment-drift) to refuse that window instead, and follow [the drift-guarded rolling move](#rolling-an-actors-queue-with-the-drift-guard-on) when you do. The warning is louder than the capacity one on purpose: the cron leader's fires follow the stored queue while producers enqueue by their own literal, so a persistent mismatch means the fleet's two routing halves disagree; reconcile with `taskq actor-config move-queue` or by deploying the matching literal.
 - **Metadata** still guards against real bugs (no operator surface can move it, so any mismatch is one) and behaves exactly as before:
   - **`force=False` (default):** a mismatch raises `ActorConfigDriftList` and the worker refuses to start. The CLI prints the drift details and instructs the operator to re-run with `--force-update-actor-config`.
@@ -810,11 +811,12 @@ The sync uses a transactional SELECT-then-UPSERT to prevent races between concur
     ```
 
     If you want the decorator declaration to converge stored capacity on every
-    worker boot, set `capacity_owner="code"` on `@actor(...)`: `max_concurrent`
-    and `result_ttl` always converge, explicit `max_pending=N` writes `N`,
-    explicit `max_pending=None` clears stored `max_pending` to SQL `NULL`, and
-    omitted `max_pending` (`UNSET`) preserves whatever cap is currently stored
-    without logging drift (converging mismatches log
+    worker boot, set `capacity_owner="code"` on `@actor(...)`: an explicit
+    `max_concurrent=N` writes `N`, explicit `max_concurrent=None` clears it to
+    SQL `NULL`, `result_ttl` always converges, explicit `max_pending=N` writes
+    `N`, explicit `max_pending=None` clears stored `max_pending` to SQL `NULL`,
+    and omitting `max_concurrent` or `max_pending` (`UNSET`) preserves whatever
+    is currently stored without logging drift (converging mismatches log
     `actor-config-capacity-code-change` at WARNING). For operator-owned actors,
     `taskq actor-config set` is idempotent, so a deploy step or boot-time hook
     that applies your intended capacities is a safe way to reconcile them.
@@ -1062,7 +1064,7 @@ A rolling deploy that changes `metadata` for the same actor name still trips the
 
 Do not leave `--force-update-actor-config` set permanently. It allows any future metadata drift to be silently overwritten, removing the startup guard that protects against accidental mis-deploys.
 
-A rolling deploy that only changes `max_concurrent`, `max_pending`, or `result_ttl` in the `@actor(...)` decorator needs none of this: those fields no longer participate in drift detection at all. Old and new pods can register different literals for the same actor simultaneously without either one failing to start; the stored row (whatever it currently is) stays authoritative throughout the rollout. Use `taskq actor-config set` if you actually want the new literal to take effect.
+A rolling deploy that only changes `max_concurrent`, `max_pending`, or `result_ttl` in the `@actor(...)` decorator never trips the metadata guard. Under `capacity_owner="operator"`, old and new pods can register different literals for the same actor without either one failing to start; the stored row stays authoritative throughout the rollout. Use `taskq actor-config set` if you actually want the new literal to take effect. Under `capacity_owner="code"`, each boot instead rewrites `result_ttl` and explicitly declared caps from that pod's literal while preserving omitted caps, so the rollout converges the stored row as the new pods start.
 
 ---
 
@@ -1346,7 +1348,7 @@ All variables use the `TASKQ_` prefix. `WorkerSettings` extends `TaskQSettings`;
 | `TASKQ_WORKER_GROUP` | `str` | `default` | Consumer group name on CONSUMER spans |
 | `TASKQ_LOG_FORMAT` | `str` | `json` | `json` or `console` |
 | `TASKQ_LOG_LEVEL` | `str` | `INFO` | Root logger level with `configure_logging=True`; only the `"taskq"` logger level with `configure_logging=False` |
-| `TASKQ_FORCE_UPDATE_ACTOR_CONFIG` | `bool` | `False` | Overwrite metadata-drifted actor-config rows without raising (the queue assignment and capacity fields are never boot-rewritten, and it does not bypass `TASKQ_ACTOR_QUEUE_DRIFT_POLICY=error`); see [ActorConfig sync](#actorconfig-sync) |
+| `TASKQ_FORCE_UPDATE_ACTOR_CONFIG` | `bool` | `False` | Overwrite metadata-drifted actor-config rows without raising (the queue is never boot-rewritten, capacity follows each actor's `capacity_owner`, and this flag does not bypass `TASKQ_ACTOR_QUEUE_DRIFT_POLICY=error`); see [ActorConfig sync](#actorconfig-sync) |
 | `TASKQ_QUEUES_STRICT` | `bool` | `False` | Refuse a submit whose queue no registered assignment and no declared queue set serves, and a worker boot whose configured queue nothing routes to; orthogonal to the actor-queue boot policies below |
 | `TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY` | `warn` \| `error` | `warn` | Refuse the boot when rate-limit bucket publish, slot reconcile/materialisation, or slot-shape verification fails; see [Strict boot guards](#strict-boot-guards) |
 | `TASKQ_ACTOR_QUEUE_COVERAGE_POLICY` | `warn` \| `error` | `warn` | Refuse the boot when this worker consumes no queues or serves an actor routed to a queue it does not consume; see [Actor queue coverage](#actor-queue-coverage) |

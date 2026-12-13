@@ -8,6 +8,7 @@ test_actor_config_ops.py).
 """
 
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any, cast
 
 import pytest
@@ -42,8 +43,22 @@ class _DiffPayload(BaseModel):
 async def _diff_actor(payload: _DiffPayload) -> None: ...
 
 
+@actor(name="omitted_cap_actor")
+async def _omitted_cap_actor(payload: _DiffPayload) -> None: ...
+
+
+@actor(name="cleared_cap_actor", max_concurrent=None)
+async def _cleared_cap_actor(payload: _DiffPayload) -> None: ...
+
+
 _REGISTRY: Mapping[str, ActorRef[Any, Any]] = {"diff_actor": _diff_actor}
 _REGISTRY_PATH = "tests.test_cli_actor_config:_REGISTRY"
+
+_UNDECLARED_CAP_REGISTRY: Mapping[str, ActorRef[Any, Any]] = {
+    "omitted_cap_actor": _omitted_cap_actor,
+    "cleared_cap_actor": _cleared_cap_actor,
+}
+_UNDECLARED_CAP_REGISTRY_PATH = "tests.test_cli_actor_config:_UNDECLARED_CAP_REGISTRY"
 
 
 def _patch_db(
@@ -256,6 +271,33 @@ def test_diff_flags_queue_mismatch_as_assignment_drift(
     assert "queue" in plain_cli_output(result.output)
     assert "MISMATCH" in plain_cli_output(result.output)
     assert "move-queue" in plain_cli_output(result.output)
+
+
+def test_diff_renders_an_omitted_cap_as_unset_and_an_explicit_none_as_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``literal=<unset>`` is the operator's answer to "did this actor declare
+    the cap?": an omitted ``max_concurrent`` preserves a stored cap on every
+    boot while an explicit ``None`` clears it, so the two must not render
+    alike."""
+    tuned = ActorConfigRow(
+        actor="omitted_cap_actor",
+        max_concurrent=5,
+        max_pending=None,
+        queue="default",
+        result_ttl=None,
+        metadata={},
+        updated_at="2026-01-01 00:00:00+00",
+    )
+    _patch_db(monkeypatch, list_result=[tuned, replace(tuned, actor="cleared_cap_actor")])
+    result = runner.invoke(app, ["actor-config", "diff", "--actors", _UNDECLARED_CAP_REGISTRY_PATH])
+
+    output = plain_cli_output(result.output)
+    assert result.exit_code == 0, f"stderr: {result.stderr}\n{output}"
+    assert "omitted_cap_actor" in output
+    assert "max_concurrent literal=<unset>" in output
+    assert "cleared_cap_actor" in output
+    assert "max_concurrent literal=None" in output
 
 
 def test_diff_remedy_preserves_the_selected_credential_provider(

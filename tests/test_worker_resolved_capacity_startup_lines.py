@@ -13,12 +13,14 @@ number that binds and the layer that produced it, so the fix is a single
 grep away rather than a four-surface archaeology exercise.
 
 A second, narrower line rides the same pass: when the stored
-``actor_config`` row's capacity disagrees with the value declared in the
+``actor_config`` row's capacity disagrees with the value DECLARED in the
 ``@actor(...)`` literal, the stored value silently wins (the startup
-UPSERT deliberately leaves the capacity columns alone once a row exists).
-That divergence is legitimate - stored capacity is operator-owned - but
-it is exactly the state where a code change appears to be ignored, so
-boot says so out loud instead of leaving the operator to infer it.
+UPSERT leaves an operator-owned column alone once a row exists, and an
+omitted one is never written at all). That divergence is legitimate -
+stored capacity is operator-owned - but it is exactly the state where a
+code change appears to be ignored, so boot says so out loud instead of
+leaving the operator to infer it. Omitting the cap is not a declaration
+and therefore never reports a divergence.
 
 Neither line ever refuses boot: a worker that can do work must start.
 These are observability, and observability is what stands in for the
@@ -36,6 +38,7 @@ import structlog.testing
 from pydantic import BaseModel, TypeAdapter
 
 from taskq.actor import ActorRef
+from taskq.actor_config import UNSET, CapacityOwner, Unset
 from taskq.actor_config_ops import ActorConfigRow
 from taskq.retry import RetryPolicy
 from taskq.settings import WorkerSettings
@@ -99,7 +102,8 @@ def _make_actor_ref(
     *,
     name: str,
     queue: str = "default",
-    max_concurrent: int | None = None,
+    max_concurrent: int | Unset | None = UNSET,
+    capacity_owner: CapacityOwner = "operator",
     singleton: bool = False,
     reservations: list[str] | None = None,
 ) -> ActorRef[_Payload, _Result]:
@@ -118,6 +122,7 @@ def _make_actor_ref(
         result_ttl=None,
         singleton=singleton,
         max_concurrent=max_concurrent,
+        capacity_owner=capacity_owner,
         unique_for=None,
         max_pending=None,
         reservations=list(reservations) if reservations is not None else None,
@@ -323,6 +328,30 @@ def test_stored_capacity_below_declared_literal_logs_a_divergence_warning() -> N
     assert entry["actor"] == "alpha"
     assert entry["declared"] == 6
     assert entry["stored"] == 1
+    assert "operator-owned" in str(entry["note"])
+
+
+def test_code_owned_divergence_note_reflects_code_ownership() -> None:
+    """When a code-owned actor's stored row differs from its declared literal
+    at read-back (for example, a concurrent peer boot wrote in between), the
+    divergence warning must identify the actor as code-owned rather than
+    misreporting operator ownership."""
+    settings = _make_settings(max_concurrency=8)
+    registry = {"alpha": _make_actor_ref(name="alpha", max_concurrent=6, capacity_owner="code")}
+
+    with structlog.testing.capture_logs() as logs:
+        _emit(settings, registry, stored_rows={"alpha": _stored_row("alpha", max_concurrent=1)})
+
+    matches = [entry for entry in logs if entry["event"] == _DIVERGENCE_EVENT]
+    assert len(matches) == 1, f"exactly one divergence line expected: {logs}"
+    entry = matches[0]
+    assert entry["log_level"] == "warning"
+    assert entry["actor"] == "alpha"
+    assert entry["declared"] == 6
+    assert entry["stored"] == 1
+    note = str(entry["note"])
+    assert "code-owned" in note
+    assert "operator-owned" not in note
 
 
 def test_matching_stored_and_declared_capacity_logs_no_divergence() -> None:
@@ -335,6 +364,38 @@ def test_matching_stored_and_declared_capacity_logs_no_divergence() -> None:
         _emit(settings, registry, stored_rows={"alpha": _stored_row("alpha", max_concurrent=3)})
 
     assert [entry for entry in logs if entry["event"] == _DIVERGENCE_EVENT] == []
+
+
+def test_omitted_max_concurrent_logs_no_divergence() -> None:
+    """A declaration that omits the cap keeps whatever the operator stored, so
+    boot must not report a divergence it never declared - the false warning
+    the tri-state declaration removes."""
+    settings = _make_settings(max_concurrency=8)
+    registry = {"alpha": _make_actor_ref(name="alpha")}
+
+    with structlog.testing.capture_logs() as logs:
+        _emit(settings, registry, stored_rows={"alpha": _stored_row("alpha", max_concurrent=5)})
+
+    assert [entry for entry in logs if entry["event"] == _DIVERGENCE_EVENT] == []
+    entry = next(iter(_capacity_lines(logs)))
+    assert entry["actor_cap"] == 5, "the stored cap is what the line reports"
+
+
+def test_explicitly_cleared_max_concurrent_diverges_from_a_stored_cap() -> None:
+    """An explicit ``max_concurrent=None`` is a declaration: disagreeing with
+    a stored numeric cap is real drift, and only a ``capacity_owner="code"``
+    next boot converges it."""
+    settings = _make_settings(max_concurrency=8)
+    registry = {"alpha": _make_actor_ref(name="alpha", max_concurrent=None)}
+
+    with structlog.testing.capture_logs() as logs:
+        _emit(settings, registry, stored_rows={"alpha": _stored_row("alpha", max_concurrent=3)})
+
+    matches = [entry for entry in logs if entry["event"] == _DIVERGENCE_EVENT]
+    assert len(matches) == 1, f"exactly one divergence line expected: {logs}"
+    assert matches[0]["log_level"] == "warning"
+    assert matches[0]["declared"] is None
+    assert matches[0]["stored"] == 3
 
 
 def test_capacity_lines_never_raise_and_never_refuse_boot() -> None:

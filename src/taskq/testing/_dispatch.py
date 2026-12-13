@@ -11,6 +11,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Final
 from uuid import UUID
 
+from taskq.actor_config import ActorConfig, Unset
 from taskq.backend._protocol import JobId, JobRow, QueueMode
 from taskq.constants import QUEUE_CONCURRENCY_PREFIX, SMALLINT_MAX
 from taskq.queue_capacity import (
@@ -64,6 +65,17 @@ def _queue_cap_folded_window(residual: int, queue_cap_headroom: int | None, over
     if queue_cap_headroom is None:
         return residual * oversample
     return min(residual, queue_cap_headroom) * oversample
+
+
+def _stored_max_concurrent(cfg: ActorConfig) -> int | None:
+    """The actor's stored concurrency cap as dispatch enforces it.
+
+    ``UNSET`` is the undeclared declaration, which the mirrored
+    ``actor_config`` row stores as SQL ``NULL`` (unbounded), so the twin
+    resolves it to ``None`` at the read rather than binding a sentinel into
+    the residual arithmetic.
+    """
+    return None if isinstance(cfg.max_concurrent, Unset) else cfg.max_concurrent
 
 
 async def _dispatch_batch(
@@ -289,7 +301,7 @@ async def _dispatch_batch(
         candidates: list[JobRow] = []
         _fairness_rank: dict[UUID, int] = {}
         for _actor, _cfg in self._actor_configs_meta.items():
-            _cap = _cfg.max_concurrent
+            _cap = _stored_max_concurrent(_cfg)
             _residual = limit if _cap is None else max(_cap - running_per_actor.get(_actor, 0), 0)
             # The reservation-headroom fold (PG: least(base.residual,
             # rh.headroom) in per_actor_capacity / repend_capacity): a
@@ -480,7 +492,7 @@ async def _dispatch_batch(
             # construction (candidates come FROM the registry), exactly as
             # PG's eligible_candidates LEFT JOIN always finds its row.
             actor_config = self._actor_configs_meta[row.actor]
-            cap = actor_config.max_concurrent
+            cap = _stored_max_concurrent(actor_config)
 
             per_dispatch_cap = cap if cap is not None else limit
             if dispatched_per_actor.get(row.actor, 0) >= per_dispatch_cap:
