@@ -1444,6 +1444,17 @@ class WorkerConnections:
     ``<role>_factory`` (zero-arg async factory, TaskQ-owned) slot.
     Leave both ``None`` for DSN-based construction (the default).
 
+    A factory can declare the credential provider it builds through (see
+    :func:`taskq.auth.credential_provider_of`), and that provider is
+    TaskQ-owned too: the worker closes every provider declared across these
+    factories once, after every pool, connection and Redis client built
+    through it, on normal exit and on a startup failure after ownership
+    transfers to the worker.  One provider therefore serves exactly one worker
+    run: it must not be shared with a
+    :class:`taskq.TaskQ` client (which keeps providers caller-owned unless
+    ``close_pg_provider`` / ``close_redis_provider`` opts in) and must not be
+    reused by a second worker run.
+
     Example, AAD-managed-identity worker::
 
         from azure.identity.aio import DefaultAzureCredential

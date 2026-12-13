@@ -56,6 +56,23 @@ implementations available as extras:
 >
 > **Factory-produced** objects are **TaskQ-owned**. TaskQ closes them on
 > teardown through the lifecycle owner that built them.
+>
+> **A credential provider** has owner-specific teardown: workers close
+> providers declared on their factories, while clients require an explicit
+> ownership opt-in.
+
+Provider teardown is the one place where the two lifecycle owners differ:
+
+| Lifecycle owner | Who closes the credential provider |
+| --- | --- |
+| Worker: `worker_main`, `worker_main_async`, `open_worker_deps` | **The worker, on the covered teardown paths.** Every provider declared on a `WorkerConnections` factory closes exactly once, after every pool, connection and Redis client built through it, on normal exit or a startup failure in the bootstrap guards or `open_worker_deps`. |
+| Client: `TaskQ(pg_provider=…, redis_provider=…)` | **You, by default.** The client releases a provider only when you opt in with `close_pg_provider=True` / `close_redis_provider=True`, and never infers ownership from an opaque `pool_factory`. See [Credential-provider ownership](jobs-clients.md#credential-provider-ownership). |
+
+Because the worker's ownership is implicit, a provider wired into
+`WorkerConnections` belongs to that single worker run. Do not share the
+instance with a sibling `TaskQ` client, and do not reuse it across two worker
+runs; [Provider teardown: one provider, one worker run](#provider-teardown-one-provider-one-worker-run)
+states the exact rule and the safe embedded shape.
 
 Three consequences:
 
@@ -816,7 +833,11 @@ silently falling back to an ambient `DefaultAzureCredential`, which could
 authenticate as a different principal. A credential the provider does not
 own is never closed. `close_credential=True` with `credential=None` is
 accepted and changes nothing: the default credential is provider-owned
-already.
+already. A provider wired into `WorkerConnections` is closed by the worker
+when the run ends or startup fails after ownership transfers, so an owned
+credential is released once and can back exactly one worker run: never share
+that provider with a sibling `TaskQ` client or a second worker run (see
+[Provider teardown: one provider, one worker run](#provider-teardown-one-provider-one-worker-run)).
 
 **Postgres username derivation (`xms_mirid`)**: Azure user-assigned
 managed identity (UAMI) tokens carry the ARM resource ID in the JWT
@@ -1202,6 +1223,124 @@ Note that once a hand-built provider-backed pool configuration derives a provide
 pool, a nonzero `TASKQ_POOL_MIN_SIZE` refuses boot through `resolve_pool_min_size` (provider-backed
 pools require `0` or `auto` so idle connections rotate cleanly). The `taskq worker` CLI passes the
 resolved `--pg-credential-provider` / `TASKQ_PG_CREDENTIAL_PROVIDER` automatically.
+
+### Provider teardown: one provider, one worker run
+
+A worker takes teardown ownership of the credential providers its
+`WorkerConnections` factories declare. `open_worker_deps` collects the provider
+behind each factory (the five Postgres roles plus
+`redis_client_factory`), deduplicates them by instance identity, and closes
+each unique provider once, after every pool, connection and Redis client built
+through it has closed. One instance serving both Postgres and Redis therefore
+closes once; two distinct instances close separately even when they compare
+equal. `worker_main` and `worker_main_async` reach the same code, so all three
+entry points behave identically.
+
+The close covers normal shutdown, failure or cancellation once
+`open_worker_deps` attempts entry, and bootstrap-guard refusal:
+
+* a normal shutdown after the consumers drained, drain mode included;
+* a startup failure inside `open_worker_deps`: the preflight checks that refuse
+  to start (a missing DSN, a caller-owned `leader_conn` with no rebuild path),
+  and any pool or capability-probe failure while opening;
+* a startup failure in the bootstrap guards that run before `open_worker_deps`
+  assumes ownership.
+
+For `open_worker_deps`, ownership applies as soon as
+`async with open_worker_deps(...)` attempts entry, including preflight refusal;
+constructing the context manager without entering it closes nothing. The public
+worker entry points additionally close providers when their bootstrap guards
+refuse startup. Failures in public-entry-point work before `_main` runs,
+including cron discovery or logging setup, leave providers caller-owned.
+
+A credential reload never closes a provider: it rebuilds pools and connections
+through the same factories and provider instance, and the single close stays at
+teardown.
+
+An explicit `pg_credential_provider=` on `worker_main` / `worker_main_async` is
+narrower, because the worker builds only the per-slot transaction pool through
+it. The per-slot path activates with a LOOP-scope `asyncpg.Connection`
+registered and `max_concurrency > 1`. Once the worker attempts that
+provider-backed open, it closes the explicit provider too: after the pool on
+success, or during startup unwinding when the open or capability probe fails.
+When the instance is one the `connections` factories already declare, the
+single close from that set covers it and no second close is registered. When
+the per-slot path never activates, the worker attempts nothing through the
+provider and it stays caller-owned.
+
+For the Entra ID providers, closing has two different consequences for later
+consumers:
+
+* **`close_credential=True` with an explicit credential**: the first worker
+  exit releases the credential, and a later token fetch from the same provider
+  raises `RuntimeError` ("construct a new provider instead of fetching another
+  token"). A sibling consumer that needs a token after the worker stopped gets
+  exactly that error.
+* **Otherwise**: the provider stays usable, because `aclose()` releases only
+  what the provider owns. A lazily created `DefaultAzureCredential` it had is
+  rebuilt cold on the next fetch, and an explicit credential you kept stays
+  open. Either way the provider outlived the worker that closed it, which is
+  the state a shared or reused provider ends up in.
+
+Build one provider per consumer. Share the *credential* where you want one
+authentication session, leave `close_credential=False` so no provider owns it,
+and close that credential once in the process lifespan.
+
+### Client and worker in one process
+
+A process that serves a `TaskQ` client and also runs a worker holds two
+independent lifecycles: the client's `close()` and the worker's teardown. Give
+each its own provider instance, and let the worker close its own:
+
+```python no-exec — not executed: fragment, `settings`, `ACTORS`, `dsn` and `redis_url` are the deployment's own
+import asyncio
+from contextlib import AsyncExitStack
+
+from azure.identity.aio import DefaultAzureCredential
+from taskq import TaskQ
+from taskq.aad import EntraIdProvider
+from taskq.auth import build_worker_connections
+from taskq.worker import worker_main_async
+
+
+async def main() -> int:
+    async with AsyncExitStack() as stack:
+        # The process owns the credential: both providers keep
+        # close_credential=False, so neither takes the credential's teardown.
+        credential = DefaultAzureCredential()
+        stack.push_async_callback(credential.close)
+        client_provider = EntraIdProvider(credential)
+        stack.push_async_callback(client_provider.aclose)
+        worker_provider = EntraIdProvider(credential)
+
+        tq = TaskQ(
+            settings=settings,
+            dsn=dsn,
+            pg_provider=client_provider,
+            redis_url=redis_url,
+            redis_provider=client_provider,
+        )
+        stack.push_async_callback(tq.close)  # also covers a failed open
+        await tq.open()
+        # The worker closes worker_provider, and only that instance, when it
+        # returns, when bootstrap guards refuse startup, or when
+        # open_worker_deps fails during or after entry (including preflight).
+        # The stack then closes tq, client_provider, and the shared credential.
+        return await worker_main_async(
+            settings,
+            actor_registry=ACTORS,
+            connections=build_worker_connections(
+                settings,
+                pg_provider=worker_provider,
+                redis_provider=worker_provider,
+                pg_dsn=dsn,
+                redis_url=redis_url,
+            ),
+        )
+
+
+raise SystemExit(asyncio.run(main()))
+```
 
 ### `worker_main_async`: when you must own the loop
 
