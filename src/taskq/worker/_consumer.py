@@ -134,6 +134,11 @@ from taskq.worker._isolate import (
     _PreEncodedResult,
 )
 from taskq.worker._result_encoding import encode_result as _encode_result
+from taskq.worker._terminal_ack_recovery import (
+    cancelled_ack_recovery,
+    interrupted_ack_recovery,
+    succeeded_ack_recovery,
+)
 from taskq.worker._watchdog import (  # pyright: ignore[reportPrivateUsage]  # Why: the tracked-handle registry registration for a detached tx unwind: the designated-writer contract mirrors the ctx stash beside it; no cycle (_watchdog imports nothing from the consumer side).
     register_tracked_actor_handle,
 )
@@ -1879,6 +1884,7 @@ async def consume_one_job(
                     settings=_effective_settings,
                 )
                 interrupt_outcome: str | None = None
+                ack = interrupted_ack_recovery(backend, job)
                 try:
                     interrupt_outcome = await _terminal_write_with_retry(
                         lambda: backend.mark_interrupted(
@@ -1893,6 +1899,8 @@ async def consume_one_job(
                         log=job_log,
                         job=job,
                         write_name="mark_interrupted",
+                        is_fence_miss=ack.is_fence_miss,
+                        recover_committed=ack.recover_committed,
                     )
                 except _TERMINAL_WRITE_INFRA_EXCEPTIONS as infra_exc:
                     # Best-effort, exactly like the cancel write below: the
@@ -1976,6 +1984,7 @@ async def consume_one_job(
             # shielded to completion) and the row is still this worker's,
             # so it is disowned before the cancellation propagates.
             try:
+                cancel_ack = cancelled_ack_recovery(backend, job)
                 cancel_landed = await _terminal_write_with_retry(
                     lambda: backend.mark_cancelled(
                         job.id,
@@ -1988,6 +1997,8 @@ async def consume_one_job(
                     log=job_log,
                     job=job,
                     write_name="mark_cancelled",
+                    is_fence_miss=cancel_ack.is_fence_miss,
+                    recover_committed=cancel_ack.recover_committed,
                 )
             except _TERMINAL_WRITE_INFRA_EXCEPTIONS as infra_exc:
                 # Why: the terminal write is best-effort on this path, the
@@ -2987,6 +2998,7 @@ async def _consume_autonomous(
         result_bytes = _encode_result(result, max_result_bytes)
         hook_result = result
     try:
+        succeeded_ack = succeeded_ack_recovery(backend, job)
         succeeded_landed = await _terminal_write_with_retry(
             lambda: backend.mark_succeeded(
                 job.id,
@@ -3001,6 +3013,8 @@ async def _consume_autonomous(
             log=log,
             job=job,
             write_name="mark_succeeded",
+            is_fence_miss=succeeded_ack.is_fence_miss,
+            recover_committed=succeeded_ack.recover_committed,
         )
     except _TERMINAL_WRITE_INFRA_EXCEPTIONS as infra_exc:
         _log_terminal_write_failed(log, job, None, infra_exc)

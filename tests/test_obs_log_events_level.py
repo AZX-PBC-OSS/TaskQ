@@ -79,6 +79,10 @@ _ANOMALY_REPRESENTATIVES = (
     "heartbeat-tick-failure",
     "heartbeat-tick-unexpected-error",
     "terminal-write-failed",
+    # The ack-loss recovery pair: a write whose lost acknowledgement the
+    # read-back confirmed, and the bounded read-back that could not run.
+    "terminal-write-ack-lost-recovered",
+    "terminal-write-ack-check-failed",
     # The shutdown orchestrator's last-resort durability failures: emitted at
     # WARNING today (so they survive every level by the level rule alone);
     # classification is what keeps a re-levelled call site deliberate.
@@ -558,6 +562,8 @@ def test_classification_table_pins() -> None:
         # A workflow author's redact hook raised while a failure was persisted;
         # the failure-persistence write settles to a placeholder instead.
         "workflow-redact-hook-failed",
+        "terminal-write-ack-lost-recovered",
+        "terminal-write-ack-check-failed",
     ):
         assert name in obs_structlog._ANOMALY_EVENTS
     assert set(_DEBUG_ONLY_REPRESENTATIVES) <= obs_structlog._DEBUG_ONLY_EVENTS

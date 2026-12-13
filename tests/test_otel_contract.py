@@ -23,11 +23,12 @@ dataclasses, which the public path does not promise field-by-field.
 
 import dataclasses
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import asyncpg
 import pytest
+import structlog
 
 pytest.importorskip("opentelemetry.sdk")
 
@@ -239,15 +240,17 @@ def meter_reader(monkeypatch: pytest.MonkeyPatch) -> Any:
 
 
 class _TerminalConn:
-    def __init__(self, row: dict[str, object] | None) -> None:
+    def __init__(self, row: dict[str, object] | BaseException | None) -> None:
         self._row = row
 
     async def fetchrow(self, _sql: str, *_args: object) -> dict[str, object] | None:
+        if isinstance(self._row, BaseException):
+            raise self._row
         return self._row
 
 
 class _TerminalPool:
-    def __init__(self, row: dict[str, object] | None) -> None:
+    def __init__(self, row: dict[str, object] | BaseException | None) -> None:
         self._row = row
 
     def acquire(self, *, timeout: float | None = None) -> Any:
@@ -261,6 +264,16 @@ class _TerminalPool:
                 return None
 
         return _Ctx()
+
+
+class _ReadBackBackend:
+    """Answers ``Backend.get`` with the row a committed write would leave."""
+
+    def __init__(self, row: object) -> None:
+        self._row = row
+
+    async def get(self, _job_id: UUID) -> Any:
+        return self._row
 
 
 @pytest.mark.parametrize(
@@ -342,6 +355,168 @@ async def test_mark_interrupted_fenced_out_emits_the_noop_counter(
     points = counter_data_points(meter_reader, "taskq.jobs.interrupted_noop")
     assert len(points) == 1
     assert points[0].attributes == {"actor": ""}
+
+
+async def test_a_recovered_interruption_emits_the_release_counter(
+    meter_reader: Any,
+) -> None:
+    """A committed release whose acknowledgement died still counts as released.
+
+    The first transport call raises before the backend can emit anything, the
+    retry fences, and the read-back proves the release. The recovered outcome
+    must carry the same counter as an ordinarily acknowledged release.
+    """
+    from taskq.backend._sql_templates import render
+    from taskq.backend._terminal import _mark_interrupted  # pyright: ignore[reportPrivateUsage]
+    from taskq.testing.jobs import make_job_row
+    from taskq.worker._handlers import _terminal_write_with_retry  # pyright: ignore[reportPrivateUsage]
+    from taskq.worker._terminal_ack_recovery import interrupted_ack_recovery
+
+    worker_id = new_uuid()
+    job = make_job_row(actor="alpha", locked_by_worker=worker_id)
+    committed = dataclasses.replace(
+        job,
+        status="scheduled",
+        locked_by_worker=None,
+        lock_expires_at=None,
+        interrupt_count=job.interrupt_count + 1,
+    )
+
+    ack = interrupted_ack_recovery(
+        backend=_ReadBackBackend(committed),  # pyright: ignore[reportArgumentType]  # Why: the recovery seam needs only Backend.get.
+        job=job,
+    )
+    transports = iter(
+        (
+            _TerminalPool(OSError("connection reset by peer (after COMMIT)")),
+            _TerminalPool(None),
+        )
+    )
+
+    async def write() -> Literal["pending", "scheduled", "failed:DeadlineExceeded", "noop"]:
+        return await _mark_interrupted(
+            next(transports),  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool double, the terminal write's real input shape.
+            render("taskq"),
+            job.id,
+            worker_id,
+            attempt=job.attempt,
+            claim_epoch=job.claim_epoch,
+            hold=timedelta(seconds=10),
+        )
+
+    outcome = await _terminal_write_with_retry(
+        write,
+        log=structlog.get_logger("test"),
+        job=job,
+        write_name="mark_interrupted",
+        is_fence_miss=ack.is_fence_miss,
+        recover_committed=ack.recover_committed,
+    )
+
+    assert outcome == "scheduled"
+    points = counter_data_points(meter_reader, "taskq.jobs.interrupted")
+    assert len(points) == 1
+    assert points[0].attributes == {"actor": "alpha", "hold": ">0"}
+    noop_points = counter_data_points(meter_reader, "taskq.jobs.interrupted_noop")
+    assert len(noop_points) == 1, "the retry's declined call remains separately visible"
+
+
+@pytest.mark.parametrize(
+    "order", ["write-first", "read-back-first"], ids=["write-first", "read-back-first"]
+)
+async def test_one_release_is_counted_once_however_many_writers_observe_it(
+    meter_reader: Any,
+    order: str,
+) -> None:
+    """The interrupt counter counts releases, not observations.
+
+    A shutdown release has two observers: the statement that closed the claim
+    (the consumer's arm, or the RELEASING phase whichever won the fence) and
+    the read-back that proves a committed write whose acknowledgement was
+    lost. Either can run first, and both derive the same labels from the row,
+    so one claim stays one increment. Regression caught: a claim-keyless
+    counter double-counts exactly the race where the RELEASING phase lands
+    while the consumer's write is retrying.
+    """
+    from taskq.backend._sql_templates import render
+    from taskq.backend._terminal import _mark_interrupted  # pyright: ignore[reportPrivateUsage]
+    from taskq.testing.jobs import make_job_row
+    from taskq.worker._terminal_ack_recovery import interrupted_ack_recovery
+
+    worker_id = new_uuid()
+    job = make_job_row(actor="alpha", locked_by_worker=worker_id)
+    committed = dataclasses.replace(
+        job,
+        status="scheduled",
+        locked_by_worker=None,
+        lock_expires_at=None,
+        interrupt_count=job.interrupt_count + 1,
+    )
+
+    ack = interrupted_ack_recovery(
+        backend=_ReadBackBackend(committed),  # pyright: ignore[reportArgumentType]  # Why: the recovery seam needs only Backend.get.
+        job=job,
+    )
+
+    async def write() -> str:
+        return await _mark_interrupted(
+            _TerminalPool(
+                {
+                    "outcome_branch": "released",
+                    "status": committed.status,
+                    "actor": committed.actor,
+                    "attempt": committed.attempt,
+                }
+            ),  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool double, the terminal write's real input shape.
+            render("taskq"),
+            job.id,
+            worker_id,
+            attempt=job.attempt,
+            claim_epoch=job.claim_epoch,
+            hold=timedelta(seconds=10),
+        )
+
+    if order == "write-first":
+        assert await write() == "scheduled"
+        assert await ack.recover_committed() == "scheduled"
+    else:
+        assert await ack.recover_committed() == "scheduled"
+        assert await write() == "scheduled"
+
+    points = counter_data_points(meter_reader, "taskq.jobs.interrupted")
+    assert len(points) == 1
+    assert points[0].attributes == {"actor": "alpha", "hold": ">0"}
+    assert points[0].value == 1, "one claim is one release, not one per observer"
+
+
+def test_release_deduplication_evicts_oldest_completed_claims(
+    meter_reader: Any,
+) -> None:
+    """The deduplication history forgets claims beyond its bounded window.
+
+    Re-observing the oldest claim is deliberate: its second increment is the
+    public signal that 4,096 newer releases evicted its key. Embedded workers
+    can restart in one process, so completed claims cannot accumulate forever.
+    """
+    oldest = new_uuid()
+
+    def release(job_id: UUID) -> None:
+        otel_mod.record_job_interrupted(
+            job_id,
+            attempt=1,
+            claim_epoch=1,
+            actor="alpha",
+            held=False,
+        )
+
+    release(oldest)
+    for _ in range(4096):
+        release(new_uuid())
+    release(oldest)
+
+    points = counter_data_points(meter_reader, "taskq.jobs.interrupted")
+    assert len(points) == 1
+    assert points[0].value == 4098
 
 
 # ── Real path: the leader prune's archive counters ───────────────────────

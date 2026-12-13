@@ -78,6 +78,7 @@ from taskq.testing.jobs import make_enqueue_args
 from taskq.testing.pg import create_worker
 from taskq.worker._consumer import _consume_transactional
 from taskq.worker._handlers import _terminal_write_with_retry
+from taskq.worker._terminal_ack_recovery import succeeded_ack_recovery
 
 pytestmark = [pytest.mark.integration, pytest.mark.slow]
 
@@ -564,6 +565,87 @@ async def test_mark_succeeded_zombie_commit_lands_worker_sees_death(
             assert row_after is not None and row_after["status"] == "succeeded"
         finally:
             await reclaim_conn.close()
+    finally:
+        if stack is not None:
+            await stack.aclose()
+        await proxy.stop()
+
+
+async def test_zombie_success_is_recovered_by_the_terminal_read_back(pg_dsn: str) -> None:
+    """The lost acknowledgement of a committed success is recovered, not noop.
+
+    Same injection as the fence pin above, but driven through the production
+    retry with the production read-back pair: the retried write fences out
+    against the committed row, the read-back confirms the commit, and the
+    worker reports success with exactly one attempt row and one state-change
+    event, so the success hook and the consumed-message metrics stay owed.
+    """
+    schema = f"tqr_{new_base62()}".lower()
+    proxy = _ZombieProxy(*_dsn_parts(pg_dsn))
+    proxy_dsn = await proxy.start()
+    stack: AsyncExitStack | None = None
+    try:
+        stack, deps, backend = await _open_pg_backend(proxy_dsn, schema_name=schema)
+        sql = render(schema)
+        worker_id = new_uuid()
+        async with deps.worker_pool.acquire() as conn:
+            await create_worker(conn, schema, worker_id)
+        args = make_enqueue_args()
+        job = await _claimed_running_job(deps.worker_pool, sql, schema, worker_id, args)
+
+        proxy.arm_zombie(_MARK_SUCCEEDED_MARKER)
+        pool = await _zombie_pool(proxy_dsn)
+        ack = succeeded_ack_recovery(backend, job)
+        write_attempts = {"n": 0}
+
+        async def _write() -> bool:
+            # The first attempt runs on the connection the proxy is about to
+            # kill; every retry re-issues the same statement on the healthy
+            # pool, exactly as the consumer's terminal write does.
+            write_attempts["n"] += 1
+            target = pool if write_attempts["n"] == 1 else deps.worker_pool
+            return await _mark_succeeded(
+                target,
+                sql,
+                job.id,
+                worker_id,
+                {"ok": True},
+                attempt=job.attempt,
+                claim_epoch=job.claim_epoch,
+            )
+
+        with structlog.testing.capture_logs() as captured:
+            recovering = asyncio.create_task(
+                _terminal_write_with_retry(
+                    _write,
+                    log=structlog.get_logger("taskq.test.zombie"),
+                    job=job,
+                    write_name="mark_succeeded",
+                    is_fence_miss=ack.is_fence_miss,
+                    recover_committed=ack.recover_committed,
+                )
+            )
+            await proxy.wait_sync_forwarded()
+            await _wait_status(pg_dsn, schema, job.id, "succeeded")
+            await proxy.kill_zombie()
+            landed = await asyncio.wait_for(recovering, timeout=_ARM_TIMEOUT_S)
+
+        assert landed is True, (
+            "the committed zombie write was reported as a fence miss, so the "
+            "success hook, the terminal publish and the consumed metrics are "
+            "skipped for a job that finished"
+        )
+        recovered = [e for e in captured if e.get("event") == "terminal-write-ack-lost-recovered"]
+        assert [e["log_level"] for e in recovered] == ["warning"]
+
+        attempts = await _scalar(
+            pg_dsn,
+            f'SELECT count(*) FROM "{schema}".job_attempts WHERE job_id = $1',
+            job.id,
+        )
+        assert attempts == 1, f"the recovered retry double-wrote the attempt row ({attempts})"
+        events = await _scalar(pg_dsn, _succeeded_events_sql(schema), job.id)
+        assert events == 1, f"the recovered retry double-wrote the state_change event ({events})"
     finally:
         if stack is not None:
             await stack.aclose()

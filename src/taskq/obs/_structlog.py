@@ -142,12 +142,16 @@ preserved``,
 ``heartbeat-tick-unexpected-error``    ANOMALY     stdlib ERROR.
 ``heartbeat-post-tx-failure``          ANOMALY
 ``heartbeat-hook-failure``             ANOMALY
-``terminal-write-retry``               ANOMALY     Infra backpressure on the
-``terminal-write-retry-                            write path.
-``budget-exhausted``,
-``terminal-write-failed``,
-``terminal-hook-row-reread-*``,
-``job_timeout``, ``job_exception``
+``terminal-write-retry``,              ANOMALY     Infra failures on the
+``terminal-write-retry-                            terminal write path: the
+``budget-exhausted``,                              retried attempt, the
+``terminal-write-ack-lost-                         exhausted wall-time
+``recovered``,                                     budget, a write whose
+``terminal-write-ack-check-                        lost acknowledgement the
+``failed``,                                        read-back recovered, a
+``terminal-write-failed``,                         read-back that could not
+``terminal-hook-row-reread-*``,                    run, and the write whose
+``job_timeout``, ``job_exception``                  outcome is unconfirmed.
 ``rate-limit-dependency-failure``      ANOMALY     The backpressure
 ``consume-rate-limit-denied-noop``                 refusals (fail-closed
                                                    limiter outages; the
@@ -446,6 +450,8 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "heartbeat-hook-failure",
         "terminal-write-retry",
         "terminal-write-retry-budget-exhausted",
+        "terminal-write-ack-lost-recovered",
+        "terminal-write-ack-check-failed",
         "terminal-write-failed",
         "terminal-hook-row-reread-failed",
         "terminal-hook-row-reread-missing",

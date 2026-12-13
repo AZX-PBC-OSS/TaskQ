@@ -45,6 +45,7 @@ from taskq.worker._consumer import consume_one_job
 from taskq.worker.cancel import ActiveJobRegistry
 from taskq.worker.deps import WorkerDeps
 from taskq.worker.shutdown import ShutdownPhase
+from tests._state_change_redis import RecordingStateChangeRedis
 
 _NOW = datetime(2025, 1, 1, tzinfo=UTC)
 _WORKER_ID = new_uuid()
@@ -472,46 +473,6 @@ async def test_fenced_terminal_write_must_not_report_succeeded() -> None:
 # ── the autonomous path owes the same fencing respect ────────────────
 
 
-class _RecordingRedis:
-    """redis.asyncio.Redis stand-in recording every published event.
-
-    ``_publish_state_change_event`` pipelines its two PUBLISH commands and
-    swallows any exception, so a stub missing ``pipeline`` would look like
-    a silent success. This one supplies both surfaces.
-    """
-
-    def __init__(self) -> None:
-        self.published: list[tuple[str, str]] = []
-
-    class _Pipe:
-        def __init__(self, owner: "_RecordingRedis") -> None:
-            self._owner = owner
-
-        async def __aenter__(self) -> Self:
-            return self
-
-        async def __aexit__(
-            self,
-            exc_type: type[BaseException] | None,
-            exc: BaseException | None,
-            tb: TracebackType | None,
-        ) -> None:
-            return None
-
-        def publish(self, channel: str, payload: str) -> None:
-            self._owner.published.append((channel, payload))
-
-        async def execute(self) -> list[int]:
-            return [1, 1]
-
-    def pipeline(self, transaction: bool = True) -> "_RecordingRedis._Pipe":
-        return self._Pipe(self)
-
-    async def publish(self, channel: str, payload: str) -> int:
-        self.published.append((channel, payload))
-        return 1
-
-
 class _FencedAutonomousBackend(FakeBackend):
     """Autonomous success write fenced out: the UPDATE matched no row.
 
@@ -662,7 +623,7 @@ async def test_fenced_cancel_write_does_not_publish_a_terminal_event() -> None:
     backend = _FencedCancelBackend()
     clock: Clock = FakeClock(_NOW)
     job = make_job_row()
-    redis_client = _RecordingRedis()
+    redis_client = RecordingStateChangeRedis()
 
     async def actor(running: JobRow, ctx: JobContext[BaseModel]) -> dict[str, object]:
         entry = active_jobs.get(running.id)
@@ -680,7 +641,7 @@ async def test_fenced_cancel_write_does_not_publish_a_terminal_event() -> None:
             payload_type=EmptyPayload,
             clock=clock,
             active_jobs=active_jobs,
-            redis_client=redis_client,  # pyright: ignore[reportArgumentType]  # Why: the parameter is typed redis.asyncio.Redis; _RecordingRedis supplies the pipeline()/publish() surface the publisher uses.
+            redis_client=redis_client,  # pyright: ignore[reportArgumentType]  # Why: the parameter is typed redis.asyncio.Redis; RecordingStateChangeRedis supplies the pipeline()/publish() surface the publisher uses.
             settings=_settings(),
             transaction_conn=None,
         )
@@ -767,7 +728,7 @@ async def test_fenced_transactional_success_does_not_publish_a_terminal_event() 
     clock: Clock = FakeClock(_NOW)
     job = make_job_row()
     tx_conn = _RecordingTxConnection()
-    redis_client = _RecordingRedis()
+    redis_client = RecordingStateChangeRedis()
 
     async def actor(running: JobRow, ctx: JobContext[BaseModel]) -> dict[str, object]:
         return {"ok": True}
@@ -780,7 +741,7 @@ async def test_fenced_transactional_success_does_not_publish_a_terminal_event() 
         actor_config=default_actor_config(),
         payload_type=EmptyPayload,
         clock=clock,
-        redis_client=redis_client,  # pyright: ignore[reportArgumentType]  # Why: the parameter is typed redis.asyncio.Redis; _RecordingRedis supplies the pipeline()/publish() surface the publisher uses.
+        redis_client=redis_client,  # pyright: ignore[reportArgumentType]  # Why: the parameter is typed redis.asyncio.Redis; RecordingStateChangeRedis supplies the pipeline()/publish() surface the publisher uses.
         settings=_settings(),
         transaction_conn=tx_conn,  # pyright: ignore[reportArgumentType]  # Why: the parameter is typed asyncpg.Connection; _RecordingTxConnection supplies the transaction()/execute() surface the consumer uses.
     )
@@ -837,7 +798,7 @@ async def test_fenced_transactional_cancel_does_not_publish_a_terminal_event() -
     clock: Clock = FakeClock(_NOW)
     job = make_job_row()
     tx_conn = _RecordingTxConnection()
-    redis_client = _RecordingRedis()
+    redis_client = RecordingStateChangeRedis()
 
     async def actor(running: JobRow, ctx: JobContext[BaseModel]) -> dict[str, object]:
         entry = active_jobs.get(running.id)
@@ -855,7 +816,7 @@ async def test_fenced_transactional_cancel_does_not_publish_a_terminal_event() -
             payload_type=EmptyPayload,
             clock=clock,
             active_jobs=active_jobs,
-            redis_client=redis_client,  # pyright: ignore[reportArgumentType]  # Why: the parameter is typed redis.asyncio.Redis; _RecordingRedis supplies the pipeline()/publish() surface the publisher uses.
+            redis_client=redis_client,  # pyright: ignore[reportArgumentType]  # Why: the parameter is typed redis.asyncio.Redis; RecordingStateChangeRedis supplies the pipeline()/publish() surface the publisher uses.
             settings=_settings(),
             transaction_conn=tx_conn,  # pyright: ignore[reportArgumentType]  # Why: the parameter is typed asyncpg.Connection; _RecordingTxConnection supplies the transaction()/execute() surface the consumer uses.
         )

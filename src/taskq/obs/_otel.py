@@ -49,9 +49,11 @@ import functools
 import importlib.metadata
 import sys
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol, assert_never
+from typing import Final, Literal, Protocol, assert_never
+from uuid import UUID
 from weakref import WeakKeyDictionary
 
 import structlog
@@ -2631,8 +2633,23 @@ def record_ratelimit_denial(backend: str) -> None:
     ).add(1, {"backend": backend})
 
 
-def record_job_interrupted(actor: str, *, held: bool) -> None:
-    """Bump the jobs.interrupted counter.
+_INTERRUPTED_RELEASE_HISTORY_LIMIT: Final[int] = 4096
+_interrupted_releases: OrderedDict[tuple[UUID, int, int | None], None] = OrderedDict()
+"""Recent claims whose ``jobs.interrupted`` increment has been emitted.
+
+The release identity ``(job_id, attempt, claim_epoch)`` is the same for the
+statement and read-back observers, and a later claim has a different key. The
+FIFO bound preserves their short shutdown-window deduplication without
+retaining every release when an embedded worker restarts in one process. Both
+observers run on the worker's event loop with no await in the check-and-record
+below, so the pair needs no lock.
+"""
+
+
+def record_job_interrupted(
+    job_id: UUID, *, attempt: int, claim_epoch: int | None, actor: str, held: bool
+) -> None:
+    """Bump the jobs.interrupted counter, once per released claim.
 
     Called when a worker shutdown releases a running attempt back to the
     fleet (``mark_interrupted`` landed). ``held`` buckets the release by
@@ -2641,9 +2658,26 @@ def record_job_interrupted(actor: str, *, held: bool) -> None:
     operator reads to see whether deploys are interrupting responsive or
     unresponsive actors. Attributes: actor, hold ("0" | ">0").
     Respects ``_otel_enabled``, no-op when False.
+
+    The claim key is what makes the counter count releases rather than
+    observations. Two writers can observe one release: the statement that
+    closed it (the consumer's arm or the shutdown's RELEASING phase,
+    whichever won the fence) and the read-back that proves a committed
+    write whose acknowledgement was lost
+    (``worker/_terminal_ack_recovery.py``). Both derive the same
+    ``actor``/``held`` pair from the row, so whichever arrives first is the
+    single increment for that claim and the second is dropped. Without the
+    key the lost-acknowledgement read-back would double-count the releases
+    the fence race also reports.
     """
     if not _otel_enabled:
         return
+    key = (job_id, attempt, claim_epoch)
+    if key in _interrupted_releases:
+        return
+    _interrupted_releases[key] = None
+    while len(_interrupted_releases) > _INTERRUPTED_RELEASE_HISTORY_LIMIT:
+        _interrupted_releases.popitem(last=False)
     _lazy_counter(
         "taskq.jobs.interrupted",
         description=(
