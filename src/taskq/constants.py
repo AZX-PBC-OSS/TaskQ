@@ -13,6 +13,7 @@ from typing import Final
 from uuid import UUID
 
 __all__ = [
+    "ADMIN_SNOOZE_MAX_SECONDS",
     "BIGINT_MAX",
     "BTREE_MAX_ITEM_BYTES",
     "BUDGET_EXHAUSTED_MESSAGE",
@@ -394,6 +395,19 @@ evidence on the row is exactly the absent request
 terminalises, the attempt still stands, and the marker joins the other
 origins on the row, the attempt, and the event detail through
 ``upd.error_class``, so the three audit surfaces cannot disagree.
+"""
+
+ADMIN_SNOOZE_MAX_SECONDS: Final[int] = 2_592_000
+"""The longest operator snooze a single admin request may request.
+
+Thirty days. An operator deferral is a "come back to this later" control,
+not a scheduler: a request beyond this bound is a caller bug or an attempt to
+park a job indefinitely, so both the HTTP boundary and the backends refuse it
+outright instead of clamping it into a value the operator never asked for.
+The window is wide enough to cover every plausible human deferral (a
+maintenance window, a holiday shutdown) and narrow enough that a fat-fingered
+extra digit fails loudly at the boundary rather than silently deferring a job
+for years.
 """
 
 MIN_DEFERRAL_INTERVAL: Final[timedelta] = timedelta(seconds=1)

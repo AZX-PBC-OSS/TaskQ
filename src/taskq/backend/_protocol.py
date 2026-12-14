@@ -49,12 +49,14 @@ from pydantic import AfterValidator, BaseModel, ConfigDict
 
 from taskq._json import check_no_nul_str
 from taskq.constants import (
+    ADMIN_SNOOZE_MAX_SECONDS,
     DEAD_LETTER_DEPTH_SAMPLE_CAP,
     DEFAULT_CHUNK_SIZE,
     DEFAULT_EVENT_POLL_LIMIT,
     DEFAULT_EVENT_VISIBILITY_DELAY,
     DEFAULT_RECLAIM_POLL_LIMIT,
     DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    MIN_DEFERRAL_INTERVAL,
     check_max_attempts_domain,
     check_priority_domain,
     validate_positive,
@@ -81,6 +83,7 @@ __all__ = [
     "EVENT_KIND_PROGRESS",
     "EVENT_KIND_STATE_CHANGE",
     "JOB_STATUS_VALUES",
+    "OPERATOR_SNOOZE_REFUSAL_VALUES",
     "SNOOZE_OUTCOME_VALUES",
     "AttemptOutcome",
     "AttemptRow",
@@ -110,6 +113,8 @@ __all__ = [
     "JobSortField",
     "JobStatus",
     "LongRunningJobEventsWriter",
+    "OperatorSnoozeRefusal",
+    "OperatorSnoozeResult",
     "OrphanSchedulePruneScope",
     "QueueDepthSummary",
     "QueueMode",
@@ -144,6 +149,7 @@ __all__ = [
     "validate_event_visibility_delay",
     "validate_has_active_descendants_bounds",
     "validate_list_workers_bounds",
+    "validate_operator_snooze_delay",
     "validate_queue_summary_bounds",
     "validate_schedule_definition_fields",
     "validate_schedule_key",
@@ -483,6 +489,134 @@ def validate_denial_reason(reason: str) -> None:
             "answered 'full'), 'unavailable' is the store failing to answer; "
             "both are non-consuming and non-terminal, the reason only keeps "
             "the two causes distinguishable on the row"
+        )
+
+
+type OperatorSnoozeRefusal = Literal[
+    "not_found",
+    "terminal",
+    "running",
+    "workflow",
+    "deps_pending",
+    "cancelling",
+    "deadline",
+    "already_deferred_later",
+    "stale_state",
+]
+"""Why an operator snooze (:meth:`Backend.snooze_job`) wrote nothing.
+
+A refusal is an answer, not an error: the row was inspected under its own
+lock and one of the eligibility conditions did not hold, so the operator
+learns which door closed instead of reading a silent no-op. The order below
+is the precedence both backends apply, so a row failing several conditions
+always reports the same one:
+
+``not_found``
+    No live ``jobs`` row carries the id. An archived job has finished and is
+    not a schedulable unit, so it reports this refusal rather than a
+    terminal-state one.
+``terminal``
+    The job already finished; a finished job is not a schedulable unit.
+``running``
+    An attempt is live. Deferring it would race the executing attempt's own
+    terminal write, so a running job defers through the actor's ``Snooze``
+    or the cooperative cancel, never here.
+``deps_pending``
+    A join-wait row: upstream results the row is waiting on are still
+    outstanding, and the workflow engine wakes it, not a timer. Reported ahead
+    of ``workflow`` because it names the more specific reason a row that is
+    also workflow-owned cannot be deferred on a clock.
+``workflow``
+    A workflow graph node or a ``__flow__`` root. Those rows are scheduled by
+    the workflow engine against its step ledger, so a generic re-schedule
+    would strand the run (the same ownership partition a generic cancel and
+    retry honour).
+``cancelling``
+    A cancel request is in flight (``cancel_phase`` non-zero or
+    ``cancel_requested_at`` set). Operator intent to cancel outranks
+    operator intent to defer; the deferral would launder the request.
+``deadline``
+    The deferral target lands beyond the row's ``schedule_to_close``. A
+    deferral past the deadline would be failed by the next deadline sweep,
+    so it is refused up front instead of reporting a success the sweep
+    undoes.
+``already_deferred_later``
+    The row is already ``scheduled`` at or after the requested instant. The
+    deferral is monotonic: it only ever moves a job later, never earlier, so
+    this refusal writes nothing and reports the row's current instant.
+``stale_state``
+    The guarded write matched no row even though the classification found
+    none of the conditions above. Only the statement's own deferral-window
+    guard can produce that, and the Python boundary has already rejected
+    every value it could refuse, so nothing in normal operation reaches it.
+    It exists so a caller that bypassed the boundary is reported, never
+    dressed as a success.
+"""
+
+
+OPERATOR_SNOOZE_REFUSAL_VALUES: Final[frozenset[OperatorSnoozeRefusal]] = frozenset(
+    get_args(OperatorSnoozeRefusal.__value__)
+)
+"""Runtime membership set of every :data:`OperatorSnoozeRefusal` literal value.
+
+Derived from the Literal itself (the canonical declaration), the same
+single-source pattern as :data:`SNOOZE_OUTCOME_VALUES`: the PostgreSQL
+statement returns its verdict as a text label, and the backend narrows that
+label through this set so a typo in the CASE raises loudly instead of
+labelling a refusal with a value no caller handles.
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class OperatorSnoozeResult:
+    """Outcome of an operator snooze (``snooze_job`` / ``snooze_job_with_conn``).
+
+    ``refusal`` is the single source of truth: ``None`` means the deferral
+    landed (see :attr:`applied`), anything else names why nothing was
+    written, from the closed :data:`OperatorSnoozeRefusal` set.
+
+    ``scheduled_at`` is the deferral target after the write when it landed,
+    and the row's current ``scheduled_at`` for the
+    ``already_deferred_later`` refusal (the operator needs to know where the
+    job is already set to run). Every other refusal carries ``None``: a
+    finished or workflow-owned row has no deferral target to report.
+
+    Deliberately distinct from :data:`SnoozeOutcome`, which is the actor
+    surface's verdict on a running attempt: this is an operator action on a
+    queued job, and collapsing the two would let an operator verb silently
+    gain the actor's attempt-counter semantics.
+    """
+
+    refusal: OperatorSnoozeRefusal | None = None
+    scheduled_at: datetime | None = None
+
+    @property
+    def applied(self) -> bool:
+        """Whether the deferral was written.
+
+        Derived from :attr:`refusal` rather than stored beside it, so the two
+        can never disagree about whether a job was rescheduled.
+        """
+        return self.refusal is None
+
+
+def validate_operator_snooze_delay(delay_seconds: int) -> None:
+    """Reject an operator snooze delay outside the supported window.
+
+    The window is one second (the non-consuming deferral floor every
+    deferral obeys, :data:`taskq.constants.MIN_DEFERRAL_INTERVAL`) to
+    :data:`taskq.constants.ADMIN_SNOOZE_MAX_SECONDS`. Raises
+    :class:`ValueError` naming both bounds and the rejected value; no
+    clamping, because a caller asking for zero or for a decade of deferral
+    has a bug, and silently landing something else hides it. Called by both
+    backends' snooze seams before any state is touched, so a direct backend
+    caller gets the same loud refusal the HTTP boundary gives.
+    """
+    minimum = int(MIN_DEFERRAL_INTERVAL.total_seconds())
+    if not minimum <= delay_seconds <= ADMIN_SNOOZE_MAX_SECONDS:
+        raise ValueError(
+            f"operator snooze delay must be between {minimum} and "
+            f"{ADMIN_SNOOZE_MAX_SECONDS} seconds; got {delay_seconds!r}"
         )
 
 
@@ -2671,14 +2805,15 @@ class BackendDeps(Protocol):
 class Backend(Protocol):
     """Contract that both PostgresBackend and InMemoryBackend satisfy.
 
-    67 async methods plus five sync methods (``subscribe_wake``,
+    69 async methods plus five sync methods (``subscribe_wake``,
     ``subscribe_cancel_wake``, ``subscribe_leader_wake``,
     ``subscribe_wf_emit_capacity``, and ``subscribe_queue_control_wake``) and
-    two class-level capability flags (74 public members) covering enqueue,
+    two class-level capability flags (76 public members) covering enqueue,
     dispatch, budgeted dispatch, queue pause/resume, heartbeat, terminal writes,
     attempt history, cancel signals, scheduling / sweeps, read, NOTIFY hooks,
     schedule CRUD, batch operations, the event cursor, the dead-letter queue,
-    root-tree descendant liveness, and the three bounded operational reads
+    root-tree descendant liveness, the operator re-run and operator snooze
+    admin verbs, and the three bounded operational reads
     (live-queue backlog, worker fleet, dead-letter depth).
     Method order grouped for review-grep ergonomics.
 
@@ -3487,6 +3622,74 @@ class Backend(Protocol):
         the source as well would execute the work twice), or the job id
         does not exist, in which case the row stays terminal rather than
         re-pending a job whose next claim would overflow.
+        """
+        ...
+
+    async def snooze_job(
+        self,
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None = None,
+    ) -> OperatorSnoozeResult:
+        """Defer a queued job by *delay_seconds*, monotonically.
+
+        The operator's "come back to this later": an eligible ``pending`` or
+        ``scheduled`` row is re-scheduled to ``clock_timestamp() +
+        delay_seconds`` in one guarded write that also appends the job's
+        ``state_change`` event (``detail.reason == "admin_snooze"``).
+
+        Monotonic by construction. A ``scheduled`` row is only ever moved
+        LATER: when its current ``scheduled_at`` is already at or after the
+        requested instant the write is refused as ``already_deferred_later``
+        (nothing is written) instead of pulling the job forward, so repeated
+        snoozes converge on the latest requested time and no operator verb
+        can undo a longer deferral someone else asked for.
+
+        *delay_seconds* is validated against the supported window
+        (:func:`validate_operator_snooze_delay`) before any state is read; an
+        out-of-window value raises :class:`ValueError`.
+
+        *operator_subject* is the already-normalized operator identity
+        (:func:`taskq.audit.principal_subject`) and is recorded on the event
+        detail so the row's own log names who deferred it. The backend never
+        re-derives it from a credentials object: a raw principal must not
+        cross this boundary.
+
+        Refusals are values, not exceptions, and are reported from the closed
+        :data:`OperatorSnoozeRefusal` set in its documented precedence: an
+        ineligible row, a workflow-owned row, a live attempt, a cancel in
+        flight, a deferral that would outlive ``schedule_to_close``, and an
+        already-later schedule all write nothing and explain themselves.
+        ``snooze_count`` is deliberately untouched: that counter is the
+        actor-visible business record of an actor's own ``Snooze``, and an
+        operator deferral must not inflate it.
+        """
+        ...
+
+    async def snooze_job_with_conn(
+        self,
+        conn: "ConnLike",
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None = None,
+    ) -> OperatorSnoozeResult:
+        """Defer a queued job using the supplied connection.
+
+        Same contract as :meth:`snooze_job`, including the refusal set and
+        the delay validation, but the caller owns the transaction: the
+        connection MUST already be in an open transaction it commits or
+        rolls back. That is what lets an admin route span the job-row write,
+        the ``job_events`` row and its ``admin_audit`` row in ONE transaction,
+        so an operator sees either the whole deferral or none of it.
+
+        The autonomous variant :meth:`snooze_job` acquires its own connection
+        and opens its own transaction; an implementation that has no
+        transaction concept (``InMemoryBackend``) acks the connection and
+        delegates to its in-memory write.
         """
         ...
 

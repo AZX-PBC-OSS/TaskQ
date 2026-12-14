@@ -1,6 +1,6 @@
 """Narrow admin backend protocols and bounded PostgreSQL read adapter.
 
-Defines :class:`AdminMutationBackend` (the seven ``CheckoutPool``-safe verbs
+Defines :class:`AdminMutationBackend` (the nine ``CheckoutPool``-safe verbs
 admin mutation routes invoke) and :class:`AdminReadBackend` (the three reads
 the dead-letter pages invoke), along with :func:`read_backend_over_pool`.
 
@@ -25,7 +25,7 @@ from uuid import UUID
 
 import asyncpg
 
-from taskq.backend._protocol import EnqueueArgs, JobId, JobRow
+from taskq.backend._protocol import ConnLike, EnqueueArgs, JobId, JobRow, OperatorSnoozeResult
 from taskq.backend.postgres import PostgresReadBackend
 from taskq.dlq import (
     DeadLetterEntry,
@@ -43,7 +43,7 @@ __all__ = ["AdminMutationBackend", "AdminReadBackend", "read_backend_over_pool"]
 class AdminMutationBackend(Protocol):
     """The narrow mutation slice of the ``Backend`` protocol the admin UI invokes.
 
-    Covers only the seven ``CheckoutPool``-safe verbs called by admin routes,
+    Covers only the nine ``CheckoutPool``-safe verbs called by admin routes,
     satisfied by both :class:`~taskq.backend._protocol.Backend` and
     :class:`~taskq.backend.postgres.PostgresMutationView`.
     """
@@ -59,6 +59,25 @@ class AdminMutationBackend(Protocol):
     ) -> bool: ...
 
     async def retry_job(self, job_id: JobId) -> bool: ...
+
+    async def snooze_job(
+        self,
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None = None,
+    ) -> OperatorSnoozeResult: ...
+
+    async def snooze_job_with_conn(
+        self,
+        conn: ConnLike,
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None = None,
+    ) -> OperatorSnoozeResult: ...
 
     async def redrive_dead_letter(
         self,

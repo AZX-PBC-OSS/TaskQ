@@ -257,6 +257,11 @@ _NO_STORED_STATE_ESCAPES: dict[str, str] = {
     "reclaim_expired_locks": "returns a count",
     "recover_auto_disabled_schedules": "returns a count; scalar string-collection inputs",
     "reset_batch_failures": "returns a count",
+    "snooze_job": "returns OperatorSnoozeResult - frozen, scalar fields only",
+    "snooze_job_with_conn": (
+        "returns OperatorSnoozeResult - frozen, scalar fields only; the "
+        "caller-supplied connection is never stored"
+    ),
     "retry_job": "returns bool",
     "scheduled_to_pending": "returns a count",
     "set_queue_mode": "returns None; scalar arguments",

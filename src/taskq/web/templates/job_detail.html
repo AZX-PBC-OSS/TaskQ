@@ -18,7 +18,7 @@
     <div class="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg p-3 text-sm text-red-700 dark:text-red-300" role="alert">{{ error_text }}</div>
     {% endif %}
     {# Header #}
-    <div class="flex items-start justify-between">
+    <div class="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
         <div>
             <h2 class="text-xl font-semibold tracking-tight flex items-center gap-2">
                 <span class="font-mono text-base text-slate-500 dark:text-slate-400">{{ job.id[:8] }}...</span>
@@ -34,7 +34,7 @@
                 {{ status_badge(job.status) }}
             </div>
         </div>
-        <div class="flex gap-2 items-start">
+        <div class="flex flex-wrap gap-2 items-start">
             {# The backend-mediated mutations render only when the deployment
                can actually serve them: with no Backend on the bundle every
                one of these posts to a 503, so a rendered button is a dead
@@ -105,6 +105,27 @@
                 </button>
             </form>
             {% endif %}
+            {% endif %}
+            {# The operator deferral for queued jobs outside workflow
+               ownership. Deadline, cancellation, and monotonicity guards
+               still run on POST. #}
+            {% if job.status in ('pending', 'scheduled') and not workflow_cancel_required %}
+            <form method="post" action="{{ base_path }}/jobs/{{ job.id }}/snooze" class="inline-flex flex-wrap items-center gap-2">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <label for="snooze-delay" class="text-xs text-slate-500 dark:text-slate-400">Defer by (seconds)</label>
+                <input id="snooze-delay" type="number" name="delay_seconds" min="1" max="2592000"
+                       step="1" required inputmode="numeric" value="3600"
+                       class="w-24 px-2 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500">
+                <label for="snooze-reason" class="sr-only">Reason (recorded in the audit trail)</label>
+                <input id="snooze-reason" type="text" name="reason" maxlength="512"
+                       placeholder="Reason (recorded in the audit trail)"
+                       class="px-2 py-1.5 text-sm border border-slate-300 dark:border-slate-600 rounded-md bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500">
+                <button type="submit"
+                        data-confirm-label="Defer job {{ job.id }}?"
+                        class="px-3 py-1.5 text-sm font-medium bg-blue-600 text-white rounded-md hover:bg-blue-700 transition-colors">
+                    Snooze
+                </button>
+            </form>
             {% endif %}
             {% endif %}
         </div>

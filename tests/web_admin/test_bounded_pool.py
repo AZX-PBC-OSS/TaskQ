@@ -338,6 +338,66 @@ async def test_job_cancel_bounds_write_cancel_request_after_preflight(
 
 
 @pytest.mark.integration
+async def test_job_snooze_bounds_its_single_admin_pool_checkout(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``POST /jobs/{id}/snooze`` makes exactly ONE bounded checkout.
+
+    The deferral has no ``backend.get`` preflight: the guarded write classifies
+    the row itself, so the admin pool's single checkout is both the job-row
+    write and the audit insert's connection. Saturating the admin pool therefore
+    produces the bounded 503 on the first checkout, and the backend's own pool
+    is never touched (``snooze_job_with_conn`` takes the connection it is
+    handed).
+    """
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.3")
+    schema = module_pg_schema.schema_name
+    job_id = new_job_id()
+    await clean_jobs_app.backend.enqueue(
+        EnqueueArgs(
+            id=job_id,
+            actor="bounded-snooze",
+            queue="default",
+            payload={},
+            max_attempts=3,
+            retry_kind="transient",
+            scheduled_at=datetime.now(UTC),
+        )
+    )
+
+    admin_pool = FailAfterNCheckoutsPool(module_pg_pool, fail_on=1)
+    backend_pool = FailAfterNCheckoutsPool(module_pg_pool, fail_on=1)
+    backend = postgres_backend_for_pool(backend_pool, schema)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(admin_pool, schema, backend=backend)
+
+    with structlog.testing.capture_logs() as logs:
+        async with admin_client(app) as client:
+            client.cookies.set("taskq_csrf_token", token)
+            resp = await client.post(
+                f"/jobs/{job_id}/snooze",
+                data={"csrf_token": token, "delay_seconds": "600"},
+            )
+
+    assert resp.status_code == 503
+    assert resp.headers["Retry-After"] == "2"
+    assert "TASKQ_ADMIN_ACQUIRE_TIMEOUT" in resp.json()["detail"]
+    assert admin_pool.timeouts == [0.3], "one bounded admin-pool checkout, no preflight"
+    assert backend_pool.timeouts == [], (
+        "the caller-supplied-connection form must not check out the backend's own pool"
+    )
+    assert any(
+        e.get("event") == "pool-acquire-timeout"
+        and e.get("role") == "admin"
+        and e.get("acquire_timeout") == 0.3
+        for e in logs
+    )
+
+
+@pytest.mark.integration
 async def test_job_cancel_post_commit_notify_timeout_still_redirects_and_logs(
     clean_jobs_app: JobsApp,
     module_pg_pool: asyncpg.Pool,

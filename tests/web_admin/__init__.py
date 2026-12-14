@@ -18,6 +18,7 @@ from uuid import UUID
 from taskq.backend._protocol import (
     EnqueueArgs,
     JobRow,
+    OperatorSnoozeResult,
 )
 from taskq.dlq import (
     DeadLetterEntry,
@@ -527,6 +528,7 @@ class StubBackend:
         job_row: JobRow | None = None,
         retry_result: bool = True,
         cancel_result: bool = True,
+        snooze_result: OperatorSnoozeResult | None = None,
         redrive_batch_result: RedriveBatchResult | None = None,
         discard_result: DiscardBatchResult | None = None,
         dead_letter_entries: list[DeadLetterEntry] | None = None,
@@ -534,11 +536,13 @@ class StubBackend:
         self._job_row = job_row
         self._retry_result = retry_result
         self._cancel_result = cancel_result
+        self._snooze_result = snooze_result
         self._redrive_batch_result = redrive_batch_result
         self._discard_result = discard_result
         self._dead_letter_entries = dead_letter_entries or []
         self.cancel_calls: list[tuple[UUID, str | None]] = []
         self.retry_calls: list[UUID] = []
+        self.snooze_calls: list[tuple[Any, int, str, str | None]] = []
         self.enqueue_calls: list[EnqueueArgs] = []
         self.redrive_dead_letters_calls: list[tuple[DeadLetterFilter, dict[str, Any]]] = []
         self.discard_dead_letters_calls: list[tuple[Any, dict[str, Any]]] = []
@@ -553,6 +557,35 @@ class StubBackend:
     async def retry_job(self, job_id: Any) -> bool:
         self.retry_calls.append(job_id)
         return self._retry_result
+
+    async def snooze_job(
+        self,
+        job_id: Any,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None = None,
+    ) -> OperatorSnoozeResult:
+        # The admin route runs ONE uniform same-transaction path for every
+        # backend: the caller-supplied-connection form. A route that special-
+        # cased its way here would fail loudly instead of quietly checking out
+        # a second connection outside the audited transaction.
+        raise AssertionError(
+            "POST /jobs/{id}/snooze must call snooze_job_with_conn, not snooze_job"
+        )
+
+    async def snooze_job_with_conn(
+        self,
+        conn: Any,
+        job_id: Any,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None = None,
+    ) -> OperatorSnoozeResult:
+        self.snooze_calls.append((job_id, delay_seconds, operator_subject, operator_reason))
+        assert self._snooze_result is not None, "test must configure snooze_result"
+        return self._snooze_result
 
     async def enqueue(self, args: EnqueueArgs) -> JobRow:
         self.enqueue_calls.append(args)

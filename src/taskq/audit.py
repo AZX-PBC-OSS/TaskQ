@@ -20,13 +20,14 @@ package's fastapi-bearing modules never load on the engine's path.
 
 Two transactional shapes, per mutation kind:
 
-* Admin-owned SQL (schedule enable/disable/skip, actor deregister, the
-  workflow engine's cancel/retry): the caller opens the transaction and
+* Caller-owned transactions (admin-owned SQL such as schedule
+  enable/disable/skip and actor deregister, the workflow engine's
+  cancel/retry, and operator snooze): the caller opens the transaction and
   calls :func:`record_admin_action` on the same connection inside it, so
   the mutation and its audit row commit or roll back together -- a
   mutation that lands without its audit row is the defect this module
   exists to prevent.
-* Backend-mediated mutations (job cancel via ``write_cancel_request``,
+* Independently committed backend mutations (job cancel via ``write_cancel_request``,
   job retry via ``retry_job``, schedule run-now via ``enqueue``,
   rate-limit reset via the registry): the backend commits its own
   transaction, so the audit row is written on a separate checkout
@@ -88,6 +89,7 @@ __all__ = [
     "ACTION_DLQ_REDRIVE",
     "ACTION_JOB_CANCEL",
     "ACTION_JOB_RETRY",
+    "ACTION_JOB_SNOOZE",
     "ACTION_QUEUE_PAUSE",
     "ACTION_QUEUE_RESUME",
     "ACTION_QUEUE_SET_MAX_CONCURRENT",
@@ -370,6 +372,7 @@ def _warn_typed_subject_credential_shaped(subject: str) -> None:
 
 ACTION_JOB_CANCEL: str = "job.cancel"
 ACTION_JOB_RETRY: str = "job.retry"
+ACTION_JOB_SNOOZE: str = "job.snooze"
 ACTION_SCHEDULE_ENABLE: str = "schedule.enable"
 ACTION_SCHEDULE_DISABLE: str = "schedule.disable"
 ACTION_SCHEDULE_SKIP: str = "schedule.skip"
@@ -542,10 +545,11 @@ async def record_admin_action(
 ) -> None:
     """Insert one ``admin_audit`` row on the caller's connection.
 
-    The caller owns the transaction: on the admin-owned-SQL paths the call
-    must sit inside the same ``conn.transaction()`` block as the mutation
-    (that is the same-transaction guarantee), and on the backend-mediated
-    paths it runs on its own checkout after the backend reports success.
+    The caller owns the transaction: on the admin-owned-SQL paths and the
+    operator-snooze route the call must sit inside the same
+    ``conn.transaction()`` block as the mutation (that is the same-transaction
+    guarantee). Other backend-mediated paths use :func:`record_admin_action_safe`
+    on their own checkout after the backend reports success.
     *detail* is bound as jsonb (:func:`taskq._json.dumps_jsonb_str`, the
     NUL-refusing serializer every other jsonb bind uses).
 

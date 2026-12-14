@@ -91,7 +91,9 @@ append:
 
 - `state_change` — a transition of record: a job's terminal state
   (`succeeded`, `failed`, `cancelled`, `crashed`, `abandoned`), a retry or
-  `Snooze` re-schedule (`running → scheduled`), a shutdown release
+  `Snooze` re-schedule (`running → scheduled`), an operator deferral
+  (`pending → scheduled`, or `scheduled → scheduled` pushed further out,
+  with `detail.reason: "admin_snooze"`), a shutdown release
   (`running → pending`, with `detail.reason: "interrupted"`), the
   crash-reclaim / heartbeat-loss writes (`running → pending` / `crashed`,
   with `detail.reason: "lock_expired"`), and a forced-cancel escalation
@@ -111,6 +113,30 @@ writers append neither today — heartbeat loss is a `state_change` with
 (`JobHandle.progress_stream()`) rather than being persisted per tick. A
 consumer that switches on `kind` needs a default branch; do not build on a
 kind being impossible.
+
+### The operator deferral's event detail
+
+An operator snooze writes one `state_change` whose detail names the human
+action rather than a platform deferral, so a consumer can tell the two apart
+without reading the audit table:
+
+```json
+{
+  "from_state": "pending",
+  "to_state": "scheduled",
+  "reason": "admin_snooze",
+  "requested_delay_seconds": 900,
+  "effective_delay_seconds": 900,
+  "scheduled_at": "2026-12-14T12:15:00+00:00",
+  "operator_reason": "waiting on the upstream vendor",
+  "principal_subject": "ops@example.com"
+}
+```
+
+The same keys appear whether the row came from the admin UI's
+`POST /jobs/{job_id}/snooze` or from a direct `Backend.snooze_job` call, and
+`operator_reason` is `null` when the operator gave no reason. A refused
+deferral writes nothing: no event, no row change, no audit record.
 
 ### `pending → running` writes no event
 

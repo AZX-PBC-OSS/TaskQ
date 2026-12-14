@@ -1024,6 +1024,14 @@ class AdminBundle:
     handle. Passing the client's own pool as the override is the same wiring as
     no override at all and normalizes to the client's pool.
 
+    Operator snooze is the one mutation that is neither shape: its
+    ``/jobs/{id}/snooze`` route opens one transaction on the admin primary pool
+    and drives the backend's caller-supplied-connection form on it, so the job
+    row, its ``job_events`` row and its ``admin_audit`` row commit together on
+    that pool. On a ``client=`` mount with a dedicated ``pg_pool=``, the
+    deferral therefore runs on the override (never split across the client's
+    pool and the override), and the same holds on a standalone mount.
+
     ``settings`` is the resolved :class:`~taskq.settings.TaskQSettings` this
     bundle serves from: the instance the host injected, or the environment
     cascade when it injected none. ``setup_admin_state`` publishes it as

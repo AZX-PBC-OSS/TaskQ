@@ -254,6 +254,23 @@ class Backend(Protocol):
     # retry_workflow_node; other terminal states, cancelled runs, and roots
     # require a new run.
     async def retry_job(self, job_id: JobId) -> bool: ...
+    async def snooze_job(
+        self,
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None = None,
+    ) -> OperatorSnoozeResult: ...
+    async def snooze_job_with_conn(
+        self,
+        conn,
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None = None,
+    ) -> OperatorSnoozeResult: ...
 
     # Scheduling / sweeps: no `now` parameter; the backend's own clock
     # (PG: clock_timestamp() in the statement; InMemory: the injected
@@ -517,6 +534,14 @@ failure mode it avoids is a fabricated "tree at rest", which would let a
 progress stream close while descendants were still pending, scheduled, or
 running.
 
+`snooze_job` and `snooze_job_with_conn` were added as required members for
+operator deferral of eligible `pending` and `scheduled` jobs. A pre-v3
+implementation lacks both and raises `AttributeError` when called, so these
+additive members also fold into v3 without a
+version bump. The autonomous form owns its checkout and transaction; the
+caller-supplied-connection form joins the caller's transaction so the admin
+route can commit the job row, lifecycle event, and admin audit together.
+
 Third-party backends should declare the version they implement as
 `BACKEND_PROTOCOL_VERSION: ClassVar[int]` and assert it against the canonical
 constant at import time, the same pattern `PostgresBackend` and
@@ -707,8 +732,10 @@ Defined in `src/taskq/backend/statemachine.py` and mirrored as a PG enum in
 ### Valid transitions
 
 ```
-pending   → running (dispatch), cancelled (cancel request), failed (deadline sweep)
-scheduled → pending (scheduled_to_pending sweep), cancelled, failed (deadline sweep)
+pending   → running (dispatch), cancelled (cancel request), failed (deadline sweep),
+            scheduled (operator snooze)
+scheduled → pending (scheduled_to_pending sweep), cancelled, failed (deadline sweep),
+            scheduled (operator snooze, monotonic re-delay)
 running   → succeeded, failed, cancelled, crashed, abandoned, scheduled (snooze/retry/RetryAfter),
             pending/scheduled (shutdown interrupt), failed (hold past schedule_to_close)
 succeeded → (terminal)
@@ -734,6 +761,7 @@ extends the active filter without a second edit.
 | Transition | Driver |
 |---|---|
 | pending → running | Dispatch CTE (producer loop) |
+| pending/scheduled → scheduled | `snooze_job` / `snooze_job_with_conn` (operator deferral; scheduled rows move later only) |
 | scheduled → pending | `scheduled_to_pending` sweep (leader) |
 | running → succeeded | Consumer after actor returns |
 | running → failed | Consumer after error / deadline |

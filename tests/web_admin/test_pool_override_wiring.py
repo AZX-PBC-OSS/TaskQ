@@ -9,6 +9,7 @@ cancel-event folds, and the shared SAML replay store) takes the override.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx
@@ -346,6 +347,60 @@ async def test_a_cleared_pool_override_reverts_to_the_clients_live_pool(
             progress = await client.get(f"/admin/jobs/api/job/{new_uuid()}/state")
         assert progress.status_code == 200, progress.text[:200]
         assert progress.json()["progress_seq"] == 3
+    finally:
+        await tq.close()
+
+
+async def test_a_snooze_runs_the_job_write_and_its_audit_row_on_the_pool_override() -> None:
+    """An operator deferral is ONE transaction on the admin primary pool.
+
+    The route drives the backend's caller-supplied-connection form, so under a
+    ``pg_pool=`` override the job-row write, its ``job_events`` row and its
+    ``admin_audit`` row all ride the override. The mutation statements are
+    scripted on the override only and the client's pool fails them closed, so a
+    deferral regressed onto the client's pool raises at the stub instead of
+    splitting the transaction across two owners.
+    """
+    render = CheckoutRecordingPool()
+    client_pool = CheckoutRecordingPool()
+    job_id = new_uuid()
+    deferred_until = datetime(2026, 12, 14, 12, 0, tzinfo=UTC)
+    render.scripts["WITH params AS ("] = StubRecord(
+        {"refusal": None, "current_scheduled_at": None, "new_scheduled_at": deferred_until}
+    )
+    render.scripts['INSERT INTO "taskq".admin_audit'] = "INSERT 0 1"
+    redis_probe = RedisProbe(reachable=False)
+    tq = TaskQ(pool=client_pool, schema="taskq", redis_client=redis_probe)  # type: ignore[arg-type]  # Why: caller-owned resources at construction, the established convention.
+    await tq.open()
+    app = FastAPI()
+    try:
+        bundle = deferred_bundle(client=tq)
+        setup_admin_state(app, bundle, pg_pool=render)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        app.include_router(bundle.router, prefix="/admin")
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test", follow_redirects=False
+        ) as client:
+            page = await client.get("/admin/queues")
+            assert page.status_code == 200, page.text[:200]
+            token = client.cookies.get("taskq_csrf_token")
+            assert token is not None, "the page render minted the CSRF cookie"
+
+            client_checkouts = client_pool.checkouts
+            render_checkouts = render.checkouts
+            response = await client.post(
+                f"/admin/jobs/{job_id}/snooze",
+                data={"csrf_token": token, "delay_seconds": "900", "reason": "upstream lag"},
+            )
+
+        assert response.status_code == 303, response.text[:200]
+        assert response.headers["location"] == f"/admin/jobs/{job_id}"
+        assert render.checkouts > render_checkouts, (
+            "the deferral and its audit row must check out the override"
+        )
+        assert client_pool.checkouts == client_checkouts, (
+            "the deferral's transaction must not also touch the client's own pool"
+        )
     finally:
         await tq.close()
 

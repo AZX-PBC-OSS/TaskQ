@@ -120,6 +120,7 @@ from taskq.backend._pg_capabilities import (
 )
 from taskq.backend._protocol import (
     BACKEND_PROTOCOL_VERSION,
+    OPERATOR_SNOOZE_REFUSAL_VALUES,
     AttemptRow,
     BackendDeps,
     BatchCounts,
@@ -137,6 +138,7 @@ from taskq.backend._protocol import (
     JobId,
     JobRow,
     LongRunningJobEventsWriter,
+    OperatorSnoozeResult,
     QueueSummary,
     ScheduleConvergenceResult,
     ScheduleCreateArgs,
@@ -148,6 +150,7 @@ from taskq.backend._protocol import (
     validate_dead_letter_summary_bounds,
     validate_has_active_descendants_bounds,
     validate_list_workers_bounds,
+    validate_operator_snooze_delay,
     validate_queue_summary_bounds,
     validate_schedule_key,
 )
@@ -521,8 +524,57 @@ async def _retry_job(
     return True
 
 
+async def _snooze_job_with_conn(
+    conn: ConnLike,
+    sql: SqlTemplates,
+    job_id: JobId,
+    *,
+    delay_seconds: int,
+    operator_subject: str,
+    operator_reason: str | None,
+) -> OperatorSnoozeResult:
+    """Run the operator-snooze statement on *conn*; the caller owns the transaction.
+
+    One statement answers everything: an empty result means no live row carries
+    the id, a ``refusal`` means the row was inspected and was not deferrable,
+    and a ``new_scheduled_at`` means the deferral and its ``admin_snooze``
+    event were written together. A clear verdict with no written instant is the
+    ``stale_state`` catch-all (a statement-level guard refused what the
+    Python-side validation had already cleared).
+    """
+    validate_operator_snooze_delay(delay_seconds)
+    # The same shape law the single-job cancel applies to its reason: a lone
+    # surrogate (what os.fsdecode yields for a non-UTF-8 argv byte) and a NUL
+    # are stored in their visible escaped form. jsonb rejects both, and a
+    # free-text operator field must never abort the write that carried it.
+    reason = (
+        sanitize_nul_str(sanitize_surrogates(operator_reason))
+        if operator_reason is not None
+        else None
+    )
+    rec = await conn.fetchrow(sql.snooze_job, job_id, operator_subject, delay_seconds, reason)
+    if rec is None:
+        return OperatorSnoozeResult(refusal="not_found")
+    new_scheduled_at: datetime | None = rec["new_scheduled_at"]
+    if new_scheduled_at is not None:
+        return OperatorSnoozeResult(scheduled_at=new_scheduled_at)
+    current_scheduled_at: datetime | None = rec["current_scheduled_at"]
+    refusal: str | None = rec["refusal"]
+    if refusal is None:
+        return OperatorSnoozeResult(refusal="stale_state")
+    if refusal not in OPERATOR_SNOOZE_REFUSAL_VALUES:
+        # The statement's CASE is the only producer of this label, so an
+        # unknown one is a defect in that CASE, not a caller error: fail
+        # loudly instead of building a result no caller can classify.
+        raise RuntimeError(
+            f"operator snooze statement returned an unknown refusal label {refusal!r}; "
+            f"the statement's CASE must produce one of {sorted(OPERATOR_SNOOZE_REFUSAL_VALUES)}"
+        )
+    return OperatorSnoozeResult(refusal=refusal, scheduled_at=current_scheduled_at)
+
+
 class _PostgresMutationOps:
-    """Pool-parameterized execution of the seven admin-reachable backend verbs.
+    """Pool-parameterized execution of the nine admin-reachable backend verbs.
 
     Owned by :class:`PostgresBackend` and shared with
     :class:`PostgresMutationView`, so both surfaces run the exact same query
@@ -581,6 +633,47 @@ class _PostgresMutationOps:
 
     async def retry_job(self, pool: CheckoutPool, job_id: JobId) -> bool:
         return await _retry_job(pool, self._resolve_sql(), self._schema_name, job_id)
+
+    async def snooze_job(
+        self,
+        pool: CheckoutPool,
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None,
+    ) -> OperatorSnoozeResult:
+        # The autonomous form owns its checkout and transaction; the
+        # caller-supplied-connection form below owns neither, so an admin
+        # route can span the job write, its event, and its audit row in one
+        # caller-owned transaction.
+        async with _bounded_checkout(pool, "snooze_job") as conn:
+            async with conn.transaction():
+                return await self.snooze_job_with_conn(
+                    conn,
+                    job_id,
+                    delay_seconds=delay_seconds,
+                    operator_subject=operator_subject,
+                    operator_reason=operator_reason,
+                )
+
+    async def snooze_job_with_conn(
+        self,
+        conn: ConnLike,
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None,
+    ) -> OperatorSnoozeResult:
+        return await _snooze_job_with_conn(
+            conn,
+            self._resolve_sql(),
+            job_id,
+            delay_seconds=delay_seconds,
+            operator_subject=operator_subject,
+            operator_reason=operator_reason,
+        )
 
     async def redrive_dead_letter(
         self,
@@ -657,7 +750,7 @@ class _PostgresMutationOps:
 class PostgresMutationView:
     """Narrow mutation view over :class:`PostgresBackend` with wrapped pool checkouts.
 
-    Exposes only the seven ``CheckoutPool``-safe verbs the admin UI invokes
+    Exposes only the nine ``CheckoutPool``-safe verbs the admin UI invokes
     through its backend dependency, delegating to the owning backend's shared
     mutation operations while resolving and wrapping the live worker pool on
     every call. Construct via :meth:`PostgresBackend.bounded_mutation_view`.
@@ -689,6 +782,42 @@ class PostgresMutationView:
 
     async def retry_job(self, job_id: JobId) -> bool:
         return await self._ops.retry_job(self._pool(), job_id)
+
+    async def snooze_job(
+        self,
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None = None,
+    ) -> OperatorSnoozeResult:
+        return await self._ops.snooze_job(
+            self._pool(),
+            job_id,
+            delay_seconds=delay_seconds,
+            operator_subject=operator_subject,
+            operator_reason=operator_reason,
+        )
+
+    async def snooze_job_with_conn(
+        self,
+        conn: ConnLike,
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None = None,
+    ) -> OperatorSnoozeResult:
+        # The caller supplied the connection, so this form checks nothing out
+        # of the live pool: the admin route's uniform transaction already owns
+        # one (and on a ``pg_pool=`` mount, the admin pool's).
+        return await self._ops.snooze_job_with_conn(
+            conn,
+            job_id,
+            delay_seconds=delay_seconds,
+            operator_subject=operator_subject,
+            operator_reason=operator_reason,
+        )
 
     async def redrive_dead_letter(
         self,
@@ -1660,6 +1789,39 @@ class PostgresBackend:
 
     async def retry_job(self, job_id: JobId) -> bool:
         return await self._mutation_ops.retry_job(self._worker_pool, job_id)
+
+    async def snooze_job(
+        self,
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None = None,
+    ) -> OperatorSnoozeResult:
+        return await self._mutation_ops.snooze_job(
+            self._worker_pool,
+            job_id,
+            delay_seconds=delay_seconds,
+            operator_subject=operator_subject,
+            operator_reason=operator_reason,
+        )
+
+    async def snooze_job_with_conn(
+        self,
+        conn: ConnLike,
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None = None,
+    ) -> OperatorSnoozeResult:
+        return await self._mutation_ops.snooze_job_with_conn(
+            conn,
+            job_id,
+            delay_seconds=delay_seconds,
+            operator_subject=operator_subject,
+            operator_reason=operator_reason,
+        )
 
     # ── Scheduling / sweeps ─────────────────────────────────────────────
     # No `now` parameter: every predicate is evaluated server-side

@@ -31,6 +31,7 @@ from taskq.backend._sql import (
     strip_sql_comments,
 )
 from taskq.backend._sql_fragments import (
+    ADMIN_SNOOZE_EVENT_REASON,
     ATTEMPT_REFUND_SQL,
     CALLER_EMIT_HOLD_ROW_SQL,
     DEADLINE_EXCEEDED_MESSAGE,
@@ -46,6 +47,7 @@ from taskq.backend._sql_fragments import (
 )
 from taskq.backend.statemachine import ACTIVE_STATUSES
 from taskq.constants import (
+    ADMIN_SNOOZE_MAX_SECONDS,
     BUDGET_EXHAUSTED_MESSAGE,
     CANCEL_ORIGIN_ABANDONED,
     CANCEL_ORIGIN_COOPERATIVE,
@@ -59,6 +61,11 @@ from taskq.constants import (
 )
 
 __all__ = ["SqlTemplates", "render"]
+
+#: The operator snooze window's upper bound, pre-rendered for the one
+#: statement that guards it. Derived from the Python constant so the SQL and
+#: both backends bound the same window.
+_ADMIN_SNOOZE_MAX_INTERVAL_SQL: Final[str] = f"interval '{ADMIN_SNOOZE_MAX_SECONDS} seconds'"
 
 # COPY FROM column list, schema-independent, constant across all backends.
 COPY_FROM_COLUMNS: Final[tuple[str, ...]] = (
@@ -332,6 +339,10 @@ class SqlTemplates:
     # refusal instead of the indistinguishable ``False``. Never on the happy
     # path (the retry stays one statement plus one wake notify).
     retry_refusal_diagnostic: str
+    # The operator snooze: one statement classifies the locked row, updates it
+    # when eligible, and appends the ``admin_snooze`` state_change event, so
+    # the refusal, the reschedule and its event can never disagree.
+    snooze_job: str
 
     # ── COPY FROM column lists ─────────────────────────────────────
     copy_enqueue_columns: tuple[str, ...]
@@ -2783,6 +2794,131 @@ SELECT step_key,
        COALESCE(metadata->>'flow_id', id::text) AS flow_ref,
        {WORKFLOW_RETRY_EXCLUDED_ROW_SQL} AS is_workflow_excluded
 FROM "{s}".jobs WHERE id = $1""",
+            # The operator snooze (Backend.snooze_job / snooze_job_with_conn).
+            # One statement for the whole verb: it locks the row, classifies
+            # every eligibility condition, reschedules when the verdict is
+            # clear, and appends the state_change event that records why, who
+            # and until when. Keeping the classification inside the same
+            # statement as the write is what makes a refusal and a reschedule
+            # mutually exclusive by construction (no read-then-write window a
+            # concurrent claim or cancel can slip through), and keeping the
+            # event in it is what guarantees no deferral lands unrecorded.
+            #
+            # The refusal precedence is the OperatorSnoozeRefusal docstring's
+            # order, restated here as the CASE's arm order: terminal, running,
+            # join-wait, workflow-owned, cancelling, deadline, already scheduled
+            # later. A row failing several conditions always reports the same
+            # one on both backends.
+            #
+            # candidate_at is computed ONCE in the bounds CTE from a single
+            # clock_timestamp(), and every comparison below (the deadline guard,
+            # the monotonic guard, the written scheduled_at) reads that one
+            # instant. Evaluating clock_timestamp() per reference would let the
+            # deadline guard pass while the written instant landed past it.
+            snooze_job=f"""\
+WITH params AS (
+    SELECT $1::uuid AS job_id,
+           $2::text AS operator_subject,
+           $3::int AS requested_delay_seconds,
+           $4::text AS operator_reason,
+           -- The non-consuming deferral floor every TaskQ deferral obeys
+           -- (mark_snoozed's params comment): a zero or negative delay would
+           -- park the job at the head of the dispatch order, instantly
+           -- re-claimable. The HTTP boundary already refuses out-of-window
+           -- values; this keeps a direct backend caller on the same floor.
+           GREATEST($3::int * interval '1 second', {MIN_DEFERRAL_INTERVAL_SQL}) AS effective_delay,
+           clock_timestamp() AS now_ts
+),
+bounds AS (
+    SELECT job_id,
+           operator_subject,
+           requested_delay_seconds,
+           operator_reason,
+           effective_delay,
+           now_ts + effective_delay AS candidate_at,
+           EXTRACT(EPOCH FROM effective_delay)::int AS effective_delay_seconds
+    FROM params
+),
+locked AS (
+    -- FOR UPDATE is the serialization gate: a concurrent claim, cancel or
+    -- terminal write either commits before this snapshot (and the verdict
+    -- below sees its result) or waits for this transaction, so the verdict
+    -- and the update can never straddle a state change.
+    SELECT j.id,
+           j.status,
+           j.scheduled_at,
+           j.schedule_to_close,
+           j.cancel_phase,
+           j.cancel_requested_at,
+           j.deps_pending,
+           {WORKFLOW_CANCEL_EXCLUDED_ROW_SQL} AS is_workflow_excluded
+    FROM "{s}".jobs j
+    WHERE j.id = (SELECT job_id FROM bounds)
+    FOR UPDATE
+),
+verdict AS (
+    SELECT l.*,
+           b.candidate_at,
+           b.effective_delay,
+           b.effective_delay_seconds,
+           b.requested_delay_seconds,
+           CASE
+               WHEN l.status NOT IN ('pending', 'scheduled', 'running') THEN 'terminal'
+               WHEN l.status = 'running' THEN 'running'
+               WHEN l.deps_pending > 0 THEN 'deps_pending'
+               WHEN l.is_workflow_excluded THEN 'workflow'
+               WHEN l.cancel_phase <> 0 OR l.cancel_requested_at IS NOT NULL THEN 'cancelling'
+               WHEN l.schedule_to_close IS NOT NULL AND b.candidate_at > l.schedule_to_close THEN 'deadline'
+               WHEN l.status = 'scheduled' AND l.scheduled_at >= b.candidate_at THEN 'already_deferred_later'
+               ELSE NULL
+           END AS refusal
+    FROM locked l CROSS JOIN bounds b
+),
+updated AS (
+    UPDATE "{s}".jobs j
+    -- Only the schedule moves. The operator verb deliberately leaves
+    -- snooze_count (the actor-visible record of an actor's own Snooze) and
+    -- assignment_routed (a producer-placed pending row still routes by its
+    -- queue label) untouched: neither is this verb's state to rewrite.
+    SET status = 'scheduled',
+        scheduled_at = v.candidate_at
+    FROM verdict v
+    WHERE j.id = v.id
+      AND v.refusal IS NULL
+      -- The deferral window, in SQL as well as at the Python boundary:
+      -- the floor above cannot fall below MIN_DEFERRAL_INTERVAL, the ceiling
+      -- is the shortest window a single admin request may ask for.
+      AND v.effective_delay BETWEEN {MIN_DEFERRAL_INTERVAL_SQL} AND {_ADMIN_SNOOZE_MAX_INTERVAL_SQL}
+    RETURNING j.id, OLD.status AS from_status, NEW.scheduled_at AS new_scheduled_at
+),
+evt AS (
+    INSERT INTO "{s}".job_events (job_id, occurred_at, kind, detail)
+    SELECT u.id,
+           clock_timestamp(),
+           'state_change',
+           jsonb_build_object(
+               'from_state', u.from_status,
+               'to_state', 'scheduled',
+               'reason', '{ADMIN_SNOOZE_EVENT_REASON}',
+               'requested_delay_seconds', b.requested_delay_seconds,
+               'effective_delay_seconds', b.effective_delay_seconds,
+               'scheduled_at', u.new_scheduled_at,
+               'operator_reason', b.operator_reason,
+               'principal_subject', b.operator_subject
+           )
+    FROM updated u CROSS JOIN bounds b
+)
+-- The verdict row is the answer even when nothing was written, so a refusal
+-- reaches the caller instead of an indistinguishable empty result. An empty
+-- result means no live row carries the id. Only ``already_deferred_later``
+-- carries an instant (where the job already sits); every other refusal has no
+-- meaningful target, so it reports NULL rather than a spent epoch's stamp.
+SELECT v.refusal,
+       CASE WHEN v.refusal = 'already_deferred_later' THEN v.scheduled_at END
+           AS current_scheduled_at,
+       u.new_scheduled_at
+FROM verdict v
+LEFT JOIN updated u ON u.id = v.id""",
             # ── COPY FROM column lists ─────────────────────────────────
             copy_enqueue_columns=COPY_ENQUEUE_COLUMNS,
             supports_on_conflict_do_select=False,

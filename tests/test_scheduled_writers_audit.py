@@ -1,6 +1,6 @@
-"""Audit: exactly five code paths write status='scheduled'.
+"""Audit: exactly seven code paths write status='scheduled'.
 
-The contract is that ``status='scheduled'`` is written by EXACTLY five
+The contract is that ``status='scheduled'`` is written by EXACTLY seven
 authorised paths. Two tripwires enforce it:
 
 1. A runtime audit that calls every non-authorised Backend method on an
@@ -38,7 +38,7 @@ from taskq.backend.postgres import PostgresBackend
 from taskq.testing.in_memory import InMemoryBackend
 
 # ── Authorised writers ──────────────────────────────────────────
-# These five paths are EXCLUDED from the audit. If a new authorised
+# These seven paths are EXCLUDED from the audit. If a new authorised
 # writer is added, update this tuple and the test docstring.
 AUTHORISED_SCHEDULED_WRITERS: tuple[str, ...] = (
     "enqueue(future_scheduled_at)",
@@ -46,6 +46,8 @@ AUTHORISED_SCHEDULED_WRITERS: tuple[str, ...] = (
     "mark_retry_after",
     "mark_failed_or_retry(branch_b)",
     "mark_interrupted(release_arm)",
+    "snooze_job",
+    "snooze_job_with_conn",
 )
 
 # ── Helpers ────────────────────────────────────────────────────────────
@@ -236,6 +238,25 @@ async def test_fr5_audit_only_authorised_paths_write_scheduled(
     assert post.status == "abandoned"
     assert post.status != "scheduled"
 
+    # ── snooze_job (the sixth authorised writer): an operator deferring a
+    # queued job reschedules it 'scheduled' without touching its counters.
+    job = await _enqueue_pending_job(backend)
+    snoozed = await backend.snooze_job(job.id, delay_seconds=60, operator_subject="ops@example.com")
+    assert snoozed.applied
+    post = _get_job(backend, job.id)
+    assert post.status == "scheduled"
+    assert post.snooze_count == 0
+
+    # ── snooze_job_with_conn (the seventh authorised writer): the same write
+    # through the caller-supplied-connection form the admin route uses.
+    job = await _enqueue_pending_job(backend)
+    snoozed = await backend.snooze_job_with_conn(
+        object(), job.id, delay_seconds=60, operator_subject="ops@example.com"
+    )
+    assert snoozed.applied
+    post = _get_job(backend, job.id)
+    assert post.status == "scheduled"
+
     # ── write_cancel_request on a pending job → cancelled, not scheduled ──
     job = await _enqueue_pending_job(backend)
     result = await backend.write_cancel_request(job.id, reason="test")
@@ -415,7 +436,7 @@ _AUTHORISED_METHOD_NAMES: frozenset[str] = frozenset(
 
 
 #: Every ``mark_*`` method on both backends, as reviewed against the
-#: five-authorised-writers contract. The runtime audit above exercises a
+#: seven-authorised-writers contract. The runtime audit above exercises a
 #: hand-written sequence of calls, so it cannot notice a method nobody thought
 #: to add to it - this inventory is what forces that decision.
 _REVIEWED_MARK_METHODS: frozenset[str] = frozenset(
@@ -455,7 +476,7 @@ def test_no_unreviewed_mark_method_exists(cls: type) -> None:
     unreviewed = sorted(found - _REVIEWED_MARK_METHODS)
     assert not unreviewed, (
         f"{cls.__name__} has mark_* methods not reviewed against the "
-        "five-authorised-writers contract:\n"
+        "seven-authorised-writers contract:\n"
         + "\n".join(f"  - {n}" for n in unreviewed)
         + "\n\nDecide whether each writes status='scheduled': if it does, it is a "
         "new authorised path and AUTHORISED_SCHEDULED_WRITERS must say so; if "

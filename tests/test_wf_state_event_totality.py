@@ -16,19 +16,21 @@ property (every cell defined), never the proto's number.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import asyncpg
 import pytest
 
 from taskq._ids import new_uuid
-from taskq.backend._protocol import JobId
+from taskq.backend._protocol import EnqueueArgs, JobId
 from taskq.backend.statemachine import (
     TERMINAL_STATUSES,
     VALID_TRANSITIONS,
     assert_valid_transition,
 )
 from taskq.exceptions import IllegalStateTransition
+from taskq.testing.fixtures import JobsApp
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows.engine import finalize_node
 from tests._wf_fixtures import claim_view, seed_flow, seed_ledger_claim
@@ -60,7 +62,8 @@ _EVENTS = (
 #: The cells the TABLE defines as performed (the shipped write + the
 #: from-states it admits): the finalize's fenced terminal-mark admits
 #: 'running' → the five terminals; the vanilla retry arm admits
-#: 'running' → 'scheduled' (the ladder's mark_retry); the reclaim arms
+#: 'running' → 'scheduled' (the ladder's mark_retry); operator snooze
+#: admits pending/scheduled → 'scheduled'; the reclaim arms
 #: admit 'running' → 'pending'; the deadline sweep admits
 #: pending/scheduled → 'failed'. everything else is a refusal (the guard
 #: keeps the row).
@@ -74,7 +77,7 @@ _PERFORMED: dict[str, dict[str, Any]] = {
     "cancelled": {"finalize": ("running",)},
     "crashed": {"finalize": ("running",)},
     "abandoned": {"finalize": ("running",)},
-    "scheduled": {"retry": ("running",)},
+    "scheduled": {"retry": ("running",), "operator_snooze": ("pending", "scheduled")},
     "pending": {"reclaim": ("running",), "promotion": ("scheduled",)},
     "running": {"claim": ("pending", "scheduled")},
 }
@@ -136,6 +139,7 @@ async def test_state_event_totality_zero_undefined_cells(
     wf_schema: str,
     module_pg_pool: asyncpg.Pool,
     wf_sql: WorkflowSql,
+    module_jobs_app: JobsApp,
 ) -> None:
     """every (state, event) pair — the repo machine's 64 — through the
     REAL code paths: a PERFORMED cell performs its table-defined
@@ -149,9 +153,37 @@ async def test_state_event_totality_zero_undefined_cells(
         for event in _EVENTS:
             expected = _expected_cell(state, event)
             defined += 1
-            node_id = await _seed_state(wf_conn, wf_schema, state)
             applied = False
-            if state in ("pending", "scheduled") and event == "failed":
+            node_id = (
+                new_uuid()
+                if state in ("pending", "scheduled") and event == "scheduled"
+                else await _seed_state(wf_conn, wf_schema, state)
+            )
+            if state in ("pending", "scheduled") and event == "scheduled":
+                # Operator snooze owns both new cells for vanilla rows. Drive
+                # the real verb rather than treating the state-machine arc as
+                # proof; workflow-owned refusal coverage lives in the snooze
+                # suite's ownership partition cases.
+                args = EnqueueArgs(
+                    id=new_uuid(),
+                    actor="totality_vanilla",
+                    queue="default",
+                    payload={},
+                    max_attempts=3,
+                    retry_kind="transient",
+                    scheduled_at=(
+                        None if state == "pending" else datetime.now(UTC) + timedelta(hours=1)
+                    ),
+                )
+                row = await module_jobs_app.backend.enqueue(args)
+                node_id = row.id
+                outcome = await module_jobs_app.backend.snooze_job(
+                    row.id,
+                    delay_seconds=7200,
+                    operator_subject="state-event-totality",
+                )
+                applied = outcome.applied
+            elif state in ("pending", "scheduled") and event == "failed":
                 # the deadline sweep owns the (pending|scheduled → failed)
                 # cells: the shipped deadline-exceeded sweep is the only write
                 # that terminal-fails an unclaimed row ("failed only via

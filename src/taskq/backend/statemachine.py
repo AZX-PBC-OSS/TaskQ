@@ -23,11 +23,13 @@ TERMINAL_STATUSES: frozenset[JobStatus] = frozenset(
 
 VALID_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
     "pending": frozenset(
-        {"running", "cancelled", "failed"}
-    ),  # failed only via deadline-exceeded sweep
+        {"running", "cancelled", "failed", "scheduled"}
+    ),  # failed only via deadline-exceeded sweep; scheduled only via the
+    # operator snooze (an operator deferring a queued job)
     "scheduled": frozenset(
-        {"pending", "cancelled", "failed"}
-    ),  # failed only via deadline-exceeded sweep
+        {"pending", "cancelled", "failed", "scheduled"}
+    ),  # failed only via deadline-exceeded sweep; scheduled only via the
+    # operator snooze (a monotonic re-delay of an already-scheduled job)
     "running": frozenset(
         {"succeeded", "failed", "cancelled", "crashed", "abandoned", "scheduled", "pending"}
     ),  # pending only via the lease-expiry and heartbeat-timeout sweep

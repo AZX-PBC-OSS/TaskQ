@@ -1564,6 +1564,32 @@ When the wait is longer than any job should hold a slot, don't snooze: enqueue a
 a `scheduled_at` (timezone-aware; promotion tick ~1 s) plus an `idempotency_key`, and return
 success. The job queue is your timer, and dedup makes the pattern crash-safe.
 
+### Deferring a queued job from outside the actor
+
+The three signals above are the actor's own decisions about a job it is running. An operator
+sometimes needs the other direction: a queued `pending` or `scheduled` job whose work should not
+start yet (an upstream vendor is down, a maintenance window is closing in), where the right answer
+is to move the timer forward without spending the job's retry budget.
+
+`Backend.snooze_job` (and `AdminMutationBackend.snooze_job_with_conn`, which the admin UI's
+`POST /jobs/{job_id}/snooze` uses) does exactly that. The guards matter when you call it:
+
+- **Only a queued job.** A `running` job defers itself with `Snooze`; a terminal job has nothing
+  left to schedule. Both are structured refusals, not errors.
+- **Monotonic.** A `scheduled` job is only ever moved later. Asking for an instant at or before
+  its current `scheduled_at` is refused as `already_deferred_later` and writes nothing, so
+  repeating a deferral never pulls a job forward and never undoes a longer one standing.
+- **The deadline still wins.** A delay that would land past `schedule_to_close` is refused
+  (`deadline`) instead of reporting a success that the next deadline sweep undoes.
+- **No budget, no counter.** Like `Snooze`, the deferral spends no attempt, and it leaves
+  `snooze_count` alone: that counter is the record of the actor's own deferrals, and an operator's
+  should not inflate it.
+
+An operator deferral is audited wherever it runs through the admin surface: one `job_events`
+`state_change` with `reason: "admin_snooze"` (see
+[lifecycle-events.md](lifecycle-events.md#the-operator-deferrals-event-detail)) and one
+`admin_audit` row with action `job.snooze`, written in the same transaction as the reschedule.
+
 ---
 
 ## 8. Observability and alerting

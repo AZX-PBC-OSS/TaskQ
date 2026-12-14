@@ -25,7 +25,7 @@ TaskQ is an async-native, Postgres-backed background job library for Python 3.12
 - [ ] **DLQ triage**: `taskq.jobs.dead_letter_depth` / `taskq.jobs.dead_letter_oldest_age_seconds` scraped and the `TaskQDeadLetterDepthHigh` / `TaskQDeadLetterAgeHigh` rules imported; redrive access decided (CLI / `JobsClient` / `TaskQ` always, the Admin UI only with `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE=true`); `TASKQ_DLQ_CLOSED_RETENTION_PERIOD` sized to your evidence retention; `on_retry_exhausted` / `ErrorReporter` still own external alert fan-out (see [ops.md §6](ops.md#6-classifying-failures-terminal-retryable-transient))
 - [ ] **Admin UI auth**: `auth_dependency` hook or reverse proxy with auth; `TASKQ_ADMIN_UI_REQUIRE_AUTH` left at default (`true`)
 - [ ] **Progress router auth**: `auth_dependency` on `taskq.web.progress.create_router` (the admin UI forwards its own); `TASKQ_PROGRESS_REQUIRE_AUTH` left at default (`true`)
-- [ ] **Admin actions**: `TASKQ_ADMIN_ACTIONS_ENABLED` left at `false` unless operators need cancel/retry/run-now
+- [ ] **Admin actions**: `TASKQ_ADMIN_ACTIONS_ENABLED` left at `false` unless operators need cancel/retry/snooze/run-now
 - [ ] **OTel exporter**: `OTEL_EXPORTER_OTLP_ENDPOINT` pointed at a collector or OTLP-compatible backend
 - [ ] **Log format**: `TASKQ_LOG_FORMAT=json` for structured log aggregation
 - [ ] **Redis** (optional): provisioned if you need real-time progress fanout or Redis-backed rate limiters; when set, wire either a Redis-configured `TaskQ` client (`create_router(client=tq)`, without a separate `redis_client=`) or a raw Redis handle (`create_router(redis_client=...)`, see [Redis (Optional)](#redis-optional))
@@ -604,7 +604,7 @@ The admin UI (`taskq ui serve`) is a FastAPI + Jinja2 dashboard on `TASKQ_ADMIN_
 |---|---|---|
 | `TASKQ_ADMIN_UI_REQUIRE_AUTH` | `true` | Raises `RuntimeError` at startup if no `auth_dependency` in non-dev |
 | `TASKQ_PROGRESS_REQUIRE_AUTH` | `true` | Raises `RuntimeError` at startup if the progress router has no `auth_dependency` in non-dev (the admin UI forwards its own `auth_dependency`, so this only bites standalone mounts and fully unauthenticated `taskq ui serve`) |
-| `TASKQ_ADMIN_ACTIONS_ENABLED` | `false` | When `false`, cancel/retry/run-now return `403` |
+| `TASKQ_ADMIN_ACTIONS_ENABLED` | `false` | When `false`, cancel/retry/snooze/run-now return `403` |
 | `TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET` | `false` | Gates the rate-limit reset endpoint |
 | `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE` | `false` | Second opt-in for the `/dead-letters` redrive and bulk-redrive routes on top of `TASKQ_ADMIN_ACTIONS_ENABLED`; discard rides the actions gate alone because it never runs work |
 | `TASKQ_HEALTH_TOKEN` | _(none)_ | Bearer token for the health/metrics endpoints `taskq ui serve` exposes and the workgroup supervisor's aggregate TCP health listener (`[supervisor].health_port` / `TASKQ_HEALTH_PORT`); standalone/child worker TCP health and Prometheus scrape listeners never check it |
@@ -1289,7 +1289,7 @@ The slot pool exists only when a LOOP-scope `asyncpg.Connection` is registered a
 
 1. **Embed in your FastAPI app** with an `auth_dependency` callable (HTTPBearer, OIDC, session middleware). See [admin-ui.md](admin-ui.md#protecting-the-router-with-fastapi-authentication).
 2. **Or run behind a reverse proxy** with auth (nginx basic auth, OAuth2 proxy, mTLS) and set `TASKQ_ADMIN_UI_REQUIRE_AUTH=false`.
-3. **Keep `TASKQ_ADMIN_ACTIONS_ENABLED=false`** unless operators need cancel/retry/run-now: these are write operations that modify job state.
+3. **Keep `TASKQ_ADMIN_ACTIONS_ENABLED=false`** unless operators need cancel/retry/snooze/run-now: these are write operations that modify job state.
 4. **Set `TASKQ_HEALTH_TOKEN`** for machine-to-machine auth on the health/metrics endpoints `taskq ui serve` exposes and the workgroup supervisor's aggregate TCP health listener (`[supervisor].health_port` / `TASKQ_HEALTH_PORT`; standalone worker TCP health and Prometheus scrape listeners do not check it), or explicitly set `TASKQ_HEALTH_REQUIRE_TOKEN=false` if relying on network policy.
 
 ### Network policies

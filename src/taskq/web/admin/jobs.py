@@ -22,7 +22,11 @@ from taskq._close import CLOSE_TIMEOUT_SECS
 from taskq._shield import shield_with_retrieval
 from taskq._text import truncate_with_dropped_count
 from taskq.backend._cursor import CursorValue, JobOrdering, SortColumn
-from taskq.backend._protocol import JobId
+from taskq.backend._protocol import (
+    JobId,
+    OperatorSnoozeRefusal,
+    validate_operator_snooze_delay,
+)
 from taskq.backend._sql_fragments import (
     workflow_cancel_excluded_row,
     workflow_retry_excluded_row,
@@ -42,8 +46,11 @@ from taskq.web._sse_limit import (
 )
 from taskq.web.admin._audit import (
     ACTION_JOB_CANCEL,
+    ACTION_JOB_SNOOZE,
     TARGET_TYPE_JOB,
     fold_principal_into_cancel_event,
+    principal_subject,
+    record_admin_action,
     record_admin_action_safe,
 )
 from taskq.web.admin._constants import (
@@ -218,6 +225,43 @@ _ARCHIVE_COLS = (
 
 _TRACEBACK_DISPLAY_LIMIT: int = 2000
 
+# The per-refusal operator text for an operator snooze, keyed by the
+# OperatorSnoozeRefusal label the backend reports. The redirect's error code is
+# derived from this map, so the job page's banner and the backend's refusal set
+# cannot drift apart.
+_SNOOZE_REFUSAL_MESSAGES: dict[OperatorSnoozeRefusal, str] = {
+    "terminal": (
+        "Snooze was not applied: the job has already finished, so there is nothing left to defer."
+    ),
+    "running": (
+        "Snooze was not applied: the job is running. Cancel it, or let the "
+        "actor defer itself with Snooze."
+    ),
+    "workflow": (
+        "Snooze was not applied: the job belongs to a workflow run, which the "
+        "workflow engine schedules."
+    ),
+    "deps_pending": (
+        "Snooze was not applied: the job is waiting on upstream results, and "
+        "the workflow engine wakes it when they land."
+    ),
+    "cancelling": (
+        "Snooze was not applied: a cancel request is already in flight and outranks the deferral."
+    ),
+    "deadline": (
+        "Snooze was not applied: the requested delay would land past the "
+        "job's schedule_to_close deadline."
+    ),
+    "already_deferred_later": (
+        "Snooze was not applied: the job is already scheduled at or after the "
+        "requested time, and a deferral never moves a job earlier."
+    ),
+    "stale_state": (
+        "Snooze was not applied: the deferral failed a final safety guard. "
+        "Reload the page and try again."
+    ),
+}
+
 # The refusal banners the mutation redirects key to. A refused op must be
 # named where the operator lands (the refused-op contract): the message
 # says what the write refused and what state the row is actually in, so
@@ -228,7 +272,42 @@ _ERROR_MESSAGES: dict[str, str] = {
         "request landed (it finished, or a cancel is already in flight). "
         "The status below is the database's."
     ),
+    # One banner per snooze refusal, composed from the map above. A missing job
+    # answers 404 rather than this banner, so ``not_found`` has no entry.
+    **{f"snooze-{refusal}": text for refusal, text in _SNOOZE_REFUSAL_MESSAGES.items()},
 }
+
+
+def _parse_snooze_delay(raw: object) -> int:
+    """Parse the snooze form's delay field as strict integer seconds.
+
+    Strict on purpose: a browser number input is a hint, not a contract, and a
+    delay that silently degraded (a float truncated, a negative value clamped)
+    would defer a job for a time nobody asked for. Anything that is not ASCII
+    digits fails with a 400, and the supported window is enforced by the same
+    validator both backends apply.
+    """
+    text = raw if isinstance(raw, str) else ""
+    if not (text.isascii() and text.isdigit()):
+        raise HTTPException(
+            status_code=400,
+            detail="Snooze delay must be a whole number of seconds",
+        )
+    try:
+        delay_seconds = int(text)
+    except ValueError as exc:
+        # Python bounds decimal-string conversion. Treat that limit as the
+        # same client refusal as every other unusable delay, never a 500.
+        raise HTTPException(
+            status_code=400,
+            detail="Snooze delay must be a whole number of seconds in the supported range",
+        ) from exc
+    try:
+        validate_operator_snooze_delay(delay_seconds)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return delay_seconds
+
 
 _JOB_SQL = 'SELECT * FROM "{schema}".jobs WHERE id = $1'
 
@@ -1173,6 +1252,87 @@ def register(router: AdminRouter) -> None:
         # resolves back to the job page when the router is mounted at the
         # root, under a host prefix it climbs out of the mount and 404s
         # (or lands in the host's own routes).
+        return RedirectResponse(url=f"{base_path}/jobs/{job_id}", status_code=303)
+
+    @router.post("/jobs/{job_id}/snooze")
+    async def job_snooze(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+        job_id: uuid.UUID,
+        request: Request,
+        _actions: None = Depends(require_actions_enabled),
+        _csrf: None = Depends(validate_csrf),
+        pool: BoundedPool = Depends(get_admin_pool),
+        schema: str = Depends(get_schema),
+        backend: AdminMutationBackend | None = Depends(get_backend),
+        base_path: str = Depends(get_base_path),
+        principal: Any = Depends(get_principal),
+    ) -> RedirectResponse:
+        """Defer one queued job by an operator-chosen number of seconds.
+
+        The gates run in the cheapest-first order (actions enabled, CSRF, form
+        parsing, backend presence), and there is deliberately no
+        ``backend.get()`` preflight: the guarded write classifies the row under
+        its own lock, so a read here would only add a second, staler view (and,
+        on a ``pg_pool=`` mount, a read on a different pool than the write).
+
+        The job row, its ``job_events`` row and the ``admin_audit`` row commit
+        in ONE transaction on the admin pool, so an operator never sees a
+        deferral whose event or audit record is missing. There is no
+        ``isinstance`` branch: every backend runs the caller-supplied-connection
+        form, and the in-memory twin acknowledges the connection and mutates its
+        own store.
+        """
+        form = await request.form()
+        delay_seconds = _parse_snooze_delay(form.get("delay_seconds"))
+        raw_reason = form.get("reason")
+        reason = (
+            parse_text_filter(raw_reason if isinstance(raw_reason, str) else None, "reason") or None
+        )
+        if backend is None:
+            raise HTTPException(
+                status_code=503, detail="Backend not configured for admin operations"
+            )
+
+        operator_subject = principal_subject(principal)
+        async with pool.acquire() as conn, conn.transaction():
+            outcome = await backend.snooze_job_with_conn(
+                conn,
+                JobId(job_id),
+                delay_seconds=delay_seconds,
+                operator_subject=operator_subject,
+                operator_reason=reason,
+            )
+            if outcome.applied:
+                # Same transaction as the deferral: an audit write that cannot
+                # land rolls the reschedule back with it, so the trail can
+                # never be short of the write it describes.
+                await record_admin_action(
+                    conn,
+                    schema=schema,
+                    principal=principal,
+                    action=ACTION_JOB_SNOOZE,
+                    target_type=TARGET_TYPE_JOB,
+                    target_id=str(job_id),
+                    reason=reason,
+                    detail={
+                        "requested_delay_seconds": delay_seconds,
+                        "scheduled_at": (
+                            outcome.scheduled_at.isoformat()
+                            if outcome.scheduled_at is not None
+                            else None
+                        ),
+                    },
+                )
+
+        if outcome.refusal == "not_found":
+            raise HTTPException(status_code=404, detail="Job not found")
+        if outcome.refusal is not None:
+            # The refused-op contract: the operator lands on the job page with
+            # the refusal named, not on a bare redirect that reads as a landed
+            # deferral.
+            return RedirectResponse(
+                url=f"{base_path}/jobs/{job_id}?error=snooze-{outcome.refusal}",
+                status_code=303,
+            )
         return RedirectResponse(url=f"{base_path}/jobs/{job_id}", status_code=303)
 
     if router.workflows_enabled:

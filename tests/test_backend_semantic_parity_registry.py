@@ -71,6 +71,8 @@ _SEMANTIC_SEAMS: dict[str, str] = {
     "dispatch_budgeted": "tests/test_budgeted_dispatch_pg.py",
     "cancel_where": "tests/test_in_memory_dispatch_parity.py",
     "paused_queues": "tests/test_in_memory_dispatch_parity.py",
+    "snooze_job": "tests/test_operator_snooze_pg.py",
+    "snooze_job_with_conn": "tests/test_operator_snooze_pg.py",
     "heartbeat_jobs": "tests/test_heartbeat_seam_parity.py",
     "extend_reservation_leases": "tests/test_heartbeat_seam_parity.py",
     "count_pending_jobs_by_queue": "tests/test_children_count_parity.py",
