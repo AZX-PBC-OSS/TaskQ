@@ -2075,9 +2075,10 @@ print(template_db_name(schema="taskq", seed_default_actors=True))
 
 ### Seeding a custom actor set
 
-`actors=` seeds an exact set instead of the default names. A plain name seeds
-`"default"`, and an `ActorRef` from `@actor(queue=...)` seeds the queue it
-declares, so a billing actor needs no hand-written SQL:
+`actors=` takes a `Sequence` of actor names or `ActorRef` instances (such as a
+`list` or `tuple`) and seeds that exact set instead of the default names. A
+plain name seeds `"default"`, and an `ActorRef` from `@actor(queue=...)` seeds
+the queue it declares, so a billing actor needs no hand-written SQL:
 
 ```python no-exec (fragment; names bound by an earlier fence)
 from pydantic import BaseModel
@@ -2096,31 +2097,41 @@ async def billing_actor(payload: BillingPayload) -> None:
     del payload
 
 
+custom_actors = [*DEFAULT_ACTORS, billing_actor]
 scratch_dsn = await create_migrated_scratch_db(
     admin_dsn,
-    "tq_sc_billing_0123456789ab",
-    actors=[*DEFAULT_ACTORS, billing_actor],
+    f"tq_sc_{RUN_TOKEN}_billing",
+    actors=custom_actors,
 )
 ```
 
 The set is exact, not additive: `DEFAULT_ACTORS` only appears because the
-example includes it. Order and duplicates do not matter, so the same set in
-another order reuses the same template, and a plain name and a ref on the
-default queue seed the same row. The queue is part of the row, so
-`["billing_actor"]` (default queue) and `[billing_actor]` (its declared
-`billing` queue) derive different templates. An empty sequence seeds nothing
-and derives the same name as omitting `actors`. `actors` cannot be combined
-with `seed_default_actors=True`: pass `actors=[*DEFAULT_ACTORS, ...]` as
-above to seed the defaults alongside extras. A bare `str`/`bytes` value, a
+example includes it. Leaving `actors=None` without `seed_default_actors=True`
+leaves the template unseeded (unlike `reset_schema(actors=None)` and
+`seed_actors(actors=None)`, which seed `DEFAULT_ACTORS`). Order and duplicates
+do not matter, so the same set in another order reuses the same template, and a
+plain name and a ref on the default queue seed the same row. The queue is part
+of the row, so `["billing_actor"]` (default queue) and `[billing_actor]` (its
+declared `billing` queue) derive different templates. An empty sequence seeds
+nothing and derives the same name as omitting `actors`. `actors` cannot be
+combined with `seed_default_actors=True`: pass `actors=[*DEFAULT_ACTORS, ...]`
+as above to seed the defaults alongside extras. A bare `str`/`bytes` value, a
 mapping, an element that is neither a name nor an `ActorRef`, or one name on
-two different queues is rejected before any connection opens.
+two different queues is rejected before any connection opens. When chaining onto
+a `base_template` that already contains a row for a requested actor on a
+different queue, the build fails closed with `ValueError` rather than sealing a
+template whose rows contradict its name.
 
-The actor set is part of the fingerprint, so pass the same `actors=` to
-`ensure_migrated_template_db` or `create_migrated_scratch_db` and to the
-`template_db_name` call your teardown uses; otherwise the teardown derives
-the name of a template the build never created. A one-shot iterator is
-consumed once per call and never re-read, so the template's name and its
-seeded rows cannot drift apart.
+For teardown, prefer retaining the template name returned by
+`ensure_migrated_template_db` and passing it directly to `drop_template_db`.
+When using `create_migrated_scratch_db` and re-deriving the template name with
+`template_db_name` for teardown, reuse the same materialized `list` or `tuple`
+(such as `custom_actors` above) across both calls; never pass an exhausted
+iterator, which would derive the unseeded template name instead of the template
+the build created. When combining a custom-seeded template with per-test resets,
+pass the same actor sequence to [`reset_schema(..., actors=...)`](#the-per-test-reset-chain)
+so per-test resets preserve those custom rows rather than replacing them with
+`DEFAULT_ACTORS`.
 
 ### Minimal downstream conftest recipe
 

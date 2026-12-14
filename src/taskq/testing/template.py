@@ -240,6 +240,54 @@ class _MigrateIdentity:
     role: str
 
 
+@dataclass(frozen=True, slots=True)
+class _TemplateInputs:
+    """Validated non-actor inputs that determine a template's fingerprint."""
+
+    schema: str
+    phase: Phase | None
+    base_template: str
+    owner: str | None
+    migrate_role: str | None
+
+
+def _validate_template_inputs(
+    *,
+    schema: str,
+    phase: Phase | None,
+    base_template: str,
+    owner: str | None,
+    migrate_role: str | None,
+) -> _TemplateInputs:
+    """Validate every non-actor fingerprint input before consuming ``actors``."""
+    require_schema(schema)
+    resolved_phase = _require_phase(phase)
+    resolved_base = _require_base_template(base_template, phase=resolved_phase)
+    resolved_owner = _require_owner(owner, what="owner")
+    resolved_migrate_role = (
+        _require_migrate_role_value(migrate_role) if migrate_role is not None else None
+    )
+    return _TemplateInputs(
+        schema=schema,
+        phase=resolved_phase,
+        base_template=resolved_base,
+        owner=resolved_owner,
+        migrate_role=resolved_migrate_role,
+    )
+
+
+def _require_template_prefix(prefix: str, *, what: str = "prefix") -> str:
+    """Validate a template prefix and verify it leaves room for the digest."""
+    _require_pg_identifier(prefix, what=what)
+    total_bytes = len(prefix.encode("utf-8")) + _TEMPLATE_NAME_DIGEST_CHARS
+    if total_bytes > PG_MAX_IDENTIFIER_BYTES:
+        raise ValueError(
+            f"template database name must be at most {PG_MAX_IDENTIFIER_BYTES} bytes, "
+            f"got {total_bytes} for {what} {prefix!r}"
+        )
+    return prefix
+
+
 # ── Fingerprint and name derivation ──────────────────────────────────────
 
 
@@ -271,54 +319,46 @@ def migration_fingerprint(
     ``actors`` cannot be combined with ``seed_default_actors=True``: pass
     ``actors=[*DEFAULT_ACTORS, ...]`` to seed the defaults alongside extras.
     """
-    return _migration_fingerprint_resolved(
+    inputs = _validate_template_inputs(
         schema=schema,
-        seed_default_actors=seed_default_actors,
-        actor_seeds=_resolve_custom_actor_seeds(actors, seed_default_actors=seed_default_actors),
-        extra_fingerprint=extra_fingerprint,
         phase=phase,
         base_template=base_template,
         owner=owner,
         migrate_role=migrate_role,
     )
+    return _migration_fingerprint_resolved(
+        inputs,
+        seed_default_actors=seed_default_actors,
+        actor_seeds=_resolve_custom_actor_seeds(actors, seed_default_actors=seed_default_actors),
+        extra_fingerprint=extra_fingerprint,
+    )
 
 
 def _migration_fingerprint_resolved(
+    inputs: _TemplateInputs,
     *,
-    schema: str,
     seed_default_actors: bool,
     actor_seeds: _ActorSeeds | None,
     extra_fingerprint: str,
-    phase: Phase | None,
-    base_template: str,
-    owner: str | None,
-    migrate_role: str | None,
 ) -> str:
-    """Fingerprint a template whose actor collection is already resolved.
+    """Fingerprint a template whose non-actor inputs and actors are validated.
 
-    Every public derivation entry point resolves the caller's actor sequence
-    once and passes the immutable pairs here, so the name is derived from the
-    exact set the build will seed. Every other input is validated here.
+    Every public entry point validates non-actor parameters first, then resolves
+    the caller's actor collection once and passes the immutable pairs here so
+    the name is derived from the exact set the build will seed.
     """
-    require_schema(schema)
-    resolved_phase = _require_phase(phase)
-    resolved_base = _require_base_template(base_template, phase=resolved_phase)
-    resolved_owner = _require_owner(owner, what="owner")
-    resolved_migrate_role = (
-        _require_migrate_role_value(migrate_role) if migrate_role is not None else None
-    )
     # Why: imported here rather than at module level so importing this module
     # does not pull in the migration runner (and its driver) until needed.
     from taskq.migrate import discover
 
     migrations = discover()
-    if resolved_phase is not None:
-        migrations = [m for m in migrations if m.phase == resolved_phase]
+    if inputs.phase is not None:
+        migrations = [m for m in migrations if m.phase == inputs.phase]
     payload: dict[str, object] = {
         "format_version": _FINGERPRINT_FORMAT_VERSION,
-        "base_template": resolved_base,
-        "schema": schema,
-        "migrations": [[m.key, m.filename, m.checksum(schema)] for m in migrations],
+        "base_template": inputs.base_template,
+        "schema": inputs.schema,
+        "migrations": [[m.key, m.filename, m.checksum(inputs.schema)] for m in migrations],
         # Read through the module so a changed DEFAULT_ACTORS invalidates the
         # fingerprint on the next call (and a test can pin that contract).
         "default_actors": list(testing_pg.DEFAULT_ACTORS) if seed_default_actors else None,
@@ -328,15 +368,15 @@ def _migration_fingerprint_resolved(
         # Why sorted pairs: the actor set is unordered by contract, so the
         # derived name must not change with the order the caller passed.
         payload["actors"] = [[name, queue] for name, queue in sorted(actor_seeds)]
-    if resolved_phase is not None:
+    if inputs.phase is not None:
         # Why: the migration list alone cannot tell a phase whose migrations
         # are all filtered out from the other phase's empty list.
-        payload["phase"] = resolved_phase
-    if resolved_owner is not None:
+        payload["phase"] = inputs.phase
+    if inputs.owner is not None:
         # Why: database ownership is an observable property of the built template.
-        payload["owner"] = resolved_owner
-    if resolved_migrate_role is not None:
-        payload["migrate_role"] = resolved_migrate_role
+        payload["owner"] = inputs.owner
+    if inputs.migrate_role is not None:
+        payload["migrate_role"] = inputs.migrate_role
     return hashlib.sha256(dumps(payload, sort_keys=True)).hexdigest()
 
 
@@ -348,11 +388,11 @@ def _resolve_custom_actor_seeds(
     """Resolve a custom actor collection into immutable ``(actor, queue)`` pairs.
 
     ``None`` leaves the legacy default-actor path untouched. The collection is
-    consumed exactly here, then the immutable pairs travel through derivation
-    and the build, so a one-shot iterator or a caller-mutated list cannot make
-    a template's name disagree with its rows. Normalization, duplicate
-    collapsing and conflicting-queue refusal are the seeding helpers' own
-    contract, reused unchanged.
+    resolved once here, then the immutable pairs travel through derivation and
+    the build, so a caller-mutated sequence or runtime iterable cannot make a
+    template's name disagree with its rows. Normalization, duplicate collapsing
+    and conflicting-queue refusal are the seeding helpers' own contract, reused
+    unchanged.
     """
     if actors is None:
         return None
@@ -386,42 +426,37 @@ def template_db_name(
     truncation would let two inputs silently share one template. ``actors``
     follows :func:`migration_fingerprint`.
     """
-    _require_pg_identifier(prefix, what="prefix")
-    return _template_db_name_resolved(
+    _require_template_prefix(prefix, what="prefix")
+    inputs = _validate_template_inputs(
         schema=schema,
-        seed_default_actors=seed_default_actors,
-        actor_seeds=_resolve_custom_actor_seeds(actors, seed_default_actors=seed_default_actors),
-        prefix=prefix,
-        extra_fingerprint=extra_fingerprint,
         phase=phase,
         base_template=base_template,
         owner=owner,
         migrate_role=migrate_role,
     )
+    return _template_db_name_resolved(
+        inputs,
+        seed_default_actors=seed_default_actors,
+        actor_seeds=_resolve_custom_actor_seeds(actors, seed_default_actors=seed_default_actors),
+        prefix=prefix,
+        extra_fingerprint=extra_fingerprint,
+    )
 
 
 def _template_db_name_resolved(
+    inputs: _TemplateInputs,
     *,
-    schema: str,
     seed_default_actors: bool,
     actor_seeds: _ActorSeeds | None,
     prefix: str,
     extra_fingerprint: str,
-    phase: Phase | None,
-    base_template: str,
-    owner: str | None,
-    migrate_role: str | None,
 ) -> str:
-    """Name a template whose prefix and actor collection are already resolved."""
+    """Name a template whose prefix, non-actor inputs, and actors are validated."""
     digest = _migration_fingerprint_resolved(
-        schema=schema,
+        inputs,
         seed_default_actors=seed_default_actors,
         actor_seeds=actor_seeds,
         extra_fingerprint=extra_fingerprint,
-        phase=phase,
-        base_template=base_template,
-        owner=owner,
-        migrate_role=migrate_role,
     )
     name = f"{prefix}{digest[:_TEMPLATE_NAME_DIGEST_CHARS]}"
     return _require_pg_identifier(name, what="template database name")
@@ -489,31 +524,41 @@ async def ensure_migrated_template_db(
     default actor names, each :class:`~taskq.actor.ActorRef` on its declared
     queue; clones carry those rows without repeating the input. The set is
     resolved once, before any connection opens, and it cannot be combined with
-    ``seed_default_actors=True`` (see :func:`migration_fingerprint`).
+    ``seed_default_actors=True`` (see :func:`migration_fingerprint`). If a
+    chained ``base_template`` already contains a row for a requested actor on a
+    different queue, the build fails closed with :class:`ValueError`.
     """
     _require_fingerprinted_hooks(extra_setup, pre_migrate_setup, extra_fingerprint)
-    resolved_phase = _require_phase(phase)
-    resolved_base = _require_base_template(base_template, phase=resolved_phase)
-    resolved_owner = _require_owner(owner, what="owner")
+    inputs = _validate_template_inputs(
+        schema=schema,
+        phase=phase,
+        base_template=base_template,
+        owner=owner,
+        migrate_role=migrate_role,
+    )
     migrate = _resolve_migrate_identity(migrate_dsn, migrate_role)
+    if migrate is not None and inputs.migrate_role is None:
+        # The URI username is the configured identity when migrate_role is omitted.
+        inputs = _TemplateInputs(
+            schema=inputs.schema,
+            phase=inputs.phase,
+            base_template=inputs.base_template,
+            owner=inputs.owner,
+            migrate_role=migrate.role,
+        )
     lock_timeout = _require_positive_seconds(lock_timeout_secs, what="lock_timeout_secs")
     operation_timeout = _require_positive_seconds(
         operation_timeout_secs, what="operation_timeout_secs"
     )
     _split_uri_dsn(admin_dsn)
-    _require_pg_identifier(prefix, what="prefix")
+    _require_template_prefix(prefix, what="prefix")
     actor_seeds = _resolve_custom_actor_seeds(actors, seed_default_actors=seed_default_actors)
     tpl_db = _template_db_name_resolved(
-        schema=schema,
+        inputs,
         seed_default_actors=seed_default_actors,
         actor_seeds=actor_seeds,
         prefix=prefix,
         extra_fingerprint=extra_fingerprint,
-        phase=resolved_phase,
-        base_template=resolved_base,
-        owner=resolved_owner,
-        # The URI username is the configured identity when migrate_role is omitted.
-        migrate_role=migrate.role if migrate is not None else None,
     )
     host = dsn_host(admin_dsn)
     admin_conn = await _connect(admin_dsn, database=None, bound_secs=operation_timeout)
@@ -536,8 +581,8 @@ async def ensure_migrated_template_db(
         # Why before the discard: a base that has gone missing or was never
         # sealed fails the build, so discarding the target first would throw
         # away state that nothing could have been built to replace.
-        if resolved_base != _BASE_TEMPLATE:
-            await _require_sealed_template(admin_conn, resolved_base, what="base_template")
+        if inputs.base_template != _BASE_TEMPLATE:
+            await _require_sealed_template(admin_conn, inputs.base_template, what="base_template")
         if state is not None:
             await _discard_template(admin_conn, tpl_db)
         try:
@@ -545,13 +590,13 @@ async def ensure_migrated_template_db(
                 admin_conn,
                 tpl_db,
                 admin_dsn=admin_dsn,
-                schema=schema,
+                schema=inputs.schema,
                 seed_default_actors=seed_default_actors,
                 actor_seeds=actor_seeds,
                 extra_setup=extra_setup,
-                phase=resolved_phase,
-                base_template=resolved_base,
-                owner=resolved_owner,
+                phase=inputs.phase,
+                base_template=inputs.base_template,
+                owner=inputs.owner,
                 migrate=migrate,
                 pre_migrate_setup=pre_migrate_setup,
                 operation_timeout_secs=operation_timeout,
@@ -568,9 +613,9 @@ async def ensure_migrated_template_db(
         logger.info(
             "template-db-created",
             template=tpl_db,
-            schema=schema,
-            phase=resolved_phase,
-            base_template=resolved_base,
+            schema=inputs.schema,
+            phase=inputs.phase,
+            base_template=inputs.base_template,
             host=host,
         )
         return tpl_db
@@ -724,7 +769,7 @@ async def create_migrated_scratch_db(
     the clone carries those rows, so nothing actor-related is passed to
     :func:`clone_scratch_db`.
     """
-    _require_pg_identifier(template_prefix, what="template_prefix")
+    _require_template_prefix(template_prefix, what="template_prefix")
     _require_scratch_db_name(db_name, template_prefix=template_prefix)
     resolved_template_owner = _require_owner(template_owner, what="template_owner")
     resolved_scratch_owner = _require_owner(scratch_owner, what="scratch_owner")
@@ -1166,6 +1211,12 @@ async def _apply_template_migrations(
         if seed_default_actors:
             await testing_pg.seed_actors(conn, schema=schema)
         elif actor_seeds:
+            # schema was validated by require_schema(schema) at the public boundary.
+            await _require_no_actor_queue_conflicts(
+                conn,
+                schema=schema,
+                actor_seeds=actor_seeds,
+            )
             await testing_pg._insert_actor_config(
                 conn,
                 schema,
@@ -1232,6 +1283,42 @@ async def _require_sealed_template(
             f"{what} {template_db!r} is not a sealed template "
             "(IS_TEMPLATE = true, ALLOW_CONNECTIONS = false): an unsealed or ordinary "
             "database may be a crashed partial build and cannot be a reproducible source"
+        )
+
+
+async def _require_no_actor_queue_conflicts(
+    tpl_conn: asyncpg.Connection,
+    *,
+    schema: str,
+    actor_seeds: _ActorSeeds,
+) -> None:
+    """Refuse seeding an actor whose existing row uses a different queue.
+
+    Chaining onto a base template can leave pre-existing ``actor_config`` rows
+    whose actor name matches a requested seed. ``_insert_actor_config`` uses
+    ``ON CONFLICT (actor) DO NOTHING``, so a different queue in the base would
+    silently win over the queue encoded in this template's fingerprint.
+    """
+    requested = dict(actor_seeds)
+    existing = await tpl_conn.fetch(
+        # Why the interpolation: schema cannot be a bound parameter and was
+        # validated by require_schema(schema) at the public boundary.
+        f'SELECT actor, queue FROM "{schema}".actor_config WHERE actor = ANY($1::text[])',  # noqa: S608
+        list(requested),
+    )
+    conflicts = sorted(
+        (str(row["actor"]), str(row["queue"]), requested[str(row["actor"])])
+        for row in existing
+        if str(row["queue"]) != requested[str(row["actor"])]
+    )
+    if conflicts:
+        details = ", ".join(
+            f"{actor!r} (existing queue {existing_queue!r}, requested queue {requested_queue!r})"
+            for actor, existing_queue, requested_queue in conflicts
+        )
+        raise ValueError(
+            f"cannot seed actor_config in schema {schema!r}: existing row(s) conflict with "
+            f"requested queue: {details}"
         )
 
 

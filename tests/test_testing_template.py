@@ -26,7 +26,7 @@ import re
 import subprocess
 import sys
 import textwrap
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -37,7 +37,7 @@ import pytest
 import structlog
 from pydantic import BaseModel
 
-from taskq.actor import actor
+from taskq.actor import ActorRef, actor
 from taskq.migrate import Phase
 from taskq.testing import pg as testing_pg
 from taskq.testing import template as template_module
@@ -122,6 +122,7 @@ def _template_name(
     *,
     schema: str = "taskq",
     seed_default_actors: bool = False,
+    actors: Sequence[str | ActorRef[Any, Any]] | None = None,
     extra_fingerprint: str = "",
     phase: Phase | None = None,
     base_template: str = "template0",
@@ -130,6 +131,7 @@ def _template_name(
     return template_db_name(
         schema=schema,
         seed_default_actors=seed_default_actors,
+        actors=actors,
         prefix=_template_prefix(),
         extra_fingerprint=extra_fingerprint,
         phase=phase,
@@ -160,20 +162,6 @@ def _refuse_discovery(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(migrate, "discover", _refuse)
 
 
-async def _actor_rows(admin_dsn: str, schema: str) -> list[str]:
-    conn = await asyncpg.connect(admin_dsn)
-    try:
-        rows = await conn.fetch(
-            f'SELECT actor FROM "{schema}".actor_config'  # noqa: S608  # Why: schema is a fixture-owned validated identifier, no external input.
-        )
-        # Why sorted here, not ORDER BY: the cluster's collation (e.g.
-        # en_US.utf8) may order identifiers differently from Python's
-        # codepoint order, and callers compare against sorted() output.
-        return sorted(str(row["actor"]) for row in rows)
-    finally:
-        await conn.close()
-
-
 async def _actor_seed_rows(admin_dsn: str, schema: str) -> list[tuple[str, str]]:
     """The seeded ``(actor, queue)`` pairs, in the suite's codepoint order."""
     conn = await asyncpg.connect(admin_dsn)
@@ -181,9 +169,16 @@ async def _actor_seed_rows(admin_dsn: str, schema: str) -> list[tuple[str, str]]
         rows = await conn.fetch(
             f'SELECT actor, queue FROM "{schema}".actor_config'  # noqa: S608  # Why: schema is a fixture-owned validated identifier, no external input.
         )
+        # Why sorted here, not ORDER BY: the cluster's collation (e.g.
+        # en_US.utf8) may order identifiers differently from Python's
+        # codepoint order, and callers compare against sorted() output.
         return sorted((str(row["actor"]), str(row["queue"])) for row in rows)
     finally:
         await conn.close()
+
+
+async def _actor_rows(admin_dsn: str, schema: str) -> list[str]:
+    return [actor_name for actor_name, _ in await _actor_seed_rows(admin_dsn, schema)]
 
 
 # ── Fingerprint and name derivation ──────────────────────────────────────
@@ -528,16 +523,64 @@ def test_template_db_name_rejects_an_overlong_prefix() -> None:
         template_db_name(prefix="t" * 32)
 
 
-def test_template_db_name_rejects_an_invalid_prefix_before_consuming_actor_seeds() -> None:
+_INVALID_DERIVATION_ARGS: list[tuple[dict[str, Any], str]] = [
+    ({"schema": "not a schema"}, "schema"),
+    ({"phase": "bogus"}, "phase"),
+    ({"owner": "bad-owner"}, "owner"),
+    ({"base_template": "template1"}, "base_template"),
+    ({"migrate_role": "   "}, "migrate_role"),
+]
+_INVALID_DERIVATION_IDS = ["schema", "phase", "owner", "base-template", "migrate-role"]
+
+
+@pytest.mark.parametrize(
+    ("bad_kwargs", "match"),
+    _INVALID_DERIVATION_ARGS,
+    ids=_INVALID_DERIVATION_IDS,
+)
+def test_migration_fingerprint_validates_non_actor_args_before_consuming_actors(
+    bad_kwargs: dict[str, Any], match: str
+) -> None:
+    # Runtime-superset robustness: the typed signature is Sequence, while the
+    # runtime helper accepts iterables and must not drain them on rejection.
     actors = iter(["plain_actor"])
 
-    with pytest.raises(ValueError, match="prefix must be a PostgreSQL identifier"):
-        template_db_name(prefix="not-valid!", actors=actors)
+    with pytest.raises(ValueError, match=match):
+        migration_fingerprint(actors=actors, **bad_kwargs)
 
-    assert list(actors) == ["plain_actor"], (
-        "a rejected call must leave a one-shot collection intact so correcting the "
-        "prefix and retrying cannot silently derive an unseeded template"
+    retried = migration_fingerprint(actors=actors)
+    assert retried == migration_fingerprint(actors=["plain_actor"]), (
+        "a rejected call must leave a one-shot iterable intact so correcting the "
+        "argument and retrying derives the seeded fingerprint"
     )
+    assert retried != migration_fingerprint()
+
+
+@pytest.mark.parametrize(
+    ("bad_kwargs", "match"),
+    [
+        ({"prefix": "not-valid!"}, "prefix must be a PostgreSQL identifier"),
+        ({"prefix": "t" * 32}, "at most 63 bytes"),
+        *_INVALID_DERIVATION_ARGS,
+    ],
+    ids=["invalid-prefix", "overlong-prefix", *_INVALID_DERIVATION_IDS],
+)
+def test_template_db_name_validates_non_actor_args_before_consuming_actors(
+    bad_kwargs: dict[str, Any], match: str
+) -> None:
+    # Runtime-superset robustness: even when a runtime iterable reaches the
+    # Sequence-typed parameter, rejecting another argument must leave it intact.
+    actors = iter(["plain_actor"])
+
+    with pytest.raises(ValueError, match=match):
+        template_db_name(actors=actors, **bad_kwargs)
+
+    retried = template_db_name(actors=actors)
+    assert retried == template_db_name(actors=["plain_actor"]), (
+        "a rejected call must leave a one-shot iterable intact so correcting the "
+        "argument and retrying derives the seeded template name"
+    )
+    assert retried != template_db_name()
 
 
 @pytest.mark.parametrize("prefix", ["", "tq-tpl-", "1tq", "tq tpl", "tq_tpl_\n"])
@@ -583,21 +626,34 @@ async def test_pre_migrate_setup_requires_an_extra_fingerprint(
         )
 
 
-async def test_ensure_rejects_an_invalid_prefix_before_consuming_actor_seeds(
+@pytest.mark.parametrize(
+    ("bad_kwargs", "match"),
+    [
+        ({"prefix": "not-valid!"}, "prefix must be a PostgreSQL identifier"),
+        ({"prefix": "t" * 32}, "at most 63 bytes"),
+        *_INVALID_DERIVATION_ARGS,
+    ],
+    ids=["invalid-prefix", "overlong-prefix", *_INVALID_DERIVATION_IDS],
+)
+async def test_ensure_validates_non_actor_args_before_consuming_actors(
     forbid_connections: None,
+    bad_kwargs: dict[str, Any],
+    match: str,
 ) -> None:
+    # Runtime-superset robustness: the typed signature is Sequence, while the
+    # runtime helper accepts iterables and must not drain them on rejection.
     actors = iter(["plain_actor"])
 
-    with pytest.raises(ValueError, match="prefix must be a PostgreSQL identifier"):
+    with pytest.raises(ValueError, match=match):
         await ensure_migrated_template_db(
             _NEVER_DIALED_DSN,
-            prefix="not-valid!",
             actors=actors,
+            **bad_kwargs,
         )
 
-    assert list(actors) == ["plain_actor"], (
-        "a rejected build must leave a one-shot collection intact so correcting the "
-        "prefix and retrying cannot silently build an unseeded template"
+    assert template_db_name(actors=actors) == template_db_name(actors=["plain_actor"]), (
+        "a rejected build must leave a one-shot iterable intact so correcting the "
+        "argument and retrying derives the seeded identity"
     )
 
 
@@ -1696,10 +1752,17 @@ async def test_custom_actor_seeds_travel_from_build_to_every_clone(
 ) -> None:
     """One resolved actor set names the template, fills it, and reaches clones."""
     schema = "tq_custom_actors"
-    # A one-shot iterator: the public entry points must consume it exactly once.
-    mixed_seeds = (entry for entry in ("plain_actor", _billing_actor))
+    materialized = ["plain_actor", _billing_actor]
+    # Runtime-superset robustness: the typed public signature is Sequence, while
+    # _actor_queue_seeds accepts runtime iterables and must consume a one-shot
+    # generator exactly once so template name and rows cannot drift.
+    mixed_seeds = (entry for entry in materialized)
 
     tpl_db = await templates.ensure(schema=schema, actors=mixed_seeds)
+    assert tpl_db == _template_name(schema=schema, actors=materialized), (
+        "public template_db_name(..., actors=...) must derive the exact name "
+        "ensure_migrated_template_db built so teardown targets the right template"
+    )
     first_state = await _template_state(pg_dsn, tpl_db)
     assert first_state is not None
     assert bool(first_state["datistemplate"]) is True
@@ -1782,6 +1845,53 @@ async def test_an_empty_actor_collection_reuses_the_unseeded_template(
     dsn = await templates.clone(scratch, schema=schema, actors=[])
     try:
         assert await _actor_seed_rows(dsn, schema) == []
+    finally:
+        await templates.drop_scratch(scratch)
+
+
+async def test_chained_base_actor_queue_conflict_fails_closed(
+    pg_dsn: str, templates: _TemplateHarness
+) -> None:
+    """A chained child fails closed when a base row uses a different queue."""
+
+    @actor(name="x_actor", queue="billing")
+    async def _x_billing_actor(payload: _ActorPayload) -> None:
+        del payload
+
+    schema = "tq_chain_actor_conflict"
+    base = await templates.ensure(schema=schema, phase="pre", actors=["x_actor"])
+
+    conflicting_child = _template_name(
+        schema=schema,
+        phase="post",
+        base_template=base,
+        actors=[_x_billing_actor],
+    )
+    with pytest.raises(ValueError, match=r"x_actor.*default.*billing"):
+        await templates.ensure(
+            schema=schema,
+            phase="post",
+            base_template=base,
+            actors=[_x_billing_actor],
+        )
+
+    assert await _template_state(pg_dsn, conflicting_child) is None, (
+        "a conflicting chained build must not leave a sealed or partial template behind"
+    )
+
+    same_queue_child = await templates.ensure(
+        schema=schema,
+        phase="post",
+        base_template=base,
+        actors=["x_actor", _billing_actor],
+    )
+    scratch = _scratch_name("chain_actor_same_queue")
+    dsn = await templates.clone_from_template(scratch, template_db=same_queue_child)
+    try:
+        assert await _actor_seed_rows(dsn, schema) == [
+            ("billing_actor", "billing"),
+            ("x_actor", "default"),
+        ]
     finally:
         await templates.drop_scratch(scratch)
 
