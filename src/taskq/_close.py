@@ -212,16 +212,23 @@ def worst_case_client_close_timeout(
     more than its close can spend.
 
     It is a model, not a wall-clock guarantee. Excluded: event-loop
-    scheduling headroom, a concurrent explicit ``reload_credentials()``
-    holding the reload lock, generator cleanup for active ``watch_reclaims()``
-    or ``stream()`` iterators, coroutines that resist cancellation under
-    ``asyncio.wait_for``, and a synchronous provider ``close()`` that
-    outlives the await bounding it (:func:`call_sync_or_async` bounds the
-    await, not the worker thread). Size a host's outer lifespan timeout at
-    ``client.worst_case_close_timeout + headroom``.
+    scheduling headroom, pre-publication cleanup of an in-flight scheduled
+    rotation (stopping the rotation cancels an active ``reload_credentials()``;
+    if cancelled before publication, reaping it awaits a bounded provisional
+    pool close of up to one additional pool-close bound,
+    ``close_timeout + _MAINTENANCE_DRAIN_TIMEOUT_SECS``, before phase one
+    starts), a concurrent explicit ``reload_credentials()`` holding the reload
+    lock, generator cleanup for active ``watch_reclaims()`` or ``stream()``
+    iterators, coroutines that resist cancellation under ``asyncio.wait_for``,
+    and a synchronous provider ``close()`` that outlives the await bounding it
+    (``call_sync_or_async`` bounds the await, not the worker thread). Size
+    a host's outer lifespan timeout at
+    ``client.worst_case_close_timeout + headroom`` (adding one additional
+    pool-close bound on deployments running scheduled rotation where a close
+    can land mid-rotation).
 
-    Raises :class:`TypeError` when ``close_timeout`` is not a number or
-    ``close_providers`` is not a ``bool``, and :class:`ValueError` when
+    Raises ``TypeError`` when ``close_timeout`` is not a number or
+    ``close_providers`` is not a ``bool``, and ``ValueError`` when
     ``close_timeout`` is not finite and positive.
     """
     if isinstance(close_timeout, bool) or not isinstance(close_timeout, int | float):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: a dynamically typed host call site can pass a bool or non-number; the annotation cannot enforce the boundary this guard exists for.

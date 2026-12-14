@@ -2133,12 +2133,13 @@ class TaskQ:
         provider once; cancelling a call leaves the in-flight drains tracked
         for a retry.
 
-        The whole call is modelled by :attr:`worst_case_close_timeout` (6.0 s
+        The whole call is modelled by `worst_case_close_timeout` (6.0 s
         at the defaults, 11.0 s when provider teardown is delegated): size a
         host's outer lifespan or shutdown timeout above that with headroom,
         instead of capping it at ``CLOSE_TIMEOUT_SECS``. This is a model, not
-        a wall-clock guarantee; :attr:`worst_case_close_timeout` lists the
-        exclusions. Calling it again after a failed :meth:`open` already
+        a wall-clock guarantee;
+        [`taskq.client.worst_case_client_close_timeout`][taskq.client.worst_case_client_close_timeout]
+        lists the exclusions. Calling it again after a failed `open()` already
         closed everything is safe and releases nothing a second time.
         """
         # Latched before any await: a close that is cancelled, and a retry close
@@ -2584,7 +2585,7 @@ class TaskQ:
 
     @property
     def worst_case_close_timeout(self) -> float:
-        """Modelled worst-case tail of :meth:`close`, in seconds.
+        """Modelled worst-case tail of `close()`, in seconds.
 
         ``close()`` drains the resources it built (concurrently), then
         releases the providers whose teardown it was given (concurrently),
@@ -2592,23 +2593,24 @@ class TaskQ:
         adds the asyncpg maintenance drain on top, so a client that delegated
         no provider teardown models 6.0 s, and one that delegated either or
         both providers models 11.0 s (they close together, so delegating both
-        is not a third phase).
+        is not a third phase). A caller-supplied ``pool`` is never closed, so
+        a client that owns no pool models one second more than its close can
+        spend.
 
-        Readable before :meth:`open`, while open, and after :meth:`close`: it
+        Readable before `open()`, while open, and after `close()`: it
         derives from the constructor's ``close_pg_provider`` /
         ``close_redis_provider`` opt-ins, not from live handles. Size an outer
         lifespan or shutdown timeout at ``worst_case_close_timeout +
-        headroom``; a fixed 5 s cap cancels the pool maintenance drain or the
-        provider phase mid-flight.
+        headroom``; any outer cap below this value can cancel the pool
+        maintenance drain or the provider phase mid-flight.
 
-        A model, not a wall-clock guarantee: it excludes event-loop
-        scheduling headroom, a concurrent explicit :meth:`reload_credentials`
-        holding the reload lock, generator cleanup for active
-        :meth:`watch_reclaims` / :meth:`stream` iterators, coroutines that
-        resist cancellation under ``asyncio.wait_for``, and a synchronous
-        provider ``close()`` that outlives the await bounding it. See
-        :func:`taskq.client.worst_case_client_close_timeout` for the
-        arithmetic, usable before a client exists.
+        A model, not a wall-clock guarantee: see
+        [`taskq.client.worst_case_client_close_timeout`][taskq.client.worst_case_client_close_timeout]
+        for the arithmetic (usable before a client exists) and the canonical
+        exclusion list, including pre-publication scheduled-rotation cleanup
+        (up to one additional pool-close bound before phase one starts if close
+        lands mid-rotation), concurrent explicit `reload_credentials()` calls,
+        active stream cleanup, and offloaded sync provider closes.
         """
         return worst_case_client_close_timeout(
             close_providers=self._provider_close_configured,

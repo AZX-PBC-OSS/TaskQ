@@ -1192,12 +1192,15 @@ async def test_a_host_try_finally_close_tolerates_a_failed_open(env: _TeardownEn
     provider = _LifecycleProvider("pg")
     tq = env.make_client(pg_provider=provider, close_pg_provider=True, pool_builder=_refuse)
 
+    calls_before_finally: int | None = None
     with pytest.raises(RuntimeError, match="pool build refused"):
         try:
             await tq.open()
         finally:
+            calls_before_finally = provider.close_calls
             await tq.close()
 
+    assert calls_before_finally == 1
     assert provider.close_calls == 1
     assert env.create_pool_calls == 1
 
@@ -1208,6 +1211,70 @@ async def test_a_host_try_finally_close_tolerates_a_failed_open(env: _TeardownEn
     with pytest.raises(RuntimeError, match="cannot be opened after close"):
         await tq.open()
     assert env.create_pool_calls == 1
+
+
+async def test_close_waits_for_cancelled_scheduled_rotation_provisional_pool_close(
+    env: _TeardownEnv,
+) -> None:
+    """Cancelling an in-flight scheduled rotation before publication waits for
+    its provisional pool close before phase one and phase two drains start."""
+    probe_entered = asyncio.Event()
+    provisional_close_gate = asyncio.Event()
+    live_close_gate = asyncio.Event()
+    provider = _LifecycleProvider("pg", events=env.events)
+
+    def _build_pool(idx: int) -> _PoolDouble:
+        if idx == 0:
+            return _PoolDouble(events=env.events, name="pool:0", close_gate=live_close_gate)
+        return _PoolDouble(
+            events=env.events,
+            name=f"pool:{idx}",
+            probe_entered=probe_entered,
+            close_gate=provisional_close_gate,
+        )
+
+    tq = env.make_client(
+        pg_provider=provider,
+        close_pg_provider=True,
+        record_resources=True,
+        pool_builder=_build_pool,
+        reload_interval=0.01,
+    )
+
+    await tq.open()
+    close_task: asyncio.Task[None] | None = None
+    try:
+        # Wait for the scheduled rotation to build pool:1 and park in its
+        # pre-publication floor probe.
+        await asyncio.wait_for(probe_entered.wait(), timeout=5.0)
+        assert len(env.pools) == 2
+
+        close_task = asyncio.create_task(tq.close())
+        await asyncio.wait_for(env.pools[1].close_entered.wait(), timeout=5.0)
+        # Let any runnable tasks advance; phase one must not start until the
+        # cancelled rotation's provisional pool close finishes.
+        await asyncio.sleep(0)
+        assert not close_task.done()
+        assert not env.pools[0].close_entered.is_set()
+        assert provider.close_calls == 0
+
+        provisional_close_gate.set()
+        await asyncio.wait_for(env.pools[0].close_entered.wait(), timeout=5.0)
+        assert env.pools[1].closed.is_set()
+        assert provider.close_calls == 0
+
+        live_close_gate.set()
+        await asyncio.wait_for(close_task, timeout=5.0)
+    finally:
+        provisional_close_gate.set()
+        live_close_gate.set()
+        if close_task is not None:
+            await asyncio.gather(close_task, return_exceptions=True)
+
+    assert env.events == ["pool:1", "pool:1:closed", "pool:0", "pool:0:closed", "provider:pg"]
+    assert env.pools[1].closed.is_set()
+    assert env.pools[0].closed.is_set()
+    assert provider.close_calls == 1
 
 
 async def test_a_failed_rotation_keeps_the_providers_open_until_close(env: _TeardownEnv) -> None:

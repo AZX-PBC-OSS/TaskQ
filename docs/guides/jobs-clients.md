@@ -136,6 +136,29 @@ this table consolidates the constructor surface in one place.
 exposes `list()` / `get()` / `set_capacity()` / `deregister()`; see
 [Actor deregistration](actors.md#actor-deregistration).
 
+**Method parity with `JobsClient`:** `TaskQ` implements every `JobsClient`
+method except one (`invalidate_actor_capacity_cache()`, a knob for long-lived
+raw clients, is reachable only on `JobsClient`) and adds what the raw client
+does not carry: the lifecycle (`open()` / `close()`), `stream()`,
+`progress_stream()` and `retry_job()`, `watch_reclaims()`, `watch_events()`,
+`reload_credentials()`, and the `tq.actors` surface. When this guide shows
+`tq.some_method(...)`, the call works on both faces unless it is one of those.
+
+`tq.retry_job(job_id)` re-pends a terminal vanilla job. It returns `False`,
+leaving the row terminal, when the job already has a **redriven** dead-letter
+episode: the redrive clone is the re-run, and re-pending the source as well
+would execute the same work twice. A refusal that leaves an existing source's
+episode open does not itself engage this guard; `not_open` after an earlier
+successful redrive is different, because that `redriven` episode still owns
+the source's re-run. A redriven *clone* that later fails is retried like any
+other job. A workflow graph node or
+the run's `__flow__` root raises `WorkflowRetryRequiredError` naming the run and
+the retry door that owns it (`retry_workflow_node` / `taskq flows retry <run_id>
+<node_key>`). That door re-arms only a `failed` node in a non-cancelled run;
+other terminal node states, cancelled runs, and roots require a new run.
+`wf_after_terminal_effect` leaves, `loop.escalation` rows, and vanilla jobs with
+a coincidental `metadata.flow_id` are re-pended as usual.
+
 ### Credential-provider ownership
 
 A `pg_provider` / `redis_provider` is **caller-owned by default**: the client
@@ -224,11 +247,16 @@ The contract:
    rather than one per provider.
 
 `tq.worst_case_close_timeout` reports that model for the client in hand: 6 s
-without delegated provider teardown, 11 s with it. Read it before `open()`, and
-use it to size the outer lifespan or shutdown timeout the host wraps `close()`
-in. A fixed 5 s cap, the shape most containers start from, cancels the pool's
-maintenance drain or the provider phase mid-flight, leaving timed-out closes in
-the logs and a release that has to finish later or not at all.
+without delegated provider teardown, 11 s with it (a client wrapping a
+caller-owned `pool` never closes that pool, so the model safely over-provisions
+by 1 s). Read it before `open()`, and use it to size the outer lifespan or
+shutdown timeout the host wraps `close()` in. Any outer shutdown cap below the
+reported modelled tail can cut the pool's maintenance drain or Phase 2 provider
+teardown short, leaving timed-out closes in the logs and a release that has to
+finish later or not at all. Compare that against real platform defaults:
+Docker's `stop_grace_period` defaults to 10 s, which is still below the 11 s
+provider-delegated tail and can cancel provider release on a hung backend,
+whereas Kubernetes's `terminationGracePeriodSeconds` defaults to 30 s.
 
 ```python no-exec - not executed: fragment, the host's own shutdown deadline and client are supplied by the application
 import asyncio
@@ -242,43 +270,30 @@ worst_case_client_close_timeout(close_providers=True)
 
 
 async def shutdown(tq):
+    # + 5.0 covers scheduling headroom in steady state. On deployments running
+    # scheduled credential rotation where close() can land mid-rotation, add
+    # one additional pool-close bound (6.0 s at defaults) for provisional
+    # cleanup.
     async with asyncio.timeout(tq.worst_case_close_timeout + 5.0):
         await tq.close()
 ```
 
-The number is a model, not a hard wall-clock guarantee. It excludes event-loop
-scheduling headroom, a concurrent explicit `reload_credentials()` holding the
-reload lock, generator cleanup for active `watch_reclaims()` / `stream()`
-iterators, coroutines that resist cancellation under `asyncio.wait_for`, and a
-synchronous provider `close()` that outlives the await bounding it (the bound
-covers the await, not the worker thread; such a release logs
-`provider-teardown-close-timeout` with `offloaded=True`). Add scheduling
-headroom. When close overruns the model, check those exclusions and the
-close-timeout logs before attributing it to a dead or hung backend.
-
-**Method parity with `JobsClient`:** `TaskQ` implements every `JobsClient`
-method except one — `invalidate_actor_capacity_cache()`, a knob for
-long-lived raw clients, is reachable only on `JobsClient` — and adds what
-the raw client does not carry: the lifecycle (`open()` / `close()`),
-`stream()`, `progress_stream()` and `retry_job()`, `watch_reclaims()`,
-`watch_events()`, `reload_credentials()`, and the `tq.actors` surface. When
-this guide shows `tq.some_method(...)`, the call works on both faces unless it
-is one of those.
-
-`tq.retry_job(job_id)` re-pends a terminal vanilla job. It returns `False`,
-leaving the row terminal, when the job already has a **redriven** dead-letter
-episode: the redrive clone is the re-run, and re-pending the source as well
-would execute the same work twice. A refusal that leaves an existing source's
-episode open does not itself engage this guard; `not_open` after an earlier
-successful redrive is different, because that `redriven` episode still owns
-the source's re-run. A redriven *clone* that later fails is retried like any
-other job. A workflow graph node or
-the run's `__flow__` root raises `WorkflowRetryRequiredError` naming the run and
-the retry door that owns it (`retry_workflow_node` / `taskq flows retry <run_id>
-<node_key>`). That door re-arms only a `failed` node in a non-cancelled run;
-other terminal node states, cancelled runs, and roots require a new run.
-`wf_after_terminal_effect` leaves, `loop.escalation` rows, and vanilla jobs with
-a coincidental `metadata.flow_id` are re-pended as usual.
+The number is a model, not a hard wall-clock guarantee. See
+`taskq.client.worst_case_client_close_timeout` for the canonical exclusion
+list: event-loop scheduling headroom, pre-publication cleanup of an in-flight
+scheduled rotation (cancelling an active scheduled `reload_credentials()`
+before publication awaits a bounded provisional pool close of up to one
+additional pool-close bound, 6 s at defaults, before Phase 1 starts), a
+concurrent explicit `reload_credentials()` holding the reload lock, generator
+cleanup for active `watch_reclaims()` / `stream()` iterators, coroutines that
+resist cancellation under `asyncio.wait_for`, and a synchronous provider
+`close()` that outlives the await bounding it (the bound covers the await, not
+the worker thread; such a release logs `provider-teardown-close-timeout` with
+`offloaded=True`). In steady state, `+ 5.0` covers scheduling headroom; on
+deployments running scheduled rotation where a close can land mid-rotation, add
+one additional pool-close bound (6 s at defaults). When close overruns the
+model, check those exclusions and the close-timeout logs before attributing it
+to a dead or hung backend.
 
 ---
 

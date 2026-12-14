@@ -1,7 +1,7 @@
 # Client
 
 `TaskQ`, `JobsClient`, `TaskQClient`, `JobHandle`, `NotFinished`, `CancelResult`,
-`ActorsClient`, and `parent_tags`.
+`ActorsClient`, `parent_tags`, and `worst_case_client_close_timeout`.
 
 `NotFinished` is `JobHandle.poll_result()`'s frozen outcome for a non-terminal job;
 it carries the status the single read observed. See the [Clients guide's
@@ -23,6 +23,12 @@ The internal `set_parent_tags` setter stays private; see the [Clients guide's ta
 inheritance section](../guides/jobs-clients.md#setting-the-parent-context-parent_tags)
 for usage.
 
+`worst_case_client_close_timeout` computes the modelled worst-case tail of
+`TaskQ.close()` before a client instance exists (`from taskq.client import
+worst_case_client_close_timeout`). See the [Clients guide's close-sizing
+section](../guides/jobs-clients.md#sizing-a-host-lifespan-around-close) for
+usage and headroom guidance.
+
 ::: taskq.client._protocol
 
 ::: taskq.client._taskq
@@ -34,3 +40,5 @@ for usage.
 ::: taskq.client._actors.ActorsClient
 
 ::: taskq.client.parent_tags
+
+::: taskq.client.worst_case_client_close_timeout
