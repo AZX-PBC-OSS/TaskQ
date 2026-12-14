@@ -26,8 +26,8 @@ import os
 import subprocess
 import sys
 import warnings
-from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -41,6 +41,7 @@ from taskq.testing import _shared_containers as sc
 from tests._ns_patch import patch_ns
 
 if TYPE_CHECKING:
+    import filelock
     from _pytest.monkeypatch import MonkeyPatch
 
 _NOW = datetime(2026, 9, 1, 12, 0, 0, tzinfo=UTC)
@@ -2168,24 +2169,40 @@ def test_a_refused_container_removal_is_reported_and_the_sibling_still_goes(
 def test_a_warning_as_error_does_not_interrupt_teardown(
     monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A strict warning filter must not turn a best-effort diagnostic into the
-    teardown result or strand the sibling container."""
+    """A strict warning filter must neither turn a best-effort diagnostic into
+    an exception nor hide the RuntimeWarning from the warnings summary."""
     from docker.errors import APIError
 
+    attempted: list[str] = []
     pg = _FakeSweepContainer(
-        container_id="pg-id", status="running", remove_error=APIError("pg removal refused")
+        name="pg",
+        container_id="pg-id",
+        status="running",
+        remove_error=APIError("pg removal refused"),
+        removal_log=attempted,
     )
-    redis = _FakeSweepContainer(container_id="redis-id", status="running")
+    redis = _FakeSweepContainer(
+        name="redis", container_id="redis-id", status="running", removal_log=attempted
+    )
     monkeypatch.setattr(sc, "_docker_client", lambda: _FakeSweepClient([pg, redis], []))
 
-    with warnings.catch_warnings():
+    with warnings.catch_warnings(record=True) as recorded:
         warnings.simplefilter("error", RuntimeWarning)
         stopped = sc.stop_shared_services(
             _services_with_ids(pg_container_id="pg-id", redis_container_id="redis-id")
         )
+        # Caller's strict filter is restored immediately after the diagnostic emits.
+        with pytest.raises(RuntimeWarning, match="caller filter intact"):
+            warnings.warn("caller filter intact", RuntimeWarning, stacklevel=1)
 
     assert stopped is False
+    assert attempted == ["pg", "redis"]
+    assert pg.removed is False
     assert redis.removed is True
+    assert len(recorded) == 1
+    assert issubclass(recorded[0].category, RuntimeWarning)
+    assert "event=teardown-error action=remove-container target=pg-id" in str(recorded[0].message)
+    assert "pg removal refused" in str(recorded[0].message)
     assert "event=teardown-error action=remove-container target=pg-id" in capsys.readouterr().err
 
 
@@ -3031,6 +3048,30 @@ def test_a_reuse_claim_that_fails_before_writing_preserves_the_outer_claim(
     assert pair_fakes["stop"] == [_fake_services()]
 
 
+def _invocation_lock_exit_failure_once(
+    real_file_lock: type[filelock.FileLock],
+) -> Callable[[str], AbstractContextManager[filelock.FileLock]]:
+    """Return a ``FileLock`` wrapper whose first invocation-lock exit raises.
+
+    The inner lock exits before the injected ``OSError`` is raised, matching
+    ``filelock`` releasing the OS lock before its Python exit cleanup fails.
+    Only the first exit on ``taskq-test-services.lock`` fails so rollback can
+    re-acquire the invocation lock cleanly.
+    """
+    failed = False
+
+    @contextmanager
+    def fail_pair_lock_exit(filename: str) -> Generator[filelock.FileLock, None, None]:
+        nonlocal failed
+        with real_file_lock(filename) as lock:
+            yield lock
+        if not failed and Path(filename).name == "taskq-test-services.lock":
+            failed = True
+            raise OSError("invocation lock release failed")
+
+    return fail_pair_lock_exit
+
+
 @pytest.mark.parametrize("reuse", [False, True], ids=["fresh-pair", "reused-pair"])
 def test_an_invocation_lock_release_failure_rolls_back_the_acquisition(
     tmp_path: Path,
@@ -3044,19 +3085,7 @@ def test_an_invocation_lock_release_failure_rolls_back_the_acquisition(
     info_path = tmp_path / "taskq-test-services.json"
     if reuse:
         info_path.write_text(json.dumps(asdict(_fake_services())))
-    real_file_lock = filelock.FileLock
-    failed = False
-
-    @contextmanager
-    def fail_pair_lock_exit(filename: str) -> Generator[filelock.FileLock, None, None]:
-        nonlocal failed
-        with real_file_lock(filename) as lock:
-            yield lock
-        if not failed and Path(filename).name == "taskq-test-services.lock":
-            failed = True
-            raise OSError("invocation lock release failed")
-
-    monkeypatch.setattr(filelock, "FileLock", fail_pair_lock_exit)
+    monkeypatch.setattr(filelock, "FileLock", _invocation_lock_exit_failure_once(filelock.FileLock))
 
     with (
         pytest.raises(OSError, match="invocation lock release failed"),
@@ -3078,19 +3107,7 @@ def test_a_lock_release_failure_retains_the_record_when_the_pair_cannot_be_stopp
     remove, and still surfaces the original lock failure."""
     import filelock
 
-    real_file_lock = filelock.FileLock
-    failed = False
-
-    @contextmanager
-    def fail_pair_lock_exit(filename: str) -> Generator[filelock.FileLock, None, None]:
-        nonlocal failed
-        with real_file_lock(filename) as lock:
-            yield lock
-        if not failed and Path(filename).name == "taskq-test-services.lock":
-            failed = True
-            raise OSError("invocation lock release failed")
-
-    monkeypatch.setattr(filelock, "FileLock", fail_pair_lock_exit)
+    monkeypatch.setattr(filelock, "FileLock", _invocation_lock_exit_failure_once(filelock.FileLock))
     monkeypatch.setattr(sc, "stop_shared_services", lambda info: False)
 
     with (

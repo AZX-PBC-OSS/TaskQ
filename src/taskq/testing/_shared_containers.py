@@ -384,8 +384,9 @@ def _log_teardown_error(*, action: str, target: str, exc: BaseException) -> None
     line = f"[TaskQ] event=teardown-error action={action} target={target} error={detail}"
     with suppress(OSError, ValueError):
         print(line, file=sys.stderr)
-    # A warning-as-error filter must not replace the teardown result or mask a primary error.
-    with suppress(OSError, ValueError, RuntimeWarning):
+    # Emit as a visible warning even under warnings-as-errors without raising into teardown.
+    with suppress(OSError, ValueError), warnings.catch_warnings():
+        warnings.simplefilter("always", RuntimeWarning)
         warnings.warn(line, RuntimeWarning, stacklevel=2)
 
 

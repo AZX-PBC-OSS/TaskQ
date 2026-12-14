@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import threading
+import warnings
 from collections.abc import Sequence
 from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta, timezone, tzinfo
@@ -333,6 +334,39 @@ def test_external_cluster_teardown_preserves_the_primary_error_on_registry_failu
     assert dropped == []
     assert (state_dir / "holders.json").read_text() == "{not json"
     assert "event=teardown-error action=release-holders" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("interrupt_type", [KeyboardInterrupt, SystemExit])
+def test_external_cluster_teardown_propagates_interrupts_on_normal_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    interrupt_type: type[BaseException],
+) -> None:
+    """Normal external-cluster teardown must propagate KeyboardInterrupt and SystemExit."""
+    state_dir = tmp_path / "invocation"
+    state_dir.mkdir()
+    (state_dir / _PG_TEMPLATE_TOUCHED_FILENAME).touch()
+    dropped: list[str] = []
+
+    async def record_drop(dsn: str, tpl_db: str, *, expected_prefix: str) -> None:
+        del dsn, expected_prefix
+        dropped.append(tpl_db)
+
+    def interrupt_release(*_args: object, **_kwargs: object) -> bool:
+        raise interrupt_type
+
+    monkeypatch.setattr("tests.conftest.drop_template_db", record_drop)
+    monkeypatch.setattr("tests.conftest.release_container_holders", interrupt_release)
+
+    with (
+        warnings.catch_warnings(record=True) as recorded,
+        pytest.raises(interrupt_type),
+        _external_pg_container("postgresql://unused", state_dir),
+    ):
+        pass
+
+    assert dropped == []
+    assert recorded == []
 
 
 def test_external_cluster_teardown_serializes_a_concurrent_new_holder(
