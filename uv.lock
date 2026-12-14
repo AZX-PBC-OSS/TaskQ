@@ -913,15 +913,15 @@ wheels = [
 
 [[package]]
 name = "dotenvmodel"
-version = "1.10.0"
+version = "1.11.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "python-dotenv" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/aa/58/bff44d9ccaac674d3f7d31f450163cd3fbe1bba6ae0ee044c7d1ec47e09e/dotenvmodel-1.10.0.tar.gz", hash = "sha256:a5cdd0c4b7c7415684865c415a75f2ec09281a1f7892db63b8f3b78d5a0641d0", size = 381557, upload-time = "2026-12-14T01:45:23.753Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ab/b4/f79ba9bffe6dff72694d5221edc078948d7ec11774ab3a2128405664ec23/dotenvmodel-1.11.0.tar.gz", hash = "sha256:c7570916026e09c6fb029e52271d43bf26dec33438dc3fdb7998b0928ce1999d", size = 387038, upload-time = "2026-12-14T17:11:01.187Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4f/fb/5ea6741440820d0118f350793a361ccd313a75d2106e32e76bcfcba4b2bb/dotenvmodel-1.10.0-py3-none-any.whl", hash = "sha256:97e298dc65bef298e7d441bc952843f0cd8d6ea4fbbe76900df0d5e077098141", size = 369451, upload-time = "2026-12-14T01:45:22.196Z" },
+    { url = "https://files.pythonhosted.org/packages/81/a4/a672ee0e12d68650fe3fe808487cf9a90eb0f2fa261530ec5964c12d765f/dotenvmodel-1.11.0-py3-none-any.whl", hash = "sha256:6eabf7fc6855f6b21d5edeb84d3f048514bf10262658e685663aa35f797d3c80", size = 374489, upload-time = "2026-12-14T17:10:59.727Z" },
 ]
 
 [[package]]
@@ -3431,7 +3431,7 @@ requires-dist = [
     { name = "azure-identity", marker = "extra == 'aad'", specifier = ">=1.25.3" },
     { name = "boto3", marker = "extra == 'aws'", specifier = ">=1.43.56" },
     { name = "croniter", specifier = ">=6.2.4" },
-    { name = "dotenvmodel", specifier = ">=1.10.0" },
+    { name = "dotenvmodel", specifier = ">=1.11.0" },
     { name = "fastapi", marker = "extra == 'fastapi'", specifier = ">=0.140.0" },
     { name = "httpx2", marker = "extra == 'oidc'", specifier = ">=2.9.1" },
     { name = "humanize", marker = "extra == 'fastapi'", specifier = ">=4.16.0" },

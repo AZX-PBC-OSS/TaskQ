@@ -152,6 +152,24 @@ def test_worker_boot_policy_and_refusal_hierarchy_share_one_definition() -> None
 # -- Structural verification --
 
 
+def test_libpq_postgres_dsn_is_public_on_settings_only() -> None:
+    """``LibpqPostgresDsn`` is the type every PostgreSQL DSN field declares.
+
+    A caller building settings programmatically constructs it directly instead
+    of assigning a parent ``PostgresDsn``, so the name is importable from
+    ``taskq.settings``. It stays module-scoped: the top-level package exports
+    the settings models, not the field types they are declared with.
+    """
+    from dotenvmodel.types import PostgresDsn
+
+    import taskq.settings as settings_mod
+
+    assert "LibpqPostgresDsn" in settings_mod.__all__
+    assert issubclass(settings_mod.LibpqPostgresDsn, PostgresDsn)
+    assert not hasattr(taskq, "LibpqPostgresDsn")
+    assert "LibpqPostgresDsn" not in taskq.__all__
+
+
 def test_reload_schedule_is_one_public_surface() -> None:
     """``taskq.ReloadSchedule`` resolves to ``taskq.auth.ReloadSchedule``.
 

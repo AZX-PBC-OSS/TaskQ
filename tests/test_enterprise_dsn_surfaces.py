@@ -14,7 +14,7 @@ Surfaces, in the order the deployment guide walks them:
 1. **Multi-host DSN** (``postgresql://u:p@host1:5432,host2:5432/taskq``,
    libpq multi-host with ``target_session_attrs=read-write``): asyncpg
    parses these natively; the pins cover the whole TaskQ pipeline —
-   pydantic's ``PostgresDsn`` roundtrip through ``WorkerSettings.load``,
+   the ``LibpqPostgresDsn`` roundtrip through ``WorkerSettings.load``,
    the ``post_load`` direct/pooled fallback, and the deps-shaped
    ``create_pool`` call — against one real container named twice (the
    PARSING is under test, not failover).
@@ -115,7 +115,7 @@ def _multi_host_settings(dsn: str, **overrides: str) -> WorkerSettings:
 
 
 def test_multi_host_dsn_round_trips_through_worker_settings() -> None:
-    """pydantic's PostgresDsn preserves the multi-host hostspec through
+    """``LibpqPostgresDsn`` preserves the multi-host hostspec through
     load, post_load's direct/pooled fallback, and str()."""
     dsn = "postgresql://taskq:taskq@host1.invalid:5432,host2.invalid:5432/taskq"
     s = _multi_host_settings(dsn)

@@ -17,7 +17,6 @@ from uuid import UUID
 import asyncpg
 import pytest
 import structlog.testing
-from dotenvmodel.types import PostgresDsn
 
 import taskq.worker.leader as leader_mod
 from taskq._ids import new_job_id, new_uuid
@@ -25,7 +24,7 @@ from taskq.auth import PgCredential, ReloadSchedule, make_dedicated_conn_factory
 from taskq.backend._protocol import CancelPhase, JobId, JobRow
 from taskq.backend._sweeps import SweepBatchSizer
 from taskq.cron import CronScheduleSpec
-from taskq.settings import WorkerSettings
+from taskq.settings import LibpqPostgresDsn, WorkerSettings
 from taskq.testing.assertions import (
     wait_for,
     wait_for_condition,
@@ -3810,7 +3809,7 @@ async def test_leader_dedicated_connections_carry_direct_tls(monkeypatch: Any) -
     """Election, monitor and cron reconnects keep the worker's direct-TLS mode."""
     leader, deps, _backend, _, _, _shutdown = await _make_leader(monkeypatch=monkeypatch)
     deps.leader_conn_factory = None
-    deps.settings.pg_dsn_direct = PostgresDsn("postgresql://u:p@h/db?sslmode=require")
+    deps.settings.pg_dsn_direct = LibpqPostgresDsn("postgresql://u:p@h/db?sslmode=require")
     deps.settings.pg_direct_tls = True
 
     import taskq.worker.leader as leader_mod
