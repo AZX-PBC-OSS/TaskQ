@@ -347,7 +347,7 @@ def test_dispatch_no_queue_cap_preserves_actor_reservations() -> None:
     reg = RateLimitRegistry()
     actor_reservations = ["my_res_1", "my_res_2"]
 
-    effective = _effective_reservations(actor_reservations, "default", reg)
+    effective = _effective_reservations(actor_reservations, "default", None, reg, lease=_LEASE)
     assert effective == actor_reservations
     assert effective is actor_reservations  # no copy when nothing to prepend
 
@@ -364,7 +364,7 @@ def test_dispatch_queue_cap_prepended_before_actor_reservations() -> None:
         _reservation(queue_cap_name, slots=5, lease=timedelta(seconds=30), clock=FakeClock(_START))
     )
 
-    effective = _effective_reservations(actor_reservations, "default", reg)
+    effective = _effective_reservations(actor_reservations, "default", None, reg, lease=_LEASE)
     assert list(effective) == [queue_cap_name, "my_res_1", "my_res_2"]
     # The actor's own list is not mutated by the prepend.
     assert actor_reservations == ["my_res_1", "my_res_2"]
@@ -385,7 +385,7 @@ def test_dispatch_queue_cap_only_prepended_for_matching_queue() -> None:
     )
     actor_reservations = ["my_res_1"]
 
-    effective = _effective_reservations(actor_reservations, "emails", reg)
+    effective = _effective_reservations(actor_reservations, "emails", None, reg, lease=_LEASE)
     assert effective is actor_reservations
 
 
@@ -394,7 +394,7 @@ def test_dispatch_no_rl_registry_leaves_reservations_unchanged() -> None:
     from taskq.worker.dispatch import _effective_reservations
 
     actor_reservations = ["my_res_1"]
-    effective = _effective_reservations(actor_reservations, "default", None)
+    effective = _effective_reservations(actor_reservations, "default", None, None, lease=_LEASE)
     assert effective is actor_reservations
 
 
@@ -428,9 +428,9 @@ def test_effective_reservations_never_copies_registry_dict(
 
     # Both branches (cap registered / not registered) must work without
     # touching the copying property.
-    effective = _effective_reservations(["my_res"], "default", reg)
+    effective = _effective_reservations(["my_res"], "default", None, reg, lease=_LEASE)
     assert list(effective) == [queue_cap_name, "my_res"]
-    effective_no_cap = _effective_reservations(["my_res"], "other", reg)
+    effective_no_cap = _effective_reservations(["my_res"], "other", None, reg, lease=_LEASE)
     assert list(effective_no_cap) == ["my_res"]
 
 
@@ -520,7 +520,7 @@ async def test_queue_cap_saturation_snoozes_with_operator_visible_awaiting() -> 
     await cap_res.acquire(new_uuid(), new_uuid())
 
     # The dispatch-time prepend produces the queue-cap-first acquire list.
-    reservations = _effective_reservations([], "orders", reg)
+    reservations = _effective_reservations([], "orders", None, reg, lease=_LEASE)
     assert list(reservations) == [queue_cap_name]
 
     backend = FakeBackend()

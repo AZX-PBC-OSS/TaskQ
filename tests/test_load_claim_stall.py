@@ -34,7 +34,7 @@ import contextlib
 import time
 from datetime import timedelta
 from types import SimpleNamespace
-from typing import cast
+from typing import Literal, cast
 
 import pytest
 
@@ -243,9 +243,16 @@ async def test_availability_counts_claim_intents() -> None:
 class _FlakyRegistry:
     """acquire_for_actor that denies N times (recording calls) then wins."""
 
-    def __init__(self, denials: int, *, source: str = "reservation") -> None:
+    def __init__(
+        self,
+        denials: int,
+        *,
+        source: Literal["reservation", "rate_limit"] = "reservation",
+        reason: Literal["concurrency", "key_capacity"] = "concurrency",
+    ) -> None:
         self.denials = denials
         self.source = source
+        self.reason = reason
         self.calls = 0
         self.release_event = asyncio.Event()
 
@@ -258,7 +265,8 @@ class _FlakyRegistry:
             raise ReservationUnavailable(
                 "bucket",
                 timedelta(seconds=60),
-                source=self.source,  # type: ignore[arg-type]
+                source=self.source,
+                reason=self.reason,
             )
         return []
 
@@ -328,6 +336,31 @@ async def test_denial_retry_exhausts_to_the_last_hint() -> None:
         "the budget is twice the worker's consumer count (the concurrent-"
         "denier bound) plus the initial attempt"
     )
+
+
+async def test_key_capacity_denial_is_never_retried() -> None:
+    """A registry guardrail has no idle entry for another immediate acquire
+    to reclaim. Its typed reason propagates after the first denial."""
+    from taskq.worker._consumer import _acquire_for_actor_with_denial_retry
+
+    registry = _FlakyRegistry(denials=10**9, reason="key_capacity")
+    with pytest.raises(ReservationUnavailable) as denial:
+        await _acquire_for_actor_with_denial_retry(
+            registry,  # type: ignore[arg-type]
+            rate_limits=(),
+            reservations=(),
+            job_id=new_uuid(),
+            worker_id=new_uuid(),
+            payload=None,
+            redis_client=None,
+            pg_pool=None,
+            clock=None,  # type: ignore[arg-type]
+            settings=SimpleNamespace(max_concurrency=8),
+            job_log=_quiet_log(),
+        )
+
+    assert denial.value.reason == "key_capacity"
+    assert registry.calls == 1
 
 
 async def test_rate_limit_denial_is_never_retried() -> None:

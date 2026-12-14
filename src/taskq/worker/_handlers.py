@@ -87,6 +87,7 @@ from taskq.obs import (
     safe_traceback_text,
     safe_type_name,
 )
+from taskq.ratelimit.registry import report_partition_denial
 from taskq.retry import (
     ActorConfigLike,
     JobRetryState,
@@ -1180,8 +1181,13 @@ async def _handle_reservation_class_denied(
     # denial itself is the operational signal (a saturated bucket), and
     # the outcome of the snooze write below must never be able to lose
     # it. Labeled by source only, bucket names are caller-derived and
-    # unbounded, so they are not a dimension (see obs/_otel.py).
+    # unbounded, so they are not a dimension (see obs/_otel.py). A
+    # per-partition denial additionally counts and logs against its queue
+    # alone (queue and truncated digest, never the fairness key or bucket)
+    # so an operator can tell a saturated tenant from a saturated queue
+    # without a per-tenant time series.
     record_reservation_denial(e.bucket_name, e.source)
+    report_partition_denial(e)
     # The raw retry_after is a synchroniser under mass denial: every job
     # denied in the same round carries the same hint (identical token
     # deficit for same-round rate-limit denials, one lease horizon for

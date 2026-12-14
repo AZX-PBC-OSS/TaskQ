@@ -98,21 +98,37 @@ class TestKeyedReservationRefValidation:
         ref = _keyed_ref(base_name="session_cap:1.0")
         assert ref.base_name == "session_cap:1.0"
 
-    def test_rejects_base_name_inside_reserved_queue_cap_prefix(self) -> None:
-        """A base_name already inside the reserved queue-cap namespace would
-        derive concrete names (f"{base_name}:{key}") that the register()
-        prefix guard rejects - failing at CONSTRUCTION surfaces the
-        misconfiguration at startup instead of a per-job ValueError for
-        every job on the actor, forever."""
-        with pytest.raises(ValueError, match="reserved queue-cap namespace"):
-            _keyed_ref(base_name="taskq:global:queue:evil")
+    @pytest.mark.parametrize(
+        "base_name",
+        [
+            "taskq:global:queue:evil",
+            "taskq:global:partition:evil",
+        ],
+    )
+    def test_rejects_base_name_inside_a_reserved_namespace(self, base_name: str) -> None:
+        """A base_name already inside a reserved internal namespace (a queue
+        cap's or a queue partition's) would derive concrete names
+        (f"{base_name}:{key}") that the register() prefix guard rejects -
+        failing at CONSTRUCTION surfaces the misconfiguration at startup
+        instead of a per-job ValueError for every job on the actor, forever."""
+        with pytest.raises(ValueError, match="reserved internal reservation namespace"):
+            _keyed_ref(base_name=base_name)
 
-    def test_rejects_base_name_that_prefix_completes_reserved_namespace(self) -> None:
-        """The ':' separator completes the reserved prefix: base_name
-        'taskq:global:queue' + ':' + key lands inside the namespace even
-        though the base_name alone does not start with it."""
-        with pytest.raises(ValueError, match="reserved queue-cap namespace"):
-            _keyed_ref(base_name="taskq:global:queue")
+    @pytest.mark.parametrize(
+        "base_name",
+        [
+            "taskq:global:queue",
+            "taskq:global:partition",
+        ],
+    )
+    def test_rejects_base_name_that_prefix_completes_reserved_namespace(
+        self, base_name: str
+    ) -> None:
+        """The ':' separator completes a reserved prefix: base_name
+        '<prefix>' + ':' + key lands inside the namespace even though the
+        base_name alone does not start with it."""
+        with pytest.raises(ValueError, match="reserved internal reservation namespace"):
+            _keyed_ref(base_name=base_name)
 
     def test_accepts_base_names_sharing_segments_with_reserved_prefix(self) -> None:
         """Names that merely SHARE segments with the reserved prefix but

@@ -82,7 +82,11 @@ from taskq.queue_capacity import (
 )
 from taskq.ratelimit.composition import AcquiredResource
 from taskq.ratelimit.refs import KeyedReservationRef
-from taskq.ratelimit.registry import RateLimitRegistry, queue_concurrency_reservation_name
+from taskq.ratelimit.registry import (
+    RateLimitRegistry,
+    queue_concurrency_reservation_name,
+    report_partition_denial,
+)
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.settings import WorkerSettings
 from taskq.worker._bootstrap import run_worker_to_exit, worker_main, worker_main_async
@@ -119,6 +123,7 @@ from taskq.worker._wf_seam import (
 from taskq.worker.cancel import make_cancel_controller
 from taskq.worker.deps import WorkerDeps
 from taskq.worker.dispatch import SlotPoolAcquireError, dispatch_one_job
+from taskq.worker.queue_caps import warn_queue_partition_footguns
 from taskq.worker.queue_ops import QueueRow
 from taskq.worker.shutdown import ShutdownPhase, drain_local_queue_to_pending
 from taskq.worker.startup import capacity_field_diverges
@@ -1266,6 +1271,7 @@ async def _run_reservation_plan(
                 )
         except ReservationUnavailable as exc:
             record_reservation_denial(exc.bucket_name, exc.source)
+            report_partition_denial(exc)
             return _FlowAdmission(header=header, denied=exc)
         except _RATE_LIMIT_DEPENDENCY_EXCEPTIONS as exc:
             job_log.warning(
@@ -1357,6 +1363,7 @@ async def _take_run_seats(
         )
     except ReservationUnavailable as exc:
         record_reservation_denial(exc.bucket_name, exc.source)
+        report_partition_denial(exc)
         conflict = await _reservation_deadlock_conflict(header, job, deps, exc, job_log=job_log)
         return _FlowAdmission(header=header, buckets=plan.buckets, denied=exc, conflict=conflict)
     except _RATE_LIMIT_DEPENDENCY_EXCEPTIONS as exc:
@@ -1726,14 +1733,26 @@ async def _flow_rate_limit_gate(
     admission_queue = job.claimed_routing_queue or job.queue
     queue_cap = queue_concurrency_reservation_name(admission_queue)
     capped = rl_registry.has_reservation(queue_cap)
-    if not capped and not names and not res_names:
+    # The queue's per-partition budget, resolved from its live policy with no
+    # query and no payload: the ref carries the claimed row's own fairness key.
+    # It counts in the emptiness check below, so a partition-only capped queue
+    # never bypasses admission just because nobody declared a bucket.
+    partition_ref = rl_registry.partition_admission_ref(
+        admission_queue, job.fairness_key, lease=timedelta(seconds=deps.settings.lock_lease)
+    )
+    warn_queue_partition_footguns(rl_registry, admission_queue, job.fairness_key)
+    if not capped and partition_ref is None and not names and not res_names:
         # the common case: no caps anywhere
         return _FlowSlotGate([], None, None, None, header=header)
     try:
         acquired = await _acquire_for_actor_with_denial_retry(
             rl_registry,
             rate_limits=names,
-            reservations=[*([queue_cap] if capped else []), *res_names],
+            reservations=[
+                *([queue_cap] if capped else []),
+                *([partition_ref] if partition_ref is not None else []),
+                *res_names,
+            ],
             job_id=job.id,
             worker_id=worker_id,
             payload=None,  # plain names only — no keyed resolution on this path
@@ -1745,6 +1764,7 @@ async def _flow_rate_limit_gate(
         )
     except ReservationUnavailable as exc:
         record_ratelimit_denial("postgres")
+        report_partition_denial(exc)
         return await _flow_denial(header, job, deps, exc, job_log=job_log)
     except _RATE_LIMIT_DEPENDENCY_EXCEPTIONS as exc:
         record_ratelimit_denial("postgres")

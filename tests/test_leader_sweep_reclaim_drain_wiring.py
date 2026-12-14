@@ -1,10 +1,12 @@
 """The sweep loop's pending-reclaim drain wiring.
 
-The keyed-eviction block feeds the drain (evicted bucket names recorded
-under the settings-derived pending cap), the drain runs on the same
-non-leader-gated path with the dispatcher pool and its command timeout,
-and a drain failure warns and leaves the loop alive to retry on the next
-tick - the pending set survives the failure intact.
+The keyed- and partition-eviction blocks feed the drain (evicted bucket names
+recorded under their own settings-derived pending caps), the drain runs on the
+same non-leader-gated path with the dispatcher pool and its command timeout,
+and a drain failure warns and leaves the loop alive to retry on the next tick -
+the pending set survives the failure intact. The partition block's own setting
+matters as much as the keyed ones: one tenant population's fairness-key churn
+must not grow a pending set past the operator's partition ceiling.
 """
 
 import asyncio
@@ -19,6 +21,7 @@ import structlog
 
 from taskq._ids import new_uuid
 from taskq.backend.clock import Clock
+from taskq.constants import queue_partition_bucket_name
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.ratelimit.token_bucket import TokenBucket
@@ -88,7 +91,7 @@ class _SimpleBackend:
         return 0
 
 
-def _deps(sweep_interval: float | None = None) -> WorkerDeps:
+def _deps(sweep_interval: float | None = None, **env: str) -> WorkerDeps:
     data: dict[str, str] = {
         "TASKQ_PG_DSN": "postgresql://x:x@localhost/x",
         "TASKQ_HEARTBEAT_INTERVAL": "0.5",
@@ -102,6 +105,7 @@ def _deps(sweep_interval: float | None = None) -> WorkerDeps:
         "TASKQ_CANCELLATION_GRACE_PERIOD": "0.0",
         "TASKQ_CLEANUP_GRACE_PERIOD": "0.0",
     }
+    data.update(env)
     if sweep_interval is not None:
         data["TASKQ_SWEEP_INTERVAL"] = str(sweep_interval)
     settings = WorkerSettings.load_from_dict(data, validate=False)
@@ -119,6 +123,16 @@ def _seed_idle_keyed_entry(reg: RateLimitRegistry) -> None:
     """Simulate a keyed-materialized reservation idle for 2 hours."""
     reg.register(ConcurrencyReservation(name="sess:k1", slots=1, lease=timedelta(minutes=5)))
     reg._keyed_reservation_last_used["sess:k1"] = monotonic() - 7200.0  # pyright: ignore[reportPrivateUsage]  # Why: seeding an idle keyed entry for eviction
+
+
+def _seed_idle_partition_entry(reg: RateLimitRegistry) -> str:
+    """Simulate a queue partition materialized and idle for 2 hours."""
+    name = queue_partition_bucket_name("orders", "tenant-a")
+    reg._install_partition_reservation(  # pyright: ignore[reportPrivateUsage]  # Why: seeding the registration half of a partition materialization without a store.
+        ConcurrencyReservation(name=name, slots=1, lease=timedelta(minutes=5), keyed=True)
+    )
+    reg._partition_reservation_last_used[name] = monotonic() - 7200.0  # pyright: ignore[reportPrivateUsage]  # Why: seeding an idle partition entry for eviction
+    return name
 
 
 def _seed_idle_keyed_rate_limit_entry(reg: RateLimitRegistry, schema: str) -> None:
@@ -305,5 +319,59 @@ async def test_sweep_loop_records_rate_limit_reclaims_under_settings_cap(
         "and the same rationale binds here: with a deliberately small setting "
         "the pending set would otherwise grow to the constant's 10 000 while "
         "the tracked entries are capped far lower"
+    )
+    assert not own.has_pending_reservation_reclaims, "the tick's drain must empty the pending set"
+
+
+async def test_sweep_loop_evicts_idle_partitions_under_the_partition_setting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The partition arm runs on the same non-leader-gated tick as the keyed
+    ones, records its pending reclaims under the settings-derived
+    ``max_partition_reservations`` (never the constant fallback, and never the
+    keyed reservation ceiling), and hands the bucket's rows to the same drain."""
+    own = RateLimitRegistry()
+    deps = _deps(TASKQ_MAX_PARTITION_RESERVATIONS="3")
+    bucket = _seed_idle_partition_entry(own)
+    ctx = _ctx(deps, own)
+
+    evict_calls: list[dict[str, object]] = []
+    real_evict = own.evict_idle_partition_reservations
+
+    def _spy_evict(*, idle_for: timedelta, max_pending_reclaims: int | None = None) -> int:
+        evict_calls.append({"idle_for": idle_for, "max_pending_reclaims": max_pending_reclaims})
+        return real_evict(idle_for=idle_for, max_pending_reclaims=max_pending_reclaims)
+
+    monkeypatch.setattr(own, "evict_idle_partition_reservations", _spy_evict)
+
+    drained_names: list[str] = []
+    real_drain = own.drain_pending_reservation_reclaims
+
+    async def _spy_drain(
+        pool: object, *, batch_names: int = 256, acquire_timeout: float | None = None
+    ) -> int:
+        for names in own._pending_partition_reservation_reclaims.values():  # pyright: ignore[reportPrivateUsage]  # Why: the names the real drain is about to serve are what this asserts on.
+            drained_names.extend(names)
+        return await real_drain(  # pyright: ignore[reportPrivateUsage]  # Why: delegating to the real drain over the fixture's fail-closed pool.
+            pool,  # type: ignore[arg-type]  # Why: test double for asyncpg.Pool
+            batch_names=batch_names,
+            acquire_timeout=acquire_timeout,
+        )
+
+    monkeypatch.setattr(own, "drain_pending_reservation_reclaims", _spy_drain)
+
+    await _run_loop_until(ctx, lambda: bool(drained_names))
+
+    assert evict_calls, (
+        "the tick must evict the idle partition bucket - the eviction is the drain's feed"
+    )
+    assert evict_calls[0]["max_pending_reclaims"] == 3, (
+        "the sweep must record partition pending reclaims under the settings-derived "
+        "cap (WorkerSettings.max_partition_reservations), not the constant fallback "
+        "and not the keyed reservation ceiling"
+    )
+    assert drained_names == [bucket], (
+        "the partition bucket must reach the drain by name; a pending set the drain "
+        "never walks strands its rows"
     )
     assert not own.has_pending_reservation_reclaims, "the tick's drain must empty the pending set"

@@ -51,6 +51,7 @@ from taskq.constants import (
     DEFAULT_RESERVATION_BACKOFF,
     QUEUE_CONCURRENCY_PREFIX,
     RESERVATION_RETRY_HINT_MARGIN,
+    queue_partition_queue_of,
     require_schema,
 )
 from taskq.exceptions import (
@@ -321,21 +322,40 @@ ORDER BY bucket_name"""
 # never contends with the two excess arms.
 _SYNC_SLOTS_SQL_TEMPLATE = """\
 WITH authority AS MATERIALIZED (
-    -- A queue-cap reconcile is fenced by the stored cap it read. Locking that
+    -- A queue-scoped bucket is fenced by the stored budget it read. Locking that
     -- row makes a concurrent operator write either win before this statement
-    -- (which then no-ops) or land after it, never be overwritten by stale
-    -- capacity. Ordinary reservations pass $4 = NULL and bypass this guard.
-    SELECT q.max_concurrent
+    -- (which then reports the bucket stale and changes nothing) or land after
+    -- it, never be overwritten by stale capacity. FOR SHARE, not FOR UPDATE:
+    -- every tenant's bucket on one queue reconciles against the same row and
+    -- those reconciles are independent, so they run in parallel while an
+    -- operator's write still serializes behind them. Ordinary reservations pass
+    -- $4 = NULL and bypass this guard.
+    SELECT q.max_concurrent, q.max_concurrent_per_key
     FROM "{schema}".queues q
     WHERE $4::text IS NOT NULL
       AND q.name = $4
-    FOR UPDATE
+      -- Only a round_robin queue can own a partition budget. Asking here, the
+      -- same way the admission path's own cap read does, keeps one definition
+      -- of "this queue has a partition budget" instead of leaving the mode to
+      -- an inference from the column's CHECK constraint.
+      AND (NOT $5::bool OR q.mode = 'round_robin')
+    FOR SHARE
 ),
 authorized AS MATERIALIZED (
-    SELECT $4::text IS NULL OR (
-        ($2::int = 0 OR EXISTS (SELECT 1 FROM authority))
-        AND (SELECT a.max_concurrent FROM authority a)
-            IS NOT DISTINCT FROM NULLIF($2::int, 0)
+    -- $5 selects which stored budget the bucket is measured against: a queue
+    -- cap against max_concurrent, a queue-partition bucket against
+    -- max_concurrent_per_key. A zero-slot drain is always authorized: a
+    -- retired bucket must be able to drain even after its cap was cleared,
+    -- its queue mode flipped to strict_fifo, or its queues row was deleted,
+    -- or the rows would outlive every write that could retire them.
+    SELECT $4::text IS NULL OR $2::int = 0 OR (
+        EXISTS (SELECT 1 FROM authority)
+        AND (
+            CASE WHEN $5::bool
+                 THEN (SELECT a.max_concurrent_per_key FROM authority a)
+                 ELSE (SELECT a.max_concurrent FROM authority a)
+            END
+        ) IS NOT DISTINCT FROM NULLIF($2::int, 0)
     ) AS matches
 ),
 excess AS MATERIALIZED (
@@ -389,7 +409,8 @@ SELECT (SELECT coalesce(array_agg(slot_index ORDER BY slot_index), array[]::int[
        (SELECT coalesce(array_agg(slot_index ORDER BY slot_index), array[]::int[])
         FROM deleted) AS deleted,
        (SELECT coalesce(array_agg(slot_index ORDER BY slot_index), array[]::int[])
-        FROM excess WHERE NOT releasable) AS skipped_held"""
+        FROM excess WHERE NOT releasable) AS skipped_held,
+       (SELECT matches FROM authorized) AS authorized"""
 
 # Reclaim a bounded name slice WHOLE or not at all. ``expected`` makes
 # SKIP LOCKED safe: any skipped row vetoes the bucket instead of letting free
@@ -493,11 +514,20 @@ def _fence_of(slot_index: int) -> "datetime | None":
 
 @dataclass(frozen=True, slots=True)
 class SyncResult:
-    """Result of a ``sync_slots`` call."""
+    """Result of a ``sync_slots`` call.
+
+    ``stale_buckets`` names the queue-scoped targets whose stored budget no
+    longer matched the one the call asked for, so the statement changed nothing
+    in them (the authority fence). A caller reconciling a cap it just read must
+    re-read and re-resolve rather than acquire against capacity the database
+    refused; the boot-time and static-reservation callers have no such input
+    and see it empty.
+    """
 
     inserted: list[tuple[str, int]]
     deleted: list[tuple[str, int]]
     skipped_held: list[tuple[str, int]]
+    stale_buckets: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1315,6 +1345,58 @@ class ConcurrencyReservation:
         }
 
 
+# One queue's stored per-partition budget, read on the admission path when a
+# bucket's fenced reconcile was rejected: the caller re-resolves against what
+# the database holds now rather than against the snapshot that was refused.
+# Absent row, a strict_fifo queue, or a cleared cap all read as "no partition
+# budget", which is exactly the caller's one branch.
+_QUEUE_PARTITION_CAP_SQL_TEMPLATE = """\
+SELECT max_concurrent_per_key
+FROM "{schema}".queues
+WHERE name = $1
+  AND mode = 'round_robin'"""
+
+
+def _authority_of(bucket_name: str) -> tuple[str, bool] | None:
+    """The ``queues`` row a bucket is fenced against, and which budget measures it.
+
+    ``(queue, False)`` for a queue's fleet-wide cap (measured against
+    ``max_concurrent``), ``(queue, True)`` for a queue-partition bucket
+    (measured against ``max_concurrent_per_key``), and ``None`` for every
+    bucket nothing fences: a static or keyed reservation, whose configured slot
+    count is its own authority.
+    """
+    partition_queue = queue_partition_queue_of(bucket_name)
+    if partition_queue is not None:
+        return partition_queue, True
+    if bucket_name.startswith(QUEUE_CONCURRENCY_PREFIX):
+        return bucket_name.removeprefix(QUEUE_CONCURRENCY_PREFIX), False
+    return None
+
+
+async def read_queue_partition_cap(
+    conn: "asyncpg.Connection | ConnLike",
+    queue: str,
+    *,
+    schema: str,
+) -> int | None:
+    """*queue*'s stored per-partition budget, or ``None`` when it has none.
+
+    One row, one round trip, called only where the admission path must
+    re-resolve against the database: a fenced reconcile was rejected as stale,
+    or a partition bucket's rows vanished and the heal must re-materialize
+    against the current budget rather than the snapshot it was holding. Both
+    callers treat "no budget" as retirement, so an absent row, a queue flipped
+    to ``strict_fifo``, and a cleared cap share one answer.
+    """
+    require_schema(schema)
+    row = await conn.fetchrow(_QUEUE_PARTITION_CAP_SQL_TEMPLATE.format(schema=schema), queue)
+    if row is None:
+        return None
+    cap = row["max_concurrent_per_key"]
+    return None if cap is None else int(cap)
+
+
 async def sync_slots_with_conn(
     conn: "asyncpg.Connection | ConnLike",
     targets: Iterable[SlotSyncTarget],
@@ -1325,17 +1407,21 @@ async def sync_slots_with_conn(
 
     The one slot-reconciliation seam: the operator setters run it in the same
     transaction as the ``queues`` write they belong to, the bootstrap runs it
-    on a checked-out connection, and :func:`sync_slots` is the pool-shaped
-    wrapper. One statement per bucket (see ``_SYNC_SLOTS_SQL_TEMPLATE``),
-    each atomic on its own, so a caller inside a transaction gets the whole
-    pass in that transaction and a concurrent reader never observes a
-    half-reconciled bucket. Queue-cap targets are additionally fenced against
-    the current ``queues.max_concurrent`` under that row's lock, so a reconcile
-    based on a stale read no-ops rather than overwriting a newer cap.
+    on a checked-out connection, the partition-admission path runs it to fence a
+    bucket against the stored per-partition budget, and :func:`sync_slots` is
+    the pool-shaped wrapper. One statement per bucket (see
+    ``_SYNC_SLOTS_SQL_TEMPLATE``), each atomic on its own, so a caller inside a
+    transaction gets the whole pass in that transaction and a concurrent reader
+    never observes a half-reconciled bucket. Queue-scoped targets (a queue's
+    fleet-wide cap and a queue partition's budget) are additionally fenced
+    against the current ``queues`` row under that row's share lock, so a
+    reconcile based on a stale read changes nothing and reports itself in
+    :attr:`SyncResult.stale_buckets` rather than overwriting a newer budget.
 
     A *target* with ``slots=0`` drains its bucket (a cleared cap): every
-    existing row is excess, so held rows are marked ``draining`` and free
-    ones leave. Empty *targets* mean no database work at all.
+    existing row is excess, so held rows are marked ``draining`` and free ones
+    leave. A drain is always authorized, whatever the stored budget became.
+    Empty *targets* mean no database work at all.
 
     "Free" / "held" use the same definition as the acquire CTE: a slot row
     with an EXPIRED lease is acquirable, hence deletable; rows with a live
@@ -1362,14 +1448,18 @@ async def sync_slots_with_conn(
     all_inserted: list[tuple[str, int]] = []
     all_deleted: list[tuple[str, int]] = []
     all_skipped: list[tuple[str, int]] = []
+    stale: set[str] = set()
     for target in targets:
-        queue = (
-            target.name.removeprefix(QUEUE_CONCURRENCY_PREFIX)
-            if target.name.startswith(QUEUE_CONCURRENCY_PREFIX)
-            else None
-        )
+        authority = _authority_of(target.name)
         # Exactly one row: the final SELECT is a FROM-less aggregate.
-        (row,) = await conn.fetch(sync_sql, target.name, target.slots, target.keyed, queue)
+        (row,) = await conn.fetch(
+            sync_sql,
+            target.name,
+            target.slots,
+            target.keyed,
+            None if authority is None else authority[0],
+            False if authority is None else authority[1],
+        )
 
         inserted = sorted(int(i) for i in row["inserted"])
         deleted = sorted(int(i) for i in row["deleted"])
@@ -1377,6 +1467,9 @@ async def sync_slots_with_conn(
         # the ones it marked rather than deleted are the shrink's report -
         # no pre-statement snapshot is needed to derive them.
         skipped = sorted(int(i) for i in row["skipped_held"])
+        if not row["authorized"]:
+            # Nothing was written: the fence found a different stored budget.
+            stale.add(target.name)
 
         all_inserted.extend((target.name, i) for i in inserted)
         all_deleted.extend((target.name, i) for i in deleted)
@@ -1388,12 +1481,14 @@ async def sync_slots_with_conn(
             inserted=len(inserted),
             deleted=len(deleted),
             skipped=len(skipped),
+            stale=not row["authorized"],
         )
 
     return SyncResult(
         inserted=all_inserted,
         deleted=all_deleted,
         skipped_held=all_skipped,
+        stale_buckets=frozenset(stale),
     )
 
 

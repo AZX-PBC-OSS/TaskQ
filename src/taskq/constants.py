@@ -39,6 +39,7 @@ __all__ = [
     "DEFAULT_KEYED_ROW_RECLAIM_BATCH_SIZE",
     "DEFAULT_KEYED_ROW_RECLAIM_PERIOD",
     "DEFAULT_MAX_KEYED_RESERVATIONS",
+    "DEFAULT_MAX_PARTITION_RESERVATIONS",
     "DEFAULT_MAX_RETRY_BACKOFF",
     "DEFAULT_PRUNE_BATCH_SIZE",
     "DEFAULT_PRUNE_RETENTION",
@@ -69,6 +70,7 @@ __all__ = [
     "QUEUE_CONCURRENCY_PREFIX",
     "QUEUE_CONTROL_CHANNEL_FMT",
     "QUEUE_PARTITION_CONCURRENCY_PREFIX",
+    "QUEUE_PARTITION_DIGEST_LOG_CHARS",
     "RATE_LIMIT_REDIS_TRANSIENT_RETRY_ATTEMPTS",
     "RATE_LIMIT_REDIS_TRANSIENT_RETRY_BACKOFFS_S",
     "RECLAIM_EVENT_VISIBILITY_DELAY",
@@ -96,10 +98,14 @@ __all__ = [
     "check_payload_float_constraints",
     "check_priority_domain",
     "events_channel",
+    "normalize_fairness_key",
     "progress_channel",
     "progress_global_channel",
     "progress_root_channel",
     "queue_control_channel",
+    "queue_partition_bucket_name",
+    "queue_partition_digest",
+    "queue_partition_queue_of",
     "quote_ident",
     "require_schema",
     "resolve_priority_stamp",
@@ -462,6 +468,24 @@ point eviction is vetoed until the drain empties it. The heal-stamp
 dicts sit at or below the tracked-entry count (they ride the
 registration lifecycle). Named here so the settings default and the
 registry fallback cannot drift apart.
+"""
+
+DEFAULT_MAX_PARTITION_RESERVATIONS: Final[int] = 10_000
+"""Default ceiling on tracked queue-partition reservations and their reclaims.
+
+The effective value is ``WorkerSettings.max_partition_reservations``; this
+constant is that setting's default and the fallback the partition bounds
+carry when no settings object is in scope. It is deliberately a SEPARATE
+budget from :data:`DEFAULT_MAX_KEYED_RESERVATIONS`: partition buckets are
+created by the fleet's admission path out of caller-controlled fairness key
+cardinality, so sharing one ceiling would let a noisy tenant population
+fill the budget and evict (or refuse) a user's declared keyed reservations,
+and the reverse.
+
+Three structures carry the ceiling: the registry's partition tracking dict
+(the entry cap, enforced on the admission path), the pending-reclaim set of
+evicted partition buckets awaiting their ``reservation_slots`` row deletion
+(its record cap), and the same per-worker sweep wiring the keyed sets use.
 """
 
 DEFAULT_CLAIM_LEASE: Final[timedelta] = timedelta(seconds=60)
@@ -1429,6 +1453,80 @@ _RESERVED_RESERVATION_PREFIXES: Final[tuple[str, ...]] = (
     QUEUE_PARTITION_CONCURRENCY_PREFIX,
 )
 """Every internal reservation namespace, per-queue caps and per-partition budgets."""
+
+FAIRNESS_KEY_NULL_PARTITION: Final[str] = "__null__"
+"""The fairness key a row with no key of its own is bucketed under.
+
+Byte-identical to the literal the dispatch SQL's
+``COALESCE(fairness_key, '__null__')`` grouping uses, so a row claimed as
+unkeyed lands in the same partition here as it does there. A row that
+declares ``'__null__'`` explicitly deliberately shares that one partition.
+"""
+
+QUEUE_PARTITION_DIGEST_LOG_CHARS: Final[int] = 12
+"""Digest prefix an operator-facing log line may carry.
+
+Long enough for an operator to correlate two log lines about one partition
+without logging the raw key. This is a bounded correlation aid, not a defence
+against an operator who already knows the candidate tenant identifiers."""
+
+
+def normalize_fairness_key(fairness_key: str | None) -> str:
+    """The canonical partition identity of *fairness_key*.
+
+    ``None`` folds onto :data:`FAIRNESS_KEY_NULL_PARTITION`; every other value
+    (including that same literal) is taken as it is, case-sensitively. One
+    definition, so the ref the admission path builds and the bucket name it
+    resolves to cannot normalize differently.
+    """
+    return FAIRNESS_KEY_NULL_PARTITION if fairness_key is None else fairness_key
+
+
+def queue_partition_bucket_name(queue: str, normalized_fairness_key: str) -> str:
+    """The reservation bucket name for one ``(queue, fairness key)`` partition.
+
+    ``f"{QUEUE_PARTITION_CONCURRENCY_PREFIX}{queue}:{sha256(key)}"``. Queue names
+    cannot contain ``:``, so the fourth ``:``-separated segment is the queue
+    (``split_part(bucket_name, ':', 4)`` in SQL), and the raw fairness key never
+    appears in a bucket name, a log line, or a metric label. The digest is over
+    the key's UTF-8 bytes, which is what makes a long or non-ASCII key safe:
+    every bucket name is the same bounded length whatever the key.
+
+    Lives here rather than beside the queue-cap naming helper in
+    ``ratelimit.registry`` because ``ratelimit.reservation``'s slot-sync
+    statement needs the inverse (see :func:`queue_partition_queue_of`) and
+    cannot import the registry it feeds.
+    """
+    digest = hashlib.sha256(normalized_fairness_key.encode("utf-8")).hexdigest()
+    return f"{QUEUE_PARTITION_CONCURRENCY_PREFIX}{queue}:{digest}"
+
+
+def queue_partition_queue_of(bucket_name: str) -> str | None:
+    """The queue a partition bucket belongs to, or ``None`` for any other bucket.
+
+    The inverse of :func:`queue_partition_bucket_name`. ``None`` for every
+    bucket outside the partition namespace (a queue cap, a static or keyed
+    reservation), which is what lets one admission path branch on the bucket
+    kind without a second table of names.
+    """
+    if not bucket_name.startswith(QUEUE_PARTITION_CONCURRENCY_PREFIX):
+        return None
+    queue = bucket_name[len(QUEUE_PARTITION_CONCURRENCY_PREFIX) :].split(":", 1)[0]
+    return queue or None
+
+
+def queue_partition_digest(
+    bucket_name: str, *, limit: int = QUEUE_PARTITION_DIGEST_LOG_CHARS
+) -> str | None:
+    """The truncated fairness-key digest of a partition bucket, or ``None``.
+
+    Whatever an operator-facing line about a partition may carry in place of
+    the raw key: a bounded digest prefix for correlating related lines.
+    """
+    if queue_partition_queue_of(bucket_name) is None:
+        return None
+    digest = bucket_name.rsplit(":", 1)[-1]
+    return digest[:limit]
 
 
 def base_name_collides_with_reserved_prefix(base_name: str) -> bool:

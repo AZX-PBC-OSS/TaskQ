@@ -107,6 +107,7 @@ type _SlotState = Literal["starting", "idle", "busy", "recycling", "respawning",
 
 _VALID_RETRY_KINDS: Final[frozenset[str]] = frozenset({"transient", "indefinite", "non_retryable"})
 _VALID_RESERVATION_SOURCES: Final[frozenset[str]] = frozenset({"reservation", "rate_limit"})
+_VALID_RESERVATION_REASONS: Final[frozenset[str]] = frozenset({"concurrency", "key_capacity"})
 
 _PACKAGE_SRC_ROOT: Final[str] = str(Path(__file__).resolve().parents[2])
 
@@ -1824,10 +1825,20 @@ class IsolatedProcessPool:
                         "protocol_error",
                         f"reservation_unavailable source invalid: {source!r}",
                     )
+                # Absent is the ordinary concurrency denial: a child built by an
+                # earlier release of this package sends no reason, and its
+                # denials are all capacity denials.
+                reason = msg.get("reason", "concurrency")
+                if not isinstance(reason, str) or reason not in _VALID_RESERVATION_REASONS:
+                    raise _ProtocolViolationError(
+                        "protocol_error",
+                        f"reservation_unavailable reason invalid: {reason!r}",
+                    )
                 return ReservationUnavailable(
                     bucket_name,
                     timedelta(seconds=retry_s),
                     source=cast("Literal['reservation', 'rate_limit']", source),
+                    reason=cast("Literal['concurrency', 'key_capacity']", reason),
                 )
             raise _ProtocolViolationError("protocol_error", f"unknown control kind: {kind!r}")
 

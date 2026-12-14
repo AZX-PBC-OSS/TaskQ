@@ -246,6 +246,17 @@ def test_parse_response_rejects_malformed_protocol_frames() -> None:
                 "source": "bogus",
             }
         )
+    with pytest.raises(_ProtocolViolationError, match="reason invalid"):
+        pool._parse_response_frame(
+            {
+                "op": "control",
+                "kind": "reservation_unavailable",
+                "bucket_name": "b",
+                "retry_after_seconds": 1.0,
+                "source": "reservation",
+                "reason": "bogus",
+            }
+        )
     with pytest.raises(_ProtocolViolationError, match="unknown control kind"):
         pool._parse_response_frame({"op": "control", "kind": "pause"})
 

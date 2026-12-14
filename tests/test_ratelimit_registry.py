@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from taskq.constants import queue_partition_bucket_name
 from taskq.ratelimit.registry import RateLimitRegistry, sync_rate_limit_buckets
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.ratelimit.sliding_window import SlidingWindow
@@ -78,6 +79,18 @@ async def test_register_reservation() -> None:
 
     assert reg.reservations["gpu"] is res
     assert reg.get_reservation("gpu") is res
+
+
+def test_register_refuses_a_queue_partition_bucket_name() -> None:
+    """A queue partition's budget is materialized by the admission path from
+    the queue's stored ``max_concurrent_per_key``, never declared: a
+    hand-registered bucket could shadow a tenant's budget."""
+    reg = RateLimitRegistry()
+    name = queue_partition_bucket_name("orders", "tenant-a")
+
+    with pytest.raises(ValueError, match="reserved prefix"):
+        reg.register(_reservation(name))
+    assert not reg.has_reservation(name)
 
 
 async def test_properties_are_read_only() -> None:

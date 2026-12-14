@@ -23,6 +23,7 @@ from typing import Any
 import pytest
 import structlog
 
+from taskq.constants import queue_partition_bucket_name
 from taskq.exceptions import (
     RateLimitSynchronizationError,
     ReservationSlotShapeError,
@@ -34,6 +35,7 @@ from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.settings import WorkerSettings
 from taskq.worker._bootstrap import (
     _ensure_own_reservation_slots,
+    _is_static_own_reservation,
     _sync_rate_limit_buckets,
     _sync_reservation_slots,
     _verify_own_reservation_slots,
@@ -403,7 +405,10 @@ async def test_error_policy_never_verifies_operator_mutable_queue_caps(
 ) -> None:
     """A queue-cap bucket a reused registry still carries is operator-mutable
     live state: the shape gate covers only this worker's own declarations, so a
-    concurrent ``taskq queues set-max-concurrent`` can never fail a boot."""
+    concurrent ``taskq queues set-max-concurrent`` can never fail a boot. A
+    queue-partition bucket is excluded for the same reason, one namespace further:
+    its row set is a function of the tenants this worker admitted, not of a
+    declaration, and its reconcile is fenced where it is used."""
     sync = _Recorder()
     verify = _Recorder()
     monkeypatch.setattr("taskq.ratelimit.sync_slots", sync)
@@ -411,11 +416,25 @@ async def test_error_policy_never_verifies_operator_mutable_queue_caps(
     deps = _deps(_StarvedThenHealthyPool(), policy="error")
     own = _reservation("res_a")
     queue_cap = _reservation(queue_concurrency_reservation_name("critical"))
+    partition = _reservation(queue_partition_bucket_name("critical", "tenant-a"))
 
-    await _verify_own_reservation_slots(deps, [own, queue_cap])
+    await _verify_own_reservation_slots(deps, [own, queue_cap, partition])
 
     assert sync.calls[0][0] == ([own], deps.worker_pool)
     assert verify.calls[0][0] == ([own], deps.dispatcher_pool)
+
+
+@pytest.mark.asyncio
+async def test_a_partition_bucket_is_never_a_static_own_reservation() -> None:
+    """The boot's own-reservations collection rule, stated once: the internal merge
+    and partition namespaces are never "a declaration this boot materializes"."""
+    assert _is_static_own_reservation(_reservation("res_a"))
+    assert not _is_static_own_reservation(
+        _reservation(queue_concurrency_reservation_name("critical"))
+    )
+    assert not _is_static_own_reservation(
+        _reservation(queue_partition_bucket_name("critical", "tenant-a"))
+    )
 
 
 @pytest.mark.asyncio

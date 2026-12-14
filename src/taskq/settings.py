@@ -68,6 +68,7 @@ from taskq.constants import (
     DEFAULT_KEYED_ROW_RECLAIM_BATCH_SIZE,
     DEFAULT_KEYED_ROW_RECLAIM_PERIOD,
     DEFAULT_MAX_KEYED_RESERVATIONS,
+    DEFAULT_MAX_PARTITION_RESERVATIONS,
     DEFAULT_MAX_RETRY_BACKOFF,
     DEFAULT_PRUNE_BATCH_SIZE,
     DEFAULT_PRUNE_RETENTION,
@@ -2515,6 +2516,21 @@ class WorkerSettings(TaskQSettings):
         "reservations only. Tune to your workload's expected key cardinality; "
         "like max_keyed_reservations the guardrail is per process and does "
         "not scale with the replica count.",
+    )
+    max_partition_reservations: int = Field(
+        default=DEFAULT_MAX_PARTITION_RESERVATIONS,
+        ge=1,
+        description="TASKQ_MAX_PARTITION_RESERVATIONS. Guardrail on the number "
+        "of distinct queue-partition reservations tracked in memory, one per "
+        "distinct (round-robin queue, fairness key) pair this worker has "
+        "admitted. When the limit is reached, new partitions raise "
+        "ReservationUnavailable. Independent from max_keyed_reservations and "
+        "max_keyed_rate_limits: partition buckets are created by the "
+        "admission path out of caller-controlled fairness key cardinality, so "
+        "a shared budget would let a noisy tenant population evict or refuse "
+        "a user's declared keyed reservations. Like the other keyed "
+        "guardrails it is per process and does not scale with the replica "
+        "count.",
     )
 
     # -- Prometheus standalone metrics server ------------------

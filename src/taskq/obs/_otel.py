@@ -135,6 +135,8 @@ __all__ = [
     "record_leader_lease_expires_in_seconds",
     "record_lease_renewal_skipped",
     "record_lock_expires_in_seconds",
+    "record_partition_denial",
+    "record_partition_reconciliation",
     "record_process_duration",
     "record_progress_flush_failure",
     "record_progress_publish_failure",
@@ -2631,6 +2633,60 @@ def record_ratelimit_denial(backend: str) -> None:
             "dimension (caller-controlled cardinality)."
         ),
     ).add(1, {"backend": backend})
+
+
+def record_partition_denial(queue: str, reason: str) -> None:
+    """Bump the queue.partition_denials counter.
+
+    Called where a worker records that it fielded a per-partition admission
+    denial, beside the denial log line describing the same event. ``queue`` is
+    label-capped (:func:`_bounded_queue`), and ``reason`` is the denial's own
+    bounded kind: ``concurrency`` (the partition's budget is fully held, so
+    waiting helps) or ``key_capacity`` (this worker is at its tracked-partition
+    guardrail, so only an operator can unblock a NEW partition). The partition
+    itself is deliberately not a dimension: its identity comes from a
+    caller-controlled fairness key, so a per-tenant label would reintroduce the
+    unbounded-cardinality class the queue-label cap exists to prevent.
+    Respects ``_otel_enabled``, no-op when False.
+    """
+    if not _otel_enabled:
+        return
+    _lazy_counter(
+        "taskq.queue.partition_denials",
+        description=(
+            "Per-partition admission denials. Attributes: queue (capped -- see "
+            "_bounded_queue) and reason ('concurrency' | 'key_capacity'). "
+            "Partition identities are not a dimension (caller-controlled "
+            "fairness-key cardinality)."
+        ),
+    ).add(1, {"queue": _bounded_queue(queue), "reason": reason})
+
+
+def record_partition_reconciliation(queue: str, outcome: str) -> None:
+    """Bump the queue.partition_capacity_reconciliations counter.
+
+    Called for every attempt to bring one partition bucket's slot rows in line
+    with the queue's stored ``max_concurrent_per_key``. ``outcome`` is the
+    bounded verdict the reconcile itself decided: ``created`` / ``grown`` /
+    ``shrunk`` / ``unchanged`` (the rows now match the budget), ``rejected``
+    (the authority fence refused a stale budget) or ``retired`` (the budget is
+    gone and the bucket was drained). ``rejected`` climbing means an operator is
+    changing the budget faster than the fleet's refresh can follow; ``retired``
+    on a queue nobody cleared means a queue row is being deleted underneath
+    running work. ``queue`` is label-capped like every other queue dimension.
+    Respects ``_otel_enabled``, no-op when False.
+    """
+    if not _otel_enabled:
+        return
+    _lazy_counter(
+        "taskq.queue.partition_capacity_reconciliations",
+        description=(
+            "Queue-partition capacity reconciliations and their verdicts. "
+            "Attributes: queue (capped -- see _bounded_queue) and outcome "
+            "('created' | 'grown' | 'shrunk' | 'unchanged' | 'rejected' | "
+            "'retired')."
+        ),
+    ).add(1, {"queue": _bounded_queue(queue), "outcome": outcome})
 
 
 _INTERRUPTED_RELEASE_HISTORY_LIMIT: Final[int] = 4096

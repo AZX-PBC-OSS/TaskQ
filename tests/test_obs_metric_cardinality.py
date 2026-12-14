@@ -147,3 +147,35 @@ def test_heartbeat_consecutive_failures_gauge_has_one_series_per_process(
     attributes = dict(observations[0].attributes or {})
     assert not set(attributes.values()) & set(identities)
     assert observations[0].value == 3
+
+
+# ── the queue-partition counters ────────────────────────────────────
+
+
+def test_partition_counters_label_only_the_queue_and_a_fixed_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A partition's identity comes from a caller-controlled fairness key, so
+    neither partition counter may carry it: the denial counter's dimensions are
+    exactly the (bounded) queue and a fixed reason, and the reconciliation
+    counter's are the (bounded) queue and a fixed outcome. The failure this pins
+    is one label away: ``partition_digest`` or the bucket name as a dimension
+    would mint a time series per tenant on every worker restart."""
+    reader = InMemoryMetricReader()
+    meter = MeterProvider(metric_readers=[reader]).get_meter("taskq-partition-cardinality")
+    monkeypatch.setattr(otel_mod, "get_meter", lambda: meter)
+    monkeypatch.setattr(otel_mod, "_otel_enabled", True)
+
+    otel_mod.record_partition_denial("invoices", "concurrency")
+    otel_mod.record_partition_denial("invoices", "key_capacity")
+    otel_mod.record_partition_reconciliation("invoices", "shrunk")
+
+    denials = _data_points(reader, "taskq.queue.partition_denials")
+    assert {tuple(sorted(dict(p.attributes or {}).items())) for p in denials} == {  # type: ignore[attr-defined]  # Why: every instrument under test is a counter.
+        (("queue", "invoices"), ("reason", "concurrency")),
+        (("queue", "invoices"), ("reason", "key_capacity")),
+    }
+    reconciliations = _data_points(reader, "taskq.queue.partition_capacity_reconciliations")
+    assert [dict(p.attributes or {}) for p in reconciliations] == [  # type: ignore[attr-defined]
+        {"queue": "invoices", "outcome": "shrunk"}
+    ]

@@ -103,7 +103,11 @@ from taskq.progress._flush import _flush_buffer, _flush_buffer_immediate
 from taskq.progress._publish import _publish_state_change_event
 from taskq.ratelimit._dependency_guards import rate_limit_dependency_exceptions
 from taskq.ratelimit.composition import AcquiredResource
-from taskq.ratelimit.refs import KeyedRateLimitRef, KeyedReservationRef
+from taskq.ratelimit.refs import (
+    KeyedRateLimitRef,
+    KeyedReservationRef,
+    QueuePartitionReservationRef,
+)
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.ratelimit.sliding_window import SlidingWindow
@@ -257,7 +261,9 @@ async def _acquire_for_actor_with_denial_retry(
     registry: RateLimitRegistry,
     *,
     rate_limits: Sequence[str | KeyedRateLimitRef | TokenBucket | SlidingWindow],
-    reservations: Sequence[str | KeyedReservationRef | ConcurrencyReservation],
+    reservations: Sequence[
+        str | KeyedReservationRef | QueuePartitionReservationRef | ConcurrencyReservation
+    ],
     job_id: UUID,
     worker_id: UUID,
     payload: dict[str, object] | BaseModel | None,
@@ -287,8 +293,9 @@ async def _acquire_for_actor_with_denial_retry(
     before, its hint and doctrine unchanged.
 
     Re-raised immediately, never retried: a ``source != "reservation"``
-    denial (a rate limit's own decision) and every non-denial exception
-    keep their existing routing.
+    denial (a rate limit's own decision), a ``key_capacity`` guardrail (only
+    an operator can admit a new key), and every non-denial exception keep
+    their existing routing.
     """
     last_attempt = _denial_retry_attempts(settings)
     for attempt in range(last_attempt + 1):
@@ -305,7 +312,11 @@ async def _acquire_for_actor_with_denial_retry(
                 settings=settings,
             )
         except ReservationUnavailable as exc:
-            if exc.source != "reservation" or attempt == last_attempt:
+            if (
+                exc.source != "reservation"
+                or exc.reason == "key_capacity"
+                or attempt == last_attempt
+            ):
                 raise
             if attempt == 0:
                 job_log.debug(
@@ -647,7 +658,10 @@ async def _acquire_rate_limits_or_route_denial(
     payload_type: type[BaseModel],
     rate_limit_registry: RateLimitRegistry | None,
     rate_limits: Sequence[str | KeyedRateLimitRef | TokenBucket | SlidingWindow] | None,
-    reservations: Sequence[str | KeyedReservationRef | ConcurrencyReservation] | None,
+    reservations: Sequence[
+        str | KeyedReservationRef | QueuePartitionReservationRef | ConcurrencyReservation
+    ]
+    | None,
     redis_client: "redis_async.Redis | None",
     worker_pool: asyncpg.Pool | None,
     clock: Clock,
@@ -675,9 +689,9 @@ async def _acquire_rate_limits_or_route_denial(
     _rl_limits: Sequence[str | KeyedRateLimitRef | TokenBucket | SlidingWindow] = (
         rate_limits if rate_limits is not None else ()
     )
-    _rl_reservations: Sequence[str | KeyedReservationRef | ConcurrencyReservation] = (
-        reservations if reservations is not None else ()
-    )
+    _rl_reservations: Sequence[
+        str | KeyedReservationRef | QueuePartitionReservationRef | ConcurrencyReservation
+    ] = reservations if reservations is not None else ()
     _needs_acquire = bool(_rl_limits or _rl_reservations) and rate_limit_registry is not None
 
     # Resolve the typed model before rate-limit acquisition: an invalid payload must not
@@ -1295,7 +1309,10 @@ async def consume_one_job(
     validated_payload: BaseModel | None = None,
     rate_limit_registry: RateLimitRegistry | None = None,
     rate_limits: Sequence[str | KeyedRateLimitRef | TokenBucket | SlidingWindow] | None = None,
-    reservations: Sequence[str | KeyedReservationRef | ConcurrencyReservation] | None = None,
+    reservations: Sequence[
+        str | KeyedReservationRef | QueuePartitionReservationRef | ConcurrencyReservation
+    ]
+    | None = None,
     redis_client: "redis_async.Redis | None" = None,
     worker_pool: asyncpg.Pool | None = None,
     settings: WorkerSettings | None = None,

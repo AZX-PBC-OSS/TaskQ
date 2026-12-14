@@ -1940,6 +1940,31 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     worker_id=str(ctx.worker_id),
                     error=repr(exc),
                 )
+        if rl.has_partition_reservations:
+            try:
+                # Why its own setting: partition buckets come from
+                # caller-controlled fairness-key cardinality, so their tracked
+                # entries and pending reclaims share a ceiling with neither
+                # keyed reservations nor keyed rate limits. One noisy tenant
+                # population must not be able to evict (or refuse) a user's
+                # declared keyed reservations, and the reverse.
+                evicted = rl.evict_idle_partition_reservations(
+                    idle_for=_KEYED_IDLE_THRESHOLD,
+                    max_pending_reclaims=ctx.deps.settings.max_partition_reservations,
+                )
+                if evicted:
+                    log.debug(
+                        "sweep-evicted-idle-partition-reservations",
+                        kind="evict_idle_partition_reservations",
+                        count=evicted,
+                    )
+            except Exception as exc:
+                log.warning(
+                    "sweep-evict-idle-partition-reservations-failed",
+                    kind="evict_idle_partition_reservations_failed",
+                    worker_id=str(ctx.worker_id),
+                    error=repr(exc),
+                )
         # The evictions above drop registry entries only; the evicted
         # buckets' reservation_slots rows are deleted by the drain, on
         # this same non-leader-gated path (the pending set is this

@@ -46,7 +46,8 @@ from taskq.backend._protocol import JobId, JobRow
 from taskq.backend._records import _job_row_from_record
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
-from taskq.ratelimit.refs import KeyedReservationRef
+from taskq.constants import normalize_fairness_key, queue_partition_bucket_name
+from taskq.ratelimit.refs import KeyedReservationRef, QueuePartitionPolicy
 from taskq.ratelimit.registry import RateLimitRegistry, queue_concurrency_reservation_name
 from taskq.ratelimit.reservation import ConcurrencyReservation, SlotLease, sync_slots
 from taskq.retry import RetryPolicy
@@ -2301,3 +2302,162 @@ async def test_a_node_that_can_never_run_never_holds_its_runs_seat(
             f'DELETE FROM "{wf_schema}".reservation_slots WHERE bucket_name = $1',  # noqa: S608
             bucket,
         )
+
+
+# ── the queue's per-partition budget on the workflow path ──────────────
+
+
+async def _write_partition_budget(
+    conn: asyncpg.Connection, schema: str, queue: str, budget: int
+) -> None:
+    """The stored per-partition budget of one round-robin queue, no queue cap."""
+    await conn.execute(
+        f'INSERT INTO "{schema}".queues (name, mode, max_concurrent_per_key) '  # noqa: S608  # Why: the fixture's own validated identifier; values are $-bound.
+        "VALUES ($1, 'round_robin', $2) ON CONFLICT (name) DO UPDATE SET "
+        "mode = EXCLUDED.mode, max_concurrent_per_key = EXCLUDED.max_concurrent_per_key",
+        queue,
+        budget,
+    )
+
+
+async def test_a_partition_only_capped_queue_admits_the_node_through_its_budget(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str, pg_dsn: str
+) -> None:
+    """A queue whose ONLY cap is ``max_concurrent_per_key`` declares no bucket
+    anywhere, so the gate's emptiness check must still run admission: the node
+    takes the partition's slot, executes, and releases it. If the partition term
+    were missing from that check the node would be admitted unprotected, which no
+    assertion on the actor's own buckets could catch."""
+    suffix = _suffix()
+    name = f"partition_only_{suffix}"
+    app = _leaf_app(name)
+    await _seed_actor_config(wf_conn, wf_schema, "wf")
+    worker_id = await _register_capable_worker(wf_pool, wf_schema, pg_dsn)
+    deps = _deps(wf_pool, wf_schema)
+    backend = _backend(deps)
+    registry = _registry(wf_schema)
+    await _create_run(wf_pool, wf_schema, app, name)
+    claimed = await _claim_next(wf_pool, wf_schema, worker_id)
+    await _write_partition_budget(wf_conn, wf_schema, claimed.queue, 1)
+    registry.set_queue_partition_policies(
+        {claimed.queue: QueuePartitionPolicy(mode="round_robin", max_concurrent_per_key=1)}
+    )
+    partition_bucket = queue_partition_bucket_name(
+        claimed.claimed_routing_queue or claimed.queue,
+        normalize_fairness_key(claimed.fairness_key),
+    )
+
+    gate = await _gate(registry, claimed, wf_pool, wf_schema, worker_id)
+
+    assert gate.denied is None and gate.conflict is None and gate.header is not None, (
+        "a partition-only capped queue must be admitted by the gate, not skipped"
+    )
+    assert [handle.name for handle in gate.acquired] == [partition_bucket]
+    assert await wf_pool.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".reservation_slots '  # noqa: S608  # Why: the fixture's own validated identifier.
+        "WHERE bucket_name = $1 AND job_id = $2",
+        partition_bucket,
+        claimed.id,
+    ), "the admitted node does not hold its partition's slot"
+
+    outcome = await _dispatch_flow_job(
+        deps=deps,
+        backend=backend,
+        job=claimed,
+        worker_id=worker_id,
+        enqueuer=_NoEnqueuer(),
+        flow_seam=_seam(),
+        flow_slot=(gate.acquired, gate.registry),
+        header=gate.header,
+    )
+
+    assert outcome == "succeeded"
+    assert not await wf_pool.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".reservation_slots '  # noqa: S608
+        "WHERE bucket_name = $1 AND job_id = $2",
+        partition_bucket,
+        claimed.id,
+    ), "the partition slot outlived the node's completion"
+    assert (
+        await wf_pool.fetchval(
+            f'SELECT count(*) FROM "{wf_schema}".reservation_slots WHERE bucket_name = $1',  # noqa: S608
+            partition_bucket,
+        )
+        == 1
+    ), "the bucket must keep its row, free for the next node of the same tenant"
+
+
+async def test_a_saturated_partition_parks_the_node_as_a_capacity_denial(
+    wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str, pg_dsn: str
+) -> None:
+    """A node whose partition is fully held is denied and snoozed as a capacity
+    denial: the row parks for the retry hint with the partition bucket named on
+    its stamp (never the fairness key), and the budget it could not take is the
+    queue it was ROUTED through, not the label a re-pended row still carries."""
+    suffix = _suffix()
+    routing_queue = f"routing-part-{suffix}"
+    name = f"partition_denied_{suffix}"
+    app = _leaf_app(name)
+    await _seed_actor_config(wf_conn, wf_schema, "wf")
+    worker_id = await _register_capable_worker(wf_pool, wf_schema, pg_dsn)
+    deps = _deps(wf_pool, wf_schema)
+    backend = _backend(deps)
+    registry = _registry(wf_schema)
+    await _create_run(wf_pool, wf_schema, app, name)
+    claimed = await _claim_next(wf_pool, wf_schema, worker_id)
+
+    # The production moved-actor tail: the node is RUNNING when the move lands,
+    # the re-pend keeps the historical label, and the reclaim routes through the
+    # actor's new queue.
+    await move_actor_queue(wf_conn, "wf", routing_queue, schema=wf_schema)
+    assert (
+        await backend.mark_retry_after(
+            claimed.id,
+            worker_id,
+            timedelta(0),
+            attempt=claimed.attempt,
+            claim_epoch=claimed.claim_epoch,
+        )
+        == "scheduled"
+    )
+    job = await _claim_next(wf_pool, wf_schema, worker_id, queues=[routing_queue])
+    assert job.claimed_routing_queue == routing_queue
+    assert job.queue == "default", "the row's own label is the audit trail"
+
+    await _write_partition_budget(wf_conn, wf_schema, routing_queue, 1)
+    registry.set_queue_partition_policies(
+        {routing_queue: QueuePartitionPolicy(mode="round_robin", max_concurrent_per_key=1)}
+    )
+    partition_bucket = queue_partition_bucket_name(
+        routing_queue, normalize_fairness_key(job.fairness_key)
+    )
+    holder = ConcurrencyReservation(
+        name=partition_bucket, slots=1, lease=timedelta(seconds=30), schema=wf_schema
+    )
+    await sync_slots([holder], wf_pool, schema=wf_schema)
+    rival = JobId(new_uuid())
+    await wf_pool.execute(
+        f'INSERT INTO "{wf_schema}".jobs '  # noqa: S608  # Why: the fixture's own validated identifier; values are $-bound.
+        "(id, actor, queue, payload, status, step_key, metadata, max_attempts, "
+        "retry_kind) VALUES ($1, 'rival', $2, '{}'::jsonb, 'running', 'hold', "
+        "'{}'::jsonb, 1, 'transient')",
+        rival,
+        routing_queue,
+    )
+    await holder.acquire(rival, worker_id, wf_pool)
+
+    gate = await _gate(registry, job, wf_pool, wf_schema, worker_id)
+
+    assert gate.denied is not None
+    assert gate.denied.bucket_name == partition_bucket, (
+        "the denial must name the ROUTING queue's partition bucket; naming the "
+        "retired label's bucket is the budget bypass this pins"
+    )
+    assert gate.denied.reason == "concurrency"
+    _delay, outcome, denial_reason = _flow_denial_terms(gate, job)
+    assert (outcome, denial_reason) == ("reservation_denied", "capacity")
+    await _snooze_flow_denial(backend, job, worker_id, deps, gate)
+    row = await _job_columns(wf_pool, wf_schema, job.id)
+    assert row["rate_limit_blocked_count"] == 1
+    assert row["snooze_count"] == 0
+    assert _meta(row)["released_bucket"] == partition_bucket
