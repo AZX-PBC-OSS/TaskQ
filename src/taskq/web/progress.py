@@ -2111,8 +2111,10 @@ def create_router(
                         "the admin portal answered a progress stream with "
                         "no Redis client (503 redis_not_configured): the "
                         "dashboard falls back to polling the per-job state "
-                        "endpoint. Set TASKQ_REDIS_URL and pass the client "
-                        "to create_router to restore live SSE progress"
+                        "endpoint. Configure Redis on the wired TaskQ client "
+                        "(without enable_redis=False) or pass a Redis client "
+                        "to create_router to enable live SSE progress; no "
+                        "action is needed if Postgres-only polling is intended"
                     ),
                 )
             return _OrjsonJSONResponse(  # pyright: ignore[reportReturnType]  # Why: FastAPI accepts any Response subclass here; the JSON response is returned for the 503 before SSE upgrade.

@@ -1243,7 +1243,9 @@ def _warn_if_actor_fire_policies_unwired(bundle: AdminBundle, *, backend_configu
     )
 
 
-def _warn_if_redis_unwired(bundle: AdminBundle, redis_client: Any | None) -> None:
+def _warn_if_redis_unwired(
+    bundle: AdminBundle, redis_client: Any | None, *, client: "TaskQ | None"
+) -> None:
     """Disclose an admin surface that lost its Redis client, once per bundle.
 
     TaskQ configured Redis but the final wiring carries no client, so the
@@ -1252,6 +1254,12 @@ def _warn_if_redis_unwired(bundle: AdminBundle, redis_client: Any | None) -> Non
     dashboard keeps working, a degradation the operator otherwise discovers
     only by staring at the mode badge. A deployment with no TaskQ Redis
     configured at all is the legitimate polling mode; only the gap is loud.
+
+    A wired client that was explicitly built with ``enable_redis=False`` is
+    the other legitimate polling mode: it has no client to wire and nothing
+    is missing. That case does not latch the disclosure, so a bundle torn
+    down and rebound later to a Redis-enabled client nobody configured still
+    warns once.
     """
     # Why the ignore: the flag is this module's own bookkeeping on its own
     # dataclass; pyright scopes a leading underscore to the declaring class,
@@ -1260,22 +1268,44 @@ def _warn_if_redis_unwired(bundle: AdminBundle, redis_client: Any | None) -> Non
         return
     if bundle.settings.redis_url is None or redis_client is not None:
         return
+    # Why getattr: the admin package stays importable without the TaskQ client
+    # (whose module builds the worker), so the flag is read off the instance
+    # rather than named by an isinstance check, and the client keeps the
+    # decision private with no public surface carrying it. Only an explicit
+    # False opts out; a missing attribute or any other value is a Redis-enabled
+    # client.
+    if client is not None and getattr(client, "_enable_redis", True) is False:
+        return
     bundle._redis_warning_emitted = True  # pyright: ignore[reportPrivateUsage]  # Why: as above; one emission per bundle across repeated setup calls.
+    consequence = (
+        "the per-job progress stream answers 503 redis_not_configured and "
+        "every job page polls Postgres instead of streaming"
+    )
+    if client is None:
+        remedy = (
+            "TaskQ has Redis configured (TASKQ_REDIS_URL is set) but the "
+            "admin wiring carries no client: pass it as "
+            "create_router(redis_client=...) or "
+            "setup_admin_state(app, bundle, redis_client=...), or wire a "
+            f"TaskQ client with create_router(client=...); without it {consequence}"
+        )
+    else:
+        # The host already wired a client, so the remedy names what that
+        # client is missing instead of telling it to wire one it has.
+        remedy = (
+            "this router is wired to a TaskQ client with no Redis "
+            "configuration, so the client opened none: rebuild the client "
+            "with the shared settings or an explicit redis_url, or with "
+            "enable_redis=False if Postgres-only progress is intended; "
+            f"without it {consequence}"
+        )
     logger.warning(
         "admin-ui-no-redis-client",
         detail=(
             "the admin portal has no Redis client: live SSE progress "
             "is unavailable, the dashboard falls back to polling"
         ),
-        remedy=(
-            "TaskQ has Redis configured (TASKQ_REDIS_URL is set) but the "
-            "admin wiring carries no client: pass it as "
-            "create_router(redis_client=...) or "
-            "setup_admin_state(app, bundle, redis_client=...), or wire a "
-            "TaskQ client with create_router(client=...); without it the "
-            "per-job progress stream answers 503 redis_not_configured and "
-            "every job page polls Postgres instead of streaming"
-        ),
+        remedy=remedy,
     )
 
 
@@ -1638,7 +1668,7 @@ def setup_admin_state(
             ),
         )
 
-    _warn_if_redis_unwired(bundle, resolved_redis_client)
+    _warn_if_redis_unwired(bundle, resolved_redis_client, client=resolved_client)
     _warn_if_actor_fire_policies_unwired(
         bundle, backend_configured=resolved_client is not None or bound_backend is not None
     )

@@ -1061,9 +1061,9 @@ that gates the **progress stream**; it says nothing about the jobs page's
 
 | Badge label | `data-mode` value | Meaning |
 |---|---|---|
-| **real-time mode** | `realtime` | Redis is configured and reachable: per-job progress streams over SSE. |
-| **polling mode** | `polling` | No `TASKQ_REDIS_URL` configured: per-job progress is polled from Postgres. |
-| **polling mode (Redis unavailable)** | `polling-degraded` | `TASKQ_REDIS_URL` is set but Redis is not answering: per-job progress falls back to polling until it is. |
+| **real-time mode** | `realtime` | A Redis client is configured and reachable: per-job progress streams over SSE. |
+| **polling mode** | `polling` | No Redis client is configured, including an explicit client opt-out: per-job progress is polled from Postgres. |
+| **polling mode (Redis unavailable)** | `polling-degraded` | A Redis client is configured but is not answering: per-job progress falls back to polling until it is. |
 
 The server re-checks Redis health every 5 seconds, caching the verdict in the
 app's active admin bundle (`AdminBundle.redis_health_cache`, published on
@@ -1106,18 +1106,27 @@ contract, and the Node harnesses pin each clause as a user-visible behavior:
 
 ### Serving the portal without a Redis client
 
-The Redis client is what turns on live SSE progress: `TASKQ_REDIS_URL` builds it, and the admin
-router must receive it as `create_router(redis_client=...)` so `setup_admin_state` puts it on
-`app.state` (`taskq ui serve` wires both automatically). Two log lines tell you where a
-deployment stands:
+The Redis client is what turns on live SSE progress: either wire a Redis-configured `TaskQ`
+client via `create_router(client=tq)` (which supplies its own live Redis client and cannot be
+combined with `redis_client=`), or on raw wiring pass the Redis handle directly as
+`create_router(redis_client=...)` / `setup_admin_state(app, bundle, redis_client=...)` so
+`setup_admin_state` puts it on `app.state` (`taskq ui serve` wires both automatically). Two log
+lines tell you where a deployment stands:
 
 | Log line | When | Meaning |
 |---|---|---|
-| `admin-ui-no-redis-client` | readiness (`setup_admin_state`), once per bundle | TaskQ has Redis configured (`TASKQ_REDIS_URL` is set) but the wiring resolved no client: the gap. Set the client through `create_router`/`setup_admin_state`, or wire a `TaskQ` client, to close it. |
+| `admin-ui-no-redis-client` | readiness (`setup_admin_state`), once per bundle | TaskQ has Redis configured (`TASKQ_REDIS_URL` is set) but the wiring resolved no Redis handle and did not opt out: the gap. Pass `redis_client=...` on raw wiring, wire a Redis-configured `TaskQ` client via `client=...` (with shared settings or a `redis_url`, and without a separate `redis_client=`), or pass `enable_redis=False` if Postgres-only progress is intended. |
 | `progress-stream-polling-degraded` | first refused progress stream, once per router | The progress stream answered `503 redis_not_configured` and the dashboard polls the state endpoint instead. Fires with or without `TASKQ_REDIS_URL`; it names what actually happened. |
 
 A deployment with no TaskQ Redis configured at all is the legitimate polling mode: the badge
-reads `polling mode` accurately and no startup warning fires.
+reads `polling mode` accurately and no startup warning fires. A client wired into the admin that
+was explicitly built with `enable_redis=False` is the same intentional mode even when the shared
+settings carry `TASKQ_REDIS_URL`: the portal reads the client's own opt-out and emits no
+`admin-ui-no-redis-client` startup warning, because that client was deliberately opted out of
+Redis and nothing is missing. The first refused progress stream still emits
+`progress-stream-polling-degraded`, as described above. A client left at the default
+`enable_redis=True` with no Redis configuration is not that case and still warns: it is a
+Redis-enabled client nobody gave Redis configuration.
 
 ### Real-time mode (Redis configured)
 
@@ -1324,9 +1333,9 @@ by route handlers.
 
 | Badge label | `data-mode` | Meaning |
 |---|---|---|
-| **real-time mode** | `realtime` | Redis configured and reachable; per-job progress streams over Redis pub/sub |
-| **polling mode** | `polling` | No `TASKQ_REDIS_URL` configured; per-job progress is polled |
-| **polling mode (Redis unavailable)** | `polling-degraded` | Redis configured but unreachable; per-job progress falls back to polling |
+| **real-time mode** | `realtime` | Redis client configured and reachable; per-job progress streams over Redis pub/sub |
+| **polling mode** | `polling` | No Redis client configured, including an explicit client opt-out; per-job progress is polled |
+| **polling mode (Redis unavailable)** | `polling-degraded` | Redis client configured but unreachable; per-job progress falls back to polling |
 
 Pages that poll refresh their tables in every mode; see [How pages refresh](#how-pages-refresh).
 
