@@ -560,15 +560,23 @@ TASKQ_REDIS_URL=redis://redis.internal:6379/0
 `TASKQ_REDIS_URL` alone does not give the portal live progress: the admin router must receive
 the Redis client itself, as `create_router(redis_client=...)`, so `setup_admin_state` puts it on
 `app.state` for the progress stream to subscribe with. `taskq ui serve` wires both from the same
-setting; a host application mounting the router itself must pass both halves. The two failure
-shapes, and the log lines that name them:
+setting; a host application mounting the router itself must pass both halves. The polling and
+misconfiguration shapes, and the log lines that name them:
 
 - **Redis configured, client not wired** (the misconfiguration): the portal boots with one
   `admin-ui-no-redis-client` warning; live SSE progress is unavailable, the dashboard falls back
   to polling, and the job pages show the `polling mode` badge. Fix: pass the client to
   `create_router`.
-- **No TaskQ Redis configured at all** (legitimate polling mode): no warning. The job pages show
-  the `polling mode` badge, and the first refused progress stream logs
+- **Redis configured, wired client opted out** (`TaskQ(..., enable_redis=False)`): no startup
+  warning. The client deliberately opens no Redis connection even though the shared settings
+  carry `TASKQ_REDIS_URL`, so this is intentional Postgres-only progress rather than a gap. The
+  job pages show the `polling mode` badge, and the first refused progress stream still logs
+  `progress-stream-polling-degraded` once.
+- **Redis configured, wired client left enabled without Redis configuration** (the client-wiring
+  misconfiguration): one `admin-ui-no-redis-client` warning. Give that client the shared settings
+  or a `redis_url`, or pass `enable_redis=False` if Postgres-only progress is intended.
+- **No TaskQ Redis configured at all** (legitimate polling mode): no startup warning. The job
+  pages show the `polling mode` badge, and the first refused progress stream logs
   `progress-stream-polling-degraded` once, naming the `503 redis_not_configured` answer and the
   polling fallback. Polling pages are first-class: an unchanged poll tick downloads nothing
   (conditional `If-None-Match` on the progress sequence, answered `304`) and writes nothing to

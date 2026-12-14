@@ -1481,6 +1481,11 @@ class TaskQ:
         self._pool_command_timeout: float | None = None
         self._redis_url = effective_redis_url
         self._redis_protocol: RedisProtocol | None = effective_redis_protocol
+        # The opt-out decision itself, kept because ``redis_configured`` answers
+        # False both for an opted-out client and for a Redis-enabled client
+        # nobody gave Redis configuration: only this flag tells an intentional
+        # Postgres-only deployment apart from a miswiring.
+        self._enable_redis: bool = enable_redis
         self._redis_client: "redis_async.Redis | None" = redis_client  # type: ignore[type-arg]  # noqa: UP037  # Why: erasure boundary, redis_async is under TYPE_CHECKING; string annotation avoids runtime import. type-arg: redis-py stubs expose Redis as an unparameterised generic. The caller-supplied client is stored here and forwarded to JobsClient without entering it on the exit stack.
         self._redis_factory: RedisFactory | None = redis_factory
         # The live factory-built Redis client this client owns outright: the
@@ -1642,7 +1647,9 @@ class TaskQ:
                     redis_url=self._redis_url,
                     redis_protocol=self._redis_protocol,
                     suppress_redis=(
-                        self._redis_client is not None or self._redis_factory is not None
+                        self._redis_client is not None
+                        or self._redis_factory is not None
+                        or not self._enable_redis
                     ),
                     caller_owned_connections=not self._pool_bound_is_ours,
                 ).settings
