@@ -1,7 +1,7 @@
 """Shared Postgres + Dragonfly container pair per pytest invocation.
 
-Module-level imports stay stdlib-only; ``filelock``, ``docker``, and
-``testcontainers`` are imported lazily inside the helpers that use them.
+Module-level imports stay stdlib and ``taskq``-internal; ``filelock``, ``docker``,
+and ``testcontainers`` are imported lazily inside the helpers that use them.
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Protocol, cast
 
-from taskq._json import dumps_str
+from taskq._json import dumps_str, loads_strict_json_object
 from taskq._json import loads as _json_loads
 
 # Disable Ryuk so the creator xdist worker exiting does not reap containers shared by sibling workers.
@@ -349,9 +349,17 @@ def skip_test_without_shared_kernel(*, feature: str) -> None:
 
 
 def container_running(container_id: str) -> bool:
+    """Whether *container_id* is running, distinguishing absence from a fault.
+
+    Only ``NotFound`` means the container is gone. Every other daemon or socket
+    error propagates, because a transient fault read as "not running" makes the
+    caller retire a pair that is still serving its siblings.
+    """
+    from docker.errors import NotFound
+
     try:
         return _docker_client().containers.get(container_id).status == "running"
-    except _docker_errors():
+    except NotFound:
         return False
 
 
@@ -376,7 +384,8 @@ def _log_teardown_error(*, action: str, target: str, exc: BaseException) -> None
     line = f"[TaskQ] event=teardown-error action={action} target={target} error={detail}"
     with suppress(OSError, ValueError):
         print(line, file=sys.stderr)
-    with suppress(OSError, ValueError):
+    # A warning-as-error filter must not replace the teardown result or mask a primary error.
+    with suppress(OSError, ValueError, RuntimeWarning):
         warnings.warn(line, RuntimeWarning, stacklevel=2)
 
 
@@ -661,19 +670,33 @@ def start_shared_services() -> SharedServices:
         raise
 
 
-def stop_shared_services(info: SharedServices) -> None:
+def stop_shared_services(info: SharedServices) -> bool:
+    """Remove both pair containers and report whether the pair is fully gone.
+
+    A caller cannot forget a pair it failed to remove: the boolean is what keeps
+    the published record around for the next acquisition to retry. Each target is
+    attempted independently, so one refusal never strands the sibling.
+    """
     from docker.errors import NotFound
 
     try:
         containers = _docker_client().containers
-    except NotFound:
-        return
     except (*_docker_errors(), OSError) as exc:
         _log_teardown_error(action="connect", target="pair", exc=exc)
-        return
+        return False
+    all_removed = True
     for container_id in (info.pg_container_id, info.redis_container_id):
-        with _teardown_step(action="remove-container", target=_short_container_id(container_id)):
+        try:
             remove_container_with_volumes(containers.get(container_id))
+        except NotFound:
+            # Already gone, which is a completed removal.
+            pass
+        except (*_docker_errors(), OSError) as exc:
+            _log_teardown_error(
+                action="remove-container", target=_short_container_id(container_id), exc=exc
+            )
+            all_removed = False
+    return all_removed
 
 
 def services_have_live_owner(info: SharedServices) -> bool:
@@ -734,21 +757,43 @@ def _holder_registry(state_dir: Path) -> Generator[Path, None, None]:
         yield state_dir / _HOLDERS_FILENAME
 
 
-def _read_holders(path: Path) -> dict[str, list[int]]:
-    raw: object = None
-    with suppress(OSError, ValueError):
-        raw = _json_loads(path.read_text(encoding="utf-8"))
-    if not isinstance(raw, dict):
-        return {}
+def _read_holders(path: Path, *, allow_missing: bool) -> dict[str, list[int]]:
+    """Read the live holders of each container, refusing state it cannot trust.
+
+    Both callers rewrite the whole file, so every entry is validated before any of
+    it is believed: corrupt state must raise, never read as "nobody holds this
+    pair", which would let a release stop containers a sibling worker still uses.
+    ``allow_missing`` is for the claim path, which creates the file on first use.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        if allow_missing:
+            return {}
+        raise
+    registry = loads_strict_json_object(text, what=f"holder registry {path}")
     holders: dict[str, list[int]] = {}
-    for key, value in cast("dict[object, object]", raw).items():
-        if not isinstance(value, list):
-            continue
-        live = [
-            pid for pid in cast("list[object]", value) if isinstance(pid, int) and pid_alive(pid)
-        ]
+    for container_id, pids in registry.items():
+        if not isinstance(pids, list):
+            msg = (
+                f"holder registry {path} entry {container_id!r} must be a list of pids, "
+                f"got {type(pids).__name__}"
+            )
+            raise ValueError(msg)
+        live: list[int] = []
+        for raw_pid in cast("list[object]", pids):
+            # A non-positive pid addresses a process group, so it would look alive
+            # forever and pin the pair; a boolean is not a pid at all.
+            if type(raw_pid) is not int or raw_pid <= 0:
+                msg = (
+                    f"holder registry {path} entry {container_id!r} holds {raw_pid!r}; "
+                    "every holder must be a positive process id"
+                )
+                raise ValueError(msg)
+            if pid_alive(raw_pid):
+                live.append(raw_pid)
         if live:
-            holders[str(key)] = live
+            holders[container_id] = live
     return holders
 
 
@@ -760,7 +805,7 @@ def claim_container_holders(
     claim_published = False
     try:
         with _holder_registry(state_dir) as path:
-            holders = _read_holders(path)
+            holders = _read_holders(path, allow_missing=True)
             already_held = any(container_id in holders for container_id in ids)
             for container_id in ids:
                 holders.setdefault(container_id, []).append(holder)
@@ -782,7 +827,9 @@ def release_container_holders(
     holder = os.getpid() if pid is None else pid
     ids = list(container_ids)
     with _holder_registry(state_dir) as path:
-        holders = _read_holders(path)
+        # A release always follows a claim in the same state dir, so a missing
+        # registry cannot say whether this process was the last holder.
+        holders = _read_holders(path, allow_missing=False)
         for container_id in ids:
             remaining = holders.get(container_id)
             if remaining and holder in remaining:
@@ -803,6 +850,24 @@ def _pair_target(pg_container_id: str, redis_container_id: str) -> str:
     return (
         f"pg={_short_container_id(pg_container_id)} redis={_short_container_id(redis_container_id)}"
     )
+
+
+def _retire_recorded_pair(info: SharedServices, *, info_path: Path) -> None:
+    """Stop a recorded pair that is being replaced, keeping its record if it survives.
+
+    A pair whose containers could not be removed must not be forgotten: dropping
+    the record would hand the next acquisition a fresh pair while these containers
+    keep running as unaccounted duplicates. Failing here leaves both the record
+    and the container for the next acquisition to retry.
+    """
+    if stop_shared_services(info):
+        return
+    msg = (
+        f"could not remove the retired shared container pair "
+        f"{_pair_target(info.pg_container_id, info.redis_container_id)}; keeping {info_path} "
+        "so the next acquisition retries instead of starting a duplicate pair"
+    )
+    raise RuntimeError(msg)
 
 
 def _log_pair_event(
@@ -830,22 +895,24 @@ def _undo_acquisition(
     state_dir: Path,
     info_path: Path,
 ) -> None:
-    """Undo a half-finished acquire, so a failed call leaves no claim, container, or record.
+    """Undo a half-finished acquire, so a failed call leaves no claim and no pair it owns.
 
     Only a pair this call started is stopped and unlinked: a reused pair belongs to the
-    process still holding it, and dropping its record would strand that run.
+    process still holding it, and dropping its record would strand that run. A pair that
+    survived its stop keeps its record, so the next acquisition retries the removal.
     """
     if claimed is not None:
         with _rollback_step(action="release-holders", target=_pair_target(*claimed)):
             release_container_holders(claimed, state_dir=state_dir)
     if fresh is not None:
+        stopped = False
         with _rollback_step(
             action="remove-container",
             target=_pair_target(fresh.pg_container_id, fresh.redis_container_id),
         ):
-            stop_shared_services(fresh)
+            stopped = stop_shared_services(fresh)
         with _rollback_step(action="unlink-state", target=str(info_path)):
-            if _recorded_pair_is(info_path, fresh):
+            if stopped and _recorded_pair_is(info_path, fresh):
                 info_path.unlink(missing_ok=True)
 
 
@@ -878,10 +945,11 @@ def _undo_after_lock_release(
                 last_holder = release_container_holders(claimed, state_dir=state_dir)
         if fresh is not None and last_holder:
             pair_target = _pair_target(fresh.pg_container_id, fresh.redis_container_id)
+            stopped = False
             with _rollback_step(action="remove-container", target=pair_target):
-                stop_shared_services(fresh)
+                stopped = stop_shared_services(fresh)
             with _rollback_step(action="unlink-state", target=str(info_path)):
-                if _recorded_pair_is(info_path, fresh):
+                if stopped and _recorded_pair_is(info_path, fresh):
                     info_path.unlink(missing_ok=True)
     if not reacquired and claimed is not None:
         with _rollback_step(action="release-holders", target=_pair_target(*claimed)):
@@ -926,9 +994,10 @@ def _acquire_pair(state_dir: Path, *, info_path: Path, redis_db_path: Path) -> S
                         if not all(container_running(container_id) for container_id in recorded):
                             # A member died, so the pair can serve nobody: once no live holder
                             # remains, the survivor goes with it rather than being adopted.
-                            if release_container_holders(recorded, state_dir=state_dir):
-                                stop_shared_services(candidate)
+                            last_holder = release_container_holders(recorded, state_dir=state_dir)
                             claimed = None  # the release above dropped our claim either way
+                            if last_holder:
+                                _retire_recorded_pair(candidate, info_path=info_path)
                             info_path.unlink(missing_ok=True)
                             fresh_start_reason = "recorded-containers-not-running"
                         elif already_held or services_have_live_owner(candidate):
@@ -936,7 +1005,7 @@ def _acquire_pair(state_dir: Path, *, info_path: Path, redis_db_path: Path) -> S
                         else:
                             release_container_holders(recorded, state_dir=state_dir)
                             claimed = None
-                            stop_shared_services(candidate)
+                            _retire_recorded_pair(candidate, info_path=info_path)
                             info_path.unlink(missing_ok=True)
                             fresh_start_reason = "recorded-pair-unheld"
                 if info is not None:
@@ -976,7 +1045,8 @@ def _release_pair(info: SharedServices, *, state_dir: Path, info_path: Path) -> 
 
     Each teardown step is isolated so a secondary failure is reported without
     masking an in-flight test exception, and a failed holder release never
-    assumes this process was the last holder.
+    assumes this process was the last holder. A pair that could not be removed
+    keeps its record and is not announced as stopped.
     """
     from filelock import FileLock
 
@@ -990,13 +1060,15 @@ def _release_pair(info: SharedServices, *, state_dir: Path, info_path: Path) -> 
             )
         if not last_holder:
             return
+        stopped = False
         with _rollback_step(action="remove-container", target=pair_target):
-            stop_shared_services(info)
-        with _rollback_step(action="unlink-state", target=str(info_path)):
-            if _recorded_pair_is(info_path, info):
-                info_path.unlink(missing_ok=True)
-        with _rollback_step(action="log-pair-event", target=pair_target):
-            _log_pair_event("pair-stopped", info)
+            stopped = stop_shared_services(info)
+        if stopped:
+            with _rollback_step(action="unlink-state", target=str(info_path)):
+                if _recorded_pair_is(info_path, info):
+                    info_path.unlink(missing_ok=True)
+            with _rollback_step(action="log-pair-event", target=pair_target):
+                _log_pair_event("pair-stopped", info)
 
 
 @contextmanager

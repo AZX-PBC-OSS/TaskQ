@@ -56,6 +56,7 @@ from dotenvmodel.testing import DOTENV_KNOB_VARS
 
 from taskq.settings import OIDCSettings, SAMLSettings, TaskQSettings
 from taskq.testing._shared_containers import (
+    _rollback_step,
     claim_container_holders,
     invocation_state_dir,
     release_container_holders,
@@ -1466,11 +1467,16 @@ def _claim_invocation_template(state_dir: Path) -> str:
 def _release_invocation_template(base_dsn: str, state_dir: Path, tpl_db: str) -> bool:
     """Drop the invocation's template database once its last worker exits.
 
-    Returns whether this caller was the last holder. ``expected_prefix`` keeps
-    the drop inside this invocation: a persistent ``tq_tpl_*`` template, or
-    another invocation's, is never touched.
+    Returns whether this caller was the last holder. The invocation-derived
+    prefix keeps the drop inside this invocation: a persistent ``tq_tpl_*``
+    template, or another invocation's, is never touched.
     """
-    if not release_container_holders((_template_holder_key(tpl_db),), state_dir=state_dir):
+    last_holder = False
+    with _rollback_step(action="release-holders", target=_template_holder_key(tpl_db)):
+        last_holder = release_container_holders(
+            (_template_holder_key(tpl_db),), state_dir=state_dir
+        )
+    if not last_holder:
         return False
     touched_path = state_dir / _PG_TEMPLATE_TOUCHED_FILENAME
     if not touched_path.exists():

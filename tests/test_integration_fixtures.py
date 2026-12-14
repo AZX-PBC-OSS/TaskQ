@@ -307,6 +307,34 @@ async def test_external_cluster_teardown_drops_only_the_invocation_template(
         await drop_template_db(pg_dsn, downstream_tpl)
 
 
+def test_external_cluster_teardown_preserves_the_primary_error_on_registry_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An unreadable holder registry must neither drop the template nor mask the test failure."""
+    state_dir = tmp_path / "invocation"
+    state_dir.mkdir()
+    (state_dir / _PG_TEMPLATE_TOUCHED_FILENAME).touch()
+    dropped: list[str] = []
+
+    async def record_drop(dsn: str, tpl_db: str, *, expected_prefix: str) -> None:
+        del dsn, expected_prefix
+        dropped.append(tpl_db)
+
+    monkeypatch.setattr("tests.conftest.drop_template_db", record_drop)
+
+    with (
+        pytest.warns(RuntimeWarning, match=r"event=teardown-error action=release-holders"),
+        pytest.raises(RuntimeError, match="test body boom"),
+        _external_pg_container("postgresql://unused", state_dir),
+    ):
+        (state_dir / "holders.json").write_text("{not json")
+        raise RuntimeError("test body boom")
+
+    assert dropped == []
+    assert (state_dir / "holders.json").read_text() == "{not json"
+    assert "event=teardown-error action=release-holders" in capsys.readouterr().err
+
+
 def test_external_cluster_teardown_serializes_a_concurrent_new_holder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
