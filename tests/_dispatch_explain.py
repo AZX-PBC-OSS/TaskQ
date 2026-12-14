@@ -4,11 +4,13 @@ Every dispatch scaling oracle asserts deterministic ``EXPLAIN (ANALYZE,
 FORMAT JSON)`` row work rather than wall time, and each needs the same
 flattening of PostgreSQL's plan tree (``Actual Rows`` is per loop and
 ``Actual Loops`` is the node's execution count, so their product is the
-node's row work). This module owns that traversal and the one projection
-every backlog oracle shares; the accounting axes specific to a single oracle
-(only ``jobs`` rows, only one relation, only one alias) stay in their own
-modules as one-line projections over it rather than as divergent copies of
-the walk.
+node's row work). This module owns that traversal (``plan_tree``) and the
+one projection every backlog oracle shares; the accounting axes specific to
+a single oracle (only ``jobs`` rows, only one relation, only one alias) stay
+in their own modules as one-line projections over it rather than as
+divergent copies of the walk. Oracles that need a node's own keys (``Index
+Name``, ``Index Cond``, ``Filter``, ``Subplan Name``) walk ``plan_tree``
+directly.
 """
 
 from __future__ import annotations
@@ -35,11 +37,22 @@ class PlanNodeWork(NamedTuple):
     rows_removed: float
 
 
-def plan_nodes(plan: dict[str, Any]) -> Iterator[PlanNodeWork]:
-    """Walk *plan* depth-first, yielding one :class:`PlanNodeWork` per node."""
+def plan_tree(plan: dict[str, Any]) -> Iterator[dict[str, Any]]:
+    """Walk *plan* depth-first, yielding each raw plan node.
+
+    The traversal every oracle shares; a node's own keys (``Index Name``,
+    ``Index Cond``, ``Filter``, ``Subplan Name``) are only available here.
+    """
     stack: list[dict[str, Any]] = [plan]
     while stack:
         node = stack.pop()
+        yield node
+        stack.extend(node.get("Plans") or [])
+
+
+def plan_nodes(plan: dict[str, Any]) -> Iterator[PlanNodeWork]:
+    """Walk *plan* depth-first, yielding one :class:`PlanNodeWork` per node."""
+    for node in plan_tree(plan):
         relation = node.get("Relation Name")
         alias = node.get("Alias")
         node_type = str(node.get("Node Type", "unknown node"))
@@ -52,7 +65,6 @@ def plan_nodes(plan: dict[str, Any]) -> Iterator[PlanNodeWork]:
             rows_removed=float(node.get("Rows Removed by Filter", 0) or 0)
             + float(node.get("Rows Removed by Join Filter", 0) or 0),
         )
-        stack.extend(node.get("Plans") or [])
 
 
 def plan_node_row_counts(plan: dict[str, Any]) -> list[tuple[float, str]]:

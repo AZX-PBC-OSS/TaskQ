@@ -519,10 +519,11 @@ def _params_wrapper(lateral: str, schema: str, *, rr_keys: bool) -> str:
     bound exactly as the real statement binds them. ``rr_keys`` (the
     round-robin lateral's cohort enumeration, which the recursive original
     cannot be correlated) is literalized to the one seeded cohort.
-    ``queue_cap_headroom`` is literalized as the empty relation (the
-    uncapped-pair shape this pin has always exercised): the laterals'
-    scalar probes select from it, the probe yields NULL and LEAST ignores
-    it, so the residual bound is untouched.
+    ``queue_cap_headroom`` and ``partition_headroom`` are literalized as
+    empty relations (the uncapped-pair, unheld-partition shape this pin has
+    always exercised): the laterals' scalar probes and left joins yield NULL
+    headroom from those empty relations, LEAST ignores it, and the residual
+    bound is untouched.
 
     The capability CTE (``_WF_EXEC_CAPABLE_CTE``) is composed VERBATIM
     between ``params`` and the rest: the production laterals reference
@@ -549,6 +550,11 @@ def _params_wrapper(lateral: str, schema: str, *, rr_keys: bool) -> str:
         "queue_cap_headroom AS (SELECT NULL::text AS actor, "
         "NULL::text AS queue, NULL::bigint AS headroom WHERE false)"
     )
+    if rr_keys:
+        ctes.append(
+            "partition_headroom AS (SELECT NULL::text AS bucket_name, "
+            "NULL::bigint AS headroom WHERE false)"
+        )
     return (
         "WITH "
         + ", ".join(ctes)

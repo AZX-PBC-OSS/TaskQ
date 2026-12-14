@@ -101,13 +101,17 @@ def test_the_strip_leaves_the_bind_surface_identical() -> None:
 def test_hot_statements_fit_the_driver_cache_and_pooler_budgets() -> None:
     """The sizes the raised cache cap and the pooler's statement cap depend on.
 
-    A rendered dispatch claim must sit under the 22 KiB budget this project
-    sized ``max_cacheable_statement_size`` around, the reclaim sweep under
-    6 KiB, and ``mark_retry_after_consume_true`` under 11 KiB - the last is
-    what makes it cacheable under a 15 KiB pooler cap at all.
+    A rendered dispatch claim must sit under its hot-statement budget (23 KiB
+    round-robin, 22 KiB strict-FIFO), the reclaim sweep under 6 KiB, and
+    ``mark_retry_after_consume_true`` under 11 KiB - the last is
+    what makes it cacheable under a 15 KiB pooler cap at all. The round-robin
+    claim carries the per-partition headroom fold (the CTE and the two
+    candidate-arm probes), which is the ~1.5 KiB that separates its ceiling
+    from the strict-FIFO statement's; both stay far below the 128 KiB cap the
+    pools are configured with.
     """
     rendered = render_sql("taskq")
-    assert len(rendered.dispatch_round_robin) <= 22_000
+    assert len(rendered.dispatch_round_robin) <= 23_000
     assert len(rendered.dispatch_strict_fifo) <= 22_000
     assert len(_render_sweep_sql(_SWEEP_1_SQL, "taskq")) <= 6_000
     assert len(rendered.mark_retry_after_consume_true) <= 11_000
