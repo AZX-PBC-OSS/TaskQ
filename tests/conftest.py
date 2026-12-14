@@ -52,6 +52,7 @@ from urllib.parse import urlsplit, urlunsplit
 import asyncpg
 import pytest
 import pytest_asyncio
+from dotenvmodel.testing import DOTENV_KNOB_VARS
 
 from taskq.settings import OIDCSettings, SAMLSettings, TaskQSettings
 from taskq.testing._shared_containers import (
@@ -902,7 +903,12 @@ def _no_developer_dotfiles(  # pyright: ignore[reportUnusedFunction]  # Why: aut
     zero dotfiles without touching, moving, or reading the real files. The
     directory must exist: dotenvmodel's ``load_env_files`` raises
     ``FileNotFoundError`` for a missing ``DOTENV_DIR``
-    (``dotenvmodel/loading.py``).
+    (``dotenvmodel/loading.py``). Every other variable in ``DOTENV_KNOB_VARS``
+    (``DOTENV_READ_ENVIRON``, ``DOTENV_READ_DOTFILES``, ``DOTENV_OVERRIDE``,
+    ``DOTENV_LOAD_LOCAL``, ``ENV``) is cleared at session start too so an
+    ambient shell knob cannot flip precedence or suppress environment reads;
+    per-test ``monkeypatch.setenv`` calls still override these cleanly inside
+    individual tests and undo back to the isolated baseline.
 
     A raw ``pytest.MonkeyPatch()`` instance is used, not the function-scoped
     ``monkeypatch`` fixture (which has no session scope): ``MonkeyPatch`` is
@@ -916,6 +922,8 @@ def _no_developer_dotfiles(  # pyright: ignore[reportUnusedFunction]  # Why: aut
     """
     empty_dir = tmp_path_factory.mktemp("no-dotfiles")
     mp = pytest.MonkeyPatch()
+    for knob in DOTENV_KNOB_VARS:
+        mp.delenv(knob, raising=False)
     mp.setenv("DOTENV_DIR", str(empty_dir))
     try:
         yield

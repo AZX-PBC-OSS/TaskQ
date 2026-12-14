@@ -13,6 +13,7 @@ from dotenvmodel import (
     TypeCoercionError,
     ValidationError,
 )
+from dotenvmodel.testing import DOTENV_KNOB_VARS
 from dotenvmodel.types import PostgresDsn, RedisDsn, SecretStr
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -1958,6 +1959,9 @@ def test_suite_ignores_developer_dotfiles(monkeypatch: pytest.MonkeyPatch, tmp_p
     """
     dotenv_dir = os.environ.get("DOTENV_DIR")
     assert dotenv_dir is not None, "_no_developer_dotfiles did not set DOTENV_DIR"
+    assert all(var not in os.environ for var in DOTENV_KNOB_VARS if var != "DOTENV_DIR"), (
+        "_no_developer_dotfiles left an ambient dotenv load knob set"
+    )
     dotenv_path = Path(dotenv_dir)
     assert dotenv_path.is_dir(), "DOTENV_DIR must exist (dotenvmodel raises otherwise)"
     assert not list(dotenv_path.iterdir()), "DOTENV_DIR must be empty"
@@ -1983,16 +1987,6 @@ def test_suite_ignores_developer_dotfiles(monkeypatch: pytest.MonkeyPatch, tmp_p
 # pin that contract so a silent reversion fails loudly.
 
 
-_LOAD_KNOB_VARS = (
-    "ENV",
-    "DOTENV_OVERRIDE",
-    "DOTENV_DIR",
-    "DOTENV_READ_DOTFILES",
-    "DOTENV_READ_ENVIRON",
-    "DOTENV_LOAD_LOCAL",
-)
-
-
 def _clear_load_knobs(monkeypatch: pytest.MonkeyPatch) -> None:
     """Clear every process-env knob that can skew the dotenv cascade.
 
@@ -2003,9 +1997,11 @@ def _clear_load_knobs(monkeypatch: pytest.MonkeyPatch) -> None:
     entirely, ``ENV`` / ``DOTENV_LOAD_LOCAL`` change which files are
     selected, ``DOTENV_OVERRIDE`` flips the precedence being pinned, and
     ``DOTENV_READ_ENVIRON=false`` drops ``os.environ`` as a value source -
-    inverting every env-beats-file pin in this section.
+    inverting every env-beats-file pin in this section. The name list is
+    dotenvmodel's own (``testing.DOTENV_KNOB_VARS``), so a knob a future
+    release adds is scrubbed here without a second edit.
     """
-    for var in _LOAD_KNOB_VARS:
+    for var in DOTENV_KNOB_VARS:
         monkeypatch.delenv(var, raising=False)
 
 
@@ -2111,7 +2107,7 @@ def test_stray_host_dotenv_read_environ_cannot_reshape_precedence(
 ) -> None:
     """A stray host ``DOTENV_READ_ENVIRON=false`` is neutralized by the knob
     guard exactly like ``DOTENV_OVERRIDE``: without the var in
-    ``_LOAD_KNOB_VARS`` the host value survives ``_clear_load_knobs`` and
+    ``DOTENV_KNOB_VARS`` the host value survives ``_clear_load_knobs`` and
     silently inverts every env-beats-file pin in this section (dotenvmodel
     stops reading ``os.environ`` as a value source, so the ``.env`` value
     wins)."""

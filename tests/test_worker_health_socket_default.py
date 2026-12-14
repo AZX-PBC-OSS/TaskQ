@@ -56,13 +56,21 @@ def _invoke_worker(monkeypatch: pytest.MonkeyPatch, *extra: str):  # type: ignor
     return captured["settings"]
 
 
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        pytest.param((), id="plain load"),
+        pytest.param(("--queues", "default"), id="overlay load"),
+    ],
+)
 def test_no_explicit_config_mints_a_pid_unique_path(
+    extra_args: tuple[str, ...],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The first-run shape: nothing configured, the worker does not bind
-    the shared static default."""
+    the shared static default under either plain or CLI-overlay loads."""
     monkeypatch.delenv("TASKQ_HEALTH_SOCKET_PATH", raising=False)
-    settings = _invoke_worker(monkeypatch)
+    settings = _invoke_worker(monkeypatch, *extra_args)
     assert settings.health_socket_path == default_worker_health_socket_path()
     assert settings.health_socket_path == f"/tmp/taskq_health_{os.getpid()}.sock"  # noqa: S108  # Why: the pin asserts the minted default's own construction.
     assert settings.health_socket_path != _STATIC_DEFAULT
@@ -75,17 +83,28 @@ def test_minted_paths_differ_across_pids() -> None:
     assert default_worker_health_socket_path(pid=111) == "/tmp/taskq_health_111.sock"  # noqa: S108  # Why: pins the constructed path shape against accidental format drift.
 
 
-def test_env_override_stays_authoritative(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An explicit TASKQ_HEALTH_SOCKET_PATH wins verbatim — INCLUDING one
-    spelled as the old static default (that operator asked for the shared
-    path and keeps its documented collision warning)."""
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        pytest.param((), id="plain load"),
+        pytest.param(("--queues", "default"), id="overlay load"),
+    ],
+)
+def test_env_override_stays_authoritative(
+    extra_args: tuple[str, ...],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An explicit TASKQ_HEALTH_SOCKET_PATH wins verbatim under both plain
+    and CLI-overlay loads, INCLUDING one spelled as the old static default
+    (that operator asked for the shared path and keeps its documented
+    collision warning)."""
     monkeypatch.setenv("TASKQ_HEALTH_SOCKET_PATH", _STATIC_DEFAULT)
-    settings = _invoke_worker(monkeypatch)
+    settings = _invoke_worker(monkeypatch, *extra_args)
     assert settings.health_socket_path == _STATIC_DEFAULT
 
     explicit = "/run/taskq/health.sock"
     monkeypatch.setenv("TASKQ_HEALTH_SOCKET_PATH", explicit)
-    settings = _invoke_worker(monkeypatch)
+    settings = _invoke_worker(monkeypatch, *extra_args)
     assert settings.health_socket_path == explicit
 
 
@@ -102,6 +121,62 @@ def test_cli_option_stays_authoritative(monkeypatch: pytest.MonkeyPatch) -> None
     assert settings.health_socket_path == "/tmp/wg_child.sock"  # noqa: S108  # Why: same stubbed-worker literal.
 
 
+def test_cli_option_beats_an_environment_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The flag is the highest-precedence source: a spawned child worker given
+    an explicit path must not bind the parent's environment value instead."""
+    monkeypatch.setenv("TASKQ_HEALTH_SOCKET_PATH", "/run/taskq/from_env.sock")
+
+    settings = _invoke_worker(monkeypatch, "--health-socket-path", "/run/taskq/from_flag.sock")
+
+    assert settings.health_socket_path == "/run/taskq/from_flag.sock"
+
+
+def test_empty_environment_value_is_configuration_not_absence(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``TASKQ_HEALTH_SOCKET_PATH=""`` is a value the operator set, so the
+    worker keeps it instead of minting a pid-unique path: the setting is
+    present in ``fields_set``, and nothing here silently overrides a spelled
+    configuration. (The load path is what turns a present-but-empty variable
+    into an explicit field, and that provenance is the whole test.)"""
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+    monkeypatch.setenv("TASKQ_HEALTH_SOCKET_PATH", "")
+
+    settings = _invoke_worker(monkeypatch)
+
+    assert settings.health_socket_path == ""
+
+
+@pytest.mark.parametrize(
+    "configured_path",
+    [
+        pytest.param("/run/taskq/from_dotenv.sock", id="path"),
+        pytest.param("", id="empty"),
+    ],
+)
+def test_dotenv_path_is_configuration_not_absence(
+    configured_path: str,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A path supplied only by the dotfile cascade is explicit configuration.
+
+    The worker must use the loaded field's provenance rather than treating a
+    file-only value as absence and minting a different path. An empty value
+    carries the same explicit provenance as a non-empty one.
+    """
+    monkeypatch.delenv("TASKQ_HEALTH_SOCKET_PATH", raising=False)
+    (tmp_path / ".env").write_text(
+        f"TASKQ_HEALTH_SOCKET_PATH={configured_path}\n", encoding="utf-8"
+    )
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+
+    settings = _invoke_worker(monkeypatch)
+
+    assert settings.health_socket_path == configured_path
+
+
 def test_static_default_still_exists_as_the_settings_fallback() -> None:
     """The FIELD default keeps its static value: the mint happens at
     worker-boot provenance (cli resolution), not by rewriting the
@@ -112,31 +187,57 @@ def test_static_default_still_exists_as_the_settings_fallback() -> None:
     assert settings.health_socket_path == _STATIC_DEFAULT
 
 
-def test_unreachable_without_env_hints_at_the_per_pid_discovery_contract(
+@pytest.mark.parametrize(
+    ("source", "configured_path", "hinted"),
+    [
+        pytest.param("none", None, True, id="no path configured"),
+        pytest.param(
+            "env", "/nonexistent-health-probe/probe.sock", False, id="env path configured"
+        ),
+        pytest.param("env", "", False, id="empty env path configured"),
+        pytest.param(
+            "dotenv",
+            "/nonexistent-health-probe/from-dotenv.sock",
+            False,
+            id="dotenv path configured",
+        ),
+    ],
+)
+def test_unreachable_hint_follows_the_configured_path(
+    source: str,
+    configured_path: str | None,
+    hinted: bool,
+    tmp_path: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Red: with no env override, an unreachable probe printed a bare
-    ENOENT — no pointer to the per-pid default the worker now binds, nor
-    to the env var that finds it. ``taskq health`` is the discovery
-    surface for the minted path, so its loudest failure must teach the
-    contract: name the per-pid default shape and the override."""
-    monkeypatch.delenv("TASKQ_HEALTH_SOCKET_PATH", raising=False)
-    Path(_STATIC_DEFAULT).unlink(missing_ok=True)
+    """The per-pid hint belongs to the no-CONFIG case alone, and ``fields_set``
+    provenance is what decides it.
+
+    Only a worker booted with nothing configured anywhere mints
+    ``/tmp/taskq_health_<pid>.sock``, so the discovery hint (which names that
+    shape and the variable that finds it) must not print for an operator who
+    spelled a path in either the environment or a ``.env`` file, including one
+    spelled empty: their value was honoured, and the hint would send them
+    hunting for a worker that is not there."""
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+    if source == "none":
+        monkeypatch.delenv("TASKQ_HEALTH_SOCKET_PATH", raising=False)
+        Path(_STATIC_DEFAULT).unlink(missing_ok=True)
+    elif source == "env":
+        assert configured_path is not None
+        monkeypatch.setenv("TASKQ_HEALTH_SOCKET_PATH", configured_path)
+    else:
+        assert configured_path is not None
+        monkeypatch.delenv("TASKQ_HEALTH_SOCKET_PATH", raising=False)
+        (tmp_path / ".env").write_text(
+            f"TASKQ_HEALTH_SOCKET_PATH={configured_path}\n", encoding="utf-8"
+        )
+
     result = runner.invoke(app, ["health", "ready"])
+
     assert result.exit_code == 1
     err = plain_cli_output(result.stderr)
     assert "health socket unreachable" in err
-    assert "taskq_health_<pid>" in err
-    assert "TASKQ_HEALTH_SOCKET_PATH" in err
-
-
-def test_unreachable_with_env_override_stays_plain(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The hint is the no-CONFIG discovery contract's other half only: an
-    operator who set an explicit path (here, one that does not exist)
-    gets the plain unreachable line, no per-pid noise."""
-    monkeypatch.setenv("TASKQ_HEALTH_SOCKET_PATH", "/nonexistent-rt667/probe.sock")
-    result = runner.invoke(app, ["health", "ready"])
-    assert result.exit_code == 1
-    err = plain_cli_output(result.stderr)
-    assert "health socket unreachable" in err
-    assert "taskq_health_<pid>" not in err
+    assert ("taskq_health_<pid>" in err) is hinted
+    if hinted:
+        assert "TASKQ_HEALTH_SOCKET_PATH" in err

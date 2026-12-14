@@ -774,7 +774,7 @@ def worker(
         settings.workgroup_instance = workgroup_instance
     if health_socket_path is not None:
         settings.health_socket_path = health_socket_path
-    elif WorkerSettings.resolve_cascade_value("TASKQ_HEALTH_SOCKET_PATH") is None:
+    elif "health_socket_path" not in settings.fields_set:
         # No explicit configuration anywhere (this option, the process
         # environment, the .env cascade): the worker binds the
         # per-worker-unique default instead of the static
@@ -787,7 +787,11 @@ def worker(
         # co-located worker own its socket; an explicit value here or in
         # the cascade stays authoritative verbatim, including one spelled
         # as the static shared path (that operator asked for the shared
-        # path and keeps its collision warning).
+        # path and keeps its collision warning). ``fields_set`` is the
+        # provenance test rather than a second cascade read: the load above
+        # already resolved the field, and the flag option is handled by its
+        # own branch because assigning it here does not add it to
+        # ``fields_set``.
         settings.health_socket_path = default_worker_health_socket_path()
     if no_health_tcp:
         settings.health_port = None
@@ -2143,19 +2147,16 @@ async def _health_request(settings: WorkerSettings, path: str) -> int:
         )
     except (TimeoutError, FileNotFoundError, ConnectionRefusedError, OSError) as exc:
         typer.echo(f"health socket unreachable: {exc}", err=True)
-        if (
-            WorkerSettings.resolve_cascade_value("TASKQ_HEALTH_SOCKET_PATH") is None
-            and settings.health_socket_path
-            == WorkerSettings.get_fields()["health_socket_path"][1].default  # pyright: ignore[reportAttributeAccessIssue,reportIndexIssue]  # Why: the field's static fallback literal, read rather than restated so the two cannot drift (get_fields is the settings base's own reflection API; [1] is the FieldInfo).
-        ):
-            # The probe ran with no explicit path anywhere in the cascade,
-            # so it aimed at the static fallback that an unconfigured
-            # worker no longer binds (it mints /tmp/taskq_health_<pid>.sock
-            # at boot). The unreachable line alone would send the operator
-            # hunting for a worker that is perfectly healthy; the hint is
-            # the per-pid discovery contract's other half. An operator who
-            # did set an explicit path (here or in the cascade) gets the
-            # plain line: their value was honored verbatim.
+        if "health_socket_path" not in settings.fields_set:
+            # The probe ran with no explicit path anywhere in the cascade
+            # (``fields_set`` records what the load actually resolved), so it
+            # aimed at the static fallback that an unconfigured worker no
+            # longer binds (it mints /tmp/taskq_health_<pid>.sock at boot).
+            # The unreachable line alone would send the operator hunting for a
+            # worker that is perfectly healthy; the hint is the per-pid
+            # discovery contract's other half. An operator who did set an
+            # explicit path (here or in the cascade) gets the plain line:
+            # their value was honored verbatim.
             typer.echo(
                 "hint: with no explicit path an unconfigured worker binds a "
                 "per-process default (/tmp/taskq_health_<pid>.sock — the path its "
@@ -2541,10 +2542,12 @@ def _ui_serve(
     auth_dependency = sso_bundle.dependency if sso_bundle is not None else None
 
     health_deps: list[Any] = []
-    # Unwrap for the set-check, None-safe: a SecretStr is always truthy (even
-    # the empty default), so `if settings.health_token:` would enable token
-    # auth with an empty token; and an unset field loads as None, not "".
-    if settings.health_token is not None and settings.health_token.get_secret_value():
+    # A SecretStr is falsy when the secret itself is empty, and an unset field
+    # loads as None, so this one test covers both no-token shapes without
+    # unwrapping the plaintext. A whitespace-only token stays truthy here on
+    # purpose: it must reach token_auth, whose validation rejects it, instead
+    # of being mistaken for an absent token.
+    if settings.health_token:
         from taskq.web.admin.auth import token_auth
 
         try:

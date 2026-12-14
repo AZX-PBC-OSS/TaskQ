@@ -1056,6 +1056,7 @@ def _clean_taskq_env(monkeypatch: pytest.MonkeyPatch) -> None:
 async def test_doctor_reports_unknown_taskq_env_var_naming_the_closest_real_name(
     module_pg_schema: ModulePgSchema,
     clean_pg_conn: asyncpg.Connection,
+    tmp_path: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The audit's real config-drift trap: a typo'd ``TASKQ_`` variable
@@ -1071,6 +1072,7 @@ async def test_doctor_reports_unknown_taskq_env_var_naming_the_closest_real_name
         actor_rows=[_row("doctor_alpha", queue="default"), _row("doctor_beta", queue="batch")],
         queue_rows=[],
     )
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
     monkeypatch.setenv("TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS", "5000")
 
     result = await asyncio.to_thread(_invoke)
@@ -1078,6 +1080,9 @@ async def test_doctor_reports_unknown_taskq_env_var_naming_the_closest_real_name
     assert "unknown TASKQ_ setting: TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS" in plain_cli_output(
         result.output
     )
+    # The layer the operator has to go and fix: the same name means different
+    # edits when it is exported in a shell than when it sits in a file.
+    assert "(set in the process environment)" in plain_cli_output(result.output)
     assert "did you mean TASKQ_MAX_PENDING_LOCK_TIMEOUT_MS?" in plain_cli_output(result.output)
     # The consequence is stated, not just the name: the report must tell
     # the operator why an unknown variable is worth acting on.
@@ -1093,6 +1098,7 @@ async def test_doctor_reports_no_unknown_env_finding_when_every_taskq_var_is_kno
     an SSO sub-config's variable, a deprecated no-op - produces no
     unknown-setting finding. Without this, a scan that flagged every
     prefixed name would bury real findings in false positives."""
+    _clean_taskq_env(monkeypatch)
     _patch_db(
         monkeypatch,
         pg_dsn=module_pg_schema.pg_dsn,
@@ -1115,9 +1121,10 @@ async def test_doctor_unknown_env_finding_is_actionable_for_a_name_no_setting_re
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A ``TASKQ_`` variable that matches no real setting's name gets the
-    honest remedy - "no similar setting name exists" - not a bogus
-    difflib suggestion: a hint pointing at an unrelated setting sends the
-    operator editing the wrong line."""
+    honest remedy - "no similar setting name exists" - not a guessed
+    suggestion: a hint pointing at an unrelated setting sends the operator
+    editing the wrong line."""
+    _clean_taskq_env(monkeypatch)
     _patch_db(
         monkeypatch,
         pg_dsn=module_pg_schema.pg_dsn,
@@ -1132,6 +1139,60 @@ async def test_doctor_unknown_env_finding_is_actionable_for_a_name_no_setting_re
     assert "unknown TASKQ_ setting: TASKQ_FLEET_ENCHILADA_MODE" in plain_cli_output(result.output)
     assert "no similar setting name exists" in plain_cli_output(result.output)
     assert "docs/guides/configuration.md" in plain_cli_output(result.output)
+
+
+async def test_doctor_reports_a_typo_set_only_in_a_dotenv_file(
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A typo that never reaches ``os.environ`` is still reported, and the
+    finding says the file layer is where it lives: the settings loader reads
+    the ``.env`` cascade, so a file-only typo applies its default just as
+    silently, and pointing the operator at their shell would be wrong."""
+    _patch_db(
+        monkeypatch,
+        pg_dsn=module_pg_schema.pg_dsn,
+        schema=module_pg_schema.schema_name,
+        actor_rows=[_row("doctor_alpha", queue="default")],
+        queue_rows=[],
+    )
+    (tmp_path / ".env").write_text("TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS=5000\n", encoding="utf-8")
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+
+    result = await asyncio.to_thread(_invoke)
+
+    out = plain_cli_output(result.output)
+    assert "unknown TASKQ_ setting: TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS (set in a .env file)" in out
+    assert "did you mean TASKQ_MAX_PENDING_LOCK_TIMEOUT_MS?" in out
+
+
+async def test_doctor_names_both_layers_when_a_typo_is_set_twice(
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A typo configured in the shell and in a ``.env`` file is one finding
+    naming both layers: removing only one of them leaves the drift in place."""
+    _patch_db(
+        monkeypatch,
+        pg_dsn=module_pg_schema.pg_dsn,
+        schema=module_pg_schema.schema_name,
+        actor_rows=[_row("doctor_alpha", queue="default")],
+        queue_rows=[],
+    )
+    (tmp_path / ".env").write_text("TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS=5000\n", encoding="utf-8")
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+    monkeypatch.setenv("TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS", "5000")
+
+    result = await asyncio.to_thread(_invoke)
+
+    out = plain_cli_output(result.output)
+    assert (
+        "TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS (set in a .env file and the process environment)" in out
+    )
 
 
 def test_unknown_env_scan_ignores_non_taskq_names() -> None:
@@ -2035,6 +2096,36 @@ def test_doctor_does_not_report_a_shipped_testing_variable_as_a_typo(env_var: st
 
     assert unknown_taskq_env_vars({env_var: "1"}) == []
     assert unknown_taskq_env_vars({"TASKQ_TEST_TYPO_VAR": "1"}) == ["TASKQ_TEST_TYPO_VAR"]
+
+
+@pytest.mark.parametrize(
+    ("typo", "expected_suggestion"),
+    [
+        ("TASKQ_TEST_PG_DSNN", "TASKQ_TEST_PG_DSN"),
+        ("TASKQ_TEST_RUN_TOKE", "TASKQ_TEST_RUN_TOKEN"),
+        ("TASKQ_TEST_DRAIN_CHUNK_PAUSE", "TASKQ_TEST_DRAIN_CHUNK_PAUSE_S"),
+    ],
+)
+def test_doctor_suggests_the_matching_shipped_testing_variable_for_a_typo(
+    typo: str,
+    expected_suggestion: str,
+) -> None:
+    """Typos of shipped testing harness variables suggest the matching
+    ``TASKQ_TEST_*`` name rather than an unrelated production setting."""
+    from taskq.doctor.engine import (
+        _unknown_env_findings,
+        scan_unknown_taskq_env_vars,
+        unknown_taskq_env_vars,
+    )
+
+    scanned = scan_unknown_taskq_env_vars({typo: "1"})
+
+    assert len(scanned) == 1
+    assert scanned[0].name == typo
+    assert scanned[0].suggestions
+    assert scanned[0].suggestions[0] == expected_suggestion
+    assert f"did you mean {expected_suggestion}?" in _unknown_env_findings(scanned)[0]
+    assert unknown_taskq_env_vars({typo: "1"}) == [typo]
 
 
 def test_doctor_pooled_only_exits_cleanly_without_traceback_or_secret_leak(

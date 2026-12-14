@@ -10,13 +10,12 @@ be a fifteen-argument call.
 
 from __future__ import annotations
 
-import difflib
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any, Final, cast
 
-from dotenvmodel import DotEnvConfig, find_unknown_env_vars
+from dotenvmodel import DotEnvConfig, UnknownEnvVar, find_unknown_env_vars
 
 from taskq.actor import ActorRef
 from taskq.actor_config_ops import ActorConfigRow
@@ -160,11 +159,13 @@ class DoctorContext:
     #: one verdict this check exists to get right.
     worst_case_shutdown_seconds: float
     #: The ``TASKQ_*`` names in the caller's environment that match no setting,
-    #: and the ``TASKQ_TIMESCALEDB_HYPERTABLES`` flag the fleet boots with. Both
-    #: required for the same reason as the worst case: their families report a
-    #: CONDITION, so an omitted value would read as "no unknown variables, no
-    #: storage-mode drift" — a clean verdict on a check that never ran.
-    unknown_env_vars: Sequence[str]
+    #: as upstream's own record (the source layers each came from and the real
+    #: setting names it resembles), and the ``TASKQ_TIMESCALEDB_HYPERTABLES``
+    #: flag the fleet boots with. Both required for the same reason as the worst
+    #: case: their families report a CONDITION, so an omitted value would read
+    #: as "no unknown variables, no storage-mode drift" - a clean verdict on a
+    #: check that never ran.
+    unknown_env_vars: Sequence[UnknownEnvVar]
     timescaledb_flag: bool
     platform_grace_seconds: float | None = None
     insights_window: timedelta = DOCTOR_INSIGHTS_WINDOW
@@ -219,30 +220,12 @@ prefixes, so a legitimate SSO variable is never flagged unknown.
 """
 
 
-def taskq_env_var_names() -> frozenset[str]:
-    """Every ``TASKQ_*`` env-var name this package reads.
-
-    Derived from the models' own schemas through :meth:`DotEnvConfig.env_var_names`
-    - every leaf's ``FieldInfo.alias``, else ``env_prefix + FIELD_NAME.upper()`` -
-    so the reported names cannot drift from the ones ``load()`` reads. The
-    shipped testing harness's own names are unioned in too: they are read by
-    this package, just not by a settings model.
-    """
-    names: set[str] = set(_SHIPPED_TESTING_ENV_VARS)
-    for model in _CONFIG_MODELS:
-        names.update(model.env_var_names())
-    return frozenset(names)
-
-
-def unknown_taskq_env_vars(env: Mapping[str, str] | None = None) -> list[str]:
-    """The ``TASKQ_``-prefixed names the operator configured that match no
-    settings field.
-
-    This is the config-drift trap the settings loader cannot catch: it
-    reads only the names it defines, so a typo'd variable
-    (``TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS``) loads nothing, raises nothing,
-    and the intended field applies its documented default. ``doctor`` is
-    the loud surface for it. Sorted for a deterministic report.
+def scan_unknown_taskq_env_vars(
+    env: Mapping[str, str] | None = None,
+    *,
+    include_suggestions: bool = True,
+) -> list[UnknownEnvVar]:
+    """Every ``TASKQ_*`` name the operator configured that matches no setting.
 
     *env* defaults to every name the deployment actually configured, read the
     way ``load()`` reads it: the process environment plus the ``.env*`` cascade,
@@ -252,44 +235,70 @@ def unknown_taskq_env_vars(env: Mapping[str, str] | None = None) -> list[str]:
     common way to configure a TaskQ deployment. An explicit *env* is taken
     verbatim - it is the caller's whole picture, and mixing the cascade into it
     would report names the caller deliberately did not supply.
+
+    Sorted by name (upstream's own ordering). *include_suggestions* attaches the
+    real setting names (and shipped testing harness names) each unknown one
+    resembles; the suggestion pool is derived from the models plus the shipped
+    testing allow-list so it cannot drift from the names ``load()`` reads.
     """
-    return [
-        unknown.name
-        for unknown in find_unknown_env_vars(
-            _CONFIG_MODELS,
-            environ=env,
-            # An explicit mapping replaces the cascade as well as the process
-            # environment: it is the caller's whole picture of the deployment.
-            read_dotfiles=False if env is not None else None,
-            extra_ignored_vars=_SHIPPED_TESTING_ENV_VARS,
-            include_suggestions=False,
-        )
-    ]
+    return find_unknown_env_vars(
+        _CONFIG_MODELS,
+        environ=env,
+        # An explicit mapping replaces the cascade as well as the process
+        # environment: it is the caller's whole picture of the deployment.
+        read_dotfiles=False if env is not None else None,
+        extra_ignored_vars=_SHIPPED_TESTING_ENV_VARS,
+        include_suggestions=include_suggestions,
+        include_ignored_in_suggestions=include_suggestions,
+    )
 
 
-def _unknown_env_findings(unknown_env_vars: Sequence[str]) -> list[str]:
-    """The report lines for the unknown-``TASKQ_-variable`` family.
+def unknown_taskq_env_vars(env: Mapping[str, str] | None = None) -> list[str]:
+    """The unknown ``TASKQ_*`` names alone, sorted.
 
-    Each line names the offender, states the silent-default consequence,
-    and offers the closest real setting name (``difflib``) as the remedy
-    hint - a typo is nearly always a one-character drift from its target.
-    The similarity cutoff is deliberately above ``difflib``'s default: a
-    name with no real setting behind it must get the "no similar name"
-    remedy, not a bogus suggestion.
+    This is the config-drift trap the settings loader cannot catch: it
+    reads only the names it defines, so a typo'd variable
+    (``TASKQ_MAX_PENDNG_LOCK_TIMEOUT_MS``) loads nothing, raises nothing,
+    and the intended field applies its documented default. ``doctor`` is
+    the loud surface for it, and this name-only projection is its public
+    contract; :func:`scan_unknown_taskq_env_vars` carries the provenance
+    and suggestions the report itself renders.
     """
-    known = taskq_env_var_names()
+    return [unknown.name for unknown in scan_unknown_taskq_env_vars(env, include_suggestions=False)]
+
+
+#: How the doctor names each layer upstream attributes an unknown variable to.
+_ENV_VAR_SOURCE_LABELS: Final[Mapping[str, str]] = {
+    "environ": "the process environment",
+    "dotenv": "a .env file",
+}
+
+
+def _unknown_env_findings(unknown_env_vars: Sequence[UnknownEnvVar]) -> list[str]:
+    """The report lines for the unknown-``TASKQ_``-variable family.
+
+    Each line names the offender, the layer it was set in, states the
+    silent-default consequence, and offers the closest real setting name as
+    the remedy hint - a typo is nearly always a one-character drift from its
+    target. The suggestion is upstream's schema-derived one, which declines to
+    guess when nothing similar exists, so the "no similar name" remedy stays
+    truthful instead of pointing at an unrelated setting.
+    """
     findings: list[str] = []
-    for name in unknown_env_vars:
-        closest = difflib.get_close_matches(name, known, n=1, cutoff=0.75)
+    for unknown in unknown_env_vars:
+        layers = " and ".join(
+            _ENV_VAR_SOURCE_LABELS.get(source, source) for source in unknown.sources
+        )
+        origin = f" (set in {layers})" if layers else ""
         remedy = (
-            f"did you mean {closest[0]}?"
-            if closest
+            f"did you mean {unknown.suggestions[0]}?"
+            if unknown.suggestions
             else "no similar setting name exists; check the field tables in "
             "docs/guides/configuration.md"
         )
         findings.append(
-            f"unknown TASKQ_ setting: {name} - a typo applies defaults silently, "
-            f"the intended field loads its documented default. {remedy}"
+            f"unknown TASKQ_ setting: {unknown.name}{origin} - a typo applies defaults "
+            f"silently, the intended field loads its documented default. {remedy}"
         )
     return findings
 

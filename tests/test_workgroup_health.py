@@ -1534,6 +1534,28 @@ def test_resolve_supervisor_health_config_rejects_unpresentable_tokens(
     assert "secret" not in str(exc_info.value)
 
 
+def test_resolve_supervisor_health_config_treats_an_empty_secret_as_no_token() -> None:
+    """An explicitly empty SecretStr is absent, not an empty bearer credential."""
+    from dotenvmodel.types import SecretStr
+
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_ENVIRONMENT": "dev",
+            "TASKQ_HEALTH_PORT": "0",
+        }
+    )
+    settings.health_token = SecretStr("")
+
+    resolved = resolve_supervisor_health_config(
+        supervisor_health_port=None,
+        supervisor_health_host=None,
+        worker_metrics_ports={"api": None},
+        settings=settings,
+    )
+
+    assert resolved.token is None
+
+
 def test_resolve_supervisor_health_config_accepts_presentable_ascii_token() -> None:
     """Printable ASCII tokens resolve cleanly and authenticate via Authorization: Bearer."""
     token = "valid-Token_123+/=.~!@"

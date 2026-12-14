@@ -4,11 +4,11 @@ The capture WRITE belongs at failure-finalize (tx1 — a row already being
 updated; the success path writes NOTHING extra). The failed node's input +
 error are captured per the workflow's ``none | errors-only | all`` policy
 (**default ``errors-only``**), truncated at the configurable byte cap with
-the explicit ``"__truncated__": N`` marker via tors ``truncate_to_bounds``
-(grapheme-safe; its verified ``tors.aio`` twin exists if the payload path
-ever goes async — a GIL-holding call here would be the ``kind=gil_held``
-stall the watchdog attributes), and passed through the redact chain before
-persistence.
+the explicit ``"__truncated__": N`` marker via tors ``truncate_to_bytes``
+(byte-exact, grapheme-safe, trimmed to a word edge; its verified ``tors.aio``
+twin exists if the payload path ever goes async, and a GIL-holding call here
+would be the ``kind=gil_held`` stall the watchdog attributes), and passed
+through the redact chain before persistence.
 
 The DEFAULT redactor is the
 vetted chain — the tors ``scrub_secrets`` pre-pass → TaskQ's remaining
@@ -38,7 +38,7 @@ from collections.abc import Callable
 from typing import Any, Final, cast
 
 import structlog
-from tors import CompiledRedactor, Rule, truncate_to_bounds, utf8_byte_len
+from tors import CompiledRedactor, Rule, truncate_to_bytes, utf8_byte_len
 
 from taskq.obs import get_logger
 
@@ -71,7 +71,7 @@ _CAPTURE_POLICIES: Final[frozenset[str]] = frozenset(
     {CAPTURE_POLICY_NONE, CAPTURE_POLICY_ERRORS_ONLY, CAPTURE_POLICY_ALL}
 )
 
-#: The truncation marker tors ``truncate_to_bounds`` cannot add: the capture
+#: The truncation marker tors ``truncate_to_bytes`` cannot add: the capture
 #: records how much was cut, explicitly, so a renderer can say so.
 TRUNCATED_MARKER: Final[str] = "__truncated__"
 
@@ -80,27 +80,20 @@ DEFAULT_CAPTURE_MAX_BYTES: Final[int] = 8 * 1024
 
 
 def _truncate_to_byte_cap(text: str, max_bytes: int) -> tuple[str, int | None]:
-    """Truncate *text* to fit *max_bytes* (grapheme-safe via tors), returning
+    """Truncate *text* to fit *max_bytes* (byte-exact via tors), returning
     ``(text, truncated_chars)`` — the explicit ``__truncated__`` count, or
     ``None`` when nothing was cut.
 
-    ``truncate_to_bounds`` bounds CHARS; the cap is BYTES. One char is at
-    most 4 UTF-8 bytes, so a chars bound of ``max_bytes // 4`` never exceeds
-    the byte cap, and the byte length is verified after (utf8_byte_len, the
-    measured house call) — a pathological multi-byte-heavy payload truncates
-    a little further via the halving loop, never exceeding the cap.
+    ``truncate_to_bytes`` bounds the UTF-8 byte length directly and never
+    splits a grapheme cluster, so the whole budget is usable; its
+    ``boundary="word"`` trims to a word edge instead of cutting mid-word.
+    Truncation only ever removes characters, so an unchanged character count
+    means the text already fit.
     """
-    if utf8_byte_len(text) <= max_bytes:
+    candidate = truncate_to_bytes(text, max_bytes, boundary="word")
+    if len(candidate) == len(text):
         return text, None
-    # Start from the 4-bytes-per-char floor and halve until it fits: at
-    # most log2(max_chars) iterations, and the payload is already
-    # over-cap (the cold path), so the loop's cost is bounded by the cap.
-    chars = max(1, max_bytes // 4)
-    while True:
-        candidate = truncate_to_bounds(text, chars)
-        if utf8_byte_len(candidate) <= max_bytes or chars == 1:
-            return candidate, len(text) - len(candidate)
-        chars //= 2
+    return candidate, len(text) - len(candidate)
 
 
 def _apply_redact_hook(text: str, redact: Callable[[str], str]) -> str:

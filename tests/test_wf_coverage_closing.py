@@ -250,11 +250,11 @@ def test_the_version_module_is_importable() -> None:
     assert hasattr(_version, "__doc__")
 
 
-def test_capture_the_halving_loop_floors_at_one_char() -> None:
-    """The truncation's floor branch: a cap so small even one character
-    overflows — the loop bottoms at chars==1 and returns (the cut
-    recorded), never an infinite loop."""
-    from taskq.workflows._capture import build_capture, utf8_byte_len
+def test_capture_a_field_budget_below_one_grapheme_still_fits_the_payload() -> None:
+    """A field budget smaller than one grapheme: the multi-byte field drops entirely
+    (one character would overflow the cap) and the remaining field absorbs the
+    rest, so the recorded payload still fits."""
+    from taskq.workflows._capture import TRUNCATED_MARKER, build_capture, utf8_byte_len
 
     capture = build_capture(
         policy="errors-only",
@@ -264,9 +264,12 @@ def test_capture_the_halving_loop_floors_at_one_char() -> None:
         redact=lambda text: text,
     )
     assert capture is not None
-    for key in ("input", "error"):
-        if key in capture:
-            assert utf8_byte_len(str(capture[key])) <= max(8, 4), key
+    assert capture["input"] == ""
+    assert capture["error"] == "e" * 8
+    payload_bytes = sum(
+        utf8_byte_len(value) for key, value in capture.items() if key != TRUNCATED_MARKER
+    )
+    assert payload_bytes <= 8, payload_bytes
 
 
 def test_capture_the_marker_survives_the_truncation() -> None:

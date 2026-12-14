@@ -1708,6 +1708,7 @@ def test_ui_serve_raises_runtime_error_no_health_token_non_dev(
         pytest.param("my-secret-value\n", id="trailing-newline"),
         pytest.param("my-secret value", id="embedded-space"),
         pytest.param("my-secret-caf\u00e9", id="non-ascii"),
+        pytest.param("   ", id="whitespace-only"),
     ],
 )
 def test_ui_serve_rejects_unpresentable_health_token_with_clean_exit_one(
@@ -1785,15 +1786,21 @@ def test_ui_serve_succeeds_no_health_token_when_require_token_disabled(
             assert resp.status_code == 200
 
 
-def test_ui_serve_succeeds_no_health_token_in_dev_env(
+@pytest.mark.parametrize("explicitly_empty", [False, True], ids=["unset", "explicitly empty"])
+def test_ui_serve_succeeds_with_an_unset_or_empty_health_token_in_dev_env(
     monkeypatch: pytest.MonkeyPatch,
+    explicitly_empty: bool,
 ) -> None:
-    """A dev environment allows an empty health_token without raising, even
-    though health_require_token defaults to True."""
+    """A dev environment allows an unset or empty health_token without raising,
+    even though health_require_token defaults to True."""
     from taskq.cli import _ui_serve
 
     captured, _ = _capture_app(monkeypatch)
     settings = _dev_settings(monkeypatch)
+    if explicitly_empty:
+        from dotenvmodel.types import SecretStr
+
+        settings.health_token = SecretStr("")
 
     _ui_serve(
         pg_dsn="postgresql://u:p@h:5432/db",
@@ -1831,10 +1838,11 @@ def test_ui_serve_fully_opted_out_in_production(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setenv("TASKQ_PROGRESS_REQUIRE_AUTH", "false")
     monkeypatch.setenv("TASKQ_HEALTH_REQUIRE_TOKEN", "false")
     settings = TaskQSettings.load()
-    # Empty-or-unset, the None-safe shape the cli's own check uses: an unset
-    # env var can load as None and an empty default is SecretStr("") - and a
-    # SecretStr is always truthy, so emptiness must be read through unwrap.
-    assert not settings.health_token or not settings.health_token.get_secret_value()
+    # Unset and explicitly empty both mean no token, and either shape is falsy:
+    # an unset env var loads as None, and an empty secret makes SecretStr
+    # falsy. Blank-but-set (a whitespace-only token) is a different case and
+    # stays truthy on purpose, so it reaches the token validation.
+    assert not settings.health_token
     assert settings.sso_backend == "none"
 
     _ui_serve(

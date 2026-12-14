@@ -1,6 +1,6 @@
 # Why: the schema is a fixture-derived test identifier; every value is $-bound.
 """The coverage-closing pins, part 2 (the estate floor): the capture
-module's pure functions (the truncation loop, the redact chain, the
+module's pure functions (the byte-cap truncation, the redact chain, the
 policy refusal), the reducer resolution's definition fallback, the
 engine's NodeSpec guards, the ctx.step's encode branches. Pure
 functions first (fast, exact), the live paths second."""
@@ -37,11 +37,12 @@ def test_build_capture_none_is_the_refusal() -> None:
 
 
 def test_build_capture_truncates_the_multibyte_payload_under_the_cap() -> None:
-    """The halving loop: a multi-byte-heavy payload (each char 3 UTF-8
-    bytes) truncates to the byte cap — the cap is BYTES, never chars.
-    (The multibyte text is the input's VALUE — the redact chain's
-    processing is the caller's; the capture passes it through.)"""
-    from taskq.workflows._capture import build_capture
+    """A multi-byte-heavy payload (each char 3 UTF-8 bytes) truncates to the
+    byte cap - the cap is BYTES, never chars - and the whole payload, not just
+    the field that was cut, stays inside it. (The multibyte text is the
+    input's VALUE - the redact chain's processing is the caller's; the capture
+    passes it through.)"""
+    from taskq.workflows._capture import TRUNCATED_MARKER, build_capture
 
     heavy = "冰" * 4000  # 12 000 bytes of payload
     capture = build_capture(
@@ -52,8 +53,55 @@ def test_build_capture_truncates_the_multibyte_payload_under_the_cap() -> None:
         redact=lambda text: text,  # the identity hook: the raw text walks
     )
     assert capture is not None
-    text = str(capture.get("input"))
-    assert utf8_byte_len(text) <= 1024, utf8_byte_len(text)
+    assert capture["input"] == "冰" * 341
+    assert capture["error"] == "e"
+    assert capture[TRUNCATED_MARKER] == 4000 - 341
+    payload_bytes = sum(
+        utf8_byte_len(value) for key, value in capture.items() if key != TRUNCATED_MARKER
+    )
+    assert payload_bytes == 1024, payload_bytes
+
+
+def test_build_capture_spends_the_whole_byte_budget_on_ascii_payload() -> None:
+    """An ASCII payload fills the cap exactly and the dropped count is exact.
+
+    The cap is a byte budget, so a payload whose characters are one byte each
+    must use all of it; a character-first bound would leave up to three
+    quarters of the budget unused on the common case.
+    """
+    from taskq.workflows._capture import TRUNCATED_MARKER, build_capture
+
+    capture = build_capture(
+        policy="errors-only",
+        node_input="a" * 4000,
+        error=None,
+        max_bytes=1024,
+        redact=lambda text: text,
+    )
+    assert capture is not None
+    assert capture["input"] == "a" * 1024
+    assert capture[TRUNCATED_MARKER] == 4000 - 1024
+
+
+def test_build_capture_trims_the_cut_to_a_word_edge() -> None:
+    """The truncation keeps whole words: the persisted capture ends where a
+    reader can resume, not mid-word, and the text stays a prefix of the
+    original so nothing is invented."""
+    from taskq.workflows._capture import build_capture
+
+    sentence = "the quick brown fox jumps over the lazy dog"
+    capture = build_capture(
+        policy="errors-only",
+        node_input=sentence,
+        error=None,
+        max_bytes=20,
+        redact=lambda text: text,
+    )
+    assert capture is not None
+    text = str(capture["input"])
+    assert text == "the quick brown fox"
+    assert sentence.startswith(f"{text} ")
+    assert utf8_byte_len(text) <= 20
 
 
 def test_build_capture_redact_chain_runs_before_truncation() -> None:

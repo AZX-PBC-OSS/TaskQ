@@ -464,30 +464,21 @@ def _resolve_default_schema_name() -> str:
     """``TASKQ_SCHEMA_NAME`` through the worker's own cascade, validated
     alone.
 
-    The value resolves exactly as ``WorkerSettings.load()`` resolves it
-    (process environment, then the ``.env`` cascade, via
-    :meth:`TaskQSettings.resolve_cascade_value`), then validates through a
-    dict load carrying only that variable, so the only malformed input
-    that can fail here is a malformed ``schema_name`` itself. That failure
-    is correct and deliberate: the schema is the client's own field, the
-    worker's full load fails the same value, and failing soft here would
-    silently enqueue into a schema no worker reads. A full
-    ``TaskQSettings.load()`` in the constructor instead validated every
-    UNRELATED field too: a malformed ``TASKQ_ADMIN_PORT`` (a setting the
-    client never reads) raised in an embedder's constructor.
-    Unset in every layer, the model's own shipped default applies.
+    :meth:`TaskQSettings.load_field` resolves one leaf exactly as
+    ``WorkerSettings.load()`` resolves it (process environment, then the
+    ``.env`` cascade, then the model's shipped default) and validates just
+    that field, so the only malformed input that can fail here is a
+    malformed ``schema_name`` itself. That failure is correct and
+    deliberate: the schema is the client's own field, the worker's full
+    load fails the same value, and failing soft here would silently enqueue
+    into a schema no worker reads. A full ``TaskQSettings.load()`` in the
+    constructor instead validated every UNRELATED field too: a malformed
+    ``TASKQ_ADMIN_PORT`` (a setting the client never reads) raised in an
+    embedder's constructor.
     """
-    from dotenvmodel import get_env_var_name
-
     from taskq.settings import TaskQSettings
 
-    fields = TaskQSettings.get_fields()
-    _field_type, field_info = fields["schema_name"]
-    env_name = get_env_var_name("schema_name", field_info.alias, TaskQSettings.env_prefix)
-    raw = TaskQSettings.resolve_cascade_value(env_name)
-    if raw is None:
-        return str(field_info.default)
-    return TaskQSettings.load_from_dict({env_name: raw}).schema_name
+    return str(TaskQSettings.load_field("schema_name"))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
