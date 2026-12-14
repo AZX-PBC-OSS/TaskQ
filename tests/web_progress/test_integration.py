@@ -45,6 +45,7 @@ pytest.importorskip("sse_starlette")
 
 import redis.asyncio as aioredis
 from fastapi import FastAPI, HTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from taskq._ids import new_base62, new_job_id, new_uuid
 from taskq.constants import progress_channel, progress_root_channel
@@ -52,6 +53,7 @@ from taskq.migrate import apply_pending
 from taskq.progress._events import ProgressEvent
 from taskq.testing.assertions import wait_for
 from taskq.testing.fixtures import TEST_REDIS_CONNECT_TIMEOUT_SECS
+from taskq.testing.pg import setup_running_job
 from taskq.web.progress import create_router
 from tests._sse_asgi import parse_sse_frames, settle_sse_library_watcher
 
@@ -315,7 +317,7 @@ async def _reap_stream_teardown_tasks(
 
 
 async def _collect_sse_lines(
-    app: FastAPI,
+    app: ASGIApp,
     path: str,
     *,
     headers: dict[str, str] | None = None,
@@ -439,6 +441,98 @@ async def test_full_round_trip(pool: asyncpg.Pool, redis_client: aioredis.Redis)
     assert len(done_frames) == 1, (
         f"Expected exactly one done event, got {len(done_frames)}: {frames}"
     )
+
+
+# ── A seeded snapshot reaches both real consumers ───────────────────
+
+
+@pytest.mark.asyncio
+async def test_seeded_progress_snapshot_serves_poll_state_and_replays_before_live_tail(
+    pool: asyncpg.Pool, redis_client: aioredis.Redis
+) -> None:
+    """One ``setup_running_job`` seed feeds the poll snapshot and the replay.
+
+    The poll endpoint answers the exact state, sequence, and ETag the helper
+    wrote. An SSE reconnect carrying an older cursor replays that snapshot
+    once and then drops the live frame whose sequence the replayed state
+    already covers, so a reconnecting client never renders the same progress
+    twice.
+    """
+    seeded_state = {"step": 3, "pct": 75}
+    async with pool.acquire() as conn:
+        _, job_id = await setup_running_job(
+            conn,
+            SCHEMA_LABEL,
+            actor="test_actor",
+            queue="default",
+            progress_state=seeded_state,
+            progress_seq=3,
+        )
+
+    app = _make_app(pool, redis_client, sse_heartbeat_interval=timedelta(seconds=2))
+
+    state = await _get_json(app, f"/jobs/api/job/{job_id}/state")
+    assert state.status_code == 200
+    assert state.headers["etag"] == '"3"'
+    assert state.json() == {
+        "status": "running",
+        "progress_state": seeded_state,
+        "progress_seq": 3,
+    }
+
+    channel = progress_channel(SCHEMA_LABEL, job_id)
+    replay_emitted = asyncio.Event()
+
+    async def _observe_replay(scope: Scope, receive: Receive, send: Send) -> None:
+        async def _send(message: Message) -> None:
+            if message["type"] == "http.response.body":
+                body = message.get("body", b"")
+                if b"event: progress" in body and b"id: 3" in body:
+                    replay_emitted.set()
+            await send(message)
+
+        await app(scope, receive, _send)
+
+    async def _publish_tail() -> None:
+        # The route subscribes before reading the opening snapshot. Waiting
+        # for the replay itself keeps the terminal update behind that read.
+        await wait_for(
+            replay_emitted,
+            timeout=5.0,
+            description="the seeded snapshot was replayed",
+        )
+        # At the cursor the replay already emitted: must be dropped.
+        await redis_client.publish(
+            channel,
+            _progress_event(job_id=job_id, seq=3, step=3).model_dump_json(exclude_none=True),
+        )
+        # Ahead of the cursor: delivered, and its terminal frame closes the stream.
+        await _update_progress(pool, job_id, progress_seq=4, status="succeeded")
+        await redis_client.publish(
+            channel,
+            _progress_event(job_id=job_id, seq=4, terminal=True).model_dump_json(exclude_none=True),
+        )
+
+    async with asyncio.TaskGroup() as tg:
+        tg.create_task(_publish_tail())
+        lines = await _collect_sse_lines(
+            _observe_replay,
+            f"/jobs/api/job/{job_id}/progress/stream",
+            headers={"Last-Event-ID": "1"},
+            overall_timeout=15.0,
+        )
+
+    frames = parse_sse_frames(lines)
+    replayed = [frame for frame in frames if frame.get("event") == "progress"]
+    assert len(replayed) == 1, f"expected exactly one replayed snapshot, got: {frames}"
+    assert replayed[0]["id"] == "3"
+    assert json.loads(replayed[0]["data"]) == seeded_state
+    assert [frame.get("id") for frame in frames if frame.get("event") == "terminal"] == ["4"]
+    assert [frame["event"] for frame in frames if "event" in frame] == [
+        "progress",
+        "terminal",
+        "done",
+    ]
 
 
 # ── Reconnect replay via Last-Event-ID header ──────────────────────

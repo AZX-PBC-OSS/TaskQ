@@ -1952,8 +1952,9 @@ returns only once the worker is done.
 | Helper | Description |
 |---|---|
 | `create_pending_job(conn, schema, ...)` | Insert a pending job row. |
-| `create_running_job(conn, schema, ...)` | Insert a running job row. |
-| `create_workered_running_job(conn, schema)` | Insert worker + running job, returns `(worker_id, job_id)`. |
+| `create_running_job(conn, schema, worker_id, ...)` | Insert a running job row, optionally seeded with an actor, queue and progress snapshot ([running-job seeds](#running-job-seeds)). |
+| `setup_running_job(conn, schema, *, worker_id=None, ...)` | Insert worker + running job, returns `(worker_id, job_id)`; the worker is registered on the seeded queue. |
+| `create_workered_running_job(conn, schema, *, worker_id=None, ...)` | The same helper as `setup_running_job`, accepting any `create_running_job` option through a passthrough signature. |
 | `create_worker(conn, schema, worker_id, *, queues=None, last_seen_at=None)` | Insert a worker row; `queues` defaults to `["default"]` (an explicit empty sequence is preserved, and a bare string is rejected rather than split into characters), `last_seen_at` must be timezone-aware when given, and omitting it stores the database's `now()`. |
 | `seed_actors(conn, schema, *, actors=None)` | Seed `actor_config` rows for actor names or `ActorRef`s. An `ActorRef` seeds every persisted column it declares: queue, `max_concurrent`, `max_pending`, `result_ttl`, `metadata`, and the retry policy (contract and curve), so a worker booting with the default `capacity_owner="operator"` finds its own row instead of an operator override and metadata drift. A plain name seeds the minimal default-queue row (`max_concurrent=NULL`, NULL retry curve). `None` seeds `DEFAULT_ACTORS`, and an empty sequence seeds nothing. Bare strings/bytes, mappings, invalid element types, and one name declared with differing persisted columns raise before any SQL runs, and existing rows are never overwritten. |
 | `reset_schema(conn, schema, *, actors=None)` | Truncate all tables (FK-safe CASCADE) + re-seed with the same `actors` contract; the actor set is resolved, and its metadata validated, before the truncate. |
@@ -1962,6 +1963,46 @@ returns only once the worker is done.
 | `get_job_triple(conn, schema, job_id)` | Fetch a job's row, its `job_attempts` rows, and its `job_events` rows as one `JobTriple`. |
 | `prune_terminal_jobs(conn, schema="taskq", ...)` | Run the leader's real archive-and-delete prune; see [Terminal-job retention](#terminal-job-retention). |
 | `DEFAULT_ACTORS` | Default actor names seeded for tests. |
+
+#### Running-job seeds
+
+All three running-job helpers take `actor="test_actor"`, `queue="default"`,
+`progress_state=None` and `progress_seq=0`, so a suite that needs a running
+job at a known progress point seeds it through the helper instead of writing
+its own `INSERT INTO ... .jobs`. Use it for the poll and stream consumers of
+`taskq.web.progress`:
+
+```python no-exec not executed: a fragment, conn and schema come from the integration fixture
+worker_id, job_id = await setup_running_job(
+    conn,
+    schema,
+    actor="reporting_actor",
+    queue="reporting",
+    progress_state={"step": 3, "pct": 75},
+    progress_seq=3,
+)
+```
+
+- `actor` and `queue` must be `str` (`TypeError` otherwise). An empty or
+  whitespace-only actor, an actor containing a NUL, an actor past the 255
+  character bound the actor declaration applies, and a queue the canonical
+  queue-name rule rejects all raise `ValueError`.
+- `progress_state` must be a mapping or `None` (`TypeError` otherwise). `None`
+  seeds the empty JSON object the `jsonb NOT NULL` column defaults to, never
+  SQL `NULL`. The mapping is copied and serialized before any SQL runs, so a
+  NUL or a value no JSON encoding accepts is refused there and the caller's
+  mapping is neither mutated nor aliased into the row.
+- `progress_seq` must be a non-`bool` `int` (`TypeError` otherwise) in the
+  signed `bigint` range `0..2**63-1` (`ValueError` outside it), the domain of
+  the column after migration `01.00.20_03`.
+- The state and the sequence are independent: an empty state with a non-zero
+  sequence, or a non-empty state with sequence 0, both seed fine.
+- `setup_running_job` and `create_workered_running_job` register the worker on
+  `[queue]`, so `workers.queues` matches the job. The seed is validated before
+  the worker row is written, so an invalid seed never leaves an orphan worker.
+- No helper seeds `actor_config`. Call `seed_actors(...)` (or
+  `reset_schema(..., actors=[...])`) when the test then dispatches the job
+  through the claim CTE.
 
 #### Terminal-job retention
 

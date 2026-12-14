@@ -158,6 +158,29 @@ seeded first via `seed_actors(...)` or `reset_schema(..., actors=[...])`).
 Neither helper executes the job: the row is left `running`, locked by the
 returned worker id.
 
+## Running-job seeding
+
+`create_running_job(conn, schema, worker_id, *, actor="test_actor",
+queue="default", progress_state=None, progress_seq=0, ...)` inserts a running
+row with the actor, queue and progress snapshot a test needs;
+`setup_running_job` and `create_workered_running_job` add the worker row and
+register it on `[queue]` so `workers.queues` matches the job. This replaces
+hand-written `INSERT INTO ... .jobs` statements in suites that drive
+`taskq.web.progress` (the poll snapshot and the SSE replay cursor).
+
+The four seed fields are validated before the first statement, so an invalid
+seed never reaches the database and never leaves an orphan worker behind: a
+non-`str` `actor` or `queue`, and a `progress_state` that is neither a mapping
+nor `None`, raise `TypeError`; a blank or over-long actor, an actor containing
+a NUL, a queue the canonical queue-name rule rejects, and a `progress_seq`
+that is negative or greater than the signed `bigint` maximum raise `ValueError`.
+The progress state is serialized from a copy of the mapping, so a NUL or an
+unencodable value is refused there and the caller's mapping is never mutated.
+`progress_state=None` seeds the empty JSON object the `jsonb NOT NULL` column
+defaults to, and the state and the sequence are independent halves of the
+snapshot. These helpers do not seed `actor_config`: call `seed_actors(...)`
+when the test then dispatches the job through the claim CTE.
+
 ## DI test harness: taskq.testing.di
 
 `di_test_harness(registry, *, actors=None, settings=None, factory_timeout=None)`
