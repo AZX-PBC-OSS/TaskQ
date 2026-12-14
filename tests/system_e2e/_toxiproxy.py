@@ -46,8 +46,10 @@ import asyncio
 import contextlib
 import json
 import socket
+import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from typing import Any, cast
 from urllib.parse import urlparse, urlunparse
 
@@ -268,6 +270,94 @@ class Toxiproxy:
             cast("Any", self._container).stop(force=True, delete_volume=True)
 
 
+def _pull_stream_error(event: object) -> str | None:
+    """Return the registry error text from one decoded Docker pull event, or None."""
+    if not isinstance(event, dict):
+        return None
+    event_map = cast("dict[str, Any]", event)
+    error = event_map.get("error")
+    if isinstance(error, str) and error.strip():
+        return error.strip()
+    detail = event_map.get("errorDetail")
+    if isinstance(detail, dict):
+        message = cast("dict[str, Any]", detail).get("message")
+        if isinstance(message, str) and message.strip():
+            return message.strip()
+        if detail:
+            return str(detail)
+    elif detail:
+        return str(detail)
+    if error:
+        return str(error)
+    return None
+
+
+def _ensure_toxiproxy_image(
+    image: str = _TOXIPROXY_IMAGE,
+    *,
+    client: Any | None = None,
+    attempts: int = 3,
+    backoff_s: float = 2.0,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """Ensure *image* is present in the local Docker daemon, retrying transient pulls.
+
+    ``docker-py``'s high-level ``ImageCollection.pull`` discards pull-stream JSON
+    frames (including ``{"error": ...}``) and then calls ``images.get``, turning a
+    transient GHCR 5xx or rate-limit into an unretried ``ImageNotFound``. Streaming
+    through ``api.pull(..., decode=True)`` surfaces the real registry error and
+    retries with linear backoff before ``DockerContainer.start()`` runs.
+    """
+    if attempts < 1:
+        raise ValueError(f"attempts must be at least 1, got {attempts}")
+
+    import docker
+    from docker.errors import APIError, DockerException, ImageNotFound
+    from docker.utils import parse_repository_tag
+
+    owns_client = client is None
+    docker_client: Any = docker.from_env() if client is None else client
+    try:
+        try:
+            docker_client.images.get(image)
+            return
+        except ImageNotFound:
+            pass
+
+        repo, tag = parse_repository_tag(image)
+        last_exc: Exception | None = None
+        for attempt in range(1, attempts + 1):
+            try:
+                stream = docker_client.api.pull(repo, tag=tag, stream=True, decode=True)
+                try:
+                    for event in stream:
+                        detail = _pull_stream_error(event)
+                        if detail is not None:
+                            raise RuntimeError(
+                                f"registry pull stream error for {image!r}: {detail}"
+                            )
+                finally:
+                    close_stream = getattr(stream, "close", None)
+                    if callable(close_stream):
+                        close_stream()
+                docker_client.images.get(image)
+                return
+            except (RuntimeError, ImageNotFound, APIError, DockerException, OSError) as exc:
+                last_exc = exc
+                if attempt < attempts:
+                    sleep(backoff_s * attempt)
+
+        assert (
+            last_exc is not None
+        )  # Why: attempts >= 1 guarantees at least one failure was caught.
+        raise RuntimeError(
+            f"failed to pull image {image!r} after {attempts} attempt(s): {last_exc}"
+        ) from last_exc
+    finally:
+        if owns_client:
+            docker_client.close()
+
+
 def start_toxiproxy() -> Toxiproxy:
     """Start one toxiproxy server on the host network and return its
     controller. Host networking: the API and every proxy listener are
@@ -277,6 +367,7 @@ def start_toxiproxy() -> Toxiproxy:
     attachment, nothing to tear down but the container itself."""
     from testcontainers.core.container import DockerContainer
 
+    _ensure_toxiproxy_image()
     api_port = free_port()
     container = (
         DockerContainer(_TOXIPROXY_IMAGE)
