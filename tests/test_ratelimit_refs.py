@@ -14,6 +14,7 @@ from decimal import Decimal
 import pytest
 from pydantic import BaseModel, Field, ValidationError
 
+from taskq.constants import QUEUE_PARTITION_CONCURRENCY_PREFIX
 from taskq.exceptions import PayloadValidationError
 from taskq.ratelimit import RateLimitRef, ReservationRef
 from taskq.ratelimit.refs import (
@@ -130,6 +131,33 @@ class TestRefReExports:
         import taskq.ratelimit as rl
 
         assert rl.ReservationRef is ReservationRefDirect
+
+
+def test_keyed_refs_reject_the_partition_namespace_at_construction() -> None:
+    """Both keyed ref types reject the namespace and name it accurately."""
+    with pytest.raises(ValidationError) as reservation_error:
+        KeyedReservationRef(
+            base_name=QUEUE_PARTITION_CONCURRENCY_PREFIX,
+            key_fn=lambda p: "tenant",
+            payload_type=_TenantPayload,
+            slots=1,
+            lease=timedelta(seconds=30),
+        )
+    reservation_message = str(reservation_error.value)
+    assert "reserved internal reservation namespace" in reservation_message
+    assert "reserved queue-cap namespace" not in reservation_message
+
+    with pytest.raises(ValidationError) as rate_limit_error:
+        KeyedRateLimitRef(
+            base_name=QUEUE_PARTITION_CONCURRENCY_PREFIX,
+            key_fn=lambda p: "tenant",
+            payload_type=_TenantPayload,
+            capacity=1,
+            refill_per_second=1,
+        )
+    rate_limit_message = str(rate_limit_error.value)
+    assert "reserved internal reservation namespace" in rate_limit_message
+    assert "reserved queue-cap namespace" not in rate_limit_message
 
 
 # ── KeyedRateLimitRef.typed() ────────────────────────────────────

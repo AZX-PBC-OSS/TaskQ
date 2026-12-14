@@ -53,8 +53,8 @@ def _validate_keyed_base_name(v: str) -> str:
     changing it here, once.
 
     Beyond charset/length, rejects a ``base_name`` whose derived concrete
-    names would land inside the reserved queue-cap namespace
-    (:data:`~taskq.constants.QUEUE_CONCURRENCY_PREFIX`): the character
+    names would land inside a reserved internal reservation namespace (queue
+    caps or queue partitions): the character
     allowlist includes ``":"``, so such a ``base_name`` would pass the
     charset check, sail through DI validation (which skips keyed refs ,
     their concrete names only exist at acquire time), and then make every
@@ -76,9 +76,9 @@ def _validate_keyed_base_name(v: str) -> str:
         )
     if base_name_collides_with_reserved_prefix(v):
         raise ValueError(
-            f"base_name {v!r} would derive concrete names inside the reserved "
-            f"queue-cap namespace 'taskq:global:queue:', choose a base_name "
-            f"outside that prefix"
+            f"base_name {v!r} would derive concrete names inside a reserved "
+            "internal reservation namespace; choose a base_name outside the "
+            "queue-cap and queue-partition prefixes"
         )
     return v
 

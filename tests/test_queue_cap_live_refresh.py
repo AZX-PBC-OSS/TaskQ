@@ -44,6 +44,7 @@ from typer.testing import CliRunner
 from taskq import TaskQ
 from taskq._ids import new_base62, new_uuid
 from taskq.actor import actor
+from taskq.backend._protocol import QueueMode
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.cli import app as cli_app
@@ -79,8 +80,9 @@ from taskq.worker.notify import (
     reconnect_notify_conn,
 )
 from taskq.worker.queue_caps import (
+    QueueAdmissionConfig,
     queue_config_refresh_loop,
-    read_queue_caps,
+    read_queue_admission_configs,
     reconcile_drifted_queue_caps,
     reconcile_queue_cap_registry,
     refresh_subscribed_queue_caps,
@@ -116,6 +118,22 @@ async def _pool(dsn: str) -> AsyncGenerator[asyncpg.Pool, None]:
 
 def _bucket(queue: str) -> str:
     return queue_concurrency_reservation_name(queue)
+
+
+def _admission_config(
+    queue: str,
+    *,
+    max_concurrent: int | None = None,
+    mode: QueueMode = "strict_fifo",
+    max_concurrent_per_key: int | None = None,
+) -> QueueAdmissionConfig:
+    """One queue's stored admission configuration, as the single read returns it."""
+    return QueueAdmissionConfig(
+        name=queue,
+        mode=mode,
+        max_concurrent=max_concurrent,
+        max_concurrent_per_key=max_concurrent_per_key,
+    )
 
 
 def _unique_queue(prefix: str) -> str:
@@ -803,7 +821,14 @@ async def test_registry_reconcile_covers_every_queue_it_is_given() -> None:
     queues = ["alpha", "beta", "gamma"]
 
     first = reconcile_queue_cap_registry(
-        registry, queues, {"alpha": 2, "gamma": 3}, lease=_LEASE, schema="taskq"
+        registry,
+        queues,
+        {
+            "alpha": _admission_config("alpha", max_concurrent=2),
+            "gamma": _admission_config("gamma", max_concurrent=3),
+        },
+        lease=_LEASE,
+        schema="taskq",
     )
     assert registry.get_reservation(_bucket("alpha")).slots == 2
     assert not registry.has_reservation(_bucket("beta"))
@@ -814,7 +839,11 @@ async def test_registry_reconcile_covers_every_queue_it_is_given() -> None:
     )
 
     second = reconcile_queue_cap_registry(
-        registry, queues, {"alpha": 5}, lease=_LEASE, schema="taskq"
+        registry,
+        queues,
+        {"alpha": _admission_config("alpha", max_concurrent=5)},
+        lease=_LEASE,
+        schema="taskq",
     )
     assert registry.get_reservation(_bucket("alpha")).slots == 5
     assert not registry.has_reservation(_bucket("gamma"))
@@ -825,21 +854,37 @@ async def test_registry_reconcile_covers_every_queue_it_is_given() -> None:
     )
 
 
-async def test_read_queue_caps_reports_only_stored_caps(
+async def test_read_queue_admission_configs_reports_one_row_per_stored_queue(
     module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
 ) -> None:
-    """Uncapped and unknown queues are absent — never zero."""
+    """The single read answers every admission field, capped or not.
+
+    A present row answers whether or not it is capped (the caller needs its
+    mode and per-partition budget from the same read), and an unknown queue is
+    absent so the caller applies the defaults rather than inventing a row.
+    """
     schema = module_pg_schema.schema_name
     capped = _unique_queue("qcap_read")
+    capped_per_key = _unique_queue("qcap_read_per_key")
     uncapped = _unique_queue("qcap_read_null")
     await _write_cap(clean_pg_conn, schema, capped, 7)
     await _write_cap(clean_pg_conn, schema, uncapped, None)
-
-    caps = await read_queue_caps(
-        clean_pg_conn, [capped, uncapped, "never_configured"], schema=schema
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".queues (name, mode, max_concurrent_per_key) '  # noqa: S608  # Why: the schema is the fixture-owned identifier; every value is bound.
+        "VALUES ($1, 'round_robin', 3)",
+        capped_per_key,
     )
 
-    assert caps == {capped: 7}
+    configs = await read_queue_admission_configs(
+        clean_pg_conn, [capped, uncapped, capped_per_key, "never_configured"], schema=schema
+    )
+
+    assert set(configs) == {capped, uncapped, capped_per_key}
+    assert configs[capped].max_concurrent == 7
+    assert configs[capped].max_concurrent_per_key is None
+    assert configs[uncapped].max_concurrent is None
+    assert configs[capped_per_key].mode == "round_robin"
+    assert configs[capped_per_key].max_concurrent_per_key == 3
 
 
 # ── A running worker follows the stored caps ──────────────────────────────

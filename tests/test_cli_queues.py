@@ -78,8 +78,15 @@ def _stored(
     mode: str = "round_robin",
     cap: int | None = None,
     paused_at: datetime | None = None,
+    cap_per_key: int | None = None,
 ) -> dict[str, Any]:
-    return {"name": name, "mode": mode, "max_concurrent": cap, "paused_at": paused_at}
+    return {
+        "name": name,
+        "mode": mode,
+        "max_concurrent": cap,
+        "paused_at": paused_at,
+        "max_concurrent_per_key": cap_per_key,
+    }
 
 
 # ── queues list ──────────────────────────────────────────────────────────

@@ -65,7 +65,12 @@ from taskq.cli import app
 from taskq.exceptions import ActorConfigDriftList, ActorNotFoundError
 from taskq.testing.assertions import plain_cli_output, wait_for_condition
 from taskq.testing.fixtures import ModulePgSchema
-from taskq.worker.queue_ops import set_queue_max_concurrent, set_queue_mode, set_queue_paused
+from taskq.worker.queue_ops import (
+    set_queue_max_concurrent,
+    set_queue_max_concurrent_per_key,
+    set_queue_mode,
+    set_queue_paused,
+)
 from taskq.worker.startup import sync_actor_config
 
 from .test_rt_cron_harness import cron_settings, make_backend
@@ -339,7 +344,7 @@ class TestMoveActorQueue:
         conn = clean_pg_conn
 
         # Steady state: the actor (and a neighbor) live on the old queue, whose
-        # mode, cap, and pause are the dispatch config a naive move loses.
+        # mode, caps, and pause are the dispatch config a naive move loses.
         await sync_actor_config(
             conn,
             [
@@ -350,6 +355,7 @@ class TestMoveActorQueue:
         )
         await set_queue_mode(conn, _OLD_QUEUE, "round_robin", schema=schema)
         await set_queue_max_concurrent(conn, _OLD_QUEUE, 4, schema=schema)
+        await set_queue_max_concurrent_per_key(conn, _OLD_QUEUE, 2, schema=schema)
 
         # 3 due + 1 scheduled for the actor; one due job is claimed (running)
         # before the neighbor's job exists, so the claim is deterministic.
@@ -399,24 +405,30 @@ class TestMoveActorQueue:
             == 0
         )
 
-        # The target queue inherited the source queue's whole dispatch config;
-        # the source row itself is untouched (the neighbor still lives there).
-        # In particular, moving a paused actor must not silently resume its work.
+        # The target queue inherited the source queue's whole dispatch config,
+        # the per-partition budget included; the source row itself is untouched
+        # (the neighbor still lives there). In particular, moving a paused actor
+        # must not silently resume its work, and losing the per-partition cap
+        # would silently uncap every tenant of the destination.
         new_q = await conn.fetchrow(
-            f'SELECT mode, max_concurrent, paused_at FROM "{schema}".queues WHERE name = $1',
+            f"SELECT mode, max_concurrent, paused_at, max_concurrent_per_key "
+            f'FROM "{schema}".queues WHERE name = $1',
             _NEW_QUEUE,
         )
         assert new_q is not None
         assert new_q["mode"] == "round_robin"
         assert new_q["max_concurrent"] == 4
+        assert new_q["max_concurrent_per_key"] == 2
         assert new_q["paused_at"] == paused.paused_at
         old_q = await conn.fetchrow(
-            f'SELECT mode, max_concurrent, paused_at FROM "{schema}".queues WHERE name = $1',
+            f"SELECT mode, max_concurrent, paused_at, max_concurrent_per_key "
+            f'FROM "{schema}".queues WHERE name = $1',
             _OLD_QUEUE,
         )
         assert old_q is not None
         assert old_q["mode"] == "round_robin"
         assert old_q["max_concurrent"] == 4
+        assert old_q["max_concurrent_per_key"] == 2
         assert old_q["paused_at"] == paused.paused_at
         assert await _dispatch(conn, schema, [_NEW_QUEUE], 10) == []
 
@@ -577,12 +589,16 @@ class TestMoveActorQueue:
 
         assert result.queues_row_carried is False
         new_q = await conn.fetchrow(
-            f'SELECT mode, max_concurrent FROM "{schema}".queues WHERE name = $1',
+            f"SELECT mode, max_concurrent, max_concurrent_per_key "
+            f'FROM "{schema}".queues WHERE name = $1',
             _NEW_QUEUE,
         )
         assert new_q is not None
         assert new_q["mode"] == "strict_fifo"
         assert new_q["max_concurrent"] == 9
+        # The source's per-partition budget is not carried over a configured
+        # target either: strict FIFO cannot hold one at all.
+        assert new_q["max_concurrent_per_key"] is None
 
     async def test_retry_of_never_claimed_job_is_claimable_on_the_actors_current_queue(
         self, clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema

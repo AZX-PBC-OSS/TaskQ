@@ -68,6 +68,7 @@ __all__ = [
     "PROGRESS_ROOT_CHANNEL_FMT",
     "QUEUE_CONCURRENCY_PREFIX",
     "QUEUE_CONTROL_CHANNEL_FMT",
+    "QUEUE_PARTITION_CONCURRENCY_PREFIX",
     "RATE_LIMIT_REDIS_TRANSIENT_RETRY_ATTEMPTS",
     "RATE_LIMIT_REDIS_TRANSIENT_RETRY_BACKOFFS_S",
     "RECLAIM_EVENT_VISIBILITY_DELAY",
@@ -1406,28 +1407,53 @@ Lives here (rather than in ``ratelimit.registry``) because
 imported BY ``registry``, defining it in ``registry`` would be circular.
 """
 
+QUEUE_PARTITION_CONCURRENCY_PREFIX: Final[str] = "taskq:global:partition:"
+"""Reserved namespace for per-partition concurrency reservations.
+
+A round-robin queue's tenant budget is enforced by leased slots in
+``reservation_slots``, one bucket per ``(queue, fairness key)`` partition,
+named ``f"{QUEUE_PARTITION_CONCURRENCY_PREFIX}{queue}:{digest}"``. The
+namespace is dynamic (a bucket appears the first time a partition is
+admitted), so it is deliberately excluded from static bootstrap
+materialization and tracked under its own cardinality budget.
+
+Partition reservations are created only by the admission path, never by a
+user-declared ref: a keyed ref or a public ``register()`` call landing here
+would let one tenant's key namespace collide with another partition's
+bucket, or with a queue's cap. :func:`base_name_collides_with_reserved_prefix`
+rejects the base names that would always land inside it.
+"""
+
+_RESERVED_RESERVATION_PREFIXES: Final[tuple[str, ...]] = (
+    QUEUE_CONCURRENCY_PREFIX,
+    QUEUE_PARTITION_CONCURRENCY_PREFIX,
+)
+"""Every internal reservation namespace, per-queue caps and per-partition budgets."""
+
 
 def base_name_collides_with_reserved_prefix(base_name: str) -> bool:
-    """True if a keyed ref's ``f"{base_name}:{key}"`` names always land in
-    the reserved queue-cap namespace.
+    """True if a keyed ref's ``f"{base_name}:{key}"`` names always land in a
+    reserved internal reservation namespace.
 
-    The concrete name is ``f"{base_name}:{key}"``; every such name starts
-    with ``QUEUE_CONCURRENCY_PREFIX`` exactly when ``base_name`` itself
-    starts with the prefix (e.g. ``"taskq:global:queue:x"``) or equals it
-    minus the trailing colon (``"taskq:global:queue"``, the ``":"``
-    separator then completes the prefix for any key). Both are rejected at
-    ref-construction time so the collision surfaces at startup instead of
-    as a per-job ``ValueError`` from the ``register()`` prefix guard.
+    The namespaces are :data:`QUEUE_CONCURRENCY_PREFIX` (fleet-wide queue
+    caps) and :data:`QUEUE_PARTITION_CONCURRENCY_PREFIX` (per-partition tenant
+    budgets). The concrete name is ``f"{base_name}:{key}"``; every such name
+    starts with a reserved prefix exactly when ``base_name`` itself starts with
+    the prefix (e.g. ``"taskq:global:queue:x"``) or equals it minus the
+    trailing colon (``"taskq:global:queue"``, the ``":"`` separator then
+    completes the prefix for any key). Both are rejected at ref-construction
+    time so the collision surfaces at startup instead of as a per-job
+    ``ValueError`` from the ``register()`` prefix guard.
 
-    A shallower ``base_name`` sharing segments with the prefix (e.g.
-    ``"taskq:global"``) only collides when the *key* completes the
-    remaining segments (key ``"queue:x"`` → concrete
-    ``"taskq:global:queue:x"``); keys are per-job dynamic values, so they
-    cannot be rejected at construction, that case remains covered, loudly,
-    by the ``register()`` prefix guard at materialization time.
+    A shallower ``base_name`` sharing segments with a prefix (e.g.
+    ``"taskq:global"``) only collides when the *key* completes the remaining
+    segments (key ``"queue:x"`` → concrete ``"taskq:global:queue:x"``). Those
+    per-job dynamic values cannot be rejected at construction, so this helper
+    deliberately answers only the base-name forms that always collide.
     """
-    return base_name.startswith(QUEUE_CONCURRENCY_PREFIX) or (
-        f"{base_name}:" == QUEUE_CONCURRENCY_PREFIX
+    return any(
+        base_name.startswith(prefix) or f"{base_name}:" == prefix
+        for prefix in _RESERVED_RESERVATION_PREFIXES
     )
 
 

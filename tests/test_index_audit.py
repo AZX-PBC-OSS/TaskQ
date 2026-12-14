@@ -75,6 +75,7 @@ from taskq.constants import (
     DEFAULT_MAX_RETRY_BACKOFF,
     DEFAULT_PRUNE_BATCH_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: the production batch/retention the daily prune runs with; the corpus is seeded around them.
     DEFAULT_PRUNE_RETENTION,  # pyright: ignore[reportPrivateUsage]  # Why: same.
+    QUEUE_PARTITION_CONCURRENCY_PREFIX,
     RECLAIM_OUTBOX_RETENTION_MULTIPLIER,
     WF_ON_TERMINAL_PENDING_KEY,
 )
@@ -349,6 +350,73 @@ async def test_audit_migration_is_transactional_and_reapplies_cleanly(pg_dsn: st
             list(_RETIRED_INDEXES),
         )
         assert retired == 0, "re-run resurrected a retired index"
+    finally:
+        await _drop_schema(conn, schema)
+        await conn.close()
+
+
+async def test_partition_held_index_has_the_planned_shape(pg_dsn: str) -> None:
+    """Migration 01.00.55_02 builds the partition-headroom index exactly as
+    planned, on ``reservation_slots`` rather than on ``jobs``.
+
+    The plan's admission read counts a partition's live holds through a partial
+    index whose leading key is the partition segment of the bucket name, so the
+    count for one queue's partitions is an index-ordered range read. The shape
+    is the contract: the three key columns in this order, the two included
+    columns the count and its lease filter read, and a predicate repeating the
+    reserved prefix plus the keyed/holder conditions a reader must state to be
+    served by it. This pin fails if the migration's expression, INCLUDE list, or
+    predicate drifts from what the admission query will spell.
+    """
+    schema = f"idx_audit_partition_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _drop_schema(conn, schema)
+        await migrate_mod.apply_pending(conn, schema=schema)
+
+        row = await conn.fetchrow(
+            """
+            SELECT ix.indisvalid AS valid,
+                   ix.indnkeyatts::int AS key_columns,
+                   ix.indnatts::int AS total_columns,
+                   ARRAY(
+                       SELECT pg_get_indexdef(ix.indexrelid, position, true)
+                       FROM generate_series(1, ix.indnatts::int) AS position
+                   ) AS columns,
+                   pg_get_expr(ix.indpred, ix.indrelid) AS predicate
+            FROM pg_index ix
+            JOIN pg_class i ON i.oid = ix.indexrelid
+            JOIN pg_namespace n ON n.oid = i.relnamespace
+            WHERE n.nspname = $1 AND i.relname = 'reservation_slots_partition_held_idx'
+            """,
+            schema,
+        )
+        assert row is not None, "01.00.55_02 did not build reservation_slots_partition_held_idx"
+        assert row["valid"] is True, "the partition-held index is INVALID"
+        assert row["key_columns"] == 3
+        assert row["total_columns"] == 5, "the INCLUDE columns are part of the planned shape"
+        assert list(row["columns"]) == [
+            "split_part(bucket_name, ':'::text, 4)",
+            "bucket_name",
+            "slot_index",
+            "job_id",
+            "lease_expires_at",
+        ]
+
+        predicate = str(row["predicate"])
+        namespace = QUEUE_PARTITION_CONCURRENCY_PREFIX
+        for fragment in (
+            "keyed",
+            "job_id IS NOT NULL",
+            "held_by_worker_id IS NOT NULL",
+            f'"left"(bucket_name, {len(namespace)})',
+            f"'{namespace}'::text",
+        ):
+            assert fragment in predicate, (
+                f"the partition-held index predicate no longer states {fragment!r}; "
+                "a reader repeating the planned predicate would then not be served "
+                f"by this index. Predicate: {predicate}"
+            )
     finally:
         await _drop_schema(conn, schema)
         await conn.close()

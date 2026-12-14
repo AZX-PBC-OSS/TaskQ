@@ -2,7 +2,15 @@
 
 import pytest
 
-from taskq.constants import WAKE_CHANNEL_FMT, schema_channel_tag, schema_lock_name, wake_channel
+from taskq.constants import (
+    QUEUE_CONCURRENCY_PREFIX,
+    QUEUE_PARTITION_CONCURRENCY_PREFIX,
+    WAKE_CHANNEL_FMT,
+    base_name_collides_with_reserved_prefix,
+    schema_channel_tag,
+    schema_lock_name,
+    wake_channel,
+)
 
 # ── wake_channel happy-path formatting ───────────────────────────
 
@@ -111,3 +119,43 @@ def test_schema_lock_name_qualifies_per_schema() -> None:
     """Two schemas must not share a lock: the property the unqualified
     constants violated."""
     assert schema_lock_name("cron", "s1") != schema_lock_name("cron", "s2")
+
+
+# ── reserved reservation namespaces ───────────────────────────────
+
+
+def test_partition_namespace_is_every_prefix_a_keyed_ref_could_complete() -> None:
+    """Both internal namespaces are unreachable from a keyed ref's base_name.
+
+    A ref's concrete name is ``f"{base_name}:{key}"``, so the base_name that
+    always lands in a namespace is the namespace itself (any key completes it)
+    or the namespace minus its trailing colon (the separator completes it).
+    The per-partition namespace is as protected as the per-queue cap one: a
+    user ref materializing into it would collide with a tenant's partition
+    bucket.
+    """
+    for namespace in (QUEUE_CONCURRENCY_PREFIX, QUEUE_PARTITION_CONCURRENCY_PREFIX):
+        trimmed = namespace.removesuffix(":")
+        assert base_name_collides_with_reserved_prefix(namespace)
+        assert base_name_collides_with_reserved_prefix(f"{namespace}tenant")
+        assert base_name_collides_with_reserved_prefix(trimmed)
+
+
+@pytest.mark.parametrize(
+    "base_name",
+    [
+        "tenants",
+        "taskq",
+        "taskq:global",
+        "taskq:global:queues",
+        "taskq:global:partitionish",
+        "my:taskq:global:queue",
+    ],
+)
+def test_ordinary_base_names_do_not_collide(base_name: str) -> None:
+    """The guard rejects namespaces, not lookalike segments.
+
+    A base_name that merely mentions the same segments still derives names
+    outside the namespace, so rejecting it would forbid legitimate refs for no
+    protection."""
+    assert not base_name_collides_with_reserved_prefix(base_name)

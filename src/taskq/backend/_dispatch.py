@@ -30,6 +30,7 @@ from taskq.backend._dispatch_sql import (
     dispatch_batch as dispatch_batch_helper,
 )
 from taskq.backend._protocol import (
+    QUEUE_MODES,
     ConnLike,
     JobId,
     JobRow,
@@ -81,6 +82,8 @@ __all__ = [
     "_resolve_queue_modes",
     "invalidate_queue_state_caches",
     "set_queue_max_concurrent",
+    "set_queue_max_concurrent_per_key",
+    "set_queue_mode",
     "set_queue_paused",
 ]
 
@@ -902,6 +905,71 @@ async def _fail_corrupt_claimed_row(
     )
 
 
+_QUEUE_ROW_RETURNING: Final[str] = "name, mode, max_concurrent, paused_at, max_concurrent_per_key"
+"""The column list every queue setter returns, the projection
+``worker.queue_ops.QueueRow`` reads. One spelling so a column added to the row
+view cannot be returned by some setters and missed by others."""
+
+
+async def set_queue_mode(
+    conn: ConnLike,
+    name: str,
+    mode: str,
+    *,
+    schema: str,
+) -> asyncpg.Record:
+    """Set *name*'s dispatch ordering mode, creating the row if absent.
+
+    Returns the stored queue row. UPSERT, not UPDATE: nothing in TaskQ seeds
+    the ``queues`` table, so a plain UPDATE is a silent no-op on a fresh
+    deployment and configuring fairness would appear to succeed while changing
+    nothing.
+
+    Fails closed with :class:`ValueError` when switching a queue to
+    ``strict_fifo`` while it still carries a ``max_concurrent_per_key`` cap.
+    A partition budget is only a unit of admission under round-robin dispatch,
+    so the combination is unrepresentable (the ``queues_partition_cap_requires_round_robin``
+    check constraint enforces the same rule at the storage boundary). The
+    caller must clear the cap first, and this seam never clears it silently: a
+    dropped tenant budget is a concurrency change nobody asked for.
+
+    The refusal is decided by the write itself, not by a read before it: the
+    ``ON CONFLICT ... WHERE`` clause drops the update when the stored row still
+    carries a cap, and an empty ``RETURNING`` is the conflict. A concurrent cap
+    write therefore cannot slip between a check and the flip, and the caller
+    pays one round trip either way.
+
+    The operator-grade seam: it validates *name* and *mode*, re-validates
+    *schema* (asyncpg cannot bind an identifier), and invalidates every live
+    queue-state cache so the next dispatch round re-reads the row.
+    """
+    _validate_queue_name(name)
+    require_schema(schema)
+    if mode not in QUEUE_MODES:
+        msg = f"invalid queue mode {mode!r}; must be one of {', '.join(QUEUE_MODES)}"
+        raise ValueError(msg)
+    row = await conn.fetchrow(
+        f'INSERT INTO "{schema}".queues (name, mode) VALUES ($1, $2) '  # Why: schema re-validated against _IDENT_RE immediately above; values are $n-bound.
+        "ON CONFLICT (name) DO UPDATE SET mode = EXCLUDED.mode, "
+        "updated_at = clock_timestamp() "
+        "WHERE EXCLUDED.mode <> 'strict_fifo' "
+        "OR queues.max_concurrent_per_key IS NULL "
+        f"RETURNING {_QUEUE_ROW_RETURNING}",
+        name,
+        mode,
+    )
+    if row is None:
+        msg = (
+            f"queue {name!r} has a max_concurrent_per_key cap set, so it cannot "
+            "switch to mode 'strict_fifo' while the cap stands; clear the cap "
+            "first (set_queue_max_concurrent_per_key(..., None)) and then set "
+            "the mode"
+        )
+        raise ValueError(msg)
+    invalidate_queue_state_caches()
+    return row
+
+
 async def set_queue_paused(
     conn: ConnLike,
     name: str,
@@ -911,10 +979,10 @@ async def set_queue_paused(
 ) -> asyncpg.Record:
     """Pause (or resume) *name*'s queue row, creating it if absent.
 
-    Returns the stored row (``name, mode, max_concurrent, paused_at``).
-    UPSERT for the same reason every other queue setter is one: nothing in
-    TaskQ seeds the ``queues`` table, so a plain UPDATE is a silent no-op on
-    any queue an operator has never configured.
+    Returns the stored queue row. UPSERT for the same reason every other
+    queue setter is one: nothing in TaskQ seeds the ``queues`` table, so a
+    plain UPDATE is a silent no-op on any queue an operator has never
+    configured.
 
     A repeated pause preserves the original instant: an operator controller
     that re-asserts `paused` every minute must not keep the forgotten-pause
@@ -946,7 +1014,7 @@ async def set_queue_paused(
         "WHEN $2::boolean THEN clock_timestamp() "
         "ELSE NULL END, "
         "updated_at = clock_timestamp() "
-        "RETURNING name, mode, max_concurrent, paused_at",
+        f"RETURNING {_QUEUE_ROW_RETURNING}",
         name,
         paused,
     )
@@ -965,8 +1033,7 @@ async def set_queue_max_concurrent(
 ) -> asyncpg.Record:
     """Set (or clear, with ``None``) *name*'s leased-slot concurrency cap.
 
-    Returns the stored row (``name, mode, max_concurrent, paused_at``, plus
-    ``seeded`` when ``if_unset=True``).
+    Returns the stored queue row (plus ``seeded`` when ``if_unset=True``).
 
     When ``if_unset=True`` (seed when absent or currently ``NULL``):
 
@@ -1016,7 +1083,7 @@ async def set_queue_max_concurrent(
                 "updated_at = CASE "
                 "WHEN queues.max_concurrent IS NULL THEN clock_timestamp() "
                 "ELSE queues.updated_at END "
-                "RETURNING name, mode, max_concurrent, paused_at, "
+                f"RETURNING {_QUEUE_ROW_RETURNING}, "
                 "(OLD.name IS NULL OR OLD.max_concurrent IS NULL) AS seeded",
                 name,
                 max_concurrent,
@@ -1048,7 +1115,7 @@ async def set_queue_max_concurrent(
                 f'INSERT INTO "{schema}".queues (name, max_concurrent) VALUES ($1, $2) '  # Why: schema re-validated against _IDENT_RE immediately above; values are $n-bound.
                 "ON CONFLICT (name) DO UPDATE SET max_concurrent = EXCLUDED.max_concurrent, "
                 "updated_at = clock_timestamp() "
-                "RETURNING name, mode, max_concurrent, paused_at",
+                f"RETURNING {_QUEUE_ROW_RETURNING}",
                 name,
                 max_concurrent,
             )
@@ -1062,6 +1129,80 @@ async def set_queue_max_concurrent(
                 ],
                 schema=schema,
             )
+    invalidate_queue_state_caches()
+    return row
+
+
+async def set_queue_max_concurrent_per_key(
+    conn: ConnLike,
+    name: str,
+    max_concurrent_per_key: int | None,
+    *,
+    schema: str,
+) -> asyncpg.Record | None:
+    """Set (or clear, with ``None``) *name*'s per-partition concurrency cap.
+
+    Returns the stored queue row, or ``None`` for the one case that stores
+    nothing: clearing on a queue that has no row at all.
+    An absent row means the queue runs on the defaults (``strict_fifo``, no
+    caps), so clearing its cap is an idempotent no-op and this seam does not
+    manufacture a ``queues`` row to record it. The caller renders that case as
+    the default queue view (``worker.queue_ops``).
+
+    A non-``None`` cap is admitted only for a queue that already has a row in
+    ``round_robin`` mode. An absent row defaults to ``strict_fifo``, and a
+    partition budget is a unit of admission only under round-robin dispatch,
+    so both cases raise :class:`ValueError` naming the fix. The guard is the
+    write's own ``WHERE``, not a read before it: a row that does not exist, or
+    exists in the wrong mode, is simply not updated, and an empty ``RETURNING``
+    is the refusal. A concurrent mode flip therefore cannot land between a
+    check and the write. The statement is an UPDATE and never an upsert: there
+    is no case in which this seam may create a ``queues`` row.
+
+    Clearing an existing cap updates the row (which fires the queue-control
+    notification trigger), so the fleet learns about it on its next wake; the
+    process that made the change also invalidates its own queue-state caches.
+    A per-partition cap owns no ``reservation_slots`` bucket: partition buckets
+    are created lazily by admission and reconciled against this stored value,
+    so setting or clearing the cap owes the slot table no write here.
+    """
+    _validate_queue_name(name)
+    if isinstance(max_concurrent_per_key, bool):
+        raise ValueError(
+            f"max_concurrent_per_key must be an integer between 1 and "
+            f"{MAX_QUEUE_MAX_CONCURRENT} or None, got {max_concurrent_per_key!r} (bool)"
+        )
+    if max_concurrent_per_key is not None and not (
+        1 <= max_concurrent_per_key <= MAX_QUEUE_MAX_CONCURRENT
+    ):
+        msg = (
+            f"max_concurrent_per_key must be between 1 and {MAX_QUEUE_MAX_CONCURRENT} "
+            f"(the practical leased-slot ceiling) or None (no per-partition cap), "
+            f"got {max_concurrent_per_key!r}"
+        )
+        raise ValueError(msg)
+    require_schema(schema)
+    row = await conn.fetchrow(
+        f'UPDATE "{schema}".queues SET max_concurrent_per_key = $2::integer, '  # Why: schema re-validated against _IDENT_RE immediately above; values are $n-bound.
+        "updated_at = clock_timestamp() "
+        "WHERE name = $1 "
+        "AND ($2::integer IS NULL OR mode = 'round_robin') "
+        f"RETURNING {_QUEUE_ROW_RETURNING}",
+        name,
+        max_concurrent_per_key,
+    )
+    if row is None:
+        if max_concurrent_per_key is None:
+            # The queue has no row: its cap is already absent, so there is
+            # nothing to store and no notification to send.
+            return None
+        msg = (
+            f"queue {name!r} must already have a queues row in mode 'round_robin' "
+            "before a per-partition cap can be set; an absent queue defaults to "
+            "'strict_fifo', where a partition budget would never bind. Set the "
+            f"mode first (set_queue_mode({name!r}, 'round_robin'))"
+        )
+        raise ValueError(msg)
     invalidate_queue_state_caches()
     return row
 

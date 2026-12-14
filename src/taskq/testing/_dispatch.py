@@ -29,6 +29,7 @@ __all__ = [
     "_dispatch_batch",
     "_dispatch_budgeted",
     "_set_queue_max_concurrent",
+    "_set_queue_max_concurrent_per_key",
     "_set_queue_mode",
     "_set_queue_paused",
 ]
@@ -663,3 +664,13 @@ def _set_queue_max_concurrent(
     )
 
     _set_queue_max_concurrent_impl(self, queue_name, max_concurrent)
+
+
+def _set_queue_max_concurrent_per_key(
+    self: "InMemoryBackend", queue_name: str, max_concurrent_per_key: int | None
+) -> None:
+    from taskq.testing._runner import (
+        set_queue_max_concurrent_per_key as _set_queue_max_concurrent_per_key_impl,
+    )
+
+    _set_queue_max_concurrent_per_key_impl(self, queue_name, max_concurrent_per_key)

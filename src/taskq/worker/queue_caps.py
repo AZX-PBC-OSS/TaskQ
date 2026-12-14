@@ -9,6 +9,12 @@ the acquire statement hands out. The rows are the authority for admission —
 a worker whose registry still carries an old slot count cannot serve the
 surplus, because the reconcile and the acquire agree on ``draining``.
 
+The same read carries each queue's ``mode`` and ``max_concurrent_per_key``
+into a :class:`QueueAdmissionConfig`, the one shape admission uses to resolve
+a partition's budget: one round trip answers both the cap reconcile and the
+partition admission config, so a refresh wake never pays a second read for
+the per-partition column.
+
 Three writers keep the three in step:
 
 * :func:`taskq.backend._dispatch.set_queue_max_concurrent` — the operator
@@ -28,13 +34,15 @@ Three writers keep the three in step:
 
 import asyncio
 import contextlib
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, cast
 
 import structlog
 
 from taskq._reaper import reap_cancelled_child
+from taskq.backend._protocol import QueueMode
 from taskq.backend._txn_gucs import bounded_batch_gucs
 from taskq.connections import role_reaches_pooler
 from taskq.constants import QUEUE_CONCURRENCY_PREFIX, require_schema
@@ -54,8 +62,9 @@ if TYPE_CHECKING:
     from taskq.worker.deps import WorkerDeps
 
 __all__ = [
+    "QueueAdmissionConfig",
     "queue_config_refresh_loop",
-    "read_queue_caps",
+    "read_queue_admission_configs",
     "reconcile_drifted_queue_caps",
     "reconcile_queue_cap_registry",
     "refresh_subscribed_queue_caps",
@@ -63,14 +72,34 @@ __all__ = [
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
-#: The stored caps of the queues a worker consumes. ``max_concurrent IS
-#: NULL`` is the uncapped state and deliberately absent from the result: the
-#: registry holds a reservation only for a capped queue.
-_QUEUE_CAPS_SQL_TEMPLATE = """\
-SELECT name, max_concurrent
+
+@dataclass(frozen=True, slots=True)
+class QueueAdmissionConfig:
+    """One queue's stored admission configuration, read in a single query.
+
+    ``max_concurrent`` is the queue-wide leased-slot cap (``None`` uncapped);
+    ``max_concurrent_per_key`` is the per-partition budget (``None`` no
+    per-partition bound). It is only ever set on a ``round_robin`` queue, which
+    is why ``mode`` travels with it: a partition budget is a unit of admission
+    only under round-robin dispatch, so a reader acting on the cap needs the
+    mode from the same row rather than from a second read that could describe a
+    different moment.
+    """
+
+    name: str
+    mode: QueueMode
+    max_concurrent: int | None
+    max_concurrent_per_key: int | None
+
+
+#: The stored admission configuration of the queues a worker consumes. Absent
+#: queues are absent from the result (they run on the defaults); a present row
+#: is returned whether or not it is capped, because the caller needs its mode
+#: and per-partition budget from the same read.
+_QUEUE_ADMISSION_CONFIG_SQL_TEMPLATE = """\
+SELECT name, mode, max_concurrent, max_concurrent_per_key
 FROM "{schema}".queues
-WHERE name = ANY($1)
-  AND max_concurrent IS NOT NULL"""
+WHERE name = ANY($1)"""
 
 #: One rotation slice of stored queue rows, each measured against its own
 #: bucket. The measurement is structural — the bucket's index set against the
@@ -115,38 +144,50 @@ FROM measured
 ORDER BY (queue <= $2), queue"""
 
 
-async def read_queue_caps(
+async def read_queue_admission_configs(
     conn: "ConnLike",
     queues: Sequence[str],
     *,
     schema: str,
-) -> dict[str, int]:
-    """The stored caps of *queues*, ``queue -> max_concurrent``.
+) -> dict[str, QueueAdmissionConfig]:
+    """The stored admission configuration of *queues*, ``queue -> config``.
 
-    Uncapped (``NULL``) and unknown queues are absent. Re-raises
-    ``asyncpg.UndefinedColumnError`` when ``queues.max_concurrent`` has not
-    been migrated: that is a deployment mistake the caller reports, never a
-    condition to paper over with an empty map (which would read as "every
-    queue is uncapped" and silently drop the fleet's caps).
+    One query for the whole round: a worker re-reads this on every
+    queue-control wake, and a per-queue read would multiply that by the fleet's
+    queue count.
+
+    Unknown queues are absent (they run on the defaults: ``strict_fifo``, no
+    caps). Re-raises ``asyncpg.UndefinedColumnError`` when the ``queues``
+    columns have not been migrated: that is a deployment mistake the caller
+    reports, never a condition to paper over with an empty map (which would
+    read as "every queue is uncapped" and silently drop the fleet's caps).
     """
     schema = require_schema(schema)
     if not queues:
         # A worker with no queues cannot have a cap; skip the round trip.
         return {}
-    sql = _QUEUE_CAPS_SQL_TEMPLATE.format(schema=schema)
+    sql = _QUEUE_ADMISSION_CONFIG_SQL_TEMPLATE.format(schema=schema)
     rows = await conn.fetch(sql, list(queues))
-    return {cast("str", row["name"]): int(row["max_concurrent"]) for row in rows}
+    return {
+        cast("str", row["name"]): QueueAdmissionConfig(
+            name=cast("str", row["name"]),
+            mode=cast("QueueMode", row["mode"]),
+            max_concurrent=cast("int | None", row["max_concurrent"]),
+            max_concurrent_per_key=cast("int | None", row["max_concurrent_per_key"]),
+        )
+        for row in rows
+    }
 
 
 def reconcile_queue_cap_registry(
     registry: RateLimitRegistry,
     queues: Iterable[str],
-    caps: dict[str, int],
+    configs: Mapping[str, QueueAdmissionConfig],
     *,
     lease: timedelta,
     schema: str,
 ) -> tuple[SlotSyncTarget, ...]:
-    """Make *registry* hold exactly the queue-cap reservations *caps* declares.
+    """Make *registry* hold exactly the queue-cap reservations *configs* declares.
 
     Every queue in *queues* ends the pass either capped (a reservation with
     the stored slot count) or uncapped (no reservation at all), which is what
@@ -166,7 +207,8 @@ def reconcile_queue_cap_registry(
     targets: list[SlotSyncTarget] = []
     for queue in queues:
         bucket = queue_concurrency_reservation_name(queue)
-        slots = caps.get(queue)
+        config = configs.get(queue)
+        slots = None if config is None else config.max_concurrent
         if slots is None:
             if registry.unregister_queue_cap_reservation(bucket):
                 targets.append(SlotSyncTarget.drained(bucket))
@@ -209,14 +251,14 @@ async def refresh_subscribed_queue_caps(
     dispatcher command timeout.
     """
     async with pool.acquire(timeout=acquire_timeout) as conn:
-        caps = await read_queue_caps(conn, queues, schema=schema)
+        configs = await read_queue_admission_configs(conn, queues, schema=schema)
         applied_targets: list[SlotSyncTarget] = []
         for queue in queues:
             bucket = queue_concurrency_reservation_name(queue)
             old = registry.get_reservation(bucket) if registry.has_reservation(bucket) else None
             try:
                 targets = reconcile_queue_cap_registry(
-                    registry, (queue,), caps, lease=lease, schema=schema
+                    registry, (queue,), configs, lease=lease, schema=schema
                 )
                 if targets:
                     await sync_slots_with_conn(conn, targets, schema=schema)

@@ -76,6 +76,7 @@ from taskq.queue_capacity import BudgetedDispatchState, QueueCapacityBudgets
 __all__ = [
     "BACKEND_PROTOCOL_VERSION",
     "CRON_SCHEDULE_OWNERS",
+    "DEFAULT_QUEUE_MODE",
     "DEFAULT_UNIQUE_STATES",
     "DST_STRATEGIES",
     "EVENT_KIND_CANCEL_REQUEST",
@@ -84,6 +85,7 @@ __all__ = [
     "EVENT_KIND_STATE_CHANGE",
     "JOB_STATUS_VALUES",
     "OPERATOR_SNOOZE_REFUSAL_VALUES",
+    "QUEUE_MODES",
     "SNOOZE_OUTCOME_VALUES",
     "AttemptOutcome",
     "AttemptRow",
@@ -632,6 +634,23 @@ identically for either; no ``.value`` access required at call sites.
 """
 
 type QueueMode = Literal["strict_fifo", "round_robin"]
+
+QUEUE_MODES: Final[tuple[QueueMode, ...]] = get_args(QueueMode.__value__)
+"""Every :data:`QueueMode` value, in the order operators read them.
+
+The tuple (not a set) is the single source of truth the queue-mode write
+validation and the CLI's ``--mode`` help both consult, so a mode added to the
+Literal cannot be silently rejected by one and accepted by another, and the
+documented order stays stable.
+"""
+
+DEFAULT_QUEUE_MODE: Final[QueueMode] = "strict_fifo"
+"""The mode a queue has when it has no ``queues`` row at all.
+
+Must match the column default in 01.00.00_01_pre_initial.sql and the
+fallback in ``taskq.backend._dispatch._resolve_queue_states_by_queue``; a
+queue with no row runs strict FIFO and carries no cap.
+"""
 
 type RateLimitBackend = Literal["redis", "postgres", "memory"]
 

@@ -288,7 +288,11 @@ async def test_root_descendant_index_build_accepts_oversized_legacy_metadata(
 
         applied = await apply_pending(conn, schema=schema)
 
-        assert [migration.key for migration in applied] == ["01.00.54_01:pre"]
+        assert [migration.key for migration in applied] == [
+            "01.00.54_01:pre",
+            "01.00.55_01:pre",
+            "01.00.55_02:pre",
+        ]
     finally:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await conn.close()

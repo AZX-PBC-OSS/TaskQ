@@ -3154,9 +3154,10 @@ async def _main(
         # register_worker elsewhere in this same _main function, neither of
         # those is wrapped in a broad try/except. The only exception
         # classified specifically is UndefinedColumnError, which signals that
-        # migration 01.00.04 has not been applied (the
-        # queues.max_concurrent column is absent). That is a deployment
-        # mistake that must crash startup loudly, not a best-effort condition
+        # the queue-configuration columns are absent: migration 01.00.04
+        # (queues.max_concurrent) or 01.00.55 (queues.max_concurrent_per_key)
+        # has not been applied. That is a deployment mistake that must crash
+        # startup loudly, not a best-effort condition
         # to warn about. Any other exception (connection errors, etc.)
         # propagates and crashes startup exactly like every other
         # hard-required startup step in this function already does, this is a
@@ -3172,9 +3173,10 @@ async def _main(
             )
         except asyncpg.exceptions.UndefinedColumnError as exc:
             raise RuntimeError(
-                f"queues.max_concurrent column is missing in schema "
-                f"{settings.schema_name!r}, migration "
-                f"01.00.04_01_pre_queue_concurrency.sql has not been applied. "
+                f"queues.max_concurrent or queues.max_concurrent_per_key is missing in "
+                f"schema {settings.schema_name!r}, so migration "
+                f"01.00.04_01_pre_queue_concurrency.sql or "
+                f"01.00.55_01_pre_queue_partition_concurrency.sql has not been applied. "
                 f"Apply pending migrations before starting workers."
             ) from exc
         except Exception as exc:

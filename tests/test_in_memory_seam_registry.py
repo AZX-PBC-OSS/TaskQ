@@ -270,6 +270,7 @@ _NO_STORED_STATE_ESCAPES: dict[str, str] = {
     "scheduled_to_pending": "returns a count",
     "set_queue_mode": "returns None; scalar arguments",
     "set_queue_max_concurrent": "returns None; scalar arguments",
+    "set_queue_max_concurrent_per_key": "returns None; scalar arguments",
     "set_queue_paused": "returns None; scalar arguments",
     "paused_queues": (
         "returns a fresh set of queue names derived from the pause set - "

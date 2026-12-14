@@ -50,7 +50,7 @@ from taskq.backend._sql_templates import render
 from taskq.settings import WorkerSettings
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import ModulePgSchema
-from taskq.worker.queue_ops import set_queue_mode
+from taskq.worker.queue_ops import set_queue_max_concurrent_per_key, set_queue_mode
 
 pytestmark = pytest.mark.integration
 
@@ -307,6 +307,41 @@ async def test_mode_change_is_picked_up_immediately_after_queue_ops_invalidation
         "propagation delay"
     )
     assert pool.dispatch_sqls[-1] == tmpl.dispatch_round_robin
+
+
+async def test_partition_cap_clear_invalidates_the_queue_state_cache(
+    module_pg_pool: asyncpg.Pool, module_pg_schema: ModulePgSchema
+) -> None:
+    """A cap write through the operator seam clears this process's cache.
+
+    The cache holds resolved queue state; the contract the operator seams share
+    is that a queue write made in this process never leaves its own dispatch
+    loop serving the pre-write state for a whole TTL. The clock does not move
+    here, so only the seam's invalidation can make the next round resolve
+    again.
+    """
+    schema = module_pg_schema.schema_name
+    await _seed_queue(module_pg_pool, schema, "qm_partition_cap", mode="round_robin")
+    clock = _fake_clock()
+    pool = _RecordingDispatchPool(module_pg_pool)
+    cache = QueueStateCache(clock=clock.monotonic)
+
+    await _dispatch(pool, cache, queues=["qm_partition_cap"], schema=schema)
+    assert pool.resolve_fetches == 1
+
+    async with module_pg_pool.acquire() as ops_conn:
+        await set_queue_max_concurrent_per_key(ops_conn, "qm_partition_cap", 2, schema=schema)
+        cleared = await set_queue_max_concurrent_per_key(
+            ops_conn, "qm_partition_cap", None, schema=schema
+        )
+    assert cleared.max_concurrent_per_key is None
+
+    await _dispatch(pool, cache, queues=["qm_partition_cap"], schema=schema)
+    assert pool.resolve_fetches == 2, (
+        "clearing a partition cap must clear the live cache - a same-process "
+        "change served stale for a full TTL is a self-inflicted propagation "
+        "delay"
+    )
 
 
 async def test_invalidation_during_resolve_does_not_restore_a_stale_mode(
