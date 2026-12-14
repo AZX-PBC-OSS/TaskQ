@@ -387,6 +387,44 @@ async def test_taskq_open_redis_factory_is_bounded(monkeypatch: pytest.MonkeyPat
     pytest.fail("open() returned against a factory that never returns")
 
 
+async def test_taskq_lazy_open_redis_factory_is_bounded_and_unwinds_pool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deferring only ``initialize()`` leaves the factory bound and the open's
+    failure unwind intact: a black-holed factory fails loudly and releases the
+    PostgreSQL pool the open already built."""
+    import taskq.client._taskq as taskq_mod
+
+    monkeypatch.setattr(taskq_mod, "_RELOAD_FACTORY_TIMEOUT_SECS", _PROD_BOUND_SECS, raising=False)
+    entered = asyncio.Event()
+    pool = _FakePool("owned")
+    monkeypatch.setattr(asyncpg, "create_pool", lambda *_args, **_kwargs: pool)
+
+    tq = TaskQ(
+        dsn="postgresql://u:p@h:5432/db",
+        redis_factory=_black_hole_redis_factory(entered),
+        lazy_redis_open=True,
+        schema="taskq",
+    )
+    budget = asyncio.timeout(_TEST_BUDGET_SECS)
+    try:
+        async with budget:
+            await tq.open()
+    except TimeoutError as exc:
+        assert entered.is_set(), "open failed before reaching the redis_factory call"
+        if budget.expired():
+            pytest.fail(
+                "A lazy open parked in redis_factory() instead of applying the "
+                f"{_PROD_BOUND_SECS}s factory bound."
+            )
+        assert "redis_factory" in str(exc), f"the timeout must name the seam, got: {exc!r}"
+        assert pool.close_calls == 1, "the failed lazy open must release its owned PG pool"
+        with pytest.raises(ClientNotOpenError):
+            _ = tq.redis_client
+        return
+    pytest.fail("open() returned against a factory that never returns")
+
+
 async def test_taskq_open_redis_factory_initialize_is_bounded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

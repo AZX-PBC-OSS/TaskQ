@@ -16,7 +16,10 @@ probe, Redis setup, a cancelled rotation) gives its lease back, and an explicit
 A ``redis_factory`` / ``redis_provider`` client rotates on the same machinery:
 open() publishes it only once its eager setup completes, a rotation swaps the
 handle without touching the pool beside it, and the replaced clients drain
-behind tracked tasks that ``close()`` joins.
+behind tracked tasks that ``close()`` joins. ``lazy_redis_open=True`` defers
+that one eager step on the opening generation (the handle is published
+uninitialized and connects on first use) while every rotation still initializes
+its replacement before publication.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
+import socket
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any, cast
@@ -163,6 +167,25 @@ def _redis_factory(
         return client
 
     return factory
+
+
+class _RedisCredentialProvider:
+    """Redis credential-provider double, counting its fetches."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def get_redis_credential(self) -> RedisCredential:
+        self.calls += 1
+        # Why commented: test fixture credential, never a real secret.
+        return RedisCredential(username="cache-user", password="cache-token")
+
+
+def _closed_loopback_port() -> int:
+    """An ephemeral loopback port nothing listens on, bound then released."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return int(probe.getsockname()[1])
 
 
 async def test_pg_provider_pool_is_rebuilt_at_half_the_granted_lease() -> None:
@@ -2009,6 +2032,345 @@ async def test_reload_credentials_refuses_a_fully_caller_owned_client() -> None:
         assert tq.redis_client is caller_client
     finally:
         await tq.close()
+
+
+# ── Deferring the eager Redis open ────────────────────────────────────
+#
+# ``lazy_redis_open=True`` defers the one eager ``initialize()`` an owned Redis
+# client would otherwise perform during ``open()``. The handle, its ownership,
+# and its close accounting are unchanged; only the eager initialize() moves to
+# first use. A rotation keeps initializing its replacement eagerly.
+
+
+class _FailingInitializeRedis(_RedisClientDouble):
+    """Factory-built Redis double whose eager initialize() reports a dead broker."""
+
+    async def initialize(self) -> _RedisClientDouble:
+        self.initialize_entered.set()
+        raise ConnectionError("broker down")
+
+
+async def test_the_default_open_initializes_the_factory_client_eagerly() -> None:
+    """The default is unchanged: the factory client is initialized during
+    open(), so a dead broker fails the open and unwinds the pool it built."""
+    client = _FailingInitializeRedis()
+
+    async def factory() -> Any:
+        return client
+
+    built_pools, create_pool = _pools()
+    with patch("asyncpg.create_pool", new=create_pool):
+        tq = TaskQ(dsn="postgresql://u:p@h/db", redis_factory=factory, schema="taskq")
+        with pytest.raises(ConnectionError, match="broker down"):
+            await tq.open()
+
+    assert client.initialize_entered.is_set()
+    assert client.close_calls == 1
+    assert built_pools[0].closed.is_set()
+    with pytest.raises(ClientNotOpenError):
+        _ = tq.redis_client
+
+
+@pytest.mark.parametrize(
+    "redis_source",
+    ["factory", "provider", "explicit_url", "settings_url"],
+)
+async def test_a_lazy_open_publishes_the_handle_without_initializing_it(
+    redis_source: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every owned shape opens lazily: the handle is the one the producer
+    returned, ``initialize()`` never ran, and close() releases it once."""
+    built: list[_RedisClientDouble] = []
+    factory = _redis_factory(built)
+    redis_kwargs: dict[str, Any]
+
+    if redis_source == "factory":
+        redis_kwargs = {"redis_factory": factory}
+    elif redis_source == "provider":
+        from taskq import auth as auth_module
+
+        monkeypatch.setattr(
+            auth_module, "make_redis_client_factory", lambda *_args, **_kwargs: factory
+        )
+        redis_kwargs = {
+            "redis_url": "rediss://cache:6380/0",
+            "redis_provider": _RedisCredentialProvider(),
+        }
+    else:
+        pytest.importorskip("redis.asyncio", reason="the [redis] extra")
+        import redis.asyncio as redis_async
+
+        client = _RedisClientDouble()
+        built.append(client)
+        monkeypatch.setattr(redis_async, "from_url", lambda *_args, **_kwargs: client)
+        if redis_source == "explicit_url":
+            redis_kwargs = {"redis_url": "redis://cache:6379/0"}
+        else:
+            redis_kwargs = {"settings": {"redis_url": "redis://settings:6379/0"}}
+
+    tq = TaskQ(pool=_FakePool(), lazy_redis_open=True, schema="taskq", **redis_kwargs)  # type: ignore[arg-type]  # Why: duck-typed caller-owned pool; only the Redis open is under test.
+    await tq.open()
+    try:
+        assert tq.redis_configured is True
+        assert tq.redis_client is built[0]
+        assert built[0].initialized is False, "a lazy open must not initialize the handle"
+        assert await tq.ping_redis() is True
+    finally:
+        await tq.close()
+
+    assert [client.close_calls for client in built] == [1]
+
+
+@pytest.mark.redis
+async def test_a_lazy_provider_open_still_runs_the_credential_preflight(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``redis_provider`` keeps its build-time credential preflight: only the
+    broker round trip is deferred, never the provider check it protects."""
+    pytest.importorskip("redis.asyncio", reason="the [redis] extra")
+    import redis.asyncio as redis_async
+
+    client = _RedisClientDouble()
+    monkeypatch.setattr(redis_async.Redis, "from_url", classmethod(lambda _cls, *_a, **_kw: client))
+    provider = _RedisCredentialProvider()
+
+    tq = TaskQ(
+        pool=_FakePool(),  # type: ignore[arg-type]  # Why: duck-typed caller-owned pool.
+        redis_url="rediss://cache:6380/0",
+        redis_provider=provider,
+        lazy_redis_open=True,
+        schema="taskq",
+    )
+    await tq.open()
+    try:
+        assert provider.calls == 1, "one preflight per factory build"
+        assert tq.redis_client is client
+        assert client.initialized is False
+    finally:
+        await tq.close()
+
+    assert client.close_calls == 1
+
+
+@pytest.mark.redis
+async def test_a_lazy_provider_preflight_failure_unwinds_pg_and_releases_the_provider() -> None:
+    """The deferred step is the broker round trip, not the credential check: a
+    provider that cannot issue a credential fails the lazy open, and an opted-in
+    provider is still released after the pool it built for is drained."""
+    pytest.importorskip("redis.asyncio", reason="the [redis] extra")
+
+    class _FailingProvider(_RedisCredentialProvider):
+        def __init__(self) -> None:
+            super().__init__()
+            self.close_calls = 0
+
+        async def get_redis_credential(self) -> RedisCredential:
+            self.calls += 1
+            raise RuntimeError("credential issuer down")
+
+        async def aclose(self) -> None:
+            self.close_calls += 1
+
+    provider = _FailingProvider()
+    built_pools, create_pool = _pools()
+    with patch("asyncpg.create_pool", new=create_pool):
+        tq = TaskQ(
+            dsn="postgresql://u:p@h/db",
+            redis_url="rediss://cache:6380/0",
+            redis_provider=provider,
+            close_redis_provider=True,
+            lazy_redis_open=True,
+            schema="taskq",
+        )
+        with pytest.raises(RuntimeError, match="credential issuer down"):
+            await tq.open()
+
+    assert provider.calls == 1
+    assert provider.close_calls == 1, "an opted-in provider is released on the failed open"
+    assert built_pools[0].closed.is_set()
+
+
+@pytest.mark.parametrize("lazy_redis_open", [False, True], ids=["eager", "lazy"])
+async def test_a_factory_returning_none_is_refused_before_adoption(
+    lazy_redis_open: bool,
+) -> None:
+    """A factory that resolves to nothing must not be published as a configured
+    handle; the refusal names the broken factory contract."""
+
+    async def factory() -> Any:
+        return None
+
+    built_pools, create_pool = _pools()
+    with patch("asyncpg.create_pool", new=create_pool):
+        tq = TaskQ(
+            dsn="postgresql://u:p@h/db",
+            redis_factory=factory,
+            lazy_redis_open=lazy_redis_open,
+            schema="taskq",
+        )
+        with pytest.raises(TypeError, match="redis_factory returned None"):
+            await tq.open()
+
+    assert built_pools[0].closed.is_set()
+    with pytest.raises(ClientNotOpenError):
+        _ = tq.redis_client
+
+
+async def test_a_lazy_open_rolls_back_pg_when_the_factory_fails() -> None:
+    """Deferring initialize() does not weaken the factory boundary: a failed
+    build still unwinds the pool the open created."""
+
+    async def factory() -> Any:
+        raise RuntimeError("token endpoint down")
+
+    built_pools, create_pool = _pools()
+    with patch("asyncpg.create_pool", new=create_pool):
+        tq = TaskQ(
+            dsn="postgresql://u:p@h/db",
+            redis_factory=factory,
+            lazy_redis_open=True,
+            schema="taskq",
+        )
+        with pytest.raises(RuntimeError, match="token endpoint down"):
+            await tq.open()
+
+    assert built_pools[0].closed.is_set()
+    with pytest.raises(ClientNotOpenError):
+        _ = tq.redis_client
+
+
+async def test_a_rotation_from_a_lazily_opened_generation_is_still_eager() -> None:
+    """A replacement is initialized before publication even though the serving
+    generation was not: a failed replacement drains and leaves the lazy handle
+    live, and a successful one publishes only an initialized handle."""
+    built: list[_RedisClientDouble] = []
+    fail_replacement = [False]
+
+    class _ScriptedRedis(_RedisClientDouble):
+        async def initialize(self) -> _RedisClientDouble:
+            if fail_replacement[0]:
+                self.initialize_entered.set()
+                raise ConnectionError("replacement broker down")
+            return await super().initialize()
+
+    async def factory() -> Any:
+        client = _ScriptedRedis()
+        built.append(client)
+        return client
+
+    tq = TaskQ(pool=_FakePool(), redis_factory=factory, lazy_redis_open=True, schema="taskq")  # type: ignore[arg-type]  # Why: duck-typed caller-owned pool.
+    await tq.open()
+    try:
+        assert built[0].initialized is False
+
+        fail_replacement[0] = True
+        with pytest.raises(ConnectionError, match="replacement broker down"):
+            await tq.reload_credentials()
+        assert tq.redis_client is built[0], "the serving generation stays live"
+        assert built[0].close_calls == 0
+        assert built[1].close_calls == 1, "the refused replacement is drained"
+
+        fail_replacement[0] = False
+        await tq.reload_credentials()
+        assert tq.redis_client is built[2]
+        assert built[2].initialized is True, "a rotation initializes its replacement eagerly"
+        await wait_for_condition(
+            lambda: built[0].close_calls == 1,
+            description="the retired lazy generation's drain",
+        )
+    finally:
+        await tq.close()
+
+    assert [client.close_calls for client in built] == [1, 1, 1]
+
+
+async def test_a_lazy_open_closes_without_first_use_and_reopens_a_fresh_generation() -> None:
+    """An uninitialized handle closes cleanly, and a reopen builds and closes a
+    fresh generation exactly once."""
+    built: list[_RedisClientDouble] = []
+    tq = TaskQ(
+        pool=_FakePool(), redis_factory=_redis_factory(built), lazy_redis_open=True, schema="taskq"
+    )  # type: ignore[arg-type]  # Why: duck-typed caller-owned pool.
+    await tq.open()
+    assert tq.redis_client is built[0]
+    assert built[0].initialized is False
+    await tq.close()
+
+    await tq.open()
+    try:
+        assert tq.redis_client is built[1]
+        assert built[1].initialized is False
+    finally:
+        await tq.close()
+
+    assert [client.close_calls for client in built] == [1, 1]
+
+
+async def test_a_lazy_client_retries_first_use_on_the_same_handle() -> None:
+    """First use is where a lazy open discovers a dead broker: the probe
+    propagates the driver error and the next attempt reuses the same handle,
+    uninitialized or not, without closing or replacing it."""
+
+    class _FlakyPingRedis(_RedisClientDouble):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ping_calls = 0
+
+        async def ping(self) -> bool:
+            self.ping_calls += 1
+            if self.ping_calls == 1:
+                raise ConnectionError("broker unreachable")
+            return True
+
+    client = _FlakyPingRedis()
+
+    async def factory() -> Any:
+        return client
+
+    tq = TaskQ(pool=_FakePool(), redis_factory=factory, lazy_redis_open=True, schema="taskq")  # type: ignore[arg-type]  # Why: duck-typed caller-owned pool.
+    await tq.open()
+    try:
+        with pytest.raises(ConnectionError, match="broker unreachable"):
+            await tq.ping_redis()
+        assert client.initialized is False
+        assert tq.redis_client is client
+        assert client.close_calls == 0
+
+        assert await tq.ping_redis() is True
+        assert tq.redis_client is client
+    finally:
+        await tq.close()
+
+    assert client.close_calls == 1
+
+
+@pytest.mark.redis
+async def test_a_real_single_connection_client_opens_lazily_against_a_closed_port() -> None:
+    """The redis-py shape whose ``initialize()`` really dials: against a closed
+    loopback port the default open fails, the lazy open publishes the handle
+    without connecting, first use reports the outage, and closing the never
+    connected handle is clean."""
+    redis_async = pytest.importorskip("redis.asyncio", reason="the [redis] extra")
+    from redis.exceptions import ConnectionError as RedisConnectionError
+
+    url = f"redis://127.0.0.1:{_closed_loopback_port()}/0"
+
+    async def factory() -> Any:
+        return redis_async.Redis.from_url(url, single_connection_client=True)
+
+    eager = TaskQ(pool=_FakePool(), redis_factory=factory, schema="taskq")  # type: ignore[arg-type]  # Why: duck-typed caller-owned pool.
+    with pytest.raises(RedisConnectionError):
+        await eager.open()
+    await eager.close()
+
+    lazy = TaskQ(pool=_FakePool(), redis_factory=factory, lazy_redis_open=True, schema="taskq")  # type: ignore[arg-type]  # same convention
+    await lazy.open()
+    try:
+        assert lazy.redis_configured is True
+        with pytest.raises(RedisConnectionError):
+            await lazy.ping_redis()
+    finally:
+        await lazy.close()
 
 
 # ── Client live resource accessors ────────────────────────────────────

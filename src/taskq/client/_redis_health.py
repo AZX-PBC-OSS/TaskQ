@@ -2,10 +2,12 @@
 :class:`TaskQ`.
 
 ``ping_redis()`` is a readiness probe, not a command: it must return,
-raise, or time out within its budget and must never close, replace, or
-reinitialize the client it probes (a caller-owned ``redis_client=`` is
-the caller's to manage; a URL-managed one belongs to the owner's exit
-stack). Both public entry points delegate here so the ``timeout``
+raise, or time out within its budget and must never close or replace the
+client it probes (a caller-owned ``redis_client=`` is the caller's to
+manage; a URL-managed one belongs to the owner's exit stack). It never
+calls ``initialize()`` itself; on a lazily opened handle the driver's
+first command may perform that deferred initialization. Both public
+entry points delegate here so the ``timeout``
 validation and the bounded execution live in exactly one place.
 """
 
