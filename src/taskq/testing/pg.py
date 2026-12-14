@@ -404,6 +404,14 @@ _INSERT_ACTOR_CONFIG_SQL: Final[str] = (
     f"{ACTOR_CONFIG_INSERT_SELECT_SQL}\nON CONFLICT (actor) DO NOTHING"
 )
 
+_INSERT_LEGACY_ACTOR_CONFIG_SQL: Final[str] = (
+    'INSERT INTO "{schema}".actor_config (actor, queue)\n'
+    "SELECT actor, queue\n"
+    "FROM unnest($1::text[], $2::text[]) AS t(actor, queue)\n"
+    'ORDER BY actor COLLATE "C"\n'
+    "ON CONFLICT (actor) DO NOTHING"
+)
+
 
 def _legacy_actor_seed_row(actor: str) -> _ActorSeedRow:
     """The minimal row a bare actor name persists, matching the DDL defaults."""
@@ -570,6 +578,17 @@ async def _insert_actor_config(
     keeps the round-trip count constant in the number of actors.
     """
     if not rows:
+        return
+    if all(row == _legacy_actor_seed_row(row.actor) for row in rows):
+        # Bare-name seeds rely solely on table defaults; inserting only
+        # (actor, queue) yields the identical row on current schemas and
+        # remains compatible with pre-01.00.18 schemas (before retry-curve
+        # columns existed) used by stepwise upgrade tests.
+        await conn.execute(
+            _INSERT_LEGACY_ACTOR_CONFIG_SQL.format(schema=schema),
+            [row.actor for row in rows],
+            [row.queue for row in rows],
+        )
         return
     # One bind array per column, transposed from the rows in statement order.
     bind_arrays = zip(*(_actor_seed_bind_values(row) for row in rows), strict=True)
