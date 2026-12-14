@@ -4,12 +4,14 @@ deregistration).
 
 Re-exports :class:`JobsClient`, :class:`ActorsClient`, :class:`JobHandle`,
 :class:`NotFinished`, :class:`TaskQ`, :class:`JobEvent`, the
-:class:`TaskQClient` structural type, and :func:`parent_tags` parent-context
-context manager.
-Import from ``taskq.client`` (or from ``taskq`` which re-exports these
-names).
+:class:`TaskQClient` structural type, :func:`parent_tags` parent-context
+context manager, and :func:`worst_case_client_close_timeout` for sizing a
+host's lifespan around ``TaskQ.close()``.
+Import from ``taskq.client`` (or from ``taskq``, which re-exports the client
+and type names; the close-bound helper is not on the top-level package).
 """
 
+from taskq._close import worst_case_client_close_timeout
 from taskq.client._actors import ActorsClient
 from taskq.client._enqueuer import SubJobEnqueuer, parent_tags
 from taskq.client._handle import JobHandle, NotFinished
@@ -37,4 +39,5 @@ __all__ = [
     "TaskQ",
     "TaskQClient",
     "parent_tags",
+    "worst_case_client_close_timeout",
 ]

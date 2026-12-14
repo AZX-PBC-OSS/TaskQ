@@ -70,6 +70,7 @@ from taskq.backend import (
 )
 from taskq.backend._protocol import JobId
 from taskq.client import NotFinished as ClientNotFinished
+from taskq.client import worst_case_client_close_timeout
 from taskq.connections import (
     CheckoutPool,
     PoolLifecycleKwargs,
@@ -392,6 +393,17 @@ def operational_read_fields_hold_the_documented_types(
         fleet_fields,
         dead_letter_fields,
     )
+
+
+def size_a_host_lifespan_around_the_client_close_bound(client: TaskQ) -> float:
+    """A host sizes its shutdown deadline from the modelled close tail.
+
+    Both documented doors read as ``float``: the live client's property and the
+    ``taskq.client`` helper a host can call before it builds one.
+    """
+    per_client: float = client.worst_case_close_timeout
+    before_a_client_exists: float = worst_case_client_close_timeout(close_providers=True)
+    return max(per_client, before_a_client_exists) + 5.0
 
 
 def token_derived_pg_credential() -> PgCredential:

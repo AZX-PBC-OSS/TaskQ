@@ -182,7 +182,8 @@ The contract:
   `JobsClient`, pool and Redis client to completion **before** it starts any
   provider teardown, so no connection still in use loses its credential.
   Distinct providers close concurrently, each bounded by
-  `CLOSE_TIMEOUT_SECS`.
+  `CLOSE_TIMEOUT_SECS`. `worst_case_close_timeout` reports the total the model
+  adds up to; see [Sizing a host lifespan around `close()`](#sizing-a-host-lifespan-around-close).
 - **Failure isolation.** A failing or hung provider teardown is logged
   (`provider-teardown-close-error` / `provider-teardown-close-timeout`, with
   `label="client"`), never raised from `close()`, and never blocks a sibling
@@ -199,11 +200,61 @@ The contract:
   before it invokes any factory. A failed or cancelled `open()` (settings
   resolution, the pool factory, the PostgreSQL floor probe, Redis setup, or
   cancellation mid-open) drains what it acquired first, then releases the
-  providers in the same order. Default clients keep their existing reopen and
-  retry semantics untouched.
+  providers in the same order. Calling `await tq.close()` again from the
+  caller's `finally:` block is safe and idempotent: it releases nothing twice
+  and joins any tracked drain still in flight. Default clients keep their
+  existing reopen and retry semantics untouched.
 - **Rotation is not close.** A failed or cancelled `reload_credentials()`
   leaves the serving generation and its provider in place; only `close()`
   releases providers.
+
+### Sizing a host lifespan around `close()`
+
+`close()` runs two sequential phases, each bounded per resource by
+`CLOSE_TIMEOUT_SECS` (5 s):
+
+1. **Resource drains, concurrently.** The `JobsClient` (including the Redis
+   client on its exit stack), the Redis clients TaskQ built for the current and
+   any retired generation, and the pool. A hung pool close is terminated at the
+   bound and then drains asyncpg's cancelled maintenance task for up to one
+   more second, so this phase models at 6 s.
+2. **Delegated provider drains, concurrently.** Only for a client that opted in
+   with `close_pg_provider` / `close_redis_provider`: every provider closes
+   under the same 5 s bound, all at once, so it adds one step of at most 5 s
+   rather than one per provider.
+
+`tq.worst_case_close_timeout` reports that model for the client in hand: 6 s
+without delegated provider teardown, 11 s with it. Read it before `open()`, and
+use it to size the outer lifespan or shutdown timeout the host wraps `close()`
+in. A fixed 5 s cap, the shape most containers start from, cancels the pool's
+maintenance drain or the provider phase mid-flight, leaving timed-out closes in
+the logs and a release that has to finish later or not at all.
+
+```python no-exec - not executed: fragment, the host's own shutdown deadline and client are supplied by the application
+import asyncio
+
+from taskq.client import worst_case_client_close_timeout
+
+# Before a client exists, for example to configure the server's own lifespan
+# timeout: 6.0 without delegated providers, 11.0 with them.
+worst_case_client_close_timeout()
+worst_case_client_close_timeout(close_providers=True)
+
+
+async def shutdown(tq):
+    async with asyncio.timeout(tq.worst_case_close_timeout + 5.0):
+        await tq.close()
+```
+
+The number is a model, not a hard wall-clock guarantee. It excludes event-loop
+scheduling headroom, a concurrent explicit `reload_credentials()` holding the
+reload lock, generator cleanup for active `watch_reclaims()` / `stream()`
+iterators, coroutines that resist cancellation under `asyncio.wait_for`, and a
+synchronous provider `close()` that outlives the await bounding it (the bound
+covers the await, not the worker thread; such a release logs
+`provider-teardown-close-timeout` with `offloaded=True`). Add scheduling
+headroom. When close overruns the model, check those exclusions and the
+close-timeout logs before attributing it to a dead or hung backend.
 
 **Method parity with `JobsClient`:** `TaskQ` implements every `JobsClient`
 method except one — `invalidate_actor_capacity_cache()`, a knob for

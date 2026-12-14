@@ -7,7 +7,8 @@ a hung conn close is terminated after the bound; and ``family`` selects the
 structlog event family (``conn-close-*`` vs ``conn-teardown-close-*`` vs the
 reload path's ``conn-drain-*``/``pool-drain-*``) so a
 mid-run close failure stays distinguishable from final-teardown noise in log
-alerts. Docker-free, hand-rolled fakes; no ``pytestmark`` so
+alerts; and the modelled client close bound counts both of the phases
+``TaskQ.close()`` runs. Docker-free, hand-rolled fakes; no ``pytestmark`` so
 the file runs under ``pytest -m "not integration"``.
 """
 
@@ -19,7 +20,13 @@ import contextlib
 import pytest
 import structlog.testing
 
-from taskq._close import close_conn_bounded, close_pool_bounded, close_redis_bounded
+from taskq._close import (
+    CLOSE_TIMEOUT_SECS,
+    close_conn_bounded,
+    close_pool_bounded,
+    close_redis_bounded,
+    worst_case_client_close_timeout,
+)
 
 # ── Test helpers ───────────────────────────────────────────────────────
 # Minimal fakes mirror the hang-gate / terminate-tracking conventions of
@@ -490,3 +497,77 @@ async def test_close_conn_bounded_drain_family_still_propagates_cancelled_error(
 
     with pytest.raises(asyncio.CancelledError):
         await close_conn_bounded(conn, "x", 0.05, family="drain")
+
+
+# ── Modelled client close bound ────────────────────────────────────────
+#
+# ``TaskQ.worst_case_close_timeout`` delegates here, so these pins hold the
+# arithmetic to the two phases the client's close() actually runs.
+
+
+def test_the_client_close_bound_models_the_drain_phase_and_the_provider_phase() -> None:
+    """6.0 s for the drain phase, 11.0 s once provider teardown is delegated.
+
+    The drain phase is one per-resource bound plus the pool terminate path's
+    maintenance drain; the provider phase adds exactly one more per-resource
+    bound, because every delegated provider closes concurrently. A host that
+    reads this as 5.0 or 10.0 caps its lifespan below the real teardown.
+    """
+    assert worst_case_client_close_timeout() == 6.0
+    assert worst_case_client_close_timeout(close_providers=True) == 11.0
+
+
+def test_the_client_close_bound_composes_the_close_bounds_and_the_maintenance_drain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both phases scale with ``close_timeout``; the extra second is the shared
+    pool maintenance drain rather than a second copy of the magic number.
+
+    ``close_pool_bounded`` enforces that drain bound, so a value hard-coded in
+    the model would silently drift from the teardown it describes.
+    """
+    monkeypatch.setattr("taskq._close._MAINTENANCE_DRAIN_TIMEOUT_SECS", 0.25)
+    assert worst_case_client_close_timeout() == CLOSE_TIMEOUT_SECS + 0.25
+    assert worst_case_client_close_timeout(close_providers=True) == 2 * CLOSE_TIMEOUT_SECS + 0.25
+    assert worst_case_client_close_timeout(2) == 2.25
+    assert worst_case_client_close_timeout(2.0, close_providers=True) == 4.25
+
+
+@pytest.mark.parametrize(
+    "close_timeout",
+    [
+        pytest.param(True, id="bool"),
+        pytest.param("5", id="str"),
+        pytest.param(None, id="none"),
+    ],
+)
+def test_the_client_close_bound_refuses_a_non_numeric_close_timeout(close_timeout: object) -> None:
+    with pytest.raises(TypeError, match="close_timeout must be a number"):
+        worst_case_client_close_timeout(close_timeout)  # type: ignore[arg-type]  # Why: refused non-numeric inputs under test.
+
+
+@pytest.mark.parametrize(
+    "close_timeout",
+    [
+        pytest.param(0, id="zero"),
+        pytest.param(0.0, id="zero-float"),
+        pytest.param(-1.0, id="negative"),
+        pytest.param(float("nan"), id="nan"),
+        pytest.param(float("inf"), id="inf"),
+    ],
+)
+def test_the_client_close_bound_refuses_a_close_timeout_that_cannot_bound_a_close(
+    close_timeout: float,
+) -> None:
+    with pytest.raises(ValueError, match="finite, positive"):
+        worst_case_client_close_timeout(close_timeout)
+
+
+@pytest.mark.parametrize(
+    "close_providers",
+    [pytest.param(1, id="int"), pytest.param("yes", id="str"), pytest.param(None, id="none")],
+)
+def test_the_client_close_bound_refuses_a_non_bool_provider_flag(close_providers: object) -> None:
+    """A truthy value must not silently model a provider phase the client skips."""
+    with pytest.raises(TypeError, match="close_providers must be a bool"):
+        worst_case_client_close_timeout(close_providers=close_providers)  # type: ignore[arg-type]  # Why: refused non-bool inputs under test.
