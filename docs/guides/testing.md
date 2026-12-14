@@ -1955,8 +1955,8 @@ returns only once the worker is done.
 | `create_running_job(conn, schema, ...)` | Insert a running job row. |
 | `create_workered_running_job(conn, schema)` | Insert worker + running job, returns `(worker_id, job_id)`. |
 | `create_worker(conn, schema, worker_id, *, queues=None, last_seen_at=None)` | Insert a worker row; `queues` defaults to `["default"]` (an explicit empty sequence is preserved, and a bare string is rejected rather than split into characters), `last_seen_at` must be timezone-aware when given, and omitting it stores the database's `now()`. |
-| `seed_actors(conn, schema, *, actors=None)` | Seed `actor_config` rows for actor names or `ActorRef`s. A ref seeds the queue it declares, a plain name seeds `"default"`; `None` seeds `DEFAULT_ACTORS`, and an empty sequence seeds nothing. Bare strings/bytes, mappings, invalid element types, and one name on two different queues raise before any SQL runs, and existing rows are never overwritten. |
-| `reset_schema(conn, schema, *, actors=None)` | Truncate all tables (FK-safe CASCADE) + re-seed with the same `actors` contract. |
+| `seed_actors(conn, schema, *, actors=None)` | Seed `actor_config` rows for actor names or `ActorRef`s. An `ActorRef` seeds every persisted column it declares: queue, `max_concurrent`, `max_pending`, `result_ttl`, `metadata`, and the retry policy (contract and curve), so a worker booting with the default `capacity_owner="operator"` finds its own row instead of an operator override and metadata drift. A plain name seeds the minimal default-queue row (`max_concurrent=NULL`, NULL retry curve). `None` seeds `DEFAULT_ACTORS`, and an empty sequence seeds nothing. Bare strings/bytes, mappings, invalid element types, and one name declared with differing persisted columns raise before any SQL runs, and existing rows are never overwritten. |
+| `reset_schema(conn, schema, *, actors=None)` | Truncate all tables (FK-safe CASCADE) + re-seed with the same `actors` contract; the actor set is resolved, and its metadata validated, before the truncate. |
 | `truncate_schema(conn, schema)` | Truncate all tables. |
 | `enqueue_and_dispatch_pg(backend, worker_id=None, *, actor="test_actor", queue="default", ...)` | Enqueue and claim one job through `PostgresBackend.dispatch_batch` (in `taskq.testing` / `taskq.testing.jobs`), creating a worker row on `queue` and returning `(job_id, worker_id)`. Requires an `actor_config` row for `(actor, queue)`: `"test_actor"` on `"default"` is in `DEFAULT_ACTORS`, while custom actors or queues must be seeded first via `seed_actors(...)` or `reset_schema(..., actors=[...])`. |
 | `get_job_triple(conn, schema, job_id)` | Fetch a job's row, its `job_attempts` rows, and its `job_events` rows as one `JobTriple`. |
@@ -2109,18 +2109,24 @@ The set is exact, not additive: `DEFAULT_ACTORS` only appears because the
 example includes it. Leaving `actors=None` without `seed_default_actors=True`
 leaves the template unseeded (unlike `reset_schema(actors=None)` and
 `seed_actors(actors=None)`, which seed `DEFAULT_ACTORS`). Order and duplicates
-do not matter, so the same set in another order reuses the same template, and a
-plain name and a ref on the default queue seed the same row. The queue is part
-of the row, so `["billing_actor"]` (default queue) and `[billing_actor]` (its
-declared `billing` queue) derive different templates. An empty sequence seeds
+do not matter, so the same set in another order reuses the same template. The
+whole persisted row is part of the fingerprint: a plain name seeds the minimal
+default-queue row, while an `ActorRef` also seeds its declared capacity,
+`result_ttl`, metadata and retry policy, so `["billing_actor"]` and
+`[billing_actor]` derive different templates even on the same queue. Two
+declarations that persist identical rows (metadata in another key order, an
+omitted versus explicitly `None` capacity, or a differing code-only policy such
+as `capacity_owner`) derive the same template. An empty sequence seeds
 nothing and derives the same name as omitting `actors`. `actors` cannot be
 combined with `seed_default_actors=True`: pass `actors=[*DEFAULT_ACTORS, ...]`
 as above to seed the defaults alongside extras. A bare `str`/`bytes` value, a
-mapping, an element that is neither a name nor an `ActorRef`, or one name on
-two different queues is rejected before any connection opens. When chaining onto
-a `base_template` that already contains a row for a requested actor on a
-different queue, the build fails closed with `ValueError` rather than sealing a
-template whose rows contradict its name.
+mapping, an element that is neither a name nor an `ActorRef`, or one name
+declared with differing persisted columns is rejected before any connection
+opens. When chaining onto a `base_template` that already contains a row for a
+requested actor that differs in any persisted column (including metadata, the
+retry curve, and the retry contract), the build fails closed with `ValueError`
+naming the actor and the differing columns rather than sealing a template whose
+rows contradict its name; that guard also covers `seed_default_actors=True`.
 
 For teardown, prefer retaining the template name returned by
 `ensure_migrated_template_db` and passing it directly to `drop_template_db`.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Awaitable, Callable, Iterable, Sequence
+from datetime import timedelta
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
@@ -17,7 +18,10 @@ from asyncpg.exceptions import (
 from pydantic import BaseModel
 
 from taskq._ids import new_base62, new_uuid
-from taskq.actor import actor
+from taskq._json import loads
+from taskq.actor import ActorRef, actor
+from taskq.actor_config import UNSET, actor_config_from_ref
+from taskq.retry import RetryPolicy
 from taskq.testing import pg as pg_helpers
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.pg import (
@@ -28,6 +32,7 @@ from taskq.testing.pg import (
     seed_actors,
     truncate_schema,
 )
+from taskq.worker.startup import sync_actor_config
 
 
 class _SeedPayload(BaseModel):
@@ -38,6 +43,98 @@ class _SeedPayload(BaseModel):
 async def _billing_actor(payload: _SeedPayload) -> None:
     """Billing-queue actor used to verify ActorRef queue seeding."""
     del payload
+
+
+_RICH_RETRY = RetryPolicy(
+    kind="indefinite",
+    max_attempts=7,
+    time_budget=timedelta(minutes=30),
+    backoff="linear",
+    base=timedelta(seconds=3),
+    cap=timedelta(minutes=20),
+    jitter=0.35,
+)
+
+
+@actor(
+    name="rich_actor",
+    queue="rich_q",
+    max_concurrent=4,
+    max_pending=9,
+    result_ttl=timedelta(minutes=15),
+    metadata={"tenant": "acme", "nested": {"b": 2, "a": 1}},
+    retry=_RICH_RETRY,
+)
+async def _rich_actor(payload: _SeedPayload) -> None:
+    """Actor whose whole declared configuration must reach actor_config."""
+    del payload
+
+
+#: The rich declaration renamed so a test can seed a row for a name it
+#: pre-populated with different values.
+_KEEP_ME_REF = _rich_actor.with_options(name="keep_me")
+
+#: The same row renamed once, so conflict cases differ from it one column at a time.
+_CONFLICT_BASE = _rich_actor.with_options(name="conflict_actor")
+
+_CONFLICTING_FIELD_CASES: tuple[tuple[str, ActorRef[Any, Any]], ...] = (
+    ("queue", _CONFLICT_BASE.with_options(queue="other_q")),
+    ("max_concurrent", _CONFLICT_BASE.with_options(max_concurrent=5)),
+    ("max_pending", _CONFLICT_BASE.with_options(max_pending=10)),
+    ("result_ttl", _CONFLICT_BASE.with_options(result_ttl=timedelta(seconds=30))),
+    ("metadata", _CONFLICT_BASE.with_options(metadata={"tenant": "other"})),
+    (
+        "retry_base",
+        _CONFLICT_BASE.with_options(
+            retry=_CONFLICT_BASE.retry.model_copy(update={"base": timedelta(seconds=4)})
+        ),
+    ),
+    (
+        "retry_cap",
+        _CONFLICT_BASE.with_options(
+            retry=_CONFLICT_BASE.retry.model_copy(update={"cap": timedelta(minutes=30)})
+        ),
+    ),
+    (
+        "retry_backoff",
+        _CONFLICT_BASE.with_options(
+            retry=_CONFLICT_BASE.retry.model_copy(update={"backoff": "fixed"})
+        ),
+    ),
+    (
+        "retry_jitter",
+        _CONFLICT_BASE.with_options(retry=_CONFLICT_BASE.retry.model_copy(update={"jitter": 0.5})),
+    ),
+    (
+        "max_attempts",
+        _CONFLICT_BASE.with_options(
+            retry=_CONFLICT_BASE.retry.model_copy(update={"max_attempts": 8})
+        ),
+    ),
+    (
+        "retry_kind",
+        _CONFLICT_BASE.with_options(
+            retry=_CONFLICT_BASE.retry.model_copy(update={"kind": "transient"})
+        ),
+    ),
+)
+
+
+def _resolve_rows(actors: object) -> tuple[pg_helpers._ActorSeedRow, ...]:
+    return pg_helpers._resolve_actor_seed_rows(actors)
+
+
+async def _actor_config_row(
+    conn: asyncpg.Connection, schema: str, actor_name: str
+) -> asyncpg.Record:
+    row = await conn.fetchrow(
+        f"SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata, "  # noqa: S608  # Why: validated fixture schema identifier; the actor name is $1-bound.
+        "retry_base, retry_cap, retry_backoff, retry_jitter, max_attempts, retry_kind "
+        f'FROM "{schema}".actor_config WHERE actor = $1',
+        actor_name,
+    )
+    assert row is not None
+    return row
 
 
 class _FailIfCalledConn:
@@ -183,13 +280,94 @@ async def test_actor_seeding_helpers_reject_invalid_actor_arguments_before_any_s
         pytest.param([_billing_actor.name, _billing_actor], id="name-then-ref"),
     ],
 )
-async def test_actor_seeding_helpers_reject_conflicting_queues_for_one_actor_before_any_sql(
+async def test_actor_seeding_helpers_reject_a_bare_name_that_differs_from_its_ref_before_any_sql(
     helper: Callable[..., Awaitable[None]],
     actors: list[object],
 ) -> None:
     conn: Any = _FailIfCalledConn()
-    with pytest.raises(ValueError, match=r"billing_actor.*conflicting queues"):
+    with pytest.raises(ValueError, match=r"billing_actor.*conflicting persisted columns.*queue"):
         await helper(conn, "valid_schema", actors=actors)
+
+
+@pytest.mark.parametrize(
+    ("field", "variant"),
+    [pytest.param(field, variant, id=field) for field, variant in _CONFLICTING_FIELD_CASES],
+)
+@pytest.mark.parametrize("variant_first", [True, False], ids=["variant-first", "base-first"])
+@pytest.mark.parametrize(
+    "helper",
+    [seed_actors, reset_schema],
+    ids=["seed_actors", "reset_schema"],
+)
+async def test_actor_seeding_helpers_reject_duplicate_names_with_any_differing_column_before_any_sql(
+    helper: Callable[..., Awaitable[None]],
+    variant_first: bool,
+    field: str,
+    variant: ActorRef[Any, Any],
+) -> None:
+    actors = [variant, _CONFLICT_BASE] if variant_first else [_CONFLICT_BASE, variant]
+    conn: Any = _FailIfCalledConn()
+    with pytest.raises(
+        ValueError, match=rf"conflict_actor.*conflicting persisted columns.*{field}"
+    ):
+        await helper(conn, "valid_schema", actors=actors)
+
+
+def test_identical_actor_refs_collapse_to_one_persisted_row() -> None:
+    assert len(_resolve_rows([_rich_actor, _rich_actor])) == 1
+
+
+def test_code_only_ref_fields_do_not_split_a_persisted_row() -> None:
+    """Capacity owner and retry time budget are policy, not actor_config columns."""
+    code_owned = _rich_actor.with_options(capacity_owner="code")
+    with_time_budget = _rich_actor.with_options(
+        retry=_rich_actor.retry.model_copy(update={"time_budget": timedelta(minutes=5)})
+    )
+    assert len(_resolve_rows([_rich_actor, code_owned, with_time_budget])) == 1
+
+
+def test_key_reordered_metadata_collapses_to_one_persisted_row() -> None:
+    reordered = _rich_actor.with_options(metadata={"nested": {"a": 1, "b": 2}, "tenant": "acme"})
+    assert len(_resolve_rows([_rich_actor, reordered])) == 1
+
+
+def test_json_boolean_metadata_does_not_collapse_with_a_number() -> None:
+    """jsonb keeps a boolean distinct from 0 and 1; Python's ``==`` does not."""
+    boolean_flag = _CONFLICT_BASE.with_options(metadata={"enabled": True})
+    number_flag = _CONFLICT_BASE.with_options(metadata={"enabled": 1})
+    with pytest.raises(
+        ValueError, match=r"conflict_actor.*conflicting persisted columns.*metadata"
+    ):
+        _resolve_rows([boolean_flag, number_flag])
+
+
+def test_jsonb_equal_large_numbers_collapse_to_one_persisted_row() -> None:
+    """JSONB compares the encoded decimal, not the float's binary integer value."""
+    integer = _CONFLICT_BASE.with_options(metadata={"value": 1_000_000_000_000_000_100})
+    decimal = _CONFLICT_BASE.with_options(metadata={"value": float(1_000_000_000_000_000_100)})
+
+    assert len(_resolve_rows([integer, decimal])) == 1
+
+
+def test_omitted_capacity_and_explicit_null_collapse_to_one_persisted_row() -> None:
+    omitted = _rich_actor.with_options(max_concurrent=UNSET)
+    explicit_null = _rich_actor.with_options(max_concurrent=None)
+    assert len(_resolve_rows([omitted, explicit_null])) == 1
+
+
+@pytest.mark.parametrize(
+    "helper",
+    [seed_actors, reset_schema],
+    ids=["seed_actors", "reset_schema"],
+)
+async def test_actor_seeding_helpers_reject_unstorable_metadata_before_any_sql(
+    helper: Callable[..., Awaitable[None]],
+) -> None:
+    """A NUL cannot reach jsonb, and must fail before reset_schema truncates."""
+    unstorable = _rich_actor.with_options(metadata={"note": "bad\x00value"})
+    conn: Any = _FailIfCalledConn()
+    with pytest.raises(ValueError, match="NUL character"):
+        await helper(conn, "valid_schema", actors=[unstorable])
 
 
 # ── Integration tests against real PostgreSQL ───────────────────────────
@@ -409,15 +587,19 @@ async def test_seed_actors_duplicates_and_conflict_preservation_pg(
     clean_pg_conn: asyncpg.Connection,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """Duplicate input names deduplicate cleanly and existing custom queues are preserved."""
+    """Duplicate input names deduplicate cleanly and existing custom rows survive."""
     s = module_pg_schema.schema_name
     await truncate_schema(clean_pg_conn, s)
 
     await clean_pg_conn.execute(
-        f"INSERT INTO \"{s}\".actor_config (actor, queue) VALUES ('keep_me', 'custom_q')"  # noqa: S608  # Why: validated fixture schema identifier.
+        f'INSERT INTO "{s}".actor_config ('  # noqa: S608  # Why: validated fixture schema identifier; all values are literals.
+        "actor, queue, max_concurrent, max_pending, result_ttl, metadata, "
+        "retry_base, retry_cap, retry_backoff, retry_jitter, max_attempts, retry_kind"
+        ") VALUES ('keep_me', 'custom_q', 2, 5, 30.0, '{\"kept\": true}'::jsonb, "
+        "interval '2 seconds', interval '2 minutes', 'fixed', 0.5, 9, 'indefinite')"
     )
 
-    await seed_actors(clean_pg_conn, s, actors=["dup", "dup", "keep_me", "other"])
+    await seed_actors(clean_pg_conn, s, actors=["dup", "dup", _KEEP_ME_REF, "other"])
 
     rows = await clean_pg_conn.fetch(
         f'SELECT actor, queue FROM "{s}".actor_config ORDER BY actor'  # noqa: S608  # Why: validated fixture schema identifier.
@@ -427,6 +609,141 @@ async def test_seed_actors_duplicates_and_conflict_preservation_pg(
         ("keep_me", "custom_q"),
         ("other", "default"),
     ]
+
+    preserved = await _actor_config_row(clean_pg_conn, s, "keep_me")
+    assert preserved["max_concurrent"] == 2
+    assert preserved["max_pending"] == 5
+    assert preserved["result_ttl"] == 30.0
+    assert loads(preserved["metadata"]) == {"kept": True}
+    assert preserved["retry_base"] == timedelta(seconds=2)
+    assert preserved["retry_cap"] == timedelta(minutes=2)
+    assert preserved["retry_backoff"] == "fixed"
+    assert preserved["retry_jitter"] == 0.5
+    assert preserved["max_attempts"] == 9
+    assert preserved["retry_kind"] == "indefinite"
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    "helper",
+    [seed_actors, reset_schema],
+    ids=["seed_actors", "reset_schema"],
+)
+async def test_actor_seeding_helpers_persist_every_declared_actor_ref_column_pg(
+    helper: Callable[..., Awaitable[None]],
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Both seeding entry points persist all twelve columns, retry curve included."""
+    schema = module_pg_schema.schema_name
+    await truncate_schema(clean_pg_conn, schema)
+
+    await helper(clean_pg_conn, schema, actors=[_rich_actor])
+
+    row = await _actor_config_row(clean_pg_conn, schema, _rich_actor.name)
+    assert row["queue"] == "rich_q"
+    assert row["max_concurrent"] == 4
+    assert row["max_pending"] == 9
+    assert row["result_ttl"] == 900.0
+    assert loads(row["metadata"]) == {"tenant": "acme", "nested": {"a": 1, "b": 2}}
+    # The retry curve is seed-only: sync_actor_config never compares or
+    # rewrites these four columns, so nothing else exercises them.
+    assert row["retry_base"] == timedelta(seconds=3)
+    assert row["retry_cap"] == timedelta(minutes=20)
+    assert row["retry_backoff"] == "linear"
+    assert row["retry_jitter"] == 0.35
+    assert row["max_attempts"] == 7
+    assert row["retry_kind"] == "indefinite"
+
+
+@pytest.mark.integration
+async def test_seed_actors_persists_the_legacy_row_for_a_bare_name_pg(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A bare name keeps the minimal default-queue row existing suites expect."""
+    schema = module_pg_schema.schema_name
+    await truncate_schema(clean_pg_conn, schema)
+
+    await seed_actors(clean_pg_conn, schema, actors=["plain_actor"])
+
+    row = await _actor_config_row(clean_pg_conn, schema, "plain_actor")
+    assert row["queue"] == "default"
+    assert row["max_concurrent"] is None
+    assert row["max_pending"] is None
+    assert row["result_ttl"] is None
+    assert loads(row["metadata"]) == {}
+    assert row["retry_base"] is None
+    assert row["retry_cap"] is None
+    assert row["retry_backoff"] is None
+    assert row["retry_jitter"] is None
+    assert row["max_attempts"] == 3
+    assert row["retry_kind"] == "transient"
+
+
+@pytest.mark.integration
+async def test_seeded_actor_ref_needs_no_overrides_on_a_real_worker_boot_pg(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+    structlog_capture: list[dict[str, Any]],
+) -> None:
+    """A real sync against the seeded row reports no override and no drift."""
+    schema = module_pg_schema.schema_name
+    await truncate_schema(clean_pg_conn, schema)
+    await seed_actors(clean_pg_conn, schema, actors=[_rich_actor])
+
+    # Exactly what worker._bootstrap syncs: the registered ref's own carrier.
+    # A metadata mismatch would raise ActorConfigDriftList here, so surviving
+    # the call is the zero-drift assertion. The boot-time resolved-capacity
+    # divergence line in worker/run.py is a separate surface and is not
+    # emitted by this sync.
+    await sync_actor_config(
+        clean_pg_conn,
+        [actor_config_from_ref(_rich_actor)],
+        schema=schema,
+    )
+
+    override_events = [
+        event
+        for event in structlog_capture
+        if event["event"]
+        in {
+            "actor-config-capacity-override",
+            "actor-config-queue-override",
+            "actor-config-retry-contract-change",
+        }
+    ]
+    assert override_events == [], (
+        "a seeded row must agree with the worker's own registration, or boot "
+        f"reports an operator override: {override_events}"
+    )
+
+    row = await _actor_config_row(clean_pg_conn, schema, _rich_actor.name)
+    assert row["max_concurrent"] == 4, "the boot sync must not clear a seeded capacity"
+    assert row["max_pending"] == 9
+    assert row["result_ttl"] == 900.0
+    assert loads(row["metadata"]) == {"tenant": "acme", "nested": {"a": 1, "b": 2}}
+
+
+@pytest.mark.integration
+async def test_seeded_actor_ref_boot_compares_metadata_as_jsonb_pg(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """JSON normalization alone must not look like metadata drift on boot."""
+    schema = module_pg_schema.schema_name
+    declared = _rich_actor.with_options(metadata={"tags": ("critical", "billing")})
+    await truncate_schema(clean_pg_conn, schema)
+    await seed_actors(clean_pg_conn, schema, actors=[declared])
+
+    await sync_actor_config(
+        clean_pg_conn,
+        [actor_config_from_ref(declared)],
+        schema=schema,
+    )
+
+    row = await _actor_config_row(clean_pg_conn, schema, declared.name)
+    assert loads(row["metadata"]) == {"tags": ["critical", "billing"]}
 
 
 @pytest.mark.integration

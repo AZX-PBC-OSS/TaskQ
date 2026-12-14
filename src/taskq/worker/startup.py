@@ -8,7 +8,7 @@ from typing import Final
 import asyncpg
 import structlog
 
-from taskq._json import dumps_jsonb_str, loads
+from taskq._json import dumps_jsonb_str, jsonb_values_equal, loads
 from taskq.actor_config import CAPACITY_FIELDS, CAPACITY_OWNER_CODE, ActorConfig, Unset
 from taskq.backend._protocol import ConnLike
 from taskq.constants import (
@@ -340,6 +340,9 @@ async def sync_actor_config(
                 continue
 
             stored_metadata: dict[str, object] = loads(stored_row["metadata"])
+            # Compare the document the declaration persists, not its pre-JSON
+            # Python shape: tuples, datetimes and UUIDs normalize on storage.
+            registered_metadata: dict[str, object] = loads(dumps_jsonb_str(cfg.metadata))
 
             # One source of truth: the comparison loop walks ``CAPACITY_FIELDS``
             # and reads the stored side from the same field name, so a field
@@ -419,13 +422,16 @@ async def sync_actor_config(
                     stored=retry_contract_values,
                 )
 
+            registered_structural_values: dict[str, dict[str, object]] = {
+                "metadata": registered_metadata,
+            }
             structural_values: dict[str, dict[str, object]] = {
                 "metadata": stored_metadata,
             }
             for field in _STRUCTURAL_FIELDS:
-                registered_value = getattr(cfg, field)
+                registered_value = registered_structural_values[field]
                 stored_value = structural_values[field]
-                if registered_value != stored_value:
+                if not jsonb_values_equal(registered_value, stored_value):
                     drift = ActorConfigDriftError(
                         actor=cfg.actor,
                         field=field,  # type: ignore[arg-type]  # Why: field iterates over _STRUCTURAL_FIELDS, a subset of ActorConfigDriftError's Literal; pyright cannot narrow str -> Literal across the loop variable.

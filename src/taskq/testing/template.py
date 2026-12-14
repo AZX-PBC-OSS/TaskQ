@@ -39,9 +39,10 @@ seeded actor set, caller-supplied ``extra_fingerprint``, and any non-default
 produces a different name, so an existing template can never serve stale
 contents. The seeded actor set is either the default names
 (``seed_default_actors``) or the caller's exact ``actors`` collection, whose
-order and duplicates do not matter while a queue change does. Across runs and
-processes the same inputs derive the same name, which is what makes the
-template reusable by every consumer of one cluster.
+order and duplicates do not matter while any change to a persisted row does:
+a bare name seeds the minimal legacy row, an ``ActorRef`` seeds every column
+it declares. Across runs and processes the same inputs derive the same name,
+which is what makes the template reusable by every consumer of one cluster.
 
 Concurrency is coordinated by a two-key PostgreSQL *session* advisory lock
 held for the whole build, so any number of processes and tasks can call
@@ -104,13 +105,13 @@ import numbers
 import random
 from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 from urllib.parse import SplitResult, parse_qs, unquote, urlsplit, urlunsplit
 
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
 from taskq._dsn import dsn_host
-from taskq._json import dumps
+from taskq._json import canonical_jsonb_numbers, dumps
 from taskq.constants import (
     _IDENT_RE,
     PG_MAX_IDENTIFIER_BYTES,
@@ -144,6 +145,9 @@ logger = get_logger(__name__)
 _FINGERPRINT_FORMAT_VERSION: Final[int] = 1
 """Bump when the fingerprint payload's meaning changes, invalidating every
 template built by an older version."""
+
+_CHAINED_ACTOR_SEED_GUARD_FINGERPRINT: Final[str] = "all-persisted-columns-v1"
+"""Invalidate chained seeds built before every persisted column was guarded."""
 
 _BASE_TEMPLATE: Final[str] = "template0"
 """Templates are built from the pristine base by default, never from
@@ -228,8 +232,8 @@ type DropOperation = Literal["scratch", "template"]
 type DropBlockReason = Literal["timeout", "in_use"]
 """Why the drop was blocked: it timed out, or sessions hold the database."""
 
-type _ActorSeeds = tuple[tuple[str, str], ...]
-"""A caller's exact ``(actor, queue)`` seeding pairs, already resolved."""
+type _ActorSeeds = tuple[testing_pg._ActorSeedRow, ...]
+"""A caller's actor seeding rows, resolved once into persisted shape."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -313,11 +317,13 @@ def migration_fingerprint(
     (``[A-Za-z_][A-Za-z0-9_]*``, at most 63 bytes).
 
     ``actors`` seeds that exact set instead of the default actor names, with
-    each :class:`~taskq.actor.ActorRef` seeding its declared queue and each
-    plain name seeding ``"default"``. Order and duplicates do not matter, an
-    empty collection seeds nothing (and derives the unseeded fingerprint), and
-    ``actors`` cannot be combined with ``seed_default_actors=True``: pass
-    ``actors=[*DEFAULT_ACTORS, ...]`` to seed the defaults alongside extras.
+    each plain name seeding the minimal legacy row on ``"default"`` and each
+    :class:`~taskq.actor.ActorRef` seeding every persisted column it declares
+    (queue, capacity, ``result_ttl``, metadata and retry policy). Order and
+    duplicates do not matter, an empty collection seeds nothing (and derives
+    the unseeded fingerprint), and ``actors`` cannot be combined with
+    ``seed_default_actors=True``: pass ``actors=[*DEFAULT_ACTORS, ...]`` to seed
+    the defaults alongside extras.
     """
     inputs = _validate_template_inputs(
         schema=schema,
@@ -344,7 +350,7 @@ def _migration_fingerprint_resolved(
     """Fingerprint a template whose non-actor inputs and actors are validated.
 
     Every public entry point validates non-actor parameters first, then resolves
-    the caller's actor collection once and passes the immutable pairs here so
+    the caller's actor collection once and passes the immutable rows here so
     the name is derived from the exact set the build will seed.
     """
     # Why: imported here rather than at module level so importing this module
@@ -365,9 +371,21 @@ def _migration_fingerprint_resolved(
         "extra_fingerprint": extra_fingerprint,
     }
     if actor_seeds:
-        # Why sorted pairs: the actor set is unordered by contract, so the
+        # Why sorted by actor: the actor set is unordered by contract, so the
         # derived name must not change with the order the caller passed.
-        payload["actors"] = [[name, queue] for name, queue in sorted(actor_seeds)]
+        payload["actors"] = [
+            _actor_seed_fingerprint_entry(row)
+            for row in sorted(actor_seeds, key=lambda seed: seed.actor)
+        ]
+    if (
+        _CHAINED_ACTOR_SEED_GUARD_FINGERPRINT
+        and inputs.base_template != _BASE_TEMPLATE
+        and (seed_default_actors or actor_seeds)
+    ):
+        # Older builds could seal a base row that conflicted with the requested
+        # seed. Only chained seeded names need invalidating; legacy unchained
+        # rows and their published fingerprints remain byte-identical.
+        payload["chained_actor_seed_guard"] = _CHAINED_ACTOR_SEED_GUARD_FINGERPRINT
     if inputs.phase is not None:
         # Why: the migration list alone cannot tell a phase whose migrations
         # are all filtered out from the other phase's empty list.
@@ -380,18 +398,55 @@ def _migration_fingerprint_resolved(
     return hashlib.sha256(dumps(payload, sort_keys=True)).hexdigest()
 
 
+def _timedelta_microseconds(value: timedelta | None) -> int | None:
+    """Exact integer microseconds, never ``total_seconds()``'s float rounding."""
+    if value is None:
+        return None
+    return (value.days * 86_400 + value.seconds) * 1_000_000 + value.microseconds
+
+
+def _actor_seed_fingerprint_entry(row: testing_pg._ActorSeedRow) -> list[object]:
+    """The fingerprint's encoding of one seeded row.
+
+    A legacy row (exactly what a bare actor name persists) keeps the
+    two-element ``[actor, queue]`` shape existing template names were derived
+    from. Any richer row appends its persisted payload, so a changed
+    capacity, metadata or retry declaration derives a different template.
+    Code-only policy (``capacity_owner`` and the retry time budget) is not
+    part of the row and so cannot fork a template.
+    """
+    if row == testing_pg._legacy_actor_seed_row(row.actor):
+        return [row.actor, row.queue]
+    return [
+        row.actor,
+        row.queue,
+        {
+            "max_concurrent": row.max_concurrent,
+            "max_pending": row.max_pending,
+            "result_ttl": row.result_ttl,
+            "metadata": canonical_jsonb_numbers(row.metadata),
+            "retry_base_us": _timedelta_microseconds(row.retry_base),
+            "retry_cap_us": _timedelta_microseconds(row.retry_cap),
+            "retry_backoff": row.retry_backoff,
+            "retry_jitter": row.retry_jitter,
+            "max_attempts": row.max_attempts,
+            "retry_kind": row.retry_kind,
+        },
+    ]
+
+
 def _resolve_custom_actor_seeds(
     actors: object,
     *,
     seed_default_actors: bool,
 ) -> _ActorSeeds | None:
-    """Resolve a custom actor collection into immutable ``(actor, queue)`` pairs.
+    """Resolve a custom actor collection into immutable persisted seed rows.
 
     ``None`` leaves the legacy default-actor path untouched. The collection is
-    resolved once here, then the immutable pairs travel through derivation and
+    resolved once here, then the immutable rows travel through derivation and
     the build, so a caller-mutated sequence or runtime iterable cannot make a
     template's name disagree with its rows. Normalization, duplicate collapsing
-    and conflicting-queue refusal are the seeding helpers' own contract, reused
+    and conflict refusal are the seeding helpers' own contract, reused
     unchanged.
     """
     if actors is None:
@@ -401,8 +456,7 @@ def _resolve_custom_actor_seeds(
             "pass seed_default_actors=True or actors=..., not both; to seed the default "
             "actors alongside custom ones, pass actors=[*DEFAULT_ACTORS, ...]"
         )
-    names, queues = testing_pg._actor_queue_seeds(actors)
-    return tuple(zip(names, queues, strict=True))
+    return testing_pg._resolve_actor_seed_rows(actors)
 
 
 def template_db_name(
@@ -521,12 +575,15 @@ async def ensure_migrated_template_db(
     name does not claim.
 
     ``actors`` seeds that exact set into the sealed template instead of the
-    default actor names, each :class:`~taskq.actor.ActorRef` on its declared
-    queue; clones carry those rows without repeating the input. The set is
-    resolved once, before any connection opens, and it cannot be combined with
-    ``seed_default_actors=True`` (see :func:`migration_fingerprint`). If a
-    chained ``base_template`` already contains a row for a requested actor on a
-    different queue, the build fails closed with :class:`ValueError`.
+    default actor names: each plain name on ``"default"`` with the minimal
+    legacy row, each :class:`~taskq.actor.ActorRef` with every persisted column
+    it declares; clones carry those rows without repeating the input. The set
+    is resolved once, before any connection opens, and it cannot be combined
+    with ``seed_default_actors=True`` (see :func:`migration_fingerprint`). If a
+    chained ``base_template`` already contains a row for a requested actor that
+    differs in any persisted column, the build fails closed with
+    :class:`ValueError`; that guard covers ``seed_default_actors=True`` as
+    well.
     """
     _require_fingerprinted_hooks(extra_setup, pre_migrate_setup, extra_fingerprint)
     inputs = _validate_template_inputs(
@@ -1209,19 +1266,20 @@ async def _apply_template_migrations(
             _plain_concurrent_indexes=True,
         )
         if seed_default_actors:
-            await testing_pg.seed_actors(conn, schema=schema)
-        elif actor_seeds:
+            resolved_seeds = testing_pg._resolve_actor_seed_rows(None)
+        else:
+            resolved_seeds = actor_seeds or ()
+        if resolved_seeds:
             # schema was validated by require_schema(schema) at the public boundary.
-            await _require_no_actor_queue_conflicts(
+            await _require_no_actor_seed_conflicts(
                 conn,
                 schema=schema,
-                actor_seeds=actor_seeds,
+                actor_seeds=resolved_seeds,
             )
             await testing_pg._insert_actor_config(
                 conn,
                 schema,
-                [name for name, _ in actor_seeds],
-                [queue for _, queue in actor_seeds],
+                resolved_seeds,
             )
         if extra_setup is not None:
             await extra_setup(conn, schema)
@@ -1286,39 +1344,44 @@ async def _require_sealed_template(
         )
 
 
-async def _require_no_actor_queue_conflicts(
+async def _require_no_actor_seed_conflicts(
     tpl_conn: asyncpg.Connection,
     *,
     schema: str,
     actor_seeds: _ActorSeeds,
 ) -> None:
-    """Refuse seeding an actor whose existing row uses a different queue.
+    """Refuse seeding an actor whose existing row differs in any persisted column.
 
     Chaining onto a base template can leave pre-existing ``actor_config`` rows
     whose actor name matches a requested seed. ``_insert_actor_config`` uses
-    ``ON CONFLICT (actor) DO NOTHING``, so a different queue in the base would
-    silently win over the queue encoded in this template's fingerprint.
+    ``ON CONFLICT (actor) DO NOTHING``, so a base row that disagrees with the
+    seed would silently win over the row this template's fingerprint claims.
+
+    Every persisted column is compared: metadata as parsed JSON (key order is
+    not a difference, and a JSON boolean stays distinct from a number),
+    intervals as exact ``timedelta`` values, and floats exactly (both sides
+    are the same ``float8`` value, so an epsilon would only hide a real
+    difference). A key-reordered or ``UNSET``-equivalent declaration passes
+    while a real difference fails closed naming the actor and the columns.
     """
-    requested = dict(actor_seeds)
+    requested = {row.actor: row for row in actor_seeds}
     existing = await tpl_conn.fetch(
         # Why the interpolation: schema cannot be a bound parameter and was
         # validated by require_schema(schema) at the public boundary.
-        f'SELECT actor, queue FROM "{schema}".actor_config WHERE actor = ANY($1::text[])',  # noqa: S608
+        f'SELECT {testing_pg._ACTOR_SEED_COLUMN_LIST} FROM "{schema}".actor_config '  # noqa: S608
+        "WHERE actor = ANY($1::text[])",
         list(requested),
     )
-    conflicts = sorted(
-        (str(row["actor"]), str(row["queue"]), requested[str(row["actor"])])
-        for row in existing
-        if str(row["queue"]) != requested[str(row["actor"])]
-    )
+    conflicts: list[str] = []
+    for record in existing:
+        stored = testing_pg._ActorSeedRow.from_record(record)
+        conflict = testing_pg._describe_actor_seed_conflict(stored, requested[stored.actor])
+        if conflict:
+            conflicts.append(f"{stored.actor!r} ({conflict})")
     if conflicts:
-        details = ", ".join(
-            f"{actor!r} (existing queue {existing_queue!r}, requested queue {requested_queue!r})"
-            for actor, existing_queue, requested_queue in conflicts
-        )
         raise ValueError(
-            f"cannot seed actor_config in schema {schema!r}: existing row(s) conflict with "
-            f"requested queue: {details}"
+            f"cannot seed actor_config in schema {schema!r}: existing row(s) differ from "
+            f"the requested seed: {'; '.join(sorted(conflicts))}"
         )
 
 
