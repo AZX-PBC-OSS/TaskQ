@@ -358,15 +358,46 @@ def test_pathless_host_port_glued_to_an_escaped_detail_run_masks_the_port() -> N
 
 
 def test_nested_credentials_reach_the_fixed_point_in_one_call() -> None:
-    """Masking an empty-username URI's query password exposes the userinfo
-    form behind it; ``scrub_log_text``'s bounded fixed point masks both in the
-    single call, so no caller reapplies the scrub."""
+    """A DSN whose password run contains its own query parameter is masked in
+    one call, and reapplying the mask is the identity: ``scrub_log_text``
+    iterates to its own fixed point, so no caller has to re-scrub."""
     from taskq.obs._redact_exc import mask_credentials
 
-    assert mask_credentials("x://u&pwd=a/b&:pw@h") == "x://u&pwd=***&:***@h"
+    masked = mask_credentials("x://u:p&pwd=a/b&x@h")
+    assert masked == "x://u:***@h"
+    assert mask_credentials(masked) == masked
     # RFC 3986 authority terminators end the userinfo scan, so a
     # ``user:pass@``-shaped query value is a query, not userinfo, and rides.
     assert mask_credentials("http://a?b:c@d") == "http://a?b:c@d"
+
+
+def test_query_parameter_inside_username_segment_masks_only_the_query_parameter() -> None:
+    """Documented limit: when a query parameter sits before ``:`` inside a
+    username-like authority segment (``x://u&pwd=a/b&:pw@h``), the query rule
+    masks ``pwd=a/b`` and ``uri_userinfo`` leaves the remaining authority
+    untouched rather than accepting query delimiters as a username."""
+    from taskq.obs._redact_exc import mask_credentials
+
+    masked = mask_credentials("x://u&pwd=a/b&:pw@h")
+    assert masked == "x://u&pwd=***&:pw@h"
+    assert mask_credentials(masked) == masked
+
+
+def test_timestamped_delimiters_and_email_addresses_survive_credential_masking() -> None:
+    """A ``key=value`` diagnostic whose values carry ``:`` and ``@`` stays
+    intact: only credential-NAMED parameters are masked.
+
+    The regression this pins: a log rule that treats a ``;``-delimited value
+    run as one credential swallowed the whole tail, so
+    ``ts=10:00:00;email=ada@example.test`` came out as
+    ``ts=10:***@example.test`` and the diagnostic lost both the timestamp and
+    the recipient the operator needed.
+    """
+    from taskq.obs._redact_exc import mask_credentials
+
+    diagnostic = "url=https://example.test;ts=10:00:00;email=ada@example.test"
+
+    assert mask_credentials(diagnostic) == diagnostic
 
 
 def test_message_is_length_bounded_and_reports_what_it_dropped() -> None:
@@ -1324,23 +1355,21 @@ def test_bare_scheme_words_in_prose_bind_verbatim(prose: str) -> None:
 @pytest.mark.parametrize(
     "diagnostic",
     [
-        'WWW-Authenticate: Bearer realm="admin"',
         "Bearer TokenExpired",
         "Bearer OAuth2",
     ],
-    ids=["rfc6750-challenge", "expired", "scheme-name"],
+    ids=["expired", "scheme-name"],
 )
 def test_omitted_bare_bearer_rule_keeps_the_diagnostics_it_would_mangle(
     diagnostic: str,
 ) -> None:
     """``bare_bearer`` is deliberately left out of the selected rules.
 
-    It rewrites an RFC 6750 challenge and scheme-shaped diagnostic phrases into
-    ``Bearer ***``, and it consumes the ``key=`` anchor that ``oauth_tokens``
-    and ``libpq_conninfo_creds`` match on -- which would leave the anchored
-    secret itself unmasked. The second half of this pin is that omission: the
-    diagnosis survives verbatim AND a token behind a token name is still
-    masked."""
+    It rewrites scheme-shaped diagnostic phrases such as ``Bearer
+    TokenExpired`` into ``Bearer ***``, which is the operator's answer to
+    "why did this request fail". The second half of this pin is that
+    omission: the diagnosis survives verbatim AND a token behind a token name
+    is still masked."""
     from taskq.obs._redact_exc import mask_credentials
 
     assert mask_credentials(diagnostic) == diagnostic
@@ -1349,6 +1378,22 @@ def test_omitted_bare_bearer_rule_keeps_the_diagnostics_it_would_mangle(
     out = mask_credentials(anchored)
     assert _OPAQUE_BEARER_TOKEN not in out
     assert out == 'Bearer access_token="***"'
+
+
+def test_rfc6750_challenge_survives_credential_masking() -> None:
+    """A ``WWW-Authenticate: Bearer realm="admin"`` challenge is not a
+    credential and must stay readable: the realm is the operator's answer to
+    "which auth scheme did the server demand".
+
+    ``tors 0.25.0`` stopped ``bare_bearer`` from rewriting this shape, so this
+    row no longer depends on the rule being omitted -- it pins the composed
+    chain's output either way.
+    """
+    from taskq.obs._redact_exc import mask_credentials
+
+    challenge = 'WWW-Authenticate: Bearer realm="admin"'
+
+    assert mask_credentials(challenge) == challenge
 
 
 def test_bare_scheme_digitless_long_value_rides_documented() -> None:
@@ -2357,9 +2402,12 @@ _OMITTED_LOG_RULES = frozenset(
     {
         "secret_tokens",
         "uri_query_creds",
+        "uri_query_creds_bare",
         "pem_key_truncated",
         "uri_userinfo_full",
+        "uri_userinfo_passwordless",
         "bare_bearer",
+        "auth_headers_extended",
     }
 )
 
@@ -2384,13 +2432,28 @@ def test_log_rules_cover_the_tors_log_catalogue() -> None:
     # The adoption this pin makes visible: cookie values are a credential
     # carrier TaskQ's own admin surfaces produce.
     assert "cookie_headers" in _TORS_LOG_RULES_WITH_DETAIL
-    assert {"uri_userinfo_full", "bare_bearer"} <= _OMITTED_LOG_RULES
+    assert {
+        "uri_userinfo_full",
+        "uri_userinfo_passwordless",
+        "bare_bearer",
+        "auth_headers_extended",
+        "uri_query_creds_bare",
+    } <= _OMITTED_LOG_RULES
     assert set(_TORS_LOG_RULES_WITH_DETAIL) - set(_TORS_LOG_RULES_CREDS_ONLY) == {
         "pg_detail_lines"
     }, "the toggle must switch the DETAIL drop and nothing else"
     assert set(_TORS_LOG_RULES_CREDS_ONLY) - set(_TORS_LOG_RULES_WITH_DETAIL) == set(), (
         "the DETAIL-off pass runs rules the DETAIL-on pass does not"
     )
+
+
+def test_passwordless_postgres_dsn_keeps_its_username_for_diagnostics() -> None:
+    """Omitting ``uri_userinfo_passwordless`` preserves the database role on
+    passwordless AAD/IAM/peer PostgreSQL DSNs instead of collapsing it to ``***``."""
+    from taskq.obs._redact_exc import mask_credentials
+
+    dsn = "postgresql://taskq@db.internal:5432/taskq"
+    assert mask_credentials(dsn) == dsn
 
 
 def test_secret_tokens_leaves_the_written_correlation_tokens_intact() -> None:
@@ -2493,6 +2556,10 @@ def test_common_secret_query_parameters_are_masked(field: str) -> None:
             '{"aws_secret_access_key": "***"}',
         ),
         (
+            f'{{"AccessKeyId": "AKIAFAKEFAKEFAKE", "SecretAccessKey": "{_QUERY_OPAQUE}"}}',
+            '{"AccessKeyId": "AKIAFAKEFAKEFAKE", "SecretAccessKey": "***"}',
+        ),
+        (
             json.dumps('{"aws_secret_access_key": "Zq7_wJ8mP2xLk9ZhR4tN\\u0038"}'),
             json.dumps('{"aws_secret_access_key": "***"}'),
         ),
@@ -2504,21 +2571,100 @@ def test_common_secret_query_parameters_are_masked(field: str) -> None:
         "json",
         "repr",
         "escaped-json",
+        "aws-sts-json",
         "double-encoded-json",
     ],
 )
 def test_aws_secret_access_key_is_masked_without_a_query_anchor(raw: str, expected: str) -> None:
     """``tors`` owns this name only as an ``=``-delimited connection
-    parameter. An SDK config repr, a JSON body, or an interpolated message
-    delimits it with ``:`` or quotes, and no native rule covers those shapes,
-    so TaskQ's own ``Rule.kv`` lane claims them. Exact output keeps a partial
-    escaped-value mask from leaving a decodable credential suffix or
-    corrupting the surrounding JSON framing; the ``=``-delimited rows pin the
-    whole chain's result for the spelling the native lanes own.
+    parameter. An SDK config repr, an AWS STS/boto credential dict, a JSON
+    body, or an interpolated message delimits it with ``:`` or quotes, and no
+    native rule covers those shapes, so TaskQ's own ``Rule.kv`` lane claims
+    them. Exact output keeps a partial escaped-value mask from leaving a
+    decodable credential suffix or corrupting the surrounding JSON framing; the
+    ``=``-delimited rows pin the whole chain's result for the spelling the
+    native lanes own.
     """
     out = safe_exception_message(RuntimeError(raw))
 
     assert out == expected
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "aws_secret_access_key",
+        "awsSecretAccessKey",
+        "AwsSecretAccessKey",
+        "aws-secret-access-key",
+        "aws.secret.access.key",
+        "my_aws_secret_access_key",
+        "not_aws_secret_access_key",
+        "SecretAccessKey",
+        "secretAccessKey",
+        "secret_access_key",
+        "xaws_secret_access_key",
+    ],
+    ids=[
+        "snake_case",
+        "camel_case",
+        "pascal_case",
+        "hyphen separated",
+        "dot separated",
+        "prefixed segment",
+        "negative prefixed segment",
+        "sts pascal_case",
+        "sts camel_case",
+        "sts snake_case",
+        "prefixed trailing secret_access_key segment",
+    ],
+)
+def test_aws_secret_access_key_spellings_are_masked(field_name: str) -> None:
+    """AWS API/STS/boto and SDK spellings of the secret access key are masked:
+    ``SecretAccessKey``, ``secretAccessKey``, ``secret_access_key``,
+    ``aws_secret_access_key``, camelCase, PascalCase, hyphen and dot separated,
+    and any key ending in either registered name as a whole segment
+    (``my_aws_secret_access_key``, ``not_aws_secret_access_key``,
+    ``xaws_secret_access_key``).
+
+    These are the shapes AWS STS responses, boto credential dicts, SDK config
+    reprs, JSON bodies, and YAML-ish messages produce, and upstream's
+    ``=``-delimited rules do not cover them.
+    """
+    raw = f"{field_name}: {_QUERY_OPAQUE}"
+
+    out = safe_exception_message(RuntimeError(raw))
+
+    assert out == f"{field_name}: ***"
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "aws_secret_access_key_id",
+        "aws_secret_access_keyed",
+        "aws_secret_access_key_file",
+        "awsSecretAccessKeyExpiry",
+        "awssecretaccesskey",
+    ],
+    ids=[
+        "key id suffix",
+        "longer word",
+        "file path suffix",
+        "expiry suffix",
+        "no separators",
+    ],
+)
+def test_settings_that_only_resemble_the_aws_secret_are_not_masked(field_name: str) -> None:
+    """Trailing-segment matching keeps the widened rule honest: the access key
+    ID, file/expiry suffixes, and names without a segment boundary ride.
+    Masking them would destroy the diagnostic value of a real setting name
+    without protecting a secret."""
+    raw = f"{field_name}: {_QUERY_OPAQUE}"
+
+    out = safe_exception_message(RuntimeError(raw))
+
+    assert out == raw
 
 
 def test_large_failure_text_is_scrubbed_without_collapsing_or_raising() -> None:

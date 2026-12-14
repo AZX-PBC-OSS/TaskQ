@@ -314,9 +314,10 @@ def resolve_supervisor_health_config(
                 f"with resolved supervisor health_port ({resolved_port})"
             )
 
-    raw_token = (
-        settings.health_token.get_secret_value() if settings.health_token is not None else ""
-    )
+    # An empty secret is falsy (SecretStr defines __bool__), and an unset
+    # field loads as None; both mean no token. A whitespace-only token is
+    # truthy and reaches validate_bearer_token_value, which rejects it.
+    raw_token = settings.health_token.get_secret_value() if settings.health_token else ""
     token: str | None
     if raw_token:
         token = validate_bearer_token_value(raw_token, field_name="TASKQ_HEALTH_TOKEN")

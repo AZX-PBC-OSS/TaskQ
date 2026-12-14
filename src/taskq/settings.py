@@ -351,14 +351,16 @@ def _redis_protocol_validator(value: int | None, ctx: ValidatorContext) -> Redis
 def _pool_min_size_validator(value: str, ctx: ValidatorContext) -> str:
     """Refuse a ``pool_min_size`` that is neither ``auto`` nor a count.
 
-    The field is a choice token rather than a number: dotenvmodel cannot
-    coerce a ``int | Literal["auto"]`` union, so the value stays a string
-    here and :func:`taskq.connections.resolve_pool_min_size` parses it at
-    the pool sites. Validating in the hook (rather than with ``regex=``)
-    keeps the check running under ``load_from_dict(..., validate=False)``,
-    the same reason ``_schema_name_validator`` uses a hook, and rejecting
-    ``-1`` here is what stops a negative floor reaching asyncpg, which
-    refuses it with a bare ValueError naming no setting.
+    The field is a choice token rather than a number because the public
+    surface is a string: ``pool_min_size`` has been a ``str`` since before
+    this hook existed, and :func:`taskq.connections.resolve_pool_min_size`
+    parses it at the pool sites, so widening it to
+    ``int | Literal["auto"]`` would change the type callers read. Validating
+    in the hook (rather than with ``regex=``) keeps the check running under
+    ``load_from_dict(..., validate=False)``, the same reason
+    ``_schema_name_validator`` uses a hook, and rejecting ``-1`` here is what
+    stops a negative floor reaching asyncpg, which refuses it with a bare
+    ValueError naming no setting.
     """
     text = str(value).strip().lower()
     if text == POOL_MIN_SIZE_AUTO:
@@ -786,10 +788,13 @@ class TaskQSettings(DotEnvConfig):
     )
     # Why SecretStr: the bearer credential for the health/metrics routes ,
     # same dotenvmodel-native masking rationale as the sso secrets. Two
-    # gotchas pinned by the cli's unwrap: a SecretStr is always truthy (even
-    # the empty default), and an unset env var loads the field as None ,
-    # hence the Optional annotation and the None-safe set-check. DSN fields
-    # stay their BaseDsn types (their own repr already masks passwords).
+    # properties the token guards rely on: a SecretStr is falsy exactly when
+    # its secret is empty (dotenvmodel 1.10 added __bool__), and an unset env
+    # var loads the field as None , hence the Optional annotation. Blankness
+    # is deliberately NOT consulted: a whitespace-only token must stay truthy
+    # so validate_bearer_token_value rejects it rather than treating it as no
+    # token at all. DSN fields stay their BaseDsn types (their own repr
+    # already masks passwords).
     health_token: SecretStr | None = Field(
         default="",
         description="TASKQ_HEALTH_TOKEN. Bearer token for machine-to-machine "

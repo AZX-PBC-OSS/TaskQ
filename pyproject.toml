@@ -20,15 +20,19 @@ classifiers = [
 dependencies = [
     "asyncpg>=0.32.0",
     "croniter>=6.2.4",
-    # >=1.8.0 is the floor for the configuration surface TaskQ uses directly:
-    # the exception-atomic reload(), the fields_set provenance behind split-DSN
-    # resolution, PEP 695 alias resolution for the Literal-typed choice fields,
-    # read_env_files(params=...), env_var_names(), and find_unknown_env_vars()
-    # (the doctor's config-drift scan). It also reports a missing .env cascade
-    # at INFO rather than WARNING, keeping CLI loads quiet, and accepts
-    # SQLAlchemy `+driver` schemes on PostgresDsn, which TaskQ refuses at load
-    # because it dials raw asyncpg.
-    "dotenvmodel>=1.8.0",
+    # >=1.8.0 provides the exception-atomic reload(), fields_set provenance
+    # behind split-DSN resolution and the worker's health-socket default, PEP
+    # 695 alias resolution for Literal-typed choice fields,
+    # read_env_files(params=...), load_field() (the client's single-field
+    # schema lookup), find_unknown_env_vars() (the doctor's config-drift scan,
+    # including suggestions and per-name "dotenv" / "environ" source layers),
+    # INFO-level missing .env cascade logging, and SQLAlchemy `+driver`
+    # acceptance on PostgresDsn (which TaskQ refuses at load because it dials
+    # raw asyncpg). >=1.10.0 adds SecretStr.__bool__ (which the empty-token
+    # guards `if settings.health_token:` rely on), prefix-stripped unknown-env
+    # suggestion matching, and include_ignored_in_suggestions for shipped
+    # testing variables.
+    "dotenvmodel>=1.10.0",
     # Trail of Bits drop-in fork of orjson carrying fixes for PYSEC-2026-4403
     # through PYSEC-2026-4406 (no upstream orjson fixed release exists; Alpha
     # classifier, maintenance committed through 2027-05-31 — migrate before EOL).
@@ -62,13 +66,18 @@ dependencies = [
     # and RUSTSEC-2026-0650 in bundled Rust dependencies. >=0.24.0 runs
     # `uri_userinfo` before `pg_detail_lines` with a fail-closed escaped
     # `DETAIL:` boundary, accepts email-shaped userinfo usernames, adds the
-    # `cookie_headers` log rule, and widens vendor secret-prefix boundaries to
-    # a preceding hyphen. Resolves from PyPI or
+    # `cookie_headers` log rule, widens vendor secret-prefix boundaries to a
+    # preceding hyphen, and adds `Rule.kv` segment key matching. >=0.25.0 adds
+    # `truncate_to_bytes` (the byte-exact, word-boundary truncation the
+    # workflow capture cap uses) and `Rule.kv`'s `split_camel_case` and
+    # `separator_equivalence` options, which let one rule mask
+    # `aws_secret_access_key` and `secret_access_key` across camelCase,
+    # PascalCase, hyphen, and dotted spellings. Resolves from PyPI or
     # the operator's index; do NOT point this requirement at a local path. `tors`
     # owns its Rust benchmarks and complexity/scaling suite (`tors/benches/`,
     # `test_scaling_pins.py`, `test_gil_release.py`); TaskQ owns behavioral and
     # correctness parity only.
-    "tors>=0.24.0",
+    "tors>=0.25.0",
     "typer>=0.27.0",
     "uuid-utils>=1.0.0",
 ]

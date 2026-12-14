@@ -152,8 +152,8 @@ _TORS_SECRET_RULES: Final[tuple[SecretRuleName, ...]] = (
 #: upstream's canonical order for readability (``tors.scrub_log_text`` itself
 #: enforces canonical rule order -- ``uri_userinfo`` before
 #: ``pg_detail_lines`` -- and bounded fixed-point iteration regardless of
-#: caller tuple order). Five of ``tors.LOG_RULES_ALL``'s names are deliberately
-#: left out, each for its own reason:
+#: caller tuple order). Eight of ``tors.LOG_RULES_ALL``'s names are
+#: deliberately left out, each for its own reason:
 #:
 #: * ``secret_tokens`` -- redundant: ``scrub_secrets`` already ran and wrote
 #:   its ``<head>~<12-hex>`` correlation tokens. (Running the rule does NOT
@@ -161,6 +161,10 @@ _TORS_SECRET_RULES: Final[tuple[SecretRuleName, ...]] = (
 #:   ``scrub_secrets`` missed would become a bare ``***``, losing the
 #:   correlation form triage reads.)
 #: * ``uri_query_creds`` -- subsumed by ``uri_query_creds_extended``.
+#: * ``uri_query_creds_bare`` -- re-matches values ``scrub_secrets`` already
+#:   masked and swallows the delimiter and text after it, so
+#:   ``secret=***;next=2`` becomes ``secret=***``: the mask destroys the
+#:   diagnostic context it was added to protect.
 #: * ``pem_key_truncated`` -- already selected by ``_TORS_SECRET_RULES`` for
 #:   ``scrub_secrets``.
 #: * ``uri_userinfo_full`` -- masks the whole userinfo, so
@@ -168,13 +172,20 @@ _TORS_SECRET_RULES: Final[tuple[SecretRuleName, ...]] = (
 #:   and an auth failure no longer says which role (``app``, ``migrator``, a
 #:   Vault dynamic role) could not connect. ``uri_userinfo`` masks the
 #:   password and keeps the username, which is the diagnostic half.
-#: * ``bare_bearer`` -- consumes the ``key=`` anchor that ``oauth_tokens``
-#:   and ``libpq_conninfo_creds`` match on, so ``Bearer access_token="<secret>"``
-#:   comes out ``Bearer ***"<secret>"``: the rule that would have masked the
-#:   token downstream is robbed of its anchor and the secret ships. It also
-#:   rewrites RFC 6750 ``WWW-Authenticate: Bearer realm="admin"`` and
-#:   diagnostic phrases such as ``Bearer TokenExpired``. Revisit when the
-#:   upstream anchor handling allows both.
+#: * ``uri_userinfo_passwordless`` -- the same loss for a passwordless DSN:
+#:   ``postgresql://taskq@db.internal:5432/taskq`` would become
+#:   ``postgresql://***@db.internal:5432/taskq``, hiding the role a
+#:   peer/IAM/AAD connection authenticated as.
+#: * ``bare_bearer`` -- rewrites diagnostic phrases such as
+#:   ``Bearer TokenExpired`` and ``Bearer OAuth2`` into ``Bearer ***``, so the
+#:   error text stops naming the condition. It no longer steals an
+#:   ``access_token=`` anchor from ``oauth_tokens`` and no longer rewrites RFC
+#:   6750 ``WWW-Authenticate: Bearer realm="admin"`` -- ``tors 0.25.0`` fixed
+#:   both -- but the diagnostic rewrite alone is still too expensive.
+#: * ``auth_headers_extended`` -- its opaque-token branch rewrites the
+#:   ``<head>~<12-hex>`` correlation token ``scrub_secrets`` writes
+#:   (``Authorization: Bearer~72035ff4e252`` becomes ``Authorization: ***``),
+#:   so the token an operator greps across log lines is destroyed.
 #:
 #: The tuple stays explicit rather than derived from ``LOG_RULES_ALL`` so a
 #: rule a future ``tors`` adds cannot silently widen over-redaction of
@@ -198,17 +209,31 @@ _TORS_LOG_RULES_CREDS_ONLY: Final[tuple[LogRuleName, ...]] = tuple(
     rule for rule in _TORS_LOG_RULES_WITH_DETAIL if rule != "pg_detail_lines"
 )
 
-#: The one credential name upstream covers only in ``=``-delimited forms:
-#: ``uri_query_creds_extended`` and ``libpq_conninfo_creds`` own
-#: ``aws_secret_access_key=…`` (query and conninfo), but a JSON body, an SDK
-#: config repr, or an interpolated message delimits it with ``:`` or quotes,
-#: and no native rule consumes those shapes. ``oauth_tokens`` owns the
+#: The AWS secret access key credential family upstream covers only in
+#: ``=``-delimited ``aws_secret_access_key=...`` forms:
+#: ``uri_query_creds_extended`` and ``libpq_conninfo_creds`` own query and
+#: conninfo assignments, but an AWS STS response, a boto credential dict, a
+#: JSON body, an SDK config repr, or an interpolated message delimits it with
+#: ``:`` or quotes, and often drops the ``aws_`` prefix (``SecretAccessKey``,
+#: ``secretAccessKey``, ``secret_access_key``). ``oauth_tokens`` owns the
 #: OAuth/OpenID names (``client_secret`` included) in every shape, so this is
-#: the only name TaskQ widens beyond upstream's rules. The quote modes are
-#: disjoint and tors's replacement preserves the lane's framing, so one
-#: rule masks every shape without corrupting quoted text; the ``=``-delimited
-#: quoted form (``aws_secret_access_key='…'``) lands here first and the
-#: conninfo lane then normalizes it to ``aws_secret_access_key=***``.
+#: the one credential family TaskQ widens beyond upstream's rules. The quote
+#: modes are disjoint and tors's replacement preserves the lane's framing, so
+#: one rule masks every shape without corrupting quoted text; the
+#: ``=``-delimited quoted form (``aws_secret_access_key='…'``) lands here first
+#: and the conninfo lane then normalizes it to ``aws_secret_access_key=***``.
+#:
+#: Both ``aws_secret_access_key`` and ``secret_access_key`` are registered with
+#: trailing-segment matching plus camelCase and separator equivalence, so the
+#: secret is masked across AWS API/STS/boto and SDK spellings
+#: (``SecretAccessKey``, ``secretAccessKey``, ``secret_access_key``,
+#: ``aws_secret_access_key``, ``awsSecretAccessKey``, ``AwsSecretAccessKey``,
+#: ``aws-secret-access-key``, ``aws.secret.access.key``, and trailing-segment
+#: names such as ``my_aws_secret_access_key``). Because matching stays anchored
+#: on trailing whole segments, different settings such as
+#: ``aws_secret_access_key_id``, ``aws_secret_access_key_file``,
+#: ``awsSecretAccessKeyExpiry``, ``aws_secret_access_keyed``, and
+#: ``awssecretaccesskey`` ride untouched.
 #:
 #: No ``max_input_chars``: this runs on the never-raise failure path, where
 #: ``"throw"`` would defeat the guard and ``"redact"`` would collapse an
@@ -217,10 +242,13 @@ _AWS_SECRET_ACCESS_KEY_REDACTOR: Final[CompiledRedactor] = CompiledRedactor(
     [
         Rule.kv(
             "aws_secret_access_key",
-            ("aws_secret_access_key",),
+            ("aws_secret_access_key", "secret_access_key"),
             anchors=(),
             allow_spaces=True,
             quote_modes=("double", "single", "json_escaped", "unquoted"),
+            key_match="segment",
+            split_camel_case=True,
+            separator_equivalence=True,
         )
     ]
 )

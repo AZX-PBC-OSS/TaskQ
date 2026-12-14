@@ -596,6 +596,92 @@ def test_schema_precedence(
     assert tq.schema == expected
 
 
+@pytest.mark.parametrize(
+    ("file_schema", "env_schema", "knobs", "expected"),
+    [
+        pytest.param(None, None, {}, "taskq", id="field default"),
+        pytest.param(None, "from_shell", {}, "from_shell", id="process environment"),
+        pytest.param("from_file", None, {}, "from_file", id="dotenv file"),
+        pytest.param("from_file", "from_shell", {}, "from_shell", id="environment beats the file"),
+        pytest.param(
+            "from_file",
+            "from_shell",
+            {"DOTENV_OVERRIDE": "true"},
+            "from_file",
+            id="override lets the file win",
+        ),
+        pytest.param(
+            "from_file",
+            "from_shell",
+            {"DOTENV_READ_ENVIRON": "false"},
+            "from_file",
+            id="read_environ off drops the environment",
+        ),
+    ],
+)
+async def test_ambient_schema_resolution_without_a_settings_object(
+    file_schema: str | None,
+    env_schema: str | None,
+    knobs: dict[str, str],
+    expected: str,
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no settings object and no ``schema=``, the shared configuration
+    cascade decides the schema exactly as ``WorkerSettings.load()`` resolves it:
+    process environment, then the ``.env`` cascade (``DOTENV_OVERRIDE``
+    flips that), then the field default.
+
+    This is the client half of a two-sided contract: a worker fleet reading
+    ``TASKQ_SCHEMA_NAME`` from one of these layers and a client ignoring it
+    would enqueue into a schema no worker serves, and the only symptom is a
+    bare timeout.
+    """
+    monkeypatch.delenv("TASKQ_SCHEMA_NAME", raising=False)
+    dotenv_dir = tmp_path / "dotenv"
+    dotenv_dir.mkdir()
+    if file_schema is not None:
+        (dotenv_dir / ".env").write_text(f"TASKQ_SCHEMA_NAME={file_schema}\n", encoding="utf-8")
+    monkeypatch.setenv("DOTENV_DIR", str(dotenv_dir))
+    for knob, value in knobs.items():
+        monkeypatch.setenv(knob, value)
+    if env_schema is not None:
+        monkeypatch.setenv("TASKQ_SCHEMA_NAME", env_schema)
+    _record_create_pool(monkeypatch)
+
+    async with TaskQ(dsn=_DSN) as tq:
+        assert tq.schema == expected
+
+
+async def test_ambient_schema_ignores_a_malformed_unrelated_setting(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A malformed setting the client never reads cannot fail its constructor:
+    the schema resolves and validates on its own."""
+    _record_create_pool(monkeypatch)
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", "from_shell")
+    monkeypatch.setenv("TASKQ_ADMIN_PORT", "not-a-port")
+
+    async with TaskQ(dsn=_DSN) as tq:
+        assert tq.schema == "from_shell"
+
+
+def test_an_invalid_ambient_schema_is_refused_at_construction(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A malformed ``TASKQ_SCHEMA_NAME`` fails loudly here rather than being
+    ignored: the worker's own load refuses the same value, so a client that
+    fell back to its default would enqueue into a schema nobody serves."""
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", "invalid-schema")
+
+    with pytest.raises(ValidationError, match="schema_name"):
+        TaskQ(dsn=_DSN)
+
+
 async def test_the_worker_settings_queues_reach_the_jobs_client(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

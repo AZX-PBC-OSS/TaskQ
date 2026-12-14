@@ -1368,7 +1368,7 @@ telemetry backend is configured. Before it does, TaskQ drops Postgres
 time over the message: URI userinfo and password-family query parameters,
 libpq keyword/value connection strings, OAuth token names, JWTs,
 presigned-URL signatures, `Cookie:`/`Set-Cookie:` header values, and
-`Bearer`/`Token`/`Basic` scheme values. The `tors>=0.24.0` `auth_headers`
+`Bearer`/`Token`/`Basic` scheme values. The `tors>=0.25.0` `auth_headers`
 rule covers both the `Authorization:` header form and the bare header value;
 a bare scheme value masks only at 16+ characters and when it carries a
 digit, so prose like `token rate-limiting-algorithm` survives. `uri_userinfo`
@@ -1384,17 +1384,34 @@ and in JSON, Python-repr, and backslash-escaped frames; TaskQ's own
 `taskq_session`, `taskq_csrf_token`, `taskq_oidc_state`, and
 `taskq_saml_request` cookies included. The `oauth_tokens` rule consumes
 backslash-escaped values whole, and
-`scrub_log_text` runs to a bounded fixed point in one call, so a credential
-an earlier mask exposes (a query password hiding a userinfo form behind it)
-is masked without TaskQ reapplying the scrub. The canonical pass runs
+`scrub_log_text` runs to a bounded fixed point in one call, so nested
+password-bearing userinfo whose password run contains a query parameter
+(`x://u:p&pwd=a/b&x@h`) collapses to `x://u:***@h` without TaskQ reapplying
+the scrub. (When a query parameter appears inside a username segment before
+`:` instead of inside the password run, such as `x://u&pwd=a/b&:pw@h`,
+`uri_query_creds_extended` masks the query parameter to `x://u&pwd=***&:pw@h`
+and `uri_userinfo` leaves the remaining authority untouched rather than
+treating query-like delimiters as a username; TaskQ also omits
+`uri_query_creds_bare` so already-masked values do not swallow trailing
+`;`/`,` diagnostic context.) The canonical pass runs
 `uri_userinfo` ahead of the `DETAIL:` drop, so an escaped `DETAIL:` run can
 never delete the `@host` that userinfo anchors on and leave the password
 bare; the two share one fail-closed boundary, which is why a pathless
 `https://host:8080\nDETAIL:…` masks the port while
 `https://host:8080/api\nDETAIL:…` keeps it. TaskQ adds one rule of its own
-for the unanchored `aws_secret_access_key` shapes (`name: value`, a JSON
-body, a repr) that the `=`-delimited query and conninfo rules do not reach;
-the quoted `=` form (`aws_secret_access_key='…'`) normalizes to
+for the unanchored `aws_secret_access_key` and `secret_access_key` shapes
+(`name: value`, a JSON body, a repr) that the `=`-delimited query and
+conninfo rules do not reach. Its key matcher compares trailing whole name
+segments with camelCase and separator equivalence, so AWS STS responses and
+boto credential dicts (`SecretAccessKey`, `secretAccessKey`,
+`secret_access_key`) are masked alongside `aws_secret_access_key`,
+`awsSecretAccessKey`, `AwsSecretAccessKey`, hyphen-separated and
+dot-separated spellings, and keys ending in those segments
+(`my_aws_secret_access_key`), while settings with a different trailing
+segment (`aws_secret_access_key_id`, `aws_secret_access_key_file`,
+`awsSecretAccessKeyExpiry`) or no segment boundary
+(`aws_secret_access_keyed`, `awssecretaccesskey`) ride. The
+quoted `=` form (`aws_secret_access_key='…'`) normalizes to
 `aws_secret_access_key=***`, matching how those rules render `password=`. The
 upstream default secret families include major vendor keys, PEM key blocks,
 and marker-scoped `Bearer <jwt>` tokens. Recognized secrets write as short
