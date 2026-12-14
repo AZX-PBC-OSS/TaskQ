@@ -74,11 +74,15 @@ keyset cursor still advances past it), and each window binds
 ``min(batch_size, remaining)`` so the final window asks for exactly the
 allowance left instead of over-collecting and trimming.
 
-:func:`_count_cancel_candidates` is the bounded read twin of that write: it
-counts the jobs the same predicate would affect, capped at the caller's
-probe limit, so a review page can refuse an over-limit target without an
-unbounded ``COUNT(*)`` and without a second, drifting definition of "which
-rows a bulk cancel writes".
+:func:`_list_cancel_candidates` is the bounded read twin of that write: it
+returns the ids of the jobs the same predicate would affect, capped at the
+caller's probe limit, so a review page can refuse an over-limit target
+without an unbounded ``COUNT(*)`` and without a second, drifting definition
+of "which rows a bulk cancel writes". The ids (not a bare count) are the
+contract: a review-and-confirm caller binds the exact eligible set it
+showed the operator and re-verifies that set before writing, where a count
+alone cannot tell "the jobs I reviewed" from "the same number of different
+jobs".
 
 NOTIFY is sent by the caller (``_PostgresMutationOps.cancel_where``) after the
 drain completes; the ``taskq.cancel.notify_sent`` counter it bumps lives in
@@ -124,7 +128,7 @@ from taskq.constants import (
     validate_positive,
 )
 
-__all__ = ["_cancel_where", "_count_cancel_candidates"]
+__all__ = ["_cancel_where", "_list_cancel_candidates"]
 
 #: The pending/scheduled arm's eligibility predicate. The combined
 #: :data:`CANCEL_WRITE_ELIGIBILITY_SQL` and the preflight probe are built from
@@ -677,26 +681,33 @@ async def _cancel_where(
     return result, notify_targets
 
 
-async def _count_cancel_candidates(
+async def _list_cancel_candidates(
     pool: CheckoutPool,
     schema: str,
     filter: JobFilter,
     *,
     limit: int,
-) -> int:
-    """Count the jobs a bulk cancel for *filter* would write, capped at *limit*.
+) -> tuple[UUID, ...]:
+    """The ids of the jobs a bulk cancel for *filter* would write, capped at *limit*.
 
     The read half of the same contract :func:`_cancel_where` writes: one
     predicate (:data:`CANCEL_WRITE_ELIGIBILITY_SQL` plus the filter's own
-    conditions and the ownership partition), so a reviewer's "N jobs match"
-    and the write it authorises can never describe different populations.
+    conditions and the ownership partition), so a reviewer's "these jobs
+    match" and the write it authorises can never describe different
+    populations. The count is the length of the returned ids.
 
-    Deliberately not ``COUNT(*)`` over the whole match set: the caller passes
-    the probe limit it cares about (a review page passes its cap plus one, to
-    tell "at the cap" from "over it") and the subquery stops there, so an
-    enormous target materialises at most that many rows. A sparse target can
-    still examine more rows while looking for them, so query-time enforcement
+    Deliberately not the whole match set's ids: the caller passes the probe
+    limit it cares about (a review page passes its cap plus one, to tell "at
+    the cap" from "over it") and the statement stops there, so an enormous
+    target materialises at most that many rows. A sparse target can still
+    examine more rows while looking for them, so query-time enforcement
     remains the pool's command/statement timeout rather than this LIMIT.
+
+    The returned order is unspecified; a caller binding the set (a digest,
+    a set comparison) sorts. A bound below the match count selects an
+    arbitrary subset, which is fine for the only decisions a probe drives:
+    "over the cap" (length) and "the set changed" (full-set digest, compared
+    only once the target is within the cap).
     """
     require_schema(schema)
     validate_positive("limit", limit)
@@ -704,14 +715,13 @@ async def _count_cancel_candidates(
     conditions_str = " AND ".join(filter_sql.conditions) if filter_sql.conditions else "TRUE"
     limit_ph = len(filter_sql.params) + 1
     sql = f"""
-    SELECT count(*) FROM (
-        SELECT 1
+        SELECT id
         FROM "{schema}".jobs
         WHERE {conditions_str}
           AND NOT {WORKFLOW_CANCEL_EXCLUDED_ROW_SQL}
           AND {CANCEL_WRITE_ELIGIBILITY_SQL}
         LIMIT ${limit_ph}
-    ) AS eligible
     """
     async with pool.acquire() as conn:
-        return int(await conn.fetchval(sql, *filter_sql.params, limit) or 0)
+        rows = await conn.fetch(sql, *filter_sql.params, limit)
+    return tuple(row["id"] for row in rows)

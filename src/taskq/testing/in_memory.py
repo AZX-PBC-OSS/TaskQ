@@ -160,7 +160,7 @@ from taskq.testing._batch import (
     _prune_old_batches,
     _reset_batch_failures,
 )
-from taskq.testing._cancel_bulk import _cancel_where
+from taskq.testing._cancel_bulk import _cancel_where, _list_cancel_candidates
 from taskq.testing._dispatch import (
     _dispatch_batch,
     _dispatch_budgeted,
@@ -1249,6 +1249,14 @@ class InMemoryBackend:
         max_affected: int | None = None,
     ) -> BulkCancelResult:
         return await _cancel_where(self, filter, reason, max_affected=max_affected)
+
+    async def list_cancel_candidates(
+        self,
+        filter: JobFilter,
+        *,
+        limit: int,
+    ) -> tuple[UUID, ...]:
+        return await _list_cancel_candidates(self, filter, limit=limit)
 
     # ── Admin operations ──────────────────────────────────────────────
 

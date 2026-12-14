@@ -245,7 +245,20 @@ class Backend(Protocol):
 
     # Cancel signals
     async def write_cancel_request(self, job_id: JobId, reason: str | None) -> bool: ...
-    async def cancel_where(self, filter: JobFilter, reason: str | None) -> BulkCancelResult: ...
+    async def cancel_where(
+        self,
+        filter: JobFilter,
+        reason: str | None,
+        *,
+        max_affected: int | None = None,
+    ) -> BulkCancelResult: ...
+    # The bounded review twin of cancel_where: the ids the write would act on.
+    async def list_cancel_candidates(
+        self,
+        filter: JobFilter,
+        *,
+        limit: int,
+    ) -> tuple[UUID, ...]: ...
     async def poll_cancel_flags(self, worker_id: UUID) -> list[CancelFlag]: ...
 
     # Admin operations
@@ -541,6 +554,16 @@ additive members also fold into v3 without a
 version bump. The autonomous form owns its checkout and transaction; the
 caller-supplied-connection form joins the caller's transaction so the admin
 route can commit the job row, lifecycle event, and admin audit together.
+
+`list_cancel_candidates` was added as a required member beside `cancel_where`:
+the bounded review probe returning the ids the write would act on, so a
+review-then-confirm caller binds the exact eligible set it showed an operator
+(a count alone cannot tell "the jobs I reviewed" from "the same number of
+different jobs") and reads it from the same backend the write runs through -
+never from a pool that happens to be mounted next to it. A pre-v3
+implementation lacks the method and raises `AttributeError` when the admin's
+bulk-cancel review is reached (loud, not silent), so it folds into v3 without
+a version bump.
 
 Third-party backends should declare the version they implement as
 `BACKEND_PROTOCOL_VERSION: ClassVar[int]` and assert it against the canonical
@@ -1473,7 +1496,9 @@ and `write_cancel_request` (single job) both refuse to touch these rows:
 `WORKFLOW_CANCEL_EXCLUDED_ROW_SQL` excludes the `__flow__` root and every graph
 node that is not an independent `wf_after_terminal_effect` leaf, so a bulk
 drain does not match a node (its keyset `matching` CTE and its EPQ-safe
-target both carry the predicate) and a single-job cancel raises
+target both carry the predicate, and `list_cancel_candidates`' review probe
+carries it too, so a review never counts a row the write refuses) and a
+single-job cancel raises
 `WorkflowCancellationRequiredError` naming the run. That decision is made
 inside the existing `prev ... FOR UPDATE` statement, so there is no
 check/write window. `wf_after_terminal_effect` leaves stay generically

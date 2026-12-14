@@ -56,14 +56,17 @@
     <section class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-4" aria-labelledby="bulk-cancel-confirm-heading">
         <h3 id="bulk-cancel-confirm-heading" class="text-sm font-semibold mb-3">Confirm</h3>
 
-        {# The two machine-readable facts the page decides on: how many jobs the
-           bounded probe found (capped at the limit) and whether the target is
-           over it. Kept as data attributes so the count is one fact, not a
-           sentence a test has to re-parse. #}
+        {# The machine-readable facts the page decides on: the digest binding
+           the reviewed set, how many jobs the bounded probe found (capped at
+           the limit), whether the target is over it, and whether a backend
+           can serve the write. Kept as data attributes so each is one fact,
+           not a sentence a test has to re-parse. No count or digest is stated
+           when no backend is configured: nothing was reviewed and nothing
+           can be written, so there is no honest number to render. #}
         <div data-bulk-cancel-limit="{{ limit }}"
-             data-bulk-cancel-count="{{ counted }}"
+             {% if counted is not none %}data-bulk-cancel-count="{{ counted }}"{% endif %}
              data-bulk-cancel-over-limit="{{ 'true' if over_limit else 'false' }}"
-             data-bulk-cancel-backed="{{ 'true' if backend_configured else 'false' }}"></div>
+             data-bulk-cancel-backed="{{ 'true' if backend_configured else 'false' }}"{% if digest %} data-bulk-cancel-digest="{{ digest }}"{% endif %}></div>
 
         {% if not backend_configured %}
         <p class="text-sm text-slate-600 dark:text-slate-300" role="status">
@@ -84,6 +87,10 @@
         </p>
         <form method="post" action="{{ base_path }}/jobs/bulk-cancel" class="space-y-3">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            {# The reviewed set's digest: what the confirmation authorises is
+               the exact eligible set this page probed, so a same-count
+               replacement after review cannot ride the form. #}
+            <input type="hidden" name="reviewed_digest" value="{{ digest }}">
             {% for name, value in operands %}
             <input type="hidden" name="{{ name }}" value="{{ value }}">
             {% endfor %}

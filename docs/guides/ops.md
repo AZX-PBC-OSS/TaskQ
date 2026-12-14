@@ -1603,12 +1603,16 @@ remain uncapped. A capped backend call stops once that many rows have committed 
 `BulkCancelResult.cap_reached`, which means "the cap stopped this run and more matching jobs may
 remain" rather than an error. The admin UI's `POST /jobs/bulk-cancel` uses it with
 `TASKQ_ADMIN_BULK_CANCEL_MAX` (default `500`, bounded `1`-`10000`), after a bounded `max + 1`
-preflight that refuses an over-limit target with `409` and zero writes.
+preflight through the same backend (`Backend.list_cancel_candidates`) that refuses an over-limit
+target with `409` and zero writes.
 
 Two operator checks before running one against a tenant:
 
 - **Narrow enough to review.** Rehearse the same filter on the jobs page first; the review page's
-  count comes from the write's own eligibility predicate, so it is the set the write acts on.
+  probe runs through the configured backend with the write's own eligibility predicate. The
+  confirmation carries a digest of those reviewed job ids, and a change visible to the POST's
+  fresh probe is refused with `409`. The batched write is not atomic: rows arriving after that
+  probe can still be affected, but the write-side cap bounds the total.
 - **Workflow rows are not in it.** Workflow graph nodes and `__flow__` roots are left alone by
   design; cancel a run with `taskq flows cancel` instead. A vanilla job carrying a coincidental
   `metadata.flow_id` is still cancelled normally.

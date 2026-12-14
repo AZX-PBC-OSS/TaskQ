@@ -2815,10 +2815,10 @@ class BackendDeps(Protocol):
 class Backend(Protocol):
     """Contract that both PostgresBackend and InMemoryBackend satisfy.
 
-    69 async methods plus five sync methods (``subscribe_wake``,
+    70 async methods plus five sync methods (``subscribe_wake``,
     ``subscribe_cancel_wake``, ``subscribe_leader_wake``,
     ``subscribe_wf_emit_capacity``, and ``subscribe_queue_control_wake``) and
-    two class-level capability flags (76 public members) covering enqueue,
+    two class-level capability flags (77 public members) covering enqueue,
     dispatch, budgeted dispatch, queue pause/resume, heartbeat, terminal writes,
     attempt history, cancel signals, scheduling / sweeps, read, NOTIFY hooks,
     schedule CRUD, batch operations, the event cursor, the dead-letter queue,
@@ -3584,6 +3584,32 @@ class Backend(Protocol):
         responsible for validating the filter.
 
         Returns a :class:`BulkCancelResult` with counts and affected IDs.
+        """
+        ...
+
+    async def list_cancel_candidates(
+        self,
+        filter: JobFilter,
+        *,
+        limit: int,
+    ) -> tuple[UUID, ...]:
+        """The ids of the jobs a bulk cancel for *filter* would write, capped at *limit*.
+
+        The bounded read twin of :meth:`cancel_where`: the same eligibility
+        predicate (pending/scheduled, or running with no cancel in flight)
+        and the same ownership partition (workflow graph nodes and
+        ``__flow__`` roots are never candidates), so a review-and-confirm
+        caller binds the exact eligible set it showed an operator and
+        re-verifies that set before writing. A count alone cannot: queue
+        churn can swap one reviewed job for another matching one between
+        review and confirmation while the count stays identical.
+
+        *limit* caps how many ids are materialised (never a whole-table
+        ``COUNT(*)``), so a caller probing at ``cap + 1`` can tell "at the
+        cap" from "over it"; the count is the length of the return. The
+        filter's ``limit``, ``cursor``, and ``order_by`` fields are ignored,
+        mirroring :meth:`cancel_where`. *limit* must be positive. The
+        returned order is unspecified; callers binding the set sort it.
         """
         ...
 

@@ -70,6 +70,7 @@ _SEMANTIC_SEAMS: dict[str, str] = {
     "dispatch_batch": "tests/test_in_memory_dispatch_parity.py",
     "dispatch_budgeted": "tests/test_budgeted_dispatch_pg.py",
     "cancel_where": "tests/test_in_memory_dispatch_parity.py",
+    "list_cancel_candidates": "tests/test_in_memory_dispatch_parity.py",
     "paused_queues": "tests/test_in_memory_dispatch_parity.py",
     "snooze_job": "tests/test_operator_snooze_pg.py",
     "snooze_job_with_conn": "tests/test_operator_snooze_pg.py",

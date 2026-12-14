@@ -417,9 +417,15 @@ _MUTATION_ROUTES: tuple[tuple[str, dict[str, str], str], ...] = (
     ("/admin/jobs/{job_id}/cancel", {}, "admin-mutation"),
     ("/admin/jobs/{job_id}/retry", {}, "admin-mutation"),
     ("/admin/jobs/{job_id}/snooze", {"delay_seconds": "900"}, "admin"),
-    # The bulk cancel's first checkout is its bounded preflight probe, which
-    # reviews the target on the admin pool before the write starts.
-    ("/admin/jobs/bulk-cancel", {"queue": "default", "confirm": "on"}, "admin"),
+    # The bulk cancel's first checkout is its review probe, which runs
+    # through the bounded mutation view over the backend's live worker pool
+    # (the standalone UI's is the rotated admin pool) so the reviewed set
+    # and the written set come from one store.
+    (
+        "/admin/jobs/bulk-cancel",
+        {"queue": "default", "confirm": "on"},
+        "admin-mutation",
+    ),
     ("/admin/schedules/{schedule_id}/run", {}, "admin"),
     ("/admin/dead-letters/{dead_letter_id}/redrive", {}, "admin-mutation"),
     (
@@ -501,6 +507,7 @@ async def test_mutation_routes_check_out_the_pool_live_after_a_rotation(
         "write_cancel_request",
         "retry_job",
         "cancel_where",
+        "list_cancel_candidates",
         "snooze_job",
         "redrive_dead_letter",
         "redrive_dead_letters",
@@ -510,12 +517,16 @@ async def test_mutation_routes_check_out_the_pool_live_after_a_rotation(
 async def test_mutation_view_methods_check_out_the_pool_live_after_a_rotation(
     monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
-    """Every write on the bounded mutation view resolves the replacement pool.
+    """Every pool-owning method on the bounded mutation view resolves the
+    replacement pool.
 
-    This reaches past the routes' read preflights and invokes each pool-owning
-    write method through the real ``get_backend`` dependency. The saturated
-    replacement answers the bounded 503 before SQL, making the checkout's pool
-    identity the observable without a fake SQL engine."""
+    This reaches past the routes' read preflights and invokes each
+    pool-owning method through the real ``get_backend`` dependency -
+    including ``list_cancel_candidates``, the bulk-cancel review probe, so
+    the reviewed population is read from the same live pool the write
+    drains. The saturated replacement answers the bounded 503 before SQL,
+    making the checkout's pool identity the observable without a fake SQL
+    engine."""
     from fastapi import HTTPException
 
     from taskq.web.admin._factory import get_backend
@@ -555,6 +566,7 @@ async def test_mutation_view_methods_check_out_the_pool_live_after_a_rotation(
                     "write_cancel_request": ((job_id, None), {}),
                     "retry_job": ((job_id,), {}),
                     "cancel_where": ((JobFilter(queue="default"), None), {"max_affected": 2}),
+                    "list_cancel_candidates": ((JobFilter(queue="default"),), {"limit": 2}),
                     "snooze_job": (
                         (job_id,),
                         {"delay_seconds": 60, "operator_subject": "ops@example.com"},

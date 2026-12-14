@@ -283,9 +283,6 @@ RENDER_ONLY_SCRIPTS: dict[str, object] = {
     "SELECT q AS queue, count(*) AS worker_count": [],
     # the jobs page's list query (``_LIVE_COLS`` opens with these columns)
     "SELECT id, actor, queue, status, created_at, scheduled_at": [],
-    # the bulk-cancel review page's bounded target probe (its own eligibility
-    # predicate, distinct from every list count)
-    "AND (status IN ('pending', 'scheduled') OR (status = 'running' AND cancel_phase = 0))": 0,
     # the history page's list union (its shared column list opens with these)
     "SELECT id, actor, queue, status, finished_at, created_at, started_at": [],
     # history page: the bounded error-class facet (the filter's suggestions)
@@ -535,6 +532,7 @@ class StubBackend:
         redrive_batch_result: RedriveBatchResult | None = None,
         discard_result: DiscardBatchResult | None = None,
         dead_letter_entries: list[DeadLetterEntry] | None = None,
+        cancel_candidate_ids: tuple[UUID, ...] = (),
     ) -> None:
         self._job_row = job_row
         self._retry_result = retry_result
@@ -543,15 +541,28 @@ class StubBackend:
         self._redrive_batch_result = redrive_batch_result
         self._discard_result = discard_result
         self._dead_letter_entries = dead_letter_entries or []
+        self._cancel_candidate_ids = cancel_candidate_ids
         self.cancel_calls: list[tuple[UUID, str | None]] = []
         self.retry_calls: list[UUID] = []
         self.snooze_calls: list[tuple[Any, int, str, str | None]] = []
         self.enqueue_calls: list[EnqueueArgs] = []
         self.redrive_dead_letters_calls: list[tuple[DeadLetterFilter, dict[str, Any]]] = []
         self.discard_dead_letters_calls: list[tuple[Any, dict[str, Any]]] = []
+        self.list_cancel_candidates_calls: list[tuple[Any, int]] = []
 
     async def get(self, job_id: Any) -> JobRow | None:
         return self._job_row
+
+    async def list_cancel_candidates(self, filter: Any, *, limit: int) -> tuple[UUID, ...]:
+        """The bulk-cancel review probe, answered from the configured ids.
+
+        The default empty tuple is the render tier's answer (a review page
+        over no candidates renders its empty case); a test driving the
+        review-then-write flow configures the ids the way a real backend's
+        probe would return them and asserts the call's arguments here.
+        """
+        self.list_cancel_candidates_calls.append((filter, limit))
+        return self._cancel_candidate_ids
 
     async def write_cancel_request(self, job_id: Any, reason: str | None) -> bool:
         self.cancel_calls.append((job_id, reason))

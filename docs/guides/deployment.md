@@ -607,6 +607,8 @@ The admin UI (`taskq ui serve`) is a FastAPI + Jinja2 dashboard on `TASKQ_ADMIN_
 | `TASKQ_ADMIN_ACTIONS_ENABLED` | `false` | When `false`, cancel/retry/snooze/run-now return `403` |
 | `TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET` | `false` | Gates the rate-limit reset endpoint |
 | `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE` | `false` | Second opt-in for the `/dead-letters` redrive and bulk-redrive routes on top of `TASKQ_ADMIN_ACTIONS_ENABLED`; discard rides the actions gate alone because it never runs work |
+| `TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL` | `false` | Second opt-in for `GET` and `POST /jobs/bulk-cancel` on top of `TASKQ_ADMIN_ACTIONS_ENABLED` |
+| `TASKQ_ADMIN_BULK_CANCEL_MAX` | `500` | Most jobs one bulk-cancel POST may write, bounded `1`-`10000`; the review and the write both enforce it |
 | `TASKQ_HEALTH_TOKEN` | _(none)_ | Bearer token for the health/metrics endpoints `taskq ui serve` exposes and the workgroup supervisor's aggregate TCP health listener (`[supervisor].health_port` / `TASKQ_HEALTH_PORT`); standalone/child worker TCP health and Prometheus scrape listeners never check it |
 | `TASKQ_HEALTH_REQUIRE_TOKEN` | `true` | Fails closed on `taskq ui serve` and the workgroup supervisor's TCP health listener if `TASKQ_HEALTH_TOKEN` is empty in non-dev |
 

@@ -1,7 +1,8 @@
 """Narrow admin backend protocols and bounded PostgreSQL read adapter.
 
 Defines :class:`AdminMutationBackend` (the ten admin-reachable mutation verbs
-admin routes invoke) and :class:`AdminReadBackend` (the three reads
+admin routes invoke, plus the bounded bulk-cancel review probe that pairs
+with ``cancel_where``) and :class:`AdminReadBackend` (the three reads
 the dead-letter pages invoke), along with :func:`read_backend_over_pool`.
 
 Pool-only mounts (``backend=None``, including read-only ``taskq ui serve``,
@@ -51,12 +52,18 @@ __all__ = ["AdminMutationBackend", "AdminReadBackend", "read_backend_over_pool"]
 class AdminMutationBackend(Protocol):
     """The narrow mutation slice of the ``Backend`` protocol the admin UI invokes.
 
-    Covers only the ten admin-reachable mutation verbs called by admin routes,
-    satisfied by both :class:`~taskq.backend._protocol.Backend` and
-    :class:`~taskq.backend.postgres.PostgresMutationView`. Nine of them take no
-    pool argument at all (the adapter owns its pool resolution);
-    ``snooze_job_with_conn`` takes the caller's connection so an admin route can
-    span the job write, its event, and its audit row in one transaction.
+    Covers only the admin-reachable mutation verbs called by admin routes,
+    plus one read: ``list_cancel_candidates``, the bounded review probe that
+    pairs with ``cancel_where``. The pair rides the same backend object by
+    design, so the set the review shows and the set the write cancels come
+    from one store; a count read from any other pool could authorise a
+    write against a different population. Satisfied by both
+    :class:`~taskq.backend._protocol.Backend` and
+    :class:`~taskq.backend.postgres.PostgresMutationView`. Nine of the
+    verbs take no pool argument at all (the adapter owns its pool
+    resolution); ``snooze_job_with_conn`` takes the caller's connection so
+    an admin route can span the job write, its event, and its audit row in
+    one transaction.
     """
 
     async def get(self, job_id: JobId) -> JobRow | None: ...
@@ -76,6 +83,13 @@ class AdminMutationBackend(Protocol):
         *,
         max_affected: int | None = None,
     ) -> BulkCancelResult: ...
+
+    async def list_cancel_candidates(
+        self,
+        filter: JobFilter,
+        *,
+        limit: int,
+    ) -> tuple[UUID, ...]: ...
 
     async def retry_job(self, job_id: JobId) -> bool: ...
 

@@ -14,6 +14,10 @@ then submit the form it renders. What they pin:
 * the bounds: the review count and the write both come from one eligibility
   predicate, bounded at the configured cap plus one, and an over-limit target is
   refused with ``409`` and zero writes;
+* the reviewed-set binding: the confirmation carries a digest of the reviewed
+  eligible ids, and the POST re-derives it from its own probe of the configured
+  backend, so a target whose population changed after review - one job leaving,
+  another arriving, the count alone surviving - needs a fresh confirmation;
 * the record: one ``admin_audit`` summary row per run against ``job_set``, and a
   ``failed_unknown`` row (no fabricated counts) when the drain fails;
 * the gates: both opt-ins are answered before the CSRF token, and the jobs list
@@ -96,6 +100,19 @@ def _attribute(body: str, name: str) -> str:
     return match.group(1)
 
 
+def _review_digest(body: str) -> str:
+    """The reviewed set's digest from the rendered review page.
+
+    The confirmation flow the browser runs: the review page renders the
+    digest of the eligible set it probed, and the form carries it back. These
+    tests drive that same pair, so the digest a POST submits is scraped from
+    the review that produced it, never hand-computed.
+    """
+    digest = _attribute(body, "data-bulk-cancel-digest")
+    assert re.fullmatch(r"[0-9a-f]{64}", digest) is not None
+    return digest
+
+
 def _audit_detail(row: asyncpg.Record) -> dict[str, Any]:
     payload = json.loads(row["detail"])
     assert isinstance(payload, dict)
@@ -162,6 +179,9 @@ async def test_a_queue_filter_is_counted_before_anything_is_written(
     assert _attribute(body, "data-bulk-cancel-over-limit") == "false"
     assert 'name="confirm"' in body, "the page must require explicit confirmation"
     assert 'value="bulkq"' in body, "the reviewed operand must travel with the form"
+    assert re.search(r'name="reviewed_digest" value="[0-9a-f]{64}"', body), (
+        "confirmation must carry the digest of the set the operator reviewed"
+    )
     reviewed = await _statuses(module_pg_pool, schema, matching + other)
     assert reviewed == dict.fromkeys([row.id for row in matching + other], "pending"), (
         "reviewing a target must not write"
@@ -230,6 +250,28 @@ async def test_the_archived_tab_has_no_bulk_cancel(
     assert "live jobs only" in resp.json()["detail"]
 
 
+async def test_a_review_without_a_backend_states_no_count(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pool-only mount cannot serve the write, so its review page says so
+    and states no count: with no backend there is no population to probe and
+    no honest number to render, only the refusal the POST would answer."""
+    _enable_bulk_cancel(monkeypatch)
+    app = admin_app(module_pg_pool, module_pg_schema.schema_name)
+
+    resp = await _get(app, f"{_REVIEW_URL}?queue=bulkq")
+
+    assert resp.status_code == 200
+    assert "No backend is configured for admin operations" in resp.text
+    assert 'name="confirm"' not in resp.text, "there is nothing to confirm without a write"
+    assert "data-bulk-cancel-count" not in resp.text, (
+        "a page that probed nothing must not state a count"
+    )
+    assert "data-bulk-cancel-digest" not in resp.text
+
+
 async def test_unapplied_filters_are_named_and_the_wider_target_is_described(
     clean_jobs_app: JobsApp,
     module_pg_pool: asyncpg.Pool,
@@ -272,10 +314,16 @@ async def test_confirming_cancels_the_target_and_records_one_summary_row(
     token = await admin_csrf_token(module_pg_pool, schema)
     app = admin_app(module_pg_pool, schema, backend=clean_jobs_app.backend)
 
+    review = await _get(app, f"{_REVIEW_URL}?queue=bulkq")
     resp = await _post(
         app,
         _CANCEL_URL,
-        {"queue": "bulkq", "confirm": "on", "reason": "tenant offboarding"},
+        {
+            "queue": "bulkq",
+            "reviewed_digest": _review_digest(review.text),
+            "confirm": "on",
+            "reason": "tenant offboarding",
+        },
         token=token,
     )
 
@@ -297,6 +345,151 @@ async def test_confirming_cancels_the_target_and_records_one_summary_row(
     assert detail["cancel_requested"] == 0
     assert detail["cap_reached"] is False
     assert detail["predicates"] == {"Queue": "bulkq"}
+
+
+async def test_a_target_that_grows_after_review_requires_a_fresh_confirmation(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A count change visible at confirmation requires a fresh review.
+
+    Jobs arriving between the review and its POST must make the review stale:
+    silently including them would cancel work the operator never saw.
+    """
+    _enable_bulk_cancel(monkeypatch)
+    schema = module_pg_schema.schema_name
+    reviewed = await _seed(clean_jobs_app.backend, queue="bulkq", count=1)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=clean_jobs_app.backend)
+
+    review = await _get(app, f"{_REVIEW_URL}?queue=bulkq")
+    assert _attribute(review.text, "data-bulk-cancel-count") == "1"
+    arrived_later = await _seed(clean_jobs_app.backend, queue="bulkq", count=1)
+
+    resp = await _post(
+        app,
+        _CANCEL_URL,
+        {
+            "queue": "bulkq",
+            "reviewed_digest": _review_digest(review.text),
+            "confirm": "on",
+        },
+        token=token,
+    )
+
+    assert resp.status_code == 409
+    assert "changed after review" in resp.json()["detail"]
+    assert set((await _statuses(module_pg_pool, schema, reviewed + arrived_later)).values()) == {
+        "pending"
+    }
+    assert await audit_rows(module_pg_pool, schema, ACTION_JOB_BULK_CANCEL) == []
+
+
+async def test_a_same_count_target_with_different_jobs_requires_fresh_confirmation(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Count equality alone must not authorise a different job set.
+
+    One reviewed job can leave the eligible population while another arrives.
+    The total is unchanged, but confirming the old review must not cancel the
+    replacement job the operator never reviewed: the confirmation carries a
+    digest of the reviewed ids, and the POST re-derives it from its own probe
+    of the same backend, so the swapped population fails the comparison.
+    """
+    _enable_bulk_cancel(monkeypatch)
+    schema = module_pg_schema.schema_name
+    reviewed = await _seed(clean_jobs_app.backend, queue="bulkq", count=1)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=clean_jobs_app.backend)
+
+    review = await _get(app, f"{_REVIEW_URL}?queue=bulkq")
+    assert _attribute(review.text, "data-bulk-cancel-count") == "1"
+    assert await clean_jobs_app.backend.write_cancel_request(reviewed[0].id, "leave the target")
+    replacement = await _seed(clean_jobs_app.backend, queue="bulkq", count=1)
+
+    resp = await _post(
+        app,
+        _CANCEL_URL,
+        {
+            "queue": "bulkq",
+            "reviewed_digest": _review_digest(review.text),
+            "confirm": "on",
+        },
+        token=token,
+    )
+
+    assert resp.status_code == 409
+    assert "changed after review" in resp.json()["detail"]
+    assert set((await _statuses(module_pg_pool, schema, replacement)).values()) == {"pending"}
+    assert await audit_rows(module_pg_pool, schema, ACTION_JOB_BULK_CANCEL) == []
+
+
+async def test_preflight_uses_the_configured_backends_target_population(
+    clean_jobs_app: JobsApp,
+    memory_jobs: Any,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-PostgreSQL backend's review must count its own jobs, not the pool's.
+
+    The router accepts every ``Backend`` implementation, and the write runs
+    through the configured backend, so the review probe must ask that same
+    backend: seeding different populations under one filter proves that the
+    review, the confirmation, and the write cannot silently describe
+    different stores.
+    """
+    _enable_bulk_cancel(monkeypatch)
+    schema = module_pg_schema.schema_name
+    await _seed(clean_jobs_app.backend, queue="bulkq", count=1)
+    memory_jobs_to_cancel = await _seed(memory_jobs, queue="bulkq", count=2)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=memory_jobs)
+
+    review = await _get(app, f"{_REVIEW_URL}?queue=bulkq")
+
+    assert _attribute(review.text, "data-bulk-cancel-count") == "2"
+    resp = await _post(
+        app,
+        _CANCEL_URL,
+        {
+            "queue": "bulkq",
+            "reviewed_digest": _review_digest(review.text),
+            "confirm": "on",
+        },
+        token=token,
+    )
+
+    assert resp.status_code == 200
+    assert "Bulk cancel finished: 2 cancelled, 0 cooperative cancel requests." in resp.text
+    stored = [await memory_jobs.get(row.id) for row in memory_jobs_to_cancel]
+    assert all(row is not None and row.status == "cancelled" for row in stored)
+
+
+async def test_confirmation_without_the_reviewed_digest_writes_nothing(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A POST without its review context is not an authorised bulk cancel."""
+    _enable_bulk_cancel(monkeypatch)
+    schema = module_pg_schema.schema_name
+    jobs = await _seed(clean_jobs_app.backend, queue="bulkq", count=1)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=clean_jobs_app.backend)
+
+    resp = await _post(app, _CANCEL_URL, {"queue": "bulkq", "confirm": "on"}, token=token)
+
+    assert resp.status_code == 400
+    assert "reviewed_digest" in resp.json()["detail"]
+    assert set((await _statuses(module_pg_pool, schema, jobs)).values()) == {"pending"}
+    assert await audit_rows(module_pg_pool, schema, ACTION_JOB_BULK_CANCEL) == []
 
 
 async def test_dropped_filters_stay_with_the_confirmation_and_its_audit_row(
@@ -323,6 +516,7 @@ async def test_dropped_filters_stay_with_the_confirmation_and_its_audit_row(
         _CANCEL_URL,
         {
             "queue": "bulkq",
+            "reviewed_digest": _review_digest(review.text),
             "actor": "alice",
             "time_range": "24h",
             "confirm": "on",
@@ -358,11 +552,13 @@ async def test_the_summary_preserves_every_explicit_status(
 
     async with admin_client(app) as client:
         client.cookies.set("taskq_csrf_token", token)
+        review = await client.get(f"{_REVIEW_URL}?queue=bulkq")
         resp = await client.post(
             _CANCEL_URL,
             data={
                 "csrf_token": token,
                 "queue": "bulkq",
+                "reviewed_digest": _review_digest(review.text),
                 "status": ["pending", "scheduled"],
                 "confirm": "on",
             },
@@ -391,7 +587,15 @@ async def test_an_over_limit_target_is_refused_with_409_and_zero_writes(
     app = admin_app(module_pg_pool, schema, backend=clean_jobs_app.backend)
 
     review = await _get(app, f"{_REVIEW_URL}?queue=bulkq")
-    resp = await _post(app, _CANCEL_URL, {"queue": "bulkq", "confirm": "on"}, token=token)
+    # No digest is submitted, and none exists to submit: an over-limit
+    # review renders no form, so there is no reviewed set to confirm. The
+    # over-limit refusal answers regardless of the form's contents.
+    resp = await _post(
+        app,
+        _CANCEL_URL,
+        {"queue": "bulkq", "confirm": "on"},
+        token=token,
+    )
 
     assert _attribute(review.text, "data-bulk-cancel-count") == "2"
     assert _attribute(review.text, "data-bulk-cancel-over-limit") == "true"
@@ -417,10 +621,18 @@ async def test_the_reason_is_bounded_because_every_affected_job_copies_it(
     token = await admin_csrf_token(module_pg_pool, schema)
     app = admin_app(module_pg_pool, schema, backend=clean_jobs_app.backend)
 
+    review = await _get(app, f"{_REVIEW_URL}?queue=bulkq")
+    digest = _review_digest(review.text)
+
     too_long = await _post(
         app,
         _CANCEL_URL,
-        {"queue": "bulkq", "confirm": "on", "reason": "x" * (REASON_MAX_LENGTH + 1)},
+        {
+            "queue": "bulkq",
+            "reviewed_digest": digest,
+            "confirm": "on",
+            "reason": "x" * (REASON_MAX_LENGTH + 1),
+        },
         token=token,
     )
 
@@ -432,7 +644,12 @@ async def test_the_reason_is_bounded_because_every_affected_job_copies_it(
     at_the_bound = await _post(
         app,
         _CANCEL_URL,
-        {"queue": "bulkq", "confirm": "on", "reason": "y" * REASON_MAX_LENGTH},
+        {
+            "queue": "bulkq",
+            "reviewed_digest": digest,
+            "confirm": "on",
+            "reason": "y" * REASON_MAX_LENGTH,
+        },
         token=token,
     )
 
@@ -455,7 +672,12 @@ async def test_an_unconfirmed_submission_writes_nothing(
     app = admin_app(module_pg_pool, schema, backend=clean_jobs_app.backend)
 
     missing = await _post(app, _CANCEL_URL, {"queue": "bulkq"}, token=token)
-    declined = await _post(app, _CANCEL_URL, {"queue": "bulkq", "confirm": "false"}, token=token)
+    declined = await _post(
+        app,
+        _CANCEL_URL,
+        {"queue": "bulkq", "confirm": "false"},
+        token=token,
+    )
 
     assert missing.status_code == 422
     assert declined.status_code == 422
@@ -531,21 +753,39 @@ async def test_a_failed_drain_is_recorded_as_failed_unknown_without_counts(
 ) -> None:
     """A drain that fails mid-flight records what is knowable and nothing more.
 
-    The backend pool is saturated for this request, so the failure lands at the
-    drain's first checkout: the route reports the bounded ``503`` (the cause,
-    not a generic message) and the audit row says ``failed_unknown`` with no
-    invented counts, because earlier batches may or may not have committed.
+    The review preflight and the write both check out of the backend's own
+    pool, so the failing pool is calibrated to let the preflight through
+    (checkout one) and time out at the drain's first checkout (checkout
+    two): the route reports the bounded ``503`` (the cause, not a generic
+    message) and the audit row says ``failed_unknown`` with no invented
+    counts, because earlier batches may or may not have committed.
     """
     _enable_bulk_cancel(monkeypatch)
     monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.3")
     schema = module_pg_schema.schema_name
     jobs = await _seed(clean_jobs_app.backend, queue="bulkq", count=2)
-    saturated = FailAfterNCheckoutsPool(module_pg_pool, fail_on=1)
+    saturated = FailAfterNCheckoutsPool(module_pg_pool, fail_on=2)
     backend = postgres_backend_for_pool(saturated, schema)
     token = await admin_csrf_token(module_pg_pool, schema)
+    # The operator reviewed while the pool was healthy; the degradation lands
+    # between review and POST, so the POST's own preflight is checkout one on
+    # the failing pool (it succeeds) and the drain's first batch is checkout
+    # two (it times out).
+    review = await _get(
+        admin_app(module_pg_pool, schema, backend=clean_jobs_app.backend),
+        f"{_REVIEW_URL}?queue=bulkq",
+    )
     app = admin_app(module_pg_pool, schema, backend=backend)
-
-    resp = await _post(app, _CANCEL_URL, {"queue": "bulkq", "confirm": "on"}, token=token)
+    resp = await _post(
+        app,
+        _CANCEL_URL,
+        {
+            "queue": "bulkq",
+            "reviewed_digest": _review_digest(review.text),
+            "confirm": "on",
+        },
+        token=token,
+    )
 
     assert resp.status_code == 503
     assert "TASKQ_ADMIN_ACQUIRE_TIMEOUT" in resp.json()["detail"]

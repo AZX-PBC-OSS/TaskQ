@@ -212,6 +212,10 @@ _NO_STORED_STATE_ESCAPES: dict[str, str] = {
     "abort_batch": "returns a count",
     "archive_terminal_jobs": "returns PruneResult - freshly built counts",
     "cancel_where": "returns BulkCancelResult - frozen, counts only",
+    "list_cancel_candidates": (
+        "returns a tuple of UUID scalars - freshly built, no row objects and "
+        "no caller-held mutable argument"
+    ),
     "complete_batch": "returns None; scalar arguments",
     "count_active_jobs": "returns a count",
     "count_batch_non_terminal": "returns a count",

@@ -1437,9 +1437,10 @@ def setup_admin_state(
     mutations, audit rows, cancel-event folds, and the shared SAML replay store)
     goes through it, so it must be read-write on the schema this admin serves.
     Alongside ``client=`` it is the supported override: backend-mediated
-    mutations other than operator snooze run through the client's pool while
-    admin reads, pool-mediated mutations, audit rows, cancel-event folds, and
-    the shared SAML replay store run through the read-write override. Snooze
+    mutations other than operator snooze (job cancel/retry, bulk cancel,
+    schedule run-now, dead-letter redrive/discard) run through the client's
+    pool while admin reads, pool-mediated mutations, audit rows, cancel-event
+    folds, and the shared SAML replay store run through the read-write override. Snooze
     instead runs its one caller-supplied-connection transaction on the override
     so the job row, event, and audit commit together. The client stays
     authoritative for the schema, the lifecycle, and the rotating Redis handle.
@@ -1975,7 +1976,8 @@ def create_router(
     the router before anything is open and binds the live resources in
     ``setup_admin_state``. The router reads them per request, so nothing is
     captured here. Alongside ``client`` it is the admin primary pool override:
-    backend-mediated mutations other than operator snooze run through the
+    backend-mediated mutations other than operator snooze (job cancel/retry,
+    bulk cancel, schedule run-now, dead-letter redrive/discard) run through the
     client's pool, while admin reads, pool-mediated mutations, audit rows,
     cancel-event folds, and the shared SAML replay store run through the
     read-write override. Snooze runs its one caller-supplied-connection

@@ -1,4 +1,4 @@
-"""Operator bulk cancel: the review target, its bounded preflight, and its audit row.
+"""Operator bulk cancel: the review target, its confirmation digest, and its audit row.
 
 The admin's ``/jobs/bulk-cancel`` pair is a review-then-write surface, so the
 two halves have to agree exactly about which jobs they mean. This module owns
@@ -10,10 +10,18 @@ that agreement:
   promise the operands the write predicate understands; anything else would
   silently widen the target, so the dropped ones are named on the review page
   instead of being applied or ignored in silence.
-* :func:`count_bulk_cancel_target` asks PostgreSQL how many jobs that filter
-  would write, through ``max + 1``, using the write path's own eligibility
-  predicate. The review page's number and the write it authorises therefore
-  cannot describe different populations.
+* The population agreement itself is a ``Backend`` contract
+  (:meth:`~taskq.backend._protocol.Backend.list_cancel_candidates`): the
+  review and the POST both probe the configured backend at ``max + 1``, so
+  the number the page shows and the write it authorises describe one
+  population out of one store.
+* :func:`bulk_cancel_review_digest` and :func:`parse_reviewed_digest` bind
+  the confirmation to the exact reviewed set. A count cannot: queue churn
+  can swap one reviewed job for another matching one while the count stays
+  identical, so the confirmation carries a digest of the reviewed eligible
+  ids and the POST re-derives it from its own probe before writing. The
+  digest is a consistency check on the reviewed set, not a replacement for
+  CSRF or authorization.
 * :func:`record_bulk_cancel_summary` and :func:`record_bulk_cancel_failure`
   write the one ``admin_audit`` row a bulk run leaves: a summary against
   ``job_set``, never a fabricated per-job count.
@@ -21,16 +29,16 @@ that agreement:
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import hashlib
+import re
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, cast
+from uuid import UUID
 
 from fastapi import HTTPException
 
 from taskq.audit import ACTION_JOB_BULK_CANCEL, TARGET_TYPE_JOB_SET
-from taskq.backend._cancel_bulk import (
-    _count_cancel_candidates,  # pyright: ignore[reportPrivateUsage]  # Why: the probe must run the write path's own eligibility predicate; a second definition here would let the review count and the write drift apart.
-)
 from taskq.backend._protocol import BulkCancelResult, IdentityKey, JobFilter, JobStatus
 from taskq.web._pool import BoundedPool
 from taskq.web.admin._audit import record_admin_action_safe
@@ -46,8 +54,9 @@ __all__ = [
     "BULK_CANCEL_FORM_FIELDS",
     "BULK_CANCEL_MAPPED_PARAMS",
     "BulkCancelTarget",
-    "count_bulk_cancel_target",
+    "bulk_cancel_review_digest",
     "parse_bulk_cancel_target",
+    "parse_reviewed_digest",
     "record_bulk_cancel_failure",
     "record_bulk_cancel_summary",
 ]
@@ -83,11 +92,15 @@ BULK_CANCEL_FORM_FIELDS: Final[frozenset[str]] = frozenset(
     {
         "csrf_token",
         "confirm",
+        "reviewed_digest",
         "reason",
         *BULK_CANCEL_MAPPED_PARAMS,
         *BULK_CANCEL_DROPPED_LABELS,
     }
 )
+
+#: A sha256 hex digest, the only shape the reviewed-set field may carry.
+_REVIEW_DIGEST: Final = re.compile(r"[0-9a-f]{64}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -219,21 +232,40 @@ def parse_bulk_cancel_target(
     )
 
 
-async def count_bulk_cancel_target(
-    pool: BoundedPool,
-    schema: str,
-    target: BulkCancelTarget,
-    *,
-    limit: int,
-) -> int:
-    """The number of jobs the write would affect, capped at *limit*.
+def bulk_cancel_review_digest(job_ids: Iterable[UUID]) -> str:
+    """The digest of a reviewed eligible set: sha256 over its canonical encoding.
 
-    *limit* is the caller's own bound, not the cap: the review page passes its
-    cap plus one, so a result above the cap means "over it" and the exact total
-    above that stays unknown by design (the probe never counts the whole match
-    set).
+    The encoding is deterministic by construction: the ids sorted (so the
+    probe's unspecified order cannot change the answer) and each rendered in
+    its canonical text form, one per line (a separator no UUID text form
+    contains, so no two sets can encode alike). The confirmation carries this
+    digest of the set the review page showed; the POST re-derives it from its
+    own probe, so any change in the reviewed population - a job leaving it,
+    a different job arriving, the count alone surviving - is refused.
     """
-    return await _count_cancel_candidates(pool, schema, target.job_filter, limit=limit)
+    canonical = "\n".join(str(job_id) for job_id in sorted(job_ids))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def parse_reviewed_digest(raw: object) -> str:
+    """Parse the confirmation's reviewed-set digest, refusing every other shape.
+
+    A missing or malformed digest is a submission without its review context
+    (the field only ever travels from a rendered review page), answered with
+    ``400`` rather than a ``409`` about freshness: the request never carried
+    a review to be stale.
+    """
+    text = raw if isinstance(raw, str) else ""
+    if _REVIEW_DIGEST.fullmatch(text) is None:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "The bulk-cancel confirmation must carry the digest of the reviewed "
+                "target (reviewed_digest). Review the current jobs and confirm from "
+                "the review page."
+            ),
+        )
+    return text
 
 
 async def record_bulk_cancel_summary(
@@ -316,13 +348,17 @@ def _empty_target_error(values: Mapping[str, str]) -> HTTPException:
     a filtered list refuses to cancel anything.
     """
     supplied = sorted(name for name, value in values.items() if value and value.strip())
+    problem = (
+        "No filters were submitted"
+        if not supplied
+        else f"The submitted filters ({supplied!r}) cannot be expressed here"
+    )
     return HTTPException(
         status_code=400,
         detail=(
             "A bulk cancel needs at least one filter it can apply: queue, status, "
-            f"identity_key, or tags. The submitted filters ({supplied!r}) cannot be "
-            "expressed here, so cancelling against them would widen the target to "
-            "every matching job in the deployment. Narrow the list on the jobs page "
+            f"identity_key, or tags. {problem}, so cancelling would widen the target "
+            "to every matching job in the deployment. Narrow the list on the jobs page "
             "with a queue, status, identity key, or tags and review again."
         ),
     )

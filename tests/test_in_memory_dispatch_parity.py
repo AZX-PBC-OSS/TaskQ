@@ -59,7 +59,7 @@ import pytest
 
 from taskq._ids import new_job_id, new_uuid
 from taskq.actor_config_ops import move_actor_queue
-from taskq.backend._protocol import Backend, EnqueueArgs, JobFilter, JobId, JobRow
+from taskq.backend._protocol import Backend, CancelPhase, EnqueueArgs, JobFilter, JobId, JobRow
 from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.testing._runner import set_queue_mode
@@ -607,6 +607,115 @@ async def test_cancel_where_cap_selects_the_same_rows_on_both_backends(
     assert mem_result.cancelled_directly == pg_result.cancelled_directly
     assert mem_result.cancel_requested == pg_result.cancel_requested
     assert mem_result.cap_reached is True
+
+
+async def test_list_cancel_candidates_selects_the_same_eligible_set_on_both_backends(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+) -> None:
+    """The bulk-cancel review probe must select the same eligible set on both
+    backends.
+
+    ``list_cancel_candidates`` is the read half of the review-then-write pair:
+    the admin binds its confirmation to the ids this probe returns, so a
+    mirror that answered with a different set would certify reviews
+    production would not honour - or hide work the write would cancel. The
+    seed spans every eligibility class: pending, scheduled, a claimed
+    running row, an already-cancelling running row, and a terminal row the
+    filter matches but no write arm may touch.
+    """
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    actor = "parity_cancel_candidates"
+
+    pending_id, scheduled_id, running_id, cancelling_id, done_id = (new_job_id() for _ in range(5))
+    # A scheduled_at past both clocks' now (real time and the FakeClock's
+    # 2026-01-01) lands the row 'scheduled'; a past one lands it 'pending'.
+    future = datetime.now(UTC) + timedelta(hours=1)
+    args_list = [
+        EnqueueArgs(
+            id=job_id,
+            actor=actor,
+            queue="default",
+            payload={},
+            max_attempts=3,
+            retry_kind="transient",
+            scheduled_at=(future if job_id == scheduled_id else _SCHEDULED_AT),
+        )
+        for job_id in (pending_id, scheduled_id, running_id, cancelling_id, done_id)
+    ]
+
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: same runtime-only WorkerDeps access.
+        await _setup_pg_queue(conn, schema, "default", "strict_fifo")
+        await _ensure_pg_actor(conn, schema, actor)
+
+    for args in args_list:
+        await pg_backend.enqueue(args)
+    # The direct row updates must run AFTER the enqueues they rewrite.
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: same runtime-only WorkerDeps access.
+        await conn.execute(
+            f'UPDATE "{schema}".jobs SET status = $1, locked_by_worker = $2 WHERE id = $3',
+            "running",
+            new_uuid(),
+            running_id,
+        )
+        await conn.execute(
+            f'UPDATE "{schema}".jobs SET status = $1, locked_by_worker = $2, '
+            "cancel_phase = 1, cancel_requested_at = statement_timestamp() WHERE id = $3",
+            "running",
+            new_uuid(),
+            cancelling_id,
+        )
+        await conn.execute(
+            f'UPDATE "{schema}".jobs SET status = $1, '
+            "finished_at = statement_timestamp() WHERE id = $2",
+            "succeeded",
+            done_id,
+        )
+
+    mem_backend = await _make_in_memory(args_list)
+    # The mirror exposes no seam that marks a row claimed or terminal without
+    # dispatching, so the parity pin seeds its store directly.
+    mem_backend._jobs[running_id] = replace(  # pyright: ignore[reportPrivateUsage]  # Why: no public seam marks a row claimed without a dispatch round.
+        mem_backend._jobs[running_id],  # pyright: ignore[reportPrivateUsage]  # Why: same direct row seed.
+        status="running",
+        locked_by_worker=new_uuid(),
+    )
+    mem_backend._jobs[cancelling_id] = replace(  # pyright: ignore[reportPrivateUsage]  # Why: same direct row seed as the running row.
+        mem_backend._jobs[cancelling_id],  # pyright: ignore[reportPrivateUsage]  # Why: same direct row seed.
+        status="running",
+        locked_by_worker=new_uuid(),
+        cancel_phase=CancelPhase.COOPERATIVE,
+        cancel_requested_at=_IN_MEMORY_NOW,
+    )
+    mem_backend._jobs[done_id] = replace(  # pyright: ignore[reportPrivateUsage]  # Why: same direct row seed as the running row.
+        mem_backend._jobs[done_id],  # pyright: ignore[reportPrivateUsage]  # Why: same direct row seed.
+        status="succeeded",
+        finished_at=_IN_MEMORY_NOW,
+    )
+
+    eligible = {pending_id, scheduled_id, running_id}
+    pg_ids = await pg_backend.list_cancel_candidates(JobFilter(actor=actor), limit=10)
+    assert set(pg_ids) == eligible, (
+        "PostgresBackend (production oracle) did not select exactly the "
+        f"pending/scheduled/running rows: got {sorted(pg_ids)}, expected "
+        f"{sorted(eligible)}. Re-derive the oracle before trusting the "
+        "InMemory comparison below."
+    )
+    mem_ids = await mem_backend.list_cancel_candidates(JobFilter(actor=actor), limit=10)
+    assert set(mem_ids) == set(pg_ids), (
+        "InMemoryBackend's bulk-cancel review probe selected a different "
+        f"eligible set than PostgresBackend: PG {sorted(pg_ids)}, mirror "
+        f"{sorted(mem_ids)}. The admin would bind its confirmation to a set "
+        "the write would not honour (or hide work it would cancel)."
+    )
+
+    # The probe's own bound is respected on both backends: a caller probing
+    # at cap + 1 reads the cap, never the whole match set.
+    pg_bounded = await pg_backend.list_cancel_candidates(JobFilter(actor=actor), limit=2)
+    mem_bounded = await mem_backend.list_cancel_candidates(JobFilter(actor=actor), limit=2)
+    assert len(pg_bounded) == 2
+    assert len(mem_bounded) == 2
 
 
 # ── The assignment-routing discriminator ─────────────────────────────

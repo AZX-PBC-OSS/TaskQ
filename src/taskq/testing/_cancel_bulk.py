@@ -1,7 +1,10 @@
 """Bulk cancel implementation for InMemoryBackend.
 
 Module-level function following the same pattern as ``testing/_reads.py``,
-``testing/_terminal.py``, etc.
+``testing/_terminal.py``, etc. ``_cancel_where`` is the write;
+``_list_cancel_candidates`` is its bounded review probe, and both share the
+eligibility predicate in ``_is_cancel_candidate`` so the reviewed set and the
+written set are one population.
 """
 
 from dataclasses import replace as dc_replace
@@ -14,7 +17,7 @@ from taskq.constants import CANCEL_ORIGIN_PENDING, validate_positive
 if TYPE_CHECKING:
     from taskq.testing.in_memory import InMemoryBackend
 
-__all__ = ["_cancel_where"]
+__all__ = ["_cancel_where", "_list_cancel_candidates"]
 
 #: The two write arms, in the order PostgreSQL runs them (pending/scheduled
 #: first, then running). The mirror must select in that order too: a capped
@@ -28,6 +31,18 @@ _UNWRITTEN_ARM = 2
 def _write_order(row: JobRow) -> tuple[int, UUID]:
     """The drain's selection key: arm, then id ascending within the arm."""
     return (_WRITE_ARM.get(row.status, _UNWRITTEN_ARM), row.id)
+
+
+def _is_cancel_candidate(row: JobRow) -> bool:
+    """The eligibility twin of PG's ``CANCEL_WRITE_ELIGIBILITY_SQL``.
+
+    One definition shared by the write and the review probe below, so the
+    mirror's reviewed set and its written set cannot describe different
+    populations, the same single-predicate rule the PG pair keeps.
+    """
+    return row.status in ("pending", "scheduled") or (
+        row.status == "running" and row.cancel_phase == CancelPhase.NONE
+    )
 
 
 async def _cancel_where(
@@ -60,6 +75,12 @@ async def _cancel_where(
     cancel_requested_ids: list[UUID] = []
 
     for row in rows:
+        if not _is_cancel_candidate(row):
+            # A terminal match (or a running row whose cancel already started)
+            # is not the write's to touch; PG's eligibility predicate excludes
+            # it from the drain the same way, and the review probe below from
+            # its count.
+            continue
         if max_affected is not None and len(cancelled_ids) + len(cancel_requested_ids) >= (
             max_affected
         ):
@@ -86,7 +107,7 @@ async def _cancel_where(
             self._append_cancel_request_event(row.id, now, reason)
             cancelled_ids.append(row.id)
 
-        elif row.status == "running" and row.cancel_phase == CancelPhase.NONE:
+        else:
             now = self._clock.now()
             self._jobs[row.id] = dc_replace(
                 row,
@@ -106,3 +127,31 @@ async def _cancel_where(
         cancel_requested_ids=tuple(cancel_requested_ids),
         cap_reached=max_affected is not None and total_affected == max_affected,
     )
+
+
+async def _list_cancel_candidates(
+    self: "InMemoryBackend",
+    filter: JobFilter,
+    *,
+    limit: int,
+) -> tuple[UUID, ...]:
+    """The ids this backend's ``cancel_where`` would write, capped at *limit*.
+
+    The read twin of ``_cancel_where`` above: the same store, the same
+    filter, and the same shared eligibility predicate, so the mirror's
+    review count describes the set its own write would act on. The returned
+    order is unspecified (PG's probe carries no ORDER BY either); callers
+    binding the set sort, and the bound selects a subset only when the true
+    set is larger, which the caller learns from the length.
+    """
+    from taskq.testing._reads import _list_jobs
+
+    validate_positive("limit", limit)
+    # Sanitize the filter the way the write does: limit/cursor/order_by are
+    # paging reads' concerns, and the eligibility predicate must see the whole
+    # match before the probe's own bound slices it (a bound applied before
+    # eligibility would let terminal matches crowd eligible ids out of the
+    # probe and undercount a cancellable target).
+    sanitized = dc_replace(filter, limit=2**31, cursor=None, order_by=None)
+    rows = await _list_jobs(self, sanitized)
+    return tuple(row.id for row in rows if _is_cancel_candidate(row))[:limit]

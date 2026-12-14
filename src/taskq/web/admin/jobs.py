@@ -7,7 +7,7 @@ to ensure route registration order (static paths before {job_id}).
 import asyncio
 import contextlib
 import uuid
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, cast
@@ -62,8 +62,9 @@ from taskq.web.admin._bulk_cancel import (
     BULK_CANCEL_FORM_FIELDS,
     BULK_CANCEL_MAPPED_PARAMS,
     BulkCancelTarget,
-    count_bulk_cancel_target,
+    bulk_cancel_review_digest,
     parse_bulk_cancel_target,
+    parse_reviewed_digest,
     record_bulk_cancel_failure,
     record_bulk_cancel_summary,
 )
@@ -802,26 +803,34 @@ def _render_bulk_cancel_review(
     csrf_token: str,
     target: BulkCancelTarget,
     limit: int,
-    counted: int,
+    candidates: Sequence[uuid.UUID] | None,
     backend_configured: bool,
     summary: BulkCancelResult | None = None,
 ) -> HTMLResponse:
     """Render the bulk-cancel review page for one target, and its outcome.
 
-    ``counted`` is the bounded probe's answer, so ``counted > limit`` reads as
-    "at least that many, over the cap" rather than a total: the probe stops at
-    ``limit + 1`` on purpose. The page renders the capped number so it never
-    states a figure the probe did not actually count.
+    *candidates* is the bounded probe's answer through the configured backend
+    (``None`` when no backend is configured: nothing can be reviewed or
+    written, so the page says so and states no count). ``len(candidates) >
+    limit`` reads as "at least that many, over the cap" rather than a total:
+    the probe stops at ``limit + 1`` on purpose, and the page renders the
+    capped number so it never states a figure the probe did not actually
+    count. The digest binds the page's form to the exact eligible set the
+    review probed; the POST compares it with a fresh probe before starting the
+    non-atomic, write-capped drain.
     """
-    over_limit = counted > limit
+    over_limit = candidates is not None and len(candidates) > limit
+    counted = min(len(candidates), limit) if candidates is not None else None
+    digest = bulk_cancel_review_digest(candidates) if candidates is not None else None
     html = tmpl.get_template("bulk_cancel.html").render(
         csrf_token=csrf_token,
         predicates=target.predicates,
         dropped=target.dropped,
         operands=[*target.operands, *target.dropped_operands],
         limit=limit,
-        counted=min(counted, limit),
+        counted=counted,
         over_limit=over_limit,
+        digest=digest,
         backend_configured=backend_configured,
         summary=summary,
         back_url=(f"{base_path}/jobs?{urlencode([*target.operands, *target.dropped_operands])}"),
@@ -1127,8 +1136,6 @@ def register(router: AdminRouter) -> None:
         _actions: None = Depends(require_actions_enabled),
         _bulk_cancel_gate: None = Depends(require_bulk_cancel_enabled),
         csrf_token: str = Depends(get_csrf_token),
-        pool: BoundedPool = Depends(get_admin_pool),
-        schema: str = Depends(get_schema),
         tmpl: Environment = Depends(get_templates),
         backend: AdminMutationBackend | None = Depends(get_backend),
         base_path: str = Depends(get_base_path),
@@ -1150,11 +1157,14 @@ def register(router: AdminRouter) -> None:
     ) -> HTMLResponse:
         """Review the jobs a filter would cancel before writing anything.
 
-        The page counts the target through the write path's own eligibility
-        predicate (bounded at the cap plus one), names every filter it cannot
-        carry, and refuses to offer the confirmation when the target is over
-        the cap or no backend can serve the write. Both opt-in gates guard it:
-        a page whose only action would answer 403 is worse than no page.
+        The page probes the target through the configured backend's own
+        review read (bounded at the cap plus one), so the population it
+        shows is the population the write would touch in that backend's
+        store, never a count of some other pool that happens to be mounted.
+        It names every filter it cannot carry, and refuses to offer the
+        confirmation when the target is over the cap or no backend can
+        serve the write. Both opt-in gates guard it: a page whose only
+        action would answer 403 is worse than no page.
         """
         reject_unknown_query_params(request, BULK_CANCEL_FILTER_PARAMS)
         if tab != "live":
@@ -1183,14 +1193,18 @@ def register(router: AdminRouter) -> None:
             status,
         )
         limit = settings.admin_bulk_cancel_max
-        counted = await count_bulk_cancel_target(pool, schema, target, limit=limit + 1)
+        candidates = (
+            await backend.list_cancel_candidates(target.job_filter, limit=limit + 1)
+            if backend is not None
+            else None
+        )
         return _render_bulk_cancel_review(
             tmpl,
             base_path=base_path,
             csrf_token=csrf_token,
             target=target,
             limit=limit,
-            counted=counted,
+            candidates=candidates,
             backend_configured=backend is not None,
         )
 
@@ -1213,12 +1227,16 @@ def register(router: AdminRouter) -> None:
 
         Gate order is configuration first, then the token, then the form: an
         operator who reaches a deployment that never opted in hears the setting
-        name, never a CSRF error that reads as a bug. The preflight re-counts
-        the target through the same bounded probe the review page used and
-        refuses with 409 while nothing has been written, so an over-limit run
-        costs zero writes; the write then carries the cap itself
-        (``max_affected``) so rows that appeared between the probe and the write
-        cannot push it over.
+        name, never a CSRF error that reads as a bug. The preflight re-probes
+        the target through the same bounded backend read the review page used
+        and refuses with 409 while nothing has been written, so an over-limit
+        run costs zero writes. The confirmed form carries a digest of the
+        reviewed eligible set, and the POST re-derives the current digest from
+        its own probe: the reviewed set - not merely its count - must still be
+        the eligible set, so a target that changed after review in any way
+        needs a fresh decision. The write then carries the configured cap
+        itself (``max_affected``) so rows that appear between the probe and
+        the write cannot push it over.
         """
         form = await request.form()
         reject_unknown_form_fields(form, BULK_CANCEL_FORM_FIELDS)
@@ -1240,6 +1258,7 @@ def register(router: AdminRouter) -> None:
                 status_code=400,
                 detail=f"reason must be at most {REASON_MAX_LENGTH} characters",
             )
+        limit = settings.admin_bulk_cancel_max
         # An HTML checkbox omits the field when unchecked and sends this exact
         # value when checked; any other value is not consent.
         if form_text(form.get("confirm"), "confirm") != "on":
@@ -1255,15 +1274,23 @@ def register(router: AdminRouter) -> None:
                 status_code=503, detail="Backend not configured for admin operations"
             )
 
-        limit = settings.admin_bulk_cancel_max
-        counted = await count_bulk_cancel_target(pool, schema, target, limit=limit + 1)
-        if counted > limit:
+        candidates = await backend.list_cancel_candidates(target.job_filter, limit=limit + 1)
+        if len(candidates) > limit:
             raise HTTPException(
                 status_code=409,
                 detail=(
                     f"This filter matches more than {limit} cancellable jobs "
                     f"(TASKQ_ADMIN_BULK_CANCEL_MAX), so nothing was cancelled. Narrow the "
                     "filter to a set you can review, then run it again."
+                ),
+            )
+        reviewed_digest = parse_reviewed_digest(form.get("reviewed_digest"))
+        if bulk_cancel_review_digest(candidates) != reviewed_digest:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "The bulk-cancel target changed after review, so nothing was "
+                    "cancelled. Review the current jobs and confirm again."
                 ),
             )
 
@@ -1313,17 +1340,17 @@ def register(router: AdminRouter) -> None:
                 reason=reason,
                 result=result,
             )
-        # Re-probe rather than re-render the pre-write count: the page after a
+        # Re-probe rather than re-render the pre-write set: the page after a
         # run must show what the filter matches NOW (the residual a re-run would
-        # act on), not the number this run already consumed.
-        counted = await count_bulk_cancel_target(pool, schema, target, limit=limit + 1)
+        # act on), not the set this run already consumed.
+        residual = await backend.list_cancel_candidates(target.job_filter, limit=limit + 1)
         return _render_bulk_cancel_review(
             tmpl,
             base_path=base_path,
             csrf_token=csrf_token,
             target=target,
             limit=limit,
-            counted=counted,
+            candidates=residual,
             backend_configured=True,
             summary=result,
         )

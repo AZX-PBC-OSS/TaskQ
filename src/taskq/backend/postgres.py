@@ -62,7 +62,7 @@ from taskq.backend._batch_sql import (
 from taskq.backend._batch_sql import (
     reset_batch_failures as _reset_batch_failures,
 )
-from taskq.backend._cancel_bulk import _cancel_where
+from taskq.backend._cancel_bulk import _cancel_where, _list_cancel_candidates
 from taskq.backend._cancel_notify import (
     NOTIFY_STATEMENT as _CANCEL_NOTIFY_STATEMENT,
 )
@@ -574,7 +574,11 @@ async def _snooze_job_with_conn(
 
 
 class _PostgresMutationOps:
-    """Pool-parameterized execution of the ten admin-reachable backend verbs.
+    """Pool-parameterized execution of the admin-reachable backend verbs.
+
+    The ten admin-reachable mutation verbs, plus ``list_cancel_candidates``,
+    the bounded bulk-cancel review probe that pairs with ``cancel_where`` so
+    the review and the write describe one population off one pool.
 
     Owned by :class:`PostgresBackend` and shared with
     :class:`PostgresMutationView`, so both surfaces run the exact same query
@@ -699,6 +703,22 @@ class _PostgresMutationOps:
                 )
         return result
 
+    async def list_cancel_candidates(
+        self,
+        pool: CheckoutPool,
+        filter: JobFilter,
+        *,
+        limit: int,
+    ) -> tuple[UUID, ...]:
+        """The bounded review twin of ``cancel_where`` over *pool*.
+
+        Lives here (like the write) so the admin's bounded mutation view
+        serves the probe from the same pool the write would drain, never
+        from an unrelated one: the reviewed set and the written set are one
+        population by construction, not by coincidence of configuration.
+        """
+        return await _list_cancel_candidates(pool, self._schema_name, filter, limit=limit)
+
     async def snooze_job(
         self,
         pool: CheckoutPool,
@@ -815,7 +835,9 @@ class _PostgresMutationOps:
 class PostgresMutationView:
     """Narrow mutation view over :class:`PostgresBackend` with wrapped pool checkouts.
 
-    Exposes only the ten admin-reachable mutation verbs, delegating to the
+    Exposes only the admin-reachable mutation verbs plus the bulk-cancel
+    review probe that pairs with ``cancel_where`` (the review and the write
+    must describe one population off one pool), delegating to the
     owning backend's shared mutation operations while resolving and wrapping the
     live worker pool on every call. Construct via
     :meth:`PostgresBackend.bounded_mutation_view`.
@@ -859,6 +881,17 @@ class PostgresMutationView:
         # post-commit NOTIFY ride the same wrapper, so an operator's bulk
         # cancel is bounded by TASKQ_ADMIN_ACQUIRE_TIMEOUT end to end.
         return await self._ops.cancel_where(self._pool(), filter, reason, max_affected=max_affected)
+
+    async def list_cancel_candidates(
+        self,
+        filter: JobFilter,
+        *,
+        limit: int,
+    ) -> tuple[UUID, ...]:
+        # Same wrapper as the write it reviews: the probe and the drain check
+        # out through one bounded pool, so the reviewed set and the written
+        # set cannot come from different stores or different bounds.
+        return await self._ops.list_cancel_candidates(self._pool(), filter, limit=limit)
 
     async def snooze_job(
         self,
@@ -1831,6 +1864,16 @@ class PostgresBackend:
     ) -> BulkCancelResult:
         return await self._mutation_ops.cancel_where(
             self._worker_pool, filter, reason, max_affected=max_affected
+        )
+
+    async def list_cancel_candidates(
+        self,
+        filter: JobFilter,
+        *,
+        limit: int,
+    ) -> tuple[UUID, ...]:
+        return await self._mutation_ops.list_cancel_candidates(
+            self._worker_pool, filter, limit=limit
         )
 
     # ── Admin operations ──────────────────────────────────────────────
