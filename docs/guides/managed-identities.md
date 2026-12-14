@@ -58,15 +58,16 @@ implementations available as extras:
 > teardown through the lifecycle owner that built them.
 >
 > **A credential provider** has owner-specific teardown: workers close
-> providers declared on their factories, while clients require an explicit
-> ownership opt-in.
+> providers declared on their factories, while clients and startup migrations
+> require an explicit ownership opt-in.
 
-Provider teardown is the one place where the two lifecycle owners differ:
+Provider teardown is the one place where the lifecycle owners differ:
 
 | Lifecycle owner | Who closes the credential provider |
 | --- | --- |
 | Worker: `worker_main`, `worker_main_async`, `open_worker_deps` | **The worker, on the covered teardown paths.** Every provider declared on a `WorkerConnections` factory closes exactly once, after every pool, connection and Redis client built through it, on normal exit or a startup failure in the bootstrap guards or `open_worker_deps`. |
 | Client: `TaskQ(pg_provider=…, redis_provider=…)` | **You, by default.** The client releases a provider only when you opt in with `close_pg_provider=True` / `close_redis_provider=True`, and never infers ownership from an opaque `pool_factory`. See [Credential-provider ownership](jobs-clients.md#credential-provider-ownership). |
+| Startup migration: `apply_pending_locked(dsn, pg_provider=…)` | **You, by default.** The call releases a provider only when you pass `close_pg_provider=True`, and then the connection closes first and the provider last, each bounded. Connection-source and direct-TLS rejections never close it, and an opted-in provider is single-use: the call releases it before returning. |
 
 Because the worker's ownership is implicit, a provider wired into
 `WorkerConnections` belongs to that single worker run. Do not share the
@@ -105,7 +106,7 @@ Three consequences:
 | Client: main pool | `TaskQ(pool=...)` (caller-owned) | `TaskQ(pool_factory=...)` or `TaskQ(dsn=..., pg_provider=...)` | TaskQ-owned; rotated on its `ReloadSchedule` (`reload_interval=` or the granted lease), on demand with `await tq.reload_credentials()` |
 | Client: Redis | `TaskQ(redis_client=...)` (caller-owned) | `TaskQ(redis_factory=...)` or `TaskQ(redis_url=..., redis_provider=...)` | TaskQ-owned; rotated on `reload_interval=` or with `await tq.reload_credentials()`. `TaskQ(enable_redis=False)` opts a client out of Redis entirely, even when its settings carry `redis_url`. |
 | Client: `watch_reclaims` LISTEN conn | `TaskQ(listen_conn=...)` | `TaskQ(pg_conn_factory=...)` | Replaces the DSN-only LISTEN transport; `stream()` polls through the main pool and needs neither |
-| Migrate: locked apply | `apply_pending_locked(conn=...)` | `apply_pending_locked(conn_factory=...)` | `list_applied` / `apply_pending` take an open conn only; no factory |
+| Migrate: locked apply | `apply_pending_locked(conn=...)` | `apply_pending_locked(conn_factory=...)`, or `apply_pending_locked(dsn, pg_provider=..., close_pg_provider=True)` | `list_applied` / `apply_pending` take an open conn only; no factory. The provider door builds the connection through `make_dedicated_conn_factory`, passes the checked connection on, and closes the connection before the provider |
 | Admin UI | `create_router(pg_pool=..., redis_client=...)` ✓ existing | n/a | Or `taskq ui serve --pg-credential-provider` / `--redis-credential-provider`. Beside a `TaskQ` client, `pg_pool=` is the host-owned admin primary pool: `TaskQ.reload_credentials()` rotates the client's pool and Redis handle, while that pool and a host `stream_pool` stay host-rotated (assign `app.state.taskq_pg_pool` / `app.state.taskq_stream_pool`). |
 | CLI: `taskq worker` | n/a | `--pg-credential-provider` / `--redis-credential-provider` (env: `TASKQ_PG_CREDENTIAL_PROVIDER` / `TASKQ_REDIS_CREDENTIAL_PROVIDER`) | Builds **every** worker role: all four pools (dispatcher, heartbeat, worker, and the conditional per-slot transaction pool), `notify_conn`, `leader_conn`, Redis |
 | CLI: `taskq workgroup start` | n/a | per-worker `pg_credential_provider` / `redis_credential_provider` in the workgroup TOML, else the same env vars; `[supervisor].health_pg_credential_provider` for the supervisor's own health-check pool | Children are `taskq worker` subprocesses and inherit the environment; the TOML fields are forwarded as the child's flags |
@@ -1762,18 +1763,46 @@ missing `sslmode`; it does not, and should not, supply a CA bundle.
 
 ## Migrate
 
-```python no-exec — not executed: fragment, names bound by an earlier fence
+```python no-exec - not executed: needs a live database and a real credential provider
+from azure.identity.aio import DefaultAzureCredential
+from taskq.aad import EntraIdPgProvider
 from taskq.migrate import apply_pending_locked
 
-await apply_pending_locked(conn_factory=lambda: build_conn(token), schema="taskq")
+provider = EntraIdPgProvider(DefaultAzureCredential(), close_credential=True)
+await apply_pending_locked(
+    dsn=str(settings.pg_dsn_direct),
+    schema=settings.schema_name,
+    pg_provider=provider,
+    close_pg_provider=True,
+)
 ```
 
-`conn` (caller-owned) and `conn_factory` (TaskQ-owned) are mutually
-exclusive; either replaces the `dsn` parameter.
+`apply_pending_locked` accepts four mutually exclusive connection sources:
+`conn` (a pre-constructed connection you own), `conn_factory` (a zero-arg
+async factory TaskQ closes), `dsn`, or `dsn` with `pg_provider`. The
+`conn_factory` and `dsn` forms replace each other, and `pg_provider` is refused
+beside either `conn` or `conn_factory`.
+
+`pg_provider` builds the migration connection through the same
+`make_dedicated_conn_factory` the rest of TaskQ uses, so the provider supplies
+the connection password and any effective username under the standard
+role-precedence rules, and the credential fetch shares the `connect_timeout`
+budget with the handshake. Direct TLS applies to both `dsn` forms, and a DSN
+that cannot carry it is refused with `ValueError` before any credential is
+fetched.
+
+`close_pg_provider=True` hands the provider's teardown to the call: the
+connection closes first and the provider last, each bounded by the same close
+timeout, on success, failure and cancellation alike. Ownership is opt-in
+because the provider may back several connections or a client, so the same
+instance stays open for a second `apply_pending_locked` unless the first call
+opted in. Connection-source and direct-TLS rejections never close it; later
+migration validation and runtime failures release it once ownership has
+transferred.
 
 From the CLI, `taskq migrate up --pg-credential-provider
 myapp.auth:make_provider` (also `migrate status`, and `ui serve
---migrate`) builds that `conn_factory` for you.
+--migrate`) builds that dedicated connection for you.
 
 ---
 
