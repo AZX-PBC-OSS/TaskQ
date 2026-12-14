@@ -302,6 +302,16 @@ phase (`pre` or `post`), chain onto any existing sealed template through
 `migrate_dsn` / `migrate_role`, with `owner`, `pre_migrate_setup`, and
 `extra_setup` shaping ownership and contents.
 
+`seed_default_actors=True` seeds the package's default actor names;
+`actors=[...]` seeds that exact set instead, each `ActorRef` on the queue it
+declares and each plain name on `"default"`. Order and duplicates do not
+affect the derived name, a queue change does, and an empty sequence seeds
+nothing (the same name as omitting `actors`). The two inputs are mutually
+exclusive, so seeding the defaults alongside extras takes
+`actors=[*DEFAULT_ACTORS, ...]`; invalid collections are rejected before any
+connection opens. Pass the same `actors=` to the name derivation and the
+build so teardown drops the template the build created.
+
 `clone_scratch_db` clones a sealed template into a per-module or per-test
 database, applying a scratch `owner` and the `post_clone_setup` hook for the
 database-level state PostgreSQL does not copy from a template;

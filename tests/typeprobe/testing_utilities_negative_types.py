@@ -13,7 +13,9 @@ plus the ``RetryKind`` vocabulary.
 The red face pins what they must never accept silently: a harness result used
 as the wrong type, a bare string where the actor collection belongs, a retry
 kind outside the vocabulary, and a resolve target or passthrough shape no real
-call produces.
+call produces. The template helpers' ``actors`` door is pinned the same way: a
+name or ref sequence is clean on both checkers, while an int, mapping, bytes
+value, or wrong-shaped element reds before any database is touched.
 """
 
 from __future__ import annotations
@@ -36,6 +38,12 @@ from taskq.testing import (
     enqueue_and_dispatch_pg,
     reset_schema,
     seed_actors,
+)
+from taskq.testing.template import (
+    create_migrated_scratch_db,
+    ensure_migrated_template_db,
+    migration_fingerprint,
+    template_db_name,
 )
 
 
@@ -115,6 +123,25 @@ async def dispatch_one_job_on_each_backend(
     )
 
 
+async def derive_and_build_templates_for_a_custom_actor_set(admin_dsn: str) -> None:
+    """Green face: names and refs mix, empty collections are accepted, and
+    every template helper still returns the template's name."""
+    assert_type(migration_fingerprint(actors=[typed_harness_actor, "plain_actor"]), str)
+    assert_type(migration_fingerprint(actors=()), str)
+    assert_type(migration_fingerprint(actors=None), str)
+    assert_type(template_db_name(actors=(typed_harness_actor,)), str)
+    assert_type(
+        await ensure_migrated_template_db(admin_dsn, actors=["plain_actor"]),
+        str,
+    )
+    assert_type(
+        await create_migrated_scratch_db(
+            admin_dsn, "tq_scratch_typed_actors", actors=[typed_harness_actor]
+        ),
+        str,
+    )
+
+
 # ── Red face ──────────────────────────────────────────────────────────────
 
 
@@ -155,3 +182,20 @@ async def resolve_with_a_pair_list_as_passthrough() -> None:
         await harness.resolve(
             typed_harness_actor, passthrough=[("extra", object())]
         )  # MUST_ERROR(reportArgumentType, invalid-argument-type): passthrough is a Mapping[str, object]
+
+
+async def pass_wrong_actor_collections_to_the_template_helpers(admin_dsn: str) -> None:
+    """``actors`` is a sequence of names or refs, never an int, mapping,
+    bytes value, or an element of another type."""
+    migration_fingerprint(
+        actors=[42]
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): actors takes names or ActorRefs
+    template_db_name(
+        actors={"typed": typed_harness_actor}
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): actors is a sequence, not a mapping
+    await ensure_migrated_template_db(
+        admin_dsn, actors=42
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): actors is a sequence, not a scalar
+    await create_migrated_scratch_db(
+        admin_dsn, "tq_scratch_wrong_actors", actors=b"typed_harness_actor"
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): actors is a sequence of names or refs, not bytes

@@ -2054,7 +2054,8 @@ requested, seeded, and costs a database copy instead of a migration replay.
 
 The template's name is a fingerprint of everything that determines its
 contents: the migration set with its rendered checksums, the schema name,
-the seeded actor set (when seeding is requested), an `extra_fingerprint`
+the seeded actor set (the default names, your exact `actors` collection, or
+nothing when neither is requested), an `extra_fingerprint`
 you supply for any additional setup, and any non-default `phase`,
 `base_template`, `owner`, or `migrate_role`. A `migrate_dsn` supplied
 without an explicit `migrate_role` contributes its URI username as the
@@ -2071,6 +2072,55 @@ from taskq.testing.template import migration_fingerprint, template_db_name
 print(migration_fingerprint(schema="taskq", seed_default_actors=True))
 print(template_db_name(schema="taskq", seed_default_actors=True))
 ```
+
+### Seeding a custom actor set
+
+`actors=` seeds an exact set instead of the default names. A plain name seeds
+`"default"`, and an `ActorRef` from `@actor(queue=...)` seeds the queue it
+declares, so a billing actor needs no hand-written SQL:
+
+```python no-exec (fragment; names bound by an earlier fence)
+from pydantic import BaseModel
+
+from taskq import actor
+from taskq.testing.pg import DEFAULT_ACTORS
+from taskq.testing.template import create_migrated_scratch_db
+
+
+class BillingPayload(BaseModel):
+    account_id: str
+
+
+@actor(name="billing_actor", queue="billing")
+async def billing_actor(payload: BillingPayload) -> None:
+    del payload
+
+
+scratch_dsn = await create_migrated_scratch_db(
+    admin_dsn,
+    "tq_sc_billing_0123456789ab",
+    actors=[*DEFAULT_ACTORS, billing_actor],
+)
+```
+
+The set is exact, not additive: `DEFAULT_ACTORS` only appears because the
+example includes it. Order and duplicates do not matter, so the same set in
+another order reuses the same template, and a plain name and a ref on the
+default queue seed the same row. The queue is part of the row, so
+`["billing_actor"]` (default queue) and `[billing_actor]` (its declared
+`billing` queue) derive different templates. An empty sequence seeds nothing
+and derives the same name as omitting `actors`. `actors` cannot be combined
+with `seed_default_actors=True`: pass `actors=[*DEFAULT_ACTORS, ...]` as
+above to seed the defaults alongside extras. A bare `str`/`bytes` value, a
+mapping, an element that is neither a name nor an `ActorRef`, or one name on
+two different queues is rejected before any connection opens.
+
+The actor set is part of the fingerprint, so pass the same `actors=` to
+`ensure_migrated_template_db` or `create_migrated_scratch_db` and to the
+`template_db_name` call your teardown uses; otherwise the teardown derives
+the name of a template the build never created. A one-shot iterator is
+consumed once per call and never re-read, so the template's name and its
+seeded rows cannot drift apart.
 
 ### Minimal downstream conftest recipe
 
@@ -2245,7 +2295,7 @@ template's schema is owned by the administrator. A suite that runs migrations
 as a separate least-privilege role keeps the lifecycle on `admin_dsn` and
 passes a second connection:
 
-* `migrate_dsn` opens the migration session. `apply_pending`, `seed_actors`,
+* `migrate_dsn` opens the migration session. `apply_pending`, actor seeding,
   and `extra_setup` run on it, so the objects they create are owned by that
   session's effective role instead of the administrator.
 * `migrate_role` names the effective role the migration session must use. When
