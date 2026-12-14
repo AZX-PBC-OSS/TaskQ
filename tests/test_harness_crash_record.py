@@ -163,6 +163,12 @@ async def test_a_failed_fleet_spawn_reaps_the_replicas_already_started(
 ) -> None:
     """A later boot failure must not strand the fleet's earlier replicas."""
     if fleet_kind == "workflow":
+        import taskq.workflows.definitions as wf_definitions
+
+        # Isolate the process-global workflow registry while importing the
+        # system_e2e harness so its module-level "deep_research" flow neither
+        # collides with nor shadows examples.deep_research in the same worker.
+        monkeypatch.setattr(wf_definitions, "_default_registry", wf_definitions.WorkflowRegistry())
         from tests.system_e2e import _wf_harness as owner
 
         spawn_fleet = owner.spawn_wf_fleet
