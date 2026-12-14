@@ -128,9 +128,8 @@ async def _actor_config_row(
     conn: asyncpg.Connection, schema: str, actor_name: str
 ) -> asyncpg.Record:
     row = await conn.fetchrow(
-        f"SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata, "  # noqa: S608  # Why: validated fixture schema identifier; the actor name is $1-bound.
-        "retry_base, retry_cap, retry_backoff, retry_jitter, max_attempts, retry_kind "
-        f'FROM "{schema}".actor_config WHERE actor = $1',
+        f'SELECT {pg_helpers._ACTOR_SEED_COLUMN_LIST} FROM "{schema}".actor_config '  # noqa: S608  # Why: validated fixture schema identifier; column list is module-owned; actor name is $1-bound.
+        "WHERE actor = $1",
         actor_name,
     )
     assert row is not None
@@ -641,6 +640,8 @@ async def test_actor_seeding_helpers_persist_every_declared_actor_ref_column_pg(
     await helper(clean_pg_conn, schema, actors=[_rich_actor])
 
     row = await _actor_config_row(clean_pg_conn, schema, _rich_actor.name)
+    (expected,) = pg_helpers._resolve_actor_seed_rows([_rich_actor])
+    assert pg_helpers._ActorSeedRow.from_record(row) == expected
     assert row["queue"] == "rich_q"
     assert row["max_concurrent"] == 4
     assert row["max_pending"] == 9

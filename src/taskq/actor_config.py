@@ -44,6 +44,49 @@ CAPACITY_OWNER_CODE: Final[CapacityOwner] = "code"
 _CAPACITY_OWNERS: Final[tuple[str, ...]] = (CAPACITY_OWNER_OPERATOR, CAPACITY_OWNER_CODE)
 CAPACITY_FIELDS: Final[tuple[str, ...]] = ("max_concurrent", "max_pending", "result_ttl")
 
+#: The twelve declared ``actor_config`` columns in statement/bind order,
+#: omitting server-stamped ``updated_at`` and dispatch-maintained
+#: ``last_claimed_at``. Shared by the worker startup upsert and test seeding
+#: so their column and bind lists cannot drift apart.
+ACTOR_CONFIG_INSERT_COLUMNS: Final[tuple[str, ...]] = (
+    "actor",
+    "max_concurrent",
+    "max_pending",
+    "queue",
+    "result_ttl",
+    "metadata",
+    "retry_base",
+    "retry_cap",
+    "retry_backoff",
+    "retry_jitter",
+    "max_attempts",
+    "retry_kind",
+)
+
+#: Shared twelve-column ``INSERT ... SELECT ... FROM unnest(...)`` statement
+#: body, ordered by ``actor COLLATE "C"`` for deadlock-free lock acquisition.
+#: Callers append their own ``ON CONFLICT`` clause (worker startup updates
+#: metadata, retry contract, and any code-owned capacity columns; test seeding
+#: uses ``ON CONFLICT (actor) DO NOTHING``).
+ACTOR_CONFIG_INSERT_SELECT_SQL: Final[str] = """
+INSERT INTO "{schema}".actor_config (
+    actor, max_concurrent, max_pending, queue, result_ttl, metadata,
+    retry_base, retry_cap, retry_backoff, retry_jitter,
+    max_attempts, retry_kind
+)
+SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata::jsonb,
+       retry_base, retry_cap, retry_backoff, retry_jitter,
+       max_attempts, retry_kind
+  FROM unnest(
+      $1::text[], $2::int[], $3::int[], $4::text[], $5::float8[], $6::text[],
+      $7::interval[], $8::interval[], $9::text[], $10::float8[],
+      $11::smallint[], $12::text[]
+  ) AS t(actor, max_concurrent, max_pending, queue, result_ttl, metadata,
+         retry_base, retry_cap, retry_backoff, retry_jitter,
+         max_attempts, retry_kind)
+ ORDER BY actor COLLATE "C"
+""".strip()
+
 
 def validate_capacity_owner(value: object, what: str) -> None:
     """The declaration-shape door both actor surfaces share: *value* must

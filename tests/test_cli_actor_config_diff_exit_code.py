@@ -41,6 +41,14 @@ async def _code_omitted_actor(payload: _Payload) -> None: ...
 async def _code_explicit_none_actor(payload: _Payload) -> None: ...
 
 
+@actor(name="numeric_flag_actor", queue="default", metadata={"enabled": 1})
+async def _numeric_flag_actor(payload: _Payload) -> None: ...
+
+
+@actor(name="tuple_tags_actor", queue="default", metadata={"tags": ("critical", "billing")})
+async def _tuple_tags_actor(payload: _Payload) -> None: ...
+
+
 _REGISTRY: Mapping[str, ActorRef[Any, Any]] = {"drift_actor": _drift_actor}
 _REGISTRY_PATH = "tests.test_cli_actor_config_diff_exit_code:_REGISTRY"
 _OWNERSHIP_REGISTRY: Mapping[str, ActorRef[Any, Any]] = {
@@ -48,6 +56,14 @@ _OWNERSHIP_REGISTRY: Mapping[str, ActorRef[Any, Any]] = {
     "code_explicit_none_actor": _code_explicit_none_actor,
 }
 _OWNERSHIP_REGISTRY_PATH = "tests.test_cli_actor_config_diff_exit_code:_OWNERSHIP_REGISTRY"
+_NUMERIC_FLAG_REGISTRY: Mapping[str, ActorRef[Any, Any]] = {
+    "numeric_flag_actor": _numeric_flag_actor,
+}
+_NUMERIC_FLAG_REGISTRY_PATH = "tests.test_cli_actor_config_diff_exit_code:_NUMERIC_FLAG_REGISTRY"
+_TUPLE_TAGS_REGISTRY: Mapping[str, ActorRef[Any, Any]] = {
+    "tuple_tags_actor": _tuple_tags_actor,
+}
+_TUPLE_TAGS_REGISTRY_PATH = "tests.test_cli_actor_config_diff_exit_code:_TUPLE_TAGS_REGISTRY"
 
 
 def _patch_db(monkeypatch: pytest.MonkeyPatch, rows: list[ActorConfigRow]) -> None:
@@ -259,3 +275,53 @@ def test_diff_distinguishes_omitted_max_pending_from_explicit_none_and_shows_own
     assert "max_pending literal=None effective=None (literal)" in unseeded_explicit
     assert "capacity_owner code" in unseeded_omitted
     assert "max_pending literal=<unset> effective=None (literal)" in unseeded_omitted
+
+
+def test_diff_exits_nonzero_when_metadata_differs_between_int_and_bool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """JSONB distinguishes numbers from booleans even though Python has 1 == True.
+
+    Boot refuses this mismatch with ActorConfigDriftList, so the CLI gate must
+    exit non-zero rather than approving a rollout that will fail to start.
+    """
+    stored = ActorConfigRow(
+        actor="numeric_flag_actor",
+        max_concurrent=None,
+        max_pending=None,
+        queue="default",
+        result_ttl=None,
+        metadata={"enabled": True},
+        updated_at="2026-01-01 00:00:00+00",
+    )
+    _patch_db(monkeypatch, [stored])
+
+    result = runner.invoke(app, ["actor-config", "diff", "--actors", _NUMERIC_FLAG_REGISTRY_PATH])
+
+    assert "MISMATCH" in plain_cli_output(result.output)
+    assert result.exit_code == 1
+
+
+def test_diff_exits_zero_when_metadata_tuple_matches_stored_json_array(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Declared tuples serialize to JSON arrays in jsonb and boot cleanly.
+
+    The CLI gate must normalize declared metadata the same way worker startup
+    does so it does not block a valid rollout with a false mismatch.
+    """
+    stored = ActorConfigRow(
+        actor="tuple_tags_actor",
+        max_concurrent=None,
+        max_pending=None,
+        queue="default",
+        result_ttl=None,
+        metadata={"tags": ["critical", "billing"]},
+        updated_at="2026-01-01 00:00:00+00",
+    )
+    _patch_db(monkeypatch, [stored])
+
+    result = runner.invoke(app, ["actor-config", "diff", "--actors", _TUPLE_TAGS_REGISTRY_PATH])
+
+    assert "MISMATCH" not in plain_cli_output(result.output)
+    assert result.exit_code == 0

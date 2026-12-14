@@ -2094,14 +2094,32 @@ async def test_chained_base_rejects_a_seed_differing_in_any_persisted_column(
 
 
 async def test_chained_seed_guard_does_not_reuse_a_legacy_conflicting_template(
-    pg_dsn: str, templates: _TemplateHarness, monkeypatch: pytest.MonkeyPatch
+    pg_dsn: str, templates: _TemplateHarness
 ) -> None:
     """An old sealed child must not bypass the full-row conflict guard."""
     schema = "tq_chain_actor_seed_cache"
     base = await templates.ensure(schema=schema, actors=[_TEMPLATE_CONFIG_ACTOR])
-    with monkeypatch.context() as scoped:
-        scoped.setattr(template_module, "_CHAINED_ACTOR_SEED_GUARD_FINGERPRINT", "")
-        legacy_child = _template_name(schema=schema, base_template=base, seed_default_actors=True)
+    inputs = template_module._validate_template_inputs(
+        schema=schema,
+        phase=None,
+        base_template=base,
+        owner=None,
+        migrate_role=None,
+    )
+    legacy_payload = template_module._migration_fingerprint_payload(
+        inputs,
+        seed_default_actors=True,
+        actor_seeds=None,
+        extra_fingerprint="",
+    )
+    assert (
+        legacy_payload.pop("chained_actor_seed_guard")
+        == template_module._CHAINED_ACTOR_SEED_GUARD_FINGERPRINT
+    )
+    legacy_digest = template_module._fingerprint_digest(legacy_payload)
+    legacy_child = (
+        f"{_template_prefix()}{legacy_digest[: template_module._TEMPLATE_NAME_DIGEST_CHARS]}"
+    )
     current_child = _template_name(schema=schema, base_template=base, seed_default_actors=True)
     assert current_child != legacy_child
 

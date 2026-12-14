@@ -25,14 +25,17 @@ from taskq.exceptions import UnencodableValue
 
 __all__ = [
     "NUL_JSONB_ERROR",
+    "canonical_jsonb_numbers",
     "check_no_nul_str",
     "decode_result_bytes",
     "dumps",
     "dumps_jsonb_str",
     "dumps_str",
     "embed_encoded",
+    "jsonb_values_equal",
     "loads",
     "loads_strict_json_object",
+    "normalize_jsonb_value",
     "sanitize_nul_str",
     "sanitize_surrogates",
     "structlog_serializer",
@@ -164,7 +167,7 @@ def _encoded_has_nul(data: bytes, /) -> bool:
     return contains_unescaped(data, _NUL_ESCAPE_BYTES)
 
 
-def canonical_jsonb_number(value: object) -> object:
+def _canonical_jsonb_number(value: object) -> object:
     """Canonicalize an integral float by its JSON decimal, not its binary value."""
     if isinstance(value, float) and value.is_integer():
         canonical = int(Decimal(dumps_str(value)))
@@ -183,7 +186,7 @@ def canonical_jsonb_numbers(value: object) -> object:
     if isinstance(value, list):
         items = cast("list[object]", value)
         return [canonical_jsonb_numbers(item) for item in items]
-    return canonical_jsonb_number(value)
+    return _canonical_jsonb_number(value)
 
 
 def jsonb_values_equal(left: object, right: object) -> bool:
@@ -210,8 +213,19 @@ def jsonb_values_equal(left: object, right: object) -> bool:
             for left_item, right_item in zip(left_items, right_items, strict=True)
         )
     if isinstance(left, (int, float)) and isinstance(right, (int, float)):
-        return canonical_jsonb_number(left) == canonical_jsonb_number(right)
+        return _canonical_jsonb_number(left) == _canonical_jsonb_number(right)
     return left == right
+
+
+def normalize_jsonb_value(value: Any, /) -> Any:
+    """Round-trip *value* through the JSONB codec, rejecting NULs and unencodable types.
+
+    Returns the plain Python JSON shape a PostgreSQL ``jsonb`` column reads back
+    as (for example, tuples become lists and ``UUID``/``datetime`` values become
+    strings), so callers comparing declarations against stored ``jsonb`` rows
+    share one normalization path.
+    """
+    return loads(dumps_jsonb_str(value))
 
 
 def dumps_jsonb_str(value: Any, /) -> str:

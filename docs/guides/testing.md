@@ -2077,8 +2077,10 @@ print(template_db_name(schema="taskq", seed_default_actors=True))
 
 `actors=` takes a `Sequence` of actor names or `ActorRef` instances (such as a
 `list` or `tuple`) and seeds that exact set instead of the default names. A
-plain name seeds `"default"`, and an `ActorRef` from `@actor(queue=...)` seeds
-the queue it declares, so a billing actor needs no hand-written SQL:
+plain name seeds a minimal default-queue row, and an `ActorRef` from
+`@actor(...)` seeds its declared actor configuration (queue, capacity,
+`result_ttl`, metadata, and retry policy), so a configured actor needs no
+hand-written SQL:
 
 ```python no-exec (fragment; names bound by an earlier fence)
 from pydantic import BaseModel
@@ -2092,7 +2094,7 @@ class BillingPayload(BaseModel):
     account_id: str
 
 
-@actor(name="billing_actor", queue="billing")
+@actor(name="billing_actor", queue="billing", max_concurrent=4)
 async def billing_actor(payload: BillingPayload) -> None:
     del payload
 
@@ -2111,9 +2113,10 @@ leaves the template unseeded (unlike `reset_schema(actors=None)` and
 `seed_actors(actors=None)`, which seed `DEFAULT_ACTORS`). Order and duplicates
 do not matter, so the same set in another order reuses the same template. The
 whole persisted row is part of the fingerprint: a plain name seeds the minimal
-default-queue row, while an `ActorRef` also seeds its declared capacity,
-`result_ttl`, metadata and retry policy, so `["billing_actor"]` and
-`[billing_actor]` derive different templates even on the same queue. Two
+default-queue row (no capacity, no metadata, `NULL` retry curve), while an
+`ActorRef` seeds its declared queue, capacity, `result_ttl`, metadata, and
+retry policy, so a bare name and an `ActorRef` for the same actor derive
+different templates even when both use the `"default"` queue. Two
 declarations that persist identical rows (metadata in another key order, an
 omitted versus explicitly `None` capacity, or a differing code-only policy such
 as `capacity_owner`) derive the same template. An empty sequence seeds

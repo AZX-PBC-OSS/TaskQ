@@ -340,19 +340,14 @@ def migration_fingerprint(
     )
 
 
-def _migration_fingerprint_resolved(
+def _migration_fingerprint_payload(
     inputs: _TemplateInputs,
     *,
     seed_default_actors: bool,
     actor_seeds: _ActorSeeds | None,
     extra_fingerprint: str,
-) -> str:
-    """Fingerprint a template whose non-actor inputs and actors are validated.
-
-    Every public entry point validates non-actor parameters first, then resolves
-    the caller's actor collection once and passes the immutable rows here so
-    the name is derived from the exact set the build will seed.
-    """
+) -> dict[str, object]:
+    """Build the canonical fingerprint payload for validated template inputs."""
     # Why: imported here rather than at module level so importing this module
     # does not pull in the migration runner (and its driver) until needed.
     from taskq.migrate import discover
@@ -377,11 +372,7 @@ def _migration_fingerprint_resolved(
             _actor_seed_fingerprint_entry(row)
             for row in sorted(actor_seeds, key=lambda seed: seed.actor)
         ]
-    if (
-        _CHAINED_ACTOR_SEED_GUARD_FINGERPRINT
-        and inputs.base_template != _BASE_TEMPLATE
-        and (seed_default_actors or actor_seeds)
-    ):
+    if inputs.base_template != _BASE_TEMPLATE and (seed_default_actors or actor_seeds):
         # Older builds could seal a base row that conflicted with the requested
         # seed. Only chained seeded names need invalidating; legacy unchained
         # rows and their published fingerprints remain byte-identical.
@@ -395,7 +386,35 @@ def _migration_fingerprint_resolved(
         payload["owner"] = inputs.owner
     if inputs.migrate_role is not None:
         payload["migrate_role"] = inputs.migrate_role
+    return payload
+
+
+def _fingerprint_digest(payload: dict[str, object]) -> str:
+    """Hash a canonical fingerprint payload into its hex SHA-256 digest."""
     return hashlib.sha256(dumps(payload, sort_keys=True)).hexdigest()
+
+
+def _migration_fingerprint_resolved(
+    inputs: _TemplateInputs,
+    *,
+    seed_default_actors: bool,
+    actor_seeds: _ActorSeeds | None,
+    extra_fingerprint: str,
+) -> str:
+    """Fingerprint a template whose non-actor inputs and actors are validated.
+
+    Every public entry point validates non-actor parameters first, then resolves
+    the caller's actor collection once and passes the immutable rows here so
+    the name is derived from the exact set the build will seed.
+    """
+    return _fingerprint_digest(
+        _migration_fingerprint_payload(
+            inputs,
+            seed_default_actors=seed_default_actors,
+            actor_seeds=actor_seeds,
+            extra_fingerprint=extra_fingerprint,
+        )
+    )
 
 
 def _timedelta_microseconds(value: timedelta | None) -> int | None:
@@ -405,34 +424,38 @@ def _timedelta_microseconds(value: timedelta | None) -> int | None:
     return (value.days * 86_400 + value.seconds) * 1_000_000 + value.microseconds
 
 
+_FINGERPRINT_FIELD_ENCODERS: Final[dict[str, tuple[str, Callable[[Any], object]]]] = {
+    "metadata": ("metadata", canonical_jsonb_numbers),
+    "retry_base": ("retry_base_us", _timedelta_microseconds),
+    "retry_cap": ("retry_cap_us", _timedelta_microseconds),
+}
+
+
 def _actor_seed_fingerprint_entry(row: testing_pg._ActorSeedRow) -> list[object]:
     """The fingerprint's encoding of one seeded row.
 
     A legacy row (exactly what a bare actor name persists) keeps the
     two-element ``[actor, queue]`` shape existing template names were derived
-    from. Any richer row appends its persisted payload, so a changed
-    capacity, metadata or retry declaration derives a different template.
-    Code-only policy (``capacity_owner`` and the retry time budget) is not
-    part of the row and so cannot fork a template.
+    from. Any richer row appends its persisted payload, derived from
+    ``_SEEDED_COLUMNS`` so a newly added persisted column cannot be silently
+    omitted from the template name. Code-only policy (``capacity_owner`` and
+    the retry time budget) is not part of the row and so cannot fork a
+    template.
     """
     if row == testing_pg._legacy_actor_seed_row(row.actor):
         return [row.actor, row.queue]
-    return [
-        row.actor,
-        row.queue,
-        {
-            "max_concurrent": row.max_concurrent,
-            "max_pending": row.max_pending,
-            "result_ttl": row.result_ttl,
-            "metadata": canonical_jsonb_numbers(row.metadata),
-            "retry_base_us": _timedelta_microseconds(row.retry_base),
-            "retry_cap_us": _timedelta_microseconds(row.retry_cap),
-            "retry_backoff": row.retry_backoff,
-            "retry_jitter": row.retry_jitter,
-            "max_attempts": row.max_attempts,
-            "retry_kind": row.retry_kind,
-        },
-    ]
+    payload: dict[str, object] = {}
+    for column in testing_pg._SEEDED_COLUMNS:
+        if column == "queue":
+            continue
+        value: object = getattr(row, column)
+        encoder = _FINGERPRINT_FIELD_ENCODERS.get(column)
+        if encoder is not None:
+            key, encode = encoder
+            payload[key] = encode(value)
+        else:
+            payload[column] = value
+    return [row.actor, row.queue, payload]
 
 
 def _resolve_custom_actor_seeds(

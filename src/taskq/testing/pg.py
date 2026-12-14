@@ -7,9 +7,20 @@ from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
 from uuid import UUID
 
 from taskq._ids import new_uuid
-from taskq._json import dumps_jsonb_str, dumps_str, jsonb_values_equal, loads
+from taskq._json import (
+    dumps_jsonb_str,
+    dumps_str,
+    jsonb_values_equal,
+    loads,
+    normalize_jsonb_value,
+)
 from taskq.actor import ActorRef
-from taskq.actor_config import Unset, actor_config_from_ref
+from taskq.actor_config import (
+    ACTOR_CONFIG_INSERT_COLUMNS,
+    ACTOR_CONFIG_INSERT_SELECT_SQL,
+    Unset,
+    actor_config_from_ref,
+)
 from taskq.backend._protocol import ConnLike
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import (
@@ -339,12 +350,12 @@ async def truncate_schema(conn: _Conn, schema: str) -> None:
 class _ActorSeedRow:
     """One ``actor_config`` row exactly as a seed will persist it.
 
-    Carries the twelve persisted columns in the statement's column and bind
-    order, excluding the server-stamped ``updated_at`` and the code-only
-    ``capacity_owner`` policy. ``metadata`` is held in its JSON-normalized
-    form (the shape a stored ``jsonb`` reads back as), so two rows that would
-    persist the same document compare equal whatever key order they were
-    declared in.
+    Carries the twelve declared persisted columns in statement/bind order
+    (omitting server-stamped ``updated_at``, dispatch-maintained
+    ``last_claimed_at``, and the code-only ``capacity_owner`` policy).
+    ``metadata`` is held in its JSON-normalized form (the shape a stored
+    ``jsonb`` reads back as), so two rows that would persist the same
+    document compare equal whatever key order they were declared in.
     """
 
     actor: str
@@ -380,31 +391,18 @@ class _ActorSeedRow:
 
 
 _ACTOR_SEED_COLUMNS: Final[tuple[str, ...]] = tuple(f.name for f in fields(_ActorSeedRow))
-"""The persisted columns in DDL and bind order, derived from the row."""
+"""The twelve declared persisted columns in statement/bind order."""
 
 _ACTOR_SEED_COLUMN_LIST: Final[str] = ", ".join(_ACTOR_SEED_COLUMNS)
 
-_SEEDED_COLUMNS: Final[tuple[str, ...]] = _ACTOR_SEED_COLUMNS[1:]
+_SEEDED_COLUMNS: Final[tuple[str, ...]] = tuple(
+    column for column in _ACTOR_SEED_COLUMNS if column != "actor"
+)
 """The row's payload columns; ``actor`` is its key, not a payload value."""
 
-_INSERT_ACTOR_CONFIG_SQL: Final[str] = """
-INSERT INTO "{schema}".actor_config (
-    actor, max_concurrent, max_pending, queue, result_ttl, metadata,
-    retry_base, retry_cap, retry_backoff, retry_jitter,
-    max_attempts, retry_kind
+_INSERT_ACTOR_CONFIG_SQL: Final[str] = (
+    f"{ACTOR_CONFIG_INSERT_SELECT_SQL}\nON CONFLICT (actor) DO NOTHING"
 )
-SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata::jsonb,
-       retry_base, retry_cap, retry_backoff, retry_jitter,
-       max_attempts, retry_kind
-  FROM unnest(
-      $1::text[], $2::int[], $3::int[], $4::text[], $5::float8[], $6::text[],
-      $7::interval[], $8::interval[], $9::text[], $10::float8[],
-      $11::smallint[], $12::text[]
-  ) AS t(actor, max_concurrent, max_pending, queue, result_ttl, metadata,
-         retry_base, retry_cap, retry_backoff, retry_jitter,
-         max_attempts, retry_kind)
-ON CONFLICT (actor) DO NOTHING
-"""
 
 
 def _legacy_actor_seed_row(actor: str) -> _ActorSeedRow:
@@ -433,7 +431,7 @@ def _normalized_metadata(metadata: Mapping[str, object]) -> dict[str, object]:
     value is rejected here rather than surfacing from inside the INSERT (or,
     worse, after ``reset_schema`` has already truncated the schema).
     """
-    return loads(dumps_jsonb_str(dict(metadata)))
+    return normalize_jsonb_value(dict(metadata))
 
 
 def _declared_capacity(value: int | Unset | None) -> int | None:
@@ -553,20 +551,10 @@ def _resolve_actor_seed_rows(actors: object) -> tuple[_ActorSeedRow, ...]:
 
 
 def _actor_seed_bind_values(row: _ActorSeedRow) -> tuple[object, ...]:
-    """The row's bind values in ``_INSERT_ACTOR_CONFIG_SQL``'s unnest order."""
-    return (
-        row.actor,
-        row.max_concurrent,
-        row.max_pending,
-        row.queue,
-        row.result_ttl,
-        dumps_jsonb_str(row.metadata),
-        row.retry_base,
-        row.retry_cap,
-        row.retry_backoff,
-        row.retry_jitter,
-        row.max_attempts,
-        row.retry_kind,
+    """The row's bind values in ``ACTOR_CONFIG_INSERT_SELECT_SQL``'s unnest order."""
+    return tuple(
+        dumps_jsonb_str(row.metadata) if column == "metadata" else getattr(row, column)
+        for column in ACTOR_CONFIG_INSERT_COLUMNS
     )
 
 
@@ -585,6 +573,7 @@ async def _insert_actor_config(
         return
     # One bind array per column, transposed from the rows in statement order.
     bind_arrays = zip(*(_actor_seed_bind_values(row) for row in rows), strict=True)
+    # Schema is _IDENT_RE- or require_schema-validated at every caller; all row values are $N-bound.
     await conn.execute(
         _INSERT_ACTOR_CONFIG_SQL.format(schema=schema),
         *bind_arrays,

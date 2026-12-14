@@ -75,6 +75,7 @@ from taskq._close import (
 from taskq._dsn import dsn_host
 from taskq._forkguard import guarded_connection_class
 from taskq._humantime import humanize_age
+from taskq._json import jsonb_values_equal, normalize_jsonb_value
 from taskq._json import loads as json_loads
 from taskq._reaper import reap_cancelled_child
 from taskq._refs import RefResolutionError, resolve_ref, validate_ref_syntax
@@ -1919,7 +1920,8 @@ def _print_actor_diff(
         )
     else:
         typer.echo(f"  {'queue':<15} {row.queue} (match)")
-    metadata_mismatch = dict(ref.metadata) != row.metadata
+    registered_metadata = normalize_jsonb_value(dict(ref.metadata))
+    metadata_mismatch = not jsonb_values_equal(registered_metadata, row.metadata)
     if metadata_mismatch:
         typer.echo(
             f"  {'metadata':<15} literal={dict(ref.metadata)}  stored={row.metadata}  MISMATCH, "
