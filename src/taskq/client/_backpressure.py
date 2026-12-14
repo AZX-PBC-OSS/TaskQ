@@ -129,21 +129,29 @@ async def _run_grouped(
         reason = f"{cap_name} returned {type(result).__name__}, expected dict[str, int]"
         _warn_read_failed(cap_name, TypeError(reason))
         return None, reason
-    try:
-        grouped = cast("dict[object, object]", result)
-        coerced = {str(k): int(str(v)) for k, v in grouped.items()}
-        if any(count < 0 for count in coerced.values()):
-            raise ValueError("grouped counts must be non-negative")
-    except (TypeError, ValueError) as exc:
-        # Junk count values (a non-integer string, None, a bool, a
-        # non-finite float, a negative count) are degraded data, the same
-        # posture as a failed read: the warning, and no verdict built from
-        # the junk.
-        _warn_read_failed(cap_name, exc)
-        return None, (
-            f"{cap_name} returned a count value that is not a non-negative integer "
-            f"({type(exc).__name__})"
-        )
+    grouped = cast("dict[object, object]", result)
+    coerced: dict[str, int] = {}
+    for k, v in grouped.items():
+        key = str(k)
+        try:
+            count = int(str(v))
+            if count < 0:
+                raise ValueError("grouped counts must be non-negative")
+        except (TypeError, ValueError) as exc:
+            # Junk count values (a non-integer string, None, a bool, a
+            # non-finite float, a negative count) are degraded data, the same
+            # posture as a failed read: log the offending key and avoid
+            # building a verdict from malformed data.
+            detail = f"{cap_name} returned an invalid count for key {key!r}: {exc}"
+            attributed_exc: Exception = (
+                ValueError(detail) if isinstance(exc, ValueError) else TypeError(detail)
+            )
+            _warn_read_failed(cap_name, attributed_exc)
+            return None, (
+                f"{cap_name} returned a count value for key {key!r} that is not a "
+                f"non-negative integer ({type(exc).__name__})"
+            )
+        coerced[key] = count
     return coerced, None
 
 

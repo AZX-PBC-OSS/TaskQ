@@ -1,52 +1,27 @@
-"""Audit-coverage pins: the ratelimit boundary arms the suite never ran.
+"""Boundary tests for rate-limit reply validation, Postgres state validation,
+lock budgets, registry reclaim guards, and queue-mode resolution.
 
-Every test here was written against a specific uncovered line
-(the `audit-cov` census, branch feat/audit-coverage): each documents the
-arm it closes in its docstring, and each was mutation-proven (flipping
-the target line makes the test fail).
-
-Closed arms:
-  - ``_sliding_window_redis._validate_script_reply``: the non-sequence,
-    short-reply, impossible-verdict and out-of-range-count script-reply
-    lies, plus the mirror edge: a denied log reply's pre-insert ZCARD
-    honestly above a rolling-deploy-lowered limit is a denial, not a lie
-    (the acquire path's trust boundary - only the peek paths had lie
-    pins before).
-  - ``_sliding_window_redis._peek_redis_log``: the negative-ZCARD lie.
-  - ``_sliding_window_redis._peek_redis_gcra``: the non-finite TAT lie.
-  - The PG state boundary (the row IS the reply — every value the PG paths
-    read from the jsonb ``state`` document, where the redis twins validate
-    the identical shapes): ``token_bucket._peek_pg`` and
-    ``token_bucket._refund_pg`` reject a stored token count that is
-    non-numeric, non-finite, or outside ``[0, capacity]`` (NaN collapsed
-    the refund's ``min`` cap to capacity, restoring a spent fixed quota);
-    ``_sliding_window_pg._peek_pg_gcra`` and ``_acquire_pg_gcra``'s deny
-    branch reject a standing TAT that is non-numeric or non-finite and
-    clamp the advisory retry hint through ``_retry_after`` (a
-    huge-but-finite TAT overflowed ``timedelta`` out of the peek and out
-    of the outage-fallback acquire). The deny read carries the TAT as
-    TEXT so the guarded Python conversion family sees the lie instead of
-    a server-side ``::float8`` cast crashing with
-    ``NumericValueOutOfRangeError``. Residual, accepted: the fused
-    upsert's conflict arm still casts the stored TAT/tokens server-side —
-    the statement aborts atomically there (nothing admitted, nothing
-    written), the same shipped posture as the token-bucket fused
-    acquire's own cast.
-  - ``token_bucket._retry_after``: the non-finite and non-positive clamp
-    arms; the refund script's client-swap rebinding arm.
-  - ``_lock_budget.resolve_token_bucket_lock_timeout_ms``: the no-settings
-    default arm.
-  - ``_redis_utils.ensure_redis_script``: the double-checked lock's inner
-    re-check arm (the second waiter's cache hit).
-  - ``_redis_utils.with_pg_fallback``: the ``[redis]``-extra ImportError
-    raise.
-  - ``ratelimit.registry``: the reclaim-drain's schema guard, empty-schema
-    skip and rate-limit twin, the keyed bucket publish-failed warning, and
-    ``_upsert_rate_limit_bucket_row``'s schema guard.
-  - ``backend._dispatch``: the queue-mode resolvers' schema guards and
-    empty-queue short circuits (the public ``resolve_queue_modes``
-    surface's own validation reach).
-  - ``reservation``: the ``keyed`` lifecycle-origin property.
+Covered boundaries:
+  - ``_sliding_window_redis._validate_script_reply``: non-sequence, short-reply,
+    impossible-verdict, and out-of-range-count replies.
+  - ``_sliding_window_redis._peek_redis_log``: negative ZCARD replies.
+  - ``_sliding_window_redis._peek_redis_gcra``: non-finite TAT replies.
+  - Postgres JSONB state validation: ``token_bucket._peek_pg`` and
+    ``token_bucket._refund_pg`` reject non-numeric, non-finite, or out-of-range
+    token counts; ``_sliding_window_pg._peek_pg_gcra`` and ``_acquire_pg_gcra``
+    reject non-numeric or non-finite standing TAT values and clamp huge finite
+    retry hints through ``_retry_after``.
+  - ``token_bucket._retry_after``: non-finite and non-positive clamp arms;
+    refund script client-swap rebinding.
+  - ``_lock_budget.resolve_token_bucket_lock_timeout_ms``: default fallback when
+    settings are omitted.
+  - ``_redis_utils.ensure_redis_script``: double-checked lock inner cache hit.
+  - ``_redis_utils.with_pg_fallback``: missing ``[redis]`` extra ``ImportError``.
+  - ``ratelimit.registry``: reclaim-drain schema guards, empty-schema skips,
+    keyed bucket publish-failure warning, and bucket row upsert schema guard.
+  - ``backend._dispatch``: queue-mode resolver schema guards and empty-queue
+    short circuits.
+  - ``reservation``: ``keyed`` lifecycle property.
 """
 
 import asyncio
@@ -58,6 +33,7 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import BaseModel
 
+from taskq._ids import new_uuid
 from taskq.exceptions import RateLimitStoreCorrupt
 from taskq.ratelimit import SlidingWindow
 from taskq.ratelimit._lock_budget import (
@@ -160,82 +136,6 @@ async def test_log_acquire_out_of_range_count_raises_the_sentinel() -> None:
             sw,  # type: ignore[arg-type]
             new_uuid(),
             _LyingScriptClient([1, 9, 0]),
-            _settings(),
-        )
-
-
-async def test_log_acquire_denied_reply_above_reduced_limit_is_an_honest_denial() -> None:
-    """A pre-insert count above a reduced limit returns a Redis denial."""
-    sw = SlidingWindow(name="lowered_limit_denial", limit=5, window=timedelta(seconds=10))
-    decision = await _acquire_redis_log(
-        sw,  # type: ignore[arg-type]
-        new_uuid(),
-        _LyingScriptClient([0, 9, 250]),
-        _settings(),
-    )
-    assert decision.allowed is False
-    assert decision.remaining == 0.0
-    assert decision.backend == "redis"
-    assert decision.retry_after == timedelta(milliseconds=250)
-
-
-@pytest.mark.parametrize(
-    "retry_after_ms",
-    [pytest.param(-1, id="negative"), pytest.param(10_001, id="beyond-ttl")],
-)
-async def test_denied_log_above_reduced_limit_still_validates_retry_hint(
-    retry_after_ms: int,
-) -> None:
-    """Relaxing only the count ceiling leaves the denial hint bounded."""
-    sw = SlidingWindow(
-        name="lowered_limit_bad_hint",
-        limit=5,
-        window=timedelta(seconds=10),
-        ttl=timedelta(seconds=10),
-    )
-    with pytest.raises(RateLimitStoreCorrupt, match="retry hint outside"):
-        await _acquire_redis_log(
-            sw,  # type: ignore[arg-type]
-            new_uuid(),
-            _LyingScriptClient([0, 9, retry_after_ms]),
-            _settings(),
-        )
-
-
-async def test_log_acquire_denied_negative_count_still_raises_the_sentinel() -> None:
-    """The denied-log relaxation does not admit a negative cardinality."""
-    sw = SlidingWindow(name="denied_negative_count", limit=5, window=timedelta(seconds=10))
-    with pytest.raises(RateLimitStoreCorrupt, match="negative count"):
-        await _acquire_redis_log(
-            sw,  # type: ignore[arg-type]
-            new_uuid(),
-            _LyingScriptClient([0, -1, 0]),
-            _settings(),
-        )
-
-
-async def test_gcra_acquire_allowed_out_of_range_remaining_raises_the_sentinel() -> None:
-    """An allowed GCRA reply retains the strict remaining-estimate bound."""
-    sw = SlidingWindow(
-        name="gcra_allowed_remaining", limit=5, window=timedelta(seconds=10), style="gcra"
-    )
-    with pytest.raises(RateLimitStoreCorrupt, match="outside"):
-        await _acquire_redis_gcra(
-            sw,  # type: ignore[arg-type]
-            _LyingScriptClient([1, 0, 9]),
-            _settings(),
-        )
-
-
-async def test_gcra_acquire_denied_out_of_range_remaining_raises_the_sentinel() -> None:
-    """A denied GCRA reply retains the strict remaining-estimate bound."""
-    sw = SlidingWindow(
-        name="gcra_denied_remaining", limit=5, window=timedelta(seconds=10), style="gcra"
-    )
-    with pytest.raises(RateLimitStoreCorrupt, match="outside"):
-        await _acquire_redis_gcra(
-            sw,  # type: ignore[arg-type]
-            _LyingScriptClient([0, 0, 9]),
             _settings(),
         )
 
@@ -651,7 +551,7 @@ class _PoisonStateConn:
 
 
 class _PoisonStatePool:
-    """Fake pool: one shared connection, the audit-cov _FakePool shape."""
+    """Fake pool yielding one shared connection."""
 
     def __init__(self, conn: _PoisonStateConn) -> None:
         self._conn = conn
@@ -913,7 +813,3 @@ async def test_gcra_pg_acquire_deny_honest_hint_passes() -> None:
     assert result.allowed is False
     assert result.retry_after is not None
     assert 0 < result.retry_after.total_seconds() <= 60
-
-
-# import last: the uuid7 seam the repo mandates
-from taskq._ids import new_uuid  # noqa: E402

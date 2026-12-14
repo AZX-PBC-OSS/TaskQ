@@ -404,15 +404,17 @@ async def test_redis_time_lie_raises_the_sentinel() -> None:
 
 
 async def test_sliding_window_huge_retry_hint_routes_to_fallback() -> None:
-    """The denial-path lie of a huge ``retry_after_ms`` was a hard
-    ``OverflowError`` crash (``timedelta`` cannot hold it) before the
-    boundary existed; now it routes to the PG fallback like an outage.
-    Both styles' field orders are pinned (log: count then hint; GCRA:
-    hint then count).
+    """Corrupt sliding-window script replies route to the PG fallback like an
+    outage instead of crashing or trusting the reply. Log-style denials keep
+    the strict TTL ceiling on ``retry_after_ms``, while GCRA replies still
+    reject negative, non-finite, non-numeric, and over-TTL allowed hints.
     """
     for style, reply in [
         ("log", [0, b"5", b"99999999999999999999"]),
-        ("gcra", [0, b"99999999999999999999", b"1"]),
+        ("gcra", [1, b"99999999999999999999", b"1"]),  # huge hint on allowed reply
+        ("gcra", [0, b"-1", b"0"]),  # negative GCRA denial hint
+        ("gcra", [0, float("inf"), b"0"]),  # non-finite GCRA denial hint
+        ("gcra", [0, b"bogus", b"0"]),  # non-numeric GCRA denial hint
         ("log", [b"junk", b"1", b"1"]),
         ("gcra", [0, b"1", b"bogus"]),
         ("log", [0, b"-999", b"-5"]),  # the negative-count lie
@@ -433,6 +435,38 @@ async def test_sliding_window_huge_retry_hint_routes_to_fallback() -> None:
         )
         assert decision.backend == "postgres", f"style={style} reply={reply!r}"
         await client.aclose()
+
+
+@pytest.mark.parametrize(
+    ("retry_after_ms", "expected_retry"),
+    [
+        # Honest old-window TAT after shrinking window: exceeds 120_000 ms TTL.
+        pytest.param(b"306000", timedelta(seconds=306), id="honest-old-window-tat"),
+        # Huge synthetic denial hints clamp to the advisory ceiling without overflowing.
+        pytest.param(b"99999999999999999999", timedelta(days=365), id="huge-bytes-hint"),
+        pytest.param(10**400, timedelta(days=365), id="huge-int-hint"),
+    ],
+)
+async def test_sliding_window_gcra_denial_hint_beyond_ttl_clamps_without_fallback(
+    retry_after_ms: object,
+    expected_retry: timedelta,
+) -> None:
+    """Non-negative GCRA denial hints beyond the current TTL stay Redis denials
+    and clamp through ``_retry_after`` instead of raising
+    ``RateLimitStoreCorrupt`` or falling back to Postgres."""
+    sw = SlidingWindow(
+        name="gcra_clamp", limit=5, window=timedelta(seconds=60), backend="redis", style="gcra"
+    )
+    client, _script = _lying_redis_client([0, retry_after_ms, b"0"])
+    pool = _FakePgPool()
+    decision = await sw.acquire(
+        redis_client=client, pg_pool=pool, clock=SystemClock(), settings=_settings()
+    )
+    assert decision.allowed is False
+    assert decision.backend == "redis"
+    assert decision.remaining == 0.0
+    assert decision.retry_after == expected_retry
+    await client.aclose()
 
 
 async def test_sliding_window_gcra_non_utf8_tat_echo_routes_to_fallback() -> None:

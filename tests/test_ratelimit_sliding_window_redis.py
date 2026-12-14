@@ -160,7 +160,9 @@ async def test_log_lowered_limit_honest_denial_without_pg_fallback(
         assert r.retry_after > timedelta(0)
 
         row_count = await module_pg_pool.fetchval(
-            f'SELECT count(*) FROM "{module_pg_schema.schema_name}".rate_limit_window_entries'  # noqa: S608  # Why: schema is the fixture-derived test identifier; no caller value is interpolated.
+            f'SELECT count(*) FROM "{module_pg_schema.schema_name}".rate_limit_window_entries '  # noqa: S608  # Why: schema is the fixture-derived test identifier; bucket_name is $1-bound.
+            "WHERE bucket_name = $1",
+            after_deploy.name,
         )
         assert row_count == 0, "an honest Redis denial must never write PG window rows"
         fallback_warnings = [
@@ -168,6 +170,73 @@ async def test_log_lowered_limit_honest_denial_without_pg_fallback(
         ]
         assert fallback_warnings == [], (
             f"a healthy Redis denial must not fall back to PG; got {fallback_warnings}"
+        )
+    finally:
+        await client.aclose()
+
+
+async def test_gcra_window_shrink_honest_denial_without_pg_fallback(
+    redis_url: str,
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+    structlog_capture: list[Any],
+) -> None:
+    """Shrinking a GCRA window while an earlier TAT is live keeps consecutive
+    denials on Redis without falling back to PostgreSQL or writing its bucket
+    table."""
+    settings = WorkerSettings.load_from_dict(
+        {
+            "pg_dsn": module_pg_schema.pg_dsn,
+            "schema_name": module_pg_schema.schema_name,
+            "redis_url": redis_url,
+        },
+    )
+    client = await _make_client(redis_url)
+    clock = SystemClock()
+    name = f"sw_gcra_shrink_{new_base62()}"
+
+    # Before deploy: 1-hour window -> one acquire writes a TAT ~6 minutes ahead.
+    before_deploy = SlidingWindow(
+        name=name, limit=10, window=timedelta(hours=1), backend="redis", style="gcra"
+    )
+    # After deploy: 1-minute window -> derived TTL is 120_000 ms, shorter than
+    # the honest wait derived from the live TAT.
+    after_deploy = SlidingWindow(
+        name=name, limit=10, window=timedelta(seconds=60), backend="redis", style="gcra"
+    )
+
+    try:
+        first = await before_deploy.acquire(
+            redis_client=client, pg_pool=module_pg_pool, clock=clock, settings=settings
+        )
+        assert first.allowed is True
+        assert first.backend == "redis"
+
+        redis_key = f"taskq:{module_pg_schema.schema_name}:sw_gcra:{{{name}}}"
+        observed: list[tuple[bool, str]] = []
+        for _ in range(3):
+            decision = await after_deploy.acquire(
+                redis_client=client, pg_pool=module_pg_pool, clock=clock, settings=settings
+            )
+            observed.append((decision.allowed, decision.backend))
+            assert decision.remaining == 0.0
+            assert decision.retry_after is not None
+            assert decision.retry_after > timedelta(0)
+
+        assert observed == [(False, "redis")] * 3
+        assert await client.get(redis_key) is not None
+
+        pg_rows = await module_pg_pool.fetchval(
+            f'SELECT count(*) FROM "{module_pg_schema.schema_name}".rate_limit_buckets '  # noqa: S608  # Why: schema is the fixture-derived test identifier; bucket_name is $1-bound.
+            "WHERE bucket_name = $1",
+            after_deploy.name,
+        )
+        assert pg_rows == 0, "an honest GCRA denial must never write PG bucket rows"
+        fallback_warnings = [
+            e for e in structlog_capture if e.get("event") == "rate-limit-redis-fallback"
+        ]
+        assert fallback_warnings == [], (
+            f"a healthy GCRA denial must not fall back to PG; got {fallback_warnings}"
         )
     finally:
         await client.aclose()

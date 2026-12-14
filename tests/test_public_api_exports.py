@@ -785,6 +785,27 @@ def test_client_not_open_error_is_public_in_exceptions_module() -> None:
     assert "ClientNotOpenError" not in taskq.__all__
 
 
+def test_rate_limit_bucket_kind_conflict_error_export_and_hierarchy() -> None:
+    """``RateLimitBucketKindConflictError`` is one class across
+    ``taskq.exceptions`` and ``taskq.ratelimit``, subclasses ``RuntimeError``
+    outside ``RateLimitDependencyUnavailable``, and stays off frozen
+    ``taskq.__all__``."""
+    import taskq.exceptions as exc_mod
+    import taskq.ratelimit as ratelimit_mod
+
+    assert "RateLimitBucketKindConflictError" in exc_mod.__all__
+    assert "RateLimitBucketKindConflictError" in ratelimit_mod.__all__
+    assert (
+        exc_mod.RateLimitBucketKindConflictError is ratelimit_mod.RateLimitBucketKindConflictError
+    )
+    assert issubclass(exc_mod.RateLimitBucketKindConflictError, RuntimeError)
+    assert not issubclass(
+        exc_mod.RateLimitBucketKindConflictError,
+        exc_mod.RateLimitDependencyUnavailable,
+    )
+    assert "RateLimitBucketKindConflictError" not in taskq.__all__
+
+
 # -- All __all__ entries are importable --
 
 

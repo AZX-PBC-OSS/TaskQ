@@ -61,7 +61,7 @@ from taskq._advisory import (
 from taskq.backend._protocol import RateLimitBackend
 from taskq.backend._records import jsonb_param, jsonb_to_dict
 from taskq.backend.clock import Clock
-from taskq.exceptions import RateLimitStoreCorrupt
+from taskq.exceptions import RateLimitBucketKindConflictError, RateLimitStoreCorrupt
 from taskq.ratelimit._config_validation import (
     require_non_negative_float,
     require_positive_float,
@@ -1280,8 +1280,9 @@ class TokenBucket:
         row is neither overwritten nor relabelled. A refusal updates
         nothing, so ``RETURNING`` yields no row; only then does a follow-up
         ``SELECT kind`` run (one extra read, never on the happy path) and
-        raise :class:`RuntimeError` naming the colliding kind, the same loud
-        misconfiguration refusal the GCRA arm gives for the opposite order.
+        raise :class:`RateLimitBucketKindConflictError` naming the colliding
+        kind, the same loud non-retryable misconfiguration refusal the GCRA arm
+        gives for the opposite order.
         """
         pg_pool, schema = _require_pg(pg_pool, settings, "postgres backend")
         lock_timeout_ms = resolve_token_bucket_lock_timeout_ms(
@@ -1441,10 +1442,10 @@ class TokenBucket:
                 # error rather than a denial, because no admission amount would
                 # ever succeed against this row and silently denying would read
                 # as an ordinary empty bucket forever.
-                raise RuntimeError(
-                    f"bucket_name {self._name!r} is already registered with "
-                    f"kind={kind_row['kind']!r}; refusing to corrupt prior state. "
-                    f"Rename one of the colliding registrations."
+                raise RateLimitBucketKindConflictError(
+                    self._name,
+                    expected_kind="token_bucket",
+                    actual_kind=str(kind_row["kind"]),
                 )
             # Defensive denial: RETURNING yields the written row in both normal
             # arms, so a write we did not observe is never an admission (and a

@@ -25,7 +25,7 @@ from taskq._advisory import (
     acquire_advisory_xact_lock_bounded,
 )
 from taskq.backend._records import jsonb_to_dict
-from taskq.exceptions import RateLimitStoreCorrupt
+from taskq.exceptions import RateLimitBucketKindConflictError, RateLimitStoreCorrupt
 from taskq.ratelimit._decision_log import log_decision
 from taskq.ratelimit._dependency_guards import _require_pg
 from taskq.ratelimit._lock_budget import resolve_sliding_window_lock_timeout_ms
@@ -544,7 +544,7 @@ async def _acquire_pg_gcra(
     # misconfiguration refusal: a token-bucket row under this name
     # fails the guard exactly as the pre-fused SELECT's kind check
     # raised, and the follow-up read below distinguishes the two
-    # no-row causes (kind mismatch -> RuntimeError; otherwise denial).
+    # no-row causes (kind mismatch -> RateLimitBucketKindConflictError; otherwise denial).
     #
     # statement_timestamp() (stable) is the arithmetic's clock: the
     # WHERE's allowance test and the set's tat advance are separate
@@ -672,10 +672,10 @@ async def _acquire_pg_gcra(
         async with pg_pool.acquire() as conn:
             deny_row = await conn.fetchrow(deny_read_sql, self._name)
         if deny_row is not None and deny_row["kind"] != "gcra":
-            raise RuntimeError(
-                f"bucket_name {self._name!r} is already registered with "
-                f"kind={deny_row['kind']!r}; refusing to corrupt prior state. "
-                f"Rename one of the colliding registrations."
+            raise RateLimitBucketKindConflictError(
+                self._name,
+                expected_kind="gcra",
+                actual_kind=str(deny_row["kind"]),
             )
         if deny_row is not None:
             now_seconds = float(deny_row["now_s"])

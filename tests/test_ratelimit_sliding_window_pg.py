@@ -29,6 +29,7 @@ import pytest
 from taskq._ids import new_base62, new_uuid
 from taskq.backend._records import jsonb_to_dict
 from taskq.backend.clock import SystemClock
+from taskq.exceptions import RateLimitBucketKindConflictError
 from taskq.ratelimit import SlidingWindow
 from taskq.ratelimit._sliding_window_pg import (
     _acquire_pg_gcra,
@@ -935,8 +936,11 @@ async def test_acquire_gcra_kind_collision_race_on_upsert() -> None:
         fetchrow_returns=[None, {"kind": "token_bucket", "tat": 0.0, "now_s": 0.0}]
     )
 
-    with pytest.raises(RuntimeError, match="collide_race"):
+    with pytest.raises(RateLimitBucketKindConflictError, match="collide_race") as refusal:
         await _acquire_pg_gcra(sw, fake_pool, _fake_settings())  # type: ignore[arg-type]
+    assert isinstance(refusal.value, RuntimeError)
+    assert refusal.value.expected_kind == "gcra"
+    assert refusal.value.actual_kind == "token_bucket"
 
 
 # ── The mock-subtraction conversions (the fake arms' survivors) ────────

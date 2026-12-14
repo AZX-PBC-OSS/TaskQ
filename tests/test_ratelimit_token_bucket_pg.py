@@ -16,6 +16,7 @@ import pytest
 
 from taskq._ids import new_base62
 from taskq.backend.clock import SystemClock
+from taskq.exceptions import RateLimitBucketKindConflictError
 from taskq.ratelimit import SlidingWindow, TokenBucket
 from taskq.ratelimit.decision import RateLimitDecision
 from taskq.settings import WorkerSettings
@@ -615,9 +616,13 @@ async def test_token_bucket_acquire_refuses_a_gcra_bucket_name(
     before = await _gcra_registered_row(module_pg_schema, module_pg_pool, name)
 
     tb = TokenBucket(name=name, capacity=5, refill_per_second=1.0, backend="postgres")
-    with pytest.raises(RuntimeError) as refusal:
+    with pytest.raises(RateLimitBucketKindConflictError) as refusal:
         await tb.acquire(pg_pool=module_pg_pool, settings=_settings(module_pg_schema))
 
+    assert isinstance(refusal.value, RuntimeError)
+    assert refusal.value.bucket_name == name
+    assert refusal.value.expected_kind == "token_bucket"
+    assert refusal.value.actual_kind == "gcra"
     message = str(refusal.value)
     assert name in message, f"the refusal must name the bucket: {message!r}"
     assert "'gcra'" in message, f"the refusal must name the colliding kind: {message!r}"
@@ -650,9 +655,13 @@ async def test_gcra_window_acquire_refuses_a_token_bucket_name(
         backend="postgres",
         style="gcra",
     )
-    with pytest.raises(RuntimeError) as refusal:
+    with pytest.raises(RateLimitBucketKindConflictError) as refusal:
         await sliding_window.acquire(pg_pool=module_pg_pool, settings=settings)
 
+    assert isinstance(refusal.value, RuntimeError)
+    assert refusal.value.bucket_name == name
+    assert refusal.value.expected_kind == "gcra"
+    assert refusal.value.actual_kind == "token_bucket"
     message = str(refusal.value)
     assert name in message, f"the refusal must name the bucket: {message!r}"
     assert "'token_bucket'" in message, f"the refusal must name the colliding kind: {message!r}"
@@ -687,11 +696,13 @@ async def test_concurrent_first_acquires_keep_one_kind_and_refuse_the_other(
 
     if isinstance(token_outcome, RateLimitDecision):
         assert token_outcome.allowed is True
-        assert type(gcra_outcome) is RuntimeError
+        assert isinstance(gcra_outcome, RateLimitBucketKindConflictError)
+        assert isinstance(gcra_outcome, RuntimeError)
         assert "'token_bucket'" in str(gcra_outcome)
         expected_kind = "token_bucket"
     else:
-        assert type(token_outcome) is RuntimeError
+        assert isinstance(token_outcome, RateLimitBucketKindConflictError)
+        assert isinstance(token_outcome, RuntimeError)
         assert "'gcra'" in str(token_outcome)
         assert isinstance(gcra_outcome, RateLimitDecision)
         assert gcra_outcome.allowed is True

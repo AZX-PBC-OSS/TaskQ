@@ -125,9 +125,12 @@ class BackpressureSnapshot(BaseModel):
 
     Returned by ``JobsClient.backpressure()`` / ``TaskQ.backpressure()``.
     One :class:`QueueBackpressure` entry per requested queue;
-    ``parent_id`` is the fan-out parent whose pending children the
-    verdicts include (explicit or ambient — the worker's parent
-    context), ``None`` when no parent is in play.
+    ``parent_id`` selects the fan-out parent for each entry's reported
+    :attr:`~QueueBackpressure.children_depth` count (explicit or ambient
+    from the worker's parent context), or ``None`` when no parent is in
+    play. The reported children count does not directly alter queue
+    verdicts, which are computed from the routing actors' admission
+    loads against their stored caps.
 
     AS-OF semantics, carried explicitly (a snapshot that does not say
     how old it is would be a lie by omission): :attr:`as_of` is the

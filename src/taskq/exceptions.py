@@ -58,6 +58,7 @@ __all__ = [
     "PgCapabilityProbeError",
     "ProgressTooLarge",
     "ProgressTreeTooLargeError",
+    "RateLimitBucketKindConflictError",
     "RateLimitCostError",
     "RateLimitCostExceededError",
     "RateLimitDependencyUnavailable",
@@ -1091,6 +1092,40 @@ class RateLimitCostExceededError(RateLimitCostError):
         self.bucket_name = bucket_name
         self.requested = requested
         self.capacity = capacity
+
+
+class RateLimitBucketKindConflictError(RuntimeError):
+    """A PostgreSQL rate-limit bucket name collided with a row of another kind.
+
+    ``TokenBucket`` and GCRA ``SlidingWindow`` share the ``rate_limit_buckets``
+    table keyed by ``bucket_name`` and discriminated by ``kind``. Acquiring a
+    name already owned by the other primitive refuses without touching that row
+    so existing admission state is never overwritten or relabelled.
+
+    Subclasses :class:`RuntimeError` deliberately so existing ``except
+    RuntimeError`` handlers continue to catch it, while remaining outside
+    :class:`RateLimitDependencyUnavailable` because a bucket-kind collision is
+    a permanent configuration mismatch rather than a transient store outage.
+    Registered in :data:`~taskq.retry.BUILTIN_NON_RETRYABLE_EXCEPTIONS` so
+    affected jobs reach terminal failure immediately under both transient and
+    indefinite retry policies.
+    """
+
+    def __init__(
+        self,
+        bucket_name: str,
+        *,
+        expected_kind: str,
+        actual_kind: str,
+    ) -> None:
+        self.bucket_name = bucket_name
+        self.expected_kind = expected_kind
+        self.actual_kind = actual_kind
+        super().__init__(
+            f"bucket_name {bucket_name!r} is already registered with "
+            f"kind={actual_kind!r}; refusing to corrupt prior state. "
+            "Rename one of the colliding registrations."
+        )
 
 
 class RateLimitDependencyUnavailable(RuntimeError):

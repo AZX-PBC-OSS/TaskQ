@@ -142,9 +142,9 @@ Raises `ValueError` if `limit` is not an integer `>= 1`, `window` is not a `time
 
 !!! note "Window boundary counts differ by style and backend"
 
-    `style="log"` enforces a hard admission ceiling: it records a new request only when fewer than `limit` entries are live. After a rolling deploy lowers `limit`, entries recorded under the old limit can remain live above the new ceiling; acquires deny normally until enough entries age out, rather than treating the stored count as corruption.
+    `style="log"` enforces a hard admission ceiling: it records a new request only when fewer than `limit` entries are live. After a rolling deploy lowers `limit`, entries recorded under the old limit can remain live above the new ceiling; acquires deny normally until enough entries age out, rather than treating the stored count as corruption. Similarly, when a rolling deploy shortens `window` or `ttl` on a live Redis GCRA bucket, an existing theoretical arrival time (TAT) written under the older configuration can legitimately produce a denial wait longer than the new key TTL; TaskQ keeps that denial on Redis and clamps its advisory `retry_after` hint instead of treating the reply as store corruption or falling back to Postgres.
 
-    Deployed Redis and Postgres pure-GCRA intentionally admit up to `limit + 1` requests at a window boundary: the algorithm's burst bound is `(window + arrival spread) / emission_interval + 1`, so the boundary cell admits one extra request. Do not assert an exact `limit` ceiling against GCRA-backed buckets in tests or alerting; assert `<= limit + 1`.
+    Deployed Redis and Postgres pure-GCRA intentionally admit up to `limit + 1` requests at a zero-spread window boundary: the algorithm's burst bound is `int((window + arrival spread) / emission_interval) + 1`, so even at zero arrival spread the boundary cell admits one extra request, and any non-zero arrival spread over a burst adds additional emissions proportionally. Do not assert an exact `limit` ceiling (or an uncalibrated `limit + 1` bound under concurrent or spread-out arrivals) against GCRA-backed buckets in tests or alerting; calibrate the assertion or alert threshold to `int((window + arrival spread) / emission_interval) + 1` (which simplifies to `limit + 1` only when arrival spread is zero).
 
     `backend="memory"` is a stricter test twin: its GCRA also caps the in-window count at `limit`, so memory-backed runs can deny one request earlier than a deployed Redis or Postgres run at the same boundary.
 
@@ -875,9 +875,15 @@ For full `FakeClock` walkthroughs, see
     table on `backend="postgres"` (and on either primitive's Redis-to-Postgres
     fallback), discriminated by a `kind` column. Give each primitive its own
     name: a `TokenBucket` acquiring a name a GCRA window already owns, or the
-    reverse, raises `RuntimeError` naming the colliding kind instead of touching
-    the other primitive's row, and `peek`, `refund`, and `reset` never read,
-    overwrite, or delete a row of the other kind.
+    reverse, raises `RateLimitBucketKindConflictError` (a `RuntimeError`
+    subclass registered as built-in non-retryable, so affected jobs fail
+    terminally under both `transient` and `indefinite` retry policies) naming
+    the colliding kind instead of touching the other primitive's row.
+    `peek`, `refund`, and `reset` are also scoped to their own `kind` and never
+    read, overwrite, or delete a row of the other kind (so on a collided name,
+    `peek` reports a full bucket and `reset` is a no-op against the foreign
+    row). Existing rows are not automatically rewritten; rename one of the
+    colliding registrations.
 
 !!! warning "Redis backend without the `[redis]` extra"
     Creating a `TokenBucket(backend="redis")` or `SlidingWindow(backend="redis")`

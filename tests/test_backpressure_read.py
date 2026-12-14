@@ -312,6 +312,76 @@ async def test_malformed_actor_counts_degrade_cleanly_with_a_warning(
     failures = [e for e in logs if e["event"] == "backpressure-read-failed"]
     assert len(failures) == 1
     assert failures[0]["read"] == "count_pending_jobs"
+    if isinstance(junk_counts, dict):
+        assert "test_actor" in (entry.reason or "")
+        assert "test_actor" in failures[0]["error"]
+
+
+class _JunkDepthBackend(InMemoryBackend):
+    """One healthy grouped queue depth and one malformed value."""
+
+    async def count_pending_jobs_by_queue(self, queues: list[str]) -> dict[str, int]:
+        return cast("dict[str, int]", {"queue_one": 2, "queue_two": "junk"})
+
+
+async def test_malformed_depth_count_warning_names_the_offending_queue() -> None:
+    """When a grouped depth read degrades on one malformed entry, the warning
+    event identifies the offending queue key while preserving the actor-scoped
+    verdict."""
+    backend = _JunkDepthBackend(FakeClock(_NOW))
+    backend.register_actor_config(actor="test_actor", queue="queue_one", max_pending=5)
+    await _seed_pending(backend, "queue_one", 1)
+
+    client = JobsClient(backend)
+    with structlog.testing.capture_logs() as logs:
+        entry = (await client.backpressure(["queue_one"])).queues["queue_one"]
+
+    assert entry.depth is None
+    assert entry.state == "ok"
+    assert entry.reason is None
+
+    failures = [e for e in logs if e["event"] == "backpressure-read-failed"]
+    assert len(failures) == 1
+    assert failures[0]["read"] == "count_pending_jobs_by_queue"
+    assert "queue_two" in failures[0]["error"], failures[0]
+
+
+def _mixed_resolution_backend() -> InMemoryBackend:
+    """Two actors route one queue: ``capped`` has a stored cap while
+    ``literal_only`` enforces only its code-side ``@actor`` literal."""
+    backend = InMemoryBackend(FakeClock(_NOW))
+    backend.register_actor_config(actor="capped", queue="q", max_pending=2)
+    backend.register_actor_config(actor="literal_only", queue="q", max_pending=None)
+    return backend
+
+
+async def test_mixed_resolution_proven_over_from_the_resolved_sibling() -> None:
+    """A resolved routing actor at or above its cap proves ``over`` with its
+    binding fields even when a sibling actor's cap is unresolved."""
+    backend = _mixed_resolution_backend()
+    await _seed_pending(backend, "q", 2, actor="capped")
+
+    entry = (await JobsClient(backend).backpressure(["q"])).queues["q"]
+    assert entry.state == "over", (entry.state, entry.reason)
+    assert entry.binding_actor == "capped"
+    assert entry.effective_max_pending == 2
+    assert entry.admission_load == 2
+    assert entry.reason is None
+
+
+async def test_mixed_resolution_below_cap_withholds_ok() -> None:
+    """When a resolved routing actor is below its cap but a sibling enforces
+    only an unresolved ``@actor`` literal, the verdict stays ``unknown``."""
+    backend = _mixed_resolution_backend()
+    await _seed_pending(backend, "q", 1, actor="capped")
+
+    entry = (await JobsClient(backend).backpressure(["q"])).queues["q"]
+    assert entry.state == "unknown", (entry.state, entry.reason)
+    assert entry.binding_actor == "capped"
+    assert entry.effective_max_pending == 2
+    assert entry.admission_load == 1
+    assert entry.reason is not None
+    assert "@actor literal" in entry.reason
 
 
 async def test_actor_count_failure_reason_scopes_to_queues_with_resolvable_actors() -> None:
