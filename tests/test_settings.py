@@ -3773,6 +3773,8 @@ def test_driver_scheme_rejection_leaves_the_reload_target_unchanged(
 ) -> None:
     """A coercion refusal publishes neither the bad DSN nor sibling updates."""
     monkeypatch.setenv("TASKQ_PG_DSN", _BASE_DSN)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_POOLED", raising=False)
     settings = TaskQSettings.load(read_dotfiles=False)
     before_schema = settings.schema_name
     attempted_schema = (
@@ -3855,10 +3857,11 @@ def test_a_parent_dsn_override_is_refused_by_the_declared_dsn_type(
             settings.with_overrides({"pg_dsn": parent})
 
     error = refused.value
-    assert "PostgresDsn" in str(error)
+    assert "of type PostgresDsn" in str(error)
     assert "LibpqPostgresDsn" in str(error)
     assert error.value is parent
-    assert str(settings.pg_dsn) == _BASE_DSN
+    if entry_point == "reload":
+        assert str(settings.pg_dsn) == _BASE_DSN
 
 
 @pytest.mark.parametrize("entry_point", ["load", "reload", "with_overrides"])

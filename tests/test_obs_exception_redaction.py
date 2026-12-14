@@ -2999,7 +2999,9 @@ def test_postgres_dsn_refusals_render_input_free_for_raw_strings_and_typed_overr
 
     caller_dsn = PostgresDsn(f"postgresql://u:{secret}@{host}/db")
     with pytest.raises(TypeCoercionError) as override_refused:
-        TaskQSettings.load(read_dotfiles=False, overrides={"pg_dsn": caller_dsn})
+        TaskQSettings.load(
+            read_dotfiles=False, read_environ=False, overrides={"pg_dsn": caller_dsn}
+        )
     override_error = override_refused.value
     # Precondition: this path echoes the caller's own instance, host included.
     assert secret in str(override_error.value)
