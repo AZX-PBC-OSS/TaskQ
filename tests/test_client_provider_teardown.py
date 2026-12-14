@@ -912,6 +912,48 @@ async def test_a_hung_provider_close_times_out_without_blocking_its_sibling(
     assert sibling_started_while_pg_parked == [True]
 
 
+# ── Modelled close bound ──────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("close_pg", "close_redis", "shared", "expected"),
+    [
+        pytest.param(False, False, False, 6.0, id="no-delegation"),
+        pytest.param(True, False, False, 11.0, id="pg-delegated"),
+        pytest.param(False, True, False, 11.0, id="redis-delegated"),
+        pytest.param(True, True, False, 11.0, id="both-delegated"),
+        pytest.param(True, True, True, 11.0, id="both-delegated-shared-identity"),
+    ],
+)
+async def test_the_modelled_close_bound_covers_the_delegated_provider_phase(
+    env: _TeardownEnv, close_pg: bool, close_redis: bool, shared: bool, expected: float
+) -> None:
+    """6 s while close() runs one bounded phase, 11 s once a delegated provider
+    phase follows it.
+
+    Stable before ``open()``, while open, and after ``close()``: the bound
+    derives from the constructor's opt-ins rather than from live handles, so a
+    host can size its lifespan against it before it decides how long to allow
+    shutdown. Delegating both stores is still one phase, because the providers
+    close together, and one shared instance is still one provider.
+    """
+    pg_provider = _LifecycleProvider("pg")
+    redis_provider = pg_provider if shared else _LifecycleProvider("redis")
+    tq = env.make_client(
+        pg_provider=pg_provider,
+        redis_provider=redis_provider,
+        close_pg_provider=close_pg,
+        close_redis_provider=close_redis,
+    )
+    assert tq.worst_case_close_timeout == expected
+
+    await tq.open()
+    assert tq.worst_case_close_timeout == expected
+
+    await tq.close()
+    assert tq.worst_case_close_timeout == expected
+
+
 # ── Failed or cancelled open() and rotation isolation ─────────────────
 
 
@@ -1119,7 +1161,11 @@ async def test_cancelling_open_during_the_pool_probe_drains_the_pool_before_the_
         await asyncio.wait_for(probe_entered.wait(), timeout=5.0)
         open_task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await open_task
+            try:
+                await open_task
+            finally:
+                # A host's cleanup runs after open()'s own cancelled cleanup.
+                await tq.close()
     finally:
         await asyncio.gather(open_task, return_exceptions=True)
 
@@ -1128,6 +1174,107 @@ async def test_cancelling_open_during_the_pool_probe_drains_the_pool_before_the_
     assert provider.close_calls == 1
     with pytest.raises(RuntimeError, match="cannot be opened after close"):
         await tq.open()
+
+
+async def test_a_host_try_finally_close_tolerates_a_failed_open(env: _TeardownEnv) -> None:
+    """The host pattern ``try: await client.open() finally: await client.close()``.
+
+    A failed ``open()`` already drained and released everything before it
+    re-raised, so the caller's ``close()`` in ``finally`` finds nothing left to
+    release: the provider closes exactly once and the call still succeeds. The
+    client keeps serving one lifecycle, so a later ``open()`` refuses before it
+    invokes any factory.
+    """
+
+    def _refuse(_idx: int) -> _PoolDouble:
+        raise RuntimeError("pool build refused")
+
+    provider = _LifecycleProvider("pg")
+    tq = env.make_client(pg_provider=provider, close_pg_provider=True, pool_builder=_refuse)
+
+    calls_before_finally: int | None = None
+    with pytest.raises(RuntimeError, match="pool build refused"):
+        try:
+            await tq.open()
+        finally:
+            calls_before_finally = provider.close_calls
+            await tq.close()
+
+    assert calls_before_finally == 1
+    assert provider.close_calls == 1
+    assert env.create_pool_calls == 1
+
+    # A third close, outside the finally, stays a no-op for the provider too.
+    await tq.close()
+    assert provider.close_calls == 1
+
+    with pytest.raises(RuntimeError, match="cannot be opened after close"):
+        await tq.open()
+    assert env.create_pool_calls == 1
+
+
+async def test_close_waits_for_cancelled_scheduled_rotation_provisional_pool_close(
+    env: _TeardownEnv,
+) -> None:
+    """Cancelling an in-flight scheduled rotation before publication waits for
+    its provisional pool close before phase one and phase two drains start."""
+    probe_entered = asyncio.Event()
+    provisional_close_gate = asyncio.Event()
+    live_close_gate = asyncio.Event()
+    provider = _LifecycleProvider("pg", events=env.events)
+
+    def _build_pool(idx: int) -> _PoolDouble:
+        if idx == 0:
+            return _PoolDouble(events=env.events, name="pool:0", close_gate=live_close_gate)
+        return _PoolDouble(
+            events=env.events,
+            name=f"pool:{idx}",
+            probe_entered=probe_entered,
+            close_gate=provisional_close_gate,
+        )
+
+    tq = env.make_client(
+        pg_provider=provider,
+        close_pg_provider=True,
+        record_resources=True,
+        pool_builder=_build_pool,
+        reload_interval=0.01,
+    )
+
+    await tq.open()
+    close_task: asyncio.Task[None] | None = None
+    try:
+        # Wait for the scheduled rotation to build pool:1 and park in its
+        # pre-publication floor probe.
+        await asyncio.wait_for(probe_entered.wait(), timeout=5.0)
+        assert len(env.pools) == 2
+
+        close_task = asyncio.create_task(tq.close())
+        await asyncio.wait_for(env.pools[1].close_entered.wait(), timeout=5.0)
+        # Let any runnable tasks advance; phase one must not start until the
+        # cancelled rotation's provisional pool close finishes.
+        await asyncio.sleep(0)
+        assert not close_task.done()
+        assert not env.pools[0].close_entered.is_set()
+        assert provider.close_calls == 0
+
+        provisional_close_gate.set()
+        await asyncio.wait_for(env.pools[0].close_entered.wait(), timeout=5.0)
+        assert env.pools[1].closed.is_set()
+        assert provider.close_calls == 0
+
+        live_close_gate.set()
+        await asyncio.wait_for(close_task, timeout=5.0)
+    finally:
+        provisional_close_gate.set()
+        live_close_gate.set()
+        if close_task is not None:
+            await asyncio.gather(close_task, return_exceptions=True)
+
+    assert env.events == ["pool:1", "pool:1:closed", "pool:0", "pool:0:closed", "provider:pg"]
+    assert env.pools[1].closed.is_set()
+    assert env.pools[0].closed.is_set()
+    assert provider.close_calls == 1
 
 
 async def test_a_failed_rotation_keeps_the_providers_open_until_close(env: _TeardownEnv) -> None:

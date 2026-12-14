@@ -1669,7 +1669,10 @@ logged (`provider-teardown-close-error` / `provider-teardown-close-timeout`,
 with `offloaded=True` when an offloaded sync release outlived the `await`
 bound and may still delay executor or process shutdown) and never raised, so
 one wedged provider cannot stop its sibling. Repeated and concurrent `close()`
-calls release each provider once.
+calls release each provider once, and `tq.worst_case_close_timeout` reports
+the modelled total those two phases add up to (see the
+[FastAPI lifespan example](#fastapi-lifespan-example) for sizing a deadline
+around it).
 
 One instance serving both stores (`pg_provider is redis_provider`, as above) is
 released exactly once, under any opt-in combination of the two flags.
@@ -1814,6 +1817,7 @@ myapp.auth:make_provider` (also `migrate status`, and `ui serve
 ## FastAPI lifespan example
 
 ```python
+import asyncio
 from contextlib import asynccontextmanager
 from azure.identity.aio import DefaultAzureCredential
 from taskq import TaskQ
@@ -1844,8 +1848,23 @@ async def lifespan(app):
         app.state.tq = tq
         yield
     finally:
-        await tq.close()
+        # Provider teardown is close()'s second bounded phase, so this client's
+        # modelled tail is 11s, not 5s: a 5s deadline would cancel the pool
+        # maintenance drain or the provider release halfway through.
+        async with asyncio.timeout(tq.worst_case_close_timeout + 5.0):
+            await tq.close()
 ```
+
+`tq.worst_case_close_timeout` is 11 s here (6 s for a client that keeps its
+providers caller-owned), and it is a model rather than a hard guarantee, so
+size the outer deadline above it with headroom instead of pinning a round
+number. [Sizing a host lifespan around `close()`](jobs-clients.md#sizing-a-host-lifespan-around-close)
+lists the waits outside the model. A failed or cancelled `open()` runs
+`close()` before re-raising, so wrapping the whole lifespan in
+`try: ... finally: await tq.close()` is also safe: the second close releases
+nothing twice and joins any drain the cleanup left in flight. Either way the
+client serves one lifecycle, and a later `open()` raises `RuntimeError`, so
+build a new provider and client after that.
 
 A Postgres-only application can pass `enable_redis=False` instead of leaving
 `redis_url=` unset: the client then ignores a `TASKQ_REDIS_URL` that its shared

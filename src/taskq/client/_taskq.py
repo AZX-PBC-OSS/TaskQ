@@ -80,6 +80,7 @@ from taskq._close import (
     close_pool_bounded,
     close_provider_bounded,
     close_redis_bounded,
+    worst_case_client_close_timeout,
 )
 from taskq._forkguard import guarded_connection_class, install_fork_guard
 from taskq._json_response import orjson_response_class
@@ -1653,7 +1654,13 @@ class TaskQ:
 
         A failed or cancelled open leaves nothing partially built behind:
         everything this call acquired drains before the providers it opted in to
-        close, and the original exception or cancellation still propagates.
+        close, and the original exception or cancellation still propagates. A
+        caller that wraps this in ``try: await client.open() finally: await
+        client.close()`` is therefore safe: the second close releases nothing
+        twice and joins any drain the cleanup left in flight. A later
+        :meth:`open` on a client that delegated provider teardown raises
+        :class:`RuntimeError`, because the released credential cannot serve a
+        second lifecycle.
         """
         if self._client is not None:
             raise RuntimeError("TaskQ is already open")
@@ -2125,6 +2132,15 @@ class TaskQ:
         blocking its siblings. Repeated and concurrent calls release each
         provider once; cancelling a call leaves the in-flight drains tracked
         for a retry.
+
+        The whole call is modelled by `worst_case_close_timeout` (6.0 s
+        at the defaults, 11.0 s when provider teardown is delegated): size a
+        host's outer lifespan or shutdown timeout above that with headroom,
+        instead of capping it at ``CLOSE_TIMEOUT_SECS``. This is a model, not
+        a wall-clock guarantee;
+        [`taskq.client.worst_case_client_close_timeout`][taskq.client.worst_case_client_close_timeout]
+        lists the exclusions. Calling it again after a failed `open()` already
+        closed everything is safe and releases nothing a second time.
         """
         # Latched before any await: a close that is cancelled, and a retry close
         # racing this one, must both leave the client unable to open() again on
@@ -2565,6 +2581,39 @@ class TaskQ:
             self._redis_client is not None
             or self._redis_factory is not None
             or self._redis_url is not None
+        )
+
+    @property
+    def worst_case_close_timeout(self) -> float:
+        """Modelled worst-case tail of `close()`, in seconds.
+
+        ``close()`` drains the resources it built (concurrently), then
+        releases the providers whose teardown it was given (concurrently),
+        each bounded by ``CLOSE_TIMEOUT_SECS``. The pool's terminate path
+        adds the asyncpg maintenance drain on top, so a client that delegated
+        no provider teardown models 6.0 s, and one that delegated either or
+        both providers models 11.0 s (they close together, so delegating both
+        is not a third phase). A caller-supplied ``pool`` is never closed, so
+        a client that owns no pool models one second more than its close can
+        spend.
+
+        Readable before `open()`, while open, and after `close()`: it
+        derives from the constructor's ``close_pg_provider`` /
+        ``close_redis_provider`` opt-ins, not from live handles. Size an outer
+        lifespan or shutdown timeout at ``worst_case_close_timeout +
+        headroom``; any outer cap below this value can cancel the pool
+        maintenance drain or the provider phase mid-flight.
+
+        A model, not a wall-clock guarantee: see
+        [`taskq.client.worst_case_client_close_timeout`][taskq.client.worst_case_client_close_timeout]
+        for the arithmetic (usable before a client exists) and the canonical
+        exclusion list, including pre-publication scheduled-rotation cleanup
+        (up to one additional pool-close bound before phase one starts if close
+        lands mid-rotation), concurrent explicit `reload_credentials()` calls,
+        active stream cleanup, and offloaded sync provider closes.
+        """
+        return worst_case_client_close_timeout(
+            close_providers=self._provider_close_configured,
         )
 
     async def ping_redis(self, *, timeout: float = 2.0) -> bool:  # noqa: ASYNC109  # Why: timeout is part of the public API contract; the probe runs under asyncio.timeout internally

@@ -10,6 +10,7 @@ and without a deps↔shutdown module cycle.
 
 import asyncio
 import inspect
+import math
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from contextvars import ContextVar
@@ -37,6 +38,7 @@ __all__ = [
     "close_sync_or_async",
     "isolated_pool_close_timeout",
     "registry_has_isolated_actors",
+    "worst_case_client_close_timeout",
     "worst_case_teardown_tail",
 ]
 
@@ -182,6 +184,66 @@ def worst_case_teardown_tail(
 #: bound only keeps a task that ignores cancellation from turning teardown
 #: into an unbounded wait (the failure mode close_pool_bounded exists for).
 _MAINTENANCE_DRAIN_TIMEOUT_SECS: float = 1.0
+
+
+def worst_case_client_close_timeout(
+    close_timeout: float = CLOSE_TIMEOUT_SECS, *, close_providers: bool = False
+) -> float:
+    """Modelled worst-case tail of the client's ``close()``, in seconds.
+
+    ``close()`` runs two sequential phases, each bounded per resource, so a
+    host that caps its lifespan below the total cancels teardown mid-flight.
+
+    1. Resource drains, concurrently: the jobs client (with its Redis exit
+       stack), the TaskQ-built Redis clients and retired generations, and the
+       TaskQ-built pool. A hung pool close is terminated at ``close_timeout``
+       and then drains the cancelled asyncpg maintenance task for up to
+       ``_MAINTENANCE_DRAIN_TIMEOUT_SECS``, which makes the pool the longest
+       leg at ``close_timeout + _MAINTENANCE_DRAIN_TIMEOUT_SECS``.
+    2. Delegated provider drains, concurrently: every provider opted in with
+       ``close_pg_provider`` / ``close_redis_provider``, each bounded by
+       ``close_timeout``. One step however many were delegated, because they
+       close together, and no step at all when none was opted in.
+
+    So ``close_providers=True`` adds one ``close_timeout`` to phase one above.
+    This models a dead or hung Postgres/Redis, where every bounded close runs
+    to its deadline; a healthy backend returns far sooner. A caller-supplied
+    ``pool`` is never closed, so a client that owns no pool models one second
+    more than its close can spend.
+
+    It is a model, not a wall-clock guarantee. Excluded: event-loop
+    scheduling headroom, pre-publication cleanup of an in-flight scheduled
+    rotation (stopping the rotation cancels an active ``reload_credentials()``;
+    if cancelled before publication, reaping it awaits a bounded provisional
+    pool close of up to one additional pool-close bound,
+    ``close_timeout + _MAINTENANCE_DRAIN_TIMEOUT_SECS``, before phase one
+    starts), a concurrent explicit ``reload_credentials()`` holding the reload
+    lock, generator cleanup for active ``watch_reclaims()`` or ``stream()``
+    iterators, coroutines that resist cancellation under ``asyncio.wait_for``,
+    and a synchronous provider ``close()`` that outlives the await bounding it
+    (``call_sync_or_async`` bounds the await, not the worker thread). Size
+    a host's outer lifespan timeout at
+    ``client.worst_case_close_timeout + headroom`` (adding one additional
+    pool-close bound on deployments running scheduled rotation where a close
+    can land mid-rotation).
+
+    Raises ``TypeError`` when ``close_timeout`` is not a number or
+    ``close_providers`` is not a ``bool``, and ``ValueError`` when
+    ``close_timeout`` is not finite and positive.
+    """
+    if isinstance(close_timeout, bool) or not isinstance(close_timeout, int | float):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: a dynamically typed host call site can pass a bool or non-number; the annotation cannot enforce the boundary this guard exists for.
+        raise TypeError(
+            f"close_timeout must be a number of seconds, got {type(close_timeout).__name__}"
+        )
+    if not math.isfinite(close_timeout) or close_timeout <= 0:
+        raise ValueError(
+            f"close_timeout must be a finite, positive number of seconds, got {close_timeout!r}"
+        )
+    if not isinstance(close_providers, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime boundary guard; an untyped truthy value must not silently model a provider phase the client will not run.
+        raise TypeError(f"close_providers must be a bool, got {type(close_providers).__name__}")
+    if not close_providers:
+        return close_timeout + _MAINTENANCE_DRAIN_TIMEOUT_SECS
+    return (2.0 * close_timeout) + _MAINTENANCE_DRAIN_TIMEOUT_SECS
 
 
 async def _drain_pool_maintenance(pool: "asyncpg.Pool") -> None:

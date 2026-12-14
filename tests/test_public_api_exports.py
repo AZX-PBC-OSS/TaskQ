@@ -517,6 +517,25 @@ def test_the_events_feed_does_not_replace_the_job_stream_event() -> None:
     assert callable(taskq.TaskQ.stream)
 
 
+# -- client-only close-bound helper --
+
+
+def test_the_client_close_bound_is_exported_from_taskq_client_only() -> None:
+    """A host sizes its lifespan budget before it owns a client, so the modelled
+    close bound is importable from ``taskq.client`` beside ``TaskQ``.
+
+    Identity, not a wrapper: the function a host imports and the one the
+    client's property computes from are one implementation. It stays off the
+    top-level package, whose ``__all__`` is the curated adoption surface.
+    """
+    from taskq._close import worst_case_client_close_timeout
+
+    assert taskq.client.worst_case_client_close_timeout is worst_case_client_close_timeout
+    assert "worst_case_client_close_timeout" in taskq.client.__all__
+    assert "worst_case_client_close_timeout" not in taskq.__all__
+    assert not hasattr(taskq, "worst_case_client_close_timeout")
+
+
 # -- parent_tags public re-export --
 
 
