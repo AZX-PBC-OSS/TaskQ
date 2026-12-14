@@ -302,6 +302,26 @@ phase (`pre` or `post`), chain onto any existing sealed template through
 `migrate_dsn` / `migrate_role`, with `owner`, `pre_migrate_setup`, and
 `extra_setup` shaping ownership and contents.
 
+`seed_default_actors=True` seeds the package's default actor names;
+`actors=` takes a `Sequence` of actor names or `ActorRef`s (such as a `list`
+or `tuple`) and seeds that exact set instead, each `ActorRef` on the queue it
+declares and each plain name on `"default"`. Leaving `actors=None` without
+`seed_default_actors=True` leaves the template unseeded (unlike
+`reset_schema(actors=None)` and `seed_actors(actors=None)`, which seed
+`DEFAULT_ACTORS`). Order and duplicates do not affect the derived name, a
+queue change does, and an empty sequence seeds nothing (the same name as
+omitting `actors`). The two inputs are mutually exclusive, so seeding the
+defaults alongside extras takes `actors=[*DEFAULT_ACTORS, ...]`; invalid
+collections are rejected before any connection opens, and a chained
+`base_template` carrying a requested actor on a different queue fails the
+build closed with `ValueError`. Prefer retaining the template name returned
+by `ensure_migrated_template_db` and passing it to `drop_template_db`; when
+`create_migrated_scratch_db` requires re-deriving the name with
+`template_db_name` for teardown, reuse a materialized `list` or `tuple`
+(never an exhausted iterator). Suites that reset between tests should pass
+the same actor sequence to `reset_schema(..., actors=...)` to preserve custom
+rows.
+
 `clone_scratch_db` clones a sealed template into a per-module or per-test
 database, applying a scratch `owner` and the `post_clone_setup` hook for the
 database-level state PostgreSQL does not copy from a template;
