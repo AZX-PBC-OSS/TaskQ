@@ -486,6 +486,28 @@ def test_backend_reexports_event_poll_validation_helpers() -> None:
         assert getattr(taskq.backend, name) is getattr(_protocol, name)
 
 
+def test_operator_snooze_types_are_backend_exports_only() -> None:
+    """The operator-snooze carriers are a BACKEND-implementer surface.
+
+    ``OperatorSnoozeResult`` and ``OperatorSnoozeRefusal`` live in
+    ``taskq.backend`` beside the protocol they answer for, and are deliberately
+    not re-exported from the top-level package: an operator verb's refusal set
+    is plumbing for a backend implementer or an admin route, not part of the
+    client-facing vocabulary, and the top-level ``__all__`` stays intentional.
+    """
+    from taskq.backend import _protocol
+
+    assert "OperatorSnoozeResult" in taskq.backend.__all__
+    assert "OperatorSnoozeRefusal" in taskq.backend.__all__
+    assert taskq.backend.OperatorSnoozeResult is _protocol.OperatorSnoozeResult
+    assert taskq.backend.OperatorSnoozeRefusal is _protocol.OperatorSnoozeRefusal
+    assert not hasattr(taskq, "OperatorSnoozeResult")
+    assert not hasattr(taskq, "OperatorSnoozeRefusal")
+    # The result's verdict type is distinct from the actor-facing outcome: an
+    # operator deferral never borrows the actor's attempt-counter semantics.
+    assert _protocol.OperatorSnoozeRefusal is not _protocol.SnoozeOutcome
+
+
 def test_the_events_feed_does_not_replace_the_job_stream_event() -> None:
     """``TaskQ.stream``'s ``JobEvent`` and the events feed's ``EventRow`` stay
     separate: folding one into the other would silently change ``stream()``'s

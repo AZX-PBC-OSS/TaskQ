@@ -905,9 +905,9 @@ run-now bypass. When the admin process is wired with the actor registry
 carries the declaration's `priority`, `start_to_close`, and
 `schedule_to_close_interval`, stamps `metadata["singleton"]` like every other fire, and a
 collision with a live singleton job redirects naming it. The registry-less residual: a
-backend-enabled embedded host that passes no mapping — the one deployment where run-now is
-actually reachable without the registry, since the standalone `taskq ui serve` configures no
-Backend and its run-now always answers 503 — cannot know the code declaration, so its
+backend-enabled host that passes no mapping (an embedded mount, or the standalone
+`taskq ui serve` process, which mounts a backend whenever admin actions are enabled and loads
+no actor registry) cannot know the code declaration, so its
 run-now fires use the stored row alone: no priority, no declared timeouts, and no singleton
 stamp (such a fire can run alongside an active singleton blocker; see
 [admin-ui.md](admin-ui.md#post-adminschedulesschedule_idrun)). A router whose Backend was

@@ -52,7 +52,12 @@ from taskq.web.admin._audit import (
     principal_subject,
     record_admin_action_safe,
 )
-from taskq.web.admin._constants import parse_text_filter, reject_unknown_query_params
+from taskq.web.admin._constants import (
+    form_text,
+    parse_text_filter,
+    reject_unknown_form_fields,
+    reject_unknown_query_params,
+)
 from taskq.web.admin._factory import (
     AdminRouter,
     get_admin_pool,
@@ -182,23 +187,9 @@ class _ListView:
 # ── input narrowing ────────────────────────────────────────────────────
 
 
-def _text(value: object, field: str) -> str | None:
-    """One form/query text value, blank normalized to ``None``.
-
-    NUL bytes are refused by :func:`parse_text_filter` (the shared boundary
-    guard every admin filter uses), so a poisoned value is a clean 400 rather
-    than an opaque driver error.
-    """
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise HTTPException(status_code=400, detail=f"{field} must be a text field")
-    return value if value.strip() else None
-
-
 def _filter_values(values: Mapping[str, object]) -> dict[str, str | None]:
     """Every declared filter field, read out of one query or form mapping."""
-    return {field: _text(values.get(field), field) for field in _FILTER_FIELDS}
+    return {field: form_text(values.get(field), field) for field in _FILTER_FIELDS}
 
 
 def _closed_choice[T](value: str | None, parse: Callable[[str], T], field: str) -> T | None:
@@ -268,25 +259,6 @@ def _replay_request_id(form: Mapping[str, object]) -> UUID | None:
         raise HTTPException(
             status_code=400, detail=f"request_id must be a UUID, got {text!r}"
         ) from None
-
-
-def _reject_unknown_form_fields(form: Mapping[str, object], allowed: frozenset[str]) -> None:
-    """Refuse form fields the operation does not declare.
-
-    Mirrors :func:`taskq.web.admin._constants.reject_unknown_query_params`: a
-    mistyped filter would be dropped by the parser and the bulk operation would
-    run against a wider set than the operator asked for, so the submission
-    fails closed instead.
-    """
-    unknown = sorted(set(form) - allowed)
-    if unknown:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"unknown form field(s): {unknown!r}; accepted: {sorted(allowed)!r}. "
-                "A field the operation does not declare is refused, never silently ignored."
-            ),
-        )
 
 
 def _target_id(criteria: dict[str, str], *, all_open: bool) -> str:
@@ -504,7 +476,7 @@ def register(router: AdminRouter) -> None:
         reject_unknown_query_params(request, (*_FILTER_FIELDS, "limit", "cursor"))
         filters = _dead_letter_filter(_filter_values(request.query_params))
         page_limit = _bounded_int(
-            _text(limit, "limit"),
+            form_text(limit, "limit"),
             field="limit",
             default=_PAGE_SIZE_DEFAULT,
             maximum=_PAGE_SIZE_MAX,
@@ -874,11 +846,11 @@ def _bulk_target(
     including an undeclared field -- is refused before the backend is invoked,
     so a typo can never widen a bulk operation into an unfiltered sweep.
     """
-    _reject_unknown_form_fields(form, allowed)
+    reject_unknown_form_fields(form, allowed)
     # HTML checkboxes omit an unchecked control and send this exact value when
     # checked. Other values (notably a form serializer's "false") are not
     # consent to widen the operation beyond its filters.
-    all_open = _text(form.get("confirm_all_open"), "confirm_all_open") == "on"
+    all_open = form_text(form.get("confirm_all_open"), "confirm_all_open") == "on"
     # The all-open confirmation names its own target ("every open entry,
     # ignoring the page's filters"), so it replaces the submitted filters
     # rather than combining with them: a checkbox that said "ignore filters"
@@ -887,7 +859,7 @@ def _bulk_target(
     if not all_open and not filters.has_predicates():
         raise HTTPException(status_code=400, detail=_NO_BULK_TARGET)
     limit = _bounded_int(
-        _text(form.get("limit"), "limit"),
+        form_text(form.get("limit"), "limit"),
         field="limit",
         default=_BULK_LIMIT_DEFAULT,
         maximum=_BULK_LIMIT_MAX,

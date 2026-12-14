@@ -26,14 +26,15 @@ The four phases, per test:
    schedule), then the operator's read sweep: the admin pages' rendered
    values, the ``taskq.insights`` SQL layer, and the workers' Prometheus
    exposition (``taskq health metrics``) must all agree with the seed.
-3. **ACT** - cancel a RUNNING job through the embedded admin router
+3. **ACT** - cancel running jobs through the embedded admin router
    (``create_router`` + a real ``PostgresBackend``: the admin-ui.md
-   embedding contract) and its pair through the CLI (``taskq job
-   cancel`` - the runbook's surface), retry a failed job (``taskq job
-   retry``), move an actor's queue (``taskq actor-config move-queue``),
-   drain an actor (``taskq actor-config set --max-concurrent 0``, the
-   documented drain mode). Each action lands in the ledger and renders
-   back.
+   embedding contract), through the standalone admin UI (``taskq ui
+   serve`` with ``TASKQ_ADMIN_ACTIONS_ENABLED=true``), and through the
+   CLI (``taskq job cancel`` - the runbook's surface), retry a failed
+   job (``taskq job retry``), move an actor's queue (``taskq
+   actor-config move-queue``), drain an actor (``taskq actor-config set
+   --max-concurrent 0``, the documented drain mode). Each action lands
+   in the ledger and renders back.
 4. **RECOVER** - ``kill -9`` a worker mid-job: the surviving fleet
    reclaims and re-runs the work, the stale worker row is cleaned, no
    lease is left stuck, and the event trail shows the reclaim's second
@@ -43,16 +44,6 @@ The loop runs TWICE - plain Postgres and the TimescaleDB hypertable mode
 (``TASKQ_TIMESCALEDB_HYPERTABLES=true``, the admin-on-hypertables
 precedent) - from the same body, so no phase can silently depend on a
 vanilla-only shape.
-
-One deployment gap is PINNED where the loop hits it: ``taskq ui serve``
-never configures a Backend (``_ui_serve`` passes none, and
-``create_router(backend=None)`` keeps None), so the admin mutation routes
-answer 503 from the standalone UI process even with
-``TASKQ_ADMIN_ACTIONS_ENABLED=true`` - though admin-ui.md documents the
-no-backend case as "the router builds its own ``PostgresBackend`` from
-``pg_pool``/``schema``". The loop pins that 503 with the gap named, and
-drives the mutations through the surfaces that do work (the CLI and the
-embedded router).
 """
 
 # ruff: noqa: S608  # Why: every query's schema identifier comes from a fixture the settings boundary validated, and every value is $-bound.
@@ -139,6 +130,7 @@ _MOVE_TARGET_QUEUE = "ops_moved"
 _CRON_EXPR = "* * * * *"
 _CRON_NAME = "ops-loop-cron"
 _CANCEL_REASON = "ops-loop cancel: the operator stopped this one"
+_STANDALONE_CANCEL_REASON = "ops-loop standalone ui cancel: stopped from taskq ui serve"
 #: The harness's grace knobs for this fleet (the deployment-shaped pair
 #: from _harness - the reaping window and the reclaim's cancel carve-out
 #: read them, so the limbo contract here reads the same numbers).
@@ -835,7 +827,7 @@ async def test_operational_loop_deploy_observe_act_recover(loop_env: Any) -> Non
             # retires: the seeded truth is durable, the clock is not a
             # participant).
             hold_jobs = [
-                await client.enqueue(sys_hang, SysPayload(), tags=[_TAG]) for _ in range(2)
+                await client.enqueue(sys_hang, SysPayload(), tags=[_TAG]) for _ in range(3)
             ]
             retry_me = await client.enqueue(sys_retry_me, SysPayload(), tags=[_TAG])
             mover_jobs = [
@@ -954,8 +946,8 @@ async def test_operational_loop_deploy_observe_act_recover(loop_env: Any) -> Non
                 f"the admin count endpoint does not tell the hold pair's truth "
                 f"(ledger: {running_now}): {running_slow.json()}"
             )
-            assert int(running_now) >= 2, (
-                f"the hold pair's running receipt does not hold: {running_now}"
+            assert int(running_now) >= len(hold_jobs), (
+                f"the hold jobs' running receipt does not hold: {running_now}"
             )
 
             depth = await asyncio.to_thread(run_cli, ["queues", "depth"], cli_env)
@@ -1173,20 +1165,91 @@ async def test_operational_loop_deploy_observe_act_recover(loop_env: Any) -> Non
                 f"{ui_cancelled.json()}"
             )
 
-            # The standalone ui serve's own mutation route: the pinned gap.
-            # _ui_serve never configures a Backend and create_router
-            # (backend=None) does not build one, so the mutation routes
-            # answer 503 from the standalone deployment even with admin
-            # actions enabled - though admin-ui.md documents the no-backend
-            # case as "the router builds its own PostgresBackend".
-            ui_pin = await ui.post(f"/admin/jobs/{cancel_target.job_id}/cancel", {"reason": "pin"})
-            assert ui_pin.status_code == 503, (
-                "the standalone taskq ui serve mutation route changed behavior (got "
-                f"{ui_pin.status_code}): if the missing-Backend gap was fixed, drive the "
-                "ACT phase's cancels through this surface and drop this pin"
+            # (a1) Cancel a running job through the standalone `taskq ui serve`
+            # mutation route: when TASKQ_ADMIN_ACTIONS_ENABLED=true, the
+            # standalone process mounts its rotation-aware PostgresBackend and
+            # serves the full cancel + audit flow directly.
+            standalone_target = hold_jobs[1]
+            standalone_still_running = await conn.fetchval(
+                f'SELECT status::text FROM "{schema}".jobs WHERE id = $1',
+                standalone_target.job_id,
+            )
+            assert standalone_still_running == "running", (
+                "the standalone cancel target left its run before the operator could act: "
+                f"{standalone_still_running}"
+            )
+            standalone_arm = await ui.get(f"/admin/jobs/{standalone_target.job_id}")
+            assert standalone_arm.status_code == 200, (
+                f"the standalone job page did not render: {standalone_arm.status_code}"
+            )
+            standalone_cancel_resp = await ui.post(
+                f"/admin/jobs/{standalone_target.job_id}/cancel",
+                {"reason": _STANDALONE_CANCEL_REASON},
+            )
+            assert standalone_cancel_resp.status_code == 303, (
+                "the standalone taskq ui serve cancel did not redirect: "
+                f"{standalone_cancel_resp.status_code} {standalone_cancel_resp.text[:300]}"
+            )
+            assert (
+                standalone_cancel_resp.headers["location"]
+                == f"/admin/jobs/{standalone_target.job_id}"
             )
 
-            # (a2) The pair's second hold through the CLI - the operator's
+            async def _standalone_cancel_landed() -> bool:
+                row = await conn.fetchval(
+                    f'SELECT status::text FROM "{schema}".jobs WHERE id = $1',
+                    standalone_target.job_id,
+                )
+                return row == "cancelled"
+
+            await _poll(
+                _standalone_cancel_landed,
+                _CANCEL_LAND_BOUND_S,
+                "the standalone UI cancel terminalised the running job",
+            )
+            standalone_event = await conn.fetchrow(
+                f"""
+                SELECT detail FROM "{schema}".job_events
+                WHERE job_id = $1 AND kind = 'cancel_request'
+                ORDER BY occurred_at DESC LIMIT 1
+                """,
+                standalone_target.job_id,
+            )
+            assert standalone_event is not None, (
+                "the standalone UI cancel wrote no cancel_request event"
+            )
+            standalone_event_detail = standalone_event["detail"]
+            if isinstance(
+                standalone_event_detail, str
+            ):  # Why: asyncpg returns jsonb as text uncoded.
+                standalone_event_detail = json.loads(standalone_event_detail)
+            assert standalone_event_detail.get("reason") == _STANDALONE_CANCEL_REASON, (
+                "the standalone UI cancel_request event does not carry the operator's reason: "
+                f"{standalone_event_detail}"
+            )
+            standalone_audit = await conn.fetchrow(
+                f"""
+                SELECT reason FROM "{schema}".admin_audit
+                WHERE target_id = $1 AND action = 'job.cancel'
+                ORDER BY occurred_at DESC LIMIT 1
+                """,
+                str(standalone_target.job_id),
+            )
+            assert standalone_audit is not None, "the standalone UI cancel left no admin_audit row"
+            assert standalone_audit["reason"] == _STANDALONE_CANCEL_REASON
+
+            standalone_detail_after = await ui.get(f"/admin/jobs/{standalone_target.job_id}")
+            assert standalone_detail_after.status_code == 200
+            assert "cancelled" in standalone_detail_after.text
+            ui_cancelled_after = await ui.get(
+                "/admin/jobs/count", actor="sys_hang", status="cancelled"
+            )
+            assert ui_cancelled_after.json() == {"count": 2}, (
+                "the standalone admin UI count does not reflect both admin cancels: "
+                f"{ui_cancelled_after.json()}"
+            )
+
+            # (a2) The third hold through the CLI - the operator's
             # other surface (the same `taskq job cancel` a runbook calls).
             # The loop's population must terminalise through operator
             # action, and the hold actor gives the cancel a target that is
@@ -1194,7 +1257,7 @@ async def test_operational_loop_deploy_observe_act_recover(loop_env: Any) -> Non
             # 'cancelled' inside the derived bound, the event carries the
             # reason, and the cooperative cancel - not the escalation
             # ladder - is what landed it.
-            cli_cancel_target = hold_jobs[1]
+            cli_cancel_target = hold_jobs[2]
             cli_cancel = await asyncio.to_thread(
                 run_cli,
                 ["job", "cancel", str(cli_cancel_target.job_id), "--reason", _CANCEL_REASON],
@@ -1671,9 +1734,10 @@ async def test_operational_loop_deploy_observe_act_recover(loop_env: Any) -> Non
                 + 1  # the cron fire
                 + len(recovery_jobs)
             ), f"the loop's delivered work is missing from the balance: {counts}"
-            assert counts.get("cancelled", 0) == 2, (
-                f"the loop performed exactly two operator cancels (the embedded router's "
-                f"and the CLI's); the ledger names a different count: {counts}"
+            assert counts.get("cancelled", 0) == 3, (
+                f"the loop performed exactly three operator cancels (the embedded router's, "
+                f"the standalone taskq ui serve's, and the CLI's); the ledger names a "
+                f"different count: {counts}"
             )
             assert counts.get("failed", 0) >= 1, counts
 

@@ -43,6 +43,20 @@
    and tabindex so an operator-triggered swap can land focus here instead
    of dropping it to document.body. #}
 <div id="job-table-container" tabindex="-1" data-total="{{ total_count | default(0) }}" class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden">
+    {# The bulk-cancel entry point rides the SWAPPED fragment, not the page
+       chrome: the fragment is re-rendered from the request that produced the
+       rows on screen (filter submit, page turn, poll), so its query string can
+       never describe a different filter set than the table beside it. The
+       route decides whether there is a link at all (both opt-ins, a Backend,
+       the live tab, and at least one applicable filter). #}
+    {% if bulk_cancel_query %}
+    <div class="flex items-center justify-end gap-2 px-3 py-2 border-b border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800">
+        <a href="{{ base_path }}/jobs/bulk-cancel?{{ bulk_cancel_query }}"
+           class="px-3 py-1 text-xs font-medium border border-red-300 dark:border-red-700 rounded-md text-red-700 dark:text-red-300 hover:bg-red-50 dark:hover:bg-red-900/40 transition-colors">
+            Bulk cancel matching jobs
+        </a>
+    </div>
+    {% endif %}
     <div class="overflow-x-auto">
         <table class="w-full text-sm">
             <thead>

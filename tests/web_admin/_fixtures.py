@@ -331,6 +331,7 @@ STRICT_CSP_ROUTE_URLS: dict[str, str] = {
     "/queues": "/queues",
     "/queues/{queue:path}": "/queues/default",
     "/jobs": "/jobs",
+    "/jobs/bulk-cancel": "/jobs/bulk-cancel?queue=default",
     "/jobs/{job_id}": f"/jobs/{_CSP_JOB_ID}",
     "/dead-letters": "/dead-letters",
     "/dead-letters/{dead_letter_id}": f"/dead-letters/{_CSP_DEAD_LETTER_ID}",
@@ -351,13 +352,14 @@ STRICT_CSP_ROUTE_URLS: dict[str, str] = {
 
 
 @pytest.fixture()
-def strict_csp_admin_bundle() -> AdminBundle:
+def strict_csp_admin_bundle(monkeypatch: pytest.MonkeyPatch) -> AdminBundle:
     """The admin bundle over the representative-rows pool.
 
     Exposed alongside the mounted app because the strict-CSP response
     contract proves its coverage from the router's own HTML route table, not
     from a hand-kept list that would go stale the first time a page is
-    added.
+    added. Every opt-in surface is switched on here, since the audit is about
+    the response a page sends, not about which knobs a deployment turned on.
     """
     from taskq.dlq import DeadLetterEntry
     from taskq.web.admin import create_router
@@ -383,6 +385,7 @@ def strict_csp_admin_bundle() -> AdminBundle:
     )
     # setdefault keeps the more specific fragments above ahead of the render
     # tier's shared ones without letting one overwrite the other.
+    monkeypatch.setenv("TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL", "true")
     scripts = dict(_CSP_SCRIPTS)
     for fragment, answer in RENDER_ONLY_SCRIPTS.items():
         scripts.setdefault(fragment, answer)
@@ -485,18 +488,28 @@ class AlwaysExhaustedPool:
 
 
 class FailAfterNCheckoutsPool:
-    """Delegates checkouts ``1..fail_on-1`` to *inner* and times out from *fail_on* onward."""
+    """Delegates checkouts ``1..fail_on-1`` to *inner* and times out from *fail_on* onward.
 
-    def __init__(self, inner: asyncpg.Pool, *, fail_on: int) -> None:
+    With *fail_once*, only the ``fail_on``-th checkout times out and later
+    checkouts delegate again: the shape for a failure the caller must survive
+    (a post-commit NOTIFY whose timeout is swallowed and warned about, with
+    the request's own follow-up reads still served).
+    """
+
+    def __init__(self, inner: asyncpg.Pool, *, fail_on: int, fail_once: bool = False) -> None:
         self._inner = inner
         self._fail_on = fail_on
+        self._fail_once = fail_once
         self.calls = 0
         self.timeouts: list[float | None] = []
 
     def acquire(self, *, timeout: float | None = None) -> Any:
         self.calls += 1
         self.timeouts.append(timeout)
-        if self.calls >= self._fail_on:
+        should_fail = self.calls >= self._fail_on and (
+            not self._fail_once or self.calls == self._fail_on
+        )
+        if should_fail:
             raise TimeoutError("simulated pool exhaustion")
         return self._inner.acquire(timeout=timeout)
 

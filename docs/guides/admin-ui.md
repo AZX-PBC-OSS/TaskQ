@@ -1,25 +1,45 @@
 # Admin UI
 
-The TaskQ admin UI is a read-only-by-default observability dashboard built with FastAPI and Jinja2. It shows live job, queue, worker, schedule, rate-limit, and reservation state drawn from Postgres. CSRF-protected write operations are available for job cancellation, job retry, cron schedule management (enable, disable, skip, run-now), queue pause/resume, and queue concurrency caps, gated by `TASKQ_ADMIN_ACTIONS_ENABLED` (default `false`; set to `true` to enable them). The rate-limit reset endpoint is not gated by that flag: it carries its own dedicated opt-in, `TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET=true` (also default `false`) — enable just the reset knob without opening cancel/retry/run-now, or the reverse.
+The TaskQ admin UI is a read-only-by-default observability dashboard built with FastAPI and Jinja2. It shows live job, queue, worker, schedule, rate-limit, and reservation state drawn from Postgres. CSRF-protected write operations are available for job cancellation, job retry, operator snooze, cron schedule management (enable, disable, skip, run-now), queue pause/resume, and queue concurrency caps, gated by `TASKQ_ADMIN_ACTIONS_ENABLED` (default `false`; set to `true` to enable them). The rate-limit reset endpoint is not gated by that flag: it carries its own dedicated opt-in, `TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET=true` (also default `false`). Enable just the reset knob without opening cancel/retry/run-now, or the reverse.
 
 The dead-letter queue is the third such surface: `GET /admin/dead-letters` lists open episodes and `GET /admin/dead-letters/{dead_letter_id}` explains one, while the redrive routes carry a second opt-in, `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE` (default `false`), on top of the actions gate. Discard rides the actions gate alone, because it only closes an episode and never re-runs work.
 
-!!! warning "Standalone `taskq ui serve` cannot cancel, retry, run-now, or mutate dead letters"
-    The backend-mediated mutation routes — `POST /admin/jobs/{job_id}/cancel`,
-    `POST /admin/jobs/{job_id}/retry`, `POST /admin/schedules/{schedule_id}/run`, and the
-    dead-letter `POST /admin/dead-letters/...` redrive/discard routes — answer **503 `Backend not
-    configured for admin operations`** from the standalone `taskq ui serve` process once their
-    configuration and CSRF gates pass (redrive needs both opt-ins): `_ui_serve` never configures a Backend, and
-    `create_router(backend=None)` keeps `None` on `app.state.taskq_backend` (see the `backend` parameter
-    row below). The pages know the bundle: with no Backend (or with
-    `TASKQ_ADMIN_ACTIONS_ENABLED=false`, the default) the buttons do not render at all — a button
-    that can only answer an error is not rendered. The pool-mediated mutations (schedule
-    enable/disable/skip, actor deregister, rate-limit reset, queue pause/resume, and queue
-    concurrency caps) work standalone, and so do the `/dead-letters` read pages, which read
-    through the shared PostgreSQL read adapter over the admin pool.
-    Drive cancel/retry/run-now/dead-letter mutations through the CLI (`taskq job cancel`,
-    `taskq job retry`, `taskq dlq`) or mount the router into a host app with an explicit
-    `backend=` (the embedding contract below).
+Bulk cancel is the fourth: `GET /admin/jobs/bulk-cancel` reviews a filtered job set and `POST /admin/jobs/bulk-cancel` cancels it up to `TASKQ_ADMIN_BULK_CANCEL_MAX` rows. It carries its own opt-in, `TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL` (default `false`), because one confirmed action can cancel a large population. See [Bulk cancel](#bulk-cancel-jobsbulk-cancel).
+
+!!! note "Standalone `taskq ui serve` serves those mutations once admin actions are enabled"
+    With `TASKQ_ADMIN_ACTIONS_ENABLED=true`, `taskq ui serve` builds one
+    `PostgresBackend` over its own admin pool and hands it to `create_router`, so
+    the backend-mediated mutation routes (`POST /admin/jobs/{job_id}/cancel`,
+    `POST /admin/jobs/{job_id}/retry`, `POST /admin/jobs/{job_id}/snooze`,
+    `POST /admin/jobs/bulk-cancel`, `POST /admin/schedules/{schedule_id}/run`,
+    and the dead-letter
+    `POST /admin/dead-letters/...` redrive/discard routes) serve the standalone process too.
+    Redrive keeps its own `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE` opt-in, and bulk cancel
+    its own `TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL` opt-in. Every mutation
+    resolves the live pool from `app.state.taskq_pg_pool` when it runs, so a
+    credential rotation (`SIGHUP` or `TASKQ_RELOAD_INTERVAL`) is followed without
+    rebuilding the backend or restarting the process.
+
+    With the default `TASKQ_ADMIN_ACTIONS_ENABLED=false` the command mounts no
+    Backend at all (`create_router(backend=None)`, so `app.state.taskq_backend`
+    stays `None`, see the `backend` parameter row below): the mutation routes answer
+    the actionable `403` naming the setting. The pages know the bundle: without a
+    Backend the buttons do not render at all, because a button that can only answer
+    an error is not rendered. The pool-mediated mutations (schedule
+    enable/disable/skip, actor deregister, queue pause/resume, and queue concurrency
+    caps) need no Backend, but still require `TASKQ_ADMIN_ACTIONS_ENABLED=true`;
+    rate-limit reset also needs no Backend and is gated by its own dedicated
+    `TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET=true` opt-in rather than
+    `TASKQ_ADMIN_ACTIONS_ENABLED`. The `/dead-letters` read pages work in
+    either mode, reading through the shared PostgreSQL read adapter over the admin pool.
+
+    The standalone process loads no actor registry, so its run-now fires carry the
+    stored `actor_config` row alone and it warns once at startup
+    (`admin-ui-no-actor-fire-policies`); the run-now warning below spells out what
+    that leaves out. The CLI (`taskq job cancel`, `taskq job retry`, `taskq dlq`)
+    reaches job cancel, retry, and dead-letter operations without an admin process;
+    operator snooze and bulk cancel are also available programmatically through
+    `Backend.snooze_job` and `JobsClient.cancel_where` / `Backend.cancel_where`.
 
 The frontend uses [Alpine.js](https://alpinejs.dev/) for reactive components, [HTMX](https://htmx.org/) for partial-page updates, and Jinja2 partial templates for composable UI pieces. SSE (Server-Sent Events) provides real-time updates when Redis is available; a polling fallback keeps the UI functional when it is not.
 
@@ -48,11 +68,13 @@ The server reads configuration from the standard `TASKQ_` environment variables 
 | `TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS` | `2.0` | Refresh interval for pages that poll Postgres. The dead-letter pages do not poll. |
 | `TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET` | `false` | When `True`, enables the reset button on the `/rate-limits` page. |
 | `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE` | `false` | When `True`, enables the Redrive controls on `/dead-letters` (single and bulk) on top of `TASKQ_ADMIN_ACTIONS_ENABLED`. Discard is gated by the actions flag alone. |
+| `TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL` | `false` | When `True`, serves `GET`/`POST /jobs/bulk-cancel` (the review-then-cancel flow for a filtered job set) on top of `TASKQ_ADMIN_ACTIONS_ENABLED`. One confirmed action can cancel a large population, so the surface is a second opt-in. |
+| `TASKQ_ADMIN_BULK_CANCEL_MAX` | `500` | The most jobs one `POST /jobs/bulk-cancel` may write, bounded `1`-`10000`. A larger target is refused with `409` before anything is written. |
 | `TASKQ_ADMIN_UI_WORKFLOWS_ENABLED` | `true` | When `false`, the admin UI serves no workflow surface: no **Workflows** tab, `/workflows*`, `/api/runs/*`, flow progress stream, or `/sse/holds` feed. Pages that name a run render its id without a link; workflow-row safety guards are unchanged. See [Disabling the workflow surface](#disabling-the-workflow-surface). |
 | `TASKQ_SCHEMA_NAME` | `taskq` | Postgres schema containing TaskQ tables. |
 | `TASKQ_ENVIRONMENT` | _(none)_ | Set to `dev` or `development` to bypass the fail-closed auth check (local development only). |
 | `TASKQ_ADMIN_UI_REQUIRE_AUTH` | `true` | When `true` (the default), `create_router()` raises `RuntimeError` in non-dev environments if no `auth_dependency` is configured. Set to `false` to suppress the error and allow an unauthenticated admin UI behind a reverse proxy (not recommended unless you have an external auth layer). |
-| `TASKQ_ADMIN_ACTIONS_ENABLED` | `false` | When `true`, enables destructive admin actions: job cancel, job retry, schedule run-now, queue pause/resume, and queue concurrency caps. When `false` (the default), these endpoints return `403`. Separate from `auth_dependency`, which controls read access to all dynamic admin routes. Note: from the standalone `taskq ui serve`, the three backend-mediated routes answer `503` even when this is `true` (no Backend is configured there) — see the warning at the top of this page. |
+| `TASKQ_ADMIN_ACTIONS_ENABLED` | `false` | When `true`, enables destructive admin actions: job cancel, job retry, operator snooze, schedule run-now, queue pause/resume, and queue concurrency caps. When `false` (the default), these endpoints return `403`. Separate from `auth_dependency`, which controls read access to all dynamic admin routes. The standalone `taskq ui serve` builds its mutation Backend on this switch and serves the same actions when it is `true`; see the note at the top of this page. |
 | `TASKQ_ADMIN_MAX_SSE_CONNECTIONS` | `50` | Global cap on concurrent admin SSE connections across all admin topics and stream endpoints (returns `503` with `Retry-After: 2` when exhausted). Dedicated Postgres `LISTEN` streams are additionally capped at half of the shared primary pool's `max_size`, or at the whole `max_size` of a host-supplied `stream_pool`. |
 | `TASKQ_ADMIN_ACQUIRE_TIMEOUT` | `5.0` | Seconds a request waits for a Postgres pool checkout (including shared SAML callback replay-store checkouts) or a Redis read before answering `503` (`Retry-After: 2`) — or failing closed on SAML callback. A wedged pool or a black-holed broker fails the request visibly instead of hanging it and every request behind it. |
 | `TASKQ_HEALTH_TOKEN` | _(none)_ | Bearer token for machine-to-machine access to `/jobs/health/*` endpoints. When set, must be a non-empty printable ASCII token with no spaces, tabs, or ASCII control characters (`0x00`–`0x1F`, `0x7F`), and health/metrics routes require a matching `Authorization: Bearer <token>` header. Leave empty for unauthenticated cluster-internal access. |
@@ -432,25 +454,28 @@ capability. If enabled, ensure the authentication layer (middleware or reverse
 proxy) covers this endpoint; it is protected by the same `auth_dependency`
 as all other dynamic routes.
 
-### Job cancel and retry endpoints
-
-The `POST /jobs/{job_id}/cancel` and `POST /jobs/{job_id}/retry` endpoints are
+### Job cancel, retry, and snooze endpoints
+The `POST /jobs/{job_id}/cancel`, `POST /jobs/{job_id}/retry`, and
+`POST /jobs/{job_id}/snooze` endpoints are
 **write operations** gated by `TASKQ_ADMIN_ACTIONS_ENABLED` (default `false`).
-When `admin_actions_enabled` is `false`, both endpoints return `403` naming the
+When `admin_actions_enabled` is `false`, all three endpoints return `403` naming the
 setting (`Actions are disabled on this deployment
 (TASKQ_ADMIN_ACTIONS_ENABLED=false)`) — and the enabled-check runs BEFORE the
 CSRF check, so a configuration state is never misreported as a token problem;
 the token still guards every route when actions ARE enabled. Set
-`TASKQ_ADMIN_ACTIONS_ENABLED=true` to enable them. Both are CSRF-protected.
+`TASKQ_ADMIN_ACTIONS_ENABLED=true` to enable them. All three are CSRF-protected.
 Cancel writes a cancel request to Postgres; retry resets a terminal job to
 `pending` via `backend.retry_job`, refusing a job that already has a `redriven`
-dead-letter episode (its clone is the re-run) with the same `409`. Ensure the
+dead-letter episode (its clone is the re-run) with the same `409`; snooze
+defers a queued job via `backend.snooze_job_with_conn` and records its audit
+row in the same transaction. Ensure the
 authentication layer covers
-these endpoints in production: they can modify job state. From the standalone
-`taskq ui serve` both answer `503` (no Backend is configured there); the
-buttons work when the router is embedded with an explicit `backend=`, and the
-CLI (`taskq job cancel` / `taskq job retry`) is the standalone deployment's
-path to the same operations.
+these endpoints in production: they can modify job state. The standalone
+`taskq ui serve` serves all three when `TASKQ_ADMIN_ACTIONS_ENABLED=true`, and
+an embedded mount serves them once it is given an explicit `backend=`. A router
+that is actions-enabled but carries no Backend (an embedded mount constructed
+with `create_router(backend=None)`) answers `503 Backend not configured for
+admin operations`.
 
 ### Dead-letter redrive and discard
 
@@ -472,6 +497,70 @@ verb: a workflow-owned node is a `409` naming `taskq flows retry <flow_id> <step
 members, elapsed-deadline `indefinite` rows, active singletons, and purged sources are refused with
 the operator's next step named.
 
+### Bulk cancel (`/jobs/bulk-cancel`)
+
+The jobs list offers **Bulk cancel matching jobs** while the deployment can serve the write: both
+`TASKQ_ADMIN_ACTIONS_ENABLED` and `TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL` on, a Backend wired, and at
+least one filter the bulk write can express. The archived tab offers none, because archived rows are
+already terminal.
+
+The flow is review, then write. `GET /jobs/bulk-cancel` carries the applied list filters and shows
+what the write would touch: the target, the number of cancellable jobs that match, and every filter
+it had to leave out. Both the review and the POST probe the target through the configured
+`Backend` (`list_cancel_candidates`, bounded at the cap plus one), so the population the page shows
+is the population the write would touch in that backend's store. `POST /jobs/bulk-cancel`
+re-verifies the reviewed set and cancels it through `Backend.cancel_where` with `max_affected` set
+to `TASKQ_ADMIN_BULK_CANCEL_MAX`.
+
+What a bulk cancel can match on:
+
+| Filter | Applied as |
+|---|---|
+| `queue` | exact match |
+| `status` | exact subset, and only statuses you chose explicitly |
+| `identity_key` | exact match |
+| `tags` | overlap (any of the listed tags) |
+
+The jobs list also has `actor`, `search`, `fairness_key`, `time_range`, `time_from`, `time_to`, and
+`error_class`, and a bulk cancel cannot express them. Two consequences, both deliberate:
+
+- A filter with no operand the write understands (only `actor`, say) is refused with `400` rather
+  than silently cancelling every job it matches.
+- When unmapped filters accompany a mapped one, the review page names each dropped filter and says
+  the target is wider than the list the operator came from, and the confirmation is explicit. The
+  warning is not dismissible: the operator is about to cancel a superset of what they filtered.
+
+The list's default status set is a rendering convenience, not an operator choice, so it never
+becomes a predicate here. A filter left blank on `status` means "every cancellable state":
+`pending`, `scheduled`, and `running` jobs whose cancel has not started. Interactive cancel of a
+running job is cooperative: it is asked to stop and writes its own terminal state.
+
+Bounds and refusals:
+
+- The review count is a bounded probe, never a whole-table `COUNT(*)`: it stops at
+  `TASKQ_ADMIN_BULK_CANCEL_MAX + 1`, which is enough to tell "at the cap" from "over it".
+- The probe and the write use the same eligibility predicate on the same backend, so review and
+  confirmation describe one store and one population contract. The digest checks that contract's
+  current set at confirmation; it does not make the subsequent batched write atomic.
+- A target above the cap is refused with `409` and **zero writes**; narrow the filter and review
+  again.
+- The confirmation carries a digest of the reviewed set's job ids (a hidden form field, not a
+  number the operator reads). If the eligible set changed in any way before the POST - a job
+  left it, a different job arrived, the count alone surviving - the run is refused with `409`
+  and zero writes so the operator reviews the current set instead of cancelling jobs they never
+  saw. A POST without its review context (no digest field) is a `400`.
+- The write itself carries the cap, so rows that appear between the probe and the write cannot push
+  a run past it. When the write stops at the cap the response says so and names the limit.
+
+The write runs through the same bounded-drain machinery as the CLI and the client
+(`JobsClient.cancel_where`): committed batches, batched `job_events` writes, then a post-commit
+NOTIFY to each claimed worker. A mid-run failure therefore leaves partial progress; the response
+says how far it cannot tell, and re-running converges (the drain skips rows already cancelled).
+
+The optional `reason` is bounded at 512 characters (the audit column's own limit, refused with
+`400` above it rather than truncated) because one submitted value is copied onto every affected
+job's `cancel_request` event.
+
 ### Audit trail
 
 Every admin-UI operator mutation records one row in the `{schema}.admin_audit`
@@ -487,6 +576,8 @@ What is recorded per mutation:
 |---|---|---|---|
 | `POST /jobs/{id}/cancel` | `job.cancel` | `job` | reason from the cancel form; the principal is also folded into the job's `cancel_request` event in `job_events`, so the per-job event log carries it |
 | `POST /jobs/{id}/retry` | `job.retry` | `job` | |
+| `POST /jobs/{id}/snooze` | `job.snooze` | `job` | reason from the snooze form; detail: `requested_delay_seconds` and the resulting `scheduled_at`. The same information lands in the job's `state_change` event with `reason: "admin_snooze"` |
+| `POST /jobs/bulk-cancel` | `job.bulk_cancel` | `job_set` | one summary row per run that affects at least one job: the target (`target_id` is the applied predicates), the dropped filters, `limit`, `reviewed_digest`, `duration_ms`, and `cancelled_directly` / `cancel_requested` / `cap_reached` (or `status="failed_unknown"`, `reviewed_digest`, `duration_ms`, and `error_type` on a mid-drain failure) |
 | `POST /schedules/{id}/enable` | `schedule.enable` | `schedule` | |
 | `POST /schedules/{id}/disable` | `schedule.disable` | `schedule` | |
 | `POST /schedules/{id}/skip` | `schedule.skip` | `schedule` | detail: the computed `next_fire_at` |
@@ -516,17 +607,20 @@ Semantics worth knowing:
   an unbounded row, forge a log/page structure, or break the text bind -
   it also cannot block the mutation it arrived on.
 - **Same transaction where possible.** The schedule mutations, actor
-  deregistration, the queue pause/resume routes, and the queue cap route write their mutation and
-  audit row in one transaction: an
+  deregistration, the queue pause/resume routes, the queue cap route, and the
+  job snooze route write their mutation and audit row in one transaction: an
   audit insert that fails rolls the mutation back (including a COMMIT
   that fails after both statements
-  succeeded - both roll back). The job cancel/retry
+  succeeded - both roll back). The job snooze route reaches that guarantee
+  through `backend.snooze_job_with_conn`, which owns no transaction of its
+  own and joins the route's. The job cancel/retry
   mutations go through the backend, which commits its own transaction, so
   the audit row is written immediately after the backend call reports
   success; a failure to record it is logged (`admin-audit-record-failed`)
   but does not fail a mutation that already landed.
 - **No success row is recorded for a no-op.** The 403 disabled paths, 404s,
-  409 conflicts, and CSRF rejections write no audit row. A single-entry redrive
+  409 conflicts, CSRF rejections, and operator-snooze refusals write no audit
+  row. A single-entry redrive
   replay (the same `request_id` resubmitted by a rendered form) is the same
   no-op: the row and its linkage belong to the request that actually redrove
   the episode, so the replay answers `303` and writes nothing. A cancel that
@@ -579,7 +673,7 @@ bound, archive and truncate the table deliberately on your own schedule.
 
 ## Routes
 
-All `GET` routes are read-only HTML pages. Admin-action `POST` routes (queue pause/resume, cancel, retry, schedule management, rate-limit reset, dead-letter redrive/discard) are CSRF-protected write operations. Every page is reachable from the top navigation bar (Queues, Jobs, History, Insights, Workers, Actors, Batches, Workflows, Schedules, Rate Limits, Reservations, Leader, Dead Letters); the job detail page is linked from any job ID in the lists. Hosts adding their own form routes to the embedded admin register them on `bundle.router` and protect them with the public `validate_csrf` — see [Adding your own CSRF-protected form routes](#adding-your-own-csrf-protected-form-routes).
+All `GET` routes are read-only HTML pages. Admin-action `POST` routes (queue pause/resume, cancel, retry, snooze, bulk cancel, schedule management, rate-limit reset, dead-letter redrive/discard) are CSRF-protected write operations. Every page is reachable from the top navigation bar (Queues, Jobs, History, Insights, Workers, Actors, Batches, Workflows, Schedules, Rate Limits, Reservations, Leader, Dead Letters); the job detail page is linked from any job ID in the lists. Hosts adding their own form routes to the embedded admin register them on `bundle.router` and protect them with the public `validate_csrf`. See [Adding your own CSRF-protected form routes](#adding-your-own-csrf-protected-form-routes).
 
 Every route checks its database connection out with a bound (including workflow-action routes): a checkout that does not arrive within `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (default 5 s; the pool is exhausted or Postgres is not answering) is answered with `503` and `Retry-After: 2`, and logged as `pool-acquire-timeout` with the pool's occupancy. The query itself is bounded by the pool's `command_timeout` (`taskq ui serve` sets one).
 
@@ -699,6 +793,14 @@ The **Error** column carries the job's `error_class` as a monospace badge beside
 
 The header's "Showing 1–N of M results" counts the filtered set: `M` is the server's own total for the exact filters that produced the table below, carried on the swapped table fragment itself (`data-total` on `#job-table-container`) and re-read by the page's JS on every swap and poll — never a second count request that could race the swap or describe a different filter set. A visually hidden `role="status"` `aria-live="polite"` region beside it announces the new range once per operator-initiated swap (filter, tab, pagination, sort); the background live poll updates the visible counter silently so a busy queue does not chatter at screen readers. Operator-initiated pagination and sort swaps also move keyboard focus to the start of the swapped table (`#job-table-container` carries `tabindex="-1"`), where a background refresh never steals it.
 
+The table's own action bar carries the bulk-cancel entry point: **Bulk cancel matching jobs** links to
+`/admin/jobs/bulk-cancel` with the applied filters, and is rendered only while both opt-ins are on,
+a Backend is wired, the live tab is shown, and at least one applied filter is one the bulk write
+can express. A link whose only possible answer is a `403`, or that opens an empty target, is not
+rendered. It renders as part of the swapped table fragment rather than the page chrome, so it is
+re-derived by every filter submit, page turn, and poll, and can never describe a different filter
+set than the rows beside it.
+
 **Query parameters (selected):**
 
 | Parameter | Default | Description |
@@ -723,7 +825,9 @@ If the job has already been pruned to `jobs_archive`, the page loads from the ar
 
 **The event log of an archived job is empty by design, and the page says so honestly.** The archive sweep moves the job row to `jobs_archive` and deletes it from the live table; `job_events.job_id` references `jobs` with `ON DELETE CASCADE` and there is no `job_events_archive`, so the move removes the job's event rows with it. The archived page renders the ledger read like the live page does (so it will render events the day an event archive exists) and, when the ledger comes back empty — the only state production reaches — says the history was removed at archive rather than "No events recorded.", which would misread as the job never emitted any.
 
-The job detail page includes a **Cancel** button (for non-terminal jobs) and a **Retry** button (for jobs in any terminal state: `succeeded`, `failed`, `cancelled`, `crashed`, or `abandoned`). Both are CSRF-protected POST forms guarded by a browser `confirm()` dialog, so a double-click or stray Enter cannot fire the write. The forms render only when the deployment can serve them: with `admin_actions_enabled` `false` (the default) the page renders the disabled-actions banner and no forms; with no Backend on the bundle the backend-mediated forms are hidden the same way. On a disabled deployment a direct POST still answers the actionable `403` naming the setting.
+The job detail page includes a **Cancel** button (for non-terminal jobs), a **Retry** button (for jobs in any terminal state: `succeeded`, `failed`, `cancelled`, `crashed`, or `abandoned`), and a **Snooze** form (for a `pending` or `scheduled` job that is not workflow-owned) with a delay in seconds and an optional reason. All three are CSRF-protected POST forms guarded by a browser `confirm()` dialog, so a double-click or stray Enter cannot fire the write. The forms render only when the deployment can serve them: with `admin_actions_enabled` `false` (the default) the page renders the disabled-actions banner and no forms; with no Backend on the bundle the backend-mediated forms are hidden the same way. On a disabled deployment a direct POST still answers the actionable `403` naming the setting.
+
+The **Snooze** form asks for a delay between 1 second and 2 592 000 seconds (30 days) and a reason that lands in the audit trail and the job's event log. A running job renders no Snooze form: it defers itself with the actor-facing `Snooze`, or the operator cancels it. A workflow-owned row renders none either, for the same reason it renders no Cancel button: the workflow engine schedules its nodes.
 
 The Job State section's **Locked By Worker** value and each attempt row's **Worker** cell link to that worker's page (`/workers/{worker_id}`). A job with no locking worker and an attempt whose worker reference was cleared (the `job_attempts` foreign key is `ON DELETE SET NULL`) render the dash every empty cell uses, so an absent reference never leaves a link to nowhere.
 
@@ -733,11 +837,62 @@ The Job State section's **Locked By Worker** value and each attempt row's **Work
 
 ### `POST /admin/jobs/{job_id}/cancel`
 
-Cancels a non-terminal job by writing a cancel request via `backend.write_cancel_request`. The heartbeat loop will observe the cancel flag and drive the three-phase cancellation protocol. Returns `403` if `admin_actions_enabled` is `false`, `404` if the job does not exist, `409` if the job is already in a terminal state **or is a non-terminal workflow row** (the body names the run and the door that owns it — cancel the run), and `503` when no Backend is configured through `app.state.taskq_backend` or the legacy `app.state.backend` fallback — which is always the case under the standalone `taskq ui serve`. Redirects to the job detail page on success.
+Cancels a non-terminal job by writing a cancel request via `backend.write_cancel_request`. The heartbeat loop will observe the cancel flag and drive the three-phase cancellation protocol. Returns `403` if `admin_actions_enabled` is `false`, `404` if the job does not exist, `409` if the job is already in a terminal state **or is a non-terminal workflow row** (the body names the run and the door that owns it — cancel the run), and `503` when no Backend is configured through `app.state.taskq_backend` or the legacy `app.state.backend` fallback (an embedded actions-enabled mount that passed `backend=None`; `taskq ui serve` passes one when it is actions-enabled, and answers `403` first when it is not). Redirects to the job detail page on success.
 
 ### `POST /admin/jobs/{job_id}/retry`
 
-Puts a job that has come to rest back to `pending` via `backend.retry_job`, allowing it to be re-dispatched by a worker. Every resting state is a valid source (`failed`, `crashed`, `cancelled`, `abandoned` and `succeeded`), so the replay path after a bad deploy and the put-back path after a worker restart are both supported. Returns `403` if `admin_actions_enabled` is `false`, `404` if the job does not exist, `409` if the job is `running` (re-pending a live attempt could run it twice), already queued as `pending`/`scheduled`, **already has a `redriven` dead-letter episode** (a redrive from this page, the CLI or `JobsClient` cloned the source and that clone is the re-run; re-pending the source as well would execute the same work twice — the source stays terminal and no `job.retry` audit row is written), **or is a workflow graph node / `__flow__` root** (the body names the run and, for a failed node in a non-cancelled run, `taskq flows retry <run_id> <node_key>`; other terminal node states, cancelled runs, and roots require a new run), and `503` when no Backend is configured through `app.state.taskq_backend` or the legacy `app.state.backend` fallback — always the case under the standalone `taskq ui serve` (the CLI's `taskq job retry` is the standalone path). Redirects to the job detail page on success. The retry leaves `attempt` where it is and raises `max_attempts` just enough to fund one more run, clears error fields and any stored result, and sets `status='pending'`. It also clears `schedule_to_close` **only when that deadline has already elapsed**; dispatch never claims a row whose deadline has passed, so keeping a stale deadline would leave the retried row undispatchable (swept back to `failed` on the next tick) even though the retry reported success. A still-future `schedule_to_close` is preserved unchanged: the original time budget still applies to the re-run.
+Puts a job that has come to rest back to `pending` via `backend.retry_job`, allowing it to be re-dispatched by a worker. Every resting state is a valid source (`failed`, `crashed`, `cancelled`, `abandoned` and `succeeded`), so the replay path after a bad deploy and the put-back path after a worker restart are both supported. Returns `403` if `admin_actions_enabled` is `false`, `404` if the job does not exist, `409` if the job is `running` (re-pending a live attempt could run it twice), already queued as `pending`/`scheduled`, **already has a `redriven` dead-letter episode** (a redrive from this page, the CLI or `JobsClient` cloned the source and that clone is the re-run; re-pending the source as well would execute the same work twice — the source stays terminal and no `job.retry` audit row is written), **or is a workflow graph node / `__flow__` root** (the body names the run and, for a failed node in a non-cancelled run, `taskq flows retry <run_id> <node_key>`; other terminal node states, cancelled runs, and roots require a new run), and `503` when no Backend is configured through `app.state.taskq_backend` or the legacy `app.state.backend` fallback (an embedded actions-enabled mount that passed `backend=None`; `taskq ui serve` passes one when it is actions-enabled, and answers `403` first when it is not). Redirects to the job detail page on success. The retry leaves `attempt` where it is and raises `max_attempts` just enough to fund one more run, clears error fields and any stored result, and sets `status='pending'`. It also clears `schedule_to_close` **only when that deadline has already elapsed**; dispatch never claims a row whose deadline has passed, so keeping a stale deadline would leave the retried row undispatchable (swept back to `failed` on the next tick) even though the retry reported success. A still-future `schedule_to_close` is preserved unchanged: the original time budget still applies to the re-run.
+
+### `POST /admin/jobs/{job_id}/snooze`
+
+Defers a queued job: `pending` becomes `scheduled`, and an already `scheduled` job is pushed further out, both through `backend.snooze_job_with_conn`. The route opens one transaction on the admin pool, so the job row, its `job_events` row (a `state_change` whose detail carries `reason: "admin_snooze"`, the operator's subject, the delays and the resulting `scheduled_at`) and its `admin_audit` row commit or roll back together.
+
+The delay is read from the `delay_seconds` form field and must be a whole number of ASCII digits between 1 and 2 592 000. Anything else is a `400`, never a silently clamped value. Returns `403` if `admin_actions_enabled` is `false`, `404` if the job does not exist, and `503` when no Backend is configured (an embedded actions-enabled mount that passed `backend=None`).
+
+The deferral is **monotonic**: it only ever moves a job later. A job already scheduled at or after the requested instant is left alone and the operator lands on the job page with an explanation. Every refusal lands the operator back on the job detail page with the reason named there (a bare redirect would read as a landed deferral):
+
+| Refusal | Meaning |
+|---|---|
+| `terminal` | The job already finished. |
+| `running` | An attempt is live. Defer it with the actor's `Snooze`, or cancel it. |
+| `workflow` | The row is a workflow graph node or a `__flow__` root, which the workflow engine schedules. |
+| `deps_pending` | The row is waiting on upstream workflow results; the engine wakes it. |
+| `cancelling` | A cancel request is in flight and outranks the deferral. |
+| `deadline` | The delay would land past the job's `schedule_to_close`, where the next deadline sweep would fail it. |
+| `already_deferred_later` | The job is already scheduled at or after the requested time. |
+| `stale_state` | The deferral failed a final safety guard. Reload and retry. |
+
+The write never touches `snooze_count` (that counter records the actor's own `Snooze`) and never rewrites `assignment_routed` on a never-claimed job.
+
+### `GET /admin/jobs/bulk-cancel` and `POST /admin/jobs/bulk-cancel`
+
+The review-then-write pair for [bulk cancel](#bulk-cancel-jobsbulk-cancel). `GET` accepts the
+jobs-list filter parameters (`tab`, `status`, `queue`, `identity_key`, `tags`, and the ones the write
+cannot apply: `actor`, `search`, `fairness_key`, `time_range`, `time_from`, `time_to`,
+`error_class`), probes the configured backend's cancellable matches
+(`Backend.list_cancel_candidates`, bounded at `TASKQ_ADMIN_BULK_CANCEL_MAX + 1`), and renders the
+target with the confirmation form. `POST` accepts exactly `csrf_token`, `confirm`,
+`reviewed_digest`, `reason`, the mapped operands (`queue`, `status`, `identity_key`, and `tags`),
+and the dropped-filter context named above (`actor`, `search`, `fairness_key`, `time_range`,
+`time_from`, `time_to`, and `error_class`). Any other field is a `400`. The dropped filters remain
+context only and never enter the write predicate. The route re-runs the same probe through the
+same backend, refuses a target above the cap with `409`, and also refuses with `409` when the
+current eligible set's digest differs from the reviewed one the form carried, before writing
+anything.
+
+| Status | When |
+|---|---|
+| `400` | Unknown query parameter or form field, no filter the write can apply, `tab=archived`, or a missing/invalid `reviewed_digest`. |
+| `403` | `TASKQ_ADMIN_ACTIONS_ENABLED` or `TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL` is off (checked before CSRF, and the message names the setting), or the CSRF token is missing or wrong. |
+| `409` | The target matches more than `TASKQ_ADMIN_BULK_CANCEL_MAX` cancellable jobs, or its eligible set changed after review. Nothing was written. |
+| `422` | The confirmation checkbox was not submitted. |
+| `503` | No Backend is configured, a pre-write pool checkout timed out within `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (carries `Retry-After: 2`; zero writes), or the drain failed mid-run (earlier batches may have committed; logged and audited as `failed_unknown`). |
+
+A completed run renders its counts (direct cancellations, cooperative requests, and whether the cap
+stopped it) and writes one `admin_audit` summary row when at least one job was affected. If the
+post-commit follow-up probe cannot check remaining matches (for example, a transient pool checkout
+timeout or database read error), the route still returns `200` with the committed counts and prompts
+the operator to reload the filter before retrying.
 
 ### `GET /admin/jobs/count`
 
@@ -831,7 +986,7 @@ Advances `next_fire_at` to the next computed fire time after the current one. Re
 
 ### `POST /admin/schedules/{schedule_id}/run`
 
-Enqueues a job for the schedule's actor immediately, using the schedule's `payload_factory` and the actor's stored `actor_config` row for queue, `max_attempts`, `retry_kind`, the retry curve, the stored `max_pending` cap, and `result_ttl`. When the router is wired with the actor registry (`actor_fire_policies`, the table row under [`create_router()`](#create_router-embedding-in-your-own-fastapi-app)), the fire also carries the declaration's `priority`, `start_to_close`, the `kind="indefinite"` budget's `schedule_to_close_interval`, and the `singleton` stamp — the same projection a cron fire builds (see the warning below). Returns `403` if `admin_actions_enabled` is `false`, `404` if the schedule does not exist, `303` redirect with an error query parameter if the payload factory fails or the actor is not configured, and `503` when no Backend is configured through `app.state.taskq_backend` or the legacy `app.state.backend` fallback — always the case under the standalone `taskq ui serve`. A per-process 10-second cooldown prevents rapid re-triggering of the same schedule.
+Enqueues a job for the schedule's actor immediately, using the schedule's `payload_factory` and the actor's stored `actor_config` row for queue, `max_attempts`, `retry_kind`, the retry curve, the stored `max_pending` cap, and `result_ttl`. When the router is wired with the actor registry (`actor_fire_policies`, the table row under [`create_router()`](#create_router-embedding-in-your-own-fastapi-app)), the fire also carries the declaration's `priority`, `start_to_close`, the `kind="indefinite"` budget's `schedule_to_close_interval`, and the `singleton` stamp — the same projection a cron fire builds (see the warning below). Returns `403` if `admin_actions_enabled` is `false`, `404` if the schedule does not exist, `303` redirect with an error query parameter if the payload factory fails or the actor is not configured, and `503` when no Backend is configured through `app.state.taskq_backend` or the legacy `app.state.backend` fallback (an embedded actions-enabled mount that passed `backend=None`). A per-process 10-second cooldown prevents rapid re-triggering of the same schedule.
 
 `unique_for` and `unique_states` stay outside this fire projection, so run-now does not perform identity-key deduplication. The [`unique_for` single-enqueue boundary](cron.md#identity_key-on-demand-dedup-against-cron-fires) is unchanged: an on-demand single enqueue can dedup against a recent cron fire, but the cron tick's bulk dispatch does not dedup in the reverse direction.
 
@@ -844,9 +999,9 @@ Enqueues a job for the schedule's actor immediately, using the schedule's `paylo
     `start_to_close`, and `schedule_to_close_interval`, stamp `metadata["singleton"]`
     exactly like client and cron fires, and resolve the stored-vs-registry `max_pending` cap
     by the same rule; a fire that collides with a live singleton job redirects naming the
-    collision. Without it — the deployment actually exposed here is a backend-enabled
-    embedded host, since the standalone `taskq ui serve` configures no Backend and its
-    run-now always answers `503` — a run-now fire uses the stored row alone: no priority, no
+    collision. Without it (a backend-enabled embedded host, or the standalone
+    `taskq ui serve` once `TASKQ_ADMIN_ACTIONS_ENABLED=true` mounts its backend) a
+    run-now fire uses the stored row alone: no priority, no
     declared timeouts, and no singleton stamp, so the row is invisible to the
     `jobs_singleton_uniq` index and to later singleton preflights for the actor's lifetime,
     and the "at most one active job" contract is not enforced on that fire. When the Backend
@@ -1485,7 +1640,7 @@ bundle = create_router(
     redis_client=None,  # pass a redis.asyncio.Redis instance to enable live Redis state
     auth_dependency=None,  # pass a FastAPI dependency callable to protect all dynamic routes
     base_path="/admin",
-    backend=None,  # pass your TaskQ client's backend (tq.backend) to enable the cancel/retry/run-now buttons
+    backend=None,  # pass your TaskQ client's backend (tq.backend) to enable the cancel/retry/snooze/bulk-cancel/run-now buttons
     actor_fire_policies={
         name: project_actor_fire_policy(ref) for name, ref in actors.items()
     },  # run-now inherits each declared actor's fire defaults
@@ -1496,14 +1651,14 @@ bundle = create_router(
 
 | Parameter | Type | Default | Description |
 |---|---|---|---|
-| `pg_pool` | `asyncpg.Pool \| None` | `None` | The admin primary pool: every admin read (pages, clock probes, the bounded read adapter behind `/dead-letters`, nested progress, workflow polls) and every pool-mediated write (schedule/queue/actor/rate-limit mutations, audit rows, cancel-event folds, and the shared SAML replay store) goes through it, so it must be read-write on the schema the admin serves. Required unless `client` is wired; a bundle built before the pool exists binds the live one in `setup_admin_state()` for that lifespan, without rewriting the bundle. Alongside `client` (or `client=` on `setup_admin_state()`) it is the supported **override**: backend-mediated mutations run through the client's pool while admin reads, pool-mediated mutations, audit rows, cancel-event folds, and the shared SAML replay store run through the read-write override, and the client keeps the schema, lifecycle, and rotating Redis handle. TaskQ never closes it. |
+| `pg_pool` | `asyncpg.Pool \| None` | `None` | The admin primary pool: every admin read (pages, clock probes, the bounded read adapter behind `/dead-letters`, nested progress, workflow polls) and every pool-mediated write (schedule/queue/actor/rate-limit mutations, audit rows, cancel-event folds, and the shared SAML replay store) goes through it, so it must be read-write on the schema the admin serves. Required unless `client` is wired; a bundle built before the pool exists binds the live one in `setup_admin_state()` for that lifespan, without rewriting the bundle. Alongside `client` (or `client=` on `setup_admin_state()`) it is the supported **override**: backend-mediated mutations other than operator snooze (job cancel/retry, bulk cancel, schedule run-now, dead-letter redrive/discard) run through the client's pool while admin reads, pool-mediated mutations, audit rows, cancel-event folds, and the shared SAML replay store run through the read-write override. Snooze instead runs its one caller-supplied-connection transaction on the override so the job row, event, and audit commit together. The client keeps the schema, lifecycle, and rotating Redis handle. TaskQ never closes it. |
 | `client` | `TaskQ \| None` | `None` | Serve the admin UI from a `TaskQ` client: its schema is inherited (pass `schema` only to confirm it), its live pool serves admin reads (including `/dead-letters` through the bounded read adapter) unless a distinct `pg_pool` override is given, its live backend serves mutations through the bounded mutation view, and its live Redis client serves progress and rate-limit state — all honoring `TASKQ_ADMIN_ACQUIRE_TIMEOUT` and following `reload_credentials()`. Construction reads only `client.schema`, so it may run before `TaskQ.open()`; the client must be open by `setup_admin_state()`. Cannot be combined with `backend` or `redis_client` (`ValueError`): those are resources it owns. |
 | `schema` | `str \| None` | `None` (`client.schema` with a client; otherwise the resolved settings' `schema_name`, default `"taskq"`) | Postgres schema. Must match `[A-Za-z_][A-Za-z0-9_]*`; raises `ValueError` otherwise. With `client`, omit it to inherit the client's schema; a different value raises `ValueError`. |
 | `redis_client` | `redis.asyncio.Redis \| None` | `None` | Optional Redis client. Enables live Redis state on the rate-limits page. |
 | `auth_dependency` | `Callable \| None` | `None` | FastAPI dependency applied to every dynamic route (the `/static/*` assets are exempt so an unauthenticated error page can still load its stylesheet and scripts, and the opt-in bare-prefix redirect is exempt so canonicalizing the mount prefix never authenticates or touches the database). If `None` and the resolved settings' environment is not `dev`/`development`, `create_router()` raises `RuntimeError` when their `admin_ui_require_auth` is true (the default fail-closed posture). Set `TASKQ_ADMIN_UI_REQUIRE_AUTH=false` in the environment cascade, or `admin_ui_require_auth=false` on injected settings, only to allow unauthenticated access behind a reverse proxy. |
 | `dependencies` | `Sequence[Depends] \| None` | `None` | Extra FastAPI dependencies (`Depends(...)` or `Security(...)` entries) run on every dynamic admin route (HTML, JSON, and SSE, plus the nested per-job progress routes), strictly after authentication and before the admin cache dependencies, in the order given. `/static/*` and the opt-in bare-prefix redirect run none of them. Anything but `Depends`/`Security` entries raises `TypeError` at construction. See [Running your own dependencies after authentication](#running-your-own-dependencies-after-authentication). |
 | `base_path` | `str` | `""` | The browser-visible prefix the admin is served under, injected as a Jinja2 global so templates build correct URLs. Pass the same value you mount it at with `app.include_router(bundle.router, prefix=base_path)`. For a [dedicated sub-application](#mounting-as-a-dedicated-sub-application) (`parent.mount("/admin", sub_app)`) it is still the browser-visible mount prefix (`"/admin"`), even though the router sits at the sub-app's root. Behind a proxy that adds a prefix, keep `base_path` as the path the browser sees and let the ASGI `root_path` carry the proxy's prefix. |
-| `backend` | `Backend \| None` | `None` | Optional pre-built `Backend` to reuse — from a `TaskQ` client, read its read-only `tq.backend` accessor. When `None`, **no Backend is built**: `app.state.taskq_backend` stays `None`, the backend-mediated mutation routes (`jobs/{id}/cancel`, `jobs/{id}/retry`, `schedules/{id}/run`, the dead-letter `dead-letters/...` redrive/discard routes) answer `503`, and the pages hide their buttons (the bundle is what the templates read). Both standalone mounts (`backend=None`) and concrete `PostgresBackend` deployments have the dead-letter read pages (`/dead-letters`, detail, and bulk-mutation re-renders) served through the shared bounded PostgreSQL read adapter over the admin `pg_pool` under the bundle's `schema`, honoring `TASKQ_ADMIN_ACQUIRE_TIMEOUT`; concrete `PostgresBackend` mutations are wrapped so every pool checkout is bounded without mutating the supplied backend (non-PostgreSQL backends such as `InMemoryBackend` pass through verbatim). A concrete `PostgresBackend` whose `backend.schema != schema` raises `ValueError` at `create_router()` construction or `setup_admin_state()` readiness (schema equality is enforced at construction and readiness, not re-checked on a later mid-life `app.state.taskq_backend` swap). Pass an explicit Backend to enable mutations — `create_router` never constructs one from `pg_pool`/`schema`. |
+| `backend` | `Backend \| None` | `None` | Optional pre-built `Backend` to reuse — from a `TaskQ` client, read its read-only `tq.backend` accessor. When `None`, **no Backend is built**: `app.state.taskq_backend` stays `None`; with admin actions enabled, the backend-mediated mutation routes (`jobs/{id}/cancel`, `jobs/{id}/retry`, `jobs/{id}/snooze`, `jobs/bulk-cancel`, `schedules/{id}/run`, the dead-letter `dead-letters/...` redrive/discard routes) answer `503` (the actions-disabled gate answers `403` first), and the pages hide their buttons (the bundle is what the templates read). Pool-only mounts (`backend=None`, including the read-only standalone server) and concrete `PostgresBackend` deployments have the dead-letter read pages (`/dead-letters`, detail, and bulk-mutation re-renders) served through the shared bounded PostgreSQL read adapter over the admin `pg_pool` under the bundle's `schema`, honoring `TASKQ_ADMIN_ACQUIRE_TIMEOUT`; concrete `PostgresBackend` mutations are wrapped so every pool checkout is bounded without mutating the supplied backend (non-PostgreSQL backends such as `InMemoryBackend` pass through verbatim). A concrete `PostgresBackend` whose `backend.schema != schema` raises `ValueError` at `create_router()` construction or `setup_admin_state()` readiness (schema equality is enforced at construction and readiness, not re-checked on a later mid-life `app.state.taskq_backend` swap). Pass an explicit Backend to enable mutations — `create_router` never constructs one from `pg_pool`/`schema`; the `taskq ui serve` command passes one itself when `TASKQ_ADMIN_ACTIONS_ENABLED=true`. |
 | `rate_limit_registry` | `RateLimitRegistry \| None` | `None` | Optional owned `RateLimitRegistry` the admin pages read configured primitives from — pass the API-process instance in a multi-process deployment. Default `None` resolves to the module singleton, so same-process behavior is unchanged. |
 | `actor_fire_policies` | `Mapping[str, object] \| None` | `None` | Optional mapping from actor name to that actor's declared fire defaults — `singleton`, `max_pending`, `priority`, `start_to_close`, and `schedule_to_close_interval` (the `kind="indefinite"` `retry.time_budget`; [`time_budget_as_interval`](../api-reference/retry.md) renders it from a declaration). Build it with [`project_actor_fire_policy`](../api-reference/taskq.md): `{name: project_actor_fire_policy(ref) for name, ref in actors.items()}` produces a full [`ActorFirePolicy`](../api-reference/taskq.md) per declared actor. This is the same mapping the worker bootstrap hands the cron tick. Wired: run-now fires carry those declared values, stamp the `singleton` flag, and apply the registry `max_pending` fallback, exactly like a cron fire. `None` (default): the run-now fire uses the stored `actor_config` row alone — the registry-less residual described on the run-now endpoint above; on a backend-enabled router that gap is announced at startup by the `admin-ui-no-actor-fire-policies` warning, and a router with no Backend never serves run-now at all. |
 | `session_verifier` | `Callable[[Request], Awaitable[bool]] \| None` | `None` | Optional async re-check long-lived SSE streams re-invoke, returning whether the session that opened the stream is still valid. Every admin SSE family calls it — `/sse/{topic}`, the nested per-job progress stream, the flow progress stream, and the workflow run stream — before the first frame and once per poll/keepalive tick, so a revoked (or unverifiable) session ends the stream promptly, idle or active. When omitted, it is derived from the `session_verifier` attribute the taskq auth dependencies (`create_auth_dependency`, `token_auth`) attach to their returned callable. A host supplying its own `auth_dependency` without that attribute must pass `session_verifier` explicitly to keep the re-check; otherwise the admin SSE streams authenticate once at subscribe with no mid-stream re-check, and a one-per-router `admin-sse-no-session-verifier` warning fires at startup. |
@@ -1568,8 +1723,10 @@ app.include_router(bundle.router, prefix="/admin")
 A host that mounts the admin UI beside a `TaskQ` client can keep a dedicated
 PostgreSQL pool for admin rendering instead of spending the client's own pool.
 `pg_pool=` is then the admin primary pool override: backend-mediated mutations
-(job cancel/retry, schedule run-now, dead-letter redrive/discard) run through
-the client's pool, while admin reads (pages, clock probes, the bounded read
+other than operator snooze (job cancel/retry, bulk cancel, schedule run-now,
+dead-letter redrive/discard) run through the client's pool. Snooze instead runs its one
+caller-supplied-connection transaction on `pg_pool=` so the job row, event, and
+audit commit together. Admin reads (pages, clock probes, the bounded read
 adapter behind `/dead-letters`, nested progress, workflow polls), pool-mediated
 mutations, audit rows, cancel-event folds, and the shared SAML replay store run
 through `pg_pool=`, so it must be read-write on the same database and schema.

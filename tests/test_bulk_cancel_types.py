@@ -63,6 +63,27 @@ class TestBulkCancelResult:
         assert isinstance(result.cancelled_ids, tuple)
         assert len(result.cancelled_ids) == 2
 
+    def test_cap_reached_defaults_to_false(self) -> None:
+        """An uncapped (or cap-not-reached) call says nothing about a cap."""
+        result = BulkCancelResult(
+            cancelled_directly=1,
+            cancel_requested=0,
+            cancelled_ids=[new_uuid()],
+            cancel_requested_ids=[],
+        )
+        assert result.cap_reached is False
+
+    def test_cap_reached_reports_a_stopped_capped_call(self) -> None:
+        result = BulkCancelResult(
+            cancelled_directly=2,
+            cancel_requested=0,
+            cancelled_ids=[new_uuid(), new_uuid()],
+            cancel_requested_ids=[],
+            cap_reached=True,
+        )
+        assert result.cap_reached is True
+        assert result.total_affected == 2
+
 
 class TestEmptyFilterError:
     def test_is_taskq_error(self) -> None:

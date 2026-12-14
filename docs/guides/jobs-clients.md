@@ -19,7 +19,10 @@ pending   → running   → succeeded
                        → abandoned
                        → scheduled     (Snooze: job reschedules itself)
 
+pending   → scheduled (operator snooze)
+
 scheduled → pending   (scheduled_to_pending sweep, every ~1 s)
+          → scheduled (operator snooze, later only)
 
 running   → scheduled (Snooze or RetryAfter with future scheduled_at)
 ```
@@ -51,7 +54,7 @@ crash-vs-shutdown accounting.
 
 **Archival lifecycle.** After a terminal job's per-status retention period elapses (default: 30-90 days depending on status), the maintenance leader's prune sweep moves it from `jobs` to `jobs_archive`. After the archive retention period elapses (default: 1 year), the archive expiry sweep hard-deletes the row. The admin UI job-detail page follows this chain automatically. See [Configuration](configuration.md) for retention settings.
 
-**Deferred jobs.** Pass a timezone-aware `scheduled_at` datetime to delay execution. The job is stored with `status="scheduled"` and is not dispatched until `scheduled_at` is reached. The elected maintenance leader runs a `scheduled_to_pending` sweep every **1 second**, promoting any job whose `scheduled_at <= now` from `scheduled` to `pending`. After promotion the leader sends a `pg_notify` wake signal so idle workers pick up work immediately. **The ~1 s promotion needs a LIVE leader** — after a leader dies, takeover waits out its lease (`TASKQ_LEADER_LEASE`, 40 s at the default; see [Configuration: timing and liveness](configuration.md#timing-and-liveness) and [maintenance-sweeps.md's leader failover](maintenance-sweeps.md#leader-failover-after-a-leader-death)), so a `scheduled_at` job can sit unpromoted for up to the lease plus the sweep cadence before the new leader's first pass. Size deadline-critical `scheduled_at` windows against the LEASE, not the 1 s sweep.
+**Deferred jobs.** Pass a timezone-aware `scheduled_at` datetime to delay execution. The job is stored with `status="scheduled"` and is not dispatched until `scheduled_at` is reached. An operator can also defer an eligible `pending` or `scheduled` job with `Backend.snooze_job`; a scheduled job moves only later, never earlier. The elected maintenance leader runs a `scheduled_to_pending` sweep every **1 second**, promoting any job whose `scheduled_at <= now` from `scheduled` to `pending`. After promotion the leader sends a `pg_notify` wake signal so idle workers pick up work immediately. **The ~1 s promotion needs a LIVE leader.** After a leader dies, takeover waits out its lease (`TASKQ_LEADER_LEASE`, 40 s at the default; see [Configuration: timing and liveness](configuration.md#timing-and-liveness) and [maintenance-sweeps.md's leader failover](maintenance-sweeps.md#leader-failover-after-a-leader-death)), so a `scheduled_at` job can sit unpromoted for up to the lease plus the sweep cadence before the new leader's first pass. Size deadline-critical `scheduled_at` windows against the LEASE, not the 1 s sweep.
 
 **Timing precision.** The sweep fires roughly once per second, so a job may be promoted up to ~1 second after its `scheduled_at`. Always pass UTC-aware datetimes (`datetime.now(UTC)`); naive datetimes are not accepted at the backend boundary.
 
@@ -2031,6 +2034,7 @@ Frozen Pydantic model returned by `cancel_where()`.
 | `cancel_requested` | `int` | Running jobs with `cancel_phase=1` set (cooperative cancel). |
 | `cancelled_ids` | `list[UUID]` | IDs of jobs cancelled directly. |
 | `cancel_requested_ids` | `list[UUID]` | IDs of running jobs with cancel requested. |
+| `cap_reached` | `bool` | `True` when a `max_affected`-capped call wrote exactly `max_affected` jobs, so more matching jobs may remain; uncapped calls report `False`. |
 | `total_affected` | `int` (property) | `cancelled_directly + cancel_requested`. |
 
 For tenant-scale cancels (10^5+ matching rows), the drain makes progress batch by

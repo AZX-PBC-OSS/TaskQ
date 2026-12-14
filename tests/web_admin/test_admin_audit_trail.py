@@ -27,6 +27,8 @@ pytest.importorskip("jinja2")
 from fastapi import FastAPI  # Why: importorskip guard must precede.
 
 from taskq._ids import new_uuid
+from taskq._json import loads
+from taskq.backend._protocol import OperatorSnoozeResult
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin._audit import ANONYMOUS_SUBJECT, principal_subject
 from taskq.web.admin.auth import IdentityClaims
@@ -490,6 +492,93 @@ def test_retry_403_writes_nothing(
     resp = client.post(f"/jobs/{jid}/retry", data={"csrf_token": token})
     assert resp.status_code == 403  # pyright: ignore[reportUnknownMemberType]
     assert conn.execute_calls == []
+
+
+# ── Job snooze (backend-mediated, same transaction on the caller's conn) ─
+
+
+def test_snooze_writes_its_audit_row_in_the_mutations_own_transaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The deferral and its audit row are one unit: the route opens ONE
+    transaction on the admin pool and hands the same connection to the backend
+    write and to the audit insert, so a reader can never find the reschedule
+    without the record of who asked for it."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "true")
+    jid = new_uuid()
+    scheduled_at = datetime(2026, 12, 14, 12, 0, tzinfo=UTC)
+    backend = StubBackend(
+        job_row=_stub_job_row(jid, status="pending"),
+        snooze_result=OperatorSnoozeResult(scheduled_at=scheduled_at),
+    )
+    conn = _RecordingConnection()
+    client = _make_app(_RecordingPool(conn), backend=backend, auth_dependency=_fixed_auth())
+    token = _get_csrf_token(client)
+    resp = client.post(
+        f"/jobs/{jid}/snooze",
+        data={"csrf_token": token, "delay_seconds": "900", "reason": "maintenance window"},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303  # pyright: ignore[reportUnknownMemberType]
+    inserts = _audit_inserts(conn)
+    assert len(inserts) == 1
+    args = inserts[0][1]
+    assert args[0] == "ops-admin@example.com"
+    assert args[1] == "job.snooze"
+    assert args[2] == "job"
+    assert args[3] == str(jid)
+    assert args[4] == "maintenance window"
+    # The detail names the deferral the row now carries.
+    assert isinstance(args[5], str), "the detail binds as jsonb text"
+    detail = loads(args[5])
+    assert detail["requested_delay_seconds"] == 900
+    assert datetime.fromisoformat(detail["scheduled_at"]) == scheduled_at
+    # Written inside the mutation's transaction, not after it.
+    assert conn.max_transaction_depth >= 1
+    # The backend received the normalized operator subject, not a principal
+    # object: the event detail it writes names the same identity as the trail.
+    assert backend.snooze_calls[0][2] == "ops-admin@example.com"
+
+
+def test_snooze_refusal_writes_no_audit_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refusal is not a mutation: the trail must not claim a deferral that
+    never landed."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "true")
+    jid = new_uuid()
+    backend = StubBackend(
+        job_row=_stub_job_row(jid, status="scheduled"),
+        snooze_result=OperatorSnoozeResult(refusal="already_deferred_later"),
+    )
+    conn = _RecordingConnection()
+    client = _make_app(_RecordingPool(conn), backend=backend, auth_dependency=_fixed_auth())
+    token = _get_csrf_token(client)
+    resp = client.post(
+        f"/jobs/{jid}/snooze",
+        data={"csrf_token": token, "delay_seconds": "60"},
+        follow_redirects=False,
+    )
+    assert resp.status_code == 303  # pyright: ignore[reportUnknownMemberType]
+    assert _audit_inserts(conn) == []
+
+
+def test_snooze_403_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "false")
+    jid = new_uuid()
+    backend = StubBackend(job_row=_stub_job_row(jid, status="pending"))
+    conn = _RecordingConnection()
+    client = _make_app(_RecordingPool(conn), backend=backend, auth_dependency=_fixed_auth())
+    token = _get_csrf_token(client)
+    resp = client.post(f"/jobs/{jid}/snooze", data={"csrf_token": token, "delay_seconds": "60"})
+    assert resp.status_code == 403  # pyright: ignore[reportUnknownMemberType]
+    assert conn.execute_calls == []
+    assert backend.snooze_calls == []
 
 
 # ── Job detail page renders the trail ────────────────────────────────────

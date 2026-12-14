@@ -67,6 +67,7 @@ from taskq.settings import TaskQSettings
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
 from taskq.web._pool import BoundedPool
 from taskq.web.admin import create_router, setup_admin_state
+from taskq.web.admin._bulk_cancel import bulk_cancel_review_digest
 from taskq.web.admin._factory import get_backend, get_settings
 from taskq.web.admin._state import (
     resolve_live_admin_acquire_timeout,
@@ -338,6 +339,66 @@ async def test_job_cancel_bounds_write_cancel_request_after_preflight(
 
 
 @pytest.mark.integration
+async def test_job_snooze_bounds_its_single_admin_pool_checkout(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``POST /jobs/{id}/snooze`` makes exactly ONE bounded checkout.
+
+    The deferral has no ``backend.get`` preflight: the guarded write classifies
+    the row itself, so the admin pool's single checkout is both the job-row
+    write and the audit insert's connection. Saturating the admin pool therefore
+    produces the bounded 503 on the first checkout, and the backend's own pool
+    is never touched (``snooze_job_with_conn`` takes the connection it is
+    handed).
+    """
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.3")
+    schema = module_pg_schema.schema_name
+    job_id = new_job_id()
+    await clean_jobs_app.backend.enqueue(
+        EnqueueArgs(
+            id=job_id,
+            actor="bounded-snooze",
+            queue="default",
+            payload={},
+            max_attempts=3,
+            retry_kind="transient",
+            scheduled_at=datetime.now(UTC),
+        )
+    )
+
+    admin_pool = FailAfterNCheckoutsPool(module_pg_pool, fail_on=1)
+    backend_pool = FailAfterNCheckoutsPool(module_pg_pool, fail_on=1)
+    backend = postgres_backend_for_pool(backend_pool, schema)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(admin_pool, schema, backend=backend)
+
+    with structlog.testing.capture_logs() as logs:
+        async with admin_client(app) as client:
+            client.cookies.set("taskq_csrf_token", token)
+            resp = await client.post(
+                f"/jobs/{job_id}/snooze",
+                data={"csrf_token": token, "delay_seconds": "600"},
+            )
+
+    assert resp.status_code == 503
+    assert resp.headers["Retry-After"] == "2"
+    assert "TASKQ_ADMIN_ACQUIRE_TIMEOUT" in resp.json()["detail"]
+    assert admin_pool.timeouts == [0.3], "one bounded admin-pool checkout, no preflight"
+    assert backend_pool.timeouts == [], (
+        "the caller-supplied-connection form must not check out the backend's own pool"
+    )
+    assert any(
+        e.get("event") == "pool-acquire-timeout"
+        and e.get("role") == "admin"
+        and e.get("acquire_timeout") == 0.3
+        for e in logs
+    )
+
+
+@pytest.mark.integration
 async def test_job_cancel_post_commit_notify_timeout_still_redirects_and_logs(
     clean_jobs_app: JobsApp,
     module_pg_pool: asyncpg.Pool,
@@ -379,6 +440,128 @@ async def test_job_cancel_post_commit_notify_timeout_still_redirects_and_logs(
     assert any(e.get("event") == "cancel-request-notify-failed" for e in logs)
     stored = await clean_jobs_app.backend.get(job_id)
     assert stored is not None and stored.cancel_phase == 1
+
+
+@pytest.mark.integration
+async def test_bulk_cancel_bounds_its_review_probe_checkout(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``POST /jobs/bulk-cancel`` bounds its first backend checkout, the
+    review probe, by ``TASKQ_ADMIN_ACQUIRE_TIMEOUT``.
+
+    The probe and the write both check out of the backend's own pool (the
+    bounded mutation view), so a saturated backend pool answers the bounded
+    503 at the probe's checkout - before any write - and the admin pool is
+    never touched for the target population.
+    """
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.3")
+    monkeypatch.setenv("TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL", "true")
+    schema = module_pg_schema.schema_name
+    worker_id = fresh_worker_id()
+    await ensure_worker(clean_jobs_app.backend, worker_id)
+    await enqueue_and_claim(clean_jobs_app.backend, worker_id)
+
+    backend_pool = FailAfterNCheckoutsPool(module_pg_pool, fail_on=1)
+    backend = postgres_backend_for_pool(backend_pool, schema)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=backend)
+
+    with structlog.testing.capture_logs() as logs:
+        async with admin_client(app) as client:
+            client.cookies.set("taskq_csrf_token", token)
+            resp = await client.post(
+                "/jobs/bulk-cancel",
+                data={
+                    "csrf_token": token,
+                    "queue": "default",
+                    "confirm": "on",
+                },
+            )
+
+    assert resp.status_code == 503
+    assert resp.headers["Retry-After"] == "2"
+    assert "TASKQ_ADMIN_ACQUIRE_TIMEOUT" in resp.json()["detail"]
+    assert backend_pool.timeouts == [0.3], "one bounded checkout, the probe's"
+    assert any(
+        e.get("event") == "pool-acquire-timeout"
+        and e.get("role") == "admin-mutation"
+        and e.get("acquire_timeout") == 0.3
+        for e in logs
+    )
+
+
+@pytest.mark.integration
+async def test_bulk_cancel_bounds_its_post_commit_notify_checkout(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``POST /jobs/bulk-cancel`` bounds the post-commit NOTIFY checkout too.
+
+    The worker that owns a cooperatively cancelled job is woken by a NOTIFY
+    sent after the drain's batches committed. That checkout carries the same
+    bound: when it times out the request still reports what it did (the cancel
+    is durable and the row says so), and the failure is logged rather than
+    reported as a failed mutation. The failing checkout is calibrated rather
+    than hardcoded: a first run against a pass-through pool records the
+    request's backend checkout count, and the second run times out exactly
+    the NOTIFY checkout - the second-to-last, since the route's post-write
+    residual probe follows it - once, so the outcome page still renders.
+    """
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.25")
+    monkeypatch.setenv("TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL", "true")
+    schema = module_pg_schema.schema_name
+    token = await admin_csrf_token(module_pg_pool, schema)
+
+    async def _run(pool: FailAfterNCheckoutsPool) -> Any:
+        worker_id = fresh_worker_id()
+        await ensure_worker(clean_jobs_app.backend, worker_id)
+        job_id = await enqueue_and_claim(clean_jobs_app.backend, worker_id)
+        # The run's one eligible match is the claimed job it just seeded, so
+        # its digest is the one a review of that population would render.
+        digest = bulk_cancel_review_digest((job_id,))
+        app = admin_app(module_pg_pool, schema, backend=postgres_backend_for_pool(pool, schema))
+        async with admin_client(app) as client:
+            client.cookies.set("taskq_csrf_token", token)
+            return await client.post(
+                "/jobs/bulk-cancel",
+                data={
+                    "csrf_token": token,
+                    "queue": "default",
+                    "reviewed_digest": digest,
+                    "confirm": "on",
+                },
+            )
+
+    # The request's backend checkouts, in order: the review probe, the
+    # drain's batches, the post-commit NOTIFY, and the post-write residual
+    # probe that renders the outcome page. A first run against a pass-through
+    # pool counts them all; the NOTIFY is that total minus one (the residual
+    # probe follows it), and failing exactly that checkout once - while the
+    # residual probe still delegates - proves the NOTIFY timeout is survived.
+    calibration_pool = FailAfterNCheckoutsPool(module_pg_pool, fail_on=10_000)
+    with structlog.testing.capture_logs():
+        calibration = await _run(calibration_pool)
+    assert calibration.status_code == 200
+    assert calibration_pool.calls > 1, "the request made more than one backend checkout"
+
+    notify_pool = FailAfterNCheckoutsPool(
+        module_pg_pool, fail_on=calibration_pool.calls - 1, fail_once=True
+    )
+    with structlog.testing.capture_logs() as logs:
+        resp = await _run(notify_pool)
+
+    assert resp.status_code == 200, "the write committed; only its wake-up failed"
+    assert "Bulk cancel finished: 0 cancelled, 1 cooperative cancel requests." in resp.text
+    assert set(notify_pool.timeouts) == {0.25}
+    assert any(e.get("event") == "cancel-where-notify-failed" for e in logs)
+    assert any(
+        e.get("event") == "pool-acquire-timeout" and e.get("role") == "admin-mutation" for e in logs
+    )
 
 
 @pytest.mark.integration

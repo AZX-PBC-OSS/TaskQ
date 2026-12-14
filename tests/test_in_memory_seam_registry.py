@@ -212,6 +212,10 @@ _NO_STORED_STATE_ESCAPES: dict[str, str] = {
     "abort_batch": "returns a count",
     "archive_terminal_jobs": "returns PruneResult - freshly built counts",
     "cancel_where": "returns BulkCancelResult - frozen, counts only",
+    "list_cancel_candidates": (
+        "returns a tuple of UUID scalars - freshly built, no row objects and "
+        "no caller-held mutable argument"
+    ),
     "complete_batch": "returns None; scalar arguments",
     "count_active_jobs": "returns a count",
     "count_batch_non_terminal": "returns a count",
@@ -257,6 +261,11 @@ _NO_STORED_STATE_ESCAPES: dict[str, str] = {
     "reclaim_expired_locks": "returns a count",
     "recover_auto_disabled_schedules": "returns a count; scalar string-collection inputs",
     "reset_batch_failures": "returns a count",
+    "snooze_job": "returns OperatorSnoozeResult - frozen, scalar fields only",
+    "snooze_job_with_conn": (
+        "returns OperatorSnoozeResult - frozen, scalar fields only; the "
+        "caller-supplied connection is never stored"
+    ),
     "retry_job": "returns bool",
     "scheduled_to_pending": "returns a count",
     "set_queue_mode": "returns None; scalar arguments",

@@ -1360,6 +1360,7 @@ async def test_cancel_where_notify_failed_event_name_is_kebab(
         # both.
         batch_size: int = DEFAULT_EVENT_WRITER_BATCH_SIZE,
         statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+        max_affected: int | None = None,
     ) -> tuple[BulkCancelResult, list[NotifyTarget]]:
         return result, [target]
 

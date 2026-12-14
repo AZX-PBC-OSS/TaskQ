@@ -313,10 +313,10 @@ async def reindex_bucket(payload: Payload) -> None: ...
   budget's `schedule_to_close_interval` exactly like a client enqueue. The one residual: a
   backend-enabled embedded admin router mounted without `actor_fire_policies` (see
   [admin-ui.md](admin-ui.md)) cannot know the code declaration, so its run-now fires are the one
-  path that falls through to the fleet-wide default — the standalone `taskq ui serve` never
-  reaches it (no Backend, run-now answers 503), and the registry-less router announces the gap
-  at startup (`admin-ui-no-actor-fire-policies`), or on the actor's first run-now when legacy
-  manual wiring supplies only `app.state.backend`.
+  path that falls through to the fleet-wide default, whether the Backend comes from the
+  standalone `taskq ui serve` process or an embedded host. The registry-less router announces
+  the gap at startup (`admin-ui-no-actor-fire-policies`), or on the actor's first run-now when
+  legacy manual wiring supplies only `app.state.backend`.
 - **A timed-out attempt consumes budget.** `attempt` is incremented at dispatch, so a
   `start_to_close` timeout counts against `max_attempts` exactly like a raised exception.
 - **Sync actors are not stopped by `start_to_close`.** `def` actors run via `asyncio.to_thread`;
@@ -1176,8 +1176,8 @@ every trigger, not just one.
   values a client enqueue stamps, DST `allof` twins included. Admin "run now" builds its fire
   from the same projection when the admin process is wired with the actor registry
   (`create_router(actor_fire_policies=...)`); a backend-enabled router without the registry
-  inherits the stored row only (the standalone `taskq ui serve` never serves run-now — no
-  Backend, the endpoint answers 503). See [cron.md](cron.md#singleton-and-max_pending-interaction) and
+  inherits the stored row only, including the standalone `taskq ui serve` process once admin
+  actions are enabled. See [cron.md](cron.md#singleton-and-max_pending-interaction) and
   [admin-ui.md](admin-ui.md).
 - **Cron fires on schedule regardless of the previous fire.** A cron actor slower than its
   cadence piles up overlapping runs. Overlap suppression options:
@@ -1563,6 +1563,65 @@ malformed `Retry-After: 999999999` cannot strand the job.
 When the wait is longer than any job should hold a slot, don't snooze: enqueue a successor with
 a `scheduled_at` (timezone-aware; promotion tick ~1 s) plus an `idempotency_key`, and return
 success. The job queue is your timer, and dedup makes the pattern crash-safe.
+
+### Deferring a queued job from outside the actor
+
+The three signals above are the actor's own decisions about a job it is running. An operator
+sometimes needs the other direction: a queued `pending` or `scheduled` job whose work should not
+start yet (an upstream vendor is down, a maintenance window is closing in), where the right answer
+is to move the timer forward without spending the job's retry budget.
+
+`Backend.snooze_job` (and `AdminMutationBackend.snooze_job_with_conn`, which the admin UI's
+`POST /jobs/{job_id}/snooze` uses) does exactly that. The guards matter when you call it:
+
+- **Only a queued job.** A `running` job defers itself with `Snooze`; a terminal job has nothing
+  left to schedule. Both are structured refusals, not errors.
+- **Monotonic.** A `scheduled` job is only ever moved later. Asking for an instant at or before
+  its current `scheduled_at` is refused as `already_deferred_later` and writes nothing, so
+  repeating a deferral never pulls a job forward and never undoes a longer one standing.
+- **The deadline still wins.** A delay that would land past `schedule_to_close` is refused
+  (`deadline`) instead of reporting a success that the next deadline sweep undoes.
+- **No budget, no counter.** Like `Snooze`, the deferral spends no attempt, and it leaves
+  `snooze_count` alone: that counter is the record of the actor's own deferrals, and an operator's
+  should not inflate it.
+
+An operator deferral is audited wherever it runs through the admin surface: one `job_events`
+`state_change` with `reason: "admin_snooze"` (see
+[lifecycle-events.md](lifecycle-events.md#the-operator-deferrals-event-detail)) and one
+`admin_audit` row with action `job.snooze`, written in the same transaction as the reschedule.
+
+### Cancelling a whole cohort from outside the actor
+
+`Backend.cancel_where` (and `JobsClient.cancel_where`) cancels every job matching a `JobFilter`:
+`pending` and `scheduled` rows go terminal `cancelled`, and `running` rows whose cancel has not
+started are asked to stop. It runs as bounded committed batches, so a mid-run failure leaves
+partial progress and a re-run converges; already-cancelled rows are skipped.
+
+On `Backend.cancel_where`, the optional keyword-only `max_affected` caps the WRITE for callers
+that must not cancel more than they showed someone. `JobsClient.cancel_where` and `TaskQ.cancel_where`
+remain uncapped. A capped backend call stops once that many rows have committed and reports
+`BulkCancelResult.cap_reached`, which means "the cap stopped this run and more matching jobs may
+remain" rather than an error. The admin UI's `POST /jobs/bulk-cancel` uses it with
+`TASKQ_ADMIN_BULK_CANCEL_MAX` (default `500`, bounded `1`-`10000`), after a bounded `max + 1`
+preflight through the same backend (`Backend.list_cancel_candidates`) that refuses an over-limit
+target with `409` and zero writes.
+
+Two operator checks before running one against a tenant:
+
+- **Narrow enough to review.** Rehearse the same filter on the jobs page first; the review page's
+  probe runs through the configured backend with the write's own eligibility predicate. The
+  confirmation carries a digest of those reviewed job ids, and a change visible to the POST's
+  fresh probe is refused with `409`. The batched write is not atomic: rows arriving after that
+  probe can still be affected, but the write-side cap bounds the total.
+- **Workflow rows are not in it.** Workflow graph nodes and `__flow__` roots are left alone by
+  design; cancel a run with `taskq flows cancel` instead. A vanilla job carrying a coincidental
+  `metadata.flow_id` is still cancelled normally.
+
+An admin UI run leaves one `admin_audit` row with action `job.bulk_cancel` and target type
+`job_set`, whose `target_id` names the applied predicates and whose detail carries the counts, the
+cap and whether it was reached. Direct Backend and client calls do not write that admin audit row.
+An admin run that matched nothing writes none; one that failed mid-drain records
+`status="failed_unknown"` with no invented counts.
 
 ---
 

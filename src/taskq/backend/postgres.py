@@ -62,7 +62,7 @@ from taskq.backend._batch_sql import (
 from taskq.backend._batch_sql import (
     reset_batch_failures as _reset_batch_failures,
 )
-from taskq.backend._cancel_bulk import _cancel_where
+from taskq.backend._cancel_bulk import _cancel_where, _list_cancel_candidates
 from taskq.backend._cancel_notify import (
     NOTIFY_STATEMENT as _CANCEL_NOTIFY_STATEMENT,
 )
@@ -120,6 +120,7 @@ from taskq.backend._pg_capabilities import (
 )
 from taskq.backend._protocol import (
     BACKEND_PROTOCOL_VERSION,
+    OPERATOR_SNOOZE_REFUSAL_VALUES,
     AttemptRow,
     BackendDeps,
     BatchCounts,
@@ -137,6 +138,7 @@ from taskq.backend._protocol import (
     JobId,
     JobRow,
     LongRunningJobEventsWriter,
+    OperatorSnoozeResult,
     QueueSummary,
     ScheduleConvergenceResult,
     ScheduleCreateArgs,
@@ -148,6 +150,7 @@ from taskq.backend._protocol import (
     validate_dead_letter_summary_bounds,
     validate_has_active_descendants_bounds,
     validate_list_workers_bounds,
+    validate_operator_snooze_delay,
     validate_queue_summary_bounds,
     validate_schedule_key,
 )
@@ -322,8 +325,8 @@ if BACKEND_PROTOCOL_VERSION != _EXPECTED_PROTOCOL_VERSION:
 class PostgresReadBackend:
     """The read-only slice of the backend the admin pages read through.
 
-    A standalone admin mount (``taskq ui serve``) supplies no ``Backend`` and
-    hands its pages its own bounded pool instead. Concrete
+    A pool-only admin mount (including read-only ``taskq ui serve``) supplies
+    no ``Backend`` and hands its pages its own bounded pool instead. Concrete
     :class:`PostgresBackend` and ``client=`` admin mounts also read through
     this adapter over the live admin pool so every PostgreSQL read checkout
     stays bounded. The pages need three reads, and they must be the *same*
@@ -521,18 +524,76 @@ async def _retry_job(
     return True
 
 
+async def _snooze_job_with_conn(
+    conn: ConnLike,
+    sql: SqlTemplates,
+    job_id: JobId,
+    *,
+    delay_seconds: int,
+    operator_subject: str,
+    operator_reason: str | None,
+) -> OperatorSnoozeResult:
+    """Run the operator-snooze statement on *conn*; the caller owns the transaction.
+
+    One statement answers everything: an empty result means no live row carries
+    the id, a ``refusal`` means the row was inspected and was not deferrable,
+    and a ``new_scheduled_at`` means the deferral and its ``admin_snooze``
+    event were written together. A clear verdict with no written instant is the
+    ``stale_state`` catch-all (a statement-level guard refused what the
+    Python-side validation had already cleared).
+    """
+    validate_operator_snooze_delay(delay_seconds)
+    # The same shape law the single-job cancel applies to its reason: a lone
+    # surrogate (what os.fsdecode yields for a non-UTF-8 argv byte) and a NUL
+    # are stored in their visible escaped form. jsonb rejects both, and a
+    # free-text operator field must never abort the write that carried it.
+    reason = (
+        sanitize_nul_str(sanitize_surrogates(operator_reason))
+        if operator_reason is not None
+        else None
+    )
+    rec = await conn.fetchrow(sql.snooze_job, job_id, operator_subject, delay_seconds, reason)
+    if rec is None:
+        return OperatorSnoozeResult(refusal="not_found")
+    new_scheduled_at: datetime | None = rec["new_scheduled_at"]
+    if new_scheduled_at is not None:
+        return OperatorSnoozeResult(scheduled_at=new_scheduled_at)
+    current_scheduled_at: datetime | None = rec["current_scheduled_at"]
+    refusal: str | None = rec["refusal"]
+    if refusal is None:
+        return OperatorSnoozeResult(refusal="stale_state")
+    if refusal not in OPERATOR_SNOOZE_REFUSAL_VALUES:
+        # The statement's CASE is the only producer of this label, so an
+        # unknown one is a defect in that CASE, not a caller error: fail
+        # loudly instead of building a result no caller can classify.
+        raise RuntimeError(
+            f"operator snooze statement returned an unknown refusal label {refusal!r}; "
+            f"the statement's CASE must produce one of {sorted(OPERATOR_SNOOZE_REFUSAL_VALUES)}"
+        )
+    return OperatorSnoozeResult(refusal=refusal, scheduled_at=current_scheduled_at)
+
+
 class _PostgresMutationOps:
-    """Pool-parameterized execution of the seven admin-reachable backend verbs.
+    """Pool-parameterized execution of the admin-reachable backend verbs.
+
+    The ten admin-reachable mutation verbs, plus ``list_cancel_candidates``,
+    the bounded bulk-cancel review probe that pairs with ``cancel_where`` so
+    the review and the write describe one population off one pool.
 
     Owned by :class:`PostgresBackend` and shared with
     :class:`PostgresMutationView`, so both surfaces run the exact same query
     bodies and live settings/SQL resolution while keeping explicit public
-    signatures and zero cross-class private attribute access.
+    signatures and zero cross-class private attribute access. Nine of the ten
+    take the pool to run on; ``snooze_job_with_conn`` takes the caller's own
+    connection, so an admin route can span the job write, its event, and its
+    audit row in one caller-owned transaction.
     """
 
     __slots__ = (
         "_clock",
         "_enqueue_lock_budgets",
+        "_event_writer_batch_size",
+        "_event_writer_statement_timeout_ms",
         "_resolve_sql",
         "_schema_name",
         "_statement_timeout_ms",
@@ -546,12 +607,16 @@ class _PostgresMutationOps:
         resolve_sql: Callable[[], SqlTemplates],
         enqueue_lock_budgets: Callable[[], tuple[float, float, float]],
         statement_timeout_ms: Callable[[], int],
+        event_writer_batch_size: Callable[[], int],
+        event_writer_statement_timeout_ms: Callable[[], float],
     ) -> None:
         self._schema_name = schema_name
         self._clock = clock
         self._resolve_sql = resolve_sql
         self._enqueue_lock_budgets = enqueue_lock_budgets
         self._statement_timeout_ms = statement_timeout_ms
+        self._event_writer_batch_size = event_writer_batch_size
+        self._event_writer_statement_timeout_ms = event_writer_statement_timeout_ms
 
     async def get(self, pool: CheckoutPool, job_id: JobId) -> JobRow | None:
         return await _get(pool, self._resolve_sql(), job_id)
@@ -581,6 +646,119 @@ class _PostgresMutationOps:
 
     async def retry_job(self, pool: CheckoutPool, job_id: JobId) -> bool:
         return await _retry_job(pool, self._resolve_sql(), self._schema_name, job_id)
+
+    async def cancel_where(
+        self,
+        pool: CheckoutPool,
+        filter: JobFilter,
+        reason: str | None,
+        *,
+        max_affected: int | None = None,
+    ) -> BulkCancelResult:
+        """Bulk-cancel *filter* over *pool*, then NOTIFY the claimed workers.
+
+        The body lives here rather than on :class:`PostgresBackend` so the
+        admin's bounded mutation view runs exactly this code: the drain and its
+        post-commit NOTIFY ride the *pool* this call was handed, which for that
+        view is one bounded wrapper resolved once per request.
+        """
+        # batch_size and the timeout are declared BackendSettings fields
+        # (see _protocol.BackendSettings): bounded, typed reads, the
+        # int() is the numeric conversion for SET LOCAL statement_timeout's
+        # integer parameter, not a defensive coercion. No breaker wraps
+        # this call (unlike _run_bounded_sweep): cancel_where is an
+        # interactive operator call, not loop policy, so a timeout abort
+        # propagates to the caller instead of degrading a standing loop.
+        result, notify_targets = await _cancel_where(
+            pool,
+            self._schema_name,
+            filter,
+            reason,
+            batch_size=self._event_writer_batch_size(),
+            statement_timeout_ms=int(self._event_writer_statement_timeout_ms()),
+            max_affected=max_affected,
+        )
+        if notify_targets:
+            channels: list[str] = []
+            payloads: list[str] = []
+            for target in notify_targets:
+                payload = _cancel_notify_payload(target.job_id, target.worker_id)
+                ch = _cancel_notify_channels(self._schema_name, target.worker_id)
+                channels.extend(ch)
+                payloads.extend([payload, payload])
+            try:
+                async with _bounded_checkout(pool, "cancel_where_notify") as notify_conn:
+                    await _fire_cancel_notify(
+                        notify_conn,
+                        _CANCEL_NOTIFY_STATEMENT,
+                        channels,
+                        payloads,
+                    )
+                _record_cancel_notify_sent(self._schema_name, len(channels))
+            except Exception:
+                logger.warning(
+                    "cancel-where-notify-failed",
+                    notify_count=len(notify_targets),
+                    exc_info=True,
+                )
+        return result
+
+    async def list_cancel_candidates(
+        self,
+        pool: CheckoutPool,
+        filter: JobFilter,
+        *,
+        limit: int,
+    ) -> tuple[UUID, ...]:
+        """The bounded review twin of ``cancel_where`` over *pool*.
+
+        Lives here (like the write) so the admin's bounded mutation view
+        serves the probe from the same pool the write would drain, never
+        from an unrelated one: the reviewed set and the written set are one
+        population by construction, not by coincidence of configuration.
+        """
+        return await _list_cancel_candidates(pool, self._schema_name, filter, limit=limit)
+
+    async def snooze_job(
+        self,
+        pool: CheckoutPool,
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None,
+    ) -> OperatorSnoozeResult:
+        # The autonomous form owns its checkout and transaction; the
+        # caller-supplied-connection form below owns neither, so an admin
+        # route can span the job write, its event, and its audit row in one
+        # caller-owned transaction.
+        async with _bounded_checkout(pool, "snooze_job") as conn:
+            async with conn.transaction():
+                return await self.snooze_job_with_conn(
+                    conn,
+                    job_id,
+                    delay_seconds=delay_seconds,
+                    operator_subject=operator_subject,
+                    operator_reason=operator_reason,
+                )
+
+    async def snooze_job_with_conn(
+        self,
+        conn: ConnLike,
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None,
+    ) -> OperatorSnoozeResult:
+        return await _snooze_job_with_conn(
+            conn,
+            self._resolve_sql(),
+            job_id,
+            delay_seconds=delay_seconds,
+            operator_subject=operator_subject,
+            operator_reason=operator_reason,
+        )
 
     async def redrive_dead_letter(
         self,
@@ -657,10 +835,12 @@ class _PostgresMutationOps:
 class PostgresMutationView:
     """Narrow mutation view over :class:`PostgresBackend` with wrapped pool checkouts.
 
-    Exposes only the seven ``CheckoutPool``-safe verbs the admin UI invokes
-    through its backend dependency, delegating to the owning backend's shared
-    mutation operations while resolving and wrapping the live worker pool on
-    every call. Construct via :meth:`PostgresBackend.bounded_mutation_view`.
+    Exposes only the admin-reachable mutation verbs plus the bulk-cancel
+    review probe that pairs with ``cancel_where`` (the review and the write
+    must describe one population off one pool), delegating to the
+    owning backend's shared mutation operations while resolving and wrapping the
+    live worker pool on every call. Construct via
+    :meth:`PostgresBackend.bounded_mutation_view`.
     """
 
     __slots__ = ("_ops", "_pool")
@@ -689,6 +869,65 @@ class PostgresMutationView:
 
     async def retry_job(self, job_id: JobId) -> bool:
         return await self._ops.retry_job(self._pool(), job_id)
+
+    async def cancel_where(
+        self,
+        filter: JobFilter,
+        reason: str | None,
+        *,
+        max_affected: int | None = None,
+    ) -> BulkCancelResult:
+        # One bounded wrapper for the whole call: the drain's batches and the
+        # post-commit NOTIFY ride the same wrapper, so an operator's bulk
+        # cancel is bounded by TASKQ_ADMIN_ACQUIRE_TIMEOUT end to end.
+        return await self._ops.cancel_where(self._pool(), filter, reason, max_affected=max_affected)
+
+    async def list_cancel_candidates(
+        self,
+        filter: JobFilter,
+        *,
+        limit: int,
+    ) -> tuple[UUID, ...]:
+        # Same wrapper as the write it reviews: the probe and the drain check
+        # out through one bounded pool, so the reviewed set and the written
+        # set cannot come from different stores or different bounds.
+        return await self._ops.list_cancel_candidates(self._pool(), filter, limit=limit)
+
+    async def snooze_job(
+        self,
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None = None,
+    ) -> OperatorSnoozeResult:
+        return await self._ops.snooze_job(
+            self._pool(),
+            job_id,
+            delay_seconds=delay_seconds,
+            operator_subject=operator_subject,
+            operator_reason=operator_reason,
+        )
+
+    async def snooze_job_with_conn(
+        self,
+        conn: ConnLike,
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None = None,
+    ) -> OperatorSnoozeResult:
+        # The caller supplied the connection, so this form checks nothing out
+        # of the live pool: the admin route's uniform transaction already owns
+        # one (and on a ``pg_pool=`` mount, the admin pool's).
+        return await self._ops.snooze_job_with_conn(
+            conn,
+            job_id,
+            delay_seconds=delay_seconds,
+            operator_subject=operator_subject,
+            operator_reason=operator_reason,
+        )
 
     async def redrive_dead_letter(
         self,
@@ -907,6 +1146,13 @@ class PostgresBackend:
             resolve_sql=lambda: self._sql,
             enqueue_lock_budgets=self._enqueue_lock_budgets,
             statement_timeout_ms=lambda: int(self._deps.settings.event_writer_statement_timeout_ms),
+            # Live reads, not captured values: the mutation ops serve long-lived
+            # app processes too, and a settings reload must reach the next
+            # drain the same way it reaches the backend's own reads.
+            event_writer_batch_size=lambda: self._deps.settings.event_writer_batch_size,
+            event_writer_statement_timeout_ms=lambda: (
+                self._deps.settings.event_writer_statement_timeout_ms
+            ),
         )
 
     @property
@@ -1613,53 +1859,60 @@ class PostgresBackend:
         self,
         filter: JobFilter,
         reason: str | None,
+        *,
+        max_affected: int | None = None,
     ) -> BulkCancelResult:
-        # batch_size and the timeout are declared BackendSettings fields
-        # (see _protocol.BackendSettings): bounded, typed reads, the
-        # int() is the numeric conversion for SET LOCAL statement_timeout's
-        # integer parameter, not a defensive coercion. No breaker wraps
-        # this call (unlike _run_bounded_sweep): cancel_where is an
-        # interactive operator call, not loop policy, so a timeout abort
-        # propagates to the caller instead of degrading a standing loop.
-        result, notify_targets = await _cancel_where(
-            self._worker_pool,
-            self._schema_name,
-            filter,
-            reason,
-            batch_size=self._deps.settings.event_writer_batch_size,
-            statement_timeout_ms=int(self._deps.settings.event_writer_statement_timeout_ms),
+        return await self._mutation_ops.cancel_where(
+            self._worker_pool, filter, reason, max_affected=max_affected
         )
-        if notify_targets:
-            channels: list[str] = []
-            payloads: list[str] = []
-            for target in notify_targets:
-                payload = _cancel_notify_payload(target.job_id, target.worker_id)
-                ch = _cancel_notify_channels(self._schema_name, target.worker_id)
-                channels.extend(ch)
-                payloads.extend([payload, payload])
-            try:
-                async with _bounded_checkout(
-                    self._worker_pool, "cancel_where_notify"
-                ) as notify_conn:
-                    await _fire_cancel_notify(
-                        notify_conn,
-                        _CANCEL_NOTIFY_STATEMENT,
-                        channels,
-                        payloads,
-                    )
-                _record_cancel_notify_sent(self._schema_name, len(channels))
-            except Exception:
-                logger.warning(
-                    "cancel-where-notify-failed",
-                    notify_count=len(notify_targets),
-                    exc_info=True,
-                )
-        return result
+
+    async def list_cancel_candidates(
+        self,
+        filter: JobFilter,
+        *,
+        limit: int,
+    ) -> tuple[UUID, ...]:
+        return await self._mutation_ops.list_cancel_candidates(
+            self._worker_pool, filter, limit=limit
+        )
 
     # ── Admin operations ──────────────────────────────────────────────
 
     async def retry_job(self, job_id: JobId) -> bool:
         return await self._mutation_ops.retry_job(self._worker_pool, job_id)
+
+    async def snooze_job(
+        self,
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None = None,
+    ) -> OperatorSnoozeResult:
+        return await self._mutation_ops.snooze_job(
+            self._worker_pool,
+            job_id,
+            delay_seconds=delay_seconds,
+            operator_subject=operator_subject,
+            operator_reason=operator_reason,
+        )
+
+    async def snooze_job_with_conn(
+        self,
+        conn: ConnLike,
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None = None,
+    ) -> OperatorSnoozeResult:
+        return await self._mutation_ops.snooze_job_with_conn(
+            conn,
+            job_id,
+            delay_seconds=delay_seconds,
+            operator_subject=operator_subject,
+            operator_reason=operator_reason,
+        )
 
     # ── Scheduling / sweeps ─────────────────────────────────────────────
     # No `now` parameter: every predicate is evaluated server-side

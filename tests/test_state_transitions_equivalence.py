@@ -390,6 +390,14 @@ async def _perform_transition_pg(
         count = await backend.deadline_sweep()
         assert count >= 1
 
+    elif from_status in ("pending", "scheduled") and to_status == "scheduled":
+        outcome = await backend.snooze_job(
+            job_id,
+            delay_seconds=7200,
+            operator_subject="transition-equivalence",
+        )
+        assert outcome.applied
+
     elif (from_status, to_status) == ("running", "succeeded"):
         ok = await backend.mark_succeeded(
             job_id, worker_id, result={"ok": True}, attempt=1, claim_epoch=1
@@ -606,6 +614,14 @@ async def _perform_transition_memory(
         backend.advance_clock_to(backend._clock.now() + timedelta(hours=2))  # type: ignore[reportPrivateUsage] # Why: test-only private access
         count = await backend.deadline_sweep()
         assert count >= 1
+
+    elif from_status in ("pending", "scheduled") and to_status == "scheduled":
+        outcome = await backend.snooze_job(
+            job_id,
+            delay_seconds=7200,
+            operator_subject="transition-equivalence",
+        )
+        assert outcome.applied
 
     elif (from_status, to_status) == ("running", "succeeded"):
         ok = await backend.mark_succeeded(

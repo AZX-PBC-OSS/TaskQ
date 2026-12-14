@@ -102,6 +102,7 @@ from taskq.backend._protocol import (
     JobFilter,
     JobId,
     JobRow,
+    OperatorSnoozeResult,
     QueueMode,
     QueueSummary,
     ScheduleConvergenceResult,
@@ -159,7 +160,7 @@ from taskq.testing._batch import (
     _prune_old_batches,
     _reset_batch_failures,
 )
-from taskq.testing._cancel_bulk import _cancel_where
+from taskq.testing._cancel_bulk import _cancel_where, _list_cancel_candidates
 from taskq.testing._dispatch import (
     _dispatch_batch,
     _dispatch_budgeted,
@@ -185,6 +186,12 @@ from taskq.testing._enqueue import (
     _enqueue_batch_fast,
     _enqueue_with_conn,
     _scan_singleton_preflight,
+)
+from taskq.testing._operator_snooze import (
+    snooze_job as _snooze_job,
+)
+from taskq.testing._operator_snooze import (
+    snooze_job_with_conn as _snooze_job_with_conn,
 )
 from taskq.testing._reads import (
     _count_pending_jobs,
@@ -1238,13 +1245,57 @@ class InMemoryBackend:
         self,
         filter: JobFilter,
         reason: str | None,
+        *,
+        max_affected: int | None = None,
     ) -> BulkCancelResult:
-        return await _cancel_where(self, filter, reason)
+        return await _cancel_where(self, filter, reason, max_affected=max_affected)
+
+    async def list_cancel_candidates(
+        self,
+        filter: JobFilter,
+        *,
+        limit: int,
+    ) -> tuple[UUID, ...]:
+        return await _list_cancel_candidates(self, filter, limit=limit)
 
     # ── Admin operations ──────────────────────────────────────────────
 
     async def retry_job(self, job_id: JobId) -> bool:
         return await _retry_job(self, job_id)
+
+    async def snooze_job(
+        self,
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None = None,
+    ) -> OperatorSnoozeResult:
+        return await _snooze_job(
+            self,
+            job_id,
+            delay_seconds=delay_seconds,
+            operator_subject=operator_subject,
+            operator_reason=operator_reason,
+        )
+
+    async def snooze_job_with_conn(
+        self,
+        conn: object,
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None = None,
+    ) -> OperatorSnoozeResult:
+        return await _snooze_job_with_conn(
+            self,
+            conn,
+            job_id,
+            delay_seconds=delay_seconds,
+            operator_subject=operator_subject,
+            operator_reason=operator_reason,
+        )
 
     # ── Scheduling / sweeps ────────────────────────────────────────────
     # No caller-supplied now: the injected Clock is the single arbiter

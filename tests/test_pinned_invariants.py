@@ -419,6 +419,9 @@ async def test_every_mutating_admin_route_is_gated_by_actions_and_csrf(
         monkeypatch.setenv(
             "TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE", "true" if actions_enabled else "false"
         )
+        monkeypatch.setenv(
+            "TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL", "true" if actions_enabled else "false"
+        )
         monkeypatch.setenv("TASKQ_ADMIN_UI_SECURE_COOKIES", "false")
         bundle = create_router(
             _StubPool(),  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool; gates reject before DB access.

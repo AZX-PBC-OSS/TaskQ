@@ -38,14 +38,18 @@ class TestTransitionMatrix:
     @pytest.mark.parametrize(
         ("from_status", "to_status"),
         [
-            # pending → {running, cancelled, failed}
+            # pending → {running, cancelled, failed, scheduled}
             ("pending", "running"),
             ("pending", "cancelled"),
             ("pending", "failed"),
-            # scheduled → {pending, cancelled, failed}
+            # the operator snooze defers a queued job onto a timer
+            ("pending", "scheduled"),
+            # scheduled → {pending, cancelled, failed, scheduled}
             ("scheduled", "pending"),
             ("scheduled", "cancelled"),
             ("scheduled", "failed"),
+            # the operator snooze re-delays an already-scheduled job later
+            ("scheduled", "scheduled"),
             # running → {succeeded, failed, cancelled, crashed, abandoned, scheduled}
             ("running", "succeeded"),
             ("running", "failed"),
@@ -66,14 +70,14 @@ class TestTransitionMatrix:
     @pytest.mark.parametrize(
         ("from_status", "to_status"),
         [
-            # pending - only running, cancelled, and failed (sweep) allowed
+            # pending - only running, cancelled, failed (sweep), and scheduled
+            # (the operator snooze) allowed
             ("pending", "pending"),
-            ("pending", "scheduled"),
             ("pending", "succeeded"),
             ("pending", "crashed"),
             ("pending", "abandoned"),
-            # scheduled - only pending, cancelled, and failed (sweep) allowed
-            ("scheduled", "scheduled"),
+            # scheduled - only pending, cancelled, failed (sweep), and itself
+            # (the operator snooze's monotonic re-delay) allowed
             ("scheduled", "running"),
             ("scheduled", "succeeded"),
             ("scheduled", "crashed"),
@@ -157,6 +161,20 @@ class TestTransitionMatrix:
     def test_scheduled_in_running_transitions(self) -> None:
         """'scheduled' must be a valid target from 'running' (retry/snooze)."""
         assert "scheduled" in VALID_TRANSITIONS["running"]
+
+    def test_operator_snooze_transitions(self) -> None:
+        """The operator snooze's two arcs are encoded.
+
+        A ``pending`` job is deferred onto a timer, and an already
+        ``scheduled`` job is re-delayed monotonically; both land in
+        ``scheduled``, and the backend's guarded write is what decides
+        whether the arc actually applies (the state machine only names the
+        legal shape).
+        """
+        assert "scheduled" in VALID_TRANSITIONS["pending"]
+        assert "scheduled" in VALID_TRANSITIONS["scheduled"]
+        assert_valid_transition(from_status="pending", to_status="scheduled", job_id=new_uuid())
+        assert_valid_transition(from_status="scheduled", to_status="scheduled", job_id=new_uuid())
 
     def test_terminal_statuses_set_matches_keys(self) -> None:
         """TERMINAL_STATUSES must contain exactly the five terminal statuses."""
@@ -245,8 +263,8 @@ def test_valid_transitions_matches_golden() -> None:
     names the offending status key.
     """
     golden: dict[JobStatus, frozenset[JobStatus]] = {
-        "pending": frozenset({"running", "cancelled", "failed"}),
-        "scheduled": frozenset({"pending", "cancelled", "failed"}),
+        "pending": frozenset({"running", "cancelled", "failed", "scheduled"}),
+        "scheduled": frozenset({"pending", "cancelled", "failed", "scheduled"}),
         "running": frozenset(
             {"succeeded", "failed", "cancelled", "crashed", "abandoned", "scheduled", "pending"}
         ),

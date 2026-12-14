@@ -3,6 +3,8 @@
 from dataclasses import replace
 from datetime import UTC, datetime
 
+import pytest
+
 from taskq._ids import new_uuid
 from taskq.backend._protocol import CancelPhase, JobFilter
 from taskq.testing.clock import FakeClock
@@ -172,6 +174,88 @@ async def test_cancel_where_active_filter() -> None:
     )
 
     assert result.cancelled_directly == 2
+
+
+async def test_cancel_where_cap_bounds_the_write_and_reports_it() -> None:
+    """``max_affected`` bounds the write, ``cap_reached`` says so, and the rows
+    past the cap stay cancellable for the next call."""
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    for _ in range(3):
+        await backend.enqueue(make_enqueue_args(tags=("tenant-acme",), scheduled_at=_NOW))
+
+    first = await backend.cancel_where(
+        JobFilter(tags=("tenant-acme",)), reason="offboard", max_affected=2
+    )
+
+    assert first.cancelled_directly == 2
+    assert first.total_affected == 2
+    assert first.cap_reached is True
+    remaining = await backend.list_jobs(JobFilter(tags=("tenant-acme",), status="pending"))
+    assert len(remaining) == 1, "the row past the cap is left for a re-run"
+
+    second = await backend.cancel_where(JobFilter(tags=("tenant-acme",)), reason="offboard")
+
+    assert second.cancelled_directly == 1
+    assert second.cap_reached is False, "an uncapped call never reports a reached cap"
+
+
+async def test_cancel_where_cap_above_the_match_set_is_not_a_reached_cap() -> None:
+    """A cap the match set never reaches is not a reached cap."""
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    await backend.enqueue(make_enqueue_args(tags=("tenant-acme",), scheduled_at=_NOW))
+
+    result = await backend.cancel_where(
+        JobFilter(tags=("tenant-acme",)), reason="offboard", max_affected=10
+    )
+
+    assert result.cancelled_directly == 1
+    assert result.cap_reached is False
+
+
+async def test_cancel_where_cap_spends_on_pending_scheduled_before_running() -> None:
+    """Under a cap the mirror selects in PostgreSQL's arm order.
+
+    The PostgreSQL drain finishes the pending/scheduled arm before it stamps any
+    running row, so a one-row allowance cancels the queued job and leaves the
+    running one alone. Selection order is therefore part of the cap's contract,
+    not a display preference: a mirror that ordered by anything else (the list's
+    default priority-first ordering or plain id order, say) would cancel a
+    different job under the same cap. The claimed row is enqueued FIRST so plain
+    id order points at it, and the assertion still expects the pending one.
+    """
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    claimed = await backend.enqueue(make_enqueue_args(tags=("tenant-acme",), scheduled_at=_NOW))
+    queued = await backend.enqueue(make_enqueue_args(tags=("tenant-acme",), scheduled_at=_NOW))
+    backend._jobs[claimed.id] = replace(
+        backend._jobs[claimed.id], status="running", locked_by_worker=new_uuid()
+    )
+
+    result = await backend.cancel_where(
+        JobFilter(tags=("tenant-acme",)), reason="offboard", max_affected=1
+    )
+
+    assert result.cancelled_ids == (queued.id,), "the pending row owns the allowance first"
+    assert result.cancel_requested == 0
+    assert result.cap_reached is True
+    running_row = await backend.get(claimed.id)
+    assert running_row is not None
+    assert running_row.status == "running"
+    assert running_row.cancel_phase == CancelPhase.NONE
+
+
+async def test_cancel_where_rejects_a_non_positive_cap() -> None:
+    """A cap is a positive count; zero or negative is a caller bug."""
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    row = await backend.enqueue(make_enqueue_args(tags=("tenant-acme",), scheduled_at=_NOW))
+
+    for bad in (0, -1):
+        with pytest.raises(ValueError, match="max_affected"):
+            await backend.cancel_where(
+                JobFilter(tags=("tenant-acme",)), reason=None, max_affected=bad
+            )
+
+    unchanged = await backend.get(row.id)
+    assert unchanged is not None and unchanged.status == "pending"
 
 
 async def test_cancel_where_ignores_filter_limit() -> None:

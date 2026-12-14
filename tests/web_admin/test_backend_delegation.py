@@ -1,7 +1,7 @@
 """Tests for backend delegation in admin route handlers.
 
-Verifies that job_cancel, job_retry, and schedule_run_now delegate to the
-Backend instead of using inline SQL, and that routes return 503 when no
+Verifies that job_cancel, job_retry, job_snooze, and schedule_run_now delegate
+to the Backend instead of using inline SQL, and that routes return 503 when no
 backend is configured.
 """
 
@@ -14,7 +14,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("jinja2")
 
 from taskq._ids import new_job_id, new_uuid
-from taskq.backend._protocol import JobId
+from taskq.backend._protocol import JobId, OperatorSnoozeResult
 
 from . import StubBackend, _stub_job_row
 
@@ -51,6 +51,18 @@ def test_retry_returns_503_without_backend(
     jid = new_job_id()
     token = _get_csrf_token(client)
     resp = client.post(f"/jobs/{jid}/retry", data={"csrf_token": token})
+    assert resp.status_code == 503  # pyright: ignore[reportUnknownMemberType]
+
+
+def test_snooze_returns_503_without_backend(
+    monkeypatch: pytest.MonkeyPatch, make_app: Callable[..., Any]
+) -> None:
+    """POST /jobs/{id}/snooze returns 503 when no backend is configured."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    client = make_app()
+    jid = new_job_id()
+    token = _get_csrf_token(client)
+    resp = client.post(f"/jobs/{jid}/snooze", data={"csrf_token": token, "delay_seconds": "60"})
     assert resp.status_code == 503  # pyright: ignore[reportUnknownMemberType]
 
 
@@ -256,3 +268,36 @@ def test_retry_returns_409_when_the_fenced_write_loses_the_race(
 
     assert resp.status_code == 409  # pyright: ignore[reportUnknownMemberType]
     assert len(backend.retry_calls) == 1
+
+
+# ── Snooze delegates to backend.snooze_job_with_conn ────────────────────
+
+
+def test_snooze_delegates_to_the_backend(
+    monkeypatch: pytest.MonkeyPatch,
+    stub_pool: Any,
+    make_app_with_backend: Callable[..., Any],
+) -> None:
+    """POST /jobs/{id}/snooze drives the backend's caller-supplied-connection
+    form (never inline SQL) and lands the operator back on the job page."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    stub_pool.scripts['INSERT INTO "taskq".admin_audit'] = "INSERT 0 1"
+    jid = new_job_id()
+    job_row = _stub_job_row(jid, status="pending")
+    backend = StubBackend(
+        job_row=job_row,
+        snooze_result=OperatorSnoozeResult(scheduled_at=job_row.scheduled_at),
+    )
+    client, backend = make_app_with_backend(backend=backend)
+
+    token = _get_csrf_token(client)
+    resp = client.post(
+        f"/jobs/{jid}/snooze",
+        data={"csrf_token": token, "delay_seconds": "600"},
+        follow_redirects=False,
+    )
+
+    assert resp.status_code == 303  # pyright: ignore[reportUnknownMemberType]
+    assert resp.headers["location"] == f"/jobs/{jid}"  # pyright: ignore[reportUnknownMemberType]
+    assert len(backend.snooze_calls) == 1
+    assert backend.snooze_calls[0][0] == JobId(jid)

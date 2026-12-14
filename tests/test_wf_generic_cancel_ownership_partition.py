@@ -172,6 +172,11 @@ async def test_bulk_cancel_excludes_workflow_graph_and_root_rows_while_cancellin
     vanilla_id = await _seed_vanilla_job_with_flow_id(wf_conn, wf_schema)
 
     backend = _backend(wf_pool, module_pg_schema.pg_dsn, wf_schema)
+    reviewed = await backend.list_cancel_candidates(JobFilter(queue="default"), limit=10)
+    assert set(reviewed) == {effect_id, vanilla_id}, (
+        "the review probe must exclude the same workflow roots and graph nodes as the write"
+    )
+
     result = await backend.cancel_where(JobFilter(queue="default"), "bulk-cancel")
 
     assert set(result.cancelled_ids) == {effect_id, vanilla_id}, (

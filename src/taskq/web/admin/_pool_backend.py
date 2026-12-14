@@ -1,13 +1,14 @@
 """Narrow admin backend protocols and bounded PostgreSQL read adapter.
 
-Defines :class:`AdminMutationBackend` (the seven ``CheckoutPool``-safe verbs
-admin mutation routes invoke) and :class:`AdminReadBackend` (the three reads
+Defines :class:`AdminMutationBackend` (the ten admin-reachable mutation verbs
+admin routes invoke, plus the bounded bulk-cancel review probe that pairs
+with ``cancel_where``) and :class:`AdminReadBackend` (the three reads
 the dead-letter pages invoke), along with :func:`read_backend_over_pool`.
 
-Both standalone mounts (``taskq ui serve``, where ``backend=None`` and mutation
-routes fail closed with ``503``) and concrete :class:`PostgresBackend`
-deployments route their dead-letter read pages through the shared PostgreSQL
-read adapter over the live admin pool. Those reads go through the same read
+Pool-only mounts (``backend=None``, including read-only ``taskq ui serve``,
+whose backend-mediated mutation routes fail closed) and concrete
+:class:`PostgresBackend` deployments route their dead-letter read pages through
+the shared PostgreSQL read adapter over the live admin pool. Those reads go through the same read
 seams the client and CLI use -- the keyset DLQ pagination, the filter SQL, and
 the ``jobs`` -> ``jobs_archive`` fallback -- so the pages cannot drift from the
 operator surfaces and every checkout stays bounded by
@@ -25,7 +26,15 @@ from uuid import UUID
 
 import asyncpg
 
-from taskq.backend._protocol import EnqueueArgs, JobId, JobRow
+from taskq.backend._protocol import (
+    BulkCancelResult,
+    ConnLike,
+    EnqueueArgs,
+    JobFilter,
+    JobId,
+    JobRow,
+    OperatorSnoozeResult,
+)
 from taskq.backend.postgres import PostgresReadBackend
 from taskq.dlq import (
     DeadLetterEntry,
@@ -43,9 +52,18 @@ __all__ = ["AdminMutationBackend", "AdminReadBackend", "read_backend_over_pool"]
 class AdminMutationBackend(Protocol):
     """The narrow mutation slice of the ``Backend`` protocol the admin UI invokes.
 
-    Covers only the seven ``CheckoutPool``-safe verbs called by admin routes,
-    satisfied by both :class:`~taskq.backend._protocol.Backend` and
-    :class:`~taskq.backend.postgres.PostgresMutationView`.
+    Covers only the admin-reachable mutation verbs called by admin routes,
+    plus one read: ``list_cancel_candidates``, the bounded review probe that
+    pairs with ``cancel_where``. The pair rides the same backend object by
+    design, so the set the review shows and the set the write cancels come
+    from one store; a count read from any other pool could authorise a
+    write against a different population. Satisfied by both
+    :class:`~taskq.backend._protocol.Backend` and
+    :class:`~taskq.backend.postgres.PostgresMutationView`. Nine of the
+    verbs take no pool argument at all (the adapter owns its pool
+    resolution); ``snooze_job_with_conn`` takes the caller's connection so
+    an admin route can span the job write, its event, and its audit row in
+    one transaction.
     """
 
     async def get(self, job_id: JobId) -> JobRow | None: ...
@@ -58,7 +76,41 @@ class AdminMutationBackend(Protocol):
         reason: str | None,
     ) -> bool: ...
 
+    async def cancel_where(
+        self,
+        filter: JobFilter,
+        reason: str | None,
+        *,
+        max_affected: int | None = None,
+    ) -> BulkCancelResult: ...
+
+    async def list_cancel_candidates(
+        self,
+        filter: JobFilter,
+        *,
+        limit: int,
+    ) -> tuple[UUID, ...]: ...
+
     async def retry_job(self, job_id: JobId) -> bool: ...
+
+    async def snooze_job(
+        self,
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None = None,
+    ) -> OperatorSnoozeResult: ...
+
+    async def snooze_job_with_conn(
+        self,
+        conn: ConnLike,
+        job_id: JobId,
+        *,
+        delay_seconds: int,
+        operator_subject: str,
+        operator_reason: str | None = None,
+    ) -> OperatorSnoozeResult: ...
 
     async def redrive_dead_letter(
         self,
@@ -98,13 +150,12 @@ class AdminMutationBackend(Protocol):
 class AdminReadBackend(Protocol):
     """The read-only slice of the ``Backend`` protocol the admin pages depend on.
 
-    Narrow on purpose. The standalone mount can serve these three reads and
-    nothing else -- the full backend's other verbs need worker pools, a
-    dispatcher pool, and sweeps this mount never configures -- so naming only
-    the reads makes an accidental mutation on a read page a static error
-    instead of a runtime ``TypeError`` or ``AssertionError``. The ``Backend``
-    itself satisfies this protocol, so non-PostgreSQL backends pass straight
-    through.
+    Narrow on purpose. This adapter serves only these three reads -- the full
+    backend's other verbs need worker pools, a dispatcher pool, and sweeps a
+    pool-only mount never configures -- so naming only the reads makes an
+    accidental mutation on a read page a static error instead of a runtime
+    ``TypeError`` or ``AssertionError``. The ``Backend`` itself satisfies this
+    protocol, so non-PostgreSQL backends pass straight through.
     """
 
     async def get(self, job_id: JobId) -> JobRow | None: ...

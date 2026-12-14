@@ -1627,7 +1627,16 @@ TASKQ_ADMIN_PORT=8001 taskq ui serve
 
 The process blocks until killed. There is no graceful-shutdown option; use a process manager or container lifecycle hook.
 
-The standalone server configures no Backend, so the backend-mediated admin mutations (job cancel, job retry, schedule run-now) answer `503` from `taskq ui serve` even with `TASKQ_ADMIN_ACTIONS_ENABLED=true`; use this CLI's `taskq job cancel` / `taskq job retry` for those, or embed the admin router with an explicit `backend=` (see [admin-ui.md](admin-ui.md)).
+The standalone server builds its own mutation Backend and serves the backend-mediated admin
+mutations (job cancel, job retry, operator snooze, bulk cancel, schedule run-now, and dead-letter
+redrive/discard) whenever `TASKQ_ADMIN_ACTIONS_ENABLED=true` is set, and mounts none when it
+is not (the default), so those routes answer the actions-disabled `403`. Dead-letter redrive
+additionally requires `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE=true`, and bulk cancel requires
+`TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL=true`. The Backend resolves
+the live admin pool per checkout, so a credential rotation (`SIGHUP` or
+`TASKQ_RELOAD_INTERVAL`) is followed without a restart. Run-now from this process carries the
+stored `actor_config` row alone, because the command loads no actor registry (see
+[admin-ui.md](admin-ui.md)).
 
 ---
 

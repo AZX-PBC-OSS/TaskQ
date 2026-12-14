@@ -550,7 +550,7 @@ def get_read_backend(
     """Dependency: the read backend this router's read pages read through.
 
     Non-PostgreSQL backends (such as :class:`~taskq.testing.InMemoryBackend` or
-    custom test doubles) pass through verbatim. Both standalone mounts
+    custom test doubles) pass through verbatim. Pool-only mounts
     (``backend=None``) and concrete :class:`PostgresBackend` deployments
     (``backend=...`` or ``client=...``) route through the shared PostgreSQL
     read adapter over the live admin pool so every read checkout is bounded by
@@ -704,6 +704,12 @@ _DLQ_REDRIVE_DISABLED_DETAIL: str = (
     "Dead-letter redrive is disabled on this deployment (TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE=false)"
 )
 
+# The second opt-in a bulk cancel carries (it writes many rows from one
+# confirmed action): same one-string rule as the two above.
+_BULK_CANCEL_DISABLED_DETAIL: str = (
+    "Bulk cancel is disabled on this deployment (TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL=false)"
+)
+
 
 async def require_actions_enabled(
     settings: TaskQSettings = Depends(get_settings),
@@ -736,6 +742,25 @@ async def require_dlq_redrive_enabled(
     """
     if not settings.admin_ui_allow_dlq_redrive:
         raise HTTPException(status_code=403, detail=_DLQ_REDRIVE_DISABLED_DETAIL)
+
+
+async def require_bulk_cancel_enabled(
+    settings: TaskQSettings = Depends(get_settings),
+) -> None:
+    """Dependency: refuses the bulk-cancel surface unless the deployment opted in.
+
+    Declared after ``require_actions_enabled`` and before ``validate_csrf`` on
+    both bulk-cancel routes, the same order the redrive routes use: both
+    opt-ins are configuration states, safe to answer before any token
+    validation, so an operator who reaches a deployment that never enabled
+    bulk cancel gets the actionable config message instead of a CSRF error
+    that reads as a bug. The token still guards the POST when both gates are on
+    (the enabled-checks are preconditions, not replacements). The GET review
+    page carries both gates too: a page that could only ever answer 403 is
+    worse than no page.
+    """
+    if not settings.admin_ui_allow_bulk_cancel:
+        raise HTTPException(status_code=403, detail=_BULK_CANCEL_DISABLED_DETAIL)
 
 
 class _FramingHeadersRoute(AdminErrorBoundaryRoute):
@@ -1023,6 +1048,14 @@ class AdminBundle:
     client keeps owning the schema, the lifecycle, and the rotating Redis
     handle. Passing the client's own pool as the override is the same wiring as
     no override at all and normalizes to the client's pool.
+
+    Operator snooze is the one mutation that is neither shape: its
+    ``/jobs/{id}/snooze`` route opens one transaction on the admin primary pool
+    and drives the backend's caller-supplied-connection form on it, so the job
+    row, its ``job_events`` row and its ``admin_audit`` row commit together on
+    that pool. On a ``client=`` mount with a dedicated ``pg_pool=``, the
+    deferral therefore runs on the override (never split across the client's
+    pool and the override), and the same holds on a standalone mount.
 
     ``settings`` is the resolved :class:`~taskq.settings.TaskQSettings` this
     bundle serves from: the instance the host injected, or the environment
@@ -1404,11 +1437,14 @@ def setup_admin_state(
     mutations, audit rows, cancel-event folds, and the shared SAML replay store)
     goes through it, so it must be read-write on the schema this admin serves.
     Alongside ``client=`` it is the supported override: backend-mediated
-    mutations run through the client's pool while admin reads, pool-mediated
-    mutations, audit rows, cancel-event folds, and the shared SAML replay store
-    run through the read-write override, and the client stays authoritative for
-    the schema, the lifecycle, and the rotating Redis handle. Passing
-    ``pg_pool=None`` on a repeated call is omission (keeping the active
+    mutations other than operator snooze (job cancel/retry, bulk cancel,
+    schedule run-now, dead-letter redrive/discard) run through the client's
+    pool while admin reads, pool-mediated mutations, audit rows, cancel-event
+    folds, and the shared SAML replay store run through the read-write override. Snooze
+    instead runs its one caller-supplied-connection transaction on the override
+    so the job row, event, and audit commit together. The client stays
+    authoritative for the schema, the lifecycle, and the rotating Redis handle.
+    Passing ``pg_pool=None`` on a repeated call is omission (keeping the active
     override), not retirement; to retire an override and return to the client's
     live pool, assign ``app.state.taskq_pg_pool = None`` or build a new bundle.
     Attaching ``client=`` to an active pool-only raw bundle promotes that raw
@@ -1940,12 +1976,15 @@ def create_router(
     the router before anything is open and binds the live resources in
     ``setup_admin_state``. The router reads them per request, so nothing is
     captured here. Alongside ``client`` it is the admin primary pool override:
-    backend-mediated mutations run through the client's pool, while admin
-    reads, pool-mediated mutations, audit rows, cancel-event folds, and the
-    shared SAML replay store run through the read-write override. The client
-    keeps owning the schema, the lifecycle, and the rotating Redis handle. It
-    must be read-write on the schema the admin serves, and TaskQ never closes
-    it.
+    backend-mediated mutations other than operator snooze (job cancel/retry,
+    bulk cancel, schedule run-now, dead-letter redrive/discard) run through the
+    client's pool, while admin reads, pool-mediated mutations, audit rows,
+    cancel-event folds, and the shared SAML replay store run through the
+    read-write override. Snooze runs its one caller-supplied-connection
+    transaction on the override so the job row, event, and audit commit
+    together. The client keeps owning the schema, the lifecycle, and the
+    rotating Redis handle. The override must be read-write on the schema the
+    admin serves, and TaskQ never closes it.
 
     ``client`` wires the admin UI to ``TaskQ``: its schema is inherited (pass
     ``schema`` only to confirm it), and its live backend and Redis client serve
@@ -2024,8 +2063,8 @@ def create_router(
     registry-less host cannot know those code-declared values, and its
     run-now fires use the stored row alone rather than inventing defaults
     (a backend-enabled router announces exactly that with the
-    ``admin-ui-no-actor-fire-policies`` startup warning; a router with no
-    Backend never serves run-now at all -- its mutation routes answer 503).
+    ``admin-ui-no-actor-fire-policies`` startup warning; with admin actions
+    enabled but no Backend, the mutation routes answer 503 instead).
 
     ``session_verifier`` is the optional async re-check long-lived SSE streams
     re-invoke  -- ``Callable[[Request], Awaitable[bool]]`` returning

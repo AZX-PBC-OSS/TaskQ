@@ -484,6 +484,36 @@ async def test_mark_failed_or_retry_returned_row_does_not_alias_storage() -> Non
     assert "injected" not in fresh.payload
 
 
+@pytest.mark.parametrize("with_conn", [False, True], ids=["autonomous", "caller-connection"])
+async def test_operator_snooze_result_and_event_are_isolated(with_conn: bool) -> None:
+    """Both new snooze seams return frozen results and isolated event rows."""
+    backend = _make_backend()
+    row = await backend.enqueue(_args())
+
+    if with_conn:
+        outcome = await backend.snooze_job_with_conn(
+            object(), row.id, delay_seconds=60, operator_subject="ops@example.com"
+        )
+    else:
+        outcome = await backend.snooze_job(
+            row.id, delay_seconds=60, operator_subject="ops@example.com"
+        )
+
+    assert outcome.applied
+    with pytest.raises(FrozenInstanceError):
+        outcome.refusal = "terminal"  # type: ignore[misc]  # Why: prove the result carrier is frozen.
+    with pytest.raises(FrozenInstanceError):
+        outcome.scheduled_at = None  # type: ignore[misc]  # Why: prove the result carrier is frozen.
+
+    events = await backend.get_events(row.id)
+    assert len(events) == 1
+    events[0].detail["injected"] = True
+
+    reread = await backend.get_events(row.id)
+    assert len(reread) == 1
+    assert "injected" not in reread[0].detail
+
+
 def _schedule_args(metadata: dict[str, object]) -> ScheduleCreateArgs:
     return ScheduleCreateArgs(
         actor="sched_actor",

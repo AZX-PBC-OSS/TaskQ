@@ -22,6 +22,7 @@ from typing import Final
 from taskq.constants import MIN_DEFERRAL_INTERVAL, WF_LOOP_ESCALATION_STEP_KEY
 
 __all__ = [
+    "ADMIN_SNOOZE_EVENT_REASON",
     "ATTEMPT_REFUND_SQL",
     "CALLER_EMIT_HOLD_ROW_SQL",
     "DEADLINE_EXCEEDED_MESSAGE",
@@ -42,6 +43,13 @@ __all__ = [
     "workflow_cancel_excluded_row",
     "workflow_retry_excluded_row",
 ]
+
+#: The ``job_events.detail.reason`` stamp an operator deferral carries, so a
+#: lifecycle reader can tell a human's "come back later" apart from an actor's
+#: own ``Snooze`` and from the platform's deferrals. Read by the PostgreSQL
+#: statement and the in-memory twin alike, so the two backends write the same
+#: label.
+ADMIN_SNOOZE_EVENT_REASON: Final[str] = "admin_snooze"
 
 #: A workflow NODE, not merely a row whose free-form metadata mentions a flow.
 #: Vanilla jobs may carry a user ``flow_id``/fairness cohort with NULL

@@ -1,6 +1,6 @@
 """Shared constants for the admin package's list pages and SSE streams."""
 
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from datetime import datetime
 
 from fastapi import HTTPException, Request
@@ -221,3 +221,35 @@ def reject_unknown_query_params(request: Request, allowed: Collection[str]) -> N
                 "refused, never silently ignored."
             ),
         )
+
+
+def reject_unknown_form_fields(form: Mapping[str, object], allowed: Collection[str]) -> None:
+    """Refuse form fields the operation does not declare.
+
+    The POST twin of :func:`reject_unknown_query_params`: a mistyped field
+    would be dropped by the parser and the mutation would run against a wider
+    target than the operator submitted, so the submission fails closed instead.
+    """
+    unknown = sorted(set(form) - set(allowed))
+    if unknown:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"unknown form field(s): {unknown!r}; accepted: {sorted(allowed)!r}. "
+                "A field the operation does not declare is refused, never silently ignored."
+            ),
+        )
+
+
+def form_text(value: object, field: str) -> str | None:
+    """One form or query text value, blank normalized to ``None``.
+
+    The NUL half of the boundary guard is :func:`parse_text_filter`'s, at each
+    field's own parse site; this only refuses a non-text value (a file upload,
+    a repeated control) that no text filter can mean.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise HTTPException(status_code=400, detail=f"{field} must be a text field")
+    return value if value.strip() else None
