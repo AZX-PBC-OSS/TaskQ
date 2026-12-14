@@ -20,10 +20,10 @@ fence``) — and for every ``no-exec`` fragment enforces:
    taskq module by an earlier fence on the page — ``import taskq.retry
    as tr`` then ``tr.Delay(...)``) resolves attribute-by-attribute;
 4. every name CALLED in the fragment that is a declared taskq export
-   (``taskq.__all__`` / ``taskq.retry.__all__``) is bound — by an import
-   in the fragment, an earlier fence on the page, or the fragment's own
-   assignments — so an export can neither be renamed out from under a
-   fragment nor silently dropped from the fence an earlier one leaned on.
+   (``taskq.__all__``, ``taskq.retry.__all__``, or ``taskq.testing.__all__``)
+   is bound by an import in the fragment, an earlier fence on the page, or the
+   fragment's own assignments, so an export can neither be renamed out from
+   under a fragment nor silently dropped from the fence an earlier one leaned on.
 
 Deliberate exemptions, each visible in the fence's own info string:
 ``no-exec — ... deliberately broken ...`` fences document paths that MUST
@@ -50,13 +50,16 @@ from dataclasses import dataclass, field
 
 import taskq
 import taskq.retry
+import taskq.testing
 from tests._docs_examples import DocsExample, iter_examples
 
-#: The declared export surface rule 4 checks free calls against: the two
+#: The declared export surface rule 4 checks free calls against: the three
 #: modules the fences' import lines overwhelmingly name. Raw ``dir()`` is
 #: deliberately not the surface — it includes transitive import artifacts
 #: (``timedelta``, ``UUID``) that no doc should rely on unbound.
-_DECLARED_EXPORTS = frozenset(taskq.__all__) | frozenset(taskq.retry.__all__)
+_DECLARED_EXPORTS = (
+    frozenset(taskq.__all__) | frozenset(taskq.retry.__all__) | frozenset(taskq.testing.__all__)
+)
 
 _DELIBERATELY_BROKEN = "deliberately broken"
 

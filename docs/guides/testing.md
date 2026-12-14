@@ -1973,6 +1973,8 @@ its own `INSERT INTO ... .jobs`. Use it for the poll and stream consumers of
 `taskq.web.progress`:
 
 ```python no-exec not executed: a fragment, conn and schema come from the integration fixture
+from taskq.testing.pg import setup_running_job
+
 worker_id, job_id = await setup_running_job(
     conn,
     schema,
@@ -1984,9 +1986,9 @@ worker_id, job_id = await setup_running_job(
 ```
 
 - `actor` and `queue` must be `str` (`TypeError` otherwise). An empty or
-  whitespace-only actor, an actor containing a NUL, an actor past the 255
-  character bound the actor declaration applies, and a queue the canonical
-  queue-name rule rejects all raise `ValueError`.
+  whitespace-only actor, an actor containing a NUL or lone surrogate, an actor
+  past the 255 character bound the actor declaration applies, and a queue the
+  canonical queue-name rule rejects all raise `ValueError`.
 - `progress_state` must be a mapping or `None` (`TypeError` otherwise). `None`
   seeds the empty JSON object the `jsonb NOT NULL` column defaults to, never
   SQL `NULL`. The mapping is copied and serialized before any SQL runs, so a
@@ -1995,8 +1997,10 @@ worker_id, job_id = await setup_running_job(
 - `progress_seq` must be a non-`bool` `int` (`TypeError` otherwise) in the
   signed `bigint` range `0..2**63-1` (`ValueError` outside it), the domain of
   the column after migration `01.00.20_03`.
-- The state and the sequence are independent: an empty state with a non-zero
-  sequence, or a non-empty state with sequence 0, both seed fine.
+- Seed validation treats state and sequence independently: an empty state with
+  a non-zero sequence, or a non-empty state with sequence 0, both seed fine.
+  For SSE reconnect replay, `taskq.web.progress` still requires
+  `progress_seq > Last-Event-ID`.
 - `setup_running_job` and `create_workered_running_job` register the worker on
   `[queue]`, so `workers.queues` matches the job. The seed is validated before
   the worker row is written, so an invalid seed never leaves an orphan worker.

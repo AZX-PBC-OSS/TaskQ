@@ -12,7 +12,7 @@ seeding, real dispatch, and the OTel meter as one flow over PostgreSQL.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from types import MappingProxyType
 from uuid import UUID
 
@@ -20,6 +20,7 @@ import pytest
 from pydantic import BaseModel
 
 from taskq._ids import new_uuid
+from taskq._json import loads
 from taskq.actor import actor
 from taskq.constants import BIGINT_MAX
 from taskq.di import ProviderRegistry, Scope
@@ -133,14 +134,44 @@ async def test_enqueue_and_dispatch_pg_reports_missing_actor_config_with_seeding
 
 
 class _StatementRecorder:
-    """Database boundary double that records every statement a helper issues."""
+    """Database boundary double that records every statement and its bind args."""
 
     def __init__(self) -> None:
         self.statements: list[str] = []
+        self.args: list[tuple[object, ...]] = []
 
     async def execute(self, query: str, *args: object) -> str:
         self.statements.append(query)
+        self.args.append(args)
         return "INSERT 0 1"
+
+
+class _SingleReadMapping(Mapping[str, object]):
+    """Stateful mapping that permits one materialization and fails on any second read."""
+
+    def __init__(
+        self,
+        data: dict[str, object],
+        *,
+        on_iter: Callable[[], None] | None = None,
+    ) -> None:
+        self._data = data
+        self._on_iter = on_iter
+        self.read_count = 0
+
+    def __getitem__(self, key: str) -> object:
+        return self._data[key]
+
+    def __iter__(self) -> Iterator[str]:
+        self.read_count += 1
+        if self.read_count > 1:
+            raise AssertionError("progress_state mapping was read more than once")
+        if self._on_iter is not None:
+            self._on_iter()
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
 
 
 #: The two helpers that create the worker row themselves, and therefore the
@@ -360,6 +391,7 @@ async def test_progress_state_and_seq_are_independent_halves_of_the_snapshot(
         ({"actor": ""}, ValueError, r"actor must be a non-empty, non-whitespace string"),
         ({"actor": "   "}, ValueError, r"actor must be a non-empty, non-whitespace string"),
         ({"actor": "a\x00b"}, ValueError, r"actor contains a NUL character"),
+        ({"actor": "bad\udcff"}, ValueError, r"valid UTF-8"),
         ({"actor": "a" * 256}, ValueError, r"actor name exceeds 255 characters"),
         ({"queue": 7}, TypeError, r"queue must be a str"),
         ({"queue": "billing:eu"}, ValueError, r"invalid queue name"),
@@ -379,6 +411,7 @@ async def test_progress_state_and_seq_are_independent_halves_of_the_snapshot(
         "actor-empty",
         "actor-whitespace",
         "actor-nul",
+        "actor-unencodable",
         "actor-too-long",
         "queue-not-str",
         "queue-invalid-character",
@@ -414,11 +447,18 @@ async def test_an_invalid_seed_fails_before_any_statement_so_no_worker_is_orphan
     ("seed", "error", "message"),
     [
         ({"actor": "   "}, ValueError, r"non-whitespace"),
+        ({"actor": "bad\udcff"}, ValueError, r"valid UTF-8"),
         ({"queue": "billing:eu"}, ValueError, r"invalid queue name"),
         ({"progress_state": [1]}, TypeError, r"mapping or None"),
         ({"progress_seq": -1}, ValueError, r"signed bigint range"),
     ],
-    ids=["actor-whitespace", "queue-invalid-character", "state-list", "seq-negative"],
+    ids=[
+        "actor-whitespace",
+        "actor-unencodable",
+        "queue-invalid-character",
+        "state-list",
+        "seq-negative",
+    ],
 )
 async def test_create_running_job_validates_its_own_seed_before_the_insert(
     seed: dict[str, object],
@@ -431,6 +471,45 @@ async def test_create_running_job_validates_its_own_seed_before_the_insert(
         await create_running_job(conn, "taskq", new_uuid(), **seed)
 
     assert conn.statements == []
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("seed_helper", _WORKERED_SEED_HELPERS)
+async def test_workered_running_job_rejects_surrogate_actor_without_orphaning_a_worker(
+    clean_jobs_app: JobsApp,
+    seed_helper: _WorkeredSeedHelper,
+) -> None:
+    deps, _backend = clean_jobs_app
+    schema = deps.settings.schema_name
+
+    async with deps.worker_pool.acquire() as conn:
+        before = await conn.fetchval(f'SELECT count(*) FROM "{schema}".workers')  # noqa: S608  # Why: validated fixture schema identifier.
+        with pytest.raises(ValueError, match=r"valid UTF-8"):
+            await seed_helper(conn, schema, actor="report\udcffing")
+        after = await conn.fetchval(f'SELECT count(*) FROM "{schema}".workers')  # noqa: S608  # Why: validated fixture schema identifier.
+
+    assert (before, after) == (0, 0)
+
+
+@pytest.mark.parametrize("seed_helper", _WORKERED_SEED_HELPERS)
+async def test_workered_running_job_materializes_progress_state_once_before_worker_insert(
+    seed_helper: _WorkeredSeedHelper,
+) -> None:
+    conn = _StatementRecorder()
+    statements_at_read: list[int] = []
+    state = _SingleReadMapping(
+        {"step": 2, "pct": 50},
+        on_iter=lambda: statements_at_read.append(len(conn.statements)),
+    )
+
+    await seed_helper(conn, "taskq", progress_state=state, progress_seq=2)
+
+    assert state.read_count == 1
+    assert statements_at_read == [0]
+    assert len(conn.statements) == 3
+    bound_progress_json = conn.args[1][13]
+    assert isinstance(bound_progress_json, str)
+    assert loads(bound_progress_json) == {"step": 2, "pct": 50}
 
 
 @pytest.mark.integration

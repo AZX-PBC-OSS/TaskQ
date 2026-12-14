@@ -172,14 +172,15 @@ The four seed fields are validated before the first statement, so an invalid
 seed never reaches the database and never leaves an orphan worker behind: a
 non-`str` `actor` or `queue`, and a `progress_state` that is neither a mapping
 nor `None`, raise `TypeError`; a blank or over-long actor, an actor containing
-a NUL, a queue the canonical queue-name rule rejects, and a `progress_seq`
-that is negative or greater than the signed `bigint` maximum raise `ValueError`.
-The progress state is serialized from a copy of the mapping, so a NUL or an
-unencodable value is refused there and the caller's mapping is never mutated.
-`progress_state=None` seeds the empty JSON object the `jsonb NOT NULL` column
-defaults to, and the state and the sequence are independent halves of the
-snapshot. These helpers do not seed `actor_config`: call `seed_actors(...)`
-when the test then dispatches the job through the claim CTE.
+a NUL or lone surrogate, a queue the canonical queue-name rule rejects, and a
+`progress_seq` that is negative or greater than the signed `bigint` maximum
+raise `ValueError`. The progress state is serialized from a copy of the mapping,
+so a NUL or an unencodable value is refused there and the caller's mapping is
+never mutated. `progress_state=None` seeds the empty JSON object the
+`jsonb NOT NULL` column defaults to; seed validation treats state and sequence
+independently (for SSE reconnect replay, `taskq.web.progress` still requires
+`progress_seq > Last-Event-ID`). These helpers do not seed `actor_config`: call
+`seed_actors(...)` when the test then dispatches the job through the claim CTE.
 
 ## DI test harness: taskq.testing.di
 

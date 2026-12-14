@@ -482,13 +482,24 @@ async def test_seeded_progress_snapshot_serves_poll_state_and_replays_before_liv
 
     channel = progress_channel(SCHEMA_LABEL, job_id)
     replay_emitted = asyncio.Event()
+    observed_chunks = bytearray()
 
     async def _observe_replay(scope: Scope, receive: Receive, send: Send) -> None:
         async def _send(message: Message) -> None:
             if message["type"] == "http.response.body":
                 body = message.get("body", b"")
-                if b"event: progress" in body and b"id: 3" in body:
-                    replay_emitted.set()
+                if body:
+                    observed_chunks.extend(body)
+                    parsed = parse_sse_frames(
+                        observed_chunks.decode("utf-8", "replace").splitlines()
+                    )
+                    if any(
+                        frame.get("event") == "progress"
+                        and frame.get("id") == "3"
+                        and "data" in frame
+                        for frame in parsed
+                    ):
+                        replay_emitted.set()
             await send(message)
 
         await app(scope, receive, _send)
