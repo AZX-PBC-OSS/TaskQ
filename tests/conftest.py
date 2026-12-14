@@ -56,6 +56,7 @@ from dotenvmodel.testing import DOTENV_KNOB_VARS
 
 from taskq.settings import OIDCSettings, SAMLSettings, TaskQSettings
 from taskq.testing._shared_containers import (
+    _log_teardown_error,
     claim_container_holders,
     invocation_state_dir,
     release_container_holders,
@@ -1463,14 +1464,27 @@ def _claim_invocation_template(state_dir: Path) -> str:
     return tpl_db
 
 
-def _release_invocation_template(base_dsn: str, state_dir: Path, tpl_db: str) -> bool:
+def _release_invocation_template(
+    base_dsn: str, state_dir: Path, tpl_db: str, *, unwinding: bool = False
+) -> bool:
     """Drop the invocation's template database once its last worker exits.
 
-    Returns whether this caller was the last holder. ``expected_prefix`` keeps
-    the drop inside this invocation: a persistent ``tq_tpl_*`` template, or
-    another invocation's, is never touched.
+    Returns whether this caller was the last holder. The invocation-derived
+    prefix keeps the drop inside this invocation: a persistent ``tq_tpl_*``
+    template, or another invocation's, is never touched. On normal exit
+    (``unwinding=False``), ``KeyboardInterrupt`` and ``SystemExit`` from the
+    holder release propagate; while unwinding a primary error, secondary
+    failures are logged instead of masking it.
     """
-    if not release_container_holders((_template_holder_key(tpl_db),), state_dir=state_dir):
+    target = _template_holder_key(tpl_db)
+    last_holder = False
+    try:
+        last_holder = release_container_holders((target,), state_dir=state_dir)
+    except BaseException as exc:
+        if not unwinding and not isinstance(exc, Exception):
+            raise
+        _log_teardown_error(action="release-holders", target=target, exc=exc)
+    if not last_holder:
         return False
     touched_path = state_dir / _PG_TEMPLATE_TOUCHED_FILENAME
     if not touched_path.exists():
@@ -1502,13 +1516,17 @@ def _external_pg_container(dsn: str, state_dir: Path) -> Generator[_PgContainerS
     lock = FileLock(str(state_dir / _PG_TEMPLATE_LOCK_FILENAME))
     with lock:
         tpl_db = _claim_invocation_template(state_dir)
+    unwinding = False
     try:
         yield _PgContainerShim(dsn=dsn)
+    except BaseException:
+        unwinding = True
+        raise
     finally:
         # A claim must not land after the registry says "last holder" but before
         # its drop: that new worker would have its template removed underneath it.
         with lock:
-            _release_invocation_template(dsn, state_dir, tpl_db)
+            _release_invocation_template(dsn, state_dir, tpl_db, unwinding=unwinding)
 
 
 def _module_uses_pg_schema(request: pytest.FixtureRequest) -> bool:

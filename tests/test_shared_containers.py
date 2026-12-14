@@ -26,8 +26,8 @@ import os
 import subprocess
 import sys
 import warnings
-from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -41,6 +41,7 @@ from taskq.testing import _shared_containers as sc
 from tests._ns_patch import patch_ns
 
 if TYPE_CHECKING:
+    import filelock
     from _pytest.monkeypatch import MonkeyPatch
 
 _NOW = datetime(2026, 9, 1, 12, 0, 0, tzinfo=UTC)
@@ -105,8 +106,13 @@ def _dead_pid() -> int:
 
 
 def _holders(state_dir: Path) -> dict[str, list[int]]:
-    """One invocation's registry contents, dead holders already pruned."""
-    return sc._read_holders(state_dir / "holders.json")  # pyright: ignore[reportPrivateUsage]  # Why: the on-disk registry shape is the contract under test.
+    """One invocation's registry contents, dead holders already pruned.
+
+    A state dir that has not been claimed yet has no registry file; that reads as
+    empty here and on the claim path, while a release refuses the same absence.
+    """
+    path = state_dir / "holders.json"
+    return sc._read_holders(path, allow_missing=True)  # pyright: ignore[reportPrivateUsage]  # Why: the on-disk registry shape is the contract under test.
 
 
 # ── Ownership labels ────────────────────────────────────────────────────────
@@ -702,8 +708,9 @@ def pair_fakes(monkeypatch: MonkeyPatch) -> dict[str, list[object]]:
         calls["start"].append(None)
         return _fake_services()
 
-    def fake_stop(info: sc.SharedServices) -> None:
+    def fake_stop(info: sc.SharedServices) -> bool:
         calls["stop"].append(info)
+        return True
 
     def fake_running(container_id: str) -> bool:
         calls["running"].append(container_id)
@@ -869,17 +876,200 @@ def test_a_release_never_unlinks_another_workers_pair_record(
     assert (tmp_path / "taskq-test-services.json").read_text() == replacement
 
 
-def test_a_corrupt_holder_registry_is_tolerated(
-    tmp_path: Path, pair_fakes: dict[str, list[object]]
+# ── Holder registry: untrusted state fails closed ──────────────────────────
+#
+# Both writers rewrite the whole registry, so anything the module cannot parse or
+# type must raise instead of reading as "nobody holds this pair". Reading corrupt
+# state as empty is how a release reports itself as the last holder and stops
+# containers a sibling worker is still using.
+
+
+@pytest.mark.parametrize(
+    "registry_text",
+    [
+        "{not json",
+        '["pg-id"]',
+        '{"pg-id": [1], "pg-id": [2]}',
+        '{"pg-id": 1234}',
+        '{"pg-id": [true]}',
+        '{"pg-id": ["1234"]}',
+        '{"pg-id": [12.5]}',
+        '{"pg-id": [0]}',
+        '{"pg-id": [-1]}',
+    ],
+    ids=[
+        "malformed-json",
+        "non-object-root",
+        "duplicate-keys",
+        "non-list-value",
+        "boolean-pid",
+        "string-pid",
+        "fractional-pid",
+        "zero-pid",
+        "negative-pid",
+    ],
+)
+def test_a_claim_refuses_an_untrustworthy_holder_registry(
+    tmp_path: Path, registry_text: str
 ) -> None:
-    """A torn or hand-mangled registry must never break suite startup: it reads as
-    "nothing is held", so this acquire becomes the sole reference and teardown still
-    removes the pair (worst case a lingered pair the next run's sweep clears)."""
-    (tmp_path / "holders.json").write_text("{not json")
-    with sc.shared_service_pair(tmp_path):
-        assert _holders(tmp_path)["fake-pg-id"] == [os.getpid()]
-    assert pair_fakes["stop"] == [_fake_services()]
+    """A claim that believed any of these would rewrite live sibling claims away,
+    so it raises and leaves the file byte-for-byte as it found it."""
+    path = tmp_path / "holders.json"
+    path.write_text(registry_text)
+
+    with pytest.raises(ValueError, match="holder registry"):
+        sc.claim_container_holders(("pg-id",), state_dir=tmp_path)
+
+    assert path.read_text() == registry_text
+
+
+def test_a_claim_validates_entries_outside_its_own_containers(tmp_path: Path) -> None:
+    """Every entry is rewritten, so an unrelated malformed entry cannot be skipped:
+    doing so would launder corrupt state into the next whole-file write."""
+    path = tmp_path / "holders.json"
+    registry_text = f'{{"pg-id": [{os.getpid()}], "redis-id": false}}'
+    path.write_text(registry_text)
+
+    with pytest.raises(ValueError, match="entry 'redis-id' must be a list"):
+        sc.claim_container_holders(("pg-id",), state_dir=tmp_path)
+
+    assert path.read_text() == registry_text
+
+
+def test_a_release_refuses_an_untrustworthy_holder_registry(tmp_path: Path) -> None:
+    """A release cannot conclude "last holder" from state it could not trust: that
+    verdict is what stops the pair, and the bytes are left untouched."""
+    path = tmp_path / "holders.json"
+    path.write_text('{"pg-id": [true]}')
+
+    with pytest.raises(ValueError, match="every holder must be a positive process id"):
+        sc.release_container_holders(("pg-id",), state_dir=tmp_path)
+
+    assert path.read_text() == '{"pg-id": [true]}'
+
+
+def test_an_unreadable_holder_registry_fails_closed(tmp_path: Path) -> None:
+    """A directory squatting on the registry path stands in for any read error: a
+    failure to read is not evidence that nobody holds the pair."""
+    (tmp_path / "holders.json").mkdir()
+
+    with pytest.raises(IsADirectoryError, match=r"holders\.json"):
+        sc.claim_container_holders(("pg-id",), state_dir=tmp_path)
+    with pytest.raises(IsADirectoryError, match=r"holders\.json"):
+        sc.release_container_holders(("pg-id",), state_dir=tmp_path)
+
+
+def test_a_claim_creates_a_missing_registry_but_a_release_refuses_it(tmp_path: Path) -> None:
+    """The claim path owns the file's creation; a release that finds no file at all
+    cannot tell whether it was the last holder, so it fails closed."""
+    assert sc.claim_container_holders(("pg-id",), state_dir=tmp_path) is False
+    assert _holders(tmp_path) == {"pg-id": [os.getpid()]}
+
+    (tmp_path / "holders.json").unlink()
+    with pytest.raises(FileNotFoundError, match=r"holders\.json"):
+        sc.release_container_holders(("pg-id",), state_dir=tmp_path)
+
+
+def test_nested_claims_keep_their_duplicates_and_dead_holders_are_pruned(tmp_path: Path) -> None:
+    """Strict validation must not disturb the registry's legitimate shapes: two
+    nested claims by one process are two references, and a dead holder is pruned
+    rather than counted as live."""
+    sc.claim_container_holders(("pg-id",), state_dir=tmp_path, pid=_dead_pid())
+    sc.claim_container_holders(("pg-id",), state_dir=tmp_path)
+    sc.claim_container_holders(("pg-id",), state_dir=tmp_path)
+
+    assert _holders(tmp_path) == {"pg-id": [os.getpid(), os.getpid()]}
+    assert sc.release_container_holders(("pg-id",), state_dir=tmp_path) is False
+    assert sc.release_container_holders(("pg-id",), state_dir=tmp_path) is True
     assert _holders(tmp_path) == {}
+
+
+def test_a_corrupt_registry_at_pair_exit_keeps_the_pair_and_its_record(
+    tmp_path: Path,
+    pair_fakes: dict[str, list[object]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The release cannot prove it was the last holder, so the pair and its record
+    stay and the refusal is reported instead of silently assumed away."""
+    with (
+        pytest.warns(RuntimeWarning, match=r"event=teardown-error action=release-holders"),
+        sc.shared_service_pair(tmp_path),
+    ):
+        (tmp_path / "holders.json").write_text("{not json")
+
+    assert pair_fakes["stop"] == []
+    assert (tmp_path / "taskq-test-services.json").exists()
+    assert "event=teardown-error action=release-holders" in capsys.readouterr().err
+
+
+# ── Recorded-pair inspection: absence is not a daemon fault ────────────────
+
+
+@pytest.mark.parametrize(("status", "expected"), [("running", True), ("exited", False)])
+def test_container_running_reports_the_daemon_status(
+    monkeypatch: MonkeyPatch, status: str, expected: bool
+) -> None:
+    """A container the daemon knows about is judged by its own status."""
+    container = _FakeSweepContainer(container_id="pg-id", status=status)
+    monkeypatch.setattr(sc, "_docker_client", lambda: _FakeSweepClient([container], []))
+
+    assert sc.container_running("pg-id") is expected
+
+
+def test_container_running_treats_a_missing_container_as_absent(monkeypatch: MonkeyPatch) -> None:
+    """``NotFound`` is the only outcome that means "gone"; the acquire then retires
+    the recorded pair."""
+    monkeypatch.setattr(sc, "_docker_client", lambda: _FakeSweepClient([], []))
+
+    assert sc.container_running("gone-id") is False
+
+
+def test_container_running_propagates_a_daemon_fault(monkeypatch: MonkeyPatch) -> None:
+    """A transient API error is not evidence that the container is gone."""
+    from docker.errors import APIError
+
+    def failing_get(_container_id: str) -> object:
+        raise APIError("daemon hiccup")
+
+    monkeypatch.setattr(
+        sc, "_docker_client", lambda: SimpleNamespace(containers=SimpleNamespace(get=failing_get))
+    )
+
+    with pytest.raises(APIError, match="daemon hiccup"):
+        sc.container_running("pg-id")
+
+
+def test_a_daemon_fault_while_inspecting_a_recorded_pair_fails_closed(
+    tmp_path: Path,
+    pair_fakes: dict[str, list[object]],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """Through the real acquire: a hiccup during inspection must not stop
+    containers, drop the record, start a duplicate pair, or release the holder a
+    sibling worker still has."""
+    from docker.errors import APIError
+
+    recorded = _fake_services()
+    info_path = tmp_path / "taskq-test-services.json"
+    info_text = json.dumps(asdict(recorded))
+    info_path.write_text(info_text)
+    sibling = os.getppid()
+    sc.claim_container_holders(
+        (recorded.pg_container_id, recorded.redis_container_id), state_dir=tmp_path, pid=sibling
+    )
+
+    def hiccup(_container_id: str) -> bool:
+        raise APIError("daemon hiccup")
+
+    monkeypatch.setattr(sc, "container_running", hiccup)
+
+    with pytest.raises(APIError, match="daemon hiccup"), sc.shared_service_pair(tmp_path):
+        pass
+
+    assert pair_fakes["start"] == []
+    assert pair_fakes["stop"] == []
+    assert info_path.read_text() == info_text
+    assert _holders(tmp_path) == {"fake-pg-id": [sibling], "fake-redis-id": [sibling]}
 
 
 def test_a_corrupt_info_file_starts_fresh(
@@ -1353,7 +1543,7 @@ def test_pair_teardown_removes_both_containers_with_their_volumes(
     redis = _FakeSweepContainer(container_id="redis-id", status="running")
     monkeypatch.setattr(sc, "_docker_client", lambda: _FakeSweepClient([pg, redis], []))
 
-    sc.stop_shared_services(
+    stopped = sc.stop_shared_services(
         sc.SharedServices(
             pg_dsn="postgresql://taskq:taskq@127.0.0.1:5432/taskq",
             pg_container_id="pg-id",
@@ -1363,6 +1553,7 @@ def test_pair_teardown_removes_both_containers_with_their_volumes(
         )
     )
 
+    assert stopped is True
     assert pg.remove_kwargs == {"force": True, "v": True}
     assert redis.remove_kwargs == {"force": True, "v": True}
 
@@ -1443,7 +1634,12 @@ def test_two_invocations_state_dirs_yield_independent_pairs(
         return info
 
     monkeypatch.setattr(sc, "start_shared_services", fake_start)
-    monkeypatch.setattr(sc, "stop_shared_services", lambda info: stopped.append(info))
+
+    def fake_stop(info: sc.SharedServices) -> bool:
+        stopped.append(info)
+        return True
+
+    monkeypatch.setattr(sc, "stop_shared_services", fake_stop)
     monkeypatch.setattr(sc, "container_running", lambda container_id: True)
     monkeypatch.setattr(sc, "services_have_live_owner", lambda info: True)
 
@@ -1921,10 +2117,11 @@ def test_a_missing_container_is_not_reported_at_teardown(
 
     with warnings.catch_warnings(record=True) as recorded:
         warnings.simplefilter("always")
-        sc.stop_shared_services(
+        stopped = sc.stop_shared_services(
             _services_with_ids(pg_container_id="gone-pg-id", redis_container_id="redis-id")
         )
 
+    assert stopped is True
     assert redis.remove_kwargs == {"force": True, "v": True}
     assert recorded == []
     assert capsys.readouterr().err == ""
@@ -1952,10 +2149,11 @@ def test_a_refused_container_removal_is_reported_and_the_sibling_still_goes(
         RuntimeWarning,
         match=r"event=teardown-error action=remove-container target=abcdef012345 ",
     ) as warned:
-        sc.stop_shared_services(
+        stopped = sc.stop_shared_services(
             _services_with_ids(pg_container_id=long_pg_id, redis_container_id="redis-id")
         )
 
+    assert stopped is False
     assert pg.removed is False
     assert redis.remove_kwargs == {"force": True, "v": True}
     err = capsys.readouterr().err
@@ -1968,13 +2166,79 @@ def test_a_refused_container_removal_is_reported_and_the_sibling_still_goes(
     assert "taskq:taskq@" not in str(warned[0].message)
 
 
-def test_an_unreachable_daemon_at_teardown_is_reported(
+def test_a_warning_as_error_does_not_interrupt_teardown(
     monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from docker.errors import DockerException
+    """A strict warning filter must neither turn a best-effort diagnostic into
+    an exception nor hide the RuntimeWarning from the warnings summary."""
+    from docker.errors import APIError
+
+    attempted: list[str] = []
+    pg = _FakeSweepContainer(
+        name="pg",
+        container_id="pg-id",
+        status="running",
+        remove_error=APIError("pg removal refused"),
+        removal_log=attempted,
+    )
+    redis = _FakeSweepContainer(
+        name="redis", container_id="redis-id", status="running", removal_log=attempted
+    )
+    monkeypatch.setattr(sc, "_docker_client", lambda: _FakeSweepClient([pg, redis], []))
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("error", RuntimeWarning)
+        stopped = sc.stop_shared_services(
+            _services_with_ids(pg_container_id="pg-id", redis_container_id="redis-id")
+        )
+        # Caller's strict filter is restored immediately after the diagnostic emits.
+        with pytest.raises(RuntimeWarning, match="caller filter intact"):
+            warnings.warn("caller filter intact", RuntimeWarning, stacklevel=1)
+
+    assert stopped is False
+    assert attempted == ["pg", "redis"]
+    assert pg.removed is False
+    assert redis.removed is True
+    assert len(recorded) == 1
+    assert issubclass(recorded[0].category, RuntimeWarning)
+    assert "event=teardown-error action=remove-container target=pg-id" in str(recorded[0].message)
+    assert "pg removal refused" in str(recorded[0].message)
+    assert "event=teardown-error action=remove-container target=pg-id" in capsys.readouterr().err
+
+
+def test_a_refused_second_container_removal_preserves_the_failed_outcome(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A successful first removal must not hide a refusal for the second member."""
+    from docker.errors import APIError
+
+    pg = _FakeSweepContainer(container_id="pg-id", status="running")
+    redis = _FakeSweepContainer(
+        container_id="redis-id", status="running", remove_error=APIError("redis removal refused")
+    )
+    monkeypatch.setattr(sc, "_docker_client", lambda: _FakeSweepClient([pg, redis], []))
+
+    with pytest.warns(RuntimeWarning, match=r"action=remove-container target=redis-id"):
+        stopped = sc.stop_shared_services(
+            _services_with_ids(pg_container_id="pg-id", redis_container_id="redis-id")
+        )
+
+    assert stopped is False
+    assert pg.removed is True
+    assert redis.removed is False
+
+
+@pytest.mark.parametrize("setup_error_kind", ["docker", "not-found"])
+def test_a_docker_client_setup_failure_at_teardown_is_reported(
+    monkeypatch: MonkeyPatch, capsys: pytest.CaptureFixture[str], setup_error_kind: str
+) -> None:
+    """No setup failure proves either container is gone, including ``NotFound``."""
+    from docker.errors import DockerException, NotFound
+
+    error_type = DockerException if setup_error_kind == "docker" else NotFound
 
     def unreachable() -> object:
-        raise DockerException("cannot connect to the Docker daemon")
+        raise error_type("cannot connect to the Docker daemon")
 
     monkeypatch.setattr(sc, "_docker_client", unreachable)
 
@@ -1982,8 +2246,9 @@ def test_an_unreachable_daemon_at_teardown_is_reported(
         RuntimeWarning,
         match=r"event=teardown-error action=connect target=pair .*cannot connect to the Docker daemon",
     ):
-        sc.stop_shared_services(_fake_services())
+        stopped = sc.stop_shared_services(_fake_services())
 
+    assert stopped is False
     err = capsys.readouterr().err
     assert "event=teardown-error action=connect target=pair" in err
     assert "cannot connect to the Docker daemon" in err
@@ -2017,10 +2282,11 @@ def test_an_unwritable_diagnostic_stream_does_not_stop_teardown(
         RuntimeWarning,
         match=r"event=teardown-error action=remove-container target=pg-id",
     ):
-        sc.stop_shared_services(
+        stopped = sc.stop_shared_services(
             _services_with_ids(pg_container_id="pg-id", redis_container_id="redis-id")
         )
 
+    assert stopped is False
     assert redis.remove_kwargs == {"force": True, "v": True}
 
 
@@ -2044,10 +2310,11 @@ def test_teardown_diagnostics_redact_credentials_carried_by_docker_errors(
         RuntimeWarning,
         match=r"event=teardown-error action=remove-container target=pg-id",
     ) as warned:
-        sc.stop_shared_services(
+        stopped = sc.stop_shared_services(
             _services_with_ids(pg_container_id="pg-id", redis_container_id="gone-redis-id")
         )
 
+    assert stopped is False
     err = capsys.readouterr().err
     warning_text = str(warned[0].message)
     assert "event=teardown-error action=remove-container target=pg-id" in err
@@ -2596,17 +2863,18 @@ def test_a_failed_state_write_stops_the_fresh_pair_and_leaves_no_state(
     assert "event=pair-started" not in capsys.readouterr().out
 
 
-def test_an_interrupted_pair_undo_preserves_the_publish_error_and_cleans_state(
+def test_an_interrupted_pair_undo_preserves_the_publish_error_and_retains_the_record(
     tmp_path: Path,
     pair_fakes: dict[str, list[object]],
     monkeypatch: MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A secondary interrupt during pair removal neither replaces the publish
-    failure nor prevents the remaining claim and record cleanup."""
+    failure nor drops the record of a pair whose containers may still be running:
+    the next acquisition retries the removal instead of starting duplicates."""
     _fail_writes_to("taskq-test-services.redis-db.tmp", monkeypatch)
 
-    def interrupted_stop(_info: sc.SharedServices) -> None:
+    def interrupted_stop(_info: sc.SharedServices) -> bool:
         raise KeyboardInterrupt
 
     monkeypatch.setattr(sc, "stop_shared_services", interrupted_stop)
@@ -2622,10 +2890,32 @@ def test_an_interrupted_pair_undo_preserves_the_publish_error_and_cleans_state(
         pass
 
     assert _holders(tmp_path) == {}
-    assert not (tmp_path / "taskq-test-services.json").exists()
+    info_path = tmp_path / "taskq-test-services.json"
+    assert json.loads(info_path.read_text())["pg_container_id"] == "fake-pg-id"
     err = capsys.readouterr().err
     assert "event=teardown-error action=remove-container" in err
     assert "error=KeyboardInterrupt" in err
+
+
+def test_a_failed_publish_retains_the_record_when_the_fresh_pair_cannot_be_stopped(
+    tmp_path: Path,
+    pair_fakes: dict[str, list[object]],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A pair that survived its own rollback keeps its record: forgetting it would
+    leave the containers running as unaccounted duplicates."""
+    _fail_writes_to("taskq-test-services.redis-db.tmp", monkeypatch)
+    monkeypatch.setattr(sc, "stop_shared_services", lambda info: False)
+
+    with (
+        pytest.raises(OSError, match="No space left on device"),
+        sc.shared_service_pair(tmp_path),
+    ):
+        pass
+
+    assert _holders(tmp_path) == {}
+    info_path = tmp_path / "taskq-test-services.json"
+    assert json.loads(info_path.read_text())["pg_container_id"] == "fake-pg-id"
 
 
 def test_a_failed_acquire_rolls_back_while_the_invocation_lock_is_still_held(
@@ -2758,6 +3048,30 @@ def test_a_reuse_claim_that_fails_before_writing_preserves_the_outer_claim(
     assert pair_fakes["stop"] == [_fake_services()]
 
 
+def _invocation_lock_exit_failure_once(
+    real_file_lock: type[filelock.FileLock],
+) -> Callable[[str], AbstractContextManager[filelock.FileLock]]:
+    """Return a ``FileLock`` wrapper whose first invocation-lock exit raises.
+
+    The inner lock exits before the injected ``OSError`` is raised, matching
+    ``filelock`` releasing the OS lock before its Python exit cleanup fails.
+    Only the first exit on ``taskq-test-services.lock`` fails so rollback can
+    re-acquire the invocation lock cleanly.
+    """
+    failed = False
+
+    @contextmanager
+    def fail_pair_lock_exit(filename: str) -> Generator[filelock.FileLock, None, None]:
+        nonlocal failed
+        with real_file_lock(filename) as lock:
+            yield lock
+        if not failed and Path(filename).name == "taskq-test-services.lock":
+            failed = True
+            raise OSError("invocation lock release failed")
+
+    return fail_pair_lock_exit
+
+
 @pytest.mark.parametrize("reuse", [False, True], ids=["fresh-pair", "reused-pair"])
 def test_an_invocation_lock_release_failure_rolls_back_the_acquisition(
     tmp_path: Path,
@@ -2771,19 +3085,7 @@ def test_an_invocation_lock_release_failure_rolls_back_the_acquisition(
     info_path = tmp_path / "taskq-test-services.json"
     if reuse:
         info_path.write_text(json.dumps(asdict(_fake_services())))
-    real_file_lock = filelock.FileLock
-    failed = False
-
-    @contextmanager
-    def fail_pair_lock_exit(filename: str) -> Generator[filelock.FileLock, None, None]:
-        nonlocal failed
-        with real_file_lock(filename) as lock:
-            yield lock
-        if not failed and Path(filename).name == "taskq-test-services.lock":
-            failed = True
-            raise OSError("invocation lock release failed")
-
-    monkeypatch.setattr(filelock, "FileLock", fail_pair_lock_exit)
+    monkeypatch.setattr(filelock, "FileLock", _invocation_lock_exit_failure_once(filelock.FileLock))
 
     with (
         pytest.raises(OSError, match="invocation lock release failed"),
@@ -2794,6 +3096,28 @@ def test_an_invocation_lock_release_failure_rolls_back_the_acquisition(
     assert _holders(tmp_path) == {}
     assert pair_fakes["stop"] == ([] if reuse else [_fake_services()])
     assert info_path.exists() is reuse
+
+
+def test_a_lock_release_failure_retains_the_record_when_the_pair_cannot_be_stopped(
+    tmp_path: Path,
+    pair_fakes: dict[str, list[object]],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """The undo after a failed lock exit keeps the record of a pair it could not
+    remove, and still surfaces the original lock failure."""
+    import filelock
+
+    monkeypatch.setattr(filelock, "FileLock", _invocation_lock_exit_failure_once(filelock.FileLock))
+    monkeypatch.setattr(sc, "stop_shared_services", lambda info: False)
+
+    with (
+        pytest.raises(OSError, match="invocation lock release failed"),
+        sc.shared_service_pair(tmp_path),
+    ):
+        pass
+
+    info_path = tmp_path / "taskq-test-services.json"
+    assert json.loads(info_path.read_text())["pg_container_id"] == "fake-pg-id"
 
 
 def test_an_invocation_lock_release_failure_does_not_stop_a_pair_adopted_by_a_sibling(
@@ -2951,6 +3275,25 @@ def test_failed_state_unlink_at_pair_exit_preserves_primary_error_and_logs_stop(
     assert "event=pair-stopped" in captured.out
 
 
+def test_an_unremoved_pair_at_exit_keeps_its_record_and_is_not_announced_as_stopped(
+    tmp_path: Path,
+    pair_fakes: dict[str, list[object]],
+    monkeypatch: MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A pair whose containers survived the stop is not forgotten and not
+    announced: the record stays for the next acquisition to retry, and no
+    pair-stopped line claims a teardown that did not happen."""
+    monkeypatch.setattr(sc, "stop_shared_services", lambda info: False)
+
+    with sc.shared_service_pair(tmp_path):
+        pass
+
+    info_path = tmp_path / "taskq-test-services.json"
+    assert json.loads(info_path.read_text())["pg_container_id"] == "fake-pg-id"
+    assert "event=pair-stopped" not in capsys.readouterr().out
+
+
 def test_failed_pair_stop_announcement_preserves_primary_error(
     tmp_path: Path,
     pair_fakes: dict[str, list[object]],
@@ -3044,6 +3387,65 @@ def test_a_half_dead_recorded_pair_a_live_worker_still_holds_is_left_alone(
         assert services == _fake_services()
 
     assert pair_fakes["stop"] == [_fake_services()]
+
+
+def test_a_half_dead_recorded_pair_that_cannot_be_stopped_fails_closed(
+    tmp_path: Path,
+    pair_fakes: dict[str, list[object]],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """The last holder could not remove the survivor, so the acquire aborts before
+    dropping the record or starting a duplicate pair, and preserves the record so
+    the next acquisition still sees the containers it owns."""
+    recorded = _services_with_ids(
+        pg_container_id="stale-pg-id", redis_container_id="stale-redis-id"
+    )
+    info_path = tmp_path / "taskq-test-services.json"
+    info_text = json.dumps(asdict(recorded))
+    info_path.write_text(info_text)
+    monkeypatch.setattr(sc, "container_running", lambda container_id: container_id == "stale-pg-id")
+    monkeypatch.setattr(sc, "stop_shared_services", lambda info: False)
+
+    with (
+        pytest.raises(
+            RuntimeError,
+            match=r"could not remove the retired shared container pair pg=stale-pg-id",
+        ),
+        sc.shared_service_pair(tmp_path),
+    ):
+        pass
+
+    assert pair_fakes["start"] == []
+    assert info_path.read_text() == info_text
+    assert _holders(tmp_path) == {}
+
+
+def test_an_unheld_recorded_pair_that_cannot_be_stopped_fails_closed(
+    tmp_path: Path,
+    pair_fakes: dict[str, list[object]],
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """The running-but-unheld pair could not be removed, so the acquire aborts
+    before dropping the record or starting a duplicate pair."""
+    recorded = _fake_services()
+    info_path = tmp_path / "taskq-test-services.json"
+    info_text = json.dumps(asdict(recorded))
+    info_path.write_text(info_text)
+    monkeypatch.setattr(sc, "services_have_live_owner", lambda info: False)
+    monkeypatch.setattr(sc, "stop_shared_services", lambda info: False)
+
+    with (
+        pytest.raises(
+            RuntimeError,
+            match=r"could not remove the retired shared container pair pg=fake-pg-id",
+        ),
+        sc.shared_service_pair(tmp_path),
+    ):
+        pass
+
+    assert pair_fakes["start"] == []
+    assert info_path.read_text() == info_text
+    assert _holders(tmp_path) == {}
 
 
 # ── Atomic state-file writes ───────────────────────────────────────────────
