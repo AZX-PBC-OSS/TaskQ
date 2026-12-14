@@ -413,13 +413,19 @@ def test_every_float_field_rejects_a_non_finite_value(validate: bool) -> None:
 
 
 def test_generate_env_example_masks_dsn_and_round_trips_timedelta_defaults() -> None:
-    """Generated ``.env.example`` masks DSN passwords and renders ``timedelta``
-    defaults in round-trip parseable ISO-8601 form."""
+    """Generated ``.env.example`` masks DSN passwords, renders the libpq DSN type,
+    and renders ``timedelta`` defaults in round-trip parseable ISO-8601 form."""
     rendered = generate_env_example(WorkerSettings)
     defaults = WorkerSettings.load_from_dict({})
 
     assert '# TASKQ_PG_DSN="postgresql://taskq:***@localhost:5432/taskq"' in rendered
     assert "taskq:taskq@" not in rendered
+
+    # The reference operators read names each DSN field's declared type, so a
+    # refusal a ``+driver`` scheme earns is attributable to the type they see.
+    assert "# Type: LibpqPostgresDsn\n" in rendered
+    assert "# Type: LibpqPostgresDsn | None" in rendered
+    assert "# Type: PostgresDsn" not in rendered
 
     parsed_durations: dict[str, str] = {}
     for line in rendered.splitlines():

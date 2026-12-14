@@ -31,8 +31,11 @@ dependencies = [
     # raw asyncpg). >=1.10.0 adds SecretStr.__bool__ (which the empty-token
     # guards `if settings.health_token:` rely on), prefix-stripped unknown-env
     # suggestion matching, and include_ignored_in_suggestions for shipped
-    # testing variables.
-    "dotenvmodel>=1.10.0",
+    # testing variables. >=1.11.0 keeps a declarative DSN subclass on the
+    # built-in validation path, so `LibpqPostgresDsn`'s refusal of a `+driver`
+    # scheme carries the library's fixed, credential-free scheme diagnostic
+    # instead of a generic "invalid value" one.
+    "dotenvmodel>=1.11.0",
     # Trail of Bits drop-in fork of orjson carrying fixes for PYSEC-2026-4403
     # through PYSEC-2026-4406 (no upstream orjson fixed release exists; Alpha
     # classifier, maintenance committed through 2027-05-31 — migrate before EOL).

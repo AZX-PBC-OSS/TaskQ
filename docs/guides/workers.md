@@ -1301,15 +1301,15 @@ All variables use the `TASKQ_` prefix. `WorkerSettings` extends `TaskQSettings`;
 
 | Env var | Type | Default | Description |
 |---|---|---|---|
-| `TASKQ_PG_DSN` † | `PostgresDsn` | `postgresql://taskq:taskq@localhost:5432/taskq` | Direct DSN, used as fallback for both split DSNs |
+| `TASKQ_PG_DSN` † | `LibpqPostgresDsn` | `postgresql://taskq:taskq@localhost:5432/taskq` | Direct DSN, used as fallback for both split DSNs |
 | `TASKQ_SCHEMA_NAME` † | `str` | `taskq` | Postgres schema for all TaskQ tables |
 | `TASKQ_REDIS_URL` † | `RedisDsn \| None` | `None` | Optional Redis URL: enables real-time progress fanout, and is what the Redis-backed rate limiters (`backend="redis"`, the `TokenBucket` / `SlidingWindow` constructor default) acquire from. Without it, construct those limiters with `backend="postgres"`. Concurrency reservations never use Redis; they are leased Postgres slot rows. |
 | `TASKQ_ENVIRONMENT` † | `str \| None` | `None` | Deployment environment label |
 | `TASKQ_ADMIN_HOST` † | `str` | `0.0.0.0` | Bind address for `taskq ui serve` |
 | `TASKQ_ADMIN_PORT` † | `int` | `8080` | Bind port for `taskq ui serve` |
 | `TASKQ_ADMIN_URL` † | `str` | `http://localhost:8080` | Public base URL of the admin UI |
-| `TASKQ_PG_DSN_DIRECT` | `PostgresDsn \| None` | `None` (falls back to `TASKQ_PG_DSN`) | Direct Postgres DSN; bypasses PgBouncer |
-| `TASKQ_PG_DSN_POOLED` | `PostgresDsn \| None` | `None` (falls back to `TASKQ_PG_DSN`) | Pooled DSN; may route through PgBouncer |
+| `TASKQ_PG_DSN_DIRECT` | `LibpqPostgresDsn \| None` | `None` (falls back to `TASKQ_PG_DSN`) | Direct Postgres DSN; bypasses PgBouncer |
+| `TASKQ_PG_DSN_POOLED` | `LibpqPostgresDsn \| None` | `None` (falls back to `TASKQ_PG_DSN`) | Pooled DSN; may route through PgBouncer |
 | `TASKQ_DISPATCHER_POOL_SIZE` | `int` | `4` | Max connections in `dispatcher_pool` |
 | `TASKQ_HEARTBEAT_POOL_SIZE` | `int` | `4` | Max connections in `heartbeat_pool` |
 | `TASKQ_MAX_CONCURRENCY` | `int` | `8` | Max concurrent jobs; `worker_pool_size = int(max_concurrency * 1.5)` |

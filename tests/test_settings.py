@@ -25,7 +25,13 @@ from taskq.connections import (
     statement_cache_kwargs,
 )
 from taskq.constants import TERMINAL_WRITE_BUDGET_SECS
-from taskq.settings import OIDCSettings, SAMLSettings, TaskQSettings, WorkerSettings
+from taskq.settings import (
+    LibpqPostgresDsn,
+    OIDCSettings,
+    SAMLSettings,
+    TaskQSettings,
+    WorkerSettings,
+)
 
 _DSN = "postgresql://taskq:taskq@localhost:5432/taskq"
 
@@ -3580,7 +3586,7 @@ def test_a_pooled_only_derived_settings_still_fails_closed_on_the_direct_role(
 def test_a_typed_dsn_override_keeps_explicit_provenance_and_survives_reload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A ``PostgresDsn`` override is adopted as given and replayed by ``reload()``.
+    """A ``LibpqPostgresDsn`` override is adopted as given and replayed by ``reload()``.
 
     The typed form is what a caller building settings programmatically passes;
     it must count as an explicit DSN (no reparse into a maybe-unset blank) and
@@ -3592,7 +3598,7 @@ def test_a_typed_dsn_override_keeps_explicit_provenance_and_survives_reload(
     monkeypatch.delenv("TASKQ_PG_DSN_POOLED", raising=False)
 
     settings = TaskQSettings.load(
-        read_dotfiles=False, overrides={"pg_dsn": PostgresDsn(_DIRECT_DSN)}
+        read_dotfiles=False, overrides={"pg_dsn": LibpqPostgresDsn(_DIRECT_DSN)}
     )
     assert settings.is_dsn_configured() is True
     assert str(settings.pg_dsn) == _DIRECT_DSN
@@ -3602,6 +3608,34 @@ def test_a_typed_dsn_override_keeps_explicit_provenance_and_survives_reload(
 
     assert str(settings.pg_dsn) == _DIRECT_DSN
     assert str(settings.resolved_pg_dsn_direct) == _DIRECT_DSN
+
+
+@pytest.mark.parametrize("entry_point", ["reload", "with_overrides"])
+@pytest.mark.parametrize("override_kind", ["string", "declared_type"])
+def test_reload_and_derivation_accept_string_and_declared_dsn_overrides(
+    entry_point: str,
+    override_kind: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both supported DSN override forms load through every override pipeline."""
+    monkeypatch.setenv("TASKQ_PG_DSN", _BASE_DSN)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_POOLED", raising=False)
+    settings = TaskQSettings.load(read_dotfiles=False)
+    override: str | LibpqPostgresDsn = (
+        _DIRECT_DSN if override_kind == "string" else LibpqPostgresDsn(_DIRECT_DSN)
+    )
+
+    if entry_point == "reload":
+        settings.reload(overrides={"pg_dsn": override})
+        loaded = settings
+    else:
+        loaded = settings.with_overrides({"pg_dsn": override})
+
+    assert type(loaded.pg_dsn) is LibpqPostgresDsn
+    assert str(loaded.pg_dsn) == _DIRECT_DSN
+    assert str(loaded.resolved_pg_dsn_direct) == _DIRECT_DSN
+    assert str(loaded.resolved_pg_dsn_pooled) == _DIRECT_DSN
 
 
 def test_reload_replays_recorded_overrides_until_overrides_empty_clears_them(
@@ -3691,22 +3725,23 @@ def test_postgres_dsn_fields_reject_a_sqlalchemy_driver_scheme(
 ) -> None:
     """A ``+driver`` URL scheme fails at settings load, naming the setting.
 
-    ``PostgresDsn`` accepts the SQLAlchemy suffix, but TaskQ dials raw asyncpg,
-    which only rejects it when the first pool connects. The refusal names the
-    offending setting, states the expected scheme, and never echoes the URL,
-    whose password is a credential.
+    TaskQ dials raw asyncpg, which only rejects the suffix when the first pool
+    connects, so the refusal happens while the setting is coerced. It names the
+    setting, the offending scheme, and the schemes TaskQ accepts, and never
+    echoes the URL, whose password is a credential.
     """
     secret = "driver-scheme-secret"
-    with pytest.raises(ConstraintViolationError) as refused:
+    with pytest.raises(TypeCoercionError) as refused:
         TaskQSettings.load_from_dict(
             {field: f"{scheme}://u:{secret}@db-host:5432/taskq"}, validate=validate
         )
 
     error = refused.value
+    assert isinstance(error, ValidationError)
     message = str(error)
     assert field in message
-    assert scheme.removeprefix("postgresql+") in message
-    assert "raw asyncpg" in message
+    assert scheme in message
+    assert "postgresql or postgres" in message
     for surface in (message, repr(error), str(error.args), str(error.value)):
         assert secret not in surface
         assert "db-host" not in surface
@@ -3736,8 +3771,10 @@ def test_driver_scheme_refusal_stays_secret_free_with_other_load_errors() -> Non
 def test_driver_scheme_rejection_leaves_the_reload_target_unchanged(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A field-validator refusal publishes neither the bad DSN nor sibling updates."""
+    """A coercion refusal publishes neither the bad DSN nor sibling updates."""
     monkeypatch.setenv("TASKQ_PG_DSN", _BASE_DSN)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_POOLED", raising=False)
     settings = TaskQSettings.load(read_dotfiles=False)
     before_schema = settings.schema_name
     attempted_schema = (
@@ -3748,7 +3785,7 @@ def test_driver_scheme_rejection_leaves_the_reload_target_unchanged(
     monkeypatch.setenv(
         "TASKQ_PG_DSN", "postgresql+asyncpg://reload-user:reload-secret@reload-host/db"
     )
-    with pytest.raises(ConstraintViolationError):
+    with pytest.raises(TypeCoercionError):
         settings.reload()
 
     assert settings.schema_name == before_schema
@@ -3759,8 +3796,8 @@ def test_driver_scheme_rejection_leaves_the_reload_target_unchanged(
 
 
 def test_a_driver_scheme_is_rejected_on_the_inherited_worker_settings() -> None:
-    """The guard is inherited, so a worker cannot boot on a DSN its pools cannot dial."""
-    with pytest.raises(ConstraintViolationError) as refused:
+    """The refusal is inherited, so a worker cannot boot on a DSN its pools cannot dial."""
+    with pytest.raises(TypeCoercionError) as refused:
         WorkerSettings.load_from_dict({"TASKQ_PG_DSN": "postgresql+asyncpg://u:p@h/db"})
 
     assert "TASKQ_PG_DSN" in str(refused.value)
@@ -3772,27 +3809,98 @@ def test_a_driver_scheme_is_rejected_on_the_inherited_worker_settings() -> None:
     ids=["base", "direct", "pooled"],
 )
 def test_a_pretyped_driver_dsn_is_refused(field: str) -> None:
-    """A caller-built ``PostgresDsn`` meets the same refusal as a raw string.
+    """A caller-built parent ``PostgresDsn`` meets the same refusal as a raw string.
 
-    An already-typed value takes dotenvmodel's adopt-typed-value path rather
-    than string coercion, so the programmatic load paths must still reach the
-    guard - otherwise a caller could hand TaskQ a DSN its pools cannot dial.
+    An already-typed value is re-coerced to the field's declared type rather
+    than adopted, so the programmatic load paths still refuse a DSN the pools
+    cannot dial, with the value masked.
     """
-    with pytest.raises(ConstraintViolationError) as refused:
+    with pytest.raises(TypeCoercionError) as refused:
         TaskQSettings.load_from_dict(
             {field: PostgresDsn("postgresql+asyncpg://u:typed-secret@db-host:5432/taskq")}
         )
 
-    message = str(refused.value)
+    error = refused.value
+    message = str(error)
     assert field in message
+    assert "Invalid LibpqPostgresDsn value" in message
     assert "typed-secret" not in message
+    assert "db-host" not in message
+    assert "typed-secret" not in str(error.value)
+    assert error.__cause__ is None
+    assert error.__context__ is None
+
+
+@pytest.mark.parametrize("entry_point", ["load", "reload", "with_overrides"])
+def test_a_parent_dsn_override_is_refused_by_the_declared_dsn_type(
+    entry_point: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A parent ``PostgresDsn`` override is a declared-type mismatch, not a coercion.
+
+    dotenvmodel adopts a typed override only when it matches the field's
+    declared type, so a caller holding a plain ``PostgresDsn`` passes the raw
+    string instead. The refusal carries the caller's own instance rather than a
+    coerced-and-redacted value, and it leaves the target settings untouched.
+    """
+    monkeypatch.setenv("TASKQ_PG_DSN", _BASE_DSN)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_POOLED", raising=False)
+    settings = TaskQSettings.load(read_dotfiles=False)
+    parent = PostgresDsn(_DIRECT_DSN)
+
+    with pytest.raises(TypeCoercionError) as refused:
+        if entry_point == "load":
+            TaskQSettings.load(read_dotfiles=False, overrides={"pg_dsn": parent})
+        elif entry_point == "reload":
+            settings.reload(overrides={"pg_dsn": parent})
+        else:
+            settings.with_overrides({"pg_dsn": parent})
+
+    error = refused.value
+    assert "of type PostgresDsn" in str(error)
+    assert "LibpqPostgresDsn" in str(error)
+    assert error.value is parent
+    if entry_point == "reload":
+        assert str(settings.pg_dsn) == _BASE_DSN
+
+
+@pytest.mark.parametrize("entry_point", ["load", "reload", "with_overrides"])
+def test_a_driver_scheme_is_refused_through_every_override_pipeline(
+    entry_point: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A raw override cannot bypass the declared DSN type's scheme refusal."""
+    monkeypatch.setenv("TASKQ_PG_DSN", _BASE_DSN)
+    monkeypatch.delenv("TASKQ_PG_DSN_DIRECT", raising=False)
+    monkeypatch.delenv("TASKQ_PG_DSN_POOLED", raising=False)
+    settings = TaskQSettings.load(read_dotfiles=False)
+    dsn = "postgresql+asyncpg://override-user:override-secret@override-host/db"
+
+    with pytest.raises(TypeCoercionError) as refused:
+        if entry_point == "load":
+            TaskQSettings.load(read_dotfiles=False, overrides={"pg_dsn": dsn})
+        elif entry_point == "reload":
+            settings.reload(overrides={"pg_dsn": dsn})
+        else:
+            settings.with_overrides({"pg_dsn": dsn})
+
+    error = refused.value
+    assert "postgresql+asyncpg" in str(error)
+    assert "postgresql or postgres" in str(error)
+    for surface in (str(error), repr(error), str(error.args), str(error.value)):
+        assert "override-secret" not in surface
+        assert "override-host" not in surface
+    assert str(settings.pg_dsn) == _BASE_DSN
+
+    if entry_point == "reload":
+        settings.reload()
+        assert str(settings.pg_dsn) == _BASE_DSN
 
 
 def test_an_unsupported_driver_scheme_is_rejected_without_exposing_credentials() -> None:
-    """The ``postgres+driver`` spelling fails safely before the custom hook.
+    """The ``postgres+driver`` spelling fails safely during scheme coercion.
 
-    dotenvmodel accepts SQLAlchemy suffixes only on ``postgresql``; its earlier
-    scheme refusal must still mask the DSN when an operator uses ``postgres``.
+    SQLAlchemy suffixes are recognized only on ``postgresql``; the ordinary
+    scheme refusal for ``postgres+asyncpg`` must still mask the DSN.
     """
     with pytest.raises(TypeCoercionError) as refused:
         TaskQSettings.load_from_dict(
@@ -3811,19 +3919,70 @@ def test_an_unsupported_driver_scheme_is_rejected_without_exposing_credentials()
 
 
 @pytest.mark.parametrize("scheme", ["postgresql", "postgres"])
-def test_postgres_dsn_fields_accept_plain_asyncpg_schemes(scheme: str) -> None:
-    """``postgresql://`` and ``postgres://`` stay accepted on every DSN field."""
+def test_postgres_dsn_fields_accept_plain_libpq_schemes(scheme: str) -> None:
+    """``postgresql://`` and ``postgres://`` load on every DSN field as the libpq type."""
     dsn = f"{scheme}://u:admitted-secret@db-host:5432/taskq"
 
     settings = TaskQSettings.load_from_dict(
         {"TASKQ_PG_DSN": dsn, "TASKQ_PG_DSN_DIRECT": dsn, "TASKQ_PG_DSN_POOLED": dsn}
     )
 
-    assert (
-        str(settings.pg_dsn),
-        str(settings.resolved_pg_dsn_direct),
-        str(settings.resolved_pg_dsn_pooled),
-    ) == (dsn, dsn, dsn)
+    loaded = (settings.pg_dsn, settings.resolved_pg_dsn_direct, settings.resolved_pg_dsn_pooled)
+    assert tuple(str(value) for value in loaded) == (dsn, dsn, dsn)
+    for value in loaded:
+        assert type(value) is LibpqPostgresDsn
+
+
+def test_a_valid_parent_dsn_supplied_in_a_load_dict_is_adopted_as_the_libpq_type() -> None:
+    """A caller-held parent ``PostgresDsn`` on a libpq scheme loads through.
+
+    The typed value is re-coerced to the field's declared type, so a caller who
+    already holds a ``PostgresDsn`` keeps working while every value TaskQ hands
+    to a pool is the libpq-restricted one.
+    """
+    parent = PostgresDsn(_BASE_DSN)
+
+    settings = TaskQSettings.load_from_dict(
+        {"TASKQ_PG_DSN": parent, "TASKQ_PG_DSN_DIRECT": parent, "TASKQ_PG_DSN_POOLED": parent}
+    )
+
+    for value in (
+        settings.pg_dsn,
+        settings.resolved_pg_dsn_direct,
+        settings.resolved_pg_dsn_pooled,
+    ):
+        assert type(value) is LibpqPostgresDsn
+        assert isinstance(value, PostgresDsn)
+        assert str(value) == _BASE_DSN
+
+
+def test_the_shipped_postgres_dsn_default_loads_as_the_libpq_type() -> None:
+    """The built-in localhost DSN is constructed from the libpq type itself."""
+    settings = TaskQSettings.load_from_dict({})
+
+    assert type(settings.pg_dsn) is LibpqPostgresDsn
+    assert str(settings.pg_dsn) == _DEFAULT_PG_DSN
+    assert type(settings.resolved_pg_dsn_direct) is LibpqPostgresDsn
+    assert type(settings.resolved_pg_dsn_pooled) is LibpqPostgresDsn
+
+
+def test_a_libpq_postgres_dsn_accepts_only_the_libpq_schemes() -> None:
+    """The DSN type itself refuses a SQLAlchemy scheme at construction.
+
+    Callers building settings programmatically construct this type directly, so
+    the refusal is the type's own ``ValueError`` naming the schemes it accepts,
+    identical in wording to what a raw environment string reports.
+    """
+    for scheme in ("postgresql", "postgres"):
+        dsn = LibpqPostgresDsn(f"{scheme}://u:direct-secret@db-host:5432/taskq")
+        assert dsn.driver is None
+        assert str(dsn) == f"{scheme}://u:direct-secret@db-host:5432/taskq"
+
+    with pytest.raises(ValueError, match="postgresql or postgres") as refused:
+        LibpqPostgresDsn("postgresql+asyncpg://u:direct-secret@db-host:5432/taskq")
+
+    assert "postgresql+asyncpg" in str(refused.value)
+    assert "direct-secret" not in str(refused.value)
 
 
 # ── Process-isolated sync-actor settings & cgroup CPU count ──────────

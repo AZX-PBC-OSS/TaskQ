@@ -125,6 +125,33 @@ def test_ui_serve_cli_overrides_settings(monkeypatch: object) -> None:
     assert calls["port"] == 9090
 
 
+def test_ui_serve_rejects_a_driver_dsn_without_echoing_its_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A SQLAlchemy DSN flag fails before serving with an actionable, secret-free error."""
+    import taskq.cli as cli_mod
+
+    serve_called = False
+
+    def _record_serve(*_args: object, **_kwargs: object) -> None:
+        nonlocal serve_called
+        serve_called = True
+
+    monkeypatch.setattr(cli_mod, "_ui_serve", _record_serve)
+    dsn = "postgresql+asyncpg://cli-user:cli-secret@cli-db-host:5432/taskq"
+
+    result = runner.invoke(app, ["ui", "serve", "--pg-dsn", dsn])
+
+    assert result.exit_code == 1
+    assert not serve_called
+    stderr = plain_cli_output(result.stderr)
+    assert "TASKQ_PG_DSN" in stderr
+    assert "postgresql+asyncpg" in stderr
+    assert "postgresql or postgres" in stderr
+    assert "cli-secret" not in stderr
+    assert "cli-db-host" not in stderr
+
+
 def test_ui_serve_host_port_from_env(monkeypatch: object) -> None:
     """TASKQ_ADMIN_HOST and TASKQ_ADMIN_PORT env vars flow through settings."""
     calls = _invoke_serve(

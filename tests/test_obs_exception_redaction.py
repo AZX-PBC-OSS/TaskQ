@@ -2971,6 +2971,57 @@ def test_dotenvmodel_errors_render_input_free_across_message_and_traceback() -> 
     assert "TASKQ_TYPO_VAR" in agg_out
 
 
+def test_postgres_dsn_refusals_render_input_free_for_raw_strings_and_typed_overrides() -> None:
+    """A refused Postgres DSN never reaches a log or traceback with its endpoint.
+
+    dotenvmodel masks the ``Value:`` line of both failures, but each keeps the
+    input somewhere an operator surface could print: a raw ``+driver`` string
+    keeps the rejected scheme on its ``Error:`` line, and a parent-typed
+    override keeps the caller's own URL on ``str(error.value)``. Safe rendering
+    drops the value and the endpoint on both paths while keeping the error
+    class and the environment variable the operator can correct.
+    """
+    from dotenvmodel import TypeCoercionError
+    from dotenvmodel.types import PostgresDsn
+
+    from taskq.obs import render_exception, safe_str, safe_traceback_text
+    from taskq.settings import TaskQSettings
+
+    secret = "dsn-redaction-secret-canary-2468"
+    host = "dsn-redaction-host.example.internal"
+
+    with pytest.raises(TypeCoercionError) as raw_refused:
+        TaskQSettings.load_from_dict({"TASKQ_PG_DSN": f"postgresql+asyncpg://u:{secret}@{host}/db"})
+    raw_error = raw_refused.value
+    # Precondition: the raw diagnostic names the scheme and masks only the value.
+    assert "postgresql+asyncpg" in str(raw_error)
+    assert secret not in str(raw_error)
+
+    caller_dsn = PostgresDsn(f"postgresql://u:{secret}@{host}/db")
+    with pytest.raises(TypeCoercionError) as override_refused:
+        TaskQSettings.load(
+            read_dotfiles=False, read_environ=False, overrides={"pg_dsn": caller_dsn}
+        )
+    override_error = override_refused.value
+    # Precondition: this path echoes the caller's own instance, host included.
+    assert secret in str(override_error.value)
+    assert host in str(override_error)
+
+    for error in (raw_error, override_error):
+        for rendered in (
+            safe_str(error),
+            safe_exception_message(error),
+            safe_traceback_text(error),
+            render_exception(error).message,
+            render_exception(error).stacktrace,
+        ):
+            assert secret not in rendered
+            assert host not in rendered
+            assert "Value:" not in rendered
+            assert "TypeCoercionError" in rendered
+            assert "TASKQ_PG_DSN" in rendered
+
+
 def test_pydantic_and_dotenvmodel_validation_errors_both_strip_rejected_input() -> None:
     """Both Pydantic ``ValidationError`` and dotenvmodel ``TypeCoercionError``
     strip rejected input while preserving structural diagnostics, and non-secret

@@ -232,7 +232,7 @@ You do not need to duplicate `TASKQ_PG_DSN` when both `TASKQ_PG_DSN_DIRECT` and 
 
 ### Enterprise DSN surfaces: multi-host, TLS, IPv6, Unix sockets
 
-Every DSN form below rides the same pipeline: an env var parses into pydantic's `PostgresDsn`, `post_load` applies the direct/pooled fallback, `str()` serializes it, and the string goes to asyncpg's own connection resolver (the pool factories add no rewriting of their own — only the credential-injecting paths in `taskq.auth` touch the string, via `ensure_sslmode_require` / `enrich_pg_dsn`). The latency numbers ops quotes ride `benchmarks/latency_ladder.py`.
+Every DSN form below rides the same pipeline: an env var parses into `LibpqPostgresDsn` (dotenvmodel's `PostgresDsn` restricted to the `postgresql://` and `postgres://` schemes a raw `asyncpg` connection accepts), `post_load` applies the direct/pooled fallback, `str()` serializes it, and the string goes to asyncpg's own connection resolver (the pool factories add no rewriting of their own — only the credential-injecting paths in `taskq.auth` touch the string, via `ensure_sslmode_require` / `enrich_pg_dsn`). The latency numbers ops quotes ride `benchmarks/latency_ladder.py`.
 
 **Multi-host DSNs work end to end.** The libpq multi-host form is accepted natively by asyncpg and passes through TaskQ's whole pipeline un-mangled — settings roundtrip, the `pg_dsn_direct`/`pg_dsn_pooled` fallback, the rewriters, and the pool factories:
 

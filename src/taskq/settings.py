@@ -17,7 +17,7 @@ import re
 from collections.abc import Iterable, Mapping, Sized
 from datetime import timedelta
 from pathlib import Path
-from typing import Final, Literal, Self
+from typing import ClassVar, Final, Literal, Self
 from uuid import UUID
 
 from dotenvmodel import (
@@ -102,6 +102,7 @@ dispatch.
 
 __all__ = [
     "SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS",
+    "LibpqPostgresDsn",
     "OIDCSettings",
     "SAMLSettings",
     "TaskQSettings",
@@ -402,6 +403,28 @@ def _finite_float(value: float, ctx: ValidatorContext) -> float:
     return value
 
 
+class LibpqPostgresDsn(PostgresDsn):
+    """PostgreSQL DSN restricted to the libpq schemes ``postgresql://`` and ``postgres://``.
+
+    TaskQ dials raw ``asyncpg`` and never SQLAlchemy, so a URL scheme carrying
+    a SQLAlchemy ``+driver`` suffix (``postgresql+asyncpg://``) names a driver
+    TaskQ never loads. Refusing that scheme while settings load names the
+    setting which carried it; left to the connection attempt, the same mistake
+    surfaces only when the first pool dials, far from the configuration at
+    fault.
+
+    Declares the ``allow_driver`` knob and nothing else. dotenvmodel keeps its
+    built-in credential-free scheme diagnostic only for a ``PostgresDsn``
+    subclass which overrides no construction, parsing, or validation hook; a
+    hook here would downgrade the refusal to a generic "invalid value".
+
+    Defined before the settings classes: :class:`TaskQSettings` constructs the
+    default DSN in its class body.
+    """
+
+    allow_driver: ClassVar[bool] = False
+
+
 class TaskQSettings(DotEnvConfig):
     """Top-level TaskQ runtime configuration."""
 
@@ -418,12 +441,12 @@ class TaskQSettings(DotEnvConfig):
     _pg_dsn_direct_explicit: bool = False
     _pg_dsn_pooled_explicit: bool = False
 
-    pg_dsn: PostgresDsn = Field(
-        default=PostgresDsn("postgresql://taskq:taskq@localhost:5432/taskq"),
+    pg_dsn: LibpqPostgresDsn = Field(
+        default=LibpqPostgresDsn("postgresql://taskq:taskq@localhost:5432/taskq"),
         description="TASKQ_PG_DSN. Base Postgres DSN used as the fallback for both "
         "pg_dsn_direct and pg_dsn_pooled when role-specific DSNs are not set.",
     )
-    pg_dsn_direct: PostgresDsn | None = Field(
+    pg_dsn_direct: LibpqPostgresDsn | None = Field(
         default=None,
         description="TASKQ_PG_DSN_DIRECT. Direct (non-PgBouncer) Postgres DSN for "
         "session-scoped roles: worker dispatcher_pool, heartbeat_pool, slot pool, "
@@ -431,7 +454,7 @@ class TaskQSettings(DotEnvConfig):
         "session-scoped workflow flows commands. Falls back to pg_dsn when unset (unless only "
         "TASKQ_PG_DSN_POOLED was configured without a base TASKQ_PG_DSN).",
     )
-    pg_dsn_pooled: PostgresDsn | None = Field(
+    pg_dsn_pooled: LibpqPostgresDsn | None = Field(
         default=None,
         description="TASKQ_PG_DSN_POOLED. Pooled Postgres DSN (may route through "
         "transaction-mode PgBouncer) for short transactional roles: worker_pool "
@@ -441,8 +464,8 @@ class TaskQSettings(DotEnvConfig):
 
     @field_validator("pg_dsn_direct")
     def _mark_pg_dsn_direct_explicit(
-        self, value: PostgresDsn, _ctx: ValidatorContext
-    ) -> PostgresDsn:
+        self, value: LibpqPostgresDsn | None, _ctx: ValidatorContext
+    ) -> LibpqPostgresDsn | None:
         # Runs only for a value an external layer supplied (never on the field
         # default, which is ``None``, and never on ``None``), so this is the one
         # point that knows the operator configured this role.
@@ -451,38 +474,9 @@ class TaskQSettings(DotEnvConfig):
 
     @field_validator("pg_dsn_pooled")
     def _mark_pg_dsn_pooled_explicit(
-        self, value: PostgresDsn, _ctx: ValidatorContext
-    ) -> PostgresDsn:
+        self, value: LibpqPostgresDsn | None, _ctx: ValidatorContext
+    ) -> LibpqPostgresDsn | None:
         self._pg_dsn_pooled_explicit = True
-        return value
-
-    @field_validator("pg_dsn")
-    @field_validator("pg_dsn_direct")
-    @field_validator("pg_dsn_pooled")
-    @classmethod
-    def _reject_driver_suffix(cls, value: PostgresDsn, ctx: ValidatorContext) -> PostgresDsn:
-        """Refuse a SQLAlchemy ``+driver`` URL scheme on any Postgres DSN.
-
-        ``PostgresDsn`` accepts ``postgresql+asyncpg://`` and its siblings, but
-        TaskQ dials raw asyncpg, which only rejects the scheme later, when the
-        first pool connects - far from the setting that carried it. Rejecting
-        at load names the setting instead. ``safe_message`` keeps this concise
-        diagnostic visible while dotenvmodel masks the value of a sensitive DSN
-        field; the text repeats the driver token and never the URL.
-        """
-        if value.driver is not None:
-            raise ValidationError(
-                field_name=ctx.field_name,
-                value=None,
-                error_msg=(
-                    f"{ctx.env_var_name} names the SQLAlchemy driver scheme "
-                    f"'{value.driver}'. TaskQ connects through raw asyncpg, which "
-                    "accepts only postgresql:// or postgres:// without a +driver "
-                    "suffix; drop the +driver part of the URL scheme."
-                ),
-                env_var_name=ctx.env_var_name,
-                safe_message=True,
-            )
         return value
 
     pg_is_pooled: bool = Field(
@@ -1306,7 +1300,7 @@ class TaskQSettings(DotEnvConfig):
         )
 
     @property
-    def resolved_pg_dsn_direct(self) -> PostgresDsn:
+    def resolved_pg_dsn_direct(self) -> LibpqPostgresDsn:
         """Direct Postgres DSN resolved by :meth:`post_load`.
 
         Raises :class:`RuntimeError` if accessed before :meth:`post_load` ran
@@ -1333,7 +1327,7 @@ class TaskQSettings(DotEnvConfig):
         return self.pg_dsn_direct
 
     @property
-    def resolved_pg_dsn_pooled(self) -> PostgresDsn:
+    def resolved_pg_dsn_pooled(self) -> LibpqPostgresDsn:
         """Pooled Postgres DSN guaranteed non-``None`` after :meth:`post_load`.
 
         Raises :class:`RuntimeError` if accessed before :meth:`post_load` ran.
