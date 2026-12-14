@@ -336,6 +336,38 @@ async def test_the_deadline_guard_refuses_a_deferral_beyond_the_budget(
     assert await _events(clean_pg_conn, schema, job_id) == []
 
 
+async def test_the_deadline_guard_and_the_written_target_share_one_instant(
+    clean_pg_conn: asyncpg.Connection,
+    module_jobs_app: JobsApp,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A deferral must never land beyond the deadline the guard just accepted.
+
+    The candidate instant is computed once and shared by the deadline check,
+    the monotonicity check, and the written schedule. If PostgreSQL inlines the
+    CTEs and re-evaluates the volatile clock, the accepted write can otherwise
+    land a few microseconds past ``schedule_to_close``.
+    """
+    schema = module_pg_schema.schema_name
+    backend = module_jobs_app.backend
+    job_id = await _insert_job(
+        clean_pg_conn,
+        schema,
+        schedule_to_close_sql="clock_timestamp() + interval '1 second'",
+    )
+
+    outcome = await backend.snooze_job(job_id, delay_seconds=1, operator_subject=_OPERATOR)
+
+    row = await _row(clean_pg_conn, schema, job_id)
+    assert row["scheduled_at"] <= row["schedule_to_close"], (
+        "the deadline guard accepted one instant and the write used a later one"
+    )
+    if outcome.applied:
+        assert outcome.scheduled_at == row["scheduled_at"]
+    else:
+        assert outcome.refusal == "deadline"
+
+
 async def test_a_missing_job_is_not_found(module_jobs_app: JobsApp) -> None:
     outcome = await module_jobs_app.backend.snooze_job(
         new_job_id(), delay_seconds=60, operator_subject=_OPERATOR

@@ -349,6 +349,36 @@ async def test_an_out_of_window_delay_raises_before_any_state_is_read(
     assert _stored(memory_jobs, args) == before
 
 
+@pytest.mark.parametrize(
+    "delay_seconds",
+    [
+        pytest.param(True, id="boolean"),
+        pytest.param(1.5, id="fractional"),
+        pytest.param("60", id="text"),
+    ],
+)
+async def test_a_non_integer_delay_is_rejected_before_any_state_is_read(
+    memory_jobs: InMemoryBackend, delay_seconds: object
+) -> None:
+    """The direct backend boundary accepts integer seconds only.
+
+    A boolean must not become one second, a float must not defer for a
+    fractional duration PostgreSQL cannot bind to its integer parameter, and
+    text must fail with the same domain error as every other invalid delay.
+    """
+    args = await _pending(memory_jobs)
+    before = _stored(memory_jobs, args)
+
+    with pytest.raises(ValueError, match="operator snooze delay must be an int"):
+        await memory_jobs.snooze_job(
+            args.id,
+            delay_seconds=delay_seconds,  # pyright: ignore[reportArgumentType]  # Why: the runtime boundary must reject values the static signature excludes.
+            operator_subject="ops@example.com",
+        )
+
+    assert _stored(memory_jobs, args) == before
+
+
 # ── The result carrier ─────────────────────────────────────────────────
 
 

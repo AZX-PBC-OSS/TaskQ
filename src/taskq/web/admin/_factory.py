@@ -550,7 +550,7 @@ def get_read_backend(
     """Dependency: the read backend this router's read pages read through.
 
     Non-PostgreSQL backends (such as :class:`~taskq.testing.InMemoryBackend` or
-    custom test doubles) pass through verbatim. Both standalone mounts
+    custom test doubles) pass through verbatim. Pool-only mounts
     (``backend=None``) and concrete :class:`PostgresBackend` deployments
     (``backend=...`` or ``client=...``) route through the shared PostgreSQL
     read adapter over the live admin pool so every read checkout is bounded by
@@ -1412,11 +1412,13 @@ def setup_admin_state(
     mutations, audit rows, cancel-event folds, and the shared SAML replay store)
     goes through it, so it must be read-write on the schema this admin serves.
     Alongside ``client=`` it is the supported override: backend-mediated
-    mutations run through the client's pool while admin reads, pool-mediated
-    mutations, audit rows, cancel-event folds, and the shared SAML replay store
-    run through the read-write override, and the client stays authoritative for
-    the schema, the lifecycle, and the rotating Redis handle. Passing
-    ``pg_pool=None`` on a repeated call is omission (keeping the active
+    mutations other than operator snooze run through the client's pool while
+    admin reads, pool-mediated mutations, audit rows, cancel-event folds, and
+    the shared SAML replay store run through the read-write override. Snooze
+    instead runs its one caller-supplied-connection transaction on the override
+    so the job row, event, and audit commit together. The client stays
+    authoritative for the schema, the lifecycle, and the rotating Redis handle.
+    Passing ``pg_pool=None`` on a repeated call is omission (keeping the active
     override), not retirement; to retire an override and return to the client's
     live pool, assign ``app.state.taskq_pg_pool = None`` or build a new bundle.
     Attaching ``client=`` to an active pool-only raw bundle promotes that raw
@@ -1948,12 +1950,14 @@ def create_router(
     the router before anything is open and binds the live resources in
     ``setup_admin_state``. The router reads them per request, so nothing is
     captured here. Alongside ``client`` it is the admin primary pool override:
-    backend-mediated mutations run through the client's pool, while admin
-    reads, pool-mediated mutations, audit rows, cancel-event folds, and the
-    shared SAML replay store run through the read-write override. The client
-    keeps owning the schema, the lifecycle, and the rotating Redis handle. It
-    must be read-write on the schema the admin serves, and TaskQ never closes
-    it.
+    backend-mediated mutations other than operator snooze run through the
+    client's pool, while admin reads, pool-mediated mutations, audit rows,
+    cancel-event folds, and the shared SAML replay store run through the
+    read-write override. Snooze runs its one caller-supplied-connection
+    transaction on the override so the job row, event, and audit commit
+    together. The client keeps owning the schema, the lifecycle, and the
+    rotating Redis handle. The override must be read-write on the schema the
+    admin serves, and TaskQ never closes it.
 
     ``client`` wires the admin UI to ``TaskQ``: its schema is inherited (pass
     ``schema`` only to confirm it), and its live backend and Redis client serve
@@ -2032,8 +2036,8 @@ def create_router(
     registry-less host cannot know those code-declared values, and its
     run-now fires use the stored row alone rather than inventing defaults
     (a backend-enabled router announces exactly that with the
-    ``admin-ui-no-actor-fire-policies`` startup warning; a router with no
-    Backend never serves run-now at all -- its mutation routes answer 503).
+    ``admin-ui-no-actor-fire-policies`` startup warning; with admin actions
+    enabled but no Backend, the mutation routes answer 503 instead).
 
     ``session_verifier`` is the optional async re-check long-lived SSE streams
     re-invoke  -- ``Callable[[Request], Awaitable[bool]]`` returning

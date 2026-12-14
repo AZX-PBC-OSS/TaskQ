@@ -612,6 +612,8 @@ def validate_operator_snooze_delay(delay_seconds: int) -> None:
     backends' snooze seams before any state is touched, so a direct backend
     caller gets the same loud refusal the HTTP boundary gives.
     """
+    if isinstance(delay_seconds, bool) or not isinstance(delay_seconds, int):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: a dynamic caller can pass a bool or non-int; the annotation cannot enforce the Python boundary this guard exists for.
+        raise ValueError(f"operator snooze delay must be an int, got {delay_seconds!r}")
     minimum = int(MIN_DEFERRAL_INTERVAL.total_seconds())
     if not minimum <= delay_seconds <= ADMIN_SNOOZE_MAX_SECONDS:
         raise ValueError(

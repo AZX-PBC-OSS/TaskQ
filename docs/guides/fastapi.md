@@ -204,8 +204,10 @@ Points that are easy to get wrong:
 
 When the admin's page traffic would compete with the application's own job
 load on the client's pool, give the admin its own pool. Backend-mediated
-mutations (job cancel/retry, schedule run-now, dead-letter redrive/discard)
-run through the client's pool, while `pg_pool=` serves every admin read
+mutations other than operator snooze (job cancel/retry, schedule run-now,
+dead-letter redrive/discard) run through the client's pool. Snooze instead runs
+its one caller-supplied-connection transaction on `pg_pool=` so the job row,
+event, and audit commit together. The override serves every admin read
 (pages, `/dead-letters`, nested progress, workflow polls), pool-mediated
 mutations, audit rows, cancel-event folds, and the shared SAML replay store,
 so it must be read-write on the same database and schema as the client. The

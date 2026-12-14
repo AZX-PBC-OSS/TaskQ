@@ -313,10 +313,10 @@ async def reindex_bucket(payload: Payload) -> None: ...
   budget's `schedule_to_close_interval` exactly like a client enqueue. The one residual: a
   backend-enabled embedded admin router mounted without `actor_fire_policies` (see
   [admin-ui.md](admin-ui.md)) cannot know the code declaration, so its run-now fires are the one
-  path that falls through to the fleet-wide default — the standalone `taskq ui serve` never
-  reaches it (no Backend, run-now answers 503), and the registry-less router announces the gap
-  at startup (`admin-ui-no-actor-fire-policies`), or on the actor's first run-now when legacy
-  manual wiring supplies only `app.state.backend`.
+  path that falls through to the fleet-wide default, whether the Backend comes from the
+  standalone `taskq ui serve` process or an embedded host. The registry-less router announces
+  the gap at startup (`admin-ui-no-actor-fire-policies`), or on the actor's first run-now when
+  legacy manual wiring supplies only `app.state.backend`.
 - **A timed-out attempt consumes budget.** `attempt` is incremented at dispatch, so a
   `start_to_close` timeout counts against `max_attempts` exactly like a raised exception.
 - **Sync actors are not stopped by `start_to_close`.** `def` actors run via `asyncio.to_thread`;
@@ -1176,8 +1176,8 @@ every trigger, not just one.
   values a client enqueue stamps, DST `allof` twins included. Admin "run now" builds its fire
   from the same projection when the admin process is wired with the actor registry
   (`create_router(actor_fire_policies=...)`); a backend-enabled router without the registry
-  inherits the stored row only (the standalone `taskq ui serve` never serves run-now — no
-  Backend, the endpoint answers 503). See [cron.md](cron.md#singleton-and-max_pending-interaction) and
+  inherits the stored row only, including the standalone `taskq ui serve` process once admin
+  actions are enabled. See [cron.md](cron.md#singleton-and-max_pending-interaction) and
   [admin-ui.md](admin-ui.md).
 - **Cron fires on schedule regardless of the previous fire.** A cron actor slower than its
   cadence piles up overlapping runs. Overlap suppression options:

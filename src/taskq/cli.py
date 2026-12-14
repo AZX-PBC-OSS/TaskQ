@@ -117,13 +117,17 @@ from taskq.backend._filter_sql import (
 from taskq.backend._pg_capabilities import probe_pg_capabilities, require_supported_pg
 from taskq.backend._protocol import JobFilter, JobId
 from taskq.backend._sql_fragments import WORKFLOW_CANCEL_EXCLUDED_ROW_SQL
+from taskq.backend.clock import SystemClock
+from taskq.backend.postgres import PostgresBackend
 from taskq.backend.statemachine import TERMINAL_STATUSES
+from taskq.client._taskq import _ClientSettings  # pyright: ignore[reportPrivateUsage]  # Why: the client's settings object is the one BackendSettings that carries a construction contract already proven against a client-built PostgresBackend; a CLI-local twin would drift from it field by field.
 from taskq.connections import (
     ConnFactory,
     PoolFactory,
     RedisFactory,
     WorkerConnections,
     _bounded_checkout,  # pyright: ignore[reportPrivateUsage]  # Why: the one implementation of the bounded pool checkout (release carries the reset timeout and never raises); a copy here would drift from the discipline it documents.
+    bounded_lock_budget_ms,
     clamp_pool_min_size,
     direct_tls_kwargs,
     pool_connection_init,
@@ -137,6 +141,7 @@ from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex for defence-in-depth schema validation at this SQL interpolation site, the queue_ops convention.
     MAX_QUEUE_MAX_CONCURRENT,
     NO_DI_REGISTRY_REF,
+    RECLAIM_EVENT_VISIBILITY_DELAY,
     UI_POOL_MAX,
 )
 from taskq.exceptions import (
@@ -2321,6 +2326,87 @@ def _ui_live_pool(application: Any) -> asyncpg.Pool:
     return pool
 
 
+class _UiBackendDeps:
+    """The live resources the standalone admin UI's Backend resolves.
+
+    ``worker_pool`` and ``heartbeat_pool`` are the same admin pool, read
+    through :func:`_ui_live_pool` on every access, so a mutation checkout
+    follows a ``_ui_credential_rotation`` swap of
+    ``app.state.taskq_pg_pool`` without the backend being rebuilt. Nothing
+    here caches a pool reference: a captured pool would outlive its lease
+    and fail authentication one rotation later.
+
+    ``dispatcher_pool`` and ``pg_capabilities`` stay ``None`` on purpose.
+    The UI never dispatches, so the backend's session-sensitive fallback is
+    the worker pool it already has. Capabilities are not cached either:
+    startup and every rotation attest the PostgreSQL floor through
+    :func:`_probe_pg_floor`, and the backend's floor defaults are the safe
+    answer for a surface that runs single-row mutations and bounded batch
+    writes (an identity-key enqueue here takes the same conservative SQL
+    form a pooled DSN selects).
+    """
+
+    __slots__ = ("_application", "settings")
+
+    dispatcher_pool: None = None
+    pg_capabilities: None = None
+
+    def __init__(self, application: Any, settings: _ClientSettings) -> None:
+        self._application = application
+        self.settings = settings
+
+    @property
+    def worker_pool(self) -> asyncpg.Pool:
+        return _ui_live_pool(self._application)
+
+    @property
+    def heartbeat_pool(self) -> asyncpg.Pool:
+        return _ui_live_pool(self._application)
+
+
+def _ui_mutation_backend(application: Any, schema: str, settings: TaskQSettings) -> PostgresBackend:
+    """The one Backend this UI process serves admin mutations through.
+
+    Built on :class:`_UiBackendDeps`, so cancel, retry, snooze, run-now, and
+    the dead-letter mutations all reach whichever pool is serving at the
+    moment they run. The grace periods and the visibility margin mirror a
+    client-built backend (``taskq.client._taskq``): this surface runs
+    single-row mutations and bounded batch writes, never a reclaim sweep, so
+    those values are carried to satisfy the constructor, not tuned per role.
+
+    The settings object is the client's: the operator's enqueue lock budgets
+    clamped against this pool's per-query bound exactly as the client clamps
+    its own (a lock budget the connection will not wait out can never produce
+    its typed refusal), and the pooler declaration this pool's DSN actually
+    gets. The event-writer knobs keep the client's defaults for the same
+    reason they do there: they are worker settings, and nothing this surface
+    runs derives a bound from them.
+    """
+    deps = _UiBackendDeps(
+        application,
+        _ClientSettings(
+            schema_name=schema,
+            max_pending_lock_timeout_ms=bounded_lock_budget_ms(
+                settings.max_pending_lock_timeout_ms, _UI_POOL_COMMAND_TIMEOUT_SECS
+            ),
+            unique_for_lock_timeout_ms=bounded_lock_budget_ms(
+                settings.unique_for_lock_timeout_ms, _UI_POOL_COMMAND_TIMEOUT_SECS
+            ),
+            idempotency_lock_timeout_ms=bounded_lock_budget_ms(
+                settings.idempotency_lock_timeout_ms, _UI_POOL_COMMAND_TIMEOUT_SECS
+            ),
+            pg_is_pooled=role_reaches_pooler(settings, direct_role=True),
+        ),
+    )
+    return PostgresBackend(
+        deps,
+        clock=SystemClock(),
+        cancellation_grace_period=timedelta(seconds=30),
+        cleanup_grace_period=timedelta(seconds=10),
+        reclaim_event_visibility_delay=RECLAIM_EVENT_VISIBILITY_DELAY,
+    )
+
+
 @contextlib.asynccontextmanager
 async def _ui_credential_rotation(
     application: Any, pool_factory: PoolFactory, settings: TaskQSettings
@@ -2782,12 +2868,25 @@ def _ui_serve(
                     ) from exc
                 redis_client = client
 
+            # Backend-mediated mutations (job cancel, retry, snooze,
+            # schedule run-now, and the dead-letter redrive/discard routes)
+            # need a Backend, and only a deployment that enabled admin
+            # actions gets one: on a read-only deployment the routes keep
+            # answering their actions-disabled 403 rather than carrying a
+            # mutation surface nothing asked for. The backend is built on
+            # live dependencies, so it follows credential rotations.
+            mutation_backend = (
+                _ui_mutation_backend(application, schema, settings)
+                if settings.admin_actions_enabled
+                else None
+            )
             bundle = create_router(
                 application.state.taskq_pg_pool,
                 schema=schema,
                 redis_client=redis_client,
                 auth_dependency=auth_dependency,
                 base_path="/admin",
+                backend=mutation_backend,
                 # This command already loaded the settings it resolved every
                 # other option from; handing them over keeps one instance as
                 # the source of truth and costs no second full load.

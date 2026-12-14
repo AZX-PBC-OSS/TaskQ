@@ -325,8 +325,8 @@ if BACKEND_PROTOCOL_VERSION != _EXPECTED_PROTOCOL_VERSION:
 class PostgresReadBackend:
     """The read-only slice of the backend the admin pages read through.
 
-    A standalone admin mount (``taskq ui serve``) supplies no ``Backend`` and
-    hands its pages its own bounded pool instead. Concrete
+    A pool-only admin mount (including read-only ``taskq ui serve``) supplies
+    no ``Backend`` and hands its pages its own bounded pool instead. Concrete
     :class:`PostgresBackend` and ``client=`` admin mounts also read through
     this adapter over the live admin pool so every PostgreSQL read checkout
     stays bounded. The pages need three reads, and they must be the *same*
@@ -574,7 +574,7 @@ async def _snooze_job_with_conn(
 
 
 class _PostgresMutationOps:
-    """Pool-parameterized execution of the nine admin-reachable backend verbs.
+    """Pool-parameterized execution of the eight admin-reachable backend verbs.
 
     Owned by :class:`PostgresBackend` and shared with
     :class:`PostgresMutationView`, so both surfaces run the exact same query
@@ -750,7 +750,7 @@ class _PostgresMutationOps:
 class PostgresMutationView:
     """Narrow mutation view over :class:`PostgresBackend` with wrapped pool checkouts.
 
-    Exposes only the nine ``CheckoutPool``-safe verbs the admin UI invokes
+    Exposes only the eight ``CheckoutPool``-safe verbs the admin UI invokes
     through its backend dependency, delegating to the owning backend's shared
     mutation operations while resolving and wrapping the live worker pool on
     every call. Construct via :meth:`PostgresBackend.bounded_mutation_view`.

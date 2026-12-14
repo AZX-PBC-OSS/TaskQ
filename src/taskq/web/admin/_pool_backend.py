@@ -1,13 +1,13 @@
 """Narrow admin backend protocols and bounded PostgreSQL read adapter.
 
-Defines :class:`AdminMutationBackend` (the nine ``CheckoutPool``-safe verbs
+Defines :class:`AdminMutationBackend` (the eight ``CheckoutPool``-safe verbs
 admin mutation routes invoke) and :class:`AdminReadBackend` (the three reads
 the dead-letter pages invoke), along with :func:`read_backend_over_pool`.
 
-Both standalone mounts (``taskq ui serve``, where ``backend=None`` and mutation
-routes fail closed with ``503``) and concrete :class:`PostgresBackend`
-deployments route their dead-letter read pages through the shared PostgreSQL
-read adapter over the live admin pool. Those reads go through the same read
+Pool-only mounts (``backend=None``, including read-only ``taskq ui serve``,
+whose backend-mediated mutation routes fail closed) and concrete
+:class:`PostgresBackend` deployments route their dead-letter read pages through
+the shared PostgreSQL read adapter over the live admin pool. Those reads go through the same read
 seams the client and CLI use -- the keyset DLQ pagination, the filter SQL, and
 the ``jobs`` -> ``jobs_archive`` fallback -- so the pages cannot drift from the
 operator surfaces and every checkout stays bounded by
@@ -43,7 +43,7 @@ __all__ = ["AdminMutationBackend", "AdminReadBackend", "read_backend_over_pool"]
 class AdminMutationBackend(Protocol):
     """The narrow mutation slice of the ``Backend`` protocol the admin UI invokes.
 
-    Covers only the nine ``CheckoutPool``-safe verbs called by admin routes,
+    Covers only the eight ``CheckoutPool``-safe verbs called by admin routes,
     satisfied by both :class:`~taskq.backend._protocol.Backend` and
     :class:`~taskq.backend.postgres.PostgresMutationView`.
     """
@@ -117,13 +117,12 @@ class AdminMutationBackend(Protocol):
 class AdminReadBackend(Protocol):
     """The read-only slice of the ``Backend`` protocol the admin pages depend on.
 
-    Narrow on purpose. The standalone mount can serve these three reads and
-    nothing else -- the full backend's other verbs need worker pools, a
-    dispatcher pool, and sweeps this mount never configures -- so naming only
-    the reads makes an accidental mutation on a read page a static error
-    instead of a runtime ``TypeError`` or ``AssertionError``. The ``Backend``
-    itself satisfies this protocol, so non-PostgreSQL backends pass straight
-    through.
+    Narrow on purpose. This adapter serves only these three reads -- the full
+    backend's other verbs need worker pools, a dispatcher pool, and sweeps a
+    pool-only mount never configures -- so naming only the reads makes an
+    accidental mutation on a read page a static error instead of a runtime
+    ``TypeError`` or ``AssertionError``. The ``Backend`` itself satisfies this
+    protocol, so non-PostgreSQL backends pass straight through.
     """
 
     async def get(self, job_id: JobId) -> JobRow | None: ...

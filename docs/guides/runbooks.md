@@ -747,7 +747,7 @@ Do not raise `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` to keep a broken schedule alive
 
 **How to remediate.**
 
-1. One actor, one `error_class`: fix that actor or its dependency; failed rows can be retried with `taskq job retry`, the embedded admin UI's Retry button, or `backend.retry_job()` once the cause is fixed (the standalone `taskq ui serve`'s Retry button answers 503 — no Backend there; see [admin-ui.md](admin-ui.md#starting-the-ui)). A workflow graph node is not a `taskq job retry` target: re-arm a failed node in a non-cancelled run with `taskq flows retry <run_id> <node_key>` (other terminal node states, cancelled runs, and a `__flow__` root need a new run).
+1. One actor, one `error_class`: fix that actor or its dependency; failed rows can be retried with `taskq job retry`, the admin UI's Retry button (`TASKQ_ADMIN_ACTIONS_ENABLED=true`, honoured by the standalone `taskq ui serve` as well), or `backend.retry_job()` once the cause is fixed (see [admin-ui.md](admin-ui.md#starting-the-ui)). A workflow graph node is not a `taskq job retry` target: re-arm a failed node in a non-cancelled run with `taskq flows retry <run_id> <node_key>` (other terminal node states, cancelled runs, and a `__flow__` root need a new run).
 2. `DeadlineExceeded` dominating: widen `schedule_to_close` (or the retry `base`/`cap`) for the actor; see [ops.md: Timeouts](ops.md#2-timeouts-start_to_close-and-schedule_to_close).
 3. Many actors at once: a shared dependency (database, downstream API); check `TaskQRetryRateHigh` and `TaskQDispatchLatencyHigh` first; the terminal share is the tail end of the same incident once budgets run out.
 
