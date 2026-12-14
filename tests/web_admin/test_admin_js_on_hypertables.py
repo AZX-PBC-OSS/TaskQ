@@ -79,6 +79,7 @@ import pytest
 
 pytest.importorskip("fastapi", reason="requires taskq[fastapi]")
 
+import humanize  # Why: importorskip guards the optional fastapi extra (which ships humanize).
 from fastapi import FastAPI  # Why: importorskip guards the optional extra first.
 
 from taskq._ids import new_job_id, new_uuid
@@ -95,7 +96,7 @@ from taskq.timescale import enable_hypertables
 from taskq.web.admin import create_router, setup_admin_state
 from tests._sse_asgi import settle_sse_library_watcher
 
-from .test_admin_on_hypertables import _drain_stream_tail
+from .test_admin_on_hypertables import _VOLATILE_PROSE_PATTERN, _drain_stream_tail
 
 pytestmark = pytest.mark.integration
 
@@ -493,22 +494,12 @@ _SECTION_RE = re.compile(
 )
 _ROW_RE = re.compile(r'data-job-id="([0-9a-f-]{36})"\s*data-status="([a-z]+)"')
 _NEXT_LINK_RE = re.compile(r'<a href="([^"]+)"[^>]*>\s*Next(?: page)?\s*<')
-# The relative-time prose two requests milliseconds apart can disagree on
-# at a humanize boundary — stripped before whole-page differentials so the
-# comparison tests structure, not wall-clock prose (the sibling module's
-# _stable_html contract, minus the absolute stamps: those stay in). The
-# duration cell belongs here too: the job table renders `running_for_ms` —
-# "elapsed since started_at, measured against the database clock at render
-# time" (job_table.html) — through duration_fmt's compact arms, and the
-# fragment differentials red on a minute-tick straddling the two engines'
-# sequential fetches ("226h 42m" vs "226h 41m"). The
-# paired forms are the _humantime cascade's shapes; bare "13m"/"45s" are
-# not stripped — no diffed surface renders them volatile.
+# Strip CSRF tokens, relative-time prose, and live durations before whole-page
+# differentials while keeping absolute timestamps intact so both engines must
+# render identical timestamptz values.
 _VOLATILE_PROSE_RE = re.compile(
-    r'name="csrf_token"[^>]*value="[^"]*"|value="[^"]*"[^>]*name="csrf_token"'
-    r"|\bjust now\b|\b\d+ (?:seconds?|minutes?|hours?|days?) ago\b"
-    r"|\bin \d+ (?:seconds?|minutes?|hours?|days?)\b"
-    r"|\b\d+ms\b|\b\d+\.\ds\b|\b\d+m \d+s\b|\b\d+h \d+m\b|\b\d+d \d+h\b"
+    r'name="csrf_token"[^>]*value="[^"]*"|value="[^"]*"[^>]*name="csrf_token"|'
+    + _VOLATILE_PROSE_PATTERN
 )
 
 
@@ -517,22 +508,23 @@ def _stable(html: str) -> str:
 
 
 class TestTheVolatileProseStripStripsWholePhrases:
-    """The strip's own contract: every volatile form _VOLATILE_PROSE_RE
-    claims to remove is removed WHOLE (number included) — the sibling
-    module's TestTheVolatileStripStripsWholePhrases contract, mirrored
-    here because this module's regex is its own copy (no absolute-stamp
-    arm). The duration forms are the ones that re-flaked the differentials
-    (the observed red); an incomplete strip here is what let them
-    through."""
+    """Every volatile phrase _VOLATILE_PROSE_RE targets strips whole while preserving
+    absolute timestamps and real prose."""
 
     @pytest.mark.parametrize(
         "phrase",
         [
-            "4 days ago",
-            "1 hour ago",
+            "a second ago",
+            "2 seconds ago",
+            "a minute ago",
             "3 minutes ago",
-            "just now",
-            "in 3 hours",
+            "an hour ago",
+            "1 hour ago",
+            "4 days ago",
+            "1 year, 2 months ago",
+            "a second from now",
+            "2 minutes from now",
+            "1 year, 2 months from now",
             "150ms",
             "3.5s",
             "3m 42s",
@@ -545,9 +537,41 @@ class TestTheVolatileProseStripStripsWholePhrases:
         assert phrase not in stripped, f"'{phrase}' survived the strip: {stripped!r}"
         assert stripped == "rendered \u2026 tail", stripped
 
-    def test_real_prose_survives(self) -> None:
-        prose = "the real days word stays"
-        assert _VOLATILE_PROSE_RE.sub("\u2026", prose) == prose
+    @pytest.mark.parametrize(
+        "delta",
+        [
+            timedelta(0),
+            timedelta(seconds=1),
+            timedelta(seconds=-1),
+            timedelta(seconds=2),
+            timedelta(seconds=-2),
+            timedelta(seconds=60),
+            timedelta(seconds=-60),
+            timedelta(seconds=3600),
+            timedelta(seconds=-3600),
+            timedelta(seconds=86400),
+            timedelta(seconds=-86400),
+            timedelta(days=400),
+            timedelta(days=-400),
+        ],
+    )
+    def test_naturaltime_outputs_normalize_identically(self, delta: timedelta) -> None:
+        rendered = humanize.naturaltime(delta)
+        cell = f'<td title="2026-12-14 19:27:00+00:00">{rendered}</td>'
+        assert _stable(cell) == '<td title="2026-12-14 19:27:00+00:00">\u2026</td>', rendered
+        assert _stable(f"Paused {rendered}") == "Paused \u2026", rendered
+
+    @pytest.mark.parametrize(
+        "prose",
+        [
+            "the real days word stays",
+            "<button>Run now</button>",
+            "No cancellable job matches this target right now.",
+            "read from now on",
+        ],
+    )
+    def test_real_prose_survives(self, prose: str) -> None:
+        assert _stable(prose) == prose
 
 
 def _badge(html: str) -> tuple[str, str]:
