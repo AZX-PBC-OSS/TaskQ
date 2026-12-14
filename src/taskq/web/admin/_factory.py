@@ -1257,8 +1257,9 @@ def _warn_if_redis_unwired(
 
     A wired client that was explicitly built with ``enable_redis=False`` is
     the other legitimate polling mode: it has no client to wire and nothing
-    is missing. That case does not latch the disclosure, so a bundle rebound
-    later to a Redis-enabled client nobody configured still warns once.
+    is missing. That case does not latch the disclosure, so a bundle torn
+    down and rebound later to a Redis-enabled client nobody configured still
+    warns once.
     """
     # Why the ignore: the flag is this module's own bookkeeping on its own
     # dataclass; pyright scopes a leading underscore to the declaring class,

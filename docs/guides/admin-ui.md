@@ -1106,14 +1106,16 @@ contract, and the Node harnesses pin each clause as a user-visible behavior:
 
 ### Serving the portal without a Redis client
 
-The Redis client is what turns on live SSE progress: `TASKQ_REDIS_URL` builds it, and the admin
-router must receive it as `create_router(redis_client=...)` so `setup_admin_state` puts it on
-`app.state` (`taskq ui serve` wires both automatically). Two log lines tell you where a
-deployment stands:
+The Redis client is what turns on live SSE progress: either wire a Redis-configured `TaskQ`
+client via `create_router(client=tq)` (which supplies its own live Redis client and cannot be
+combined with `redis_client=`), or on raw wiring pass the Redis handle directly as
+`create_router(redis_client=...)` / `setup_admin_state(app, bundle, redis_client=...)` so
+`setup_admin_state` puts it on `app.state` (`taskq ui serve` wires both automatically). Two log
+lines tell you where a deployment stands:
 
 | Log line | When | Meaning |
 |---|---|---|
-| `admin-ui-no-redis-client` | readiness (`setup_admin_state`), once per bundle | TaskQ has Redis configured (`TASKQ_REDIS_URL` is set) but the wiring resolved no client and did not opt out: the gap. Set the client through `create_router`/`setup_admin_state`, give a wired `TaskQ` client the shared settings or a `redis_url`, or pass `enable_redis=False` if Postgres-only progress is intended. |
+| `admin-ui-no-redis-client` | readiness (`setup_admin_state`), once per bundle | TaskQ has Redis configured (`TASKQ_REDIS_URL` is set) but the wiring resolved no Redis handle and did not opt out: the gap. Pass `redis_client=...` on raw wiring, wire a Redis-configured `TaskQ` client via `client=...` (with shared settings or a `redis_url`, and without a separate `redis_client=`), or pass `enable_redis=False` if Postgres-only progress is intended. |
 | `progress-stream-polling-degraded` | first refused progress stream, once per router | The progress stream answered `503 redis_not_configured` and the dashboard polls the state endpoint instead. Fires with or without `TASKQ_REDIS_URL`; it names what actually happened. |
 
 A deployment with no TaskQ Redis configured at all is the legitimate polling mode: the badge

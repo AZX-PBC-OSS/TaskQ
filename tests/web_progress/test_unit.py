@@ -567,8 +567,9 @@ def test_redis_unavailable_logs_degraded_mode_once_per_router() -> None:
         "the log must name what happened (the 503) and what the dashboard "
         "does about it (polls the state endpoint)"
     )
-    assert "TASKQ_REDIS_URL" in detail, (
-        "the log must name the setting that restores live SSE progress"
+    assert "create_router" in detail and "enable_redis=False" in detail, (
+        "the log must explain how to enable live SSE progress while noting "
+        "that intentional Postgres-only polling needs no action"
     )
 
 
