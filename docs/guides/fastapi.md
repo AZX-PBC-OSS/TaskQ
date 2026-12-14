@@ -300,7 +300,7 @@ def create_app(settings: TaskQSettings) -> FastAPI:
 
 ## Redis: opt out, or let the client own the credential
 
-`TaskQ(settings=settings)` takes the Redis URL from that settings object. Two
+`TaskQ(settings=settings)` takes the Redis URL from that settings object. Three
 deployments need one more decision:
 
 - **No Redis (Postgres-only).** Pass `enable_redis=False`. The client then
@@ -318,8 +318,26 @@ deployments need one more decision:
   it with the pool on `tq.reload_credentials()`. Nothing hand-built belongs in
   the lifespan; the provider itself stays yours to close. See
   [Redis credentials on the client](managed-identities.md#redis-credentials-on-the-client).
+- **Deferring a dialing `redis_factory` at startup.** By default `open()` calls
+  `initialize()` on the owned Redis client. TaskQ-built pooled clients
+  (`redis_url`, a supplied `settings` URL, or `redis_provider`) already connect
+  on first command because `redis-py`'s pooled `Redis.initialize()` is a no-op,
+  so a successful `open()` is never itself proof of Redis readiness (call
+  `tq.ping_redis()` for readiness checks). When a custom `redis_factory` returns
+  a dialing client such as a single-connection client
+  (`single_connection_client=True`) or a cluster and the API must start while
+  Redis is unreachable, pass `lazy_redis_open=True`: `open()` skips the eager
+  `initialize()`, the first broker command connects, and `tq.ping_redis()`
+  reports an outage without closing or replacing the handle. The flag is
+  accepted for every owned shape (`redis_url`, a supplied `settings` URL,
+  `redis_factory`, or `redis_provider`) and raises `ValueError` beside
+  `redis_client=` or `enable_redis=False`. A factory call (and any
+  `redis_provider` credential preflight) still runs at `open()`, and
+  `reload_credentials()` always initializes replacement clients eagerly.
 
-```python no-exec — needs an AAD/Vault provider and live PostgreSQL and Redis
+```python no-exec - needs an AAD/Vault provider and live PostgreSQL and Redis
+import redis.asyncio as redis_async
+
 from taskq import TaskQ
 from taskq.aad import EntraIdProvider
 from taskq.settings import TaskQSettings
@@ -344,6 +362,19 @@ finally:
 
 # A Postgres-only app sharing the same settings object opts out instead:
 postgres_only = TaskQ(settings=settings, enable_redis=False)
+
+
+# A custom dialing factory (single-connection client or cluster) that defers
+# its eager initialize() until first command:
+async def make_single_connection_redis() -> redis_async.Redis:
+    return redis_async.Redis.from_url(str(settings.redis_url), single_connection_client=True)
+
+
+lazy_dialing = TaskQ(
+    settings=settings,
+    redis_factory=make_single_connection_redis,
+    lazy_redis_open=True,
+)
 ```
 
 ## One typed client for your application's routes

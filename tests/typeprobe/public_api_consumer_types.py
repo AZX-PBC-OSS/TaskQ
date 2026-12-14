@@ -709,6 +709,30 @@ def reject_a_string_as_the_redis_opt_out() -> None:
     )  # MUST_ERROR(reportArgumentType, invalid-argument-type): enable_redis is bool
 
 
+def defer_the_owned_redis_open_on_any_owned_door() -> tuple[TaskQ, TaskQ]:
+    """The lazy-open flag is typed on either side of its boolean default."""
+    lazy = TaskQ(
+        dsn="postgresql://taskq@localhost/taskq",
+        redis_url="rediss://cache.test.invalid:6380/0",
+        lazy_redis_open=True,
+    )
+    eager = TaskQ(
+        dsn="postgresql://taskq@localhost/taskq",
+        redis_url="rediss://cache.test.invalid:6380/0",
+        lazy_redis_open=False,
+    )
+    return lazy, eager
+
+
+def reject_a_string_as_the_redis_open_deferral() -> None:
+    """The deferral is a bool, not a truthy environment string."""
+    TaskQ(
+        dsn="postgresql://taskq@localhost/taskq",
+        redis_url="rediss://cache.test.invalid:6380/0",
+        lazy_redis_open="yes",
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): lazy_redis_open is bool
+
+
 def delegate_credential_provider_teardown(
     pg_provider: PgCredentialProvider, redis_provider: RedisCredentialProvider
 ) -> TaskQ:

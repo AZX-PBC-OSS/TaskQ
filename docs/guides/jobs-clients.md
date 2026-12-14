@@ -114,10 +114,11 @@ this table consolidates the constructor surface in one place.
 | `max_pool_size` | `int` | `5` | Maximum pool connections. Same scope as `min_pool_size`: every pool TaskQ builds itself, never a caller-owned `pool`/`pool_factory`. |
 | `redis_url` | `str \| None` | `None` | Redis URL for real-time progress fanout. TaskQ creates and owns the client; `close()` closes it. With `redis_provider`, the endpoint goes to the credential-backed factory instead. Otherwise mutually exclusive with `redis_client`, `redis_factory`, and `enable_redis=False`. When omitted, supplied `settings.redis_url` applies. |
 | `redis_client` | `redis.asyncio.Redis \| None` | `None` | An already-open Redis client. Caller-owned; `close()` will not close it. Suppresses any Redis URL/protocol on supplied `settings`. Mutually exclusive with `redis_url`, `redis_factory`, `redis_provider`, and `enable_redis=False`. |
-| `redis_factory` | `RedisFactory \| None` | `None` | Zero-arg async factory returning a Redis client. TaskQ eagerly initializes and owns each result, closes it on `close()`, and replaces it on `reload_credentials()` — an already-open `stream()` / `progress_stream()` subscription follows the replacement generation transparently (its transport resolves the live handle per read), instead of ending with the retired one. Suppresses Redis URL/protocol on supplied `settings`; mutually exclusive with `redis_url`, `redis_client`, `redis_provider`, `redis_protocol`, and `enable_redis=False`. |
+| `redis_factory` | `RedisFactory \| None` | `None` | Zero-arg async factory returning a Redis client. TaskQ runs `initialize()` on the initial result at `open()` (unless `lazy_redis_open=True`) and **owns** it, closes it on `close()`, and replaces it on `reload_credentials()`, which always initializes replacement clients eagerly even when `lazy_redis_open=True` - an already-open `stream()` / `progress_stream()` subscription follows the replacement generation transparently (its transport resolves the live handle per read), instead of ending with the retired one. Suppresses Redis URL/protocol on supplied `settings`; mutually exclusive with `redis_url`, `redis_client`, `redis_provider`, `redis_protocol`, and `enable_redis=False`. |
 | `redis_provider` | `RedisCredentialProvider \| None` | `None` | Sugar for `redis_factory=make_redis_client_factory(redis_url, redis_provider, protocol=...)`. Requires an explicit `redis_url`, one from supplied `settings`, or `TASKQ_REDIS_URL` when `settings=None`. TaskQ owns and rotates the resulting client; the provider stays caller-owned by default; a shared PG/Redis instance is released when either role opts in. Mutually exclusive with `redis_client`, `redis_factory`, and `enable_redis=False`. |
 | `close_redis_provider` | `bool` | `False` | The Redis counterpart of `close_pg_provider`: `close()` releases the `redis_provider` once, after every Redis client built through it has drained. Requires `redis_provider`, cannot be combined with `enable_redis=False`, and a non-`bool` raises `TypeError`. |
 | `enable_redis` | `bool` | `True` | `False` opts out of Redis and suppresses Redis URL/protocol from supplied `settings`, a settings mapping, or the ambient environment without mutating the caller's settings. Explicit Redis arguments contradict the opt-out and raise `ValueError`; non-boolean values raise `TypeError`. |
+| `lazy_redis_open` | `bool` | `False` | `True` skips the eager `initialize()` that `open()` otherwise runs on the Redis client TaskQ owns; accepted for every owned source (`redis_url`, a supplied `settings.redis_url`, `redis_factory`, or `redis_provider`). TaskQ-built pooled clients (`redis_url`, `settings.redis_url`, `redis_provider`) already connect on first command because `redis-py`'s pooled `Redis.initialize()` is a no-op, so `lazy_redis_open=True` only changes broker-connection timing for a custom `redis_factory` returning a dialing client (such as a single-connection client or a cluster), and a successful `open()` is never itself proof of Redis readiness (call `ping_redis()` for readiness checks). Beside a caller-owned `redis_client`, `enable_redis=False`, or no owned source it raises `ValueError`, and non-boolean values raise `TypeError`. `reload_credentials()` always initializes replacement clients eagerly. See [Deferring the eager open](#deferring-the-eager-open). |
 | `redis_protocol` | `Literal[2, 3] \| None` | `None` | RESP protocol for the TaskQ-built or credential-backed Redis client. Requires an explicit `redis_url` or one from supplied `settings`, cannot be combined with caller-owned `redis_client`, `redis_factory`, or `enable_redis=False`, and overrides the settings' protocol when supplied. An explicit `?protocol=` query parameter on the winning Redis URL retains redis-py's URL precedence. |
 | `pg_conn_factory` | `ConnFactory \| None` | `None` | Zero-arg async factory returning an `asyncpg.Connection` for the LISTEN/NOTIFY transport behind `watch_reclaims()`. For deployments with no DSN (e.g. AAD-managed-identity auth) that still want the reclaim wake-up. Mutually exclusive with `listen_conn`. |
 | `listen_conn` | `asyncpg.Connection \| None` | `None` | A pre-constructed LISTEN connection. Caller-owned; TaskQ does not close it. Share one across callers. |
@@ -529,8 +530,9 @@ that is what `ping_redis()` is for.
 ### `ping_redis()`
 
 Sends one `PING` to the broker, bounded by `timeout` seconds (default 2.0), and returns
-`True` on `PONG`. Safe to call repeatedly; it never closes, replaces, or reinitializes
-the client. Error semantics:
+`True` on `PONG`. Safe to call repeatedly; it never closes or replaces the
+client and never calls `initialize()` itself. On a lazily opened handle, the
+first probe may perform the driver's deferred initialization. Error semantics:
 
 | Outcome | When |
 |---|---|
@@ -573,6 +575,71 @@ async def main() -> None:
 
 asyncio.run(main())
 ```
+
+### Deferring the eager open
+
+By default `open()` calls `initialize()` on the Redis client TaskQ owns and
+turns a failure into a failed open. Passing `lazy_redis_open=True` skips that
+eager `initialize()` call and is accepted for every owned shape (`redis_url`, a
+supplied `settings` URL, `redis_factory`, or `redis_provider`).
+
+TaskQ-built pooled clients (`redis_url`, a supplied `settings` URL, and
+`redis_provider`) already connect on first command because `redis-py`'s pooled
+`Redis.initialize()` is a no-op. As a result, `lazy_redis_open=True` only
+changes broker-connection timing for a custom `redis_factory` returning a
+dialing client (such as a single-connection client or a cluster), and a
+successful `open()` is never itself proof of Redis readiness (call
+`ping_redis()` for readiness checks).
+
+```python no-exec - not executed: fragment, `dsn` and `redis_url` are the deployment's own configuration
+import redis.asyncio as redis_async
+
+from taskq import TaskQ
+
+
+async def make_single_connection_redis() -> redis_async.Redis:
+    return redis_async.Redis.from_url(redis_url, single_connection_client=True)
+
+
+lazy = TaskQ(
+    dsn=dsn,
+    redis_factory=make_single_connection_redis,
+    lazy_redis_open=True,
+)
+await lazy.open()  # skips the dialing initialize(); first command connects
+```
+
+What the flag does not change:
+
+- **Ownership and teardown.** The handle is owned and closed exactly as before;
+  `aclose()` on a never-initialized client is a clean no-op, and every
+  generation is still closed exactly once.
+- **The factory still runs.** A `redis_factory` / `redis_provider` is invoked at
+  `open()`, and a provider's build-time credential preflight
+  (`provider.get_redis_credential()`) still runs once per build; both the
+  factory call and provider credential acquisition retain their timeouts in lazy
+  mode. An unreachable credential issuer still fails the open; TaskQ defers only
+  the client's eager `initialize()`, not the factory or its preflight.
+- **Rotation stays eager.** `reload_credentials()` always initializes
+  replacement clients eagerly before publication, so a rotation never publishes
+  a handle nobody has verified, and a failed replacement drains while the live
+  generation keeps serving.
+- **A caller-owned handle is never initialized.** `lazy_redis_open=True` beside
+  `redis_client=` is a `ValueError`, as is `enable_redis=False`, as is having no
+  owned Redis source at all (an ambient `TASKQ_REDIS_URL` without `settings` or
+  `redis_provider` is not one: an ordinary client never resolves it). A
+  non-`bool` is a `TypeError`.
+
+Validation runs at construction, before any factory is built: the non-`bool`
+`TypeError` comes first, then the conflicts with `redis_client=` and
+`enable_redis=False`, and the missing-owned-source check runs after settings
+resolution, so a `redis_provider` without an endpoint still reports its own,
+more specific "requires 'redis_url'" error.
+
+When `lazy_redis_open=True` skips a dialing `initialize()`, the first operation
+(or `ping_redis()`) raises the driver error if the broker is unreachable, never
+`False`, and never closes or replaces the handle, so the next call retries on
+the same client.
 
 ---
 

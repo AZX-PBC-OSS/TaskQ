@@ -561,7 +561,9 @@ class TestRedisUrlWiring:
 
         opened_with: list[TaskQSettings] = []
 
-        async def _fake_open_redis(client: JobsClient, settings: TaskQSettings) -> None:
+        async def _fake_open_redis(
+            client: JobsClient, settings: TaskQSettings, *, eager_initialize: bool = True
+        ) -> None:
             # Stand-in for the real hook: records the wired settings and
             # skips the broker dial (client.initialize() would connect).
             opened_with.append(settings)
@@ -688,9 +690,11 @@ class _ObservedLiveRedis:
     def __init__(self, client: Any) -> None:
         self.client = client
         self.aclose_calls = 0
+        self.initialize_calls = 0
         self.pubsub_calls = 0
 
     async def initialize(self) -> Self:
+        self.initialize_calls += 1
         await self.client.initialize()
         return self
 
@@ -757,6 +761,40 @@ class TestLiveRedisCredentialInjection:
             await tq.close()
 
         assert built[1].aclose_calls == 1, "close() must release the terminal handle"
+
+    async def test_lazy_open_skips_the_wrapper_initialize_and_serves_both_stores(
+        self, pg_dsn: str, module_redis_url: str
+    ) -> None:
+        """``lazy_redis_open=True`` publishes the factory handle without running
+        its eager ``initialize()``; PostgreSQL serves immediately, the first real
+        broker probe succeeds, and close releases the handle once."""
+        redis_async = pytest.importorskip("redis.asyncio", reason="the [redis] extra")
+        await _migrate(pg_dsn)
+        built: list[_ObservedLiveRedis] = []
+
+        async def _factory() -> _ObservedLiveRedis:
+            client = _ObservedLiveRedis(redis_async.Redis.from_url(module_redis_url))
+            built.append(client)
+            return client
+
+        tq = TaskQ(
+            dsn=pg_dsn,
+            redis_factory=_factory,
+            lazy_redis_open=True,
+            schema=_SCHEMA_LABEL,
+        )
+        await tq.open()
+        try:
+            assert tq.redis_client is built[0]
+            assert built[0].initialize_calls == 0, "the wrapper's eager initialize() was skipped"
+
+            await tq.list(JobFilter())
+            assert await tq.ping_redis() is True
+            assert tq.redis_client is built[0]
+        finally:
+            await tq.close()
+
+        assert built[0].aclose_calls == 1
 
     async def test_provider_backed_redis_client_pings_and_rotates_onto_a_fresh_handle(
         self, pg_dsn: str, module_redis_url: str

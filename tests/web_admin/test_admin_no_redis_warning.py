@@ -33,6 +33,7 @@ from taskq import TaskQ
 from taskq.exceptions import ClientNotOpenError
 from taskq.settings import TaskQSettings
 from taskq.web.admin import create_router, setup_admin_state, teardown_admin_state
+from tests._redis_probe_double import RedisProbeDouble
 
 from . import _StubPool
 from ._fixtures import deferred_bundle
@@ -327,6 +328,39 @@ async def test_client_wiring_with_redis_is_silent(
 
     assert _events(logs) == [], logs
     assert app.state.taskq_client is tq
+
+
+async def test_a_lazily_opened_redis_client_warns_about_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A client opened with ``lazy_redis_open=True`` carries a live handle, so
+    the admin can stream through it: the dashboard must not report Redis as
+    unwired merely because the first broker command has not run yet."""
+    monkeypatch.setenv("TASKQ_REDIS_URL", _REDIS_URL)
+    redis_client = RedisProbeDouble()
+
+    async def _redis_factory() -> RedisProbeDouble:
+        return redis_client
+
+    tq = TaskQ(
+        pool=_StubPool(),  # type: ignore[arg-type]  # Why: any object stands in for a caller-owned pool at construction, the established convention.
+        schema="taskq",
+        redis_factory=_redis_factory,
+        lazy_redis_open=True,
+    )
+    await tq.open()
+    try:
+        assert tq.redis_configured is True
+        app = FastAPI()
+        bundle = create_router(client=tq)
+        with structlog.testing.capture_logs() as logs:
+            setup_admin_state(app, bundle)
+    finally:
+        await tq.close()
+
+    assert _events(logs) == [], logs
+    assert app.state.taskq_client is tq
+    assert redis_client.aclose_calls == 1, "close() released the deferring handle exactly once"
 
 
 def test_no_redis_configured_is_legitimate_polling_and_does_not_warn(

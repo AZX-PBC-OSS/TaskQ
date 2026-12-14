@@ -455,25 +455,30 @@ class JobsClient:
             raise SchemaNotMigratedError(schema) from exc
 
     _OPEN_REDIS_TIMEOUT_SECS: float = 30.0
-    """Bounds the eager ``initialize()``, the first broker round trip ,
-    in :meth:`_open_redis`. Mirrors ``WorkerSettings.reload_factory_timeout``'s
-    default (30.0), the same budget the worker gives every first-use
-    redis/factory call (worker/deps.py bounds its redis factory
-    identically); the codebase bounds redis operations with
+    """Bounds the eager ``initialize()`` in :meth:`_open_redis`. Mirrors
+    ``WorkerSettings.reload_factory_timeout``'s default (30.0), the same budget
+    the worker gives every first-use redis/factory call (worker/deps.py bounds
+    its redis factory identically); the codebase bounds redis operations with
     ``asyncio.wait_for`` (redis-py socket kwargs are configured nowhere in
-    src/taskq). A class attribute (not a module constant) so the edit
-    stays inside this file's Redis-creation region; tests shrink it as a
-    seam through the class, the ``CLOSE_TIMEOUT_SECS`` monkeypatch
-    convention."""
+    src/taskq). The bound is load-bearing for a client whose ``initialize()``
+    dials (a single-connection client, a cluster); a pooled client's is a no-op
+    that connects on first use, which is the shape TaskQ builds from a URL. A class
+    attribute (not a module constant) so the edit stays inside this file's
+    Redis-creation region; tests shrink it as a seam through the class, the
+    ``CLOSE_TIMEOUT_SECS`` monkeypatch convention."""
 
-    async def _open_redis(self, settings: "TaskQSettings") -> None:
+    async def _open_redis(
+        self, settings: "TaskQSettings", *, eager_initialize: bool = True
+    ) -> None:
         """Open a Redis client when ``settings.redis_url`` is not ``None``.
 
         Called by :class:`TaskQ.open()` after constructing the client.
         The Redis client is registered on :attr:`_exit_stack` for LIFO
         teardown via a bounded-close callback. Uses
         ``decode_responses=False`` (bytes mode) consistent with the
-        LOOP-scoped client pattern.
+        LOOP-scoped client pattern. ``eager_initialize=False`` skips the
+        bounded ``initialize()`` call, leaving the first broker command to
+        initialize the handle; ownership and close accounting are unchanged.
 
         Raises :class:`ImportError` when ``redis_url`` is set but the
         ``[redis]`` extra is not installed.
@@ -494,9 +499,9 @@ class JobsClient:
 
             # Why not stack.enter_async_context(client): Redis.__aexit__
             # calls aclose() unbounded, a hung broker would wedge
-            # JobsClient.close(). initialize() preserves
-            # __aenter__'s eager-setup semantics; the pushed callback
-            # bounds the close instead (b072692 pattern).
+            # JobsClient.close(). The eager step below keeps
+            # __aenter__'s setup semantics for a client whose initialize()
+            # dials; the pushed callback bounds the close instead.
             async def _close_client() -> None:
                 # Why module-global reads at call time: tests monkeypatch
                 # close_redis_bounded / CLOSE_TIMEOUT_SECS as
@@ -504,25 +509,29 @@ class JobsClient:
                 # taskq.worker.deps).
                 await close_redis_bounded(client, "jobs-client", CLOSE_TIMEOUT_SECS)
 
-            # Why push before initialize(): from_url() has already allocated
-            # the connection pool, so if initialize() raises (broker down)
-            # the failed eager setup must still release it, the unwind runs
-            # the pushed callback through the bounded close (never raises;
-            # aclose() on a never-initialized client is a no-op).
+            # Why push before the eager step: from_url() has already allocated
+            # the connection pool, so a failed initialize() (broker down) must
+            # still release it; the unwind runs the pushed callback through the
+            # bounded close (never raises; aclose() on a never-initialized
+            # client is a no-op).
             self._exit_stack.push_async_callback(_close_client)
-            # Why bounded: initialize() is the eager first broker round
-            # trip, a black-holed Redis would wedge TaskQ.open() forever,
-            # and client processes arm no watchdogs. The pushed callback
-            # above already bounds the unwind's close.
-            try:
-                await asyncio.wait_for(client.initialize(), timeout=self._OPEN_REDIS_TIMEOUT_SECS)
-            except TimeoutError as exc:
-                raise TimeoutError(
-                    f"Redis client initialize() did not complete within "
-                    f"{self._OPEN_REDIS_TIMEOUT_SECS}s, the broker at "
-                    f"{dsn_host(settings.redis_url)} is unreachable or black-holed. "
-                    "The open fails loudly instead of parking forever."
-                ) from exc
+            if eager_initialize:
+                # Why bounded: a client whose initialize() dials (a
+                # single-connection client, a cluster) would wedge
+                # TaskQ.open() forever against a black-holed broker, and client
+                # processes arm no watchdogs. The pushed callback above already
+                # bounds the unwind's close.
+                try:
+                    await asyncio.wait_for(
+                        client.initialize(), timeout=self._OPEN_REDIS_TIMEOUT_SECS
+                    )
+                except TimeoutError as exc:
+                    raise TimeoutError(
+                        f"Redis client initialize() did not complete within "
+                        f"{self._OPEN_REDIS_TIMEOUT_SECS}s, the broker at "
+                        f"{dsn_host(settings.redis_url)} is unreachable or black-holed. "
+                        "The open fails loudly instead of parking forever."
+                    ) from exc
             self._adopt_redis_client(client)
         self._settings = settings
 
@@ -538,7 +547,9 @@ class JobsClient:
         :attr:`redis_configured` instead), a chained
         :class:`TimeoutError` when the probe exceeds the budget, and
         propagates driver errors and :class:`asyncio.CancelledError`
-        unchanged. Never closes, replaces, or reinitializes the client.
+        unchanged. Never closes or replaces the client, and never calls
+        ``initialize()`` itself; a lazily opened handle may initialize on
+        this first command through the driver.
         """
         return await ping_redis_bounded(
             self._redis_client, timeout=timeout, source=type(self).__name__

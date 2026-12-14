@@ -31,8 +31,10 @@ Integration tests live in ``test_jobs_client_integration.py``.
 import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
+from unittest.mock import AsyncMock
 from uuid import UUID
 
+import asyncpg
 import pytest
 import structlog.testing
 from pydantic import BaseModel, TypeAdapter
@@ -51,6 +53,7 @@ from taskq.exceptions import (
     MaxPendingExceededError,
     PartialBatchError,
     PayloadValidationError,
+    SchemaNotMigratedError,
     SingletonCollisionError,
 )
 from taskq.testing.clock import FakeClock
@@ -1984,6 +1987,38 @@ class TestRedisClientAccessor:
 
         await client.close()
         assert client.redis_client is None
+
+    async def test_lazy_open_redis_retains_settings_for_schema_errors(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Skipping eager initialization must not drop the settings the client
+        uses to turn a missing-table driver error into an actionable schema error."""
+        redis_async = pytest.importorskip("redis.asyncio", reason="the [redis] extra")
+
+        from taskq.settings import TaskQSettings
+
+        backend = AsyncMock(spec=InMemoryBackend)
+        backend.get.side_effect = asyncpg.exceptions.UndefinedTableError(
+            'relation "lazy_schema.jobs" does not exist'
+        )
+        client = JobsClient(backend)
+        fake = RedisProbeDouble()
+        monkeypatch.setattr(redis_async, "from_url", lambda *_args, **_kwargs: fake)
+        settings = TaskQSettings.load_from_dict(
+            {
+                "TASKQ_SCHEMA_NAME": "lazy_schema",
+                "TASKQ_REDIS_URL": "redis://localhost:6379/0",
+            }
+        )
+        await client._open_redis(settings, eager_initialize=False)
+        try:
+            with pytest.raises(SchemaNotMigratedError) as exc_info:
+                await client.get(new_job_id())
+
+            assert exc_info.value.schema == "lazy_schema"
+            assert isinstance(exc_info.value.__cause__, asyncpg.exceptions.UndefinedTableError)
+        finally:
+            await client.close()
 
 
 # ── Redis configuration predicate & bounded connectivity probe ─────────

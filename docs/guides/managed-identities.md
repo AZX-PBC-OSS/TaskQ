@@ -1609,6 +1609,21 @@ long-lived progress consumer never dies with a credential rotation.
 `redis_provider=` instead uses that URL and protocol as the endpoint and wire
 version its factory authenticates to.
 
+**Opening without the broker round trip (`lazy_redis_open=True`)**: by default
+`open()` runs `initialize()` on the Redis client it owns; when that call dials
+and fails, the open fails. When the application must start first, pass
+`lazy_redis_open=True` alongside either hook: the handle is published
+uninitialized and the first broker command initializes it. The factory itself
+still runs at `open()`, so the credential preflight
+(`provider.get_redis_credential()`) still happens once per build and an
+unreachable credential issuer still fails the open; TaskQ defers only the
+client's eager `initialize()`, not the factory or its preflight.
+`reload_credentials()` keeps initializing every replacement before publication,
+so a rotation never publishes a handle nobody has verified. A pooled redis-py
+client's `initialize()` is already a no-op that connects on first command, so
+the deferral changes broker connection timing only for a factory shape whose
+`initialize()` dials, such as a single-connection client or a cluster.
+
 Active **HTTP** progress streams follow the rotation as well. A standalone
 `create_router(client=tq)` mount and the admin UI's nested `/jobs` progress
 routes re-read the client's live Redis handle before every broker read, and

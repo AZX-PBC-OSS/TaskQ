@@ -917,6 +917,113 @@ def test_enable_redis_must_be_a_bool(not_a_bool: object) -> None:
         TaskQ(settings=_loaded(), enable_redis=not_a_bool)  # type: ignore[arg-type]  # Why: the refused values are the behaviour under test.
 
 
+# ── Deferred owned-Redis open ─────────────────────────────────────────
+
+
+@pytest.mark.parametrize("not_a_bool", [1, "true", None], ids=["int", "str", "none"])
+def test_lazy_redis_open_must_be_a_bool(
+    not_a_bool: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The flag decides whether an unreachable broker can fail the open, so a
+    truthy non-bool is refused before either provider factory is built."""
+    pg_factory = MagicMock()
+    redis_factory = MagicMock()
+    monkeypatch.setattr("taskq.auth.make_pg_pool_factory", pg_factory)
+    monkeypatch.setattr("taskq.auth.make_redis_client_factory", redis_factory)
+
+    with pytest.raises(TypeError, match="lazy_redis_open"):
+        TaskQ(
+            dsn=_DSN,
+            pg_provider=_Provider(),
+            redis_url="redis://cache:6379/0",
+            redis_provider=_RedisProvider(),
+            lazy_redis_open=not_a_bool,  # type: ignore[arg-type]  # Why: the refused values are the behaviour under test.
+        )
+
+    pg_factory.assert_not_called()
+    redis_factory.assert_not_called()
+
+
+def test_lazy_redis_open_is_refused_beside_the_redis_opt_out() -> None:
+    """Deferring the open of a Redis client and opting out of Redis entirely
+    contradict each other."""
+    with pytest.raises(ValueError, match=r"enable_redis=False.*lazy_redis_open"):
+        TaskQ(settings=_loaded(), enable_redis=False, lazy_redis_open=True)
+
+
+def test_lazy_redis_open_is_refused_beside_a_caller_owned_client() -> None:
+    """TaskQ never initializes a caller-owned handle, so there is no eager step
+    to defer and the combination is a misconfiguration."""
+    with pytest.raises(ValueError, match=r"lazy_redis_open=True.*redis_client"):
+        TaskQ(settings=_loaded(), redis_client=_FakeRedis(), lazy_redis_open=True)
+
+
+def test_lazy_redis_open_requires_an_owned_redis_source() -> None:
+    """A Postgres-only client has no client to open lazily."""
+    with pytest.raises(ValueError, match="requires a Redis client TaskQ owns"):
+        TaskQ(settings=_loaded(), lazy_redis_open=True)
+    with pytest.raises(ValueError, match="requires a Redis client TaskQ owns"):
+        TaskQ(dsn=_DSN, lazy_redis_open=True)
+
+
+@_SETTINGS_FORMS
+def test_lazy_redis_open_ignores_an_ambient_url_without_a_provider(
+    monkeypatch: pytest.MonkeyPatch, use_mapping: bool
+) -> None:
+    """An ordinary client never resolves the ambient Redis URL at construction,
+    so it is not an owned source the flag could defer."""
+    monkeypatch.setenv("TASKQ_REDIS_URL", "redis://ambient:6379/0")
+    settings = _mapping() if use_mapping else _loaded()
+
+    with pytest.raises(ValueError, match="requires a Redis client TaskQ owns"):
+        TaskQ(settings=settings, lazy_redis_open=True)
+    with pytest.raises(ValueError, match="requires a Redis client TaskQ owns"):
+        TaskQ(dsn=_DSN, lazy_redis_open=True)
+
+
+def test_lazy_redis_open_keeps_the_provider_endpoint_error_specific(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A provider with no endpoint is refused by its own, more specific error
+    before the lazy-flag source check can reword it."""
+    monkeypatch.delenv("TASKQ_REDIS_URL", raising=False)
+    with pytest.raises(ValueError, match="redis_provider' requires 'redis_url'"):
+        TaskQ(settings=_loaded(), redis_provider=_RedisProvider(), lazy_redis_open=True)
+
+
+@pytest.mark.parametrize(
+    "redis_kwargs",
+    [
+        pytest.param({"redis_url": "redis://cache:6379/0"}, id="explicit_redis_url"),
+        pytest.param(
+            {"settings": _loaded(TASKQ_REDIS_URL="redis://settings:6379/0")},
+            id="settings_redis_url",
+        ),
+        pytest.param({"redis_factory": _redis_factory_double()}, id="redis_factory"),
+    ],
+)
+def test_lazy_redis_open_accepts_every_owned_redis_source(redis_kwargs: dict[str, Any]) -> None:
+    tq = TaskQ(dsn=_DSN, lazy_redis_open=True, **redis_kwargs)
+
+    assert tq.redis_configured is True
+
+
+def test_lazy_redis_open_accepts_the_provider_sugar_with_an_ambient_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The provider resolves its endpoint at construction and the credential is
+    fetched per factory call, so opting in fetches nothing up front."""
+    monkeypatch.setenv("TASKQ_REDIS_URL", "rediss://ambient:6380/0")
+    collapses = _record_redis_factories(monkeypatch)
+    provider = _RedisProvider()
+
+    tq = TaskQ(dsn=_DSN, redis_provider=provider, lazy_redis_open=True)
+
+    assert tq.redis_configured is True
+    assert len(collapses) == 1
+    assert provider.calls == 0, "the preflight belongs to the factory call, not construction"
+
+
 # ── Credential-backed Redis factories ──────────────────────
 
 
