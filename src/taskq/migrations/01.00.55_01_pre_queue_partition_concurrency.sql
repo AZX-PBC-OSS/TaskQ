@@ -39,8 +39,9 @@
 --
 -- NO NEW JOBS INDEX. Partition admission reads reservation_slots, not jobs:
 -- the existing producer-placed and assignment-routed dispatch indexes already
--- serve the candidate arms. The only new access path ships in
--- 01.00.55_02_pre_partition_reservation_held_index.sql.
+-- serve the candidate arms. Partition admission's new access path ships in
+-- 01.00.55_02_pre_partition_reservation_held_index.sql; the operator
+-- reservations page's declared-row access path follows in 01.00.55_03.
 --
 -- ROLLING DEPLOY: pre-phase is safe for both code generations. The previous
 -- release never reads or writes this column (it is nullable and defaults to

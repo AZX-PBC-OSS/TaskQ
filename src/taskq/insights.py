@@ -2,7 +2,8 @@
 the job ledger, answering the operator questions the dispatch and sweep
 paths never need to ask — how long work WAITED, whether the fleet is
 IMBALANCED, whether it is OVERPROVISIONED, how long a queue needs to
-DRAIN, and whether a cron schedule is FANNING out faster than it clears.
+DRAIN, whether a cron schedule is FANNING out faster than it clears, and
+which tenant partitions are holding a round-robin queue's budget.
 
 Import sensitivity first, the same contract
 :mod:`taskq.backend._retention_floor` documents: this module is
@@ -91,13 +92,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 from uuid import UUID
 
 from taskq.backend.statemachine import (
     TERMINAL_STATUSES,
 )  # Why: the state machine's own closed terminal set — the same encoding the prune sweep archives under — is the authoritative source for every terminal-side union arm; the admin constants' twin would be a second hand-maintained copy and drags FastAPI in.
 from taskq.constants import (
+    QUEUE_PARTITION_CONCURRENCY_PREFIX,
+    queue_partition_queue_of,
     require_schema,
 )
 
@@ -107,12 +110,17 @@ if TYPE_CHECKING:
 __all__ = [
     "INSIGHTS_CONTRACT_VERSION",
     "INSIGHTS_WINDOWS",
+    "QUEUE_PARTITIONS_DEFAULT_LIMIT",
+    "QUEUE_PARTITIONS_LIMIT_CEILING",
+    "QueuePartitionOccupancy",
+    "QueuePartitionPage",
     "StrandedActorJobs",
     "fetch_actor_backlog",
     "fetch_cron_ledger",
     "fetch_drain_estimates",
     "fetch_overprovisioning",
     "fetch_queue_imbalance",
+    "fetch_queue_partitions",
     "fetch_stranded_jobs",
     "fetch_wait_distribution",
     "fetch_worker_busy_ratio",
@@ -1031,6 +1039,215 @@ async def fetch_cron_ledger(
     # PoolConnectionProxy, which forwards attributes dynamically to the wrapped
     # connection, so pyright cannot see fetch on the union.
     return [dict(r) for r in rows]
+
+
+# ── Round-robin partition occupancy: one queue's tenant buckets ────────
+
+
+QUEUE_PARTITIONS_DEFAULT_LIMIT: Final[int] = 50
+"""Partitions per page when the caller names no ``limit``."""
+
+QUEUE_PARTITIONS_LIMIT_CEILING: Final[int] = 200
+"""The largest page the partition listing will ever answer.
+
+A module-level ceiling rather than a caller's choice: the read is an
+operator inspection of a live queue, and an unbounded page over a
+high-cardinality tenant population would turn one page view into a
+full-namespace scan. ``limit`` above this raises instead of being
+clamped, so a caller that believes it read 500 partitions never
+renders 200 as if that were all of them.
+"""
+
+#: The partial index predicate the statement below repeats verbatim, built
+#: from the reserved-prefix constant so the SQL and the index cannot drift.
+#: A predicate cannot be a bind parameter, so the prefix is interpolated as
+#: this module's own constant, never caller data.
+_PARTITION_BUCKET_PREDICATE = (
+    f"left(rs.bucket_name, {len(QUEUE_PARTITION_CONCURRENCY_PREFIX)}) "
+    f"= '{QUEUE_PARTITION_CONCURRENCY_PREFIX}'"
+)
+
+# One row per partition bucket of ONE queue that currently holds leased
+# work: the answer to "which tenants are spending this queue's budget".
+#
+# The population, the ordering and the page boundary all come from
+# ``reservation_slots_partition_held_idx``: its predicate is repeated
+# verbatim below (a partial index serves a query only when the planner can
+# prove the query implies it), its leading expression (the queue segment of
+# the bucket name) is the equality seek, and the (bucket_name, slot_index)
+# columns after it supply the index-ordered walk the keyset page advances
+# along. The extra lease filter stays inside the same index: the included
+# lease_expires_at column is the one it reads.
+#
+# The LIMIT sits on the GROUPED buckets, never on the underlying slot rows:
+# a page of 20 partitions is 20 complete counts. A LIMIT over the slot rows
+# would cut a bucket mid-way and report a tenant as holding less than it
+# does - the one number an operator reads this page to get. The overfetch
+# row that tells the caller another page exists is therefore one BUCKET
+# over, which is why the fetcher asks for ``limit + 1``.
+#
+# ``held_slots`` counts the live worker-held leases only - the units the
+# claim-time damper charges against the budget. A slot whose lease already
+# expired is awaiting reclaim and is free as far as admission is concerned;
+# counting it here would show a saturated partition the dispatcher is still
+# admitting into.
+#
+# The bucket name carries the queue and a SHA-256 digest of the fairness
+# key, never the key itself, so neither this row nor anything rendered from
+# it exposes the raw fairness key.
+_PARTITION_OCCUPANCY_SQL = """\
+WITH partitions AS (
+    SELECT rs.bucket_name,
+           count(*)::int AS held_slots
+    FROM "{schema}".reservation_slots rs
+    WHERE rs.keyed
+      AND rs.job_id IS NOT NULL
+      AND rs.held_by_worker_id IS NOT NULL
+      AND {_PARTITION_BUCKET_PREDICATE}
+      AND split_part(rs.bucket_name, ':', 4) = $1
+      AND (rs.lease_expires_at IS NULL OR rs.lease_expires_at >= statement_timestamp())
+      AND ($2::text IS NULL OR rs.bucket_name > $2::text)
+    GROUP BY rs.bucket_name
+    ORDER BY rs.bucket_name
+    LIMIT $3
+)
+SELECT p.bucket_name,
+       split_part(p.bucket_name, ':', 5) AS partition_digest,
+       p.held_slots,
+       q.max_concurrent_per_key
+FROM partitions p
+LEFT JOIN "{schema}".queues q ON q.name = split_part(p.bucket_name, ':', 4)
+ORDER BY p.bucket_name"""
+
+
+def _build_partition_occupancy_sql(schema: str) -> str:
+    """Return the partition-occupancy SQL (schema baked in).
+
+    The single statement the fetcher runs; the builder is called directly
+    by the contract pin and the EXPLAIN checks, which is why it validates
+    the schema itself rather than trusting the fetcher's call.
+    """
+    s = _require_ident(schema)
+    return _PARTITION_OCCUPANCY_SQL.format(
+        schema=s, _PARTITION_BUCKET_PREDICATE=_PARTITION_BUCKET_PREDICATE
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class QueuePartitionOccupancy:
+    """One tenant partition of a round-robin queue that holds work now.
+
+    ``partition_digest`` is the full SHA-256 digest of the partition's
+    fairness key. Operator surfaces and log lines carry its prefix, so an
+    operator can correlate a page row with the denial or reconciliation event
+    behind it. The raw key never appears in the partition bucket or this row.
+
+    ``held_slots`` is the live worker-held slot count. ``max_concurrent_per_key``
+    is the queue's stored budget for one partition, ``NULL`` when the queue
+    carries none: then this partition is bounded only by the queue's own
+    ``max_concurrent``. A budget cleared or lowered after the bucket
+    materialised reads as the value stored NOW, while the bucket's holders
+    finish against the old one.
+    """
+
+    partition_digest: str
+    held_slots: int
+    max_concurrent_per_key: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class QueuePartitionPage:
+    """One page of a queue's active partitions, plus the next page's cursor.
+
+    ``next_after`` is ``None`` when this page is the last one. Otherwise it
+    is the opaque keyset cursor to pass back as ``after``; the fetcher
+    derives it from the page's own last bucket, so a caller never builds a
+    cursor itself.
+    """
+
+    partitions: tuple[QueuePartitionOccupancy, ...]
+    next_after: str | None
+
+
+async def fetch_queue_partitions(
+    conn: ConnLike,
+    *,
+    schema: str,
+    queue: str,
+    limit: int = QUEUE_PARTITIONS_DEFAULT_LIMIT,
+    after: str | None = None,
+) -> QueuePartitionPage:
+    """One bounded page of *queue*'s active tenant partitions.
+
+    Answers "which fairness-key partitions are holding this round-robin
+    queue's per-partition budget right now", live-lease slots only:
+
+    * ``partition_digest`` - the partition's fairness-key digest (see
+      :class:`QueuePartitionOccupancy`); the key is absent from the bucket and row.
+    * ``held_slots`` - the slots it currently holds.
+    * ``max_concurrent_per_key`` - the queue's stored budget, so a row
+      reads as "3 of 4" without a second lookup, and ``NULL`` says the
+      budget was cleared after the bucket materialised.
+
+    Keyset-paginated over complete partitions: a partition never straddles
+    a page boundary and its count is always whole. The result carries at
+    most *limit* partitions plus ``next_after`` for the following page.
+    The walk is over a LIVE population, so a partition that starts holding
+    between two page reads can land behind the cursor; the next walk from
+    the first page sees it.
+
+    *queue* is required: the whole read is an equality seek on the queue
+    segment of the bucket name, which is the leading column of
+    ``reservation_slots_partition_held_idx``, so a page costs the partitions
+    that actually hold work - never the namespace. A fleet-wide listing is a
+    different read with no such access path, and no operator surface asks
+    for it.
+
+    Raises :class:`ValueError` when *limit* is outside
+    ``1..QUEUE_PARTITIONS_LIMIT_CEILING`` or *after* is not one of *queue*'s
+    partition cursors: a page boundary the caller cannot have got from this
+    function is a caller bug, and answering it with an empty or restarted
+    page would hide the mistake behind a plausible result.
+    """
+    if not 1 <= limit <= QUEUE_PARTITIONS_LIMIT_CEILING:
+        msg = (
+            f"queue partition limit must be between 1 and "
+            f"{QUEUE_PARTITIONS_LIMIT_CEILING}, got {limit!r}"
+        )
+        raise ValueError(msg)
+    if after is not None:
+        cursor_prefix = f"{QUEUE_PARTITION_CONCURRENCY_PREFIX}{queue}:"
+        digest = after[len(cursor_prefix) :] if after.startswith(cursor_prefix) else ""
+        if (
+            queue_partition_queue_of(after) != queue
+            or len(digest) != 64
+            or any(char not in "0123456789abcdef" for char in digest)
+        ):
+            msg = (
+                f"after must be a partition cursor of queue {queue!r} (the next_after "
+                f"value a previous page returned), got {after!r}"
+            )
+            raise ValueError(msg)
+    sql = _build_partition_occupancy_sql(schema)
+    rows = await conn.fetch(sql, queue, after, limit + 1)  # type: ignore[attr-defined]  # Why: ConnLike unions asyncpg.Connection with
+    # PoolConnectionProxy, which forwards attributes dynamically to the wrapped
+    # connection, so pyright cannot see fetch on the union.
+    page = rows[:limit]
+    return QueuePartitionPage(
+        partitions=tuple(
+            QueuePartitionOccupancy(
+                partition_digest=str(r["partition_digest"]),
+                held_slots=int(r["held_slots"]),
+                max_concurrent_per_key=(
+                    None
+                    if r["max_concurrent_per_key"] is None
+                    else int(r["max_concurrent_per_key"])
+                ),
+            )
+            for r in page
+        ),
+        next_after=str(page[-1]["bucket_name"]) if len(rows) > limit else None,
+    )
 
 
 # ── Stranded work: pending/scheduled rows no live path can progress ─────

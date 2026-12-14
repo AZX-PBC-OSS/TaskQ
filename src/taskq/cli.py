@@ -141,6 +141,7 @@ from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex for defence-in-depth schema validation at this SQL interpolation site, the queue_ops convention.
     MAX_QUEUE_MAX_CONCURRENT,
     NO_DI_REGISTRY_REF,
+    QUEUE_PARTITION_DIGEST_LOG_CHARS,
     RECLAIM_EVENT_VISIBILITY_DELAY,
     UI_POOL_MAX,
 )
@@ -159,9 +160,13 @@ from taskq.exceptions import (
 )
 from taskq.insights import (
     INSIGHTS_WINDOWS,
+    QUEUE_PARTITIONS_DEFAULT_LIMIT,
+    QUEUE_PARTITIONS_LIMIT_CEILING,
+    QueuePartitionPage,
     fetch_cron_ledger,
     fetch_drain_estimates,
     fetch_queue_imbalance,
+    fetch_queue_partitions,
     fetch_wait_distribution,
 )
 from taskq.obs import (
@@ -191,6 +196,7 @@ from taskq.worker.queue_ops import (
     get_queue,
     list_queues,
     set_queue_max_concurrent,
+    set_queue_max_concurrent_per_key,
     set_queue_mode,
     set_queue_paused,
 )
@@ -3356,8 +3362,19 @@ def workgroup_validate(
 
 def _print_queue_row(row: QueueRow) -> None:
     cap = "unlimited" if row.max_concurrent is None else str(row.max_concurrent)
+    per_key = "unlimited" if row.max_concurrent_per_key is None else str(row.max_concurrent_per_key)
     state = "running" if row.paused_at is None else f"paused_since={row.paused_at.isoformat()}"
-    typer.echo(f"{row.name}  mode={row.mode}  max_concurrent={cap}  state={state}")
+    typer.echo(
+        f"{row.name}  mode={row.mode}  max_concurrent={cap}  "
+        f"max_concurrent_per_key={per_key}  state={state}"
+    )
+
+
+# Every default-state line names all three defaults, so "the queue runs on the
+# defaults" is a complete answer rather than a pointer to the docs.
+_QUEUE_DEFAULTS = (
+    "mode=strict_fifo, max_concurrent=unlimited, max_concurrent_per_key=unlimited, not paused"
+)
 
 
 @queues_app.command("list")
@@ -3384,10 +3401,7 @@ async def _queues_list(settings: TaskQSettings, *, pg_provider_ref: str | None =
     ) as conn:
         rows = await list_queues(conn, schema=settings.schema_name)
     if not rows:
-        typer.echo(
-            "no configured queues (all queues run on defaults: "
-            "mode=strict_fifo, max_concurrent=unlimited, not paused)"
-        )
+        typer.echo(f"no configured queues (all queues run on defaults: {_QUEUE_DEFAULTS})")
         return
     for row in rows:
         _print_queue_row(row)
@@ -3416,7 +3430,7 @@ async def _queues_get(
     if row is None:
         typer.echo(
             f"queue {name!r} has no stored row; it runs on defaults "
-            "(mode=strict_fifo, max_concurrent=unlimited, not paused). "
+            f"({_QUEUE_DEFAULTS}). "
             "fairness_key has NO effect on a strict_fifo queue."
         )
         return
@@ -3529,6 +3543,200 @@ async def _queues_set_max_concurrent(
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=1) from exc
     _print_queue_row(row)
+
+
+@queues_app.command("set-max-concurrent-per-key")
+def queues_set_max_concurrent_per_key(
+    name: Annotated[str, typer.Argument(help="Queue name.")],
+    max_concurrent_per_key: Annotated[
+        int | None,
+        typer.Option(
+            "--max-concurrent-per-key",
+            min=1,
+            max=MAX_QUEUE_MAX_CONCURRENT,
+            help=(
+                f"New per-partition leased-slot budget (1..{MAX_QUEUE_MAX_CONCURRENT}; "
+                "pass --clear for no per-partition budget)."
+            ),
+        ),
+    ] = None,
+    clear: Annotated[
+        bool, typer.Option("--clear", help="Remove the per-partition budget (unlimited per key).")
+    ] = False,
+    pg_credential_provider: PgCredentialProviderOption = None,
+) -> None:
+    """Set or clear a round-robin queue's per-partition (per fairness key)
+    concurrency budget.
+
+    The budget bounds how many leased slots ONE fairness-key partition (one
+    tenant) of the queue may hold at once; it is not the queue's own cap,
+    which `set-max-concurrent` owns and which a partition budget below it
+    still binds under. A partition appears the first time one of its jobs is
+    admitted and is materialised lazily, so setting this writes no slot rows
+    and touches no tenant's bucket: `set-max-concurrent` on a shrink marks the
+    surplus free slots draining, while a partition budget change is picked up
+    the next time a partition is admitted.
+
+    Only a queue that already has a `queues` row in `round_robin` mode can
+    carry one: an absent queue runs `strict_fifo`, where fairness keys are
+    inert, so setting a budget there fails with the fix in the message rather
+    than silently configuring nothing. Clear it before switching a queue back
+    to `strict_fifo`. Clearing a queue that has no row at all is a no-op: it
+    already runs with no budget.
+    """
+    if clear and max_concurrent_per_key is not None:
+        typer.echo("pass either --max-concurrent-per-key or --clear, not both", err=True)
+        raise typer.Exit(code=1)
+    if not clear and max_concurrent_per_key is None:
+        typer.echo("pass --max-concurrent-per-key N or --clear", err=True)
+        raise typer.Exit(code=1)
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(
+        _queues_set_max_concurrent_per_key(
+            settings,
+            name,
+            None if clear else max_concurrent_per_key,
+            pg_provider_ref=pg_credential_provider,
+        )
+    )
+
+
+async def _queues_set_max_concurrent_per_key(
+    settings: TaskQSettings,
+    name: str,
+    max_concurrent_per_key: int | None,
+    *,
+    pg_provider_ref: str | None = None,
+) -> None:
+    async with cli_pg_connection(
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="queues-set-max-concurrent-per-key",
+        allow_pooled_fallback=True,
+    ) as conn:
+        try:
+            row = await set_queue_max_concurrent_per_key(
+                conn, name, max_concurrent_per_key, schema=settings.schema_name
+            )
+        except ValueError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from exc
+    _print_queue_row(row)
+
+
+@queues_app.command("partitions")
+def queues_partitions(
+    name: Annotated[str, typer.Argument(help="Queue name.")],
+    limit: Annotated[
+        int,
+        typer.Option(
+            "--limit",
+            min=1,
+            max=QUEUE_PARTITIONS_LIMIT_CEILING,
+            help=(
+                f"Partitions to print per page (1..{QUEUE_PARTITIONS_LIMIT_CEILING}). "
+                "A partition is never split across pages."
+            ),
+        ),
+    ] = QUEUE_PARTITIONS_DEFAULT_LIMIT,
+    after: Annotated[
+        str | None,
+        typer.Option(
+            "--after",
+            help="Resume at the page boundary the previous run printed (its cursor line).",
+        ),
+    ] = None,
+    pg_credential_provider: PgCredentialProviderOption = None,
+) -> None:
+    """List the partitions of a round-robin queue that are holding slots now.
+
+    One row per fairness-key partition with live worker-held leases: the
+    digest its log lines carry (so a denial or a reconciliation event can be
+    traced to it), the slots it holds, and the queue's stored per-partition
+    budget. `-` in the budget column means the queue carries none, so the
+    partition is bounded only by the queue's own cap.
+
+    The population is the partitions holding work this instant, never every
+    partition the queue has ever seen: an idle partition's bucket is reclaimed
+    and holds nothing to report. Read-only, and bounded per page: the last
+    line prints the cursor for the next page when one exists.
+    """
+    settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
+    asyncio.run(
+        _queues_partitions(settings, name, limit, after, pg_provider_ref=pg_credential_provider)
+    )
+
+
+async def _queues_partitions(
+    settings: TaskQSettings,
+    name: str,
+    limit: int,
+    after: str | None,
+    *,
+    pg_provider_ref: str | None = None,
+) -> None:
+    async with cli_pg_connection(
+        settings,
+        pg_provider_ref=pg_provider_ref,
+        close_label="queues-partitions",
+        allow_pooled_fallback=True,
+    ) as conn:
+        try:
+            page = await fetch_queue_partitions(
+                conn, schema=settings.schema_name, queue=name, limit=limit, after=after
+            )
+        except ValueError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from exc
+    _print_queue_partitions(
+        page,
+        queue=name,
+        limit=limit,
+        resumed=after is not None,
+        pg_provider_ref=resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider),
+    )
+
+
+def _print_queue_partitions(
+    page: QueuePartitionPage,
+    *,
+    queue: str,
+    limit: int,
+    resumed: bool,
+    pg_provider_ref: str | None,
+) -> None:
+    """Render one page of partition occupancy, plus the next page's cursor."""
+    if not page.partitions:
+        if resumed:
+            typer.echo("no partitions holding slots remain after this cursor")
+        else:
+            typer.echo(
+                f"no partition of queue {queue!r} is holding slots right now "
+                "(a partition appears here on its first admitted claim)"
+            )
+        return
+    digest_width = max(
+        len("partition"),
+        max(len(p.partition_digest[:QUEUE_PARTITION_DIGEST_LOG_CHARS]) for p in page.partitions),
+    )
+    header = f"{'partition':{digest_width}}  held  max_per_key"
+    typer.echo(header)
+    for partition in page.partitions:
+        budget = (
+            "-"
+            if partition.max_concurrent_per_key is None
+            else str(partition.max_concurrent_per_key)
+        )
+        digest = partition.partition_digest[:QUEUE_PARTITION_DIGEST_LOG_CHARS]
+        typer.echo(f"{digest:{digest_width}}  {partition.held_slots:>4}  {budget}")
+    if page.next_after is not None:
+        next_command = append_shell_option(
+            f"taskq queues partitions {queue} --limit {limit} --after {page.next_after}",
+            PG_CREDENTIAL_PROVIDER_FLAG,
+            pg_provider_ref,
+        )
+        typer.echo("")
+        typer.echo(f"next page: {next_command}")
 
 
 @queues_app.command("pause")

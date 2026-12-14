@@ -9,8 +9,7 @@ their surface is a versioned contract, not an implementation detail:
 layers of it.
 
 * **The function set** — ``taskq.insights.__all__``'s fetch surface is
-  exactly the eight functions the docs guide documents. A removal or a
-  rename reds here.
+  exactly the set the docs guide documents. A removal or a rename reds here.
 * **The signatures** — every function's parameter names, kinds and
   defaults, because an operator calls them keyword-only from a pinned
   script. A renamed keyword, a changed default, a parameter demoted to
@@ -43,6 +42,7 @@ import pytest
 
 import taskq.insights as insights_mod  # pyright: ignore[reportPrivateUsage]  # Why: the contract renders the module's own SQL templates, never a restated copy.
 from taskq.insights import (
+    QUEUE_PARTITIONS_DEFAULT_LIMIT,
     _build_cron_ledger_sql,
     _build_wait_sql,
 )
@@ -64,12 +64,17 @@ _PG_IMAGE = os.environ.get("TASKQ_TEST_PG_IMAGE") or "postgres:18-alpine"
 _FUNCTION_SET = {
     "INSIGHTS_CONTRACT_VERSION",
     "INSIGHTS_WINDOWS",
+    "QUEUE_PARTITIONS_DEFAULT_LIMIT",
+    "QUEUE_PARTITIONS_LIMIT_CEILING",
+    "QueuePartitionOccupancy",
+    "QueuePartitionPage",
     "StrandedActorJobs",
     "fetch_actor_backlog",
     "fetch_cron_ledger",
     "fetch_drain_estimates",
     "fetch_overprovisioning",
     "fetch_queue_imbalance",
+    "fetch_queue_partitions",
     "fetch_stranded_jobs",
     "fetch_wait_distribution",
     "fetch_worker_busy_ratio",
@@ -100,6 +105,15 @@ _FUNCTION_CONTRACTS: dict[str, tuple[tuple[str, ...], dict[str, Any]]] = {
     ),
     "fetch_drain_estimates": (("conn",), {"schema": _NO_DEFAULT, "window": _NO_DEFAULT}),
     "fetch_cron_ledger": (("conn",), {"schema": _NO_DEFAULT, "window": _NO_DEFAULT}),
+    "fetch_queue_partitions": (
+        ("conn",),
+        {
+            "schema": _NO_DEFAULT,
+            "queue": _NO_DEFAULT,
+            "limit": QUEUE_PARTITIONS_DEFAULT_LIMIT,
+            "after": None,
+        },
+    ),
     "fetch_stranded_jobs": (
         ("conn",),
         {
@@ -219,6 +233,16 @@ _ROW_CONTRACTS: dict[str, list[tuple[str, str]]] = {
         ("stamp_unresolved_cnt", "int8"),
         ("stamp_unresolved_flow_ids", "text[]"),
     ],
+    # The partition page's cursor rides as its raw bucket name: the fetcher
+    # derives ``next_after`` from the last kept row, and the statement's
+    # keyset condition compares against it. The digest column is the row's
+    # operator-facing identity; log lines carry its bounded prefix.
+    "fetch_queue_partitions": [
+        ("bucket_name", "text"),
+        ("partition_digest", "text"),
+        ("held_slots", "int4"),
+        ("max_concurrent_per_key", "int4"),
+    ],
 }
 
 
@@ -238,6 +262,7 @@ def _render_statements(schema: str) -> dict[str, str]:
         "fetch_stranded_jobs(workflows_enabled=False)": m._STRANDED_JOBS_CORE_SQL.format(
             schema=schema
         ),  # pyright: ignore[reportPrivateUsage]
+        "fetch_queue_partitions": m._build_partition_occupancy_sql(schema),  # pyright: ignore[reportPrivateUsage]
     }
 
 

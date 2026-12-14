@@ -23,6 +23,7 @@ from taskq._fire_policy import (
 )
 from taskq.backend._protocol import JobId
 from taskq.backend.clock import SystemClock
+from taskq.constants import QUEUE_PARTITION_CONCURRENCY_PREFIX
 from taskq.cron import (
     DST_STRATEGIES,
     DstStrategy,
@@ -129,6 +130,28 @@ _RATE_LIMITS_SQL = (
     f"LIMIT {_RATE_LIMITS_PAGE_SIZE}"
 )
 
+
+def _not_a_partition_bucket(alias: str) -> str:
+    """Predicate keeping the dynamic per-partition tenant buckets off a page.
+
+    Admission materialises one bucket per admitted fairness key and reconciles
+    them on its own lazy path, so the namespace is high-cardinality and grows
+    with tenants, not with configuration. This legacy page lists configured and
+    operator-declared reservations only; the partitions have their own bounded
+    listing on the queue pages. The prefix and its length come from the owning
+    constant, so the predicate cannot drift from the namespace it excludes.
+
+    The same predicate is reservation_slots_non_partition_idx's partial
+    predicate: spelling it here is what lets both reservations statements seek
+    the declared rows instead of walking (and discarding) the partition rows,
+    so a change to this predicate belongs with that migration.
+    """
+    return (
+        f"left({alias}.bucket_name, {len(QUEUE_PARTITION_CONCURRENCY_PREFIX)}) "
+        f"<> '{QUEUE_PARTITION_CONCURRENCY_PREFIX}'"
+    )
+
+
 _RESERVATIONS_SQL = (
     "SELECT bucket_name, "
     # Match ConcurrencyReservation.peek()'s drain accounting: a free draining
@@ -137,6 +160,10 @@ _RESERVATIONS_SQL = (
     "count(*) FILTER (WHERE job_id IS NULL AND NOT draining) AS free_count, "
     "count(*) AS total_slots "
     'FROM "{schema}".reservation_slots '
+    # The per-partition tenant buckets are excluded here: they are dynamic and
+    # high-cardinality, and listing them would crowd the queue caps and
+    # user-declared reservations this page exists for off its bounded page.
+    f"WHERE {_not_a_partition_bucket('reservation_slots')} "
     "GROUP BY bucket_name ORDER BY bucket_name "
     f"LIMIT {_RESERVATIONS_PAGE_SIZE}"
 )
@@ -155,6 +182,9 @@ _HELD_SLOTS_SQL = (
     'LEFT JOIN "{schema}".jobs r '
     "ON r.id = rs.job_id AND rs.held_by_worker_id IS NULL AND rs.lease_expires_at IS NULL "
     "WHERE rs.job_id IS NOT NULL "
+    # The same partition-namespace exclusion as the bucket summary above: a
+    # held slot of a tenant partition belongs to the queue pages, not here.
+    f"AND {_not_a_partition_bucket('rs')} "
     "ORDER BY rs.bucket_name, rs.slot_index "
     f"LIMIT {_HELD_SLOTS_PAGE_SIZE}"
 )
@@ -1111,11 +1141,15 @@ def register(router: APIRouter) -> None:
         reservation_primitives = [
             res
             for res in rl_registry.reservations.values()
-            if res.schema == schema and not res.keyed
+            if res.schema == schema
+            and not res.keyed
+            and not res.name.startswith(QUEUE_PARTITION_CONCURRENCY_PREFIX)
         ]
 
         for name, prim in sorted(rl_registry.reservations.items()):
-            if prim.schema != schema:
+            # Admission publishes live partition reservations into this same
+            # registry. They are dynamic occupancy, not configured reservations.
+            if prim.schema != schema or name.startswith(QUEUE_PARTITION_CONCURRENCY_PREFIX):
                 continue
             configured_reservations.append(
                 {

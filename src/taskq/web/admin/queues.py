@@ -14,10 +14,12 @@ from jinja2 import Environment
 
 from taskq.backend._dispatch import (
     set_queue_max_concurrent,  # pyright: ignore[reportPrivateUsage]  # Why: the operator-grade queue-cap seam (name rule, cap guard, row + slot-bucket transaction and cache invalidation live with the write); the worker's wrapper would violate the admin package's import boundary.
+    set_queue_max_concurrent_per_key,  # pyright: ignore[reportPrivateUsage]  # Why: the operator-grade per-partition cap seam (the round-robin requirement is enforced by the write itself); the worker's wrapper would violate the admin package's import boundary.
     set_queue_paused,  # pyright: ignore[reportPrivateUsage]  # Why: the operator-grade queue-pause seam (validation + cache invalidation live with the row write); importing the worker's wrapper instead would violate the admin package's import boundary.
 )
 from taskq.backend._protocol import _validate_queue_name  # pyright: ignore[reportPrivateUsage]  # Why: the HTTP boundary applies the canonical queue-name rule before checking out a connection.
-from taskq.constants import MAX_QUEUE_MAX_CONCURRENT
+from taskq.constants import MAX_QUEUE_MAX_CONCURRENT, QUEUE_PARTITION_DIGEST_LOG_CHARS
+from taskq.insights import fetch_queue_partitions
 from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
@@ -25,6 +27,7 @@ from taskq.web.admin._audit import (
     ACTION_QUEUE_PAUSE,
     ACTION_QUEUE_RESUME,
     ACTION_QUEUE_SET_MAX_CONCURRENT,
+    ACTION_QUEUE_SET_MAX_CONCURRENT_PER_KEY,
     TARGET_TYPE_QUEUE,
     record_admin_action,
 )
@@ -54,6 +57,12 @@ _ALLOWED_STATUSES: frozenset[str] = frozenset(
 _PAGE_SIZE: int = 100
 _FETCH_SIZE: int = _PAGE_SIZE + 1
 
+# The queue detail page renders one page of the queue's active partitions. The
+# read is keyset-paginated over complete partitions (the insights layer's own
+# bound and ceiling apply), so a busy tenant population pages rather than
+# stretches the page.
+_QUEUE_PARTITIONS_PAGE_SIZE: int = 20
+
 # A read-only page with no filters bounds each roll-up's row count like
 # the batches page: one row per queue, capped. The overview GROUP BY takes
 # the same cap: high queue-label cardinality is unbounded otherwise.
@@ -79,9 +88,10 @@ _QUEUE_CONFIG_SQL = (
 # census above is bounded and contributes the population (and the pause state
 # that ranks it); this read is what the page actually shows, keyed by the
 # displayed names, so a queue that fell outside the census still renders its
-# real pause state and cap instead of a default that disagrees with the table.
+# real pause state and caps instead of a default that disagrees with the table.
 _QUEUE_STATE_SQL = (
-    'SELECT name, paused_at, max_concurrent FROM "{schema}".queues WHERE name = ANY($1::text[])'
+    "SELECT name, paused_at, max_concurrent, max_concurrent_per_key "
+    'FROM "{schema}".queues WHERE name = ANY($1::text[])'
 )
 
 # Occupancy of those queues' cap buckets. A cap IS a leased-slot bucket named
@@ -292,13 +302,13 @@ def _merge_queue_rows(
     return sorted(queues, key=_overview_rank)[:_QUEUE_ROW_CAP], truncated
 
 
-def _parse_max_concurrent_form(form: Mapping[str, Any]) -> int | None:
-    """The cap the operator submitted, or ``None`` for clear-to-unlimited.
+def _parse_cap_form(form: Mapping[str, Any], *, field: str, label: str) -> int | None:
+    """The cap the operator submitted in *field*, or ``None`` for clear.
 
     ``None`` is only ever the explicit ``action=clear`` button, never an empty
-    field: raising a queue to unlimited is a capacity increase that can
-    overwhelm whatever the cap was protecting, so it must be a deliberate
-    click rather than the shape of a half-filled form.
+    field: raising a cap to unlimited is a capacity increase that can overwhelm
+    whatever the cap was protecting, so it must be a deliberate click rather
+    than the shape of a half-filled form.
 
     Deliberately stricter than :func:`int`: only a bounded ASCII digit string
     inside the practical leased-slot ceiling
@@ -308,6 +318,11 @@ def _parse_max_concurrent_form(form: Mapping[str, Any]) -> int | None:
     error. The bound is checked before the conversion because CPython
     refuses to convert a very long digit string (``ValueError``, i.e. a
     500) rather than returning a number.
+
+    *field* and *label* are the submitted field's name and the form's own name
+    for it: the queue cap and the per-partition cap are the same shape of
+    input with the same ceiling, and their error messages must name the field
+    the operator actually filled in.
     """
     action = form.get("action")
     if action == "clear":
@@ -315,9 +330,9 @@ def _parse_max_concurrent_form(form: Mapping[str, Any]) -> int | None:
     if action != "set":
         raise HTTPException(
             status_code=400,
-            detail="unsupported max-concurrent action; submit action=set or action=clear",
+            detail=f"unsupported {label} action; submit action=set or action=clear",
         )
-    raw = form.get("max_concurrent")
+    raw = form.get(field)
     text = raw.strip() if isinstance(raw, str) else ""
     if text.isascii() and text.isdigit() and len(text) <= len(str(MAX_QUEUE_MAX_CONCURRENT)):
         cap = int(text)
@@ -327,7 +342,7 @@ def _parse_max_concurrent_form(form: Mapping[str, Any]) -> int | None:
     raise HTTPException(
         status_code=400,
         detail=(
-            f"max_concurrent must be a whole number between 1 and {MAX_QUEUE_MAX_CONCURRENT} "
+            f"{field} must be a whole number between 1 and {MAX_QUEUE_MAX_CONCURRENT} "
             f"(got {shown!r}); use the Unlimited button to remove the cap"
         ),
     )
@@ -394,6 +409,9 @@ def register(router: APIRouter) -> None:
             state = state_by_queue.get(name)
             q["paused_at"] = state["paused_at"] if state is not None else None
             q["max_concurrent"] = state["max_concurrent"] if state is not None else None
+            q["max_concurrent_per_key"] = (
+                state["max_concurrent_per_key"] if state is not None else None
+            )
             slots = cap_slots_by_bucket.get(queue_concurrency_reservation_name(name))
             q["held_count"] = int(slots["held_count"]) if slots is not None else 0
             q["draining_count"] = int(slots["draining_count"]) if slots is not None else 0
@@ -560,7 +578,9 @@ def register(router: APIRouter) -> None:
             _validate_queue_name(queue)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
-        max_concurrent = _parse_max_concurrent_form(await request.form())
+        max_concurrent = _parse_cap_form(
+            await request.form(), field="max_concurrent", label="max-concurrent"
+        )
         async with pool.acquire() as conn, conn.transaction():
             try:
                 await set_queue_max_concurrent(conn, queue, max_concurrent, schema=schema)
@@ -592,6 +612,64 @@ def register(router: APIRouter) -> None:
         # place rather than requiring a second navigation.
         return RedirectResponse(url=f"{base_path}/queues/{quote(queue, safe='')}", status_code=303)
 
+    @router.post("/queues/{queue:path}/max-concurrent-per-key")
+    async def queue_set_max_concurrent_per_key(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+        queue: str,
+        request: Request,
+        _actions: None = Depends(require_actions_enabled),
+        _csrf: None = Depends(validate_csrf),
+        pool: BoundedPool = Depends(get_admin_pool),
+        schema: str = Depends(get_schema),
+        base_path: str = Depends(get_base_path),
+        principal: Any = Depends(get_principal),
+    ) -> RedirectResponse:
+        """Set or clear a queue's per-partition (per fairness key) budget.
+
+        A budget only binds under round-robin dispatch, so the seam refuses one
+        on an absent or strict-FIFO queue. That refusal is answered as a 400
+        naming the fix (set the mode first) rather than surfaced as a 500 or
+        silently swallowed: the operator asked for a capacity change that did
+        not happen, and only the message can tell them which.
+
+        The write holds no slot rows: partition buckets are materialised lazily
+        by admission and reconciled against this stored value, so the change is
+        one ``queues`` row update plus its audit row, committed together.
+        """
+        parse_text_filter(queue, "queue")
+        try:
+            _validate_queue_name(queue)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        max_concurrent_per_key = _parse_cap_form(
+            await request.form(), field="max_concurrent_per_key", label="max-concurrent-per-key"
+        )
+        async with pool.acquire() as conn, conn.transaction():
+            try:
+                await set_queue_max_concurrent_per_key(
+                    conn, queue, max_concurrent_per_key, schema=schema
+                )
+            except ValueError as exc:
+                # The seam owns the round-robin rule (it decides it in the
+                # write itself); the message names the fix, and nothing has
+                # been written.
+                raise HTTPException(status_code=400, detail=str(exc)) from None
+            await record_admin_action(
+                conn,
+                schema=schema,
+                principal=principal,
+                action=ACTION_QUEUE_SET_MAX_CONCURRENT_PER_KEY,
+                target_type=TARGET_TYPE_QUEUE,
+                target_id=queue,
+                detail={"max_concurrent_per_key": max_concurrent_per_key, "queue": queue},
+            )
+        logger.info(
+            "admin-queue-max-concurrent-per-key-set",
+            kind="admin_queue_set_max_concurrent_per_key",
+            queue=queue,
+            max_concurrent_per_key=max_concurrent_per_key,
+        )
+        return RedirectResponse(url=f"{base_path}/queues/{quote(queue, safe='')}", status_code=303)
+
     @router.get("/queues/{queue:path}", response_class=HTMLResponse)
     async def queue_detail(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
         queue: str,
@@ -606,11 +684,14 @@ def register(router: APIRouter) -> None:
         cursor_at: str | None = Query(default=None),
         cursor_id: str | None = Query(default=None),
         cursor_dir: str = Query(default="next"),
+        partitions_after: str | None = Query(default=None),
     ) -> HTMLResponse:
         # The undeclared-param refusal first (the /queues overview's own
         # contract): a param this signature does not name would be dropped
         # and the page served 200 as if the ask did not exist.
-        reject_unknown_query_params(request, ("status", "cursor_at", "cursor_id", "cursor_dir"))
+        reject_unknown_query_params(
+            request, ("status", "cursor_at", "cursor_id", "cursor_dir", "partitions_after")
+        )
         # The queue name from the path binds as a text parameter in every
         # query below - the same NUL guard the list filters apply, or a
         # %00 in the URL is an opaque driver 500.
@@ -636,6 +717,11 @@ def register(router: APIRouter) -> None:
             cursor_at = None
         if cursor_id == "":
             cursor_id = None
+        if partitions_after == "":
+            # The jobs cursor's own convention: an empty parameter is the
+            # link's way of saying "first page", not a cursor the read would
+            # otherwise refuse.
+            partitions_after = None
 
         parsed_at: datetime | None = None
         parsed_id: uuid.UUID | None = None
@@ -679,6 +765,20 @@ def register(router: APIRouter) -> None:
                     queue,
                     status,
                 )
+            try:
+                partitions_page = await fetch_queue_partitions(
+                    conn,
+                    schema=schema,
+                    queue=queue,
+                    limit=_QUEUE_PARTITIONS_PAGE_SIZE,
+                    after=partitions_after,
+                )
+            except ValueError as exc:
+                # A partition cursor the page cannot have produced (a hand-edited
+                # URL, a stale link from another queue) restarts nothing and
+                # answers nothing: refusing it is the honest response, and the
+                # read is the one place that owns the cursor's shape.
+                raise HTTPException(status_code=400, detail=str(exc)) from None
 
         # Direction-aware truncation and flags (the jobs page's shape): a
         # forward fetch serves its first page-worth; a backward fetch (the
@@ -730,8 +830,16 @@ def register(router: APIRouter) -> None:
             mode_label=mode_label,
             paused_at=state["paused_at"] if state is not None else None,
             max_concurrent=state["max_concurrent"] if state is not None else None,
+            max_concurrent_per_key=(state["max_concurrent_per_key"] if state is not None else None),
             held_count=int(cap_slots["held_count"]) if cap_slots is not None else 0,
             draining_count=int(cap_slots["draining_count"]) if cap_slots is not None else 0,
+            partitions=partitions_page.partitions,
+            partitions_next_after=partitions_page.next_after,
+            partitions_paged=partitions_after is not None,
+            # The digest prefix every operator surface shows (the page, the CLI,
+            # the partition's log lines): one width, derived from the constant
+            # that owns it rather than sliced by a literal in the template.
+            partition_digest_chars=QUEUE_PARTITION_DIGEST_LOG_CHARS,
             csrf_token=csrf_token,
             admin_actions_enabled=settings.admin_actions_enabled,
             max_queue_cap=MAX_QUEUE_MAX_CONCURRENT,

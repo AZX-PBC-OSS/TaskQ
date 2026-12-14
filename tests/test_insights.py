@@ -20,6 +20,7 @@ eligibility evidence).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import uuid
@@ -35,7 +36,13 @@ import pytest
 # production SQL text, so it needs the module object).
 import taskq.insights as insights_mod  # pyright: ignore[reportPrivateUsage]
 from taskq._ids import new_job_id, new_uuid
+from taskq.backend._dispatch import set_queue_max_concurrent_per_key, set_queue_mode
+from taskq.constants import (
+    normalize_fairness_key,
+    queue_partition_bucket_name,
+)
 from taskq.insights import (
+    QUEUE_PARTITIONS_LIMIT_CEILING,
     _build_cron_ledger_sql,
     _build_drain_sql,
     _build_queue_imbalance_sql,
@@ -45,10 +52,12 @@ from taskq.insights import (
     fetch_drain_estimates,
     fetch_overprovisioning,
     fetch_queue_imbalance,
+    fetch_queue_partitions,
     fetch_wait_distribution,
     fetch_worker_busy_ratio,
 )
 from taskq.migrate import apply_pending
+from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.settings import WorkerSettings
 from taskq.testing._shared_containers import (
     creator_labels,
@@ -56,6 +65,7 @@ from taskq.testing._shared_containers import (
     with_ephemeral_data,
 )
 from taskq.timescale import enable_hypertables
+from tests._dispatch_explain import plan_nodes
 
 pytestmark = [pytest.mark.integration, pytest.mark.timescale]
 
@@ -437,11 +447,14 @@ async def _seed_bulk_corpus(conn: asyncpg.Connection, schema: str) -> None:
 # ── EXPLAIN machinery ───────────────────────────────────────────────────
 
 
-async def _explain(conn: asyncpg.Connection, sql: str, *args: object) -> dict[str, Any]:
+async def _explain(
+    conn: asyncpg.Connection, sql: str, *args: object, analyze: bool = False
+) -> dict[str, Any]:
     """The ROOT plan node of ``EXPLAIN (FORMAT JSON)`` for *sql* (the
     statement yields a one-element JSON array whose object carries the
     tree under ``Plan``)."""
-    rows = await conn.fetch("EXPLAIN (FORMAT JSON) " + sql, *args)
+    prefix = "EXPLAIN (ANALYZE, FORMAT JSON) " if analyze else "EXPLAIN (FORMAT JSON) "
+    rows = await conn.fetch(prefix + sql, *args)
     payload = rows[0][0]
     arr = payload if isinstance(payload, list) else json.loads(payload)
     return arr[0]["Plan"]
@@ -909,6 +922,282 @@ async def test_cron_ledger_includes_archived_fires(matrix: tuple[asyncpg.Connect
     assert mine["fires_window"] == 1
     assert mine["cleared_window"] == 1  # archived rows are terminal by definition
     assert mine["outstanding"] == 0
+
+
+# ── Round-robin partition occupancy ────────────────────────────────
+#
+# One question, one queue: which fairness-key partitions are holding its
+# per-partition budget right now, and how much of it. The population is the
+# buckets that hold LIVE leases (the units the claim-time damper charges),
+# and the page boundary is a partition boundary - a page of N partitions
+# carries N complete counts, never a bucket sliced mid-way.
+
+
+async def _seed_partition_bucket(
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    queue: str,
+    fairness_key: str | None,
+    held: int,
+    free: int = 0,
+    expired: int = 0,
+) -> str:
+    """One partition bucket as admission materialises it.
+
+    *held* rows carry a live worker lease, *expired* rows carry a lease that
+    has run out (a crashed worker's slots, awaiting reclaim), and *free* rows
+    are the unleased surplus of the bucket's materialised budget. Returns the
+    bucket name, which is the partition's key in ``reservation_slots``.
+    """
+    bucket = queue_partition_bucket_name(queue, normalize_fairness_key(fairness_key))
+    now = datetime.now(UTC)
+    live_lease = now + timedelta(seconds=60)
+    stale_lease = now - timedelta(seconds=60)
+    slots: list[tuple[int, uuid.UUID | None, uuid.UUID | None, datetime | None]] = []
+    index = 0
+    for _ in range(held):
+        slots.append((index, new_uuid(), new_uuid(), live_lease))
+        index += 1
+    for _ in range(expired):
+        slots.append((index, new_uuid(), new_uuid(), stale_lease))
+        index += 1
+    for _ in range(free):
+        slots.append((index, None, None, None))
+        index += 1
+    if slots:
+        await conn.executemany(
+            f'INSERT INTO "{schema}".reservation_slots '
+            "(bucket_name, slot_index, job_id, held_by_worker_id, acquired_at, "
+            "lease_expires_at, keyed) "
+            "VALUES ($1, $2, $3, $4, clock_timestamp(), $5, true)",
+            [
+                (bucket, index, job_id, worker_id, lease)
+                for index, job_id, worker_id, lease in slots
+            ],
+        )
+    return bucket
+
+
+async def _seed_partition_policy(
+    conn: asyncpg.Connection, schema: str, *, queue: str, cap: int | None
+) -> None:
+    """A round-robin queue carrying *cap* as its per-partition budget."""
+    await set_queue_mode(conn, queue, "round_robin", schema=schema)
+    await set_queue_max_concurrent_per_key(conn, queue, cap, schema=schema)
+
+
+async def test_queue_partitions_lists_the_partitions_holding_work(
+    plain_env: tuple[asyncpg.Connection, str],
+) -> None:
+    """One row per partition holding LIVE leases on this queue only: the
+    digest is the hash of the fairness key (never the key), the held count is
+    the live leases, and the budget is the queue's stored cap.
+
+    The exclusions are the population's definition, so they are asserted
+    together: an expired lease is free capacity (the damper's own rule); a
+    bucket holding nothing is not occupying the queue; and another queue's
+    partitions are another queue's question.
+    """
+    conn, schema = plain_env
+    await _seed_partition_policy(conn, schema, queue="tenants", cap=4)
+    live_bucket = await _seed_partition_bucket(
+        conn, schema, queue="tenants", fairness_key="acme", held=3, free=1
+    )
+    saturated_bucket = await _seed_partition_bucket(
+        conn, schema, queue="tenants", fairness_key="globex", held=4
+    )
+    await _seed_partition_bucket(
+        conn, schema, queue="tenants", fairness_key="initech", held=0, expired=2, free=2
+    )
+    await _seed_partition_bucket(conn, schema, queue="tenants", fairness_key=None, held=0, free=4)
+    await _seed_partition_bucket(conn, schema, queue="other", fairness_key="acme", held=2)
+
+    page = await fetch_queue_partitions(conn, schema=schema, queue="tenants")
+
+    by_digest = {p.partition_digest: p for p in page.partitions}
+    acme_digest = hashlib.sha256(b"acme").hexdigest()
+    globex_digest = hashlib.sha256(b"globex").hexdigest()
+    assert set(by_digest) == {acme_digest, globex_digest}, (
+        "the population must be this queue's partitions holding live leases: "
+        f"got {sorted(by_digest)}"
+    )
+    assert by_digest[acme_digest].held_slots == 3, "free slots are not capacity in use"
+    assert by_digest[globex_digest].held_slots == 4
+    assert {p.max_concurrent_per_key for p in page.partitions} == {4}
+    assert page.next_after is None, "a page under the limit must not offer another"
+    assert all("acme" not in bucket for bucket in (live_bucket, saturated_bucket)), (
+        "the raw fairness key must never reach a bucket name"
+    )
+
+
+async def test_queue_partitions_paginates_whole_partitions(
+    plain_env: tuple[asyncpg.Connection, str],
+) -> None:
+    """A keyset walk over five partitions, two at a time: every page carries
+    complete counts (a slot count is never sliced by the page boundary), no
+    partition repeats, and the walk ends with no cursor."""
+    conn, schema = plain_env
+    await _seed_partition_policy(conn, schema, queue="paged", cap=5)
+    seeded: dict[str, int] = {}
+    for tenant in range(5):
+        # Distinct held counts so a split bucket is a wrong number, not just a
+        # duplicate row: this is the assertion the whole-bucket boundary needs.
+        bucket = await _seed_partition_bucket(
+            conn, schema, queue="paged", fairness_key=f"tenant-{tenant}", held=tenant + 1
+        )
+        seeded[bucket] = tenant + 1
+
+    seen: dict[str, int] = {}
+    after: str | None = None
+    pages = 0
+    while True:
+        page = await fetch_queue_partitions(
+            conn, schema=schema, queue="paged", limit=2, after=after
+        )
+        pages += 1
+        for partition in page.partitions:
+            digest = partition.partition_digest
+            assert digest not in seen, "a partition repeated across pages"
+            seen[digest] = partition.held_slots
+        after = page.next_after
+        if after is None:
+            break
+        assert pages < 10, "the keyset walk never terminated"
+
+    assert pages == 3, f"five partitions at two per page is three pages, got {pages}"
+    assert seen == {bucket.rsplit(":", 1)[-1]: held for bucket, held in seeded.items()}, (
+        "every partition must appear exactly once, with its whole held count"
+    )
+
+
+async def test_queue_partitions_reports_cleared_and_never_set_budgets(
+    plain_env: tuple[asyncpg.Connection, str],
+) -> None:
+    """A partition whose bucket outlives its budget reads ``NULL``, not a
+    stale number: the cap can be cleared while the bucket's holders finish,
+    and a row showing the old budget would describe a limit nothing enforces.
+
+    A queue with no stored row at all reads ``NULL`` for the same reason: it
+    carries no per-partition budget.
+    """
+    conn, schema = plain_env
+    await _seed_partition_policy(conn, schema, queue="retired", cap=3)
+    await _seed_partition_bucket(conn, schema, queue="retired", fairness_key="old", held=2)
+    await _seed_partition_policy(conn, schema, queue="retired", cap=None)
+    await _seed_partition_bucket(conn, schema, queue="unbudgeted", fairness_key="x", held=1)
+
+    retired = await fetch_queue_partitions(conn, schema=schema, queue="retired")
+    unbudgeted = await fetch_queue_partitions(conn, schema=schema, queue="unbudgeted")
+
+    assert [p.max_concurrent_per_key for p in retired.partitions] == [None]
+    assert [p.held_slots for p in retired.partitions] == [2]
+    assert [p.max_concurrent_per_key for p in unbudgeted.partitions] == [None]
+
+
+class _NoStatementConn:
+    """A connection whose only job is to prove validation ran first."""
+
+    async def fetch(self, query: str, *args: object) -> list[dict[str, object]]:
+        raise AssertionError(f"validation must refuse before any statement: {query!r}")
+
+
+@pytest.mark.parametrize("limit", [0, -1, QUEUE_PARTITIONS_LIMIT_CEILING + 1])
+async def test_queue_partitions_rejects_a_limit_outside_its_bound(limit: int) -> None:
+    """The page bound is a hard ceiling, and an over-limit request is
+    refused rather than clamped: a caller that asked for 500 partitions must
+    never render 200 as if that were the whole population."""
+    with pytest.raises(ValueError, match="limit must be between"):
+        await fetch_queue_partitions(  # pyright: ignore[reportArgumentType]  # Why: the validation must precede the statement, so a connection that cannot run one is the seam.
+            _NoStatementConn(), schema="taskq", queue="q", limit=limit
+        )
+
+
+async def test_queue_partitions_refuses_a_foreign_cursor() -> None:
+    """A cursor from another queue (or any other bucket) restarts nothing:
+    answering it with an empty page would read as "no partitions" and hide
+    the caller's bug."""
+    foreign = queue_partition_bucket_name("other", "tenant")
+    for after in (foreign, "not-a-bucket", queue_concurrency_reservation_name("q")):
+        with pytest.raises(ValueError, match="partition cursor"):
+            await fetch_queue_partitions(  # pyright: ignore[reportArgumentType]  # Why: the refusal must precede the statement, so a connection that cannot run one is the seam.
+                _NoStatementConn(), schema="taskq", queue="q", after=after
+            )
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    ["", ":", ":not-a-digest", f":{'a' * 64}:extra"],
+    ids=["missing-separator", "missing-digest", "malformed-digest", "extra-segment"],
+)
+async def test_queue_partitions_refuses_a_malformed_cursor_for_the_same_queue(
+    suffix: str,
+) -> None:
+    """A same-queue prefix alone does not make a cursor one this fetcher
+    could have returned. Refuse malformed shapes before their keyset filter
+    can produce a plausible but empty page."""
+    after = f"taskq:global:partition:q{suffix}"
+
+    with pytest.raises(ValueError, match="partition cursor"):
+        await fetch_queue_partitions(  # pyright: ignore[reportArgumentType]  # Why: the refusal must precede the statement, so a connection that cannot run one is the seam.
+            _NoStatementConn(), schema="taskq", queue="q", after=after
+        )
+
+
+async def test_queue_partitions_read_is_served_by_the_partition_held_index(
+    plain_env: tuple[asyncpg.Connection, str],
+) -> None:
+    """The read walks ``reservation_slots_partition_held_idx``: its predicate
+    is repeated verbatim (a partial index serves a query only when the planner
+    can prove the query implies it) and its leading queue-segment expression is
+    the equality seek.
+
+    ``enable_seqscan`` is off so the assertion is about the access path the
+    index makes possible, not about this table being small enough for the
+    planner to prefer a heap scan; the setting is restored whatever the plan
+    says.
+    """
+    conn, schema = plain_env
+    for tenant in range(40):
+        await _seed_partition_bucket(
+            conn, schema, queue="explain-q", fairness_key=f"tenant-{tenant}", held=3, free=2
+        )
+    await conn.execute("SET enable_seqscan = off")
+    try:
+        root = await _explain(
+            conn,
+            insights_mod._build_partition_occupancy_sql(schema),
+            "explain-q",
+            None,
+            21,
+            analyze=True,
+        )
+    finally:
+        await conn.execute("RESET enable_seqscan")
+
+    nodes = [root]
+    index_names: set[str] = set()
+    while nodes:
+        node = nodes.pop()
+        if "Index Name" in node:
+            index_names.add(node["Index Name"])
+        nodes.extend(node.get("Plans", []))
+    assert "reservation_slots" not in _seq_scan_relations(root), (
+        f"the partition read fell back to a heap scan:\n{json.dumps(root)[:4000]}"
+    )
+    assert "reservation_slots_partition_held_idx" in index_names, (
+        "the read must be served by the partition-held index, not another path: "
+        f"got {sorted(index_names)}\n{json.dumps(root)[:4000]}"
+    )
+    slot_nodes = [node for node in plan_nodes(root) if node.relation == "reservation_slots"]
+    examined = sum((node.rows + node.rows_removed) * node.loops for node in slot_nodes)
+    # Sorted aggregation needs one row beyond the last group to detect its end.
+    assert examined <= 21 * 3 + 1, (
+        "the grouped read must stop after the 20 requested partitions plus its "
+        f"overfetch bucket and one group-boundary lookahead, not aggregate all 40 "
+        f"first; examined {examined:.0f} "
+        f"slot rows:\n{json.dumps(root)[:4000]}"
+    )
 
 
 # ── EXPLAIN pins ────────────────────────────────────────────────────────
