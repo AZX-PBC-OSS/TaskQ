@@ -1576,6 +1576,38 @@ import paths can never diverge.
 
 ## Breaking API changes
 
+### `migrate.apply_pending_locked`: `pg_provider` lifecycle opt-in and `direct_tls` `ValueError`
+
+> **Unreleased.** Additive for callers adopting `pg_provider=` /
+> `close_pg_provider=`. Breaking for programmatic callers that bypass
+> `TaskQSettings` and catch `SystemExit` (or match `"migration failed, aborting
+> startup"`) for a static-DSN `direct_tls=True` misconfiguration.
+
+`apply_pending_locked` now accepts `pg_provider=` (mutually exclusive with
+`conn` and `conn_factory`, requires `dsn`) and `close_pg_provider=False`
+(explicit opt-in to bounded, cancellation-safe LIFO teardown after the owned
+connection closes, matching `TaskQ(close_pg_provider=True)`).
+
+To enforce one pre-ownership validation boundary across both DSN sources,
+`direct_tls=True` validation now runs before entering the migration `try` block
+on the static-DSN path as well as the `pg_provider` path:
+
+- **Previously:** passing `direct_tls=True` with a static DSN whose `sslmode`
+  is missing or `disable` raised `ValueError` inside `asyncpg.connect(...)`,
+  which `apply_pending_locked` caught and converted to
+  `SystemExit("migration failed, aborting startup: ...")`.
+- **Now:** invalid `direct_tls=True` on either static or provider-backed DSN
+  escapes directly as `ValueError` before any credential fetch, connection
+  open, or provider ownership transfer (alongside `TypeError` for a non-`bool`
+  `close_pg_provider` and `ValueError` for invalid connection-source
+  combinations or `close_pg_provider=True` without `pg_provider`).
+
+Settings-driven CLI/UI callers (`taskq ui serve --migrate`) are unaffected
+because `TaskQSettings` already rejects the conflict at settings load.
+Programmatic startup wrappers that call `apply_pending_locked` directly should
+handle `ValueError` (and `TypeError`) for configuration errors separately from
+post-transfer `SystemExit` failures.
+
 ### Postgres rate-limit bucket names cannot be shared across primitive kinds
 
 > **Unreleased.** Breaking for any deployment that reused the same `name` for
@@ -4357,8 +4389,9 @@ release is cut and the generated `CHANGELOG.md` takes over.
   deployments can stream without a DSN. `stream()` now uses
   `contextlib.aclosing` to ensure the inner generator's `finally` (conn
   close) runs promptly on early return.
-- **`migrate.apply_pending_locked` hooks**: `conn` (caller-owned) and
-  `conn_factory` (TaskQ-owned) parameters replace the DSN-only path.
+- **`migrate.apply_pending_locked` hooks**: `conn` (caller-owned),
+  `conn_factory` (TaskQ-owned), and `pg_provider` (with opt-in
+  `close_pg_provider=True` for bounded LIFO teardown) replace the DSN-only path.
 - **Credential hot-reload (SIGHUP / interval / programmatic)**: hot-swaps
   every factory-backed PG pool, dedicated connection, and Redis client with
   freshly-built replacements (each factory fetches a fresh credential).

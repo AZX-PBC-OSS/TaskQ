@@ -77,6 +77,7 @@ from taskq.connections import (
     WorkerConnections,
     pool_lifecycle_kwargs,
 )
+from taskq.migrate import apply_pending_locked
 from taskq.obs import (
     ExcInfoSafeBoundLogger,
     events_level_filter,
@@ -769,6 +770,30 @@ def reject_a_string_as_the_redis_provider_ownership_flag(
         redis_provider=provider,
         close_redis_provider="always",
     )  # MUST_ERROR(reportArgumentType, invalid-argument-type): close_redis_provider is bool
+
+
+async def run_startup_migrations_through_a_credential_provider(
+    provider: PgCredentialProvider,
+) -> None:
+    """The migrate entry point takes the same provider ownership doors as the client."""
+    await apply_pending_locked(
+        "postgresql://taskq@localhost/taskq",
+        schema="taskq",
+        pg_provider=provider,
+        close_pg_provider=True,
+    )
+
+
+async def reject_a_string_as_the_migrate_provider_ownership_flag(
+    provider: PgCredentialProvider,
+) -> None:
+    """The migrate ownership flag is a bool, not a truthy environment string."""
+    await apply_pending_locked(
+        "postgresql://taskq@localhost/taskq",
+        schema="taskq",
+        pg_provider=provider,
+        close_pg_provider="always",
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): close_pg_provider is bool
 
 
 def build_entra_id_providers(

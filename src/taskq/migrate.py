@@ -98,7 +98,8 @@ import asyncpg
 import structlog
 
 from taskq._advisory import release_session_advisory_lock_bounded
-from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
+from taskq._bounded_open import open_within_connect_budget
+from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded, close_provider_bounded
 from taskq._migrate_concurrent import (
     INDEX_BUILD_IN_PROGRESS_SQL,
     ConcurrentBlockReason,
@@ -122,12 +123,18 @@ from taskq._migrate_concurrent import (
     verify_index_valid_in_transaction,
 )
 from taskq._shield import shield_until_complete
+from taskq.auth import PgCredentialProvider, make_dedicated_conn_factory
 from taskq.backend._pg_capabilities import (
     PgCapabilities,
     probe_pg_capabilities,
     require_supported_pg,
 )
-from taskq.connections import DEFAULT_PG_CONNECT_TIMEOUT, direct_tls_kwargs
+from taskq.connections import (
+    DEFAULT_PG_CONNECT_TIMEOUT,
+    ConnFactory,
+    DirectTlsKwargs,
+    direct_tls_kwargs,
+)
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining it.
     require_schema,
@@ -2509,7 +2516,9 @@ async def apply_pending_locked(
     target: str | None = None,
     max_steps: int | None = None,
     conn: asyncpg.Connection | None = None,
-    conn_factory: Callable[[], Awaitable[asyncpg.Connection]] | None = None,
+    conn_factory: ConnFactory | None = None,
+    pg_provider: PgCredentialProvider | None = None,
+    close_pg_provider: bool = False,
     lock_timeout: float = DEFAULT_MIGRATION_LOCK_TIMEOUT,
     ddl_lock_timeout: float = DEFAULT_MIGRATION_DDL_LOCK_TIMEOUT,
     allow_checksum_drift: bool = False,
@@ -2527,9 +2536,11 @@ async def apply_pending_locked(
     releases the lock.
 
     *connect_timeout* bounds the ``dsn`` source's TCP/TLS handshake per host
-    (``TASKQ_PG_CONNECT_TIMEOUT``); the other two sources bring their own
-    connection. Without it a black-holed endpoint costs asyncpg's 60 s
-    default before startup gives up, on the very path a rollout waits on.
+    (``TASKQ_PG_CONNECT_TIMEOUT``); on the ``pg_provider`` source it bounds
+    the credential fetch and that handshake under one envelope. The other two
+    sources bring their own connection. Without it a black-holed endpoint
+    costs asyncpg's 60 s default before startup gives up, on the very path a
+    rollout waits on.
 
     *prefer_sql* asks the server for its version instead of trusting the
     startup packet's (see ``probe_pg_capabilities``): the one-shot CLI/UI
@@ -2577,29 +2588,71 @@ async def apply_pending_locked(
     * ``conn``, pre-constructed, caller-owned; not closed here.
     * ``conn_factory``, zero-arg async factory; closed in ``finally``.
     * ``dsn``, ``asyncpg.connect(dsn)``; closed in ``finally``.
+    * ``dsn`` with ``pg_provider``, a dedicated connection built through
+      :func:`taskq.auth.make_dedicated_conn_factory`, so every physical
+      connection authenticates with a freshly issued credential; closed in
+      ``finally``.
 
-    ``direct_tls`` applies to the ``dsn`` source only (the caller owns the
+    ``direct_tls`` applies to both ``dsn`` sources (the caller owns the
     credential and transport of the other two): it opts the migration
     connection into PostgreSQL direct TLS and validates the DSN's sslmode
     through :func:`taskq.connections.direct_tls_kwargs`, so a migrate-on-start
-    path never negotiates a different TLS mode than the pools it precedes.
+    path never negotiates a different TLS mode than the pools it precedes. A
+    misconfigured DSN is refused with :class:`ValueError` before any
+    credential is fetched or any connection opened.
 
-    Raises :class:`SystemExit` on failure so the calling process aborts
-    cleanly.  This is the recommended entry point for CLI ``--migrate``
-    and admin sidecar ``TASKQ_MIGRATE_ON_START`` paths.
+    ``pg_provider`` supplies the connection's password and, when its
+    username wins the standard role-precedence rules, its user. It requires
+    ``dsn`` and is mutually exclusive with ``conn`` and ``conn_factory``.
 
-    Two failures keep their typed form: a server below TaskQ's PostgreSQL
-    floor raises :class:`UnsupportedPostgresVersionError` out of this
-    wrapper rather than being converted. The diagnosis machinery below
-    reports schema state, which says nothing useful about a server that
-    is merely too old, and the typed error already carries the actionable
-    remedy. A raising ``on_migration_start`` keeps its typed form for the
-    same reason: :class:`MigrationStartCallbackError` reports that no SQL ran
-    for that migration, which the diagnosis below would misreport as a
-    failed migration. Cleanup still runs on both paths:
-    ``_migration_advisory_lock_with_capabilities``'s ``finally`` releases any
-    held advisory lock, and ``apply_pending_locked``'s outer ``finally``
-    closes any owned connection.
+    ``close_pg_provider`` hands the provider's teardown to this call, exactly
+    as ``TaskQ(close_pg_provider=True)`` does. It defaults to False because
+    ownership is never inferred from an opaque provider: the caller keeps it
+    and may back several connections with the same instance. An opted-in
+    provider is released after the connection it authenticated, each bounded
+    by :data:`CLOSE_TIMEOUT_SECS` (5 s by default; up to two sequential close
+    bounds when both an owned connection and an opted-in provider close).
+    Connection-source validation, credential-factory construction and
+    direct-TLS validation happen before ownership transfers, so those
+    rejections never close it. Later migration validation and runtime
+    failures close it normally once ownership has transferred. To reuse a
+    provider across calls, leave ``close_pg_provider=False`` on every call.
+    Once ownership transfers, an opted-in provider is released on every exit
+    (normal return, error, or cancellation); use a fresh provider for the
+    next call.
+
+    Error and cancellation contract (this is the recommended entry point for
+    CLI ``--migrate`` and admin sidecar ``TASKQ_MIGRATE_ON_START`` paths):
+
+    * Pre-ownership configuration rejections escape directly before any
+      credential fetch, socket open, or provider ownership transfer:
+      :class:`TypeError` for a non-``bool`` ``close_pg_provider``;
+      :class:`ValueError` for invalid connection-source combinations,
+      ``close_pg_provider=True`` without ``pg_provider``, or an unusable
+      ``direct_tls`` configuration on either static or provider-backed DSN.
+    * Post-transfer operational failures (credential fetch, connect, lock
+      contention, capability-probe timeout, migration validation, or SQL
+      errors) are converted to :class:`SystemExit` so the calling process
+      aborts cleanly.
+    * Three post-transfer exits propagate without conversion to
+      :class:`SystemExit`: :class:`UnsupportedPostgresVersionError` (the
+      diagnosis machinery reports schema state, which says nothing useful
+      about a server that is merely too old, and the typed error already
+      carries the actionable remedy), :class:`MigrationStartCallbackError`
+      (an ``on_migration_start`` hook raised before any SQL for that
+      migration ran, which diagnosis would misreport as a failed migration),
+      and :class:`asyncio.CancelledError`.
+
+    Cleanup still runs on every post-transfer exit (including those three
+    propagating exits): ``_migration_advisory_lock_with_capabilities``'s
+    ``finally`` releases any held advisory lock, and
+    ``apply_pending_locked``'s outer ``finally`` closes any owned connection
+    and then any opted-in provider, connection first so the provider
+    outlives everything it authenticated. Both close attempts are bounded
+    and shielded from cancellation, so teardown cannot wedge startup or skip
+    the provider, and close failures do not mask the primary outcome. A
+    timeout bounds the attempt; it does not guarantee that the underlying
+    resource finished closing.
 
     ``phase`` defaults to ``"pre"`` because this entry point fires on
     process lifecycle events nobody sequences, a pod restart, a rollout,
@@ -2616,6 +2669,21 @@ async def apply_pending_locked(
     ``phase=None`` to apply every phase from a context that has that
     knowledge.
     """
+    if not isinstance(close_pg_provider, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime boundary guard; an untyped truthy value must not silently transfer ownership.
+        raise TypeError(
+            "apply_pending_locked: 'close_pg_provider' must be a bool, "
+            f"got {type(close_pg_provider).__name__}"
+        )
+    if close_pg_provider and pg_provider is None:
+        raise ValueError("apply_pending_locked: 'close_pg_provider=True' requires 'pg_provider'")
+    if pg_provider is not None:
+        if conn is not None or conn_factory is not None:
+            raise ValueError(
+                "apply_pending_locked: 'pg_provider' is mutually exclusive with "
+                "'conn' and 'conn_factory'"
+            )
+        if dsn is None:
+            raise ValueError("apply_pending_locked: 'pg_provider' requires 'dsn'")
     if conn is not None and conn_factory is not None:
         raise ValueError("apply_pending_locked: provide 'conn' or 'conn_factory', not both")
     if dsn is not None and (conn is not None or conn_factory is not None):
@@ -2625,18 +2693,35 @@ async def apply_pending_locked(
     if conn is None and conn_factory is None and dsn is None:
         raise ValueError("apply_pending_locked: provide 'dsn', 'conn', or 'conn_factory'")
 
-    owns_conn = conn is None  # factory/DSN → we close; caller-owned → we don't
+    owns_conn = conn is None  # factory/provider/DSN -> we close; caller-owned -> we don't
+    # Everything the connection source needs is prepared before the try: a
+    # rejection here must surface as ValueError/TypeError, not the SystemExit
+    # below, and must leave the caller's provider untouched.
+    provider_factory: ConnFactory | None = None
+    tls_kwargs: DirectTlsKwargs = {}
+    if pg_provider is not None:
+        assert dsn is not None  # guarded by validation above
+        provider_factory = make_dedicated_conn_factory(
+            dsn, pg_provider, connect_timeout=connect_timeout, direct_tls=direct_tls
+        )
+    elif pg_provider is None and conn is None and conn_factory is None:
+        assert dsn is not None  # guarded by validation above
+        tls_kwargs = direct_tls_kwargs(direct_tls, dsn=dsn)
+
     c: asyncpg.Connection | None = None
     try:
         if conn is not None:
             c = conn
         elif conn_factory is not None:
             c = await conn_factory()
+        elif provider_factory is not None:
+            # The credential fetch happens inside the factory, before asyncpg
+            # parses the DSN, so it shares the connect budget here or a hung
+            # token endpoint parks startup for as long as it takes to answer.
+            c = await open_within_connect_budget(provider_factory(), budget=connect_timeout)
         else:
             assert dsn is not None  # guarded by validation above
-            c = await asyncpg.connect(
-                dsn, timeout=connect_timeout, **direct_tls_kwargs(direct_tls, dsn=dsn)
-            )
+            c = await asyncpg.connect(dsn, timeout=connect_timeout, **tls_kwargs)
         async with _migration_advisory_lock_with_capabilities(
             c, lock_timeout, schema=schema, prefer_sql=prefer_sql
         ) as capabilities:
@@ -2677,9 +2762,9 @@ async def apply_pending_locked(
         raise
     except Exception as exc:
         if c is None:
-            # The conn was never acquired (conn_factory/asyncpg.connect
-            # raised): there is nothing to diagnose on, keep the generic
-            # wrap.
+            # The conn was never acquired (conn_factory, provider_factory, or
+            # asyncpg.connect raised): there is nothing to diagnose on, keep
+            # the generic wrap.
             raise SystemExit(f"migration failed, aborting startup: {exc}") from exc
         diagnosis: ApplyFailureDiagnosis | None = None
         with contextlib.suppress(Exception):
@@ -2699,15 +2784,20 @@ async def apply_pending_locked(
             + ", ".join(render_apply_failure_lines(diagnosis, startup=True))
         ) from exc
     finally:
-        if c is not None and owns_conn:
-            # The advisory unlock now belongs to migration_advisory_lock's own
-            # finally (bounded there for the same reason), so only the owned
-            # connection close remains here. Unlocking again would fire
-            # pg_advisory_unlock on a lock this session no longer holds, which
-            # Postgres answers with a warning and a false return.
-            #
-            # Why bounded: contextlib.suppress catches errors but cannot stop a
-            # call that never returns, and this finally runs before any lifespan
-            # exit stack exists, so an unbounded close would wedge CLI/UI
-            # startup forever. close_conn_bounded terminates on timeout.
-            await close_conn_bounded(c, "migrate", CLOSE_TIMEOUT_SECS)
+        # LIFO: the connection was authenticated by a credential the provider
+        # issued, so it drains first and the provider outlives it. The nested
+        # try/finally keeps a failing or cancelled connection close from
+        # skipping the provider release. Both closes are bounded because this
+        # finally runs before any lifespan exit stack exists, so an unbounded
+        # close would wedge CLI/UI startup forever, and shielded so an outer
+        # cancellation settles them before it propagates. The advisory unlock
+        # belongs to migration_advisory_lock's own finally, so only owned
+        # teardown remains here.
+        try:
+            if c is not None and owns_conn:
+                await shield_until_complete(close_conn_bounded(c, "migrate", CLOSE_TIMEOUT_SECS))
+        finally:
+            if close_pg_provider and pg_provider is not None:
+                await shield_until_complete(
+                    close_provider_bounded(pg_provider, "migrate", CLOSE_TIMEOUT_SECS)
+                )
