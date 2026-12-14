@@ -2,6 +2,7 @@
 
 from taskq.backend._protocol import RateLimitBackend
 from taskq.exceptions import (
+    RateLimitBucketKindConflictError,
     RateLimitSynchronizationError,
     ReservationSlotShapeError,
     ReservationSlotShapeViolation,
@@ -47,6 +48,7 @@ __all__ = [
     "KeyedRateLimitRef",
     "KeyedReservationRef",
     "RateLimitBackend",
+    "RateLimitBucketKindConflictError",
     "RateLimitDecision",
     "RateLimitHandle",
     "RateLimitRef",

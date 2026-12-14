@@ -71,10 +71,14 @@ class QueueBackpressure(BaseModel):
     """One queue's backpressure verdict, the entry type of
     :class:`BackpressureSnapshot`.
 
-    All depth/cap halves are ``None``-able on purpose: ``None`` always
-    means "this half could not be seen", and any ``None`` half forces
-    the ``unknown`` state. A verdict is only ``ok``/``over`` when every
-    half it compares was actually read.
+    All halves are ``None``-able on purpose: ``None`` means "this half
+    could not be seen". Only the halves the verdict compares are
+    verdict-bearing. A resolved actor at or above its cap proves ``over``
+    even when another actor's cap is unresolved; otherwise an unseen
+    admission half forces ``unknown``, and ``ok`` requires every routing
+    actor and count to resolve. ``depth`` and ``children_depth`` are
+    informational: they may be ``None`` (logged via ``backpressure-read-failed``) without
+    altering ``state`` or ``reason``.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -85,8 +89,8 @@ class QueueBackpressure(BaseModel):
     the queue-local, ops view. NOT the verdict's basis: the admission
     cap governs the ACTOR's count across ALL queues (see
     :attr:`admission_load`); a queue-local count against an actor cap
-    would false-OK exactly when an actor's traffic splits across queues
-    (the F1 review finding). ``None``: the depth read was unavailable."""
+    would false-OK exactly when an actor's traffic splits across queues.
+    ``None``: the depth read was unavailable."""
     children_depth: int | None = None
     """The fan-out parent's pending children OUTSIDE this queue — the
     exact ``parent_id`` ledger, REPORTED not verdict-bearing: every
@@ -121,9 +125,12 @@ class BackpressureSnapshot(BaseModel):
 
     Returned by ``JobsClient.backpressure()`` / ``TaskQ.backpressure()``.
     One :class:`QueueBackpressure` entry per requested queue;
-    ``parent_id`` is the fan-out parent whose pending children the
-    verdicts include (explicit or ambient — the worker's parent
-    context), ``None`` when no parent is in play.
+    ``parent_id`` selects the fan-out parent for each entry's reported
+    :attr:`~QueueBackpressure.children_depth` count (explicit or ambient
+    from the worker's parent context), or ``None`` when no parent is in
+    play. The reported children count does not directly alter queue
+    verdicts, which are computed from the routing actors' admission
+    loads against their stored caps.
 
     AS-OF semantics, carried explicitly (a snapshot that does not say
     how old it is would be a lie by omission): :attr:`as_of` is the

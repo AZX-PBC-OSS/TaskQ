@@ -61,7 +61,7 @@ from taskq._advisory import (
 from taskq.backend._protocol import RateLimitBackend
 from taskq.backend._records import jsonb_param, jsonb_to_dict
 from taskq.backend.clock import Clock
-from taskq.exceptions import RateLimitStoreCorrupt
+from taskq.exceptions import RateLimitBucketKindConflictError, RateLimitStoreCorrupt
 from taskq.ratelimit._config_validation import (
     require_non_negative_float,
     require_positive_float,
@@ -843,7 +843,13 @@ class TokenBucket:
         """
         pg_pool, schema = _require_pg(pg_pool, settings, "postgres backend")
 
-        select_sql = f'SELECT state FROM "{schema}".rate_limit_buckets WHERE bucket_name=$1'  # noqa: S608  # Why: schema_name is pre-validated against _IDENT_RE at settings load time; bucket_name is $1-bound
+        # The kind predicate is what keeps this read on the bucket this
+        # primitive owns: a GCRA row registered under the same name belongs to
+        # the sliding window, and no row of ours means full capacity.
+        select_sql = (
+            f'SELECT state FROM "{schema}".rate_limit_buckets '  # noqa: S608  # Why: schema_name is pre-validated against _IDENT_RE at settings load time; bucket_name is $1-bound
+            f"WHERE bucket_name = $1 AND kind = 'token_bucket'"
+        )
 
         async with pg_pool.acquire() as conn:
             row = await conn.fetchrow(select_sql, self._name)
@@ -896,7 +902,12 @@ class TokenBucket:
         settings: "WorkerSettings | None",
     ) -> None:
         pg_pool, schema = _require_pg(pg_pool, settings, "postgres backend")
-        delete_sql = f'DELETE FROM "{schema}".rate_limit_buckets WHERE bucket_name = $1'  # noqa: S608  # Why: schema_name pre-validated; bucket_name is $1-bound
+        # Scoped to this primitive's kind: resetting a token bucket must never
+        # delete the GCRA row another limiter registered under the same name.
+        delete_sql = (
+            f'DELETE FROM "{schema}".rate_limit_buckets '  # noqa: S608  # Why: schema_name pre-validated; bucket_name is $1-bound
+            f"WHERE bucket_name = $1 AND kind = 'token_bucket'"
+        )
         await pg_pool.execute(delete_sql, self._name)
 
     async def _refund_memory(self, count: float) -> None:
@@ -949,7 +960,8 @@ class TokenBucket:
         Mirrors the Redis refund script: apply the elapsed-refill step so a
         refund landing after idle time does not lose accrued tokens, then add
         ``count`` capped at ``capacity``. If the bucket row does not exist
-        (never created or already reset), this is a no-op. The elapsed math
+        (never created, already reset, or held by another primitive's kind),
+        this is a no-op. The elapsed math
         and the stored ``ts`` are server-domain (``EXTRACT(EPOCH FROM
         clock_timestamp())`` read in the same locked transaction), matching
         the acquire path's stamps.
@@ -979,9 +991,13 @@ class TokenBucket:
             lock_timeout_ms, settings, DEFAULT_TOKEN_BUCKET_LOCK_TIMEOUT_MS
         )
 
+        # Both statements carry the kind predicate: the locked read sees no
+        # foreign-kind row (so the refund is the no-op a missing row already
+        # is), and the write cannot relabel or overwrite one either.
         select_sql = (
             f"SELECT state, EXTRACT(EPOCH FROM clock_timestamp()) AS now_s "  # noqa: S608  # Why: schema_name is pre-validated against _IDENT_RE at settings load time; bucket_name is $1-bound
-            f'FROM "{schema}".rate_limit_buckets WHERE bucket_name=$1 FOR UPDATE'
+            f'FROM "{schema}".rate_limit_buckets '
+            f"WHERE bucket_name = $1 AND kind = 'token_bucket' FOR UPDATE"
         )
         # The refund is a release-path use of the row (the token goes
         # back), so it rides the same last_used_at refresh the acquire
@@ -989,7 +1005,11 @@ class TokenBucket:
         # and an unstamped refund could let the fleet sweep catch the
         # row idle past the horizon in the window between the acquiring
         # worker's last acquire and its next one.
-        update_sql = f'UPDATE "{schema}".rate_limit_buckets SET state=$1::jsonb, updated_at=clock_timestamp(), last_used_at=clock_timestamp() WHERE bucket_name=$2'  # noqa: S608  # Why: schema_name is pre-validated against _IDENT_RE at settings load time; values are $1/$2-bound
+        update_sql = (
+            f'UPDATE "{schema}".rate_limit_buckets '  # noqa: S608  # Why: schema_name is pre-validated against _IDENT_RE at settings load time; values are $1/$2-bound
+            f"SET state=$1::jsonb, updated_at=clock_timestamp(), last_used_at=clock_timestamp() "
+            f"WHERE bucket_name=$2 AND kind = 'token_bucket'"
+        )
 
         async with pg_pool.acquire() as conn, conn.transaction():
             row: asyncpg.Record | None = None
@@ -1252,6 +1272,17 @@ class TokenBucket:
         autocommit statement, no transaction and no GUC). Negative values
         retain that meaning only when sourced from worker settings; an
         explicit negative override is rejected by the lock-budget resolver.
+
+        The conflict arm is also the cross-kind guard, mirroring
+        :func:`~taskq.ratelimit._sliding_window_pg._acquire_pg_gcra`: its
+        ``WHERE rate_limit_buckets.kind = 'token_bucket'`` refuses a row a
+        GCRA sliding window registered under the same name, so the foreign
+        row is neither overwritten nor relabelled. A refusal updates
+        nothing, so ``RETURNING`` yields no row; only then does a follow-up
+        ``SELECT kind`` run (one extra read, never on the happy path) and
+        raise :class:`RateLimitBucketKindConflictError` naming the colliding
+        kind, the same loud non-retryable misconfiguration refusal the GCRA arm
+        gives for the opposite order.
         """
         pg_pool, schema = _require_pg(pg_pool, settings, "postgres backend")
         lock_timeout_ms = resolve_token_bucket_lock_timeout_ms(
@@ -1318,6 +1349,11 @@ class TokenBucket:
             f"'capacity', $2::float8, 'refill', $3::float8), "
             f"updated_at = clock_timestamp(), last_used_at = clock_timestamp(), "
             f"keyed = EXCLUDED.keyed "
+            # The cross-kind guard, the same predicate _acquire_pg_gcra rides:
+            # a row another primitive owns under this name is left exactly as
+            # it is (the conflict arm updates nothing, so RETURNING yields no
+            # row) and the follow-up read below names the colliding kind.
+            f"WHERE rate_limit_buckets.kind = 'token_bucket' "
             f"RETURNING (state->>'tokens')::float8 AS tokens_after, "
             f"({_post_refill('OLD')}) >= $5::float8 AS granted, "
             # The row stamp this write produced, in the database's clock:
@@ -1334,6 +1370,14 @@ class TokenBucket:
             return await conn.fetchrow(
                 fused_sql, self._name, self._capacity, self._refill, self._keyed, count
             )
+
+        # The refusal follow-up: which primitive actually owns this bucket
+        # name. Read on a fresh checkout after the fused statement's
+        # transaction has ended, and only when the upsert returned no row.
+        kind_sql = (
+            f'SELECT kind FROM "{schema}".rate_limit_buckets '  # noqa: S608  # Why: schema_name is pre-validated against _IDENT_RE at settings load time; bucket_name is $1-bound
+            f"WHERE bucket_name = $1"
+        )
 
         row: asyncpg.Record | None = None
 
@@ -1388,10 +1432,24 @@ class TokenBucket:
                 row = await _fused_acquire(conn)
 
         if row is None:
-            # Unreachable in the normal path: RETURNING always yields
-            # the written row (insert arm or conflict arm). Kept as a
-            # defensive denial (e.g. a trigger swallowing RETURNING):
-            # never an admission from a write we did not observe.
+            # Two causes: the conflict arm's kind guard refused (another
+            # primitive owns this bucket name), or the write produced no
+            # observable row (e.g. a trigger swallowing RETURNING).
+            async with pg_pool.acquire() as conn:
+                kind_row = await conn.fetchrow(kind_sql, self._name)
+            if kind_row is not None and kind_row["kind"] != "token_bucket":
+                # A loud misconfiguration refusal, matching the GCRA arm's: an
+                # error rather than a denial, because no admission amount would
+                # ever succeed against this row and silently denying would read
+                # as an ordinary empty bucket forever.
+                raise RateLimitBucketKindConflictError(
+                    self._name,
+                    expected_kind="token_bucket",
+                    actual_kind=str(kind_row["kind"]),
+                )
+            # Defensive denial: RETURNING yields the written row in both normal
+            # arms, so a write we did not observe is never an admission (and a
+            # row that vanished since is not one either).
             logger.error(
                 "ratelimit-pg-acquire-no-returning-row",
                 bucket_name=self._name,

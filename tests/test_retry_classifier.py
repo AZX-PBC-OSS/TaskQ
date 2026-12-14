@@ -16,6 +16,7 @@ from hypothesis import strategies as st
 
 from taskq.exceptions import (
     PayloadValidationError,
+    RateLimitBucketKindConflictError,
     RateLimitCostError,
     RateLimitCostExceededError,
 )
@@ -309,3 +310,38 @@ def test_rate_limit_cost_errors_are_always_non_retryable(exception: BaseExceptio
     assert isinstance(decision, Fail)
     assert decision.retryable is False
     assert decision.error_class == type(exception).__name__
+
+
+@pytest.mark.parametrize(
+    ("policy", "attempt"),
+    [
+        pytest.param(RetryPolicy(kind="transient", max_attempts=3, jitter=0.0), 1, id="transient"),
+        pytest.param(
+            RetryPolicy(kind="indefinite", time_budget=timedelta(hours=4), jitter=0.0),
+            1000,
+            id="indefinite",
+        ),
+    ],
+)
+def test_rate_limit_bucket_kind_conflict_is_always_non_retryable(
+    policy: RetryPolicy,
+    attempt: int,
+) -> None:
+    """A bucket-kind collision is permanent configuration drift: classify it as
+    terminal failure under both transient and indefinite retry policies while
+    preserving ``RuntimeError`` catch compatibility."""
+    exc = RateLimitBucketKindConflictError(
+        "shared-bucket",
+        expected_kind="token_bucket",
+        actual_kind="gcra",
+    )
+    assert isinstance(exc, RuntimeError)
+    decision = RetryClassifier.classify(
+        policy=policy,
+        non_retryable_exceptions=(),
+        exception=exc,
+        attempt=attempt,
+    )
+    assert isinstance(decision, Fail)
+    assert decision.retryable is False
+    assert decision.error_class == "RateLimitBucketKindConflictError"

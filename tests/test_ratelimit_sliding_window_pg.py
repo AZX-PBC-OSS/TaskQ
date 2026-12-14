@@ -11,8 +11,8 @@ acquire again. Row count == 1 - first row DELETE-pruned by Statement 1.
 Completes against a real PG container without resolving the Redis DI provider.
 
 GCRA PG fallback - real PG. Burst 60 acquires; assert all allowed.
-61st denied; retry_after ≈ 1 s. Sleep → allowed. Verify rate_limit_buckets
-row has kind='gcra' and state contains tat float.
+61st denied; retry_after <= 10 s. Age the stored TAT past that hint → allowed.
+Verify rate_limit_buckets row has kind='gcra' and state contains tat float.
 
 Bucket-name collision guard. Pre-seed token_bucket row, then
 attempt GCRA upsert → RuntimeError, original row preserved.
@@ -29,6 +29,7 @@ import pytest
 from taskq._ids import new_base62, new_uuid
 from taskq.backend._records import jsonb_to_dict
 from taskq.backend.clock import SystemClock
+from taskq.exceptions import RateLimitBucketKindConflictError
 from taskq.ratelimit import SlidingWindow
 from taskq.ratelimit._sliding_window_pg import (
     _acquire_pg_gcra,
@@ -192,13 +193,13 @@ async def test_gcra_pg_fallback_burst_and_deny(
     module_pg_schema: ModulePgSchema,
     module_pg_pool: asyncpg.Pool,
 ) -> None:
-    """backend="postgres", style="gcra". Burst 60 acquires - all
-    allowed. 61st denied with retry_after ≈ 1 s. Sleep retry_after +
-    50 ms of REAL time → allowed. Verify rate_limit_buckets row has
-    kind='gcra' and state tat float.
+    """The 61st acquire denies with a bounded hint; ageing the TAT past
+    that hint admits. Verify the row has kind='gcra' and a numeric TAT.
 
-    The TAT math runs on the PG server epoch, so the wait must be real
-    time (a FakeClock advance would be invisible to the store).
+    A 600 s window leaves a 10 s emission interval, so the denial does
+    not depend on 60 round trips finishing within one second. Time travel
+    rewinds the stored server-domain TAT rather than sleeping or injecting
+    a Python clock the store cannot see.
     """
     schema = module_pg_schema.schema_name
     settings = _settings(module_pg_schema)
@@ -208,7 +209,7 @@ async def test_gcra_pg_fallback_burst_and_deny(
     sw = SlidingWindow(
         name=name,
         limit=60,
-        window=timedelta(seconds=60),
+        window=timedelta(seconds=600),
         backend="postgres",
         style="gcra",
     )
@@ -226,9 +227,8 @@ async def test_gcra_pg_fallback_burst_and_deny(
     assert r.remaining == 0.0
 
     # gcra retry_after = emission_interval - elapsed_during_burst.
-    # With 60 PG roundtrips, elapsed time reduces retry below 1.0 s;
-    # the invariant is 0 < retry_after <= emission_interval (1.0 s).
-    assert r.retry_after.total_seconds() <= 1.0
+    # The invariant is 0 < retry_after <= emission_interval (10 s).
+    assert r.retry_after.total_seconds() <= 10.0
 
     async with module_pg_pool.acquire() as conn:
         row = await conn.fetchrow(
@@ -243,8 +243,15 @@ async def test_gcra_pg_fallback_burst_and_deny(
     assert "tat" in state
     assert isinstance(state["tat"], float | int)
 
-    wait = r.retry_after.total_seconds() + 0.05
-    await asyncio.sleep(wait)
+    async with module_pg_pool.acquire() as conn:
+        await conn.execute(
+            f"UPDATE {schema}.rate_limit_buckets "  # noqa: S608  # Why: schema is fixture-derived; bucket_name and elapsed seconds are bound
+            "SET state = jsonb_set(state, '{tat}', "
+            "to_jsonb((state->>'tat')::float8 - $2::float8)) "
+            "WHERE bucket_name = $1",
+            name,
+            r.retry_after.total_seconds() + 0.05,
+        )
 
     r = await sw.acquire(pg_pool=module_pg_pool, clock=clock, settings=settings)
     assert r.allowed is True
@@ -929,8 +936,11 @@ async def test_acquire_gcra_kind_collision_race_on_upsert() -> None:
         fetchrow_returns=[None, {"kind": "token_bucket", "tat": 0.0, "now_s": 0.0}]
     )
 
-    with pytest.raises(RuntimeError, match="collide_race"):
+    with pytest.raises(RateLimitBucketKindConflictError, match="collide_race") as refusal:
         await _acquire_pg_gcra(sw, fake_pool, _fake_settings())  # type: ignore[arg-type]
+    assert isinstance(refusal.value, RuntimeError)
+    assert refusal.value.expected_kind == "gcra"
+    assert refusal.value.actual_kind == "token_bucket"
 
 
 # ── The mock-subtraction conversions (the fake arms' survivors) ────────

@@ -16,7 +16,8 @@ import pytest
 
 from taskq._ids import new_base62
 from taskq.backend.clock import SystemClock
-from taskq.ratelimit import TokenBucket
+from taskq.exceptions import RateLimitBucketKindConflictError
+from taskq.ratelimit import SlidingWindow, TokenBucket
 from taskq.ratelimit.decision import RateLimitDecision
 from taskq.settings import WorkerSettings
 from taskq.testing.fixtures import ModulePgSchema
@@ -549,3 +550,258 @@ async def test_pg_fixed_quota_denial_reports_no_retry_after(
     r2 = await tb.acquire(count=1.0, pg_pool=module_pg_pool, settings=settings)
     assert r2.allowed is False
     assert r2.retry_after is None, f"a fixed quota has no recovery time; got {r2.retry_after!r}"
+
+
+# ── Cross-kind bucket-name collisions ──────────────────────────────
+#
+# TokenBucket and GCRA-style SlidingWindow share the rate_limit_buckets table,
+# keyed by bucket_name and discriminated by kind. Neither primitive may read,
+# lock, overwrite, or delete a row the other one owns; a registration clash is
+# a loud RuntimeError naming the colliding kind, never a silent relabel. Every
+# refusal here is driven through the public acquire/peek/refund/reset entry
+# points, so the real statements meet the real schema.
+
+
+async def _bucket_row(pool: asyncpg.Pool, schema: str, name: str) -> dict[str, object]:
+    """Every column of the rate_limit_buckets row for *name*.
+
+    The whole row is the observable: a refusal has to leave the foreign
+    primitive's kind, state, and stamps exactly as it found them.
+    """
+    async with pool.acquire() as conn:
+        row = await conn.fetchrow(
+            f"SELECT bucket_name, kind, state, updated_at, keyed, last_used_at "  # noqa: S608  # Why: schema is fixture-derived; bucket_name is $1-bound
+            f'FROM "{schema}".rate_limit_buckets WHERE bucket_name = $1',
+            name,
+        )
+    assert row is not None, f"fixture broken: no rate_limit_buckets row for {name!r}"
+    return dict(row)
+
+
+async def _gcra_registered_row(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+    name: str,
+) -> dict[str, object]:
+    """Register a real GCRA bucket under *name* and return its stored row.
+
+    Registered through ``SlidingWindow.acquire`` so the row carries the state a
+    live sliding window writes, not a hand-built document.
+    """
+    sliding_window = SlidingWindow(
+        name=name,
+        limit=10,
+        window=timedelta(seconds=60),
+        backend="postgres",
+        style="gcra",
+    )
+    decision = await sliding_window.acquire(
+        pg_pool=module_pg_pool, settings=_settings(module_pg_schema)
+    )
+    assert decision.allowed is True, "fixture broken: a cold GCRA start is always admitted"
+    row = await _bucket_row(module_pg_pool, module_pg_schema.schema_name, name)
+    assert row["kind"] == "gcra"
+    return row
+
+
+async def test_token_bucket_acquire_refuses_a_gcra_bucket_name(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """A sliding window registered the name first: the token bucket's acquire
+    raises naming the colliding kind and leaves the GCRA row untouched, rather
+    than overwriting its TAT state while leaving kind='gcra' behind."""
+    schema = module_pg_schema.schema_name
+    name = _unique_name()
+    before = await _gcra_registered_row(module_pg_schema, module_pg_pool, name)
+
+    tb = TokenBucket(name=name, capacity=5, refill_per_second=1.0, backend="postgres")
+    with pytest.raises(RateLimitBucketKindConflictError) as refusal:
+        await tb.acquire(pg_pool=module_pg_pool, settings=_settings(module_pg_schema))
+
+    assert isinstance(refusal.value, RuntimeError)
+    assert refusal.value.bucket_name == name
+    assert refusal.value.expected_kind == "token_bucket"
+    assert refusal.value.actual_kind == "gcra"
+    message = str(refusal.value)
+    assert name in message, f"the refusal must name the bucket: {message!r}"
+    assert "'gcra'" in message, f"the refusal must name the colliding kind: {message!r}"
+    assert await _bucket_row(module_pg_pool, schema, name) == before, (
+        "the refused token-bucket acquire mutated the GCRA row"
+    )
+
+
+async def test_gcra_window_acquire_refuses_a_token_bucket_name(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """The opposite registration order: the token bucket registered the name
+    first with its real acquire, and the sliding window's GCRA acquire is
+    refused, leaving the token count exactly as it was."""
+    settings = _settings(module_pg_schema)
+    schema = module_pg_schema.schema_name
+    name = _unique_name()
+
+    tb = _pg_bucket(capacity=10, refill=0, name=name)
+    admitted = await tb.acquire(1.0, pg_pool=module_pg_pool, settings=settings)
+    assert admitted.allowed is True
+    before = await _bucket_row(module_pg_pool, schema, name)
+    assert before["kind"] == "token_bucket"
+
+    sliding_window = SlidingWindow(
+        name=name,
+        limit=10,
+        window=timedelta(seconds=60),
+        backend="postgres",
+        style="gcra",
+    )
+    with pytest.raises(RateLimitBucketKindConflictError) as refusal:
+        await sliding_window.acquire(pg_pool=module_pg_pool, settings=settings)
+
+    assert isinstance(refusal.value, RuntimeError)
+    assert refusal.value.bucket_name == name
+    assert refusal.value.expected_kind == "gcra"
+    assert refusal.value.actual_kind == "token_bucket"
+    message = str(refusal.value)
+    assert name in message, f"the refusal must name the bucket: {message!r}"
+    assert "'token_bucket'" in message, f"the refusal must name the colliding kind: {message!r}"
+    assert await _bucket_row(module_pg_pool, schema, name) == before, (
+        "the refused GCRA acquire mutated the token-bucket row"
+    )
+
+
+async def test_concurrent_first_acquires_keep_one_kind_and_refuse_the_other(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """Concurrent first use of one name cannot produce two admissions or a
+    mixed-kind row: the unique-key conflict serialises the writers, one wins,
+    and the loser receives the collision error naming the winner's kind."""
+    settings = _settings(module_pg_schema)
+    name = _unique_name()
+    tb = TokenBucket(name=name, capacity=5, refill_per_second=0.0, backend="postgres")
+    sliding_window = SlidingWindow(
+        name=name,
+        limit=10,
+        window=timedelta(seconds=60),
+        backend="postgres",
+        style="gcra",
+    )
+
+    token_outcome, gcra_outcome = await asyncio.gather(
+        tb.acquire(pg_pool=module_pg_pool, settings=settings),
+        sliding_window.acquire(pg_pool=module_pg_pool, settings=settings),
+        return_exceptions=True,
+    )
+
+    if isinstance(token_outcome, RateLimitDecision):
+        assert token_outcome.allowed is True
+        assert isinstance(gcra_outcome, RateLimitBucketKindConflictError)
+        assert isinstance(gcra_outcome, RuntimeError)
+        assert "'token_bucket'" in str(gcra_outcome)
+        expected_kind = "token_bucket"
+    else:
+        assert isinstance(token_outcome, RateLimitBucketKindConflictError)
+        assert isinstance(token_outcome, RuntimeError)
+        assert "'gcra'" in str(token_outcome)
+        assert isinstance(gcra_outcome, RateLimitDecision)
+        assert gcra_outcome.allowed is True
+        expected_kind = "gcra"
+
+    row = await _bucket_row(module_pg_pool, module_pg_schema.schema_name, name)
+    assert row["kind"] == expected_kind
+
+
+async def test_token_bucket_peek_ignores_a_gcra_bucket_row(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """peek() against a name a GCRA row owns reports the no-row answer (a full
+    bucket) and does not read the foreign TAT state."""
+    schema = module_pg_schema.schema_name
+    name = _unique_name()
+    before = await _gcra_registered_row(module_pg_schema, module_pg_pool, name)
+
+    tb = TokenBucket(name=name, capacity=7, refill_per_second=1.0, backend="postgres")
+    state = await tb.peek(pg_pool=module_pg_pool, settings=_settings(module_pg_schema))
+
+    assert state.tokens_remaining == 7.0
+    assert state.is_exhausted is False
+    assert state.backend == "postgres"
+    assert await _bucket_row(module_pg_pool, schema, name) == before
+
+
+async def test_token_bucket_peek_ignores_legacy_token_state_on_a_gcra_row(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """A row corrupted by the old unguarded acquire can hold token state
+    under kind='gcra'. Peek must still treat it as foreign and report no
+    token-bucket row, rather than returning that stale token balance."""
+    schema = module_pg_schema.schema_name
+    name = _unique_name()
+    await _gcra_registered_row(module_pg_schema, module_pg_pool, name)
+    async with module_pg_pool.acquire() as conn:
+        await conn.execute(
+            f'UPDATE "{schema}".rate_limit_buckets '  # noqa: S608  # Why: schema is fixture-derived; bucket_name and state are $1/$2-bound
+            "SET state = $2::jsonb WHERE bucket_name = $1",
+            name,
+            '{"tokens": 1.0, "ts": 0.0, "capacity": 5.0, "refill": 1.0}',
+        )
+    before = await _bucket_row(module_pg_pool, schema, name)
+
+    tb = TokenBucket(name=name, capacity=7, refill_per_second=1.0, backend="postgres")
+    state = await tb.peek(pg_pool=module_pg_pool, settings=_settings(module_pg_schema))
+
+    assert state.tokens_remaining == 7.0
+    assert state.is_exhausted is False
+    assert state.backend == "postgres"
+    assert await _bucket_row(module_pg_pool, schema, name) == before
+
+
+async def test_token_bucket_refund_leaves_a_gcra_bucket_row_untouched(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """refund() against a name a GCRA row owns writes nothing: the locked read
+    is scoped to kind='token_bucket', so the refund is the same no-op a missing
+    row already is and the foreign state survives."""
+    schema = module_pg_schema.schema_name
+    name = _unique_name()
+    before = await _gcra_registered_row(module_pg_schema, module_pg_pool, name)
+
+    tb = TokenBucket(name=name, capacity=7, refill_per_second=1.0, backend="postgres")
+    decision = RateLimitDecision(
+        allowed=True,
+        remaining=0.0,
+        retry_after=timedelta(0),
+        bucket_name=name,
+        backend="postgres",
+    )
+    await tb.refund(
+        decision, count=1.0, pg_pool=module_pg_pool, settings=_settings(module_pg_schema)
+    )
+
+    assert await _bucket_row(module_pg_pool, schema, name) == before, (
+        "the refund rewrote the GCRA row's state"
+    )
+
+
+async def test_token_bucket_reset_leaves_a_gcra_bucket_row_untouched(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """reset() deletes only kind='token_bucket' rows: a GCRA bucket registered
+    under the same name keeps its TAT state and its admission boundary."""
+    schema = module_pg_schema.schema_name
+    name = _unique_name()
+    before = await _gcra_registered_row(module_pg_schema, module_pg_pool, name)
+
+    tb = TokenBucket(name=name, capacity=7, refill_per_second=1.0, backend="postgres")
+    await tb.reset(
+        clock=SystemClock(), pg_pool=module_pg_pool, settings=_settings(module_pg_schema)
+    )
+
+    assert await _bucket_row(module_pg_pool, schema, name) == before, (
+        "the reset deleted the GCRA row"
+    )

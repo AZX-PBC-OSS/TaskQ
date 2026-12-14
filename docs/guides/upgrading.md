@@ -1576,6 +1576,39 @@ import paths can never diverge.
 
 ## Breaking API changes
 
+### Postgres rate-limit bucket names cannot be shared across primitive kinds
+
+> **Unreleased.** Breaking for any deployment that reused the same `name` for
+> both a `TokenBucket` and a GCRA `SlidingWindow` against PostgreSQL (either
+> directly with `backend="postgres"` or through Redis-to-Postgres fallback when
+> `TASKQ_RATE_LIMIT_PG_FALLBACK_ENABLED=true`).
+
+`TokenBucket` and GCRA `SlidingWindow` share `{schema}.rate_limit_buckets`,
+keyed by `bucket_name` and discriminated by `kind`. Previously,
+`TokenBucket`'s PostgreSQL acquire path overwrote a colliding `kind='gcra'`
+row's JSON state without checking `kind`, and its `peek`, `refund`, and `reset`
+paths were not scoped by `kind`.
+
+Both `TokenBucket` and GCRA `SlidingWindow` now isolate all PostgreSQL
+operations by `kind`:
+
+- **Acquire refuses collisions loudly and terminally.** Acquiring a bucket name
+  owned by the other kind in either order raises
+  `RateLimitBucketKindConflictError` (from `taskq.exceptions` and
+  `taskq.ratelimit`), a `RuntimeError` subclass registered in
+  `BUILTIN_NON_RETRYABLE_EXCEPTIONS`. Affected jobs fail terminally under both
+  `transient` and `indefinite` retry policies instead of burning attempts or
+  retrying forever, and the foreign row is left untouched.
+- **`peek`, `refund`, and `reset` ignore foreign-kind rows.** None of these
+  operations reads, locks, overwrites, or deletes a row owned by the other
+  kind. As an operational caveat, `peek` on a collided name reports a missing
+  own-kind row (a full bucket) and `reset` is a no-op against the foreign row
+  while `acquire` continues to raise `RateLimitBucketKindConflictError`.
+- **Existing rows are not automatically rewritten.** TaskQ does not migrate or
+  relabel persisted `rate_limit_buckets` rows on upgrade. Rename one of the
+  colliding registrations so each primitive uses a distinct `name`, and clean
+  up any legacy collided row manually if needed.
+
 ### `skip=` is refused on a fan-out source
 
 > **Unreleased.** Breaking for anyone wiring a `step(..., skip=…)` as the

@@ -566,10 +566,11 @@ async def test_a_slow_read_holds_the_slot_and_exhaustion_answers_503_not_a_hang(
         real = route_mod.fetch_wait_distribution  # pyright: ignore[reportPrivateImportUsage]  # Why: the route module re-imports the insights module's fetchers to bind them; the monkeypatch wraps the route's own binding, which is the point.
 
         slow_entered = asyncio.Event()
+        release_slow = asyncio.Event()
 
         async def slow_wait(conn: Any, **kwargs: Any) -> Any:
             slow_entered.set()
-            await asyncio.sleep(0.5)
+            await asyncio.wait_for(release_slow.wait(), 10.0)
             return await real(conn, **kwargs)
 
         monkeypatch.setattr(route_mod, "fetch_wait_distribution", slow_wait)
@@ -578,16 +579,15 @@ async def test_a_slow_read_holds_the_slot_and_exhaustion_answers_503_not_a_hang(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
             first = asyncio.create_task(client.get("/admin/insights"))
-            # Fire the second view only when the first is observed holding
-            # the slot (it has entered the slow read): a fixed 0.1s stagger
-            # raced the first request's dependency setup on a loaded runner,
-            # where the second view could acquire first and hand the first
-            # view the 503. With the event, the second view always arrives
-            # while ~0.4s of the slow read remains - strictly more than the
-            # 0.2s acquire timeout - so the 503 is arithmetic, not a race.
-            await asyncio.wait_for(slow_entered.wait(), 10.0)
-            second = asyncio.create_task(client.get("/admin/insights"))
-            first_resp, second_resp = await asyncio.gather(first, second)
+            try:
+                # Hold the single pool slot with an explicit barrier until the
+                # second view has arrived and failed the 0.2s acquire timeout,
+                # eliminating wall-clock races under coverage or CPU load.
+                await asyncio.wait_for(slow_entered.wait(), 10.0)
+                second_resp = await client.get("/admin/insights")
+            finally:
+                release_slow.set()
+            first_resp = await first
         assert first_resp.status_code == 200
         assert second_resp.status_code == 503, (
             "a view arriving while the slow read holds the only slot must get the "

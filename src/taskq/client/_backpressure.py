@@ -15,8 +15,8 @@ The design, stated once here:
   actor's count across ALL queues (``enqueue_max_pending_count``, WHERE
   actor = $1 — _sql_templates.py), so a queue-local count against an
   actor cap would false-OK exactly when an actor's traffic splits
-  across queues (the F1 review finding: 9 pending here + 9 there reads
-  ok while the next enqueue is refused at 18 >= 10).
+  across queues (9 pending here + 9 there reads ok while the next
+  enqueue is refused at 18 >= 10).
 * VERDICT — the routing actors' own counts (``count_pending_jobs``, the
   actor-grouped read the cap actually governs): ``over`` when any
   routing actor with a resolvable stored cap is at/over its own
@@ -38,13 +38,17 @@ The design, stated once here:
   check enforces — the fan-out pressure reaches the verdict through the
   routing actors' admission loads, and the ledger here is the
   parent-attributed view of the same rows.
-* FAIL-OPEN — every unavailable half reads as the explicit ``unknown``
+* FAIL-OPEN: every unavailable half the verdict NEEDS (the routing
+  actors' counts, the stored caps) reads as the explicit ``unknown``
   state with a reason (sick database, capability-less backend, no
-  capacity snapshot). never a fabricated verdict, the
-  ``maybe_warn_unserved_queue`` posture. The one exception: a missing
-  schema (asyncpg ``UndefinedTableError``) propagates, so the client's
-  ``SchemaNotMigratedError`` translation names the remedy — a setup
-  defect is not degraded data.
+  capacity snapshot); never a fabricated verdict, the
+  ``maybe_warn_unserved_queue`` posture. ``depth`` and
+  ``children_depth`` are REPORTED fields, not verdict halves: their
+  reads may fail to ``None`` (with ``backpressure-read-failed``
+  logged) without altering ``state`` or ``reason``. The one exception:
+  a missing schema (asyncpg ``UndefinedTableError``) propagates, so the
+  client's ``SchemaNotMigratedError`` translation names the remedy, a
+  setup defect is not degraded data.
 
 The staged-read pattern (the ``get_actor_queues`` precedent): both
 backend reads are OPTIONAL capabilities detected by attribute, so
@@ -87,6 +91,18 @@ async def _resolve_now(
     return result, reason
 
 
+def _warn_read_failed(cap_name: str, exc: Exception) -> None:
+    """The structured degradation log, one shape for every failed or
+    unusable staged read."""
+    logger.warning(
+        "backpressure-read-failed",
+        kind="backpressure_read_failed",
+        read=cap_name,
+        error_class=type(exc).__name__,
+        error=str(exc),
+    )
+
+
 async def _run_grouped(
     reader: object,
     *,
@@ -104,21 +120,39 @@ async def _run_grouped(
             # so the client's SchemaNotMigratedError translation names the
             # remedy.
             raise
-        logger.warning(
-            "backpressure-read-failed",
-            kind="backpressure_read_failed",
-            read=cap_name,
-            error_class=type(exc).__name__,
-            error=str(exc),
-        )
+        _warn_read_failed(cap_name, exc)
         return None, f"{cap_name} read failed: {type(exc).__name__}"
     if not isinstance(result, dict):
         # Contract-drift guard, the get_actor_queues discipline: a mock
         # auto-vivification or backend bug must not turn the verdict into
         # a TypeError downstream.
-        return None, f"{cap_name} returned {type(result).__name__}, expected dict[str, int]"
+        reason = f"{cap_name} returned {type(result).__name__}, expected dict[str, int]"
+        _warn_read_failed(cap_name, TypeError(reason))
+        return None, reason
     grouped = cast("dict[object, object]", result)
-    return {str(k): int(str(v)) for k, v in grouped.items()}, None
+    coerced: dict[str, int] = {}
+    for k, v in grouped.items():
+        key = str(k)
+        try:
+            count = int(str(v))
+            if count < 0:
+                raise ValueError("grouped counts must be non-negative")
+        except (TypeError, ValueError) as exc:
+            # Junk count values (a non-integer string, None, a bool, a
+            # non-finite float, a negative count) are degraded data, the same
+            # posture as a failed read: log the offending key and avoid
+            # building a verdict from malformed data.
+            detail = f"{cap_name} returned an invalid count for key {key!r}: {exc}"
+            attributed_exc: Exception = (
+                ValueError(detail) if isinstance(exc, ValueError) else TypeError(detail)
+            )
+            _warn_read_failed(cap_name, attributed_exc)
+            return None, (
+                f"{cap_name} returned a count value for key {key!r} that is not a "
+                f"non-negative integer ({type(exc).__name__})"
+            )
+        coerced[key] = count
+    return coerced, None
 
 
 def _is_missing_schema(exc: BaseException) -> bool:
@@ -163,8 +197,13 @@ async def read_backpressure(
     """Build the snapshot: one depth aggregate, one optional children
     aggregate, caps from the live capacity snapshot, one verdict per queue.
 
-    The verdict is a pure composition of the three halves; every
-    unavailable half forces ``unknown`` with the reason named.
+    The verdict composes only the halves it compares: the routing
+    actors' own counts against their stored caps. A resolved actor at or
+    above its cap proves ``over`` even when another actor's cap is
+    unresolved; otherwise an unseen admission half forces ``unknown``
+    with the reason named. ``depth`` and ``children_depth`` are reported
+    fields that may be ``None`` (the ``backpressure-read-failed`` posture)
+    without altering ``state`` or ``reason``.
     """
     started_at = time.monotonic()
 
@@ -219,7 +258,7 @@ async def read_backpressure(
     # counts, all queues (enqueue_max_pending_count's grouping — the cap
     # governs the actor, not the queue; a queue-local count against an
     # actor cap would false-OK exactly when an actor's traffic splits
-    # across queues, the F1 review finding). One round trip for the
+    # across queues). One round trip for the
     # union of every queried queue's resolvable routing actors.
     actor_counts: dict[str, int] | None = None
     actor_reason: str | None = None
@@ -251,9 +290,6 @@ async def read_backpressure(
                 "consumes this queue via --queues/TASKQ_QUEUES the jobs are unserved "
                 "(snapshot is TTL-bounded)"
             )
-        if actor_counts is None and actor_reason is not None:
-            reasons.append(actor_reason)
-
         resolvable = {a: c for a, c in (routing or {}).items() if c is not None}
         if routing and not resolvable:
             names = ", ".join(sorted(routing))
@@ -263,6 +299,13 @@ async def read_backpressure(
                 "set a stored override (taskq actor-config set --max-pending) to make "
                 "this read exact"
             )
+
+        # The failed actor-count read is the verdict's basis only where
+        # the queue has resolvable routing actors; everywhere else the
+        # queue is already unknown for its own reason and the count could
+        # not have changed the verdict.
+        if actor_counts is None and actor_reason is not None and resolvable:
+            reasons.append(actor_reason)
 
         if reasons:
             entries[queue] = QueueBackpressure(
@@ -285,8 +328,8 @@ async def read_backpressure(
         elif len(resolvable) < len(routing or {}):
             # A resolvable actor is below its boundary, but another
             # routing actor's cap is the @actor literal, unresolvable
-            # here: it may be over. Claiming ok would be the F1-class
-            # false-ok again.
+            # here: it may be over. Claiming ok would be the
+            # split-traffic false-ok again.
             state = "unknown"
             reasons.append(
                 "some routing actor(s) enforce only the @actor literal (unresolvable "

@@ -385,8 +385,8 @@ async def test_store_lie_routes_to_the_fallback_on_first_sight() -> None:
 @pytest.mark.parametrize(
     ("style", "lie_reply"),
     [
-        ("log", [0, b"5", b"99999999999999999999"]),  # the huge-hint lie
-        ("gcra", [0, b"99999999999999999999", b"1"]),  # the huge-hint lie
+        ("log", [0, b"5", b"99999999999999999999"]),  # over-TTL log hint
+        ("gcra", [0, b"-1", b"0"]),  # negative GCRA denial hint
     ],
 )
 async def test_sliding_window_store_lie_is_never_retried(

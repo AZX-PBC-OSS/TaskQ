@@ -7,7 +7,7 @@ TaskQ provides three rate-limiting primitives backed by Redis, Postgres, or an i
 | Primitive | Controls | Typical use |
 |---|---|---|
 | `TokenBucket` | Throughput with burst tolerance | API calls where a short burst is acceptable |
-| `SlidingWindow` | Throughput with a rolling time window | Strict per-minute/per-hour limits |
+| `SlidingWindow` | Throughput with a rolling time window | Per-minute/per-hour limits (`"log"` is a hard `<= limit` ceiling; deployed GCRA admits up to `limit + 1` at a window boundary) |
 | `ConcurrencyReservation` | Slot-based concurrency | Limiting how many jobs run simultaneously |
 
 ---
@@ -126,7 +126,7 @@ class SlidingWindow:
 | Parameter | Description |
 |---|---|
 | `name` | Unique bucket name. |
-| `limit` | Maximum requests within `window`. Must be an integer `>= 1`. |
+| `limit` | Maximum requests within `window`. Must be an integer `>= 1`. `style="log"` enforces this as a hard ceiling; deployed Redis and Postgres GCRA admit up to `limit + 1` at a window boundary (see `SlidingWindowStyle` below). |
 | `window` | The rolling time window. Must be a `timedelta` of at least 1 millisecond (the backends' storage resolution). |
 | `backend` | Storage backend. Default `"redis"`. **`"memory"` is per-process only; state is not shared across worker processes. Not suitable for multi-worker deployments.** |
 | `style` | Algorithm. `"log"` tracks individual request timestamps; `"gcra"` uses a single theoretical-arrival-time cell. |
@@ -139,6 +139,14 @@ Raises `ValueError` if `limit` is not an integer `>= 1`, `window` is not a `time
 **`"log"` (timestamp log):** Stores a timestamped entry for every accepted request in a Redis sorted set (or Postgres `rate_limit_window_entries` table). On each acquire, entries older than the window boundary are evicted, and the remaining count is checked against `limit`. Exact, but memory scales with request volume. Log-style decisions carry a `request_id` that enables rollback via `refund()` (removes the entry: `ZREM` on Redis, a `DELETE` on Postgres).
 
 **`"gcra"` (Generic Cell Rate Algorithm):** Stores a single value (the theoretical arrival time, TAT) in Redis or Postgres. No per-request log. More memory-efficient for high-throughput buckets. `refund()` restores the pre-acquire TAT from `decision.previous_state` (a no-op when the decision carries none). The `request_id` field is `None` on GCRA decisions.
+
+!!! note "Window boundary counts differ by style and backend"
+
+    `style="log"` enforces a hard admission ceiling: it records a new request only when fewer than `limit` entries are live. After a rolling deploy lowers `limit`, entries recorded under the old limit can remain live above the new ceiling; acquires deny normally until enough entries age out, rather than treating the stored count as corruption. Similarly, when a rolling deploy shortens `window` or `ttl` on a live Redis GCRA bucket, an existing theoretical arrival time (TAT) written under the older configuration can legitimately produce a denial wait longer than the new key TTL; TaskQ keeps that denial on Redis and clamps its advisory `retry_after` hint instead of treating the reply as store corruption or falling back to Postgres.
+
+    Deployed Redis and Postgres pure-GCRA intentionally admit up to `limit + 1` requests at a zero-spread window boundary: the algorithm's burst bound is `int((window + arrival spread) / emission_interval) + 1`, so even at zero arrival spread the boundary cell admits one extra request, and any non-zero arrival spread over a burst adds additional emissions proportionally. Do not assert an exact `limit` ceiling (or an uncalibrated `limit + 1` bound under concurrent or spread-out arrivals) against GCRA-backed buckets in tests or alerting; calibrate the assertion or alert threshold to `int((window + arrival spread) / emission_interval) + 1` (which simplifies to `limit + 1` only when arrival spread is zero).
+
+    `backend="memory"` is a stricter test twin: its GCRA also caps the in-window count at `limit`, so memory-backed runs can deny one request earlier than a deployed Redis or Postgres run at the same boundary.
 
 !!! note "Postgres log-style acquire: bounded lock wait, fail-closed denial"
 
@@ -861,6 +869,21 @@ For full `FakeClock` walkthroughs, see
 | Redis | `"redis"` | Redis sorted set / hash | Fastest. Requires `taskq-py[redis]` extra and `TASKQ_REDIS_URL`. Atomic Lua scripts prevent race conditions. |
 | Postgres | `"postgres"` | `rate_limit_buckets`, `rate_limit_window_entries` | No extra dependencies. Each acquire is a single fused `INSERT … ON CONFLICT DO UPDATE … RETURNING` (token bucket, GCRA) or one CTE statement (log-style window) doing the arithmetic server-side under a bounded lock: 4 round trips in bounded mode (BEGIN + `set_config` + statement + COMMIT), 1 in indefinite mode. Lock waits are bounded (`FOR UPDATE` row lock for token bucket/GCRA, `TASKQ_TOKEN_BUCKET_LOCK_TIMEOUT_MS` / `TASKQ_SLIDING_WINDOW_LOCK_TIMEOUT_MS`; per-bucket advisory lock, log-style, same setting as GCRA). Also serves as fallback when Redis is unavailable. |
 | Memory | `"memory"` | Per-process `asyncio.Lock`-guarded data structure | No external dependencies. State is lost on restart and **not shared across worker processes**. Use in tests and single-process development only. |
+
+!!! warning "One bucket name, one Postgres row kind"
+    `TokenBucket` and the GCRA `SlidingWindow` share the `rate_limit_buckets`
+    table on `backend="postgres"` (and on either primitive's Redis-to-Postgres
+    fallback), discriminated by a `kind` column. Give each primitive its own
+    name: a `TokenBucket` acquiring a name a GCRA window already owns, or the
+    reverse, raises `RateLimitBucketKindConflictError` (a `RuntimeError`
+    subclass registered as built-in non-retryable, so affected jobs fail
+    terminally under both `transient` and `indefinite` retry policies) naming
+    the colliding kind instead of touching the other primitive's row.
+    `peek`, `refund`, and `reset` are also scoped to their own `kind` and never
+    read, overwrite, or delete a row of the other kind (so on a collided name,
+    `peek` reports a full bucket and `reset` is a no-op against the foreign
+    row). Existing rows are not automatically rewritten; rename one of the
+    colliding registrations.
 
 !!! warning "Redis backend without the `[redis]` extra"
     Creating a `TokenBucket(backend="redis")` or `SlidingWindow(backend="redis")`

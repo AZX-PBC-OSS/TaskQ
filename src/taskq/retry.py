@@ -53,6 +53,7 @@ from taskq.exceptions import (
     IsolatedProcessCrashedError,
     IsolatedResultValidationError,
     PayloadValidationError,
+    RateLimitBucketKindConflictError,
     RateLimitCostError,
     ReservationUnavailable,
     ResultTooLarge,
@@ -106,6 +107,7 @@ BUILTIN_NON_RETRYABLE_EXCEPTIONS: Final[tuple[type[BaseException], ...]] = (
     IsolatedPayloadTooLargeError,
     IsolatedResultValidationError,
     RateLimitCostError,
+    RateLimitBucketKindConflictError,
 )
 
 
@@ -643,7 +645,8 @@ Invoked with ``(exception, attempt)`` for every exception that survives
 the adapter's unconditional-Fail checks: the actor's
 ``non_retryable_exceptions`` and the built-in ``PayloadValidationError``,
 pydantic ``ValidationError``, ``ResultTooLarge``,
-``UnencodableValue``, and ``RateLimitCostError`` classes. Return
+``UnencodableValue``, ``RateLimitCostError``, and
+``RateLimitBucketKindConflictError`` classes. Return
 ``None`` to fall back to the actor's static ``RetryPolicy`` unchanged, or a
 :class:`RetryOverride` to refine ``kind`` and/or ``delay`` for this specific
 occurrence. Exceptions raised by the hook itself are caught and logged by

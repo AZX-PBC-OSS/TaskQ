@@ -10,10 +10,12 @@ from typing import Literal, cast
 
 import pytest
 
-from taskq._ids import new_base62
-from taskq.exceptions import RateLimitDependencyUnavailable
+from taskq._ids import new_base62, new_uuid
+from taskq.exceptions import RateLimitDependencyUnavailable, RateLimitStoreCorrupt
 from taskq.ratelimit import SlidingWindow
+from taskq.ratelimit._sliding_window_redis import _acquire_redis_gcra, _acquire_redis_log
 from taskq.ratelimit.sliding_window import SlidingWindowStyle
+from taskq.settings import WorkerSettings
 from taskq.testing.clock import FakeClock
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
@@ -967,3 +969,173 @@ async def test_refund_log_redis_propagates_connection_error() -> None:
 
     with pytest.raises(_redis_mod.ConnectionError, match="connection lost"):
         await sw.refund(decision, redis_client=redis_client, settings=_FakeSettings())
+
+
+# ── Redis script-reply validation boundaries (driver-free) ──────────────
+
+
+class _StaticScript:
+    """Duck-typed AsyncScript returning a canned reply."""
+
+    def __init__(self, reply: object) -> None:
+        self._reply = reply
+
+    async def __call__(self, keys: list[str], args: list[object]) -> object:
+        return self._reply
+
+
+class _StaticScriptClient:
+    """Duck-typed Redis client registering a canned script reply."""
+
+    def __init__(self, reply: object) -> None:
+        self._reply = reply
+
+    def register_script(self, script: bytes) -> _StaticScript:
+        return _StaticScript(self._reply)
+
+
+def _redis_reply_settings() -> WorkerSettings:
+    return WorkerSettings.load_from_dict(
+        {
+            "pg_dsn": "postgresql://u:p@h/d",
+            "redis_url": "redis://localhost:6379/0",
+            "schema_name": "taskq_test",
+        }
+    )
+
+
+async def test_log_acquire_denied_reply_above_reduced_limit_is_an_honest_denial() -> None:
+    """A pre-insert count above a reduced limit returns a Redis denial."""
+    sw = SlidingWindow(name="lowered_limit_denial", limit=5, window=timedelta(seconds=10))
+    decision = await _acquire_redis_log(
+        sw,
+        new_uuid(),
+        _StaticScriptClient([0, 9, 250]),  # type: ignore[arg-type]
+        _redis_reply_settings(),
+    )
+    assert decision.allowed is False
+    assert decision.remaining == 0.0
+    assert decision.backend == "redis"
+    assert decision.retry_after == timedelta(milliseconds=250)
+
+
+@pytest.mark.parametrize(
+    "retry_after_ms",
+    [pytest.param(-1, id="negative"), pytest.param(10_001, id="beyond-ttl")],
+)
+async def test_denied_log_above_reduced_limit_still_validates_retry_hint(
+    retry_after_ms: int,
+) -> None:
+    """Relaxing only the count ceiling leaves the log denial hint bounded."""
+    sw = SlidingWindow(
+        name="lowered_limit_bad_hint",
+        limit=5,
+        window=timedelta(seconds=10),
+        ttl=timedelta(seconds=10),
+    )
+    with pytest.raises(RateLimitStoreCorrupt, match="retry hint outside"):
+        await _acquire_redis_log(
+            sw,
+            new_uuid(),
+            _StaticScriptClient([0, 9, retry_after_ms]),  # type: ignore[arg-type]
+            _redis_reply_settings(),
+        )
+
+
+async def test_log_acquire_denied_negative_count_still_raises_the_sentinel() -> None:
+    """The denied-log relaxation does not admit a negative cardinality."""
+    sw = SlidingWindow(name="denied_negative_count", limit=5, window=timedelta(seconds=10))
+    with pytest.raises(RateLimitStoreCorrupt, match="negative count"):
+        await _acquire_redis_log(
+            sw,
+            new_uuid(),
+            _StaticScriptClient([0, -1, 0]),  # type: ignore[arg-type]
+            _redis_reply_settings(),
+        )
+
+
+async def test_gcra_acquire_allowed_out_of_range_remaining_raises_the_sentinel() -> None:
+    """An allowed GCRA reply retains the strict remaining-estimate bound."""
+    sw = SlidingWindow(
+        name="gcra_allowed_remaining", limit=5, window=timedelta(seconds=10), style="gcra"
+    )
+    with pytest.raises(RateLimitStoreCorrupt, match="outside"):
+        await _acquire_redis_gcra(
+            sw,
+            _StaticScriptClient([1, 0, 9]),  # type: ignore[arg-type]
+            _redis_reply_settings(),
+        )
+
+
+async def test_gcra_acquire_denied_out_of_range_remaining_raises_the_sentinel() -> None:
+    """A denied GCRA reply retains the strict remaining-estimate bound."""
+    sw = SlidingWindow(
+        name="gcra_denied_remaining", limit=5, window=timedelta(seconds=10), style="gcra"
+    )
+    with pytest.raises(RateLimitStoreCorrupt, match="outside"):
+        await _acquire_redis_gcra(
+            sw,
+            _StaticScriptClient([0, 0, 9]),  # type: ignore[arg-type]
+            _redis_reply_settings(),
+        )
+
+
+@pytest.mark.parametrize(
+    ("retry_after_ms", "expected_retry"),
+    [
+        pytest.param(306_000, timedelta(seconds=306), id="longer-than-shrunk-ttl"),
+        pytest.param(99_999_999_999_999_999_999, timedelta(days=365), id="clamped-max-ttl"),
+    ],
+)
+async def test_gcra_acquire_denied_advisory_hint_clamps_instead_of_corrupting(
+    retry_after_ms: int,
+    expected_retry: timedelta,
+) -> None:
+    """A non-negative GCRA denial hint longer than the current TTL returns a
+    Redis denial with the advisory wait clamped through ``_retry_after``."""
+    sw = SlidingWindow(
+        name="gcra_shrunk_window",
+        limit=5,
+        window=timedelta(seconds=10),
+        ttl=timedelta(seconds=10),
+        style="gcra",
+    )
+    decision = await _acquire_redis_gcra(
+        sw,
+        _StaticScriptClient([0, retry_after_ms, 0]),  # type: ignore[arg-type]
+        _redis_reply_settings(),
+    )
+    assert decision.allowed is False
+    assert decision.backend == "redis"
+    assert decision.remaining == 0.0
+    assert decision.retry_after == expected_retry
+
+
+async def test_gcra_acquire_denied_negative_hint_raises_the_sentinel() -> None:
+    """A negative GCRA denial hint remains corrupt."""
+    sw = SlidingWindow(
+        name="gcra_negative_hint", limit=5, window=timedelta(seconds=10), style="gcra"
+    )
+    with pytest.raises(RateLimitStoreCorrupt, match="negative retry hint"):
+        await _acquire_redis_gcra(
+            sw,
+            _StaticScriptClient([0, -1, 0]),  # type: ignore[arg-type]
+            _redis_reply_settings(),
+        )
+
+
+async def test_gcra_acquire_allowed_hint_beyond_ttl_raises_the_sentinel() -> None:
+    """Allowed GCRA replies keep the strict TTL bound on ``retry_after_ms``."""
+    sw = SlidingWindow(
+        name="gcra_allowed_bad_hint",
+        limit=5,
+        window=timedelta(seconds=10),
+        ttl=timedelta(seconds=10),
+        style="gcra",
+    )
+    with pytest.raises(RateLimitStoreCorrupt, match="retry hint outside"):
+        await _acquire_redis_gcra(
+            sw,
+            _StaticScriptClient([1, 10_001, 0]),  # type: ignore[arg-type]
+            _redis_reply_settings(),
+        )

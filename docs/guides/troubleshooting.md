@@ -514,7 +514,7 @@ A `RuntimeError` with "admin UI requires auth_dependency" means the fail-closed 
 
 ### Symptom
 
-Rate limits are not enforced, jobs are denied with `ReservationUnavailable` unexpectedly, or rate-limit state is inconsistent across workers.
+Rate limits are not enforced, jobs are denied with `ReservationUnavailable` unexpectedly, jobs fail terminally with `RateLimitBucketKindConflictError`, or rate-limit state is inconsistent across workers.
 
 ### Cause
 
@@ -524,6 +524,7 @@ Rate limits are not enforced, jobs are denied with `ReservationUnavailable` unex
 | `[redis]` extra missing | `TokenBucket(backend="redis")` without the `redis` package raises `ImportError` at acquire time. |
 | In-memory backend | `backend="memory"` is per-process only; state not shared across workers. |
 | Primitives not registered | Actor references names not in the `RateLimitRegistry`. DI validation raises `MissingProvider` at startup. |
+| Bucket name shared across primitive kinds | `TokenBucket` and GCRA `SlidingWindow` share `{schema}.rate_limit_buckets` on Postgres (direct `backend="postgres"` or Redis-to-Postgres fallback). Acquiring a name already owned by the other `kind` raises `RateLimitBucketKindConflictError`, a non-retryable `RuntimeError` subclass, failing the job terminally instead of corrupting the foreign row. |
 | Reservation slots not synced | `reservation_slots` is missing rows for the configured `slots` (every acquire denies), or holds rows the cap cannot serve (a negative index, a desired index still marked `draining`, a stale non-draining excess row). |
 
 ### Diagnosis
@@ -560,6 +561,7 @@ LIMIT 50;
 - **Missing `[redis]` extra:** `uv add "taskq-py[redis]"`.
 - **In-memory backend:** switch to `backend="redis"` or `backend="postgres"` for multi-worker deployments. Memory is for tests only.
 - **Primitives not registered:** register all primitives on the `registry` singleton before the worker starts. DI validation checks each actor's `rate_limits`/`reservations` names at startup.
+- **Bucket-kind collision (`RateLimitBucketKindConflictError`):** rename either the `TokenBucket` or the GCRA `SlidingWindow` so each primitive has a distinct `name` (this applies on both direct `backend="postgres"` and Redis-to-Postgres fallback). Because `peek()` and `reset()` are scoped to each primitive's own `kind`, a collided name reports a full bucket on `peek()` and is a no-op on `reset()` while `acquire()` continues to fail terminally. Existing rows in `{schema}.rate_limit_buckets` are not automatically rewritten; inspect `SELECT bucket_name, kind FROM {schema}.rate_limit_buckets WHERE bucket_name = '<name>'` to verify which primitive owns the row.
 - **Reservation slots out of sync:** call `sync_slots()` after changing slot counts, then confirm the shape with `verify_reservation_slots()` (which passes a busy bucket and a live shrink's draining excess rows, and names every bucket that cannot serve its cap). Sustained rate limiting accumulates jobs as `scheduled` (no retry budget consumed: a denied job is rescheduled until capacity frees or its `schedule_to_close` deadline expires through the ordinary deadline path; no denial terminalises a job on its own); monitor queue depth, as there is no built-in backpressure beyond `max_pending`.
 - **Stop the whole class at boot:** set `TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY=error` and a worker whose buckets or slot rows cannot be published, reconciled, materialised, or verified refuses to start with `RateLimitSynchronizationError` instead of serving green probes while broken slots deny jobs or admit work above the declared cap. See [workers.md: Strict boot guards](workers.md#strict-boot-guards).
 - **One job is slow while the fleet looks healthy:** a denial writes no `job_events` and no `job_attempts` row, so the aggregated `rate_limit_blocked_count` column on the job row is the per-job record of how much contention that job absorbed. Order by it to find the starving job; the fleet-wide OTel denial counters only tell you the fleet is shedding admissions.

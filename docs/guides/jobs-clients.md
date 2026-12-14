@@ -733,14 +733,20 @@ remaining steps. Later steps only execute when earlier ones did not match or rai
     convention.
 
     On pools the `TaskQ` client builds itself (the `dsn=` and `pg_provider=` constructions),
-    the pool's per-query `command_timeout` is 5 s at these defaults and each lock budget is
-    delivered clamped to 80% of it: 4 s at the defaults. The margin is what lets the
-    server-side `lock_timeout` fire, and the typed error reach you, before the pool's
-    client-side timer would end the wait as a bare `TimeoutError`. Widening a budget past its
-    5 s default re-derives the pool's bound to fit the widened budget at the same margin, so a
-    larger `TASKQ_MAX_PENDING_LOCK_TIMEOUT_MS` (or its siblings) takes effect end to end;
-    budgets at or below the defaults change nothing about the pool. The knobs resolve through
-    the same layers the worker reads: process environment, then the `.env` cascade, with
+    the pool's per-query `command_timeout` has a 10 s floor (`_CLIENT_POOL_COMMAND_TIMEOUT_SECS`
+    in `src/taskq/client/_taskq.py`), and each lock budget is delivered clamped to 80% of that
+    bound (`bounded_lock_budget_ms` and `_LOCK_BUDGET_COMMAND_TIMEOUT_SHARE` in
+    `src/taskq/connections.py`): an 8 s share at the floor, which exceeds the 5 s default budget
+    (`max_pending_lock_timeout_ms` in `src/taskq/settings.py`), so the shipped defaults are
+    delivered in full. The margin is what lets the server-side `lock_timeout` fire, and the
+    typed error reach you, before the pool's client-side timer would end the wait as a bare
+    `TimeoutError`. Widening a budget past its 5 s default re-derives the pool's bound upward
+    (`lock_budget_command_timeout_secs` in `src/taskq/connections.py`): the widened budget keeps
+    the same 80% share, so the bound moves only once a budget exceeds the 8 s share the floor
+    already affords, and a larger `TASKQ_MAX_PENDING_LOCK_TIMEOUT_MS` (or its siblings) takes
+    effect end to end; budgets at or below the defaults change nothing about the pool. The knobs
+    resolve through the same layers the worker reads: process environment, then the `.env`
+    cascade, with
     `DOTENV_OVERRIDE`/`DOTENV_READ_DOTFILES`/`DOTENV_READ_ENVIRON` honored, so a widening
     set only in `.env` reaches the client pool's bound exactly as it reaches the worker's
     server-side budgets. `0` or less asks the

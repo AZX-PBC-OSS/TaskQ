@@ -62,22 +62,31 @@ def _validate_script_reply(
     The reply contract per the script docs, a 3-element list where
     ``allowed`` is exactly 0 or 1:
 
-    * log style: ``{allowed, count, retry_after_ms}``, the count after
-      the operation inside ``[0, limit]`` (the ZADD is gated on
-      ``count < limit``);
+    * log style: ``{allowed, count, retry_after_ms}``. An allowed
+      reply's count is the post-ZADD window count inside ``[0, limit]``
+      (the ZADD is gated on ``count < limit``). A denied reply's count
+      is the pre-insert ZCARD, and a rolling deploy that lowers the
+      limit while entries are live leaves that count honestly above the
+      new limit, so a denied reply accepts any non-negative count and
+      only a negative cardinality is corrupt;
     * GCRA style: ``{allowed, retry_after_ms, remaining_estimate}``, the
       estimate floored at 0 by the script and bounded above by
       ``limit - 1``.
 
-    ``retry_after_ms`` must be non-negative and bounded by the key's own
-    TTL: no honest denial can outlive the key it came from. A proxy
-    answering outside the contract (a truncated reply, a string where an
-    int belongs, a count outside its range, a huge ``retry_after_ms``)
-    raises :class:`RateLimitStoreCorrupt`, the fail-closed verdict: the
-    caller's wrapped path re-runs admission against the durable PG row,
-    exactly as a connection failure would, and a ``timedelta`` overflow
-    (the crash a huge ``retry_after_ms`` produced before validation)
-    cannot happen.
+    ``retry_after_ms`` must be non-negative. For log-style replies and allowed
+    GCRA replies it is also bounded by the key's own TTL. For GCRA denials
+    (``gcra`` and ``allowed == 0``), an existing TAT written under a longer
+    window or TTL before a rolling deploy can legitimately yield a denial wait
+    longer than the new key TTL while the deny branch refreshes ``PEXPIRE`` to
+    the new TTL; non-negative GCRA denial hints are therefore treated as
+    advisory and clamped through :func:`_retry_after` at the caller (matching
+    Redis GCRA peek and PostgreSQL GCRA) instead of raising
+    :class:`RateLimitStoreCorrupt`. A proxy answering outside the contract (a
+    truncated reply, a non-numeric element, a count outside its range, a
+    negative hint, or an over-TTL log hint) raises
+    :class:`RateLimitStoreCorrupt`, the fail-closed verdict: the caller's
+    wrapped path re-runs admission against the durable PG row, exactly as a
+    connection failure would.
 
     The GCRA reply may carry two extra elements (the pre/post TAT strings
     for the compare-and-set refund); they are decoded by
@@ -117,20 +126,42 @@ def _validate_script_reply(
         count_or_remaining, retry_after_ms = third, second
     else:
         count_or_remaining, retry_after_ms = second, third
-    if not (0 <= count_or_remaining <= limit):
+    if not gcra and not allowed:
+        # The pre-insert ZCARD can honestly exceed a newly lowered limit
+        # while entries recorded under the old limit remain live.
+        if count_or_remaining < 0:
+            raise RateLimitStoreCorrupt(
+                f"sliding-window script reply reports a negative count: {raw!r}"
+            )
+    elif not (0 <= count_or_remaining <= limit):
         raise RateLimitStoreCorrupt(
             f"sliding-window script reply reports a count outside [0, limit={limit}]: {raw!r}"
         )
-    if not (0 <= retry_after_ms <= ttl_ms):
-        # The denial hint cannot ask for a wait longer than the key's
-        # own lifetime (the key expires and the next acquire starts
-        # fresh), and a negative wait is not a wait. Both are lies; the
-        # huge case was a timedelta OverflowError crash before this
-        # boundary existed.
+    if gcra and not allowed:
+        # A standing GCRA TAT written under a longer window or TTL can
+        # legitimately yield a denial wait longer than the new key TTL after a
+        # rolling shrink. Keep negative waits corrupt; non-negative denial
+        # hints are advisory and clamped via _retry_after in _acquire_redis_gcra.
+        if retry_after_ms < 0:
+            raise RateLimitStoreCorrupt(
+                f"sliding-window script reply has a negative retry hint: {raw!r}"
+            )
+    elif not (0 <= retry_after_ms <= ttl_ms):
+        # Log-style denials and allowed replies cannot carry a hint outside
+        # [0, ttl_ms].
         raise RateLimitStoreCorrupt(
             f"sliding-window script reply has a retry hint outside [0, ttl_ms={ttl_ms}]: {raw!r}"
         )
     return allowed == 1, count_or_remaining, retry_after_ms
+
+
+def _retry_after_from_ms(retry_after_ms: int) -> timedelta:
+    """Convert a validated non-negative millisecond hint through ``_retry_after``."""
+    try:
+        seconds = retry_after_ms / 1000.0
+    except OverflowError:
+        seconds = math.inf
+    return _retry_after(seconds)
 
 
 def _gcra_tat_strings(raw: list[object] | tuple[object, ...]) -> tuple[str, str]:
@@ -325,7 +356,7 @@ async def _acquire_redis_gcra(
     result = RateLimitDecision(
         allowed=allowed,
         remaining=float(remaining_estimate) if allowed else 0.0,
-        retry_after=timedelta(0) if allowed else timedelta(milliseconds=retry_after_ms),
+        retry_after=timedelta(0) if allowed else _retry_after_from_ms(retry_after_ms),
         bucket_name=self._name,
         backend="redis",
         previous_state=previous_state,
