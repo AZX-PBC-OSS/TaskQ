@@ -15,6 +15,7 @@ admin checkout is bounded, and ``tests/test_operator_snooze_pg.py`` proves the
 real-PostgreSQL write, its refusals and its event row.
 """
 
+import html
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
@@ -25,9 +26,16 @@ pytest.importorskip("fastapi")
 pytest.importorskip("jinja2")
 
 from taskq._ids import new_job_id
-from taskq.backend._protocol import OperatorSnoozeRefusal, OperatorSnoozeResult
+from taskq.backend._protocol import (
+    OPERATOR_SNOOZE_REFUSAL_VALUES,
+    OperatorSnoozeRefusal,
+    OperatorSnoozeResult,
+)
 from taskq.constants import ADMIN_SNOOZE_MAX_SECONDS, MIN_DEFERRAL_INTERVAL
 from taskq.web.admin import create_router
+from taskq.web.admin.jobs import (
+    _SNOOZE_REFUSAL_MESSAGES,  # pyright: ignore[reportPrivateUsage]  # Why: exhaustive banner-coverage contract test against the backend refusal union.
+)
 from tests._job_record import full_record
 
 from . import StubBackend, StubPool, StubRecord
@@ -37,18 +45,12 @@ pytestmark = [pytest.mark.fastapi]
 _SNOOZED_AT = datetime(2026, 12, 14, 12, 0, tzinfo=UTC)
 _AUDIT_FRAGMENT = 'INSERT INTO "taskq".admin_audit'
 
-#: Every refusal the backend can report. ``not_found`` answers 404 rather than
-#: a banner, so it is covered separately.
-_BANNER_REFUSALS: list[OperatorSnoozeRefusal] = [
-    "terminal",
-    "running",
-    "workflow",
-    "deps_pending",
-    "cancelling",
-    "deadline",
-    "already_deferred_later",
-    "stale_state",
-]
+#: Every refusal the backend can report except ``not_found`` (which answers 404).
+#: Derived from the protocol constant so adding a new refusal automatically
+#: extends the redirect and banner tests.
+_BANNER_REFUSALS: list[OperatorSnoozeRefusal] = sorted(
+    OPERATOR_SNOOZE_REFUSAL_VALUES - {"not_found"}
+)
 
 
 def _get_csrf_token(client: Any) -> str:
@@ -124,6 +126,8 @@ def _render_detail(
         "csrf_token": "csrf-token",
         "admin_actions_enabled": True,
         "backend_configured": True,
+        "snooze_min_seconds": int(MIN_DEFERRAL_INTERVAL.total_seconds()),
+        "snooze_max_seconds": ADMIN_SNOOZE_MAX_SECONDS,
         "workflow_cancel_required": False,
         "workflow_retry_required": False,
         "workflow_run_id": None,
@@ -359,10 +363,20 @@ def test_snooze_refusal_redirects_to_the_named_banner(
     assert resp.headers["location"] == f"/jobs/{job_id}?error=snooze-{refusal}"  # pyright: ignore[reportUnknownMemberType]
 
 
+def test_snooze_refusal_message_map_covers_every_banner_refusal() -> None:
+    """Every non-404 backend refusal must have an operator banner message."""
+    assert _SNOOZE_REFUSAL_MESSAGES.keys() == OPERATOR_SNOOZE_REFUSAL_VALUES - {"not_found"}
+    assert all(text.strip() for text in _SNOOZE_REFUSAL_MESSAGES.values())
+
+
+@pytest.mark.parametrize("refusal", _BANNER_REFUSALS)
 def test_a_snooze_refusal_renders_its_banner_on_the_job_page(
-    monkeypatch: pytest.MonkeyPatch, stub_pool: StubPool, make_app_with_backend: Callable[..., Any]
+    monkeypatch: pytest.MonkeyPatch,
+    stub_pool: StubPool,
+    make_app_with_backend: Callable[..., Any],
+    refusal: OperatorSnoozeRefusal,
 ) -> None:
-    """The refusal code the redirect carries is a banner the page renders: the
+    """Every refusal code the redirect carries is a banner the page renders: the
     two halves of the refused-op contract meet in the template's error map."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     job_id = new_job_id()
@@ -374,11 +388,11 @@ def test_a_snooze_refusal_renders_its_banner_on_the_job_page(
     stub_pool.scripts['FROM "taskq".admin_audit'] = []
     client, _ = make_app_with_backend(backend=StubBackend())
 
-    page = client.get(f"/jobs/{job_id}?error=snooze-deadline")
+    page = client.get(f"/jobs/{job_id}?error=snooze-{refusal}")
 
     assert page.status_code == 200  # pyright: ignore[reportUnknownMemberType]
     assert "Snooze was not applied" in page.text
-    assert "schedule_to_close" in page.text, "the deadline banner names the deadline it refused"
+    assert _SNOOZE_REFUSAL_MESSAGES[refusal] in html.unescape(page.text)
 
 
 def test_an_unknown_error_code_renders_no_banner(
@@ -462,6 +476,31 @@ def test_detail_page_offers_the_deferral_for_a_queued_job(
     assert 'class="inline-flex flex-wrap items-center gap-2"' in html, (
         "the deferral controls must wrap within a narrow job header"
     )
+
+
+def test_detail_page_binds_snooze_bounds_from_render_context(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: StubPool, make_app_with_backend: Callable[..., Any]
+) -> None:
+    """The job detail route passes the canonical snooze bounds to the template,
+    and the template renders those values rather than hardcoded literals."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    job_id = new_job_id()
+    stub_pool.scripts['SELECT * FROM "taskq".jobs WHERE id = $1'] = StubRecord(
+        {**full_record(job_id=job_id), "status": "pending"}
+    )
+    stub_pool.scripts['FROM "taskq".job_attempts WHERE job_id'] = []
+    stub_pool.scripts['FROM "taskq".job_events WHERE job_id'] = []
+    stub_pool.scripts['FROM "taskq".admin_audit'] = []
+    client, _ = make_app_with_backend(backend=StubBackend())
+
+    page = client.get(f"/jobs/{job_id}")
+    assert page.status_code == 200  # pyright: ignore[reportUnknownMemberType]
+    assert f'min="{int(MIN_DEFERRAL_INTERVAL.total_seconds())}"' in page.text
+    assert f'max="{ADMIN_SNOOZE_MAX_SECONDS}"' in page.text
+
+    custom_html = _render_detail(monkeypatch, snooze_min_seconds=15, snooze_max_seconds=7200)
+    assert 'min="15"' in custom_html
+    assert 'max="7200"' in custom_html
 
 
 @pytest.mark.parametrize("status", ["pending", "scheduled"])

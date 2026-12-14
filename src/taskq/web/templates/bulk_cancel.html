@@ -21,7 +21,15 @@
         <p class="mt-1">No job matched that target any more, so nothing was cancelled.</p>
         {% endif %}
         {% if summary.cap_reached %}
-        <p class="mt-1">The run stopped at the {{ limit }}-job limit and more matching jobs may remain. Run it again to continue, or narrow the filter first.</p>
+        {% if residual_unavailable %}
+        <p class="mt-1">The run stopped at the {{ limit }}-job limit, and the follow-up count could not be read. Reload this filter before retrying.</p>
+        {% elif counted == 0 %}
+        <p class="mt-1">The run stopped at the {{ limit }}-job limit, and no further matching jobs remain right now.</p>
+        {% elif over_limit %}
+        <p class="mt-1">The run stopped at the {{ limit }}-job limit, and more than {{ limit }} matching jobs still remain. Narrow the filter on the jobs page before running again.</p>
+        {% else %}
+        <p class="mt-1">The run stopped at the {{ limit }}-job limit, and remaining matching jobs can be cancelled in another run below.</p>
+        {% endif %}
         {% endif %}
     </div>
     {% endif %}
@@ -66,12 +74,17 @@
         <div data-bulk-cancel-limit="{{ limit }}"
              {% if counted is not none %}data-bulk-cancel-count="{{ counted }}"{% endif %}
              data-bulk-cancel-over-limit="{{ 'true' if over_limit else 'false' }}"
-             data-bulk-cancel-backed="{{ 'true' if backend_configured else 'false' }}"{% if digest %} data-bulk-cancel-digest="{{ digest }}"{% endif %}></div>
+             data-bulk-cancel-backed="{{ 'true' if backend_configured else 'false' }}"{% if residual_unavailable %} data-bulk-cancel-residual-unavailable="true"{% endif %}{% if digest %} data-bulk-cancel-digest="{{ digest }}"{% endif %}></div>
 
         {% if not backend_configured %}
         <p class="text-sm text-slate-600 dark:text-slate-300" role="status">
             No backend is configured for admin operations on this deployment, so a bulk cancel cannot run here.
         </p>
+        {% elif residual_unavailable %}
+        <div class="bg-yellow-50 dark:bg-yellow-900/20 border border-yellow-200 dark:border-yellow-800 rounded-lg p-3 text-sm text-yellow-800 dark:text-yellow-200" role="status">
+            <p class="font-medium">The remaining matching jobs could not be checked right now. The summary above reflects the completed bulk cancel.</p>
+            <p class="mt-1"><a href="{{ review_url }}" class="text-blue-600 dark:text-blue-400 hover:underline">Reload this filter</a> before running another cancel.</p>
+        </div>
         {% elif over_limit %}
         <p class="text-sm text-red-700 dark:text-red-300" role="alert">
             This filter matches more than {{ limit }} cancellable jobs (the TASKQ_ADMIN_BULK_CANCEL_MAX limit), so it cannot be run as one action. Narrow it on the jobs page to a set you can review.

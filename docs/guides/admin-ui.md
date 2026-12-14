@@ -26,16 +26,20 @@ Bulk cancel is the fourth: `GET /admin/jobs/bulk-cancel` reviews a filtered job 
     the actionable `403` naming the setting. The pages know the bundle: without a
     Backend the buttons do not render at all, because a button that can only answer
     an error is not rendered. The pool-mediated mutations (schedule
-    enable/disable/skip, actor deregister, rate-limit reset, queue pause/resume, and
-    queue concurrency caps) need no Backend, but still require
-    `TASKQ_ADMIN_ACTIONS_ENABLED=true`. The `/dead-letters` read pages work in
+    enable/disable/skip, actor deregister, queue pause/resume, and queue concurrency
+    caps) need no Backend, but still require `TASKQ_ADMIN_ACTIONS_ENABLED=true`;
+    rate-limit reset also needs no Backend and is gated by its own dedicated
+    `TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET=true` opt-in rather than
+    `TASKQ_ADMIN_ACTIONS_ENABLED`. The `/dead-letters` read pages work in
     either mode, reading through the shared PostgreSQL read adapter over the admin pool.
 
     The standalone process loads no actor registry, so its run-now fires carry the
     stored `actor_config` row alone and it warns once at startup
     (`admin-ui-no-actor-fire-policies`); the run-now warning below spells out what
     that leaves out. The CLI (`taskq job cancel`, `taskq job retry`, `taskq dlq`)
-    reaches the same operations without an admin process.
+    reaches job cancel, retry, and dead-letter operations without an admin process;
+    operator snooze and bulk cancel are also available programmatically through
+    `Backend.snooze_job` and `JobsClient.cancel_where` / `Backend.cancel_where`.
 
 The frontend uses [Alpine.js](https://alpinejs.dev/) for reactive components, [HTMX](https://htmx.org/) for partial-page updates, and Jinja2 partial templates for composable UI pieces. SSE (Server-Sent Events) provides real-time updates when Redis is available; a polling fallback keeps the UI functional when it is not.
 
@@ -573,7 +577,7 @@ What is recorded per mutation:
 | `POST /jobs/{id}/cancel` | `job.cancel` | `job` | reason from the cancel form; the principal is also folded into the job's `cancel_request` event in `job_events`, so the per-job event log carries it |
 | `POST /jobs/{id}/retry` | `job.retry` | `job` | |
 | `POST /jobs/{id}/snooze` | `job.snooze` | `job` | reason from the snooze form; detail: `requested_delay_seconds` and the resulting `scheduled_at`. The same information lands in the job's `state_change` event with `reason: "admin_snooze"` |
-| `POST /jobs/bulk-cancel` | `job.bulk_cancel` | `job_set` | one summary row per run: the target (`target_id` is the applied predicates), the dropped filters, the `limit`, and the `cancelled_directly` / `cancel_requested` / `cap_reached` counts |
+| `POST /jobs/bulk-cancel` | `job.bulk_cancel` | `job_set` | one summary row per run that affects at least one job: the target (`target_id` is the applied predicates), the dropped filters, `limit`, `reviewed_digest`, `duration_ms`, and `cancelled_directly` / `cancel_requested` / `cap_reached` (or `status="failed_unknown"`, `reviewed_digest`, `duration_ms`, and `error_type` on a mid-drain failure) |
 | `POST /schedules/{id}/enable` | `schedule.enable` | `schedule` | |
 | `POST /schedules/{id}/disable` | `schedule.disable` | `schedule` | |
 | `POST /schedules/{id}/skip` | `schedule.skip` | `schedule` | detail: the computed `next_fire_at` |
@@ -882,10 +886,13 @@ anything.
 | `403` | `TASKQ_ADMIN_ACTIONS_ENABLED` or `TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL` is off (checked before CSRF, and the message names the setting), or the CSRF token is missing or wrong. |
 | `409` | The target matches more than `TASKQ_ADMIN_BULK_CANCEL_MAX` cancellable jobs, or its eligible set changed after review. Nothing was written. |
 | `422` | The confirmation checkbox was not submitted. |
-| `503` | No Backend is configured, or a pool checkout could not be made within `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (the answer carries `Retry-After: 2`). |
+| `503` | No Backend is configured, a pre-write pool checkout timed out within `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (carries `Retry-After: 2`; zero writes), or the drain failed mid-run (earlier batches may have committed; logged and audited as `failed_unknown`). |
 
-A completed run renders its counts (direct cancellations, cooperative requests, whether the cap
-stopped it) and writes one `admin_audit` summary row.
+A completed run renders its counts (direct cancellations, cooperative requests, and whether the cap
+stopped it) and writes one `admin_audit` summary row when at least one job was affected. If the
+post-commit follow-up probe cannot check remaining matches (for example, a transient pool checkout
+timeout or database read error), the route still returns `200` with the committed counts and prompts
+the operator to reload the filter before retrying.
 
 ### `GET /admin/jobs/count`
 

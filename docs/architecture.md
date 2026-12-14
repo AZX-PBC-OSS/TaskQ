@@ -548,8 +548,8 @@ progress stream close while descendants were still pending, scheduled, or
 running.
 
 `snooze_job` and `snooze_job_with_conn` were added as required members for
-operator deferral of eligible `pending` and `scheduled` jobs. A pre-v3
-implementation lacks both and raises `AttributeError` when called, so these
+operator deferral of eligible `pending` and `scheduled` jobs. An implementation
+predating these members lacks both and raises `AttributeError` when called, so these
 additive members also fold into v3 without a
 version bump. The autonomous form owns its checkout and transaction; the
 caller-supplied-connection form joins the caller's transaction so the admin
@@ -560,8 +560,8 @@ the bounded review probe returning the ids the write would act on, so a
 review-then-confirm caller binds the exact eligible set it showed an operator
 (a count alone cannot tell "the jobs I reviewed" from "the same number of
 different jobs") and reads it from the same backend the write runs through -
-never from a pool that happens to be mounted next to it. A pre-v3
-implementation lacks the method and raises `AttributeError` when the admin's
+never from a pool that happens to be mounted next to it. An implementation
+predating this member lacks the method and raises `AttributeError` when the admin's
 bulk-cancel review is reached (loud, not silent), so it folds into v3 without
 a version bump.
 

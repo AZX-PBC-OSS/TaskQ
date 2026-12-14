@@ -31,11 +31,14 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 import asyncpg
 import pytest
+import structlog.testing
 
 pytest.importorskip("fastapi")
 pytest.importorskip("jinja2")
@@ -44,7 +47,7 @@ import httpx  # Why: the importorskip guards above must precede these imports.
 from fastapi import FastAPI
 
 from taskq.audit import ACTION_JOB_BULK_CANCEL, REASON_MAX_LENGTH, TARGET_TYPE_JOB_SET
-from taskq.backend._protocol import Backend, JobRow
+from taskq.backend._protocol import Backend, BulkCancelResult, JobFilter, JobRow
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
 from taskq.testing.jobs import make_enqueue_args
 from taskq.web.admin._bulk_cancel import BULK_CANCEL_DROPPED_LABELS
@@ -175,6 +178,9 @@ async def test_a_queue_filter_is_counted_before_anything_is_written(
 
     assert resp.status_code == 200
     body = resp.text
+    assert 'http-equiv="refresh"' not in body, (
+        "the review page owns form input and must suppress the base layout's meta refresh"
+    )
     assert _attribute(body, "data-bulk-cancel-count") == "3"
     assert _attribute(body, "data-bulk-cancel-over-limit") == "false"
     assert 'name="confirm"' in body, "the page must require explicit confirmation"
@@ -315,12 +321,13 @@ async def test_confirming_cancels_the_target_and_records_one_summary_row(
     app = admin_app(module_pg_pool, schema, backend=clean_jobs_app.backend)
 
     review = await _get(app, f"{_REVIEW_URL}?queue=bulkq")
+    digest = _review_digest(review.text)
     resp = await _post(
         app,
         _CANCEL_URL,
         {
             "queue": "bulkq",
-            "reviewed_digest": _review_digest(review.text),
+            "reviewed_digest": digest,
             "confirm": "on",
             "reason": "tenant offboarding",
         },
@@ -328,6 +335,9 @@ async def test_confirming_cancels_the_target_and_records_one_summary_row(
     )
 
     assert resp.status_code == 200
+    assert 'http-equiv="refresh"' not in resp.text, (
+        "the post-run summary must suppress auto-refresh so the outcome is not wiped by a bare GET"
+    )
     assert "Bulk cancel finished: 3 cancelled, 0 cooperative cancel requests." in resp.text
     assert _attribute(resp.text, "data-bulk-cancel-count") == "0", (
         "the page re-probes after the run, so its target count is the residual, not the "
@@ -344,6 +354,9 @@ async def test_confirming_cancels_the_target_and_records_one_summary_row(
     assert detail["cancelled_directly"] == 3
     assert detail["cancel_requested"] == 0
     assert detail["cap_reached"] is False
+    assert detail["reviewed_digest"] == digest
+    assert isinstance(detail["duration_ms"], (int, float))
+    assert detail["duration_ms"] >= 0
     assert detail["predicates"] == {"Queue": "bulkq"}
 
 
@@ -775,17 +788,19 @@ async def test_a_failed_drain_is_recorded_as_failed_unknown_without_counts(
         admin_app(module_pg_pool, schema, backend=clean_jobs_app.backend),
         f"{_REVIEW_URL}?queue=bulkq",
     )
+    digest = _review_digest(review.text)
     app = admin_app(module_pg_pool, schema, backend=backend)
-    resp = await _post(
-        app,
-        _CANCEL_URL,
-        {
-            "queue": "bulkq",
-            "reviewed_digest": _review_digest(review.text),
-            "confirm": "on",
-        },
-        token=token,
-    )
+    with structlog.testing.capture_logs() as logs:
+        resp = await _post(
+            app,
+            _CANCEL_URL,
+            {
+                "queue": "bulkq",
+                "reviewed_digest": digest,
+                "confirm": "on",
+            },
+            token=token,
+        )
 
     assert resp.status_code == 503
     assert "TASKQ_ADMIN_ACQUIRE_TIMEOUT" in resp.json()["detail"]
@@ -793,8 +808,341 @@ async def test_a_failed_drain_is_recorded_as_failed_unknown_without_counts(
     assert len(rows) == 1
     detail = _audit_detail(rows[0])
     assert detail["status"] == "failed_unknown"
+    assert detail["reviewed_digest"] == digest
+    assert isinstance(detail["duration_ms"], (int, float))
+    assert detail["duration_ms"] >= 0
     assert "cancelled_directly" not in detail
+    assert "cancel_requested" not in detail
+    failed_logs = [entry for entry in logs if entry.get("event") == "admin-job-bulk-cancel-failed"]
+    assert len(failed_logs) == 1
+    assert failed_logs[0]["reviewed_digest"] == digest
+    assert isinstance(failed_logs[0]["duration_ms"], (int, float))
+    assert failed_logs[0]["duration_ms"] >= 0
     assert set((await _statuses(module_pg_pool, schema, jobs)).values()) == {"pending"}
+
+
+class _InterleavedBulkCancelBackend:
+    """Thin delegation wrapper that triggers a real DB side effect around ``cancel_where``.
+
+    Used to exercise genuine race windows between the POST preflight probe, the
+    write drain, and the post-commit residual probe against real PostgreSQL.
+    """
+
+    def __init__(
+        self,
+        inner: Backend,
+        *,
+        before_cancel: Callable[[], Awaitable[None]] | None = None,
+        after_cancel: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
+        self._inner = inner
+        self._before_cancel = before_cancel
+        self._after_cancel = after_cancel
+
+    async def list_cancel_candidates(
+        self, job_filter: JobFilter, *, limit: int
+    ) -> tuple[UUID, ...]:
+        return await self._inner.list_cancel_candidates(job_filter, limit=limit)
+
+    async def cancel_where(
+        self,
+        job_filter: JobFilter,
+        reason: str | None = None,
+        *,
+        max_affected: int | None = None,
+    ) -> BulkCancelResult:
+        if self._before_cancel is not None:
+            await self._before_cancel()
+        result = await self._inner.cancel_where(
+            job_filter,
+            reason,
+            max_affected=max_affected,
+        )
+        if self._after_cancel is not None:
+            await self._after_cancel()
+        return result
+
+
+async def test_a_committed_bulk_cancel_degrades_cleanly_when_the_residual_probe_fails(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A post-commit residual read failure must preserve the committed outcome.
+
+    Once ``cancel_where`` and the audit summary have landed, a timeout on the
+    follow-up residual check degrades to a 200 summary carrying the committed
+    counts and a reload prompt, never a bare 503 or an empty-digest form.
+    """
+    _enable_bulk_cancel(monkeypatch, limit=5)
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.3")
+    schema = module_pg_schema.schema_name
+    token = await admin_csrf_token(module_pg_pool, schema)
+
+    # Self-calibrate the backend checkout count of one successful POST so the
+    # fault always targets the final checkout (the post-commit residual probe).
+    await _seed(clean_jobs_app.backend, queue="calibq", count=2)
+    calib_review = await _get(
+        admin_app(module_pg_pool, schema, backend=clean_jobs_app.backend),
+        f"{_REVIEW_URL}?queue=calibq",
+    )
+    calibration = FailAfterNCheckoutsPool(module_pg_pool, fail_on=10_000)
+    ok = await _post(
+        admin_app(module_pg_pool, schema, backend=postgres_backend_for_pool(calibration, schema)),
+        _CANCEL_URL,
+        {"queue": "calibq", "reviewed_digest": _review_digest(calib_review.text), "confirm": "on"},
+        token=token,
+    )
+    assert ok.status_code == 200
+    last_checkout = calibration.calls
+
+    jobs = await _seed(clean_jobs_app.backend, queue="lateq", count=2)
+    review2 = await _get(
+        admin_app(module_pg_pool, schema, backend=clean_jobs_app.backend),
+        f"{_REVIEW_URL}?queue=lateq",
+    )
+    digest2 = _review_digest(review2.text)
+    failing = FailAfterNCheckoutsPool(module_pg_pool, fail_on=last_checkout, fail_once=True)
+    with structlog.testing.capture_logs() as logs:
+        resp = await _post(
+            admin_app(module_pg_pool, schema, backend=postgres_backend_for_pool(failing, schema)),
+            _CANCEL_URL,
+            {"queue": "lateq", "reviewed_digest": digest2, "confirm": "on"},
+            token=token,
+        )
+
+    assert set((await _statuses(module_pg_pool, schema, jobs)).values()) == {"cancelled"}
+    rows = await audit_rows(module_pg_pool, schema, ACTION_JOB_BULK_CANCEL)
+    assert [r["target_id"] for r in rows] == ["Queue=calibq", "Queue=lateq"]
+    assert _audit_detail(rows[1])["reviewed_digest"] == digest2
+
+    assert resp.status_code == 200
+    assert 'http-equiv="refresh"' not in resp.text
+    assert "Bulk cancel finished: 2 cancelled, 0 cooperative cancel requests." in resp.text
+    assert _attribute(resp.text, "data-bulk-cancel-residual-unavailable") == "true"
+    assert "data-bulk-cancel-count" not in resp.text
+    assert "data-bulk-cancel-digest" not in resp.text
+    assert 'name="confirm"' not in resp.text
+    assert "This will cancel <strong>None</strong>" not in resp.text
+    assert "The remaining matching jobs could not be checked right now." in resp.text
+    assert 'href="/jobs/bulk-cancel?queue=lateq"' in resp.text
+
+    residual_logs = [
+        entry
+        for entry in logs
+        if entry.get("event") == "admin-job-bulk-cancel-residual-unavailable"
+    ]
+    assert len(residual_logs) == 1
+    assert residual_logs[0]["cancelled_directly"] == 2
+    assert residual_logs[0]["cancel_requested"] == 0
+    assert residual_logs[0]["cap_reached"] is False
+    assert residual_logs[0]["reviewed_digest"] == digest2
+
+
+async def test_a_capped_run_with_an_unavailable_residual_tells_operator_to_reload(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a run hits the cap and the follow-up probe fails, the capped notice
+    must tell the operator the follow-up count could not be read."""
+    _enable_bulk_cancel(monkeypatch, limit=2)
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "0.3")
+    schema = module_pg_schema.schema_name
+    token = await admin_csrf_token(module_pg_pool, schema)
+
+    await _seed(clean_jobs_app.backend, queue="capcalibq", count=2)
+    calib_review = await _get(
+        admin_app(module_pg_pool, schema, backend=clean_jobs_app.backend),
+        f"{_REVIEW_URL}?queue=capcalibq",
+    )
+    calibration = FailAfterNCheckoutsPool(module_pg_pool, fail_on=10_000)
+    ok = await _post(
+        admin_app(module_pg_pool, schema, backend=postgres_backend_for_pool(calibration, schema)),
+        _CANCEL_URL,
+        {
+            "queue": "capcalibq",
+            "reviewed_digest": _review_digest(calib_review.text),
+            "confirm": "on",
+        },
+        token=token,
+    )
+    assert ok.status_code == 200
+    last_checkout = calibration.calls
+
+    await _seed(clean_jobs_app.backend, queue="caplateq", count=2)
+    review = await _get(
+        admin_app(module_pg_pool, schema, backend=clean_jobs_app.backend),
+        f"{_REVIEW_URL}?queue=caplateq",
+    )
+    failing = FailAfterNCheckoutsPool(module_pg_pool, fail_on=last_checkout, fail_once=True)
+    resp = await _post(
+        admin_app(module_pg_pool, schema, backend=postgres_backend_for_pool(failing, schema)),
+        _CANCEL_URL,
+        {"queue": "caplateq", "reviewed_digest": _review_digest(review.text), "confirm": "on"},
+        token=token,
+    )
+
+    assert resp.status_code == 200
+    assert (
+        "The run stopped at the 2-job limit, and the follow-up count could not be read."
+        in resp.text
+    )
+    assert "Reload this filter before retrying." in resp.text
+    assert 'name="confirm"' not in resp.text
+
+
+async def test_an_exact_cap_run_with_empty_residual_says_no_further_jobs_remain(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling exactly ``limit`` jobs sets ``cap_reached=True`` while leaving
+    zero residual matches; the copy must not tell the operator to re-run."""
+    _enable_bulk_cancel(monkeypatch, limit=2)
+    schema = module_pg_schema.schema_name
+    await _seed(clean_jobs_app.backend, queue="exactq", count=2)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=clean_jobs_app.backend)
+
+    review = await _get(app, f"{_REVIEW_URL}?queue=exactq")
+    digest = _review_digest(review.text)
+    resp = await _post(
+        app,
+        _CANCEL_URL,
+        {"queue": "exactq", "reviewed_digest": digest, "confirm": "on"},
+        token=token,
+    )
+
+    assert resp.status_code == 200
+    assert "Bulk cancel finished: 2 cancelled, 0 cooperative cancel requests." in resp.text
+    assert (
+        "The run stopped at the 2-job limit, and no further matching jobs remain right now."
+        in resp.text
+    )
+    assert "another run below" not in resp.text
+    assert 'name="confirm"' not in resp.text
+    rows = await audit_rows(module_pg_pool, schema, ACTION_JOB_BULK_CANCEL)
+    assert len(rows) == 1
+    assert _audit_detail(rows[0])["cap_reached"] is True
+    assert _audit_detail(rows[0])["reviewed_digest"] == digest
+
+
+async def test_a_capped_run_with_remaining_matches_within_cap_offers_a_follow_up_run(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a capped run leaves 1..limit residual matches, the summary directs
+    the operator to the follow-up form rendered below with a fresh digest."""
+    _enable_bulk_cancel(monkeypatch, limit=2)
+    schema = module_pg_schema.schema_name
+    await _seed(clean_jobs_app.backend, queue="followq", count=2)
+    token = await admin_csrf_token(module_pg_pool, schema)
+
+    async def _seed_residual() -> None:
+        await _seed(clean_jobs_app.backend, queue="followq", count=1)
+
+    wrapped = _InterleavedBulkCancelBackend(clean_jobs_app.backend, after_cancel=_seed_residual)
+    app = admin_app(module_pg_pool, schema, backend=wrapped)
+
+    review = await _get(app, f"{_REVIEW_URL}?queue=followq")
+    initial_digest = _review_digest(review.text)
+    resp = await _post(
+        app,
+        _CANCEL_URL,
+        {"queue": "followq", "reviewed_digest": initial_digest, "confirm": "on"},
+        token=token,
+    )
+
+    assert resp.status_code == 200
+    assert (
+        "The run stopped at the 2-job limit, and remaining matching jobs can be cancelled in another run below."
+        in resp.text
+    )
+    assert _attribute(resp.text, "data-bulk-cancel-count") == "1"
+    assert _attribute(resp.text, "data-bulk-cancel-over-limit") == "false"
+    assert 'name="confirm"' in resp.text
+    assert _review_digest(resp.text) != initial_digest
+
+
+async def test_a_capped_run_whose_residual_is_over_limit_withholds_the_form_and_advises_narrowing(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a capped run leaves more than ``limit`` residual matches, the page
+    withholds the form and tells the operator to narrow the filter first."""
+    _enable_bulk_cancel(monkeypatch, limit=2)
+    schema = module_pg_schema.schema_name
+    await _seed(clean_jobs_app.backend, queue="overq", count=2)
+    token = await admin_csrf_token(module_pg_pool, schema)
+
+    async def _seed_over_limit_residual() -> None:
+        await _seed(clean_jobs_app.backend, queue="overq", count=3)
+
+    wrapped = _InterleavedBulkCancelBackend(
+        clean_jobs_app.backend, after_cancel=_seed_over_limit_residual
+    )
+    app = admin_app(module_pg_pool, schema, backend=wrapped)
+
+    review = await _get(app, f"{_REVIEW_URL}?queue=overq")
+    resp = await _post(
+        app,
+        _CANCEL_URL,
+        {"queue": "overq", "reviewed_digest": _review_digest(review.text), "confirm": "on"},
+        token=token,
+    )
+
+    assert resp.status_code == 200
+    assert (
+        "The run stopped at the 2-job limit, and more than 2 matching jobs still remain. Narrow the filter on the jobs page before running again."
+        in resp.text
+    )
+    assert "cannot be run as one action" in resp.text
+    assert "another run below" not in resp.text
+    assert "Run it again" not in resp.text
+    assert 'name="confirm"' not in resp.text
+
+
+async def test_a_zero_affected_run_reports_nothing_cancelled_and_writes_no_audit_row(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If the reviewed jobs leave their cancellable state between preflight and
+    drain, the summary reports zero matches and skips the audit row."""
+    _enable_bulk_cancel(monkeypatch, limit=5)
+    schema = module_pg_schema.schema_name
+    jobs = await _seed(clean_jobs_app.backend, queue="goneq", count=1)
+    token = await admin_csrf_token(module_pg_pool, schema)
+
+    async def _cancel_before_drain() -> None:
+        assert await clean_jobs_app.backend.write_cancel_request(jobs[0].id, "cancelled elsewhere")
+
+    wrapped = _InterleavedBulkCancelBackend(
+        clean_jobs_app.backend, before_cancel=_cancel_before_drain
+    )
+    app = admin_app(module_pg_pool, schema, backend=wrapped)
+
+    review = await _get(app, f"{_REVIEW_URL}?queue=goneq")
+    resp = await _post(
+        app,
+        _CANCEL_URL,
+        {"queue": "goneq", "reviewed_digest": _review_digest(review.text), "confirm": "on"},
+        token=token,
+    )
+
+    assert resp.status_code == 200
+    assert "Bulk cancel finished: 0 cancelled, 0 cooperative cancel requests." in resp.text
+    assert "No job matched that target any more, so nothing was cancelled." in resp.text
+    assert await audit_rows(module_pg_pool, schema, ACTION_JOB_BULK_CANCEL) == []
 
 
 # ── the gates and the entry point ───────────────────────────────────────

@@ -6,6 +6,7 @@ to ensure route registration order (static paths before {job_id}).
 
 import asyncio
 import contextlib
+import time
 import uuid
 from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass, replace
@@ -33,6 +34,7 @@ from taskq.backend._sql_fragments import (
     workflow_cancel_excluded_row,
     workflow_retry_excluded_row,
 )
+from taskq.constants import ADMIN_SNOOZE_MAX_SECONDS, MIN_DEFERRAL_INTERVAL
 from taskq.exceptions import WorkflowCancellationRequiredError
 from taskq.obs import record_sse_connection_closed, record_sse_listen_degraded
 from taskq.settings import TaskQSettings
@@ -242,6 +244,7 @@ _ARCHIVE_COLS = (
 )
 
 _TRACEBACK_DISPLAY_LIMIT: int = 2000
+_SNOOZE_MIN_SECONDS: int = int(MIN_DEFERRAL_INTERVAL.total_seconds())
 
 # The per-refusal operator text for an operator snooze, keyed by the
 # OperatorSnoozeRefusal label the backend reports. The redirect's error code is
@@ -796,6 +799,56 @@ async def _resolve_filter_args(
     return where, params, tab, statuses
 
 
+async def _read_cancel_residual_post_commit(
+    backend: AdminMutationBackend,
+    target: BulkCancelTarget,
+    *,
+    limit: int,
+    reviewed_digest: str,
+    result: BulkCancelResult,
+) -> tuple[Sequence[uuid.UUID] | None, bool]:
+    """Re-probe remaining cancel candidates after a committed bulk cancel.
+
+    Once the drain has committed, a saturated pool or transient database read
+    failure must not replace the committed counts with a bare error response.
+    Log the committed outcome and return ``(None, True)`` so the page renders
+    the summary in an explicit ``residual_unavailable`` state.
+    """
+    try:
+        residual = await backend.list_cancel_candidates(target.job_filter, limit=limit + 1)
+    except HTTPException as exc:
+        if exc.status_code != 503:
+            raise
+        logger.warning(
+            "admin-job-bulk-cancel-residual-unavailable",
+            action=ACTION_JOB_BULK_CANCEL,
+            target_id=target.target_id,
+            limit=limit,
+            reviewed_digest=reviewed_digest,
+            cancelled_directly=result.cancelled_directly,
+            cancel_requested=result.cancel_requested,
+            cap_reached=result.cap_reached,
+            error_type=type(exc).__name__,
+            detail=str(exc.detail)[:200],
+        )
+        return None, True
+    except (*PG_UNAVAILABLE_FAMILY, asyncpg.PostgresError, AdminPoolUnavailableError) as exc:
+        logger.warning(
+            "admin-job-bulk-cancel-residual-unavailable",
+            action=ACTION_JOB_BULK_CANCEL,
+            target_id=target.target_id,
+            limit=limit,
+            reviewed_digest=reviewed_digest,
+            cancelled_directly=result.cancelled_directly,
+            cancel_requested=result.cancel_requested,
+            cap_reached=result.cap_reached,
+            error_type=type(exc).__name__,
+            error=str(exc)[:200],
+        )
+        return None, True
+    return residual, False
+
+
 def _render_bulk_cancel_review(
     tmpl: Environment,
     *,
@@ -806,12 +859,13 @@ def _render_bulk_cancel_review(
     candidates: Sequence[uuid.UUID] | None,
     backend_configured: bool,
     summary: BulkCancelResult | None = None,
+    residual_unavailable: bool = False,
 ) -> HTMLResponse:
     """Render the bulk-cancel review page for one target, and its outcome.
 
     *candidates* is the bounded probe's answer through the configured backend
-    (``None`` when no backend is configured: nothing can be reviewed or
-    written, so the page says so and states no count). ``len(candidates) >
+    (``None`` when no backend is configured or when a post-commit follow-up
+    probe degraded with *residual_unavailable* set). ``len(candidates) >
     limit`` reads as "at least that many, over the cap" rather than a total:
     the probe stops at ``limit + 1`` on purpose, and the page renders the
     capped number so it never states a figure the probe did not actually
@@ -822,6 +876,7 @@ def _render_bulk_cancel_review(
     over_limit = candidates is not None and len(candidates) > limit
     counted = min(len(candidates), limit) if candidates is not None else None
     digest = bulk_cancel_review_digest(candidates) if candidates is not None else None
+    query = urlencode([*target.operands, *target.dropped_operands])
     html = tmpl.get_template("bulk_cancel.html").render(
         csrf_token=csrf_token,
         predicates=target.predicates,
@@ -832,8 +887,14 @@ def _render_bulk_cancel_review(
         over_limit=over_limit,
         digest=digest,
         backend_configured=backend_configured,
+        residual_unavailable=residual_unavailable,
         summary=summary,
-        back_url=(f"{base_path}/jobs?{urlencode([*target.operands, *target.dropped_operands])}"),
+        back_url=f"{base_path}/jobs?{query}",
+        review_url=f"{base_path}/jobs/bulk-cancel?{query}",
+        # This page owns typed confirmation input and a one-shot post-run
+        # summary; a meta refresh would wipe the form or reload the bare POST
+        # URL into a 400.
+        suppress_refresh=True,
     )
     return HTMLResponse(content=html)
 
@@ -1294,14 +1355,17 @@ def register(router: AdminRouter) -> None:
                 ),
             )
 
+        started = time.monotonic()
         try:
             result = await backend.cancel_where(target.job_filter, reason, max_affected=limit)
         except Exception as exc:
+            duration_ms = round((time.monotonic() - started) * 1000.0, 1)
             # The drain commits bounded batches non-atomically, so a failure may
             # land before the first write or between batches. Record what is
-            # knowable (the target and the error type), then re-raise: a bounded
-            # checkout's own 503 is the honest cause and carries the operator's
-            # next step, so it is never replaced with a generic message.
+            # knowable (the target, reviewed digest, elapsed duration, and error
+            # type), then re-raise: a bounded checkout's own 503 is the honest
+            # cause and carries the operator's next step, so it is never
+            # replaced with a generic message.
             await record_bulk_cancel_failure(
                 pool,
                 schema=schema,
@@ -1309,6 +1373,8 @@ def register(router: AdminRouter) -> None:
                 target=target,
                 limit=limit,
                 reason=reason,
+                reviewed_digest=reviewed_digest,
+                duration_ms=duration_ms,
                 error=exc,
             )
             logger.warning(
@@ -1316,6 +1382,8 @@ def register(router: AdminRouter) -> None:
                 action=ACTION_JOB_BULK_CANCEL,
                 target_id=target.target_id,
                 limit=limit,
+                reviewed_digest=reviewed_digest,
+                duration_ms=duration_ms,
                 error_type=type(exc).__name__,
                 error=str(exc)[:200],
             )
@@ -1330,6 +1398,7 @@ def register(router: AdminRouter) -> None:
                 ),
             ) from exc
 
+        duration_ms = round((time.monotonic() - started) * 1000.0, 1)
         if result.total_affected:
             await record_bulk_cancel_summary(
                 pool,
@@ -1338,12 +1407,22 @@ def register(router: AdminRouter) -> None:
                 target=target,
                 limit=limit,
                 reason=reason,
+                reviewed_digest=reviewed_digest,
+                duration_ms=duration_ms,
                 result=result,
             )
         # Re-probe rather than re-render the pre-write set: the page after a
         # run must show what the filter matches NOW (the residual a re-run would
-        # act on), not the set this run already consumed.
-        residual = await backend.list_cancel_candidates(target.job_filter, limit=limit + 1)
+        # act on), not the set this run already consumed. Degrade cleanly if
+        # this follow-up read fails so committed counts are never replaced by a
+        # generic error response.
+        residual, residual_unavailable = await _read_cancel_residual_post_commit(
+            backend,
+            target,
+            limit=limit,
+            reviewed_digest=reviewed_digest,
+            result=result,
+        )
         return _render_bulk_cancel_review(
             tmpl,
             base_path=base_path,
@@ -1353,6 +1432,7 @@ def register(router: AdminRouter) -> None:
             candidates=residual,
             backend_configured=True,
             summary=result,
+            residual_unavailable=residual_unavailable,
         )
 
     # ── Job detail ─────────────────────────────────────────────────────
@@ -1487,6 +1567,8 @@ def register(router: AdminRouter) -> None:
             csrf_token=csrf_token,
             admin_actions_enabled=settings.admin_actions_enabled,
             backend_configured=backend is not None,
+            snooze_min_seconds=_SNOOZE_MIN_SECONDS,
+            snooze_max_seconds=ADMIN_SNOOZE_MAX_SECONDS,
             error_text=error_text,
             workflow_cancel_required=workflow_node,
             workflow_retry_required=workflow_retry_required,

@@ -2034,6 +2034,7 @@ Frozen Pydantic model returned by `cancel_where()`.
 | `cancel_requested` | `int` | Running jobs with `cancel_phase=1` set (cooperative cancel). |
 | `cancelled_ids` | `list[UUID]` | IDs of jobs cancelled directly. |
 | `cancel_requested_ids` | `list[UUID]` | IDs of running jobs with cancel requested. |
+| `cap_reached` | `bool` | `True` when a `max_affected`-capped call wrote exactly `max_affected` jobs, so more matching jobs may remain; uncapped calls report `False`. |
 | `total_affected` | `int` (property) | `cancelled_directly + cancel_requested`. |
 
 For tenant-scale cancels (10^5+ matching rows), the drain makes progress batch by

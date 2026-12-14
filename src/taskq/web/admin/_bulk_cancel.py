@@ -276,6 +276,8 @@ async def record_bulk_cancel_summary(
     target: BulkCancelTarget,
     limit: int,
     reason: str | None,
+    reviewed_digest: str,
+    duration_ms: float,
     result: BulkCancelResult,
 ) -> None:
     """Record the one summary row a completed bulk cancel leaves.
@@ -297,6 +299,8 @@ async def record_bulk_cancel_summary(
             "predicates": target.audit_predicates,
             "dropped_filters": dict(target.dropped),
             "limit": limit,
+            "reviewed_digest": reviewed_digest,
+            "duration_ms": duration_ms,
             "cancelled_directly": result.cancelled_directly,
             "cancel_requested": result.cancel_requested,
             "cap_reached": result.cap_reached,
@@ -312,15 +316,18 @@ async def record_bulk_cancel_failure(
     target: BulkCancelTarget,
     limit: int,
     reason: str | None,
+    reviewed_digest: str,
+    duration_ms: float,
     error: BaseException,
 ) -> None:
     """Record a failed bulk cancel truthfully, with no fabricated counts.
 
     The drain commits bounded batches non-atomically and a failure can land
     before the first write or between batches; this call cannot tell which, so
-    it records the request context and the error type and nothing else. The
-    status says ``failed_unknown`` because asserting that earlier batches
-    landed (or did not) would be a guess, and an invented count would be worse.
+    it records the request context, elapsed drain duration, reviewed digest,
+    and error type, and nothing else. The status says ``failed_unknown``
+    because asserting that earlier batches landed (or did not) would be a
+    guess, and an invented count would be worse.
     """
     await record_admin_action_safe(
         pool,
@@ -334,6 +341,8 @@ async def record_bulk_cancel_failure(
             "predicates": target.audit_predicates,
             "dropped_filters": dict(target.dropped),
             "limit": limit,
+            "reviewed_digest": reviewed_digest,
+            "duration_ms": duration_ms,
             "status": "failed_unknown",
             "error_type": type(error).__name__,
         },
