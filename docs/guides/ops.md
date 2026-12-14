@@ -1590,6 +1590,35 @@ An operator deferral is audited wherever it runs through the admin surface: one 
 [lifecycle-events.md](lifecycle-events.md#the-operator-deferrals-event-detail)) and one
 `admin_audit` row with action `job.snooze`, written in the same transaction as the reschedule.
 
+### Cancelling a whole cohort from outside the actor
+
+`Backend.cancel_where` (and `JobsClient.cancel_where`) cancels every job matching a `JobFilter`:
+`pending` and `scheduled` rows go terminal `cancelled`, and `running` rows whose cancel has not
+started are asked to stop. It runs as bounded committed batches, so a mid-run failure leaves
+partial progress and a re-run converges; already-cancelled rows are skipped.
+
+On `Backend.cancel_where`, the optional keyword-only `max_affected` caps the WRITE for callers
+that must not cancel more than they showed someone. `JobsClient.cancel_where` and `TaskQ.cancel_where`
+remain uncapped. A capped backend call stops once that many rows have committed and reports
+`BulkCancelResult.cap_reached`, which means "the cap stopped this run and more matching jobs may
+remain" rather than an error. The admin UI's `POST /jobs/bulk-cancel` uses it with
+`TASKQ_ADMIN_BULK_CANCEL_MAX` (default `500`, bounded `1`-`10000`), after a bounded `max + 1`
+preflight that refuses an over-limit target with `409` and zero writes.
+
+Two operator checks before running one against a tenant:
+
+- **Narrow enough to review.** Rehearse the same filter on the jobs page first; the review page's
+  count comes from the write's own eligibility predicate, so it is the set the write acts on.
+- **Workflow rows are not in it.** Workflow graph nodes and `__flow__` roots are left alone by
+  design; cancel a run with `taskq flows cancel` instead. A vanilla job carrying a coincidental
+  `metadata.flow_id` is still cancelled normally.
+
+An admin UI run leaves one `admin_audit` row with action `job.bulk_cancel` and target type
+`job_set`, whose `target_id` names the applied predicates and whose detail carries the counts, the
+cap and whether it was reached. Direct Backend and client calls do not write that admin audit row.
+An admin run that matched nothing writes none; one that failed mid-drain records
+`status="failed_unknown"` with no invented counts.
+
 ---
 
 ## 8. Observability and alerting

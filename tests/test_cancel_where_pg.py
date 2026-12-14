@@ -164,6 +164,89 @@ class TestCancelWherePostgres:
 
         assert result.cancelled_directly == 3
 
+    async def test_pg_cancel_where_caps_the_write_and_reports_the_reached_cap(
+        self, clean_jobs_app: JobsApp
+    ) -> None:
+        """``max_affected`` bounds the write, ``cap_reached`` says so, and the
+        rows past the cap stay cancellable for the next run."""
+        backend = clean_jobs_app.backend
+        for _ in range(5):
+            await backend.enqueue(make_enqueue_args(tags=("capped",), scheduled_at=_NOW))
+
+        first = await backend.cancel_where(
+            JobFilter(tags=("capped",)), reason="capped", max_affected=2
+        )
+
+        assert first.cancelled_directly == 2
+        assert first.cap_reached is True
+        assert len(first.cancelled_ids) == 2
+        remaining = await backend.list_jobs(JobFilter(tags=("capped",), status="pending"))
+        assert len(remaining) == 3, "the rows past the cap are left for a re-run"
+
+        second = await backend.cancel_where(JobFilter(tags=("capped",)), reason="capped")
+
+        assert second.cancelled_directly == 3
+        assert second.cap_reached is False, "an uncapped call never reports a reached cap"
+        assert await backend.list_jobs(JobFilter(tags=("capped",), status="pending")) == []
+
+    async def test_pg_cancel_where_cap_spends_on_pending_scheduled_before_running(
+        self, clean_jobs_app: JobsApp
+    ) -> None:
+        """Under a cap the pending/scheduled arm owns the allowance first.
+
+        The two arms are not one merged selection: PostgreSQL drains pending and
+        scheduled rows before it stamps any running row, so a one-row allowance
+        cancels the queued job and leaves the running one untouched. The mirror
+        must select in the same order or a capped call would cancel a different
+        set.
+        """
+        backend = clean_jobs_app.backend
+        schema = clean_jobs_app.deps.settings.schema_name
+        # The claimed row is enqueued first, so plain id order points at it; the
+        # assertion still expects the pending row, which is what proves the arm
+        # order rather than the id order decided the allowance.
+        claimed = await backend.enqueue(make_enqueue_args(tags=("capped",), scheduled_at=_NOW))
+        queued = await backend.enqueue(make_enqueue_args(tags=("capped",), scheduled_at=_NOW))
+        async with clean_jobs_app.deps.worker_pool.acquire() as conn:
+            await conn.execute(
+                f"UPDATE \"{schema}\".jobs SET status = 'running', locked_by_worker = $1 "  # Why: schema is a fixture identifier, the ids are $N binds.
+                "WHERE id = $2",
+                new_uuid(),
+                claimed.id,
+            )
+
+        result = await backend.cancel_where(
+            JobFilter(tags=("capped",)), reason="capped", max_affected=1
+        )
+
+        assert result.cancelled_directly == 1
+        assert result.cancel_requested == 0
+        assert result.cancelled_ids == (queued.id,), (
+            "the pending row must be the row the cap spends on"
+        )
+        assert result.cap_reached is True
+        running_row = await backend.get(claimed.id)
+        assert running_row is not None
+        assert running_row.status == "running"
+        assert running_row.cancel_phase == 0, "the running row keeps its untouched phase"
+
+    async def test_pg_cancel_where_rejects_a_non_positive_cap(
+        self, clean_jobs_app: JobsApp
+    ) -> None:
+        """A cap is a positive count: zero or negative is a caller bug, raised
+        before any SQL, and nothing is cancelled."""
+        backend = clean_jobs_app.backend
+        row = await backend.enqueue(make_enqueue_args(tags=("capped",), scheduled_at=_NOW))
+
+        for bad in (0, -1):
+            with pytest.raises(ValueError, match="max_affected"):
+                await backend.cancel_where(
+                    JobFilter(tags=("capped",)), reason=None, max_affected=bad
+                )
+
+        unchanged = await backend.get(row.id)
+        assert unchanged is not None and unchanged.status == "pending"
+
     async def test_pg_cancel_where_running_cooperative(
         self,
         clean_jobs_app: JobsApp,
@@ -493,6 +576,68 @@ class TestDeadlockRetry:
 
         assert result.cancelled_directly == 1
         assert len(result.cancelled_ids) == 1
+
+    async def test_a_retry_before_the_first_commit_does_not_duplicate_result_ids(self) -> None:
+        """A dead connection before the first COMMIT must not spend the cap twice.
+
+        The first attempt writes its events but fails to commit, so the fresh-
+        connection retry drives the same batch again. Only the acknowledged
+        attempt may contribute IDs to the result and the remaining allowance.
+        """
+        ps_row = {**self._ps_success_row(), "last_id": new_uuid()}
+        pool, conn = self._mock_pool_and_conn(fetch_rows=[ps_row, ps_row])
+        commits = 0
+
+        async def _fail_first_commit() -> None:
+            nonlocal commits
+            commits += 1
+            if commits == 1:
+                raise asyncpg.InternalClientError("simulated dead connection")
+
+        conn.transaction.return_value.commit = _fail_first_commit
+
+        result, _notify = await _cancel_where(
+            pool,
+            "taskq",
+            JobFilter(tags=("x",)),
+            "test",
+            batch_size=1,
+            max_affected=1,
+        )
+
+        assert len(result.cancelled_ids) == 1
+        assert result.cancelled_directly == 1
+        assert result.cap_reached is True
+
+    async def test_a_retry_before_running_commit_does_not_duplicate_result_or_notify(self) -> None:
+        """A retried cooperative-cancel batch publishes its row and wake once."""
+        running_row = {**self._running_success_row(), "last_id": new_uuid()}
+        pool, conn = self._mock_pool_and_conn(
+            fetch_rows=[self._ps_empty_row(), running_row, running_row]
+        )
+        commits = 0
+
+        async def _fail_running_commit() -> None:
+            nonlocal commits
+            commits += 1
+            if commits == 2:
+                raise asyncpg.InternalClientError("simulated dead connection")
+
+        conn.transaction.return_value.commit = _fail_running_commit
+
+        result, notify = await _cancel_where(
+            pool,
+            "taskq",
+            JobFilter(tags=("x",)),
+            "test",
+            batch_size=1,
+            max_affected=1,
+        )
+
+        assert result.cancel_requested == 1
+        assert len(result.cancel_requested_ids) == 1
+        assert result.cap_reached is True
+        assert len(notify) == 1
 
     async def test_notify_target_filters_none_worker_id(self) -> None:
         """A running job with NULL locked_by_worker is excluded from

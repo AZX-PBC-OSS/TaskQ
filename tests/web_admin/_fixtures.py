@@ -331,6 +331,7 @@ STRICT_CSP_ROUTE_URLS: dict[str, str] = {
     "/queues": "/queues",
     "/queues/{queue:path}": "/queues/default",
     "/jobs": "/jobs",
+    "/jobs/bulk-cancel": "/jobs/bulk-cancel?queue=default",
     "/jobs/{job_id}": f"/jobs/{_CSP_JOB_ID}",
     "/dead-letters": "/dead-letters",
     "/dead-letters/{dead_letter_id}": f"/dead-letters/{_CSP_DEAD_LETTER_ID}",
@@ -351,13 +352,14 @@ STRICT_CSP_ROUTE_URLS: dict[str, str] = {
 
 
 @pytest.fixture()
-def strict_csp_admin_bundle() -> AdminBundle:
+def strict_csp_admin_bundle(monkeypatch: pytest.MonkeyPatch) -> AdminBundle:
     """The admin bundle over the representative-rows pool.
 
     Exposed alongside the mounted app because the strict-CSP response
     contract proves its coverage from the router's own HTML route table, not
     from a hand-kept list that would go stale the first time a page is
-    added.
+    added. Every opt-in surface is switched on here, since the audit is about
+    the response a page sends, not about which knobs a deployment turned on.
     """
     from taskq.dlq import DeadLetterEntry
     from taskq.web.admin import create_router
@@ -383,6 +385,7 @@ def strict_csp_admin_bundle() -> AdminBundle:
     )
     # setdefault keeps the more specific fragments above ahead of the render
     # tier's shared ones without letting one overwrite the other.
+    monkeypatch.setenv("TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL", "true")
     scripts = dict(_CSP_SCRIPTS)
     for fragment, answer in RENDER_ONLY_SCRIPTS.items():
         scripts.setdefault(fragment, answer)

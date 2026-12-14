@@ -50,6 +50,7 @@ while damping a holder actor's re-pended claims on a saturated
 assignment-queue cap.
 """
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID
@@ -515,6 +516,97 @@ async def test_cancel_where_id_ordering_matches_pg(
         "its own bookkeeping sees the mirror agree with production only "
         "when the sort keys happen to coincide."
     )
+
+
+async def test_cancel_where_cap_selects_the_same_rows_on_both_backends(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+) -> None:
+    """Under ``max_affected`` the mirror must select the same rows PostgreSQL does.
+
+    A cap turns selection ORDER into a behavioural contract rather than a
+    detail: PostgreSQL drains the pending/scheduled arm before it stamps any
+    running row, so a one-row allowance cancels the queued job and leaves the
+    running one untouched. A mirror that ordered by anything else (the list's
+    default priority-first ordering, say) would cancel the WRONG job under the
+    same cap, and no set-equality assertion over an uncapped call can see it.
+
+    The seed makes the orders disagree: the running job holds the smaller id
+    and the higher priority, so priority order, id order, and arm order all
+    point at different rows first.
+    """
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    actor = "parity_cancel_cap"
+
+    running_id, pending_id = _anti_correlated_pending_pair()
+    args_list = [
+        EnqueueArgs(
+            id=running_id,
+            actor=actor,
+            queue="default",
+            payload={},
+            max_attempts=3,
+            retry_kind="transient",
+            scheduled_at=_SCHEDULED_AT,
+            priority=9,
+        ),
+        EnqueueArgs(
+            id=pending_id,
+            actor=actor,
+            queue="default",
+            payload={},
+            max_attempts=3,
+            retry_kind="transient",
+            scheduled_at=_SCHEDULED_AT,
+            priority=1,
+        ),
+    ]
+
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: deps is object-typed in the non-TYPE_CHECKING JobsApp shim; WorkerDeps has worker_pool at runtime.
+        await _setup_pg_queue(conn, schema, "default", "strict_fifo")
+        await _ensure_pg_actor(conn, schema, actor)
+    for args in args_list:
+        await pg_backend.enqueue(args)
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: same runtime-only WorkerDeps access.
+        await conn.execute(
+            f"UPDATE \"{schema}\".jobs SET status = 'running', locked_by_worker = $1 "  # Why: schema is a fixture identifier; the ids are $N binds.
+            "WHERE id = $2",
+            new_uuid(),
+            running_id,
+        )
+
+    mem_backend = await _make_in_memory(args_list)
+    # The mirror exposes no seam that marks a row claimed without dispatching,
+    # so the parity pins seed its store directly.
+    mem_backend._jobs[running_id] = replace(  # pyright: ignore[reportPrivateUsage]  # Why: no public seam marks a row claimed without a dispatch round.
+        mem_backend._jobs[running_id],  # pyright: ignore[reportPrivateUsage]  # Why: same direct row seed.
+        status="running",
+        locked_by_worker=new_uuid(),
+    )
+
+    pg_result = await pg_backend.cancel_where(
+        JobFilter(actor=actor), reason="parity", max_affected=1
+    )
+    mem_result = await mem_backend.cancel_where(
+        JobFilter(actor=actor), reason="parity", max_affected=1
+    )
+
+    assert pg_result.cancelled_ids == (pending_id,), (
+        "PostgresBackend (production oracle) must spend the one-row allowance on the "
+        f"queued job; it cancelled {list(pg_result.cancelled_ids)} instead"
+    )
+    assert pg_result.cap_reached is True
+    assert mem_result.cancelled_ids == pg_result.cancelled_ids, (
+        "InMemoryBackend selected a different job under the same cap: PG cancelled "
+        f"{list(pg_result.cancelled_ids)} and the mirror cancelled "
+        f"{list(mem_result.cancelled_ids)}. The cap makes the arm order part of the "
+        "contract (src/taskq/testing/_cancel_bulk.py must select in "
+        "src/taskq/backend/_cancel_bulk.py's order)"
+    )
+    assert mem_result.cancelled_directly == pg_result.cancelled_directly
+    assert mem_result.cancel_requested == pg_result.cancel_requested
+    assert mem_result.cap_reached is True
 
 
 # ── The assignment-routing discriminator ─────────────────────────────

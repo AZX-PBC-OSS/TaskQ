@@ -704,6 +704,12 @@ _DLQ_REDRIVE_DISABLED_DETAIL: str = (
     "Dead-letter redrive is disabled on this deployment (TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE=false)"
 )
 
+# The second opt-in a bulk cancel carries (it writes many rows from one
+# confirmed action): same one-string rule as the two above.
+_BULK_CANCEL_DISABLED_DETAIL: str = (
+    "Bulk cancel is disabled on this deployment (TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL=false)"
+)
+
 
 async def require_actions_enabled(
     settings: TaskQSettings = Depends(get_settings),
@@ -736,6 +742,25 @@ async def require_dlq_redrive_enabled(
     """
     if not settings.admin_ui_allow_dlq_redrive:
         raise HTTPException(status_code=403, detail=_DLQ_REDRIVE_DISABLED_DETAIL)
+
+
+async def require_bulk_cancel_enabled(
+    settings: TaskQSettings = Depends(get_settings),
+) -> None:
+    """Dependency: refuses the bulk-cancel surface unless the deployment opted in.
+
+    Declared after ``require_actions_enabled`` and before ``validate_csrf`` on
+    both bulk-cancel routes, the same order the redrive routes use: both
+    opt-ins are configuration states, safe to answer before any token
+    validation, so an operator who reaches a deployment that never enabled
+    bulk cancel gets the actionable config message instead of a CSRF error
+    that reads as a bug. The token still guards the POST when both gates are on
+    (the enabled-checks are preconditions, not replacements). The GET review
+    page carries both gates too: a page that could only ever answer 403 is
+    worse than no page.
+    """
+    if not settings.admin_ui_allow_bulk_cancel:
+        raise HTTPException(status_code=403, detail=_BULK_CANCEL_DISABLED_DETAIL)
 
 
 class _FramingHeadersRoute(AdminErrorBoundaryRoute):

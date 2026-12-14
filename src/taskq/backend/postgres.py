@@ -574,17 +574,22 @@ async def _snooze_job_with_conn(
 
 
 class _PostgresMutationOps:
-    """Pool-parameterized execution of the eight admin-reachable backend verbs.
+    """Pool-parameterized execution of the ten admin-reachable backend verbs.
 
     Owned by :class:`PostgresBackend` and shared with
     :class:`PostgresMutationView`, so both surfaces run the exact same query
     bodies and live settings/SQL resolution while keeping explicit public
-    signatures and zero cross-class private attribute access.
+    signatures and zero cross-class private attribute access. Nine of the ten
+    take the pool to run on; ``snooze_job_with_conn`` takes the caller's own
+    connection, so an admin route can span the job write, its event, and its
+    audit row in one caller-owned transaction.
     """
 
     __slots__ = (
         "_clock",
         "_enqueue_lock_budgets",
+        "_event_writer_batch_size",
+        "_event_writer_statement_timeout_ms",
         "_resolve_sql",
         "_schema_name",
         "_statement_timeout_ms",
@@ -598,12 +603,16 @@ class _PostgresMutationOps:
         resolve_sql: Callable[[], SqlTemplates],
         enqueue_lock_budgets: Callable[[], tuple[float, float, float]],
         statement_timeout_ms: Callable[[], int],
+        event_writer_batch_size: Callable[[], int],
+        event_writer_statement_timeout_ms: Callable[[], float],
     ) -> None:
         self._schema_name = schema_name
         self._clock = clock
         self._resolve_sql = resolve_sql
         self._enqueue_lock_budgets = enqueue_lock_budgets
         self._statement_timeout_ms = statement_timeout_ms
+        self._event_writer_batch_size = event_writer_batch_size
+        self._event_writer_statement_timeout_ms = event_writer_statement_timeout_ms
 
     async def get(self, pool: CheckoutPool, job_id: JobId) -> JobRow | None:
         return await _get(pool, self._resolve_sql(), job_id)
@@ -633,6 +642,62 @@ class _PostgresMutationOps:
 
     async def retry_job(self, pool: CheckoutPool, job_id: JobId) -> bool:
         return await _retry_job(pool, self._resolve_sql(), self._schema_name, job_id)
+
+    async def cancel_where(
+        self,
+        pool: CheckoutPool,
+        filter: JobFilter,
+        reason: str | None,
+        *,
+        max_affected: int | None = None,
+    ) -> BulkCancelResult:
+        """Bulk-cancel *filter* over *pool*, then NOTIFY the claimed workers.
+
+        The body lives here rather than on :class:`PostgresBackend` so the
+        admin's bounded mutation view runs exactly this code: the drain and its
+        post-commit NOTIFY ride the *pool* this call was handed, which for that
+        view is one bounded wrapper resolved once per request.
+        """
+        # batch_size and the timeout are declared BackendSettings fields
+        # (see _protocol.BackendSettings): bounded, typed reads, the
+        # int() is the numeric conversion for SET LOCAL statement_timeout's
+        # integer parameter, not a defensive coercion. No breaker wraps
+        # this call (unlike _run_bounded_sweep): cancel_where is an
+        # interactive operator call, not loop policy, so a timeout abort
+        # propagates to the caller instead of degrading a standing loop.
+        result, notify_targets = await _cancel_where(
+            pool,
+            self._schema_name,
+            filter,
+            reason,
+            batch_size=self._event_writer_batch_size(),
+            statement_timeout_ms=int(self._event_writer_statement_timeout_ms()),
+            max_affected=max_affected,
+        )
+        if notify_targets:
+            channels: list[str] = []
+            payloads: list[str] = []
+            for target in notify_targets:
+                payload = _cancel_notify_payload(target.job_id, target.worker_id)
+                ch = _cancel_notify_channels(self._schema_name, target.worker_id)
+                channels.extend(ch)
+                payloads.extend([payload, payload])
+            try:
+                async with _bounded_checkout(pool, "cancel_where_notify") as notify_conn:
+                    await _fire_cancel_notify(
+                        notify_conn,
+                        _CANCEL_NOTIFY_STATEMENT,
+                        channels,
+                        payloads,
+                    )
+                _record_cancel_notify_sent(self._schema_name, len(channels))
+            except Exception:
+                logger.warning(
+                    "cancel-where-notify-failed",
+                    notify_count=len(notify_targets),
+                    exc_info=True,
+                )
+        return result
 
     async def snooze_job(
         self,
@@ -750,10 +815,10 @@ class _PostgresMutationOps:
 class PostgresMutationView:
     """Narrow mutation view over :class:`PostgresBackend` with wrapped pool checkouts.
 
-    Exposes only the eight ``CheckoutPool``-safe verbs the admin UI invokes
-    through its backend dependency, delegating to the owning backend's shared
-    mutation operations while resolving and wrapping the live worker pool on
-    every call. Construct via :meth:`PostgresBackend.bounded_mutation_view`.
+    Exposes only the ten admin-reachable mutation verbs, delegating to the
+    owning backend's shared mutation operations while resolving and wrapping the
+    live worker pool on every call. Construct via
+    :meth:`PostgresBackend.bounded_mutation_view`.
     """
 
     __slots__ = ("_ops", "_pool")
@@ -782,6 +847,18 @@ class PostgresMutationView:
 
     async def retry_job(self, job_id: JobId) -> bool:
         return await self._ops.retry_job(self._pool(), job_id)
+
+    async def cancel_where(
+        self,
+        filter: JobFilter,
+        reason: str | None,
+        *,
+        max_affected: int | None = None,
+    ) -> BulkCancelResult:
+        # One bounded wrapper for the whole call: the drain's batches and the
+        # post-commit NOTIFY ride the same wrapper, so an operator's bulk
+        # cancel is bounded by TASKQ_ADMIN_ACQUIRE_TIMEOUT end to end.
+        return await self._ops.cancel_where(self._pool(), filter, reason, max_affected=max_affected)
 
     async def snooze_job(
         self,
@@ -1036,6 +1113,13 @@ class PostgresBackend:
             resolve_sql=lambda: self._sql,
             enqueue_lock_budgets=self._enqueue_lock_budgets,
             statement_timeout_ms=lambda: int(self._deps.settings.event_writer_statement_timeout_ms),
+            # Live reads, not captured values: the mutation ops serve long-lived
+            # app processes too, and a settings reload must reach the next
+            # drain the same way it reaches the backend's own reads.
+            event_writer_batch_size=lambda: self._deps.settings.event_writer_batch_size,
+            event_writer_statement_timeout_ms=lambda: (
+                self._deps.settings.event_writer_statement_timeout_ms
+            ),
         )
 
     @property
@@ -1742,48 +1826,12 @@ class PostgresBackend:
         self,
         filter: JobFilter,
         reason: str | None,
+        *,
+        max_affected: int | None = None,
     ) -> BulkCancelResult:
-        # batch_size and the timeout are declared BackendSettings fields
-        # (see _protocol.BackendSettings): bounded, typed reads, the
-        # int() is the numeric conversion for SET LOCAL statement_timeout's
-        # integer parameter, not a defensive coercion. No breaker wraps
-        # this call (unlike _run_bounded_sweep): cancel_where is an
-        # interactive operator call, not loop policy, so a timeout abort
-        # propagates to the caller instead of degrading a standing loop.
-        result, notify_targets = await _cancel_where(
-            self._worker_pool,
-            self._schema_name,
-            filter,
-            reason,
-            batch_size=self._deps.settings.event_writer_batch_size,
-            statement_timeout_ms=int(self._deps.settings.event_writer_statement_timeout_ms),
+        return await self._mutation_ops.cancel_where(
+            self._worker_pool, filter, reason, max_affected=max_affected
         )
-        if notify_targets:
-            channels: list[str] = []
-            payloads: list[str] = []
-            for target in notify_targets:
-                payload = _cancel_notify_payload(target.job_id, target.worker_id)
-                ch = _cancel_notify_channels(self._schema_name, target.worker_id)
-                channels.extend(ch)
-                payloads.extend([payload, payload])
-            try:
-                async with _bounded_checkout(
-                    self._worker_pool, "cancel_where_notify"
-                ) as notify_conn:
-                    await _fire_cancel_notify(
-                        notify_conn,
-                        _CANCEL_NOTIFY_STATEMENT,
-                        channels,
-                        payloads,
-                    )
-                _record_cancel_notify_sent(self._schema_name, len(channels))
-            except Exception:
-                logger.warning(
-                    "cancel-where-notify-failed",
-                    notify_count=len(notify_targets),
-                    exc_info=True,
-                )
-        return result
 
     # ── Admin operations ──────────────────────────────────────────────
 

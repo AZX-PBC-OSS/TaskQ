@@ -658,6 +658,28 @@ class TaskQSettings(DotEnvConfig):
         "(both must be true). Discard stays available whenever admin actions "
         "are enabled: it only closes episodes and never re-runs work.",
     )
+    admin_ui_allow_bulk_cancel: bool = Field(
+        default=False,
+        description="TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL. When True, the admin UI "
+        "serves GET and POST /jobs/bulk-cancel: the review page that counts the "
+        "jobs a filter would cancel, and the write that cancels them up to "
+        "TASKQ_ADMIN_BULK_CANCEL_MAX at a time. Default False for safety - it "
+        "is the widest admin mutation (one confirmed action can cancel "
+        "thousands of rows), so it is a second opt-in on top of "
+        "TASKQ_ADMIN_ACTIONS_ENABLED (both must be true).",
+    )
+    admin_bulk_cancel_max: int = Field(
+        default=500,
+        ge=1,
+        le=10_000,
+        description="TASKQ_ADMIN_BULK_CANCEL_MAX. The most jobs one "
+        "POST /jobs/bulk-cancel may write. The review page probes for "
+        "this many plus one matching jobs and refuses with 409 before "
+        "writing anything when the target is larger, and the write itself "
+        "carries the same bound (Backend.cancel_where max_affected), so the "
+        "cap holds even when rows appear between the probe and the write. "
+        "Bounded to 1-10000: one confirmed click must stay reviewable.",
+    )
     admin_ui_require_auth: bool = Field(
         default=True,
         description="TASKQ_ADMIN_UI_REQUIRE_AUTH. When True (the default), "

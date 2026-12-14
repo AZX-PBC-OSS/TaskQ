@@ -1,7 +1,7 @@
 """Narrow admin backend protocols and bounded PostgreSQL read adapter.
 
-Defines :class:`AdminMutationBackend` (the eight ``CheckoutPool``-safe verbs
-admin mutation routes invoke) and :class:`AdminReadBackend` (the three reads
+Defines :class:`AdminMutationBackend` (the ten admin-reachable mutation verbs
+admin routes invoke) and :class:`AdminReadBackend` (the three reads
 the dead-letter pages invoke), along with :func:`read_backend_over_pool`.
 
 Pool-only mounts (``backend=None``, including read-only ``taskq ui serve``,
@@ -25,7 +25,15 @@ from uuid import UUID
 
 import asyncpg
 
-from taskq.backend._protocol import ConnLike, EnqueueArgs, JobId, JobRow, OperatorSnoozeResult
+from taskq.backend._protocol import (
+    BulkCancelResult,
+    ConnLike,
+    EnqueueArgs,
+    JobFilter,
+    JobId,
+    JobRow,
+    OperatorSnoozeResult,
+)
 from taskq.backend.postgres import PostgresReadBackend
 from taskq.dlq import (
     DeadLetterEntry,
@@ -43,9 +51,12 @@ __all__ = ["AdminMutationBackend", "AdminReadBackend", "read_backend_over_pool"]
 class AdminMutationBackend(Protocol):
     """The narrow mutation slice of the ``Backend`` protocol the admin UI invokes.
 
-    Covers only the eight ``CheckoutPool``-safe verbs called by admin routes,
+    Covers only the ten admin-reachable mutation verbs called by admin routes,
     satisfied by both :class:`~taskq.backend._protocol.Backend` and
-    :class:`~taskq.backend.postgres.PostgresMutationView`.
+    :class:`~taskq.backend.postgres.PostgresMutationView`. Nine of them take no
+    pool argument at all (the adapter owns its pool resolution);
+    ``snooze_job_with_conn`` takes the caller's connection so an admin route can
+    span the job write, its event, and its audit row in one transaction.
     """
 
     async def get(self, job_id: JobId) -> JobRow | None: ...
@@ -57,6 +68,14 @@ class AdminMutationBackend(Protocol):
         job_id: JobId,
         reason: str | None,
     ) -> bool: ...
+
+    async def cancel_where(
+        self,
+        filter: JobFilter,
+        reason: str | None,
+        *,
+        max_affected: int | None = None,
+    ) -> BulkCancelResult: ...
 
     async def retry_job(self, job_id: JobId) -> bool: ...
 

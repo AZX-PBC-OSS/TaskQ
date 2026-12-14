@@ -4,14 +4,18 @@ The TaskQ admin UI is a read-only-by-default observability dashboard built with 
 
 The dead-letter queue is the third such surface: `GET /admin/dead-letters` lists open episodes and `GET /admin/dead-letters/{dead_letter_id}` explains one, while the redrive routes carry a second opt-in, `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE` (default `false`), on top of the actions gate. Discard rides the actions gate alone, because it only closes an episode and never re-runs work.
 
+Bulk cancel is the fourth: `GET /admin/jobs/bulk-cancel` reviews a filtered job set and `POST /admin/jobs/bulk-cancel` cancels it up to `TASKQ_ADMIN_BULK_CANCEL_MAX` rows. It carries its own opt-in, `TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL` (default `false`), because one confirmed action can cancel a large population. See [Bulk cancel](#bulk-cancel-jobsbulk-cancel).
+
 !!! note "Standalone `taskq ui serve` serves those mutations once admin actions are enabled"
     With `TASKQ_ADMIN_ACTIONS_ENABLED=true`, `taskq ui serve` builds one
     `PostgresBackend` over its own admin pool and hands it to `create_router`, so
     the backend-mediated mutation routes (`POST /admin/jobs/{job_id}/cancel`,
     `POST /admin/jobs/{job_id}/retry`, `POST /admin/jobs/{job_id}/snooze`,
-    `POST /admin/schedules/{schedule_id}/run`, and the dead-letter
+    `POST /admin/jobs/bulk-cancel`, `POST /admin/schedules/{schedule_id}/run`,
+    and the dead-letter
     `POST /admin/dead-letters/...` redrive/discard routes) serve the standalone process too.
-    Redrive keeps its own `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE` opt-in. Every mutation
+    Redrive keeps its own `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE` opt-in, and bulk cancel
+    its own `TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL` opt-in. Every mutation
     resolves the live pool from `app.state.taskq_pg_pool` when it runs, so a
     credential rotation (`SIGHUP` or `TASKQ_RELOAD_INTERVAL`) is followed without
     rebuilding the backend or restarting the process.
@@ -60,6 +64,8 @@ The server reads configuration from the standard `TASKQ_` environment variables 
 | `TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS` | `2.0` | Refresh interval for pages that poll Postgres. The dead-letter pages do not poll. |
 | `TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET` | `false` | When `True`, enables the reset button on the `/rate-limits` page. |
 | `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE` | `false` | When `True`, enables the Redrive controls on `/dead-letters` (single and bulk) on top of `TASKQ_ADMIN_ACTIONS_ENABLED`. Discard is gated by the actions flag alone. |
+| `TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL` | `false` | When `True`, serves `GET`/`POST /jobs/bulk-cancel` (the review-then-cancel flow for a filtered job set) on top of `TASKQ_ADMIN_ACTIONS_ENABLED`. One confirmed action can cancel a large population, so the surface is a second opt-in. |
+| `TASKQ_ADMIN_BULK_CANCEL_MAX` | `500` | The most jobs one `POST /jobs/bulk-cancel` may write, bounded `1`-`10000`. A larger target is refused with `409` before anything is written. |
 | `TASKQ_ADMIN_UI_WORKFLOWS_ENABLED` | `true` | When `false`, the admin UI serves no workflow surface: no **Workflows** tab, `/workflows*`, `/api/runs/*`, flow progress stream, or `/sse/holds` feed. Pages that name a run render its id without a link; workflow-row safety guards are unchanged. See [Disabling the workflow surface](#disabling-the-workflow-surface). |
 | `TASKQ_SCHEMA_NAME` | `taskq` | Postgres schema containing TaskQ tables. |
 | `TASKQ_ENVIRONMENT` | _(none)_ | Set to `dev` or `development` to bypass the fail-closed auth check (local development only). |
@@ -487,6 +493,61 @@ verb: a workflow-owned node is a `409` naming `taskq flows retry <flow_id> <step
 members, elapsed-deadline `indefinite` rows, active singletons, and purged sources are refused with
 the operator's next step named.
 
+### Bulk cancel (`/jobs/bulk-cancel`)
+
+The jobs list offers **Bulk cancel matching jobs** while the deployment can serve the write: both
+`TASKQ_ADMIN_ACTIONS_ENABLED` and `TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL` on, a Backend wired, and at
+least one filter the bulk write can express. The archived tab offers none, because archived rows are
+already terminal.
+
+The flow is review, then write. `GET /jobs/bulk-cancel` carries the applied list filters and shows
+what the write would touch: the target, the number of cancellable jobs that match, and every filter
+it had to leave out. `POST /jobs/bulk-cancel` re-checks the target and cancels it through
+`Backend.cancel_where` with `max_affected` set to `TASKQ_ADMIN_BULK_CANCEL_MAX`.
+
+What a bulk cancel can match on:
+
+| Filter | Applied as |
+|---|---|
+| `queue` | exact match |
+| `status` | exact subset, and only statuses you chose explicitly |
+| `identity_key` | exact match |
+| `tags` | overlap (any of the listed tags) |
+
+The jobs list also has `actor`, `search`, `fairness_key`, `time_range`, `time_from`, `time_to`, and
+`error_class`, and a bulk cancel cannot express them. Two consequences, both deliberate:
+
+- A filter with no operand the write understands (only `actor`, say) is refused with `400` rather
+  than silently cancelling every job it matches.
+- When unmapped filters accompany a mapped one, the review page names each dropped filter and says
+  the target is wider than the list the operator came from, and the confirmation is explicit. The
+  warning is not dismissible: the operator is about to cancel a superset of what they filtered.
+
+The list's default status set is a rendering convenience, not an operator choice, so it never
+becomes a predicate here. A filter left blank on `status` means "every cancellable state":
+`pending`, `scheduled`, and `running` jobs whose cancel has not started. Interactive cancel of a
+running job is cooperative: it is asked to stop and writes its own terminal state.
+
+Bounds and refusals:
+
+- The review count is a bounded probe, never a whole-table `COUNT(*)`: it stops at
+  `TASKQ_ADMIN_BULK_CANCEL_MAX + 1`, which is enough to tell "at the cap" from "over it".
+- The probe and the write use the same eligibility predicate, so the number the page showed is the
+  set the write acts on.
+- A target above the cap is refused with `409` and **zero writes**; narrow the filter and review
+  again.
+- The write itself carries the cap, so rows that appear between the probe and the write cannot push
+  a run past it. When the write stops at the cap the response says so and names the limit.
+
+The write runs through the same bounded-drain machinery as the CLI and the client
+(`JobsClient.cancel_where`): committed batches, batched `job_events` writes, then a post-commit
+NOTIFY to each claimed worker. A mid-run failure therefore leaves partial progress; the response
+says how far it cannot tell, and re-running converges (the drain skips rows already cancelled).
+
+The optional `reason` is bounded at 512 characters (the audit column's own limit, refused with
+`400` above it rather than truncated) because one submitted value is copied onto every affected
+job's `cancel_request` event.
+
 ### Audit trail
 
 Every admin-UI operator mutation records one row in the `{schema}.admin_audit`
@@ -503,6 +564,7 @@ What is recorded per mutation:
 | `POST /jobs/{id}/cancel` | `job.cancel` | `job` | reason from the cancel form; the principal is also folded into the job's `cancel_request` event in `job_events`, so the per-job event log carries it |
 | `POST /jobs/{id}/retry` | `job.retry` | `job` | |
 | `POST /jobs/{id}/snooze` | `job.snooze` | `job` | reason from the snooze form; detail: `requested_delay_seconds` and the resulting `scheduled_at`. The same information lands in the job's `state_change` event with `reason: "admin_snooze"` |
+| `POST /jobs/bulk-cancel` | `job.bulk_cancel` | `job_set` | one summary row per run: the target (`target_id` is the applied predicates), the dropped filters, the `limit`, and the `cancelled_directly` / `cancel_requested` / `cap_reached` counts |
 | `POST /schedules/{id}/enable` | `schedule.enable` | `schedule` | |
 | `POST /schedules/{id}/disable` | `schedule.disable` | `schedule` | |
 | `POST /schedules/{id}/skip` | `schedule.skip` | `schedule` | detail: the computed `next_fire_at` |
@@ -598,7 +660,7 @@ bound, archive and truncate the table deliberately on your own schedule.
 
 ## Routes
 
-All `GET` routes are read-only HTML pages. Admin-action `POST` routes (queue pause/resume, cancel, retry, snooze, schedule management, rate-limit reset, dead-letter redrive/discard) are CSRF-protected write operations. Every page is reachable from the top navigation bar (Queues, Jobs, History, Insights, Workers, Actors, Batches, Workflows, Schedules, Rate Limits, Reservations, Leader, Dead Letters); the job detail page is linked from any job ID in the lists. Hosts adding their own form routes to the embedded admin register them on `bundle.router` and protect them with the public `validate_csrf`. See [Adding your own CSRF-protected form routes](#adding-your-own-csrf-protected-form-routes).
+All `GET` routes are read-only HTML pages. Admin-action `POST` routes (queue pause/resume, cancel, retry, snooze, bulk cancel, schedule management, rate-limit reset, dead-letter redrive/discard) are CSRF-protected write operations. Every page is reachable from the top navigation bar (Queues, Jobs, History, Insights, Workers, Actors, Batches, Workflows, Schedules, Rate Limits, Reservations, Leader, Dead Letters); the job detail page is linked from any job ID in the lists. Hosts adding their own form routes to the embedded admin register them on `bundle.router` and protect them with the public `validate_csrf`. See [Adding your own CSRF-protected form routes](#adding-your-own-csrf-protected-form-routes).
 
 Every route checks its database connection out with a bound (including workflow-action routes): a checkout that does not arrive within `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (default 5 s; the pool is exhausted or Postgres is not answering) is answered with `503` and `Retry-After: 2`, and logged as `pool-acquire-timeout` with the pool's occupancy. The query itself is bounded by the pool's `command_timeout` (`taskq ui serve` sets one).
 
@@ -718,6 +780,14 @@ The **Error** column carries the job's `error_class` as a monospace badge beside
 
 The header's "Showing 1–N of M results" counts the filtered set: `M` is the server's own total for the exact filters that produced the table below, carried on the swapped table fragment itself (`data-total` on `#job-table-container`) and re-read by the page's JS on every swap and poll — never a second count request that could race the swap or describe a different filter set. A visually hidden `role="status"` `aria-live="polite"` region beside it announces the new range once per operator-initiated swap (filter, tab, pagination, sort); the background live poll updates the visible counter silently so a busy queue does not chatter at screen readers. Operator-initiated pagination and sort swaps also move keyboard focus to the start of the swapped table (`#job-table-container` carries `tabindex="-1"`), where a background refresh never steals it.
 
+The table's own action bar carries the bulk-cancel entry point: **Bulk cancel matching jobs** links to
+`/admin/jobs/bulk-cancel` with the applied filters, and is rendered only while both opt-ins are on,
+a Backend is wired, the live tab is shown, and at least one applied filter is one the bulk write
+can express. A link whose only possible answer is a `403`, or that opens an empty target, is not
+rendered. It renders as part of the swapped table fragment rather than the page chrome, so it is
+re-derived by every filter submit, page turn, and poll, and can never describe a different filter
+set than the rows beside it.
+
 **Query parameters (selected):**
 
 | Parameter | Default | Description |
@@ -780,6 +850,30 @@ The deferral is **monotonic**: it only ever moves a job later. A job already sch
 | `stale_state` | The deferral failed a final safety guard. Reload and retry. |
 
 The write never touches `snooze_count` (that counter records the actor's own `Snooze`) and never rewrites `assignment_routed` on a never-claimed job.
+
+### `GET /admin/jobs/bulk-cancel` and `POST /admin/jobs/bulk-cancel`
+
+The review-then-write pair for [bulk cancel](#bulk-cancel-jobsbulk-cancel). `GET` accepts the
+jobs-list filter parameters (`tab`, `status`, `queue`, `identity_key`, `tags`, and the ones the write
+cannot apply: `actor`, `search`, `fairness_key`, `time_range`, `time_from`, `time_to`,
+`error_class`), counts the cancellable matches through a probe bounded at
+`TASKQ_ADMIN_BULK_CANCEL_MAX + 1`, and renders the target with the confirmation form. `POST`
+accepts exactly `csrf_token`, `confirm`, `reason`, the mapped operands (`queue`, `status`,
+`identity_key`, and `tags`), and the dropped-filter context named above (`actor`, `search`,
+`fairness_key`, `time_range`, `time_from`, `time_to`, and `error_class`). Any other field is a
+`400`. The dropped filters remain context only and never enter the write predicate. The route
+re-runs the same probe and refuses a target above the cap with `409` before writing anything.
+
+| Status | When |
+|---|---|
+| `400` | Unknown query parameter or form field, no filter the write can apply, or `tab=archived`. |
+| `403` | `TASKQ_ADMIN_ACTIONS_ENABLED` or `TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL` is off (checked before CSRF, and the message names the setting), or the CSRF token is missing or wrong. |
+| `409` | The target matches more than `TASKQ_ADMIN_BULK_CANCEL_MAX` cancellable jobs. Nothing was written. |
+| `422` | The confirmation checkbox was not submitted. |
+| `503` | No Backend is configured, or a pool checkout could not be made within `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (the answer carries `Retry-After: 2`). |
+
+A completed run renders its counts (direct cancellations, cooperative requests, whether the cap
+stopped it) and writes one `admin_audit` summary row.
 
 ### `GET /admin/jobs/count`
 

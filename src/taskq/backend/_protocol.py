@@ -2430,6 +2430,14 @@ class BulkCancelResult(BaseModel):
     cancel_requested_ids: tuple[UUID, ...]
     """IDs of running jobs with cancel requested."""
 
+    cap_reached: bool = False
+    """True when a ``max_affected``-capped call stopped at its cap.
+
+    It means this call wrote exactly ``max_affected`` rows, so more matching
+    jobs may remain: re-run to continue, or narrow the filter first. An
+    uncapped call (the default) reports ``False`` however many rows it wrote.
+    """
+
     @property
     def total_affected(self) -> int:
         """Total jobs affected by the bulk cancel."""
@@ -3534,6 +3542,8 @@ class Backend(Protocol):
         self,
         filter: JobFilter,
         reason: str | None,
+        *,
+        max_affected: int | None = None,
     ) -> BulkCancelResult:
         """Cancel all jobs matching *filter* in a set-based operation.
 
@@ -3551,6 +3561,11 @@ class Backend(Protocol):
         so a mid-operation failure leaves partial progress rather than
         rolling back everything (re-running continues; already-cancelled
         rows are skipped).
+
+        *max_affected* caps the WRITE: at most that many rows are written by
+        this call, and :attr:`BulkCancelResult.cap_reached` says whether the
+        cap stopped it with matching rows possibly left. ``None`` (the
+        default) is uncapped. It must be positive when set.
 
         **Workflow rows are skipped, not cancelled.** Workflow graph nodes
         and ``__flow__`` roots belong to the workflow cancel door and never

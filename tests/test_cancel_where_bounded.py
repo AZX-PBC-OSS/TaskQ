@@ -79,6 +79,7 @@ from taskq.backend.postgres import PostgresBackend
 from taskq.testing.assertions import parse_detail
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.pg import create_running_job, create_worker
+from tests._pg_locks import wait_for_lock_waiter
 
 pytestmark = pytest.mark.integration
 
@@ -1890,6 +1891,63 @@ async def test_cancel_in_flight_reclaimed_mid_drain_is_terminal_cancelled(
     assert pool.ps_drains_started == 2
 
 
+async def test_a_repend_during_the_running_arm_recheck_is_caught_after_an_empty_round(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A windowed row that changes arms still requires another round.
+
+    If the only matching row moves from running back to pending while the
+    running arm waits for its lock, that arm commits nothing. Treating zero
+    commits as proof of an empty round would stop the drain and leave the row
+    pending, even though the window proved that another arm may now have work.
+    """
+    schema = module_pg_schema.schema_name
+    render(schema)
+    job_id = new_uuid()
+    await _seed_jobs(clean_pg_conn, schema, [job_id], status="running", tags=["repend"])
+
+    holder = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        async with holder.transaction():
+            await holder.fetchrow(
+                f'SELECT id FROM "{schema}".jobs WHERE id = $1 FOR UPDATE',  # noqa: S608  # Why: schema is a test-fixture identifier, the id is $1-bound.
+                job_id,
+            )
+            drain = asyncio.create_task(
+                _cancel_where(
+                    module_pg_pool,
+                    schema,
+                    JobFilter(tags=("repend",)),
+                    "offboard",
+                )
+            )
+            await wait_for_lock_waiter(
+                holder,
+                query_fragment="status = 'running'",
+                schema=schema,
+            )
+            await holder.execute(
+                f"UPDATE \"{schema}\".jobs SET status = 'pending' WHERE id = $1",  # noqa: S608  # Why: schema is a test-fixture identifier, the id is $1-bound.
+                job_id,
+            )
+        result, _notify = await drain
+    finally:
+        await holder.close()
+
+    assert result.cancelled_directly == 1, (
+        "the running arm's EPQ skip committed zero rows, but its non-empty "
+        "window must still lead to a fresh pending-arm round"
+    )
+    assert result.cancelled_ids == (job_id,)
+    status = await clean_pg_conn.fetchval(
+        f'SELECT status FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: schema is a test-fixture identifier, the id is $1-bound.
+        job_id,
+    )
+    assert status == "cancelled"
+
+
 async def test_drain_rounds_terminate_at_the_first_empty_round(
     clean_pg_conn: asyncpg.Connection,
     module_pg_pool: asyncpg.Pool,
@@ -1986,3 +2044,147 @@ async def test_drain_rounds_are_hard_capped_under_sustained_repend_churn(
         "re-run, the cap's documented residual, not a silent loss: a re-run "
         "resumes and converges"
     )
+
+
+# ════════════════════════════════════════════════════════════════════
+# layer 4 - the write-side cap. ``max_affected`` bounds what one call
+# writes, across batches and across the two arms, and an epq-skipped row
+# consumes none of that allowance while the drain still continues past it.
+# ════════════════════════════════════════════════════════════════════
+
+
+async def test_cap_bounds_the_write_across_batches_and_arms(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """One capped call writes exactly the cap, across batches and both arms,
+    and leaves the rest of the match set for a later call.
+
+    The seed spans both arms on purpose: the pending/scheduled arm alone fills
+    the allowance, so the cap must stop the drain BEFORE the running arm rather
+    than let each arm spend its own allowance. The batch size is chosen so the
+    final window is narrower than a full batch (5 = 2 + 2 + 1), which is where a
+    drain that ended on ``matched_count < batch_size`` instead of the bound
+    window would strand the last row with allowance still unspent. The second
+    call proves the remainder is real work a re-run converges on, not rows
+    silently dropped.
+    """
+    schema = module_pg_schema.schema_name
+    render(schema)
+    pending_ids = [new_uuid() for _ in range(5)]
+    running_ids = [new_uuid() for _ in range(3)]
+    await _seed_jobs(clean_pg_conn, schema, pending_ids, status="pending", tags=["capped"])
+    await _seed_jobs(clean_pg_conn, schema, running_ids, status="running", tags=["capped"])
+
+    first, _notify = await _cancel_where(
+        module_pg_pool,  # type: ignore[arg-type]  # Why: asyncpg.Pool satisfies CheckoutPool structurally; its acquire() is both awaitable and a context manager.
+        schema,
+        JobFilter(tags=("capped",)),
+        "capped",
+        batch_size=2,
+        max_affected=5,
+    )
+
+    assert first.cancelled_directly == 5, "the pending arm alone must fill the allowance"
+    assert first.cancel_requested == 0, "the cap must stop the drain before the running arm"
+    assert first.total_affected == 5
+    assert first.cap_reached is True
+
+    leftover = await clean_pg_conn.fetchval(
+        f'SELECT count(*) FROM "{schema}".jobs '  # noqa: S608  # Why: schema is a test-fixture identifier, validated by render() above.
+        "WHERE tags @> ARRAY['capped']::text[] AND status IN ('pending', 'scheduled', 'running')"
+    )
+    assert leftover == 3, "the rows past the cap must be left untouched for a re-run"
+
+    second, _notify2 = await _cancel_where(
+        module_pg_pool,  # type: ignore[arg-type]  # Why: asyncpg.Pool satisfies CheckoutPool structurally.
+        schema,
+        JobFilter(tags=("capped",)),
+        "capped",
+        batch_size=2,
+        max_affected=10,
+    )
+
+    assert second.total_affected == 3, "a re-run converges on the remainder"
+    assert second.cancel_requested == 3, "the running rows are the cooperative arm's work"
+    assert second.cap_reached is False, "a cap the match set does not reach is not a reached cap"
+
+
+async def test_an_epq_skipped_row_consumes_no_allowance_and_does_not_stop_the_drain(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A skipped row in the last, partially filled window must not end the drain.
+
+    Under READ COMMITTED a dispatcher can claim a windowed ``pending`` row
+    between the driving CTE's snapshot and the UPDATE's row lock: the EPQ
+    re-check drops it from the write, so a batch can commit fewer rows than its
+    window while ``matched_count`` still equals the window. The seed places the
+    claim exactly where it hurts: the cap is 3, the batch is 2, and the claimed
+    row is the third by id, so it lands alone in the final window (the one bound
+    to ``min(batch_size, remaining)`` = 1).
+
+    * A drain that ended on ``matched_count < batch_size`` rather than the bound
+      window would return after that window with the cap unspent and the last
+      matching row still queued.
+    * A cap charged against the window instead of the committed rows would stop
+      one row early for the same reason.
+
+    Either defect shows up as ``cancelled_directly == 2`` and ``cap_reached ==
+    False`` here. The claim is forced deterministically: a second session holds
+    the third row's lock, the test waits until the drain's UPDATE is blocked on
+    it, then the holder flips that row to ``running`` and commits.
+    """
+    schema = module_pg_schema.schema_name
+    render(schema)
+    job_ids = sorted(new_uuid() for _ in range(4))
+    await _seed_jobs(clean_pg_conn, schema, job_ids, status="pending", tags=["claiming"])
+    claimed_id = job_ids[2]
+
+    holder = await asyncpg.connect(module_pg_schema.pg_dsn)
+    try:
+        async with holder.transaction():
+            await holder.fetchrow(
+                f'SELECT id FROM "{schema}".jobs WHERE id = $1 FOR UPDATE',  # noqa: S608  # Why: schema is a test-fixture identifier, validated by render() above; the id is $1-bound.
+                claimed_id,
+            )
+            drain = asyncio.create_task(
+                _cancel_where(
+                    module_pg_pool,  # type: ignore[arg-type]  # Why: asyncpg.Pool satisfies CheckoutPool structurally.
+                    schema,
+                    JobFilter(tags=("claiming",)),
+                    "capped",
+                    batch_size=2,
+                    max_affected=3,
+                )
+            )
+            await wait_for_lock_waiter(
+                holder,
+                query_fragment="status IN ('pending', 'scheduled')",
+                schema=schema,
+            )
+            # The claim a dispatcher would make, while the drain is blocked on
+            # the row lock: the UPDATE's EPQ re-check then rejects the row.
+            await holder.execute(
+                f"UPDATE \"{schema}\".jobs SET status = 'running' WHERE id = $1",  # noqa: S608  # Why: schema is a test-fixture identifier.
+                claimed_id,
+            )
+        result, _notify = await drain
+    finally:
+        await holder.close()
+
+    assert result.cancelled_directly == 3, (
+        "the windows are 2 and then 1: the claimed row is skipped and the last "
+        "pending row is still cancelled, so the cap is spent exactly"
+    )
+    assert set(result.cancelled_ids) == set(job_ids) - {claimed_id}
+    assert result.cancel_requested == 0, "the cap is spent before the running arm starts"
+    assert result.total_affected == 3
+    assert result.cap_reached is True
+    claimed = await clean_pg_conn.fetchval(
+        f'SELECT status FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: schema is a test-fixture identifier.
+        claimed_id,
+    )
+    assert claimed == "running", "the claimed row belongs to the worker that took it"

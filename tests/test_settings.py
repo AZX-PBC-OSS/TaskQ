@@ -1120,6 +1120,50 @@ def test_is_dev_environment_inherited_by_worker_settings() -> None:
     assert s.is_dev_environment is False
 
 
+# ── admin_ui_allow_bulk_cancel / admin_bulk_cancel_max (TaskQSettings) ────────
+
+
+def test_admin_bulk_cancel_is_off_by_default() -> None:
+    """The bulk-cancel surface ships opt-in, and its cap has a reviewable default.
+
+    One confirmed click can cancel a large population, so the surface is a
+    second gate on top of ``admin_actions_enabled`` rather than something an
+    upgrade silently enables.
+    """
+    s = TaskQSettings.load_from_dict({})
+    assert s.admin_ui_allow_bulk_cancel is False
+    assert s.admin_bulk_cancel_max == 500
+
+
+def test_admin_bulk_cancel_settings_load_from_dict() -> None:
+    s = TaskQSettings.load_from_dict(
+        {"TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL": "true", "TASKQ_ADMIN_BULK_CANCEL_MAX": "25"}
+    )
+    assert s.admin_ui_allow_bulk_cancel is True
+    assert s.admin_bulk_cancel_max == 25
+
+
+def test_admin_bulk_cancel_setting_round_trips_through_the_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL", "true")
+    monkeypatch.setenv("TASKQ_ADMIN_BULK_CANCEL_MAX", "1000")
+    s = TaskQSettings.load()
+    assert s.admin_ui_allow_bulk_cancel is True
+    assert s.admin_bulk_cancel_max == 1000
+
+
+@pytest.mark.parametrize("value", [0, -1, 10_001])
+@pytest.mark.parametrize(
+    "field",
+    ["TASKQ_ADMIN_BULK_CANCEL_MAX"],
+)
+def test_admin_bulk_cancel_max_is_bounded(field: str, value: int) -> None:
+    """The cap is bounded to 1-10000: one confirmed click must stay reviewable."""
+    with pytest.raises(ConstraintViolationError):
+        TaskQSettings.load_from_dict({field: str(value)})
+
+
 # ── admin_max_sse_connections field (TaskQSettings) ──────────────────────────
 
 

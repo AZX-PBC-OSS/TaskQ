@@ -138,6 +138,21 @@ The same keys appear whether the row came from the admin UI's
 `operator_reason` is `null` when the operator gave no reason. A refused
 deferral writes nothing: no event, no row change, no audit record.
 
+### A bulk cancel writes the ordinary per-job events
+
+`Backend.cancel_where` (and the admin UI's `POST /jobs/bulk-cancel`) writes the
+same events a single-job cancel writes, once per affected row: every
+`pending`/`scheduled` row gets a `state_change` (`from_state` is that row's own
+pre-cancel status, `to_state: "cancelled"`) plus a `cancel_request` carrying the
+operator's reason, and every cooperatively cancelled `running` row gets the
+`cancel_request` alone. Nothing names the bulk run in `job_events`: the per-job
+log answers "what happened to this job". An admin UI run also leaves its summary
+(which predicate, how many rows, whether the cap stopped it) in one `admin_audit`
+row with action `job.bulk_cancel` and target type `job_set`; direct Backend and
+client calls write only the per-job events. A consumer that needs to attribute
+an admin mass cancellation to one operator joins the two by time and predicate,
+not by a field on the event.
+
 ### `pending → running` writes no event
 
 The dispatch claim is bookkeeping, not an outcome: under the 429 denial

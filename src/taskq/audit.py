@@ -87,6 +87,7 @@ __all__ = [
     "ACTION_ACTOR_DEREGISTER",
     "ACTION_DLQ_DISCARD",
     "ACTION_DLQ_REDRIVE",
+    "ACTION_JOB_BULK_CANCEL",
     "ACTION_JOB_CANCEL",
     "ACTION_JOB_RETRY",
     "ACTION_JOB_SNOOZE",
@@ -104,6 +105,7 @@ __all__ = [
     "TARGET_TYPE_ACTOR",
     "TARGET_TYPE_DEAD_LETTER",
     "TARGET_TYPE_JOB",
+    "TARGET_TYPE_JOB_SET",
     "TARGET_TYPE_QUEUE",
     "TARGET_TYPE_RATE_LIMIT_BUCKET",
     "TARGET_TYPE_SCHEDULE",
@@ -373,6 +375,7 @@ def _warn_typed_subject_credential_shaped(subject: str) -> None:
 ACTION_JOB_CANCEL: str = "job.cancel"
 ACTION_JOB_RETRY: str = "job.retry"
 ACTION_JOB_SNOOZE: str = "job.snooze"
+ACTION_JOB_BULK_CANCEL: str = "job.bulk_cancel"
 ACTION_SCHEDULE_ENABLE: str = "schedule.enable"
 ACTION_SCHEDULE_DISABLE: str = "schedule.disable"
 ACTION_SCHEDULE_SKIP: str = "schedule.skip"
@@ -386,6 +389,9 @@ ACTION_DLQ_REDRIVE: str = "dlq.redrive"
 ACTION_DLQ_DISCARD: str = "dlq.discard"
 
 TARGET_TYPE_JOB: str = "job"
+#: A filtered SET of jobs, not one row: a bulk mutation records one summary
+#: row against this target, whose ``target_id`` names the predicate.
+TARGET_TYPE_JOB_SET: str = "job_set"
 TARGET_TYPE_SCHEDULE: str = "schedule"
 TARGET_TYPE_ACTOR: str = "actor"
 TARGET_TYPE_QUEUE: str = "queue"

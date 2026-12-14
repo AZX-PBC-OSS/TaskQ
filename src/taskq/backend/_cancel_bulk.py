@@ -65,7 +65,22 @@ INSERT-to-COMMIT span is not merely kept inside the margin
 timeout is the enforcement, with one batched ``unnest`` INSERT per
 event kind, never one round trip per row.
 
-NOTIFY is sent by the caller (``PostgresBackend.cancel_where``) after the
+The optional ``max_affected`` cap bounds the WRITE, not the match set: once
+that many rows have committed across the two arms the drain returns without
+starting another window, so a review-and-confirm caller can never cancel
+more than the number it showed the operator. The cap is enforced against
+committed rows only (an EPQ-skipped row consumes none of it while the
+keyset cursor still advances past it), and each window binds
+``min(batch_size, remaining)`` so the final window asks for exactly the
+allowance left instead of over-collecting and trimming.
+
+:func:`_count_cancel_candidates` is the bounded read twin of that write: it
+counts the jobs the same predicate would affect, capped at the caller's
+probe limit, so a review page can refuse an over-limit target without an
+unbounded ``COUNT(*)`` and without a second, drifting definition of "which
+rows a bulk cancel writes".
+
+NOTIFY is sent by the caller (``_PostgresMutationOps.cancel_where``) after the
 drain completes; the ``taskq.cancel.notify_sent`` counter it bumps lives in
 ``backend/_cancel_notify.py`` (:func:`record_cancel_notify_sent`).
 
@@ -97,6 +112,7 @@ from taskq.backend._sql import INSERT_EVENTS_DETAIL_BATCH_SQL
 from taskq.backend._sql_fragments import WORKFLOW_CANCEL_EXCLUDED_ROW_SQL
 from taskq.backend._txn_gucs import bounded_batch_gucs, deadlock_backoff_seconds
 from taskq.connections import (
+    CheckoutPool,
     _RetryGuard,  # pyright: ignore[reportPrivateUsage]  # Why: the per-attempt pool discipline the dead-on-acquire retry hands to this drain's batch op: the annotation seam for _one_batch below; a local copy would drift from the discipline it documents.
     _with_fresh_connection_retry,  # pyright: ignore[reportPrivateUsage]  # Why: the one implementation of the dead-on-acquire retry, shared with the enqueue paths, a local copy would drift from the discipline it documents.
 )
@@ -108,7 +124,23 @@ from taskq.constants import (
     validate_positive,
 )
 
-__all__ = ["_cancel_where"]
+__all__ = ["_cancel_where", "_count_cancel_candidates"]
+
+#: The pending/scheduled arm's eligibility predicate. The combined
+#: :data:`CANCEL_WRITE_ELIGIBILITY_SQL` and the preflight probe are built from
+#: these two fragments, so the review count and the write cannot describe
+#: different populations.
+_PENDING_SCHEDULED_ELIGIBILITY_SQL: Final = "status IN ('pending', 'scheduled')"
+
+#: The cooperative-cancel arm's eligibility predicate.
+_RUNNING_ELIGIBILITY_SQL: Final = "status = 'running' AND cancel_phase = 0"
+
+#: Every row a bulk cancel may write, as one predicate. The two arms are its
+#: disjoint halves (a row is in exactly one arm's status population), so this
+#: is the honest answer to "how many rows would this bulk cancel affect".
+CANCEL_WRITE_ELIGIBILITY_SQL: Final = (
+    f"({_PENDING_SCHEDULED_ELIGIBILITY_SQL} OR ({_RUNNING_ELIGIBILITY_SQL}))"
+)
 
 # Sorts below every UUID, so the first keyset pass in
 # `_drain_cancel_batches` is unbounded on the low side. A sentinel rather
@@ -164,20 +196,30 @@ class NotifyTarget(NamedTuple):
 
 
 async def _drain_cancel_batches(
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     statement: str,
     params: list[object],
     batch_size: int,
     statement_timeout_ms: int,
-    handle_batch: Callable[[ConnLike, asyncpg.Record], Awaitable[None]],
-) -> None:
+    handle_batch: Callable[
+        [ConnLike, asyncpg.Record],
+        Awaitable[tuple[int, Callable[[], None]]],
+    ],
+    *,
+    limit: int | None = None,
+) -> bool:
     """Execute *statement* as bounded committed batches until the match set
-    is drained.
+    is drained or *limit* rows have committed.
+
+    Return whether any batch windowed at least one row. That is deliberately
+    distinct from whether any row committed: an EPQ skip can move a windowed
+    row into the other arm, in which case the fixpoint still needs another
+    round even though this arm committed nothing.
 
     Each iteration is one committed transaction: the driving CTE (limited
-    to *batch_size* rows) plus whatever event writes *handle_batch* issues
-    on the same connection, so a batch's events can never commit without
-    the state change they describe. The transaction carries a server-side
+    to the window, at most *batch_size* rows) plus whatever event writes
+    *handle_batch* issues on the same connection, so a batch's events can
+    never commit without the state change they describe. The transaction carries a server-side
     ``statement_timeout`` and a cumulative ``transaction_timeout`` derived
     from it, through
     :func:`taskq.backend._txn_gucs.bounded_batch_gucs` -- the same
@@ -205,12 +247,23 @@ async def _drain_cancel_batches(
     affected count drives only the result totals and the event writes.
 
     Deadlock is retried per batch (3 attempts, exponential backoff with
-    jitter). *handle_batch* must append its ids only after its event
-    writes succeed, so a deadlocked batch contributes no phantom ids; the
-    retry re-runs the CTE, which no longer matches rows an earlier
-    committed batch cancelled (EPQ predicates) but does re-match this
-    batch's rolled-back rows, progress is never lost and nothing is
-    counted twice.
+    jitter). *handle_batch* returns its committed count and a publication
+    callback; the callback runs only after COMMIT is acknowledged, so a
+    rolled-back or retried attempt contributes no phantom ids. The retry
+    re-runs the CTE, which no longer matches rows an earlier committed
+    batch cancelled (EPQ predicates) but does re-match this batch's
+    rolled-back rows, progress is never lost and nothing is counted twice.
+
+    *limit* is the caller's remaining write allowance (``None`` for an
+    uncapped drain). Each window asks for ``min(batch_size, remaining)``
+    rows, so the drain stops with the allowance exactly consumed instead of
+    over-collecting and trimming after the fact, and each batch's committed
+    count comes back from *handle_batch* rather than from the window size:
+    a row the epq re-check dropped committed nothing and consumes none of
+    the allowance, while the keyset cursor still advances past it, so a
+    skip can never end the drain early with allowance left. The committed
+    totals the caller acts on are the ids its handlers append, the same
+    record the result reports.
 
     Each batch attempt runs under ``_with_fresh_connection_retry`` so the
     pool handing out a connection the server has already killed (its
@@ -220,18 +273,22 @@ async def _drain_cancel_batches(
     raw driver state error.
     """
 
-    async def _one_batch(guard: _RetryGuard, batch_cursor: UUID) -> asyncpg.Record | None:
+    async def _one_batch(
+        guard: _RetryGuard, batch_cursor: UUID, window: int
+    ) -> tuple[asyncpg.Record | None, int]:
         """One committed batch of the drain on a pooled connection.
 
-        Defined once, taking the keyset cursor explicitly: binding it
-        per-iteration inside the ``while`` body would capture a variable
-        the loop reassigns. The retry guard's flag is marked only after
-        the transaction's COMMIT is acknowledged: a parked/dead
+        Defined once, taking the keyset cursor and the window explicitly:
+        binding them per-iteration inside the ``while`` body would capture
+        variables the loop reassigns. The retry guard's flag is marked only
+        after the transaction's COMMIT is acknowledged: a parked/dead
         connection failing any statement inside the transaction rolled
         the whole batch back server-side (the drain re-runs it: EPQ
         predicates skip whatever earlier batches committed, the cursor
         is unchanged, nothing is cancelled or counted twice), while past
-        the COMMIT the flag refuses the wrapper's retry.
+        the COMMIT the flag refuses the wrapper's retry. The handler's
+        committed count rides the same acknowledgement, so the caller's
+        allowance only ever moves on durable rows.
         """
         async with guard.checkout() as conn:
             # statement_count=3 covers the driving statement and the handler's
@@ -244,24 +301,35 @@ async def _drain_cancel_batches(
                 statement_count=3,
                 force_custom_plan=True,
             ):
-                batch_row = await conn.fetchrow(statement, *params, batch_cursor, batch_size)
-                if batch_row is not None:
-                    await handle_batch(conn, batch_row)
+                batch_row = await conn.fetchrow(statement, *params, batch_cursor, window)
+                if batch_row is None:
+                    committed, publish = 0, lambda: None
+                else:
+                    committed, publish = await handle_batch(conn, batch_row)
         guard.mark_wrote()
-        return batch_row
+        publish()
+        return batch_row, committed
 
     # The keyset cursor: the greatest id this drain has windowed so far.
     # Starts below every UUID so the first pass is unbounded on the low
     # side, then advances past each batch so the next pass resumes where
     # this one stopped instead of re-walking what it already handled.
     cursor = _UUID_MIN
+    affected = 0
+    matched_any = False
     while True:
+        # The window is the allowance left, never more: a capped drain's
+        # last batch must not collect rows it may not write.
+        window = batch_size if limit is None else min(batch_size, limit - affected)
+        if window <= 0:
+            return matched_any
         row: asyncpg.Record | None = None
+        committed = 0
         for attempt in range(3):
             try:
-                row = await _with_fresh_connection_retry(
+                row, committed = await _with_fresh_connection_retry(
                     pool,
-                    partial(_one_batch, batch_cursor=cursor),
+                    partial(_one_batch, window=window, batch_cursor=cursor),
                     operation="cancel_where",
                 )
                 break
@@ -269,29 +337,35 @@ async def _drain_cancel_batches(
                 if attempt == 2:
                     raise
                 await asyncio.sleep(deadlock_backoff_seconds(attempt))
+        # Counted only now, past the batch's COMMIT: the allowance describes
+        # durable rows, the same ones the id lists gained.
+        affected += committed
         matched_count = int(row["matched_count"]) if row is not None else 0
-        if matched_count < batch_size:
-            return
+        matched_any = matched_any or matched_count > 0
+        if matched_count < window:
+            return matched_any
         # Advance past everything this batch windowed, not merely what it
         # cancelled: a row that failed the epq re-check was claimed by a
         # dispatcher between the snapshot and the row lock, so it is no
         # longer this statement's to cancel. Re-windowing it would make
         # the drain spin on it forever without matched_count ever falling
-        # below batch_size; statement 2's fresh snapshot is what picks it
+        # below the window; statement 2's fresh snapshot is what picks it
         # up, which is the hand-off the two-statement design exists for.
         # `last_id` is NULL only for an empty window, which cannot reach
-        # here (matched_count == batch_size implies a full one).
+        # here (matched_count == window implies a full one).
         if row is not None and row["last_id"] is not None:
             cursor = row["last_id"]
 
 
 async def _cancel_where(
-    pool: asyncpg.Pool,
+    pool: CheckoutPool,
     schema: str,
     filter: JobFilter,
     reason: str | None,
     batch_size: int = DEFAULT_EVENT_WRITER_BATCH_SIZE,
     statement_timeout_ms: int = DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+    *,
+    max_affected: int | None = None,
 ) -> tuple[BulkCancelResult, list[NotifyTarget]]:
     # Defence-in-depth: re-validate the schema identifier at the call site
     # (docs/architecture.md §Identifier validation), construction-time
@@ -307,6 +381,11 @@ async def _cancel_where(
     # statement_timeout disables the batch's safety net outright.
     validate_positive("batch_size", batch_size)
     validate_positive("statement_timeout_ms", statement_timeout_ms)
+    if max_affected is not None:
+        # A cap is a write bound, so LIMIT-style arithmetic on it must be a
+        # real positive count: 0 would cancel nothing while reporting a
+        # reached cap, and a negative would make every window empty.
+        validate_positive("max_affected", max_affected)
 
     filter_sql = build_filter_conditions(filter)
     conditions_str = " AND ".join(filter_sql.conditions) if filter_sql.conditions else "TRUE"
@@ -335,7 +414,7 @@ async def _cancel_where(
         SELECT id
         FROM "{schema}".jobs
         WHERE {conditions_str}
-          AND status IN ('pending', 'scheduled')
+          AND {_PENDING_SCHEDULED_ELIGIBILITY_SQL}
           -- The ownership partition: workflow graph nodes and `__flow__` roots
           -- are not the bulk drain's to cancel. The predicate is in the window
           -- as well as on the UPDATE, so an excluded row is not counted as a
@@ -391,7 +470,7 @@ async def _cancel_where(
             -- statement so no reservation key survives on a terminal row.
             metadata = metadata - 'wf_emit_reservation'
         WHERE j.id = ANY ((SELECT ids FROM batch_ids)::uuid[])
-          AND j.status IN ('pending', 'scheduled')
+          AND {_PENDING_SCHEDULED_ELIGIBILITY_SQL}
           AND NOT {WORKFLOW_CANCEL_EXCLUDED_ROW_SQL}
         RETURNING j.id, OLD.status AS prev_status
     )
@@ -417,8 +496,7 @@ async def _cancel_where(
         SELECT id
         FROM "{schema}".jobs
         WHERE {conditions_str}
-          AND status = 'running'
-          AND cancel_phase = 0
+          AND {_RUNNING_ELIGIBILITY_SQL}
           -- Same ownership partition as the pending/scheduled arm: a running
           -- node's cancel is acted on by the workflow engine, so a phase stamped
           -- here is never read.
@@ -444,8 +522,7 @@ async def _cancel_where(
         UPDATE "{schema}".jobs AS j
         SET cancel_requested_at = clock_timestamp(), cancel_phase = 1
         WHERE j.id = ANY ((SELECT ids FROM batch_ids)::uuid[])
-          AND j.status = 'running'
-          AND j.cancel_phase = 0
+          AND {_RUNNING_ELIGIBILITY_SQL}
           AND NOT {WORKFLOW_CANCEL_EXCLUDED_ROW_SQL}
         RETURNING j.id, OLD.locked_by_worker AS locked_by_worker
     )
@@ -466,10 +543,12 @@ async def _cancel_where(
     cancel_requested_ids: list[UUID] = []
     notify_targets: list[NotifyTarget] = []
 
-    async def _handle_ps_batch(conn: ConnLike, row: asyncpg.Record) -> None:
+    async def _handle_ps_batch(
+        conn: ConnLike, row: asyncpg.Record
+    ) -> tuple[int, Callable[[], None]]:
         count = int(row["cancelled_directly"])
         if count == 0:
-            return
+            return 0, lambda: None
         batch_ids: list[UUID] = list(row["cancelled_ids"] or [])
         prev_statuses: dict[UUID, str] = dict(
             zip(batch_ids, list(row["cancelled_prev_statuses"] or []), strict=True)
@@ -494,14 +573,20 @@ async def _cancel_where(
             [cr_detail] * len(batch_ids),
             "cancel_request",
         )
-        # Appended only now, after both event writes succeeded: a batch
-        # that deadlocks mid-write must contribute no phantom ids.
-        cancelled_ids.extend(batch_ids)
 
-    async def _handle_running_batch(conn: ConnLike, row: asyncpg.Record) -> None:
+        def _publish() -> None:
+            cancelled_ids.extend(batch_ids)
+
+        # The drain invokes this only after COMMIT is acknowledged: a batch
+        # that rolls back or is retried contributes no phantom ids.
+        return count, _publish
+
+    async def _handle_running_batch(
+        conn: ConnLike, row: asyncpg.Record
+    ) -> tuple[int, Callable[[], None]]:
         count = int(row["cancel_requested"])
         if count == 0:
-            return
+            return 0, lambda: None
         batch_ids: list[UUID] = list(row["cancel_requested_ids"] or [])
         workers: list[UUID | None] = list(row["cancel_requested_workers"] or [])
         await conn.execute(
@@ -510,13 +595,17 @@ async def _cancel_where(
             [cr_detail] * len(batch_ids),
             "cancel_request",
         )
-        # Same no-phantom rule as the pending/scheduled phase.
-        cancel_requested_ids.extend(batch_ids)
-        notify_targets.extend(
-            NotifyTarget(job_id=jid, worker_id=wid)
-            for jid, wid in zip(batch_ids, workers, strict=True)
-            if wid is not None
-        )
+
+        def _publish() -> None:
+            cancel_requested_ids.extend(batch_ids)
+            notify_targets.extend(
+                NotifyTarget(job_id=jid, worker_id=wid)
+                for jid, wid in zip(batch_ids, workers, strict=True)
+                if wid is not None
+            )
+
+        # Same post-COMMIT publication rule as the pending/scheduled phase.
+        return count, _publish
 
     # The two-arm drain as bounded fixpoint rounds. A single
     # pair of passes loses matching rows that a concurrent re-pend
@@ -528,10 +617,10 @@ async def _cancel_where(
     # bottom of the key space (`_UUID_MIN`), so a re-pended straggler
     # is matched by round N+1's pending arm whatever id it carries.
     #
-    # Termination and cost: a round stops the loop when neither arm
-    # committed a single row (progress measured on the committed id
-    # lists the handlers append to: windowed-but-epq-dropped rows are
-    # deliberately not progress, they belong to the other arm), and
+    # Termination and cost: a round stops the loop only when neither arm
+    # windowed a single row. A non-empty window whose rows all failed the
+    # EPQ re-check still requires another round: such a row may have moved
+    # into the other arm, so zero commits is not proof of an empty match set.
     # `_MAX_CANCEL_DRAIN_ROUNDS` bounds the loop outright, because a
     # live claim/fail/retry churn on matching rows re-feeds the match
     # set every round and an uncapped fixpoint would chase it forever.
@@ -539,26 +628,90 @@ async def _cancel_where(
     # 'cancelled' (epq re-check rejects them forever after) and arm 2's
     # rows leave the running arm's phase-0 predicate, so the result
     # totals stay exactly-once.
+    #
+    # A capped call carries its remaining allowance into each arm and stops
+    # before starting an arm or a round that has none left: the cap bounds
+    # the WRITE, so a review-and-confirm caller can never cancel more than the
+    # number it showed the operator.
+    def _remaining() -> int | None:
+        if max_affected is None:
+            return None
+        return max_affected - (len(cancelled_ids) + len(cancel_requested_ids))
+
     for _round in range(_MAX_CANCEL_DRAIN_ROUNDS):
-        _before = len(cancelled_ids) + len(cancel_requested_ids)
-        await _drain_cancel_batches(
-            pool, cancel_ps_sql, params, batch_size, statement_timeout_ms, _handle_ps_batch
+        remaining = _remaining()
+        if remaining == 0:
+            break
+        pending_matched = await _drain_cancel_batches(
+            pool,
+            cancel_ps_sql,
+            params,
+            batch_size,
+            statement_timeout_ms,
+            _handle_ps_batch,
+            limit=remaining,
         )
-        await _drain_cancel_batches(
+        remaining = _remaining()
+        if remaining == 0:
+            break
+        running_matched = await _drain_cancel_batches(
             pool,
             cancel_running_sql,
             params,
             batch_size,
             statement_timeout_ms,
             _handle_running_batch,
+            limit=remaining,
         )
-        if len(cancelled_ids) + len(cancel_requested_ids) == _before:
+        if not (pending_matched or running_matched):
             break
 
+    total_affected = len(cancelled_ids) + len(cancel_requested_ids)
     result = BulkCancelResult(
         cancelled_directly=len(cancelled_ids),
         cancel_requested=len(cancel_requested_ids),
         cancelled_ids=tuple(cancelled_ids),
         cancel_requested_ids=tuple(cancel_requested_ids),
+        cap_reached=max_affected is not None and total_affected == max_affected,
     )
     return result, notify_targets
+
+
+async def _count_cancel_candidates(
+    pool: CheckoutPool,
+    schema: str,
+    filter: JobFilter,
+    *,
+    limit: int,
+) -> int:
+    """Count the jobs a bulk cancel for *filter* would write, capped at *limit*.
+
+    The read half of the same contract :func:`_cancel_where` writes: one
+    predicate (:data:`CANCEL_WRITE_ELIGIBILITY_SQL` plus the filter's own
+    conditions and the ownership partition), so a reviewer's "N jobs match"
+    and the write it authorises can never describe different populations.
+
+    Deliberately not ``COUNT(*)`` over the whole match set: the caller passes
+    the probe limit it cares about (a review page passes its cap plus one, to
+    tell "at the cap" from "over it") and the subquery stops there, so an
+    enormous target materialises at most that many rows. A sparse target can
+    still examine more rows while looking for them, so query-time enforcement
+    remains the pool's command/statement timeout rather than this LIMIT.
+    """
+    require_schema(schema)
+    validate_positive("limit", limit)
+    filter_sql = build_filter_conditions(filter)
+    conditions_str = " AND ".join(filter_sql.conditions) if filter_sql.conditions else "TRUE"
+    limit_ph = len(filter_sql.params) + 1
+    sql = f"""
+    SELECT count(*) FROM (
+        SELECT 1
+        FROM "{schema}".jobs
+        WHERE {conditions_str}
+          AND NOT {WORKFLOW_CANCEL_EXCLUDED_ROW_SQL}
+          AND {CANCEL_WRITE_ELIGIBILITY_SQL}
+        LIMIT ${limit_ph}
+    ) AS eligible
+    """
+    async with pool.acquire() as conn:
+        return int(await conn.fetchval(sql, *filter_sql.params, limit) or 0)

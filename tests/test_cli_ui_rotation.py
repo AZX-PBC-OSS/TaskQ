@@ -30,7 +30,7 @@ pytest.importorskip("fastapi")
 
 from taskq._ids import new_job_id
 from taskq.auth import PgCredential, ReloadSchedule, make_pg_pool_factory
-from taskq.backend._protocol import EnqueueArgs
+from taskq.backend._protocol import EnqueueArgs, JobFilter
 from taskq.backend.postgres import PostgresBackend
 from taskq.dlq import DeadLetterFilter
 from taskq.settings import TaskQSettings
@@ -417,6 +417,9 @@ _MUTATION_ROUTES: tuple[tuple[str, dict[str, str], str], ...] = (
     ("/admin/jobs/{job_id}/cancel", {}, "admin-mutation"),
     ("/admin/jobs/{job_id}/retry", {}, "admin-mutation"),
     ("/admin/jobs/{job_id}/snooze", {"delay_seconds": "900"}, "admin"),
+    # The bulk cancel's first checkout is its bounded preflight probe, which
+    # reviews the target on the admin pool before the write starts.
+    ("/admin/jobs/bulk-cancel", {"queue": "default", "confirm": "on"}, "admin"),
     ("/admin/schedules/{schedule_id}/run", {}, "admin"),
     ("/admin/dead-letters/{dead_letter_id}/redrive", {}, "admin-mutation"),
     (
@@ -450,6 +453,7 @@ async def test_mutation_routes_check_out_the_pool_live_after_a_rotation(
     import httpx
 
     monkeypatch.setenv("TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE", "true")
+    monkeypatch.setenv("TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL", "true")
     provider = _LeaseProvider(lease_duration=None)
     factory = _lease_factory(provider, configured=3600.0)
     built, create_pool = _pools()
@@ -496,6 +500,7 @@ async def test_mutation_routes_check_out_the_pool_live_after_a_rotation(
         "enqueue",
         "write_cancel_request",
         "retry_job",
+        "cancel_where",
         "snooze_job",
         "redrive_dead_letter",
         "redrive_dead_letters",
@@ -549,6 +554,7 @@ async def test_mutation_view_methods_check_out_the_pool_live_after_a_rotation(
                     ),
                     "write_cancel_request": ((job_id, None), {}),
                     "retry_job": ((job_id,), {}),
+                    "cancel_where": ((JobFilter(queue="default"), None), {"max_affected": 2}),
                     "snooze_job": (
                         (job_id,),
                         {"delay_seconds": 60, "operator_subject": "ops@example.com"},

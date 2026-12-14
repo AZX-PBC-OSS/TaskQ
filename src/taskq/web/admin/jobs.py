@@ -11,6 +11,7 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, cast
+from urllib.parse import urlencode
 
 import asyncpg
 import structlog
@@ -23,6 +24,7 @@ from taskq._shield import shield_with_retrieval
 from taskq._text import truncate_with_dropped_count
 from taskq.backend._cursor import CursorValue, JobOrdering, SortColumn
 from taskq.backend._protocol import (
+    BulkCancelResult,
     JobId,
     OperatorSnoozeRefusal,
     validate_operator_snooze_delay,
@@ -45,13 +47,25 @@ from taskq.web._sse_limit import (
     session_gate,
 )
 from taskq.web.admin._audit import (
+    ACTION_JOB_BULK_CANCEL,
     ACTION_JOB_CANCEL,
     ACTION_JOB_SNOOZE,
+    REASON_MAX_LENGTH,
     TARGET_TYPE_JOB,
     fold_principal_into_cancel_event,
     principal_subject,
     record_admin_action,
     record_admin_action_safe,
+)
+from taskq.web.admin._bulk_cancel import (
+    BULK_CANCEL_FILTER_PARAMS,
+    BULK_CANCEL_FORM_FIELDS,
+    BULK_CANCEL_MAPPED_PARAMS,
+    BulkCancelTarget,
+    count_bulk_cancel_target,
+    parse_bulk_cancel_target,
+    record_bulk_cancel_failure,
+    record_bulk_cancel_summary,
 )
 from taskq.web.admin._constants import (
     _ACTIVE_STATUSES,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
@@ -60,10 +74,12 @@ from taskq.web.admin._constants import (
     _PAGE_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
     _TERMINAL_STATUSES,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
     MAX_STREAM_CONSECUTIVE_FAILURES,
+    form_text,
     parse_job_statuses,
     parse_job_tags,
     parse_text_filter,
     parse_time_filter,
+    reject_unknown_form_fields,
     reject_unknown_query_params,
 )
 from taskq.web.admin._error_handling import PG_UNAVAILABLE_FAMILY
@@ -84,6 +100,7 @@ from taskq.web.admin._factory import (
     has_dedicated_stream_pool,
     live_admin_pool_resolver,
     require_actions_enabled,
+    require_bulk_cancel_enabled,
     validate_csrf,
 )
 from taskq.web.admin._jsonb import decode_jsonb
@@ -778,8 +795,42 @@ async def _resolve_filter_args(
     return where, params, tab, statuses
 
 
+def _render_bulk_cancel_review(
+    tmpl: Environment,
+    *,
+    base_path: str,
+    csrf_token: str,
+    target: BulkCancelTarget,
+    limit: int,
+    counted: int,
+    backend_configured: bool,
+    summary: BulkCancelResult | None = None,
+) -> HTMLResponse:
+    """Render the bulk-cancel review page for one target, and its outcome.
+
+    ``counted`` is the bounded probe's answer, so ``counted > limit`` reads as
+    "at least that many, over the cap" rather than a total: the probe stops at
+    ``limit + 1`` on purpose. The page renders the capped number so it never
+    states a figure the probe did not actually count.
+    """
+    over_limit = counted > limit
+    html = tmpl.get_template("bulk_cancel.html").render(
+        csrf_token=csrf_token,
+        predicates=target.predicates,
+        dropped=target.dropped,
+        operands=[*target.operands, *target.dropped_operands],
+        limit=limit,
+        counted=min(counted, limit),
+        over_limit=over_limit,
+        backend_configured=backend_configured,
+        summary=summary,
+        back_url=(f"{base_path}/jobs?{urlencode([*target.operands, *target.dropped_operands])}"),
+    )
+    return HTMLResponse(content=html)
+
+
 def register(router: AdminRouter) -> None:
-    """Attach job detail, cancel, list, count, and SSE routes to *router*."""
+    """Attach job list, count, detail, cancel, snooze, bulk cancel, and SSE routes to *router*."""
 
     # ── Jobs list page ──────────────────────────────────────────────────
     # Must be registered before /jobs/{job_id} to avoid route conflicts.
@@ -791,6 +842,8 @@ def register(router: AdminRouter) -> None:
         schema: str = Depends(get_schema),
         tmpl: Environment = Depends(get_templates),
         realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
+        backend: AdminMutationBackend | None = Depends(get_backend),
+        settings: TaskQSettings = Depends(get_settings),
         tab: str = Query(default="live"),
         status: list[str] = Query(default=[]),
         actor: str | None = Query(default=None, max_length=128),
@@ -919,6 +972,29 @@ def register(router: AdminRouter) -> None:
         realtime_mode, mode_label = realtime_ctx
         is_htmx = request.headers.get("HX-Request") == "true"
 
+        # The bulk-cancel entry point carries the applied filters so its review
+        # page can name the ones it cannot apply. Only an EXPLICIT status choice
+        # travels: the list's default live statuses are a rendering convenience,
+        # not an operator predicate, and carrying them would let a bulk cancel
+        # act on a status set nobody picked.
+        bulk_cancel_pairs: list[tuple[str, str]] = [
+            (name, value)
+            for name, value in (
+                ("queue", queue),
+                ("identity_key", identity_key),
+                ("tags", tags),
+                ("actor", actor),
+                ("search", search),
+                ("error_class", error_class),
+                ("fairness_key", fairness_key),
+                ("time_range", time_range),
+                ("time_from", time_from),
+                ("time_to", time_to),
+            )
+            if value
+        ]
+        bulk_cancel_pairs.extend(("status", chosen) for chosen in status)
+
         context = {
             "jobs": display_rows,
             "tab": tab,
@@ -960,6 +1036,21 @@ def register(router: AdminRouter) -> None:
             "realtime_mode": realtime_mode,
             "mode_label": mode_label,
             "suppress_refresh": True,
+            # The bulk-cancel entry point: both opt-ins and a backend that can
+            # serve the write, so the link never leads to a page (or a form)
+            # whose only answer is 403 or 503. It is also offered only from the
+            # live tab, and only when the applied filters include an operand the
+            # bulk write can express: a link to an empty target could only be
+            # refused, and archived rows are terminal, so neither is a link.
+            "bulk_cancel_query": (
+                urlencode(bulk_cancel_pairs)
+                if tab == "live"
+                and settings.admin_actions_enabled
+                and settings.admin_ui_allow_bulk_cancel
+                and backend is not None
+                and any(name in BULK_CANCEL_MAPPED_PARAMS for name, _value in bulk_cancel_pairs)
+                else None
+            ),
         }
 
         if is_htmx:
@@ -1024,6 +1115,218 @@ def register(router: AdminRouter) -> None:
         async with pool.acquire() as conn:
             cnt = await conn.fetchval(count_sql, *params)
         return {"count": int(cnt) if cnt else 0}
+
+    # ── Bulk cancel ───────────────────────────────────────────────────
+    # Both routes are registered before /jobs/{job_id}: FastAPI matches in
+    # registration order, so a later registration would have /jobs/bulk-cancel
+    # parsed as a job id and answered 422 instead of the review page.
+
+    @router.get("/jobs/bulk-cancel", response_class=HTMLResponse)
+    async def job_bulk_cancel_review(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+        request: Request,
+        _actions: None = Depends(require_actions_enabled),
+        _bulk_cancel_gate: None = Depends(require_bulk_cancel_enabled),
+        csrf_token: str = Depends(get_csrf_token),
+        pool: BoundedPool = Depends(get_admin_pool),
+        schema: str = Depends(get_schema),
+        tmpl: Environment = Depends(get_templates),
+        backend: AdminMutationBackend | None = Depends(get_backend),
+        base_path: str = Depends(get_base_path),
+        settings: TaskQSettings = Depends(get_settings),
+        tab: str = Query(default="live"),
+        status: list[str] = Query(default=[]),
+        queue: str | None = Query(default=None),
+        identity_key: str | None = Query(default=None),
+        tags: str | None = Query(default=None),
+        # Carried from the jobs list only so the page can name what it drops.
+        # Capped exactly as /jobs caps them: they reach an unanchored ILIKE there.
+        actor: str | None = Query(default=None, max_length=128),
+        search: str | None = Query(default=None, max_length=128),
+        error_class: str | None = Query(default=None, max_length=128),
+        fairness_key: str | None = Query(default=None),
+        time_range: str | None = Query(default=None),
+        time_from: str | None = Query(default=None),
+        time_to: str | None = Query(default=None),
+    ) -> HTMLResponse:
+        """Review the jobs a filter would cancel before writing anything.
+
+        The page counts the target through the write path's own eligibility
+        predicate (bounded at the cap plus one), names every filter it cannot
+        carry, and refuses to offer the confirmation when the target is over
+        the cap or no backend can serve the write. Both opt-in gates guard it:
+        a page whose only action would answer 403 is worse than no page.
+        """
+        reject_unknown_query_params(request, BULK_CANCEL_FILTER_PARAMS)
+        if tab != "live":
+            # Archived rows are terminal: nothing in the archive is cancellable,
+            # and a review page there could only mislead.
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Bulk cancel reviews live jobs only: the archived tab holds finished "
+                    "rows, which have nothing left to cancel."
+                ),
+            )
+        target = parse_bulk_cancel_target(
+            {
+                "queue": queue or "",
+                "identity_key": identity_key or "",
+                "tags": tags or "",
+                "actor": actor or "",
+                "search": search or "",
+                "error_class": error_class or "",
+                "fairness_key": fairness_key or "",
+                "time_range": time_range or "",
+                "time_from": time_from or "",
+                "time_to": time_to or "",
+            },
+            status,
+        )
+        limit = settings.admin_bulk_cancel_max
+        counted = await count_bulk_cancel_target(pool, schema, target, limit=limit + 1)
+        return _render_bulk_cancel_review(
+            tmpl,
+            base_path=base_path,
+            csrf_token=csrf_token,
+            target=target,
+            limit=limit,
+            counted=counted,
+            backend_configured=backend is not None,
+        )
+
+    @router.post("/jobs/bulk-cancel", response_class=HTMLResponse)
+    async def job_bulk_cancel(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+        request: Request,
+        _actions: None = Depends(require_actions_enabled),
+        _bulk_cancel_gate: None = Depends(require_bulk_cancel_enabled),
+        _csrf: None = Depends(validate_csrf),
+        csrf_token: str = Depends(get_csrf_token),
+        pool: BoundedPool = Depends(get_admin_pool),
+        schema: str = Depends(get_schema),
+        tmpl: Environment = Depends(get_templates),
+        backend: AdminMutationBackend | None = Depends(get_backend),
+        base_path: str = Depends(get_base_path),
+        principal: Any = Depends(get_principal),
+        settings: TaskQSettings = Depends(get_settings),
+    ) -> HTMLResponse:
+        """Cancel the reviewed job set, once, up to the configured cap.
+
+        Gate order is configuration first, then the token, then the form: an
+        operator who reaches a deployment that never opted in hears the setting
+        name, never a CSRF error that reads as a bug. The preflight re-counts
+        the target through the same bounded probe the review page used and
+        refuses with 409 while nothing has been written, so an over-limit run
+        costs zero writes; the write then carries the cap itself
+        (``max_affected``) so rows that appeared between the probe and the write
+        cannot push it over.
+        """
+        form = await request.form()
+        reject_unknown_form_fields(form, BULK_CANCEL_FORM_FIELDS)
+        values = {
+            name: form_text(form.get(name), name) or ""
+            for name in BULK_CANCEL_FILTER_PARAMS
+            if name not in {"tab", "status"}
+        }
+        statuses = [form_text(value, "status") or "" for value in form.getlist("status")]
+        target = parse_bulk_cancel_target(values, statuses)
+        reason = parse_text_filter(form_text(form.get("reason"), "reason"), "reason")
+        if reason is not None and len(reason) > REASON_MAX_LENGTH:
+            # One reason is copied onto every affected job's cancel_request
+            # event, so an unbounded form value is multiplied by the cap. The
+            # bound is the audit column's own shape law (the job-detail forms
+            # carry the same maxlength), refused rather than truncated: the
+            # operator must see that what they wrote did not fit.
+            raise HTTPException(
+                status_code=400,
+                detail=f"reason must be at most {REASON_MAX_LENGTH} characters",
+            )
+        # An HTML checkbox omits the field when unchecked and sends this exact
+        # value when checked; any other value is not consent.
+        if form_text(form.get("confirm"), "confirm") != "on":
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "Confirm the bulk cancel before submitting: the check box records "
+                    "that the reviewed target is the one you intend to cancel."
+                ),
+            )
+        if backend is None:
+            raise HTTPException(
+                status_code=503, detail="Backend not configured for admin operations"
+            )
+
+        limit = settings.admin_bulk_cancel_max
+        counted = await count_bulk_cancel_target(pool, schema, target, limit=limit + 1)
+        if counted > limit:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"This filter matches more than {limit} cancellable jobs "
+                    f"(TASKQ_ADMIN_BULK_CANCEL_MAX), so nothing was cancelled. Narrow the "
+                    "filter to a set you can review, then run it again."
+                ),
+            )
+
+        try:
+            result = await backend.cancel_where(target.job_filter, reason, max_affected=limit)
+        except Exception as exc:
+            # The drain commits bounded batches non-atomically, so a failure may
+            # land before the first write or between batches. Record what is
+            # knowable (the target and the error type), then re-raise: a bounded
+            # checkout's own 503 is the honest cause and carries the operator's
+            # next step, so it is never replaced with a generic message.
+            await record_bulk_cancel_failure(
+                pool,
+                schema=schema,
+                principal=principal,
+                target=target,
+                limit=limit,
+                reason=reason,
+                error=exc,
+            )
+            logger.warning(
+                "admin-job-bulk-cancel-failed",
+                action=ACTION_JOB_BULK_CANCEL,
+                target_id=target.target_id,
+                limit=limit,
+                error_type=type(exc).__name__,
+                error=str(exc)[:200],
+            )
+            if isinstance(exc, HTTPException):
+                raise
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "The bulk cancel failed. Earlier batches may already have been "
+                    "cancelled, and this response cannot tell you how far it got: check "
+                    "the jobs list before retrying. This failure was logged."
+                ),
+            ) from exc
+
+        if result.total_affected:
+            await record_bulk_cancel_summary(
+                pool,
+                schema=schema,
+                principal=principal,
+                target=target,
+                limit=limit,
+                reason=reason,
+                result=result,
+            )
+        # Re-probe rather than re-render the pre-write count: the page after a
+        # run must show what the filter matches NOW (the residual a re-run would
+        # act on), not the number this run already consumed.
+        counted = await count_bulk_cancel_target(pool, schema, target, limit=limit + 1)
+        return _render_bulk_cancel_review(
+            tmpl,
+            base_path=base_path,
+            csrf_token=csrf_token,
+            target=target,
+            limit=limit,
+            counted=counted,
+            backend_configured=True,
+            summary=result,
+        )
 
     # ── Job detail ─────────────────────────────────────────────────────
 

@@ -2378,9 +2378,9 @@ def _ui_mutation_backend(application: Any, schema: str, settings: TaskQSettings)
     clamped against this pool's per-query bound exactly as the client clamps
     its own (a lock budget the connection will not wait out can never produce
     its typed refusal), and the pooler declaration this pool's DSN actually
-    gets. The event-writer knobs keep the client's defaults for the same
-    reason they do there: they are worker settings, and nothing this surface
-    runs derives a bound from them.
+    gets. The event-writer knobs keep the client's defaults because this is
+    not a worker role to tune separately; bulk cancel reads them live so its
+    batches retain the same row and statement-time bounds as every other writer.
     """
     deps = _UiBackendDeps(
         application,

@@ -1245,8 +1245,10 @@ class InMemoryBackend:
         self,
         filter: JobFilter,
         reason: str | None,
+        *,
+        max_affected: int | None = None,
     ) -> BulkCancelResult:
-        return await _cancel_where(self, filter, reason)
+        return await _cancel_where(self, filter, reason, max_affected=max_affected)
 
     # ── Admin operations ──────────────────────────────────────────────
 
