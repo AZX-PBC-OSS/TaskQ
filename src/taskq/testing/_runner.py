@@ -22,7 +22,7 @@ import structlog
 from opentelemetry.trace import Span
 from pydantic import BaseModel
 
-from taskq._json import dumps_jsonb_str, loads
+from taskq._json import normalize_jsonb_value
 from taskq._reaper import reap_cancelled_child
 from taskq.actor_config import UNSET, ActorConfig, Unset, actor_config_from_ref
 from taskq.backend._protocol import (
@@ -420,7 +420,7 @@ def _actor_config_with_jsonb_metadata(ref: "ActorRef[Any, Any]") -> ActorConfig:
     """Project *ref* into an ``ActorConfig`` with JSONB-materialized metadata."""
     return replace(
         actor_config_from_ref(ref),
-        metadata=loads(dumps_jsonb_str(ref.metadata)),
+        metadata=normalize_jsonb_value(ref.metadata),
     )
 
 

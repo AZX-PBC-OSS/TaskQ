@@ -1,13 +1,26 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, fields
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, cast
 from uuid import UUID
 
 from taskq._ids import new_uuid
-from taskq._json import dumps_str
+from taskq._json import (
+    dumps_jsonb_str,
+    dumps_str,
+    jsonb_values_equal,
+    loads,
+    normalize_jsonb_value,
+)
 from taskq.actor import ActorRef
+from taskq.actor_config import (
+    ACTOR_CONFIG_INSERT_COLUMNS,
+    ACTOR_CONFIG_INSERT_SELECT_SQL,
+    Unset,
+    actor_config_from_ref,
+)
 from taskq.backend._protocol import ConnLike
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import (
@@ -333,16 +346,166 @@ async def truncate_schema(conn: _Conn, schema: str) -> None:
     )
 
 
-def _actor_queue_seeds(actors: object) -> tuple[list[str], list[str]]:
-    """Resolve actor names and refs into parallel ``(actor, queue)`` bind arrays.
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _ActorSeedRow:
+    """One ``actor_config`` row exactly as a seed will persist it.
 
-    An :class:`~taskq.actor.ActorRef` seeds its declared queue, a plain name
-    seeds ``"default"``. Bare ``str``/``bytes``, mappings, non-iterables, and
-    entries that are neither ``str`` nor ``ActorRef`` are rejected with
-    ``TypeError`` at runtime before any SQL runs. Identical ``(name, queue)``
-    repeats collapse to one pair; the same name with two different queues is
-    ambiguous (``ON CONFLICT (actor) DO NOTHING`` would keep whichever pair
-    landed first) and raises ``ValueError`` before any SQL runs.
+    Carries the twelve declared persisted columns in statement/bind order
+    (omitting server-stamped ``updated_at``, dispatch-maintained
+    ``last_claimed_at``, and the code-only ``capacity_owner`` policy).
+    ``metadata`` is held in its JSON-normalized form (the shape a stored
+    ``jsonb`` reads back as), so two rows that would persist the same
+    document compare equal whatever key order they were declared in.
+    """
+
+    actor: str
+    max_concurrent: int | None
+    max_pending: int | None
+    queue: str
+    result_ttl: float | None
+    metadata: dict[str, object]
+    retry_base: timedelta | None
+    retry_cap: timedelta | None
+    retry_backoff: str | None
+    retry_jitter: float | None
+    max_attempts: int
+    retry_kind: str
+
+    @classmethod
+    def from_record(cls, record: asyncpg.Record) -> _ActorSeedRow:
+        """Build a row from a stored ``actor_config`` record, with JSONB parsed."""
+        return cls(
+            actor=str(record["actor"]),
+            max_concurrent=record["max_concurrent"],
+            max_pending=record["max_pending"],
+            queue=str(record["queue"]),
+            result_ttl=record["result_ttl"],
+            metadata=loads(record["metadata"]),
+            retry_base=record["retry_base"],
+            retry_cap=record["retry_cap"],
+            retry_backoff=record["retry_backoff"],
+            retry_jitter=record["retry_jitter"],
+            max_attempts=record["max_attempts"],
+            retry_kind=str(record["retry_kind"]),
+        )
+
+
+_ACTOR_SEED_COLUMNS: Final[tuple[str, ...]] = tuple(f.name for f in fields(_ActorSeedRow))
+"""The twelve declared persisted columns in statement/bind order."""
+
+_ACTOR_SEED_COLUMN_LIST: Final[str] = ", ".join(_ACTOR_SEED_COLUMNS)
+
+_SEEDED_COLUMNS: Final[tuple[str, ...]] = tuple(
+    column for column in _ACTOR_SEED_COLUMNS if column != "actor"
+)
+"""The row's payload columns; ``actor`` is its key, not a payload value."""
+
+_INSERT_ACTOR_CONFIG_SQL: Final[str] = (
+    f"{ACTOR_CONFIG_INSERT_SELECT_SQL}\nON CONFLICT (actor) DO NOTHING"
+)
+
+_INSERT_LEGACY_ACTOR_CONFIG_SQL: Final[str] = (
+    'INSERT INTO "{schema}".actor_config (actor, queue)\n'
+    "SELECT actor, queue\n"
+    "FROM unnest($1::text[], $2::text[]) AS t(actor, queue)\n"
+    'ORDER BY actor COLLATE "C"\n'
+    "ON CONFLICT (actor) DO NOTHING"
+)
+
+
+def _legacy_actor_seed_row(actor: str) -> _ActorSeedRow:
+    """The minimal row a bare actor name persists, matching the DDL defaults."""
+    return _ActorSeedRow(
+        actor=actor,
+        max_concurrent=None,
+        max_pending=None,
+        queue="default",
+        result_ttl=None,
+        metadata={},
+        retry_base=None,
+        retry_cap=None,
+        retry_backoff=None,
+        retry_jitter=None,
+        max_attempts=3,
+        retry_kind="transient",
+    )
+
+
+def _normalized_metadata(metadata: Mapping[str, object]) -> dict[str, object]:
+    """The metadata as ``jsonb`` reads it back, validated before any SQL runs.
+
+    The round trip keeps JSONB document semantics: a key-reordered
+    declaration collapses onto the same row, and a NUL or an unencodable
+    value is rejected here rather than surfacing from inside the INSERT (or,
+    worse, after ``reset_schema`` has already truncated the schema).
+    """
+    return normalize_jsonb_value(dict(metadata))
+
+
+def _declared_capacity(value: int | Unset | None) -> int | None:
+    """Normalize the omitted-capacity sentinel to SQL ``NULL``."""
+    return None if isinstance(value, Unset) else value
+
+
+def _actor_seed_row_from_ref(ref: ActorRef[Any, Any]) -> _ActorSeedRow:
+    """The row an ``ActorRef`` declaration persists, via the boot-time carrier.
+
+    ``actor_config_from_ref`` is the worker bootstrap's own projection, so a
+    seeded row cannot drift from the row that boot would write.
+    """
+    config = actor_config_from_ref(ref)
+    return _ActorSeedRow(
+        actor=config.actor,
+        max_concurrent=_declared_capacity(config.max_concurrent),
+        max_pending=_declared_capacity(config.max_pending),
+        queue=config.queue,
+        result_ttl=config.result_ttl,
+        metadata=_normalized_metadata(config.metadata),
+        retry_base=config.retry_base,
+        retry_cap=config.retry_cap,
+        retry_backoff=config.retry_backoff,
+        retry_jitter=config.retry_jitter,
+        max_attempts=config.max_attempts,
+        retry_kind=config.retry_kind,
+    )
+
+
+def _actor_seed_field_differs(name: str, existing: _ActorSeedRow, requested: _ActorSeedRow) -> bool:
+    """Whether one persisted payload column differs; metadata compares as JSON."""
+    if name == "metadata":
+        return not jsonb_values_equal(existing.metadata, requested.metadata)
+    return getattr(existing, name) != getattr(requested, name)
+
+
+def _differing_actor_seed_fields(
+    existing: _ActorSeedRow, requested: _ActorSeedRow
+) -> tuple[str, ...]:
+    """Every persisted payload column whose value differs, in column order."""
+    return tuple(
+        name for name in _SEEDED_COLUMNS if _actor_seed_field_differs(name, existing, requested)
+    )
+
+
+def _describe_actor_seed_conflict(existing: _ActorSeedRow, requested: _ActorSeedRow) -> str:
+    """Name the differing columns with both values, for a fail-closed error."""
+    return "; ".join(
+        f"{name} (existing {getattr(existing, name)!r}, requested {getattr(requested, name)!r})"
+        for name in _differing_actor_seed_fields(existing, requested)
+    )
+
+
+def _resolve_actor_seed_rows(actors: object) -> tuple[_ActorSeedRow, ...]:
+    """Resolve actor names and refs into the exact rows a seed will persist.
+
+    An :class:`~taskq.actor.ActorRef` seeds every persisted column it
+    declares, a plain name seeds :func:`_legacy_actor_seed_row`.
+
+    Bare ``str``/``bytes``, mappings, non-iterables, and entries that are
+    neither ``str`` nor ``ActorRef`` are rejected with ``TypeError`` at
+    runtime before any SQL runs. Repeated rows collapse to one; the same name
+    declared with any differing persisted column is ambiguous
+    (``ON CONFLICT (actor) DO NOTHING`` would keep whichever landed first) and
+    raises ``ValueError`` before any SQL runs.
 
     ``None`` seeds :data:`DEFAULT_ACTORS`; an empty sequence seeds nothing.
     """
@@ -368,51 +531,71 @@ def _actor_queue_seeds(actors: object) -> tuple[list[str], list[str]]:
         raise TypeError(
             f"actors= must be a sequence of actor names or ActorRefs, not {actors_type_name}"
         )
-    names: list[str] = []
-    queues: list[str] = []
-    queue_by_name: dict[str, str] = {}
+    rows: list[_ActorSeedRow] = []
+    seeded_by_name: dict[str, _ActorSeedRow] = {}
     for entry in source:
         if isinstance(entry, ActorRef):
-            name, queue = entry.name, entry.queue
+            # Why the cast: isinstance narrows to a partially unknown generic,
+            # while the row projection only reads the ref's declared fields.
+            row = _actor_seed_row_from_ref(cast("ActorRef[Any, Any]", entry))
         elif isinstance(entry, str):
-            name, queue = entry, "default"
+            row = _legacy_actor_seed_row(entry)
         else:
             raise TypeError(
                 f"actors= entries must be str or ActorRef, got {type(entry).__name__}: {entry!r}"
             )
-        if name in queue_by_name:
-            seeded_queue = queue_by_name[name]
-            if seeded_queue != queue:
+        seeded = seeded_by_name.get(row.actor)
+        if seeded is not None:
+            differing = _differing_actor_seed_fields(seeded, row)
+            if differing:
                 raise ValueError(
-                    f"actor {name!r} is seeded on conflicting queues {seeded_queue!r} and {queue!r}"
+                    f"actor {row.actor!r} is seeded with conflicting persisted columns: "
+                    f"{_describe_actor_seed_conflict(seeded, row)}"
                 )
             continue
-        queue_by_name[name] = queue
-        names.append(name)
-        queues.append(queue)
-    return names, queues
+        seeded_by_name[row.actor] = row
+        rows.append(row)
+    return tuple(rows)
+
+
+def _actor_seed_bind_values(row: _ActorSeedRow) -> tuple[object, ...]:
+    """The row's bind values in ``ACTOR_CONFIG_INSERT_SELECT_SQL``'s unnest order."""
+    return tuple(
+        dumps_jsonb_str(row.metadata) if column == "metadata" else getattr(row, column)
+        for column in ACTOR_CONFIG_INSERT_COLUMNS
+    )
 
 
 async def _insert_actor_config(
     conn: _Conn,
     schema: str,
-    names: list[str],
-    queues: list[str],
+    rows: Sequence[_ActorSeedRow],
 ) -> None:
-    """Seed ``(actor, queue)`` pairs in one parameterized statement.
+    """Seed canonical ``actor_config`` rows in one parameterized statement.
 
     ``ON CONFLICT (actor) DO NOTHING`` makes this safe to call alongside
     custom seed data: it never overwrites existing rows. One ``unnest`` bind
     keeps the round-trip count constant in the number of actors.
     """
-    if not names:
+    if not rows:
         return
+    if all(row == _legacy_actor_seed_row(row.actor) for row in rows):
+        # Bare-name seeds rely solely on table defaults; inserting only
+        # (actor, queue) yields the identical row on current schemas and
+        # remains compatible with pre-01.00.18 schemas (before retry-curve
+        # columns existed) used by stepwise upgrade tests.
+        await conn.execute(
+            _INSERT_LEGACY_ACTOR_CONFIG_SQL.format(schema=schema),
+            [row.actor for row in rows],
+            [row.queue for row in rows],
+        )
+        return
+    # One bind array per column, transposed from the rows in statement order.
+    bind_arrays = zip(*(_actor_seed_bind_values(row) for row in rows), strict=True)
+    # Schema is _IDENT_RE- or require_schema-validated at every caller; all row values are $N-bound.
     await conn.execute(
-        f'INSERT INTO "{schema}".actor_config (actor, queue) '  # noqa: S608  # Why: schema is _IDENT_RE-validated; every value is $N-bound.
-        "SELECT actor, queue FROM unnest($1::text[], $2::text[]) AS t(actor, queue) "
-        "ON CONFLICT (actor) DO NOTHING",
-        names,
-        queues,
+        _INSERT_ACTOR_CONFIG_SQL.format(schema=schema),
+        *bind_arrays,
     )
 
 
@@ -424,18 +607,23 @@ async def seed_actors(
 ) -> None:
     """Insert actor_config rows for the given actors (or DEFAULT_ACTORS).
 
-    Each ``ActorRef`` seeds its declared queue, so an ``@actor(queue="billing")``
-    ref needs no hand-written SQL; a plain name seeds ``"default"``. Bare
-    strings/bytes, mappings, non-``str``/non-``ActorRef`` entries, and
-    conflicting queues for one actor are rejected at runtime before any SQL runs.
+    An ``ActorRef`` seeds every persisted column it declares: queue,
+    ``max_concurrent``, ``max_pending``, ``result_ttl``, ``metadata`` and the
+    retry policy, so a real worker booting with the default
+    ``capacity_owner="operator"`` finds its own row instead of an operator
+    override and metadata drift. A plain name seeds the minimal legacy row on
+    ``"default"`` (no capacity, no metadata, NULL retry curve), which is what
+    an uncapped test actor needs. Bare strings/bytes, mappings,
+    non-``str``/non-``ActorRef`` entries, and conflicting persisted columns
+    for one actor are rejected at runtime before any SQL runs.
 
     ``ON CONFLICT (actor) DO NOTHING`` makes this safe to call
     alongside custom seed data, it never overwrites existing rows.
     """
     if not _IDENT_RE.match(schema):
         raise ValueError(f"invalid schema name {schema!r}")
-    names, queues = _actor_queue_seeds(actors)
-    await _insert_actor_config(conn, schema, names, queues)
+    rows = _resolve_actor_seed_rows(actors)
+    await _insert_actor_config(conn, schema, rows)
 
 
 #: Command budget for a fixture teardown schema drop. Generous for a loaded CI
@@ -480,17 +668,20 @@ async def reset_schema(
     """Truncate all dynamic tables then seed the given actor_config rows.
 
     Tests needing a custom actor set can pass ``actors=[...]`` of names or
-    :class:`~taskq.actor.ActorRef` refs (each seeding its declared queue);
-    tests that need an empty actor_config can pass ``actors=[]``. Bare
-    strings/bytes, mappings, non-``str``/non-``ActorRef`` entries, and
-    conflicting queues are rejected at runtime.
+    :class:`~taskq.actor.ActorRef` refs; a ref seeds every persisted column it
+    declares (queue, capacity, ``result_ttl``, metadata and retry policy), and
+    a plain name seeds the legacy default-queue row. Tests that need an empty
+    actor_config can pass ``actors=[]``. Bare strings/bytes, mappings,
+    non-``str``/non-``ActorRef`` entries, and conflicting persisted columns
+    are rejected at runtime.
 
-    The actor set is resolved first, so invalid input fails before the
-    truncate rather than leaving the schema reset and unseeded.
+    The actor set is resolved first, so invalid input (including metadata
+    ``jsonb`` cannot store) fails before the truncate rather than leaving the
+    schema reset and unseeded.
     """
-    names, queues = _actor_queue_seeds(actors)
+    rows = _resolve_actor_seed_rows(actors)
     await truncate_schema(conn, schema)
-    await _insert_actor_config(conn, schema, names, queues)
+    await _insert_actor_config(conn, schema, rows)
 
 
 class JobTriple(NamedTuple):

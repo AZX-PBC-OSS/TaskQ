@@ -361,6 +361,38 @@ async def test_metadata_structural_equality_no_drift() -> None:
     assert len(fake_conn._execute_calls) == 1
 
 
+@pytest.mark.asyncio
+async def test_metadata_jsonb_boolean_and_number_are_drift() -> None:
+    """JSONB keeps a boolean distinct from the numerically equal number."""
+    fake_conn = FakeAsyncpgConnection()
+    fake_conn.set_select_rows([_make_record("X", metadata={"enabled": 1})])
+
+    with pytest.raises(ActorConfigDriftList):
+        await sync_actor_config(
+            fake_conn,  # pyright: ignore[reportArgumentType] Why: FakeAsyncpgConnection is a unit-test double; real asyncpg.Connection subtyping would require protocol-level mocking
+            [_make_config("X", metadata={"enabled": True})],
+            force=False,
+        )
+
+    assert fake_conn._execute_calls == []
+
+
+@pytest.mark.asyncio
+async def test_metadata_jsonb_large_integer_and_equal_float_have_no_drift() -> None:
+    """JSONB compares the encoded decimal, not the float's binary integer value."""
+    integer = 1_000_000_000_000_000_100
+    fake_conn = FakeAsyncpgConnection()
+    fake_conn.set_select_rows([_make_record("X", metadata={"value": integer})])
+
+    await sync_actor_config(
+        fake_conn,  # pyright: ignore[reportArgumentType] Why: FakeAsyncpgConnection is a unit-test double; real asyncpg.Connection subtyping would require protocol-level mocking
+        [_make_config("X", metadata={"value": float(integer)})],
+        force=False,
+    )
+
+    assert len(fake_conn._execute_calls) == 1
+
+
 # ── Single transaction ───────────────────────────────────────────────────────
 
 

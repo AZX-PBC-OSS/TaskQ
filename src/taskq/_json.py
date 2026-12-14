@@ -15,7 +15,8 @@ field type is the source of truth, not the deserializer's guess.
 from __future__ import annotations
 
 import json as _stdlib_json  # noqa: TID251  # Why: meteorjson silently keeps the last value on duplicate JSON object keys; stdlib json.loads with object_pairs_hook is the proven parser that rejects duplicate keys without hand-rolling a parser.
-from typing import Any, Final
+from decimal import Decimal
+from typing import Any, Final, cast
 
 import meteorjson
 from tors import contains_unescaped
@@ -24,14 +25,17 @@ from taskq.exceptions import UnencodableValue
 
 __all__ = [
     "NUL_JSONB_ERROR",
+    "canonical_jsonb_numbers",
     "check_no_nul_str",
     "decode_result_bytes",
     "dumps",
     "dumps_jsonb_str",
     "dumps_str",
     "embed_encoded",
+    "jsonb_values_equal",
     "loads",
     "loads_strict_json_object",
+    "normalize_jsonb_value",
     "sanitize_nul_str",
     "sanitize_surrogates",
     "structlog_serializer",
@@ -161,6 +165,67 @@ def _encoded_has_nul(data: bytes, /) -> bool:
     immediately-preceding backslash run has even length.
     """
     return contains_unescaped(data, _NUL_ESCAPE_BYTES)
+
+
+def _canonical_jsonb_number(value: object) -> object:
+    """Canonicalize an integral float by its JSON decimal, not its binary value."""
+    if isinstance(value, float) and value.is_integer():
+        canonical = int(Decimal(dumps_str(value)))
+        # The JSON codec accepts signed and unsigned 64-bit integers. Beyond
+        # that domain there is no equal integer spelling to canonicalize onto.
+        if -(2**63) <= canonical < 2**64:
+            return canonical
+    return value
+
+
+def canonical_jsonb_numbers(value: object) -> object:
+    """Canonicalize every number in a JSON document as JSONB compares it."""
+    if isinstance(value, dict):
+        mapping = cast("dict[str, object]", value)
+        return {key: canonical_jsonb_numbers(item) for key, item in mapping.items()}
+    if isinstance(value, list):
+        items = cast("list[object]", value)
+        return [canonical_jsonb_numbers(item) for item in items]
+    return _canonical_jsonb_number(value)
+
+
+def jsonb_values_equal(left: object, right: object) -> bool:
+    """Compare JSON values with JSONB's type and numeric semantics.
+
+    Python's ``==`` treats ``True == 1``, while JSONB keeps booleans and
+    numbers distinct. Numbers compare by their encoded decimal so integral
+    floats and integers that JSONB considers equal do not drift merely because
+    their Python representations differ.
+    """
+    if isinstance(left, bool) or isinstance(right, bool):
+        return type(left) is type(right) and left == right
+    if isinstance(left, dict) and isinstance(right, dict):
+        left_mapping = cast("dict[str, object]", left)
+        right_mapping = cast("dict[str, object]", right)
+        return left_mapping.keys() == right_mapping.keys() and all(
+            jsonb_values_equal(left_mapping[key], right_mapping[key]) for key in left_mapping
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        left_items = cast("list[object]", left)
+        right_items = cast("list[object]", right)
+        return len(left_items) == len(right_items) and all(
+            jsonb_values_equal(left_item, right_item)
+            for left_item, right_item in zip(left_items, right_items, strict=True)
+        )
+    if isinstance(left, (int, float)) and isinstance(right, (int, float)):
+        return _canonical_jsonb_number(left) == _canonical_jsonb_number(right)
+    return left == right
+
+
+def normalize_jsonb_value(value: Any, /) -> Any:
+    """Round-trip *value* through the JSONB codec, rejecting NULs and unencodable types.
+
+    Returns the plain Python JSON shape a PostgreSQL ``jsonb`` column reads back
+    as (for example, tuples become lists and ``UUID``/``datetime`` values become
+    strings), so callers comparing declarations against stored ``jsonb`` rows
+    share one normalization path.
+    """
+    return loads(dumps_jsonb_str(value))
 
 
 def dumps_jsonb_str(value: Any, /) -> str:

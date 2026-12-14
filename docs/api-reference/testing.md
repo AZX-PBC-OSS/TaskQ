@@ -131,11 +131,15 @@ them from the defining module:
 ## Actor seeding and one-job dispatch
 
 `seed_actors(conn, schema, *, actors=...)` and `reset_schema(conn, schema, *,
-actors=...)` accept a sequence of actor names or `ActorRef`s. A ref seeds the
-queue it declares, so an `@actor(queue="billing")` ref needs no hand-written
-SQL, while a plain name seeds `"default"`; the same name seeded on two
-different queues in one call raises `ValueError` before any SQL runs, and a
-bare `str`/`bytes`, a mapping, or any non-`str`/non-`ActorRef` element is
+actors=...)` accept a sequence of actor names or `ActorRef`s. An `ActorRef`
+seeds every persisted column it declares: queue, `max_concurrent`,
+`max_pending`, `result_ttl`, `metadata`, and the retry policy (contract and
+curve), so a worker booting with the default `capacity_owner="operator"`
+matches the seeded row instead of reporting an operator override and metadata
+drift. A plain name seeds the minimal default-queue row
+(`max_concurrent=NULL`, NULL retry curve); the same name declared with any
+differing persisted column in one call raises `ValueError` before any SQL runs,
+and a bare `str`/`bytes`, a mapping, or any non-`str`/non-`ActorRef` element is
 rejected with `TypeError` at runtime before any SQL runs. `seed_actors` inserts
 with `ON CONFLICT (actor) DO NOTHING`, so it never overwrites rows a test
 seeded itself.
@@ -304,17 +308,23 @@ phase (`pre` or `post`), chain onto any existing sealed template through
 
 `seed_default_actors=True` seeds the package's default actor names;
 `actors=` takes a `Sequence` of actor names or `ActorRef`s (such as a `list`
-or `tuple`) and seeds that exact set instead, each `ActorRef` on the queue it
-declares and each plain name on `"default"`. Leaving `actors=None` without
+or `tuple`) and seeds that exact set instead: each plain name with the minimal
+default-queue row, each `ActorRef` with every persisted column it declares
+(queue, capacity, `result_ttl`, metadata and retry policy). Leaving
+`actors=None` without
 `seed_default_actors=True` leaves the template unseeded (unlike
 `reset_schema(actors=None)` and `seed_actors(actors=None)`, which seed
-`DEFAULT_ACTORS`). Order and duplicates do not affect the derived name, a
-queue change does, and an empty sequence seeds nothing (the same name as
-omitting `actors`). The two inputs are mutually exclusive, so seeding the
-defaults alongside extras takes `actors=[*DEFAULT_ACTORS, ...]`; invalid
-collections are rejected before any connection opens, and a chained
-`base_template` carrying a requested actor on a different queue fails the
-build closed with `ValueError`. Prefer retaining the template name returned
+`DEFAULT_ACTORS`). Order and duplicates do not affect the derived name, any
+change to a persisted row does, and an empty sequence seeds nothing (the same
+name as omitting `actors`). Two declarations that persist identical rows
+(metadata in another key order, an omitted versus explicitly `None` capacity,
+or a differing code-only policy such as `capacity_owner`) derive the same
+name. The two inputs are mutually exclusive, so seeding the defaults alongside
+extras takes `actors=[*DEFAULT_ACTORS, ...]`; invalid collections are rejected
+before any connection opens, and a chained `base_template` carrying a requested
+actor whose row differs in any persisted column fails the build closed with
+`ValueError`; that guard also covers `seed_default_actors=True`. Prefer
+retaining the template name returned
 by `ensure_migrated_template_db` and passing it to `drop_template_db`; when
 `create_migrated_scratch_db` requires re-deriving the name with
 `template_db_name` for teardown, reuse a materialized `list` or `tuple`

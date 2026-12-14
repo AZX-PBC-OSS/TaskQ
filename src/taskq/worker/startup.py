@@ -8,8 +8,14 @@ from typing import Final
 import asyncpg
 import structlog
 
-from taskq._json import dumps_jsonb_str, loads
-from taskq.actor_config import CAPACITY_FIELDS, CAPACITY_OWNER_CODE, ActorConfig, Unset
+from taskq._json import dumps_jsonb_str, jsonb_values_equal, loads, normalize_jsonb_value
+from taskq.actor_config import (
+    ACTOR_CONFIG_INSERT_SELECT_SQL,
+    CAPACITY_FIELDS,
+    CAPACITY_OWNER_CODE,
+    ActorConfig,
+    Unset,
+)
 from taskq.backend._protocol import ConnLike
 from taskq.constants import (
     require_schema,
@@ -40,23 +46,9 @@ SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata,
 # registration is OLD.actor IS NULL, decided by the statement that did the
 # write. A pre-read cannot tell the two apart when a peer's startup races
 # this one — both see no row, one inserts, the other updates.
-_ACTOR_CONFIG_UPSERT_BODY_SQL = """
-INSERT INTO "{schema}".actor_config (
-    actor, max_concurrent, max_pending, queue, result_ttl, metadata,
-    retry_base, retry_cap, retry_backoff, retry_jitter,
-    max_attempts, retry_kind
-)
-SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata::jsonb,
-       retry_base, retry_cap, retry_backoff, retry_jitter,
-       max_attempts, retry_kind
-  FROM unnest(
-      $1::text[], $2::int[], $3::int[], $4::text[], $5::float[], $6::text[],
-      $7::interval[], $8::interval[], $9::text[], $10::float8[],
-      $11::smallint[], $12::text[]
-  ) AS t(actor, max_concurrent, max_pending, queue, result_ttl, metadata,
-         retry_base, retry_cap, retry_backoff, retry_jitter,
-         max_attempts, retry_kind)
- ORDER BY actor COLLATE "C"
+_ACTOR_CONFIG_UPSERT_BODY_SQL = (
+    ACTOR_CONFIG_INSERT_SELECT_SQL
+    + """
 ON CONFLICT (actor) DO UPDATE SET
     metadata       = EXCLUDED.metadata,
 {capacity_set}    max_attempts   = EXCLUDED.max_attempts,
@@ -64,6 +56,7 @@ ON CONFLICT (actor) DO UPDATE SET
     updated_at     = clock_timestamp()
 RETURNING (OLD.actor IS NULL) AS created, NEW.actor AS actor
 """
+)
 
 # For the default ``capacity_owner="operator"`` face
 # (``_OPERATOR_CAPACITY_SET`` / ``_UPSERT_ACTOR_CONFIG_SQL``),
@@ -340,6 +333,9 @@ async def sync_actor_config(
                 continue
 
             stored_metadata: dict[str, object] = loads(stored_row["metadata"])
+            # Compare the document the declaration persists, not its pre-JSON
+            # Python shape: tuples, datetimes and UUIDs normalize on storage.
+            registered_metadata: dict[str, object] = normalize_jsonb_value(cfg.metadata)
 
             # One source of truth: the comparison loop walks ``CAPACITY_FIELDS``
             # and reads the stored side from the same field name, so a field
@@ -419,13 +415,16 @@ async def sync_actor_config(
                     stored=retry_contract_values,
                 )
 
+            registered_structural_values: dict[str, dict[str, object]] = {
+                "metadata": registered_metadata,
+            }
             structural_values: dict[str, dict[str, object]] = {
                 "metadata": stored_metadata,
             }
             for field in _STRUCTURAL_FIELDS:
-                registered_value = getattr(cfg, field)
+                registered_value = registered_structural_values[field]
                 stored_value = structural_values[field]
-                if registered_value != stored_value:
+                if not jsonb_values_equal(registered_value, stored_value):
                     drift = ActorConfigDriftError(
                         actor=cfg.actor,
                         field=field,  # type: ignore[arg-type]  # Why: field iterates over _STRUCTURAL_FIELDS, a subset of ActorConfigDriftError's Literal; pyright cannot narrow str -> Literal across the loop variable.

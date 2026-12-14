@@ -28,6 +28,7 @@ import sys
 import textwrap
 from collections.abc import Iterator, Sequence
 from dataclasses import replace
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -37,8 +38,11 @@ import pytest
 import structlog
 from pydantic import BaseModel
 
+from taskq._json import loads
 from taskq.actor import ActorRef, actor
+from taskq.actor_config import UNSET
 from taskq.migrate import Phase
+from taskq.retry import RetryPolicy
 from taskq.testing import pg as testing_pg
 from taskq.testing import template as template_module
 from taskq.testing._shared_containers import (
@@ -111,8 +115,54 @@ async def _billing_actor(payload: _ActorPayload) -> None:
 
 @actor(name="plain_actor", queue="default")
 async def _default_queue_actor(payload: _ActorPayload) -> None:
-    """Actor on the default queue, so a plain name and a ref must agree."""
+    """Actor on the default queue, distinct from the bare name by its full row."""
     del payload
+
+
+#: A declaration rich enough to exercise every persisted column, named for the
+#: default actor set so a chained `seed_default_actors=True` build conflicts on it.
+_TEMPLATE_CONFIG_ACTOR = _default_queue_actor.with_options(
+    name="actor_a",
+    max_concurrent=2,
+    max_pending=3,
+    result_ttl=timedelta(minutes=1),
+    metadata={"tier": "gold", "nested": {"a": 1, "b": 2}},
+    retry=RetryPolicy(
+        kind="indefinite",
+        max_attempts=5,
+        time_budget=timedelta(minutes=45),
+        backoff="linear",
+        base=timedelta(seconds=4),
+        cap=timedelta(minutes=10),
+        jitter=0.3,
+    ),
+)
+
+
+def _retry_variant(name: str, value: object) -> ActorRef[Any, Any]:
+    return _TEMPLATE_CONFIG_ACTOR.with_options(
+        retry=_TEMPLATE_CONFIG_ACTOR.retry.model_copy(update={name: value})
+    )
+
+
+#: One child seed per persisted payload column, each differing from the base
+#: template's row in that column alone.
+_CONFLICTING_CHAIN_SEEDS: tuple[tuple[str, ActorRef[Any, Any]], ...] = (
+    ("queue", _TEMPLATE_CONFIG_ACTOR.with_options(queue="other_q")),
+    ("max_concurrent", _TEMPLATE_CONFIG_ACTOR.with_options(max_concurrent=7)),
+    ("max_pending", _TEMPLATE_CONFIG_ACTOR.with_options(max_pending=8)),
+    (
+        "result_ttl",
+        _TEMPLATE_CONFIG_ACTOR.with_options(result_ttl=timedelta(minutes=2)),
+    ),
+    ("metadata", _TEMPLATE_CONFIG_ACTOR.with_options(metadata={"tier": "silver"})),
+    ("retry_base", _retry_variant("base", timedelta(seconds=6))),
+    ("retry_cap", _retry_variant("cap", timedelta(minutes=30))),
+    ("retry_backoff", _retry_variant("backoff", "fixed")),
+    ("retry_jitter", _retry_variant("jitter", 0.6)),
+    ("max_attempts", _retry_variant("max_attempts", 9)),
+    ("retry_kind", _retry_variant("kind", "transient")),
+)
 
 
 # ── Run-scoped template names ────────────────────────────────────────────
@@ -181,6 +231,22 @@ async def _actor_rows(admin_dsn: str, schema: str) -> list[str]:
     return [actor_name for actor_name, _ in await _actor_seed_rows(admin_dsn, schema)]
 
 
+async def _actor_config_row(admin_dsn: str, schema: str, actor_name: str) -> dict[str, Any]:
+    """One actor_config row with JSONB parsed, or fail if the row is missing."""
+    conn = await asyncpg.connect(admin_dsn)
+    try:
+        row = await conn.fetchrow(
+            f"SELECT max_concurrent, max_pending, queue, result_ttl, metadata, "  # noqa: S608  # Why: schema is a fixture-owned validated identifier; the actor name is $1-bound.
+            "retry_base, retry_cap, retry_backoff, retry_jitter, max_attempts, retry_kind "
+            f'FROM "{schema}".actor_config WHERE actor = $1',
+            actor_name,
+        )
+        assert row is not None
+        return {**dict(row.items()), "metadata": loads(row["metadata"])}
+    finally:
+        await conn.close()
+
+
 # ── Fingerprint and name derivation ──────────────────────────────────────
 
 
@@ -192,6 +258,7 @@ def test_migration_fingerprint_is_a_full_sha256_digest() -> None:
 
 _GOLDEN_DEFAULT_FINGERPRINT = "cd90818718a13d0e39d5da31cbf5c5546672cdeac56222f5644044670165651b"
 _GOLDEN_DEFAULT_TEMPLATE_NAME = "tq_tpl_cd90818718a13d0e39d5da31cbf5c554"
+_GOLDEN_BARE_ACTOR_FINGERPRINT = "ec01de02753a58bea1eba102e3e0582b7ba589ccf909dbbde6fa928baf8320d4"
 
 
 def test_default_fingerprint_and_name_match_the_published_golden_values() -> None:
@@ -205,6 +272,11 @@ def test_default_fingerprint_and_name_match_the_published_golden_values() -> Non
     """
     assert migration_fingerprint() == _GOLDEN_DEFAULT_FINGERPRINT
     assert template_db_name() == _GOLDEN_DEFAULT_TEMPLATE_NAME
+
+
+def test_bare_actor_set_matches_the_legacy_golden_fingerprint() -> None:
+    """The richer row encoding must not rename existing bare-name templates."""
+    assert migration_fingerprint(actors=["plain_actor"]) == _GOLDEN_BARE_ACTOR_FINGERPRINT
 
 
 def test_owner_and_migrate_role_derive_distinct_fingerprints_and_names() -> None:
@@ -384,9 +456,13 @@ def test_custom_actor_sets_derive_one_canonical_template_identity() -> None:
         f"{DEFAULT_TEMPLATE_PREFIX}{custom[:32]}"
     )
 
-    # A plain name and a ref on the default queue seed the same row.
-    assert migration_fingerprint(actors=["plain_actor"]) == migration_fingerprint(
+    # A ref on the default queue declares a full retry curve, so it seeds a
+    # richer row than the bare name's legacy stub.
+    assert migration_fingerprint(actors=["plain_actor"]) != migration_fingerprint(
         actors=[_default_queue_actor]
+    ), (
+        "a default ActorRef persists its RetryPolicy curve, so it must not share "
+        "the bare name's legacy template"
     )
     # A ref on another queue seeds a different row, so it is a different template.
     plain_billing = migration_fingerprint(actors=["billing_actor"])
@@ -406,6 +482,78 @@ def test_custom_actor_sets_derive_one_canonical_template_identity() -> None:
         )
         == 4
     ), "a custom actor set must never share a template with the unseeded or default-seeded builds"
+
+
+def test_actor_fingerprint_tracks_every_persisted_row_column() -> None:
+    """Any change to a persisted column derives a different template."""
+    baseline = migration_fingerprint(actors=[_TEMPLATE_CONFIG_ACTOR])
+    for field, variant in _CONFLICTING_CHAIN_SEEDS:
+        assert migration_fingerprint(actors=[variant]) != baseline, (
+            f"a changed {field} persists a different row, so it must derive a different template"
+        )
+
+
+def test_actor_fingerprint_depends_on_persisted_values_not_declaration_shape() -> None:
+    """Rows that persist identically share a template; policy fields do not count."""
+    reordered_metadata = _TEMPLATE_CONFIG_ACTOR.with_options(
+        metadata={"nested": {"b": 2, "a": 1}, "tier": "gold"}
+    )
+    code_owned = _TEMPLATE_CONFIG_ACTOR.with_options(capacity_owner="code")
+    budgeted = _TEMPLATE_CONFIG_ACTOR.with_options(
+        retry=_TEMPLATE_CONFIG_ACTOR.retry.model_copy(update={"time_budget": timedelta(minutes=5)})
+    )
+    baseline = migration_fingerprint(actors=[_TEMPLATE_CONFIG_ACTOR])
+    for equivalent in (reordered_metadata, code_owned, budgeted):
+        assert migration_fingerprint(actors=[equivalent]) == baseline
+
+    omitted_capacity = _TEMPLATE_CONFIG_ACTOR.with_options(max_concurrent=UNSET)
+    explicit_null = _TEMPLATE_CONFIG_ACTOR.with_options(max_concurrent=None)
+    nulled = migration_fingerprint(actors=[omitted_capacity])
+    assert migration_fingerprint(actors=[explicit_null]) == nulled, (
+        "an omitted capacity and an explicit NULL persist the same column value"
+    )
+    assert nulled != baseline
+
+
+def test_actor_fingerprint_canonicalizes_jsonb_numeric_metadata() -> None:
+    """Numerically equal JSONB values share one canonical template identity."""
+    integer = _TEMPLATE_CONFIG_ACTOR.with_options(metadata={"nested": {"value": 1}})
+    decimal = _TEMPLATE_CONFIG_ACTOR.with_options(metadata={"nested": {"value": 1.0}})
+
+    assert migration_fingerprint(actors=[integer]) == migration_fingerprint(actors=[decimal])
+
+    large_integer = _TEMPLATE_CONFIG_ACTOR.with_options(
+        metadata={"value": 1_000_000_000_000_000_100}
+    )
+    large_decimal = _TEMPLATE_CONFIG_ACTOR.with_options(
+        metadata={"value": float(1_000_000_000_000_000_100)}
+    )
+    assert migration_fingerprint(actors=[large_integer]) == migration_fingerprint(
+        actors=[large_decimal]
+    )
+
+
+def test_actor_fingerprint_accepts_an_integral_float_beyond_the_integer_range() -> None:
+    """Canonicalization must not make a valid JSON float unencodable."""
+    declared = _TEMPLATE_CONFIG_ACTOR.with_options(metadata={"value": 1e23})
+
+    assert migration_fingerprint(actors=[declared])
+
+
+def test_actor_fingerprint_keeps_interval_precision_beyond_float_seconds() -> None:
+    """Intervals enter the fingerprint as exact microseconds, not float seconds."""
+    huge = timedelta(days=500_000)
+    cap = huge + timedelta(days=1)
+    first = _TEMPLATE_CONFIG_ACTOR.with_options(
+        retry=RetryPolicy(base=huge + timedelta(microseconds=1), cap=cap)
+    )
+    second = _TEMPLATE_CONFIG_ACTOR.with_options(
+        retry=RetryPolicy(base=huge + timedelta(microseconds=2), cap=cap)
+    )
+    assert first.retry.base.total_seconds() == second.retry.base.total_seconds(), (
+        "the case only proves exact encoding if float seconds cannot tell the rows apart"
+    )
+    assert migration_fingerprint(actors=[first]) != migration_fingerprint(actors=[second])
 
 
 def test_custom_actor_fingerprint_is_independent_of_the_default_actor_set(
@@ -1754,7 +1902,7 @@ async def test_custom_actor_seeds_travel_from_build_to_every_clone(
     schema = "tq_custom_actors"
     materialized = ["plain_actor", _billing_actor]
     # Runtime-superset robustness: the typed public signature is Sequence, while
-    # _actor_queue_seeds accepts runtime iterables and must consume a one-shot
+    # The resolver accepts runtime iterables and must consume a one-shot
     # generator exactly once so template name and rows cannot drift.
     mixed_seeds = (entry for entry in materialized)
 
@@ -1894,6 +2042,101 @@ async def test_chained_base_actor_queue_conflict_fails_closed(
         ]
     finally:
         await templates.drop_scratch(scratch)
+
+
+async def test_chained_base_rejects_a_seed_differing_in_any_persisted_column(
+    pg_dsn: str, templates: _TemplateHarness
+) -> None:
+    """A chained build may not let a base row silently win over its own seed."""
+    schema = "tq_chain_actor_seed_conflicts"
+    base = await templates.ensure(schema=schema, actors=[_TEMPLATE_CONFIG_ACTOR])
+
+    for field, variant in _CONFLICTING_CHAIN_SEEDS:
+        child = _template_name(schema=schema, base_template=base, actors=[variant])
+        with pytest.raises(ValueError, match=rf"actor_a.*{field}"):
+            await templates.ensure(schema=schema, base_template=base, actors=[variant])
+        assert await _template_state(pg_dsn, child) is None, (
+            f"a chained build conflicting on {field} must not leave a template behind"
+        )
+
+    # Key order is not a persisted difference: the identical row passes the
+    # guard, and the base's own row survives the insert.
+    reordered = _TEMPLATE_CONFIG_ACTOR.with_options(
+        metadata={"nested": {"b": 2, "a": 1}, "tier": "gold"}
+    )
+    equivalent_child = await templates.ensure(schema=schema, base_template=base, actors=[reordered])
+    scratch = _scratch_name("chain_actor_row_equivalent")
+    dsn = await templates.clone_from_template(scratch, template_db=equivalent_child)
+    try:
+        row = await _actor_config_row(dsn, schema, "actor_a")
+    finally:
+        await templates.drop_scratch(scratch)
+    assert row["max_concurrent"] == 2
+    assert row["max_pending"] == 3
+    assert row["queue"] == "default"
+    assert row["result_ttl"] == 60.0
+    assert row["metadata"] == {"nested": {"a": 1, "b": 2}, "tier": "gold"}
+    assert row["retry_base"] == timedelta(seconds=4)
+    assert row["max_attempts"] == 5
+
+    # A JSON boolean is not a JSON number: jsonb keeps them distinct even
+    # though Python's == says True equals 1, so the guard must still refuse.
+    boolean_nested = _TEMPLATE_CONFIG_ACTOR.with_options(
+        metadata={"tier": "gold", "nested": {"a": True, "b": 2}}
+    )
+    with pytest.raises(ValueError, match=r"actor_a.*metadata"):
+        await templates.ensure(schema=schema, base_template=base, actors=[boolean_nested])
+
+    # The default-actor path is guarded too: the base's actor_a row is not
+    # the legacy stub seed_default_actors=True asks for.
+    with pytest.raises(ValueError, match=r"actor_a.*max_concurrent"):
+        await templates.ensure(schema=schema, base_template=base, seed_default_actors=True)
+
+
+async def test_chained_seed_guard_does_not_reuse_a_legacy_conflicting_template(
+    pg_dsn: str, templates: _TemplateHarness
+) -> None:
+    """An old sealed child must not bypass the full-row conflict guard."""
+    schema = "tq_chain_actor_seed_cache"
+    base = await templates.ensure(schema=schema, actors=[_TEMPLATE_CONFIG_ACTOR])
+    inputs = template_module._validate_template_inputs(
+        schema=schema,
+        phase=None,
+        base_template=base,
+        owner=None,
+        migrate_role=None,
+    )
+    legacy_payload = template_module._migration_fingerprint_payload(
+        inputs,
+        seed_default_actors=True,
+        actor_seeds=None,
+        extra_fingerprint="",
+    )
+    assert (
+        legacy_payload.pop("chained_actor_seed_guard")
+        == template_module._CHAINED_ACTOR_SEED_GUARD_FINGERPRINT
+    )
+    legacy_digest = template_module._fingerprint_digest(legacy_payload)
+    legacy_child = (
+        f"{_template_prefix()}{legacy_digest[: template_module._TEMPLATE_NAME_DIGEST_CHARS]}"
+    )
+    current_child = _template_name(schema=schema, base_template=base, seed_default_actors=True)
+    assert current_child != legacy_child
+
+    # This is the conflicting sealed child the previous fingerprint reused.
+    await _create_database(pg_dsn, legacy_child, template=base)
+    await _execute(
+        pg_dsn,
+        f'ALTER DATABASE "{legacy_child}" WITH IS_TEMPLATE = true ALLOW_CONNECTIONS = false',
+    )
+    templates.templates.extend((legacy_child, current_child))
+
+    with pytest.raises(ValueError, match=r"actor_a.*max_concurrent"):
+        await templates.ensure(schema=schema, base_template=base, seed_default_actors=True)
+
+    assert await _template_state(pg_dsn, current_child) is None
+    legacy_state = await _template_state(pg_dsn, legacy_child)
+    assert legacy_state is not None and bool(legacy_state["datistemplate"]) is True
 
 
 async def test_concurrent_clones_from_one_template_succeed(
