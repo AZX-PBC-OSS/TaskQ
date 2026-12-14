@@ -8,6 +8,7 @@ from uuid import UUID
 
 from taskq._ids import new_uuid
 from taskq._json import (
+    check_no_nul_str,
     dumps_jsonb_str,
     dumps_str,
     jsonb_values_equal,
@@ -21,10 +22,15 @@ from taskq.actor_config import (
     Unset,
     actor_config_from_ref,
 )
-from taskq.backend._protocol import ConnLike
+from taskq.backend._protocol import (
+    _QUEUE_NAME_MAX_CHARS,  # pyright: ignore[reportPrivateUsage]  # Why: the queue name's btree bound governs the actor name's too (jobs.actor rides the same composite dispatch indexes); one constant, no drift.
+    ConnLike,
+    _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: single canonical queue-name validator, shared with the enqueue and actor chokepoints so a seeded queue cannot be one production rejects.
+)
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining
+    BIGINT_MAX,
     DEFAULT_ARCHIVE_RETENTION,
     DEFAULT_PRUNE_BATCH_SIZE,
     DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
@@ -690,12 +696,91 @@ class JobTriple(NamedTuple):
     events: list[asyncpg.Record]
 
 
-async def create_running_job(
+class _RunningJobSeed(NamedTuple):
+    """A running-job seed after validation: the four fields as they bind."""
+
+    actor: str
+    queue: str
+    progress_state_json: str
+    progress_seq: int
+
+
+def _normalize_running_job_seed(
+    *,
+    actor: str,
+    queue: str,
+    progress_state: Mapping[str, Any] | None,
+    progress_seq: int,
+) -> _RunningJobSeed:
+    """Validate the four seed fields and serialize the progress state.
+
+    ``jobs.actor`` and ``jobs.queue`` are plain text columns with no content
+    constraint, and ``jobs.progress_seq`` has no CHECK constraint, so this is
+    the only enforcement point for their rules. Every rule runs before the
+    caller's first statement: :func:`create_workered_running_job` creates its
+    worker row before the job row, and an invalid seed must not leave that
+    worker behind. Names are used exactly as given; nothing is stripped or
+    rewritten. ``progress_state=None`` becomes the empty JSON object the
+    ``jsonb NOT NULL`` column defaults to, never SQL ``NULL``.
+    """
+    if not isinstance(actor, str):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker; the name checks below would raise on a non-string.
+        raise TypeError(f"actor must be a str, got {type(actor).__name__}: {actor!r}")
+    if actor.strip() == "":
+        raise ValueError(f"actor must be a non-empty, non-whitespace string; got {actor!r}")
+    check_no_nul_str(actor, what="actor")
+    try:
+        actor.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(
+            f"actor must be valid UTF-8 without lone surrogates; got {actor!r}"
+        ) from exc
+    # The queue name's btree bound applies to the actor name for the same
+    # reason it does at actor declaration: both ride the composite dispatch
+    # index, where an oversized value fails the INSERT with an opaque
+    # storage-engine error instead of naming the offending seed.
+    if len(actor) > _QUEUE_NAME_MAX_CHARS:
+        raise ValueError(
+            f"actor name exceeds {_QUEUE_NAME_MAX_CHARS} characters "
+            f"(got {len(actor)}); the name must fit a btree index item"
+        )
+    if not isinstance(queue, str):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker; the validator below calls len() on its argument.
+        raise TypeError(f"queue must be a str, got {type(queue).__name__}: {queue!r}")
+    validated_queue = _validate_queue_name(queue)
+    if progress_state is None:
+        progress_state_json = "{}"
+    elif not isinstance(progress_state, Mapping):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker; a bare str or list would otherwise bind as JSON that can never read back as the mapping the consumer expects.
+        raise TypeError(
+            "progress_state must be a mapping or None, got "
+            f"{type(progress_state).__name__}: {progress_state!r}"
+        )
+    else:
+        # Serialize a fresh copy: the caller's mapping is never aliased into
+        # the row, and a value jsonb cannot store (a NUL, an unencodable
+        # type) is refused here rather than by the database mid-INSERT.
+        progress_state_json = dumps_jsonb_str(dict(progress_state))
+    if not isinstance(progress_seq, int) or isinstance(progress_seq, bool):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard; bool is an int subclass but is never a sequence number.
+        raise TypeError(
+            f"progress_seq must be an int, not {type(progress_seq).__name__}: {progress_seq!r}"
+        )
+    if not 0 <= progress_seq <= BIGINT_MAX:
+        raise ValueError(
+            f"progress_seq must be in the signed bigint range 0..{BIGINT_MAX}, got {progress_seq}"
+        )
+    return _RunningJobSeed(
+        actor=actor,
+        queue=validated_queue,
+        progress_state_json=progress_state_json,
+        progress_seq=progress_seq,
+    )
+
+
+async def _insert_running_job(
     conn: _Conn,
     schema: str,
     worker_id: UUID,
-    job_id: UUID | None = None,
+    seed: _RunningJobSeed,
     *,
+    job_id: UUID | None = None,
     cancel_phase: int = 0,
     max_attempts: int = 3,
     retry_kind: str = "transient",
@@ -705,6 +790,7 @@ async def create_running_job(
     schedule_to_close: datetime | None = None,
     with_events: bool = True,
 ) -> UUID:
+    """Insert a running job row from an already-validated :class:`_RunningJobSeed`."""
     if not _IDENT_RE.match(schema):
         raise ValueError(f"invalid schema name {schema!r}")
     job_id = job_id or new_uuid()
@@ -715,16 +801,18 @@ async def create_running_job(
             id, actor, queue, payload, max_attempts, retry_kind,
             status, priority, attempt, claim_epoch, scheduled_at,
             locked_by_worker, lock_expires_at, started_at, last_heartbeat_at,
-            cancel_phase, cancel_requested_at, schedule_to_close
+            cancel_phase, cancel_requested_at, schedule_to_close,
+            progress_state, progress_seq
         ) VALUES (
             $1, $2, $3, $4::jsonb, $5, $6,
             'running', 0, $7, $13, clock_timestamp(),
             $8, $9, clock_timestamp(), clock_timestamp(),
-            $10, $11, $12
+            $10, $11, $12,
+            $14::jsonb, $15
         )""",  # noqa: S608
         job_id,
-        "test_actor",
-        "default",
+        seed.actor,
+        seed.queue,
         '{"key": "value"}',
         max_attempts,
         retry_kind,
@@ -746,6 +834,8 @@ async def create_running_job(
         # identically, and a test that needs a diverged shape seeds the
         # two columns separately.
         attempt,
+        seed.progress_state_json,
+        seed.progress_seq,
     )
     if with_events:
         detail = dumps_str(
@@ -759,6 +849,61 @@ async def create_running_job(
             detail,
         )
     return job_id
+
+
+async def create_running_job(
+    conn: _Conn,
+    schema: str,
+    worker_id: UUID,
+    job_id: UUID | None = None,
+    *,
+    cancel_phase: int = 0,
+    max_attempts: int = 3,
+    retry_kind: str = "transient",
+    attempt: int = 1,
+    cancel_requested_at: datetime | None = None,
+    lock_expires_at: datetime | None = None,
+    schedule_to_close: datetime | None = None,
+    with_events: bool = True,
+    actor: str = "test_actor",
+    queue: str = "default",
+    progress_state: Mapping[str, Any] | None = None,
+    progress_seq: int = 0,
+) -> UUID:
+    """Insert a running job row locked by *worker_id* and return its id.
+
+    ``actor``, ``queue`` and ``progress_seq`` are validated and
+    ``progress_state`` is serialized before the first statement, so an
+    invalid seed never reaches the database. Seed validation treats
+    ``progress_state`` and ``progress_seq`` independently (an empty state
+    with a non-zero seq, or a non-empty state with seq 0, both seed fine;
+    SSE reconnect replay still requires ``progress_seq > Last-Event-ID``).
+    No ``actor_config`` row is seeded: tests that dispatch through the
+    claim CTE call :func:`seed_actors` themselves.
+    """
+    if not _IDENT_RE.match(schema):
+        raise ValueError(f"invalid schema name {schema!r}")
+    seed = _normalize_running_job_seed(
+        actor=actor,
+        queue=queue,
+        progress_state=progress_state,
+        progress_seq=progress_seq,
+    )
+    return await _insert_running_job(
+        conn,
+        schema,
+        worker_id,
+        seed,
+        job_id=job_id,
+        cancel_phase=cancel_phase,
+        max_attempts=max_attempts,
+        retry_kind=retry_kind,
+        attempt=attempt,
+        cancel_requested_at=cancel_requested_at,
+        lock_expires_at=lock_expires_at,
+        schedule_to_close=schedule_to_close,
+        with_events=with_events,
+    )
 
 
 async def create_pending_job(
@@ -836,11 +981,18 @@ async def setup_running_job(
     lock_expires_at: datetime | None = None,
     schedule_to_close: datetime | None = None,
     with_events: bool = True,
+    actor: str = "test_actor",
+    queue: str = "default",
+    progress_state: Mapping[str, Any] | None = None,
+    progress_seq: int = 0,
 ) -> tuple[UUID, UUID]:
     """Create a worker row and a running job row in one call.
 
     Returns ``(worker_id, job_id)``.  Delegates to
-    :func:`create_workered_running_job`.
+    :func:`create_workered_running_job`, so the worker is registered on
+    ``[queue]`` and the four seed fields are validated before any row is
+    written.  ``actor_config`` is not seeded; call :func:`seed_actors` when
+    a test then dispatches through the claim CTE.
     """
     return await create_workered_running_job(
         conn,
@@ -855,6 +1007,10 @@ async def setup_running_job(
         lock_expires_at=lock_expires_at,
         schedule_to_close=schedule_to_close,
         with_events=with_events,
+        actor=actor,
+        queue=queue,
+        progress_state=progress_state,
+        progress_seq=progress_seq,
     )
 
 
@@ -863,17 +1019,40 @@ async def create_workered_running_job(
     schema: str,
     *,
     worker_id: UUID | None = None,
+    actor: str = "test_actor",
+    queue: str = "default",
+    progress_state: Mapping[str, Any] | None = None,
+    progress_seq: int = 0,
     **job_kwargs: Any,
 ) -> tuple[UUID, UUID]:
     """Create a worker row and a running job row, returning ``(worker_id, job_id)``.
 
-    Passthrough wrapper: creates a worker (generating a UUID if none provided),
-    then creates a running job belonging to that worker.  All extra keyword
-    arguments are forwarded to :func:`create_running_job`.
+    The worker is registered on ``[queue]`` so the fleet reads report the
+    queue its seeded job came from. The four seed fields are validated and
+    serialized once here, before the worker row exists, and that single
+    normalized seed drives both inserts so an invalid or stateful input
+    cannot leave an orphan worker behind. ``actor_config`` is not seeded;
+    call :func:`seed_actors` when a test then dispatches through the claim
+    CTE. All extra keyword arguments are forwarded to the job insert
+    (matching :func:`create_running_job`).
     """
+    if not _IDENT_RE.match(schema):
+        raise ValueError(f"invalid schema name {schema!r}")
+    seed = _normalize_running_job_seed(
+        actor=actor,
+        queue=queue,
+        progress_state=progress_state,
+        progress_seq=progress_seq,
+    )
     wid = worker_id or new_uuid()
-    await _create_worker(conn, schema, wid)
-    jid = await create_running_job(conn, schema, wid, **job_kwargs)
+    await _create_worker(conn, schema, wid, queues=[seed.queue])
+    jid = await _insert_running_job(
+        conn,
+        schema,
+        wid,
+        seed,
+        **job_kwargs,
+    )
     return wid, jid
 
 
