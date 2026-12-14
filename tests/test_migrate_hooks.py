@@ -1,7 +1,7 @@
 """Tests for migrate.apply_pending_locked connection hook points.
 
-Verifies that ``conn``, ``conn_factory``, ``dsn`` and ``dsn`` with
-``pg_provider`` are mutually exclusive, that caller-owned connections and
+Verifies connection-source exclusivity (``conn``, ``conn_factory``, and
+``dsn`` with or without ``pg_provider``), that caller-owned connections and
 providers are left open, and that owned teardown is bounded, LIFO and
 cancellation-safe. Uses fake connections and a fake credential provider, so
 no real Postgres is required.
@@ -110,8 +110,13 @@ class _FakePgProvider:
 class _HungCredentialProvider(_FakePgProvider):
     """Provider whose credential fetch never answers (a black-holed token endpoint)."""
 
+    def __init__(self, events: list[str] | None = None) -> None:
+        super().__init__(events)
+        self.fetch_entered = asyncio.Event()
+
     async def get_pg_credential(self) -> PgCredential:
         self.credential_fetches += 1
+        self.fetch_entered.set()
         await asyncio.Event().wait()
         return self.credential
 
@@ -448,13 +453,13 @@ async def test_direct_tls_misconfiguration_is_a_value_error_not_a_system_exit(
     """Both DSN sources refuse an unusable direct-TLS configuration before any
     credential is fetched or socket opened, as a ValueError rather than the
     SystemExit a failure inside the try would produce."""
-    provider = _FakePgProvider()
+    provider = _FakePgProvider() if with_provider else None
     connect = AsyncMock()
     with (
         patch("asyncpg.connect", new=connect),
         pytest.raises(ValueError, match="sslmode"),
     ):
-        if with_provider:
+        if provider is not None:
             await apply_pending_locked(
                 "postgresql://fake/fake",
                 schema="taskq",
@@ -465,8 +470,9 @@ async def test_direct_tls_misconfiguration_is_a_value_error_not_a_system_exit(
         else:
             await apply_pending_locked("postgresql://fake/fake", schema="taskq", direct_tls=True)
     connect.assert_not_awaited()
-    assert provider.credential_fetches == 0
-    assert not provider.closed, "a rejected call leaves the caller's provider open"
+    if provider is not None:
+        assert provider.credential_fetches == 0
+        assert not provider.closed, "a rejected call leaves the caller's provider open"
 
 
 # ── pg_provider: connection construction ──────────────────────────────
@@ -735,6 +741,33 @@ async def test_opted_in_provider_closes_on_cancellation() -> None:
             await asyncio.wait_for(task, timeout=5.0)
 
     assert events == ["conn-close", "provider-close"]
+
+
+async def test_opted_in_provider_closes_on_cancellation_during_credential_fetch() -> None:
+    """Cancellation while awaiting credential fetch (before any connection opens)
+    still closes the opted-in provider cleanly and propagates CancelledError."""
+    events: list[str] = []
+    provider = _HungCredentialProvider(events)
+    connect = AsyncMock()
+
+    with patch("asyncpg.connect", new=connect):
+        task = asyncio.create_task(
+            apply_pending_locked(
+                "postgresql://fake/fake",
+                schema="taskq",
+                pg_provider=provider,
+                close_pg_provider=True,
+            )
+        )
+        await asyncio.wait_for(provider.fetch_entered.wait(), timeout=5.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5.0)
+
+    connect.assert_not_awaited()
+    assert provider.credential_fetches == 1
+    assert provider.closed
+    assert events == ["provider-close"]
 
 
 async def test_hung_connection_close_still_reaches_the_provider_close(

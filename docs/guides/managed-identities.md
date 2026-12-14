@@ -46,7 +46,7 @@ implementations available as extras:
 | A password passed as a fixed string is reused for every connection the pool opens later. | The factory builders pass `password=` as an **async callable**, which asyncpg awaits once per physical connection - pool growth and idle-recycle replacements each authenticate with a freshly fetched credential. |
 | Azure Redis requires a `CredentialProvider` returning `(username, token)` per reconnect. | Pass a `CredentialProvider`: `redis_credential_provider` on `worker_main`, [`redis_provider=`](#redis-credentials-on-the-client) on `TaskQ`. The factory it collapses into re-fetches the credential on every reconnect. |
 | You already run an app-wide pool (FastAPI lifespan) and want to share it. | Pass the pool directly; TaskQ will **not** close a caller-owned resource. |
-| Migrations / `TaskQ.watch_reclaims()` open their own `asyncpg.connect(dsn)`. | `apply_pending_locked` and the client accept a `conn` / `conn_factory` so LISTEN/migrate work without a DSN. |
+| Migrations / `TaskQ.watch_reclaims()` open their own `asyncpg.connect(dsn)`. | `apply_pending_locked` accepts `conn`, `conn_factory`, or `pg_provider` (with opt-in `close_pg_provider=True`), and the client accepts `listen_conn` / `pg_conn_factory` so LISTEN/migrate work with rotating credentials or caller-owned connections. |
 
 ### Ownership rule (read this carefully)
 
@@ -67,7 +67,7 @@ Provider teardown is the one place where the lifecycle owners differ:
 | --- | --- |
 | Worker: `worker_main`, `worker_main_async`, `open_worker_deps` | **The worker, on the covered teardown paths.** Every provider declared on a `WorkerConnections` factory closes exactly once, after every pool, connection and Redis client built through it, on normal exit or a startup failure in the bootstrap guards or `open_worker_deps`. |
 | Client: `TaskQ(pg_provider=…, redis_provider=…)` | **You, by default.** The client releases a provider only when you opt in with `close_pg_provider=True` / `close_redis_provider=True`, and never infers ownership from an opaque `pool_factory`. See [Credential-provider ownership](jobs-clients.md#credential-provider-ownership). |
-| Startup migration: `apply_pending_locked(dsn, pg_provider=…)` | **You, by default.** The call releases a provider only when you pass `close_pg_provider=True`, and then the connection closes first and the provider last, each bounded. Connection-source and direct-TLS rejections never close it, and an opted-in provider is single-use: the call releases it before returning. |
+| Startup migration: `apply_pending_locked(dsn, pg_provider=…)` | **You, by default.** The call releases a provider only when you pass `close_pg_provider=True`, closing the connection first and the provider last in LIFO order (up to two sequential close bounds, `2 * CLOSE_TIMEOUT_SECS`, 10 s by default). Connection-source and direct-TLS rejections never close it, and an opted-in provider is single-use: the call releases it on every exit after ownership transfers. |
 
 Because the worker's ownership is implicit, a provider wired into
 `WorkerConnections` belongs to that single worker run. Do not share the
@@ -1738,9 +1738,10 @@ the job's progress channel instead.
 
 ## `ensure_sslmode_require`
 
-Every factory in `taskq.auth` applies this before connecting. Call it yourself
-on the DSN paths they do not cover: a raw `asyncpg.connect`, a migration
-connection, a DSN handed to another library:
+Every factory in `taskq.auth` applies this before connecting (including
+`apply_pending_locked` when given `pg_provider=`). Call it yourself on the
+DSN paths they do not cover: a raw `asyncpg.connect`, a static-DSN
+migration connection, or a DSN handed to another library:
 
 ```python no-exec — not executed: fragment, names bound by an earlier fence
 from taskq import ensure_sslmode_require
@@ -1763,7 +1764,7 @@ missing `sslmode`; it does not, and should not, supply a CA bundle.
 
 ## Migrate
 
-```python no-exec - not executed: needs a live database and a real credential provider
+```python no-exec - not executed: fragment, settings is the deployment's own; needs a live database and a real credential provider
 from azure.identity.aio import DefaultAzureCredential
 from taskq.aad import EntraIdPgProvider
 from taskq.migrate import apply_pending_locked
@@ -1792,13 +1793,17 @@ that cannot carry it is refused with `ValueError` before any credential is
 fetched.
 
 `close_pg_provider=True` hands the provider's teardown to the call: the
-connection closes first and the provider last, each bounded by the same close
-timeout, on success, failure and cancellation alike. Ownership is opt-in
-because the provider may back several connections or a client, so the same
-instance stays open for a second `apply_pending_locked` unless the first call
-opted in. Connection-source and direct-TLS rejections never close it; later
-migration validation and runtime failures release it once ownership has
-transferred.
+connection closes first and the provider last in LIFO order, each bounded by
+the same close timeout (up to two sequential close bounds,
+`2 * CLOSE_TIMEOUT_SECS`, 10 s by default), on every exit after ownership
+transfers (success, failure, and cancellation alike). A failing or timed-out
+provider close is logged (`provider-teardown-close-error` /
+`provider-teardown-close-timeout`) and never masks the migration outcome.
+Ownership is opt-in because the provider may back several connections or a
+client, so the same instance stays open for a second `apply_pending_locked`
+unless the first call opted in. Connection-source and direct-TLS rejections
+never close it; later migration validation and runtime failures release it
+once ownership has transferred.
 
 From the CLI, `taskq migrate up --pg-credential-provider
 myapp.auth:make_provider` (also `migrate status`, and `ui serve
