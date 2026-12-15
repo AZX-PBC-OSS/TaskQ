@@ -322,15 +322,21 @@ _QUERY_RESERVATION_SLOTS_SQL_TEMPLATE = (
 #: after the whole pass, so bounding the read never publishes a partial queue.
 #:
 #: The four conjuncts of the held-slot predicate are repeated verbatim from
-#: ``reservation_slots_partition_held_idx``: the batch walks that index in its
-#: own order, and each bucket's aggregate is an equality seek on its next two
-#: columns. A bucket whose lease has expired is acquirable capacity awaiting
-#: reclaim, so it is not load. ``held_slots`` counts every live lease, while
-#: ``occupied_in_cap`` counts only rows below the queue's current budget: live
-#: surplus left by a shrink is still work, but it does not suppress new claims.
+#: ``reservation_slots_partition_held_idx``. A recursive loose index scan finds
+#: up to ``$3`` distinct ``(queue, bucket_name)`` pairs with one ``LIMIT 1``
+#: row-comparison seek per partition (preventing planner underestimation on the
+#: expression cursor from flipping a deep batch to a whole-suffix bitmap scan
+#: and sort), and the correlated lateral aggregates each chosen bucket through
+#: an exact two-column equality seek on the same index. A bucket whose lease
+#: has expired is acquirable capacity awaiting reclaim, so it is not load.
+#: ``held_slots`` counts every live lease, while ``occupied_in_cap`` counts
+#: only rows below the queue's current budget: live surplus left by a shrink is
+#: still work, but it does not suppress new claims.
 _QUERY_QUEUE_PARTITION_LOAD_SQL_TEMPLATE = (
-    "WITH bucket_batch AS MATERIALIZED ("
-    "SELECT DISTINCT rs.bucket_name, split_part(rs.bucket_name, ':', 4) AS queue "
+    "WITH RECURSIVE bucket_batch AS ("
+    "("
+    "SELECT split_part(rs.bucket_name, ':', 4) AS queue, "
+    "rs.bucket_name, 1 AS n "
     'FROM "{schema}".reservation_slots rs '
     "WHERE rs.keyed "
     "AND rs.job_id IS NOT NULL "
@@ -338,25 +344,46 @@ _QUERY_QUEUE_PARTITION_LOAD_SQL_TEMPLATE = (
     f"AND left(rs.bucket_name, {_PARTITION_PREFIX_LENGTH}) "
     f"= '{QUEUE_PARTITION_CONCURRENCY_PREFIX}' "
     "AND (rs.lease_expires_at IS NULL OR rs.lease_expires_at >= statement_timestamp()) "
-    "AND (split_part(rs.bucket_name, ':', 4) > $1 "
-    "OR (split_part(rs.bucket_name, ':', 4) = $1 AND rs.bucket_name > $2)) "
-    "ORDER BY queue, rs.bucket_name LIMIT $3"
-    "), partitions AS MATERIALIZED ("
-    "SELECT bb.queue, bb.bucket_name, count(*)::int AS held_slots, "
-    "count(*) FILTER (WHERE rs.slot_index < q.max_concurrent_per_key)::int "
-    "AS occupied_in_cap, q.max_concurrent_per_key "
-    "FROM bucket_batch bb "
-    'LEFT JOIN "{schema}".queues q ON q.name = bb.queue '
-    'JOIN "{schema}".reservation_slots rs ON rs.bucket_name = bb.bucket_name '
+    "AND (split_part(rs.bucket_name, ':', 4), rs.bucket_name) > ($1::text, $2::text) "
+    "ORDER BY split_part(rs.bucket_name, ':', 4), rs.bucket_name "
+    "LIMIT 1"
+    ") UNION ALL "
+    "SELECT nxt.queue, nxt.bucket_name, cur.n + 1 "
+    "FROM bucket_batch cur "
+    "CROSS JOIN LATERAL ("
+    "SELECT split_part(rs.bucket_name, ':', 4) AS queue, "
+    "rs.bucket_name "
+    'FROM "{schema}".reservation_slots rs '
     "WHERE rs.keyed "
     "AND rs.job_id IS NOT NULL "
     "AND rs.held_by_worker_id IS NOT NULL "
     f"AND left(rs.bucket_name, {_PARTITION_PREFIX_LENGTH}) "
     f"= '{QUEUE_PARTITION_CONCURRENCY_PREFIX}' "
     "AND (rs.lease_expires_at IS NULL OR rs.lease_expires_at >= statement_timestamp()) "
-    "GROUP BY bb.queue, bb.bucket_name, q.max_concurrent_per_key"
-    ") SELECT p.queue, p.bucket_name, p.held_slots, p.occupied_in_cap, "
-    "p.max_concurrent_per_key FROM partitions p ORDER BY p.queue, p.bucket_name"
+    "AND (split_part(rs.bucket_name, ':', 4), rs.bucket_name) > (cur.queue, cur.bucket_name) "
+    "ORDER BY split_part(rs.bucket_name, ':', 4), rs.bucket_name "
+    "LIMIT 1"
+    ") nxt "
+    "WHERE cur.n < $3::int"
+    ") SELECT bb.queue, bb.bucket_name, s.held_slots, s.occupied_in_cap, "
+    "q.max_concurrent_per_key "
+    "FROM bucket_batch bb "
+    'LEFT JOIN "{schema}".queues q ON q.name = bb.queue '
+    "CROSS JOIN LATERAL ("
+    "SELECT count(*)::int AS held_slots, "
+    "count(*) FILTER (WHERE rs.slot_index < q.max_concurrent_per_key)::int "
+    "AS occupied_in_cap "
+    'FROM "{schema}".reservation_slots rs '
+    "WHERE rs.keyed "
+    "AND rs.job_id IS NOT NULL "
+    "AND rs.held_by_worker_id IS NOT NULL "
+    f"AND left(rs.bucket_name, {_PARTITION_PREFIX_LENGTH}) "
+    f"= '{QUEUE_PARTITION_CONCURRENCY_PREFIX}' "
+    "AND split_part(rs.bucket_name, ':', 4) = bb.queue "
+    "AND rs.bucket_name = bb.bucket_name "
+    "AND (rs.lease_expires_at IS NULL OR rs.lease_expires_at >= statement_timestamp())"
+    ") s "
+    "ORDER BY bb.queue, bb.bucket_name"
 )
 
 #: Per-(queue, status) depth: the depth read's own GROUP BY extended with

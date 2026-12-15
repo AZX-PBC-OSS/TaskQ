@@ -1343,9 +1343,14 @@ It is not the queue's own cap, which `set-max-concurrent` owns: a partition
 budget at or above the queue cap never binds.
 
 Partitions are materialised lazily, so this command writes no slot rows and
-touches no tenant's bucket. A shrink or clear is picked up by the next admission
-to that partition (and by the worker's live queue-config refresh); the surplus
-slots are marked `draining` and deleted as their holders release. Only a queue
+touches no tenant's bucket. A shrink is picked up by the worker's live
+queue-config refresh and reconciled on the next admission to that partition,
+where surplus slots are marked `draining` and deleted as their holders release.
+A clear immediately removes the partition policy on refresh so the next claim
+holds no partition slot; existing slot rows are not synchronously marked
+`draining` and instead go idle for lazy reclamation by worker eviction and the
+maintenance leader's idle-keyed sweep (and re-materialise cleanly if a budget
+is later restored). Only a queue
 that already has a `queues` row in `round_robin` mode can carry a budget:
 setting one on an absent queue, or on a `strict_fifo` queue, fails with the fix
 in the message. Clearing a queue that has no row at all is an idempotent no-op.
@@ -1363,8 +1368,8 @@ refused; clear the budget first.
 
 | Code | Condition |
 |---|---|
-| `0` | Row written and printed |
-| `1` | Both options given, neither given, the queue name is not a valid queue name, the queue has no stored row, or the queue is not `round_robin` |
+| `0` | Row written and printed, or `--clear` called on a queue with no stored row (idempotent no-op; prints the default queue view) |
+| `1` | Both options given, neither given, the queue name is not a valid queue name, or `--max-concurrent-per-key` targets a queue with no stored row or a queue not in `round_robin` mode |
 | `2` | `--max-concurrent-per-key` outside `1..10000` (option range check, before any database access) |
 
 ### `taskq queues partitions`
@@ -1372,15 +1377,15 @@ refused; clear the budget first.
 Lists the partitions of a round-robin queue that are holding slots right now:
 
 ```shell
-taskq queues partitions email --limit 50
+taskq queues partitions email --limit 2
 ```
 
 ```
-partition                                                         held  in_cap  max_per_key
-4f9c1a2b3c4d  3     3       4
-8e7f6a5b4c3d  1     1       -
+partition     held  in_cap  max_per_key
+4f9c1a2b3c4d     3       3  4
+8e7f6a5b4c3d     1       1  4
 
-next page: taskq queues partitions email --limit 50 --after taskq:global:partition:email:<digest>
+next page: taskq queues partitions email --limit 2 --after taskq:global:partition:email:8e7f6a5b4c3d9012e345f6789012a345b678c901d234e567f890123456789abc
 ```
 
 One row per fairness-key partition with live worker-held leases: the digest its

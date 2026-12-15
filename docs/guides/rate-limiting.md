@@ -762,13 +762,23 @@ Partitions are created lazily, on a job's first admission, and reconciled agains
 the stored budget as the worker read it:
 
 - **grow**: the next admission to that partition adds the new slots.
-- **shrink**: the surplus slots are marked `draining`, the live holders finish, and
-the marked rows are deleted when they release. Holders above the new budget keep
-running; they are the surplus being retired, not a violation.
-- **clear**: the partition's bucket drains the same way, and the next claim holds
-nothing.
-- a **deleted `queues` row**: the drain still runs (a zero-slot sync is always
-authorized) and the partition simply stops being bounded.
+- **shrink**: the next admission to that partition marks surplus slots
+  `draining`, the live holders finish, and the marked rows are deleted when they
+  release. Holders above the new budget keep running; they are the surplus being
+  retired, not a violation.
+- **clear**: the worker's next queue-config refresh removes the partition policy
+  immediately so subsequent claims hold no partition slot, and no synchronous
+  per-tenant `draining` rewrite is performed. Existing slot rows go idle once
+  in-flight holders release and are lazily reclaimed by per-worker idle eviction
+  and the maintenance leader's idle-keyed sweep (after the one-hour idle
+  threshold); restoring a budget later re-materializes or reconciles the bucket
+  on the next admission.
+- a **deleted `queues` row**: follows the same immediate-relaxation lifecycle as
+  clear. Refresh drops the partition policy so subsequent claims hold nothing,
+  and existing slot rows go idle for lazy worker eviction and the fleet
+  idle-keyed sweep. Only a worker racing a clear or delete while reconciling a
+  stale budget enters the fenced zero-slot retirement drain (always authorized
+  when the stored budget is absent).
 
 Two writes race here: an operator changing the budget and a worker reconciling from
 its last read. The bucket's reconcile is fenced by the `queues` row itself, so a

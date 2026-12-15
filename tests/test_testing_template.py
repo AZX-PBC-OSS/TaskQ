@@ -256,9 +256,9 @@ def test_migration_fingerprint_is_a_full_sha256_digest() -> None:
     assert migration_fingerprint() == fingerprint
 
 
-_GOLDEN_DEFAULT_FINGERPRINT = "b3743d64f40e8875235e6f7c9cf231b2b7cdcf9d6ca4b625ebc189506387086f"
-_GOLDEN_DEFAULT_TEMPLATE_NAME = "tq_tpl_b3743d64f40e8875235e6f7c9cf231b2"
-_GOLDEN_BARE_ACTOR_FINGERPRINT = "45d628fea40283f26690cb1321a8f844a4faf2a2f4022aa81f3aa6e705a2d5dc"
+_GOLDEN_DEFAULT_FINGERPRINT = "3c4fbb60768731592609e03e1cc427e9140fb57ffc451ed9d460d0d9ae44c9ad"
+_GOLDEN_DEFAULT_TEMPLATE_NAME = "tq_tpl_3c4fbb60768731592609e03e1cc427e9"
+_GOLDEN_BARE_ACTOR_FINGERPRINT = "3a7596ca3df3113be4e7a58afcb71f5ac0fe718cf41933757bf5932893b5df01"
 
 
 def test_default_fingerprint_and_name_match_the_published_golden_values() -> None:

@@ -1792,6 +1792,7 @@ class RateLimitRegistry:
         *,
         pg_pool: "asyncpg.Pool | None",
         settings: "WorkerSettings | None",
+        acquire_timeout: float | None = None,
     ) -> str | None:
         """Return the concrete registry name for *ref*.
 
@@ -1868,8 +1869,13 @@ class RateLimitRegistry:
             # No payload: a partition ref carries the normalized fairness key the
             # claimed row already had, which is what lets the workflow gate
             # admit a partition-only capped queue without one.
+            timeout = (
+                acquire_timeout
+                if acquire_timeout is not None
+                else (settings.dispatcher_command_timeout if settings is not None else None)
+            )
             return await self._materialize_partition_reservation(
-                ref, settings=settings, pg_pool=pg_pool
+                ref, settings=settings, pg_pool=pg_pool, acquire_timeout=timeout
             )
 
         if payload is None:
@@ -2011,6 +2017,7 @@ class RateLimitRegistry:
         *,
         settings: "WorkerSettings | None",
         pg_pool: "asyncpg.Pool | None",
+        acquire_timeout: float | None = None,
     ) -> str | None:
         """Resolve one queue partition's admission bucket, reconciling it first.
 
@@ -2120,8 +2127,11 @@ class RateLimitRegistry:
                 # of its in-flight cardinality slot are atomic on the event loop.
                 self._partition_reservation_last_used[name] = monotonic()
             schema = settings.schema_name
+            checkout_timeout = (
+                settings.dispatcher_command_timeout if acquire_timeout is None else acquire_timeout
+            )
             try:
-                async with pg_pool.acquire() as conn:
+                async with pg_pool.acquire(timeout=checkout_timeout) as conn:
                     verdict = await self._reconcile_partition_bucket(
                         conn,
                         name=name,
@@ -2630,10 +2640,15 @@ class RateLimitRegistry:
         # lazily by a cancellation settlement or the rollback below, never
         # here, so successful acquisitions consume none of it.
         budget = _CleanupBudget(budget=_CANCELLATION_CLEANUP_TIMEOUT_SECS)
+        acquire_timeout = settings.dispatcher_command_timeout if settings is not None else None
         try:
             for res_ref in res_seq:
                 res_name = await self._resolve_reservation_name(
-                    res_ref, payload, pg_pool=pg_pool, settings=settings
+                    res_ref,
+                    payload,
+                    pg_pool=pg_pool,
+                    settings=settings,
+                    acquire_timeout=acquire_timeout,
                 )
                 if res_name is None:
                     # The queue's partition budget was retired under this
@@ -2663,6 +2678,7 @@ class RateLimitRegistry:
                         job_id=job_id,
                         worker_id=worker_id,
                         pg_pool=pg_pool,
+                        acquire_timeout=acquire_timeout,
                     ),
                     name=res_name,
                     # No pool means the in-memory slot table serves the
@@ -2805,6 +2821,7 @@ class RateLimitRegistry:
         job_id: "UUID",
         worker_id: "UUID",
         pg_pool: "asyncpg.Pool | None",
+        acquire_timeout: float | None = None,
     ) -> SlotLease | None:
         """Acquire one reservation slot, healing a bucket whose rows vanished.
 
@@ -2825,19 +2842,23 @@ class RateLimitRegistry:
         contention.
         """
         try:
-            return await reservation.acquire(job_id, worker_id, pg_pool)
+            return await reservation.acquire(job_id, worker_id, pg_pool, timeout=acquire_timeout)
         except ReservationUnavailable:
-            heal = await self._heal_reservation_after_denial(reservation, pg_pool)
+            heal = await self._heal_reservation_after_denial(
+                reservation, pg_pool, acquire_timeout=acquire_timeout
+            )
             if heal is _ReservationHeal.RETIRED:
                 return None
             if heal is _ReservationHeal.DENY:
                 raise
-            return await reservation.acquire(job_id, worker_id, pg_pool)
+            return await reservation.acquire(job_id, worker_id, pg_pool, timeout=acquire_timeout)
 
     async def _heal_reservation_after_denial(
         self,
         reservation: ConcurrencyReservation,
         pg_pool: "asyncpg.Pool | None",
+        *,
+        acquire_timeout: float | None = None,
     ) -> "_ReservationHeal":
         """Restore a tracked bucket whose slot rows no longer exist.
 
@@ -2906,12 +2927,14 @@ class RateLimitRegistry:
             return _ReservationHeal.DENY
         self._keyed_reservation_heal_attempted[name] = now
         try:
-            if await reservation.slot_rows_exist(pg_pool):
+            if await reservation.slot_rows_exist(pg_pool, timeout=acquire_timeout):
                 return _ReservationHeal.DENY
             if is_partition:
-                verdict = await self._heal_partition_bucket(reservation, pg_pool)
+                verdict = await self._heal_partition_bucket(
+                    reservation, pg_pool, acquire_timeout=acquire_timeout
+                )
             else:
-                await reservation.ensure_slots(pg_pool)
+                await reservation.ensure_slots(pg_pool, timeout=acquire_timeout)
                 verdict = _ReservationHeal.RETRY
         except Exception as exc:
             self._keyed_reservation_heal_attempted.pop(name, None)
@@ -2948,6 +2971,8 @@ class RateLimitRegistry:
         self,
         reservation: ConcurrencyReservation,
         pg_pool: "asyncpg.Pool",
+        *,
+        acquire_timeout: float | None = None,
     ) -> "_ReservationHeal":
         """Restore a partition bucket from the budget the queue carries NOW.
 
@@ -2961,7 +2986,10 @@ class RateLimitRegistry:
         queue = queue_partition_queue_of(name)
         if queue is None:
             return _ReservationHeal.DENY
-        async with self._partition_reconcile_lock(name), pg_pool.acquire() as conn:
+        async with (
+            self._partition_reconcile_lock(name),
+            pg_pool.acquire(timeout=acquire_timeout) as conn,
+        ):
             budget = await read_queue_partition_cap(conn, queue, schema=reservation.schema)
             verdict = await self._reconcile_partition_bucket(
                 conn,

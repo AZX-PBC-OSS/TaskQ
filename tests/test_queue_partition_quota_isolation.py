@@ -16,6 +16,7 @@ pair this worker has admitted. Two things follow, and this module pins both:
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -34,8 +35,11 @@ from taskq.ratelimit.registry import (
     queue_concurrency_reservation_name,
     report_partition_denial,
 )
-from taskq.ratelimit.reservation import ConcurrencyReservation, SyncResult
+from taskq.ratelimit.reservation import ConcurrencyReservation, SlotLease, SyncResult
 from taskq.settings import WorkerSettings
+from taskq.worker._consumer import (  # pyright: ignore[reportPrivateUsage]  # Why: verifies materialization TimeoutError classifies into the worker's dependency-failure family.
+    _RATE_LIMIT_DEPENDENCY_EXCEPTIONS,
+)
 
 _LEASE = timedelta(seconds=30)
 
@@ -119,7 +123,11 @@ async def test_a_tracked_partition_rebinds_when_the_worker_schema_changes(
 
     class Pool:
         @asynccontextmanager
-        async def acquire(self) -> AsyncGenerator[object, None]:
+        async def acquire(
+            self,
+            *,
+            timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire signature.
+        ) -> AsyncGenerator[object, None]:
             yield object()
 
     monkeypatch.setattr(registry_module, "sync_slots_with_conn", sync_without_store)
@@ -279,3 +287,252 @@ def test_a_denial_on_any_other_bucket_records_nothing() -> None:
         )
 
     assert [e for e in captured if e.get("event") == "queue-partition-denied"] == []
+
+
+# ── bounded pool checkouts and reconcile-stripe release ───────────────
+
+
+def _same_stripe_keys(registry: RateLimitRegistry, queue: str) -> tuple[str, str]:
+    """Return two distinct fairness keys that hash to the same reconcile stripe."""
+    first_key = "tenant-stripe-0"
+    first_lock = registry._partition_reconcile_lock(queue_partition_bucket_name(queue, first_key))  # pyright: ignore[reportPrivateUsage]  # Why: deterministic stripe collision without depending on PYTHONHASHSEED.
+    for idx in range(1, 2048):
+        candidate = f"tenant-stripe-{idx}"
+        if (
+            registry._partition_reconcile_lock(queue_partition_bucket_name(queue, candidate))  # pyright: ignore[reportPrivateUsage]
+            is first_lock
+        ):
+            return first_key, candidate
+    raise AssertionError("failed to find two keys sharing a reconcile lock stripe")
+
+
+async def test_partition_materialization_bounds_pool_checkout_and_releases_stripe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An exhausted pool during partition materialization must fail with a
+    bounded ``TimeoutError`` (classified as a rate-limit dependency failure)
+    and release its reconcile stripe so another tenant on the same stripe
+    proceeds immediately."""
+    queue = "bookings"
+    registry = RateLimitRegistry()
+    _publish(registry, queue, 2)
+    key_a, key_b = _same_stripe_keys(registry, queue)
+    bucket_a = queue_partition_bucket_name(queue, key_a)
+    bucket_b = queue_partition_bucket_name(queue, key_b)
+    settings = WorkerSettings.load_from_dict(
+        {
+            "pg_dsn": "postgresql://timeout-unused",
+            "schema_name": "taskq",
+            "dispatcher_command_timeout": "2.5",
+        }
+    )
+
+    first_checkout_entered = asyncio.Event()
+    release_first_timeout = asyncio.Event()
+    observed_timeouts: list[float | None] = []
+    registry_module = importlib.import_module("taskq.ratelimit.registry")
+
+    class _ExhaustedOncePool:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        @asynccontextmanager
+        async def acquire(
+            self,
+            *,
+            timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire signature.
+        ) -> AsyncGenerator[object, None]:
+            self.calls += 1
+            observed_timeouts.append(timeout)
+            if self.calls == 1:
+                first_checkout_entered.set()
+                await release_first_timeout.wait()
+                raise TimeoutError("pool exhausted")
+            yield object()
+
+    async def _sync_ok(conn: Any, targets: list[Any], *, schema: str) -> SyncResult:
+        return SyncResult(inserted=[], deleted=[], skipped_held=[])
+
+    async def _acquire_ok(
+        self: ConcurrencyReservation,
+        job_id: Any,
+        worker_id: Any,
+        pool: Any = None,
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors ConcurrencyReservation.acquire signature.
+    ) -> SlotLease:
+        from datetime import UTC, datetime
+
+        return SlotLease(0, datetime.now(UTC))
+
+    monkeypatch.setattr(registry_module, "sync_slots_with_conn", _sync_ok)
+    monkeypatch.setattr(ConcurrencyReservation, "acquire", _acquire_ok)
+
+    pool = _ExhaustedOncePool()
+    ref_a = registry.partition_admission_ref(queue, key_a, lease=_LEASE)
+    ref_b = registry.partition_admission_ref(queue, key_b, lease=_LEASE)
+    assert ref_a is not None and ref_b is not None
+
+    task_a = asyncio.create_task(
+        registry.acquire_for_actor(
+            rate_limits=[],
+            reservations=[ref_a],
+            job_id=new_uuid(),
+            worker_id=new_uuid(),
+            pg_pool=pool,  # type: ignore[arg-type]  # Why: minimal pool double testing checkout timeout propagation.
+            settings=settings,
+        )
+    )
+    await asyncio.wait_for(first_checkout_entered.wait(), timeout=2.0)
+
+    # A peer hashing to the same stripe queues on the lock while task_a waits
+    # for its bounded checkout; releasing task_a with TimeoutError must unblock
+    # task_b immediately.
+    task_b = asyncio.create_task(
+        registry.acquire_for_actor(
+            rate_limits=[],
+            reservations=[ref_b],
+            job_id=new_uuid(),
+            worker_id=new_uuid(),
+            pg_pool=pool,  # type: ignore[arg-type]
+            settings=settings,
+        )
+    )
+    await asyncio.sleep(0)
+    assert not task_b.done(), "peer on the same reconcile stripe must wait while task_a holds it"
+
+    release_first_timeout.set()
+    with pytest.raises(TimeoutError) as exc_info:
+        await asyncio.wait_for(task_a, timeout=2.0)
+    assert isinstance(exc_info.value, _RATE_LIMIT_DEPENDENCY_EXCEPTIONS)
+
+    handles_b = await asyncio.wait_for(task_b, timeout=2.0)
+    assert len(handles_b) == 1
+    assert observed_timeouts == [2.5, 2.5], (
+        "every partition materialization checkout must receive settings.dispatcher_command_timeout"
+    )
+    assert not registry.has_reservation(bucket_a)
+    assert bucket_a not in registry._partition_reservation_last_used  # pyright: ignore[reportPrivateUsage]  # Why: aborted materialization must not leak its cardinality slot.
+    assert registry.has_reservation(bucket_b)
+
+
+async def test_partition_heal_bounds_pool_checkout_and_releases_stripe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An exhausted pool during partition bucket heal must fail with a bounded
+    ``TimeoutError``, preserve the original ``ReservationUnavailable`` denial,
+    and release its reconcile stripe so a peer on the same stripe proceeds."""
+    queue = "bookings"
+    registry = RateLimitRegistry()
+    _publish(registry, queue, 2)
+    key_a, key_b = _same_stripe_keys(registry, queue)
+    bucket_a = _install_partition(registry, queue, key_a, slots=2)
+    bucket_b = queue_partition_bucket_name(queue, key_b)
+    settings = WorkerSettings.load_from_dict(
+        {
+            "pg_dsn": "postgresql://timeout-unused",
+            "schema_name": "taskq",
+            "dispatcher_command_timeout": "3.25",
+        }
+    )
+
+    heal_checkout_entered = asyncio.Event()
+    release_heal_timeout = asyncio.Event()
+    probe_timeouts: list[float | None] = []
+    pool_timeouts: list[float | None] = []
+    registry_module = importlib.import_module("taskq.ratelimit.registry")
+
+    class _ExhaustedHealPool:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        @asynccontextmanager
+        async def acquire(
+            self,
+            *,
+            timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire signature.
+        ) -> AsyncGenerator[object, None]:
+            self.calls += 1
+            pool_timeouts.append(timeout)
+            if self.calls == 1:
+                heal_checkout_entered.set()
+                await release_heal_timeout.wait()
+                raise TimeoutError("pool exhausted on heal")
+            yield object()
+
+    async def _acquire_behavior(
+        self: ConcurrencyReservation,
+        job_id: Any,
+        worker_id: Any,
+        pool: Any = None,
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors ConcurrencyReservation.acquire signature.
+    ) -> SlotLease:
+        from datetime import UTC, datetime
+
+        if self.name == bucket_a:
+            raise ReservationUnavailable(bucket_a, timedelta(seconds=1), source="reservation")
+        return SlotLease(0, datetime.now(UTC))
+
+    async def _probe_empty(
+        self: ConcurrencyReservation,
+        pool: Any,
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors ConcurrencyReservation.slot_rows_exist signature.
+    ) -> bool:
+        probe_timeouts.append(timeout)
+        return False
+
+    async def _sync_ok(conn: Any, targets: list[Any], *, schema: str) -> SyncResult:
+        return SyncResult(inserted=[], deleted=[], skipped_held=[])
+
+    monkeypatch.setattr(ConcurrencyReservation, "acquire", _acquire_behavior)
+    monkeypatch.setattr(ConcurrencyReservation, "slot_rows_exist", _probe_empty)
+    monkeypatch.setattr(registry_module, "sync_slots_with_conn", _sync_ok)
+
+    pool = _ExhaustedHealPool()
+    ref_a = registry.partition_admission_ref(queue, key_a, lease=_LEASE)
+    ref_b = registry.partition_admission_ref(queue, key_b, lease=_LEASE)
+    assert ref_a is not None and ref_b is not None
+
+    task_a = asyncio.create_task(
+        registry.acquire_for_actor(
+            rate_limits=[],
+            reservations=[ref_a],
+            job_id=new_uuid(),
+            worker_id=new_uuid(),
+            pg_pool=pool,  # type: ignore[arg-type]
+            settings=settings,
+        )
+    )
+    await asyncio.wait_for(heal_checkout_entered.wait(), timeout=2.0)
+
+    task_b = asyncio.create_task(
+        registry.acquire_for_actor(
+            rate_limits=[],
+            reservations=[ref_b],
+            job_id=new_uuid(),
+            worker_id=new_uuid(),
+            pg_pool=pool,  # type: ignore[arg-type]
+            settings=settings,
+        )
+    )
+    await asyncio.sleep(0)
+    assert not task_b.done(), "peer on the same reconcile stripe must wait while heal holds it"
+
+    release_heal_timeout.set()
+    with pytest.raises(ReservationUnavailable) as denial:
+        await asyncio.wait_for(task_a, timeout=2.0)
+    assert denial.value.bucket_name == bucket_a
+
+    handles_b = await asyncio.wait_for(task_b, timeout=2.0)
+    assert len(handles_b) == 1
+    assert probe_timeouts == [3.25], (
+        "zero-row probe must receive settings.dispatcher_command_timeout"
+    )
+    assert pool_timeouts == [3.25, 3.25], (
+        "heal checkout and subsequent peer checkout must receive "
+        "settings.dispatcher_command_timeout"
+    )
+    assert bucket_a not in registry._keyed_reservation_heal_attempted  # pyright: ignore[reportPrivateUsage]  # Why: a timed-out heal rolls its window stamp back so the next denial can retry.
+    assert registry.has_reservation(bucket_b)

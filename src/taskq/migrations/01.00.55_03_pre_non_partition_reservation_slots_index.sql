@@ -12,11 +12,13 @@
 -- ordered key space of reservation_slots and discards every partition row as
 -- a post-scan filter, so a page that renders at most 200 buckets pays for the
 -- whole tenant population on every view. This partial B-tree keys exactly the
--- surviving rows, so the grouped summary is an ordered read over the declared
--- population that the page's LIMIT stops once the page is full, and the
--- held-slot listing below it rides the same bounded range. It is filed with
--- the partition namespace's own version because it exists only for the
--- population that version introduces.
+-- surviving rows, so both the admin reservations listing (capped by its page
+-- LIMIT) and the 15-second leader reservation-slots sampler stay O(declared
+-- rows) instead of walking the partition namespace. The trade-off is maintaining
+-- one additional partial B-tree index on non-partition reservation_slots writes;
+-- partition-bucket writes do not match the predicate and pay no index
+-- maintenance. It is filed with the partition namespace's own version because
+-- it exists only for the population that version introduces.
 --
 -- WHY THE INCLUDED COLUMNS. job_id and draining are the two columns the
 -- summary's held and free counts read once the index entries are located, so

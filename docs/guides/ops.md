@@ -1485,18 +1485,26 @@ What you observe instead:
   last slot in between) degrades to one bounded denial cycle per race, with the 429 semantics above
   intact: no retry budget spent, no per-denial rows, `rate_limit_blocked_count` bumped.
 
-Because the gate derives pressure from holder state (`reservation_slots.job_id` → the holding
+Because the gate derives pressure from holder state (`reservation_slots.job_id` -> the holding
 job's actor) rather than from actor declarations, it covers static reservations and the per-queue
-concurrency cap (`queues.max_concurrent`) alike. Three boundaries to know: **keyed reservations
-are deliberately excluded** (`reservation_slots.keyed = false` is a predicate of the fold) because
-a keyed bucket's concrete name is payload-derived per job, so the claim cannot know which tenant's
-bucket a pending row will need and folding one in would let a single saturated tenant gate every
-other tenant's claims: a keyed cap is enforced only at the post-claim `acquire_for_actor`, which
-is the admission authority; a bucket shared across *different* actors gates only the actors
-currently holding it (a co-declarant with nothing running is discovered by the ordinary
-post-claim denial path); and token-bucket / sliding-window *rate limits* are not read by the gate
-at all (their denials are discovered post-claim and snoozed at the limiter's retry hint, the
-behaviour described above).
+concurrency cap (`queues.max_concurrent`) alike. On `round_robin` queues carrying
+`queues.max_concurrent_per_key`, the claim statement also folds **queue-partition buckets**
+(`taskq:global:partition:<queue>:<digest>`) at claim time via `partition_headroom`: because a
+partition bucket's identity comes from the pending row's own `fairness_key` rather than the job
+payload, the claim reads live `reservation_slots.keyed = true` holders in that namespace and
+withholds saturated partitions' rows while letting healthy tenants on the same queue flow (see
+[rate-limiting.md: Per-partition concurrency budget](rate-limiting.md#per-partition-concurrency-budget)).
+
+Three boundaries to know: **user payload-derived keyed reservations are deliberately excluded**
+from `reservation_holdings` (`reservation_slots.keyed = false` is a predicate of the per-actor
+fold) because a user keyed bucket's concrete name is derived from the job payload in-process, so
+the claim cannot know which tenant's bucket a pending row will need and folding one in would let a
+single saturated tenant gate every other tenant's claims: a user keyed cap is enforced only at the
+post-claim `acquire_for_actor`, which is the admission authority; a bucket shared across
+*different* actors gates only the actors currently holding it (a co-declarant with nothing running
+is discovered by the ordinary post-claim denial path); and token-bucket / sliding-window *rate
+limits* are not read by the gate at all (their denials are discovered post-claim and snoozed at
+the limiter's retry hint, the behaviour described above).
 
 !!! warning "A drained fixed-quota bucket repolls every 5 s, forever"
     A `TokenBucket` with `refill_per_second=0` never refills and returns `retry_after=None`, so

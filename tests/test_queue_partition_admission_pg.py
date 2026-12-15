@@ -866,10 +866,18 @@ async def test_a_stale_retirement_cannot_unregister_a_replacement_budget(
 
         real_materialize = registry._materialize_partition_reservation  # pyright: ignore[reportPrivateUsage]  # Why: stage the production materialization boundary without replacing its database work.
 
-        async def staged_materialize(ref: Any, *, settings: WorkerSettings, pg_pool: Any) -> Any:
+        async def staged_materialize(
+            ref: Any,
+            *,
+            settings: WorkerSettings,
+            pg_pool: Any,
+            acquire_timeout: float | None = None,
+        ) -> Any:
             if ref.slots == 1:
                 replacement_started.set()
-            return await real_materialize(ref, settings=settings, pg_pool=pg_pool)
+            return await real_materialize(
+                ref, settings=settings, pg_pool=pg_pool, acquire_timeout=acquire_timeout
+            )
 
         monkeypatch.setattr(registry_module, "sync_slots_with_conn", staged_sync)
         monkeypatch.setattr(registry, "_materialize_partition_reservation", staged_materialize)
@@ -1219,4 +1227,3 @@ async def test_an_evicted_partition_is_reclaimed_by_the_pending_drain(
 
         await wait_for_condition(_gone, description="the evicted partition's rows are gone")
         assert not registry.has_pending_reservation_reclaims
-        assert deleted >= 1

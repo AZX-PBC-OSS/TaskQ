@@ -42,6 +42,7 @@ from taskq.worker._leader_sweeps import (  # pyright: ignore[reportPrivateUsage]
 )
 from taskq.worker._watchdog import LoopLiveness
 from taskq.worker.deps import LeaderFlag
+from taskq.worker.leader import MaintenanceLeader
 from taskq.worker.queue_caps import refresh_subscribed_queue_caps
 from taskq.worker.queue_ops import set_queue_max_concurrent_per_key, set_queue_mode
 from tests._dispatch_admission import QueueObservingHandler, dispatch_claimed_row
@@ -585,11 +586,9 @@ async def test_a_batch_failure_publishes_nothing_and_clears_the_stale_sample(
 
 
 async def test_the_leader_loop_publishes_the_pass_it_read(pg_dsn: str) -> None:
-    """The loop, not the read function, is the cache's production writer.
-
-    The tests above drive the read; this drives the periodic loop that owns
-    it, so a pass that is read and then never published fails here.
-    """
+    """``MaintenanceLeader.run`` is the production owner of the partition gauge
+    loop: starting the real leader against PostgreSQL elects it, runs the
+    registered ``leader.queue_partitions`` task, and publishes the live load."""
     schema = f"part_loop_{new_base62()}".lower()
     async with open_fleet(
         pg_dsn,
@@ -605,18 +604,18 @@ async def test_the_leader_loop_publishes_the_pass_it_read(pg_dsn: str) -> None:
         )
         obs_mod.clear_queue_partition_cache()
         shutdown = asyncio.Event()
-        ctx = _leading_loop_context(fleet, pod.deps.worker_pool)
-        task = asyncio.create_task(_queue_partition_gauges_loop(ctx, shutdown))
+        leader = MaintenanceLeader(pod.deps, pod.worker_id, pod.backend, clock=SystemClock())
+        task = asyncio.create_task(leader.run(shutdown))
         try:
             await wait_for_condition(
                 lambda: otel_mod._queue_partition_cache != {},  # pyright: ignore[reportPrivateUsage]  # Why: the cache is exactly what the observable gauges read; publication is the asserted contract.
-                description="the leader loop must publish the pass it read",
+                description="MaintenanceLeader.run must publish the pass it read",
             )
             assert otel_mod._queue_partition_cache == {  # pyright: ignore[reportPrivateUsage]
                 _QUEUE: QueuePartitionSample(
                     active_partitions=1, saturated_partitions=0, held_slots=1
                 )
-            }, "the loop published something other than the queue's live partition load"
+            }, "the leader published something other than the queue's live partition load"
         finally:
             shutdown.set()
             with contextlib.suppress(TimeoutError):
@@ -633,18 +632,25 @@ _PARTITION_HELD_INDEX = "reservation_slots_partition_held_idx"
 _NON_PARTITION_INDEX = "reservation_slots_non_partition_idx"
 
 
-async def _seed_plan_corpus(fleet: Fleet) -> None:
+async def _seed_plan_corpus(
+    fleet: Fleet, *, queue_prefix: str = "plan_q", queue_count: int = _PLAN_QUEUES
+) -> None:
     """A partition-heavy slot table: the population both reads must not scan.
 
     More partitions than one batch covers, so the batch's bucket walk has to
     stop after ``event_writer_batch_size`` of them, and enough tenants per
     queue that walking the index cannot be dearer than sorting the whole population.
     """
+    queue_names = [f"{queue_prefix}{queue:03d}" for queue in range(queue_count)]
+    await fleet.fetch(
+        'INSERT INTO "{schema}".queues (name, mode, max_concurrent_per_key) '
+        "SELECT q, 'round_robin', 2 FROM unnest($1::text[]) AS q "
+        "ON CONFLICT (name) DO NOTHING",
+        queue_names,
+    )
     partition_buckets = [
-        queue_partition_bucket_name(
-            f"plan_q{queue:03d}", normalize_fairness_key(f"tenant_{tenant:03d}")
-        )
-        for queue in range(_PLAN_QUEUES)
+        queue_partition_bucket_name(queue_name, normalize_fairness_key(f"tenant_{tenant:03d}"))
+        for queue_name in queue_names
         for tenant in range(_PLAN_TENANTS_PER_QUEUE)
     ]
     await fleet.fetch(
@@ -656,29 +662,31 @@ async def _seed_plan_corpus(fleet: Fleet) -> None:
         "FROM unnest($1::text[]) AS b",
         partition_buckets,
     )
-    # The declared population the same table holds: queue-cap buckets (free
-    # slots) and one held user keyed bucket, so the summary read below has both
-    # rows to report and a reason not to walk the partition namespace.
-    await fleet.fetch(
-        'INSERT INTO "{schema}".reservation_slots '
-        "(bucket_name, slot_index, job_id, held_by_worker_id, acquired_at, "
-        "lease_expires_at, keyed) "
-        "SELECT 'taskq:global:queue:plan_q' || g::text, s, NULL, NULL, NULL, NULL, true "
-        "FROM generate_series(0, $1::int - 1) AS g, generate_series(0, 3) AS s",
-        _PLAN_QUEUES,
-    )
-    await fleet.fetch(
-        'INSERT INTO "{schema}".reservation_slots '
-        "(bucket_name, slot_index, job_id, held_by_worker_id, acquired_at, "
-        "lease_expires_at, keyed) VALUES ('plan_user_budget', 0, "
-        "gen_random_uuid(), gen_random_uuid(), clock_timestamp(), "
-        "clock_timestamp() + interval '10 minutes', true)"
-    )
+    if queue_prefix == "plan_q":
+        # The declared population the same table holds: queue-cap buckets (free
+        # slots) and one held user keyed bucket, so the summary read below has both
+        # rows to report and a reason not to walk the partition namespace.
+        await fleet.fetch(
+            'INSERT INTO "{schema}".reservation_slots '
+            "(bucket_name, slot_index, job_id, held_by_worker_id, acquired_at, "
+            "lease_expires_at, keyed) "
+            "SELECT 'taskq:global:queue:plan_q' || g::text, s, NULL, NULL, NULL, NULL, true "
+            "FROM generate_series(0, $1::int - 1) AS g, generate_series(0, 3) AS s",
+            queue_count,
+        )
+        await fleet.fetch(
+            'INSERT INTO "{schema}".reservation_slots '
+            "(bucket_name, slot_index, job_id, held_by_worker_id, acquired_at, "
+            "lease_expires_at, keyed) VALUES ('plan_user_budget', 0, "
+            "gen_random_uuid(), gen_random_uuid(), clock_timestamp(), "
+            "clock_timestamp() + interval '10 minutes', true)"
+        )
+    await fleet.fetch('ANALYZE "{schema}".queues')
     await fleet.fetch('ANALYZE "{schema}".reservation_slots')
 
 
 async def _explain_plan(conn: asyncpg.Connection, sql: str, *args: object) -> dict[str, Any]:
-    """The root plan node of ``EXPLAIN (ANALYZE, FORMAT JSON)`` for *sql*."""
+    """The root plan node of ``EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)`` for *sql*."""
     rows = await conn.fetch(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}", *args)
     raw = rows[0]["QUERY PLAN"]
     document: Any = json.loads(raw) if isinstance(raw, str) else raw
@@ -700,30 +708,56 @@ def _seq_scanned_relations(plan: dict[str, Any]) -> set[str]:
     }
 
 
+def _relation_scan_stats(plan: dict[str, Any], relation: str) -> tuple[int, int, int]:
+    """Return ``(examined_rows, rows_removed, buffers)`` across nodes scanning *relation*."""
+    examined = 0
+    removed = 0
+    buffers = 0
+    for node in plan_tree(plan):
+        if node.get("Relation Name") != relation:
+            continue
+        loops = int(node.get("Actual Loops", 1) or 1)
+        actual_rows = int(node.get("Actual Rows", 0) or 0) * loops
+        node_removed = (
+            int(node.get("Rows Removed by Filter", 0) or 0)
+            + int(node.get("Rows Removed by Index Recheck", 0) or 0)
+        ) * loops
+        examined += actual_rows + node_removed
+        removed += node_removed
+        buffers += int(node.get("Shared Hit Blocks", 0) or 0) + int(
+            node.get("Shared Read Blocks", 0) or 0
+        )
+    return examined, removed, buffers
+
+
 async def test_the_batch_walk_is_index_served_and_the_slot_summary_is_index_eligible(
     pg_dsn: str,
 ) -> None:
-    """Pin both queries to their partial-index contracts.
+    """Pin both queries to their partial-index contracts and bounded batch cost.
 
-    The batch must use ``reservation_slots_partition_held_idx`` for its bounded
-    walk and per-bucket aggregates. With sequential scans disabled, the summary
-    must be eligible for ``reservation_slots_non_partition_idx``; its ordinary
-    cost-based plan remains a documented limitation, not this assertion's target.
+    A batch must walk ``reservation_slots_partition_held_idx`` via bounded
+    index seeks (recursive loose-index cursor plus per-bucket equality
+    aggregates, never a Seq Scan or full-range Bitmap/Sort). Seeking to a deep
+    cursor (in both custom and generic plan modes, and after doubling the
+    skipped prefix) must examine only the batch window's rows and buffers,
+    independent of total namespace size. With sequential scans disabled, the
+    summary must be eligible for ``reservation_slots_non_partition_idx``.
     """
     schema = f"part_plan_{new_base62()}".lower()
+    batch_size = 100
+    deep_queue = f"plan_q{_PLAN_QUEUES // 2:03d}"
     async with open_fleet(
         pg_dsn, schema=schema, pods=("pod-1",), actors=((_ACTOR, _QUEUE),)
     ) as fleet:
         await _seed_plan_corpus(fleet)
         pod = fleet.pod("pod-1")
+        batch_sql = _QUERY_QUEUE_PARTITION_LOAD_SQL_TEMPLATE.format(schema=fleet.schema)
         async with pod.deps.worker_pool.acquire() as conn:
-            batch_plan = await _explain_plan(
-                conn,
-                _QUERY_QUEUE_PARTITION_LOAD_SQL_TEMPLATE.format(schema=fleet.schema),
-                "",
-                "",
-                100,
-            )
+            head_plan = await _explain_plan(conn, batch_sql, "", "", batch_size)
+            deep_plan = await _explain_plan(conn, batch_sql, deep_queue, "", batch_size)
+            async with conn.transaction():
+                await conn.execute("SET LOCAL plan_cache_mode = force_generic_plan")
+                generic_deep_plan = await _explain_plan(conn, batch_sql, deep_queue, "", batch_size)
             # Eligibility, not cost: with sequential scans priced out of reach,
             # the only way to answer the summary is the partial index.
             async with conn.transaction():
@@ -732,18 +766,71 @@ async def test_the_batch_walk_is_index_served_and_the_slot_summary_is_index_elig
                     conn, _QUERY_RESERVATION_SLOTS_SQL_TEMPLATE.format(schema=fleet.schema)
                 )
 
-    batch_indexes = list(_index_names(batch_plan))
-    assert _PARTITION_HELD_INDEX in batch_indexes, (
-        "the batch must walk the partition namespace through "
-        f"{_PARTITION_HELD_INDEX}; the plan used {sorted(set(batch_indexes))}"
+        # Double the skipped prefix before ``deep_queue`` (plan_a* sorts before
+        # plan_q*) to verify deep-cursor cost stays independent of namespace size.
+        await _seed_plan_corpus(fleet, queue_prefix="plan_a", queue_count=_PLAN_QUEUES)
+        async with pod.deps.worker_pool.acquire() as conn:
+            grown_deep_plan = await _explain_plan(conn, batch_sql, deep_queue, "", batch_size)
+
+    for label, plan in (
+        ("head", head_plan),
+        ("deep", deep_plan),
+        ("generic_deep", generic_deep_plan),
+        ("grown_deep", grown_deep_plan),
+    ):
+        batch_indexes = list(_index_names(plan))
+        assert _PARTITION_HELD_INDEX in batch_indexes, (
+            f"{label} batch must read {_PARTITION_HELD_INDEX}; got {batch_indexes!r}"
+        )
+        assert "reservation_slots" not in _seq_scanned_relations(plan), (
+            f"{label} batch seq-scanned reservation_slots instead of using the partial index"
+        )
+        rs_nodes = [
+            node for node in plan_tree(plan) if node.get("Relation Name") == "reservation_slots"
+        ]
+        assert rs_nodes, f"{label} batch plan missing reservation_slots scan nodes"
+        for rs_node in rs_nodes:
+            assert rs_node.get("Node Type") in {"Index Scan", "Index Only Scan"}, (
+                f"{label} batch used {rs_node.get('Node Type')!r} on reservation_slots "
+                "instead of a direct index seek"
+            )
+            assert rs_node.get("Index Name") == _PARTITION_HELD_INDEX, (
+                f"{label} batch scanned reservation_slots via {rs_node.get('Index Name')!r} "
+                f"instead of {_PARTITION_HELD_INDEX}"
+            )
+            index_cond = str(rs_node.get("Index Cond", ""))
+            assert index_cond, (
+                f"{label} batch scanned {_PARTITION_HELD_INDEX} with no Index Cond (full index scan)"
+            )
+        examined, removed, buffers = _relation_scan_stats(plan, "reservation_slots")
+        # Each seeded partition has one held row: at most batch_size rows from
+        # the recursive loose-index seeks plus batch_size rows from the
+        # per-bucket equality seeks.
+        assert examined <= 2 * batch_size + 2, (
+            f"{label} batch examined {examined} reservation_slots rows for batch_size={batch_size} "
+            "(keyset cursor failed to stay bounded by the batch)"
+        )
+        assert removed == 0, (
+            f"{label} batch filtered {removed} reservation_slots rows after scan instead of "
+            "seeking directly via Index Cond"
+        )
+        # Bounded by O(batch_size * tree_height) buffers (two seeks per
+        # partition across ~3 B-tree levels plus visibility check), independent
+        # of the 6k-12k total partition namespace.
+        assert buffers <= 10 * batch_size, (
+            f"{label} batch touched {buffers} reservation_slots buffers for batch_size={batch_size}"
+        )
+
+    deep_examined, _, deep_buffers = _relation_scan_stats(deep_plan, "reservation_slots")
+    grown_examined, _, grown_buffers = _relation_scan_stats(grown_deep_plan, "reservation_slots")
+    assert grown_examined == deep_examined, (
+        "doubling the skipped prefix before the deep cursor changed examined rows "
+        f"from {deep_examined} to {grown_examined}; batch work must stay independent of namespace size"
     )
-    assert batch_indexes.count(_PARTITION_HELD_INDEX) >= 2, (
-        "the walk and each bucket's whole aggregate are two accesses; "
-        f"only {batch_indexes.count(_PARTITION_HELD_INDEX)} index plan nodes appeared"
-    )
-    assert "reservation_slots" not in _seq_scanned_relations(batch_plan), (
-        "a batch seq-scans reservation_slots, so it pays the whole partition "
-        "population every tick instead of the queues in the batch"
+    assert grown_buffers <= deep_buffers + 2 * batch_size, (
+        "doubling the skipped prefix before the deep cursor grew reservation_slots "
+        f"buffers from {deep_buffers} to {grown_buffers}; batch cost must stay "
+        "independent of total namespace size"
     )
     assert _NON_PARTITION_INDEX in set(_index_names(eligible_summary_plan)), (
         "the slot summary's exclusion must imply the declared-rows index's "

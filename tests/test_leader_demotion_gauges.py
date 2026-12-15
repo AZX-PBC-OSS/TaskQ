@@ -887,3 +887,185 @@ async def test_queue_depth_loop_wf_progress_demotion_mid_read_does_not_republish
     await asyncio.wait_for(_queue_depth_loop(ctx, shutdown), timeout=5.0)
 
     assert [p.value for p in _points(reader, "taskq.wf_progress_nodes_total")] == expected_values
+
+
+async def test_maintenance_leader_run_registers_and_publishes_partition_gauges(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``MaintenanceLeader.run`` must register ``leader.queue_partitions`` in
+    its production ``TaskGroup`` so all three queue-partition gauges publish
+    without any direct loop invocation."""
+    import contextlib
+    from datetime import UTC, datetime, timedelta
+
+    import asyncpg
+
+    from taskq.constants import queue_partition_bucket_name
+    from taskq.settings import WorkerSettings
+    from taskq.testing.actor import FakeBackend, as_backend
+    from taskq.testing.assertions import wait_for_condition
+    from taskq.worker.deps import LeaderTerm, WorkerDeps
+
+    reader = _isolated_leader_gauges(monkeypatch)
+    now = datetime.now(UTC)
+    loop_now = asyncio.get_running_loop().time()
+    bucket_saturated = queue_partition_bucket_name("bookings", "tenant-busy")
+    bucket_active = queue_partition_bucket_name("bookings", "tenant-warm")
+    ordered_rows: list[dict[str, object]] = sorted(
+        [
+            {
+                "queue": "bookings",
+                "bucket_name": bucket_saturated,
+                "held_slots": 2,
+                "occupied_in_cap": 2,
+                "max_concurrent_per_key": 2,
+            },
+            {
+                "queue": "bookings",
+                "bucket_name": bucket_active,
+                "held_slots": 1,
+                "occupied_in_cap": 1,
+                "max_concurrent_per_key": 2,
+            },
+        ],
+        key=lambda row: (str(row["queue"]), str(row["bucket_name"])),
+    )
+
+    class _RunLeaderConn:
+        def is_closed(self) -> bool:
+            return False
+
+        async def fetchrow(self, sql: str, *_args: object) -> dict[str, object] | None:
+            if "maintenance_leader" in sql:
+                return {"expires_at": now + timedelta(seconds=60)}
+            return None
+
+        async def execute(self, _sql: str, *_args: object) -> str:
+            return "DELETE 1"
+
+        async def fetchval(self, _sql: str, *_args: object) -> object:
+            return True
+
+        async def close(self) -> None:
+            return None
+
+    class _RunTransaction:
+        async def start(self) -> None:
+            return None
+
+        async def commit(self) -> None:
+            return None
+
+        async def rollback(self) -> None:
+            return None
+
+        async def __aenter__(self) -> "_RunTransaction":
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+    class _RunSamplerConn:
+        def is_closed(self) -> bool:
+            return False
+
+        def is_in_transaction(self) -> bool:
+            return False
+
+        def transaction(self) -> _RunTransaction:
+            return _RunTransaction()
+
+        async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
+            if "current_setting('statement_timeout')" in sql:
+                return [
+                    {
+                        "prev_statement_timeout": "0",
+                        "prev_transaction_timeout": "0",
+                        "prev_transaction_timeout_ms": 0,
+                        "applied_statement_timeout_ms": int(args[0]) if args else 1000,
+                    }
+                ]
+            if "bucket_batch" in sql and "reservation_slots" in sql:
+                cursor_queue = str(args[0])
+                cursor_bucket = str(args[1])
+                return [
+                    row
+                    for row in ordered_rows
+                    if (str(row["queue"]), str(row["bucket_name"])) > (cursor_queue, cursor_bucket)
+                ]
+            if "dead_letter_entries" in sql:
+                return [{"depth": 0, "oldest_age_seconds": None, "ready": 0, "unverified": 0}]
+            if "cron_schedules" in sql:
+                return [{"disabled_count": 0, "failure_disabled_count": 0}]
+            return []
+
+        async def fetchval(self, _sql: str, *_args: object) -> object:
+            return None
+
+        async def fetchrow(self, _sql: str, *_args: object) -> dict[str, object] | None:
+            return None
+
+        async def execute(self, _sql: str, *_args: object) -> str:
+            return "SET"
+
+    class _RunSamplerPool:
+        @contextlib.asynccontextmanager
+        async def acquire(
+            self,
+            *,
+            timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire signature.
+        ) -> AsyncGenerator[_RunSamplerConn]:
+            yield _RunSamplerConn()
+
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://user:pass@localhost:5432/taskq",  # pragma: allowlist secret
+            "TASKQ_WORKFLOWS_ENABLED": "false",
+            "TASKQ_PRUNE_ENABLED": "false",
+            "TASKQ_ARCHIVE_EXPIRY_ENABLED": "false",
+            "TASKQ_CRON_ENABLED": "false",
+            "TASKQ_RESERVATION_SLOTS_INTERVAL": "1.0",
+            "TASKQ_QUEUE_DEPTH_INTERVAL": "60.0",
+            "TASKQ_SWEEP_INTERVAL": "60.0",
+            "TASKQ_STRANDED_JOBS_INTERVAL": "60.0",
+            "TASKQ_HEARTBEAT_INTERVAL": "10.0",
+        },
+        validate=False,
+    )
+    pool = cast("asyncpg.Pool", _RunSamplerPool())
+    deps = WorkerDeps(
+        settings=settings,
+        dispatcher_pool=pool,
+        heartbeat_pool=pool,
+        worker_pool=pool,
+        notify_conn=None,
+        leader_conn=cast("asyncpg.Connection", _RunLeaderConn()),
+    )
+    deps.lead(LeaderTerm(elected_at=now, trusted_until=loop_now + 60.0))
+    leader = MaintenanceLeader(deps, new_uuid(), as_backend(FakeBackend()), clock=SystemClock())
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(leader.run(shutdown))
+    try:
+        await wait_for_condition(
+            lambda: bool(_points(reader, "taskq.queue.partition_active_count")),
+            timeout=5.0,
+            description=(
+                "MaintenanceLeader.run must start leader.queue_partitions and publish "
+                "partition gauges"
+            ),
+        )
+        assert [
+            (dict(p.attributes or {}), p.value)
+            for p in _points(reader, "taskq.queue.partition_active_count")
+        ] == [({"queue": "bookings"}, 2)]
+        assert [
+            (dict(p.attributes or {}), p.value)
+            for p in _points(reader, "taskq.queue.partition_saturated_count")
+        ] == [({"queue": "bookings"}, 1)]
+        assert [
+            (dict(p.attributes or {}), p.value)
+            for p in _points(reader, "taskq.queue.partition_held_slots")
+        ] == [({"queue": "bookings"}, 3)]
+    finally:
+        shutdown.set()
+        await asyncio.wait_for(task, timeout=5.0)

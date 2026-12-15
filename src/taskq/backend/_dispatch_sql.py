@@ -740,7 +740,7 @@ partition_headroom AS MATERIALIZED (
                     OR rs.lease_expires_at >= statement_timestamp())) AS occupied
     FROM "{schema}".reservation_slots rs
     WHERE rs.keyed AND rs.job_id IS NOT NULL AND rs.held_by_worker_id IS NOT NULL
-      AND left(rs.bucket_name, 23) = 'taskq:global:partition:'
+      AND left(rs.bucket_name, __QUEUE_PARTITION_PREFIX_LEN__) = '__QUEUE_PARTITION_PREFIX__'
       AND split_part(rs.bucket_name, ':', 4) = q.name
     GROUP BY rs.bucket_name) h
   WHERE q.name = ANY((SELECT queues FROM params)::text[])
@@ -2319,14 +2319,17 @@ def _render_dispatch_sql(
     lateral's innermost probe, the shared template's has_pending probe)
     resolve in the ASSEMBLED statement, wherever the fragment sat.
 
-    The queue-cap namespace tokens (``__QUEUE_CAP_PREFIX__`` and its derived
-    length) are substituted from :data:`taskq.constants.QUEUE_CONCURRENCY_PREFIX`
-    so the headroom fold's bucket-name discriminator and the registry's
-    queue-cap name builder can never drift apart, the same
+    The queue-cap and queue-partition namespace tokens
+    (``__QUEUE_CAP_PREFIX__``, ``__QUEUE_PARTITION_PREFIX__``, and their
+    derived lengths) are substituted from
+    :data:`taskq.constants.QUEUE_CONCURRENCY_PREFIX` and
+    :data:`taskq.constants.QUEUE_PARTITION_CONCURRENCY_PREFIX`
+    so the headroom folds' bucket-name discriminators and the registry's
+    name builders can never drift apart, the same
     single-source-of-truth rule the acquire predicate shares with the
-    reservation statements. The prefix's charset (validated at constant
-    definition) contains no single quotes or braces, so the literal
-    substitution is SQL-safe and ``str.format``-safe.
+    reservation statements. Both prefixes' charsets (validated at constant
+    definition) contain no single quotes or braces, so the literal
+    substitutions are SQL-safe and ``str.format``-safe.
 
     ``partition_headroom_cte`` and ``repend_routing_queue`` carry the
     round-robin render's per-partition damper: the CTE and the
@@ -2351,6 +2354,8 @@ def _render_dispatch_sql(
             .replace("__QUEUE_CAP_PREFIX_LEN__", str(len(QUEUE_CONCURRENCY_PREFIX)))
             .replace("__QUEUE_CAP_QUEUE_START__", str(len(QUEUE_CONCURRENCY_PREFIX) + 1))
             .replace("__PARTITION_HEADROOM_CTE__", partition_headroom_cte)
+            .replace("__QUEUE_PARTITION_PREFIX__", QUEUE_PARTITION_CONCURRENCY_PREFIX)
+            .replace("__QUEUE_PARTITION_PREFIX_LEN__", str(len(QUEUE_PARTITION_CONCURRENCY_PREFIX)))
             .replace("__REPEND_ROUTING_QUEUE__", repend_routing_queue)
             # The dispatch fence (P3 rule 4's second leg): the laterals arrive
             # pre-fenced (baked at their definitions — the index pins execute
