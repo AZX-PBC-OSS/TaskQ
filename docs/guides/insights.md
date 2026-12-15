@@ -3,8 +3,11 @@
 `taskq.insights` is a pure-read SQL layer over the job ledger. It answers
 the operator questions the live telemetry cannot: how long work **waited**,
 whether the fleet is **imbalanced**, whether it is **overprovisioned**, how
-long a queue needs to **drain**, and whether a cron schedule is **fanning
-out** faster than it clears.
+long a queue needs to **drain**, whether a cron schedule is **fanning
+out** faster than it clears, how a queue's live rows split across
+**pending, armed and running**, how the **terminal failure count** moved
+against the prior window and how it trends, and how deep the **open
+dead-letter queue** is.
 
 It is a library surface, not an endpoint: every `fetch_*` function takes a
 connection you own (an `asyncpg` connection or pool proxy) plus your schema
@@ -27,7 +30,23 @@ cannot disagree.
 ```python no-exec — not executed: placeholder connection string in the fence
 import asyncpg
 from datetime import timedelta
-from taskq.insights import fetch_queue_imbalance
+from taskq.insights import (
+    INSIGHTS_TREND_BUCKETS,
+    INSIGHTS_WINDOWS,
+    fetch_actor_backlog,
+    fetch_cron_ledger,
+    fetch_drain_estimates,
+    fetch_failure_summary,
+    fetch_failure_trend,
+    fetch_open_dead_letter_summary,
+    fetch_overprovisioning,
+    fetch_queue_imbalance,
+    fetch_queue_partitions,
+    fetch_queue_status_counts,
+    fetch_stranded_jobs,
+    fetch_wait_distribution,
+    fetch_worker_busy_ratio,
+)
 
 conn = await asyncpg.connect("postgresql://…")
 rows = await fetch_queue_imbalance(conn, schema="taskq", worker_liveness_seconds=30)
@@ -42,12 +61,17 @@ metric below.
    stamps `started_at` with the database's clock and never touches
    `scheduled_at`; `scheduled_at` is when the attempt *became due*. That
    difference is the queue wait for a first-delivery attempt.
-2. **Deferrals move `scheduled_at` forward** and leave only the coalesced
-   `snooze_count` / `rate_limit_blocked_count` counters. For deferred rows
-   the measured wait is only the final leg — so the wait distribution
-   reports them as a separate `deferred` segment. `started_at − created_at`
-   is *not* wait for them: it would fold your own snooze choice into the
-   queue's latency.
+2. **Deferrals move `scheduled_at` forward** and leave the coalesced
+   `snooze_count` / `rate_limit_blocked_count` counters. `snooze_count`
+   counts the actor's own `Snooze`; `rate_limit_blocked_count` counts
+   rate-limit and reservation denials. Rows carrying a counter land in the
+   wait distribution's `deferred` segment. Both segments measure the final
+   leg, `started_at − scheduled_at`: a deferral moved `scheduled_at`
+   forward, so the deferred time is excluded by construction. An **operator
+   snooze** moves `scheduled_at` the same way but deliberately leaves
+   `snooze_count` untouched, so such a row stays in `clean` while its
+   operator-deferred time is still excluded. `started_at − created_at` is
+   *never* wait: it folds every deferral into the queue's latency.
 3. **Retries leave no per-attempt due stamp.** The retry arm re-stamps
    `scheduled_at`; the earlier legs' waits are unrecoverable from the jobs
    row. A retried job with zero deferral counters contributes its final
@@ -76,11 +100,16 @@ deployments (verified on both; on hypertables the window bounds are the
 chunk-pruning keys).
 
 **Index discipline.** Every window bound is `statement_timestamp()`
-(STABLE), so it is index-eligible: `jobs_finished_at_idx` (terminal
-partial) and its archive twin anchor the finished-at arms, the dispatch
-and scheduled-wake partial indexes anchor the depth arms,
-`job_attempts`' `started_at` index and the hypertable chunking anchor the
-busy arms, and the metadata GIN anchors the per-schedule cron seeks.
+(STABLE), so it is index-eligible: `jobs_finished_at_idx`
+(`(status, finished_at) INCLUDE (id)`, unconditional since `01.00.17_01`)
+and its archive twin `jobs_archive_status_finished_at_idx`
+(`(status, finished_at)`, `01.00.56_01`) anchor the finished-at arms,
+literal failure statuses keep both failure reads on those two indexes,
+the dispatch and scheduled-wake partial indexes
+anchor the depth arms, `job_attempts`' `started_at` index and the
+hypertable chunking anchor the busy arms, the metadata GIN anchors the
+per-schedule cron seeks, and the open-episode partial index
+(`dead_letter_entries_open_entered_idx`) anchors the dead-letter sample.
 Every plan was measured against a seeded ~6k-row corpus on both modes:
 no hot path falls back to a sequential scan. Two documented exceptions
 where no serving index exists and the population is retention-bounded:
@@ -107,10 +136,21 @@ Segments:
 
 - **`clean`** — `snooze_count = 0 AND rate_limit_blocked_count = 0`:
   first-delivery attempts. **The queue-latency SLO is written against
-  this segment.**
-- **`deferred`** — rows with a deferral counter: the measured wait
-  excludes the deferred time by construction. Read under its own SLO, or
-  exclude from the clean percentile entirely.
+  this segment.** (A job retried after a transient failure also stays
+  here when its counters are zero; its wait is the final attempt's claim
+  latency because the retry arm re-stamped `scheduled_at`.)
+- **`deferred`**: rows carrying a deferral counter: an actor's own
+  `Snooze` or a rate-limit / reservation denial. Both segments measure
+  the final leg (`started_at − scheduled_at`), so the deferred time is
+  excluded by construction. Read these under their own SLO, or exclude
+  them from the clean percentile entirely.
+
+An **operator snooze** (the admin page or `taskq jobs snooze`) also moves
+`scheduled_at` forward but deliberately leaves `snooze_count` untouched (the
+counter is the actor-visible record of an actor's own deferral). Such a row
+therefore lands in `clean`, and its operator-deferred time is still excluded
+from the measured wait for the same reason: the clock starts at the final
+`scheduled_at`, not at `created_at`.
 
 From a seeded verification run (1h window, `emails` queue):
 
@@ -120,9 +160,9 @@ deferred  count=1   p50_wait_s=45.0  p95_wait_s=45.0  max_wait_s=45.0
 ```
 
 The clean p50 of 2.5 s is the deliverable SLO number; the single deferred
-row's 45 s is the operator's own snooze, not the queue's latency. If the
+row's 45 s is the actor's own snooze, not the queue's latency. If the
 `deferred` segment grows faster than `clean`, look at rate-limit budgets
-and snooze usage — not at worker count.
+and actor snooze usage, not at worker count.
 
 **Interpretation.** `max_wait_s` on `clean` is your outlier alarm; p95 is
 the SLO line. A clean p95 that climbs while terminalisation throughput
@@ -166,6 +206,28 @@ widgets   depth=0   live_workers=2  effective_capacity=0   utilization=None
   its twelve due rows are un-cleared cron fires that have sat for ~90
   minutes — the imbalance row and the ledger row agree about it, which
   is the point of reading them together.)
+
+The row also carries five **trailing** columns (appended, never
+reordered, so existing positional reads keep working):
+
+- `routed_actor_count` / `uncapped_actor_count`: how many `actor_config`
+  rows route to the queue and how many of them carry no `max_concurrent`
+  at all. An uncapped actor contributes no capacity term, so a queue
+  served **only** by uncapped actors reads `actor_capacity` NULL and
+  `utilization` NULL while work runs through it: nothing bounds it, which
+  is not the starvation shape and must not be read as one. The row
+  population itself is unchanged by these columns: a queue appears when it
+  holds work, has a live worker, or has a capped actor. A queue routed only
+  by uncapped actors and carrying none of those states still reads no
+  capacity question at all.
+- `paused_at`: the queue's stored pause instant, NULL when it runs or
+  when it has no `queues` row.
+- `due_scheduled_count` / `oldest_due_scheduled_age_s`: armed rows whose
+  `scheduled_at` has already **passed** and whose pending promotion the
+  sweep has not run yet, and the age of the oldest. `scheduled_depth`
+  counts every armed row including future-armed ones (by design); only
+  this pair can say promotion has stalled, so a future-stamped cron fire
+  never reads as a stall.
 
 Per actor × queue (`fetch_actor_backlog`): `backlog` (pending +
 scheduled), `running` (on `wf` it includes each live workflow run's root
@@ -343,6 +405,130 @@ the next walk from the first page sees it.
 
 `taskq queues partitions` is this reader's terminal surface and the Admin UI's
 queue detail page is its HTTP one; both are bounded the same way.
+
+## 8. Fleet status census: `fetch_queue_status_counts`
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+rows = await fetch_queue_status_counts(conn, schema="taskq", limit=200)
+queues_truncated = len(rows) > 200
+```
+
+One bounded page of per-queue live state, ordered so a cap never hides an
+actionable queue: every **paused** queue first, then queues **carrying
+work**, then the rest by name. Each row merges three inputs, so a single
+read answers "what is in this queue and what is it configured to do":
+
+- `pending_count`: every pending row (the per-actor backlog gauge's own
+  population). `due_pending_count` is the claimable subset, and
+  `oldest_pending_age_s` is the oldest row's age measured from
+  `scheduled_at`, the waiting-since clock, over **all** pending rows.
+- `scheduled_count`: every armed row. `due_scheduled_count` and
+  `oldest_due_scheduled_age_s` are the subset whose `scheduled_at` has
+  already passed: the transient state between a snooze elapsing and the
+  promotion sweep's flip. Future-armed rows are on time and never counted
+  there.
+- `running_count`: in-flight rows.
+- `mode`, `paused_at`, `paused_age_s`, `max_concurrent`,
+  `max_concurrent_per_key`: the stored configuration. A queue with no
+  `queues` row runs on the schema defaults and reads NULL in every one of
+  them; a paused queue always reports its whole pause age, because a pause
+  nobody remembers is the incident the timestamp exists to expose.
+- `held_slots` / `draining_slots`: the queue-cap reservation bucket's
+  occupancy: the slots a job currently holds (the same count the admin
+  queues page reports as capacity in use; an expired lease awaiting
+  reclaim still occupies its row), and the live surplus a shrunken or
+  cleared cap has marked non-reacquirable (it retires as it finishes). A
+  free marked row is not capacity and never counts.
+
+`limit` defaults to `200` and must be within `1..200`
+(`QUEUE_STATUS_COUNTS_LIMIT_CEILING`); anything else raises `ValueError`
+rather than being clamped. The statement reads one row **beyond** the page,
+so the answer carries up to `limit + 1` rows and the caller detects
+truncation as `len(rows) > limit`, never as `len(rows) == limit`, which an
+exactly-at-limit population also satisfies. The fetcher does not slice; the
+overfetch row is the caller's evidence.
+
+This read is bounded and page-shaped by design. The uncapped per-queue
+numbers (utilization, live workers, the oldest due age) stay on
+`fetch_queue_imbalance`, which one page view can afford to read in full.
+
+## 9. Failure windows: `fetch_failure_summary`, `fetch_failure_trend`
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+summary = await fetch_failure_summary(conn, schema="taskq", window=timedelta(hours=24))
+trend = await fetch_failure_trend(
+    conn,
+    schema="taskq",
+    window=INSIGHTS_WINDOWS["24h"],
+    bucket=INSIGHTS_TREND_BUCKETS["24h"],
+)
+```
+
+Both reads count the failure class only: the literal statuses `failed` and
+`crashed`, live rows UNION already-pruned archive rows. Each arm is the
+failure index's own two-branch seek and archived successes are never
+visited. Neither read reports a failure rate against successes: that would
+need an archive scan over every completed job for a denominator the
+alerting rules do not use.
+
+`fetch_failure_summary` always returns **one** row:
+
+- `as_of`: the database clock the comparison was measured on
+  (`statement_timestamp()`), so a caller never needs a second timestamp read
+  and app-clock skew cannot move a window.
+- `current_failed` / `current_crashed`: counts in
+  `[as_of − window, as_of]`.
+- `prior_failed` / `prior_crashed`: the immediately preceding equal window
+  `[as_of − 2 × window, as_of − window)`.
+
+`fetch_failure_trend` bins the same `2 × window` population into a **dense**
+series: one row per bucket, ascending, with empty buckets present at zero
+rather than missing (a gap would read as absent data instead of a quiet
+period). Each row is `bucket_start`, `failed_count`, `crashed_count`. The
+bucket grid is anchored at the read's own `statement_timestamp()`, so the
+newest bucket closes at the instant of the read and the series is generated
+in the database clock domain end to end.
+
+`bucket` must be positive and `ceil(2 × window / bucket)` may not exceed
+200 points; a larger series raises `ValueError` instead of minting an
+unbounded read. When `2 × window` is not a whole multiple of `bucket`, the
+oldest bucket is partial and the count rounds up, so no window sliver is
+dropped. `INSIGHTS_TREND_BUCKETS` names the intended bucket per window
+selector:
+
+| Window (`INSIGHTS_WINDOWS`) | Bucket (`INSIGHTS_TREND_BUCKETS`) | Points |
+|---|---|---|
+| `1h` | `5m` | 24 |
+| `6h` | `30m` | 24 |
+| `24h` | `2h` | 24 |
+| `7d` | `12h` | 28 |
+
+## 10. Open dead-letter summary: `fetch_open_dead_letter_summary`
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+summary = await fetch_open_dead_letter_summary(conn, schema="taskq")
+```
+
+One row describing the **open** dead-letter queue, bounded the same way the
+leader's depth/age gauges sample it (both execute the one statement
+`taskq.dlq` owns, so they share the open-population and oldest-age semantics):
+
+- `open_count`: exact below the cap, and the sampled **floor**
+  (`sample_cap`, default `DEAD_LETTER_DEPTH_SAMPLE_CAP` = 1000) when the
+  open population is larger, matching the backend's bounded summary. The
+  leader gauge publishes its raw look-ahead depth instead, saturating at
+  `DEAD_LETTER_DEPTH_SAMPLE_CAP + 1`.
+- `depth_capped`: whether the open population exceeded the cap. An
+  exactly-at-cap population is complete and reads `False`.
+- `oldest_open_at`: the oldest open episode's entry instant, and
+  `oldest_open_age_s` its age on the database clock. Both are `None` when
+  nothing is open (never a fabricated zero), and the age stays exact even
+  when the depth is truncated: it is its own index read.
+
+Closed episodes (`redriven`, `discarded`, `source_reopened`) never count.
+A schema without the episode table (a pre-`01.00.48` installation) raises
+rather than reporting an empty queue: this read has no migration ledger to
+classify it against, and a missing table must not present as a healthy one.
 
 ## Consuming the metrics: the scaling-operator contract
 
@@ -543,7 +729,7 @@ than it claims.
 as terminal tables — no SQL, no notebook. The command is read-only like
 `taskq doctor` (SELECT-only, exit 0 always) and carries every confound
 documented above into its output: the deferred wait segment is labeled
-with the reschedules-excluded caveat, a no-traffic drain renders
+with the final-leg and operator-snooze caveats, a no-traffic drain renders
 `no traffic in window` (never an eta of 0), over-threshold and starved
 balance rows are marked, and the cron verdict names the runaway trend.
 See [cli.md: taskq insights](cli.md#taskq-insights) for the full column

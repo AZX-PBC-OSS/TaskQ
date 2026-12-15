@@ -7,9 +7,9 @@ redrive/discard/prune writers keeps each module single-responsibility and
 mirrors the ``_reads.py`` / ``_terminal.py`` layout the rest of the backend
 uses.
 
-The open-queue sample statement lives here rather than in the worker's
-leader-sweep bundle so the backend read and the leader's depth/age gauges
-execute one statement (``taskq.backend`` may not import ``taskq.worker``).
+The open-queue sample statement is owned by :mod:`taskq.dlq` (driver-free)
+and re-exported here so the backend read and the leader's depth/age gauges
+execute one statement without either importing the other's package.
 
 Every page is a keyset range over the partial indexes, so a filtered page
 is one index scan with no sort: the predicates and the ``(entered_at,
@@ -36,6 +36,10 @@ from taskq.connections import (
 )
 from taskq.constants import require_schema
 from taskq.dlq import (
+    _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE as _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE,  # pyright: ignore[reportPrivateUsage]  # Why: re-exported so backend and worker callers keep importing one statement; the definition lives in the driver-free taskq.dlq so taskq.insights can share it without pulling asyncpg in.
+)
+from taskq.dlq import (
+    DEAD_LETTER_SAMPLE_PLAN_CONTROLS_SQL,
     DeadLetterEntry,
     DeadLetterFilter,
     DeadLetterPage,
@@ -68,41 +72,6 @@ _INITIAL_MIGRATION_KEY: Final = "01.00.00_01:pre"
 #: a supported pre-``01.00.48`` installation; a ledger with it and no table is
 #: schema drift, which must surface rather than masquerade as "not installed".
 _DEAD_LETTER_MIGRATION_KEY: Final = "01.00.48_01:pre"
-
-#: The open dead-letter queue's depth and oldest-episode age, one statement
-#: so both readings describe the same moment (``$1`` is the caller's
-#: ``sample_cap`` plus one look-ahead row).
-#:
-#: BOTH scalar subqueries are served by ``dead_letter_entries_open_entered_idx``
-#: (partial on ``state = 'open'``, keyed ``entered_at DESC, dead_letter_id DESC``)
-#: and read a bounded number of index tuples: the depth arm stops at the
-#: ``LIMIT`` and the age arm is a ``min()`` the planner answers with one
-#: backward index tuple. The explicit ``ORDER BY`` on the depth arm's index
-#: keys is load-bearing, not decoration: without it the planner answers the
-#: bare ``WHERE state = 'open'`` with a sequential scan once the open
-#: population looks cheap to walk, exactly the unbounded read the cap exists
-#: to prevent (``tests/test_dlq_leader_observability.py`` pins the plan).
-#:
-#: The age arm wraps ``min()`` in a scalar subquery rather than selecting the
-#: aggregate beside the depth count: the MIN/MAX index optimization only
-#: applies to a bare aggregate target, so a same-level
-#: ``EXTRACT(... - min(entered_at))`` would walk the whole open index to
-#: compute the minimum. ``statement_timestamp()`` (stable) is the same
-#: two-clock rule the sibling samplers follow, and the subtraction itself is
-#: one server-side expression, so the age is measured on the database clock.
-#: ``min()`` over an empty population is NULL, which the caller publishes as
-#: no open episode (never a fabricated age).
-_QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE = (
-    "SELECT "
-    "(SELECT count(*) FROM ("
-    'SELECT 1 FROM "{schema}".dead_letter_entries '
-    "WHERE state = 'open' "
-    "ORDER BY entered_at DESC, dead_letter_id DESC "
-    "LIMIT $1) AS capped) AS depth, "
-    "EXTRACT(EPOCH FROM (statement_timestamp() - ("
-    'SELECT min(entered_at) FROM "{schema}".dead_letter_entries '
-    "WHERE state = 'open')))::float8 AS oldest_age_seconds"
-)
 
 _SELECT_COLUMNS: Final = """
 dead_letter_id, source_job_id, source_attempt, source_finished_at,
@@ -270,21 +239,15 @@ async def _dead_letter_summary(
         pool, "dead_letter_summary", acquire_timeout=timeout
     ) as conn:
         async with conn.transaction(readonly=True):
-            # set_config binds; SET LOCAL cannot. force_custom_plan replans
-            # against the tables' CURRENT shape, so a generic plan formed while
-            # the open population was small cannot outlive it. A practically
-            # unbounded LIMIT otherwise prices a bitmap scan plus sort above
-            # the ordered index walk; disable both alternatives for this
-            # transaction. The sort pin also keeps time-ordered UUIDv7 ids on
-            # the open-entered index rather than the narrower open-source one.
-            # All four GUCs reset with the transaction.
+            # set_config binds; SET LOCAL cannot. The plan controls are the
+            # shared transaction-local settings taskq.dlq owns (see their
+            # comment there); the statement timeout rides the same
+            # transaction and resets with it.
             await conn.execute(
-                "SELECT set_config('statement_timeout', $1, true), "
-                "set_config('plan_cache_mode', 'force_custom_plan', true), "
-                "set_config('enable_bitmapscan', 'off', true), "
-                "set_config('enable_sort', 'off', true)",
+                "SELECT set_config('statement_timeout', $1, true)",
                 f"{statement_timeout_ms}ms",
             )
+            await conn.execute(DEAD_LETTER_SAMPLE_PLAN_CONTROLS_SQL)
             try:
                 # The savepoint is what makes the missing-table classification
                 # possible: the failed statement aborts its own subtransaction,

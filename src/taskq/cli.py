@@ -3963,12 +3963,15 @@ def insights(
       `p50`/`p95`/`max` (the wait distribution), `segment`. Wait per
       attempt is `started_at - scheduled_at` (the dispatch claim
       latency). `segment` = `clean` for first-delivery attempts
-      (`snooze_count = 0` and `rate_limit_blocked_count = 0`) — the
+      (`snooze_count = 0` and `rate_limit_blocked_count = 0`), the
       subset a queue-latency SLO is written against; `segment` =
-      `deferred` for rows whose `scheduled_at` a snooze or a rate limit
-      moved forward: RESCHEDULES ARE EXCLUDED from the clean
-      percentiles, and a deferred row's wait measures only the FINAL
-      leg (the deferred time is by construction not in the number).
+      `deferred` for rows carrying a deferral counter (an actor's own
+      `Snooze`, or a rate-limit / reservation denial). Both segments
+      measure only the final leg, so deferred time is excluded from
+      either percentile. Actor and rate-limit RESCHEDULES stay out of
+      the clean percentiles; an operator snooze moves `scheduled_at`
+      the same way but leaves `snooze_count` untouched, so such a row
+      stays `clean` with its deferred time still excluded.
       `--actor` switches to the per-(actor, queue) grouping and keeps
       one actor's rows.
 
@@ -4178,12 +4181,12 @@ async def _insights_wait(
         table.append(cells)
     _insights_table(headers, table)
     typer.echo(
-        "  segment clean = first-delivery attempts (snooze_count = 0 and "
-        "rate_limit_blocked_count = 0); deferred rows' scheduled_at was moved"
+        "  segment clean = zero deferral counters; deferred = an actor Snooze or "
+        "a rate-limit / reservation denial. Both measure only the final leg."
     )
     typer.echo(
-        "  forward by a snooze or rate limit, so their wait covers only the "
-        "final leg; reschedules are excluded from the clean percentiles."
+        "  An operator snooze leaves both counters untouched and stays clean; "
+        "its deferred time is still excluded."
     )
 
 

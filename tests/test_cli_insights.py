@@ -229,22 +229,25 @@ def test_wait_renders_each_segment_labeled(monkeypatch: pytest.MonkeyPatch) -> N
     assert "clean" in plain
     assert "deferred" in plain
     assert "10" in plain and "3" in plain
+    normalized = " ".join(plain.lower().split())
+    assert "operator snooze" in normalized
+    assert "stays clean" in normalized, (
+        "the rendered caveat must say that an operator snooze remains in the clean segment"
+    )
+    assert "deferred time is still excluded" in normalized
 
 
-def test_wait_help_says_reschedules_are_excluded_from_clean() -> None:
-    """The deferred label is only honest if --help says what it excludes:
-    reschedules are not in the clean percentiles, and a deferred row's
-    wait measures only the final leg."""
+def test_wait_help_distinguishes_actor_deferrals_from_operator_snoozes() -> None:
+    """The help ties the deferred segment to its counters and keeps an
+    operator snooze, which increments neither counter, in the clean segment."""
     result = runner.invoke(app, ["insights", "--help"])
 
     assert result.exit_code == 0
     plain = plain_cli_output(result.output).lower()
     assert "deferred" in plain
     assert "clean" in plain
-    assert "reschedule" in plain, (
-        "--help must say that reschedules are excluded from the clean "
-        "percentiles — the deferred label means nothing without it"
-    )
+    assert "operator snooze" in plain
+    assert "snooze_count" in plain
 
 
 def test_wait_actor_flag_switches_to_the_per_actor_grouping(

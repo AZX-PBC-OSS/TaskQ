@@ -45,6 +45,9 @@ from taskq.doctor.fetchers import (
     _read_pg_engine,  # pyright: ignore[reportPrivateUsage]  # Why: the live engine snapshot is the surface under test; a re-implementation would pin a copy.
 )
 from taskq.doctor.pg_engine import pg_engine_findings
+from taskq.insights import (
+    _build_failure_summary_sql,  # pyright: ignore[reportPrivateUsage]  # Why: the hypertable parity check must execute the production failure read, not a restated query.
+)
 from taskq.migrate import apply_pending, discover, list_invalid_indexes, render
 from taskq.settings import WorkerSettings
 from taskq.testing._shared_containers import (
@@ -3539,25 +3542,20 @@ async def test_hypertable_concurrent_drop_requires_fallback_and_rolls_back_on_lo
 # ── The archive failure index on a converted hypertable ───────────────────
 
 
-#: The archived failure history's counts, split at a bounded finished_at
-#: window. Run unchanged against both engines: the archive answers it through
-#: 01.00.56_01's (status, finished_at) index, and the hypertable must count
-#: the same rows its plain-table twin does.
-_FAILURE_WINDOW_COUNTS_SQL = """
-SELECT
-    count(*) FILTER (
-        WHERE finished_at >= statement_timestamp() - $1::interval
-          AND finished_at < statement_timestamp()
-    )::int AS in_window,
-    count(*) FILTER (
-        WHERE finished_at < statement_timestamp() - $1::interval
-    )::int AS before_window
-FROM "{schema}".jobs_archive
-WHERE status IN ('failed', 'crashed')
-"""
-
+#: Run the production current-versus-prior failure summary unchanged against
+#: both engines: the archive answers it through 01.00.56_01's
+#: (status, finished_at) index, and the hypertable must count the same rows its
+#: plain-table twin does. The separate database clocks make ``as_of`` unsuitable
+#: for cross-engine equality, so parity compares the four count columns.
 _FAILURE_WINDOW = timedelta(days=7)
+_FAILURE_COUNT_COLUMNS = (
+    "current_failed",
+    "current_crashed",
+    "prior_failed",
+    "prior_crashed",
+)
 _FAILURE_ARCHIVE_IN_WINDOW = 24
+_FAILURE_ARCHIVE_CRASHED = _FAILURE_ARCHIVE_IN_WINDOW // 4
 _FAILURE_ARCHIVE_BEFORE_WINDOW = 16
 _FAILURE_ARCHIVE_SUCCEEDED = 12
 
@@ -3669,19 +3667,23 @@ async def test_archive_failure_index_applies_to_a_converted_hypertable_and_answe
         await _seed_failure_archive(plain, vanilla, now=now)
         await plain.execute(f'ANALYZE "{vanilla}".jobs_archive')
 
-        hypertable_counts = await conn.fetchrow(
-            _FAILURE_WINDOW_COUNTS_SQL.format(schema=schema), _FAILURE_WINDOW
-        )
-        vanilla_counts = await plain.fetchrow(
-            _FAILURE_WINDOW_COUNTS_SQL.format(schema=vanilla), _FAILURE_WINDOW
-        )
+        hypertable_counts = await conn.fetchrow(_build_failure_summary_sql(schema), _FAILURE_WINDOW)
+        vanilla_counts = await plain.fetchrow(_build_failure_summary_sql(vanilla), _FAILURE_WINDOW)
         assert hypertable_counts is not None and vanilla_counts is not None
-        assert dict(hypertable_counts) == dict(vanilla_counts), (
+        assert tuple(hypertable_counts[column] for column in _FAILURE_COUNT_COLUMNS) == tuple(
+            vanilla_counts[column] for column in _FAILURE_COUNT_COLUMNS
+        ), (
             "the chunked archive answered the failure window differently from "
             f"the plain table: {dict(hypertable_counts)} vs {dict(vanilla_counts)}"
         )
-        assert hypertable_counts["in_window"] == _FAILURE_ARCHIVE_IN_WINDOW
-        assert hypertable_counts["before_window"] == _FAILURE_ARCHIVE_BEFORE_WINDOW
+        assert (hypertable_counts["current_failed"], hypertable_counts["current_crashed"]) == (
+            _FAILURE_ARCHIVE_IN_WINDOW - _FAILURE_ARCHIVE_CRASHED,
+            _FAILURE_ARCHIVE_CRASHED,
+        )
+        assert (hypertable_counts["prior_failed"], hypertable_counts["prior_crashed"]) == (
+            0,
+            0,
+        ), "failures past twice the window must not be counted"
         assert await list_invalid_indexes(conn, schema) == []
 
         # The disable round trip: the staging schema's migrations build the
@@ -3706,11 +3708,11 @@ async def test_archive_failure_index_applies_to_a_converted_hypertable_and_answe
         assert restored_state is not None and restored_state["valid"] is True, (
             "the disable round trip must restore a valid archive failure index"
         )
-        restored_counts = await conn.fetchrow(
-            _FAILURE_WINDOW_COUNTS_SQL.format(schema=schema), _FAILURE_WINDOW
-        )
+        restored_counts = await conn.fetchrow(_build_failure_summary_sql(schema), _FAILURE_WINDOW)
         assert restored_counts is not None
-        assert dict(restored_counts) == dict(vanilla_counts), (
+        assert tuple(restored_counts[column] for column in _FAILURE_COUNT_COLUMNS) == tuple(
+            vanilla_counts[column] for column in _FAILURE_COUNT_COLUMNS
+        ), (
             "the restored plain archive answered the failure window differently "
             f"from the vanilla twin: {dict(restored_counts)} vs {dict(vanilla_counts)}"
         )

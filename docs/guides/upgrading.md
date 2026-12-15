@@ -1315,8 +1315,8 @@ ORDER BY t.tgname;
 ## Archived failure history index (01.00.56)
 
 One pre-phase migration, forward-only, adds the access path behind windowed
-failure summaries and failure trends. No table, column, or constraint changes;
-no reader or writer of `jobs_archive` changes.
+failure summaries and failure trends. No table, column, constraint, or existing
+writer changes; the new failure reads use the index through the planner.
 
 `01.00.56_01` builds `jobs_archive_status_finished_at_idx`:
 

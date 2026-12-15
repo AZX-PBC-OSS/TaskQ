@@ -1482,7 +1482,7 @@ email  deferred      1   5.0s   5.0s  5.0s
 
 * `count` — terminalised attempts in the window.
 * `p50` / `p95` / `max` — the wait distribution's percentiles.
-* `segment` — `clean` = first-delivery attempts (`snooze_count = 0` and `rate_limit_blocked_count = 0`), the subset a queue-latency SLO is written against. `deferred` = rows whose `scheduled_at` a snooze or a rate limit moved forward: **reschedules are excluded from the clean percentiles**, and a deferred row's wait measures only the FINAL leg (the deferred time is by construction not in the number). `started_at - created_at` is NOT their wait — it would fold the operator's own snooze choice into the queue's latency.
+* `segment`: `clean` = first-delivery attempts (`snooze_count = 0` and `rate_limit_blocked_count = 0`), the subset a queue-latency SLO is written against. `deferred` = rows carrying a deferral counter: an actor's own `Snooze`, or a rate-limit / reservation denial. Both segments measure only the final due-to-claim leg, so deferred time is excluded from either percentile. Actor and rate-limit reschedules stay out of the clean percentiles. An operator snooze moves `scheduled_at` the same way but leaves `snooze_count` untouched, so such a row stays `clean` with its deferred time still excluded; `started_at - created_at` is NEVER wait, because it would fold every deferral into the queue's latency.
 
 `--actor ACTOR` switches the statement to the module's per-(actor, queue) grouping and keeps one actor's rows — the plain per-queue read folds every actor's attempts together.
 

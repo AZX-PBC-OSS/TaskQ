@@ -80,6 +80,9 @@ from taskq.constants import (
     RECLAIM_OUTBOX_RETENTION_MULTIPLIER,
     WF_ON_TERMINAL_PENDING_KEY,
 )
+from taskq.insights import (
+    _build_failure_summary_sql,  # pyright: ignore[reportPrivateUsage]  # Why: same as above - pin the production failure statement, not a copy that could drift from it.
+)
 from taskq.worker._leader_shared import (
     _ARCHIVE_CANDIDATE_ACTOR_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: same as above - pin the production statement, not a copy.
     _ARCHIVE_CANDIDATE_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: same.
@@ -1828,29 +1831,17 @@ _FAILURE_IN_WINDOW_FAILED = (_FAILURE_ARCHIVE_IN_WINDOW - _FAILURE_ARCHIVE_CRASH
 _FAILURE_IN_WINDOW_MINUTES = 10_000
 _FAILURE_PAST_WINDOW_MINUTES = 20_161
 
-#: The windowed failure count the fleet's failure summary runs: both branches
-#: of ``jobs UNION ALL jobs_archive`` filtered to the literal failure class
-#: and a finished_at range off the database clock. ``taskq.insights`` owns the
-#: production statement; this pin holds the read shape the archive index is
-#: built for.
-_FAILURE_WINDOW_SQL = """
-SELECT
-    count(*) FILTER (WHERE status = 'failed')::int AS failed_count,
-    count(*) FILTER (WHERE status = 'crashed')::int AS crashed_count
-FROM (
-    SELECT status, finished_at
-    FROM "{schema}".jobs
-    WHERE status IN ('failed', 'crashed')
-      AND finished_at >= statement_timestamp() - $1::interval
-      AND finished_at < statement_timestamp()
-    UNION ALL
-    SELECT status, finished_at
-    FROM "{schema}".jobs_archive
-    WHERE status IN ('failed', 'crashed')
-      AND finished_at >= statement_timestamp() - $1::interval
-      AND finished_at < statement_timestamp()
-) AS window_rows
-"""
+
+def _failure_window_sql(schema: str) -> str:
+    """The fleet's current-versus-prior failure summary, rendered by
+    :mod:`taskq.insights` (the production statement, never a restated copy).
+
+    Its population is ``jobs UNION ALL jobs_archive`` filtered to the literal
+    failure class over ``2 x $1``, so both plan pins are measured against the
+    bound the shipped read actually carries.
+    """
+    return _build_failure_summary_sql(schema)
+
 
 _ARCHIVE_COLUMNS = (
     "id",
@@ -2039,18 +2030,19 @@ async def test_archived_failure_window_rides_the_status_composite_index(
     schema = failure_window_schema
     conn = await asyncpg.connect(pg_dsn)
     try:
-        plan = await _explain_json(
-            conn, _FAILURE_WINDOW_SQL.format(schema=schema), _FAILURE_WINDOW, analyze=True
-        )
+        plan = await _explain_json(conn, _failure_window_sql(schema), _FAILURE_WINDOW, analyze=True)
         _assert_failure_window_branch(
             plan, "jobs_archive", "jobs_archive_status_finished_at_idx", _FAILURE_ARCHIVE_IN_WINDOW
         )
 
-        window = await conn.fetchrow(_FAILURE_WINDOW_SQL.format(schema=schema), _FAILURE_WINDOW)
+        window = await conn.fetchrow(_failure_window_sql(schema), _FAILURE_WINDOW)
         assert window is not None
-        assert (window["failed_count"], window["crashed_count"]) == (
+        assert (window["current_failed"], window["current_crashed"]) == (
             _FAILURE_IN_WINDOW_FAILED,
             _FAILURE_IN_WINDOW_CRASHED,
+        )
+        assert (window["prior_failed"], window["prior_crashed"]) == (0, 0), (
+            "failures past twice the window must not be counted"
         )
     finally:
         await conn.close()
@@ -2065,9 +2057,7 @@ async def test_live_failure_window_rides_the_finished_at_composite_index(
     schema = failure_window_schema
     conn = await asyncpg.connect(pg_dsn)
     try:
-        plan = await _explain_json(
-            conn, _FAILURE_WINDOW_SQL.format(schema=schema), _FAILURE_WINDOW, analyze=True
-        )
+        plan = await _explain_json(conn, _failure_window_sql(schema), _FAILURE_WINDOW, analyze=True)
         _assert_failure_window_branch(plan, "jobs", "jobs_finished_at_idx", _FAILURE_LIVE_IN_WINDOW)
     finally:
         await conn.close()
@@ -2087,7 +2077,7 @@ async def test_failure_window_generic_plan_rides_the_status_composite_indexes(
     conn = await asyncpg.connect(pg_dsn)
     try:
         await conn.execute(
-            f"PREPARE taskq_failure_window (interval) AS {_FAILURE_WINDOW_SQL.format(schema=schema)}"
+            f"PREPARE taskq_failure_window (interval) AS {_failure_window_sql(schema)}"
         )
         await conn.execute("SET plan_cache_mode = force_generic_plan")
         for _ in range(_PREPARE_WARMUPS):

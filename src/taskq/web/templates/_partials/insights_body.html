@@ -62,9 +62,11 @@
     <p class="text-xs text-slate-500 dark:text-slate-400 mb-2">
       Wait is <code>started_at &minus; scheduled_at</code>: how long a completed attempt WAITED before its claim.
       The <strong>clean</strong> and <strong>deferred</strong> segments are deliberately separate rows — they have
-      different SLOs. A deferred row (snoozed or rate-limit-deferred) measures only the final leg: its deferral moved
-      <code>scheduled_at</code> forward, so the deferred time is excluded by construction and the operator's own snooze
-      choice is never folded into queue latency.
+      different SLOs. <strong>deferred</strong> holds rows carrying a deferral counter: an actor's own <code>Snooze</code>
+      or a rate-limit denial. Both segments measure only the final leg; a deferral moved
+      <code>scheduled_at</code> forward, so the deferred time is excluded by construction. An operator snooze moves
+      <code>scheduled_at</code> the same way but leaves <code>snooze_count</code> untouched, so such a row stays in
+      <strong>clean</strong> with its operator-deferred time still excluded.
     </p>
     {% if waits %}
     <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden">
@@ -91,7 +93,7 @@
                 <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-green-100 text-green-700 dark:bg-green-900/40 dark:text-green-300">clean</span>
                 {% else %}
                 <span class="inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300"
-                      title="snoozed or rate-limit-deferred: the measured wait is the FINAL leg only, the deferral is excluded by construction">deferred</span>
+                      title="an actor Snooze or a rate-limit deferral: the measured wait is the FINAL due-to-claim leg only, the deferral is excluded by construction">deferred</span>
                 {% endif %}
               </td>
               <td class="px-4 py-2.5 font-mono text-xs">{{ r.count }}</td>
