@@ -2082,29 +2082,40 @@ def test_extra_form_fields_arrive_as_one_frozen_deduplicated_set(
 
 
 @pytest.mark.parametrize(
-    ("supplied", "expected_error"),
+    ("supplied", "expected_error", "expected_match"),
     [
-        pytest.param("host_csrf_token", TypeError, id="bare-string"),
-        pytest.param(b"host_csrf_token", TypeError, id="bare-bytes"),
-        pytest.param(7, TypeError, id="non-iterable"),
-        pytest.param([123], TypeError, id="non-string-entry"),
-        pytest.param(["host_csrf_token", None], TypeError, id="none-entry"),
-        pytest.param([""], ValueError, id="empty-name"),
-        pytest.param(["host csrf"], ValueError, id="space-in-name"),
-        pytest.param([" host_csrf_token "], ValueError, id="surrounding-whitespace"),
-        pytest.param(["host\tcsrf"], ValueError, id="tab"),
-        pytest.param(["host\ncsrf"], ValueError, id="newline"),
-        pytest.param(["host\x00csrf"], ValueError, id="nul"),
-        pytest.param(["host\x7fcsrf"], ValueError, id="delete-control"),
-        pytest.param(["host\x85csrf"], ValueError, id="c1-control"),
+        pytest.param(
+            "host_csrf_token", TypeError, r"extra_form_fields.*bare str", id="bare-string"
+        ),
+        pytest.param(
+            b"host_csrf_token", TypeError, r"extra_form_fields.*bare bytes", id="bare-bytes"
+        ),
+        pytest.param(7, TypeError, r"extra_form_fields.*iterable", id="non-iterable"),
+        pytest.param([123], TypeError, r"extra_form_fields.*string", id="non-string-entry"),
+        pytest.param(
+            ["host_csrf_token", None], TypeError, r"extra_form_fields.*string", id="none-entry"
+        ),
+        pytest.param([""], ValueError, "extra_form_fields", id="empty-name"),
+        pytest.param(["host csrf"], ValueError, "extra_form_fields", id="space-in-name"),
+        pytest.param(
+            [" host_csrf_token "], ValueError, "extra_form_fields", id="surrounding-whitespace"
+        ),
+        pytest.param(["host\tcsrf"], ValueError, "extra_form_fields", id="tab"),
+        pytest.param(["host\ncsrf"], ValueError, "extra_form_fields", id="newline"),
+        pytest.param(["host\x00csrf"], ValueError, "extra_form_fields", id="nul"),
+        pytest.param(["host\x7fcsrf"], ValueError, "extra_form_fields", id="delete-control"),
+        pytest.param(["host\x85csrf"], ValueError, "extra_form_fields", id="c1-control"),
     ],
 )
 def test_extra_form_fields_rejects_invalid_iterables_and_names(
-    stub_pool: _StubPool, supplied: Any, expected_error: type[Exception]
+    stub_pool: _StubPool,
+    supplied: Any,
+    expected_error: type[Exception],
+    expected_match: str,
 ) -> None:
     """Bare strings, non-iterables, non-string entries, and names outside the
     field-name contract fail here, before a router exists."""
-    with pytest.raises(expected_error, match="extra_form_fields"):
+    with pytest.raises(expected_error, match=expected_match):
         create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
             stub_pool,
             extra_form_fields=supplied,  # type: ignore[arg-type]  # Why: the runtime guard is what this pins; the annotation forbids the value on purpose.

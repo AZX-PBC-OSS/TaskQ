@@ -2023,16 +2023,18 @@ def _validated_extra_form_fields(
     """
     if extra_form_fields is None:
         return frozenset()
-    not_iterable = (
-        "extra_form_fields must be an iterable of form field names, got "
-        f"{type(extra_form_fields).__name__}"
-    )
     if isinstance(extra_form_fields, (str, bytes)):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the runtime guard is the boundary: a bare string would otherwise iterate into single-character field names.
-        raise TypeError(not_iterable)
+        raise TypeError(
+            "extra_form_fields must be a collection of form field names, not a bare "
+            f"{type(extra_form_fields).__name__} (pass e.g. ('csrf_token',))"
+        )
     try:
         names_iterator = iter(extra_form_fields)
     except TypeError as exc:
-        raise TypeError(not_iterable) from exc
+        raise TypeError(
+            "extra_form_fields must be an iterable of form field names, got "
+            f"{type(extra_form_fields).__name__}"
+        ) from exc
     # Consumption is outside the guard: a host iterator's own failure is not
     # evidence that the declaration was non-iterable.
     names = list(names_iterator)
@@ -2211,23 +2213,29 @@ def create_router(
     ``extra_form_fields`` names additional ``POST`` form fields the host submits
     to the three admin routes whose allowlists are strict
     (``/jobs/bulk-cancel``, ``/dead-letters/redrive``, and
-    ``/dead-letters/discard``, which refuse any field they do not declare). Name
+    ``/dead-letters/discard``, which refuse any field they do not declare;
+    ``GET`` list and review routes still reject unknown query parameters). Name
     a host session-bound CSRF hidden field or a middleware-added marker here and
     those submissions are accepted; the operations read only their own declared
-    fields, so a configured name that no operation declares is ignored, never
-    rendered, logged, or audited. TaskQ's own ``csrf_token`` check runs
-    unchanged: naming it (or any other declared field) in this set leaves that
-    field's normal parse, render, and audit semantics exactly as they were, and
-    a configured name does not stand in for the token. The admin renders its
-    own hidden fields (the CSRF token among them) and offers no template
-    override, so the host's field arrives from the host's own page script or
-    from an ASGI middleware - and a middleware that reads the form body is responsible for
-    replaying it downstream. Pass any iterable of names: the router snapshots it
-    into a ``frozenset`` here, so a generator works and mutating the container
-    afterwards changes nothing. A bare string, a non-string entry, or a name
-    that is outside the accepted field-name contract (empty, or carrying
-    whitespace or a control character) raises ``TypeError``/``ValueError`` here,
-    before a router exists.
+    fields, so a configured host-only field's value is ignored (never parsed
+    into a target, rendered back, logged, or written to ``admin_audit``), while
+    its configured name still appears in the ``accepted:`` list of unknown-field
+    ``400`` responses so submission typos remain clear. TaskQ's own
+    ``csrf_token`` check runs unchanged: naming it (or any other declared field)
+    in this set preserves that field's normal parse, target, bound, render, and
+    audit semantics, and a configured name does not stand in for the token.
+    Prefer a host-namespaced name so a future TaskQ release adding an operation
+    field cannot collide with it. The admin renders its own hidden fields (the
+    CSRF token among them) and offers no template override, so the host's field
+    arrives from the host's own page script or from an ASGI middleware, and a
+    middleware that reads the form body is responsible for replaying it
+    downstream. Pass any iterable of names: the router snapshots it into a
+    ``frozenset`` here, so a generator works and mutating the container or
+    reassigning ``bundle.router.extra_form_fields`` afterwards has no effect
+    because routes fix their allowlists at registration time. A bare string, a
+    non-string entry, or a name that is outside the accepted field-name contract
+    (empty, or carrying whitespace or a control character) raises
+    ``TypeError``/``ValueError`` here, before a router exists.
 
     ``enable_workflows`` is the workflow surface switch. ``None`` (the
     default) follows the resolved settings' ``admin_ui_workflows_enabled``
