@@ -726,30 +726,58 @@ function fleetPollScenario() {
     const scroll = domWindow.document.getElementById("fleet-queue-scroll");
     if (scroll) {
         scroll.scrollLeft = 40;
-        scroll.focus();
+    }
+    const focusTargetId = PAYLOAD.focusTargetId || "fleet-queue-scroll";
+    const focusTarget = domWindow.document.getElementById(focusTargetId);
+    if (focusTarget) {
+        focusTarget.focus();
     }
     const focusedBefore = domWindow.document.activeElement.id;
+    const truncationStateBefore = domWindow.document
+        .getElementById("fleet-queue-truncation-state")
+        ?.getAttribute("data-truncated");
     htmx.swap(
         "#fleet-body",
         PAYLOAD.refreshed,
         { swapStyle: "outerHTML" },
         { select: "#fleet-body" }
     );
+    const sameFocusNodeAfter =
+        focusTarget !== null && domWindow.document.activeElement === focusTarget;
+    const truncationStateAfter = domWindow.document
+        .getElementById("fleet-queue-truncation-state")
+        ?.getAttribute("data-truncated");
+    let truncationStateAfterSecond = null;
+    if (PAYLOAD.refreshedSecond) {
+        htmx.swap(
+            "#fleet-body",
+            PAYLOAD.refreshedSecond,
+            { swapStyle: "outerHTML" },
+            { select: "#fleet-body" }
+        );
+        truncationStateAfterSecond = domWindow.document
+            .getElementById("fleet-queue-truncation-state")
+            ?.getAttribute("data-truncated");
+    }
+    const firstFailedCell = domWindow.document.querySelector("details tbody tr td:nth-child(2)");
+    const firstPendingCell = domWindow.document.querySelector(
+        "#fleet-queue-scroll tbody tr td:nth-child(2)"
+    );
     return {
         scrollPresent: scroll !== null,
         scrollTabIndex: scroll ? scroll.getAttribute("tabindex") : null,
         focusedBefore,
         focusedAfter: domWindow.document.activeElement.id,
+        sameFocusNodeAfter,
         activeTagAfter: domWindow.document.activeElement.tagName,
-        detailsOpenAfter: domWindow.document.querySelector("details").open,
-        firstFailedAfter: domWindow.document
-            .querySelector("details tbody tr td:nth-child(2)")
-            .textContent.trim(),
-        firstPendingAfter: domWindow.document
-            .querySelector("#fleet-queue-scroll tbody tr td:nth-child(2)")
-            .textContent.trim(),
+        detailsOpenAfter: details ? domWindow.document.querySelector("details").open : null,
+        firstFailedAfter: firstFailedCell ? firstFailedCell.textContent.trim() : null,
+        firstPendingAfter: firstPendingCell ? firstPendingCell.textContent.trim() : null,
         scrollLeftAfter: domWindow.document.getElementById("fleet-queue-scroll").scrollLeft,
         bodyPresent: domWindow.document.getElementById("fleet-body") !== null,
+        truncationStateBefore,
+        truncationStateAfter,
+        truncationStateAfterSecond,
     };
 }
 

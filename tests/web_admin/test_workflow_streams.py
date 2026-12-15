@@ -1042,6 +1042,11 @@ async def test_the_flow_progress_stream_splits_its_listen_transport_from_its_rea
             id="closed-pool",
         ),
         pytest.param(
+            asyncpg.exceptions.QueryCanceledError,
+            "flow-progress-stream-degraded",
+            id="query-canceled",
+        ),
+        pytest.param(
             AdminPoolUnavailableError,
             "flow-progress-stream-no-pool",
             id="closed-client",
@@ -1404,14 +1409,18 @@ async def test_wf_run_stream_terminates_cleanly_on_a_bounded_pool_timeout(
     [
         asyncpg.exceptions.PostgresConnectionError("connection was closed"),
         asyncpg.exceptions.InterfaceError("connection is closed"),
+        asyncpg.exceptions.QueryCanceledError("canceling statement due to statement timeout"),
         TimeoutError(),
+        OSError("broken pipe"),
         asyncpg.exceptions.CannotConnectNowError("the database system is starting up"),
         asyncpg.exceptions.TooManyConnectionsError("no connection slots"),
     ],
     ids=[
         "connection-lost",
         "interface-error",
+        "query-canceled",
         "timeout",
+        "os-error",
         "cannot-connect-now",
         "too-many-connections",
     ],

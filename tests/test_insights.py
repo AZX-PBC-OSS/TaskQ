@@ -1393,7 +1393,7 @@ async def test_queue_status_counts_reports_the_live_census_and_stored_config(
 
     assert mine["pending_count"] == 3
     assert mine["due_pending_count"] == 2
-    assert 110.0 < mine["oldest_pending_age_s"] < 600.0
+    assert 110.0 < mine["oldest_due_pending_age_s"] < 600.0
     assert mine["scheduled_count"] == 3
     assert mine["due_scheduled_count"] == 2
     assert 290.0 < mine["oldest_due_scheduled_age_s"] < 600.0
@@ -1412,7 +1412,7 @@ async def test_queue_status_counts_reports_the_live_census_and_stored_config(
         "queue",
         "pending_count",
         "due_pending_count",
-        "oldest_pending_age_s",
+        "oldest_due_pending_age_s",
         "scheduled_count",
         "due_scheduled_count",
         "oldest_due_scheduled_age_s",
@@ -1431,8 +1431,8 @@ async def test_queue_status_counts_reports_null_oldest_age_for_future_only_pendi
     matrix: tuple[asyncpg.Connection, str],
 ) -> None:
     """A queue holding only future-dated pending rows (for example after lease
-    reclaim backoff) has no due work yet, so oldest_pending_age_s must be NULL
-    rather than a negative age.
+    reclaim backoff) has no due work yet, so oldest_due_pending_age_s must be
+    NULL rather than a negative age.
     """
     conn, schema = matrix
     q = "future_pending_only_q"
@@ -1452,7 +1452,7 @@ async def test_queue_status_counts_reports_null_oldest_age_for_future_only_pendi
 
     assert mine["pending_count"] == 1
     assert mine["due_pending_count"] == 0
-    assert mine["oldest_pending_age_s"] is None
+    assert mine["oldest_due_pending_age_s"] is None
 
 
 async def test_queue_status_counts_ranks_paused_then_active_before_idle(

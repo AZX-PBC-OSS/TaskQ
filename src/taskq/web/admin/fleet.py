@@ -64,6 +64,7 @@ from taskq.insights import (
     fetch_queue_status_counts,
     fetch_wait_distribution,
 )
+from taskq.obs import get_logger
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
 from taskq.web.admin._constants import (
@@ -86,6 +87,8 @@ from taskq.web.admin._verdicts import queue_verdicts
 
 if TYPE_CHECKING:
     from asyncpg.pool import PoolConnectionProxy
+
+logger = get_logger(__name__)
 
 #: The queue page this snapshot carries: the insights layer's own ceiling, so
 #: the fleet view can never ask for a page the read refuses to answer.
@@ -172,7 +175,7 @@ def _queue_document(
         "draining_slots": int(census["draining_slots"]),
         "pending_count": int(census["pending_count"]),
         "due_pending_count": due_pending_count,
-        "oldest_pending_age_s": census["oldest_pending_age_s"],
+        "oldest_due_pending_age_s": census["oldest_due_pending_age_s"],
         "scheduled_count": int(census["scheduled_count"]),
         "due_scheduled_count": due_scheduled_count,
         "oldest_due_scheduled_age_s": census["oldest_due_scheduled_age_s"],
@@ -247,28 +250,42 @@ async def _read_fleet_snapshot(
     so no seventh clock probe is needed to date it.
     """
     async with pool.acquire() as conn:
-        async with asyncio.timeout(_SNAPSHOT_TIMEOUT_S):
-            summary = await _read(conn, fetch_failure_summary, schema=schema, window=window_delta)
-            trend = await _read(
-                conn,
-                fetch_failure_trend,
+        try:
+            async with asyncio.timeout(_SNAPSHOT_TIMEOUT_S):
+                summary = await _read(
+                    conn, fetch_failure_summary, schema=schema, window=window_delta
+                )
+                trend = await _read(
+                    conn,
+                    fetch_failure_trend,
+                    schema=schema,
+                    window=window_delta,
+                    bucket=INSIGHTS_TREND_BUCKETS[window],
+                )
+                census_rows = await _read(
+                    conn, fetch_queue_status_counts, schema=schema, limit=_QUEUE_PAGE_LIMIT
+                )
+                imbalance_rows = await _read(
+                    conn,
+                    fetch_queue_imbalance,
+                    schema=schema,
+                    worker_liveness_seconds=worker_liveness_seconds,
+                )
+                wait_rows = await _read(
+                    conn, fetch_wait_distribution, schema=schema, window=window_delta
+                )
+                dead_letters = await _read(conn, fetch_open_dead_letter_summary, schema=schema)
+        except TimeoutError as exc:
+            logger.warning(
+                "fleet-snapshot-timeout",
                 schema=schema,
-                window=window_delta,
-                bucket=INSIGHTS_TREND_BUCKETS[window],
+                window=window,
+                timeout_s=_SNAPSHOT_TIMEOUT_S,
             )
-            census_rows = await _read(
-                conn, fetch_queue_status_counts, schema=schema, limit=_QUEUE_PAGE_LIMIT
-            )
-            imbalance_rows = await _read(
-                conn,
-                fetch_queue_imbalance,
-                schema=schema,
-                worker_liveness_seconds=worker_liveness_seconds,
-            )
-            wait_rows = await _read(
-                conn, fetch_wait_distribution, schema=schema, window=window_delta
-            )
-            dead_letters = await _read(conn, fetch_open_dead_letter_summary, schema=schema)
+            raise TimeoutError(
+                f"fleet snapshot timed out after {_SNAPSHOT_TIMEOUT_S:g}s "
+                f"(schema={schema}, window={window})"
+            ) from exc
 
     # Truncation is the caller's evidence, so the census is sliced here: the
     # read overfetches one row and leaves the decision with this page.
@@ -461,6 +478,7 @@ def _console_context(
         "live": live,
         "as_of": document["as_of"],
         "cache_ttl_s": document["cache_ttl_s"],
+        "cache_ttl_label": f"{float(document['cache_ttl_s']):g}s",
         "realtime_mode": realtime_mode,
         "mode_label": mode_label,
         # Both transports are suppressed when the operator pauses (a no-JS

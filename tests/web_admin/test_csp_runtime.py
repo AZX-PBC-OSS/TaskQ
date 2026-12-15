@@ -46,6 +46,8 @@ from fastapi.testclient import TestClient
 from . import ServedPage  # Why: importorskip guard must precede.
 from ._fixtures import STRICT_CSP_ROUTE_URLS
 from .test_fleet_render import (  # pyright: ignore[reportPrivateUsage]  # Why: the populated Fleet fixture owns the scroll regions under test.
+    _census_row,
+    _fleet_pool,
     _Mounted,
     _seeded_console_pool,
 )
@@ -496,10 +498,52 @@ def test_the_fleet_poll_preserves_interactive_table_state() -> None:
     assert result["focusedBefore"] == "fleet-queue-scroll"
     assert result["bodyPresent"] is True
     assert result["focusedAfter"] == "fleet-queue-scroll"
+    assert result["sameFocusNodeAfter"] is True
     assert result["detailsOpenAfter"] is True
     assert result["firstFailedAfter"] == "99"
     assert result["firstPendingAfter"] == "77 / 77"
     assert result["scrollLeftAfter"] == 40
+
+
+def test_the_fleet_poll_preserves_truncation_link_focus_and_toggles_state() -> None:
+    """Focusing the Insights link inside the truncation notice survives a real
+    htmx poll tick, and the sibling state span toggles when the fleet crosses
+    the 200-queue ceiling."""
+    truncated_census = [_census_row(f"queue_{index:03d}") for index in range(201)]
+    mounted = _Mounted(_fleet_pool(census=truncated_census))
+    initial = mounted.page()
+    assert initial.status_code == 200
+
+    # Still truncated on the first poll tick: focus must stay on the Insights link.
+    mounted.bundle.fleet_snapshot_memo.invalidate()
+    refreshed_truncated = mounted.client.get("/", headers={"HX-Request": "true"})
+    assert refreshed_truncated.status_code == 200
+
+    # Drop below the ceiling on the second poll tick: state toggles to false.
+    mounted.pool.scripts["AS draining_slots"] = [_census_row("queue_000")]
+    mounted.bundle.fleet_snapshot_memo.invalidate()
+    refreshed_untruncated = mounted.client.get("/", headers={"HX-Request": "true"})
+    assert refreshed_untruncated.status_code == 200
+
+    result = _report(
+        "fleet-poll",
+        json.dumps(
+            {
+                "html": initial.text,
+                "refreshed": refreshed_truncated.text,
+                "refreshedSecond": refreshed_untruncated.text,
+                "focusTargetId": "fleet-queue-truncation-insights-link",
+            }
+        ),
+        disallow_codegen=False,
+    )["result"]
+
+    assert result["focusedBefore"] == "fleet-queue-truncation-insights-link"
+    assert result["focusedAfter"] == "fleet-queue-truncation-insights-link"
+    assert result["sameFocusNodeAfter"] is True
+    assert result["truncationStateBefore"] == "true"
+    assert result["truncationStateAfter"] == "true"
+    assert result["truncationStateAfterSecond"] == "false"
 
 
 # ── workflows.js ─────────────────────────────────────────────────────────

@@ -193,7 +193,7 @@ _ROW_CONTRACTS: dict[str, list[tuple[str, str]]] = {
         ("queue", "text"),
         ("pending_count", "int4"),
         ("due_pending_count", "int4"),
-        ("oldest_pending_age_s", "float8"),
+        ("oldest_due_pending_age_s", "float8"),
         ("scheduled_count", "int4"),
         ("due_scheduled_count", "int4"),
         ("oldest_due_scheduled_age_s", "float8"),

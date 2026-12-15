@@ -820,7 +820,7 @@ The fleet snapshot as one JSON document: the failure windows and trend, the clai
 
 Returns `400` (a JSON envelope, never an HTML page) for an unknown `window` or any query parameter the endpoint does not declare. Authentication is the router's own: the endpoint inherits the same fail-closed auth dependency as every admin page.
 
-**The read is bounded and it is all-or-nothing.** One connection checkout runs six reads, each in its own `READ ONLY` transaction preceded by a transaction-local `SET LOCAL statement_timeout = '2000ms'`, with a 6 s aggregate snapshot deadline across all six reads (checkout acquisition itself remains governed by `TASKQ_ADMIN_ACQUIRE_TIMEOUT`). The statements are exact aggregates over windows and limits, not row batches, so an overrun aborts instead of holding a long transaction open. Any read failing or exceeding either the 2,000 ms per-statement timeout or the 6 s aggregate snapshot deadline answers `503` with `Retry-After` (the `postgres_unavailable` JSON envelope on `/api/fleet`, or the branded outage page on `/`) and caches nothing. The queue page is capped at 200 rows (the insights layer's own ceiling), ranked paused first, then queues holding work, then idle queues by name, and `queues_truncated` says whether the cap cut anything. The document is memoized per app for five seconds with single-flight sharing, so concurrent viewers cost one snapshot: `cache_age_s` reports how stale the answer is and `cache_ttl_s` the bound.
+**The read is bounded and it is all-or-nothing.** One connection checkout runs six reads, each in its own `READ ONLY` transaction preceded by a transaction-local `SET LOCAL statement_timeout = '2000ms'`, with a 6 s aggregate snapshot deadline across all six reads (checkout acquisition itself remains governed by `TASKQ_ADMIN_ACQUIRE_TIMEOUT`). The statements are exact aggregates over windows and limits, not row batches, so an overrun aborts instead of holding a long transaction open. Mapped connectivity or capacity outages answer `503` (`postgres_unavailable` on `/api/fleet`, or the retrying branded outage page on `/`), statement or aggregate timeouts (`QueryCanceledError` / `TimeoutError`) answer `503` (`postgres_timeout` with `Retry-After: 5` on `/api/fleet`, or the non-retrying branded timeout page on `/`), and ordinary SQL errors remain `500`; failed snapshots cache nothing. The queue page is capped at 200 rows (the insights layer's own ceiling), ranked paused first, then queues holding work, then idle queues by name, and `queues_truncated` says whether the cap cut anything. The document is memoized per app for five seconds with single-flight sharing, so concurrent viewers cost one snapshot: `cache_age_s` reports how stale the answer is and `cache_ttl_s` the bound.
 
 **Document:**
 
@@ -833,7 +833,7 @@ Returns `400` (a JSON envelope, never an HTML page) for an unknown `window` or a
 | `failures.trend` | One entry per bucket over `2 × window`, newest last, each with `bucket_start`, `failed` and `crashed`. Empty buckets are present with zero counts: a missing bucket would read as a gap in the data. |
 | `claim_latency` | The worst queue's clean p95 (`worst_clean_p95_queue`, `worst_clean_p95_s`) plus the exact `clean_count` and `deferred_count` samples across the returned queue rows. A p95 is not an average, so no cross-queue average is invented; `null` when the page carried no clean samples. |
 | `dead_letters` | `open_count` (the sampled floor when truncated), `depth_capped`, `oldest_open_at` and `oldest_open_age_s` (`null` when nothing is open). |
-| `queues` | One entry per queue on the page: stored configuration (`mode`, `paused_at`, `paused_age_s`, `max_concurrent`, `max_concurrent_per_key`), queue-cap occupancy (`held_slots`, `draining_slots`), the status census (`pending_count`, `due_pending_count`, `oldest_pending_age_s`, `scheduled_count`, `due_scheduled_count`, `oldest_due_scheduled_age_s`, `running_count`), the actor-derived capacity facts (`live_workers`, `actor_capacity`, `effective_capacity`, `utilization`, `routed_actor_count`, `uncapped_actor_count`; the two actor counts are `null` when the imbalance read has no row, notably for an idle queue routed only by uncapped actors, rather than a fabricated zero), the wait segments (`clean_latency`, `deferred_latency`, each with `count`, `p50_s`, `p95_s`, `max_s`), and the triage `verdicts` (see the insights page's **Fleet imbalance** above for their meaning). A missing stored cap or an undefined utilization is `null`. |
+| `queues` | One entry per queue on the page: stored configuration (`mode`, `paused_at`, `paused_age_s`, `max_concurrent`, `max_concurrent_per_key`), queue-cap occupancy (`held_slots`, `draining_slots`), the status census (`pending_count`, `due_pending_count`, `oldest_due_pending_age_s`, which is `null` when no pending rows are currently due, `scheduled_count`, `due_scheduled_count`, `oldest_due_scheduled_age_s`, `running_count`), the actor-derived capacity facts (`live_workers`, `actor_capacity`, `effective_capacity`, `utilization`, `routed_actor_count`, `uncapped_actor_count`; the two actor counts are `null` when the imbalance read has no row, notably for an idle queue routed only by uncapped actors, rather than a fabricated zero), the wait segments (`clean_latency`, `deferred_latency`, each with `count`, `p50_s`, `p95_s`, `max_s`), and the triage `verdicts` (see the insights page's **Fleet imbalance** above for their meaning). A missing stored cap or an undefined utilization is `null`. |
 | `queues_truncated` | Whether the 200-queue page cut the fleet. |
 
 ### `GET /admin/history`
@@ -1601,13 +1601,19 @@ The admin surface renders its errors; it does not answer a browser with a bare w
 `setup_admin_state()` installs the handlers on the host app when it publishes the
 bundle's state:
 
-- **Postgres unreachable** (the connection-failure family: `PostgresConnectionError`,
-  `CannotConnectNowError`, `TooManyConnectionsError`, `InterfaceError`, and the
-  socket-level shapes): an operator route renders the branded 503 page — "the queue
-  database is unreachable" — which retries itself at the interval its `Retry-After: 5`
-  announces, so the page comes back on its own when the database does; a machine route
-  answers `503 {"detail": "postgres_unavailable"}` with `Retry-After`. SQL-level errors
-  are NOT in the family: a bad query is a bug (500), not an outage.
+- **Postgres unreachable or saturated** (connectivity and capacity failures:
+  `PostgresConnectionError`, `CannotConnectNowError`, `TooManyConnectionsError`,
+  `InterfaceError`, `ConnectionError`, and socket-level `OSError` shapes): an operator
+  route renders the branded 503 page ("The queue database is unreachable"), which retries
+  itself at the interval its `Retry-After: 5` announces so the page comes back on its own
+  when the database does; a machine route answers `503 {"detail": "postgres_unavailable"}`
+  with `Retry-After: 2`.
+- **Database query or aggregate timeout** (`QueryCanceledError` and `TimeoutError`): an
+  operator route renders a non-retrying branded 503 page ("The database query timed out")
+  with `Retry-After: 5` so an over-budget query does not reload itself in a tight loop; a
+  machine route answers `503 {"detail": "postgres_timeout"}` with `Retry-After: 5`.
+  Ordinary SQL errors (such as missing tables or syntax errors) are NOT in either 503
+  family and remain `500`.
 - **The HTML-wanting 4xxs**: a missing job's `404`, a refused filter's `400` (the detail
   names the accepted set), an unparseable parameter's `422` — each renders the error
   page for a request that wants `text/html`. A refusal is a settled answer, so these

@@ -17,7 +17,7 @@
      hx-swap="outerHTML"
      hx-target="#fleet-body"{% endif %}>
   <p class="text-xs text-slate-500 dark:text-slate-400">
-    Snapshot read <time datetime="{{ as_of | iso_attr }}" title="{{ as_of | iso_attr }}">{{ as_of | time_ago }}</time>, cached up to {{ cache_ttl_s | int }}s.
+    Snapshot read <time datetime="{{ as_of | iso_attr }}" title="{{ as_of | iso_attr }}">{{ as_of | time_ago }}</time>, cached up to {{ cache_ttl_label }}.
     Every window is the trailing <strong>{{ window }}</strong> against the prior <strong>{{ window }}</strong>, measured on the database clock.
     {% if live == "off" %}
     <strong class="text-amber-700 dark:text-amber-300" role="status">Live updates are paused</strong>: this page will not refresh until you resume them.
@@ -212,9 +212,8 @@
         </div>
       </div>
     </div>
-    <p id="fleet-queue-truncation" hx-swap-oob="innerHTML" class="text-xs text-slate-500 dark:text-slate-400 mt-2">
-      {% if queues_truncated %}
-      This page carries the first 200 queues by triage rank; open <a href="{{ base_path }}/insights?window={{ window }}" class="underline">Insights</a> for the uncapped actionable view, or read <code>/api/fleet</code> for the bounded JSON contract.
-      {% endif %}
+    <span id="fleet-queue-truncation-state" hx-swap-oob="outerHTML" data-truncated="{{ 'true' if queues_truncated else 'false' }}"></span>
+    <p id="fleet-queue-truncation" class="fleet-truncation-notice text-xs text-slate-500 dark:text-slate-400 mt-2">
+      This page carries the first 200 queues by triage rank; open <a id="fleet-queue-truncation-insights-link" href="{{ base_path }}/insights?window={{ window }}" class="underline">Insights</a> for the uncapped actionable view, or read <code>{{ base_path }}/api/fleet</code> for the bounded JSON contract.
     </p>
   </section>

@@ -883,8 +883,8 @@ async def test_a_stalled_read_times_out_without_caching_or_leaking_the_bound(
         assert response.status_code == 503, (
             f"a stalled read must answer 503 rather than a document: {response.status_code}"
         )
-        assert response.headers["retry-after"] == "2"
-        assert response.json() == {"detail": "postgres_unavailable"}
+        assert response.headers["retry-after"] == "5"
+        assert response.json() == {"detail": "postgres_timeout"}
         assert (
             await locker.fetchval(
                 "SELECT count(*) FROM pg_locks WHERE relation = $1::regclass "
@@ -901,11 +901,12 @@ async def test_a_stalled_read_times_out_without_caching_or_leaking_the_bound(
 
         page = await _navigate(lab.stall_app, f"/admin/?window={_WINDOW}")
         assert page.status_code == 503, (
-            f"the HTML console must render its branded 503 page on timeout: {page.status_code}"
+            f"the HTML console must render its branded 503 timeout page: {page.status_code}"
         )
         assert page.headers["retry-after"] == "5"
         assert "text/html" in page.headers["content-type"]
-        assert "The queue database is unreachable" in page.text
+        assert "The database query timed out" in page.text
+        assert '<meta http-equiv="refresh"' not in page.text
     finally:
         await locker.execute("ROLLBACK")
         await locker.close()

@@ -421,7 +421,7 @@ read answers "what is in this queue and what is it configured to do":
 
 - `pending_count`: every pending row (the per-actor backlog gauge's own
   population). `due_pending_count` is the claimable subset
-  (`scheduled_at <= statement_timestamp()`), and `oldest_pending_age_s` is
+  (`scheduled_at <= statement_timestamp()`), and `oldest_due_pending_age_s` is
   the oldest **due** pending row's age measured from `scheduled_at` (NULL
   when no pending row is due yet, so a queue holding only future-dated
   pending rows never reports a negative age).
@@ -729,12 +729,14 @@ than it claims.
 ## The operator's terminal surface
 
 `taskq insights [wait|balance|drain|cron|all]` renders this module's rows
-as terminal tables — no SQL, no notebook. The command is read-only like
+as terminal tables without SQL or a notebook. The command is read-only like
 `taskq doctor` (SELECT-only, exit 0 always) and carries every confound
 documented above into its output: the deferred wait segment is labeled
 with the final-leg and operator-snooze caveats, a no-traffic drain renders
-`no traffic in window` (never an eta of 0), over-threshold and starved
-balance rows are marked, and the cron verdict names the runaway trend.
+`no traffic in window` (never an eta of 0), balance rows mark all three
+active fault conditions (`!! promotion stalled`, `!! no capacity`, and
+`!! over threshold`, while paused queues suppress fault markers), and the
+cron verdict names the runaway trend.
 See [cli.md: taskq insights](cli.md#taskq-insights) for the full column
 reference.
 

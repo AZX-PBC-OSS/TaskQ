@@ -107,7 +107,7 @@ def _census_row(queue: str, **overrides: Any) -> StubRecord:
         "queue": queue,
         "pending_count": 0,
         "due_pending_count": 0,
-        "oldest_pending_age_s": None,
+        "oldest_due_pending_age_s": None,
         "scheduled_count": 0,
         "due_scheduled_count": 0,
         "oldest_due_scheduled_age_s": None,
@@ -311,7 +311,7 @@ def test_the_endpoint_serves_the_documented_document() -> None:
                     "email_q",
                     pending_count=4,
                     due_pending_count=3,
-                    oldest_pending_age_s=12.5,
+                    oldest_due_pending_age_s=12.5,
                     scheduled_count=2,
                     running_count=1,
                     mode="round_robin",
@@ -392,7 +392,7 @@ def test_the_endpoint_serves_the_documented_document() -> None:
             "draining_slots": 1,
             "pending_count": 4,
             "due_pending_count": 3,
-            "oldest_pending_age_s": 12.5,
+            "oldest_due_pending_age_s": 12.5,
             "scheduled_count": 2,
             "due_scheduled_count": 0,
             "oldest_due_scheduled_age_s": None,
@@ -758,19 +758,19 @@ def test_each_read_runs_in_its_own_read_only_transaction() -> None:
 
 
 def test_a_failing_read_fails_the_whole_request_and_is_not_cached() -> None:
-    """A statement-timeout cancellation maps to the admin 503 outage envelope,
+    """A statement-timeout cancellation maps to the admin 503 timeout envelope,
     and the next request reads again rather than caching a partial snapshot."""
     mounted = _Mounted(_fleet_pool(failing_fragment=_TREND_FRAGMENT))
 
     first = mounted.fleet()
     assert first.status_code == 503, first.text[:200]
-    assert first.headers["retry-after"] == "2"
-    assert first.json() == {"detail": "postgres_unavailable"}
+    assert first.headers["retry-after"] == "5"
+    assert first.json() == {"detail": "postgres_timeout"}
 
     second = mounted.fleet()
     assert second.status_code == 503, second.text[:200]
-    assert second.headers["retry-after"] == "2"
-    assert second.json() == {"detail": "postgres_unavailable"}
+    assert second.headers["retry-after"] == "5"
+    assert second.json() == {"detail": "postgres_timeout"}
     assert len(mounted.pool.connections) == 2, (
         "a failed snapshot must not be cached: the second request reads again"
     )
@@ -778,14 +778,15 @@ def test_a_failing_read_fails_the_whole_request_and_is_not_cached() -> None:
 
 def test_a_failing_read_renders_the_branded_503_page_and_is_not_cached() -> None:
     """On the HTML console, a statement-timeout cancellation renders the
-    branded 503 outage page with Retry-After and caches nothing."""
+    non-retrying branded 503 timeout page with Retry-After and caches nothing."""
     mounted = _Mounted(_fleet_pool(failing_fragment=_TREND_FRAGMENT))
 
     first = mounted.client.get("/", headers={"accept": "text/html"})
     assert first.status_code == 503, first.text[:200]
     assert first.headers["retry-after"] == "5"
     assert first.headers["content-type"].startswith("text/html")
-    assert "The queue database is unreachable" in first.text
+    assert "The database query timed out" in first.text
+    assert '<meta http-equiv="refresh"' not in first.text
 
     second = mounted.client.get("/", headers={"accept": "text/html"})
     assert second.status_code == 503, second.text[:200]
@@ -796,9 +797,11 @@ def test_a_failing_read_renders_the_branded_503_page_and_is_not_cached() -> None
 
 def test_an_aggregate_snapshot_deadline_returns_503_without_caching(
     monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
 ) -> None:
     """Six sequential reads that overrun the aggregate snapshot deadline return
-    503 with Retry-After, cache nothing, and allow the next request to succeed."""
+    503 postgres_timeout with Retry-After, log the snapshot context, cache
+    nothing, and allow the next request to succeed."""
 
     class _SlowOnceConnection(StubConnection):
         def __init__(self, *, scripts: dict[str, object], delay_s: float) -> None:
@@ -836,8 +839,20 @@ def test_an_aggregate_snapshot_deadline_returns_503_without_caching(
 
     timed_out = mounted.fleet()
     assert timed_out.status_code == 503, timed_out.text[:200]
-    assert timed_out.headers["retry-after"] == "2"
-    assert timed_out.json() == {"detail": "postgres_unavailable"}
+    assert timed_out.headers["retry-after"] == "5"
+    assert timed_out.json() == {"detail": "postgres_timeout"}
+
+    snapshot_logs = [e for e in structlog_capture if e.get("event") == "fleet-snapshot-timeout"]
+    assert len(snapshot_logs) == 1
+    assert snapshot_logs[0]["schema"] == _SCHEMA
+    assert snapshot_logs[0]["window"] == "24h"
+    assert snapshot_logs[0]["timeout_s"] == 0.03
+    admin_timeout_logs = [
+        e for e in structlog_capture if e.get("event") == "admin-postgres-timeout"
+    ]
+    assert len(admin_timeout_logs) == 1
+    assert admin_timeout_logs[0]["error_type"] == "TimeoutError"
+    assert "0.03s" in str(admin_timeout_logs[0]["error"])
 
     recovered = mounted.fleet()
     assert recovered.status_code == 200, recovered.text[:400]
@@ -847,17 +862,24 @@ def test_an_aggregate_snapshot_deadline_returns_503_without_caching(
     )
 
 
-def test_the_snapshot_reports_the_memos_configured_ttl() -> None:
-    """``cache_ttl_s`` reflects the active memo's configured TTL, not a
-    hardcoded module constant."""
+@pytest.mark.parametrize(
+    ("ttl_seconds", "expected_label"),
+    [(12.0, "12s"), (4.9, "4.9s")],
+    ids=["whole-seconds", "fractional-seconds"],
+)
+def test_the_snapshot_reports_the_memos_configured_ttl(
+    ttl_seconds: float, expected_label: str
+) -> None:
+    """``cache_ttl_s`` reflects the active memo's configured TTL, and the HTML
+    label preserves fractional seconds without truncating to an integer."""
     mounted = _Mounted(_fleet_pool())
     mounted.app.state.taskq_fleet_snapshot_memo = FleetSnapshotMemo(
-        ttl_seconds=12.0, clock=_ManualClock()
+        ttl_seconds=ttl_seconds, clock=_ManualClock()
     )
 
     body = mounted.document()
-    assert body["cache_ttl_s"] == 12.0
-    assert "cached up to 12s" in mounted.page().text
+    assert body["cache_ttl_s"] == ttl_seconds
+    assert f"cached up to {expected_label}" in mounted.page().text
 
 
 # ── The queue page cap ──────────────────────────────────────────────────
@@ -1341,6 +1363,8 @@ async def test_an_abandoned_failing_flight_logs_once(
         if event.get("event") == "fleet-snapshot-abandoned-read-failed"
     ]
     assert len(abandoned) == 1
+    assert abandoned[0]["schema"] == _SCHEMA
+    assert abandoned[0]["window"] == "24h"
     assert abandoned[0]["error_type"] == "RuntimeError"
     assert "abandoned cleanup error" in str(abandoned[0]["error"])
 
@@ -1377,8 +1401,45 @@ async def test_an_already_failed_flight_abandoned_before_delivery_logs_once(
         if event.get("event") == "fleet-snapshot-abandoned-read-failed"
     ]
     assert len(abandoned) == 1
+    assert abandoned[0]["schema"] == _SCHEMA
+    assert abandoned[0]["window"] == "24h"
     assert abandoned[0]["error_type"] == "RuntimeError"
     assert "already failed before waiter resumed" in str(abandoned[0]["error"])
+
+
+async def test_an_abandoned_cleanly_cancelled_flight_emits_no_failure_log(
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """When the sole waiter disconnects cleanly and the abandoned flight
+    cancels without raising another error, no abandoned-read warning is logged."""
+    memo = _memo(_ManualClock())
+    pool, _ = _two_pools()
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def wait_until_cancelled(_pool: BoundedPool) -> dict[str, Any]:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        raise AssertionError("unreachable")
+
+    waiter = asyncio.create_task(_snapshot(memo, pool, wait_until_cancelled))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    await asyncio.wait_for(cancelled.wait(), timeout=1.0)
+    await asyncio.sleep(0)
+
+    abandoned = [
+        event
+        for event in structlog_capture
+        if event.get("event") == "fleet-snapshot-abandoned-read-failed"
+    ]
+    assert abandoned == []
 
 
 async def test_a_waiter_delivered_failure_is_not_logged_as_abandoned(
@@ -1631,19 +1692,23 @@ def test_the_root_serves_the_console_with_the_snapshots_own_numbers() -> None:
     assert "0 with at least one verdict" in html
 
 
-def test_the_console_announces_and_enforces_its_queue_page_cap() -> None:
+@pytest.mark.parametrize("base_path", ["", "/admin"], ids=["root-mount", "prefixed-mount"])
+def test_the_console_announces_and_enforces_its_queue_page_cap(base_path: str) -> None:
     """The HTML surface, not only the JSON document, must show the bounded
-    page's 200 rows and tell the operator that the rest of the fleet was cut."""
+    page's 200 rows, carry the mounted prefix in both the Insights link and
+    API path, and mark the truncation state."""
     census = [_census_row(f"queue_{index:03d}") for index in range(201)]
-    mounted = _Mounted(_fleet_pool(census=census))
+    mounted = _Mounted(_fleet_pool(census=census), base_path=base_path)
 
     html = mounted.page().text
 
     assert "queue_199" in html
     assert "queue_200" not in html
+    assert 'id="fleet-queue-truncation-state"' in html
+    assert 'data-truncated="true"' in html
     assert "This page carries the first 200 queues by triage rank" in html
-    assert 'href="/insights?window=24h"' in html
-    assert "<code>/api/fleet</code>" in html
+    assert f'href="{base_path}/insights?window=24h"' in html
+    assert f"<code>{base_path}/api/fleet</code>" in html
     assert "a bounded page: the rest of the fleet is cut at 200 rows" in html
 
 

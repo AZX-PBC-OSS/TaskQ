@@ -37,6 +37,7 @@ import asyncio
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from taskq.obs import get_logger
@@ -109,7 +110,12 @@ class _FleetFlight:
     observed: bool = False
 
 
-def _log_abandoned_failure(task: asyncio.Task[Any]) -> None:
+def _log_abandoned_failure(
+    task: asyncio.Task[Any],
+    *,
+    schema: str,
+    window: str,
+) -> None:
     """Retrieve an abandoned flight's outcome, logging any real failure once.
 
     When every waiter cancels before receiving the flight's result or error,
@@ -124,6 +130,8 @@ def _log_abandoned_failure(task: asyncio.Task[Any]) -> None:
     if exc is not None:
         logger.warning(
             "fleet-snapshot-abandoned-read-failed",
+            schema=schema,
+            window=window,
             error_type=type(exc).__name__,
             error=repr(exc),
             exc_info=exc,
@@ -221,11 +229,16 @@ class FleetSnapshotMemo:
                 current = self._inflight.get(key)
                 if current is flight:
                     del self._inflight[key]
+                log_failure = partial(
+                    _log_abandoned_failure,
+                    schema=facts.schema,
+                    window=facts.window,
+                )
                 if not flight.task.done():
-                    flight.task.add_done_callback(_log_abandoned_failure)
+                    flight.task.add_done_callback(log_failure)
                     flight.task.cancel()
                 else:
-                    _log_abandoned_failure(flight.task)
+                    log_failure(flight.task)
         return snapshot.document, self._age(snapshot)
 
     def _start(

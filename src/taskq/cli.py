@@ -87,6 +87,7 @@ from taskq._text import (
 )
 from taskq._verdicts import (  # pyright: ignore[reportPrivateUsage]  # Why: the CLI and both admin fleet views deliberately share one driver-free verdict contract.
     OVER_CAPACITY,
+    PAUSED,
     PROMOTION_STALLED,
     UNSERVABLE,
     queue_verdicts,
@@ -4210,7 +4211,7 @@ async def _insights_wait(
 
 async def _insights_balance(conn: Any, *, schema: str, queue: str | None) -> None:
     """The `balance` surface: the module's per-queue fleet imbalance, with
-    the over-threshold and starvation shapes marked."""
+    over-threshold, no-capacity, and promotion-stalled faults marked."""
     rows = await fetch_queue_imbalance(conn, schema=schema)
     if queue is not None:
         rows = [r for r in rows if r["queue"] == queue]
@@ -4234,7 +4235,7 @@ async def _insights_balance(conn: Any, *, schema: str, queue: str | None) -> Non
         )
         util_text = "-" if utilization is None else f"{utilization:.2f}"
         flag = ", ".join(
-            _INSIGHTS_BALANCE_MARKERS[v] for v in verdicts if v in _INSIGHTS_BALANCE_MARKERS
+            _INSIGHTS_BALANCE_MARKERS.get(v, f"! {v}") for v in verdicts if v != PAUSED
         )
         age = (
             "-"

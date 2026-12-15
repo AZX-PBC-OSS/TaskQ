@@ -3710,7 +3710,7 @@ async def fleet_lab(ts_dsn: str) -> AsyncIterator[_FleetEngines]:
 
 #: Queue readings computed from the reading statement's own clock.
 _CLOCK_DERIVED_QUEUE_KEYS: frozenset[str] = frozenset(
-    {"oldest_pending_age_s", "oldest_due_scheduled_age_s", "paused_age_s"}
+    {"oldest_due_pending_age_s", "oldest_due_scheduled_age_s", "paused_age_s"}
 )
 
 

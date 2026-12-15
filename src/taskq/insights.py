@@ -1148,11 +1148,10 @@ QUEUE_STATUS_COUNTS_LIMIT_CEILING: Final[int] = 200
 """The largest queue page :func:`fetch_queue_status_counts` will answer.
 
 A module-level ceiling rather than a caller's choice: the read backs one
-operator page per fleet-wide snapshot, and an unbounded page over every
-queue name a deployment ever minted would turn one view into a scan of the
-table's whole name space.  ``limit`` above this raises instead of being
-clamped, so a caller that believes it read 500 queues never renders 200 as
-if that were all of them.
+operator page per fleet-wide snapshot, so capping the returned page size
+bounds the response payload (not the underlying grouped scan work).
+``limit`` above this raises instead of being clamped, so a caller that
+believes it read 500 queues never renders 200 as if that were all of them.
 """
 
 # The queue-cap bucket name expression, composed from the reserved prefix the
@@ -1182,12 +1181,12 @@ _QUEUE_CAP_BUCKET_EXPR = f"'{QUEUE_CONCURRENCY_PREFIX}' || ql.name"
 # * ``running``: in-flight rows through jobs_running_lock_expires_idx
 #   (lock_expires_at) WHERE status = 'running'.
 #
-# ``oldest_pending_age_s`` measures the due pending subset off
+# ``oldest_due_pending_age_s`` measures the due pending subset off
 # ``scheduled_at`` (``scheduled_at <= statement_timestamp()``), matching
 # ``scheduled`` and :func:`fetch_queue_imbalance`: a queue holding only
 # future-dated pending rows (for example after lease reclaim backoff)
 # reports NULL rather than a negative age. Both ``due_pending_count`` and
-# ``oldest_pending_age_s`` use statement_timestamp() (stable), the module's
+# ``oldest_due_pending_age_s`` use statement_timestamp() (stable), the module's
 # two-clock rule.
 #
 # The cap arm walks the ``queues`` table (one row per configured queue, an
@@ -1208,9 +1207,9 @@ _QUEUE_STATUS_COUNTS_SQL = """\
 WITH pending AS (
     SELECT j.queue,
            count(*) AS pending_count,
-           count(*) FILTER (WHERE j.scheduled_at <= statement_timestamp())
+           count(*) FILTER (WHERE {due_now})
                AS due_pending_count,
-           min(j.scheduled_at) FILTER (WHERE j.scheduled_at <= statement_timestamp())
+           min(j.scheduled_at) FILTER (WHERE {due_now})
                AS oldest_due_pending_at
     FROM "{schema}".jobs j
     WHERE j.status = 'pending'
@@ -1219,9 +1218,9 @@ WITH pending AS (
 scheduled AS (
     SELECT j.queue,
            count(*) AS scheduled_count,
-           count(*) FILTER (WHERE j.scheduled_at <= statement_timestamp())
+           count(*) FILTER (WHERE {due_now})
                AS due_scheduled_count,
-           min(j.scheduled_at) FILTER (WHERE j.scheduled_at <= statement_timestamp())
+           min(j.scheduled_at) FILTER (WHERE {due_now})
                AS oldest_due_scheduled_at
     FROM "{schema}".jobs j
     WHERE j.status = 'scheduled'
@@ -1251,7 +1250,7 @@ SELECT u.queue,
        coalesce(p.pending_count, 0)::int AS pending_count,
        coalesce(p.due_pending_count, 0)::int AS due_pending_count,
        EXTRACT(EPOCH FROM statement_timestamp() - p.oldest_due_pending_at)::float8
-           AS oldest_pending_age_s,
+           AS oldest_due_pending_age_s,
        coalesce(s.scheduled_count, 0)::int AS scheduled_count,
        coalesce(s.due_scheduled_count, 0)::int AS due_scheduled_count,
        EXTRACT(EPOCH FROM statement_timestamp() - s.oldest_due_scheduled_at)::float8
@@ -1287,6 +1286,7 @@ def _build_queue_status_counts_sql(schema: str) -> str:
     s = _require_ident(schema)
     return _QUEUE_STATUS_COUNTS_SQL.format(
         schema=s,
+        due_now=_DUE_NOW,
         _QUEUE_CAP_BUCKET_EXPR=_QUEUE_CAP_BUCKET_EXPR,
         _QUEUE_CAP_SLOT_COUNTS_SQL=queue_cap_slot_counts_sql("rs"),
     )
@@ -1304,7 +1304,7 @@ async def fetch_queue_status_counts(
     active queues, then idle ones by name (the page boundary must never
     depend on the cluster's collation, so the tie-break is ``COLLATE "C"``).
 
-    * ``pending_count`` / ``due_pending_count`` / ``oldest_pending_age_s``:
+    * ``pending_count`` / ``due_pending_count`` / ``oldest_due_pending_age_s``:
       every pending row, with the claimable (due) subset and the oldest due
       pending row's age off ``scheduled_at`` (NULL when no pending row is
       due yet, so future-dated pending rows never report a negative age).
