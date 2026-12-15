@@ -321,6 +321,24 @@ async def test_concurrent_first_admissions_never_exceed_the_partition_budget(
         await _release(acquired)
 
 
+def _distinct_stripe_keys(registry: RateLimitRegistry, queue: str) -> tuple[str, str]:
+    """Return two distinct fairness keys that hash to different reconcile stripes."""
+    first_key = "tenant-a"
+    first_lock = registry._partition_reconcile_lock(  # pyright: ignore[reportPrivateUsage]  # Why: deterministic distinct-stripe selection without depending on PYTHONHASHSEED.
+        queue_partition_bucket_name(queue, first_key)
+    )
+    for idx in range(1, 256):
+        candidate = f"tenant-b-{idx}"
+        if (
+            registry._partition_reconcile_lock(  # pyright: ignore[reportPrivateUsage]
+                queue_partition_bucket_name(queue, candidate)
+            )
+            is not first_lock
+        ):
+            return first_key, candidate
+    raise AssertionError("failed to find two keys on distinct reconcile lock stripes")
+
+
 async def test_concurrent_new_partitions_cannot_exceed_the_cardinality_budget(
     module_pg_schema: ModulePgSchema,
     clean_pg_conn: asyncpg.Connection,
@@ -342,6 +360,10 @@ async def test_concurrent_new_partitions_cannot_exceed_the_cardinality_budget(
     async with _pool(module_pg_schema.pg_dsn) as pool:
         registry = RateLimitRegistry()
         _publish(registry, queue, 1)
+        # Ensure the two tenants do not share a reconcile lock stripe; a
+        # same-stripe collision serializes the second task behind the paused
+        # first reconcile rather than exercising concurrent admission.
+        distinct_keys = _distinct_stripe_keys(registry, queue)
         first_reconcile = asyncio.Event()
         second_reconcile_or_denial = asyncio.Event()
         release_reconcile = asyncio.Event()
@@ -382,7 +404,7 @@ async def test_concurrent_new_partitions_cannot_exceed_the_cardinality_budget(
                     worker_id=worker_id,
                 )
             )
-            for key, (job_id, worker_id) in zip(("tenant-a", "tenant-b"), jobs, strict=True)
+            for key, (job_id, worker_id) in zip(distinct_keys, jobs, strict=True)
         ]
         acquired: list[Any] = []
         try:
