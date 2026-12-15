@@ -15,7 +15,11 @@
  *
  * Usage:
  *   node --disallow-code-generation-from-strings strict_csp_runtime.js \
- *        <scenario> '<payload-json>'
+ *        <scenario> ['<payload-json>']
+ *
+ * When the payload argument is omitted, the JSON payload is read from stdin
+ * so large rendered pages (such as a 200-row fleet table) never trip Linux's
+ * 128 KiB per-argument MAX_ARG_STRLEN limit.
  *
  * Scenarios: chrome, alpine, realtime, workflows, fleet-poll, no-config.
  */
@@ -24,7 +28,9 @@ const fs = require("fs");
 const path = require("path");
 
 const SCENARIO = process.argv[2];
-const PAYLOAD = JSON.parse(process.argv[3] || "{}");
+const RAW_PAYLOAD =
+    process.argv[3] !== undefined ? process.argv[3] : fs.readFileSync(0, "utf8");
+const PAYLOAD = JSON.parse(RAW_PAYLOAD.trim() || "{}");
 const STATIC_DIR = PAYLOAD.staticDir;
 
 const report = { scenario: SCENARIO, errors: [] };

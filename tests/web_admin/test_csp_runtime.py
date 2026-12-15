@@ -99,9 +99,10 @@ def _report(scenario: str, payload_json: str, *, disallow_codegen: bool = True) 
     command = [node]
     if disallow_codegen:
         command.append("--disallow-code-generation-from-strings")
-    command.extend([str(_HARNESS), scenario, json.dumps(payload)])
-    result = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell; the harness path and payload are this module's own.
+    command.extend([str(_HARNESS), scenario])
+    result = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell; the harness path and stdin payload are this module's own.
         command,
+        input=json.dumps(payload),
         capture_output=True,
         text=True,
     )
