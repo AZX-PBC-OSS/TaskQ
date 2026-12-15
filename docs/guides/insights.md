@@ -515,7 +515,7 @@ not a configuration choice.
 
 ### The SQL contract is versioned
 
-`taskq.insights.INSIGHTS_CONTRACT_VERSION` (currently **2**) versions the
+`taskq.insights.INSIGHTS_CONTRACT_VERSION` (currently **1**) versions the
 in-database surface the `fetch_*` functions expose: the function set,
 each function's keyword-only parameter names and defaults, and every
 statement's return-row column names and Postgres types. An

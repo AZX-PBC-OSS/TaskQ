@@ -910,9 +910,9 @@ tracked-partition guardrail. The two are different incidents and the counter's
   This is capacity, not a fault. The tenant's next rows are damped out of the
   claim until a holder releases or its lease expires.
 - `reason="key_capacity"`: this worker is at `TASKQ_MAX_PARTITION_RESERVATIONS`
-  and had no idle partition to evict, so it refused a NEW partition. Only an
-  operator unblocks it (raise the guardrail or reduce active fairness-key
-  cardinality).
+  and had no idle partition to evict, so it refused a NEW partition. Idle
+  partitions ageing out can free capacity; an operator can also raise the
+  guardrail or reduce active fairness-key cardinality.
 
 ### Diagnosis
 

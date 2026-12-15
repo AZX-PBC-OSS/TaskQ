@@ -293,9 +293,9 @@ async def _acquire_for_actor_with_denial_retry(
     before, its hint and doctrine unchanged.
 
     Re-raised immediately, never retried: a ``source != "reservation"``
-    denial (a rate limit's own decision), a ``key_capacity`` guardrail (only
-    an operator can admit a new key), and every non-denial exception keep
-    their existing routing.
+    denial (a rate limit's own decision), a ``key_capacity`` guardrail (an
+    immediate retry cannot reclaim an entry for a new key), and every
+    non-denial exception keep their existing routing.
     """
     last_attempt = _denial_retry_attempts(settings)
     for attempt in range(last_attempt + 1):

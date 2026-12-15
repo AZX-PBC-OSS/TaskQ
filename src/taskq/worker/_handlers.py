@@ -1182,8 +1182,8 @@ async def _handle_reservation_class_denied(
     # the outcome of the snooze write below must never be able to lose
     # it. Labeled by source only, bucket names are caller-derived and
     # unbounded, so they are not a dimension (see obs/_otel.py). A
-    # per-partition denial additionally counts and logs against its queue
-    # alone (queue and truncated digest, never the fairness key or bucket)
+    # per-partition denial additionally gets its own counter and event with
+    # the queue and truncated digest (never the fairness key or full bucket),
     # so an operator can tell a saturated tenant from a saturated queue
     # without a per-tenant time series.
     record_reservation_denial(e.bucket_name, e.source)

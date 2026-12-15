@@ -737,8 +737,8 @@ def set_queue_max_concurrent_per_key(
     that stores nothing, exactly as the PostgreSQL seam creates no row for it.
 
     A per-partition cap owns no slot bucket: the queue's ``max_concurrent``
-    bucket is a different budget, and partition buckets are materialised lazily
-    by admission on both backends.
+    bucket is a different budget, and partition buckets are materialised lazily,
+    not by this write.
     """
     _validate_queue_name(queue_name)
     if isinstance(max_concurrent_per_key, bool) or (

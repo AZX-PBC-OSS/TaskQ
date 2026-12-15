@@ -344,14 +344,18 @@ WITH authority AS MATERIALIZED (
 authorized AS MATERIALIZED (
     -- $5 selects which stored budget the bucket is measured against: a queue
     -- cap against max_concurrent, a queue-partition bucket against
-    -- max_concurrent_per_key. A zero-slot drain is authorized after its cap
-    -- was cleared, its queue mode flipped to strict_fifo, or its queues row
-    -- was deleted. $6 narrows an admission-driven retirement drain to that
+    -- max_concurrent_per_key. A queue-cap drain remains fenced against a
+    -- replacement cap: a worker that read a clear must not drain a later
+    -- re-cap's rows. An ordinary partition drain stays authorized after its
+    -- budget vanished; $6 narrows an admission-driven retirement drain to that
     -- still-absent budget, so it cannot drain a replacement cap's new rows.
     SELECT $4::text IS NULL OR (
         $2::int = 0 AND (
-            NOT $6::bool
-            OR (SELECT a.max_concurrent_per_key FROM authority a) IS NULL
+            CASE WHEN $5::bool
+                 THEN NOT $6::bool
+                      OR (SELECT a.max_concurrent_per_key FROM authority a) IS NULL
+                 ELSE (SELECT a.max_concurrent FROM authority a) IS NULL
+            END
         )
     ) OR (
         $2::int > 0
@@ -1437,10 +1441,11 @@ async def sync_slots_with_conn(
 
     A *target* with ``slots=0`` drains its bucket (a cleared cap): every
     existing row is excess, so held rows are marked ``draining`` and free ones
-    leave. A drain is authorized after the budget vanished, whatever its prior
-    value. ``require_absent_partition_budget`` additionally refuses the drain
-    when a replacement partition budget has appeared. Empty *targets* mean no
-    database work at all.
+    leave. A queue-cap drain is refused if a replacement cap has appeared;
+    an ordinary partition drain remains authorized after its budget vanishes.
+    ``require_absent_partition_budget`` applies that same replacement fence to
+    an admission-driven partition retirement. Empty *targets* mean no database
+    work at all.
 
     "Free" / "held" use the same definition as the acquire CTE: a slot row
     with an EXPIRED lease is acquirable, hence deletable; rows with a live

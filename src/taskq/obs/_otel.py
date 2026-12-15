@@ -39,9 +39,9 @@ Metric dimensions are limited to values that are bounded by construction:
   (``worker_id``, ``job_id``, ``schedule_id``) are never dimensions at all --
   see the cardinality note above ``_lock_expires_in_seconds``.
 - ``bucket``: the ``taskq.ratelimit.refund_failures`` emitter's handle
-  name.  For a keyed bucket it embeds a caller-controlled key
-  (``base_name:key``), so it is capped like ``queue`` (see the cardinality
-  note above :func:`_bounded_bucket`).
+  name. For a keyed bucket it embeds a caller-controlled key
+  (``base_name:key``), so it is capped like ``queue``. Queue-partition bucket
+  names always collapse onto ``_other_`` (see :func:`_bounded_bucket`).
 """
 
 import contextlib
@@ -72,7 +72,7 @@ from opentelemetry.trace import Span, StatusCode, Tracer
 from opentelemetry.util.types import Attributes
 
 from taskq._json import sanitize_surrogates
-from taskq.constants import DEAD_LETTER_DEPTH_SAMPLE_CAP
+from taskq.constants import DEAD_LETTER_DEPTH_SAMPLE_CAP, QUEUE_PARTITION_CONCURRENCY_PREFIX
 from taskq.obs._redact_exc import add_exception_event, render_exception
 
 INSTRUMENTATION_NAME: str = "taskq"
@@ -2497,7 +2497,8 @@ _ratelimit_refund_failures = _module_counter(
         "labeled by bucket, backend, and error_type (exception class name, a "
         "closed set; see _resolve_error_type). The bucket label is capped at "
         "the first 100 distinct names per meter, overflow collapses onto "
-        "'_other_'; on rollback/release and cancellation-settlement paths, "
+        "'_other_'; queue-partition buckets always use '_other_'. On "
+        "rollback/release and cancellation-settlement paths, "
         "per-bucket attribution also rides the ratelimit-rollback-failure, "
         "ratelimit-cancel-inflight-timeout, or ratelimit-cancel-inflight-error "
         "log line."
@@ -2648,8 +2649,9 @@ def record_partition_denial(queue: str, reason: str) -> None:
     label-capped (:func:`_bounded_queue`), and ``reason`` is the denial's own
     bounded kind: ``concurrency`` (the partition's budget is fully held, so
     waiting helps) or ``key_capacity`` (this worker is at its tracked-partition
-    guardrail, so only an operator can unblock a NEW partition). The partition
-    itself is deliberately not a dimension: its identity comes from a
+    guardrail, so a NEW partition waits for idle eviction or an operator
+    raising the budget). The partition itself is deliberately not a
+    dimension: its identity comes from a
     caller-controlled fairness key, so a per-tenant label would reintroduce the
     unbounded-cardinality class the queue-label cap exists to prevent.
     Respects ``_otel_enabled``, no-op when False.
@@ -3238,7 +3240,9 @@ def _bounded_cron_actor(actor: str) -> str:
 #: process (the slow-leak shape the registry caps exist to prevent
 #: everywhere else). The same first-N-then-overflow mechanism as ``queue``
 #: bounds it: the first ``_MAX_BUCKET_LABEL_VALUES`` distinct names keep
-#: their own series, later names collapse onto ``_other_``. On rollback/release
+#: their own series, later names collapse onto ``_other_``. Queue-partition
+#: buckets always collapse: their per-tenant names never become metric labels.
+#: On rollback/release
 #: and cancellation-settlement paths, per-bucket attribution also rides the
 #: ``ratelimit-rollback-failure``, ``ratelimit-cancel-inflight-timeout``,
 #: or ``ratelimit-cancel-inflight-error`` log line, where cardinality is free.
@@ -3249,10 +3253,9 @@ _bucket_label_values: set[str] = set()
 
 
 def _bounded_bucket(bucket: str) -> str:
-    """Return *bucket*, or the fixed overflow label once the cap is reached.
-
-    See the cardinality note above.
-    """
+    """Return a bounded bucket label; partition buckets always overflow."""
+    if bucket.startswith(QUEUE_PARTITION_CONCURRENCY_PREFIX):
+        return _BUCKET_LABEL_OVERFLOW
     return _admitted_label_value(
         _bucket_label_values, bucket, _MAX_BUCKET_LABEL_VALUES, _BUCKET_LABEL_OVERFLOW
     )

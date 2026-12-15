@@ -1139,7 +1139,7 @@ class RateLimitRegistry:
 
         *fairness_key* is normalized here and nowhere else
         (``COALESCE(fairness_key, '__null__')``), so the ref always carries the
-        canonical partition identity and the raw key never leaves this frame.
+        canonical partition identity; resolution hashes it into the bucket name.
         """
         policy = self._queue_partition_policies.get(queue)
         if policy is None or policy.max_concurrent_per_key is None:
@@ -2051,9 +2051,9 @@ class RateLimitRegistry:
         window is bounded by the notification, not by this method, which is why
         the operator's cap edit owes the slot table no write.
 
-        Exactly one connection is checked out for the whole pass (at most one
-        fence-refused re-read and two reconciles). A reconcile publishes its
-        registration only after the fenced write succeeds, so a concurrent
+        Exactly one connection is checked out for the whole pass, with two
+        bounded reconcile attempts and a fenced retirement arm. A reconcile
+        publishes its registration only after the fenced write succeeds, so a concurrent
         admission can never reuse an unverified slot count.
         """
         name = queue_partition_bucket_name(ref.queue, ref.normalized_fairness_key)
@@ -2163,9 +2163,10 @@ class RateLimitRegistry:
     ) -> "_PartitionReconcile":
         """Reconcile *name* at *slots*, publishing its registration on success.
 
-        One connection, at most one fence-refused re-read, and at most two
-        reconciles. The caller holds the bucket's bounded lock stripe. The
-        previous registration stays in place until an authorized sync succeeds,
+        One connection and at most two reconcile attempts, each re-reading
+        stale authority before retrying or retiring. The caller holds the
+        bucket's bounded lock stripe. The previous registration stays in place
+        until an authorized sync succeeds,
         so failure cannot expose an unverified budget or roll back another
         reconcile's newer registration. Shared by first materialization and the
         empty-bucket heal.

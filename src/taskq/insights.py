@@ -139,7 +139,7 @@ __all__ = [
 #: function, a new column appended at the end of a row) do not bump the
 #: major version on their own, but a column removed, renamed, retyped or
 #: reordered before an operator's read does.
-INSIGHTS_CONTRACT_VERSION: int = 2
+INSIGHTS_CONTRACT_VERSION: int = 1
 
 
 #: The window selector's closed set — the named ranges every windowed

@@ -39,6 +39,7 @@ from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 import taskq.obs as obs_mod
 import taskq.obs._otel as otel_mod
 from taskq._ids import new_uuid
+from taskq.constants import queue_partition_bucket_name
 
 #: ``(module attribute, metric name, instrument kind, record one sample for
 #: this identity)`` for every instrument whose only dimension was an identity
@@ -179,6 +180,32 @@ def test_partition_counters_label_only_the_queue_and_a_fixed_reason(
     assert [dict(p.attributes or {}) for p in reconciliations] == [  # type: ignore[attr-defined]
         {"queue": "invoices", "outcome": "shrunk"}
     ]
+
+
+def test_partition_refund_failures_collapse_the_partition_bucket_label(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed partition-slot release must not expose its bucket as a label."""
+    reader = InMemoryMetricReader()
+    meter = MeterProvider(metric_readers=[reader]).get_meter("taskq-partition-refund")
+    monkeypatch.setattr(
+        otel_mod,
+        "_ratelimit_refund_failures",
+        meter.create_counter("taskq.ratelimit.refund_failures"),
+    )
+    monkeypatch.setattr(otel_mod, "_otel_enabled", True)
+    bucket = queue_partition_bucket_name("invoices", "customer-42")
+
+    otel_mod.record_ratelimit_refund_failure(bucket, "postgres", error_type="ConnectionError")
+
+    points = _data_points(reader, "taskq.ratelimit.refund_failures")
+    assert len(points) == 1
+    attributes = dict(getattr(points[0], "attributes", None) or {})
+    assert attributes == {
+        "bucket": otel_mod._BUCKET_LABEL_OVERFLOW,  # pyright: ignore[reportPrivateUsage]  # Why: the fixed overflow value is the privacy boundary under test.
+        "backend": "postgres",
+        "error_type": "ConnectionError",
+    }
 
 
 # ── the queue-partition gauges ──────────────────────────────────────

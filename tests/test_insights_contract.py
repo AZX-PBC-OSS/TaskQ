@@ -55,7 +55,7 @@ from taskq.testing._shared_containers import (
 
 #: The contract version this file documents. Bump with
 #: ``INSIGHTS_CONTRACT_VERSION`` in the same commit as the breaking change.
-_CONTRACT_VERSION = 2
+_CONTRACT_VERSION = 1
 
 _PG_IMAGE = os.environ.get("TASKQ_TEST_PG_IMAGE") or "postgres:18-alpine"
 

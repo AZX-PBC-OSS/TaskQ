@@ -498,8 +498,8 @@ class InMemoryBackend:
         self._paused_queues: set[str] = set()
         # The mirror of `queues.max_concurrent_per_key`: a queue absent from
         # this map has no per-partition cap. Keyed by queue name because the
-        # column lives on the queue row; the partition buckets it bounds are
-        # materialised lazily by admission, so they are not stored here.
+        # column lives on the queue row; partition slot rows live in the slot
+        # table, not in this configuration map.
         self._max_concurrent_per_key: dict[str, int] = {}
         self._batches: dict[UUID, BatchRow] = {}
 

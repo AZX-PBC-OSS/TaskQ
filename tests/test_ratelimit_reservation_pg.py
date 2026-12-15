@@ -1764,6 +1764,46 @@ async def test_a_queue_cap_reconcile_reports_a_stale_read_and_writes_nothing(
     )
 
 
+async def test_a_stale_queue_cap_drain_cannot_remove_a_replacement_cap(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+    clean_pg_conn: asyncpg.Connection,
+) -> None:
+    """A clear read before a re-cap must not drain the replacement's slots.
+
+    The worker's refresh can read a cleared cap, then an operator can restore a
+    positive cap before the worker's drain runs. The drain is stale at that
+    point: it must report the bucket and leave the replacement rows usable.
+    """
+    schema = module_pg_schema.schema_name
+    queue = _unique_name()
+    bucket = queue_concurrency_reservation_name(queue)
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".queues (name, max_concurrent) VALUES ($1, 2)',  # Why: the fixture's validated schema name; values are bound.
+        queue,
+    )
+    replacement = await sync_slots_with_conn(
+        module_pg_pool, [SlotSyncTarget(name=bucket, slots=2)], schema=schema
+    )
+    assert len(replacement.inserted) == 2
+
+    stale = await sync_slots_with_conn(
+        module_pg_pool, [SlotSyncTarget.drained(bucket)], schema=schema
+    )
+
+    assert stale.stale_buckets == frozenset({bucket})
+    assert (stale.deleted, stale.skipped_held) == ([], [])
+    rows = await clean_pg_conn.fetch(
+        f'SELECT slot_index, draining FROM "{schema}".reservation_slots '
+        "WHERE bucket_name = $1 ORDER BY slot_index",
+        bucket,
+    )
+    assert [(int(row["slot_index"]), row["draining"]) for row in rows] == [
+        (0, False),
+        (1, False),
+    ]
+
+
 async def test_a_partition_reconcile_measures_the_per_partition_budget(
     module_pg_schema: ModulePgSchema,
     module_pg_pool: asyncpg.Pool,

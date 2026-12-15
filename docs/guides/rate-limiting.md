@@ -791,8 +791,8 @@ shrunken budget, is not occupancy.
 cap: a slot is taken before the actor body runs, and a denial is a capacity
 result, not a failure. `taskq.queue.partition_denials{queue,reason}` separates
 contention (`concurrency`, the budget is fully held, so waiting helps) from this
-worker's own tracked-partition guardrail (`key_capacity`, only an operator can
-admit a new partition).
+worker's own tracked-partition guardrail (`key_capacity`, a new partition waits
+for idle eviction or an operator raising the budget).
 
 The claim-time damper is what keeps a saturated tenant's backlog from consuming
 consumer slots: without it, every one of those rows would be claimed, denied and
