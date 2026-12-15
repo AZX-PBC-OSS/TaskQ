@@ -49,6 +49,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 FROM python:3.13-slim-trixie AS runtime
 
 # Non-root, no home writes, no shell needs beyond the image defaults.
+# Apply Debian security updates in the runtime layer so OS-level fixes
+# (glibc, OpenSSL, libzstd, etc.) are picked up even when upstream base-image
+# rebuilds lag behind Debian security advisories.
 # pip is removed here too: the shipped venv is uv-managed (it carries no
 # pip of its own) and nothing at runtime installs packages, while the base
 # image's pip vendors known-vulnerable copies that no pip release fixes yet
@@ -56,7 +59,10 @@ FROM python:3.13-slim-trixie AS runtime
 # setuptools-70.3.0 code -> CVE-2025-47273). Removing pip is what takes the
 # image's Python surface to zero known HIGHs; re-add only with a pip that
 # vendors fixed copies.
-RUN groupadd --system taskq \
+RUN apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system taskq \
     && useradd --system --gid taskq --home-dir /app --no-create-home --shell /usr/sbin/nologin taskq \
     && pip uninstall --no-cache-dir -y pip
 
