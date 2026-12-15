@@ -10,7 +10,7 @@ import pkgutil
 import re
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -1027,28 +1027,41 @@ def _csrf_route_class(settings: TaskQSettings) -> type[_CsrfRoute]:
 
 
 class AdminRouter(APIRouter):
-    """The admin router, carrying the resolved surface switch and index route name.
+    """The admin router, carrying the resolved configuration its route modules register against.
 
     A route module registers itself from ``register(router)`` and has no other
-    handle on the bundle's resolved configuration, so a switch that decides
-    whether routes exist (the workflow surface: its pages, action routes, the
-    flow progress stream, and the holds feed) is read from here rather than from
-    the raw settings: an explicit ``enable_workflows`` passed to
-    :func:`create_router` overrides ``admin_ui_workflows_enabled``, and every
-    consumer must see that resolved answer.
+    handle on the bundle's resolved configuration, so the answers that decide
+    what a route serves are read from here rather than from the raw settings.
+
+    ``workflows_enabled`` is the workflow surface switch: an explicit
+    ``enable_workflows`` passed to :func:`create_router` overrides
+    ``admin_ui_workflows_enabled``, and every consumer must see that resolved
+    answer.
 
     ``index_route_name`` is the mount-stable name the router's own ``GET /``
     route registers under. The fleet console module registers that route, so the
     name has to exist on the router before the route modules run; the error
     boundary also resolves the router's app-internal mount prefix from it.
+
+    ``extra_form_fields`` is the host's declared set of additional ``POST`` form
+    field names. A route module fixes its strict form-field allowlist when it
+    registers, so the declaration lives on the router rather than on the app's
+    ``app.state``: it then holds however the host wires the app (the legacy
+    manual ``app.state`` wiring included), and no second mount can replace it.
     """
 
     def __init__(
-        self, *, workflows_enabled: bool, index_route_name: str, **router_kwargs: Any
+        self,
+        *,
+        workflows_enabled: bool,
+        index_route_name: str,
+        extra_form_fields: frozenset[str] = frozenset(),
+        **router_kwargs: Any,
     ) -> None:
         super().__init__(**router_kwargs)
         self.workflows_enabled = workflows_enabled
         self.index_route_name = index_route_name
+        self.extra_form_fields = extra_form_fields
 
 
 @dataclass
@@ -1995,6 +2008,50 @@ def _validated_post_auth_dependencies(
     return tuple(dependencies)
 
 
+def _validated_extra_form_fields(
+    extra_form_fields: Iterable[str] | None,
+) -> frozenset[str]:
+    """Snapshot the host's additional form field names into one frozen set.
+
+    One pass over the caller's iterable serves both halves of the contract: a
+    generator works, since it is consumed here and never again, and a caller's
+    later mutation of a list or set they passed cannot change which submissions
+    the router accepts. Names outside the public field-name contract are the
+    host's configuration bug and are refused before a router exists: empty
+    names and names carrying whitespace or control characters would otherwise
+    silently widen the strict allowlists with invalid declarations.
+    """
+    if extra_form_fields is None:
+        return frozenset()
+    not_iterable = (
+        "extra_form_fields must be an iterable of form field names, got "
+        f"{type(extra_form_fields).__name__}"
+    )
+    if isinstance(extra_form_fields, (str, bytes)):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the runtime guard is the boundary: a bare string would otherwise iterate into single-character field names.
+        raise TypeError(not_iterable)
+    try:
+        names_iterator = iter(extra_form_fields)
+    except TypeError as exc:
+        raise TypeError(not_iterable) from exc
+    # Consumption is outside the guard: a host iterator's own failure is not
+    # evidence that the declaration was non-iterable.
+    names = list(names_iterator)
+    for name in names:
+        if not isinstance(name, str):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: same boundary guard: a non-string entry cannot be a form field name.
+            raise TypeError(
+                "every extra_form_fields entry must be a string form field name, got "
+                f"{type(name).__name__}"
+            )
+        # Empty names, whitespace (an ASCII space counts as printable), and
+        # control characters are all refused by the public field-name contract.
+        if not name or any(not ch.isprintable() or ch.isspace() for ch in name):
+            raise ValueError(
+                "extra_form_fields names must be non-empty printable text with no "
+                f"whitespace or control characters, got {name!r}"
+            )
+    return frozenset(names)
+
+
 def create_router(
     pg_pool: asyncpg.Pool | None = None,
     *,
@@ -2003,6 +2060,7 @@ def create_router(
     | None = None,  # Why: redis is an optional dependency (taskq[redis]); only runtime use is `is not None` boolean check, erasure boundary documented per erasure-boundary policy
     auth_dependency: Callable[..., Any] | None = None,
     dependencies: Sequence[params.Depends] | None = None,
+    extra_form_fields: Iterable[str] | None = None,
     base_path: str = "",
     backend: Backend | None = None,
     rate_limit_registry: RateLimitRegistry | None = None,
@@ -2150,6 +2208,27 @@ def create_router(
     is handled by the host's own FastAPI exception handling, because
     ``app.state.taskq_exception_handlers`` is not installed until that call.
 
+    ``extra_form_fields`` names additional ``POST`` form fields the host submits
+    to the three admin routes whose allowlists are strict
+    (``/jobs/bulk-cancel``, ``/dead-letters/redrive``, and
+    ``/dead-letters/discard``, which refuse any field they do not declare). Name
+    a host session-bound CSRF hidden field or a middleware-added marker here and
+    those submissions are accepted; the operations read only their own declared
+    fields, so a configured name that no operation declares is ignored, never
+    rendered, logged, or audited. TaskQ's own ``csrf_token`` check runs
+    unchanged: naming it (or any other declared field) in this set leaves that
+    field's normal parse, render, and audit semantics exactly as they were, and
+    a configured name does not stand in for the token. The admin renders its
+    own hidden fields (the CSRF token among them) and offers no template
+    override, so the host's field arrives from the host's own page script or
+    from an ASGI middleware - and a middleware that reads the form body is responsible for
+    replaying it downstream. Pass any iterable of names: the router snapshots it
+    into a ``frozenset`` here, so a generator works and mutating the container
+    afterwards changes nothing. A bare string, a non-string entry, or a name
+    that is outside the accepted field-name contract (empty, or carrying
+    whitespace or a control character) raises ``TypeError``/``ValueError`` here,
+    before a router exists.
+
     ``enable_workflows`` is the workflow surface switch. ``None`` (the
     default) follows the resolved settings' ``admin_ui_workflows_enabled``
     (``TASKQ_ADMIN_UI_WORKFLOWS_ENABLED``, default ``True``); an explicit
@@ -2256,6 +2335,10 @@ def create_router(
     # configuration bug, and at routing time it would surface as a confusing
     # dependency-resolution error instead of this constructor failure.
     host_dependencies = _validated_post_auth_dependencies(dependencies)
+    # Refused here for the same reason: a bare string would iterate into
+    # single-character names, and an invalid declaration would silently widen
+    # the strict allowlists.
+    resolved_extra_form_fields = _validated_extra_form_fields(extra_form_fields)
 
     normalized_stream_pool = stream_pool
     if (
@@ -2388,6 +2471,7 @@ def create_router(
     router = AdminRouter(
         workflows_enabled=workflows_enabled,
         index_route_name=index_route_name,
+        extra_form_fields=resolved_extra_form_fields,
         route_class=_csrf_route_class(resolved_settings),
         include_in_schema=include_in_schema,
     )

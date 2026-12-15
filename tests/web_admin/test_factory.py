@@ -6,7 +6,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, cast
@@ -2027,6 +2027,102 @@ def test_a_post_auth_dependency_refusal_renders_authenticated_chrome(
     assert response.headers["content-type"].startswith("text/html")
     assert "<nav" in response.text, "authenticated chrome carries the navigation"
     assert 'href="/queues"' in response.text
+
+
+# ── Host extra form fields (``extra_form_fields=``) ─────────────────────
+
+
+def test_admin_router_defaults_to_no_extra_form_fields() -> None:
+    """Direct router construction keeps its previous calling convention."""
+    router = _factory_mod.AdminRouter(
+        workflows_enabled=True,
+        index_route_name="taskq_admin_index",
+    )
+
+    assert router.extra_form_fields == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("supplied", "expected"),
+    [
+        pytest.param(None, frozenset(), id="none"),
+        pytest.param([], frozenset(), id="empty-list"),
+        pytest.param((), frozenset(), id="empty-tuple"),
+        pytest.param(set(), frozenset(), id="empty-set"),
+        pytest.param(["host_csrf_token"], frozenset({"host_csrf_token"}), id="list"),
+        pytest.param(("host_csrf_token",), frozenset({"host_csrf_token"}), id="tuple"),
+        pytest.param({"host_csrf_token"}, frozenset({"host_csrf_token"}), id="set"),
+        pytest.param(
+            frozenset({"host_csrf_token"}), frozenset({"host_csrf_token"}), id="frozenset"
+        ),
+        pytest.param(
+            (name for name in ("host_csrf_token", "host_csrf_token")),
+            frozenset({"host_csrf_token"}),
+            id="generator-deduplicated",
+        ),
+        pytest.param(
+            iter(["X-CSRF-Token", "host.csrf", "_csrf", "host.令牌"]),
+            frozenset({"X-CSRF-Token", "host.csrf", "_csrf", "host.令牌"}),
+            id="one-shot-iterator",
+        ),
+    ],
+)
+def test_extra_form_fields_arrive_as_one_frozen_deduplicated_set(
+    stub_pool: _StubPool, supplied: Any, expected: frozenset[str]
+) -> None:
+    """Whatever iterable the host builds the names from - a generator included,
+    since it is consumed here and never again - arrives as the one immutable set
+    the route modules read when they fix their allowlists."""
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        stub_pool, extra_form_fields=supplied
+    )
+
+    assert isinstance(bundle.router.extra_form_fields, frozenset)
+    assert bundle.router.extra_form_fields == expected
+
+
+@pytest.mark.parametrize(
+    ("supplied", "expected_error"),
+    [
+        pytest.param("host_csrf_token", TypeError, id="bare-string"),
+        pytest.param(b"host_csrf_token", TypeError, id="bare-bytes"),
+        pytest.param(7, TypeError, id="non-iterable"),
+        pytest.param([123], TypeError, id="non-string-entry"),
+        pytest.param(["host_csrf_token", None], TypeError, id="none-entry"),
+        pytest.param([""], ValueError, id="empty-name"),
+        pytest.param(["host csrf"], ValueError, id="space-in-name"),
+        pytest.param([" host_csrf_token "], ValueError, id="surrounding-whitespace"),
+        pytest.param(["host\tcsrf"], ValueError, id="tab"),
+        pytest.param(["host\ncsrf"], ValueError, id="newline"),
+        pytest.param(["host\x00csrf"], ValueError, id="nul"),
+        pytest.param(["host\x7fcsrf"], ValueError, id="delete-control"),
+        pytest.param(["host\x85csrf"], ValueError, id="c1-control"),
+    ],
+)
+def test_extra_form_fields_rejects_invalid_iterables_and_names(
+    stub_pool: _StubPool, supplied: Any, expected_error: type[Exception]
+) -> None:
+    """Bare strings, non-iterables, non-string entries, and names outside the
+    field-name contract fail here, before a router exists."""
+    with pytest.raises(expected_error, match="extra_form_fields"):
+        create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+            stub_pool,
+            extra_form_fields=supplied,  # type: ignore[arg-type]  # Why: the runtime guard is what this pins; the annotation forbids the value on purpose.
+        )
+
+
+def test_an_iterable_failure_keeps_its_own_error(stub_pool: _StubPool) -> None:
+    """A failure inside the host's iterator is not a non-iterable declaration."""
+
+    def broken_names() -> Iterator[str]:
+        yield "host_csrf_token"
+        raise TypeError("host generator failed")
+
+    with pytest.raises(TypeError, match="host generator failed"):
+        create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+            stub_pool,
+            extra_form_fields=broken_names(),
+        )
 
 
 # ── Workflow surface opt-out ────────────────────────────────────────────

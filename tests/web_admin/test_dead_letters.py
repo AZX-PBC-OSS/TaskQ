@@ -35,6 +35,7 @@ from fastapi import FastAPI  # Why: importorskip guard must precede.
 
 from taskq import TaskQ
 from taskq._ids import new_uuid
+from taskq.audit import ACTION_DLQ_DISCARD, ACTION_DLQ_REDRIVE
 from taskq.backend.clock import SystemClock
 from taskq.dlq import (
     DeadLetterEntry,
@@ -914,6 +915,187 @@ async def test_bulk_target_refusals_never_invoke_the_backend(
 
     assert backend.redrive_dead_letters_calls == []
     assert backend.discard_dead_letters_calls == []
+
+
+# ── host form fields on the strict bulk allowlists ──────────────────────
+
+_HOST_FORM_FIELD = "host_csrf_token"
+_HOST_FORM_FIELD_VALUE = "host-token-3f9c72"
+
+#: The two strict bulk mutations, with the fields each operation requires.
+_BULK_REQUESTS: tuple[tuple[str, str, dict[str, str]], ...] = (
+    ("/dead-letters/redrive", ACTION_DLQ_REDRIVE, {"confirm_all_open": "on"}),
+    (
+        "/dead-letters/discard",
+        ACTION_DLQ_DISCARD,
+        {"confirm_all_open": "on", "reason": "obsolete"},
+    ),
+)
+
+
+@pytest.mark.parametrize(
+    ("url", "action", "data"),
+    _BULK_REQUESTS,
+    ids=("redrive", "discard"),
+)
+async def test_a_host_form_field_is_refused_unless_the_router_declares_it(
+    url: str,
+    action: str,
+    data: dict[str, str],
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The strict allowlist stays the default: a field the router was not told
+    about is refused before anything is written."""
+    _enable_redrive(monkeypatch)
+    schema = module_pg_schema.schema_name
+    await _seed_failed_episode(clean_jobs_app.backend)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=clean_jobs_app.backend)
+
+    resp = await _post(app, url, {**data, _HOST_FORM_FIELD: _HOST_FORM_FIELD_VALUE}, token=token)
+
+    assert resp.status_code == 400
+    detail = resp.json()["detail"]
+    assert _HOST_FORM_FIELD in detail
+    assert _HOST_FORM_FIELD_VALUE not in detail
+    assert len(await _open_entries(clean_jobs_app.backend)) == 1
+    assert await _audit_rows(module_pg_pool, schema, action) == []
+
+
+@pytest.mark.parametrize(
+    ("url", "action", "data"),
+    _BULK_REQUESTS,
+    ids=("redrive", "discard"),
+)
+async def test_a_declared_host_form_field_is_accepted_and_never_reaches_the_audit_trail(
+    url: str,
+    action: str,
+    data: dict[str, str],
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A declared name the operation does not read is tolerated and nothing
+    more: the run writes, and the field's value appears in no response and no
+    audit row. An overlapping declared name keeps its normal audit semantics."""
+    _enable_redrive(monkeypatch)
+    schema = module_pg_schema.schema_name
+    await _seed_failed_episode(clean_jobs_app.backend)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(
+        module_pg_pool,
+        schema,
+        backend=clean_jobs_app.backend,
+        extra_form_fields=(_HOST_FORM_FIELD, "reason"),
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        resp = await _post(
+            app, url, {**data, _HOST_FORM_FIELD: _HOST_FORM_FIELD_VALUE}, token=token
+        )
+
+    assert resp.status_code == 200, resp.text[:400]
+    assert _HOST_FORM_FIELD_VALUE not in resp.text
+    assert all(_HOST_FORM_FIELD_VALUE not in value for value in resp.headers.values())
+    assert _HOST_FORM_FIELD_VALUE not in repr(logs)
+    assert await _open_entries(clean_jobs_app.backend) == []
+    [row] = await _audit_rows(module_pg_pool, schema, action)
+    assert _HOST_FORM_FIELD_VALUE not in row["detail"]
+    assert row["reason"] == data.get("reason")
+
+
+@pytest.mark.parametrize(
+    ("url", "action", "data"),
+    _BULK_REQUESTS,
+    ids=("redrive", "discard"),
+)
+async def test_a_declared_host_form_field_leaves_the_operation_gates_live(
+    url: str,
+    action: str,
+    data: dict[str, str],
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tolerating a host field changes nothing else: a submission carrying it
+    still needs TaskQ's own CSRF token and the operation's confirmation."""
+    _enable_redrive(monkeypatch)
+    schema = module_pg_schema.schema_name
+    await _seed_failed_episode(clean_jobs_app.backend)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(
+        module_pg_pool,
+        schema,
+        backend=clean_jobs_app.backend,
+        extra_form_fields=(_HOST_FORM_FIELD, "csrf_token", "confirm_all_open"),
+    )
+    host_field = {_HOST_FORM_FIELD: _HOST_FORM_FIELD_VALUE}
+
+    async with admin_client(app) as client:
+        no_taskq_token = await client.post(url, data={**data, **host_field})
+        client.cookies.set("taskq_csrf_token", token)
+        declined = await client.post(
+            url,
+            data={
+                **data,
+                "csrf_token": token,
+                "confirm_all_open": "false",
+                **host_field,
+            },
+        )
+
+    assert no_taskq_token.status_code == 403
+    assert declined.status_code == 400, "a non-'on' confirmation is not consent to sweep"
+    assert len(await _open_entries(clean_jobs_app.backend)) == 1
+    assert await _audit_rows(module_pg_pool, schema, action) == []
+
+
+@pytest.mark.parametrize(
+    ("url", "action", "data"),
+    _BULK_REQUESTS,
+    ids=("redrive", "discard"),
+)
+async def test_an_undeclared_field_is_refused_and_the_accepted_list_names_the_configured_field(
+    url: str,
+    action: str,
+    data: dict[str, str],
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A typo is still refused, and the refusal names what the route now
+    accepts: the configured host field is part of that answer."""
+    _enable_redrive(monkeypatch)
+    schema = module_pg_schema.schema_name
+    await _seed_failed_episode(clean_jobs_app.backend)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(
+        module_pg_pool,
+        schema,
+        backend=clean_jobs_app.backend,
+        extra_form_fields=(_HOST_FORM_FIELD,),
+    )
+
+    resp = await _post(
+        app,
+        url,
+        {**data, _HOST_FORM_FIELD: _HOST_FORM_FIELD_VALUE, "quuee": "x"},
+        token=token,
+    )
+
+    assert resp.status_code == 400
+    detail = resp.json()["detail"]
+    assert "quuee" in detail
+    assert _HOST_FORM_FIELD in detail
+    assert _HOST_FORM_FIELD_VALUE not in detail
+    assert len(await _open_entries(clean_jobs_app.backend)) == 1
+    assert await _audit_rows(module_pg_pool, schema, action) == []
 
 
 async def test_bulk_all_open_confirmation_reaches_the_backend(

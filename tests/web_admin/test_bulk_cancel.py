@@ -21,7 +21,11 @@ then submit the form it renders. What they pin:
 * the record: one ``admin_audit`` summary row per run against ``job_set``, and a
   ``failed_unknown`` row (no fabricated counts) when the drain fails;
 * the gates: both opt-ins are answered before the CSRF token, and the jobs list
-  offers no link to a page whose only answer would be ``403``.
+  offers no link to a page whose only answer would be ``403``;
+* the host's tolerated form fields: a name the router was told to accept passes
+  the allowlist and is otherwise inert, while an undeclared one still refuses,
+  and a host CSRF middleware that reads and replays the form body reaches the
+  write with its own token beside TaskQ's.
 
 The real-PostgreSQL cases run through the real router over a migrated schema, so
 the review count and the write are the statements production issues.
@@ -34,6 +38,7 @@ import re
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from urllib.parse import parse_qs
 from uuid import UUID
 
 import asyncpg
@@ -45,6 +50,7 @@ pytest.importorskip("jinja2")
 
 import httpx  # Why: the importorskip guards above must precede these imports.
 from fastapi import FastAPI
+from fastapi.responses import PlainTextResponse
 
 from taskq.audit import ACTION_JOB_BULK_CANCEL, REASON_MAX_LENGTH, TARGET_TYPE_JOB_SET
 from taskq.backend._protocol import Backend, BulkCancelResult, JobFilter, JobRow
@@ -723,6 +729,266 @@ async def test_an_undeclared_form_field_is_refused_before_the_write(
     assert "actr" in resp.json()["detail"]
     assert set((await _statuses(module_pg_pool, schema, jobs)).values()) == {"pending"}
     assert await audit_rows(module_pg_pool, schema, ACTION_JOB_BULK_CANCEL) == []
+
+
+# ── host form fields on the strict allowlist ────────────────────────────
+
+_HOST_FORM_FIELD = "host_csrf_token"
+_HOST_FORM_FIELD_VALUE = "host-token-8c41ad"
+_HOST_SESSION_TOKEN = "host-session-7c1d"
+
+
+async def _reviewed_confirmation(app: FastAPI, *, queue: str = "bulkq") -> dict[str, str]:
+    """The confirmation a browser submits, scraped from the review it loaded."""
+    review = await _get(app, f"{_REVIEW_URL}?queue={queue}")
+    assert review.status_code == 200, review.text[:200]
+    return {"queue": queue, "reviewed_digest": _review_digest(review.text), "confirm": "on"}
+
+
+async def test_a_host_form_field_is_refused_unless_the_router_declares_it(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The strict allowlist stays the default: a field the router was not told
+    about is refused before the write."""
+    _enable_bulk_cancel(monkeypatch)
+    schema = module_pg_schema.schema_name
+    jobs = await _seed(clean_jobs_app.backend, queue="bulkq", count=2)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(module_pg_pool, schema, backend=clean_jobs_app.backend)
+
+    resp = await _post(
+        app,
+        _CANCEL_URL,
+        {**await _reviewed_confirmation(app), _HOST_FORM_FIELD: _HOST_FORM_FIELD_VALUE},
+        token=token,
+    )
+
+    assert resp.status_code == 400
+    detail = resp.json()["detail"]
+    assert _HOST_FORM_FIELD in detail
+    assert _HOST_FORM_FIELD_VALUE not in detail
+    assert set((await _statuses(module_pg_pool, schema, jobs)).values()) == {"pending"}
+    assert await audit_rows(module_pg_pool, schema, ACTION_JOB_BULK_CANCEL) == []
+
+
+async def test_a_declared_host_form_field_is_accepted_and_never_reaches_the_audit_trail(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A declared name the operation does not read is tolerated and nothing
+    more: the run cancels, and the field's value appears in no response and no
+    audit row."""
+    _enable_bulk_cancel(monkeypatch)
+    schema = module_pg_schema.schema_name
+    jobs = await _seed(clean_jobs_app.backend, queue="bulkq", count=2)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(
+        module_pg_pool,
+        schema,
+        backend=clean_jobs_app.backend,
+        extra_form_fields=(_HOST_FORM_FIELD,),
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        resp = await _post(
+            app,
+            _CANCEL_URL,
+            {**await _reviewed_confirmation(app), _HOST_FORM_FIELD: _HOST_FORM_FIELD_VALUE},
+            token=token,
+        )
+
+    assert resp.status_code == 200, resp.text[:400]
+    assert _HOST_FORM_FIELD_VALUE not in resp.text
+    assert all(_HOST_FORM_FIELD_VALUE not in value for value in resp.headers.values())
+    assert _HOST_FORM_FIELD_VALUE not in repr(logs)
+    assert set((await _statuses(module_pg_pool, schema, jobs)).values()) == {"cancelled"}
+    [row] = await audit_rows(module_pg_pool, schema, ACTION_JOB_BULK_CANCEL)
+    assert _HOST_FORM_FIELD_VALUE not in row["detail"]
+    assert _HOST_FORM_FIELD_VALUE not in (row["reason"] or "")
+
+
+async def test_a_declared_host_form_field_leaves_the_operation_gates_live(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tolerating a host field changes nothing else: the submission still needs
+    TaskQ's own token, the confirmation, and the digest of the reviewed set."""
+    _enable_bulk_cancel(monkeypatch)
+    schema = module_pg_schema.schema_name
+    jobs = await _seed(clean_jobs_app.backend, queue="bulkq", count=2)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(
+        module_pg_pool,
+        schema,
+        backend=clean_jobs_app.backend,
+        extra_form_fields=(_HOST_FORM_FIELD, "csrf_token", "confirm", "reviewed_digest"),
+    )
+    confirmation = await _reviewed_confirmation(app)
+    host_field = {_HOST_FORM_FIELD: _HOST_FORM_FIELD_VALUE}
+
+    async with admin_client(app) as client:
+        no_taskq_token = await client.post(_CANCEL_URL, data={**confirmation, **host_field})
+        client.cookies.set("taskq_csrf_token", token)
+        unconfirmed = await client.post(
+            _CANCEL_URL, data={"csrf_token": token, "queue": "bulkq", **host_field}
+        )
+        stale_digest = await client.post(
+            _CANCEL_URL,
+            data={"csrf_token": token, **confirmation, "reviewed_digest": "0" * 64, **host_field},
+        )
+
+    assert no_taskq_token.status_code == 403
+    assert unconfirmed.status_code == 422
+    assert stale_digest.status_code == 409
+    assert set((await _statuses(module_pg_pool, schema, jobs)).values()) == {"pending"}
+    assert await audit_rows(module_pg_pool, schema, ACTION_JOB_BULK_CANCEL) == []
+
+
+async def test_an_undeclared_field_is_refused_and_the_accepted_list_names_the_configured_field(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A typo is still refused, and the refusal names what the route now
+    accepts: the configured host field is part of that answer."""
+    _enable_bulk_cancel(monkeypatch)
+    schema = module_pg_schema.schema_name
+    jobs = await _seed(clean_jobs_app.backend, queue="bulkq", count=2)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(
+        module_pg_pool,
+        schema,
+        backend=clean_jobs_app.backend,
+        extra_form_fields=(_HOST_FORM_FIELD,),
+    )
+
+    resp = await _post(
+        app,
+        _CANCEL_URL,
+        {
+            **await _reviewed_confirmation(app),
+            _HOST_FORM_FIELD: _HOST_FORM_FIELD_VALUE,
+            "quuee": "bulkq",
+        },
+        token=token,
+    )
+
+    assert resp.status_code == 400
+    detail = resp.json()["detail"]
+    assert "quuee" in detail
+    assert _HOST_FORM_FIELD in detail
+    assert _HOST_FORM_FIELD_VALUE not in detail
+    assert set((await _statuses(module_pg_pool, schema, jobs)).values()) == {"pending"}
+    assert await audit_rows(module_pg_pool, schema, ACTION_JOB_BULK_CANCEL) == []
+
+
+# ── an embedded host's own CSRF gate around the mount ─────────────────────
+
+
+class _HostSessionCsrfGate:
+    """The host's own session-bound CSRF check wrapped around the admin mount.
+
+    A middleware that inspects a form body has to replay it: it reads the whole
+    body to find its hidden token, and hands the same bytes to the app behind it
+    as the request body.
+    """
+
+    def __init__(self, app: Any, *, token: str) -> None:
+        self.app = app
+        self.token = token
+        self.refusals = 0
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http" or scope["method"] != "POST":
+            await self.app(scope, receive, send)
+            return
+        body = await _read_body(receive)
+        submitted = parse_qs(body.decode("utf-8", "replace")).get(_HOST_FORM_FIELD, [""])[0]
+        if submitted != self.token:
+            self.refusals += 1
+            await PlainTextResponse("host session token refused", status_code=403)(
+                scope, receive, send
+            )
+            return
+        await self.app(scope, _replay_body(body), send)
+
+
+async def _read_body(receive: Any) -> bytes:
+    chunks: list[bytes] = []
+    while True:
+        message = await receive()
+        chunks.append(message.get("body", b""))
+        if not message.get("more_body"):
+            return b"".join(chunks)
+
+
+def _replay_body(body: bytes) -> Any:
+    """A receive channel that serves *body* once, then reports a disconnect."""
+    delivered = False
+
+    async def receive() -> dict[str, Any]:
+        nonlocal delivered
+        if delivered:
+            return {"type": "http.disconnect"}
+        delivered = True
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    return receive
+
+
+async def test_a_host_csrf_gate_accepts_a_declared_field_and_refuses_a_bad_host_token(
+    clean_jobs_app: JobsApp,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The embedded shape end to end: the host's own CSRF middleware reads the
+    body, replays it, and answers its own 403 for a bad token - while a valid
+    host token alongside TaskQ's token reaches the bulk cancel and cancels."""
+    _enable_bulk_cancel(monkeypatch)
+    schema = module_pg_schema.schema_name
+    jobs = await _seed(clean_jobs_app.backend, queue="bulkq", count=2)
+    token = await admin_csrf_token(module_pg_pool, schema)
+    app = admin_app(
+        module_pg_pool,
+        schema,
+        backend=clean_jobs_app.backend,
+        extra_form_fields=(_HOST_FORM_FIELD,),
+    )
+    gate = _HostSessionCsrfGate(app, token=_HOST_SESSION_TOKEN)
+    host = FastAPI()
+    host.mount("/host", gate)
+
+    refused = await _post(
+        host,
+        f"/host{_CANCEL_URL}",
+        {**await _reviewed_confirmation(app), _HOST_FORM_FIELD: "wrong-host-token"},
+        token=token,
+    )
+
+    assert refused.status_code == 403
+    assert gate.refusals == 1
+    assert set((await _statuses(module_pg_pool, schema, jobs)).values()) == {"pending"}
+    assert await audit_rows(module_pg_pool, schema, ACTION_JOB_BULK_CANCEL) == []
+
+    accepted = await _post(
+        host,
+        f"/host{_CANCEL_URL}",
+        {**await _reviewed_confirmation(app), _HOST_FORM_FIELD: _HOST_SESSION_TOKEN},
+        token=token,
+    )
+
+    assert accepted.status_code == 200, accepted.text[:400]
+    assert set((await _statuses(module_pg_pool, schema, jobs)).values()) == {"cancelled"}
+    assert len(await audit_rows(module_pg_pool, schema, ACTION_JOB_BULK_CANCEL)) == 1
 
 
 async def test_a_non_text_status_is_refused_before_the_write(

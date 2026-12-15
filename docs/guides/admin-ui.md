@@ -958,7 +958,9 @@ cannot apply: `actor`, `search`, `fairness_key`, `time_range`, `time_from`, `tim
 target with the confirmation form. `POST` accepts exactly `csrf_token`, `confirm`,
 `reviewed_digest`, `reason`, the mapped operands (`queue`, `status`, `identity_key`, and `tags`),
 and the dropped-filter context named above (`actor`, `search`, `fairness_key`, `time_range`,
-`time_from`, `time_to`, and `error_class`). Any other field is a `400`. The dropped filters remain
+`time_from`, `time_to`, and `error_class`). Any other field is a `400`, except a name the host
+declared through [`extra_form_fields`](#tolerating-your-own-form-fields-on-the-admin-bulk-forms),
+which is tolerated and ignored. The dropped filters remain
 context only and never enter the write predicate. The route re-runs the same probe through the
 same backend, refuses a target above the cap with `409`, and also refuses with `409` when the
 current eligible set's digest differs from the reviewed one the form carried, before writing
@@ -1179,7 +1181,7 @@ Open episodes of the formal dead-letter queue ([ops.md §6](ops.md#6-classifying
 | `POST /admin/dead-letters/redrive` | bulk mutation | Redrives open episodes matching the submitted filters (at most `limit` of them), then re-renders the list with the examined/redriven/refused counts and every workflow retry command. |
 | `POST /admin/dead-letters/discard` | bulk mutation | The discard twin of the bulk redrive, with the operator's reason applied to every closed episode. |
 
-**Bulk targeting is fail-closed.** A bulk form must carry at least one filter predicate or the explicit "ignore filters" confirmation (which targets every open entry and replaces the submitted filters rather than combining with them); an unknown form field, or neither a predicate nor the confirmation, is a `400` — a typo must never widen a bulk operation into an unfiltered sweep. `limit` must be `1`-`1000` (default `100`), and a bulk run examines the newest matching entries, not necessarily the rows visible on a later cursor page, so the response states the run's own bound — and the follow-up forms keep it, so re-running from the response cannot silently narrow the sweep to the page cap. A completed run whose matches were all refusals or already-closed episodes re-renders with its counts (and, for a redrive, the refusal breakdown and retry commands) and writes no audit row.
+**Bulk targeting is fail-closed.** A bulk form must carry at least one filter predicate or the explicit "ignore filters" confirmation (which targets every open entry and replaces the submitted filters rather than combining with them); an unknown form field — one neither the operation nor the host's [`extra_form_fields`](#tolerating-your-own-form-fields-on-the-admin-bulk-forms) declares — or neither a predicate nor the confirmation, is a `400` — a typo must never widen a bulk operation into an unfiltered sweep. `limit` must be `1`-`1000` (default `100`), and a bulk run examines the newest matching entries, not necessarily the rows visible on a later cursor page, so the response states the run's own bound — and the follow-up forms keep it, so re-running from the response cannot silently narrow the sweep to the page cap. A completed run whose matches were all refusals or already-closed episodes re-renders with its counts (and, for a redrive, the refusal breakdown and retry commands) and writes no audit row.
 
 **Response codes for the mutations.** `303` for a successful single mutation, including an idempotent single-entry redrive replay; `200` for a completed bulk summary; `403` when the actions gate or the redrive opt-in is off, or the CSRF token is invalid; `400` for a `request_id` that is not a UUID (the rendered forms always send one, so this only hits a hand-built request); `404` for an unknown id on a single redrive; `409` for a single-entry refusal or a single discard
 that closed nothing (the body names the operator's next verb, including the workflow retry
@@ -1750,6 +1752,7 @@ bundle = create_router(
 | `redis_client` | `redis.asyncio.Redis \| None` | `None` | Optional Redis client. Enables live Redis state on the rate-limits page. |
 | `auth_dependency` | `Callable \| None` | `None` | FastAPI dependency applied to every dynamic route (the `/static/*` assets are exempt so an unauthenticated error page can still load its stylesheet and scripts, and the opt-in bare-prefix redirect is exempt so canonicalizing the mount prefix never authenticates or touches the database). If `None` and the resolved settings' environment is not `dev`/`development`, `create_router()` raises `RuntimeError` when their `admin_ui_require_auth` is true (the default fail-closed posture). Set `TASKQ_ADMIN_UI_REQUIRE_AUTH=false` in the environment cascade, or `admin_ui_require_auth=false` on injected settings, only to allow unauthenticated access behind a reverse proxy. |
 | `dependencies` | `Sequence[Depends] \| None` | `None` | Extra FastAPI dependencies (`Depends(...)` or `Security(...)` entries) run on every dynamic admin route (HTML, JSON, and SSE, plus the nested per-job progress routes), strictly after authentication and before the admin cache dependencies, in the order given. `/static/*` and the opt-in bare-prefix redirect run none of them. Anything but `Depends`/`Security` entries raises `TypeError` at construction. See [Running your own dependencies after authentication](#running-your-own-dependencies-after-authentication). |
+| `extra_form_fields` | `Iterable[str] \| None` | `None` | Additional `POST` form field names to tolerate on the three routes whose allowlists are strict (`/jobs/bulk-cancel`, `/dead-letters/redrive`, `/dead-letters/discard`), such as a session-bound CSRF hidden field your own page or middleware submits. Every operation still reads only its own declared fields, so a name no operation declares is ignored and never rendered, logged, or audited — and TaskQ's own `csrf_token` check still runs, so the extra field never stands in for it. The router snapshots the names at construction, so any iterable works and mutating the container afterwards changes nothing; a bare string, a non-string entry, or a name outside the accepted field-name contract (empty, or carrying whitespace or a control character) raises `TypeError`/`ValueError`. See [Tolerating your own form fields on the admin bulk forms](#tolerating-your-own-form-fields-on-the-admin-bulk-forms). |
 | `base_path` | `str` | `""` | The browser-visible prefix the admin is served under, injected as a Jinja2 global so templates build correct URLs. Pass the same value you mount it at with `app.include_router(bundle.router, prefix=base_path)`. For a [dedicated sub-application](#mounting-as-a-dedicated-sub-application) (`parent.mount("/admin", sub_app)`) it is still the browser-visible mount prefix (`"/admin"`), even though the router sits at the sub-app's root. Behind a proxy that adds a prefix, keep `base_path` as the path the browser sees and let the ASGI `root_path` carry the proxy's prefix. |
 | `backend` | `Backend \| None` | `None` | Optional pre-built `Backend` to reuse — from a `TaskQ` client, read its read-only `tq.backend` accessor. When `None`, **no Backend is built**: `app.state.taskq_backend` stays `None`; with admin actions enabled, the backend-mediated mutation routes (`jobs/{id}/cancel`, `jobs/{id}/retry`, `jobs/{id}/snooze`, `jobs/bulk-cancel`, `schedules/{id}/run`, the dead-letter `dead-letters/...` redrive/discard routes) answer `503` (the actions-disabled gate answers `403` first), and the pages hide their buttons (the bundle is what the templates read). Pool-only mounts (`backend=None`, including the read-only standalone server) and concrete `PostgresBackend` deployments have the dead-letter read pages (`/dead-letters`, detail, and bulk-mutation re-renders) served through the shared bounded PostgreSQL read adapter over the admin `pg_pool` under the bundle's `schema`, honoring `TASKQ_ADMIN_ACQUIRE_TIMEOUT`; concrete `PostgresBackend` mutations are wrapped so every pool checkout is bounded without mutating the supplied backend (non-PostgreSQL backends such as `InMemoryBackend` pass through verbatim). A concrete `PostgresBackend` whose `backend.schema != schema` raises `ValueError` at `create_router()` construction or `setup_admin_state()` readiness (schema equality is enforced at construction and readiness, not re-checked on a later mid-life `app.state.taskq_backend` swap). Pass an explicit Backend to enable mutations — `create_router` never constructs one from `pg_pool`/`schema`; the `taskq ui serve` command passes one itself when `TASKQ_ADMIN_ACTIONS_ENABLED=true`. |
 | `rate_limit_registry` | `RateLimitRegistry \| None` | `None` | Optional owned `RateLimitRegistry` the admin pages read configured primitives from — pass the API-process instance in a multi-process deployment. Default `None` resolves to the module singleton, so same-process behavior is unchanged. |
@@ -2149,6 +2152,47 @@ before the admin's dynamic dependencies, so it costs no authentication and no
 database query, and a query string carrying a CR/LF (raw or percent-encoded)
 or bytes that are not UTF-8 is refused with `400` instead of being echoed
 into `Location`.
+
+### Tolerating your own form fields on the admin bulk forms
+
+Three admin `POST` routes refuse any form field they do not declare, so a mistyped filter cannot
+silently widen a mutation: `POST /jobs/bulk-cancel`, `POST /dead-letters/redrive`, and
+`POST /dead-letters/discard`. A host that guards its own pages with a session-bound CSRF token
+submits one hidden field more than the admin renders, so declare its name:
+
+```python no-exec — not executed: fragment, names bound by an earlier fence
+bundle = create_router(
+    pg_pool,
+    schema="taskq",
+    auth_dependency=require_operator,
+    base_path="/admin",
+    extra_form_fields=("host_csrf_token",),
+)
+```
+
+Any iterable of names works, and the router snapshots it at construction: a generator is consumed
+once, and mutating your list afterwards changes nothing. A bare string, a non-string entry, or a
+name outside the accepted field-name contract (empty, or carrying whitespace or a control
+character) raises `TypeError`/`ValueError` here rather than silently widening the allowlists. The names live on the
+router, so every supported wiring honours them — including an app you wire by hand through
+`app.state` instead of calling `setup_admin_state()`.
+
+What the declaration does and does not change:
+
+- **Your token does not replace TaskQ's.** `validate_csrf` still requires the `taskq_csrf_token`
+  cookie and the submitted `csrf_token`, so keep rendering that hidden field. `extra_form_fields`
+  widens what a submission may *carry*, never what TaskQ *checks*.
+- **The field is ignored.** Each operation reads only the fields it declares, so a configured name
+  no operation declares is never parsed into a target, never rendered back, never logged, and never
+  written to an `admin_audit` row.
+- **Naming a declared field changes nothing.** `extra_form_fields=("reason",)` leaves `reason` with
+  its normal parse, render, and audit semantics — and that includes the audit trail recording its
+  value, so do not name a field whose value the audit trail should not hold.
+
+The admin's pages render their own hidden fields — the CSRF token among them — and offer no
+template-override seam, so the extra field arrives from your own script on the mounted page or from
+an ASGI middleware that rewrites the request body. A middleware that reads the form body must
+replay it downstream: the routes call `request.form()` after it runs.
 
 ### Adding your own CSRF-protected form routes
 
