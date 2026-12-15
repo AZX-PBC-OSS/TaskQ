@@ -935,6 +935,15 @@ class ReservationUnavailable(TaskQError):
     unchanged, do not use a truthiness coalesce
     (``x or DEFAULT_RESERVATION_BACKOFF``) because ``timedelta(0)`` is falsy
     and would be wrongly replaced.
+
+    ``reason`` distinguishes slot contention from a registry guardrail.
+    ``concurrency`` is the ordinary shape: the bucket exists and every slot is
+    held, so the denial clears when a holder releases. ``key_capacity`` is the
+    registry's own guardrail on tracked keyed or partition entries
+    (``max_keyed_reservations``, ``max_keyed_rate_limits``,
+    ``max_partition_reservations``): no idle entry is currently reclaimable,
+    so an immediate local retry cannot admit a NEW key. A later retry may
+    succeed after entries age out or the operator raises the budget.
     """
 
     def __init__(
@@ -943,6 +952,7 @@ class ReservationUnavailable(TaskQError):
         retry_after: timedelta,
         *,
         source: Literal["reservation", "rate_limit"] = "reservation",
+        reason: Literal["concurrency", "key_capacity"] = "concurrency",
     ) -> None:
         if retry_after < timedelta(0):
             raise ValueError(f"retry_after must be non-negative, got {retry_after!r}")
@@ -950,6 +960,7 @@ class ReservationUnavailable(TaskQError):
         self.bucket_name = bucket_name
         self.retry_after = retry_after
         self.source = source
+        self.reason = reason
 
 
 @dataclass(frozen=True, slots=True)

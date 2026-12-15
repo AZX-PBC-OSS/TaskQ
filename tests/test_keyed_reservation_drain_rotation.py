@@ -125,9 +125,11 @@ async def _materialize(
     settings: WorkerSettings,
 ) -> str:
     """Register a keyed bucket and create its rows without acquiring a slot."""
-    return await reg._resolve_reservation_name(  # pyright: ignore[reportPrivateUsage]  # Why: materializing a keyed bucket without acquiring, matching test_keyed_reservation_self_heal.py's pattern.
+    name = await reg._resolve_reservation_name(  # pyright: ignore[reportPrivateUsage]  # Why: materializing a keyed bucket without acquiring, matching test_keyed_reservation_self_heal.py's pattern.
         ref, payload=_SessionPayload(session_id="s1"), pg_pool=pool, settings=settings
     )
+    assert name is not None, "a KeyedReservationRef always resolves to a concrete name"
+    return name
 
 
 def _seed_idle(reg: RateLimitRegistry, *buckets: str) -> None:

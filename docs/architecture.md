@@ -1173,9 +1173,11 @@ to `strict_fifo` within that cohort. See [guides/jobs-clients.md](guides/jobs-cl
 ### Common CTE structure
 
 Both variants are rendered from one shared template (`_DISPATCH_SQL_TEMPLATE`);
-the only per-mode differences are the label-routed keys enumeration, the
-`fairness_rank` the two candidate arms produce, and the `ORDER BY` prefixes in
-`ranked` and `eligible_candidates`. The full pipeline, in statement order:
+the per-mode differences are the label-routed keys enumeration, the
+round-robin-only `partition_headroom` CTE (and its `repend_capacity`
+routing-queue projection), the `fairness_rank` the two candidate arms produce,
+and the `ORDER BY` prefixes in `ranked` and `eligible_candidates`. The full
+pipeline, in statement order:
 
 ```
 params               → $1 queues (pause-filtered: paused queues leave the array
@@ -1201,6 +1203,9 @@ reservation_headroom → per-actor MIN of acquirable slots across that actor's h
                        STATIC reservation buckets
 queue_cap_headroom   → per-(actor, queue) MIN of acquirable slots across held
                        QUEUE-CAP buckets
+partition_headroom   → (round_robin only) per-partition remaining
+                       max_concurrent_per_key budget across polled queues,
+                       read from reservation_slots_partition_held_idx
 per_actor_capacity   → label-routed per-actor residual: max_concurrent − in_flight
                        (or limit_n when uncapped), LEAST-ed with static reservation
                        headroom
@@ -1232,7 +1237,12 @@ depth-proportional even though execution stops at the bound, which arms JIT),
 and the ADMISSION window (`residual * oversample`, re-imposed one level up over
 the bounded probe output by a rank-window cut). Label-routed probes first
 LEAST the residual with that `(actor, queue)` pair's queue-cap headroom; the
-re-pended residual already includes its assignment queue's headroom. The rank
+re-pended residual already includes its assignment queue's headroom. On
+`round_robin` queues carrying `max_concurrent_per_key`, the `partition_headroom`
+CTE computes each active partition's remaining budget from
+`reservation_slots_partition_held_idx`, and both arms fold `ph.headroom` into
+that same `LEAST` (an absent row leaves `ph.headroom` NULL, which `LEAST`
+ignores so a never-held partition takes its first claim immediately). The rank
 cut sits before `identity_dedup` deliberately, so identity-duplicate rows do not
 widen the window.
 
@@ -1321,7 +1331,9 @@ described in invariant 5; they are not renders of the claim CTE template.
    `residual` is the actor's remaining dispatch slots this attempt (capacity minus
    in-flight, LEAST-ed with static reservation headroom; the label-routed probe's
    admission LIMIT additionally LEASTs in that pair's queue-cap headroom, while the
-   re-pended residual already includes its assignment queue's headroom);
+   re-pended residual already includes its assignment queue's headroom, and on
+   `round_robin` queues carrying `max_concurrent_per_key` both candidate arms'
+   admission LIMITs additionally LEAST in `partition_headroom`);
    oversampling reads a multiple of that per candidate LATERAL probe
    (per actor/queue, and per fairness cohort where applicable), not a multiple of
    the overall `limit_n`. If every candidate shares an already-running identity,
@@ -1687,7 +1699,7 @@ keeps winning.
 
 ### What the leader does
 
-`MaintenanceLeader` runs fourteen cooperative loops in a `TaskGroup`:
+`MaintenanceLeader` runs fifteen cooperative loops in a `TaskGroup`:
 
 1. **Election loop**: claims and renews the leadership lease.
 2. **Watchdog**: detects a lost connection to Postgres on a dedicated monitor
@@ -1771,7 +1783,8 @@ keeps winning.
     from the root's stamp, and the run cannot progress; control-plane data
     corruption, the runbook owns the remedy).
 13. **Queue-cap reconciliation**: reconciles stored `queues.max_concurrent` values against their slot buckets in bounded rotation batches, catching direct SQL edits and queues no live worker consumes.
-14. **Rate-limit bucket sampling**: samples rate-limit bucket state for OTel gauges.
+14. **Queue-partition gauge sampling** (`leader.queue_partitions`): samples live held partition load in bounded keyset batches over `reservation_slots_partition_held_idx` on the `reservation_slots_interval` cadence and publishes the queue-only `taskq.queue.partition_active_count`, `taskq.queue.partition_saturated_count`, and `taskq.queue.partition_held_slots` gauges, clearing the cache to absent on batch failure or leader demotion.
+15. **Rate-limit bucket sampling**: samples rate-limit bucket state for OTel gauges.
 
 Failover SLA: a graceful stop resigns the row, so a follower's next election
 cycle already finds it free, and the leader gap is `heartbeat_interval` plus
@@ -2363,7 +2376,13 @@ In addition to actor-declared reservations, the worker registers and keeps live 
 (via `queue_concurrency_reservation_name(queue)`) - refreshed on every queue-control
 notification and on a bounded fallback poll - and prepends it to the acquire list at
 dispatch time; see the [Queue-level concurrency cap](guides/rate-limiting.md#queue-level-concurrency-cap)
-guide section for details.
+guide section for details. For `round_robin` queues carrying `queues.max_concurrent_per_key`,
+the same refresh publishes per-queue partition policies, and both vanilla dispatch and
+workflow execution prepend a worker-constructed `QueuePartitionReservationRef` (keyed by
+`(admission_queue, COALESCE(fairness_key, '__null__'))` under
+`taskq:global:partition:<queue>:<sha256_hex>`) whose slot bucket is lazily materialized and
+reconciled against the `queues` row under `FOR SHARE`; see
+[Per-partition concurrency budget](guides/rate-limiting.md#per-partition-concurrency-budget).
 
 ### Dispatch integration
 
@@ -2457,7 +2476,7 @@ nothing is in `public`.
 | `workers` | Worker liveness and membership: hostname, pid, queues, `worker_label`, `workgroup_instance`, `last_seen_at`. | worker heartbeat, `cleanup_stale_workers` |
 | `maintenance_leader` | The leadership row lease: `worker_id`, `elected_at`, `last_seen_at`, and the holder-written `expires_at`. The row alone decides the election (see [Leader Election](#leader-election)). | `leader_conn` claim/renew/resign |
 | `actor_config` | The per-actor config row: `max_concurrent`, `max_pending`, `queue`, retry defaults, `result_ttl`, structural `metadata`. Under `capacity_owner="operator"`, stored capacity values (`max_concurrent`, `max_pending`, `result_ttl`) win over decorator literals; queue and metadata have separate ownership rules. | `sync_actor_config`, `taskq actor-config *` |
-| `queues` | Registered queue names and their `mode` (`strict_fifo` / `round_robin`), `max_concurrent` and `paused_at`. | dispatch/actor-config registration, `taskq queues *`, Admin UI |
+| `queues` | Registered queue names and their `mode` (`strict_fifo` / `round_robin`), `max_concurrent`, `max_concurrent_per_key`, and `paused_at`. | dispatch/actor-config registration, `taskq queues *`, Admin UI |
 | `cron_schedules` | One row per `(actor, name)`: expression, timezone, DST strategy, `next_fire_at`, enable state and failure strikes. | worker registration/tick, client schedule CRUD, Admin UI |
 | `reservation_slots` | The physical concurrency slots, keyed `(bucket_name, slot_index)`, with the holder `job_id`, `held_by_worker_id`, lease and the `keyed`/`draining` markers. This table is the cap's authority, never an in-process counter. | `sync_slots`, acquire/release, lease sweeps |
 | `rate_limit_buckets`, `rate_limit_window_entries` | Postgres-backed token-bucket / sliding-window state, whether Postgres is the declared backend or the Redis fallback. | PG limiter backends, keyed-bucket publication, admin reset |

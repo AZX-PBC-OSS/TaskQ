@@ -19,11 +19,13 @@ from taskq._ids import new_base62, new_uuid
 from taskq.backend._sql import build_heartbeat_sql as _build_heartbeat_sql
 from taskq.backend.postgres import PostgresBackend
 from taskq.clock import FakeClock
+from taskq.constants import queue_partition_bucket_name
 from taskq.exceptions import (
     ReservationSlotShapeError,
     ReservationSlotShapeViolation,
     ReservationUnavailable,
 )
+from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.ratelimit.reservation import (
     ConcurrencyReservation,
     SlotSyncTarget,
@@ -1710,3 +1712,213 @@ async def test_verify_reservation_slots_times_out_on_a_wedged_slot_table(
         await verify_reservation_slots([reservation], pool, schema=schema, timeout=5)
     finally:
         pool.terminate()
+
+
+# ── the authority fence: a stale read reconciles nothing ───────────────
+
+
+async def test_a_queue_cap_reconcile_reports_a_stale_read_and_writes_nothing(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+    clean_pg_conn: asyncpg.Connection,
+) -> None:
+    """A reconcile whose requested slot count disagrees with the stored budget
+    writes nothing and names itself in ``stale_buckets``: the caller must re-read
+    rather than acquire against capacity the database refused. A bucket no
+    ``queues`` row fences is never stale."""
+    schema = module_pg_schema.schema_name
+    queue = _unique_name()
+    bucket = queue_concurrency_reservation_name(queue)
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".queues (name, max_concurrent) VALUES ($1, 2)',  # Why: the fixture's validated schema name; values are bound.
+        queue,
+    )
+
+    stale = await sync_slots_with_conn(
+        module_pg_pool, [SlotSyncTarget(name=bucket, slots=5)], schema=schema
+    )
+
+    assert stale.stale_buckets == frozenset({bucket})
+    assert (stale.inserted, stale.deleted, stale.skipped_held) == ([], [], [])
+    assert (
+        await clean_pg_conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".reservation_slots WHERE bucket_name = $1',
+            bucket,
+        )
+        == 0
+    ), "a refused reconcile must not write rows"
+
+    matched = await sync_slots_with_conn(
+        module_pg_pool, [SlotSyncTarget(name=bucket, slots=2)], schema=schema
+    )
+
+    assert matched.stale_buckets == frozenset()
+    assert len(matched.inserted) == 2
+
+    static = await sync_slots_with_conn(
+        module_pg_pool, [SlotSyncTarget(name=_unique_name(), slots=1)], schema=schema
+    )
+
+    assert static.stale_buckets == frozenset(), (
+        "a bucket no queues row fences cannot be stale: its configured count is its own authority"
+    )
+
+
+async def test_a_stale_queue_cap_drain_cannot_remove_a_replacement_cap(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+    clean_pg_conn: asyncpg.Connection,
+) -> None:
+    """A clear read before a re-cap must not drain the replacement's slots.
+
+    The worker's refresh can read a cleared cap, then an operator can restore a
+    positive cap before the worker's drain runs. The drain is stale at that
+    point: it must report the bucket and leave the replacement rows usable.
+    """
+    schema = module_pg_schema.schema_name
+    queue = _unique_name()
+    bucket = queue_concurrency_reservation_name(queue)
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".queues (name, max_concurrent) VALUES ($1, 2)',  # Why: the fixture's validated schema name; values are bound.
+        queue,
+    )
+    replacement = await sync_slots_with_conn(
+        module_pg_pool, [SlotSyncTarget(name=bucket, slots=2)], schema=schema
+    )
+    assert len(replacement.inserted) == 2
+
+    stale = await sync_slots_with_conn(
+        module_pg_pool, [SlotSyncTarget.drained(bucket)], schema=schema
+    )
+
+    assert stale.stale_buckets == frozenset({bucket})
+    assert (stale.deleted, stale.skipped_held) == ([], [])
+    rows = await clean_pg_conn.fetch(
+        f'SELECT slot_index, draining FROM "{schema}".reservation_slots '
+        "WHERE bucket_name = $1 ORDER BY slot_index",
+        bucket,
+    )
+    assert [(int(row["slot_index"]), row["draining"]) for row in rows] == [
+        (0, False),
+        (1, False),
+    ]
+
+
+async def test_a_partition_reconcile_measures_the_per_partition_budget(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+    clean_pg_conn: asyncpg.Connection,
+) -> None:
+    """One statement covers both internal namespaces: a partition bucket is
+    measured against ``max_concurrent_per_key``, never the queue-wide
+    ``max_concurrent``."""
+    schema = module_pg_schema.schema_name
+    queue = _unique_name()
+    bucket = queue_partition_bucket_name(queue, "tenant-a")
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".queues (name, mode, max_concurrent, max_concurrent_per_key) '  # Why: the fixture's validated schema name; values are bound.
+        "VALUES ($1, 'round_robin', 4, 3)",
+        queue,
+    )
+
+    matched = await sync_slots_with_conn(
+        module_pg_pool, [SlotSyncTarget(name=bucket, slots=3, keyed=True)], schema=schema
+    )
+    assert matched.stale_buckets == frozenset()
+    assert len(matched.inserted) == 3, (
+        "a partition reconciles against max_concurrent_per_key, never the queue "
+        "cap (a 4-slot cap must not admit a 4th partition slot)"
+    )
+
+    stale = await sync_slots_with_conn(
+        module_pg_pool, [SlotSyncTarget(name=bucket, slots=4, keyed=True)], schema=schema
+    )
+    assert stale.stale_buckets == frozenset({bucket})
+
+
+@pytest.mark.parametrize("retire", ["clear", "strict_fifo", "deleted"])
+async def test_a_zero_slot_partition_drain_stays_authorized(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+    clean_pg_conn: asyncpg.Connection,
+    retire: str,
+) -> None:
+    """A retired bucket must always be able to hand its rows back: the
+    zero-slot drain is authorized after the budget is cleared, after the mode is
+    flipped to strict-FIFO (which itself requires the cap cleared first), and
+    after the queue row is deleted."""
+    schema = module_pg_schema.schema_name
+    queue = _unique_name()
+    bucket = queue_partition_bucket_name(queue, "tenant-a")
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".queues (name, mode, max_concurrent_per_key) '  # Why: the fixture's validated schema name; values are bound.
+        "VALUES ($1, 'round_robin', 3)",
+        queue,
+    )
+    grown = await sync_slots_with_conn(
+        module_pg_pool, [SlotSyncTarget(name=bucket, slots=3, keyed=True)], schema=schema
+    )
+    assert len(grown.inserted) == 3
+
+    if retire == "clear":
+        await clean_pg_conn.execute(
+            f'UPDATE "{schema}".queues SET max_concurrent_per_key = NULL WHERE name = $1',
+            queue,
+        )
+    elif retire == "strict_fifo":
+        await clean_pg_conn.execute(
+            f'UPDATE "{schema}".queues SET max_concurrent_per_key = NULL, mode = $2 '
+            "WHERE name = $1",
+            queue,
+            "strict_fifo",
+        )
+    else:
+        await clean_pg_conn.execute(
+            f'DELETE FROM "{schema}".queues WHERE name = $1',
+            queue,
+        )
+
+    drain = await sync_slots_with_conn(
+        module_pg_pool, [SlotSyncTarget.drained(bucket)], schema=schema
+    )
+
+    assert drain.stale_buckets == frozenset(), (
+        f"a zero-slot drain must stay authorized after {retire!r}: a retired "
+        "bucket has to be able to hand its rows back"
+    )
+    assert len(drain.deleted) + len(drain.skipped_held) == 3
+
+
+async def test_a_zero_slot_partition_drain_ignores_the_current_budget(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+    clean_pg_conn: asyncpg.Connection,
+) -> None:
+    """Draining is always safe, including when an operator re-caps the queue
+    between a worker's retirement read and its drain. The drain must not be
+    mistaken for a stale positive-cap materialization."""
+    schema = module_pg_schema.schema_name
+    queue = _unique_name()
+    bucket = queue_partition_bucket_name(queue, "tenant-a")
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".queues (name, mode, max_concurrent_per_key) '
+        "VALUES ($1, 'round_robin', 2)",
+        queue,
+    )
+    await sync_slots_with_conn(
+        module_pg_pool, [SlotSyncTarget(name=bucket, slots=2, keyed=True)], schema=schema
+    )
+
+    drain = await sync_slots_with_conn(
+        module_pg_pool, [SlotSyncTarget.drained(bucket)], schema=schema
+    )
+
+    assert drain.stale_buckets == frozenset()
+    assert len(drain.deleted) == 2
+    assert (
+        await clean_pg_conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".reservation_slots WHERE bucket_name = $1',
+            bucket,
+        )
+        == 0
+    )

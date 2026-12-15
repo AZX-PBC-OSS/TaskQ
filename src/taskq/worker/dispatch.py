@@ -62,7 +62,7 @@ from taskq.obs import (
     safe_start_span,
     safe_str,
 )
-from taskq.ratelimit.refs import KeyedReservationRef
+from taskq.ratelimit.refs import KeyedReservationRef, QueuePartitionReservationRef
 from taskq.ratelimit.registry import RateLimitRegistry, queue_concurrency_reservation_name
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.retry import ActorConfigLike
@@ -89,6 +89,7 @@ from taskq.worker._watchdog import (  # pyright: ignore[reportPrivateUsage]  # W
 )
 from taskq.worker.cancel import ActiveJobRegistry
 from taskq.worker.deps import POOL_INFRA_EXCEPTIONS, WorkerDeps
+from taskq.worker.queue_caps import warn_queue_partition_footguns
 
 if TYPE_CHECKING:
     import redis.asyncio as redis_async
@@ -261,36 +262,58 @@ def _to_consumed_outcome(attempt_outcome: AttemptOutcome) -> ConsumedOutcome:
 
 
 def _effective_reservations(
-    reservations: Sequence[str | KeyedReservationRef | ConcurrencyReservation],
+    reservations: Sequence[
+        "str | KeyedReservationRef | QueuePartitionReservationRef | ConcurrencyReservation"
+    ],
     queue: str,
+    fairness_key: str | None,
     rl_registry: RateLimitRegistry | None,
-) -> Sequence[str | KeyedReservationRef | ConcurrencyReservation]:
-    """Prepend the fleet-wide queue-cap reservation name, if one is registered.
+    *,
+    lease: timedelta,
+) -> Sequence["str | KeyedReservationRef | QueuePartitionReservationRef | ConcurrencyReservation"]:
+    """Prepend the fleet-wide admission terms for *queue*, if any are registered.
 
-    If the admission queue has a fleet-wide cap registered (the claim-time
-    routing queue the caller resolves as ``job.claimed_routing_queue or
-    job.queue``: the actor's stored assignment for a re-pended row, the
-    row's own label otherwise; set via the ``max_concurrent`` column on
-    the queues table, read at worker startup and re-read live on every
-    queue-control notification, see ``taskq.worker.queue_caps``), its
-    reservation name is prepended to the actor-declared reservations so
-    :meth:`RateLimitRegistry.acquire_for_actor` acquires a slot before the
-    actor runs. This caps total concurrent jobs for this queue across all
-    workers, not just this one. Transparent to actor code, no ``@actor``
-    change needed.
+    Two internal terms, in this order, ahead of the actor's own declarations:
+
+    - the queue-wide cap (the claim-time routing queue the caller resolves as
+      ``job.claimed_routing_queue or job.queue``: the actor's stored assignment
+      for a re-pended row, the row's own label otherwise; set via the
+      ``max_concurrent`` column on the queues table, read at worker startup and
+      re-read live on every queue-control notification, see
+      ``taskq.worker.queue_caps``), so :meth:`RateLimitRegistry.acquire_for_actor`
+      acquires a slot before the actor runs. This caps total concurrent jobs for
+      this queue across all workers, not just this one.
+    - the queue partition's budget for this row's *fairness_key* (the
+      ``max_concurrent_per_key`` column, only settable on a round-robin queue),
+      which caps concurrency per tenant across the fleet. Transparent to actor
+      code: no ``@actor`` change needed, and a row with no fairness key is its
+      own ``'__null__'`` partition.
+
+    Both are no-ops for a queue nobody capped. Reading them is in-process
+    (membership and policy lookups), so a job on an uncapped queue pays no list
+    copy, no query, and no policy work; the partition budget's reconcile, if
+    one is owed, happens inside the acquire. *lease* is the same lease a job
+    lock uses, so a dead worker's admission slots expire with its job locks.
 
     Hot-path notes: the membership test uses
     :meth:`RateLimitRegistry.has_reservation`, an O(1) lookup, not the
     ``reservations`` property, which defensively copies the whole dict and
-    would make every job dispatch O(registry size). And when no cap is
-    registered (the common case) the actor's own list is returned unchanged,
-    so dispatch does no per-job list copying either.
+    would make every job dispatch O(registry size).
     """
-    if rl_registry is not None:
-        queue_cap_name = queue_concurrency_reservation_name(queue)
-        if rl_registry.has_reservation(queue_cap_name):
-            return [queue_cap_name, *reservations]
-    return reservations
+    if rl_registry is None:
+        return reservations
+    terms: list[
+        str | KeyedReservationRef | QueuePartitionReservationRef | ConcurrencyReservation
+    ] = []
+    queue_cap_name = queue_concurrency_reservation_name(queue)
+    if rl_registry.has_reservation(queue_cap_name):
+        terms.append(queue_cap_name)
+    partition_ref = rl_registry.partition_admission_ref(queue, fairness_key, lease=lease)
+    if partition_ref is not None:
+        terms.append(partition_ref)
+    if not terms:
+        return reservations
+    return [*terms, *reservations]
 
 
 async def _resolve_error_reporter(
@@ -915,8 +938,20 @@ async def dispatch_one_job(
                         # logs, and metrics see.
                         admission_queue = job.claimed_routing_queue or job.queue
                         effective_reservations = _effective_reservations(
-                            actor_ref.reservations, admission_queue, rl_registry
+                            actor_ref.reservations,
+                            admission_queue,
+                            job.fairness_key,
+                            rl_registry,
+                            lease=timedelta(seconds=deps.settings.lock_lease),
                         )
+                        if rl_registry is not None:
+                            # Rate-limited per queue: the footgun is in the
+                            # sender's enqueue call, not in this job, so one
+                            # line per queue per window is the signal and a
+                            # line per job would be the flood.
+                            warn_queue_partition_footguns(
+                                rl_registry, admission_queue, job.fairness_key
+                            )
 
                         result = await consume_one_job(
                             backend,

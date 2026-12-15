@@ -36,7 +36,6 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
-from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader, NumberDataPoint
 
 import taskq.obs as obs_mod
@@ -44,97 +43,40 @@ import taskq.obs._otel as otel_mod
 from taskq._ids import new_uuid
 from taskq.backend._protocol import Backend
 from taskq.backend.clock import SystemClock
-from taskq.testing.otel import collect_metrics
+from taskq.testing.otel import collect_metrics, setup_meter
 from taskq.worker._watchdog import LoopLiveness
 from taskq.worker.deps import LeaderFlag
 from taskq.worker.leader import MaintenanceLeader
 from tests._leader_stub_deps import stub_deps
 
-_LEADER_ONLY_GAUGES: tuple[tuple[str, str, str], ...] = (
-    ("taskq.queue.depth", "_queue_depth_gauge", "1"),
-    ("taskq.queue.live_workers", "_queue_live_workers_gauge", "1"),
-    ("taskq.queue.utilization", "_queue_utilization_gauge", "1"),
-    ("taskq.queue.paused", "_queue_paused_gauge", "1"),
-    ("taskq.queue.paused_age_seconds", "_queue_paused_age_gauge", "s"),
-    ("taskq.reservation.slots_used", "_reservation_slots_gauge", "1"),
-    ("taskq.reservation.run_holds", "_run_reservations_gauge", "1"),
-    (
-        "taskq.reservation.oldest_reclaimable_run_hold_seconds",
-        "_run_reservations_oldest_age_gauge",
-        "s",
-    ),
-    ("taskq.jobs.stranded", "_stranded_jobs_gauge", "1"),
-    ("taskq.jobs.dead_letter_depth", "_dead_letter_depth_gauge", "1"),
-    (
-        "taskq.jobs.dead_letter_oldest_age_seconds",
-        "_dead_letter_oldest_age_gauge",
-        "s",
-    ),
-    ("taskq.jobs.dead_letter_prune_backlog", "_dead_letter_prune_backlog_gauge", "1"),
-    (
-        "taskq.jobs.dead_letter_oldest_prune_eligible_age_seconds",
-        "_dead_letter_oldest_prune_eligible_age_gauge",
-        "s",
-    ),
-    (
-        "taskq.maintenance_leader.lease_expires_in_seconds",
-        "_leader_lease_expires_in_seconds_gauge",
-        "s",
-    ),
-    ("taskq.cron.disabled_schedules", "_disabled_schedules_gauge", "1"),
-    ("taskq.cron.failure_disabled_schedules", "_failure_disabled_schedules_gauge", "1"),
-    ("taskq.wf_progress_nodes_total", "_wf_progress_gauge", "1"),
+_LEADER_ONLY_GAUGES: tuple[str, ...] = (
+    "taskq.queue.depth",
+    "taskq.queue.live_workers",
+    "taskq.queue.utilization",
+    "taskq.queue.paused",
+    "taskq.queue.paused_age_seconds",
+    "taskq.reservation.slots_used",
+    "taskq.queue.partition_active_count",
+    "taskq.queue.partition_saturated_count",
+    "taskq.queue.partition_held_slots",
+    "taskq.reservation.run_holds",
+    "taskq.reservation.oldest_reclaimable_run_hold_seconds",
+    "taskq.jobs.stranded",
+    "taskq.jobs.dead_letter_depth",
+    "taskq.jobs.dead_letter_oldest_age_seconds",
+    "taskq.jobs.dead_letter_prune_backlog",
+    "taskq.jobs.dead_letter_oldest_prune_eligible_age_seconds",
+    "taskq.maintenance_leader.lease_expires_in_seconds",
+    "taskq.cron.disabled_schedules",
+    "taskq.cron.failure_disabled_schedules",
+    "taskq.wf_progress_nodes_total",
 )
-
-_CALLBACKS: dict[str, str] = {
-    "taskq.queue.depth": "_observe_queue_depth",
-    "taskq.queue.live_workers": "_observe_queue_live_workers",
-    "taskq.queue.utilization": "_observe_queue_utilization",
-    "taskq.queue.paused": "_observe_queue_paused",
-    "taskq.queue.paused_age_seconds": "_observe_queue_paused_age",
-    "taskq.reservation.slots_used": "_observe_reservation_slots",
-    "taskq.reservation.run_holds": "_observe_run_reservations",
-    "taskq.reservation.oldest_reclaimable_run_hold_seconds": (
-        "_observe_oldest_reclaimable_run_hold"
-    ),
-    "taskq.jobs.stranded": "_observe_stranded_jobs",
-    "taskq.jobs.dead_letter_depth": "_observe_dead_letter_depth",
-    "taskq.jobs.dead_letter_oldest_age_seconds": "_observe_dead_letter_oldest_age",
-    "taskq.jobs.dead_letter_prune_backlog": "_observe_dead_letter_prune_backlog",
-    "taskq.jobs.dead_letter_oldest_prune_eligible_age_seconds": (
-        "_observe_dead_letter_oldest_prune_eligible_age"
-    ),
-    "taskq.maintenance_leader.lease_expires_in_seconds": "_observe_leader_lease_expires_in_seconds",
-    "taskq.cron.disabled_schedules": "_observe_disabled_schedules",
-    "taskq.cron.failure_disabled_schedules": "_observe_failure_disabled_schedules",
-    "taskq.wf_progress_nodes_total": "_observe_wf_progress",
-}
 
 
 def _isolated_leader_gauges(monkeypatch: pytest.MonkeyPatch) -> InMemoryMetricReader:
-    """Re-create the leader-only observable gauges on a private reader.
-
-    Follows the established pattern in ``tests/test_otel_integration.py``:
-    the module-level callbacks are kept (they are what reads the caches) and
-    only the meter/instrument objects are swapped, so the assertions run
-    against the real exported metric stream.
-    """
-    reader = InMemoryMetricReader()
-    provider = MeterProvider(metric_readers=[reader])
-    meter = provider.get_meter(obs_mod.INSTRUMENTATION_NAME, otel_mod._version())  # pyright: ignore[reportPrivateUsage]  # Why: mirrors _setup_isolated_meter in tests/test_otel_integration.py.
-    monkeypatch.setattr(otel_mod, "get_meter", lambda: meter)
+    """Re-create the leader-only observable gauges from their production specs."""
     otel_mod.set_otel_enabled(True)
-    for name, attr, unit in _LEADER_ONLY_GAUGES:
-        monkeypatch.setattr(
-            otel_mod,
-            attr,
-            meter.create_observable_gauge(
-                name=name,
-                unit=unit,
-                callbacks=[getattr(otel_mod, _CALLBACKS[name])],
-            ),
-        )
-    return reader
+    return setup_meter(monkeypatch, extra_instruments=_LEADER_ONLY_GAUGES)
 
 
 def _points(reader: InMemoryMetricReader, name: str) -> list[NumberDataPoint]:
@@ -181,6 +123,7 @@ def _reset_leader_caches() -> Iterator[None]:  # pyright: ignore[reportUnusedFun
     obs_mod.update_queue_paused_cache({})
     obs_mod.update_queue_paused_age_cache({})
     obs_mod.update_reservation_slots_cache({})
+    obs_mod.update_queue_partition_cache({})
     obs_mod.update_run_reservations_cache(live=0, reclaimable=0, oldest_reclaimable_age_seconds=0.0)
     obs_mod.update_stranded_jobs_cache({})
     obs_mod.update_dead_letter_cache(None, None)
@@ -203,6 +146,13 @@ async def test_leader_only_gauges_are_absent_after_demotion(
     obs_mod.update_queue_paused_cache({"default": 1})
     obs_mod.update_queue_paused_age_cache({"default": 45.0})
     obs_mod.update_reservation_slots_cache({"bucket_a": 3})
+    obs_mod.update_queue_partition_cache(
+        {
+            "bookings": obs_mod.QueuePartitionSample(
+                active_partitions=2, saturated_partitions=1, held_slots=5
+            )
+        }
+    )
     obs_mod.update_run_reservations_cache(
         live=2, reclaimable=1, oldest_reclaimable_age_seconds=45.0
     )
@@ -221,6 +171,9 @@ async def test_leader_only_gauges_are_absent_after_demotion(
     assert [p.value for p in _points(reader, "taskq.queue.paused")] == [1]
     assert [p.value for p in _points(reader, "taskq.queue.paused_age_seconds")] == [45.0]
     assert [p.value for p in _points(reader, "taskq.reservation.slots_used")] == [3]
+    assert [p.value for p in _points(reader, "taskq.queue.partition_active_count")] == [2]
+    assert [p.value for p in _points(reader, "taskq.queue.partition_saturated_count")] == [1]
+    assert [p.value for p in _points(reader, "taskq.queue.partition_held_slots")] == [5]
     assert sorted(p.value for p in _points(reader, "taskq.reservation.run_holds")) == [1, 2]
     assert [
         p.value for p in _points(reader, "taskq.reservation.oldest_reclaimable_run_hold_seconds")
@@ -256,7 +209,7 @@ async def test_leader_only_gauges_are_absent_after_demotion(
         is_leader.set()
         await asyncio.wait_for(task, timeout=5.0)
 
-    for name, _attr, _unit in _LEADER_ONLY_GAUGES:
+    for name in _LEADER_ONLY_GAUGES:
         assert _points(reader, name) == [], (
             f"{name} still exported after demotion: "
             f"{[(p.attributes, p.value) for p in _points(reader, name)]}"
@@ -475,6 +428,117 @@ async def test_maintenance_leader_cron_loop_fences_disabled_gauges_on_elected_at
     assert [
         p.value for p in _points(reader, "taskq.cron.failure_disabled_schedules")
     ] == expected_failure_disabled
+
+
+@pytest.mark.parametrize(
+    ("mid_pass_transition", "expected_values"),
+    [
+        ("renew", [2, 1, 5]),
+        ("demote", None),
+        ("demote_and_reelect", None),
+        ("demote_and_reelect_without_term", None),
+    ],
+    ids=[
+        "lease_renewal_publishes",
+        "demotion_suppresses",
+        "reelection_new_term_suppresses",
+        "reelection_without_term_suppresses",
+    ],
+)
+async def test_partition_sampler_fences_publication_on_leadership_term(
+    monkeypatch: pytest.MonkeyPatch,
+    mid_pass_transition: str,
+    expected_values: list[int] | None,
+) -> None:
+    """A partition sample completed after demotion must stay unpublished.
+
+    A routine renewal keeps the same election timestamp and may publish. A
+    demotion, including one followed by a new term before the read completes,
+    must leave all three gauges absent after ``_demote`` cleared them.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from taskq.settings import WorkerSettings
+    from taskq.worker import _leader_sweeps
+    from taskq.worker._leader_sweeps import SweepContext, _queue_partition_gauges_loop
+    from taskq.worker.deps import LeaderTerm
+
+    reader = _isolated_leader_gauges(monkeypatch)
+    initial_elected_at = datetime(2026, 6, 1, 11, 55, tzinfo=UTC)
+    loop_now = asyncio.get_running_loop().time()
+    settings = WorkerSettings.load_from_dict(
+        {"pg_dsn": "postgresql://taskq:taskq@localhost:5432/taskq"},
+        validate=False,
+    )
+    is_leader = LeaderFlag()
+    is_leader.set()
+    deps = stub_deps(
+        SimpleNamespace(
+            liveness=LoopLiveness(),
+            is_leader=is_leader,
+            leader_conn=None,
+            owns_leader_conn=False,
+            settings=settings,
+        ),
+        term=(
+            None
+            if mid_pass_transition == "demote_and_reelect_without_term"
+            else LeaderTerm(elected_at=initial_elected_at, trusted_until=loop_now + 60.0)
+        ),
+    )
+    backend = cast(Backend, SimpleNamespace())
+    leader = MaintenanceLeader(deps, new_uuid(), backend, clock=SystemClock())
+    ctx = SweepContext(
+        deps=deps,
+        backend=backend,
+        clock=SystemClock(),
+        worker_id=new_uuid(),
+    )
+    shutdown = asyncio.Event()
+
+    async def complete_pass_after_transition(
+        _ctx: SweepContext, _sql: str, *, shutdown: asyncio.Event | None = None
+    ) -> dict[str, obs_mod.QueuePartitionSample]:
+        if mid_pass_transition == "renew":
+            deps.leader_term = LeaderTerm(
+                elected_at=initial_elected_at,
+                trusted_until=asyncio.get_running_loop().time() + 120.0,
+            )
+        else:
+            leader._demote()  # pyright: ignore[reportPrivateUsage]  # Why: exercising the real synchronous demotion path mid-pass.
+            if mid_pass_transition == "demote_and_reelect":
+                deps.lead(
+                    LeaderTerm(
+                        elected_at=initial_elected_at + timedelta(seconds=10),
+                        trusted_until=asyncio.get_running_loop().time() + 120.0,
+                    )
+                )
+            elif mid_pass_transition == "demote_and_reelect_without_term":
+                # An embedder may drive the flag directly without a LeaderTerm.
+                is_leader.set()
+        assert shutdown is not None
+        shutdown.set()
+        return {
+            "bookings": obs_mod.QueuePartitionSample(
+                active_partitions=2, saturated_partitions=1, held_slots=5
+            )
+        }
+
+    monkeypatch.setattr(
+        _leader_sweeps, "_queue_partition_load_sample", complete_pass_after_transition
+    )
+
+    await asyncio.wait_for(_queue_partition_gauges_loop(ctx, shutdown), timeout=5.0)
+
+    names = (
+        "taskq.queue.partition_active_count",
+        "taskq.queue.partition_saturated_count",
+        "taskq.queue.partition_held_slots",
+    )
+    actual = [[point.value for point in _points(reader, name)] for name in names]
+    assert actual == (
+        [[], [], []] if expected_values is None else [[value] for value in expected_values]
+    )
 
 
 @pytest.mark.asyncio
@@ -747,3 +811,353 @@ async def test_queue_depth_loop_wf_progress_demotion_mid_read_does_not_republish
     await asyncio.wait_for(_queue_depth_loop(ctx, shutdown), timeout=5.0)
 
     assert [p.value for p in _points(reader, "taskq.wf_progress_nodes_total")] == expected_values
+
+
+async def test_maintenance_leader_run_registers_and_publishes_partition_gauges(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``MaintenanceLeader.run`` must register ``leader.queue_partitions`` in
+    its production ``TaskGroup`` so all three queue-partition gauges publish
+    without any direct loop invocation."""
+    import contextlib
+    from datetime import UTC, datetime, timedelta
+
+    import asyncpg
+
+    from taskq.constants import queue_partition_bucket_name
+    from taskq.settings import WorkerSettings
+    from taskq.testing.actor import FakeBackend, as_backend
+    from taskq.testing.assertions import wait_for_condition
+    from taskq.worker.deps import LeaderTerm, WorkerDeps
+
+    reader = _isolated_leader_gauges(monkeypatch)
+    now = datetime.now(UTC)
+    loop_now = asyncio.get_running_loop().time()
+    bucket_saturated = queue_partition_bucket_name("bookings", "tenant-busy")
+    bucket_active = queue_partition_bucket_name("bookings", "tenant-warm")
+    ordered_rows: list[dict[str, object]] = sorted(
+        [
+            {
+                "queue": "bookings",
+                "bucket_name": bucket_saturated,
+                "held_slots": 2,
+                "occupied_in_cap": 2,
+                "max_concurrent_per_key": 2,
+            },
+            {
+                "queue": "bookings",
+                "bucket_name": bucket_active,
+                "held_slots": 1,
+                "occupied_in_cap": 1,
+                "max_concurrent_per_key": 2,
+            },
+        ],
+        key=lambda row: (str(row["queue"]), str(row["bucket_name"])),
+    )
+
+    class _RunLeaderConn:
+        def is_closed(self) -> bool:
+            return False
+
+        async def fetchrow(self, sql: str, *_args: object) -> dict[str, object] | None:
+            if "maintenance_leader" in sql:
+                return {"expires_at": now + timedelta(seconds=60)}
+            return None
+
+        async def execute(self, _sql: str, *_args: object) -> str:
+            return "DELETE 1"
+
+        async def fetchval(self, _sql: str, *_args: object) -> object:
+            return True
+
+        async def close(self) -> None:
+            return None
+
+    class _RunTransaction:
+        async def start(self) -> None:
+            return None
+
+        async def commit(self) -> None:
+            return None
+
+        async def rollback(self) -> None:
+            return None
+
+        async def __aenter__(self) -> "_RunTransaction":
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+    class _RunSamplerConn:
+        def is_closed(self) -> bool:
+            return False
+
+        def is_in_transaction(self) -> bool:
+            return False
+
+        def transaction(self) -> _RunTransaction:
+            return _RunTransaction()
+
+        async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
+            if "current_setting('statement_timeout')" in sql:
+                return [
+                    {
+                        "prev_statement_timeout": "0",
+                        "prev_transaction_timeout": "0",
+                        "prev_transaction_timeout_ms": 0,
+                        "applied_statement_timeout_ms": int(args[0]) if args else 1000,
+                    }
+                ]
+            if "bucket_batch" in sql and "reservation_slots" in sql:
+                cursor_queue = str(args[0])
+                cursor_bucket = str(args[1])
+                return [
+                    row
+                    for row in ordered_rows
+                    if (str(row["queue"]), str(row["bucket_name"])) > (cursor_queue, cursor_bucket)
+                ]
+            if "dead_letter_entries" in sql:
+                return [{"depth": 0, "oldest_age_seconds": None, "ready": 0, "unverified": 0}]
+            if "cron_schedules" in sql:
+                return [{"disabled_count": 0, "failure_disabled_count": 0}]
+            return []
+
+        async def fetchval(self, _sql: str, *_args: object) -> object:
+            return None
+
+        async def fetchrow(self, _sql: str, *_args: object) -> dict[str, object] | None:
+            return None
+
+        async def execute(self, _sql: str, *_args: object) -> str:
+            return "SET"
+
+    class _RunSamplerPool:
+        @contextlib.asynccontextmanager
+        async def acquire(
+            self,
+            *,
+            timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire signature.
+        ) -> AsyncGenerator[_RunSamplerConn]:
+            yield _RunSamplerConn()
+
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://user:pass@localhost:5432/taskq",  # pragma: allowlist secret
+            "TASKQ_WORKFLOWS_ENABLED": "false",
+            "TASKQ_PRUNE_ENABLED": "false",
+            "TASKQ_ARCHIVE_EXPIRY_ENABLED": "false",
+            "TASKQ_CRON_ENABLED": "false",
+            "TASKQ_RESERVATION_SLOTS_INTERVAL": "1.0",
+            "TASKQ_QUEUE_DEPTH_INTERVAL": "60.0",
+            "TASKQ_SWEEP_INTERVAL": "60.0",
+            "TASKQ_STRANDED_JOBS_INTERVAL": "60.0",
+            "TASKQ_HEARTBEAT_INTERVAL": "10.0",
+        },
+        validate=False,
+    )
+    pool = cast("asyncpg.Pool", _RunSamplerPool())
+    deps = WorkerDeps(
+        settings=settings,
+        dispatcher_pool=pool,
+        heartbeat_pool=pool,
+        worker_pool=pool,
+        notify_conn=None,
+        leader_conn=cast("asyncpg.Connection", _RunLeaderConn()),
+    )
+    deps.lead(LeaderTerm(elected_at=now, trusted_until=loop_now + 60.0))
+    leader = MaintenanceLeader(deps, new_uuid(), as_backend(FakeBackend()), clock=SystemClock())
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(leader.run(shutdown))
+    try:
+        await wait_for_condition(
+            lambda: bool(_points(reader, "taskq.queue.partition_active_count")),
+            timeout=5.0,
+            description=(
+                "MaintenanceLeader.run must start leader.queue_partitions and publish "
+                "partition gauges"
+            ),
+        )
+        assert [
+            (dict(p.attributes or {}), p.value)
+            for p in _points(reader, "taskq.queue.partition_active_count")
+        ] == [({"queue": "bookings"}, 2)]
+        assert [
+            (dict(p.attributes or {}), p.value)
+            for p in _points(reader, "taskq.queue.partition_saturated_count")
+        ] == [({"queue": "bookings"}, 1)]
+        assert [
+            (dict(p.attributes or {}), p.value)
+            for p in _points(reader, "taskq.queue.partition_held_slots")
+        ] == [({"queue": "bookings"}, 3)]
+    finally:
+        shutdown.set()
+        await asyncio.wait_for(task, timeout=5.0)
+
+
+@pytest.mark.parametrize(
+    ("final_checkout_action", "expected_values", "expected_demotions"),
+    [
+        ("leading", [[2], [1], [3]], 0),
+        ("demote", [[], [], []], 1),
+        ("demote_and_reelect_without_term", [[], [], []], 1),
+    ],
+    ids=[
+        "leading_publishes_all_batches",
+        "demote_on_final_checkout_suppresses",
+        "demote_and_reelect_without_term_suppresses",
+    ],
+)
+async def test_partition_sampler_multi_batch_final_checkout_demotion_fence(
+    monkeypatch: pytest.MonkeyPatch,
+    final_checkout_action: str,
+    expected_values: list[list[int]],
+    expected_demotions: int,
+) -> None:
+    """Demotion on the final checkout of a real multi-batch partition read must
+    suppress publication, including when re-elected without a LeaderTerm so only
+    the ``demotion_count`` fence distinguishes the stale pass."""
+    import contextlib
+
+    import asyncpg
+    import structlog.testing
+
+    from taskq.constants import queue_partition_bucket_name
+    from taskq.settings import WorkerSettings
+    from taskq.worker._leader_sweeps import SweepContext, _queue_partition_gauges_loop
+
+    reader = _isolated_leader_gauges(monkeypatch)
+    bucket_saturated = queue_partition_bucket_name("bookings", "tenant-busy")
+    bucket_active = queue_partition_bucket_name("bookings", "tenant-warm")
+    ordered_rows: list[dict[str, object]] = sorted(
+        [
+            {
+                "queue": "bookings",
+                "bucket_name": bucket_saturated,
+                "held_slots": 2,
+                "occupied_in_cap": 2,
+                "max_concurrent_per_key": 2,
+            },
+            {
+                "queue": "bookings",
+                "bucket_name": bucket_active,
+                "held_slots": 1,
+                "occupied_in_cap": 1,
+                "max_concurrent_per_key": 2,
+            },
+        ],
+        key=lambda row: (str(row["queue"]), str(row["bucket_name"])),
+    )
+
+    class _Tx:
+        async def start(self) -> None:
+            return None
+
+        async def commit(self) -> None:
+            return None
+
+        async def rollback(self) -> None:
+            return None
+
+        async def __aenter__(self) -> "_Tx":
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            return None
+
+    class _BatchConn:
+        def is_closed(self) -> bool:
+            return False
+
+        def is_in_transaction(self) -> bool:
+            return False
+
+        def transaction(self) -> _Tx:
+            return _Tx()
+
+        async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
+            if "current_setting('statement_timeout')" in sql:
+                return [
+                    {
+                        "prev_statement_timeout": "0",
+                        "prev_transaction_timeout": "0",
+                        "prev_transaction_timeout_ms": 0,
+                        "applied_statement_timeout_ms": int(args[0]) if args else 1000,
+                    }
+                ]
+            cursor_queue = str(args[0])
+            cursor_bucket = str(args[1])
+            batch_limit = int(args[2])  # type: ignore[arg-type]  # Why: mirrors SQL parameter $3 batch size.
+            return [
+                row
+                for row in ordered_rows
+                if (str(row["queue"]), str(row["bucket_name"])) > (cursor_queue, cursor_bucket)
+            ][:batch_limit]
+
+        async def execute(self, _sql: str, *_args: object) -> str:
+            return "SET"
+
+    shutdown = asyncio.Event()
+    is_leader = LeaderFlag()
+    is_leader.set()
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://user:pass@localhost:5432/taskq",  # pragma: allowlist secret
+            "TASKQ_EVENT_WRITER_BATCH_SIZE": "1",
+            "TASKQ_RESERVATION_SLOTS_INTERVAL": "1.0",
+        },
+        validate=False,
+    )
+
+    class _MultiBatchPool:
+        def __init__(self) -> None:
+            self.checkouts = 0
+
+        @contextlib.asynccontextmanager
+        async def acquire(
+            self,
+            *,
+            timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire signature.
+        ) -> AsyncGenerator[_BatchConn]:
+            self.checkouts += 1
+            if self.checkouts == 3:
+                if final_checkout_action in {"demote", "demote_and_reelect_without_term"}:
+                    deps.stop_leading()
+                    obs_mod.clear_queue_partition_cache()
+                    if final_checkout_action == "demote_and_reelect_without_term":
+                        is_leader.set()
+                shutdown.set()
+            yield _BatchConn()
+
+    pool = _MultiBatchPool()
+    deps = stub_deps(
+        SimpleNamespace(
+            liveness=LoopLiveness(),
+            is_leader=is_leader,
+            leader_conn=None,
+            owns_leader_conn=False,
+            settings=settings,
+            dispatcher_pool=cast("asyncpg.Pool", pool),
+        ),
+        term=None,
+    )
+    ctx = SweepContext(
+        deps=deps,
+        backend=cast(Backend, SimpleNamespace()),
+        clock=SystemClock(),
+        worker_id=new_uuid(),
+    )
+
+    with structlog.testing.capture_logs() as captured:
+        await asyncio.wait_for(_queue_partition_gauges_loop(ctx, shutdown), timeout=5.0)
+
+    assert not any(e.get("event") == "queue-partitions-sampling-failed" for e in captured), captured
+    assert pool.checkouts == 3
+    assert is_leader.demotion_count == expected_demotions
+    names = (
+        "taskq.queue.partition_active_count",
+        "taskq.queue.partition_saturated_count",
+        "taskq.queue.partition_held_slots",
+    )
+    actual = [[point.value for point in _points(reader, name)] for name in names]
+    assert actual == expected_values

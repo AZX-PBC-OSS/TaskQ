@@ -28,14 +28,19 @@ declaration mapping. Pinned behavior, identical to the PG gate's
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from taskq.backend._protocol import JobRow
 from taskq.backend.clock import Clock
-from taskq.constants import QUEUE_CONCURRENCY_PREFIX
-from taskq.testing._runner import set_queue_mode
+from taskq.constants import (
+    QUEUE_CONCURRENCY_PREFIX,
+    normalize_fairness_key,
+    queue_partition_bucket_name,
+)
+from taskq.testing._runner import set_queue_max_concurrent_per_key, set_queue_mode
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.jobs import make_enqueue_args
@@ -54,8 +59,15 @@ def _make_backend() -> InMemoryBackend:
     )
 
 
-async def _enqueue(backend: InMemoryBackend, *, actor: str, queue: str = "q") -> None:
-    await backend.enqueue(make_enqueue_args(actor=actor, queue=queue, scheduled_at=_START))
+async def _enqueue(
+    backend: InMemoryBackend, *, actor: str, queue: str = "q", fairness_key: str | None = None
+) -> None:
+    await backend.enqueue(
+        replace(
+            make_enqueue_args(actor=actor, queue=queue, scheduled_at=_START),
+            fairness_key=fairness_key,
+        )
+    )
 
 
 def _register(backend: InMemoryBackend, *actors: str) -> None:
@@ -70,6 +82,7 @@ async def _repended_rows_after_move(
     count: int,
     label_queue: str = _LABEL_QUEUE,
     assignment_queue: str = _ASSIGNMENT_QUEUE,
+    fairness_key: str | None = None,
 ) -> list[JobRow]:
     """Seed the moved-actor tail the routing contract is about: *count* rows
     claimed for *actor* on *label_queue*, then handed back through the
@@ -81,7 +94,7 @@ async def _repended_rows_after_move(
     """
     backend.register_actor_config(actor=actor, queue=label_queue)
     for _ in range(count):
-        await _enqueue(backend, actor=actor, queue=label_queue)
+        await _enqueue(backend, actor=actor, queue=label_queue, fairness_key=fairness_key)
     claimed = await backend.dispatch_batch(backend._worker_id, [label_queue], count, _LOCK_LEASE)  # pyright: ignore[reportPrivateUsage]  # Why: the fixture worker identity, same seam the backend's own tests use.
     assert len(claimed) == count, "setup: the label round must claim every seeded row"
     backend.register_actor_config(actor=actor, queue=assignment_queue)
@@ -436,3 +449,223 @@ async def test_historical_label_cap_does_not_damp_assignment_routed_rows(mode: s
     assert {row.id for row in claimed} == {row.id for row in rows}
     assert all(row.queue == _LABEL_QUEUE for row in claimed)
     assert all(row.claimed_routing_queue == _ASSIGNMENT_QUEUE for row in claimed)
+
+
+# ── Per-partition damper (round-robin queues) ──────────────────────────
+#
+# A round-robin queue's ``max_concurrent_per_key`` bounds one fairness-key
+# partition (tenant), so the twin folds each partition's remaining budget into
+# both arms' cohort bounds, keyed by the same bucket name the admission path
+# derives (``queue_partition_bucket_name``). Absent means full headroom, and
+# only live held rows inside the budget occupy a partition.
+
+_PARTITION_QUEUE = "partition_q"
+_PARTITION_CAP = 2
+
+
+def _partition_bucket(fairness_key: str | None, queue: str = _PARTITION_QUEUE) -> str:
+    return queue_partition_bucket_name(queue, normalize_fairness_key(fairness_key))
+
+
+def _partitioned_queue(backend: InMemoryBackend, *, cap: int = _PARTITION_CAP) -> None:
+    set_queue_mode(backend, _PARTITION_QUEUE, "round_robin")
+    set_queue_max_concurrent_per_key(backend, _PARTITION_QUEUE, cap)
+
+
+async def _saturate_partition(
+    backend: InMemoryBackend, *, actor: str, fairness_key: str | None
+) -> str:
+    """Drive one partition to its cap through the production seams: its bucket
+    is materialised empty, its first claims are admitted (an empty bucket is
+    full headroom), and every claimed job takes one of its slots."""
+    bucket = _partition_bucket(fairness_key)
+    table = backend.slot_table
+    table.ensure_slots(bucket, _PARTITION_CAP, keyed=True)
+    backend.register_actor_config(actor=actor, queue=_PARTITION_QUEUE)
+    for _ in range(_PARTITION_CAP):
+        await _enqueue(backend, actor=actor, queue=_PARTITION_QUEUE, fairness_key=fairness_key)
+    claimed = await backend.dispatch_batch(
+        backend._worker_id,  # pyright: ignore[reportPrivateUsage]  # Why: the fixture worker identity, same seam the backend's own tests use.
+        [_PARTITION_QUEUE],
+        _PARTITION_CAP,
+        _LOCK_LEASE,
+    )
+    assert len(claimed) == _PARTITION_CAP, (
+        "setup: a partition whose bucket holds no slot row must be admitted on "
+        "its first claim (absent headroom means full capacity)"
+    )
+    for row in claimed:
+        assert (
+            table.acquire(
+                bucket,
+                row.id,
+                backend._worker_id,  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+                timedelta(minutes=10),
+                _START,
+            )
+            >= 0
+        )
+    return bucket
+
+
+async def test_saturated_partition_gates_only_that_partition() -> None:
+    """One tenant at its partition cap is claimed nothing while another
+    tenant's rows on the same queue are claimed, and the damped rows flow once
+    the partition's budget frees."""
+    backend = _make_backend()
+    _partitioned_queue(backend)
+    bucket = await _saturate_partition(backend, actor="sat", fairness_key="tenant_a")
+
+    for _ in range(3):
+        await _enqueue(backend, actor="sat", queue=_PARTITION_QUEUE, fairness_key="tenant_a")
+    for _ in range(3):
+        await _enqueue(backend, actor="sat", queue=_PARTITION_QUEUE, fairness_key="tenant_b")
+
+    claimed = await backend.dispatch_batch(
+        backend._worker_id,  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+        [_PARTITION_QUEUE],
+        10,
+        _LOCK_LEASE,
+    )
+    assert [row.fairness_key for row in claimed] == ["tenant_b"] * 3, (
+        "a saturated tenant's rows were claimed (or a healthy tenant's were "
+        "suppressed): the twin's partition fold must mirror PG's per "
+        "(queue, fairness key) headroom admission"
+    )
+
+    assert backend.slot_table.release(bucket, 0, backend._worker_id)  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+    claimed_after = await backend.dispatch_batch(
+        backend._worker_id,  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+        [_PARTITION_QUEUE],
+        10,
+        _LOCK_LEASE,
+    )
+    assert len(claimed_after) == 2, (
+        "one free unit of the partition's budget must admit headroom x oversample "
+        f"(1 x 2) of its backlog, claimed {len(claimed_after)}"
+    )
+    assert {row.fairness_key for row in claimed_after} == {"tenant_a"}, (
+        "the damped tenant's rows never flowed after its partition budget freed"
+    )
+
+
+async def test_expired_lease_and_surplus_slot_do_not_gate() -> None:
+    """Only live held rows INSIDE the budget occupy a partition: an expired
+    lease is acquirable capacity and a row at or above the cap is the surplus a
+    shrunken cap drains."""
+    backend = _make_backend()
+    _partitioned_queue(backend)
+    backend.register_actor_config(actor="sat", queue=_PARTITION_QUEUE)
+    wid = backend._worker_id  # pyright: ignore[reportPrivateUsage]  # Why: the fixture worker identity, same seam the backend's own tests use.
+
+    # Three held rows on the tenant's budget: a live one inside the cap, one
+    # inside the cap whose lease lapses, and one above the cap (the surplus a
+    # shrunken cap leaves behind). Only the first may occupy the partition.
+    bucket = _partition_bucket("tenant_a")
+    for _ in range(3):
+        await _enqueue(backend, actor="sat", queue=_PARTITION_QUEUE, fairness_key="tenant_a")
+    holders = await backend.dispatch_batch(wid, [_PARTITION_QUEUE], 3, _LOCK_LEASE)
+    assert len(holders) == 3, "setup: the partition's first claims must be admitted"
+    table = backend.slot_table
+    table.ensure_slots(bucket, _PARTITION_CAP + 1, keyed=True)
+    assert table.acquire(bucket, holders[0].id, wid, timedelta(minutes=10), _START) == 0
+    assert table.acquire(bucket, holders[1].id, wid, timedelta(0), _START) == 1
+    assert table.acquire(bucket, holders[2].id, wid, timedelta(minutes=10), _START) == 2
+    clock: Clock = backend._clock  # pyright: ignore[reportPrivateUsage]  # Why: driving the injected clock is the twin's documented time control.
+    assert isinstance(clock, FakeClock)
+    clock.advance(timedelta(seconds=1))
+
+    for _ in range(2):
+        await _enqueue(backend, actor="sat", queue=_PARTITION_QUEUE, fairness_key="tenant_a")
+    claimed = await backend.dispatch_batch(wid, [_PARTITION_QUEUE], 10, _LOCK_LEASE)
+    assert len(claimed) == 2, (
+        "an expired lease or a slot above the partition budget suppressed a "
+        "healthy claim: the twin's headroom count must read only live held rows "
+        "with slot_index < max_concurrent_per_key, exactly as PG's index read"
+    )
+
+
+async def test_partition_fold_damps_re_pended_rows_on_the_assignment_queue() -> None:
+    """A re-pended row routes by the actor's current assignment, so the
+    partition damper keys on that queue: a tenant at its cap there is admitted
+    nothing of its re-pended tail while another tenant's flows."""
+    backend = _make_backend()
+    set_queue_mode(backend, _ASSIGNMENT_QUEUE, "round_robin")
+    set_queue_max_concurrent_per_key(backend, _ASSIGNMENT_QUEUE, _PARTITION_CAP)
+
+    # The partition's budget is consumed by running work on the assignment
+    # queue. The bucket is keyed by (queue, fairness key), never by actor, so
+    # one holder saturates it for every actor on the queue.
+    backend.register_actor_config(actor="holder", queue=_ASSIGNMENT_QUEUE)
+    bucket = _partition_bucket("tenant_a", queue=_ASSIGNMENT_QUEUE)
+    table = backend.slot_table
+    table.ensure_slots(bucket, _PARTITION_CAP, keyed=True)
+    for _ in range(_PARTITION_CAP):
+        await _enqueue(backend, actor="holder", queue=_ASSIGNMENT_QUEUE, fairness_key="tenant_a")
+    holder_rows = await backend.dispatch_batch(
+        backend._worker_id,  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+        [_ASSIGNMENT_QUEUE],
+        _PARTITION_CAP,
+        _LOCK_LEASE,
+    )
+    assert len(holder_rows) == _PARTITION_CAP
+    for row in holder_rows:
+        assert (
+            table.acquire(bucket, row.id, backend._worker_id, timedelta(minutes=10), _START)  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+            >= 0
+        )
+
+    damped_rows = await _repended_rows_after_move(
+        backend, actor="damped", count=3, fairness_key="tenant_a"
+    )
+    healthy_rows = await _repended_rows_after_move(
+        backend, actor="healthy", count=2, fairness_key="tenant_b"
+    )
+
+    claimed = await backend.dispatch_batch(
+        backend._worker_id,  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+        [_ASSIGNMENT_QUEUE],
+        10,
+        _LOCK_LEASE,
+    )
+    assert {row.id for row in claimed} == {row.id for row in healthy_rows}, (
+        "the assignment-routed arm ignored the partition headroom on its "
+        "routing queue, or damped a partition with budget left"
+    )
+    assert all(row.queue == _LABEL_QUEUE for row in claimed)
+    assert {row.id for row in damped_rows}.isdisjoint({row.id for row in claimed})
+
+
+@pytest.mark.parametrize(
+    "fairness_key",
+    [None, "__null__", "tenant-üñïcöde-テナント-" * 20],
+    ids=["absent-key", "explicit-null-key", "long-unicode-key"],
+)
+async def test_partition_bucket_identity_matches_the_python_digest(
+    fairness_key: str | None,
+) -> None:
+    """The twin damps by the same bucket name the Python identity helper
+    derives, so one partition's occupancy is shared by an absent key and an
+    explicit ``'__null__'`` and survives a long non-ASCII key."""
+    backend = _make_backend()
+    _partitioned_queue(backend)
+    await _saturate_partition(backend, actor="sat", fairness_key=fairness_key)
+
+    for _ in range(2):
+        await _enqueue(backend, actor="sat", queue=_PARTITION_QUEUE, fairness_key=fairness_key)
+    if fairness_key in (None, "__null__"):
+        other_spelling = "__null__" if fairness_key is None else None
+        await _enqueue(backend, actor="sat", queue=_PARTITION_QUEUE, fairness_key=other_spelling)
+    await _enqueue(backend, actor="sat", queue=_PARTITION_QUEUE, fairness_key="tenant_b")
+
+    claimed = await backend.dispatch_batch(
+        backend._worker_id,  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+        [_PARTITION_QUEUE],
+        10,
+        _LOCK_LEASE,
+    )
+    assert [row.fairness_key for row in claimed] == ["tenant_b"], (
+        "the twin's partition bucket lookup does not match "
+        "queue_partition_bucket_name / normalize_fairness_key: it damped a "
+        "partition the admission path does not share, or missed the one it does"
+    )

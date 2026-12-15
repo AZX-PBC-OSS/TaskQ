@@ -129,6 +129,7 @@ from taskq.constants import (
 from taskq.cron import CronScheduleSpec
 from taskq.obs import (  # pyright: ignore[reportPrivateUsage]  # Why: the sweep-health caches are module-level singletons owned by the obs layer; the demotion path clears them directly (see health.py for the same seam).
     _otel,
+    clear_queue_partition_cache,
     clear_run_reservations_cache,
     get_logger,
     get_meter,
@@ -176,6 +177,7 @@ from taskq.worker._leader_sweeps import (
     _prune_loop,
     _queue_caps_loop,
     _queue_depth_loop,
+    _queue_partition_gauges_loop,
     _ratelimit_buckets_loop,
     _reservation_slots_loop,
     _sleep_interruptible,
@@ -801,6 +803,11 @@ class MaintenanceLeader:
         update_queue_paused_cache({})
         update_queue_paused_age_cache({})
         update_reservation_slots_cache({})
+        # The queue-only partition gauges are the same leader-sample
+        # authority: a demoted process that kept them would export a frozen
+        # tenant-partition count under a leader that no longer reads the slot
+        # table, so they clear to ABSENT with the other reservation samples.
+        clear_queue_partition_cache()
         # The run-coupled hold split is the same leader-sample authority, and it
         # clears to ABSENT rather than zero: a demoted process exporting zeros
         # would assert that no run holds any seat, under a leader that no longer
@@ -1130,6 +1137,10 @@ class MaintenanceLeader:
                     )
                     tg.create_task(self._stranded_jobs_loop(shutdown), name="leader.stranded_jobs")
                     tg.create_task(self._queue_caps_loop(shutdown), name="leader.queue_caps")
+                    tg.create_task(
+                        self._queue_partition_gauges_loop(shutdown),
+                        name="leader.queue_partitions",
+                    )
                     tg.create_task(
                         self._ratelimit_buckets_loop(shutdown), name="leader.ratelimit_buckets"
                     )
@@ -2779,6 +2790,9 @@ class MaintenanceLeader:
 
     async def _queue_caps_loop(self, shutdown: asyncio.Event) -> None:
         await _queue_caps_loop(self._sweep_ctx, shutdown)
+
+    async def _queue_partition_gauges_loop(self, shutdown: asyncio.Event) -> None:
+        await _queue_partition_gauges_loop(self._sweep_ctx, shutdown)
 
     async def _stranded_jobs_loop(self, shutdown: asyncio.Event) -> None:
         await _stranded_jobs_loop(self._sweep_ctx, shutdown)

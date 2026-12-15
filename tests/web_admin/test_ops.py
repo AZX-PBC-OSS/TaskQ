@@ -6,6 +6,7 @@
 
 import asyncio
 import contextlib
+import json
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -22,9 +23,19 @@ pytest.importorskip("jinja2")
 from fastapi import FastAPI  # Why: importorskip guard must precede.
 
 from taskq._ids import new_base62, new_uuid
+from taskq.constants import (
+    QUEUE_PARTITION_CONCURRENCY_PREFIX,
+    normalize_fairness_key,
+    queue_partition_bucket_name,
+)
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin import create_router, setup_admin_state
-from taskq.web.admin.ops import _fetch_redis_rl_state
+from taskq.web.admin.ops import (
+    _HELD_SLOTS_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: the plan oracle pins the exact production statements the reservations page runs, never a copy that could drift from them.
+    _RESERVATIONS_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: same.
+    _fetch_redis_rl_state,
+)
+from tests._dispatch_explain import plan_nodes, plan_tree
 from tests._pg_locks import wait_for_lock_waiter
 
 from . import StubBackend, StubPipelinedRedis, _stub_job_row, _StubPool
@@ -1673,6 +1684,156 @@ async def test_reservations_page_names_a_root_coupled_run_hold(
     assert re.search(r"\d+ minutes? ago", body), "the hold's age never rendered"
     # The ordinary worker-held slot beside it is unchanged: a job link, its worker.
     assert f"/jobs/{worker_slot_job}" in body
+
+
+async def test_reservations_page_excludes_tenant_partition_buckets(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The dynamic per-partition tenant buckets are absent from both reads.
+
+    Admission materialises one bucket per admitted fairness key, so the
+    namespace grows with tenants rather than with configuration. Listing it
+    here would crowd the queue caps and user-declared reservations this page
+    exists for off its bounded page (and put a held slot of a tenant partition
+    in the held-slot listing). Partitions are inspected on the queue pages.
+    """
+    from taskq.ratelimit.registry import RateLimitRegistry
+    from taskq.ratelimit.reservation import ConcurrencyReservation
+
+    schema = module_pg_schema.schema_name
+    rl_registry = RateLimitRegistry()
+    rl_registry.register(
+        ConcurrencyReservation("premium-api", slots=2, lease=timedelta(seconds=30), schema=schema)
+    )
+    await _seed_reservation_slots(clean_pg_conn, schema, bucket="premium-api", held=1, free=1)
+    partition_bucket = queue_partition_bucket_name("tenants", normalize_fairness_key("acme"))
+    rl_registry._install_partition_reservation(  # pyright: ignore[reportPrivateUsage]  # Why: seed the registry state admission publishes after its fenced slot write; the page's handling of that state is the behavior under test.
+        ConcurrencyReservation(
+            partition_bucket, slots=3, lease=timedelta(seconds=30), schema=schema, keyed=True
+        )
+    )
+    assert partition_bucket in rl_registry.reservations, "the registry-driven case must be set up"
+    await _seed_reservation_slots(clean_pg_conn, schema, bucket=partition_bucket, held=2, free=1)
+    await clean_pg_conn.execute(
+        f'UPDATE "{schema}".reservation_slots SET keyed = true WHERE bucket_name = $1',  # Why: fixture-derived schema; keyed is the admission-materialised mark.
+        partition_bucket,
+    )
+    app = _ops_app(module_pg_pool, schema, rate_limit_registry=rl_registry)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        resp = await client.get("/reservations")
+
+    assert resp.status_code == 200
+    body = resp.text
+    assert "premium-api" in body, "the user-declared reservation must still render"
+    assert partition_bucket not in body, "a tenant partition bucket reached the bucket summary"
+    assert partition_bucket.rsplit(":", 1)[-1][:12] not in body, (
+        "a tenant partition's digest reached the page"
+    )
+
+
+# The declared-reservation population the page exists for, against a tenant
+# partition population hundreds of times larger. The gap is what makes "walked
+# the partition rows and discarded them" a categorical plan property rather
+# than a timing measurement.
+_DECLARED_BUCKETS = 6
+_DECLARED_SLOTS = 4
+_PARTITION_BUCKETS = 4_000
+_PARTITION_SLOTS = 2
+_NON_PARTITION_INDEX = "reservation_slots_non_partition_idx"
+
+
+async def _seed_partition_heavy_slot_population(conn: asyncpg.Connection, schema: str) -> int:
+    """Seed declared and tenant-partition slot rows; return the declared count.
+
+    One declared bucket name sorts after the reserved partition namespace, so
+    the corpus also covers the worst key order for an ordered read: an index
+    that cannot skip the partition rows has to walk all of them to reach the
+    last declared bucket.
+    """
+    await conn.execute(
+        f'INSERT INTO "{schema}".reservation_slots (bucket_name, slot_index) '
+        "SELECT 'declared_' || g::text, s FROM generate_series(1, $1::int) AS g "
+        "CROSS JOIN generate_series(0, $2::int - 1) AS s",
+        _DECLARED_BUCKETS - 1,
+        _DECLARED_SLOTS,
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".reservation_slots (bucket_name, slot_index) '
+        "SELECT $1, s FROM generate_series(0, $2::int - 1) AS s",
+        "webhooks",
+        _DECLARED_SLOTS,
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".reservation_slots '
+        "(bucket_name, slot_index, job_id, held_by_worker_id, acquired_at, "
+        "lease_expires_at, keyed) "
+        "SELECT $1 || 'tenants:' || md5(g::text), s, gen_random_uuid(), "
+        "gen_random_uuid(), clock_timestamp(), "
+        "clock_timestamp() + interval '10 minutes', true "
+        "FROM generate_series(1, $2::int) AS g "
+        "CROSS JOIN generate_series(0, $3::int - 1) AS s",
+        QUEUE_PARTITION_CONCURRENCY_PREFIX,
+        _PARTITION_BUCKETS,
+        _PARTITION_SLOTS,
+    )
+    await conn.execute(f'VACUUM (ANALYZE) "{schema}".reservation_slots')
+    return _DECLARED_BUCKETS * _DECLARED_SLOTS
+
+
+async def _explain_reservations_read(conn: asyncpg.Connection, sql: str) -> dict[str, Any]:
+    """EXPLAIN ANALYZE a rendered reservations statement into its root plan."""
+    rows = await conn.fetch(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}")
+    raw = rows[0]["QUERY PLAN"]
+    document: Any = json.loads(raw) if isinstance(raw, str) else raw
+    plan: dict[str, Any] = document[0]["Plan"]
+    return plan
+
+
+async def test_reservations_page_reads_stay_bounded_under_partition_load(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Both reservations-page reads seek the declared rows, never the partitions.
+
+    The partition namespace grows with tenants rather than with configuration,
+    so a page that renders at most 200 declared buckets must not pay for the
+    tenant population it excludes. The exclusion is a complement predicate,
+    and only a partial index keyed on the surviving rows turns it into an
+    index condition; with a plain key-space walk every view reads and discards
+    each partition row as a post-scan filter.
+    """
+    schema = module_pg_schema.schema_name
+    declared_rows = await _seed_partition_heavy_slot_population(clean_pg_conn, schema)
+
+    for read_name, sql in (
+        ("bucket summary", _RESERVATIONS_SQL),
+        ("held slots", _HELD_SLOTS_SQL),
+    ):
+        plan = await _explain_reservations_read(clean_pg_conn, sql.format(schema=schema))
+        slot_nodes = [node for node in plan_nodes(plan) if node.relation == "reservation_slots"]
+        assert slot_nodes, f"the {read_name} read plans no reservation_slots access at all"
+        examined = sum((node.rows + node.rows_removed) * node.loops for node in slot_nodes)
+        assert examined <= declared_rows, (
+            f"the {read_name} read examined {examined:.0f} reservation_slots rows to "
+            f"render {declared_rows} declared slots: the read walks the tenant "
+            "partition rows it excludes, so its cost grows with tenant cardinality. "
+            f"Nodes: {[(n.label, n.rows, n.rows_removed, n.loops) for n in slot_nodes]}"
+        )
+        index_names = {
+            str(node.get("Index Name"))
+            for node in plan_tree(plan)
+            if node.get("Relation Name") == "reservation_slots"
+        }
+        assert _NON_PARTITION_INDEX in index_names, (
+            f"the {read_name} read is not served by {_NON_PARTITION_INDEX} "
+            f"(indexes: {sorted(index_names)}): the statement must repeat the "
+            "index's partial predicate verbatim to be served by it"
+        )
 
 
 async def test_reservations_page_table_missing(

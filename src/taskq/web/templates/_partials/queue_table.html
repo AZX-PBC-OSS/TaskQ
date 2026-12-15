@@ -76,12 +76,19 @@
                    on. #}
                 {% set cap = q.max_concurrent %}
                 {% set draining = q.draining_count | default(0) %}
+                {% set per_key = q.max_concurrent_per_key | default(none) %}
                 <div class="flex items-center gap-1 whitespace-nowrap">
                     {% if cap %}
                     <span class="font-semibold text-slate-700 dark:text-slate-300" title="Fleet-wide leased-slot cap for this queue">{{ cap }}</span>
                     <span class="text-xs text-slate-500 dark:text-slate-400">{{ q.held_count | default(0) }} held</span>
                     {% else %}
                     <span class="text-xs text-slate-600 dark:text-slate-400">unlimited</span>
+                    {% endif %}
+                    {% if per_key %}
+                    {# The per-partition budget: how much of the cap one fairness
+                       key may hold. Read-only text, never color alone. #}
+                    <span class="text-xs text-slate-600 dark:text-slate-400"
+                          title="Per-partition cap: one fairness key of this queue may hold at most {{ per_key }} leased slots">{{ per_key }} per key</span>
                     {% endif %}
                     {% if draining > 0 %}
                     <span class="inline-flex items-center px-1.5 py-0.5 rounded text-xs font-medium bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300"

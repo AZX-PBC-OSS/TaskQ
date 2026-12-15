@@ -42,7 +42,7 @@ from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining it.
 )
 from taskq.migrate import apply_pending
-from tests._dispatch_explain import plan_nodes
+from tests._dispatch_explain import plan_nodes, plan_tree
 
 pytestmark = pytest.mark.integration
 
@@ -217,12 +217,9 @@ async def _explain(
 
 def _find_subplan(plan: dict[str, Any], subplan_name: str) -> dict[str, Any] | None:
     """Return the first plan node with ``Subplan Name == subplan_name``."""
-    stack: list[dict[str, Any]] = [plan]
-    while stack:
-        node = stack.pop()
+    for node in plan_tree(plan):
         if node.get("Subplan Name") == subplan_name:
             return node
-        stack.extend(node.get("Plans") or [])
     return None
 
 
@@ -711,7 +708,7 @@ async def test_paused_queue_leaves_running_jobs_untouched(pg_dsn: str, paused_sc
 async def test_dispatch_claim_evaluates_queue_pause_filter_once(
     pg_dsn: str, paused_schema: str, variant: str, sql: str, uses_cursor: bool
 ) -> None:
-    """Every dispatch claim statement reads ``queues`` once per round.
+    """Every dispatch claim statement evaluates the pause filter once per round.
 
     The pause filter belongs in the top-level ``params`` CTE: one anti-join
     producing the round's claimable queues, which every downstream CTE then
@@ -739,11 +736,27 @@ async def test_dispatch_claim_evaluates_queue_pause_filter_once(
             claim_cursor=UUID(int=0) if uses_cursor else None,
         )
         queues_scans = [node for node in plan_nodes(plan) if node.relation == "queues"]
-        assert len(queues_scans) == 1, (
-            f"{variant}: dispatch claim plan scanned the queues table "
-            f"{len(queues_scans)} times ({[n.label for n in queues_scans]}); "
-            "the pause filter must execute once in the materialized params CTE "
+        pause_filters = [
+            node
+            for node in plan_tree(plan)
+            if "paused_at" in str(node.get("Filter", ""))
+            or "paused_at" in str(node.get("Recheck Cond", ""))
+        ]
+        assert len(pause_filters) == 1, (
+            f"{variant}: dispatch claim plan evaluates the pause filter "
+            f"{len(pause_filters)} times ({[n.get('Node Type') for n in pause_filters]}); "
+            "the pause filter must execute once in the top-level params CTE "
             "rather than repeating anti-joins across downstream CTEs"
+        )
+        # The round-robin statement reads the queues rows a second time for the
+        # per-partition cap (the partition headroom fold); that read asks only
+        # for max_concurrent_per_key and never repeats the pause filter, so it is
+        # bounded at one extra primary-key probe per polled queue.
+        assert len(queues_scans) <= (2 if "round_robin" in variant else 1), (
+            f"{variant}: dispatch claim plan reads the queues table "
+            f"{len(queues_scans)} times ({[n.label for n in queues_scans]}); only "
+            "the params CTE's pause filter and the round-robin claim's "
+            "per-partition cap read are accounted for"
         )
         # Behavioural control: the single pause filter still claims the running
         # queue's row while leaving the paused queue's row pending.

@@ -289,6 +289,16 @@ Boundary cases, argued:
   failed-reclaim WARNING (``sweep-drain-pending-reservation-reclaims-
   failed``) is the log-visible half. Do not promote the DEBUG line to
   fix this casually — it is per-sweep noise on the leader loop.
+- *the queue-partition family sits on both sides*: a per-claim
+  ``queue-partition-denied`` refusal and the storage notices
+  ``queue-partition-budget-changed`` / ``-retired`` (an operator's write,
+  or a deleted queue row, met by a worker holding an older budget) are
+  ANOMALY, so ``warning`` keeps them. The per-bucket
+  ``queue-partition-budget-applied`` line is HAPPY and emits at stdlib
+  DEBUG: one cap edit re-applies once per tracked tenant per worker, so
+  the aggregate belongs to
+  ``taskq.queue.partition_capacity_reconciliations`` and the per-bucket
+  trace belongs to ``debug``.
 - *``off`` still emits WARNING+*: an operator tailing ``job_events`` or
   OTel spans has the event data, but a failing tick with no log line at
   all would blind the incident responder reading stderr. ``off`` is
@@ -425,6 +435,12 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         "stale-batches-completed",
         "sweep-evicted-idle-keyed-reservations",
         "sweep-evicted-idle-keyed-rate-limits",
+        "sweep-evicted-idle-partition-reservations",
+        # Per-bucket partition reconcile bookkeeping: one line per tracked
+        # tenant per cap edit, so the aggregate lives in
+        # taskq.queue.partition_capacity_reconciliations and this trace is the
+        # debug level's.
+        "queue-partition-budget-applied",
         # Cron ops completions.
         "cron-schedule-registered",
         "cron-schedule-converged",
@@ -506,6 +522,32 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "sweep-keyed-row-reclaim-failed",
         "sweep-evict-idle-keyed-reservations-failed",
         "sweep-evict-idle-keyed-rate-limits-failed",
+        "sweep-evict-idle-partition-reservations-failed",
+        # A worker reached its tracked-partition guardrail: a NEW partition is
+        # refused until an idle partition can be reclaimed, the operator raises
+        # max_partition_reservations, or active fairness-key cardinality drops.
+        # A guardrail signal, so it must survive every events level.
+        "registry-partition-reservation-limit-exceeded",
+        # A per-claim refusal of a queue partition's budget: a saturated
+        # tenant's job re-pends, which is the anomaly stream's business (the
+        # counter is the aggregate). The two storage notices below it report
+        # the stored budget moving underneath a worker, which an operator
+        # watching a cap edit needs to see.
+        "queue-partition-denied",
+        "queue-partition-budget-changed",
+        "queue-partition-budget-retired",
+        # The leader's partition sampler lost a pass or is permanently muted:
+        # the gauges are absent, so the warning or error is the operator's
+        # direct explanation for the missing occupancy series.
+        "queue-partitions-sampling-failed",
+        "queue-partitions-sampler-disabled",
+        # The two queue-partition footguns: a fairness key the queue's mode makes
+        # inert, and unkeyed claims on a round-robin queue. Emitted at WARNING,
+        # so they survive every level by the level rule alone; classification is
+        # what keeps a re-levelled call site deliberate rather than silently
+        # suppressed.
+        "queue-fairness-key-ignored-on-strict-fifo",
+        "queue-round-robin-unkeyed-claims",
         "sweep-drain-pending-reservation-reclaims-failed",
         "cleanup-stale-workers-failed",
         "stale-batches-sweep-failed",

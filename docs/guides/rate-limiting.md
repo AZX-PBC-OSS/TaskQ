@@ -723,6 +723,129 @@ requiring per-actor configuration.
 
 ---
 
+## Per-partition concurrency budget
+
+A queue cap bounds the queue. A **per-partition budget** bounds one tenant of a
+`round_robin` queue: at most N jobs for one `fairness_key` at once, fleet-wide. It
+is the answer to "one customer's burst must not consume the whole queue", where
+the queue cap answers "this queue must not consume the whole database".
+
+The budget is stored in the same `queues` row, in `max_concurrent_per_key`:
+
+```bash
+taskq queues set-max-concurrent-per-key multi --max-concurrent-per-key 4
+taskq queues set-max-concurrent-per-key multi --clear
+```
+
+It is nullable (`NULL` means no per-partition budget) and only meaningful on a
+`round_robin` queue. Clearing it before switching a queue back to `strict_fifo` is
+the operator's step: setting `strict_fifo` on a queue that still carries a budget
+fails closed with the fix in the message, because a per-partition budget cannot bind
+where claims are arrival-ordered. Setting a budget on a queue that has no row fails
+for the same reason (an absent queue runs `strict_fifo`); clearing one on an absent
+queue is an idempotent no-op.
+
+### Partition identity and `NULL` fairness keys
+
+A partition is identified by `(queue, COALESCE(fairness_key, '__null__'))`. The
+coalescing is the dispatch CTE's own: a row enqueued with **no** fairness key and a
+row enqueued with the literal fairness key `'__null__'` land in the **same**
+partition, so a producer cannot escape the budget by omitting the key. Every
+partition's slot bucket is the reserved-prefix name
+`taskq:global:partition:<queue>:<sha256-hex of the key>`, and the raw key never
+appears in a bucket name, a metric label, or a log line; operator surfaces carry
+the queue plus a truncated digest instead.
+
+### Lifecycle
+
+Partitions are created lazily, on a job's first admission, and reconciled against
+the stored budget as the worker read it:
+
+- **grow**: the next admission to that partition adds the new slots.
+- **shrink**: the next admission to that partition marks surplus slots
+  `draining`, the live holders finish, and the marked rows are deleted when they
+  release. Holders above the new budget keep running; they are the surplus being
+  retired, not a violation.
+- **clear**: the worker's next queue-config refresh removes the partition policy
+  immediately so subsequent claims hold no partition slot, and no synchronous
+  per-tenant `draining` rewrite is performed. Existing slot rows go idle once
+  in-flight holders release and are lazily reclaimed by per-worker idle eviction
+  and the maintenance leader's idle-keyed sweep (after the one-hour idle
+  threshold); restoring a budget later re-materializes or reconciles the bucket
+  on the next admission.
+- a **deleted `queues` row**: follows the same immediate-relaxation lifecycle as
+  clear. Refresh drops the partition policy so subsequent claims hold nothing,
+  and existing slot rows go idle for lazy worker eviction and the fleet
+  idle-keyed sweep. Only a worker racing a clear or delete while reconciling a
+  stale budget enters the fenced zero-slot retirement drain (always authorized
+  when the stored budget is absent).
+
+Two writes race here: an operator changing the budget and a worker reconciling from
+its last read. The bucket's reconcile is fenced by the `queues` row itself, so a
+sync measured against a stale budget is refused rather than written; the worker
+re-reads the stored value and re-applies. `taskq.queue.partition_capacity_reconciliations`
+counts each outcome (`created`, `grown`, `shrunk`, `unchanged`, `rejected`,
+`retired`).
+
+### Claim-time damper and admission authority
+
+Two mechanisms cooperate, and only the second one is an authority:
+
+- **The damper** keeps a saturated partition's rows from being claimed at all. The
+claim CTE reads each candidate cohort's live held slots, so an unkeyed or idle
+partition (no slot row at all) has its full budget and its first claim lands
+immediately, while a partition at its budget contributes no candidates that round.
+Its neighbours on the same queue keep flowing. An expired lease, or a row above a
+shrunken budget, is not occupancy.
+- **The admission authority** is the post-claim acquire, exactly as for the queue
+cap: a slot is taken before the actor body runs, and a denial is a capacity
+result, not a failure. `taskq.queue.partition_denials{queue,reason}` separates
+contention (`concurrency`, the budget is fully held, so waiting helps) from this
+worker's own tracked-partition guardrail (`key_capacity`, a new partition waits
+for idle eviction or an operator raising the budget).
+
+The claim-time damper is what keeps a saturated tenant's backlog from consuming
+consumer slots: without it, every one of those rows would be claimed, denied and
+rescheduled. The release's isolation SLO pins that behaviour.
+
+### The two silent footguns, now warned about
+
+Both mistakes look like a working configuration from the operator's side:
+
+- A `fairness_key` sent to a `strict_fifo` queue is stored and ignored (claims are
+arrival-ordered), so tenants are not isolated at all. The worker logs
+`queue-fairness-key-ignored-on-strict-fifo` at most once per queue per window.
+- Rows with **no** `fairness_key` on a `round_robin` queue all claim in the single
+`__null__` partition, so the queue round-robins over one bucket and a
+per-partition budget binds them all together. The worker logs
+`queue-round-robin-unkeyed-claims` at most once per queue per window.
+
+Neither line carries the fairness key, and both cost the hot path no query: they
+are derived from the claimed row and the queue policy the worker already holds.
+
+### Inspecting the partitions holding work
+
+```bash
+taskq queues partitions multi --limit 50
+```
+
+One row per partition holding live leases right now: the digest its log lines
+carry, every live slot it holds, the live slots below the current budget
+(`in_cap`, the occupancy the claim damper charges), and the queue's stored
+budget (`-` when none). The output is keyset-paginated by complete partitions
+and prints the next page's cursor, so a high-cardinality tenant population is
+walked a page at a time. The
+same read backs the Admin UI's queue detail page and
+`taskq.insights.fetch_queue_partitions`; the leader's partition sampler publishes
+the queue-only aggregates `taskq.queue.partition_active_count`,
+`taskq.queue.partition_saturated_count` and `taskq.queue.partition_held_slots`
+(see [observability.md: Metrics reference](observability.md#3-metrics-reference)).
+
+`taskq.reservation.slots_used{bucket}` deliberately does **not** report partition
+buckets: one series per tenant would be unbounded.
+
+---
+
 ## `RateLimitDecision`
 
 Returned by every `acquire()` call. Frozen dataclass.

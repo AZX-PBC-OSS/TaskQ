@@ -325,8 +325,10 @@ SELECT queue FROM "{schema}".actor_config WHERE actor = $1 FOR UPDATE
 """.strip()
 
 # Fill-in, never overwrite: the INSERT .. SELECT carries the source queue's
-# whole dispatch configuration (mode + max_concurrent + paused_at) when the
-# target has no row; dropping the pause would silently resume the moved work.
+# whole dispatch configuration (mode + max_concurrent + max_concurrent_per_key +
+# paused_at) when the target has no row; dropping the pause would silently
+# resume the moved work, and dropping the per-partition budget would silently
+# uncap every tenant of the destination.
 # ON CONFLICT DO NOTHING keeps a configured target standing, and makes the
 # write idempotent so a re-run after an aborted move lands on the row the
 # first attempt carried. A source queue with no row inserts nothing, leaving
@@ -334,9 +336,15 @@ SELECT queue FROM "{schema}".actor_config WHERE actor = $1 FOR UPDATE
 # BEFORE the drain: each committed batch publishes rows the target's consumers
 # can claim, so the inherited configuration, pause included, must be in place
 # before the first of them lands.
+#
+# The mode and the per-partition cap travel together or not at all: the
+# queues_partition_cap_requires_round_robin check constraint rejects a carried
+# cap on a non-round-robin row, and this SELECT copies both columns from the
+# same source row, so the pair copied is always one the source row was allowed
+# to hold.
 _MOVE_CARRY_QUEUE_ROW_SQL = """
-INSERT INTO "{schema}".queues (name, mode, max_concurrent, paused_at)
-SELECT $2, q.mode, q.max_concurrent, q.paused_at
+INSERT INTO "{schema}".queues (name, mode, max_concurrent, paused_at, max_concurrent_per_key)
+SELECT $2, q.mode, q.max_concurrent, q.paused_at, q.max_concurrent_per_key
   FROM "{schema}".queues q
  WHERE q.name = $1
 ON CONFLICT (name) DO NOTHING
@@ -424,8 +432,8 @@ class ActorQueueMoveResult:
     the actor's current stored assignment: the tail drains through the
     target queue's consumers and never strands on the retired source
     queue. ``queues_row_carried`` is ``True`` only when the target queue
-    had no row and inherited the source queue's mode, max_concurrent, and
-    pause; a configured target stands unchanged.
+    had no row and inherited the source queue's mode, both concurrency caps,
+    and pause; a configured target stands unchanged.
 
     ``pending_jobs_on_old_queue`` counts the actor's pending rows still
     carrying the SOURCE queue label after the flip, the irreducible
@@ -463,8 +471,9 @@ async def move_actor_queue(
     whose fail-closed half refused worker boot mid-move. Three steps:
 
     * **The carry** commits first, on its own: the target queue's row
-      inherits the source queue's ``mode``, ``max_concurrent``, and
-      ``paused_at`` when (and only when) the target has no row, otherwise
+      inherits the source queue's ``mode``, ``max_concurrent``,
+      ``max_concurrent_per_key``, and ``paused_at`` when (and only when) the
+      target has no row, otherwise
       a round_robin queue's move silently degraded the actor to
       strict_fifo, dropped its cap, and a paused source resumed its work
       as it moved; a configured target is never overwritten, and the

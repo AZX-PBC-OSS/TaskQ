@@ -31,6 +31,23 @@ primitives in the first place (keyed materialisation only happens from a
 worker's job-dispatch path, and that worker sweeps its own registry
 every 30 seconds).  This is not a silent-forever-leak bug.
 
+**Queue partitions are a third, independent cardinality domain.**
+``acquire_for_actor`` also accepts an internal
+:class:`~taskq.ratelimit.refs.QueuePartitionReservationRef`, which resolves
+to one ``taskq:global:partition:<queue>:<digest>`` bucket per
+``(round-robin queue, fairness key)`` pair this worker admits. Its buckets
+are tracked in ``_partition_reservation_last_used`` and their pending
+reclaims in ``_pending_partition_reservation_reclaims``, both bounded by
+``WorkerSettings.max_partition_reservations``, deliberately NOT shared
+with the keyed budgets above, because partition names come from a
+caller-controlled fairness key, so one ceiling would let a noisy tenant
+population evict (or refuse) a user's declared keyed reservations, and the
+reverse. The partition buckets are reconstructed from the queue's stored
+``max_concurrent_per_key`` on every materialization and reconciled under
+the ``queues``-row authority fence in
+:func:`taskq.ratelimit.reservation.sync_slots_with_conn`, never from a
+snapshot this process happens to be holding.
+
 As a defence-in-depth measure, the acquisition path
 (``_resolve_reservation_name`` / ``_resolve_rate_limit_name``) also
 performs an *opportunistic* eviction when the keyed-entry cap would
@@ -62,10 +79,11 @@ Over-acquisition window on rollback failure:
 """
 
 import asyncio
-from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from enum import Enum
 from functools import partial
 from time import monotonic
 from typing import TYPE_CHECKING, Final, TypeVar
@@ -82,8 +100,14 @@ from taskq.constants import (
     _KEYED_KEY_RE,  # pyright: ignore[reportPrivateUsage]
     _MAX_KEYED_KEY_LEN,  # pyright: ignore[reportPrivateUsage]
     DEFAULT_MAX_KEYED_RESERVATIONS,
+    DEFAULT_MAX_PARTITION_RESERVATIONS,
     DEFAULT_RESERVATION_BACKOFF,
     QUEUE_CONCURRENCY_PREFIX,
+    QUEUE_PARTITION_CONCURRENCY_PREFIX,
+    normalize_fairness_key,
+    queue_partition_bucket_name,
+    queue_partition_digest,
+    queue_partition_queue_of,
     require_schema,
 )
 from taskq.exceptions import (
@@ -93,6 +117,8 @@ from taskq.exceptions import (
     ReservationUnavailable,
 )
 from taskq.obs import (
+    record_partition_denial,
+    record_partition_reconciliation,
     record_ratelimit_acquire_dependency_failure,
     record_ratelimit_refund_failure,
     record_reservation_reclaim_drain_duration,
@@ -111,12 +137,20 @@ from taskq.ratelimit.composition import (
     ReservationHandle,
 )
 from taskq.ratelimit.decision import RateLimitDecision, RateLimitState
-from taskq.ratelimit.refs import KeyedRateLimitRef, KeyedReservationRef
+from taskq.ratelimit.refs import (
+    KeyedRateLimitRef,
+    KeyedReservationRef,
+    QueuePartitionPolicy,
+    QueuePartitionReservationRef,
+)
 from taskq.ratelimit.reservation import (
     _RECLAIM_SLICE_DELETE_SQL_TEMPLATE,  # pyright: ignore[reportPrivateUsage]  # Why: the reclaim drain's statements live beside the slot-row templates they extend
     _RECLAIM_SLICE_EXISTING_SQL_TEMPLATE,  # pyright: ignore[reportPrivateUsage]
     ConcurrencyReservation,
     SlotLease,
+    SlotSyncTarget,
+    read_queue_partition_cap,
+    sync_slots_with_conn,
 )
 from taskq.ratelimit.sliding_window import SlidingWindow
 from taskq.ratelimit.token_bucket import TokenBucket
@@ -127,6 +161,7 @@ if TYPE_CHECKING:
     import asyncpg
     import redis.asyncio as redis_async
 
+    from taskq.backend._protocol import ConnLike
     from taskq.backend.clock import Clock
     from taskq.settings import WorkerSettings
 
@@ -141,12 +176,60 @@ __all__ = [
     "RateLimitRegistry",
     "queue_concurrency_reservation_name",
     "registry",
+    "report_partition_denial",
     "sync_rate_limit_buckets",
 ]
 
 _P = TypeVar("_P")
 _PendingValue = TypeVar("_PendingValue")
 """Pending value: reservation names store None; rate limits store row stamps."""
+
+
+class _ReservationHeal(Enum):
+    """What a denied reservation acquire's heal settled on.
+
+    ``DENY`` keeps the original denial (nothing to heal, or the bucket is
+    genuinely busy); ``RETRY`` means the bucket is usable again and the caller
+    retries once; ``RETIRED`` means the bucket's queue no longer carries the
+    budget, so the caller acquires nothing and the job proceeds without that
+    term.
+    """
+
+    DENY = "deny"
+    RETRY = "retry"
+    RETIRED = "retired"
+
+
+class _PartitionReconcile(Enum):
+    """What one fenced queue-partition reconcile settled on.
+
+    ``RECONCILED``: the rows now match the stored budget and the bucket can be
+    acquired. ``RETIRED``: the stored budget is gone and the bucket was drained
+    and dropped. ``REJECTED``: the budget changed under both attempts, so
+    nothing was written and the registration was restored untouched.
+    """
+
+    RECONCILED = "reconciled"
+    RETIRED = "retired"
+    REJECTED = "rejected"
+
+
+_AdmissionTerm = (
+    str
+    | KeyedRateLimitRef
+    | KeyedReservationRef
+    | QueuePartitionReservationRef
+    | ConcurrencyReservation
+)
+"""One entry of a caller's admission term list, or of a registry-held name.
+
+A plain name resolves against the registry as it is, a
+:class:`~taskq.ratelimit.refs.KeyedReservationRef` derives a concrete name
+from the payload, a :class:`~taskq.ratelimit.refs.QueuePartitionReservationRef`
+resolves to the queue partition's bucket (and may resolve to nothing at all
+when the queue's budget was retired), and a primitive instance is normalized
+to its name before any use.
+"""
 
 _KEYED_IDLE_THRESHOLD = timedelta(hours=1)
 """Idle duration before a keyed entry is eligible for eviction.
@@ -188,6 +271,9 @@ cost: at most one heal probe per contended keyed bucket per window per
 worker; denials inside the window pay only an in-process stamp check.
 """
 
+_PARTITION_RECONCILE_LOCK_STRIPES: Final[int] = 64
+"""Bounded lock stripes serializing competing reconciles of one partition bucket."""
+
 _DEFAULT_RECLAIM_BATCH_NAMES = 256
 """Bucket names per pending-reclaim drain statement.
 
@@ -200,6 +286,11 @@ cap and evictions are vetoed (the fail-closed bound) until the drain
 catches up. The lever for a faster drain is this batch size, not the
 sweep cadence.
 """
+
+
+def _default_acquire_timeout(settings: "WorkerSettings | None") -> float | None:
+    """Return the pool-checkout timeout for reservation admission and materialization."""
+    return settings.dispatcher_command_timeout if settings is not None else None
 
 
 def queue_concurrency_reservation_name(queue: str) -> str:
@@ -216,7 +307,57 @@ def queue_concurrency_reservation_name(queue: str) -> str:
     return f"{QUEUE_CONCURRENCY_PREFIX}{queue}"
 
 
-def _ref_display(ref: "str | KeyedRateLimitRef | KeyedReservationRef") -> str:
+def report_partition_denial(denial: ReservationUnavailable) -> None:
+    """Record one queue-partition admission denial, and nothing about its key.
+
+    Called wherever a worker records that it fielded a denial, so the
+    ``taskq.queue.partition_denials{queue,reason}`` counter and the denial log
+    line describe the same event. The line carries the queue, the truncated
+    fairness-key digest, the retry hint, and the reason, never the fairness key,
+    never the full bucket name, and never the job's payload. A denial on any
+    other bucket is not this function's business and records nothing.
+    """
+    queue = queue_partition_queue_of(denial.bucket_name)
+    if queue is None:
+        return
+    record_partition_denial(queue, denial.reason)
+    logger.info(
+        "queue-partition-denied",
+        kind="queue_partition_denied",
+        queue=queue,
+        partition_digest=queue_partition_digest(denial.bucket_name),
+        reason=denial.reason,
+        retry_after_seconds=denial.retry_after.total_seconds(),
+        # The operator's next move, which differs by reason and is the only
+        # thing the two denial kinds do not share.
+        remedy=(
+            "the partition's budget is fully held; the job re-pends for the hint"
+            if denial.reason == "concurrency"
+            else "this worker is at TASKQ_MAX_PARTITION_RESERVATIONS tracked "
+            "partitions; raise it, reduce active fairness-key cardinality, or "
+            "let idle partitions age out"
+        ),
+    )
+
+
+def _partition_reconcile_outcome(prior: ConcurrencyReservation | None, slots: int) -> str:
+    """The reconciliation counter's outcome label for one applied reconcile.
+
+    Describes what the reconcile did to the bucket's stored slot set, from the
+    budget this process was holding before it: ``created`` (first
+    materialization), ``grown``, ``shrunk``, or ``unchanged`` (a reconcile whose
+    budget matched, e.g. a lease refresh).
+    """
+    if prior is None:
+        return "created"
+    if slots > prior.slots:
+        return "grown"
+    if slots < prior.slots:
+        return "shrunk"
+    return "unchanged"
+
+
+def _ref_display(ref: _AdmissionTerm) -> str:
     """Log-safe display string for a rate-limit / reservation ref.
 
     Refs are pydantic ``BaseModel``s, which orjson (the structlog JSON
@@ -224,9 +365,17 @@ def _ref_display(ref: "str | KeyedRateLimitRef | KeyedReservationRef") -> str:
     instance as a log kwarg raises ``TypeError`` inside the logging
     handler and the event is silently dropped. Plain names pass through
     unchanged; refs render as ``ClassName(base_name)``.
+
+    An internal partition ref renders as its bucket name, which is the
+    digest-only identity: the raw fairness key the ref carries never reaches
+    a log line.
     """
     if isinstance(ref, str):
         return ref
+    if isinstance(ref, ConcurrencyReservation):
+        return ref.name
+    if isinstance(ref, QueuePartitionReservationRef):
+        return queue_partition_bucket_name(ref.queue, ref.normalized_fairness_key)
     return f"{type(ref).__name__}({ref.base_name})"
 
 
@@ -708,7 +857,7 @@ def _reservation_handle_builder(
     job_id: "UUID",
     worker_id: "UUID",
     pool: "asyncpg.Pool | None",
-) -> Callable[[SlotLease], AcquiredResource | None]:
+) -> Callable[[SlotLease | None], AcquiredResource | None]:
     """Build the composition's handle for a settled reservation lease.
 
     One definition for both the normal acquire path and a settlement that
@@ -719,9 +868,15 @@ def _reservation_handle_builder(
     ``slot_index`` receives the lease exactly as ``acquire()`` returned it
     (see :class:`ReservationHandle`'s docstring for why that fence must
     pass through unchanged).
+
+    A settled ``None`` is an acquire the heal RETIRED (the queue's partition
+    budget was gone): nothing was acquired, so no handle is recorded and the
+    composition's rollback has nothing to release.
     """
 
-    def build(lease: SlotLease) -> AcquiredResource | None:
+    def build(lease: SlotLease | None) -> AcquiredResource | None:
+        if lease is None:
+            return None
         return ReservationHandle(
             name=res_name,
             reservation=reservation,
@@ -865,12 +1020,12 @@ class RateLimitRegistry:
         # it never wrote the row. Since peers derive the same concrete name,
         # the drain deletes state only while that stamp has not advanced.
         self._pending_rate_limit_reclaims: dict[str, dict[str, datetime | None]] = {}
-        # Monotonic time of the last acquire-path heal attempt per keyed
-        # reservation name, gates the existence probe in the
-        # ReservationUnavailable heal to one attempt per
-        # _KEYED_RECLAIM_HEAL_WINDOW per bucket. Rides the keyed
-        # registration's lifecycle: discarded on re-registration, pruned
-        # by the same eviction pass that drops the tracking entry.
+        # Monotonic time of the last acquire-path heal attempt per tracked
+        # bucket (keyed reservation or queue partition), gates the existence
+        # probe in the ReservationUnavailable heal to one attempt per
+        # _KEYED_RECLAIM_HEAL_WINDOW per bucket. Rides the registration's
+        # lifecycle: discarded on re-registration, pruned by the same eviction
+        # pass that drops the tracking entry, popped on retirement.
         self._keyed_reservation_heal_attempted: dict[str, float] = {}
         # Monotonic time of the last heal-failure warning per keyed
         # reservation name. The heal itself retries on every denial (a
@@ -880,6 +1035,28 @@ class RateLimitRegistry:
         # a per-denial warning line is what floods). Rides the same
         # lifecycle as _keyed_reservation_heal_attempted.
         self._keyed_reservation_heal_failure_logged: dict[str, float] = {}
+        # Per-queue partition policy: mode and stored per-partition budget, as the
+        # worker's queue-config refresh last read them (see
+        # ``_materialize_partition_reservation``). The map is REPLACED wholesale
+        # on every refresh, never merged, so a cleared cap or deleted queue row
+        # becomes the uncapped default policy in the same pass.
+        self._queue_partition_policies: dict[str, QueuePartitionPolicy] = {}
+        # Names of the queue-partition reservations this process materialized
+        # (one per distinct (queue, fairness key) pair it has admitted) and the
+        # monotonic time each was last acquired, used only by
+        # evict_idle_partition_reservations() to bound registry growth under
+        # noisy-tenant key cardinality. Deliberately a SEPARATE budget from
+        # ``_keyed_reservation_last_used``: a partition bucket's name comes from
+        # a caller-controlled fairness key, so one shared ceiling would let a
+        # noisy tenant population evict, or refuse, a user's declared keyed
+        # reservations (and the reverse).
+        self._partition_reservation_last_used: dict[str, float] = {}
+        # Evicted partition bucket names whose reservation_slots rows are still
+        # to be deleted, keyed by schema. The same insertion-ordered-per-schema
+        # set, cap-vetoed recording, and drain as _pending_reservation_reclaims,
+        # with its own ceiling (WorkerSettings.max_partition_reservations) so
+        # the two features cannot starve each other's reclamation.
+        self._pending_partition_reservation_reclaims: dict[str, dict[str, None]] = {}
         # Monotonic timestamps of the last opportunistic eviction scan on
         # each acquisition path, used to amortize the O(n) scan to at most
         # once per _OPPORTUNISTIC_EVICT_MIN_INTERVAL under sustained cap-hit
@@ -889,6 +1066,14 @@ class RateLimitRegistry:
         # event loop, concurrent scanners cannot pile up.
         self._keyed_reservation_last_eviction_scan: float = float("-inf")
         self._keyed_rate_limit_last_eviction_scan: float = float("-inf")
+        self._partition_last_eviction_scan: float = float("-inf")
+        # Fixed stripes avoid an unbounded per-tenant lock map. Competing first
+        # materializations and cap changes of one bucket serialize; unrelated
+        # buckets still reconcile in parallel and steady-state admission takes
+        # no lock at all.
+        self._partition_reconcile_locks: tuple[asyncio.Lock, ...] = tuple(
+            asyncio.Lock() for _ in range(_PARTITION_RECONCILE_LOCK_STRIPES)
+        )
 
     @property
     def rate_limits(self) -> dict[str, TokenBucket | SlidingWindow]:
@@ -905,6 +1090,71 @@ class RateLimitRegistry:
     @property
     def has_keyed_rate_limits(self) -> bool:
         return bool(self._keyed_rate_limit_last_used)
+
+    @property
+    def has_partition_reservations(self) -> bool:
+        """Whether this process tracks any queue-partition bucket (sweep gate)."""
+        return bool(self._partition_reservation_last_used)
+
+    def queue_partition_policy(self, queue: str) -> QueuePartitionPolicy | None:
+        """The live partition policy of *queue*, or ``None`` when unread.
+
+        ``None`` covers both "this worker does not consume that queue" and "the
+        last refresh has not run yet", and both mean the same thing to
+        admission: nothing known about a budget means nothing to enforce. The
+        hot path pays one dict lookup and no copy; the whole map is replaced on
+        refresh (see :meth:`set_queue_partition_policies`), so a returned value
+        is a consistent snapshot of one read.
+        """
+        return self._queue_partition_policies.get(queue)
+
+    def set_queue_partition_policies(self, policies: Mapping[str, QueuePartitionPolicy]) -> None:
+        """Replace the live per-queue partition policy map.
+
+        Called by the worker's queue-config refresh (and the boot pass it shares)
+        with the same read that reconciles queue caps, so the two admission
+        dimensions are always derived from one snapshot of the ``queues`` table.
+        Replacement, not merge, is what retires a cleared cap or a deleted queue
+        row. An entry disappears only when the worker stops requesting that
+        queue; a deleted stored row publishes the default policy instead.
+
+        Buckets already materialized for a retired queue are deliberately NOT
+        touched here. They stop being acquired the moment their policy no longer
+        carries a budget, so they go idle and are reclaimed by this process's own partition
+        eviction and the fleet's idle-row sweep; rewriting them at cap-edit time
+        would put one statement per tenant on an operator action's critical
+        path, which is the mass rewrite the lazy design exists to avoid.
+        """
+        self._queue_partition_policies = dict(policies)
+
+    def partition_admission_ref(
+        self,
+        queue: str,
+        fairness_key: str | None,
+        *,
+        lease: timedelta,
+    ) -> QueuePartitionReservationRef | None:
+        """The partition admission term for a claimed row on *queue*, if any.
+
+        ``None`` when the queue carries no per-partition budget, which is the
+        common case and costs one dict lookup. Otherwise the ref names the
+        queue's stored budget and this row's partition; resolving it (and
+        reconciling the bucket against the stored budget) happens inside the
+        acquire composition, so a dispatch decision never waits on a statement.
+
+        *fairness_key* is normalized here and nowhere else
+        (``COALESCE(fairness_key, '__null__')``), so the ref always carries the
+        canonical partition identity; resolution hashes it into the bucket name.
+        """
+        policy = self._queue_partition_policies.get(queue)
+        if policy is None or policy.max_concurrent_per_key is None:
+            return None
+        return QueuePartitionReservationRef(
+            queue=queue,
+            normalized_fairness_key=normalize_fairness_key(fairness_key),
+            slots=policy.max_concurrent_per_key,
+            lease=lease,
+        )
 
     def is_keyed_rate_limit(self, name: str) -> bool:
         """Whether *name* is a keyed-MATERIALISED rate-limit entry.
@@ -923,22 +1173,27 @@ class RateLimitRegistry:
 
     @property
     def has_pending_reservation_reclaims(self) -> bool:
-        """Whether any evicted keyed bucket still awaits its row deletion.
+        """Whether any evicted keyed or partition bucket still awaits deletion.
 
-        Covers both pending sets, reservation slot rows and published
-        rate-limit bucket rows. The sweep loop uses this single gate to
+        Covers all three pending sets: keyed reservations' and partitions'
+        ``reservation_slots`` rows, and keyed rate limits' published
+        ``rate_limit_buckets`` rows. The sweep loop uses this single gate to
         skip the drain entirely (no connection acquired) when there is
         nothing to reclaim, so a pending set the gate cannot see would
         never be drained.
         """
-        return any(self._pending_reservation_reclaims.values()) or any(
-            self._pending_rate_limit_reclaims.values()
+        return (
+            any(self._pending_reservation_reclaims.values())
+            or any(self._pending_rate_limit_reclaims.values())
+            or any(self._pending_partition_reservation_reclaims.values())
         )
 
     def _pending_reclaim_total(self) -> int:
         """Total bucket names across schemas awaiting row reclamation."""
-        return sum(len(names) for names in self._pending_reservation_reclaims.values()) + sum(
-            len(names) for names in self._pending_rate_limit_reclaims.values()
+        return (
+            sum(len(names) for names in self._pending_reservation_reclaims.values())
+            + sum(len(names) for names in self._pending_rate_limit_reclaims.values())
+            + sum(len(names) for names in self._pending_partition_reservation_reclaims.values())
         )
 
     def has_reservation(self, name: str) -> bool:
@@ -985,7 +1240,11 @@ class RateLimitRegistry:
 
         Names beginning with the internal queue-cap prefix
         (``QUEUE_CONCURRENCY_PREFIX``) are rejected; internal queue-cap
-        reservations register via :meth:`register_queue_cap_reservation`.
+        reservations register via :meth:`register_queue_cap_reservation`. Names
+        beginning with the queue-partition prefix
+        (``QUEUE_PARTITION_CONCURRENCY_PREFIX``) are rejected too: a partition
+        bucket is materialized by the admission path from the queue's stored
+        budget, never declared.
 
         Rate limits and reservations live in separate namespaces: a
         ``TokenBucket``/``SlidingWindow`` and a ``ConcurrencyReservation``
@@ -996,6 +1255,15 @@ class RateLimitRegistry:
                 f"name {primitive.name!r} starts with the reserved prefix "
                 f"{QUEUE_CONCURRENCY_PREFIX!r}, internal queue-cap reservations "
                 f"must be registered via register_queue_cap_reservation()"
+            )
+        if primitive.name.startswith(QUEUE_PARTITION_CONCURRENCY_PREFIX):
+            raise ValueError(
+                f"name {primitive.name!r} starts with the reserved prefix "
+                f"{QUEUE_PARTITION_CONCURRENCY_PREFIX!r}, a queue partition's "
+                f"budget is materialized by the admission path from the queue's "
+                f"stored max_concurrent_per_key and cannot be declared "
+                f"directly; declare a KeyedReservationRef for a per-key cap of "
+                f"your own"
             )
         if isinstance(primitive, ConcurrencyReservation):
             self._register_reservation_unchecked(primitive)
@@ -1500,11 +1768,13 @@ class RateLimitRegistry:
         *,
         settings: "WorkerSettings | None",
         pg_pool: "asyncpg.Pool | None" = None,
+        acquire_timeout: float | None = None,
     ) -> list[str]:
         """The reservation twin of :meth:`materialize_keyed_rate_limits`:
         the concrete reservation materializes with its ``ensure_slots``
-        pass (the acquire precondition — a freshly registered
+        pass (the acquire precondition: a freshly registered
         reservation without slot rows denies every acquire forever)."""
+        timeout = _default_acquire_timeout(settings) if acquire_timeout is None else acquire_timeout
         unresolved: list[str] = []
         for name in names:
             if self.has_reservation(name):
@@ -1518,22 +1788,27 @@ class RateLimitRegistry:
                 unresolved.append(name)
                 continue
             await self._materialize_keyed_reservation(
-                res_ref, key, settings=settings, pg_pool=pg_pool
+                res_ref, key, settings=settings, pg_pool=pg_pool, acquire_timeout=timeout
             )
         return unresolved
 
     async def _resolve_reservation_name(
         self,
-        ref: "str | KeyedReservationRef",
+        ref: "str | KeyedReservationRef | QueuePartitionReservationRef",
         payload: dict[str, object] | BaseModel | None,
         *,
         pg_pool: "asyncpg.Pool | None",
         settings: "WorkerSettings | None",
-    ) -> str:
+        acquire_timeout: float | None = None,
+    ) -> str | None:
         """Return the concrete registry name for *ref*.
 
         A plain ``str`` is returned as-is (must already be registered via
-        :meth:`register`). A :class:`KeyedReservationRef` derives
+        :meth:`register`). A :class:`QueuePartitionReservationRef` resolves to
+        the queue partition's bucket through
+        :meth:`_materialize_partition_reservation`, or to ``None`` when the
+        queue's budget was retired while the composition was being built. A
+        :class:`KeyedReservationRef` derives
         ``f"{ref.base_name}:{key}"`` by calling ``ref.key_fn(validated_model)``
         and lazily registers a matching :class:`ConcurrencyReservation` on
         first use, subsequent calls for the same key reuse it. Two reuse
@@ -1597,6 +1872,14 @@ class RateLimitRegistry:
         if isinstance(ref, str):
             return ref
 
+        if isinstance(ref, QueuePartitionReservationRef):
+            # No payload: a partition ref carries the normalized fairness key the
+            # claimed row already had, which is what lets the workflow gate
+            # admit a partition-only capped queue without one.
+            return await self._materialize_partition_reservation(
+                ref, settings=settings, pg_pool=pg_pool, acquire_timeout=acquire_timeout
+            )
+
         if payload is None:
             raise ValueError(
                 f"reservation {ref.base_name!r} is a KeyedReservationRef but no "
@@ -1604,7 +1887,7 @@ class RateLimitRegistry:
             )
         key = self._derive_keyed_key(ref, payload, empty_key_msg="an empty key or non-string value")
         return await self._materialize_keyed_reservation(
-            ref, key, settings=settings, pg_pool=pg_pool
+            ref, key, settings=settings, pg_pool=pg_pool, acquire_timeout=acquire_timeout
         )
 
     async def _materialize_keyed_reservation(
@@ -1614,6 +1897,7 @@ class RateLimitRegistry:
         *,
         settings: "WorkerSettings | None",
         pg_pool: "asyncpg.Pool | None",
+        acquire_timeout: float | None = None,
     ) -> str:
         """The concrete reservation's materialization arms — the
         payload-derived path's and the fork-stamped concrete-name path's
@@ -1644,6 +1928,7 @@ class RateLimitRegistry:
                     bucket_name=ref.base_name,
                     retry_after=DEFAULT_RESERVATION_BACKOFF,
                     source="reservation",
+                    reason="key_capacity",
                 )
         if concrete_name not in self._reservations:
             # A PG-backed materialization needs the schema the slot rows
@@ -1688,7 +1973,7 @@ class RateLimitRegistry:
             self._keyed_reservation_last_used[concrete_name] = monotonic()
             if pg_pool is not None:
                 try:
-                    await new_reservation.ensure_slots(pg_pool)
+                    await new_reservation.ensure_slots(pg_pool, timeout=acquire_timeout)
                 except Exception:
                     # Unwind the materialization: leaving the entry
                     # registered would poison this key permanently, the
@@ -1728,6 +2013,267 @@ class RateLimitRegistry:
         # materialized), reuse it as-is and never stamp the tracking dict,
         # so the sweep can never evict a user's static entry.
         return concrete_name
+
+    async def _materialize_partition_reservation(
+        self,
+        ref: QueuePartitionReservationRef,
+        *,
+        settings: "WorkerSettings | None",
+        pg_pool: "asyncpg.Pool | None",
+        acquire_timeout: float | None = None,
+    ) -> str | None:
+        """Resolve one queue partition's admission bucket, reconciling it first.
+
+        Returns the bucket name to acquire, or ``None`` when the queue's budget
+        was retired under the acquire (the job proceeds without a partition
+        term, exactly as it does when a queue-wide cap is cleared between
+        dispatch's snapshot and this call).
+
+        Four cases, cheapest first:
+
+        - **Steady state**: the bucket is registered at the budget this worker
+          last read, one dict lookup and a recency stamp. Deliberately no
+          statement and no ``FOR SHARE`` lock, so a hot tenant's steady-state
+          admission costs no database work here.
+        - **First materialization or a changed budget**: the bucket is
+          registered at the new budget and reconciled through
+          ``sync_slots_with_conn``, one statement. That statement's authority
+          CTE answers whether the stored ``queues.max_concurrent_per_key``
+          still agrees with the budget this worker read; disagreeing means an
+          operator wrote after this worker's last refresh, and the reconcile
+          is REFUSED (``SyncResult.stale_buckets``) instead of writing capacity
+          from a stale snapshot.
+        - **Refused reconcile**: the budget is re-read from the database, the
+          bucket is re-registered at the value it now holds, and the reconcile
+          is retried once. A re-read that finds no budget retires the bucket:
+          a zero-slot drain, fenced so a replacement budget cannot lose its
+          rows, then the entry is dropped and the job proceeds uncapped on
+          that queue.
+        - **Refused twice**: a genuinely churning cap. The denial is priced as
+          ordinary backoff rather than admitting past the budget the store
+          refused, so the job re-pends and the next claim re-resolves against
+          whatever the operator settled on.
+
+        A budget the operator changes reaches this worker on its next
+        queue-config refresh wake (``queue_control_notify`` plus the bounded
+        fallback poll, see ``worker.queue_caps``); between the write and that
+        wake every acquisition enforces the budget this worker last read. The
+        window is bounded by the notification, not by this method, which is why
+        the operator's cap edit owes the slot table no write.
+
+        Exactly one connection is checked out for the whole pass, with two
+        bounded reconcile attempts and a fenced retirement arm. A reconcile
+        publishes its registration only after the fenced write succeeds, so a concurrent
+        admission can never reuse an unverified slot count.
+        """
+        name = queue_partition_bucket_name(ref.queue, ref.normalized_fairness_key)
+        existing = self._reservations.get(name)
+        if (
+            existing is not None
+            and existing.slots == ref.slots
+            and existing.lease == ref.lease
+            and (settings is None or existing.schema == settings.schema_name)
+        ):
+            self._partition_reservation_last_used[name] = monotonic()
+            return name
+        async with self._partition_reconcile_lock(name):
+            # Another task may have materialized the bucket while this one waited.
+            existing = self._reservations.get(name)
+            if (
+                existing is not None
+                and existing.slots == ref.slots
+                and existing.lease == ref.lease
+                and (settings is None or existing.schema == settings.schema_name)
+            ):
+                self._partition_reservation_last_used[name] = monotonic()
+                return name
+            is_new = (
+                name not in self._reservations and name not in self._partition_reservation_last_used
+            )
+            if (
+                settings is not None
+                and is_new
+                and len(self._partition_reservation_last_used)
+                >= settings.max_partition_reservations
+            ):
+                self._opportunistic_evict_partitions(settings)
+                if (
+                    len(self._partition_reservation_last_used)
+                    >= settings.max_partition_reservations
+                ):
+                    # A guardrail denial, not a capacity one: no currently idle
+                    # entry can be reclaimed to admit a NEW partition immediately.
+                    logger.warning(
+                        "registry-partition-reservation-limit-exceeded",
+                        queue=ref.queue,
+                        partition_digest=queue_partition_digest(name),
+                        current_count=len(self._partition_reservation_last_used),
+                        limit=settings.max_partition_reservations,
+                    )
+                    raise ReservationUnavailable(
+                        bucket_name=name,
+                        retry_after=DEFAULT_RESERVATION_BACKOFF,
+                        source="reservation",
+                        reason="key_capacity",
+                    )
+            if pg_pool is None or settings is None:
+                # reservation_slots is the authority and the schema is the only way
+                # to address it. Admitting without the budget would be the
+                # silent-over-admission this whole path exists to prevent.
+                raise RuntimeError(
+                    "queue partition admission requires the worker's Postgres pool and "
+                    "settings (reservation_slots is the budget's authority): pass "
+                    "acquire_for_actor(pg_pool=..., settings=...)"
+                )
+            if is_new:
+                # No await precedes this stamp, so the cap check and reservation
+                # of its in-flight cardinality slot are atomic on the event loop.
+                self._partition_reservation_last_used[name] = monotonic()
+            schema = settings.schema_name
+            try:
+                async with pg_pool.acquire(timeout=acquire_timeout) as conn:
+                    verdict = await self._reconcile_partition_bucket(
+                        conn,
+                        name=name,
+                        queue=ref.queue,
+                        slots=ref.slots,
+                        lease=ref.lease,
+                        schema=schema,
+                    )
+            except BaseException:
+                if is_new and name not in self._reservations:
+                    self._partition_reservation_last_used.pop(name, None)
+                raise
+        if verdict is _PartitionReconcile.RECONCILED:
+            return name
+        if verdict is _PartitionReconcile.RETIRED:
+            return None
+        # The cap churned faster than this acquire could re-resolve. Deny rather
+        # than admit past the budget the store refused; the next claim resolves
+        # against whatever the operator settled on.
+        raise ReservationUnavailable(
+            bucket_name=name,
+            retry_after=DEFAULT_RESERVATION_BACKOFF,
+            source="reservation",
+        )
+
+    def _partition_reconcile_lock(self, name: str) -> asyncio.Lock:
+        """The bounded stripe serializing materialization of one partition."""
+        return self._partition_reconcile_locks[hash(name) % _PARTITION_RECONCILE_LOCK_STRIPES]
+
+    async def _reconcile_partition_bucket(
+        self,
+        conn: "asyncpg.Connection | ConnLike",
+        *,
+        name: str,
+        queue: str,
+        slots: int,
+        lease: timedelta,
+        schema: str,
+    ) -> "_PartitionReconcile":
+        """Reconcile *name* at *slots*, publishing its registration on success.
+
+        One connection and at most two reconcile attempts, each re-reading
+        stale authority before retrying or retiring. The caller holds the
+        bucket's bounded lock stripe. The previous registration stays in place
+        until an authorized sync succeeds,
+        so failure cannot expose an unverified budget or roll back another
+        reconcile's newer registration. Shared by first materialization and the
+        empty-bucket heal.
+        """
+        prior = self._reservations.get(name)
+        try:
+            for _attempt in range(2):
+                candidate = ConcurrencyReservation(
+                    name=name, slots=slots, lease=lease, schema=schema, keyed=True
+                )
+                # Keep an in-flight bucket fresh for the idle sweep without
+                # making its unverified candidate visible to admission.
+                self._partition_reservation_last_used[name] = monotonic()
+                result = await sync_slots_with_conn(
+                    conn,
+                    [SlotSyncTarget(name=name, slots=slots, keyed=True)],
+                    schema=schema,
+                )
+                if name not in result.stale_buckets:
+                    self._install_partition_reservation(candidate)
+                    record_partition_reconciliation(
+                        queue, _partition_reconcile_outcome(prior, slots)
+                    )
+                    if prior is not None and prior.slots != slots:
+                        # Per bucket, so a cap edit on a queue with thousands
+                        # of tracked tenants writes one line per tenant on
+                        # this worker. The aggregate is the reconciliation
+                        # counter; this trace is the debug level's.
+                        logger.debug(
+                            "queue-partition-budget-applied",
+                            queue=queue,
+                            partition_digest=queue_partition_digest(name),
+                            slots=slots,
+                            prior_slots=prior.slots,
+                        )
+                    return _PartitionReconcile.RECONCILED
+                current = await read_queue_partition_cap(conn, queue, schema=schema)
+                record_partition_reconciliation(queue, "rejected")
+                if current is None:
+                    # The budget is gone (cleared, strict-FIFO, or the queues row
+                    # deleted). Drain only if it is still absent at the atomic
+                    # write: a replacement budget may have appeared since the
+                    # read, and its rows are not this retirement's to remove.
+                    drained = await sync_slots_with_conn(
+                        conn,
+                        [SlotSyncTarget.drained(name, require_absent_partition_budget=True)],
+                        schema=schema,
+                    )
+                    if name not in drained.stale_buckets:
+                        record_partition_reconciliation(queue, "retired")
+                        logger.info(
+                            "queue-partition-budget-retired",
+                            queue=queue,
+                            partition_digest=queue_partition_digest(name),
+                            prior_slots=slots,
+                        )
+                        self._retire_partition_reservation(name)
+                        return _PartitionReconcile.RETIRED
+                    current = await read_queue_partition_cap(conn, queue, schema=schema)
+                    if current is None:
+                        # The budget changed again around the refused drain.
+                        # Retry rather than retiring without draining the rows.
+                        continue
+                logger.info(
+                    "queue-partition-budget-changed",
+                    queue=queue,
+                    partition_digest=queue_partition_digest(name),
+                    stale_slots=slots,
+                    slots=current,
+                )
+                slots = current
+            if prior is None:
+                self._partition_reservation_last_used.pop(name, None)
+            return _PartitionReconcile.REJECTED
+        except BaseException:
+            if prior is None:
+                self._partition_reservation_last_used.pop(name, None)
+            raise
+
+    def _install_partition_reservation(self, reservation: ConcurrencyReservation) -> None:
+        """Install an authorized *reservation* and refresh its recency stamp."""
+        self._reservations[reservation.name] = reservation
+        self._partition_reservation_last_used[reservation.name] = monotonic()
+
+    def _retire_partition_reservation(self, name: str) -> None:
+        """Drop a partition bucket whose queue no longer carries a budget.
+
+        A waiter parked on the bucket's release event is woken: the event it is
+        waiting for is capacity that no longer exists. A later re-capped queue
+        re-materializes the same bucket name on its next claim.
+        """
+        self._notify_bucket_release(name)
+        self._reservations.pop(name, None)
+        self._partition_reservation_last_used.pop(name, None)
+        self._reservation_release_events.pop(name, None)
+        self._keyed_reservation_heal_attempted.pop(name, None)
+        self._keyed_reservation_heal_failure_logged.pop(name, None)
 
     async def _resolve_rate_limit_charge(
         self,
@@ -1872,6 +2418,7 @@ class RateLimitRegistry:
                     bucket_name=ref.base_name,
                     retry_after=DEFAULT_RESERVATION_BACKOFF,
                     source="rate_limit",
+                    reason="key_capacity",
                 )
         if concrete_name not in self._rate_limits:
             schema = settings.schema_name if settings is not None else "taskq"
@@ -1994,7 +2541,9 @@ class RateLimitRegistry:
     async def acquire_for_actor(
         self,
         rate_limits: Sequence["str | KeyedRateLimitRef | TokenBucket | SlidingWindow"],
-        reservations: Sequence["str | KeyedReservationRef | ConcurrencyReservation"],
+        reservations: Sequence[
+            "str | KeyedReservationRef | QueuePartitionReservationRef | ConcurrencyReservation"
+        ],
         *,
         job_id: "UUID",
         worker_id: "UUID",
@@ -2009,19 +2558,22 @@ class RateLimitRegistry:
         ``reservations`` entries may be plain names (resolved against
         statically pre-registered primitives), :class:`KeyedReservationRef`
         instances (resolved dynamically per job from ``payload``, see
-        :meth:`_resolve_reservation_name`), or
+        :meth:`_resolve_reservation_name`), internal
+        :class:`QueuePartitionReservationRef` instances (resolved from the queue's
+        live per-partition budget, no payload needed), or
         :class:`ConcurrencyReservation` instances (normalized to their
         ``.name`` up front, the instance must already be registered,
         e.g. by the worker bootstrap's actor-declaration collection
         pass; an unregistered instance raises ``KeyError`` exactly like
         an unknown name). One deliberate exception: a
-        :data:`QUEUE_CONCURRENCY_PREFIX` name that is no longer
-        registered is a queue cap cleared to unlimited between the
-        caller's ``has_reservation`` snapshot and this acquire, so it is
+        :data:`QUEUE_CONCURRENCY_PREFIX` or
+        :data:`QUEUE_PARTITION_CONCURRENCY_PREFIX` name that is no longer
+        registered is an internal budget cleared to unlimited between the
+        caller's snapshot and this acquire, so it is
         skipped rather than raising — the job proceeds uncapped on that
         queue and every remaining reservation and rate limit is still
-        acquired. ``register`` refuses user-declared names with that
-        prefix, so only a live queue-cap clear can produce this state.
+        acquired. ``register`` refuses user-declared names with either
+        prefix, so only a live clear or retirement can produce this state.
 
         ``rate_limits`` entries may likewise be plain
         names, :class:`KeyedRateLimitRef` instances, or
@@ -2080,7 +2632,7 @@ class RateLimitRegistry:
         rl_seq: list[str | KeyedRateLimitRef] = [
             rl.name if isinstance(rl, TokenBucket | SlidingWindow) else rl for rl in rate_limits
         ]
-        res_seq: list[str | KeyedReservationRef] = [
+        res_seq: list[str | KeyedReservationRef | QueuePartitionReservationRef] = [
             res.name if isinstance(res, ConcurrencyReservation) else res for res in reservations
         ]
         acquired: list[AcquiredResource] = []
@@ -2088,21 +2640,35 @@ class RateLimitRegistry:
         # lazily by a cancellation settlement or the rollback below, never
         # here, so successful acquisitions consume none of it.
         budget = _CleanupBudget(budget=_CANCELLATION_CLEANUP_TIMEOUT_SECS)
+        acquire_timeout = _default_acquire_timeout(settings)
         try:
             for res_ref in res_seq:
                 res_name = await self._resolve_reservation_name(
-                    res_ref, payload, pg_pool=pg_pool, settings=settings
+                    res_ref,
+                    payload,
+                    pg_pool=pg_pool,
+                    settings=settings,
+                    acquire_timeout=acquire_timeout,
                 )
+                if res_name is None:
+                    # The queue's partition budget was retired under this
+                    # composition (cleared, flipped to strict_fifo, or its
+                    # queues row deleted). It no longer constrains the job; the
+                    # rest of the composition still runs.
+                    continue
                 reservation = self._reservations.get(res_name)
                 if reservation is None:
-                    if res_name.startswith(QUEUE_CONCURRENCY_PREFIX):
-                        # The cap was cleared while this composition was being
-                        # built (dispatch snapshots ``has_reservation`` before
-                        # the first await, and a clear can retire the entry in
-                        # that window). ``register`` refuses every
-                        # user-declared name with this prefix, so a missing
-                        # prefixed bucket can only be a retired queue cap: it
-                        # no longer constrains this job, acquire the rest.
+                    if res_name.startswith(
+                        (QUEUE_CONCURRENCY_PREFIX, QUEUE_PARTITION_CONCURRENCY_PREFIX)
+                    ):
+                        # The cap was cleared, or the partition budget retired,
+                        # while this composition was being built (dispatch
+                        # snapshots the registry before the first await, and a
+                        # clear can retire the entry in that window).
+                        # ``register`` refuses every user-declared name with
+                        # either prefix, so a missing prefixed bucket can only be
+                        # a retired internal one: it no longer constrains this
+                        # job, acquire the rest.
                         continue
                     raise KeyError(res_name)
 
@@ -2112,6 +2678,7 @@ class RateLimitRegistry:
                         job_id=job_id,
                         worker_id=worker_id,
                         pg_pool=pg_pool,
+                        acquire_timeout=acquire_timeout,
                     ),
                     name=res_name,
                     # No pool means the in-memory slot table serves the
@@ -2254,48 +2821,61 @@ class RateLimitRegistry:
         job_id: "UUID",
         worker_id: "UUID",
         pg_pool: "asyncpg.Pool | None",
-    ) -> SlotLease:
-        """Acquire one reservation slot, healing a keyed bucket whose rows vanished.
+        acquire_timeout: float | None = None,
+    ) -> SlotLease | None:
+        """Acquire one reservation slot, healing a bucket whose rows vanished.
 
-        Wraps :meth:`ConcurrencyReservation.acquire` for every
-        reservation in the composition. On denial, a KEYED-materialized
-        bucket gets one gated existence probe (see
-        :meth:`_heal_deleted_keyed_reservation_rows`): zero rows, its
-        ``reservation_slots`` rows were deleted out from under a still-
-        registered bucket, the cross-worker trap the reclamation drain
-        creates, re-materialises the rows and retries the acquire
-        exactly once. Every other denial re-raises unchanged: static
-        reservations never reach the probe, and the busy case (rows
-        present, all held) is ordinary contention.
+        Wraps :meth:`ConcurrencyReservation.acquire` for every reservation in
+        the composition. On denial a tracked bucket (a keyed reservation's, or a
+        queue partition's) gets one gated existence probe (see
+        :meth:`_heal_reservation_after_denial`): zero rows means its
+        ``reservation_slots`` rows were deleted out from under a still-registered
+        bucket, the cross-worker trap the reclamation drain and the fleet idle
+        sweep create, so the rows are restored and the acquire retried exactly
+        once.
+
+        Returns ``None`` when the heal found the partition's stored budget gone:
+        the bucket is retired and the job proceeds without that term, the same
+        outcome a budget cleared between dispatch's snapshot and this call has.
+        Every other denial re-raises unchanged: static reservations never reach
+        the probe, and the busy case (rows present, all held) is ordinary
+        contention.
         """
         try:
-            return await reservation.acquire(job_id, worker_id, pg_pool)
+            return await reservation.acquire(job_id, worker_id, pg_pool, timeout=acquire_timeout)
         except ReservationUnavailable:
-            if not await self._heal_deleted_keyed_reservation_rows(reservation, pg_pool):
+            heal = await self._heal_reservation_after_denial(
+                reservation, pg_pool, acquire_timeout=acquire_timeout
+            )
+            if heal is _ReservationHeal.RETIRED:
+                return None
+            if heal is _ReservationHeal.DENY:
                 raise
-            return await reservation.acquire(job_id, worker_id, pg_pool)
+            return await reservation.acquire(job_id, worker_id, pg_pool, timeout=acquire_timeout)
 
-    async def _heal_deleted_keyed_reservation_rows(
+    async def _heal_reservation_after_denial(
         self,
         reservation: ConcurrencyReservation,
         pg_pool: "asyncpg.Pool | None",
-    ) -> bool:
-        """Re-materialise a keyed bucket whose slot rows no longer exist.
+        *,
+        acquire_timeout: float | None = None,
+    ) -> "_ReservationHeal":
+        """Restore a tracked bucket whose slot rows no longer exist.
 
-        Returns True when the heal re-materialised the rows and the
-        caller should retry the acquire once; False when the denial
-        stands. A heal FAILURE never raises, it is recorded (its own
-        failure counter, an AVAILABILITY signal distinct from the drain's
-        storage counter, plus a window-gated warning) and the original
-        ``ReservationUnavailable`` propagates from the caller; a
-        cancellation (``BaseException``) is not a heal outcome and
-        propagates unchanged.
+        Returns ``RETRY`` when the bucket is usable again and the caller should
+        retry the acquire once, ``RETIRED`` when a queue partition's stored
+        budget is gone (so the bucket is drained where rows remain, dropped, and
+        the job proceeds without it), and ``DENY`` when the denial stands. A
+        heal FAILURE never raises, it is recorded (its own failure counter, an
+        AVAILABILITY signal distinct from the drain's storage counter, plus a
+        window-gated warning) and the original ``ReservationUnavailable``
+        propagates from the caller; a cancellation (``BaseException``) is not a
+        heal outcome and propagates unchanged.
 
-        False (deny) cases, in evaluation order:
+        ``DENY`` cases, in evaluation order:
 
-        - the bucket is STATIC (untracked), no keyed lifecycle, no
-          cross-worker row-deletion hazard, and the hot path pays only
-          one dict lookup;
+        - the bucket is STATIC (untracked), no cross-worker row-deletion hazard,
+          and the hot path pays only one dict lookup;
         - no PG pool, the in-memory backend's acquire already heals an empty
           keyed bucket;
         - inside ``_KEYED_RECLAIM_HEAL_WINDOW`` of the last attempt, a
@@ -2309,38 +2889,53 @@ class RateLimitRegistry:
           probe-per-denial stampede the window exists to prevent;
         - the probe found rows, ordinary contention; the window stamp
           STANDS (this is the cost the window exists to bound);
-        - the probe or ``ensure_slots`` raised, the stamp is rolled
+        - the probe, the re-read, or the restore raised, the stamp is rolled
           back so the next denial retries the heal, the failure is
           counted (every attempt, metrics aggregate), and the denial
           propagates. The failure WARNING is gated to one per bucket per
           heal window by its own stamp: a busy bucket with a broken
           probe denies on every acquisition, and a warning line per
           denial is a log flood, not a signal;
-        - the probe or ``ensure_slots`` was cancelled (a
-          ``BaseException``, task teardown, not a heal outcome), the
-          stamp is rolled back exactly like a failed attempt (the next
-          denial probes immediately) and the cancellation propagates
-          unchanged.
+        - the probe or the restore was cancelled (a ``BaseException``, task
+          teardown, not a heal outcome), the stamp is rolled back exactly like a
+          failed attempt (the next denial probes immediately) and the
+          cancellation propagates unchanged.
 
-        Steady state: a contended keyed bucket costs at most one probe
-        per window per worker; every denial inside the window pays only
-        the in-process stamp check.
+        Steady state: a contended bucket costs at most one probe per window per
+        worker; every denial inside the window pays only the in-process stamp
+        check.
+
+        A partition bucket is deliberately NOT restored the way a keyed one is
+        (``ensure_slots`` at the reservation's own slot count): that count is a
+        snapshot of a budget an operator may have changed while the rows were
+        gone, so the restore re-reads the stored budget and goes through the
+        same fenced reconcile the admission path uses. A budget that is gone
+        retires the bucket instead of resurrecting capacity nobody asked for.
         """
         name = reservation.name
-        if name not in self._keyed_reservation_last_used or pg_pool is None:
-            return False
+        is_partition = name in self._partition_reservation_last_used
+        if not is_partition and name not in self._keyed_reservation_last_used:
+            return _ReservationHeal.DENY
+        if pg_pool is None:
+            return _ReservationHeal.DENY
         now = monotonic()
         last_attempt = self._keyed_reservation_heal_attempted.get(name)
         if (
             last_attempt is not None
             and now - last_attempt < _KEYED_RECLAIM_HEAL_WINDOW.total_seconds()
         ):
-            return False
+            return _ReservationHeal.DENY
         self._keyed_reservation_heal_attempted[name] = now
         try:
-            if await reservation.slot_rows_exist(pg_pool):
-                return False
-            await reservation.ensure_slots(pg_pool)
+            if await reservation.slot_rows_exist(pg_pool, timeout=acquire_timeout):
+                return _ReservationHeal.DENY
+            if is_partition:
+                verdict = await self._heal_partition_bucket(
+                    reservation, pg_pool, acquire_timeout=acquire_timeout
+                )
+            else:
+                await reservation.ensure_slots(pg_pool, timeout=acquire_timeout)
+                verdict = _ReservationHeal.RETRY
         except Exception as exc:
             self._keyed_reservation_heal_attempted.pop(name, None)
             record_reservation_reclaim_heal_failure(type(exc).__name__)
@@ -2353,17 +2948,65 @@ class RateLimitRegistry:
                 logger.warning(
                     "keyed-reservation-heal-failed",
                     bucket_name=name,
+                    partition_digest=queue_partition_digest(name),
                     error=repr(exc),
                 )
-            return False
+            return _ReservationHeal.DENY
         except BaseException:
             self._keyed_reservation_heal_attempted.pop(name, None)
             raise
-        logger.info(
-            "keyed-reservation-healed",
-            bucket_name=name,
-        )
-        return True
+        if verdict is _ReservationHeal.DENY:
+            # The re-read found the budget changed but the reconcile was still
+            # refused: the next claim re-resolves, and this one keeps its denial.
+            return _ReservationHeal.DENY
+        if verdict is _ReservationHeal.RETRY:
+            logger.info(
+                "keyed-reservation-healed",
+                bucket_name=name,
+                partition_digest=queue_partition_digest(name),
+            )
+        return verdict
+
+    async def _heal_partition_bucket(
+        self,
+        reservation: ConcurrencyReservation,
+        pg_pool: "asyncpg.Pool",
+        *,
+        acquire_timeout: float | None = None,
+    ) -> "_ReservationHeal":
+        """Restore a partition bucket from the budget the queue carries NOW.
+
+        The caller has already proven the bucket has zero rows. A budget that
+        is gone (cleared, strict-FIFO, or the queue row deleted) retires the
+        bucket; otherwise the rows are restored through the same fenced
+        reconcile admission uses, so a budget changed while the rows were absent
+        is honoured rather than overwritten with the stale snapshot.
+        """
+        name = reservation.name
+        queue = queue_partition_queue_of(name)
+        if queue is None:
+            return _ReservationHeal.DENY
+        async with (
+            self._partition_reconcile_lock(name),
+            pg_pool.acquire(timeout=acquire_timeout) as conn,
+        ):
+            budget = await read_queue_partition_cap(conn, queue, schema=reservation.schema)
+            verdict = await self._reconcile_partition_bucket(
+                conn,
+                name=name,
+                queue=queue,
+                # A missing budget goes through the same fenced refusal and
+                # retirement arm as admission. Re-checking it there avoids
+                # retiring a replacement budget installed after this read.
+                slots=reservation.slots if budget is None else budget,
+                lease=reservation.lease,
+                schema=reservation.schema,
+            )
+        if verdict is _PartitionReconcile.RECONCILED:
+            return _ReservationHeal.RETRY
+        if verdict is _PartitionReconcile.RETIRED:
+            return _ReservationHeal.RETIRED
+        return _ReservationHeal.DENY
 
     async def peek(
         self,
@@ -2607,7 +3250,6 @@ class RateLimitRegistry:
 
     def _opportunistic_evict_rate_limits(self, settings: "WorkerSettings | None") -> None:
         """Idle-rate-limit scan, amortized to one per min-interval.
-
         Rate-limit twin of :meth:`_opportunistic_evict_reservations`:
         the scan reclaims registry ENTRIES within max(sweep cadence,
         min-interval) of becoming idle, and evicted buckets' PUBLISHED
@@ -2625,6 +3267,30 @@ class RateLimitRegistry:
             self.evict_idle_keyed_rate_limits(
                 idle_for=_KEYED_IDLE_THRESHOLD,
                 max_pending_reclaims=(None if settings is None else settings.max_keyed_rate_limits),
+            )
+
+    def _opportunistic_evict_partitions(self, settings: "WorkerSettings | None") -> None:
+        """Idle queue-partition scan, amortized to one per min-interval.
+
+        Partition twin of :meth:`_opportunistic_evict_reservations`, called when
+        this worker's tracked-partition budget is hit: the scan reclaims registry
+        ENTRIES within max(sweep cadence, min-interval) of becoming idle, and the
+        evicted buckets' rows are recorded for the reclaim drain under the
+        settings-derived ``max_partition_reservations``. Deliberately its own
+        scan stamp and its own pending set, so partition churn can neither
+        stampede nor starve the keyed paths.
+        """
+        now = monotonic()
+        if (
+            now - self._partition_last_eviction_scan
+            >= _OPPORTUNISTIC_EVICT_MIN_INTERVAL.total_seconds()
+        ):
+            self._partition_last_eviction_scan = now
+            self.evict_idle_partition_reservations(
+                idle_for=_KEYED_IDLE_THRESHOLD,
+                max_pending_reclaims=(
+                    None if settings is None else settings.max_partition_reservations
+                ),
             )
 
     def _evict_idle_keyed(
@@ -2775,6 +3441,89 @@ class RateLimitRegistry:
         # stranded: its wait is bounded and falls through to the
         # availability re-probe, and a re-materialized bucket gets a
         # fresh event (no stale set() crosses the eviction boundary).
+        for name in evicted:
+            self._keyed_reservation_heal_attempted.pop(name, None)
+            self._keyed_reservation_heal_failure_logged.pop(name, None)
+            self._reservation_release_events.pop(name, None)
+        update_keyed_reclaim_pending(self._pending_reclaim_total())
+        if vetoed:
+            logger.warning(
+                "registry-keyed-reclaim-pending-cap-veto",
+                vetoed=vetoed,
+                cap=cap,
+                pending=self._pending_reclaim_total(),
+            )
+        return len(evicted)
+
+    def evict_idle_partition_reservations(
+        self,
+        idle_for: "timedelta",
+        *,
+        max_pending_reclaims: "int | None" = None,
+    ) -> int:
+        """Drop registry entries for queue partitions idle at least *idle_for*.
+
+        The partition twin of :meth:`evict_idle_keyed_reservations`, and the
+        reason partitions are bounded separately: a bucket exists per
+        ``(round-robin queue, fairness key)`` pair this worker has admitted, and
+        the key is caller-controlled. One shared ceiling with keyed reservations
+        would let a noisy tenant population fill the budget and evict (or refuse)
+        a user's declared keyed reservations.
+
+        Removes the registry entry, its acquire-recency stamp, its release-wake
+        event, and its heal stamps (all ride the bucket's lifecycle), then
+        RECORDS it in ``_pending_partition_reservation_reclaims`` so
+        :meth:`drain_pending_reservation_reclaims` deletes its
+        ``reservation_slots`` rows on the same sweep cadence. Without that the
+        partition namespace would grow without bound in the caller-controlled
+        key space: ``sync_slots`` only walks registered buckets, so an evicted
+        bucket's rows would never be named again by this process.
+
+        *max_pending_reclaims* caps the pending set (default
+        :data:`taskq.constants.DEFAULT_MAX_PARTITION_RESERVATIONS`; both
+        production call sites, the per-worker sweep and this worker's
+        opportunistic eviction, pass the settings-derived
+        ``WorkerSettings.max_partition_reservations``). At the cap the eviction
+        is VETOED: the entry stays registered and is re-scanned next sweep, so
+        no structure grows unbounded and no rows are orphaned by an eviction
+        that could not be recorded. The visible signals are the pending-depth
+        gauge and the ``registry-keyed-reclaim-pending-cap-veto`` warning (one
+        aggregated line per call that shed evictions).
+
+        A bucket that is acquired again after eviction re-materializes on its
+        next claim (see :meth:`_materialize_partition_reservation`), and the
+        drain drops its name without deleting anything (a re-activated bucket
+        owns its rows again), so eviction is always safe to call.
+
+        Returns the number of entries evicted.
+        """
+        cap = (
+            DEFAULT_MAX_PARTITION_RESERVATIONS
+            if max_pending_reclaims is None
+            else max_pending_reclaims
+        )
+        vetoed = 0
+
+        def _admit(name: str, prim: ConcurrencyReservation) -> bool:
+            nonlocal vetoed
+            if self._record_pending_reclaim(
+                self._pending_partition_reservation_reclaims,
+                prim.schema,
+                name,
+                cap=cap,
+                recorded_at=None,
+            ):
+                return True
+            vetoed += 1
+            return False
+
+        evicted = self._evict_idle_keyed(
+            self._partition_reservation_last_used,
+            self._reservations,
+            idle_for,
+            "registry-evicted-idle-partition-reservations",
+            admit=_admit,
+        )
         for name in evicted:
             self._keyed_reservation_heal_attempted.pop(name, None)
             self._keyed_reservation_heal_failure_logged.pop(name, None)
@@ -2969,10 +3718,10 @@ class RateLimitRegistry:
         """Delete the PG rows of evicted keyed buckets.
 
         Two row kinds, one bounded pass per schema per call:
-        ``reservation_slots`` rows of evicted keyed reservations, and the
+        ``reservation_slots`` rows of evicted keyed and partition reservations, and the
         published ``rate_limit_buckets`` rows of evicted keyed rate
-        limits. For each kind and schema, at most *batch_names* pending
-        bucket names and one batched DELETE. The slice is the FRONT of
+        limits. Each pending set and schema contributes at most *batch_names*
+        names to its own batched DELETE. The slice is the FRONT of
         the per-schema insertion-ordered pending set. Driven by the
         per-worker sweep loop on the sweep cadence, immediately after
         the keyed evictions that feed it; a no-op (no connection
@@ -3020,62 +3769,73 @@ class RateLimitRegistry:
 
         Returns the number of rows deleted.
         """
-        if not self._pending_reservation_reclaims and not self._pending_rate_limit_reclaims:
+        if (
+            not self._pending_reservation_reclaims
+            and not self._pending_rate_limit_reclaims
+            and not self._pending_partition_reservation_reclaims
+        ):
             return 0
         start = monotonic()
         total_deleted = 0
         try:
             async with pool.acquire(timeout=acquire_timeout) as conn:
-                for schema in list(self._pending_reservation_reclaims):
-                    require_schema(schema)
-                    pending = self._pending_reservation_reclaims.get(schema)
-                    if not pending:
-                        self._drop_pending_schema_if_empty(
-                            self._pending_reservation_reclaims, schema
-                        )
-                        continue
-                    # Round-robin: the front batch (insertion order) is
-                    # served first; survivors re-enter at the back below.
-                    candidates = list(pending)[:batch_names]
-                    slice_names: list[str] = []
-                    for name in candidates:
-                        if name in self._reservations or name in self._keyed_reservation_last_used:
-                            # Re-registered since eviction: the bucket is
-                            # live again and owns its rows, drop the
-                            # pending entry, touch nothing in PG.
-                            pending.pop(name, None)
-                        else:
-                            slice_names.append(name)
-                    if not slice_names:
-                        self._drop_pending_schema_if_empty(
-                            self._pending_reservation_reclaims, schema
-                        )
-                        continue
-                    deleted_rows = await conn.fetch(
-                        _RECLAIM_SLICE_DELETE_SQL_TEMPLATE.format(schema=schema),
-                        slice_names,
-                    )
-                    total_deleted += len(deleted_rows)
-                    surviving: set[str] = {
-                        row["bucket_name"]
-                        for row in await conn.fetch(
-                            _RECLAIM_SLICE_EXISTING_SQL_TEMPLATE.format(schema=schema),
+                # The keyed and partition sets share this pass shape exactly (both
+                # delete ``reservation_slots`` rows of buckets nobody tracks any
+                # more), so they differ only in which set and which tracking dict
+                # answer "is this bucket live again".
+                for pending_set, tracking in (
+                    (self._pending_reservation_reclaims, self._keyed_reservation_last_used),
+                    (
+                        self._pending_partition_reservation_reclaims,
+                        self._partition_reservation_last_used,
+                    ),
+                ):
+                    for schema in list(pending_set):
+                        require_schema(schema)
+                        pending = pending_set.get(schema)
+                        if not pending:
+                            self._drop_pending_schema_if_empty(pending_set, schema)
+                            continue
+                        # Round-robin: the front batch (insertion order) is
+                        # served first; survivors re-enter at the back below.
+                        candidates = list(pending)[:batch_names]
+                        slice_names: list[str] = []
+                        for name in candidates:
+                            if name in self._reservations or name in tracking:
+                                # Re-registered since eviction: the bucket is
+                                # live again and owns its rows, drop the
+                                # pending entry, touch nothing in PG.
+                                pending.pop(name, None)
+                            else:
+                                slice_names.append(name)
+                        if not slice_names:
+                            self._drop_pending_schema_if_empty(pending_set, schema)
+                            continue
+                        deleted_rows = await conn.fetch(
+                            _RECLAIM_SLICE_DELETE_SQL_TEMPLATE.format(schema=schema),
                             slice_names,
                         )
-                    }
-                    # Tolerant pops: the DELETE/probe awaits can interleave
-                    # with another drain pass on the same registry, a
-                    # missing key means the name was already removed, and
-                    # re-removing it must not turn into a spurious drain
-                    # failure.
-                    for name in slice_names:
-                        pending.pop(name, None)
-                    for name in surviving:
-                        # A survivor (rows still held) re-enters at the
-                        # back: its next chance comes after every other
-                        # pending bucket's, never before them.
-                        pending[name] = None
-                    self._drop_pending_schema_if_empty(self._pending_reservation_reclaims, schema)
+                        total_deleted += len(deleted_rows)
+                        surviving: set[str] = {
+                            row["bucket_name"]
+                            for row in await conn.fetch(
+                                _RECLAIM_SLICE_EXISTING_SQL_TEMPLATE.format(schema=schema),
+                                slice_names,
+                            )
+                        }
+                        # Tolerant pops: the DELETE/probe awaits can interleave
+                        # with another drain pass on the same registry, a
+                        # missing key means the name was already removed, and
+                        # re-removing it must not turn into a spurious drain
+                        # failure.
+                        for name in slice_names:
+                            pending.pop(name, None)
+                        for name in surviving:
+                            # A survivor (rows still held) re-enters at the
+                            # back: its next chance comes after every other
+                            # pending bucket's, never before them.
+                            pending[name] = None
+                        self._drop_pending_schema_if_empty(pending_set, schema)
                 for schema in list(self._pending_rate_limit_reclaims):
                     require_schema(schema)
                     pending = self._pending_rate_limit_reclaims.get(schema)
@@ -3141,21 +3901,24 @@ class RateLimitRegistry:
     def clear(self) -> None:
         """Reset ALL mutable registry state, a test aid, not safe while running.
 
-        Clears the nine dicts (``_rate_limits``, ``_reservations``,
+        Clears every lifecycle dict: ``_rate_limits``, ``_reservations``,
         ``_keyed_reservation_last_used``, ``_keyed_rate_limit_last_used``,
         ``_keyed_rate_limit_row_schemas``,
         ``_pending_reservation_reclaims``,
         ``_pending_rate_limit_reclaims``,
+        ``_pending_partition_reservation_reclaims``,
+        ``_partition_reservation_last_used``, ``_queue_partition_policies``,
         ``_keyed_reservation_heal_attempted``,
         ``_keyed_reservation_heal_failure_logged``)
-        and resets the two opportunistic-eviction scan timestamps
+        and resets the three opportunistic-eviction scan timestamps
         (``_keyed_reservation_last_eviction_scan`` /
-        ``_keyed_rate_limit_last_eviction_scan``) to ``float("-inf")``.
+        ``_keyed_rate_limit_last_eviction_scan`` /
+        ``_partition_last_eviction_scan``) to ``float("-inf")``.
         Omitting the timestamps would leave the opportunistic-eviction
         throttle stamped, silently suppressing scans for up to
         ``_OPPORTUNISTIC_EVICT_MIN_INTERVAL`` (30 s) in the next test;
-        omitting a pending-reclaim set, a publish-schema capture, or a
-        heal stamp would leak one test's evictions into the next.
+        omitting a pending-reclaim set, a publish-schema capture, a tracked
+        partition, or a heal stamp would leak one test's evictions into the next.
 
         **Not safe to call while a worker is running**, concurrent
         dispatch / sweep iteration over the dicts would observe
@@ -3173,10 +3936,14 @@ class RateLimitRegistry:
         self._keyed_rate_limit_row_schemas.clear()
         self._pending_reservation_reclaims.clear()
         self._pending_rate_limit_reclaims.clear()
+        self._pending_partition_reservation_reclaims.clear()
+        self._partition_reservation_last_used.clear()
+        self._queue_partition_policies.clear()
         self._keyed_reservation_heal_attempted.clear()
         self._keyed_reservation_heal_failure_logged.clear()
         self._keyed_reservation_last_eviction_scan = float("-inf")
         self._keyed_rate_limit_last_eviction_scan = float("-inf")
+        self._partition_last_eviction_scan = float("-inf")
         update_keyed_reclaim_pending(0)
 
 

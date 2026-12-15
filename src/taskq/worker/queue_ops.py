@@ -1,6 +1,6 @@
 """Operator surface for reading and configuring `{schema}.queues` rows.
 
-The `queues` table drives three features that are otherwise unreachable:
+The `queues` table drives four features that are otherwise unreachable:
 
 * ``mode`` selects the dispatch ordering. It defaults to ``strict_fifo``,
   and round-robin fairness engages only when it is ``round_robin`` -- so
@@ -10,6 +10,12 @@ The `queues` table drives three features that are otherwise unreachable:
   every worker at startup and re-read live on each queue-control
   notification (see ``taskq.worker.queue_caps``), so setting or clearing it
   reaches a running fleet without a restart.
+* ``max_concurrent_per_key`` is the per-partition budget of a round-robin
+  queue: how many leased slots one fairness-key partition (tenant) may hold
+  at once. It is only representable together with ``mode = 'round_robin'``
+  (the table's ``queues_partition_cap_requires_round_robin`` check and this
+  module's mode switch enforce the pair), and it is read by admission, never
+  by a per-job write.
 * ``paused_at`` stops new claims on the queue without touching the jobs
   already running (``NULL`` = running, non-``NULL`` = paused since that
   instant). The dispatch statement reads the column itself, so a pause is
@@ -38,22 +44,33 @@ succeed and then did nothing.
 :func:`set_queue_mode`, :func:`set_queue_max_concurrent` and
 :func:`set_queue_paused` therefore UPSERT rather than UPDATE, so configuring
 a queue works on a fresh deployment.
+
+:func:`set_queue_max_concurrent_per_key` is the deliberate exception: a
+per-partition budget only means anything on a queue that already exists in
+``round_robin`` mode, so it updates that row and never invents one. A queue
+with no row runs strict FIFO with no cap, which is exactly the state a
+clear-on-absent call asks for.
 """
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Final, cast
+from typing import TYPE_CHECKING, cast
 
 from taskq.backend._dispatch import (
-    invalidate_queue_state_caches,
+    set_queue_max_concurrent as _set_queue_max_concurrent_sql,
 )
 from taskq.backend._dispatch import (
-    set_queue_max_concurrent as _set_queue_max_concurrent_sql,
+    set_queue_max_concurrent_per_key as _set_queue_max_concurrent_per_key_sql,
+)
+from taskq.backend._dispatch import (
+    set_queue_mode as _set_queue_mode_sql,
 )
 from taskq.backend._dispatch import (
     set_queue_paused as _set_queue_paused_sql,
 )
 from taskq.backend._protocol import (
+    DEFAULT_QUEUE_MODE,
+    QUEUE_MODES,
     ConnLike,
     _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical queue-name rule lives with QueueName; a second copy here would drift from the reservation-namespace ban it encodes
 )
@@ -65,35 +82,50 @@ if TYPE_CHECKING:
     import asyncpg
 
 __all__ = [
+    "DEFAULT_QUEUE_MODE",
     "QUEUE_MODES",
     "QueueRow",
     "get_queue",
     "list_queues",
     "set_queue_max_concurrent",
+    "set_queue_max_concurrent_per_key",
     "set_queue_mode",
     "set_queue_paused",
 ]
 
-#: The values the table's check constraint admits.
-QUEUE_MODES: Final = ("strict_fifo", "round_robin")
-
-#: The mode a queue has when it has no row at all. Must match the column
-#: default in 01.00.00_01_pre_initial.sql and the fallback in
-#: taskq.backend._dispatch._resolve_queue_modes.
-DEFAULT_QUEUE_MODE: Final = "strict_fifo"
+# ``DEFAULT_QUEUE_MODE`` and ``QUEUE_MODES`` are re-exported from
+# taskq.backend._protocol, where the QueueMode Literal lives, so the write
+# validation, the CLI's mode help and the type cannot drift apart.
 
 
 @dataclass(frozen=True, slots=True)
 class QueueRow:
-    """One stored `{schema}.queues` row."""
+    """One stored `{schema}.queues` row.
+
+    ``max_concurrent_per_key`` is the queue's per-partition budget (NULL when
+    the queue has none). It is the last field and defaulted so positional
+    constructions written against the earlier four-column row keep compiling.
+    """
 
     name: str
     mode: str
     max_concurrent: int | None
     paused_at: datetime | None
+    max_concurrent_per_key: int | None = None
 
 
-_QUEUE_SELECT_COLS = "name, mode, max_concurrent, paused_at"
+_QUEUE_SELECT_COLS = "name, mode, max_concurrent, paused_at, max_concurrent_per_key"
+
+
+def _absent_queue_view(name: str) -> QueueRow:
+    """The view of a queue that has no stored row: the table's defaults."""
+    return QueueRow(
+        name=name,
+        mode=DEFAULT_QUEUE_MODE,
+        max_concurrent=None,
+        paused_at=None,
+        max_concurrent_per_key=None,
+    )
 
 
 def _row_view(record: "asyncpg.Record") -> QueueRow:
@@ -103,6 +135,7 @@ def _row_view(record: "asyncpg.Record") -> QueueRow:
         mode=cast("str", record["mode"]),
         max_concurrent=cast("int | None", record["max_concurrent"]),
         paused_at=cast("datetime | None", record["paused_at"]),
+        max_concurrent_per_key=cast("int | None", record["max_concurrent_per_key"]),
     )
 
 
@@ -159,24 +192,13 @@ async def set_queue_mode(
 
     UPSERT, not UPDATE: a plain UPDATE is a silent no-op on a fresh
     deployment, because nothing in TaskQ ever inserts a `queues` row.
+
+    Raises :class:`ValueError` when the queue still carries a
+    ``max_concurrent_per_key`` cap and the requested mode is ``strict_fifo``:
+    a per-partition budget only binds under round-robin dispatch, so the cap
+    must be cleared first. The cap is never cleared on the caller's behalf.
     """
-    _check_schema(schema)
-    _check_queue_name(name)
-    if mode not in QUEUE_MODES:
-        msg = f"invalid queue mode {mode!r}; must be one of {', '.join(QUEUE_MODES)}"
-        raise ValueError(msg)
-    row = await conn.fetchrow(
-        f'INSERT INTO "{schema}".queues (name, mode) VALUES ($1, $2) '  # noqa: S608  # Why: schema validated against _IDENT_RE above and double-quoted; values are $n-bound.
-        "ON CONFLICT (name) DO UPDATE SET mode = EXCLUDED.mode, updated_at = clock_timestamp() "
-        f"RETURNING {_QUEUE_SELECT_COLS}",
-        name,
-        mode,
-    )
-    assert row is not None  # RETURNING on an upsert always yields a row
-    # The worker's dispatch path caches resolved queue state
-    # (taskq.backend._dispatch.QueueStateCache); the process that changed
-    # a mode must not keep dispatching on the stale one for a TTL.
-    invalidate_queue_state_caches()
+    row = await _set_queue_mode_sql(conn, name, mode, schema=schema)
     return _row_view(row)
 
 
@@ -214,6 +236,43 @@ async def set_queue_max_concurrent(
         conn, name, max_concurrent, schema=schema, if_unset=if_unset
     )
     return _row_view(row)
+
+
+async def set_queue_max_concurrent_per_key(
+    conn: ConnLike,
+    name: str,
+    max_concurrent_per_key: int | None,
+    *,
+    schema: str = "taskq",
+) -> QueueRow:
+    """Set (or clear, with ``None``) a queue's per-partition concurrency cap.
+
+    The cap bounds how many leased slots one fairness-key partition (tenant)
+    of a round-robin queue may hold at once; ``None`` removes the bound. It is
+    not a queue-wide cap: ``max_concurrent`` stays the row's own budget, and a
+    partition cap above it simply never binds.
+
+    A non-``None`` cap is only admissible on a queue that already has a
+    ``queues`` row in ``round_robin`` mode; an absent queue runs strict FIFO by
+    default, where fairness keys are inert. Raises :class:`ValueError` for
+    that case, for a value outside ``1..MAX_QUEUE_MAX_CONCURRENT``, and for a
+    ``bool`` (which would otherwise pass an ``isinstance(..., int)`` check).
+
+    Clearing on a queue with no row is an idempotent no-op that creates
+    nothing: the queue already runs on the defaults, and a fabricated row
+    would report a configuration nobody made. The returned row is then the
+    default view (``strict_fifo``, no caps, not paused).
+
+    The backend helper owns the write
+    (``taskq.backend._dispatch.set_queue_max_concurrent_per_key``): the name
+    rule, the cap domain, the round-robin requirement enforced by the write
+    itself, and the process cache invalidation. A cap change owns no slot
+    bucket here; partition buckets are materialised lazily by admission.
+    """
+    row = await _set_queue_max_concurrent_per_key_sql(
+        conn, name, max_concurrent_per_key, schema=schema
+    )
+    return _absent_queue_view(name) if row is None else _row_view(row)
 
 
 async def set_queue_paused(

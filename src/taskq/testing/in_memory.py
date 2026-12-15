@@ -165,6 +165,7 @@ from taskq.testing._dispatch import (
     _dispatch_batch,
     _dispatch_budgeted,
     _set_queue_max_concurrent,
+    _set_queue_max_concurrent_per_key,
     _set_queue_mode,
     _set_queue_paused,
 )
@@ -495,6 +496,11 @@ class InMemoryBackend:
         # nothing on the claim path reads a pause's age (the age belongs to
         # the admin UI and the gauge, both PG reads).
         self._paused_queues: set[str] = set()
+        # The mirror of `queues.max_concurrent_per_key`: a queue absent from
+        # this map has no per-partition cap. Keyed by queue name because the
+        # column lives on the queue row; partition slot rows live in the slot
+        # table, not in this configuration map.
+        self._max_concurrent_per_key: dict[str, int] = {}
         self._batches: dict[UUID, BatchRow] = {}
 
     # ── Test helpers ────────────────────────────────────────────────────
@@ -876,6 +882,22 @@ class InMemoryBackend:
         admission headroom and ``queue_summary`` read one source of truth.
         """
         _set_queue_max_concurrent(self, queue_name, max_concurrent)
+
+    def set_queue_max_concurrent_per_key(
+        self, queue_name: str, max_concurrent_per_key: int | None
+    ) -> None:
+        """Set or clear a queue's per-partition budget (test-only).
+
+        The mirror of ``set_queue_max_concurrent_per_key``: validates the queue
+        name and cap domain, requires an existing ``round_robin`` queue row for
+        a non-``None`` cap, and stores the cap where admission reads it. The
+        queue's own ``max_concurrent`` bucket is a different budget and is left
+        untouched; partition buckets are materialised by admission, not here.
+
+        ``set_queue_mode`` refuses to move a queue carrying one of these caps to
+        ``strict_fifo``, the same invariant the PostgreSQL seams enforce.
+        """
+        _set_queue_max_concurrent_per_key(self, queue_name, max_concurrent_per_key)
 
     async def dispatch_batch(
         self,

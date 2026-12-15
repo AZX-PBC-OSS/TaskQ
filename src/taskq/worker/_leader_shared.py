@@ -40,6 +40,7 @@ from taskq.constants import (
     DEFAULT_PRUNE_BATCH_SIZE,
     DEFAULT_PRUNE_RETENTION,
     DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
+    QUEUE_PARTITION_CONCURRENCY_PREFIX,
     WF_ON_TERMINAL_PENDING_KEY,
     require_schema,
     validate_positive,
@@ -288,9 +289,101 @@ _QUERY_QUEUE_DUE_DEPTH_SQL_TEMPLATE = (
     "WHERE status = 'pending' AND scheduled_at <= statement_timestamp() "
     "GROUP BY queue"
 )
+#: The length of the reserved tenant-partition prefix, pinned beside the
+#: predicates that repeat it verbatim (a partial index serves a query only
+#: when the planner can prove the query implies its predicate).
+_PARTITION_PREFIX_LENGTH = len(QUEUE_PARTITION_CONCURRENCY_PREFIX)
+
+#: The complement of the tenant-partition namespace prefix, as the SQL
+#: predicate the non-partition index over ``reservation_slots`` carries.
+_NON_PARTITION_BUCKET_PREFIX_EXPR = (
+    f"left(bucket_name, {_PARTITION_PREFIX_LENGTH}) <> '{QUEUE_PARTITION_CONCURRENCY_PREFIX}'"
+)
+
+#: In-use reservation slots per bucket, the population of
+#: ``taskq.reservation.slots_used{bucket}``. The tenant-partition namespace is
+#: EXCLUDED: its bucket names are minted per ``(queue, fairness key)``, so one
+#: row per tenant on this gauge would mint an unbounded series set under a
+#: noisy-neighbour population - the exact cardinality class the queue-label cap
+#: exists to prevent. Partitions are reported queue-only by the partition
+#: gauges instead (``taskq.queue.partition_*``), and a user-declared keyed
+#: bucket keeps its own series as before.
 _QUERY_RESERVATION_SLOTS_SQL_TEMPLATE = (
     'SELECT bucket_name, count(*) FROM "{schema}".reservation_slots '
-    "WHERE job_id IS NOT NULL GROUP BY bucket_name"
+    "WHERE job_id IS NOT NULL "
+    f"AND {_NON_PARTITION_BUCKET_PREFIX_EXPR} "
+    "GROUP BY bucket_name"
+)
+
+#: One keyset batch of tenant-partition buckets, ordered by queue and bucket.
+#: ``$1`` and ``$2`` are the previous batch's queue and bucket cursors (both
+#: empty for the first batch), and ``$3`` bounds the batch in PARTITIONS. A
+#: queue may span batches; the caller accumulates it locally and publishes only
+#: after the whole pass, so bounding the read never publishes a partial queue.
+#:
+#: The four conjuncts of the held-slot predicate are repeated verbatim from
+#: ``reservation_slots_partition_held_idx``. A recursive loose index scan finds
+#: up to ``$3`` distinct ``(queue, bucket_name)`` pairs with one ``LIMIT 1``
+#: row-comparison seek per partition (preventing planner underestimation on the
+#: expression cursor from flipping a deep batch to a whole-suffix bitmap scan
+#: and sort), and the correlated lateral aggregates each chosen bucket through
+#: an exact two-column equality seek on the same index. A bucket whose lease
+#: has expired is acquirable capacity awaiting reclaim, so it is not load.
+#: ``held_slots`` counts every live lease, while ``occupied_in_cap`` counts
+#: only rows below the queue's current budget: live surplus left by a shrink is
+#: still work, but it does not suppress new claims.
+_QUERY_QUEUE_PARTITION_LOAD_SQL_TEMPLATE = (
+    "WITH RECURSIVE bucket_batch AS ("
+    "("
+    "SELECT split_part(rs.bucket_name, ':', 4) AS queue, "
+    "rs.bucket_name, 1 AS n "
+    'FROM "{schema}".reservation_slots rs '
+    "WHERE rs.keyed "
+    "AND rs.job_id IS NOT NULL "
+    "AND rs.held_by_worker_id IS NOT NULL "
+    f"AND left(rs.bucket_name, {_PARTITION_PREFIX_LENGTH}) "
+    f"= '{QUEUE_PARTITION_CONCURRENCY_PREFIX}' "
+    "AND (rs.lease_expires_at IS NULL OR rs.lease_expires_at >= statement_timestamp()) "
+    "AND (split_part(rs.bucket_name, ':', 4), rs.bucket_name) > ($1::text, $2::text) "
+    "ORDER BY split_part(rs.bucket_name, ':', 4), rs.bucket_name "
+    "LIMIT 1"
+    ") UNION ALL "
+    "SELECT nxt.queue, nxt.bucket_name, cur.n + 1 "
+    "FROM bucket_batch cur "
+    "CROSS JOIN LATERAL ("
+    "SELECT split_part(rs.bucket_name, ':', 4) AS queue, "
+    "rs.bucket_name "
+    'FROM "{schema}".reservation_slots rs '
+    "WHERE rs.keyed "
+    "AND rs.job_id IS NOT NULL "
+    "AND rs.held_by_worker_id IS NOT NULL "
+    f"AND left(rs.bucket_name, {_PARTITION_PREFIX_LENGTH}) "
+    f"= '{QUEUE_PARTITION_CONCURRENCY_PREFIX}' "
+    "AND (rs.lease_expires_at IS NULL OR rs.lease_expires_at >= statement_timestamp()) "
+    "AND (split_part(rs.bucket_name, ':', 4), rs.bucket_name) > (cur.queue, cur.bucket_name) "
+    "ORDER BY split_part(rs.bucket_name, ':', 4), rs.bucket_name "
+    "LIMIT 1"
+    ") nxt "
+    "WHERE cur.n < $3::int"
+    ") SELECT bb.queue, bb.bucket_name, s.held_slots, s.occupied_in_cap, "
+    "q.max_concurrent_per_key "
+    "FROM bucket_batch bb "
+    'LEFT JOIN "{schema}".queues q ON q.name = bb.queue '
+    "CROSS JOIN LATERAL ("
+    "SELECT count(*)::int AS held_slots, "
+    "count(*) FILTER (WHERE rs.slot_index < q.max_concurrent_per_key)::int "
+    "AS occupied_in_cap "
+    'FROM "{schema}".reservation_slots rs '
+    "WHERE rs.keyed "
+    "AND rs.job_id IS NOT NULL "
+    "AND rs.held_by_worker_id IS NOT NULL "
+    f"AND left(rs.bucket_name, {_PARTITION_PREFIX_LENGTH}) "
+    f"= '{QUEUE_PARTITION_CONCURRENCY_PREFIX}' "
+    "AND split_part(rs.bucket_name, ':', 4) = bb.queue "
+    "AND rs.bucket_name = bb.bucket_name "
+    "AND (rs.lease_expires_at IS NULL OR rs.lease_expires_at >= statement_timestamp())"
+    ") s "
+    "ORDER BY bb.queue, bb.bucket_name"
 )
 
 #: Per-(queue, status) depth: the depth read's own GROUP BY extended with

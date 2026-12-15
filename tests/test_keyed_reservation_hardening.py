@@ -168,10 +168,11 @@ async def test_max_keyed_reservations_guard_raises_reservation_unavailable() -> 
     )
     assert len(reg._keyed_reservation_last_used) == 2  # pyright: ignore[reportPrivateUsage]
 
-    with pytest.raises(ReservationUnavailable):
+    with pytest.raises(ReservationUnavailable) as denial:
         await reg._resolve_reservation_name(  # pyright: ignore[reportPrivateUsage]
             ref, payload=_DefaultPayload(session_id="k3"), pg_pool=None, settings=settings
         )
+    assert denial.value.reason == "key_capacity"
 
 
 async def test_max_keyed_reservations_guard_allows_reusing_existing_key() -> None:

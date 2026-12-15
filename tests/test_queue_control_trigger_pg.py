@@ -30,7 +30,11 @@ import pytest
 from taskq._ids import new_uuid
 from taskq.constants import queue_control_channel
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
-from taskq.worker.queue_ops import set_queue_paused
+from taskq.worker.queue_ops import (
+    set_queue_max_concurrent_per_key,
+    set_queue_mode,
+    set_queue_paused,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -91,6 +95,32 @@ async def test_pause_seam_notifies_the_queue_control_channel(
         f"convention), so a listener can wake exactly that queue's "
         f"subscribers; got {received!r}"
     )
+
+
+async def test_partition_cap_seam_notifies_the_queue_control_channel(
+    module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+) -> None:
+    """Clearing a per-partition cap broadcasts like every other queue write.
+
+    The notification is how a running worker learns its stored admission
+    configuration changed without a restart, so the cap seam must ride the
+    same trigger the pause seam does: the row update is what wakes the fleet,
+    and a cleared cap must reach it exactly as a set one does.
+    """
+    schema = module_pg_schema.schema_name
+    queue = f"qctrl_partition_{new_uuid().hex[:8]}"
+    await set_queue_mode(clean_pg_conn, queue, "round_robin", schema=schema)
+
+    async with _listening(module_pg_schema.pg_dsn, queue_control_channel(schema)) as (
+        received,
+        arrived,
+    ):
+        await set_queue_max_concurrent_per_key(clean_pg_conn, queue, 3, schema=schema)
+        await _wait_for(arrived, received)
+        await set_queue_max_concurrent_per_key(clean_pg_conn, queue, None, schema=schema)
+        await _wait_for(arrived, received, expect=2)
+
+    assert received == [queue, queue]
 
 
 async def test_raw_sql_pause_notifies(

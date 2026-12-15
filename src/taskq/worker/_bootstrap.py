@@ -77,6 +77,7 @@ from taskq.connections import (
 )
 from taskq.constants import (
     QUEUE_CONCURRENCY_PREFIX,
+    QUEUE_PARTITION_CONCURRENCY_PREFIX,
     TERMINAL_WRITE_BUDGET_SECS,  # Why: the release write's own budget: one of the two numbers the release-park lease warning's remedy arithmetic names.
     require_schema,
 )
@@ -2358,6 +2359,23 @@ async def _sync_reservation_slots(
         )
 
 
+def _is_static_own_reservation(reservation: ConcurrencyReservation) -> bool:
+    """Whether *reservation* is a static declaration this worker's boot owns.
+
+    The two internal namespaces are live, mutable, admission-driven state and
+    are deliberately outside the static pass: a queue cap is reconciled by the
+    fenced ``sync_slots_with_conn`` path and refreshed on every queue-control
+    wake, and a queue-partition bucket is materialized lazily for the tenants
+    this worker actually admits (one per fairness key), so pre-materializing "every
+    partition this registry happens to carry" would write capacity nobody asked
+    for against budgets that may have changed since. Both are reconciled where
+    they are used instead.
+    """
+    return not reservation.name.startswith(
+        (QUEUE_CONCURRENCY_PREFIX, QUEUE_PARTITION_CONCURRENCY_PREFIX)
+    )
+
+
 async def _verify_own_reservation_slots(
     deps: WorkerDeps,
     own_reservations: list[ConcurrencyReservation],
@@ -2367,10 +2385,13 @@ async def _verify_own_reservation_slots(
     Only under ``rate_limit_sync_failure_policy="error"``: the default never
     queries slot shapes, so a healthy-but-unverified boot stays exactly as
     cheap as it was. The set verified is this worker's own declarations (vanilla
-    actors and workflow nodes), never the operator-mutable queue-cap buckets a
-    reused registry may still carry: those are reconciled by the fenced
+    actors and workflow nodes), never a bucket in one of the internal mutable
+    namespaces a reused registry may still carry (see
+    :func:`_is_static_own_reservation`): a queue cap is reconciled by the fenced
     ``sync_slots_with_conn`` path and refreshed live, so a concurrent
-    ``taskq queues set-max-concurrent`` must never fail this shape gate.
+    ``taskq queues set-max-concurrent`` must never fail this shape gate, and a
+    queue-partition bucket's row set is a function of the tenants this worker has
+    admitted rather than of a declaration.
 
     The verified buckets are reconciled first: the bootstrap's earlier sync pass
     runs before the workflow reservations join ``own_reservations``, and
@@ -2383,9 +2404,7 @@ async def _verify_own_reservation_slots(
     from taskq import ratelimit as ratelimit_api
 
     budget = settings.dispatcher_command_timeout
-    verified = [
-        res for res in own_reservations if not res.name.startswith(QUEUE_CONCURRENCY_PREFIX)
-    ]
+    verified = [res for res in own_reservations if _is_static_own_reservation(res)]
     await _sync_reservation_slots(settings, verified, deps)
     try:
         await ratelimit_api.verify_reservation_slots(
@@ -2784,11 +2803,13 @@ async def _main(
         # for other schemas/databases (e.g. sibling apps sharing one
         # registry). Only this worker's own schema is in scope: touching
         # another schema's slot tables here would write into the wrong
-        # database or fail noisily.
+        # database or fail noisily. Buckets in the two internal mutable
+        # namespaces are excluded too (see ``_is_static_own_reservation``):
+        # they are reconciled where they are used, never by the static pass.
         own_reservations = [
             res
             for res in resolved_rl_registry.reservations.values()
-            if res.schema == settings.schema_name
+            if res.schema == settings.schema_name and _is_static_own_reservation(res)
         ]
 
         await _sync_rate_limit_buckets(settings, resolved_rl_registry, deps)
@@ -3154,9 +3175,10 @@ async def _main(
         # register_worker elsewhere in this same _main function, neither of
         # those is wrapped in a broad try/except. The only exception
         # classified specifically is UndefinedColumnError, which signals that
-        # migration 01.00.04 has not been applied (the
-        # queues.max_concurrent column is absent). That is a deployment
-        # mistake that must crash startup loudly, not a best-effort condition
+        # the queue-configuration columns are absent: migration 01.00.04
+        # (queues.max_concurrent) or 01.00.55 (queues.max_concurrent_per_key)
+        # has not been applied. That is a deployment mistake that must crash
+        # startup loudly, not a best-effort condition
         # to warn about. Any other exception (connection errors, etc.)
         # propagates and crashes startup exactly like every other
         # hard-required startup step in this function already does, this is a
@@ -3172,9 +3194,10 @@ async def _main(
             )
         except asyncpg.exceptions.UndefinedColumnError as exc:
             raise RuntimeError(
-                f"queues.max_concurrent column is missing in schema "
-                f"{settings.schema_name!r}, migration "
-                f"01.00.04_01_pre_queue_concurrency.sql has not been applied. "
+                f"queues.max_concurrent or queues.max_concurrent_per_key is missing in "
+                f"schema {settings.schema_name!r}, so migration "
+                f"01.00.04_01_pre_queue_concurrency.sql or "
+                f"01.00.55_01_pre_queue_partition_concurrency.sql has not been applied. "
                 f"Apply pending migrations before starting workers."
             ) from exc
         except Exception as exc:

@@ -39,6 +39,7 @@ from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 import taskq.obs as obs_mod
 import taskq.obs._otel as otel_mod
 from taskq._ids import new_uuid
+from taskq.constants import queue_partition_bucket_name
 
 #: ``(module attribute, metric name, instrument kind, record one sample for
 #: this identity)`` for every instrument whose only dimension was an identity
@@ -147,3 +148,119 @@ def test_heartbeat_consecutive_failures_gauge_has_one_series_per_process(
     attributes = dict(observations[0].attributes or {})
     assert not set(attributes.values()) & set(identities)
     assert observations[0].value == 3
+
+
+# ── the queue-partition counters ────────────────────────────────────
+
+
+def test_partition_counters_label_only_the_queue_and_a_fixed_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A partition's identity comes from a caller-controlled fairness key, so
+    neither partition counter may carry it: the denial counter's dimensions are
+    exactly the (bounded) queue and a fixed reason, and the reconciliation
+    counter's are the (bounded) queue and a fixed outcome. The failure this pins
+    is one label away: ``partition_digest`` or the bucket name as a dimension
+    would mint a time series per tenant on every worker restart."""
+    reader = InMemoryMetricReader()
+    meter = MeterProvider(metric_readers=[reader]).get_meter("taskq-partition-cardinality")
+    monkeypatch.setattr(otel_mod, "get_meter", lambda: meter)
+    monkeypatch.setattr(otel_mod, "_otel_enabled", True)
+
+    otel_mod.record_partition_denial("invoices", "concurrency")
+    otel_mod.record_partition_denial("invoices", "key_capacity")
+    otel_mod.record_partition_reconciliation("invoices", "shrunk")
+
+    denials = _data_points(reader, "taskq.queue.partition_denials")
+    assert {tuple(sorted(dict(p.attributes or {}).items())) for p in denials} == {  # type: ignore[attr-defined]  # Why: every instrument under test is a counter.
+        (("queue", "invoices"), ("reason", "concurrency")),
+        (("queue", "invoices"), ("reason", "key_capacity")),
+    }
+    reconciliations = _data_points(reader, "taskq.queue.partition_capacity_reconciliations")
+    assert [dict(p.attributes or {}) for p in reconciliations] == [  # type: ignore[attr-defined]
+        {"queue": "invoices", "outcome": "shrunk"}
+    ]
+
+
+def test_partition_refund_failures_collapse_the_partition_bucket_label(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed partition-slot release must not expose its bucket as a label."""
+    reader = InMemoryMetricReader()
+    meter = MeterProvider(metric_readers=[reader]).get_meter("taskq-partition-refund")
+    monkeypatch.setattr(
+        otel_mod,
+        "_ratelimit_refund_failures",
+        meter.create_counter("taskq.ratelimit.refund_failures"),
+    )
+    monkeypatch.setattr(otel_mod, "_otel_enabled", True)
+    bucket = queue_partition_bucket_name("invoices", "customer-42")
+
+    otel_mod.record_ratelimit_refund_failure(bucket, "postgres", error_type="ConnectionError")
+
+    points = _data_points(reader, "taskq.ratelimit.refund_failures")
+    assert len(points) == 1
+    attributes = dict(getattr(points[0], "attributes", None) or {})
+    assert attributes == {
+        "bucket": otel_mod._BUCKET_LABEL_OVERFLOW,  # pyright: ignore[reportPrivateUsage]  # Why: the fixed overflow value is the privacy boundary under test.
+        "backend": "postgres",
+        "error_type": "ConnectionError",
+    }
+
+
+# ── the queue-partition gauges ──────────────────────────────────────
+
+
+def test_partition_gauges_label_queues_only_and_keep_the_true_total_past_the_cap() -> None:
+    """The partition gauges are queue-keyed and queue-labelled, exactly like
+    the depth gauge: a partition's identity is a caller-controlled fairness
+    key, so it is never a dimension, and past the label cap the overflow is
+    one summed ``_other_`` observation so the reported total stays exact.
+
+    The failure this pins is one label away: a ``partition`` or ``bucket``
+    dimension would mint a time series per tenant on every worker restart, and
+    a per-queue ``_other_`` observation would report one queue's value as if
+    it were the fleet's.
+    """
+    cache = {
+        f"tenants_q_{index:03d}": obs_mod.QueuePartitionSample(
+            active_partitions=index, saturated_partitions=index, held_slots=2 * index
+        )
+        for index in range(otel_mod._MAX_QUEUE_LABEL_VALUES + 20)  # pyright: ignore[reportPrivateUsage]  # Why: the module's own label cap is the bound under assertion.
+    }
+    obs_mod.update_queue_partition_cache(cache)
+    try:
+        observed = {
+            "active": list(
+                otel_mod._observe_queue_partition_active_count(CallbackOptions())  # pyright: ignore[reportPrivateUsage]  # Why: the gauge callback is the exported projection under test.
+            ),
+            "saturated": list(
+                otel_mod._observe_queue_partition_saturated_count(CallbackOptions())  # pyright: ignore[reportPrivateUsage]
+            ),
+            "held": list(
+                otel_mod._observe_queue_partition_held_slots(CallbackOptions())  # pyright: ignore[reportPrivateUsage]
+            ),
+        }
+    finally:
+        obs_mod.update_queue_partition_cache({})
+
+    for name, observations in observed.items():
+        labels = [dict(observation.attributes or {}) for observation in observations]
+        assert all(set(label) == {"queue"} for label in labels), (
+            f"{name} gained a dimension beyond the queue: {labels[:3]}"
+        )
+        assert len(observations) == otel_mod._MAX_QUEUE_LABEL_VALUES + 1, (  # pyright: ignore[reportPrivateUsage]
+            f"{name} minted {len(observations)} series for {len(cache)} queues"
+        )
+        overflow = [
+            observation.value
+            for observation in observations
+            if dict(observation.attributes or {})["queue"] == otel_mod._QUEUE_LABEL_OVERFLOW  # pyright: ignore[reportPrivateUsage]
+        ]
+        assert overflow == [sum(range(20)) * (2 if name == "held" else 1)], (
+            f"{name}'s overflow series must carry the summed value of every collapsed "
+            f"queue; got {overflow!r}"
+        )
+    assert sum(o.value for o in observed["held"]) == sum(
+        sample.held_slots for sample in cache.values()
+    ), "the reported partition slot total must equal the fleet's, cap or not"

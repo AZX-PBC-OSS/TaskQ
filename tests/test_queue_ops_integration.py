@@ -14,18 +14,24 @@ whole point and cannot be shown against a mock.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+
 import asyncpg
 import pytest
 
+from taskq.constants import MAX_QUEUE_MAX_CONCURRENT
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.worker.queue_ops import (
     DEFAULT_QUEUE_MODE,
     get_queue,
     list_queues,
     set_queue_max_concurrent,
+    set_queue_max_concurrent_per_key,
     set_queue_mode,
     set_queue_paused,
 )
+from tests._pg_locks import wait_for_lock_waiter
 
 pytestmark = pytest.mark.integration
 
@@ -299,3 +305,299 @@ async def test_pause_preserves_a_non_default_mode_and_cap(
     assert stored is not None
     assert (stored.mode, stored.max_concurrent, stored.paused_at) == ("round_robin", 7, None)
     assert await get_queue(clean_pg_conn, "taskq:queue:x", schema=schema) is None
+
+
+# ── per-partition concurrency cap ────────────────────────────────────────
+#
+# ``max_concurrent_per_key`` bounds one fairness-key partition (tenant) of a
+# round-robin queue. Two rules make it safe to store at all, and both live at
+# the storage boundary as well as in the write seam: a cap must be positive,
+# and a cap may only exist on a round-robin queue (under strict FIFO a
+# partition is not a unit of admission, so the setting could never bind).
+
+
+async def test_partition_cap_column_and_checks_are_migrated(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    """Migration 01.00.55 adds the column and validates both checks.
+
+    ``convalidated`` is the point: a ``NOT VALID`` constraint left
+    unvalidated applies to new writes but was never checked against the rows
+    already stored, so a migration that added it and skipped VALIDATE would
+    look applied while a pre-existing row could already violate it.
+    """
+    schema = module_pg_schema.schema_name
+    column = await clean_pg_conn.fetchrow(
+        "SELECT data_type, is_nullable FROM information_schema.columns "
+        "WHERE table_schema = $1 AND table_name = 'queues' "
+        "AND column_name = 'max_concurrent_per_key'",
+        schema,
+    )
+    assert column is not None, "01.00.55_01 did not add queues.max_concurrent_per_key"
+    assert (column["data_type"], column["is_nullable"]) == ("integer", "YES")
+
+    checks = {
+        row["conname"]: (row["definition"], row["validated"])
+        for row in await clean_pg_conn.fetch(
+            "SELECT c.conname, pg_get_constraintdef(c.oid) AS definition, "
+            "c.convalidated AS validated "
+            "FROM pg_constraint c WHERE c.conrelid = $1::regclass "
+            "AND c.conname IN ("
+            "'queues_partition_cap_positive', "
+            "'queues_partition_cap_requires_round_robin')",
+            f'"{schema}".queues',
+        )
+    }
+    assert set(checks) == {
+        "queues_partition_cap_positive",
+        "queues_partition_cap_requires_round_robin",
+    }, checks
+    assert all(validated for _, validated in checks.values()), (
+        "an unvalidated CHECK never verified the rows already stored"
+    )
+    assert "(max_concurrent_per_key >= 1)" in checks["queues_partition_cap_positive"][0]
+    assert "mode = 'round_robin'" in checks["queues_partition_cap_requires_round_robin"][0]
+
+
+async def test_partition_cap_checks_reject_direct_sql_writes(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    """The checks are the backstop for every writer that bypasses the seam.
+
+    A raw ``UPDATE`` is how the docs used to configure queues, so the
+    invariants have to hold there too: the seam's ``ValueError`` is a courtesy,
+    the constraint is the rule.
+    """
+    schema = module_pg_schema.schema_name
+    await set_queue_mode(clean_pg_conn, "direct", "round_robin", schema=schema)
+
+    with pytest.raises(asyncpg.CheckViolationError):
+        await clean_pg_conn.execute(
+            f'UPDATE "{schema}".queues SET max_concurrent_per_key = 0 WHERE name = $1',  # noqa: S608  # Why: schema is the fixture-owned identifier; the value is $1-bound.
+            "direct",
+        )
+
+    await set_queue_mode(clean_pg_conn, "strict", "strict_fifo", schema=schema)
+    with pytest.raises(asyncpg.CheckViolationError):
+        await clean_pg_conn.execute(
+            f'UPDATE "{schema}".queues SET max_concurrent_per_key = 2 WHERE name = $1',  # noqa: S608  # Why: as above.
+            "strict",
+        )
+
+
+async def test_setting_a_partition_cap_requires_a_round_robin_queue(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    """An absent queue defaults to strict FIFO, where a partition cap is inert.
+
+    Both refusals happen inside the write, so nothing is stored: no row is
+    created for the absent queue, the mode of the existing one does not move,
+    and the seam never flips a queue to round-robin on the caller's behalf.
+    """
+    schema = module_pg_schema.schema_name
+
+    with pytest.raises(ValueError, match="round_robin"):
+        await set_queue_max_concurrent_per_key(clean_pg_conn, "absent", 4, schema=schema)
+    assert await get_queue(clean_pg_conn, "absent", schema=schema) is None
+
+    await set_queue_mode(clean_pg_conn, "fifo", "strict_fifo", schema=schema)
+    with pytest.raises(ValueError, match="round_robin"):
+        await set_queue_max_concurrent_per_key(clean_pg_conn, "fifo", 4, schema=schema)
+
+    stored = await get_queue(clean_pg_conn, "fifo", schema=schema)
+    assert stored is not None
+    assert (stored.mode, stored.max_concurrent_per_key) == ("strict_fifo", None)
+
+
+@pytest.mark.parametrize(
+    "cap", [0, -1, MAX_QUEUE_MAX_CONCURRENT + 1], ids=["zero", "negative", "above-ceiling"]
+)
+async def test_partition_cap_domain_is_rejected_without_touching_the_row(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema, cap: int
+) -> None:
+    """The domain guard fires before the write, so a rejected value stores nothing."""
+    schema = module_pg_schema.schema_name
+    await set_queue_mode(clean_pg_conn, "capped", "round_robin", schema=schema)
+
+    with pytest.raises(ValueError, match="max_concurrent_per_key"):
+        await set_queue_max_concurrent_per_key(clean_pg_conn, "capped", cap, schema=schema)
+
+    stored = await get_queue(clean_pg_conn, "capped", schema=schema)
+    assert stored is not None
+    assert stored.max_concurrent_per_key is None
+
+
+async def test_partition_cap_sets_updates_and_clears_while_other_columns_stand(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    """One column per upsert: the mode, the queue cap, and the pause survive.
+
+    Clearing keeps the row (the queue stays round-robin and stays paused); only
+    the per-partition budget is removed.
+    """
+    schema = module_pg_schema.schema_name
+    await set_queue_mode(clean_pg_conn, "tenants", "round_robin", schema=schema)
+    await set_queue_max_concurrent(clean_pg_conn, "tenants", 12, schema=schema)
+    paused = await set_queue_paused(clean_pg_conn, "tenants", True, schema=schema)
+
+    first = await set_queue_max_concurrent_per_key(clean_pg_conn, "tenants", 4, schema=schema)
+    assert first.max_concurrent_per_key == 4
+    assert (first.mode, first.max_concurrent, first.paused_at) == (
+        "round_robin",
+        12,
+        paused.paused_at,
+    )
+
+    shrunk = await set_queue_max_concurrent_per_key(clean_pg_conn, "tenants", 2, schema=schema)
+    assert shrunk.max_concurrent_per_key == 2
+
+    cleared = await set_queue_max_concurrent_per_key(clean_pg_conn, "tenants", None, schema=schema)
+    assert cleared.max_concurrent_per_key is None
+    stored = await get_queue(clean_pg_conn, "tenants", schema=schema)
+    assert stored is not None
+    assert (stored.mode, stored.max_concurrent, stored.paused_at) == (
+        "round_robin",
+        12,
+        paused.paused_at,
+    )
+
+
+async def test_clearing_a_partition_cap_on_an_unconfigured_queue_stores_nothing(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    """A queue with no row already has no cap, so clearing it is a no-op.
+
+    The returned row is the default view rather than an error, because a
+    controller replaying "ensure uncapped" must succeed on a queue it never
+    configured, and it must not leave a stored row behind reporting a
+    configuration nobody made.
+    """
+    schema = module_pg_schema.schema_name
+    before = await list_queues(clean_pg_conn, schema=schema)
+
+    row = await set_queue_max_concurrent_per_key(clean_pg_conn, "never-seen", None, schema=schema)
+
+    assert row.name == "never-seen"
+    assert (row.mode, row.max_concurrent, row.paused_at, row.max_concurrent_per_key) == (
+        DEFAULT_QUEUE_MODE,
+        None,
+        None,
+        None,
+    )
+    assert await get_queue(clean_pg_conn, "never-seen", schema=schema) is None
+    assert await list_queues(clean_pg_conn, schema=schema) == before
+
+
+async def test_strict_fifo_is_refused_while_a_partition_cap_stands(
+    clean_pg_conn: asyncpg.Connection, module_pg_schema: ModulePgSchema
+) -> None:
+    """The mode switch fails closed and never wipes the cap.
+
+    A raw CHECK violation here would be correct but useless to an operator: it
+    names a constraint, not the setting to clear. The seam refuses the flip,
+    leaves both columns exactly as they were, and accepts the flip once the cap
+    is gone.
+    """
+    schema = module_pg_schema.schema_name
+    await set_queue_mode(clean_pg_conn, "tenants", "round_robin", schema=schema)
+    await set_queue_max_concurrent_per_key(clean_pg_conn, "tenants", 3, schema=schema)
+
+    with pytest.raises(ValueError, match="max_concurrent_per_key"):
+        await set_queue_mode(clean_pg_conn, "tenants", "strict_fifo", schema=schema)
+
+    stored = await get_queue(clean_pg_conn, "tenants", schema=schema)
+    assert stored is not None
+    assert (stored.mode, stored.max_concurrent_per_key) == ("round_robin", 3)
+
+    await set_queue_max_concurrent_per_key(clean_pg_conn, "tenants", None, schema=schema)
+    flipped = await set_queue_mode(clean_pg_conn, "tenants", "strict_fifo", schema=schema)
+    assert flipped.mode == "strict_fifo"
+
+
+async def test_a_cap_committed_while_a_mode_flip_waits_is_respected(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The flip decides against the row it actually locks, not an earlier read.
+
+    Two operators acting at once is the ordinary case this guard has to
+    survive: one sets a per-partition cap, the other switches the queue to
+    strict FIFO. The flip's single statement waits on the cap write's row lock
+    and then re-evaluates against the committed row, so the cap is honoured (a
+    clear ValueError, the cap intact) instead of being overwritten from a stale
+    decision or surfacing as a raw CHECK violation.
+    """
+    schema = module_pg_schema.schema_name
+    await set_queue_mode(clean_pg_conn, "contended", "round_robin", schema=schema)
+
+    async with module_pg_pool.acquire() as flip_conn:
+        flip: asyncio.Task[object] | None = None
+        try:
+            async with clean_pg_conn.transaction():
+                capped = await set_queue_max_concurrent_per_key(
+                    clean_pg_conn, "contended", 3, schema=schema
+                )
+                assert capped.max_concurrent_per_key == 3
+                flip = asyncio.create_task(
+                    set_queue_mode(flip_conn, "contended", "strict_fifo", schema=schema)
+                )
+                await wait_for_lock_waiter(
+                    clean_pg_conn,
+                    query_fragment=("INSERT INTO", "queues", "ON CONFLICT"),
+                    schema=schema,
+                )
+            with pytest.raises(ValueError, match="max_concurrent_per_key"):
+                await flip
+        finally:
+            if flip is not None and not flip.done():
+                flip.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await flip
+
+    stored = await get_queue(clean_pg_conn, "contended", schema=schema)
+    assert stored is not None
+    assert (stored.mode, stored.max_concurrent_per_key) == ("round_robin", 3)
+
+
+async def test_a_mode_flip_committed_while_a_cap_write_waits_is_respected(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A cap update re-checks the mode after waiting for its row lock.
+
+    The reverse operator interleaving must fail closed too: strict FIFO commits
+    first, then the waiting cap update must refuse rather than restoring a
+    round-robin-only setting on the strict-FIFO row.
+    """
+    schema = module_pg_schema.schema_name
+    await set_queue_mode(clean_pg_conn, "contended", "round_robin", schema=schema)
+
+    async with module_pg_pool.acquire() as cap_conn:
+        cap_write: asyncio.Task[object] | None = None
+        try:
+            async with clean_pg_conn.transaction():
+                flipped = await set_queue_mode(
+                    clean_pg_conn, "contended", "strict_fifo", schema=schema
+                )
+                assert flipped.mode == "strict_fifo"
+                cap_write = asyncio.create_task(
+                    set_queue_max_concurrent_per_key(cap_conn, "contended", 3, schema=schema)
+                )
+                await wait_for_lock_waiter(
+                    clean_pg_conn,
+                    query_fragment=("UPDATE", "queues", "max_concurrent_per_key"),
+                    schema=schema,
+                )
+            with pytest.raises(ValueError, match="round_robin"):
+                await cap_write
+        finally:
+            if cap_write is not None and not cap_write.done():
+                cap_write.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await cap_write
+
+    stored = await get_queue(clean_pg_conn, "contended", schema=schema)
+    assert stored is not None
+    assert (stored.mode, stored.max_concurrent_per_key) == ("strict_fifo", None)

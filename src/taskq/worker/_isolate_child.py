@@ -733,6 +733,7 @@ def _handle_exec(
                     "bucket_name": sanitize_surrogates(exc.bucket_name),
                     "retry_after_seconds": exc.retry_after.total_seconds(),
                     "source": exc.source,
+                    "reason": exc.reason,
                     "rss_bytes": _current_rss_bytes(),
                 },
                 field_name="bucket_name",

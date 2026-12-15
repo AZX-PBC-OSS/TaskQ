@@ -26,6 +26,7 @@ from taskq._json import normalize_jsonb_value
 from taskq._reaper import reap_cancelled_child
 from taskq.actor_config import UNSET, ActorConfig, Unset, actor_config_from_ref
 from taskq.backend._protocol import (
+    DEFAULT_QUEUE_MODE,
     ErrorInfo,
     EventRow,
     JobId,
@@ -652,7 +653,19 @@ def set_queue_mode(backend: "InMemoryBackend", queue_name: str, mode: QueueMode)
     ``strict_fifo`` (the default) dispatches by priority then
     scheduled_at. ``round_robin`` interleaves fairness_key cohorts
     per actor within the dispatch window.
+
+    Raises :class:`ValueError` when the queue carries a per-partition cap and
+    the requested mode is ``strict_fifo``, matching the PostgreSQL operator
+    seam: a partition budget only binds under round-robin dispatch, so the cap
+    must be cleared first. The cap is never cleared on the caller's behalf.
     """
+    if mode == "strict_fifo" and backend._max_concurrent_per_key.get(queue_name) is not None:  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; the per-partition caps are this backend's own store.
+        raise ValueError(
+            f"queue {queue_name!r} has a max_concurrent_per_key cap set, so it cannot "
+            "switch to mode 'strict_fifo' while the cap stands; clear the cap "
+            "first (set_queue_max_concurrent_per_key(..., None)) and then set "
+            "the mode"
+        )
     backend._queues[queue_name] = mode  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
     backend._configured_queues.add(queue_name)  # pyright: ignore[reportPrivateUsage]  # Why: a mode write creates the `queues` row the summary reports.
 
@@ -709,6 +722,47 @@ def set_queue_max_concurrent(
         backend._clock.now(),  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; reconciles held leases against the twin's injected clock.
     )
     backend._configured_queues.add(queue_name)  # pyright: ignore[reportPrivateUsage]  # Why: a cap write upserts the `queues` row, and clearing it leaves the row in place.
+
+
+def set_queue_max_concurrent_per_key(
+    backend: "InMemoryBackend", queue_name: str, max_concurrent_per_key: int | None
+) -> None:
+    """Set (or clear, with ``None``) a queue's per-partition cap (test-only).
+
+    The twin of ``taskq.worker.queue_ops.set_queue_max_concurrent_per_key``:
+    applies the same queue-name and cap-domain rules, requires an existing
+    ``round_robin`` queue row for a non-``None`` cap (an absent queue runs
+    strict FIFO, where fairness keys are inert), and stores the cap where
+    admission reads it. Clearing on a queue with no row is an idempotent no-op
+    that stores nothing, exactly as the PostgreSQL seam creates no row for it.
+
+    A per-partition cap owns no slot bucket: the queue's ``max_concurrent``
+    bucket is a different budget, and partition buckets are materialised lazily,
+    not by this write.
+    """
+    _validate_queue_name(queue_name)
+    if isinstance(max_concurrent_per_key, bool) or (
+        max_concurrent_per_key is not None
+        and not 1 <= max_concurrent_per_key <= MAX_QUEUE_MAX_CONCURRENT
+    ):
+        raise ValueError(
+            "max_concurrent_per_key must be between 1 and "
+            f"{MAX_QUEUE_MAX_CONCURRENT} or None, got {max_concurrent_per_key!r}"
+        )
+    has_row = queue_name in backend._configured_queues  # pyright: ignore[reportPrivateUsage]  # Why: co-located twin module; the configured-queue set mirrors the `queues` table rows.
+    mode = backend._queues.get(queue_name, DEFAULT_QUEUE_MODE)  # pyright: ignore[reportPrivateUsage]  # Why: same co-located access pattern; the mode map mirrors `queues.mode`.
+    if max_concurrent_per_key is None:
+        if has_row:
+            backend._max_concurrent_per_key.pop(queue_name, None)  # pyright: ignore[reportPrivateUsage]  # Why: same co-located access pattern; the cap map mirrors `queues.max_concurrent_per_key`.
+        return
+    if not has_row or mode != "round_robin":
+        raise ValueError(
+            f"queue {queue_name!r} must already have a queues row in mode 'round_robin' "
+            "before a per-partition cap can be set; an absent queue defaults to "
+            "'strict_fifo', where a partition budget would never bind. Set the "
+            f"mode first (set_queue_mode({queue_name!r}, 'round_robin'))"
+        )
+    backend._max_concurrent_per_key[queue_name] = max_concurrent_per_key  # pyright: ignore[reportPrivateUsage]  # Why: same co-located access pattern; the cap map mirrors `queues.max_concurrent_per_key`.
 
 
 # ── Event and archive accessors ────────────────────────────────────────

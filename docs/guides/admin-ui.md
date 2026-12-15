@@ -587,6 +587,7 @@ What is recorded per mutation:
 | `POST /queues/{queue}/pause` | `queue.pause` | `queue` | detail: `paused=true` and the exact queue name (preserved even when `target_id` is truncated) |
 | `POST /queues/{queue}/resume` | `queue.resume` | `queue` | detail: `paused=false` and the exact queue name (preserved even when `target_id` is truncated) |
 | `POST /queues/{queue}/max-concurrent` | `queue.set_max_concurrent` | `queue` | detail: `max_concurrent` (the new cap, `null` when cleared to unlimited) and the exact queue name (preserved even when `target_id` is truncated) |
+| `POST /queues/{queue}/max-concurrent-per-key` | `queue.set_max_concurrent_per_key` | `queue` | detail: `max_concurrent_per_key` (the new per-partition budget, `null` when cleared) and the exact queue name (preserved even when `target_id` is truncated) |
 | `POST /dead-letters/{id}/redrive` | `dlq.redrive` | `dead_letter` | detail: the outcome status and, when a clone was queued, its `redriven_job_id` |
 | `POST /dead-letters/{id}/discard` | `dlq.discard` | `dead_letter` | the operator's reason from the discard form |
 | `POST /dead-letters/redrive` (bulk) | `dlq.redrive` | `dead_letter` | one summary row per run: the target (`target_id` is the filter criteria, or `all-open` for the whole-queue confirmation), `limit`, and the `examined` / `redriven` / refusal-breakdown counts |
@@ -699,7 +700,20 @@ The **Stranded** column counts pending and scheduled rows whose routing queue ca
 
 Queue detail page. Lists jobs in the named queue filtered by `status` (query parameter; allowed values: `pending`, `scheduled`, `running`, `failed`, `crashed`, `abandoned`, `cancelled`, `succeeded` — anything else is `400`; default: `pending`). Results are paginated at 100 rows using keyset pagination on `(scheduled_at, id)`.
 
-The page also carries the queue's **capacity section** (`#queue-capacity`): the stored `queues.max_concurrent` with how many of its slot rows are **held**, a `draining` badge when a shrink or clear has retired surplus slots that are still finishing, an accessible `unlimited` label for a queue with no stored cap, and a paused badge when the queue is paused. The cap editor lives here rather than on the overview because this page suppresses auto-refresh, so focus and typed text survive editing. When admin actions are enabled, the section carries the cap form (`POST /admin/queues/{queue}/max-concurrent`, below): a number field pre-filled with the stored cap and bounded `1..10000`, an associated label, and **Set** / **Unlimited** buttons whose accessible names name the action and the queue (WCAG Label in Name). On a deployment with actions disabled the section renders read-only, with no form.
+The page also carries the queue's **capacity section** (`#queue-capacity`): the stored `queues.max_concurrent` with how many of its slot rows are **held**, a `draining` badge when a shrink or clear has retired surplus slots that are still finishing, an accessible `unlimited` label for a queue with no stored cap, and a paused badge when the queue is paused. The same section carries the queue's **per-partition budget** (`queues.max_concurrent_per_key`, `unlimited` when none) and its editor, which posts to
+`POST /admin/queues/{queue}/max-concurrent-per-key`; on a `strict_fifo` queue the editor explains that the budget needs `round_robin` and names the command, because the write refuses it there.
+
+Below the capacity section the page renders **Active partitions**
+(`#queue-partitions`): one row per tenant partition of the queue holding leased
+slots right now, with the partition's digest (the prefix its log lines carry,
+never the fairness key), every live slot it holds, and an `at cap` mark when
+its live rows below the current budget reach that budget. Total holds can
+exceed the budget after a shrink; the winding-down surplus does not suppress
+new claims. The stored per-partition budget reads `none` when the queue
+carries none. The table is one
+page of complete partitions; the *More partitions* link carries the cursor. A
+queue with no partition holding work says so instead of rendering an empty
+table. The cap editor lives here rather than on the overview because this page suppresses auto-refresh, so focus and typed text survive editing. When admin actions are enabled, the section carries the cap form (`POST /admin/queues/{queue}/max-concurrent`, below): a number field pre-filled with the stored cap and bounded `1..10000`, an associated label, and **Set** / **Unlimited** buttons whose accessible names name the action and the queue (WCAG Label in Name). On a deployment with actions disabled the section renders read-only, with no form.
 
 **Query parameters:**
 
@@ -709,6 +723,7 @@ The page also carries the queue's **capacity section** (`#queue-capacity`): the 
 | `cursor_at` | No | ISO 8601 timestamp cursor for the next page. Must be provided together with `cursor_id`. Read as UTC: a timestamp without an offset is taken as UTC and any explicit offset is normalized, so the page turn keys the same rows regardless of the server's local zone. |
 | `cursor_id` | No | UUID cursor for the next page. Must be provided together with `cursor_at`. |
 | `cursor_dir` | No | `next` (default) or `prev`: a `prev` turn walks from the cursor back toward the top of the display order. |
+| `partitions_after` | No | Cursor for the next page of the **Active partitions** table (the value the page's own *More partitions* link carries). A cursor the page cannot have produced is a 400 rather than a silently restarted page. |
 
 Returns `400` if `status` is not an allowed value, if only one of `cursor_at` / `cursor_id` is provided, if a non-empty `cursor_at` is not a valid ISO 8601 timestamp (whitespace-only values included), or if the request carries a query parameter the page does not declare (the declared set is exactly the table above). An empty `cursor_at` retains its clearing behaviour; a whitespace-only cursor paired with `cursor_id` never falls back to page 1.
 
@@ -725,6 +740,20 @@ Resumes a paused queue: every worker listening on the queue-control channel is w
 ### `POST /admin/queues/{queue}/max-concurrent`
 
 Sets or clears a queue's fleet-wide leased-slot concurrency cap. The form carries `action=set` with a `max_concurrent` whole number between `1` and `10000` (the practical leased-slot ceiling — every cap materialises one slot row per unit), or `action=clear` for unlimited. The write is transactional and live: the `queues` row and the queue's slot bucket in `reservation_slots` are reconciled in one transaction together with the `queue.set_max_concurrent` audit row (an audit failure rolls back all three), and the queue-control notification makes every worker serving the queue re-read the cap as it commits. A shrink or clear marks the surplus slots `draining`, so even a worker that has not refreshed yet cannot serve them; they retire as their holders finish. There is no `0` state - `0` is a `400`; an emergency drain to zero belongs to `taskq actor-config set --max-concurrent 0`, which is per-actor. Returns `403` if `admin_actions_enabled` is `false` (checked before CSRF, so a disabled deployment answers the configuration message) or if the CSRF token is missing/mismatched, `400` if the queue name is not a valid queue name or the submitted cap is not a whole number inside that range (validated before any connection is checked out, so a malformed submission writes nothing), and redirects (`303`) to `/admin/queues/{queue}` on success, landing the operator back on the detail page where the new cap and its occupancy are visible. See [rate-limiting.md: Queue-level concurrency cap](rate-limiting.md#queue-level-concurrency-cap).
+
+### `POST /admin/queues/{queue}/max-concurrent-per-key`
+
+Sets or clears a round-robin queue's per-partition (per fairness key)
+concurrency budget. The form carries `action=set` with a
+`max_concurrent_per_key` whole number between `1` and `10000`, or
+`action=clear` for no per-partition budget. A budget binds only under
+round-robin dispatch, so the write itself refuses one on an absent or
+`strict_fifo` queue and the route answers that refusal as a 400 naming the fix
+(set the mode first); nothing is written. The change holds no slot rows:
+partition buckets are materialised lazily by admission and reconciled against
+the stored value, so the write is one `queues` row update plus its
+`queue.set_max_concurrent_per_key` audit row, committed together. Redirects
+(303) to the queue detail page.
 
 ### `GET /admin/insights`
 

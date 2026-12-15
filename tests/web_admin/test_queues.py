@@ -8,7 +8,8 @@ import json
 import re
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from html import unescape as unescape_html
 from typing import Any, Self
 
 import asyncpg
@@ -22,12 +23,22 @@ pytest.importorskip("jinja2")
 from fastapi import FastAPI  # Why: importorskip guard must precede.
 
 from taskq._ids import new_uuid
-from taskq.audit import ACTION_QUEUE_SET_MAX_CONCURRENT
-from taskq.backend._dispatch import set_queue_max_concurrent
-from taskq.constants import MAX_QUEUE_MAX_CONCURRENT
+from taskq.audit import ACTION_QUEUE_SET_MAX_CONCURRENT, ACTION_QUEUE_SET_MAX_CONCURRENT_PER_KEY
+from taskq.backend._dispatch import (
+    set_queue_max_concurrent,
+    set_queue_max_concurrent_per_key,
+    set_queue_mode,
+)
+from taskq.constants import (
+    MAX_QUEUE_MAX_CONCURRENT,
+    QUEUE_PARTITION_CONCURRENCY_PREFIX,
+    normalize_fairness_key,
+    queue_partition_bucket_name,
+)
 from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin import create_router
+from taskq.web.admin.queues import _QUEUE_PARTITIONS_PAGE_SIZE
 
 from . import StubConnection, StubRecord, _StubPool
 from ._fixtures import (
@@ -1675,3 +1686,457 @@ async def test_cap_editor_lives_on_non_polling_queue_detail_and_overview_links_t
     assert "4 held" in detail.text
     badge = QUEUE_DRAINING_BADGE_RE.search(detail.text)
     assert badge is not None and badge.group(1) == "2"
+
+
+# ── the per-partition cap: capacity cell, detail editor, POST and partitions ─
+#
+# A round-robin queue's per-partition budget bounds how many leased slots one
+# fairness key may hold. It is one `queues` column with no slot rows of its own
+# (admission materialises and reconciles partition buckets lazily), so the page
+# reads it from the stored row and the write is one row update plus its audit
+# row. The partitions table beside it reads the buckets admission owns.
+
+
+async def _seed_per_key_cap(
+    conn: asyncpg.Connection, schema: str, queue: str, cap: int | None
+) -> None:
+    """Write *cap* through the operator seams (mode first: a per-partition
+    budget only exists on a round-robin queue)."""
+    await set_queue_mode(conn, queue, "round_robin", schema=schema)
+    await set_queue_max_concurrent_per_key(conn, queue, cap, schema=schema)
+
+
+async def _seed_partition(
+    conn: asyncpg.Connection, schema: str, *, queue: str, fairness_key: str, held: int
+) -> str:
+    """One partition bucket holding *held* live worker leases, and returns the
+    partition's digest.
+
+    These are the rows the listing counts; a real bucket also carries the free
+    surplus of its materialised budget, which the read deliberately ignores.
+    """
+    bucket = queue_partition_bucket_name(queue, normalize_fairness_key(fairness_key))
+    lease = datetime.now(UTC) + timedelta(seconds=60)
+    await conn.executemany(
+        f'INSERT INTO "{schema}".reservation_slots '
+        "(bucket_name, slot_index, job_id, held_by_worker_id, acquired_at, "
+        "lease_expires_at, keyed) "
+        "VALUES ($1, $2, $3, $4, clock_timestamp(), $5, true)",
+        [(bucket, index, new_uuid(), new_uuid(), lease) for index in range(held)],
+    )
+    return bucket.rsplit(":", 1)[-1]
+
+
+async def _stored_per_key_cap(conn: asyncpg.Connection, schema: str, queue: str) -> Any:
+    return await conn.fetchval(
+        f'SELECT max_concurrent_per_key FROM "{schema}".queues WHERE name = $1', queue
+    )
+
+
+async def test_queue_overview_renders_the_per_partition_cap(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The Capacity cell names the per-partition budget in text beside the
+    queue cap: an operator reading the overview can tell a tenant budget is in
+    force without opening the detail page, and the state is never carried by
+    color alone."""
+    schema = module_pg_schema.schema_name
+    await _seed_queue_cap(clean_pg_conn, schema, "partitioned-q", 8)
+    await _seed_per_key_cap(clean_pg_conn, schema, "partitioned-q", 2)
+    await _seed_pending_job(clean_pg_conn, schema, queue="partitioned-q")
+
+    html = await _render_queues_page(module_pg_pool, schema)
+
+    assert ">2 per key</span>" in html
+    assert (
+        "Per-partition cap: one fairness key of this queue may hold at most 2 leased slots" in html
+    ), "the per-partition budget needs a title that states what it bounds"
+
+
+async def test_queue_detail_renders_the_per_partition_cap_editor(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The editor is labelled, bounded by the practical ceiling, pre-filled
+    from the stored budget, and its two submit buttons name the action and the
+    queue (WCAG Label in Name), so it works for keyboard and voice users."""
+    schema = module_pg_schema.schema_name
+    await _seed_per_key_cap(clean_pg_conn, schema, "capped-q", 2)
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        html = (await client.get("/queues/capped-q")).text
+
+    assert 'action="/queues/capped-q/max-concurrent-per-key"' in html
+    assert 'for="cap-per-key-capped-q"' in html
+    assert 'id="cap-per-key-capped-q"' in html
+    assert 'name="max_concurrent_per_key"' in html
+    assert f'max="{MAX_QUEUE_MAX_CONCURRENT}"' in html
+    assert 'aria-label="Set max concurrent per key for queue capped-q"' in html
+    assert (
+        'aria-label="Unlimited: remove the max concurrent per key cap from queue capped-q"' in html
+    )
+    assert 'value="2"' in html, "the field must start from the stored per-partition budget"
+    assert "round_robin" in html, (
+        "the editor must state the mode the cap needs, so a strict-FIFO queue's "
+        "refusal is not the operator's first news of it"
+    )
+    assert "No partition of this queue is holding slots." in html, (
+        "an empty first page describes the queue, not a cursor"
+    )
+
+
+async def test_queue_detail_renders_the_active_partitions_and_their_budget(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Each partition holding slots renders its digest, its held count and the
+    budget, with a partition at its cap marked in text rather than by color."""
+    schema = module_pg_schema.schema_name
+    await _seed_per_key_cap(clean_pg_conn, schema, "partitioned-q", 2)
+    saturated = await _seed_partition(
+        clean_pg_conn, schema, queue="partitioned-q", fairness_key="acme", held=2
+    )
+    under = await _seed_partition(
+        clean_pg_conn, schema, queue="partitioned-q", fairness_key="globex", held=1
+    )
+    # Shrink to one. Acme's only in-cap row is expired and its surviving row is
+    # draining surplus, so its two held rows must not read as saturation.
+    await clean_pg_conn.execute(
+        f'UPDATE "{schema}".reservation_slots '
+        "SET lease_expires_at = clock_timestamp() - interval '1 second' "
+        "WHERE bucket_name = $1 AND slot_index = 0",
+        f"taskq:global:partition:partitioned-q:{saturated}",
+    )
+    await clean_pg_conn.execute(
+        f'UPDATE "{schema}".reservation_slots SET draining = true '
+        "WHERE bucket_name = $1 AND slot_index = 1",
+        f"taskq:global:partition:partitioned-q:{saturated}",
+    )
+    await _seed_per_key_cap(clean_pg_conn, schema, "partitioned-q", 1)
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        html = (await client.get("/queues/partitioned-q")).text
+
+    assert 'id="queue-partitions"' in html
+    assert "Held slots" in html
+    assert saturated[:12] in html and under[:12] in html
+    assert "acme" not in html and "globex" not in html, (
+        "the raw fairness key never reaches a bucket name, so it cannot reach the page"
+    )
+    assert html.count("(at cap)") == 1, (
+        "only the partition at its budget is marked; a saturated neighbour must "
+        f"not be reported as one: {html.count('(at cap)')}"
+    )
+
+
+async def test_queue_detail_does_not_call_a_never_set_partition_cap_cleared(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An uncapped round-robin queue need never have had a partition cap.
+    The active-partition row must report the current absence of a budget
+    without inventing a prior clear operation."""
+    schema = module_pg_schema.schema_name
+    await set_queue_mode(clean_pg_conn, "uncapped-q", "round_robin", schema=schema)
+    digest = await _seed_partition(
+        clean_pg_conn, schema, queue="uncapped-q", fairness_key="acme", held=1
+    )
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get("/queues/uncapped-q")
+
+    assert response.status_code == 200
+    row = re.search(rf"<tr[^>]*>.*?{digest[:12]}.*?</tr>", response.text, re.DOTALL)
+    assert row is not None, "the uncapped partition row must render"
+    assert re.search(r"<td[^>]*>\s*none\s*</td>", row.group()) is not None, (
+        "the row must positively render the absent budget, not merely omit the old wording"
+    )
+    assert "none (cap cleared)" not in row.group()
+
+
+async def test_queue_detail_paginates_the_partitions_listing(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A page over the partition listing carries one page's worth and a link
+    to the next, and the next page carries the partitions the first did not.
+    The walk is by partition, so no partition is ever split across pages."""
+    schema = module_pg_schema.schema_name
+    await _seed_per_key_cap(clean_pg_conn, schema, "many-q", 1)
+    digests = sorted(
+        [
+            await _seed_partition(
+                clean_pg_conn, schema, queue="many-q", fairness_key=f"tenant-{n}", held=1
+            )
+            for n in range(_QUEUE_PARTITIONS_PAGE_SIZE + 1)
+        ]
+    )
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        first = (await client.get("/queues/many-q")).text
+        assert "More partitions" in first
+        href = re.search(r'href="([^"]*partitions_after=[^"]*)"', first)
+        assert href is not None, "the first page must link to the next one"
+        # The rendered attribute escapes the query-string separator; the URL a
+        # browser would request is the unescaped one.
+        second = (await client.get(unescape_html(href.group(1)))).text
+        # The continuation was non-empty a moment ago. Its one partition then
+        # finishes, while every partition on the first page still holds. The
+        # same link must now describe an empty continuation, not an idle queue.
+        await clean_pg_conn.execute(
+            f'DELETE FROM "{schema}".reservation_slots WHERE bucket_name = $1',
+            f"{QUEUE_PARTITION_CONCURRENCY_PREFIX}many-q:{digests[-1]}",
+        )
+        past_end = (await client.get(unescape_html(href.group(1)))).text
+
+    assert "No partitions holding slots remain after this cursor." in past_end
+    assert "No partition of this queue is holding slots." not in past_end, (
+        "partitions on earlier pages may still be holding slots"
+    )
+    assert "First partitions page" in past_end, (
+        "an empty paged listing must not strand the operator"
+    )
+
+    assert digests[-1][:12] not in first, "the last partition does not fit on the first page"
+    assert digests[-1][:12] in second
+    assert "First partitions page" in second, (
+        "a paged listing must offer the way back to its first page"
+    )
+
+
+async def test_set_max_concurrent_per_key_post_sets_the_budget_and_audits_it(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The write reaches the queues row, writes no slot rows (partition
+    buckets are admission's to materialise), and records who changed the
+    tenant budget."""
+    schema = module_pg_schema.schema_name
+    await _seed_per_key_cap(clean_pg_conn, schema, "tenants", None)
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    with structlog.testing.capture_logs() as captured:
+        resp = await _post_with_csrf(
+            app,
+            "/queues/tenants/max-concurrent-per-key",
+            {"action": "set", "max_concurrent_per_key": "3"},
+        )
+
+    assert resp.status_code == 303, resp.text
+    assert resp.headers["location"] == "/queues/tenants"
+    assert await _stored_per_key_cap(clean_pg_conn, schema, "tenants") == 3
+    assert (
+        await clean_pg_conn.fetchval(f'SELECT count(*) FROM "{schema}".reservation_slots') == 0
+    ), "a per-partition budget must not materialise a bucket for any tenant"
+    assert [
+        e["event"] for e in captured if e.get("kind") == "admin_queue_set_max_concurrent_per_key"
+    ] == ["admin-queue-max-concurrent-per-key-set"]
+
+    audit = await _audit_rows(clean_pg_conn, schema)
+    assert [(r["action"], r["target_type"], r["target_id"]) for r in audit] == [
+        (ACTION_QUEUE_SET_MAX_CONCURRENT_PER_KEY, "queue", "tenants")
+    ]
+    detail = audit[0]["detail"]
+    if isinstance(detail, str):
+        detail = json.loads(detail)
+    assert detail == {"max_concurrent_per_key": 3, "queue": "tenants"}
+
+
+async def test_clear_max_concurrent_per_key_post_writes_null_and_audits_it(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Clearing stores NULL: the partitions it bounded keep their holders and
+    are bounded only by the queue cap from now on."""
+    schema = module_pg_schema.schema_name
+    await _seed_per_key_cap(clean_pg_conn, schema, "tenants", 3)
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    resp = await _post_with_csrf(app, "/queues/tenants/max-concurrent-per-key", {"action": "clear"})
+
+    assert resp.status_code == 303, resp.text
+    assert await _stored_per_key_cap(clean_pg_conn, schema, "tenants") is None
+    audit = await _audit_rows(clean_pg_conn, schema)
+    assert [(r["action"], r["target_id"]) for r in audit] == [
+        (ACTION_QUEUE_SET_MAX_CONCURRENT_PER_KEY, "tenants")
+    ]
+
+
+async def test_set_max_concurrent_per_key_post_on_a_strict_fifo_queue_names_the_fix(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A budget only binds under round-robin dispatch, so the strict-FIFO
+    refusal is a 400 naming the fix rather than a 500 or a silent success; the
+    stored mode and budget are untouched and nothing is audited."""
+    schema = module_pg_schema.schema_name
+    await set_queue_mode(clean_pg_conn, "fifo-q", "strict_fifo", schema=schema)
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    resp = await _post_with_csrf(
+        app,
+        "/queues/fifo-q/max-concurrent-per-key",
+        {"action": "set", "max_concurrent_per_key": "2"},
+    )
+
+    assert resp.status_code == 400, resp.text
+    assert "round_robin" in resp.text
+    assert "set_queue_mode" in resp.text, "the refusal must name the fix"
+    assert await _stored_per_key_cap(clean_pg_conn, schema, "fifo-q") is None
+    assert await _audit_rows(clean_pg_conn, schema) == []
+
+
+async def test_set_max_concurrent_per_key_post_rejects_an_invalid_form_before_writing(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The per-partition budget shares the queue cap's input contract: only a
+    whole number inside the practical ceiling under an explicit set-or-clear
+    action is accepted, and a refused submission writes nothing."""
+    schema = module_pg_schema.schema_name
+    await _seed_per_key_cap(clean_pg_conn, schema, "tenants", 2)
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    resp = await _post_with_csrf(
+        app,
+        "/queues/tenants/max-concurrent-per-key",
+        {"action": "set", "max_concurrent_per_key": "0"},
+    )
+
+    assert resp.status_code == 400, resp.text
+    assert "max_concurrent_per_key" in resp.text, "the refusal must name the field submitted"
+    assert await _stored_per_key_cap(clean_pg_conn, schema, "tenants") == 2
+    assert await _audit_rows(clean_pg_conn, schema) == []
+
+
+async def test_queue_detail_refuses_a_partition_cursor_from_another_queue(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hand-edited partition cursor is a 400, not a silently restarted or
+    empty listing that reads as "nothing is holding". An empty value is the
+    link's "first page" convention, so it is accepted."""
+    schema = module_pg_schema.schema_name
+    await _seed_per_key_cap(clean_pg_conn, schema, "tenants", 2)
+    digest = await _seed_partition(
+        clean_pg_conn, schema, queue="tenants", fairness_key="acme", held=1
+    )
+    foreign = queue_partition_bucket_name("other", normalize_fairness_key("acme"))
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        refused = await client.get("/queues/tenants", params={"partitions_after": foreign})
+        empty = await client.get("/queues/tenants?partitions_after=")
+
+    assert refused.status_code == 400, refused.text
+    assert "partition cursor" in refused.text
+    assert empty.status_code == 200
+    assert digest[:12] in empty.text, "an empty cursor must serve the first page"
+
+
+async def test_set_max_concurrent_per_key_post_on_a_disabled_deployment_names_the_config(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """require_actions_enabled precedes validate_csrf, like every sibling
+    mutation: a disabled deployment answers the actionable configuration
+    message, not a CSRF error that reads as a bug."""
+    schema = module_pg_schema.schema_name
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch, admin_actions_enabled=False)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", follow_redirects=False
+    ) as client:
+        resp = await client.post(
+            "/queues/tenants/max-concurrent-per-key",
+            data={"action": "set", "max_concurrent_per_key": "2"},
+        )
+
+    assert resp.status_code == 403
+    assert _ACTIONS_DISABLED_DETAIL in resp.text
+
+
+async def test_set_max_concurrent_per_key_post_without_a_csrf_token_is_refused(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The synchronizer token guards the route when actions are on, and a
+    refused request leaves the stored budget untouched."""
+    schema = module_pg_schema.schema_name
+    await _seed_per_key_cap(clean_pg_conn, schema, "tenants", 2)
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", follow_redirects=False
+    ) as client:
+        await client.get("/queues")
+        resp = await client.post(
+            "/queues/tenants/max-concurrent-per-key",
+            data={"action": "set", "max_concurrent_per_key": "5"},
+        )
+
+    assert resp.status_code == 403
+    assert "CSRF" in resp.text
+    assert await _stored_per_key_cap(clean_pg_conn, schema, "tenants") == 2
+
+
+async def test_set_max_concurrent_per_key_post_rolls_back_when_the_audit_write_fails(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An audit failure must not leave an unaudited tenant budget: the row
+    change and its audit row share one transaction."""
+    schema = module_pg_schema.schema_name
+    await _seed_per_key_cap(clean_pg_conn, schema, "tenants", 2)
+    app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
+
+    async with _audit_table_unavailable(clean_pg_conn, schema):
+        with pytest.raises(asyncpg.UndefinedTableError):
+            await _post_with_csrf(
+                app,
+                "/queues/tenants/max-concurrent-per-key",
+                {"action": "set", "max_concurrent_per_key": "5"},
+            )
+
+        assert await _stored_per_key_cap(clean_pg_conn, schema, "tenants") == 2, (
+            "the budget change survived its failed audit transaction"
+        )

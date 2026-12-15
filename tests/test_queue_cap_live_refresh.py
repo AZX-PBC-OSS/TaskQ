@@ -44,6 +44,7 @@ from typer.testing import CliRunner
 from taskq import TaskQ
 from taskq._ids import new_base62, new_uuid
 from taskq.actor import actor
+from taskq.backend._protocol import QueueMode
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.cli import app as cli_app
@@ -52,6 +53,7 @@ from taskq.context import JobContext
 from taskq.exceptions import ReservationUnavailable
 from taskq.obs import get_logger
 from taskq.ratelimit.composition import ReservationHandle
+from taskq.ratelimit.refs import QueuePartitionPolicy
 from taskq.ratelimit.registry import RateLimitRegistry, queue_concurrency_reservation_name
 from taskq.ratelimit.reservation import (
     ConcurrencyReservation,
@@ -79,11 +81,13 @@ from taskq.worker.notify import (
     reconnect_notify_conn,
 )
 from taskq.worker.queue_caps import (
+    QueueAdmissionConfig,
     queue_config_refresh_loop,
-    read_queue_caps,
+    read_queue_admission_configs,
     reconcile_drifted_queue_caps,
     reconcile_queue_cap_registry,
     refresh_subscribed_queue_caps,
+    warn_queue_partition_footguns,
 )
 from taskq.worker.queue_ops import set_queue_max_concurrent
 from taskq.worker.run import _main
@@ -116,6 +120,22 @@ async def _pool(dsn: str) -> AsyncGenerator[asyncpg.Pool, None]:
 
 def _bucket(queue: str) -> str:
     return queue_concurrency_reservation_name(queue)
+
+
+def _admission_config(
+    queue: str,
+    *,
+    max_concurrent: int | None = None,
+    mode: QueueMode = "strict_fifo",
+    max_concurrent_per_key: int | None = None,
+) -> QueueAdmissionConfig:
+    """One queue's stored admission configuration, as the single read returns it."""
+    return QueueAdmissionConfig(
+        name=queue,
+        mode=mode,
+        max_concurrent=max_concurrent,
+        max_concurrent_per_key=max_concurrent_per_key,
+    )
 
 
 def _unique_queue(prefix: str) -> str:
@@ -803,7 +823,14 @@ async def test_registry_reconcile_covers_every_queue_it_is_given() -> None:
     queues = ["alpha", "beta", "gamma"]
 
     first = reconcile_queue_cap_registry(
-        registry, queues, {"alpha": 2, "gamma": 3}, lease=_LEASE, schema="taskq"
+        registry,
+        queues,
+        {
+            "alpha": _admission_config("alpha", max_concurrent=2),
+            "gamma": _admission_config("gamma", max_concurrent=3),
+        },
+        lease=_LEASE,
+        schema="taskq",
     )
     assert registry.get_reservation(_bucket("alpha")).slots == 2
     assert not registry.has_reservation(_bucket("beta"))
@@ -814,7 +841,11 @@ async def test_registry_reconcile_covers_every_queue_it_is_given() -> None:
     )
 
     second = reconcile_queue_cap_registry(
-        registry, queues, {"alpha": 5}, lease=_LEASE, schema="taskq"
+        registry,
+        queues,
+        {"alpha": _admission_config("alpha", max_concurrent=5)},
+        lease=_LEASE,
+        schema="taskq",
     )
     assert registry.get_reservation(_bucket("alpha")).slots == 5
     assert not registry.has_reservation(_bucket("gamma"))
@@ -825,21 +856,37 @@ async def test_registry_reconcile_covers_every_queue_it_is_given() -> None:
     )
 
 
-async def test_read_queue_caps_reports_only_stored_caps(
+async def test_read_queue_admission_configs_reports_one_row_per_stored_queue(
     module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
 ) -> None:
-    """Uncapped and unknown queues are absent — never zero."""
+    """The single read answers every admission field, capped or not.
+
+    A present row answers whether or not it is capped (the caller needs its
+    mode and per-partition budget from the same read), and an unknown queue is
+    absent so the caller applies the defaults rather than inventing a row.
+    """
     schema = module_pg_schema.schema_name
     capped = _unique_queue("qcap_read")
+    capped_per_key = _unique_queue("qcap_read_per_key")
     uncapped = _unique_queue("qcap_read_null")
     await _write_cap(clean_pg_conn, schema, capped, 7)
     await _write_cap(clean_pg_conn, schema, uncapped, None)
-
-    caps = await read_queue_caps(
-        clean_pg_conn, [capped, uncapped, "never_configured"], schema=schema
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".queues (name, mode, max_concurrent_per_key) '  # noqa: S608  # Why: the schema is the fixture-owned identifier; every value is bound.
+        "VALUES ($1, 'round_robin', 3)",
+        capped_per_key,
     )
 
-    assert caps == {capped: 7}
+    configs = await read_queue_admission_configs(
+        clean_pg_conn, [capped, uncapped, capped_per_key, "never_configured"], schema=schema
+    )
+
+    assert set(configs) == {capped, uncapped, capped_per_key}
+    assert configs[capped].max_concurrent == 7
+    assert configs[capped].max_concurrent_per_key is None
+    assert configs[uncapped].max_concurrent is None
+    assert configs[capped_per_key].mode == "round_robin"
+    assert configs[capped_per_key].max_concurrent_per_key == 3
 
 
 # ── A running worker follows the stored caps ──────────────────────────────
@@ -1986,3 +2033,170 @@ async def test_the_leader_backstop_reconciles_a_direct_sql_edit_on_a_live_fleet(
         # The worker's own subscribed bucket was already consistent, so the
         # backstop left it alone rather than churning it.
         assert sorted(await _bucket_rows(clean_pg_conn, schema, queue)) == [0]
+
+
+# ── The partition policy the same read publishes ─────────────────────────
+
+
+async def test_refresh_publishes_the_per_partition_policy_of_every_read_queue(
+    module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+) -> None:
+    """One read answers both admission dimensions: the queue-cap reconcile and
+    the per-partition policy (mode + ``max_concurrent_per_key``) the dispatch and
+    workflow paths enforce with no query of their own. A requested queue with no
+    row publishes the defaults; an unrequested queue remains unread."""
+    schema = module_pg_schema.schema_name
+    partitioned = _unique_queue("qcap_part")
+    defaulted = _unique_queue("qcap_default")
+    unread = _unique_queue("qcap_unread")
+    registry = RateLimitRegistry()
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".queues (name, mode, max_concurrent_per_key) '  # noqa: S608  # Why: the schema is the fixture-owned identifier; values are bound.
+        "VALUES ($1, 'round_robin', 3)",
+        partitioned,
+    )
+
+    async with _pool(module_pg_schema.pg_dsn) as pool:
+        await refresh_subscribed_queue_caps(
+            pool,
+            registry,
+            [partitioned, defaulted],
+            lease=_LEASE,
+            schema=schema,
+            acquire_timeout=5.0,
+        )
+
+        policy = registry.queue_partition_policy(partitioned)
+        assert policy is not None
+        assert policy.mode == "round_robin"
+        assert policy.max_concurrent_per_key == 3
+        ref = registry.partition_admission_ref(partitioned, "tenant-a", lease=_LEASE)
+        assert ref is not None and ref.slots == 3
+        assert registry.queue_partition_policy(unread) is None
+        default_policy = registry.queue_partition_policy(defaulted)
+        assert default_policy is not None
+        assert default_policy.mode == "strict_fifo"
+        assert default_policy.max_concurrent_per_key is None
+        with structlog.testing.capture_logs() as captured:
+            warn_queue_partition_footguns(registry, defaulted, "tenant-a")
+        assert [event["event"] for event in captured] == [
+            "queue-fairness-key-ignored-on-strict-fifo"
+        ], (
+            "a requested queue with no stored row is known to use the strict-FIFO "
+            "default; its fairness-key warning must not disappear with the row"
+        )
+
+        # A clear reaches the policy in the same pass that drops the cap, so the
+        # very next dispatch stops building a partition term for the queue.
+        await clean_pg_conn.execute(
+            f'UPDATE "{schema}".queues SET max_concurrent_per_key = NULL WHERE name = $1',  # noqa: S608  # Why: fixture-owned schema; the queue is bound.
+            partitioned,
+        )
+        await refresh_subscribed_queue_caps(
+            pool, registry, [partitioned], lease=_LEASE, schema=schema, acquire_timeout=5.0
+        )
+
+    cleared = registry.queue_partition_policy(partitioned)
+    assert cleared is not None and cleared.max_concurrent_per_key is None
+    assert registry.partition_admission_ref(partitioned, "tenant-a", lease=_LEASE) is None
+
+
+# ── The two silent footguns ──────────────────────────────────────────────
+
+
+def _publish_policy(
+    registry: RateLimitRegistry, queue: str, *, mode: str, budget: int | None
+) -> None:
+    registry.set_queue_partition_policies(
+        {queue: QueuePartitionPolicy(mode=mode, max_concurrent_per_key=budget)}
+    )
+
+
+def test_a_fairness_key_on_a_strict_fifo_queue_warns_once_per_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The key is silently inert on a strict-FIFO queue; the warning is the only
+    signal, so it fires - once per queue per window, never carrying the key."""
+    monkeypatch.setattr(queue_caps_mod, "_partition_footgun_warned", {})
+    times = iter([0.0, 0.0, queue_caps_mod._QUEUE_PARTITION_FOOTGUN_LOG_WINDOW_S])
+    monkeypatch.setattr(queue_caps_mod, "monotonic", lambda: next(times))
+    registry = RateLimitRegistry()
+    _publish_policy(registry, "orders", mode="strict_fifo", budget=None)
+
+    with structlog.testing.capture_logs() as captured:
+        warn_queue_partition_footguns(registry, "orders", "tenant-secret")
+        warn_queue_partition_footguns(registry, "orders", "tenant-secret")
+        warn_queue_partition_footguns(registry, "orders", "tenant-secret")
+
+    events = [e for e in captured if e.get("event") == "queue-fairness-key-ignored-on-strict-fifo"]
+    assert len(events) == 2, (
+        "the second occurrence inside the window is silent; the first occurrence "
+        "after it warns again rather than suppressing the footgun forever"
+    )
+    assert events[0]["queue"] == "orders"
+    assert "tenant-secret" not in repr(events)
+
+
+def test_unkeyed_claims_on_a_round_robin_queue_warn_once_per_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every unkeyed row claims in the single ``'__null__'`` partition, so the
+    queue round-robins over one bucket. That is worth a line - per queue, not
+    per job."""
+    monkeypatch.setattr(queue_caps_mod, "_partition_footgun_warned", {})
+    registry = RateLimitRegistry()
+    registry.set_queue_partition_policies(
+        {
+            "orders": QueuePartitionPolicy(mode="round_robin", max_concurrent_per_key=2),
+            "other": QueuePartitionPolicy(mode="round_robin", max_concurrent_per_key=2),
+        }
+    )
+
+    with structlog.testing.capture_logs() as captured:
+        warn_queue_partition_footguns(registry, "orders", None)
+        warn_queue_partition_footguns(registry, "orders", None)
+        warn_queue_partition_footguns(registry, "other", None)
+
+    events = [e for e in captured if e.get("event") == "queue-round-robin-unkeyed-claims"]
+    assert [e["queue"] for e in events] == ["orders", "other"], (
+        "one line per queue per window: the first queue's repeat is silent and the "
+        "second queue is a separate signal"
+    )
+
+
+@pytest.mark.parametrize(
+    ("mode", "fairness_key", "expected_events"),
+    [
+        pytest.param("strict_fifo", None, [], id="unkeyed-on-strict-fifo-is-correct"),
+        pytest.param("round_robin", "t", [], id="keyed-on-round-robin-is-correct"),
+    ],
+)
+def test_a_correctly_configured_queue_warns_about_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    fairness_key: str | None,
+    expected_events: list[str],
+) -> None:
+    """The warnings are evidence-accurate: a queue whose claim order and
+    fairness-key usage agree says nothing at all."""
+    monkeypatch.setattr(queue_caps_mod, "_partition_footgun_warned", {})
+    registry = RateLimitRegistry()
+    _publish_policy(registry, "orders", mode=mode, budget=None)
+
+    with structlog.testing.capture_logs() as captured:
+        warn_queue_partition_footguns(registry, "orders", fairness_key)
+
+    footgun_events = [e["event"] for e in captured if str(e.get("event", "")).startswith("queue-")]
+    assert footgun_events == expected_events
+
+
+def test_a_queue_with_no_policy_warns_about_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unread queue is not evidence of anything: the worker has no policy for
+    it, so it must not guess at the mode."""
+    monkeypatch.setattr(queue_caps_mod, "_partition_footgun_warned", {})
+    registry = RateLimitRegistry()
+
+    with structlog.testing.capture_logs() as captured:
+        warn_queue_partition_footguns(registry, "orders", "tenant-a")
+
+    assert [e for e in captured if str(e.get("event", "")).startswith("queue-")] == []

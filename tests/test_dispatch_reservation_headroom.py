@@ -38,6 +38,17 @@ Two scoping rules extend the contract:
   zero the same actor's claims on queue Y. Both routing arms carry the
   fold: a re-pended row is damped on the queue its actor's assignment
   routes it through, never on its historical label.
+* PARTITION buckets fold per (queue, fairness key), through the
+  ``partition_headroom`` CTE: a round-robin
+  queue's ``max_concurrent_per_key`` budget binds one tenant's live
+  slots, so a saturated tenant is admitted nothing while its
+  neighbours on the same queue keep flowing. Absent means full
+  headroom (a never-held or idle tenant is admitted on its first
+  claim), an expired lease and a row above the cap are not occupancy,
+  and the bucket identity is the UTF-8 SHA-256 digest of the
+  ``COALESCE(fairness_key, '__null__')`` partition that both backends
+  hash (tests/test_dispatch_partition_headroom_plan.py pins the plan
+  shape).
 """
 
 from __future__ import annotations
@@ -54,10 +65,12 @@ from pydantic import BaseModel
 from taskq._ids import new_base62, new_uuid
 from taskq.backend._protocol import EnqueueArgs, JobId, JobRow
 from taskq.backend.clock import SystemClock
-from taskq.ratelimit.refs import KeyedReservationRef
+from taskq.constants import normalize_fairness_key, queue_partition_bucket_name
+from taskq.ratelimit.refs import KeyedReservationRef, QueuePartitionPolicy
 from taskq.ratelimit.registry import RateLimitRegistry, queue_concurrency_reservation_name
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.worker._consumer import consume_one_job
+from taskq.worker.queue_ops import set_queue_max_concurrent_per_key, set_queue_mode
 from tests._fleet import Fleet, fleet_actor_config, open_fleet
 
 pytestmark = pytest.mark.integration
@@ -465,6 +478,341 @@ async def test_queue_cap_fold_covers_the_round_robin_arm(pg_dsn: str) -> None:
         await cap.release(slot, pod.worker_id, pod.deps.worker_pool)
         claimed_after = await pod.claim([_QUEUE, _QUEUE_ALT], 10)
         assert gated_ids <= {job.id for job in claimed_after}
+
+
+# ── Per-partition damper (round-robin queues) ──────────────────────────
+#
+# A round-robin queue's ``max_concurrent_per_key`` bounds how many leased
+# slots one fairness-key partition (tenant) may hold at once. The claim
+# folds each partition's remaining budget, keyed by the bucket name the
+# admission path itself derives, so a tenant at its cap is admitted
+# nothing while its neighbours on the same queue keep flowing.
+
+_PARTITION_QUEUE = "headroom_partition_q"
+_PARTITION_CAP = 2
+
+
+def _partition_bucket(queue: str, fairness_key: str | None) -> str:
+    return queue_partition_bucket_name(queue, normalize_fairness_key(fairness_key))
+
+
+async def _partitioned_queue(fleet: Fleet, *, cap: int = _PARTITION_CAP) -> None:
+    """Create the round-robin queue and its per-partition cap as an operator
+    would."""
+    pod = fleet.any_pod()
+    async with pod.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: deps is object-typed in the non-TYPE_CHECKING JobsApp shim; WorkerDeps has worker_pool at runtime.
+        await set_queue_mode(conn, _PARTITION_QUEUE, "round_robin", schema=fleet.schema)
+        await set_queue_max_concurrent_per_key(conn, _PARTITION_QUEUE, cap, schema=fleet.schema)
+
+
+async def _saturate_partition(
+    fleet: Fleet, *, fairness_key: str | None, queue: str = _PARTITION_QUEUE
+) -> ConcurrencyReservation:
+    """Drive one partition to its cap through the production paths: its
+    bucket is materialised empty, its first claims are admitted (an empty
+    bucket is full headroom), and every claimed job takes one of its slots.
+    """
+    pod = fleet.any_pod()
+    reservation = ConcurrencyReservation(
+        name=_partition_bucket(queue, fairness_key),
+        slots=_PARTITION_CAP,
+        lease=timedelta(minutes=10),
+        schema=fleet.schema,
+        keyed=True,
+    )
+    await reservation.ensure_slots(pod.deps.worker_pool)
+    holder_ids = await fleet.enqueue(
+        _PARTITION_CAP, actor=_SATURATED, queue=queue, fairness_key=fairness_key
+    )
+    claimed = await pod.claim([queue], _PARTITION_CAP)
+    assert {job.id for job in claimed} == set(holder_ids), (
+        "setup: a partition whose bucket holds no slot row must be admitted on "
+        "its first claim (absent headroom means full capacity)"
+    )
+    for job in claimed:
+        await reservation.acquire(job.id, pod.worker_id, pod.deps.worker_pool)
+    return reservation
+
+
+async def test_saturated_partition_is_skipped_while_sibling_partitions_flow(pg_dsn: str) -> None:
+    """One tenant at its partition cap is claimed nothing while another
+    tenant's rows on the same queue are claimed, and the moment the cap frees
+    the damped rows flow again."""
+    schema = f"headroom_partition_{new_base62()}".lower()
+    async with open_fleet(
+        pg_dsn,
+        schema=schema,
+        pods=("pod-1",),
+        actors=((_SATURATED, _PARTITION_QUEUE),),
+    ) as fleet:
+        pod = fleet.pod("pod-1")
+        await _partitioned_queue(fleet)
+        saturated = await _saturate_partition(fleet, fairness_key="tenant_a")
+
+        damped_ids = set(
+            await fleet.enqueue(
+                3, actor=_SATURATED, queue=_PARTITION_QUEUE, fairness_key="tenant_a"
+            )
+        )
+        # tenant_b has no bucket at all: the never-held partition that must be
+        # admitted immediately.
+        healthy_ids = set(
+            await fleet.enqueue(
+                3, actor=_SATURATED, queue=_PARTITION_QUEUE, fairness_key="tenant_b"
+            )
+        )
+
+        claimed = await pod.claim([_PARTITION_QUEUE], 10)
+        assert {job.id for job in claimed} == healthy_ids, (
+            "a saturated tenant's rows were claimed (or a healthy tenant's were "
+            "suppressed): the partition headroom fold must admit every "
+            "partition with budget left, and none that has spent its cap"
+        )
+        states = await fleet.job_states()
+        assert all(states[job_id] == "pending" for job_id in damped_ids), (
+            "a damped row was claimed: it would be handed to a consumer whose "
+            "post-claim partition acquire can only deny it"
+        )
+
+        # Releasing one unit of the partition's budget re-opens it.
+        await saturated.release(0, pod.worker_id, pod.deps.worker_pool)
+        claimed_after = await pod.claim([_PARTITION_QUEUE], 10)
+        assert claimed_after, (
+            "the damped tenant's rows never flowed after its partition budget "
+            "freed: the damper must not invert into starvation"
+        )
+        assert {job.id for job in claimed_after} <= damped_ids
+
+
+async def test_expired_leases_and_surplus_rows_do_not_suppress(pg_dsn: str) -> None:
+    """Only live held slots INSIDE the budget occupy a partition: an expired
+    lease is acquirable capacity (the acquire hands it out on the spot) and a
+    row at or above ``max_concurrent_per_key`` is the surplus a shrunken cap
+    drains."""
+    schema = f"headroom_partition_states_{new_base62()}".lower()
+    async with open_fleet(
+        pg_dsn,
+        schema=schema,
+        pods=("pod-1",),
+        actors=((_SATURATED, _PARTITION_QUEUE),),
+    ) as fleet:
+        pod = fleet.pod("pod-1")
+        await _partitioned_queue(fleet)
+        reservation = await _saturate_partition(fleet, fairness_key="tenant_a")
+        bucket = reservation.name
+
+        # Slot 0: its lease ran out (its worker vanished). Slot 1: exclusive,
+        # live, in budget. Slot 2: surplus to the cap, live held.
+        await fleet.fetch(
+            'UPDATE "{schema}".reservation_slots '
+            "SET lease_expires_at = clock_timestamp() - interval '1 second' "
+            "WHERE bucket_name = $1 AND slot_index = 0",
+            bucket,
+        )
+        await fleet.fetch(
+            'INSERT INTO "{schema}".reservation_slots '
+            "(bucket_name, slot_index, job_id, held_by_worker_id, acquired_at, "
+            "lease_expires_at, keyed) "
+            "VALUES ($1, $2, gen_random_uuid(), $3, clock_timestamp(), "
+            "clock_timestamp() + interval '10 minutes', true)",
+            bucket,
+            _PARTITION_CAP,
+            pod.worker_id,
+        )
+
+        gated_ids = set(
+            await fleet.enqueue(
+                2, actor=_SATURATED, queue=_PARTITION_QUEUE, fairness_key="tenant_a"
+            )
+        )
+        claimed = await pod.claim([_PARTITION_QUEUE], 10)
+        assert {job.id for job in claimed} == gated_ids, (
+            "an expired lease or a slot above the partition budget suppressed a "
+            "healthy claim: the headroom count must read only live held rows "
+            "with slot_index < max_concurrent_per_key"
+        )
+
+
+@pytest.mark.parametrize(
+    "fairness_key",
+    [None, "__null__", "tenant-\u00fc\u00f1\u00eec\u00f6de-\u30c6\u30ca\u30f3\u30c8-" * 20],
+    ids=["absent-key", "explicit-null-key", "long-unicode-key"],
+)
+async def test_partition_bucket_identity_matches_the_python_digest(
+    pg_dsn: str, fairness_key: str | None
+) -> None:
+    """A partition's bucket is the UTF-8 SHA-256 digest the Python identity
+    helper derives: saturating the bucket built from that helper damps exactly
+    the rows carrying the partition's key, an absent key and an explicit
+    ``'__null__'`` share one partition, and a long non-ASCII key hashes
+    byte-for-byte."""
+    schema = f"headroom_partition_identity_{new_base62()}".lower()
+    async with open_fleet(
+        pg_dsn,
+        schema=schema,
+        pods=("pod-1",),
+        actors=((_SATURATED, _PARTITION_QUEUE),),
+    ) as fleet:
+        pod = fleet.pod("pod-1")
+        await _partitioned_queue(fleet)
+        await _saturate_partition(fleet, fairness_key=fairness_key)
+
+        damped_ids = set(
+            await fleet.enqueue(
+                2, actor=_SATURATED, queue=_PARTITION_QUEUE, fairness_key=fairness_key
+            )
+        )
+        if fairness_key in (None, "__null__"):
+            # The other spelling of the unkeyed partition: one bucket, so the
+            # rows are damped whichever spelling the declaration used.
+            other_null = "__null__" if fairness_key is None else None
+            damped_ids |= set(
+                await fleet.enqueue(
+                    1, actor=_SATURATED, queue=_PARTITION_QUEUE, fairness_key=other_null
+                )
+            )
+        control_ids = set(
+            await fleet.enqueue(
+                2, actor=_SATURATED, queue=_PARTITION_QUEUE, fairness_key="tenant_b"
+            )
+        )
+
+        claimed = await pod.claim([_PARTITION_QUEUE], 10)
+        assert {job.id for job in claimed} == control_ids, (
+            "the dispatch's partition bucket digest does not match "
+            "queue_partition_bucket_name / normalize_fairness_key: the claim "
+            "damped a partition the admission path does not share, or missed "
+            "the one it does (candidate rows: "
+            f"{sorted(job.fairness_key for job in claimed)})"
+        )
+
+
+async def test_partition_bucket_materialised_by_admission_damps_the_claim(pg_dsn: str) -> None:
+    """The bucket the admission authority materialises is the bucket the claim
+    reads.
+
+    Driving the production registry admission to the budget (the real
+    producer of partition slot rows) damps the tenant's next claim, so the
+    producer and the consumer of the partition identity cannot drift: the
+    claim's held-slot predicate reads the ``keyed`` mark and the worker lease
+    exactly as the admission path writes them.
+    """
+    schema = f"headroom_partition_wiring_{new_base62()}".lower()
+    async with open_fleet(
+        pg_dsn,
+        schema=schema,
+        pods=("pod-1",),
+        actors=((_SATURATED, _PARTITION_QUEUE),),
+    ) as fleet:
+        pod = fleet.pod("pod-1")
+        await _partitioned_queue(fleet)
+        registry = RateLimitRegistry()
+        registry.set_queue_partition_policies(
+            {
+                _PARTITION_QUEUE: QueuePartitionPolicy(
+                    mode="round_robin", max_concurrent_per_key=_PARTITION_CAP
+                )
+            }
+        )
+
+        holder_ids = await fleet.enqueue(
+            _PARTITION_CAP, actor=_SATURATED, queue=_PARTITION_QUEUE, fairness_key="tenant_a"
+        )
+        holders = await pod.claim([_PARTITION_QUEUE], _PARTITION_CAP)
+        assert {job.id for job in holders} == set(holder_ids), (
+            "setup: a partition whose bucket is not materialised yet admits its first claims"
+        )
+        for job in holders:
+            ref = registry.partition_admission_ref(
+                _PARTITION_QUEUE, job.fairness_key, lease=timedelta(minutes=10)
+            )
+            assert ref is not None, "the published budget must produce an admission term"
+            await registry.acquire_for_actor(
+                rate_limits=[],
+                reservations=[ref],
+                job_id=job.id,
+                worker_id=pod.worker_id,
+                pg_pool=pod.deps.worker_pool,
+                settings=pod.deps.settings,
+            )
+
+        bucket = _partition_bucket(_PARTITION_QUEUE, "tenant_a")
+        held_rows = await fleet.fetch(
+            'SELECT keyed, job_id, held_by_worker_id FROM "{schema}".reservation_slots '
+            "WHERE bucket_name = $1",
+            bucket,
+        )
+        assert len(held_rows) == _PARTITION_CAP, (
+            f"the admission path materialised {len(held_rows)} rows for a budget of "
+            f"{_PARTITION_CAP}"
+        )
+        assert all(row["keyed"] and row["held_by_worker_id"] for row in held_rows), (
+            "the admission path's partition rows must carry the keyed mark and a "
+            "worker lease: those are exactly the columns the claim's held-slot "
+            "predicate filters on, so a drift here silently disables the damper"
+        )
+
+        damped_ids = set(
+            await fleet.enqueue(
+                3, actor=_SATURATED, queue=_PARTITION_QUEUE, fairness_key="tenant_a"
+            )
+        )
+        healthy_ids = set(
+            await fleet.enqueue(
+                2, actor=_SATURATED, queue=_PARTITION_QUEUE, fairness_key="tenant_b"
+            )
+        )
+        claimed = await pod.claim([_PARTITION_QUEUE], 10)
+        assert {job.id for job in claimed} == healthy_ids, (
+            "the claim did not see the partition slots the admission path holds: "
+            "the claim-time damper and the post-claim authority disagree on the "
+            "bucket, so every one of the capped tenant's claims churns a consumer "
+            "slot into a denial"
+        )
+        states = await fleet.job_states()
+        assert all(states[job_id] == "pending" for job_id in damped_ids)
+
+
+async def test_partition_fold_damps_re_pended_rows_on_the_assignment_queue(pg_dsn: str) -> None:
+    """A re-pended row routes by its actor's current assignment, so the
+    partition damper keys on ``repend_capacity.routing_queue``: a tenant at
+    its cap on that queue is admitted nothing there while another tenant's
+    re-pended rows flow."""
+    schema = f"headroom_partition_repend_{new_base62()}".lower()
+    async with open_fleet(
+        pg_dsn,
+        schema=schema,
+        pods=("pod-1",),
+        actors=((_SATURATED, _PARTITION_QUEUE),),
+    ) as fleet:
+        pod = fleet.pod("pod-1")
+        await _partitioned_queue(fleet)
+        await _saturate_partition(fleet, fairness_key="tenant_a")
+
+        # Both populations carry a foreign historical label: only the actor's
+        # stored assignment makes them candidates this round.
+        damped_ids = set(
+            await fleet.enqueue(3, actor=_SATURATED, queue=_REPENDED_LABEL, fairness_key="tenant_a")
+        )
+        healthy_ids = set(
+            await fleet.enqueue(2, actor=_SATURATED, queue=_REPENDED_LABEL, fairness_key="tenant_b")
+        )
+        await fleet.fetch(
+            'UPDATE "{schema}".jobs SET assignment_routed = true, '
+            "started_at = clock_timestamp() WHERE id = ANY($1::uuid[])",
+            sorted(damped_ids | healthy_ids),
+        )
+
+        claimed = await pod.claim([_PARTITION_QUEUE], 10)
+        assert {job.id for job in claimed} == healthy_ids, (
+            "the assignment-routed arm ignored the partition headroom on its "
+            "routing queue, or damped a partition with budget left"
+        )
+        assert all(job.queue == _REPENDED_LABEL for job in claimed), (
+            "a re-pended row keeps its historical queue label"
+        )
+        states = await fleet.job_states()
+        assert all(states[job_id] == "pending" for job_id in damped_ids)
 
 
 # ── Consumer-level: the keyed cap still enforces post-claim ─────────────

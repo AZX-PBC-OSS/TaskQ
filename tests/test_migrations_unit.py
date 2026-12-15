@@ -546,6 +546,31 @@ def test_bundled_migrations_are_transactional_except_the_allowlist() -> None:
                 )
 
 
+def test_partition_held_index_migration_is_one_online_build() -> None:
+    """01.00.55_02 builds ``reservation_slots_partition_held_idx``
+    CONCURRENTLY, as the file's only statement.
+
+    The index is the partition-headroom access path on a hot table, so it must
+    keep the concurrent form: a transactional build holds a write-blocking lock
+    for the whole scan, and any second statement in the file loses that form
+    altogether. ``reservation_slots`` is a plain table, never a hypertable, so
+    the blocking fallback must stay off - opting in would only invite the
+    lock-bounded scan this table never needs.
+    """
+    (migration,) = [m for m in migrate.discover() if m.key == "01.00.55_02:pre"]
+    assert migration.use_transaction is False
+    assert migration.hypertable_fallback_blocking is False
+
+    statements = migrate.split_statements(migration.render("taskq"))
+    assert len(statements) == 1, statements
+    plan = validate_no_transaction_index_statements(migration, statements, schema="taskq")
+    assert plan.has_concurrently is True
+    assert plan.create is not None
+    assert plan.create.index_name == "reservation_slots_partition_held_idx"
+    assert plan.create.table_schema == "taskq"
+    assert plan.create.table_name == "reservation_slots"
+
+
 def test_discover_marks_directive_in_leading_comment_block(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -20,14 +20,22 @@ instead of a single fixed rate-limit name, it derives a per-key
 an actor declares ``rate_limits=[KeyedRateLimitRef.typed(MyPayload, base_name="api-per-tenant", key_fn=lambda p: p.tenant_id, capacity=10, refill_per_second=1.0)]``
 to give each tenant its own independent token budget, with each tenant's
 bucket materializing on first use.
+
+``QueuePartitionReservationRef`` and ``QueuePartitionPolicy`` are the internal
+dual of the keyed refs, built by the worker's own admission path rather than
+declared by an actor: the queue's live policy (``mode`` plus stored
+``max_concurrent_per_key``) resolves a claimed row into the one
+``taskq:global:partition:<queue>:<digest>`` bucket that row's fairness key
+belongs to. No payload is involved, and the raw key never leaves the ref.
 """
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import timedelta
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
-from taskq.backend._protocol import RateLimitBackend
+from taskq.backend._protocol import QueueMode, RateLimitBackend
 from taskq.constants import (
     _KEYED_KEY_RE,  # pyright: ignore[reportPrivateUsage]
     _MAX_KEYED_KEY_LEN,  # pyright: ignore[reportPrivateUsage]
@@ -41,7 +49,14 @@ from taskq.ratelimit._config_validation import (
     require_positive_int,
 )
 
-__all__ = ["KeyedRateLimitRef", "KeyedReservationRef", "RateLimitRef", "ReservationRef"]
+__all__ = [
+    "KeyedRateLimitRef",
+    "KeyedReservationRef",
+    "QueuePartitionPolicy",
+    "QueuePartitionReservationRef",
+    "RateLimitRef",
+    "ReservationRef",
+]
 
 
 def _validate_keyed_base_name(v: str) -> str:
@@ -53,8 +68,8 @@ def _validate_keyed_base_name(v: str) -> str:
     changing it here, once.
 
     Beyond charset/length, rejects a ``base_name`` whose derived concrete
-    names would land inside the reserved queue-cap namespace
-    (:data:`~taskq.constants.QUEUE_CONCURRENCY_PREFIX`): the character
+    names would land inside a reserved internal reservation namespace (queue
+    caps or queue partitions): the character
     allowlist includes ``":"``, so such a ``base_name`` would pass the
     charset check, sail through DI validation (which skips keyed refs ,
     their concrete names only exist at acquire time), and then make every
@@ -76,9 +91,9 @@ def _validate_keyed_base_name(v: str) -> str:
         )
     if base_name_collides_with_reserved_prefix(v):
         raise ValueError(
-            f"base_name {v!r} would derive concrete names inside the reserved "
-            f"queue-cap namespace 'taskq:global:queue:', choose a base_name "
-            f"outside that prefix"
+            f"base_name {v!r} would derive concrete names inside a reserved "
+            "internal reservation namespace; choose a base_name outside the "
+            "queue-cap and queue-partition prefixes"
         )
     return v
 
@@ -428,3 +443,52 @@ class KeyedRateLimitRef(BaseModel):
     @classmethod
     def _validate_payload_type(cls, v: type[BaseModel]) -> type[BaseModel]:
         return _validate_concrete_payload_type(v)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class QueuePartitionPolicy:
+    """A queue's live per-partition admission policy, as the worker last read it.
+
+    The worker's queue-config refresh keeps one of these per queue it consumes
+    (``queues.mode`` / ``queues.max_concurrent_per_key``), so admission enforces
+    the stored policy with no query on the hot path. ``mode`` is part of the
+    shape rather than implied by the cap because the two silent footguns the
+    admission path warns about are both mode questions: a fairness key is not
+    an admission unit on a ``strict_fifo`` queue, and a ``round_robin`` queue
+    whose rows carry no fairness key funnels every tenant into the single
+    ``__null__`` partition. Only a ``round_robin`` queue can carry a cap (the
+    schema's ``queues_partition_cap_requires_round_robin`` check says so), so
+    ``max_concurrent_per_key`` is ``None`` on every strict-FIFO row.
+    """
+
+    mode: QueueMode
+    max_concurrent_per_key: int | None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class QueuePartitionReservationRef:
+    """Admission term for one queue partition's fleet-wide slot budget.
+
+    Internal to the admission path: a worker never declares one, it derives
+    one per claimed row from the queue's live :class:`QueuePartitionPolicy`,
+    and the registry resolves it into a
+    ``taskq:global:partition:<queue>:<digest>`` bucket. The resolver computes
+    the digest from ``normalized_fairness_key``, so the raw key never appears
+    in a bucket name, a log line, or a metric label.
+
+    ``normalized_fairness_key`` is the row's ``fairness_key`` already folded
+    through the canonical ``COALESCE(fairness_key, '__null__')``: absent and
+    ``'__null__'`` deliberately share one partition (a row with no fairness
+    key is its own tenant), and it is the byte-identical normalization the
+    dispatch SQL's ``fairness_key`` bucketing uses.
+
+    ``slots`` is the queue's budget as this worker last read it, and ``lease``
+    the same lease a queue-wide cap uses, so the heartbeat extends both in
+    lockstep with the job's own lock: a dead worker's partition slot expires
+    with its job lock and the crash sweep reclaims it.
+    """
+
+    queue: str
+    normalized_fairness_key: str
+    slots: int
+    lease: timedelta

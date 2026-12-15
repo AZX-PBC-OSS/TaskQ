@@ -41,7 +41,11 @@ from taskq._ids import new_base62, new_uuid
 from taskq.actor_config_ops import move_actor_queue
 from taskq.backend._protocol import EnqueueArgs, JobFilter, JobId, JobRow
 from taskq.backend.clock import SystemClock
+from taskq.constants import queue_partition_bucket_name
 from taskq.ratelimit.registry import RateLimitRegistry, queue_concurrency_reservation_name
+from taskq.ratelimit.reservation import ConcurrencyReservation, sync_slots
+from taskq.worker.queue_caps import refresh_subscribed_queue_caps
+from taskq.worker.queue_ops import set_queue_max_concurrent_per_key, set_queue_mode
 from tests._dispatch_admission import (
     QueueObservingHandler,
     dispatch_claimed_row,
@@ -58,17 +62,24 @@ _LEASE = timedelta(minutes=5)
 
 
 async def _claimed_then_repended_after_move(fleet: Fleet, pod: Pod, *, count: int) -> list[JobRow]:
-    """Enqueue *count* jobs on the source queue, claim them, move the actor
-    to the target queue, then hand the claimed rows back through the
-    production re-pend path.
+    """Enqueue *count* jobs on the source queue, then route them through the
+    moved-actor tail (see :func:`_claim_then_repend_routed`)."""
+    job_ids = await fleet.enqueue(count, actor=_ACTOR, queue=_SOURCE_QUEUE)
+    return await _claim_then_repend_routed(fleet, pod, job_ids)
+
+
+async def _claim_then_repend_routed(
+    fleet: Fleet, pod: Pod, job_ids: Sequence[JobId]
+) -> list[JobRow]:
+    """Claim the already-enqueued *job_ids*, move the actor to the target
+    queue, then hand the claimed rows back through the production re-pend path.
 
     The result is the moved-actor tail the routing contract is about: rows
     still labelled with the retired source queue, due, and
     ``assignment_routed`` so dispatch follows the actor's new assignment.
     """
-    job_ids = set(await fleet.enqueue(count, actor=_ACTOR, queue=_SOURCE_QUEUE))
-    claimed = await pod.claim([_SOURCE_QUEUE], count)
-    assert {job.id for job in claimed} == job_ids, (
+    claimed = await pod.claim([_SOURCE_QUEUE], len(job_ids))
+    assert {job.id for job in claimed} == set(job_ids), (
         "setup: the source-queue round must claim every seeded row"
     )
 
@@ -116,6 +127,16 @@ async def _rows(fleet: Fleet, job_ids: Sequence[JobId]) -> dict[JobId, dict[str,
         sorted(job_ids),
     )
     return {record["id"]: dict(record) for record in records}
+
+
+async def _partition_holders(fleet: Fleet, queue: str, fairness_key: str) -> dict[int, UUID | None]:
+    """``slot_index -> job_id`` for one partition bucket of *queue*."""
+    rows = await fleet.fetch(
+        'SELECT slot_index, job_id FROM "{schema}".reservation_slots '
+        "WHERE bucket_name = $1 ORDER BY slot_index",
+        queue_partition_bucket_name(queue, fairness_key),
+    )
+    return {int(row["slot_index"]): row["job_id"] for row in rows}
 
 
 def _enqueue_args(*, queue: str, marker: str) -> EnqueueArgs:
@@ -344,3 +365,181 @@ async def test_vanilla_admission_enforces_the_routing_queues_cap(
         )
         # The denial was admission control, not a failed attempt.
         assert int(rows[denied.id]["attempt"]) == 1
+
+
+async def test_vanilla_admission_enforces_the_routing_queues_partition_budget(
+    pg_dsn: str,
+) -> None:
+    """Moving an actor ``A -> B`` and re-pending rows labelled ``A``: vanilla
+    admission enforces ``B``'s ``max_concurrent_per_key`` for each row's
+    fairness key. A saturated tenant partition on ``B`` denies the second row of
+    that tenant and names ``B``'s partition bucket, a second tenant of the same
+    queue is admitted concurrently, the freed slot admits the denied row, and a
+    saturated tenant partition on the retired label ``A`` never binds any of
+    them. The job context keeps seeing ``A``.
+
+    Mutation target: the dispatch call site's admission queue and fairness key.
+    Admission built for the row's historical label, or with the key dropped,
+    takes ``A``'s saturated bucket or ``B``'s unkeyed ``__null__`` bucket here
+    instead of ``B``'s per-tenant bucket, and this test fails.
+    """
+    schema = f"claim_routing_partition_{new_base62()}".lower()
+    noisy_key, quiet_key = "tenant-noisy", "tenant-quiet"
+    async with open_fleet(
+        pg_dsn,
+        schema=schema,
+        pods=("pod-1",),
+        actors=((_ACTOR, _SOURCE_QUEUE),),
+        settings_overrides={"max_concurrency": "1"},
+    ) as fleet:
+        pod = fleet.pod("pod-1")
+        registry = RateLimitRegistry()
+
+        noisy_ids = await fleet.enqueue(
+            2, actor=_ACTOR, queue=_SOURCE_QUEUE, fairness_key=noisy_key
+        )
+        quiet_ids = await fleet.enqueue(
+            1, actor=_ACTOR, queue=_SOURCE_QUEUE, fairness_key=quiet_key
+        )
+        moved = await _claim_then_repend_routed(fleet, pod, [*noisy_ids, *quiet_ids])
+        moved_ids = [job.id for job in moved]
+
+        # The operator's writes, through the worker's own queue-config seam, and
+        # the policy the worker's real refresh pass publishes from the same read.
+        # Both queues are capped at one slot per tenant; only B's budget may bind.
+        async with pod.deps.worker_pool.acquire() as conn:
+            await set_queue_mode(conn, _TARGET_QUEUE, "round_robin", schema=pod.schema)
+            await set_queue_max_concurrent_per_key(conn, _TARGET_QUEUE, 1, schema=pod.schema)
+            await set_queue_mode(conn, _SOURCE_QUEUE, "round_robin", schema=pod.schema)
+            await set_queue_max_concurrent_per_key(conn, _SOURCE_QUEUE, 1, schema=pod.schema)
+        await refresh_subscribed_queue_caps(
+            pod.deps.dispatcher_pool,
+            registry,
+            [_TARGET_QUEUE, _SOURCE_QUEUE],
+            lease=_LEASE,
+            schema=pod.schema,
+            acquire_timeout=pod.deps.settings.dispatcher_command_timeout,
+        )
+        assert registry.queue_partition_policy(_TARGET_QUEUE) is not None, (
+            "the worker's own config refresh must publish the stored policy; a test "
+            "that published it itself would pass with the producer broken"
+        )
+        # A running row on the retired label holds its only tenant-noisy slot,
+        # so a label-routed admission would deny the moved rows instead of
+        # enforcing B's budget.
+        label_bucket = queue_partition_bucket_name(_SOURCE_QUEUE, noisy_key)
+        label_holder = ConcurrencyReservation(
+            name=label_bucket, slots=1, lease=_LEASE, schema=pod.schema
+        )
+        await sync_slots([label_holder], pod.deps.worker_pool, schema=pod.schema)
+        label_job_id = JobId(new_uuid())
+        await label_holder.acquire(label_job_id, pod.worker_id, pod.deps.worker_pool)
+
+        claimed = await pod.claim([_TARGET_QUEUE], 10)
+        by_id = {job.id: job for job in claimed}
+        assert set(moved_ids) <= set(by_id), (
+            "a round subscribed to the target must claim the re-pended tail routed "
+            "through the actor's assignment"
+        )
+        assert all(by_id[job_id].claimed_routing_queue == _TARGET_QUEUE for job_id in moved_ids)
+        assert {by_id[job_id].fairness_key for job_id in moved_ids} == {noisy_key, quiet_key}
+        holder, denied = (by_id[job_id] for job_id in noisy_ids)
+        (quiet,) = (by_id[job_id] for job_id in quiet_ids)
+
+        handler = QueueObservingHandler(hold_job_id=holder.id)
+        holder_task = asyncio.create_task(
+            dispatch_claimed_row(
+                backend=pod.backend,
+                deps=pod.deps,
+                job=holder,
+                worker_id=pod.worker_id,
+                actor_name=_ACTOR,
+                actor_queue=_SOURCE_QUEUE,
+                handler=handler,
+                registry=registry,
+                clock=SystemClock(),
+                actor_config=fleet_actor_config(),
+            )
+        )
+        try:
+            await asyncio.wait_for(handler.holding.wait(), timeout=10.0)
+            assert await _partition_holders(fleet, _TARGET_QUEUE, noisy_key) == {0: holder.id}, (
+                "the admitted row must hold the ROUTING queue's tenant-noisy slot"
+            )
+            assert await _partition_holders(fleet, _SOURCE_QUEUE, noisy_key) == {0: label_job_id}, (
+                "no admitted row may take a slot on the retired label's partition"
+            )
+
+            denied_outcome = await dispatch_claimed_row(
+                backend=pod.backend,
+                deps=pod.deps,
+                job=denied,
+                worker_id=pod.worker_id,
+                actor_name=_ACTOR,
+                actor_queue=_SOURCE_QUEUE,
+                handler=handler,
+                registry=registry,
+                clock=SystemClock(),
+                actor_config=fleet_actor_config(),
+            )
+            assert denied_outcome == "scheduled", (
+                "the second row of a saturated tenant on the routing queue must be "
+                "denied and rescheduled, not run"
+            )
+
+            # A different tenant of the same queue has its own budget.
+            quiet_outcome = await dispatch_claimed_row(
+                backend=pod.backend,
+                deps=pod.deps,
+                job=quiet,
+                worker_id=pod.worker_id,
+                actor_name=_ACTOR,
+                actor_queue=_SOURCE_QUEUE,
+                handler=handler,
+                registry=registry,
+                clock=SystemClock(),
+                actor_config=fleet_actor_config(),
+            )
+            assert quiet_outcome == "succeeded"
+            assert await _partition_holders(fleet, _TARGET_QUEUE, quiet_key) == {0: None}, (
+                "the quiet tenant's slot is taken and handed back by its own row"
+            )
+
+            handler.release.set()
+            holder_outcome = await asyncio.wait_for(holder_task, timeout=10.0)
+            assert holder_outcome == "succeeded"
+        finally:
+            if not holder_task.done():
+                handler.release.set()
+                holder_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await holder_task
+
+        rows = await _rows(fleet, moved_ids)
+        target_noisy_bucket = queue_partition_bucket_name(_TARGET_QUEUE, noisy_key)
+        assert rows[denied.id]["awaiting"] == f"reservation:{target_noisy_bucket}", (
+            "the denial must name the ROUTING queue's partition bucket; naming the "
+            "retired label's bucket or the unkeyed bucket is the budget bypass this pins"
+        )
+        assert int(rows[denied.id]["rate_limit_blocked_count"]) == 1
+        assert int(rows[denied.id]["attempt"]) == 1, (
+            "the denial was admission control, not a failed attempt"
+        )
+        assert {row["queue"] for row in rows.values()} == {_SOURCE_QUEUE}, (
+            "jobs.queue is the immutable historical placement label"
+        )
+
+        # The holder's completion hands its slot back to the bucket, free for
+        # the tenant's next claim.
+        assert await _partition_holders(fleet, _TARGET_QUEUE, noisy_key) == {0: None}, (
+            "the holder's release must free the routing queue's tenant slot"
+        )
+
+        assert handler.peak == 2, (
+            f"{handler.peak} moved-actor jobs ran concurrently: B's one-slot tenant "
+            "budget bounds each tenant separately, so the quiet tenant runs beside "
+            "the noisy holder while the noisy tenant never runs twice"
+        )
+        assert set(handler.observed_queue.values()) == {_SOURCE_QUEUE}, (
+            "the job context must keep the row's historical queue label"
+        )

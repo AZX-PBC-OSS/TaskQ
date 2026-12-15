@@ -279,6 +279,9 @@ RENDER_ONLY_SCRIPTS: dict[str, object] = {
     "SELECT name, paused_at": [],
     # the queues page's queue-cap occupancy read (the held AND draining counts)
     "AND (job_id IS NOT NULL OR draining)": [],
+    # queue detail: the active-partition page (the insights partition read,
+    # bounded by its own keyset page)
+    "split_part(rs.bucket_name, ':', 4) = $1": [],
     # the workers-per-queue census (the queues page's worker counts)
     "SELECT q AS queue, count(*) AS worker_count": [],
     # the jobs page's list query (``_LIVE_COLS`` opens with these columns)

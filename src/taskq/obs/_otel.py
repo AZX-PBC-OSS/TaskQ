@@ -39,9 +39,9 @@ Metric dimensions are limited to values that are bounded by construction:
   (``worker_id``, ``job_id``, ``schedule_id``) are never dimensions at all --
   see the cardinality note above ``_lock_expires_in_seconds``.
 - ``bucket``: the ``taskq.ratelimit.refund_failures`` emitter's handle
-  name.  For a keyed bucket it embeds a caller-controlled key
-  (``base_name:key``), so it is capped like ``queue`` (see the cardinality
-  note above :func:`_bounded_bucket`).
+  name. For a keyed bucket it embeds a caller-controlled key
+  (``base_name:key``), so it is capped like ``queue``. Queue-partition bucket
+  names always collapse onto ``_other_`` (see :func:`_bounded_bucket`).
 """
 
 import contextlib
@@ -72,7 +72,7 @@ from opentelemetry.trace import Span, StatusCode, Tracer
 from opentelemetry.util.types import Attributes
 
 from taskq._json import sanitize_surrogates
-from taskq.constants import DEAD_LETTER_DEPTH_SAMPLE_CAP
+from taskq.constants import DEAD_LETTER_DEPTH_SAMPLE_CAP, QUEUE_PARTITION_CONCURRENCY_PREFIX
 from taskq.obs._redact_exc import add_exception_event, render_exception
 
 INSTRUMENTATION_NAME: str = "taskq"
@@ -135,6 +135,8 @@ __all__ = [
     "record_leader_lease_expires_in_seconds",
     "record_lease_renewal_skipped",
     "record_lock_expires_in_seconds",
+    "record_partition_denial",
+    "record_partition_reconciliation",
     "record_process_duration",
     "record_progress_flush_failure",
     "record_progress_publish_failure",
@@ -1958,8 +1960,8 @@ def _observe_capped_per_queue(cache: Mapping[str, float]) -> Iterable[Observatio
     cap. Nothing shared is mutated: `_queue_label_values` stays owned by
     the job-side instruments. Shared by every queue-keyed gauge the
     sampler tick feeds - queue-depth, live-workers, utilization,
-    queue-paused and queue-paused-age - so all five carry one label
-    vocabulary and one bound.
+    queue-paused, queue-paused-age and the three partition gauges - so
+    all of them carry one label vocabulary and one bound.
     """
     ranked = sorted(cache.items(), key=lambda item: (-item[1], item[0]))
     admitted = ranked[:_MAX_QUEUE_LABEL_VALUES]
@@ -2331,7 +2333,12 @@ def _observe_reservation_slots(options: CallbackOptions) -> Iterable[Observation
 _reservation_slots_gauge = _module_observable_gauge(
     "taskq.reservation.slots_used",
     attr="_reservation_slots_gauge",
-    description="In-use reservation slots per bucket, sampled by the leader.",
+    description=(
+        "In-use reservation slots per bucket, sampled by the leader. The "
+        "tenant-partition namespace is excluded (one bucket per tenant would "
+        "mint unbounded series); partition occupancy is reported queue-only "
+        "by taskq.queue.partition_held_slots."
+    ),
     unit="1",
     callbacks=[_observe_reservation_slots],
 )
@@ -2490,7 +2497,8 @@ _ratelimit_refund_failures = _module_counter(
         "labeled by bucket, backend, and error_type (exception class name, a "
         "closed set; see _resolve_error_type). The bucket label is capped at "
         "the first 100 distinct names per meter, overflow collapses onto "
-        "'_other_'; on rollback/release and cancellation-settlement paths, "
+        "'_other_'; queue-partition buckets always use '_other_'. On "
+        "rollback/release and cancellation-settlement paths, "
         "per-bucket attribution also rides the ratelimit-rollback-failure, "
         "ratelimit-cancel-inflight-timeout, or ratelimit-cancel-inflight-error "
         "log line."
@@ -2631,6 +2639,166 @@ def record_ratelimit_denial(backend: str) -> None:
             "dimension (caller-controlled cardinality)."
         ),
     ).add(1, {"backend": backend})
+
+
+def record_partition_denial(queue: str, reason: str) -> None:
+    """Bump the queue.partition_denials counter.
+
+    Called where a worker records that it fielded a per-partition admission
+    denial, beside the denial log line describing the same event. ``queue`` is
+    label-capped (:func:`_bounded_queue`), and ``reason`` is the denial's own
+    bounded kind: ``concurrency`` (the partition's budget is fully held, so
+    waiting helps) or ``key_capacity`` (this worker is at its tracked-partition
+    guardrail, so a NEW partition waits for idle eviction or an operator
+    raising the budget). The partition itself is deliberately not a
+    dimension: its identity comes from a
+    caller-controlled fairness key, so a per-tenant label would reintroduce the
+    unbounded-cardinality class the queue-label cap exists to prevent.
+    Respects ``_otel_enabled``, no-op when False.
+    """
+    if not _otel_enabled:
+        return
+    _lazy_counter(
+        "taskq.queue.partition_denials",
+        description=(
+            "Per-partition admission denials. Attributes: queue (capped -- see "
+            "_bounded_queue) and reason ('concurrency' | 'key_capacity'). "
+            "Partition identities are not a dimension (caller-controlled "
+            "fairness-key cardinality)."
+        ),
+    ).add(1, {"queue": _bounded_queue(queue), "reason": reason})
+
+
+def record_partition_reconciliation(queue: str, outcome: str) -> None:
+    """Bump the queue.partition_capacity_reconciliations counter.
+
+    Called for every attempt to bring one partition bucket's slot rows in line
+    with the queue's stored ``max_concurrent_per_key``. ``outcome`` is the
+    bounded verdict the reconcile itself decided: ``created`` / ``grown`` /
+    ``shrunk`` / ``unchanged`` (the rows now match the budget), ``rejected``
+    (the authority fence refused a stale budget) or ``retired`` (the budget is
+    gone and the bucket was drained). ``rejected`` climbing means an operator is
+    changing the budget faster than the fleet's refresh can follow; ``retired``
+    on a queue nobody cleared means a queue row is being deleted underneath
+    running work. ``queue`` is label-capped like every other queue dimension.
+    Respects ``_otel_enabled``, no-op when False.
+    """
+    if not _otel_enabled:
+        return
+    _lazy_counter(
+        "taskq.queue.partition_capacity_reconciliations",
+        description=(
+            "Queue-partition capacity reconciliations and their verdicts. "
+            "Attributes: queue (capped -- see _bounded_queue) and outcome "
+            "('created' | 'grown' | 'shrunk' | 'unchanged' | 'rejected' | "
+            "'retired')."
+        ),
+    ).add(1, {"queue": _bounded_queue(queue), "outcome": outcome})
+
+
+@dataclass(frozen=True, slots=True)
+class QueuePartitionSample:
+    """One queue's tenant-partition load, as the leader's sampler read it.
+
+    ``active_partitions`` counts the partitions holding at least one live
+    leased slot; ``saturated_partitions`` the ones whose live rows below the
+    queue's current ``max_concurrent_per_key`` reach that budget (never any
+    while the queue carries no budget); ``held_slots`` every live leased slot,
+    including winding-down surplus. One sample per queue, because a
+    partition's identity comes from a caller-controlled fairness key and must
+    never reach a metric label.
+    """
+
+    active_partitions: int
+    saturated_partitions: int
+    held_slots: int
+
+
+_queue_partition_cache: dict[str, QueuePartitionSample] = {}
+
+
+def update_queue_partition_cache(data: Mapping[str, QueuePartitionSample]) -> None:
+    """Replace the per-queue partition-load sample with a completed pass.
+
+    The sampler publishes only after it has walked every queue's partition
+    buckets, so a value here is always whole per queue; a pass that failed
+    part-way calls :func:`clear_queue_partition_cache` instead.
+    """
+    global _queue_partition_cache
+    _queue_partition_cache = dict(data)
+
+
+def clear_queue_partition_cache() -> None:
+    """Drop the partition-load sample entirely - the failure and demotion clear.
+
+    Emptiness, not zero: a process that failed to finish its pass, or that no
+    longer leads, would otherwise keep exporting a frozen partition count as
+    if it had just read one.
+    """
+    global _queue_partition_cache
+    _queue_partition_cache = {}
+
+
+def _observe_queue_partition_metric(
+    select: Callable[[QueuePartitionSample], int],
+) -> Iterable[Observation]:
+    """Project one field of the per-queue sample through the queue-label cap."""
+    return _observe_capped_per_queue(
+        {queue: select(sample) for queue, sample in _queue_partition_cache.items()}
+    )
+
+
+def _observe_queue_partition_active_count(options: CallbackOptions) -> Iterable[Observation]:
+    return _observe_queue_partition_metric(lambda sample: sample.active_partitions)
+
+
+def _observe_queue_partition_saturated_count(options: CallbackOptions) -> Iterable[Observation]:
+    return _observe_queue_partition_metric(lambda sample: sample.saturated_partitions)
+
+
+def _observe_queue_partition_held_slots(options: CallbackOptions) -> Iterable[Observation]:
+    return _observe_queue_partition_metric(lambda sample: sample.held_slots)
+
+
+_queue_partition_active_gauge = _module_observable_gauge(
+    "taskq.queue.partition_active_count",
+    attr="_queue_partition_active_gauge",
+    description=(
+        "Tenant partitions of a round-robin queue that hold at least one live "
+        "leased slot, per queue, sampled by the leader (the 100 highest keep "
+        "their own series; the rest collapse onto one '_other_' series). A "
+        "partition is one fairness key; its identity is never a label."
+    ),
+    unit="1",
+    callbacks=[_observe_queue_partition_active_count],
+)
+
+_queue_partition_saturated_gauge = _module_observable_gauge(
+    "taskq.queue.partition_saturated_count",
+    attr="_queue_partition_saturated_gauge",
+    description=(
+        "Tenant partitions of a round-robin queue that hold their whole "
+        "max_concurrent_per_key budget, per queue, sampled by the leader "
+        "(same cap: the 100 highest keep their own series). The partitions "
+        "whose next claim the claim-time damper refuses; a queue carrying no "
+        "budget reports none."
+    ),
+    unit="1",
+    callbacks=[_observe_queue_partition_saturated_count],
+)
+
+_queue_partition_held_slots_gauge = _module_observable_gauge(
+    "taskq.queue.partition_held_slots",
+    attr="_queue_partition_held_slots_gauge",
+    description=(
+        "Leased reservation slots held across a round-robin queue's tenant "
+        "partitions, per queue, sampled by the leader (same cap). Read beside "
+        "the queue's max_concurrent cap to see how much of it the partitions "
+        "are actually spending."
+    ),
+    unit="1",
+    callbacks=[_observe_queue_partition_held_slots],
+)
 
 
 _INTERRUPTED_RELEASE_HISTORY_LIMIT: Final[int] = 4096
@@ -3072,7 +3240,9 @@ def _bounded_cron_actor(actor: str) -> str:
 #: process (the slow-leak shape the registry caps exist to prevent
 #: everywhere else). The same first-N-then-overflow mechanism as ``queue``
 #: bounds it: the first ``_MAX_BUCKET_LABEL_VALUES`` distinct names keep
-#: their own series, later names collapse onto ``_other_``. On rollback/release
+#: their own series, later names collapse onto ``_other_``. Queue-partition
+#: buckets always collapse: their per-tenant names never become metric labels.
+#: On rollback/release
 #: and cancellation-settlement paths, per-bucket attribution also rides the
 #: ``ratelimit-rollback-failure``, ``ratelimit-cancel-inflight-timeout``,
 #: or ``ratelimit-cancel-inflight-error`` log line, where cardinality is free.
@@ -3083,10 +3253,9 @@ _bucket_label_values: set[str] = set()
 
 
 def _bounded_bucket(bucket: str) -> str:
-    """Return *bucket*, or the fixed overflow label once the cap is reached.
-
-    See the cardinality note above.
-    """
+    """Return a bounded bucket label; partition buckets always overflow."""
+    if bucket.startswith(QUEUE_PARTITION_CONCURRENCY_PREFIX):
+        return _BUCKET_LABEL_OVERFLOW
     return _admitted_label_value(
         _bucket_label_values, bucket, _MAX_BUCKET_LABEL_VALUES, _BUCKET_LABEL_OVERFLOW
     )

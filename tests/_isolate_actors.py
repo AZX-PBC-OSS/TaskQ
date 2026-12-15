@@ -547,12 +547,18 @@ def cancelled_with_surrogate(payload: SurrogateInput) -> None:
 
 @actor(isolate=True)
 def reservation_unavailable_with_surrogate(payload: SurrogateInput) -> None:
-    """Raise ``ReservationUnavailable`` whose bucket name carries a lone surrogate."""
+    """Raise ``ReservationUnavailable`` whose bucket name carries a lone surrogate.
+
+    The ``key_capacity`` reason rides the same control frame, so the surrogate
+    test proves the reason crosses the pipe instead of being re-derived as the
+    default.
+    """
     del payload
     raise ReservationUnavailable(
         f"bucket-{_SURROGATE}",
         timedelta(seconds=2.0),
         source="reservation",
+        reason="key_capacity",
     )
 
 

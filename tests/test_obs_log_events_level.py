@@ -120,6 +120,18 @@ _ANOMALY_REPRESENTATIVES = (
 )
 _DEBUG_ONLY_REPRESENTATIVES = ("loop-lag", "poll-cadence")
 
+_QUEUE_PARTITION_ANOMALY_EVENTS = (
+    "sweep-evict-idle-partition-reservations-failed",
+    "registry-partition-reservation-limit-exceeded",
+    "queue-fairness-key-ignored-on-strict-fifo",
+    "queue-round-robin-unkeyed-claims",
+    "queue-partition-denied",
+    "queue-partition-budget-changed",
+    "queue-partition-budget-retired",
+    "queue-partitions-sampling-failed",
+    "queue-partitions-sampler-disabled",
+)
+
 
 @pytest.fixture
 def events_level() -> object:
@@ -286,6 +298,33 @@ def test_filter_at_warning_keeps_anomalies(events_level: object) -> None:
     classification is by event NAME, not stdlib level."""
     captured = _capture_with_filter("warning", _ANOMALY_REPRESENTATIVES)
     assert _captured_names(captured) == set(_ANOMALY_REPRESENTATIVES)
+
+
+def test_queue_partition_events_follow_the_events_level(events_level: object) -> None:
+    """The partition lifecycle lines are happy-path (dropped at ``warning``):
+    the sweep eviction and the per-bucket budget-applied trace. Its failure,
+    the per-claim refusal, and the operator-actionable footgun and
+    budget-moved lines are anomalies, so an operator reading at ``warning`` or
+    ``off`` still sees a worker at its partition guardrail, a sender whose
+    fairness keys are inert, or a stored budget moving underneath the fleet."""
+    happy_path = (
+        "sweep-evicted-idle-partition-reservations",
+        "queue-partition-budget-applied",
+    )
+    for name in happy_path:
+        assert name in obs_structlog._HAPPY_PATH_EVENTS
+    for name in _QUEUE_PARTITION_ANOMALY_EVENTS:
+        assert name in obs_structlog._ANOMALY_EVENTS
+
+    assert _captured_names(_capture_with_filter("warning", happy_path)) == set(), (
+        "partition bookkeeping is not an anomaly"
+    )
+    assert _captured_names(_capture_with_filter("warning", _QUEUE_PARTITION_ANOMALY_EVENTS)) == set(
+        _QUEUE_PARTITION_ANOMALY_EVENTS
+    )
+    assert _captured_names(_capture_with_filter("off", _QUEUE_PARTITION_ANOMALY_EVENTS)) == set(
+        _QUEUE_PARTITION_ANOMALY_EVENTS
+    )
 
 
 def test_filter_at_warning_suppresses_concurrent_index_happy_path_and_keeps_failure(

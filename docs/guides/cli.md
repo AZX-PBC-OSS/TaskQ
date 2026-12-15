@@ -457,8 +457,9 @@ taskq actor-config move-queue <ACTOR> <NEW_QUEUE>
 The actor's pending/scheduled backlog is rewritten onto the target queue as
 bounded committed batches, and one final transaction flips the stored
 assignment; the target inherits the old queue's `queues` row (mode +
-`max_concurrent` + pause) first, when it has no row of its own, so no moved row
-is claimable under a configuration the target has not inherited.
+`max_concurrent` + `max_concurrent_per_key` + pause) first, when it has no row
+of its own, so no moved row is claimable under a configuration the target has
+not inherited.
 Old-queue strays drain through the target's consumers, and a crash mid-drain
 re-runs cleanly (the abort logs `actor-queue-move-aborted` with the count
 already committed). Running jobs finish on the workers that claimed them;
@@ -1219,7 +1220,7 @@ partially applied run.
 
 ## `taskq queues`
 
-Read the stored `queues` rows and tune the settings they hold: the dispatch ordering mode, the fleet-wide leased-slot concurrency cap, and the pause state. Queues are implicit - enqueueing onto a name creates the work without creating a row - and a queue with no row runs on the defaults: `strict_fifo` ordering (so `fairness_key` has no effect), no concurrency cap, and not paused. See [workers.md: Queue dispatch modes](workers.md#queue-dispatch-modes) for the modes, [rate-limiting.md: Queue-level concurrency cap](rate-limiting.md#queue-level-concurrency-cap) for the cap's mechanics, and [ops.md: Pausing a queue](ops.md#pausing-a-queue) for the pause contract.
+Read the stored `queues` rows and tune the settings they hold: the dispatch ordering mode, the fleet-wide leased-slot concurrency cap, the per-partition (per-tenant) budget, and the pause state. Queues are implicit - enqueueing onto a name creates the work without creating a row - and a queue with no row runs on the defaults: `strict_fifo` ordering (so `fairness_key` has no effect), no concurrency cap, no per-partition budget, and not paused. See [workers.md: Queue dispatch modes](workers.md#queue-dispatch-modes) for the modes, [rate-limiting.md: Queue-level concurrency cap](rate-limiting.md#queue-level-concurrency-cap) for the cap's mechanics, [rate-limiting.md: Per-partition concurrency budget](rate-limiting.md#per-partition-concurrency-budget) for the per-tenant budget, and [ops.md: Pausing a queue](ops.md#pausing-a-queue) for the pause contract.
 
 Every `queues` verb takes `--pg-credential-provider` (falling back to `TASKQ_PG_CREDENTIAL_PROVIDER`) and opens its one-shot Postgres connection through that provider, so a passwordless managed-identity or Vault deployment can read and retune the queue rows; `taskq.auth:USE_STATIC_CREDENTIALS` keeps the static DSN deliberately. See [Managed identities](managed-identities.md).
 
@@ -1254,11 +1255,11 @@ taskq queues list
 ```
 
 ```
-default  mode=strict_fifo  max_concurrent=unlimited  state=running
-email  mode=round_robin  max_concurrent=8  state=paused_since=2026-01-02T03:04:05+00:00
+default  mode=strict_fifo  max_concurrent=unlimited  max_concurrent_per_key=unlimited  state=running
+email  mode=round_robin  max_concurrent=8  max_concurrent_per_key=4  state=paused_since=2026-01-02T03:04:05+00:00
 ```
 
-Queues absent from this list are not missing - queues are implicit and are created by enqueueing onto them. An absent queue runs on the defaults: `strict_fifo` ordering (so `fairness_key` has no effect), no concurrency cap, and not paused. An empty table prints `no configured queues (all queues run on defaults: mode=strict_fifo, max_concurrent=unlimited, not paused)`.
+Queues absent from this list are not missing - queues are implicit and are created by enqueueing onto them. An absent queue runs on the defaults: `strict_fifo` ordering (so `fairness_key` has no effect), no concurrency cap, no per-partition budget, and not paused. An empty table prints `no configured queues (all queues run on defaults: mode=strict_fifo, max_concurrent=unlimited, max_concurrent_per_key=unlimited, not paused)`.
 
 ### `taskq queues get`
 
@@ -1269,7 +1270,7 @@ taskq queues get email
 ```
 
 ```
-email  mode=round_robin  max_concurrent=8  state=running
+email  mode=round_robin  max_concurrent=8  max_concurrent_per_key=4  state=running
 ```
 
 A queue with no stored row is not an error: the command prints the same runs-on-defaults explanation an absent list row implies - including that `fairness_key` has NO effect on a `strict_fifo` queue - and exits 0.
@@ -1324,6 +1325,96 @@ There is no 0 state: NULL (via `--clear`) is uncapped, and an emergency drain to
 | `0` | Row written and printed |
 | `1` | Both `--max-concurrent` and `--clear` given, neither given, or the queue name is not a valid queue name |
 | `2` | `--max-concurrent` outside `1..10000` (option range check, before any database access) |
+
+### `taskq queues set-max-concurrent-per-key`
+
+Sets or clears a round-robin queue's per-partition (per fairness key)
+concurrency budget:
+
+```shell
+taskq queues set-max-concurrent-per-key email --max-concurrent-per-key 4
+taskq queues set-max-concurrent-per-key email --clear
+```
+
+Exactly one of `--max-concurrent-per-key` and `--clear` is required; passing
+both or neither is refused with exit code 1. The budget bounds how many leased
+slots **one** fairness-key partition of the queue may hold at once, fleet-wide.
+It is not the queue's own cap, which `set-max-concurrent` owns: a partition
+budget at or above the queue cap never binds.
+
+Partitions are materialised lazily, so this command writes no slot rows and
+touches no tenant's bucket. A shrink is picked up by the worker's live
+queue-config refresh and reconciled on the next admission to that partition,
+where surplus slots are marked `draining` and deleted as their holders release.
+A clear immediately removes the partition policy on refresh so the next claim
+holds no partition slot; existing slot rows are not synchronously marked
+`draining` and instead go idle for lazy reclamation by worker eviction and the
+maintenance leader's idle-keyed sweep (and re-materialise cleanly if a budget
+is later restored). Only a queue
+that already has a `queues` row in `round_robin` mode can carry a budget:
+setting one on an absent queue, or on a `strict_fifo` queue, fails with the fix
+in the message. Clearing a queue that has no row at all is an idempotent no-op.
+Switching a queue back to `strict_fifo` while it still carries a budget is
+refused; clear the budget first.
+
+**Options:**
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `--max-concurrent-per-key` | `int` | `None` | New per-partition leased-slot budget. Must be between `1` and `10000` (the same practical leased-slot ceiling the queue cap uses; an out-of-range value is rejected by the option parser as a usage error). |
+| `--clear` | flag | off | Remove the budget (unlimited per key): writes NULL. |
+
+**Exit codes:**
+
+| Code | Condition |
+|---|---|
+| `0` | Row written and printed, or `--clear` called on a queue with no stored row (idempotent no-op; prints the default queue view) |
+| `1` | Both options given, neither given, the queue name is not a valid queue name, or `--max-concurrent-per-key` targets a queue with no stored row or a queue not in `round_robin` mode |
+| `2` | `--max-concurrent-per-key` outside `1..10000` (option range check, before any database access) |
+
+### `taskq queues partitions`
+
+Lists the partitions of a round-robin queue that are holding slots right now:
+
+```shell
+taskq queues partitions email --limit 2
+```
+
+```
+partition     held  in_cap  max_per_key
+4f9c1a2b3c4d     3       3  4
+8e7f6a5b4c3d     1       1  4
+
+next page: taskq queues partitions email --limit 2 --after taskq:global:partition:email:8e7f6a5b4c3d9012e345f6789012a345b678c901d234e567f890123456789abc
+```
+
+One row per fairness-key partition with live worker-held leases: the digest its
+log lines carry (so a `queue-partition-denied` or reconcile line can be traced
+to it), every live slot it holds, the live slots below the current budget
+(`in_cap`, the occupancy the claim damper charges), and the queue's stored
+budget (`-` means the queue carries none, so the partition is bounded only by
+the queue's own cap). Only partitions holding work appear; an idle partition's
+bucket is reclaimed and has nothing to report. The raw fairness key never
+appears here; the continuation cursor contains only its digest.
+
+The read is bounded per page and keyset-paginated over complete partitions, so a
+partition is never split across pages and its count is always whole. `--after`
+takes the cursor the previous page printed.
+
+**Options:**
+
+| Option | Type | Default | Description |
+|---|---|---|---|
+| `--limit` | `int` | `50` | Partitions to print per page, `1..200`. |
+| `--after` | `str` | `None` | Resume at the page boundary a previous run printed. |
+
+**Exit codes:**
+
+| Code | Condition |
+|---|---|
+| `0` | Page printed (or the no-partitions-holding message) |
+| `1` | `--after` is not one of the queue's partition cursors |
+| `2` | `--limit` outside `1..200` (option range check, before any database access) |
 
 ### `taskq queues pause`
 

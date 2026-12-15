@@ -220,6 +220,15 @@ gate's damper is traded away entirely, and the bounded
 claim→deny→snooze cycle is the accepted cost of not gating a whole
 actor on one tenant's saturation.
 
+Queue-PARTITION buckets are the keyed exception: their identity is the
+row's own ``fairness_key`` (hashed into
+``taskq:global:partition:<queue>:<digest>``), which the claim reads from
+the pending row itself, so ``partition_headroom`` can fold each
+partition's remaining ``max_concurrent_per_key`` budget into both
+candidate arms' per-cohort admission LIMIT. Absent means full headroom
+(a never-held tenant takes its first claim), and the post-claim acquire
+stays the authority, exactly as for every fold above.
+
 Routing contract (the running-job-tail fix for
 :func:`taskq.actor_config_ops.move_actor_queue`): a pending row's
 dispatch routing queue is decided by its ORIGIN.  A row a producer
@@ -273,7 +282,11 @@ from opentelemetry.trace import SpanKind, StatusCode
 from taskq.backend._protocol import ConnLike
 from taskq.backend._sql import strip_sql_comments
 from taskq.backend.statemachine import TERMINAL_STATUSES
-from taskq.constants import QUEUE_CONCURRENCY_PREFIX, WF_LOOP_ESCALATION_STEP_KEY
+from taskq.constants import (
+    QUEUE_CONCURRENCY_PREFIX,
+    QUEUE_PARTITION_CONCURRENCY_PREFIX,
+    WF_LOOP_ESCALATION_STEP_KEY,
+)
 from taskq.obs import (
     get_logger,
     record_claim_latency,
@@ -640,6 +653,101 @@ _ROUND_QUEUES_SQL = (
     "SELECT u.q AS queue_name FROM unnest($1::text[]) AS u(q) "
     "WHERE u.q = ANY((SELECT queues FROM params)::text[])"
 )
+
+
+# The claim-time per-partition damper (round-robin only). A round-robin queue
+# carrying ``max_concurrent_per_key`` hands at most that many leased slots to
+# one fairness-key partition (tenant), so a saturated partition's pending
+# backlog must not consume the round's claim slots: every row claimed for it
+# would be handed to a consumer whose post-claim partition acquire can only
+# deny it, spending a shared consumer coroutine on work that cannot run while
+# healthy partitions of the same queue wait. This is the per-tenant twin of
+# reservation_headroom's per-actor fold.
+#
+# The bucket identity is the row's own ``fairness_key``, so the claim can name
+# the partition a pending row belongs to. That is what distinguishes these
+# keyed buckets from the payload-derived keyed reservations
+# reservation_holdings deliberately skips.
+def _partition_headroom_join(queue_expr: str, fairness_key_expr: str) -> str:
+    """Join one cohort to its optional partition headroom row.
+
+    The bucket name is composed exactly as
+    :func:`taskq.constants.queue_partition_bucket_name` composes it: the
+    reserved prefix, the queue, and the hex SHA-256 of the fairness key's
+    UTF-8 bytes. *fairness_key_expr* must already carry the dispatch's
+    canonical ``COALESCE(<column>, '__null__')`` normalization, so an absent
+    key and an explicit ``'__null__'`` land in one partition on both sides of
+    the wire, and a long or non-ASCII key hashes to the same bounded length.
+
+    At most one ``partition_headroom`` row matches (its aggregate groups by
+    bucket), and a partition holding nothing has no row at all, so the left
+    join yields NULL headroom there and ``LEAST`` ignores it: a never-held
+    tenant keeps its full residual and takes its first claim. An equality
+    join also lets PostgreSQL hash the materialized relation once rather
+    than filtering it again for every cohort.
+    """
+    bucket = (
+        f"('{QUEUE_PARTITION_CONCURRENCY_PREFIX}' || {queue_expr} || ':' "
+        "|| pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to("
+        f"{fairness_key_expr}, 'UTF8')), 'hex'))"
+    )
+    # Why: the interpolated pieces are this module's own SQL expressions for a
+    # call site's column aliases, plus a reserved prefix validated to contain no
+    # quotes or braces; every value the statement binds stays $n-bound.
+    return f"LEFT JOIN partition_headroom ph ON ph.bucket_name = {bucket}"
+
+
+# The round-robin render's partition CTE, substituted for
+# ``__PARTITION_HEADROOM_CTE__`` (which the strict-FIFO renders leave empty, so
+# their statement text stays byte-identical and they do zero partition work).
+#
+# Read from holder state alone, the doctrine every fold above keeps: a
+# partition bucket's rows name the jobs they hold, so occupancy needs no
+# declaration mapping, and the queue filter over ``params`` keeps an
+# unpartitioned round free (no queue row carries a cap, the lateral is never
+# entered, and no partition slot row is read). The predicate repeats the
+# ``reservation_slots_partition_held_idx`` partial predicate from migration
+# ``01.00.55_02_pre_partition_reservation_held_index.sql`` verbatim (the
+# reserved prefix, the keyed mark, and both non-NULL holder columns): a
+# partial index serves a query only when the planner can prove the query's
+# quals imply its predicate, so a drift here costs the index and turns the
+# read into a scan of the whole partition namespace.
+#
+# Expired leases and rows at or above the cap are not occupancy: an expired
+# lease is acquirable capacity (the acquire hands it to the next job on the
+# spot), and a row at or above the cap is the surplus a shrunken cap drains.
+#
+# The aggregate sits INSIDE the lateral so the queue is a correlation the
+# executor supplies per polled queue, not a join condition the planner may
+# satisfy by scanning the whole namespace: pulled up, the queue predicate
+# becomes a merge or hash join over the index and the round pays for every
+# partition in the fleet instead of its own queues' (measured: a merge join
+# over an unfiltered index scan whose cost tracks the namespace). This shape
+# yields a nested loop over the polled queues with
+# ``Index Cond: (split_part(bucket_name, ':', 4) = q.name)``, so the read is
+# the round's own index range. MATERIALIZED is the matching fence for the
+# probes: the aggregate runs ONCE per round, and both candidate arms probe it
+# by bucket name. Inlined, the planner may re-evaluate it per candidate
+# cohort, turning one bounded read into one index pass per cohort.
+_PARTITION_HEADROOM_CTE: Final[str] = """\
+partition_headroom AS MATERIALIZED (
+  SELECT h.bucket_name,
+         GREATEST(q.max_concurrent_per_key - h.occupied, 0) AS headroom
+  FROM "{schema}".queues q
+  CROSS JOIN LATERAL (
+    SELECT rs.bucket_name, count(*) FILTER (
+             WHERE rs.slot_index < q.max_concurrent_per_key
+               AND (rs.lease_expires_at IS NULL
+                    OR rs.lease_expires_at >= statement_timestamp())) AS occupied
+    FROM "{schema}".reservation_slots rs
+    WHERE rs.keyed AND rs.job_id IS NOT NULL AND rs.held_by_worker_id IS NOT NULL
+      AND left(rs.bucket_name, __QUEUE_PARTITION_PREFIX_LEN__) = '__QUEUE_PARTITION_PREFIX__'
+      AND split_part(rs.bucket_name, ':', 4) = q.name
+    GROUP BY rs.bucket_name) h
+  WHERE q.name = ANY((SELECT queues FROM params)::text[])
+    AND q.max_concurrent_per_key IS NOT NULL
+),
+"""
 
 
 # Shared dispatch CTE template.  ``{schema}`` is left intact so callers
@@ -1069,7 +1177,7 @@ queue_cap_headroom AS (
     AND f.active_slots > 0
   GROUP BY h.actor, substring(h.bucket_name from __QUEUE_CAP_QUEUE_START__)
 ),
--- Per-actor admission for the label-routed arm. The driver is pa_actors
+__PARTITION_HEADROOM_CTE__-- Per-actor admission for the label-routed arm. The driver is pa_actors
 -- (the round's own label-routed population, enumerated from jobs by the
 -- keys walk), NOT a scan of actor_config: actor_config holds one row per
 -- registered actor FLEET-WIDE, sits far below autovacuum's insert
@@ -1273,7 +1381,7 @@ repend_capacity AS (
   SELECT
     base.actor,
     base.max_concurrent,
-    -- The same reservation-headroom fold as per_actor_capacity, plus the
+__REPEND_ROUTING_QUEUE__    -- The same reservation-headroom fold as per_actor_capacity, plus the
     -- matching queue-cap fold on the actor's CURRENT assignment
     -- (``base.routing_queue`` = ``ac.queue``): every row of this arm
     -- routes through that assignment, so the cap the consumer will
@@ -1979,6 +2087,7 @@ _ROUND_ROBIN_CANDIDATES_LATERAL = """\
                ORDER BY c.priority DESC, c.scheduled_at, c.id
              ) AS fairness_rank
         FROM rr_keys k
+        __PARTITION_HEADROOM_JOIN__
         CROSS JOIN LATERAL (
           SELECT ck.id, ck.actor, ck.identity_key, ck.fairness_key,
                  ck.priority, ck.scheduled_at
@@ -2013,7 +2122,8 @@ __WF_FENCE__
           LIMIT LEAST(
                   pac.residual,
                   (SELECT qc.headroom FROM queue_cap_headroom qc
-                    WHERE qc.actor = pac.actor AND qc.queue = sq.queue_name)
+                    WHERE qc.actor = pac.actor AND qc.queue = sq.queue_name),
+                  ph.headroom
                 ) * $5::int
         ) c
       -- The pair restriction sits OUTSIDE the probe: rr_keys is the
@@ -2022,9 +2132,19 @@ __WF_FENCE__
       -- (actor, queue) pair over the materialized recursion output --
       -- in-memory filter work bounded by the cohort count, never a
       -- re-walk of any cohort's rows.
+      --
+      -- The partition headroom rides the same admission LIMIT, per
+      -- (queue, fairness key) cohort: a saturated tenant's partition
+      -- admits nothing this round while its neighbours on the queue
+      -- keep flowing, and a partition holding no slot row is absent
+      -- (NULL headroom, ignored by LEAST), so a never-held tenant takes
+      -- its first claim.  The bound stays an unfoldable expression like
+      -- the residual it extends: only the SCAN bound above must fold.
       WHERE k.actor = pac.actor
         AND k.queue = sq.queue_name
-    ) w""".replace("__WF_FENCE__", _wf_dispatch_fence("j2"))
+    ) w""".replace("__WF_FENCE__", _wf_dispatch_fence("j2")).replace(
+    "__PARTITION_HEADROOM_JOIN__", _partition_headroom_join("sq.queue_name", "k.fkey")
+)
 
 # The assignment-routed candidates arm, strict-FIFO variant: re-pended
 # rows (assignment_routed, any queue label) of actors whose
@@ -2119,6 +2239,7 @@ _REPENDED_ROUND_ROBIN_LATERAL = """\
                ORDER BY c.priority DESC, c.scheduled_at, c.id
              ) AS fairness_rank
       FROM rr_tail_keys tk
+      __PARTITION_HEADROOM_JOIN__
       CROSS JOIN LATERAL (
         SELECT ck.id, ck.actor, ck.identity_key, ck.fairness_key,
                ck.priority, ck.scheduled_at
@@ -2145,7 +2266,10 @@ __WF_FENCE__
           ) pr
         ) ck
         ORDER BY ck.cohort_rank
-        LIMIT rc.residual * $5::int
+        LIMIT LEAST(
+                rc.residual,
+                ph.headroom
+              ) * $5::int
       ) c
       -- The actor restriction sits OUTSIDE the probe, same doctrine as
       -- the label-routed arm: rr_tail_keys is the global cohort
@@ -2153,7 +2277,10 @@ __WF_FENCE__
       -- this filter narrows it over the materialized recursion output.
       WHERE tk.actor = rc.actor
     ) w
-    WHERE rc.residual > 0""".replace("__WF_FENCE__", _wf_dispatch_fence("j2"))
+    WHERE rc.residual > 0""".replace("__WF_FENCE__", _wf_dispatch_fence("j2")).replace(
+    "__PARTITION_HEADROOM_JOIN__",
+    _partition_headroom_join("rc.routing_queue", "tk.fkey"),
+)
 
 
 def _render_dispatch_sql(
@@ -2166,6 +2293,8 @@ def _render_dispatch_sql(
     repended_lateral: str,
     ranked_order_by: str,
     eligible_candidates_order_by: str,
+    partition_headroom_cte: str = "",
+    repend_routing_queue: str = "",
     cursor_bound_j2: str = "",
     cursor_bound_j: str = "",
 ) -> str:
@@ -2191,14 +2320,24 @@ def _render_dispatch_sql(
     lateral's innermost probe, the shared template's has_pending probe)
     resolve in the ASSEMBLED statement, wherever the fragment sat.
 
-    The queue-cap namespace tokens (``__QUEUE_CAP_PREFIX__`` and its derived
-    length) are substituted from :data:`taskq.constants.QUEUE_CONCURRENCY_PREFIX`
-    so the headroom fold's bucket-name discriminator and the registry's
-    queue-cap name builder can never drift apart, the same
+    The queue-cap and queue-partition namespace tokens
+    (``__QUEUE_CAP_PREFIX__``, ``__QUEUE_PARTITION_PREFIX__``, and their
+    derived lengths) are substituted from
+    :data:`taskq.constants.QUEUE_CONCURRENCY_PREFIX` and
+    :data:`taskq.constants.QUEUE_PARTITION_CONCURRENCY_PREFIX`
+    so the headroom folds' bucket-name discriminators and the registry's
+    name builders can never drift apart, the same
     single-source-of-truth rule the acquire predicate shares with the
-    reservation statements. The prefix's charset (validated at constant
-    definition) contains no single quotes or braces, so the literal
-    substitution is SQL-safe and ``str.format``-safe.
+    reservation statements. Both prefixes are fixed ASCII constants in
+    :mod:`taskq.constants` containing no single quotes or braces, so the
+    literal substitutions are SQL-safe and ``str.format``-safe.
+
+    ``partition_headroom_cte`` and ``repend_routing_queue`` carry the
+    round-robin render's per-partition damper: the CTE and the
+    ``repend_capacity`` projection the assignment-routed arm folds against.
+    Both default to empty, which is what keeps the strict-FIFO statements
+    byte-identical to their pre-partition text and free of partition-slot
+    work.
     """
     return _substitute_queue_paused_gate(
         strip_sql_comments(
@@ -2215,6 +2354,10 @@ def _render_dispatch_sql(
             .replace("__QUEUE_CAP_PREFIX__", QUEUE_CONCURRENCY_PREFIX)
             .replace("__QUEUE_CAP_PREFIX_LEN__", str(len(QUEUE_CONCURRENCY_PREFIX)))
             .replace("__QUEUE_CAP_QUEUE_START__", str(len(QUEUE_CONCURRENCY_PREFIX) + 1))
+            .replace("__PARTITION_HEADROOM_CTE__", partition_headroom_cte)
+            .replace("__QUEUE_PARTITION_PREFIX__", QUEUE_PARTITION_CONCURRENCY_PREFIX)
+            .replace("__QUEUE_PARTITION_PREFIX_LEN__", str(len(QUEUE_PARTITION_CONCURRENCY_PREFIX)))
+            .replace("__REPEND_ROUTING_QUEUE__", repend_routing_queue)
             # The dispatch fence (P3 rule 4's second leg): the laterals arrive
             # pre-fenced (baked at their definitions — the index pins execute
             # the fragments raw); the template's own sites are the lock steps
@@ -2279,6 +2422,8 @@ DISPATCH_ROUND_ROBIN_SQL: str = _render_dispatch_sql(
     repended_lateral=_REPENDED_ROUND_ROBIN_LATERAL,
     ranked_order_by="id.fairness_rank, id.priority DESC, id.scheduled_at, id.id",
     eligible_candidates_order_by="l.fairness_rank, l.priority DESC, l.scheduled_at",
+    partition_headroom_cte=_PARTITION_HEADROOM_CTE,
+    repend_routing_queue="    base.routing_queue,\n",
 )
 
 

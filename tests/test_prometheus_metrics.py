@@ -106,6 +106,17 @@ _NAME_MAP: list[tuple[str, str, str]] = [
     ),  # name already ends in unit
     ("taskq.heartbeat.misses", "taskq_heartbeat_misses_total", "counter"),
     ("taskq.reservation.slots_used", "taskq_reservation_slots_used", "gauge"),
+    (
+        "taskq.queue.partition_active_count",
+        "taskq_queue_partition_active_count",
+        "gauge",
+    ),
+    (
+        "taskq.queue.partition_saturated_count",
+        "taskq_queue_partition_saturated_count",
+        "gauge",
+    ),
+    ("taskq.queue.partition_held_slots", "taskq_queue_partition_held_slots", "gauge"),
     ("taskq.maintenance_leader.is_leader", "taskq_maintenance_leader_is_leader", "gauge"),
     (
         "taskq.cancellation.phase_transitions",
@@ -374,6 +385,16 @@ def _populate_all_instruments(meter: Any) -> None:
     meter.create_observable_gauge(
         "taskq.queue.depth", unit="1", callbacks=[lambda _: [Observation(5, {"queue": "q"})]]
     )
+    for _partition_gauge in (
+        "taskq.queue.partition_active_count",
+        "taskq.queue.partition_saturated_count",
+        "taskq.queue.partition_held_slots",
+    ):
+        meter.create_observable_gauge(
+            _partition_gauge,
+            unit="1",
+            callbacks=[lambda _: [Observation(2, {"queue": "q"})]],
+        )
     # The mvcc-horizon hygiene gauges (obs/_claim_health.py): unit="s"
     # for the latency percentiles (their names already end in the unit
     # word), unit="1" for the rate and the ratio.

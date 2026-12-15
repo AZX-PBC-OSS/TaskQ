@@ -13,7 +13,12 @@ from uuid import UUID
 
 from taskq.actor_config import ActorConfig, Unset
 from taskq.backend._protocol import JobId, JobRow, QueueMode
-from taskq.constants import QUEUE_CONCURRENCY_PREFIX, SMALLINT_MAX
+from taskq.constants import (
+    QUEUE_CONCURRENCY_PREFIX,
+    SMALLINT_MAX,
+    queue_partition_bucket_name,
+    queue_partition_queue_of,
+)
 from taskq.queue_capacity import (
     BudgetedDispatchState,
     BudgetedPassStage,
@@ -29,6 +34,7 @@ __all__ = [
     "_dispatch_batch",
     "_dispatch_budgeted",
     "_set_queue_max_concurrent",
+    "_set_queue_max_concurrent_per_key",
     "_set_queue_mode",
     "_set_queue_paused",
 ]
@@ -51,20 +57,23 @@ _DISPATCH_OVERSAMPLE: Final[int] = 2
 _DISPATCH_MAX_WINDOW_EXPANSIONS: Final[int] = 3
 
 
-def _queue_cap_folded_window(residual: int, queue_cap_headroom: int | None, oversample: int) -> int:
-    """One (actor, queue) candidate window under the queue-cap fold.
+def _headroom_folded_window(residual: int, *headrooms: int | None, oversample: int) -> int:
+    """One (actor, queue) cohort's admission window under the headroom folds.
 
-    The admission window both candidate arms probe with, PG's
-    ``LEAST(residual, queue_cap_headroom) * oversample``: the label arm's
-    per-queue laterals and ``repend_capacity`` (keyed on the actor's stored
-    assignment) fold the same headroom, so the two sites share this one
-    expression rather than duplicating the arithmetic. A ``None`` headroom
-    means the actor holds nothing in that queue's cap bucket, and PG's
-    ``LEAST`` ignores NULL, leaving the residual untouched.
+    The bound both candidate arms probe with, PG's ``LEAST(residual,
+    queue_cap_headroom, partition_headroom) * oversample``: the label arm's
+    per-queue laterals fold both into their admission LIMIT, ``repend_capacity``
+    folds the queue cap into the residual, and the re-pended arm's cohort LIMIT
+    folds the partition headroom. A ``None`` headroom means the fold has no row
+    for this cohort (the actor holds nothing in that queue's cap bucket, or the
+    partition holds no slot row), and PG's ``LEAST`` ignores NULL, leaving the
+    residual untouched.
     """
-    if queue_cap_headroom is None:
-        return residual * oversample
-    return min(residual, queue_cap_headroom) * oversample
+    bound = residual
+    for headroom in headrooms:
+        if headroom is not None:
+            bound = min(bound, headroom)
+    return bound * oversample
 
 
 def _stored_max_concurrent(cfg: ActorConfig) -> int | None:
@@ -120,7 +129,7 @@ async def _dispatch_batch(
     # the NULL headroom), so capacity can always be taken and a
     # saturated actor drains the moment a slot frees.
     #
-    # Three scoping rules mirror the PG gate's:
+    # Four scoping rules mirror the PG gate's:
     #   * keyed buckets are excluded from the holder derivation: their
     #     concrete names are payload-derived per job, so claim time
     #     cannot know which pending row needs them; their caps stay
@@ -139,8 +148,40 @@ async def _dispatch_batch(
     #     fold queue_cap_headroom into their LIMIT) and the re-pended
     #     arm's bound on the actor's stored assignment (PG's
     #     repend_capacity).
+    #   * partition buckets (taskq:global:partition:{queue}:{digest}) fold
+    #     per (queue, fairness key), never per actor and never into the
+    #     holder derivation: they are keyed rows, so the per-actor fold
+    #     above skips them, and their headroom rides both arms' cohort
+    #     bounds exactly where PG's partition_headroom probes do. A
+    #     saturated tenant suppresses only its own partition.
     reservation_headroom: dict[str, int] = {}
     queue_cap_headroom: dict[tuple[str, str], int] = {}
+    # Why: `row.queue in queues` with no `not queues` escape, PG builds the
+    # candidate set with ``cross JOIN lateral unnest((SELECT queues FROM
+    # params))`` (backend/_dispatch_sql.py), and an empty array annihilates
+    # every candidate: ``queues=[]`` means match NOTHING. The old
+    # ``not queues or ...`` read the same input as "no filter" (match all),
+    # so the mirror dispatched work a real worker polling the same empty
+    # list never would, the mirror was greener than production.
+    #
+    # The round's claimable queues and its dispatch mode. Paused queues are
+    # absent from the round's candidates, its mode decision and its cursor set:
+    # a paused round-robin row must not disable a running strict queue's claim
+    # cursor or change its ordering, and a paused label's cursor must not
+    # advance through the assignment-routed arm.
+    _queues_set = set(queues) - self._paused_queues
+    _use_round_robin = any(self._queues.get(q) == "round_robin" for q in _queues_set)
+    # Per-partition budgets this round can bind: a polled, unpaused queue with
+    # a stored cap (PG: partition_headroom's own queue filter). The fold lives
+    # only in the round-robin statement, which is why a strict round cannot
+    # reach one.
+    partitioned_caps: dict[str, int] = {}
+    if _use_round_robin:
+        for _queue_name in _queues_set:
+            _cap = self._max_concurrent_per_key.get(_queue_name)
+            if _cap is not None:
+                partitioned_caps[_queue_name] = _cap
+    partition_headroom: dict[str, int] = {}
     slot_table = self._slot_table
     if slot_table is not None:
         # The lock is held only for a shallow dict copy (no await, no
@@ -156,6 +197,27 @@ async def _dispatch_batch(
         held_buckets_by_actor: dict[str, set[str]] = {}
         held_queue_caps_by_pair: dict[tuple[str, str], set[str]] = {}
         for bucket_name, bucket in bucket_snapshot.items():
+            # The per-partition damper's occupancy read (PG: partition_headroom
+            # over reservation_slots_partition_held_idx): live held rows INSIDE
+            # the partition's budget, per bucket. A row at or above the cap is
+            # the surplus a shrunken cap drains and an expired lease is
+            # acquirable capacity, so neither occupies. A bucket holding no such
+            # row still lands here with its full headroom, and a partition with
+            # no bucket at all stays absent (the never-held shape PG admits on
+            # first claim).
+            partition_queue = queue_partition_queue_of(bucket_name)
+            partition_cap = partitioned_caps.get(partition_queue) if partition_queue else None
+            if partition_cap is not None:
+                occupied_in_cap = sum(
+                    1
+                    for slot_index, slot in bucket.items()
+                    if slot_index < partition_cap
+                    and slot.job_id is not None
+                    and slot.worker_id is not None
+                    and slot.keyed
+                    and (slot.lease_expires_at is None or slot.lease_expires_at >= now)
+                )
+                partition_headroom[bucket_name] = max(partition_cap - occupied_in_cap, 0)
             free = 0
             active = 0
             for slot in bucket.values():
@@ -205,21 +267,6 @@ async def _dispatch_batch(
             capped = [name for name in bucket_names if active_by_bucket[name] > 0]
             if capped:
                 queue_cap_headroom[pair] = min(free_by_bucket[name] for name in capped)
-
-    # Why: `row.queue in queues` with no `not queues` escape, PG builds the
-    # candidate set with ``cross JOIN lateral unnest((SELECT queues FROM
-    # params))`` (backend/_dispatch_sql.py), and an empty array annihilates
-    # every candidate: ``queues=[]`` means match NOTHING. The old
-    # ``not queues or ...`` read the same input as "no filter" (match all),
-    # so the mirror dispatched work a real worker polling the same empty
-    # list never would, the mirror was greener than production.
-    #
-    # Paused queues are absent from the round's mode decision and cursor set
-    # as well as its candidates: a paused round-robin row must not disable a
-    # running strict queue's claim cursor or change its ordering, and a paused
-    # label's cursor must not advance through the assignment-routed arm.
-    _queues_set = set(queues) - self._paused_queues
-    _use_round_robin = any(self._queues.get(q) == "round_robin" for q in _queues_set)
 
     # ── claim cursor (backend/_claim_cursor.py) ────────────────────────
     # The twin mirrors the PG claim cursor: the backend's per-queue
@@ -347,7 +394,6 @@ async def _dispatch_batch(
                 # this queue and leaves their claims on every other queue
                 # untouched.
                 _q_headroom = queue_cap_headroom.get((_actor, _queue_name))
-                _q_bound = _queue_cap_folded_window(_residual, _q_headroom, oversample)
                 if _use_round_robin:
                     _fk_groups: dict[str, list[JobRow]] = _dd(list)
                     for r in _queue_rows:
@@ -364,26 +410,42 @@ async def _dispatch_batch(
                         # cohorts.
                         fk = r.fairness_key if r.fairness_key is not None else "__null__"
                         _fk_groups[fk].append(r)
-                    for _fk_rows in _fk_groups.values():
+                    for _fk, _fk_rows in _fk_groups.items():
                         _fk_rows.sort(key=lambda r: (-r.priority, r.scheduled_at, r.id))
                         # The oversample bound is per fairness partition (a global
                         # LIMIT would truncate before partitioning, PG filters
                         # ``fairness_rank <= residual * oversample`` instead), so
-                        # every cohort contributes candidates up to the queue-cap
-                        # folded window, mirroring the rr lateral's
-                        # least(pac.residual, queue_cap_headroom) cohort LIMIT.
+                        # every cohort contributes candidates up to the
+                        # headroom-folded window, mirroring the rr lateral's
+                        # least(pac.residual, queue_cap_headroom,
+                        # partition_headroom) cohort LIMIT. A saturated
+                        # partition therefore admits nothing this round while its
+                        # neighbours on the queue keep flowing, and a partition
+                        # with no held row is absent from the map (NULL headroom,
+                        # ignored by least), so a never-held tenant takes its
+                        # first claim.
+                        _cohort_bound = _headroom_folded_window(
+                            _residual,
+                            _q_headroom,
+                            partition_headroom.get(queue_partition_bucket_name(_queue_name, _fk)),
+                            oversample=oversample,
+                        )
                         for _rank, _r in enumerate(_fk_rows, 1):
-                            if _rank <= _q_bound:
+                            if _rank <= _cohort_bound:
                                 _fairness_rank[_r.id] = _rank
                                 candidates.append(_r)
                 else:
                     # Strict-FIFO lateral: ORDER BY priority DESC, scheduled_at,
                     # id LIMIT residual * oversample, the truncation that can
                     # starve a dispatchable job sorting behind the bound.
-                    # _q_bound carries the queue-cap fold (the lateral's
-                    # least(pac.residual, queue_cap_headroom) LIMIT).
+                    # _strict_bound carries the queue-cap fold (the lateral's
+                    # least(pac.residual, queue_cap_headroom) LIMIT, the
+                    # strict statement carries no partition fold).
+                    _strict_bound = _headroom_folded_window(
+                        _residual, _q_headroom, oversample=oversample
+                    )
                     _queue_rows.sort(key=lambda r: (-r.priority, r.scheduled_at, r.id))
-                    candidates.extend(_queue_rows[:_q_bound])
+                    candidates.extend(_queue_rows[:_strict_bound])
             # Assignment-routed admission, mirroring PG's rr_tail_keys
             # per-cohort probes: the same per-cohort residual * oversample
             # bound (a queue-agnostic global bound would truncate before the
@@ -402,12 +464,20 @@ async def _dispatch_batch(
             # routes through that assignment, so the cap the consumer
             # acquires post-claim is the assignment queue's, never the
             # historical label's. A saturated assignment queue therefore
-            # admits none of its holder's re-pended rows.
-            _repend_bound = _queue_cap_folded_window(
-                _residual, queue_cap_headroom.get((_actor, _cfg.queue)), oversample
-            )
-            for _fk_rows in _repended_by_fk.values():
+            # admits none of its holder's re-pended rows. The re-pended
+            # rows' partition headroom folds on the same assignment queue
+            # (PG: the repended lateral's LEAST on rc.routing_queue): every
+            # row here routes through that queue, so a saturated partition
+            # of the assignment queue admits nothing of it while healthy
+            # partitions keep flowing.
+            for _fk, _fk_rows in _repended_by_fk.items():
                 _fk_rows.sort(key=lambda r: (-r.priority, r.scheduled_at, r.id))
+                _repend_bound = _headroom_folded_window(
+                    _residual,
+                    queue_cap_headroom.get((_actor, _cfg.queue)),
+                    partition_headroom.get(queue_partition_bucket_name(_cfg.queue, _fk)),
+                    oversample=oversample,
+                )
                 for _rank, _r in enumerate(_fk_rows[:_repend_bound], 1):
                     if _use_round_robin:
                         _fairness_rank[_r.id] = _rank
@@ -663,3 +733,13 @@ def _set_queue_max_concurrent(
     )
 
     _set_queue_max_concurrent_impl(self, queue_name, max_concurrent)
+
+
+def _set_queue_max_concurrent_per_key(
+    self: "InMemoryBackend", queue_name: str, max_concurrent_per_key: int | None
+) -> None:
+    from taskq.testing._runner import (
+        set_queue_max_concurrent_per_key as _set_queue_max_concurrent_per_key_impl,
+    )
+
+    _set_queue_max_concurrent_per_key_impl(self, queue_name, max_concurrent_per_key)

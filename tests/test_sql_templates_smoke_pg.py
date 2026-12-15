@@ -298,6 +298,16 @@ _COVERED_BY: Final[dict[str, tuple[tuple[str, ...], str | None, str]]] = {
         "scan behaviour is pinned by "
         "tests/test_dispatch_paused_backlog_bound.py's EXPLAIN oracle",
     ),
+    "taskq.backend._dispatch_sql:_PARTITION_HEADROOM_CTE": (
+        ("taskq.backend._dispatch_sql:DISPATCH_ROUND_ROBIN_SQL",),
+        "partition_headroom AS MATERIALIZED (",
+        "the round-robin render's per-partition damper CTE (each polled queue's "
+        "held slots inside its tenants' budgets), never a statement; the "
+        "strict-FIFO renders substitute the hole with nothing, which is what "
+        "keeps their text byte-identical. The access path and depth contract "
+        "are pinned by tests/test_dispatch_partition_headroom_plan.py's EXPLAIN "
+        "oracle",
+    ),
     "taskq.backend._dispatch_sql:_PA_KEYS_CTE": (
         ("taskq.backend._dispatch_sql:DISPATCH_STRICT_FIFO_SQL",),
         "SELECT nxt.queue, nxt.actor",

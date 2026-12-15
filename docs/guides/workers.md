@@ -31,7 +31,7 @@ SELECT pg_notify('taskq_wake_' || left(encode(sha224('taskq'::bytea), 'hex'), 10
 
 In Python, `taskq.constants.wake_channel(schema)` returns the same name.
 
-**Maintenance leader.** One worker per schema claims a row lease in `{schema}.maintenance_leader` and becomes the maintenance leader. The holder renews `expires_at` every heartbeat interval; after winning it also takes the schema-qualified advisory lock as a courtesy to older releases, never as the election authority. The leader runs fourteen cooperative sub-loops inside a single `asyncio.TaskGroup`: `_election_loop`, `_watchdog_loop`, `_scheduled_wake_loop`, `_cron_loop`, `_sweep_loop`, `_wf_emit_capacity_drain_loop`, `_prune_loop`, `_archive_expiry_loop`, `_queue_depth_loop`, `_backlog_detection_loop`, `_reservation_slots_loop`, `_stranded_jobs_loop`, `_queue_caps_loop`, and `_ratelimit_buckets_loop`. Non-leader workers re-attempt election each `heartbeat_interval`. See [maintenance-sweeps.md](maintenance-sweeps.md) for what the sweep loops do and why their database work is bounded.
+**Maintenance leader.** One worker per schema claims a row lease in `{schema}.maintenance_leader` and becomes the maintenance leader. The holder renews `expires_at` every heartbeat interval; after winning it also takes the schema-qualified advisory lock as a courtesy to older releases, never as the election authority. The leader runs fifteen cooperative sub-loops inside a single `asyncio.TaskGroup`: `_election_loop`, `_watchdog_loop`, `_scheduled_wake_loop`, `_cron_loop`, `_sweep_loop`, `_wf_emit_capacity_drain_loop`, `_prune_loop`, `_archive_expiry_loop`, `_queue_depth_loop`, `_backlog_detection_loop`, `_reservation_slots_loop`, `_queue_partition_gauges_loop`, `_stranded_jobs_loop`, `_queue_caps_loop`, and `_ratelimit_buckets_loop`. Non-leader workers re-attempt election each `heartbeat_interval`. See [maintenance-sweeps.md](maintenance-sweeps.md) for what the sweep loops do and why their database work is bounded.
 
 **Cancel controller.** Runs inside the heartbeat transaction on each tick that owes job statements. Polls `jobs.cancel_phase` for all jobs owned by this worker. Drives three phases: cooperative observation (set `cancel_event`, record timestamp), forced escalation (write `cancel_phase=2` to Postgres, then `task.cancel()`), and abandonment queuing (hand the job ID to `_pending_abandons` for post-transaction cleanup). Phase-3 terminal writes run in `run_post_tx` after the transaction releases its row locks to avoid deadlock.
 
@@ -297,8 +297,13 @@ row default to `strict_fifo`, and nothing in TaskQ creates rows, so a queue is
     vanilla keyed jobs. Vanilla `enqueue` calls still need the explicit
     argument.
 
-    Nothing warns you. `taskq queues set-mode` succeeds, the queue reports
-    `round_robin`, and the starvation you set out to fix continues unchanged.
+    Nothing stops the queue reporting `round_robin` while the starvation you
+    set out to fix continues unchanged, so the worker warns for you: a claim on
+    a `round_robin` queue whose row carries no `fairness_key` logs
+    `queue-round-robin-unkeyed-claims` at most once per queue per window, and a
+    key sent to a `strict_fifo` queue logs
+    `queue-fairness-key-ignored-on-strict-fifo` the same way. Neither line
+    carries the key itself.
 
     The key is an **enqueue-time** argument; there is no actor-level
     declaration, so fixing starvation means changing the *producer*, not just
@@ -326,6 +331,14 @@ declaration, and the key travels on each job's row. The key only
 affects dispatch on a `round_robin` queue; on the default `strict_fifo` it is stored
 and ignored. See [jobs-clients.md](jobs-clients.md) for the `fairness_key` enqueue
 parameter.
+
+**Per-tenant budgets:** a `round_robin` queue can also carry a per-partition
+concurrency budget (`queues.max_concurrent_per_key`), which bounds one fairness
+key's in-flight jobs fleet-wide. The claim-time damper keeps a saturated tenant's
+rows out of the fleet's consumer slots while its neighbours keep flowing; see
+[rate-limiting.md: Per-partition concurrency budget](rate-limiting.md#per-partition-concurrency-budget)
+for the cap lifecycle, the `__null__` coalescing rule, the inspection commands
+and the two footgun warnings.
 
 **`dispatch_oversample`:** The dispatch CTE gathers `residual × oversample` candidates
 per actor in the LATERAL subquery. `residual` is the actor's remaining concurrency

@@ -1762,6 +1762,10 @@ async def test_surrogate_in_control_and_error_fields_survives_ipc() -> None:
                 result_max_bytes=pool._settings.result_max_bytes,
             )
         assert res_exc.value.bucket_name == r"bucket-\udcff"
+        assert res_exc.value.reason == "key_capacity", (
+            "a denial's reason must cross the pipe: re-deriving the default would "
+            "report a worker guardrail as ordinary capacity contention"
+        )
         assert pool.slot_pids()[0] == child_pid
 
 

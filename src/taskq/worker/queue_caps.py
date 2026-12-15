@@ -9,6 +9,16 @@ the acquire statement hands out. The rows are the authority for admission —
 a worker whose registry still carries an old slot count cannot serve the
 surplus, because the reconcile and the acquire agree on ``draining``.
 
+The same read carries each queue's ``mode`` and ``max_concurrent_per_key``
+into a :class:`QueueAdmissionConfig`, the one shape admission uses to resolve
+a partition's budget: one round trip answers both the cap reconcile and the
+partition admission config, so a refresh wake never pays a second read for
+the per-partition column. The refresh publishes that half onto the worker's
+:class:`~taskq.ratelimit.registry.RateLimitRegistry` as a per-queue
+:class:`~taskq.ratelimit.refs.QueuePartitionPolicy`, which is what the
+dispatch and workflow admission paths read to decide whether a claimed row
+owes a partition slot at all, with no query on the hot path.
+
 Three writers keep the three in step:
 
 * :func:`taskq.backend._dispatch.set_queue_max_concurrent` — the operator
@@ -28,17 +38,21 @@ Three writers keep the three in step:
 
 import asyncio
 import contextlib
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, cast
+from time import monotonic
+from typing import TYPE_CHECKING, Final, cast
 
 import structlog
 
 from taskq._reaper import reap_cancelled_child
+from taskq.backend._protocol import DEFAULT_QUEUE_MODE, QueueMode
 from taskq.backend._txn_gucs import bounded_batch_gucs
 from taskq.connections import role_reaches_pooler
 from taskq.constants import QUEUE_CONCURRENCY_PREFIX, require_schema
 from taskq.obs import get_logger
+from taskq.ratelimit.refs import QueuePartitionPolicy
 from taskq.ratelimit.registry import RateLimitRegistry, queue_concurrency_reservation_name
 from taskq.ratelimit.reservation import (
     ConcurrencyReservation,
@@ -54,23 +68,56 @@ if TYPE_CHECKING:
     from taskq.worker.deps import WorkerDeps
 
 __all__ = [
+    "QueueAdmissionConfig",
     "queue_config_refresh_loop",
-    "read_queue_caps",
+    "read_queue_admission_configs",
     "reconcile_drifted_queue_caps",
     "reconcile_queue_cap_registry",
     "refresh_subscribed_queue_caps",
+    "warn_queue_partition_footguns",
 ]
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
-#: The stored caps of the queues a worker consumes. ``max_concurrent IS
-#: NULL`` is the uncapped state and deliberately absent from the result: the
-#: registry holds a reservation only for a capped queue.
-_QUEUE_CAPS_SQL_TEMPLATE = """\
-SELECT name, max_concurrent
+_QUEUE_PARTITION_FOOTGUN_LOG_WINDOW_S: Final[float] = 300.0
+"""Minimum seconds between two footgun warnings for one queue and event.
+
+A misconfigured sender emits the same shape on every job, so one line per
+occurrence would be a flood rather than a signal. Keyed by (event, queue), so
+the map is bounded by the worker's own configured queue set.
+"""
+
+_partition_footgun_warned: dict[tuple[str, str], float] = {}
+"""Monotonic stamp of the last emitted footgun warning per (event, queue)."""
+
+
+@dataclass(frozen=True, slots=True)
+class QueueAdmissionConfig:
+    """One queue's stored admission configuration, read in a single query.
+
+    ``max_concurrent`` is the queue-wide leased-slot cap (``None`` uncapped);
+    ``max_concurrent_per_key`` is the per-partition budget (``None`` no
+    per-partition bound). It is only ever set on a ``round_robin`` queue, which
+    is why ``mode`` travels with it: a partition budget is a unit of admission
+    only under round-robin dispatch, so a reader acting on the cap needs the
+    mode from the same row rather than from a second read that could describe a
+    different moment.
+    """
+
+    name: str
+    mode: QueueMode
+    max_concurrent: int | None
+    max_concurrent_per_key: int | None
+
+
+#: The stored admission configuration of the queues a worker consumes. Absent
+#: queues are absent from the result (they run on the defaults); a present row
+#: is returned whether or not it is capped, because the caller needs its mode
+#: and per-partition budget from the same read.
+_QUEUE_ADMISSION_CONFIG_SQL_TEMPLATE = """\
+SELECT name, mode, max_concurrent, max_concurrent_per_key
 FROM "{schema}".queues
-WHERE name = ANY($1)
-  AND max_concurrent IS NOT NULL"""
+WHERE name = ANY($1)"""
 
 #: One rotation slice of stored queue rows, each measured against its own
 #: bucket. The measurement is structural — the bucket's index set against the
@@ -115,38 +162,132 @@ FROM measured
 ORDER BY (queue <= $2), queue"""
 
 
-async def read_queue_caps(
+def _queue_partition_policies(
+    queues: Iterable[str],
+    configs: Mapping[str, QueueAdmissionConfig],
+) -> dict[str, QueuePartitionPolicy]:
+    """The partition half of one admission-config read for every requested queue.
+
+    A requested queue with no stored row uses the defaults (``strict_fifo``, no
+    per-partition budget). Publishing that known default lets the footgun warning
+    distinguish it from a queue the worker does not consume or has not read yet.
+    """
+    policies = {
+        queue: QueuePartitionPolicy(mode=DEFAULT_QUEUE_MODE, max_concurrent_per_key=None)
+        for queue in queues
+    }
+    policies.update(
+        {
+            queue: QueuePartitionPolicy(
+                mode=config.mode, max_concurrent_per_key=config.max_concurrent_per_key
+            )
+            for queue, config in configs.items()
+        }
+    )
+    return policies
+
+
+def warn_queue_partition_footguns(
+    registry: RateLimitRegistry,
+    queue: str,
+    fairness_key: str | None,
+) -> None:
+    """Warn, at most once per queue per window, about the two silent footguns.
+
+    Both are read from data the dispatch path already holds, the claimed row's
+    ``fairness_key`` and the queue policy the last refresh published, so the
+    check adds zero queries to the hot path and nothing to classify per job:
+
+    - ``queue-fairness-key-ignored-on-strict-fifo``, a row carrying a fairness
+      key on a ``strict_fifo`` queue. The key is silently inert there (claims
+      are arrival-ordered), which is the senders' quiet assumption that tenants
+      are isolated when they are not.
+    - ``queue-round-robin-unkeyed-claims``, a row with no fairness key on a
+      ``round_robin`` queue: every such row claims in the queue's single
+      ``__null__`` partition, so the queue round-robins over one bucket and a
+      per-partition budget would bind them all together.
+
+    Neither line carries the fairness key (it can be a tenant identifier) and
+    neither names the partition bucket; the queue is the operator's handle and
+    the row's own dispatch log carries the job. The window is per queue and per
+    footgun, bounded by the worker's configured queue set, so a fleet sending
+    millions of misconfigured rows produces one line per queue every window.
+    """
+    policy = registry.queue_partition_policy(queue)
+    if policy is None:
+        return
+    if fairness_key is None:
+        if policy.mode != "round_robin":
+            return
+        event = "queue-round-robin-unkeyed-claims"
+        detail = (
+            "every unkeyed row on this round-robin queue claims in the single "
+            "'__null__' partition, so fairness keys and any per-partition budget "
+            "treat them as one tenant; set fairness_key at enqueue to partition "
+            "the queue"
+        )
+    else:
+        if policy.mode != "strict_fifo":
+            return
+        event = "queue-fairness-key-ignored-on-strict-fifo"
+        detail = (
+            "this queue claims in arrival order, so a row's fairness_key has no "
+            "effect and no per-partition budget can bind; set the queue to "
+            "round_robin (and max_concurrent_per_key) to partition it"
+        )
+    key = (event, queue)
+    now = monotonic()
+    last = _partition_footgun_warned.get(key)
+    if last is not None and now - last < _QUEUE_PARTITION_FOOTGUN_LOG_WINDOW_S:
+        return
+    _partition_footgun_warned[key] = now
+    logger.warning(event, kind="queue_partition_footgun", queue=queue, remedy=detail)
+
+
+async def read_queue_admission_configs(
     conn: "ConnLike",
     queues: Sequence[str],
     *,
     schema: str,
-) -> dict[str, int]:
-    """The stored caps of *queues*, ``queue -> max_concurrent``.
+) -> dict[str, QueueAdmissionConfig]:
+    """The stored admission configuration of *queues*, ``queue -> config``.
 
-    Uncapped (``NULL``) and unknown queues are absent. Re-raises
-    ``asyncpg.UndefinedColumnError`` when ``queues.max_concurrent`` has not
-    been migrated: that is a deployment mistake the caller reports, never a
-    condition to paper over with an empty map (which would read as "every
-    queue is uncapped" and silently drop the fleet's caps).
+    One query for the whole round: a worker re-reads this on every
+    queue-control wake, and a per-queue read would multiply that by the fleet's
+    queue count.
+
+    Unknown queues are absent (they run on the defaults: ``strict_fifo``, no
+    caps). Re-raises ``asyncpg.UndefinedColumnError`` when the ``queues``
+    columns have not been migrated: that is a deployment mistake the caller
+    reports, never a condition to paper over with an empty map (which would
+    read as "every queue is uncapped" and silently drop the fleet's caps).
     """
     schema = require_schema(schema)
     if not queues:
         # A worker with no queues cannot have a cap; skip the round trip.
         return {}
-    sql = _QUEUE_CAPS_SQL_TEMPLATE.format(schema=schema)
+    sql = _QUEUE_ADMISSION_CONFIG_SQL_TEMPLATE.format(schema=schema)
     rows = await conn.fetch(sql, list(queues))
-    return {cast("str", row["name"]): int(row["max_concurrent"]) for row in rows}
+    return {
+        cast("str", row["name"]): QueueAdmissionConfig(
+            name=cast("str", row["name"]),
+            mode=cast("QueueMode", row["mode"]),
+            max_concurrent=cast("int | None", row["max_concurrent"]),
+            max_concurrent_per_key=cast("int | None", row["max_concurrent_per_key"]),
+        )
+        for row in rows
+    }
 
 
 def reconcile_queue_cap_registry(
     registry: RateLimitRegistry,
     queues: Iterable[str],
-    caps: dict[str, int],
+    configs: Mapping[str, QueueAdmissionConfig],
     *,
     lease: timedelta,
     schema: str,
 ) -> tuple[SlotSyncTarget, ...]:
-    """Make *registry* hold exactly the queue-cap reservations *caps* declares.
+    """Make *registry* hold exactly the queue-cap reservations *configs* declares.
 
     Every queue in *queues* ends the pass either capped (a reservation with
     the stored slot count) or uncapped (no reservation at all), which is what
@@ -166,7 +307,8 @@ def reconcile_queue_cap_registry(
     targets: list[SlotSyncTarget] = []
     for queue in queues:
         bucket = queue_concurrency_reservation_name(queue)
-        slots = caps.get(queue)
+        config = configs.get(queue)
+        slots = None if config is None else config.max_concurrent
         if slots is None:
             if registry.unregister_queue_cap_reservation(bucket):
                 targets.append(SlotSyncTarget.drained(bucket))
@@ -207,16 +349,25 @@ async def refresh_subscribed_queue_caps(
     *acquire_timeout* bounds the checkout (``None`` waits unboundedly, which a
     saturated pool turns into a hang); every worker caller passes its
     dispatcher command timeout.
+
+    The same read also publishes each requested queue's per-partition policy
+    (mode + budget, with defaults for an absent row) onto the registry, which
+    is what lets admission enforce the budget with no query of its own. That update lands first and stands even if
+    a later slot write fails: the policy is a cache of committed table state,
+    and every partition reconcile it feeds is authority-fenced, so a policy
+    that is newer than a failed cap write can only make the next reconcile
+    more accurate.
     """
     async with pool.acquire(timeout=acquire_timeout) as conn:
-        caps = await read_queue_caps(conn, queues, schema=schema)
+        configs = await read_queue_admission_configs(conn, queues, schema=schema)
+        registry.set_queue_partition_policies(_queue_partition_policies(queues, configs))
         applied_targets: list[SlotSyncTarget] = []
         for queue in queues:
             bucket = queue_concurrency_reservation_name(queue)
             old = registry.get_reservation(bucket) if registry.has_reservation(bucket) else None
             try:
                 targets = reconcile_queue_cap_registry(
-                    registry, (queue,), caps, lease=lease, schema=schema
+                    registry, (queue,), configs, lease=lease, schema=schema
                 )
                 if targets:
                     await sync_slots_with_conn(conn, targets, schema=schema)

@@ -60,13 +60,20 @@ import pytest
 from taskq._ids import new_job_id, new_uuid
 from taskq.actor_config_ops import move_actor_queue
 from taskq.backend._protocol import Backend, CancelPhase, EnqueueArgs, JobFilter, JobId, JobRow
+from taskq.constants import normalize_fairness_key, queue_partition_bucket_name
 from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.ratelimit.reservation import ConcurrencyReservation
+from taskq.testing._runner import (
+    set_queue_max_concurrent_per_key as set_queue_max_concurrent_per_key_in_memory,
+)
 from taskq.testing._runner import set_queue_mode
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
 from taskq.testing.in_memory import InMemoryBackend
-from taskq.worker.queue_ops import get_queue
+from taskq.worker.queue_ops import (
+    get_queue,
+    set_queue_max_concurrent_per_key,
+)
 
 if TYPE_CHECKING:
     import asyncpg
@@ -1586,3 +1593,100 @@ async def test_partial_routing_queue_headroom_bounds_repended_claims_identically
 
     await pg_cap.release(pg_slot, pg_worker, pg_pool)
     assert mem_table.release(cap_bucket, mem_slot, mem_worker)
+
+
+async def test_saturated_partition_damps_claims_identically(
+    module_pg_schema: ModulePgSchema,
+    clean_jobs_app: JobsApp,
+) -> None:
+    """A round-robin queue's per-partition budget damps the same rows on both
+    backends: one tenant at its cap is claimed nothing while a sibling
+    partition of the same queue flows, and both backends release it alike."""
+    schema = module_pg_schema.schema_name
+    pg_backend = clean_jobs_app.backend
+    queue = "parity_partition_q"
+    actor = "parity_partition_actor"
+    tenant_a = "tenant_a"
+    cap = 2
+    pg_worker = new_uuid()
+    mem_worker = new_uuid()
+
+    async with clean_jobs_app.deps.worker_pool.acquire() as conn:  # type: ignore[union-attr]  # Why: deps is object-typed in the non-TYPE_CHECKING JobsApp shim; WorkerDeps has worker_pool at runtime.
+        await _setup_pg_queue(conn, schema, queue, "round_robin")
+        await set_queue_max_concurrent_per_key(conn, queue, cap, schema=schema)
+        await _ensure_pg_actor(conn, schema, actor, queue=queue)
+
+    mem_backend = InMemoryBackend(clock=FakeClock(_IN_MEMORY_NOW))
+    set_queue_mode(mem_backend, queue, "round_robin")
+    set_queue_max_concurrent_per_key_in_memory(mem_backend, queue, cap)
+    mem_backend.register_actor_config(actor=actor, queue=queue)
+
+    # Drive tenant A to its cap on both backends through the production
+    # paths: the bucket is materialised empty, its first claims are admitted
+    # (an empty bucket is full headroom), and each claimed job takes a slot.
+    bucket = queue_partition_bucket_name(queue, normalize_fairness_key(tenant_a))
+    pg_pool = clean_jobs_app.deps.worker_pool  # type: ignore[union-attr]  # Why: the real WorkerDeps pool is what the reservation statements run on.
+    pg_partition = ConcurrencyReservation(
+        name=bucket,
+        slots=cap,
+        lease=timedelta(minutes=10),
+        schema=schema,
+        keyed=True,
+    )
+    await pg_partition.ensure_slots(pg_pool)
+    mem_table = mem_backend.slot_table
+    mem_table.ensure_slots(bucket, cap, keyed=True)
+
+    holders = [
+        _args(job_id=new_job_id(), actor=actor, queue=queue, fairness_key=tenant_a)
+        for _ in range(cap)
+    ]
+    pg_holders = await _claim_rows(pg_backend, holders, queue=queue, worker_id=pg_worker)
+    mem_holders = await _claim_rows(mem_backend, holders, queue=queue, worker_id=mem_worker)
+    pg_slots = [await pg_partition.acquire(row.id, pg_worker, pg_pool) for row in pg_holders]
+    for row in mem_holders:
+        assert (
+            mem_table.acquire(bucket, row.id, mem_worker, timedelta(minutes=10), _IN_MEMORY_NOW)
+            >= 0
+        )
+
+    damped = [
+        _args(job_id=new_job_id(), actor=actor, queue=queue, fairness_key=tenant_a)
+        for _ in range(3)
+    ]
+    healthy = [
+        _args(job_id=new_job_id(), actor=actor, queue=queue, fairness_key="tenant_b")
+        for _ in range(2)
+    ]
+    for args in damped + healthy:
+        await pg_backend.enqueue(args)
+        await mem_backend.enqueue(args)
+
+    pg_claimed = await pg_backend.dispatch_batch(new_uuid(), [queue], 10, _LEASE)
+    mem_claimed = await mem_backend.dispatch_batch(new_uuid(), [queue], 10, _LEASE)
+
+    assert {row.id for row in pg_claimed} == {args.id for args in healthy}, (
+        "PostgreSQL claimed a capped tenant's row, or suppressed a partition "
+        "with budget left: the claim-time partition damper must key on "
+        "(queue, fairness key)"
+    )
+    assert {row.id for row in mem_claimed} == {row.id for row in pg_claimed}, (
+        "InMemoryBackend diverged from PostgresBackend on the partition "
+        f"damper: InMemory claimed {len(mem_claimed)} row(s) where PG claimed "
+        f"{len(pg_claimed)}"
+    )
+
+    # One unit of tenant A's budget frees: both backends admit the same bounded
+    # slice of its backlog (headroom one, default oversample two).
+    await pg_partition.release(pg_slots[0], pg_worker, pg_pool)
+    assert mem_table.release(bucket, 0, mem_worker)
+    pg_after = await pg_backend.dispatch_batch(new_uuid(), [queue], 10, _LEASE)
+    mem_after = await mem_backend.dispatch_batch(new_uuid(), [queue], 10, _LEASE)
+    assert {row.id for row in pg_after} == {args.id for args in damped[:2]}, (
+        "PostgreSQL must bound the freed partition to its one free slot times "
+        "the default oversample"
+    )
+    assert {row.id for row in mem_after} == {row.id for row in pg_after}, (
+        "InMemoryBackend diverged from PostgresBackend after the partition's "
+        f"budget freed: PG claimed {len(pg_after)}, InMemory {len(mem_after)}"
+    )

@@ -15,6 +15,7 @@ it.
 """
 
 from contextlib import nullcontext
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -24,7 +25,13 @@ from taskq.cli import app
 from taskq.constants import MAX_QUEUE_MAX_CONCURRENT
 from taskq.ratelimit.registry import queue_concurrency_reservation_name
 from taskq.testing.assertions import plain_cli_output
-from taskq.worker.queue_ops import set_queue_max_concurrent, set_queue_mode
+from taskq.testing.clock import FakeClock
+from taskq.testing.in_memory import InMemoryBackend
+from taskq.worker.queue_ops import (
+    set_queue_max_concurrent,
+    set_queue_max_concurrent_per_key,
+    set_queue_mode,
+)
 
 runner = CliRunner()
 
@@ -41,23 +48,35 @@ class _RecordingConn:
     def __init__(self) -> None:
         self.statements: list[str] = []
         self.calls: list[tuple[str, tuple[object, ...]]] = []
+        # An UPDATE of a row that does not exist returns nothing; a test can
+        # ask the stub to answer that shape.
+        self.return_no_row = False
 
     def transaction(self) -> Any:
         """The real setters open one; a stub transaction is a no-op scope."""
         return nullcontext()
 
-    async def fetchrow(self, query: str, *args: object) -> dict[str, object]:
+    async def fetchrow(self, query: str, *args: object) -> dict[str, object] | None:
         self.statements.append(query)
         self.calls.append((query, args))
+        if self.return_no_row:
+            return None
         # A plausible stored row, so a call that misses the guard fails on
         # "did not raise" rather than on a downstream assert.
-        return {"name": "q", "mode": "strict_fifo", "max_concurrent": 0, "paused_at": None}
+        return {
+            "name": "q",
+            "mode": "strict_fifo",
+            "max_concurrent": 0,
+            "paused_at": None,
+            "max_concurrent_per_key": None,
+        }
 
     async def fetch(self, query: str, *args: object) -> list[dict[str, object]]:
         self.statements.append(query)
         self.calls.append((query, args))
-        # The slot reconcile: one row, nothing inserted, deleted or held-back.
-        return [{"inserted": [], "deleted": [], "skipped_held": []}]
+        # The slot reconcile: one row, nothing inserted, deleted or held-back,
+        # and the queue-cap authority fence's verdict.
+        return [{"inserted": [], "deleted": [], "skipped_held": [], "authorized": True}]
 
 
 # ── ops tier ─────────────────────────────────────────────────────────────
@@ -125,6 +144,73 @@ async def test_set_max_concurrent_reconciles_the_slot_bucket_in_the_same_call() 
     assert reconcile[1][:2] == (bucket, 0), (
         "clearing a cap must drain the bucket, not register a zero-slot cap"
     )
+
+
+# ── per-partition cap: the guard fires before any write ─────────────────
+#
+# ``max_concurrent_per_key`` is a different budget from ``max_concurrent``:
+# it bounds one tenant of a round-robin queue and owns no slot bucket of its
+# own, so the write is one guarded row update and nothing else.
+
+
+async def test_partition_cap_domain_is_rejected_before_writing() -> None:
+    """0, negatives, and above the practical ceiling never reach the row.
+
+    A cap of zero is not a drain state (clearing the cap is), and the table's
+    own CHECK would answer a bad value with a raw ``CheckViolationError``
+    traceback after the round trip; the seam answers first, with nothing
+    issued.
+    """
+    for bad in (0, -1, MAX_QUEUE_MAX_CONCURRENT + 1, False):
+        conn = _RecordingConn()
+        with pytest.raises(ValueError, match="max_concurrent_per_key"):
+            await set_queue_max_concurrent_per_key(
+                conn,
+                "q",
+                bad,  # type: ignore[arg-type]  # Why: the guard exists precisely because a bool or an out-of-domain int slips past the annotation.
+            )
+        assert conn.statements == [], bad
+
+
+async def test_partition_cap_write_is_one_statement() -> None:
+    """A cap write owes no slot-bucket reconcile or other follow-up query.
+
+    Real PostgreSQL tests own the absent/wrong-mode refusal and concurrent
+    mode interleavings; this unit seam pins only the round-trip bound.
+    """
+    conn = _RecordingConn()
+    await set_queue_max_concurrent_per_key(conn, "q", 4)
+
+    assert len(conn.calls) == 1, conn.calls
+    _, args = conn.calls[0]
+    assert args == ("q", 4)
+
+
+async def test_clearing_a_partition_cap_on_an_absent_queue_returns_the_default_view() -> None:
+    """An absent row has no cap, so clearing it writes nothing; the caller
+    still gets the queue's effective configuration (the defaults) rather
+    than an error or a ``None`` row it would have to special-case."""
+    conn = _RecordingConn()
+    conn.return_no_row = True
+
+    row = await set_queue_max_concurrent_per_key(conn, "never-seen", None)
+
+    assert row.name == "never-seen"
+    assert (row.mode, row.max_concurrent, row.paused_at, row.max_concurrent_per_key) == (
+        "strict_fifo",
+        None,
+        None,
+        None,
+    )
+
+
+async def test_clearing_a_partition_cap_on_an_absent_queue_still_refuses_a_cap() -> None:
+    """The same empty RETURNING means a refusal when a cap was requested."""
+    conn = _RecordingConn()
+    conn.return_no_row = True
+
+    with pytest.raises(ValueError, match="round_robin"):
+        await set_queue_max_concurrent_per_key(conn, "never-seen", 4)
 
 
 # ── queue name charset ───────────────────────────────────────────────────
@@ -300,3 +386,92 @@ async def test_rejects_a_cap_above_the_practical_ceiling_without_writing(
     assert "set" not in captured, (
         "a cap above the practical ceiling must be rejected before any DB write"
     )
+
+
+# ── in-memory mirror ─────────────────────────────────────────────────────
+#
+# The twin must reject exactly what PostgreSQL rejects. A mirror that accepts
+# a configuration production refuses lets a test drive a queue state the fleet
+# can never reach, and the suite reads greener than the deployment.
+
+_CLOCK_START = datetime(2025, 1, 1, tzinfo=UTC)
+
+
+def _memory() -> InMemoryBackend:
+    return InMemoryBackend(clock=FakeClock(_CLOCK_START))
+
+
+def test_in_memory_partition_cap_domain_guard_matches_postgres() -> None:
+    backend = _memory()
+    backend.set_queue_mode("tenants", "round_robin")
+
+    for bad in (0, -1, MAX_QUEUE_MAX_CONCURRENT + 1, True):
+        with pytest.raises(ValueError, match="max_concurrent_per_key"):
+            backend.set_queue_max_concurrent_per_key("tenants", bad)  # type: ignore[arg-type]  # Why: the guard exists precisely because a bool or an out-of-domain int slips past the annotation.
+
+    # A rejected value stores nothing, so the queue can still be flipped and
+    # is still uncapped afterwards.
+    backend.set_queue_mode("tenants", "strict_fifo")
+
+
+async def test_in_memory_partition_cap_requires_a_round_robin_queue() -> None:
+    """An absent queue and a strict-FIFO queue both refuse a cap, and the
+    refusal never flips the mode or creates a row on the caller's behalf."""
+    backend = _memory()
+
+    with pytest.raises(ValueError, match="round_robin"):
+        backend.set_queue_max_concurrent_per_key("absent", 4)
+    assert (await backend.queue_summary()).queues == (), "a rejected cap write stored a queues row"
+    # Nothing was stored, so the absent queue is still flippable.
+    backend.set_queue_mode("absent", "strict_fifo")
+
+    backend.set_queue_mode("fifo", "strict_fifo")
+    with pytest.raises(ValueError, match="round_robin"):
+        backend.set_queue_max_concurrent_per_key("fifo", 4)
+
+
+async def test_in_memory_strict_fifo_is_refused_while_a_partition_cap_stands() -> None:
+    """The twin enforces the same pair rule PostgreSQL's CHECK does: a cap
+    exists only on a round-robin queue, and the mode switch never wipes it."""
+    backend = _memory()
+    backend.set_queue_mode("tenants", "round_robin")
+    backend.set_queue_max_concurrent_per_key("tenants", 3)
+
+    with pytest.raises(ValueError, match="max_concurrent_per_key"):
+        backend.set_queue_mode("tenants", "strict_fifo")
+
+    # The refusal did not clear the cap: the same flip is still refused.
+    with pytest.raises(ValueError, match="max_concurrent_per_key"):
+        backend.set_queue_mode("tenants", "strict_fifo")
+
+    # Clearing it is what unlocks the flip, exactly as on PostgreSQL.
+    backend.set_queue_max_concurrent_per_key("tenants", None)
+    backend.set_queue_mode("tenants", "strict_fifo")
+
+
+async def test_in_memory_clearing_an_absent_partition_cap_creates_no_queue_row() -> None:
+    """The mirror's queue universe is the `queues` rows it holds; a clear on
+    a queue it never configured must not add one."""
+    backend = _memory()
+    before = await backend.queue_summary()
+    assert before.queues == ()
+
+    backend.set_queue_max_concurrent_per_key("never-seen", None)
+
+    assert (await backend.queue_summary()).queues == (), (
+        "clearing a cap on an unconfigured queue stored a queues row"
+    )
+
+
+async def test_in_memory_partition_cap_survives_an_actor_assignment_update() -> None:
+    """Re-pointing an actor at a queue (the mirror of an actor queue move's
+    assignment write) leaves that queue's partition cap in place."""
+    backend = _memory()
+    backend.register_actor_config(actor="tenant_a", queue="source")
+    backend.set_queue_mode("target", "round_robin")
+    backend.set_queue_max_concurrent_per_key("target", 5)
+
+    backend.register_actor_config(actor="tenant_a", queue="target")
+
+    with pytest.raises(ValueError, match="max_concurrent_per_key"):
+        backend.set_queue_mode("target", "strict_fifo")
