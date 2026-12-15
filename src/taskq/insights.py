@@ -2,8 +2,12 @@
 the job ledger, answering the operator questions the dispatch and sweep
 paths never need to ask — how long work WAITED, whether the fleet is
 IMBALANCED, whether it is OVERPROVISIONED, how long a queue needs to
-DRAIN, whether a cron schedule is FANNING out faster than it clears, and
-which tenant partitions are holding a round-robin queue's budget.
+DRAIN, whether a cron schedule is FANNING out faster than it clears,
+which tenant partitions are holding a round-robin queue's budget, how
+many rows sit in each live status per queue and how much of a queue's
+cap the fleet is holding, how the terminal failure count moved against
+the prior window and how it trends, and how deep the open dead-letter
+queue is.
 
 Import sensitivity first, the same contract
 :mod:`taskq.backend._retention_floor` documents: this module is
@@ -68,10 +72,14 @@ the docs guide restate its own):
 * **Deferrals move ``scheduled_at`` forward** and leave only the
   coalesced ``snooze_count`` / ``rate_limit_blocked_count`` counters:
   for those rows ``started_at - scheduled_at`` measures only the FINAL
-  leg, so the wait distribution segments them out (``deferred``) from
-  the clean first-delivery subset (``clean``) — the two have different
-  SLOs.  ``started_at - created_at`` is not wait for them (it would
-  fold the operator's own snooze choice into the queue's latency).
+  due-to-claim leg.  The wait distribution segments rows carrying a
+  counter as ``deferred``: the counters tally an actor's own ``Snooze``
+  and rate-limit denials, and the two segments carry different SLOs.
+  An OPERATOR snooze moves ``scheduled_at`` like any other deferral but
+  deliberately leaves ``snooze_count`` untouched, so such a row stays in
+  ``clean`` while its deferred time is still excluded by construction.
+  ``started_at - created_at`` is not wait for any of them: it would
+  fold the deferral into the queue's latency.
 * **Retries leave no per-attempt due stamp**: the retry arm re-stamps
   ``scheduled_at`` and the pre-retry wait is unrecoverable from the
   jobs row; a retried job contributes its final attempt's wait to the
@@ -95,32 +103,46 @@ from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final
 from uuid import UUID
 
+from taskq.backend._sql_fragments import queue_cap_slot_counts_sql
 from taskq.backend.statemachine import (
     TERMINAL_STATUSES,
 )  # Why: the state machine's own closed terminal set — the same encoding the prune sweep archives under — is the authoritative source for every terminal-side union arm; the admin constants' twin would be a second hand-maintained copy and drags FastAPI in.
 from taskq.constants import (
+    BIGINT_MAX,
+    DEAD_LETTER_DEPTH_SAMPLE_CAP,
+    QUEUE_CONCURRENCY_PREFIX,
     QUEUE_PARTITION_CONCURRENCY_PREFIX,
     queue_partition_queue_of,
     require_schema,
 )
+from taskq.dlq import (
+    _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE as _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE,  # pyright: ignore[reportPrivateUsage]  # Why: the one open-episode sample statement the backend summary and the leader gauges also execute; it lives in the driver-free taskq.dlq so this module never imports asyncpg.
+)
+from taskq.dlq import DEAD_LETTER_SAMPLE_PLAN_CONTROLS_SQL
 
 if TYPE_CHECKING:
     from taskq.backend._protocol import ConnLike
 
 __all__ = [
     "INSIGHTS_CONTRACT_VERSION",
+    "INSIGHTS_TREND_BUCKETS",
     "INSIGHTS_WINDOWS",
     "QUEUE_PARTITIONS_DEFAULT_LIMIT",
     "QUEUE_PARTITIONS_LIMIT_CEILING",
+    "QUEUE_STATUS_COUNTS_LIMIT_CEILING",
     "QueuePartitionOccupancy",
     "QueuePartitionPage",
     "StrandedActorJobs",
     "fetch_actor_backlog",
     "fetch_cron_ledger",
     "fetch_drain_estimates",
+    "fetch_failure_summary",
+    "fetch_failure_trend",
+    "fetch_open_dead_letter_summary",
     "fetch_overprovisioning",
     "fetch_queue_imbalance",
     "fetch_queue_partitions",
+    "fetch_queue_status_counts",
     "fetch_stranded_jobs",
     "fetch_wait_distribution",
     "fetch_worker_busy_ratio",
@@ -156,6 +178,19 @@ INSIGHTS_WINDOWS: dict[str, timedelta] = {
 }
 
 
+#: The default failure-trend bucket per named window, as the interval each
+#: bucket spans.  A closed map rather than a caller's choice: the trend is a
+#: sparkline over the same 2 x window the summary compares, so the bucket
+#: sizes are picked to keep the series between 24 and 28 points at every
+#: preset (readable at a glance, one SQL round trip, no thinning in the UI).
+INSIGHTS_TREND_BUCKETS: dict[str, timedelta] = {
+    "1h": timedelta(minutes=5),
+    "6h": timedelta(minutes=30),
+    "24h": timedelta(hours=2),
+    "7d": timedelta(hours=12),
+}
+
+
 def _require_ident(schema: str) -> str:
     """The schema identifier, validated before any interpolation.
 
@@ -181,6 +216,14 @@ _TERMINAL_IN = ", ".join(f"'{s}'" for s in sorted(TERMINAL_STATUSES))
 # keeps the bound an Index Cond on both sides' finished_at indexes, and
 # on hypertables prunes the archive side to the window's chunks.
 _FINISHED_BOUND = "j.finished_at >= statement_timestamp() - $1::interval"
+
+# The in-list of the two terminal statuses that make up the failure class.
+# Literal labels, never a bound $N array: PostgreSQL proves the failure
+# indexes' applicability (``jobs_finished_at_idx`` and
+# ``jobs_archive_status_finished_at_idx``) under a generic plan only when the
+# statuses are constants in the statement itself (the prune's bound-status
+# arm lost that proof, see 01.00.17_01).
+_FAILURE_IN = "'failed', 'crashed'"
 
 # The due-now predicate for the dispatch population, composed with the
 # dispatch partial index's own WHERE (status = 'pending'): the bound is
@@ -214,17 +257,23 @@ live AS (
 
 # The future-armed arm: scheduled depth plus the incoming wave's min/max
 # scheduled_at, off jobs_scheduled_wake_idx (scheduled_at) WHERE status =
-# 'scheduled'.
+# 'scheduled'.  The two FILTER aggregates split the same scan into the
+# armed-but-not-yet-due population and the rows ALREADY due whose
+# promotion the sweep has not run yet: a future-armed row is by design and
+# must never read as a promotion stall, and the split costs no extra scan.
 _ARMED_CTE = """\
 armed AS (
     SELECT j.queue,
            count(*) AS scheduled_depth,
            min(j.scheduled_at) AS wave_min_scheduled_at,
-           max(j.scheduled_at) AS wave_max_scheduled_at
+           max(j.scheduled_at) AS wave_max_scheduled_at,
+           count(*) FILTER (WHERE {_DUE_NOW}) AS due_scheduled_count,
+           min(j.scheduled_at) FILTER (WHERE {_DUE_NOW}) AS oldest_due_scheduled_at
     FROM "{schema}".jobs j
     WHERE j.status = 'scheduled'
     GROUP BY j.queue
 )"""
+
 
 # The due-now arm, short form (depth only): pending-and-due depth off
 # jobs_dispatch_idx.
@@ -361,11 +410,16 @@ async def fetch_wait_distribution(
       the FINAL attempt's claim latency, because the retry arm
       re-stamped ``scheduled_at`` and the earlier legs left no
       per-attempt due stamp — the confound is in the module docstring.)
-    * ``deferred`` — rows with a deferral counter: ``scheduled_at`` was
-      moved forward by the snooze / rate-limit arms, so the measured
-      wait excludes the deferred time BY CONSTRUCTION.  Read these
-      under their own SLO (or exclude them from the clean percentile);
-      ``started_at - created_at`` is not their wait.
+    * ``deferred`` marks rows carrying a deferral counter: ``snooze_count``
+      (the actor's own ``Snooze``) or ``rate_limit_blocked_count`` (a
+      rate-limit or reservation denial).  Both segments measure the
+      final leg, ``started_at - scheduled_at``, so the deferred time is
+      excluded BY CONSTRUCTION.  Read these under their own SLO (or
+      exclude them from the clean percentile); ``started_at -
+      created_at`` is not their wait.  An OPERATOR snooze moves
+      ``scheduled_at`` the same way but leaves ``snooze_count``
+      untouched, so such a row stays ``clean`` with its deferred time
+      still excluded.
 
     The *window* bounds ``finished_at`` on both sides (terminal rows
     only — the index-eligible anchor) and must be positive.  On
@@ -402,16 +456,30 @@ async def fetch_wait_distribution(
 #   statement_timestamp() liveness bound (the admin's own liveness
 #   window semantics; the seconds arrive as $1).
 # * ``cap``    — per-actor max_concurrent sums routed to the queue from
-#   actor_config (an operator-sized config table).  The queue's
-#   effective capacity multiplies the sum by the live worker count:
-#   each worker can run every actor's jobs, and the cap is enforced
-#   per worker.
+#   actor_config (an operator-sized config table), plus the actor counts
+#   the queue verdict needs: how many actors route here at all, and how
+#   many of them are uncapped (``max_concurrent IS NULL``, the schema's
+#   own convention for unbounded).  The queue's effective capacity
+#   multiplies the capped sum by the live worker count: each worker can
+#   run every actor's jobs, and the cap is enforced per worker.  The
+#   uncapped count is why the arm no longer drops those rows: a queue
+#   served only by uncapped actors has an UNDEFINED utilization, not a
+#   zero one, and a row that appears for another reason must say so.  (The
+#   keys union still admits a queue through a CAPPED actor only, so the row
+#   population itself is unchanged; see the builder.)
+# * ``qcfg``: the queue's stored configuration (``queues``), joined by
+#   primary key.  Only the pause instant is read here; status counts and
+#   the rest of the configuration live in :func:`fetch_queue_status_counts`.
 #
-# utilization is depth ÷ effective capacity (NULL when no capacity
-# serves the queue — that is the starvation shape, reported as capacity
-# zero rather than a division by zero).  oldest_due_age_s is
+# utilization is depth ÷ effective capacity (NULL when effective capacity
+# is zero rather than a division by zero). That alone does not distinguish
+# starvation from an uncapped fleet; the routed/uncapped actor counts do.
+# oldest_due_age_s is
 # statement_timestamp() - min(scheduled_at) over due rows: the age of
-# the oldest dispatchable work, in seconds.
+# the oldest dispatchable work, in seconds.  The five TRAILING columns
+# (routed_actor_count onwards) are additive: the eleven columns before
+# them keep their names, types and order, so a positional consumer is
+# unaffected.
 _QUEUE_IMBALANCE_SQL = """\
 WITH due AS (
     SELECT j.queue,
@@ -426,9 +494,10 @@ WITH due AS (
 {_LIVE_CTE},
 cap AS (
     SELECT ac.queue,
-           sum(ac.max_concurrent)::int AS actor_capacity
+           sum(ac.max_concurrent)::int AS actor_capacity,
+           count(*)::int AS routed_actor_count,
+           count(*) FILTER (WHERE ac.max_concurrent IS NULL)::int AS uncapped_actor_count
     FROM "{schema}".actor_config ac
-    WHERE ac.max_concurrent IS NOT NULL
     GROUP BY ac.queue
 ),
 {_QUEUES_CTE}
@@ -445,12 +514,19 @@ SELECT q.queue,
        CASE WHEN coalesce(c.actor_capacity, 0) * coalesce(l.live_workers, 0) > 0
             THEN coalesce(d.depth, 0)::float8
                  / (c.actor_capacity * l.live_workers)::float8
-            END AS utilization
+            END AS utilization,
+       coalesce(c.routed_actor_count, 0)::int AS routed_actor_count,
+       coalesce(c.uncapped_actor_count, 0)::int AS uncapped_actor_count,
+       qcfg.paused_at,
+       coalesce(a.due_scheduled_count, 0)::int AS due_scheduled_count,
+       EXTRACT(EPOCH FROM statement_timestamp() - a.oldest_due_scheduled_at)::float8
+           AS oldest_due_scheduled_age_s
 FROM queues q
 LEFT JOIN due d ON d.queue = q.queue
 LEFT JOIN armed a ON a.queue = q.queue
 LEFT JOIN live l ON l.queue = q.queue
 LEFT JOIN cap c ON c.queue = q.queue
+LEFT JOIN "{schema}".queues qcfg ON qcfg.name = q.queue
 ORDER BY q.queue"""
 
 
@@ -461,18 +537,25 @@ def _build_queue_imbalance_sql(schema: str) -> str:
     the module's named fragments; the due arm is this statement's own
     long form (it carries the oldest-due stamp the short form lacks) and
     the cap arm is unique to it, so both stay inline. The live arm binds
-    the liveness seconds as ``$1``.
+    the liveness seconds as ``$1``; the armed arm carries the shared
+    due-now split, and the queues table is joined for the pause instant.
+
+    The keys union keeps the pre-existing population: a queue enters it only
+    through a queue-shaped arm or through at least one CAPPED routed actor
+    (``actor_capacity IS NOT NULL``), exactly as before the additive actor
+    counts landed.  A queue routed only by uncapped actors has no defined
+    capacity question to answer and appears as soon as it holds work.
     """
     s = _require_ident(schema)
     return _QUEUE_IMBALANCE_SQL.format(
         schema=s,
         _DUE_NOW=_DUE_NOW,
-        _ARMED_CTE=_ARMED_CTE.format(schema=s),
+        _ARMED_CTE=_ARMED_CTE.format(schema=s, _DUE_NOW=_DUE_NOW),
         _LIVE_CTE=_LIVE_CTE.format(schema=s, bind="$1"),
         _QUEUES_CTE=_QUEUES_CTE.format(
             arms="due\n    UNION SELECT queue FROM armed\n"
             "    UNION SELECT queue FROM live\n"
-            "    UNION SELECT queue FROM cap"
+            "    UNION SELECT queue FROM cap WHERE actor_capacity IS NOT NULL"
         ),
     )
 
@@ -500,17 +583,34 @@ async def fetch_queue_imbalance(
       routed to the queue (``actor_config.queue``) x live workers: the
       queue's in-flight ceiling under the current fleet.
     * ``utilization`` — depth ÷ effective capacity.  ``> 1`` is a
-      starved queue (more due work than one wave of capacity); NULL
-      means NOTHING can serve the queue — capacity zero or no live
-      worker, the operator-visible starvation shape.
+      starved queue (more due work than one wave of capacity); NULL means
+      effective capacity is zero, whether because nothing can serve the
+      queue or because its routed actors are uncapped.  The actor counts
+      below distinguish those states.
     * ``oldest_due_age_s`` — seconds since the oldest due row became
       dispatchable: the fairness alarm (a large depth with a tiny
       oldest age is a burst; a small depth with a large age is a
       strand).
+    * ``routed_actor_count`` / ``uncapped_actor_count``: how many
+      ``actor_config`` rows route to the queue, and how many of them
+      carry no ``max_concurrent`` at all.  A queue served only by
+      uncapped actors reads ``utilization`` NULL while work runs:
+      nothing bounds it, so a zero would lie.  These are the facts a
+      verdict layer needs instead of guessing from a NULL capacity.
+    * ``paused_at``: the queue's stored pause instant (NULL when it
+      runs, or when it has no ``queues`` row at all and therefore runs on
+      the schema defaults).
+    * ``due_scheduled_count`` / ``oldest_due_scheduled_age_s``: the
+      ``status = 'scheduled'`` rows whose ``scheduled_at`` has already
+      PASSED but whose pending promotion the sweep has not run yet, and
+      the age of the oldest of them.  ``scheduled_depth`` counts every
+      armed row including future-armed ones, which is by design; only
+      this pair can say promotion has stalled.
 
     Per (actor, queue) backlog-vs-capacity is :func:`fetch_actor_backlog`;
     this statement cannot serve it because the actor-level partial
-    indexes key on ``actor``, not ``queue``.
+    indexes key on ``actor``, not ``queue``.  The status census off the
+    per-status partial indexes is :func:`fetch_queue_status_counts`.
     """
     s = _require_ident(schema)
     sql = _build_queue_imbalance_sql(s)
@@ -825,7 +925,7 @@ def _build_drain_sql(schema: str) -> str:
     return _QUEUE_DRAIN_SQL.format(
         schema=s,
         _DUE_CTE=_DUE_CTE.format(schema=s, _DUE_NOW=_DUE_NOW),
-        _ARMED_CTE=_ARMED_CTE.format(schema=s),
+        _ARMED_CTE=_ARMED_CTE.format(schema=s, _DUE_NOW=_DUE_NOW),
         _DONE_CTE=_DONE_CTE.format(
             schema=s, _TERMINAL_IN=_TERMINAL_IN, _FINISHED_BOUND=_FINISHED_BOUND
         ),
@@ -1039,6 +1139,486 @@ async def fetch_cron_ledger(
     # PoolConnectionProxy, which forwards attributes dynamically to the wrapped
     # connection, so pyright cannot see fetch on the union.
     return [dict(r) for r in rows]
+
+
+# ── 6. Queue status counts ──────────────────────────────────────────────
+
+
+QUEUE_STATUS_COUNTS_LIMIT_CEILING: Final[int] = 200
+"""The largest queue page :func:`fetch_queue_status_counts` will answer.
+
+A module-level ceiling rather than a caller's choice: the read backs one
+operator page per fleet-wide snapshot, so capping the returned page size
+bounds the response payload (not the underlying grouped scan work).
+``limit`` above this raises instead of being clamped, so a caller that
+believes it read 500 queues never renders 200 as if that were all of them.
+"""
+
+# The queue-cap bucket name expression, composed from the reserved prefix the
+# bootstrap path registers under (never a literal copy of it).  Admission and
+# the acquire/release statements name a queue's fleet-wide cap bucket exactly
+# this way, so the equality below is the bucket's own identity rather than a
+# prefix parse.  It is ALSO what keeps the per-partition tenant namespace out
+# of these counts: a partition bucket starts ``taskq:global:partition:``, so
+# it can never equal a queue-cap bucket name.
+_QUEUE_CAP_BUCKET_EXPR = f"'{QUEUE_CONCURRENCY_PREFIX}' || ql.name"
+
+# Per-queue live census: one row per queue that has work or configuration,
+# plus the stored configuration and the queue-cap occupancy, ranked paused
+# first and active next so a bounded page never drops the one state an
+# operator must be able to act on (the admin queues page's own ordering rule).
+#
+# Each status arm is a separate CTE over the partial index shaped for exactly
+# that status, so the census never touches the terminal history:
+#
+# * ``pending``: all pending rows through jobs_dispatch_idx (queue,
+#   priority desc, scheduled_at) WHERE status = 'pending': index-only, and
+#   the same population the per-actor backlog gauge counts.
+# * ``scheduled``: all armed rows through jobs_scheduled_wake_idx
+#   (scheduled_at) WHERE status = 'scheduled'.  ``due_scheduled_count`` is
+#   the subset whose scheduled_at has PASSED: rows the sweep has not
+#   promoted yet, distinct from future-armed work that is on time.
+# * ``running``: in-flight rows through jobs_running_lock_expires_idx
+#   (lock_expires_at) WHERE status = 'running'.
+#
+# ``oldest_due_pending_age_s`` measures the due pending subset off
+# ``scheduled_at`` (``scheduled_at <= statement_timestamp()``), matching
+# ``scheduled`` and :func:`fetch_queue_imbalance`: a queue holding only
+# future-dated pending rows (for example after lease reclaim backoff)
+# reports NULL rather than a negative age. Both ``due_pending_count`` and
+# ``oldest_due_pending_age_s`` use statement_timestamp() (stable), the module's
+# two-clock rule.
+#
+# The cap arm walks the ``queues`` table (one row per configured queue, an
+# operator-sized set) and probes each cap bucket by the reservation_slots
+# primary key's leading column; it reads only the configured population, so a
+# deployment minting one partition bucket per fairness key pays nothing here.
+# ``held_slots`` is the same count the admin queues page reports as capacity
+# in use (``job_id IS NOT NULL``); ``draining_slots`` is the subset a
+# shrunken or cleared cap has marked non-reacquirable, work running ABOVE the
+# new cap that retires as it finishes.
+#
+# The keys union includes the configured names as well as the ones the status
+# arms mention: a queue with no job rows still carries a pause state and caps
+# an operator must be able to see, and a queue with jobs but no ``queues`` row
+# runs on the schema defaults and must still be listed.  A missing config row
+# therefore reads NULL in every config column, never a fabricated default.
+_QUEUE_STATUS_COUNTS_SQL = """\
+WITH pending AS (
+    SELECT j.queue,
+           count(*) AS pending_count,
+           count(*) FILTER (WHERE {due_now})
+               AS due_pending_count,
+           min(j.scheduled_at) FILTER (WHERE {due_now})
+               AS oldest_due_pending_at
+    FROM "{schema}".jobs j
+    WHERE j.status = 'pending'
+    GROUP BY j.queue
+),
+scheduled AS (
+    SELECT j.queue,
+           count(*) AS scheduled_count,
+           count(*) FILTER (WHERE {due_now})
+               AS due_scheduled_count,
+           min(j.scheduled_at) FILTER (WHERE {due_now})
+               AS oldest_due_scheduled_at
+    FROM "{schema}".jobs j
+    WHERE j.status = 'scheduled'
+    GROUP BY j.queue
+),
+running AS (
+    SELECT j.queue, count(*) AS running_count
+    FROM "{schema}".jobs j
+    WHERE j.status = 'running'
+    GROUP BY j.queue
+),
+cap AS (
+    SELECT ql.name AS queue,
+           {_QUEUE_CAP_SLOT_COUNTS_SQL}
+    FROM "{schema}".queues ql
+    LEFT JOIN "{schema}".reservation_slots rs
+           ON rs.bucket_name = {_QUEUE_CAP_BUCKET_EXPR}
+    GROUP BY ql.name
+),
+queues AS (
+    SELECT queue FROM pending
+    UNION SELECT queue FROM scheduled
+    UNION SELECT queue FROM running
+    UNION SELECT name AS queue FROM "{schema}".queues
+)
+SELECT u.queue,
+       coalesce(p.pending_count, 0)::int AS pending_count,
+       coalesce(p.due_pending_count, 0)::int AS due_pending_count,
+       EXTRACT(EPOCH FROM statement_timestamp() - p.oldest_due_pending_at)::float8
+           AS oldest_due_pending_age_s,
+       coalesce(s.scheduled_count, 0)::int AS scheduled_count,
+       coalesce(s.due_scheduled_count, 0)::int AS due_scheduled_count,
+       EXTRACT(EPOCH FROM statement_timestamp() - s.oldest_due_scheduled_at)::float8
+           AS oldest_due_scheduled_age_s,
+       coalesce(r.running_count, 0)::int AS running_count,
+       cfg.mode,
+       cfg.paused_at,
+       EXTRACT(EPOCH FROM statement_timestamp() - cfg.paused_at)::float8 AS paused_age_s,
+       cfg.max_concurrent,
+       cfg.max_concurrent_per_key,
+       coalesce(c.held_slots, 0)::int AS held_slots,
+       coalesce(c.draining_slots, 0)::int AS draining_slots
+FROM queues u
+LEFT JOIN pending p ON p.queue = u.queue
+LEFT JOIN scheduled s ON s.queue = u.queue
+LEFT JOIN running r ON r.queue = u.queue
+LEFT JOIN "{schema}".queues cfg ON cfg.name = u.queue
+LEFT JOIN cap c ON c.queue = u.queue
+ORDER BY (cfg.paused_at IS NOT NULL) DESC,
+         (coalesce(p.pending_count, 0) + coalesce(s.scheduled_count, 0)
+          + coalesce(r.running_count, 0)) > 0 DESC,
+         u.queue COLLATE "C"
+LIMIT $1"""
+
+
+def _build_queue_status_counts_sql(schema: str) -> str:
+    """Return the per-queue status census SQL (schema baked in).
+
+    The builders are called directly by the contract pin and the EXPLAIN
+    checks, so each validates the schema rather than trusting the fetcher's
+    call.
+    """
+    s = _require_ident(schema)
+    return _QUEUE_STATUS_COUNTS_SQL.format(
+        schema=s,
+        due_now=_DUE_NOW,
+        _QUEUE_CAP_BUCKET_EXPR=_QUEUE_CAP_BUCKET_EXPR,
+        _QUEUE_CAP_SLOT_COUNTS_SQL=queue_cap_slot_counts_sql("rs"),
+    )
+
+
+async def fetch_queue_status_counts(
+    conn: ConnLike,
+    *,
+    schema: str,
+    limit: int = QUEUE_STATUS_COUNTS_LIMIT_CEILING,
+) -> list[dict[str, Any]]:
+    """Per-queue live status census, stored configuration and cap occupancy.
+
+    One row per queue carrying work or a ``queues`` row, paused first, then
+    active queues, then idle ones by name (the page boundary must never
+    depend on the cluster's collation, so the tie-break is ``COLLATE "C"``).
+
+    * ``pending_count`` / ``due_pending_count`` / ``oldest_due_pending_age_s``:
+      every pending row, with the claimable (due) subset and the oldest due
+      pending row's age off ``scheduled_at`` (NULL when no pending row is
+      due yet, so future-dated pending rows never report a negative age).
+    * ``scheduled_count`` / ``due_scheduled_count`` /
+      ``oldest_due_scheduled_age_s``: armed rows, and the subset already
+      past its ``scheduled_at`` whose promotion the sweep has not run.
+    * ``running_count``: in-flight rows.
+    * ``mode`` / ``paused_at`` / ``paused_age_s`` / ``max_concurrent`` /
+      ``max_concurrent_per_key``: the queue's stored configuration, NULL
+      throughout when the queue has no ``queues`` row and runs on the
+      schema defaults.
+    * ``held_slots`` / ``draining_slots``: the queue-cap reservation
+      bucket's occupancy: the slots a job currently holds (the same count
+      the admin queues page reports as capacity in use, an expired lease
+      awaiting reclaim included) and the subset a shrunken or cleared cap
+      has marked non-reacquirable.
+
+    *limit* is strictly bounded by :data:`QUEUE_STATUS_COUNTS_LIMIT_CEILING`
+    and the statement asks one row BEYOND it, so the answer carries up to
+    ``limit + 1`` rows and a caller detects truncation as
+    ``len(rows) > limit``.  The fetcher does not slice: the overfetch row is
+    the caller's evidence, not a row to render.
+
+    Eligibility rules for a caller's look-ahead page live with the caller;
+    this is one consistent snapshot of one fleet at one instant.
+    """
+    if not 1 <= limit <= QUEUE_STATUS_COUNTS_LIMIT_CEILING:
+        msg = (
+            f"queue status limit must be between 1 and "
+            f"{QUEUE_STATUS_COUNTS_LIMIT_CEILING}, got {limit!r}"
+        )
+        raise ValueError(msg)
+    s = _require_ident(schema)
+    sql = _build_queue_status_counts_sql(s)
+    rows = await conn.fetch(sql, limit + 1)
+    return [dict(r) for r in rows]
+
+
+# ── 7. Failure windows ──────────────────────────────────────────────────
+
+# The two windowed failure reads share their population definition: the
+# failure class (literal labels, see _FAILURE_IN) over the last 2 x window,
+# live rows UNION the archive, both sides bounded on finished_at so each arm
+# is an index-only two-branch seek on its failure index.  The summary splits
+# that population into current/prior windows; the trend re-bins it into the
+# trend buckets.
+#
+# The window bounds are statement_timestamp() (STABLE), which is what keeps
+# them Index Conds on jobs_finished_at_idx (status, finished_at) and
+# jobs_archive_status_finished_at_idx (status, finished_at), and what prunes
+# the archive side to the window's chunks on hypertables.  Neither read
+# counts a FUTURE finished_at: the windows end at the statement's own
+# instant, so a clock-skewed row cannot be counted twice or early.
+_FAILURE_RECENT_ARMS = """\
+    SELECT j.status, j.finished_at
+    FROM "{schema}".jobs j
+    WHERE j.status IN ({failure_in})
+      AND j.finished_at >= statement_timestamp() - $1::interval * 2
+      AND j.finished_at <= statement_timestamp()
+    UNION ALL
+    SELECT j.status, j.finished_at
+    FROM "{schema}".jobs_archive j
+    WHERE j.status IN ({failure_in})
+      AND j.finished_at >= statement_timestamp() - $1::interval * 2
+      AND j.finished_at <= statement_timestamp()"""
+
+# Always exactly one row: the current window is [as_of - window, as_of] and
+# the prior one is [as_of - 2 x window, as_of - window), both halves of the
+# same statement's clock, so a caller compares them without a second read and
+# without app-clock skew between the two.
+_FAILURE_SUMMARY_SQL = """\
+WITH recent AS (
+{failure_arms}
+)
+SELECT statement_timestamp() AS as_of,
+       count(*) FILTER (WHERE j.status = 'failed'
+                        AND j.finished_at >= statement_timestamp() - $1::interval)
+           AS current_failed,
+       count(*) FILTER (WHERE j.status = 'crashed'
+                        AND j.finished_at >= statement_timestamp() - $1::interval)
+           AS current_crashed,
+       count(*) FILTER (WHERE j.status = 'failed'
+                        AND j.finished_at < statement_timestamp() - $1::interval)
+           AS prior_failed,
+       count(*) FILTER (WHERE j.status = 'crashed'
+                        AND j.finished_at < statement_timestamp() - $1::interval)
+           AS prior_crashed
+FROM recent j"""
+
+
+def _build_failure_summary_sql(schema: str) -> str:
+    """Return the current-versus-prior failure summary SQL (schema baked in)."""
+    s = _require_ident(schema)
+    return _FAILURE_SUMMARY_SQL.format(
+        failure_arms=_FAILURE_RECENT_ARMS.format(schema=s, failure_in=_FAILURE_IN)
+    )
+
+
+async def fetch_failure_summary(
+    conn: ConnLike,
+    *,
+    schema: str,
+    window: timedelta,
+) -> dict[str, Any]:
+    """Terminal failure counts, current window against the prior one.
+
+    One row, always, carrying the database clock the comparison was made on:
+
+    * ``as_of``: ``statement_timestamp()`` at the read.
+    * ``current_failed`` / ``current_crashed``: rows that terminalled
+      ``failed`` / ``crashed`` in ``[as_of - window, as_of]``.
+    * ``prior_failed`` / ``prior_crashed``: the immediately preceding equal
+      window ``[as_of - 2 x window, as_of - window)``.
+
+    Live ``jobs`` rows and already-pruned ``jobs_archive`` rows are UNIONed
+    with literal failure statuses, so each arm is the failure index's own
+    two-branch seek and archived successes are never visited.
+
+    *window* must be positive.  On hypertables a window older than the
+    archive retention answers over the surviving chunks: the retention
+    floor is the analytics floor.
+    """
+    if window <= timedelta(0):
+        raise ValueError(f"failure window must be positive, got {window!r}")
+    s = _require_ident(schema)
+    sql = _build_failure_summary_sql(s)
+    row = await conn.fetchrow(sql, window)
+    assert row is not None  # the four-aggregate SELECT always answers one row
+    return dict(row)
+
+
+# The dense failure trend.  The series is generated in the DATABASE clock
+# domain so the buckets and the counts cannot drift apart between app and
+# server clocks:
+#
+# * ``series``: ``$3`` bucket starts on the grid ``date_bin`` snaps each row
+#   to (``as_of`` is the grid's origin, so a bin starts at ``as_of - j x
+#   bucket`` for a whole ``j``).  Anchoring the grid on ``as_of`` (rather than
+#   a calendar epoch) makes the NEWEST bucket the one closing at the read's
+#   instant and makes the series dense by construction: gaps are zero rows
+#   joined in, never missing rows in the answer.  The offsets run from 1 to
+#   ``$3`` because a bin's start is always strictly before ``as_of``; starting
+#   at 0 would add an always-empty bin at ``as_of`` and drop the bucket that
+#   holds the population's oldest instant. A row stamped exactly at ``as_of``
+#   is the one exception to bare ``date_bin`` labelling: it would land in an
+#   unreturned bin at ``as_of``, so the counts arm assigns it to the newest
+#   bucket, whose right edge is inclusive.
+# * ``recent``: the summary's population, re-binned.
+# * ``counts``: one row per populated bin; the LEFT JOIN zero-fills the
+#   rest.
+#
+# The oldest bucket is partial only when ``2 x window`` is not a whole
+# multiple of the bucket size; the value is "failures inside the window that
+# fall in this bucket", which is still exact.
+_FAILURE_TREND_SQL = """\
+WITH bounds AS (
+    SELECT statement_timestamp() AS as_of
+),
+series AS (
+    SELECT b.as_of - (j * $2::interval) AS bucket_start
+    FROM bounds b
+    CROSS JOIN generate_series(1, $3::int) AS j
+),
+recent AS (
+{failure_arms}
+),
+counts AS (
+    SELECT CASE
+               WHEN r.finished_at = statement_timestamp()
+                   THEN statement_timestamp() - $2::interval
+               ELSE date_bin($2::interval, r.finished_at, statement_timestamp())
+           END AS bucket_start,
+           count(*) FILTER (WHERE r.status = 'failed') AS failed_count,
+           count(*) FILTER (WHERE r.status = 'crashed') AS crashed_count
+    FROM recent r
+    GROUP BY CASE
+                 WHEN r.finished_at = statement_timestamp()
+                     THEN statement_timestamp() - $2::interval
+                 ELSE date_bin($2::interval, r.finished_at, statement_timestamp())
+             END
+)
+SELECT s.bucket_start,
+       coalesce(c.failed_count, 0) AS failed_count,
+       coalesce(c.crashed_count, 0) AS crashed_count
+FROM series s
+LEFT JOIN counts c ON c.bucket_start = s.bucket_start
+ORDER BY s.bucket_start"""
+
+# The most points a trend answer may carry: a burn-rate sparkline is read at
+# a glance, and every additional point is another GROUP BY group and another
+# row in the JSON.  200 leaves headroom over the closed preset map (24 to 28
+# points) without letting a caller mint an unbounded series.
+_TREND_BUCKET_CEILING: Final[int] = 200
+
+
+def _build_failure_trend_sql(schema: str) -> str:
+    """Return the dense failure-trend SQL (schema baked in)."""
+    s = _require_ident(schema)
+    return _FAILURE_TREND_SQL.format(
+        failure_arms=_FAILURE_RECENT_ARMS.format(schema=s, failure_in=_FAILURE_IN)
+    )
+
+
+def _trend_bucket_count(window: timedelta, bucket: timedelta) -> int:
+    """The number of bucket origins covering ``2 x window``.
+
+    Integer timedelta arithmetic, so a window that is not a whole multiple of
+    the bucket rounds UP rather than truncating the oldest sliver out of the
+    series.
+    """
+    return -(-(2 * window) // bucket)
+
+
+async def fetch_failure_trend(
+    conn: ConnLike,
+    *,
+    schema: str,
+    window: timedelta,
+    bucket: timedelta,
+) -> list[dict[str, Any]]:
+    """Dense zero-filled failure trend over ``2 x window``, newest bucket last.
+
+    One row per bucket, ascending by ``bucket_start``:
+
+    * ``bucket_start``: the bucket's opening instant, on a grid anchored at
+      the read's own ``statement_timestamp()``, so the newest bucket ends at
+      the instant of the read.
+    * ``failed_count`` / ``crashed_count``: terminal failures that
+      terminalled inside that bucket, live + archived, literal failure
+      statuses.  Empty buckets are present with zero counts: a missing bucket
+      would read as a gap in the data instead of a quiet period.
+
+    The series spans the same ``[as_of - 2 x window, as_of]`` population the
+    summary compares, bucketed.  ``bucket`` must be positive and the series
+    may not exceed ``_TREND_BUCKET_CEILING`` points; the preset pairing is
+    :data:`INSIGHTS_TREND_BUCKETS`.  When ``2 x window`` is not a whole
+    multiple of ``bucket`` the oldest bucket is partial and the count rounds
+    up, so no window sliver is dropped.
+    """
+    if window <= timedelta(0):
+        raise ValueError(f"failure trend window must be positive, got {window!r}")
+    if bucket <= timedelta(0):
+        raise ValueError(f"failure trend bucket must be positive, got {bucket!r}")
+    bucket_count = _trend_bucket_count(window, bucket)
+    if bucket_count > _TREND_BUCKET_CEILING:
+        msg = (
+            f"failure trend over {window!r} in {bucket!r} buckets is {bucket_count} "
+            f"points, over the {_TREND_BUCKET_CEILING}-point ceiling"
+        )
+        raise ValueError(msg)
+    s = _require_ident(schema)
+    sql = _build_failure_trend_sql(s)
+    rows = await conn.fetch(sql, window, bucket, bucket_count)
+    return [dict(r) for r in rows]
+
+
+# ── 8. Open dead-letter summary ─────────────────────────────────────────
+
+
+async def fetch_open_dead_letter_summary(
+    conn: ConnLike,
+    *,
+    schema: str,
+    sample_cap: int = DEAD_LETTER_DEPTH_SAMPLE_CAP,
+) -> dict[str, Any]:
+    """The open dead-letter queue in one bounded row.
+
+    * ``open_count``: exact below the cap; the sampled FLOOR (``sample_cap``)
+      when the open population is larger, matching the backend's bounded
+      summary rather than claiming an unbounded count. The leader gauge
+      publishes its raw look-ahead depth instead, saturating at
+      ``DEAD_LETTER_DEPTH_SAMPLE_CAP + 1``.
+    * ``depth_capped``: whether the open population exceeded that cap;
+      exactly at the cap the answer is complete and this is false.
+    * ``oldest_open_at``: the oldest OPEN episode's entry instant, NULL when
+      none is open (never a fabricated timestamp).
+    * ``oldest_open_age_s``: that episode's age in seconds on the database
+      clock; exact even when the depth is truncated, because it is a separate
+      index read.
+
+    Runs the one sample statement :mod:`taskq.dlq` owns, which the backend's
+    ``dead_letter_summary`` and the leader's depth/age gauges also execute, so
+    all three callers share the open-population and oldest-age semantics. The
+    statement's ordered-index plan controls are transaction-local, which is
+    why the read opens its own transaction; a caller already inside one gets
+    a savepoint whose GUCs end with the enclosing transaction.
+
+    A schema with no ``dead_letter_entries`` table (a pre-``01.00.48``
+    installation) raises rather than reporting an empty queue: this read has
+    no install ledger to classify it against, and a fleet snapshot must not
+    present a missing table as a healthy one.
+    """
+    if sample_cap < 1:
+        raise ValueError(f"sample_cap must be >= 1, got {sample_cap!r}")
+    s = _require_ident(schema)
+    sql = _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE.format(schema=s)
+    # One row past the cap makes "at cap" distinguishable from "over cap".
+    # Clamp that look-ahead to PostgreSQL's int8 LIMIT domain: sys.maxsize is
+    # the backend summary's established spelling for no practical cap.
+    fetch_limit = min(sample_cap + 1, BIGINT_MAX)
+    async with conn.transaction(readonly=True):
+        await conn.execute(DEAD_LETTER_SAMPLE_PLAN_CONTROLS_SQL)
+        row = await conn.fetchrow(sql, fetch_limit)
+    assert row is not None  # both arms are aggregates over one row apiece
+    depth = int(row["depth"])
+    truncated = depth > sample_cap
+    oldest_open_at = row["oldest_open_at"]
+    oldest_age = row["oldest_age_seconds"]
+    return {
+        "open_count": sample_cap if truncated else depth,
+        "depth_capped": truncated,
+        "oldest_open_at": oldest_open_at,
+        "oldest_open_age_s": None if oldest_age is None else float(oldest_age),
+    }
 
 
 # ── Round-robin partition occupancy: one queue's tenant buckets ────────

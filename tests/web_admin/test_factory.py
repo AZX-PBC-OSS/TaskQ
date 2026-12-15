@@ -5,6 +5,7 @@ import contextlib
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
@@ -35,6 +36,7 @@ from taskq.web.admin import (
     setup_admin_state,
     validate_csrf,
 )
+from taskq.web.admin._fleet_memo import FleetSnapshotMemo
 from tests._sse_asgi import open_sse_stream, settled_sse_shutdown_watcher
 
 from . import (
@@ -356,39 +358,41 @@ def test_auth_redirect_options_default_to_none_with_the_standard_return_param(
     assert (bundle.login_url, bundle.login_next_param, bundle.home_url) == (None, "next", None)
 
 
-# ── : GET / redirects to /queues with 302 ─────────────────────────
+# ── GET / serves the Fleet console ─────────────────────────────────────
 
 
-def test_root_redirects_to_queues(
+def test_root_serves_the_fleet_console(
     monkeypatch: pytest.MonkeyPatch, make_app: Callable[..., Any]
 ) -> None:
-    """GET / returns 302 redirect to queues (relative URL for prefix-safe routing)."""
+    """GET / renders the Fleet overview page instead of redirecting."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     client = make_app()
     response = client.get("/", follow_redirects=False)  # pyright: ignore[reportUnknownVariableType]  # Why: TestClient.get return type is Any.
-    assert response.status_code == 302  # pyright: ignore[reportUnknownVariableType]
-    assert response.headers.get("location", "") == "queues"  # pyright: ignore[reportUnknownVariableType]
+    assert response.status_code == 200  # pyright: ignore[reportUnknownVariableType]
+    assert response.headers["content-type"].startswith("text/html")  # pyright: ignore[reportUnknownVariableType]
+    assert "Fleet overview" in response.text  # pyright: ignore[reportUnknownVariableType]
 
 
-def test_root_redirect_is_prefix_safe(
+def test_the_fleet_console_resolves_its_links_under_a_mount_prefix(
     monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
 ) -> None:
-    """Regression: relative redirect resolves correctly when router is mounted at a prefix.
+    """Regression: the console is served at the mount root and its links stay
+    inside the prefix.
 
-    The standard deployment mounts the router at /admin. An absolute
-    /queues redirect would send the browser to /queues (404), not /admin/queues.
-    A relative ``queues`` redirect resolves against the current path.
+    The standard deployment mounts the router at /admin. An absolute ``/queues``
+    link would send the browser to /queues (404), not /admin/queues.
     """
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
-    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    bundle = create_router(stub_pool, base_path="/admin")  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
     app = FastAPI()
     setup_admin_state(app, bundle)
     app.include_router(bundle.router, prefix="/admin")
     client = TestClient(app)
     response = client.get("/admin/", follow_redirects=False)  # pyright: ignore[reportUnknownVariableType]  # Why: TestClient.get return type is Any.
-    assert response.status_code == 302  # pyright: ignore[reportUnknownVariableType]
-    location = response.headers.get("location", "")  # pyright: ignore[reportUnknownVariableType]
-    assert location == "queues"  # pyright: ignore[reportUnknownVariableType]
+    assert response.status_code == 200  # pyright: ignore[reportUnknownVariableType]
+    assert "Fleet overview" in response.text  # pyright: ignore[reportUnknownVariableType]
+    assert 'href="/admin/"' in response.text  # pyright: ignore[reportUnknownVariableType]
+    assert 'href="/admin/queues"' in response.text  # pyright: ignore[reportUnknownVariableType]
 
 
 # ── : Jinja2 Environment with autoescape and PackageLoader ──────
@@ -455,7 +459,7 @@ def test_no_auth_dependency_routes_are_accessible(
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     client = make_app()
     response = client.get("/", follow_redirects=False)  # pyright: ignore[reportUnknownVariableType]  # Why: TestClient.get return type is Any.
-    assert response.status_code == 302  # pyright: ignore[reportUnknownVariableType]
+    assert response.status_code == 200  # pyright: ignore[reportUnknownVariableType]
 
 
 # ── Router-level dependency scope ───────────────────────────────────────
@@ -960,6 +964,7 @@ def _clock_offset_probe_app(stub_pool: _StubPool, offset: Any) -> Any:
     caches = _factory_mod._app_caches_dependency(  # pyright: ignore[reportPrivateUsage]  # Why: the dependency factory is the seam the router installs.
         offset,
         _factory_mod._RedisHealthCache(),  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+        FleetSnapshotMemo(clock=time.monotonic),
         True,
     )
     router = APIRouter(dependencies=[Depends(caches)])
@@ -1341,20 +1346,23 @@ _PROGRESS_JOB_ID = UUID("00000000-0000-0000-0000-000000000001")
 
 
 def _scripted_progress_pool(schema: str, *, progress_seq: int) -> _StubPool:
-    """A pool answering one schema's progress read and nothing else.
+    """A pool answering one schema's progress read plus the render tier's pages.
 
-    The statement is scripted with its schema qualifier, so a router serving
-    another app's schema fails loudly instead of quietly answering this row.
+    The progress statement is scripted with its schema qualifier, so a router
+    serving another app's schema fails loudly instead of quietly answering this
+    row. The fleet console's own reads are the shared render-tier scripts, so
+    each app's ``GET /`` renders its empty fleet without inventing rows.
     """
     return _StubPool(
         scripts={
+            **RENDER_ONLY_SCRIPTS,
             f'"{schema}".jobs WHERE id = $1': StubRecord(
                 {
                     "status": "running",
                     "progress_seq": progress_seq,
                     "progress_state": {"step": progress_seq},
                 }
-            )
+            ),
         }
     )
 
@@ -1652,15 +1660,18 @@ async def test_two_assembled_admin_apps_keep_their_injected_settings_isolated(
         assert beta_app.state.taskq_templates.globals["poll_interval_ms"] == 1500
 
         # Security headers follow each app's own cookie and framing policy.
-        assert alpha_root.status_code == 302
-        assert beta_root.status_code == 302
+        assert alpha_root.status_code == 200
+        assert beta_root.status_code == 200
+        assert "Fleet overview" in alpha_root.text
+        assert "Fleet overview" in beta_root.text
         assert alpha_root.headers["content-security-policy"] == "frame-ancestors 'self'"
         assert beta_root.headers["content-security-policy"] == "frame-ancestors 'none'"
         assert alpha_root.headers["x-frame-options"] == "SAMEORIGIN"
         assert beta_root.headers["x-frame-options"] == "DENY"
-        assert "set-cookie" not in alpha_root.headers, (
-            "a redirect renders no form, so it must not mint the CSRF cookie"
-        )
+        # Every HTML page mints the synchronizer token, under this app's own
+        # cookie policy: alpha marks it Secure, beta does not.
+        assert "Secure" in alpha_root.headers["set-cookie"]
+        assert "Secure" not in beta_root.headers["set-cookie"]
         # The cookie is minted on a 200 response; the mode probe is the one
         # such route here that reads neither Postgres nor the render scripts.
         assert (alpha_mode.status_code, beta_mode.status_code) == (200, 200)

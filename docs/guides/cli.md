@@ -725,11 +725,13 @@ families, each naming its data and its remedy:
   worker-liveness window, so a claim already in flight is never reported.
   The remedy names the only two levers that add dispatch capacity: start
   another worker serving the queue, or raise the serving actor's
-  `max_concurrent`. `utilization IS NULL` (due work nothing can serve)
-  has two shapes, reported by different lines: no live worker on the
-  queue is the stranded-jobs family's shape; a live worker behind a
-  stored `max_concurrent = 0` is the deliberately-stopped drain mode,
-  named by the stored-capacity line itself — neither is reported twice.
+  `max_concurrent`. When due work cannot be served, `utilization IS NULL`
+  has two reportable shapes: no live worker on the queue is the
+  stranded-jobs family's shape; a live worker behind a stored
+  `max_concurrent = 0` is the deliberately-stopped drain mode, named by the
+  stored-capacity line itself; neither is reported twice. A live queue
+  routed only by uncapped actors also has a NULL ratio, but that means
+  unbounded capacity, not starvation, and produces no such finding.
 - **OVERPROVISIONED** (queue): live workers on a queue with zero due
   depth and fewer terminalisations across the whole window than workers —
   fewer than one completion per worker (the verdict
@@ -1482,7 +1484,7 @@ email  deferred      1   5.0s   5.0s  5.0s
 
 * `count` — terminalised attempts in the window.
 * `p50` / `p95` / `max` — the wait distribution's percentiles.
-* `segment` — `clean` = first-delivery attempts (`snooze_count = 0` and `rate_limit_blocked_count = 0`), the subset a queue-latency SLO is written against. `deferred` = rows whose `scheduled_at` a snooze or a rate limit moved forward: **reschedules are excluded from the clean percentiles**, and a deferred row's wait measures only the FINAL leg (the deferred time is by construction not in the number). `started_at - created_at` is NOT their wait — it would fold the operator's own snooze choice into the queue's latency.
+* `segment`: `clean` = first-delivery attempts (`snooze_count = 0` and `rate_limit_blocked_count = 0`), the subset a queue-latency SLO is written against. `deferred` = rows carrying a deferral counter: an actor's own `Snooze`, or a rate-limit / reservation denial. Both segments measure only the final due-to-claim leg, so deferred time is excluded from either percentile. Actor and rate-limit reschedules stay out of the clean percentiles. An operator snooze moves `scheduled_at` the same way but leaves `snooze_count` untouched, so such a row stays `clean` with its deferred time still excluded; `started_at - created_at` is NEVER wait, because it would fold every deferral into the queue's latency.
 
 `--actor ACTOR` switches the statement to the module's per-(actor, queue) grouping and keeps one actor's rows — the plain per-queue read folds every actor's attempts together.
 
@@ -1501,7 +1503,7 @@ idle       1     0                   0            -       10m2s     !! no capaci
 * `effective_capacity` — the routed actors' summed `max_concurrent` x live workers: the queue's in-flight ceiling under the current fleet.
 * `utilization` — depth ÷ effective capacity; `-` renders the NULL case.
 * `oldest_due` — age of the oldest due job: a large depth with a tiny age is a burst, a small depth with a large age is a strand.
-* `flag` — over-threshold rows are MARKED: `!! over threshold` when utilization > 1 (more due work than one wave of capacity can absorb), `!! no capacity` when nothing can serve the queue (no live worker or no actor capacity — the starvation shape).
+* `flag`: the fault markers of the shared verdict vocabulary the `/insights` page and the fleet console render as badges, so the surfaces cannot disagree about one queue. Active markers render in triage order (joined by `, ` when more than one fires): `!! promotion stalled` when due `scheduled` rows have waited more than 300s without promotion; `!! no capacity` when due work exists and nothing can serve it (no live worker subscribed, no actor routed to the queue, or every routed actor capped at `0`: the starvation shape); `!! over threshold` when utilization > 1 (more due work than one wave of capacity can absorb). Two readings carry no flag: a paused queue, because pausing is intentional operator state and its climbing depth (and suppressed promotion) is expected, and a queue with a live worker routed only by uncapped actors (`utilization` renders `-`), because those actors are unbounded rather than starving. An uncapped actor with no live worker still earns `!! no capacity` when due work exists.
 
 ### `taskq insights drain`
 

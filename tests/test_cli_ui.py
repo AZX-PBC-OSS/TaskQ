@@ -323,7 +323,7 @@ def test_ui_serve_calls_uvicorn_run_with_correct_args(monkeypatch: pytest.Monkey
     assert isinstance(captured["app"], FastAPI)
 
 
-# ── _ui_serve lifespan body: pool creation, redis, migrate, root redirect ──
+# ── _ui_serve lifespan body: pool creation, redis, migrate, admin mount ──
 
 
 class _FakePool:
@@ -500,6 +500,70 @@ def test_ui_serve_lifespan_creates_pool_and_redirects_root(
     assert pool.terminated is False
 
 
+def test_ui_serve_serves_the_fleet_overview_landing_page_and_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``taskq ui serve`` mounts the Fleet overview console at ``/admin/`` and
+    its JSON document at ``/admin/api/fleet``."""
+    import uvicorn
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import taskq.cli as cli_mod
+    from taskq.cli import _ui_serve
+    from tests.web_admin import RENDER_ONLY_SCRIPTS, ClosableStubPool
+
+    captured: dict[str, object] = {}
+
+    def _fake_uvicorn_run(app: object, **kwargs: object) -> None:
+        captured["app"] = app
+
+    pool = ClosableStubPool()
+    pool.scripts.update(RENDER_ONLY_SCRIPTS)
+
+    async def _create_pool(*_args: object, **_kwargs: object) -> ClosableStubPool:
+        return pool
+
+    monkeypatch.setattr(uvicorn, "run", _fake_uvicorn_run)
+    monkeypatch.setattr(cli_mod.asyncpg, "create_pool", _create_pool)
+
+    settings = _dev_settings(monkeypatch)
+    _ui_serve(
+        pg_dsn="postgresql://u:p@h:5432/db",
+        schema="taskq",
+        redis_url=None,
+        host="127.0.0.1",
+        port=9999,
+        run_migrate=False,
+        settings=settings,
+    )
+
+    served_app = captured["app"]
+    assert isinstance(served_app, FastAPI)
+
+    with TestClient(served_app) as client:
+        landing = client.get("/admin/")
+        assert landing.status_code == 200, landing.text[:400]
+        assert landing.headers["content-type"].startswith("text/html")
+        assert "Fleet overview" in landing.text
+
+        api = client.get("/admin/api/fleet")
+        assert api.status_code == 200, api.text[:400]
+        assert set(api.json()) == {
+            "window",
+            "as_of",
+            "cache_age_s",
+            "cache_ttl_s",
+            "failures",
+            "claim_latency",
+            "dead_letters",
+            "queues_truncated",
+            "queues",
+        }
+
+    assert pool.closed is True
+
+
 def test_ui_serve_hands_its_loaded_settings_to_the_admin_router(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -540,7 +604,13 @@ def test_ui_serve_hands_its_loaded_settings_to_the_admin_router(
     app = captured["app"]
     assert isinstance(app, FastAPI)
     with TestClient(app) as client:
-        assert client.get("/admin/", follow_redirects=False).status_code == 302
+        # A dynamic admin route that reads no page data: it still runs the
+        # router's pool dependency and request caches, so the fake pool (which
+        # answers only the capability probe) proves the mount serves rather
+        # than merely serving its static assets.
+        mode = client.get("/admin/sse/mode")
+        assert mode.status_code == 200
+        assert mode.json() == {"realtime": False}
         assert app.state.taskq_settings is settings
 
 
@@ -1888,8 +1958,10 @@ def test_ui_serve_fully_opted_out_in_production(monkeypatch: pytest.MonkeyPatch)
     app = captured["app"]
     assert isinstance(app, FastAPI)
     with TestClient(app) as client:
-        resp = client.get("/admin/", follow_redirects=False)
-        assert resp.status_code == 302
+        # A dynamic admin route that reads no page data proves the mount is
+        # reachable without auth and without a scripted page read.
+        mode = client.get("/admin/sse/mode")
+        assert mode.status_code == 200
         resp = client.get("/jobs/health/live")
         assert resp.status_code == 200
         resp = client.get("/jobs/health/ready")

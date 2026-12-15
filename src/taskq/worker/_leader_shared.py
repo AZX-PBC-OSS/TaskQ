@@ -21,9 +21,6 @@ import structlog
 
 from taskq.actor_config import normalize_retention_days
 from taskq.backend._batch_sql import open_member_where
-from taskq.backend._dlq_read import (
-    _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE as _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE,  # Why: re-exported so the sweep's statement bundle stays in one place; the definition lives in taskq.backend because the backend's dead_letter_summary read executes the same text and taskq.backend may not import taskq.worker.
-)
 from taskq.backend._protocol import Backend, ConnLike
 from taskq.backend._retention_floor import retention_policy_floor
 from taskq.backend._sql_templates import COPY_FROM_COLUMNS
@@ -44,6 +41,9 @@ from taskq.constants import (
     WF_ON_TERMINAL_PENDING_KEY,
     require_schema,
     validate_positive,
+)
+from taskq.dlq import (
+    _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE as _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE,  # pyright: ignore[reportPrivateUsage]  # Why: re-exported so the sweep's statement bundle stays in one place; the definition lives in the driver-free taskq.dlq so the backend read and taskq.insights execute the same text.
 )
 from taskq.obs import (
     get_logger,

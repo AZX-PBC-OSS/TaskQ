@@ -1,0 +1,41 @@
+{# A queue's triage verdicts as badges: the one rendering of the shared verdict
+   vocabulary in `taskq.web.admin._verdicts`, so a queue reads the same way on
+   the uncapped insights table and on the fleet console. The helper decides what
+   the queue's state MEANS; this macro only decides how it looks.
+
+   Each badge carries `data-verdict`, the stable hook the page contracts are
+   pinned through. A healthy queue passes an empty list and renders nothing at
+   all (the caller renders its own empty marker). An unlabelled verdict would be
+   a silent missing alarm, so an id this macro does not know renders as a
+   neutral badge carrying the id itself rather than being dropped. #}
+
+{% macro queue_verdict_badges(verdicts, utilization=none, paused_at=none) %}
+{% for verdict in verdicts %}
+{% if verdict == 'paused' %}
+<span data-verdict="paused" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+      title="{% if paused_at %}paused at {{ paused_at | iso_attr }}: {% endif %}new claims are stopped while running jobs finish, so a rising depth here is expected rather than starvation">
+    <span class="w-1.5 h-1.5 rounded-full bg-slate-400"></span> Paused
+</span>
+{% elif verdict == 'promotion-stalled' %}
+<span data-verdict="promotion-stalled" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300"
+      title="scheduled work whose due time has passed by more than five minutes is still unpromoted: a single-snapshot signal, so confirm it on the next one">
+    <span class="w-1.5 h-1.5 rounded-full bg-amber-500"></span> Promotion stalled
+</span>
+{% elif verdict == 'unservable' %}
+<span data-verdict="unservable" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300"
+      title="due work with nothing that can serve it: no live worker subscribes the queue, no actor routes to it, or every routed actor is capped at zero">
+    <span class="w-1.5 h-1.5 rounded-full bg-red-500"></span> Unservable
+</span>
+{% elif verdict == 'over-capacity' %}
+<span data-verdict="over-capacity" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300"
+      title="utilization past the high-water mark: more due work than one full wave of capacity">
+    <span class="w-1.5 h-1.5 rounded-full bg-red-500"></span> Over capacity{% if utilization %} ({{ utilization }}){% endif %}
+</span>
+{% else %}
+<span data-verdict="{{ verdict }}" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300"
+      title="a verdict this view has no label for: the badge carries the raw verdict id so the alarm is never silently dropped">
+    <span class="w-1.5 h-1.5 rounded-full bg-slate-400"></span> {{ verdict }}
+</span>
+{% endif %}
+{% endfor %}
+{% endmacro %}

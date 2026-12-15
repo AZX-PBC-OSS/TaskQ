@@ -1,0 +1,44 @@
+{% extends "_base.html" %}
+{% set active_page = "fleet" %}
+
+{% block title %}Fleet overview - TaskQ Admin{% endblock %}
+
+{% block content %}
+<div class="space-y-4">
+  {# The page chrome sits outside the polled fragment: a poll tick swaps only
+     the snapshot metadata and data below, so it never destroys focus on the
+     window picker or the Pause link. #}
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <h2 class="text-xl font-semibold tracking-tight mb-2">Fleet overview</h2>
+    <div class="flex flex-wrap items-center gap-4">
+      {# The window picker: exactly the closed set the insights module
+         declares, and the same set /api/fleet accepts. There is no all-time
+         entry by design: on hypertables all-time is the archive retention. #}
+      <nav class="flex gap-1" aria-label="Fleet window">
+        {% for w in windows %}
+        <a href="{{ base_path }}/?window={{ w }}&amp;live={{ live }}"
+           {% if w == window %}aria-current="page"{% endif %}
+           class="px-2.5 py-1 text-xs font-medium rounded border transition-colors
+             {% if w == window %}
+             border-blue-500 text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-900/30
+             {% else %}
+             border-slate-300 dark:border-slate-600 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700
+             {% endif %}">{{ w }}</a>
+        {% endfor %}
+      </nav>
+      <nav class="flex gap-1" aria-label="Live refresh">
+        {% if live == "on" %}
+        <a href="{{ base_path }}/?window={{ window }}&amp;live=off"
+           class="px-2.5 py-1 text-xs font-medium rounded border border-slate-300 dark:border-slate-600 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors">Pause live updates</a>
+        {% else %}
+        <a href="{{ base_path }}/?window={{ window }}&amp;live=on"
+           class="px-2.5 py-1 text-xs font-medium rounded border border-blue-500 text-blue-600 dark:text-blue-400 bg-blue-50 dark:bg-blue-900/30">Resume live updates</a>
+        {% endif %}
+      </nav>
+    </div>
+  </div>
+
+  {# The body partial alone answers an htmx poll tick. #}
+  {% include "_partials/fleet_body.html" %}
+</div>
+{% endblock %}

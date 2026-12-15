@@ -349,6 +349,7 @@ def test_base_template_contains_navigation_links(
     """DoD: nav contains links to all required pages."""
     html = _render_base(monkeypatch=monkeypatch, pool=stub_pool)
     for path in [
+        "/",
         "/queues",
         "/jobs",
         "/history",

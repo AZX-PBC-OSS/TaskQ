@@ -87,10 +87,10 @@ class _RecordingConnection(StubConnection):
         self.transaction_depth = 0
         self.max_transaction_depth = 0
 
-    def transaction(self) -> Any:
+    def transaction(self, **kwargs: Any) -> Any:
         self.transaction_depth += 1
         self.max_transaction_depth = max(self.max_transaction_depth, self.transaction_depth)
-        return super().transaction()
+        return super().transaction(**kwargs)
 
     async def execute(self, query: str, *args: object) -> str:
         self.execute_calls.append((query, args))

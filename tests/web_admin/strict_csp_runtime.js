@@ -9,21 +9,28 @@
  *
  * The harness reports observable facts (what the theme became, which prompts
  * were asked, which URLs were fetched, which directives resolved); the
- * assertions live in tests/web_admin/test_csp_runtime.py. Only the DOM is
- * stubbed: loading a DOM implementation would mean a new dependency, and the
- * behaviours under proof are the scripts' own.
+ * assertions live in tests/web_admin/test_csp_runtime.py. Most scenarios use
+ * small DOM doubles. The Fleet poll scenario uses the existing jsdom dependency
+ * to exercise htmx's real swap and focus behaviour instead.
  *
  * Usage:
  *   node --disallow-code-generation-from-strings strict_csp_runtime.js \
- *        <scenario> '<payload-json>'
+ *        <scenario> ['<payload-json>']
  *
- * Scenarios: chrome, alpine, realtime, workflows, no-config.
+ * When the payload argument is omitted, the JSON payload is read from stdin
+ * so large rendered pages (such as a 200-row fleet table) never trip Linux's
+ * 128 KiB per-argument MAX_ARG_STRLEN limit.
+ *
+ * Scenarios: chrome, alpine, realtime, workflows, fleet-poll, no-config.
  */
 
+const fs = require("fs");
 const path = require("path");
 
 const SCENARIO = process.argv[2];
-const PAYLOAD = JSON.parse(process.argv[3] || "{}");
+const RAW_PAYLOAD =
+    process.argv[3] !== undefined ? process.argv[3] : fs.readFileSync(0, "utf8");
+const PAYLOAD = JSON.parse(RAW_PAYLOAD.trim() || "{}");
 const STATIC_DIR = PAYLOAD.staticDir;
 
 const report = { scenario: SCENARIO, errors: [] };
@@ -697,6 +704,89 @@ function workflowsScenario() {
     };
 }
 
+// ── htmx: focus survives the Fleet console's own outerHTML swap ─────────
+
+function fleetPollScenario() {
+    const { JSDOM } = require("jsdom");
+    const dom = new JSDOM(PAYLOAD.html, {
+        url: "http://admin.test/",
+        pretendToBeVisual: true,
+        runScripts: "outside-only",
+    });
+    const domWindow = dom.window;
+    // The swap API is under test, not htmx's XPath-based boot processing.
+    // Keep that separate subsystem out of this jsdom-only scenario.
+    domWindow.document.evaluate = () => ({ iterateNext: () => null });
+    domWindow.XPathEvaluator = class {
+        createExpression() {
+            return { evaluate: () => ({ iterateNext: () => null }) };
+        }
+    };
+    // Execute in the browser's own global scope: CommonJS wraps the htmx
+    // IIFE instead of publishing window.htmx. This scenario checks DOM swap
+    // behaviour, not the no-codegen policy asserted by the other scenarios.
+    domWindow.eval(fs.readFileSync(path.join(STATIC_DIR, "htmx.min.js"), "utf8"));
+    const htmx = domWindow.htmx;
+    const details = domWindow.document.querySelector("details");
+    if (details) details.open = true;
+    const scroll = domWindow.document.getElementById("fleet-queue-scroll");
+    if (scroll) {
+        scroll.scrollLeft = 40;
+    }
+    const focusTargetId = PAYLOAD.focusTargetId || "fleet-queue-scroll";
+    const focusTarget = domWindow.document.getElementById(focusTargetId);
+    if (focusTarget) {
+        focusTarget.focus();
+    }
+    const focusedBefore = domWindow.document.activeElement.id;
+    const truncationStateBefore = domWindow.document
+        .getElementById("fleet-queue-truncation-state")
+        ?.getAttribute("data-truncated");
+    htmx.swap(
+        "#fleet-body",
+        PAYLOAD.refreshed,
+        { swapStyle: "outerHTML" },
+        { select: "#fleet-body" }
+    );
+    const sameFocusNodeAfter =
+        focusTarget !== null && domWindow.document.activeElement === focusTarget;
+    const truncationStateAfter = domWindow.document
+        .getElementById("fleet-queue-truncation-state")
+        ?.getAttribute("data-truncated");
+    let truncationStateAfterSecond = null;
+    if (PAYLOAD.refreshedSecond) {
+        htmx.swap(
+            "#fleet-body",
+            PAYLOAD.refreshedSecond,
+            { swapStyle: "outerHTML" },
+            { select: "#fleet-body" }
+        );
+        truncationStateAfterSecond = domWindow.document
+            .getElementById("fleet-queue-truncation-state")
+            ?.getAttribute("data-truncated");
+    }
+    const firstFailedCell = domWindow.document.querySelector("details tbody tr td:nth-child(2)");
+    const firstPendingCell = domWindow.document.querySelector(
+        "#fleet-queue-scroll tbody tr td:nth-child(2)"
+    );
+    return {
+        scrollPresent: scroll !== null,
+        scrollTabIndex: scroll ? scroll.getAttribute("tabindex") : null,
+        focusedBefore,
+        focusedAfter: domWindow.document.activeElement.id,
+        sameFocusNodeAfter,
+        activeTagAfter: domWindow.document.activeElement.tagName,
+        detailsOpenAfter: details ? domWindow.document.querySelector("details").open : null,
+        firstFailedAfter: firstFailedCell ? firstFailedCell.textContent.trim() : null,
+        firstPendingAfter: firstPendingCell ? firstPendingCell.textContent.trim() : null,
+        scrollLeftAfter: domWindow.document.getElementById("fleet-queue-scroll").scrollLeft,
+        bodyPresent: domWindow.document.getElementById("fleet-body") !== null,
+        truncationStateBefore,
+        truncationStateAfter,
+        truncationStateAfterSecond,
+    };
+}
+
 // ── admin.js: the page that carries no config island ────────────────────
 
 function noConfigScenario() {
@@ -720,6 +810,7 @@ const scenarios = {
     alpine: alpineScenario,
     realtime: realtimeScenario,
     workflows: workflowsScenario,
+    "fleet-poll": fleetPollScenario,
     "no-config": noConfigScenario,
 };
 

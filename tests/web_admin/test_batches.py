@@ -47,6 +47,7 @@ class _BatchRowsAcquire(StubAcquireContext):
 
 class _BatchRowsConnection(StubConnection):
     def __init__(self, rows: list[StubRecord]) -> None:
+        super().__init__()
         self._rows = rows
 
     async def fetch(self, query: str, *args: object) -> list[StubRecord]:

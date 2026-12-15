@@ -328,6 +328,7 @@ _CSP_SCRIPTS: dict[str, object] = {
 #: proof until it is audited here; the runtime proof reuses the same URLs to
 #: feed each page's JSON islands to the scripts that consume them.
 STRICT_CSP_ROUTE_URLS: dict[str, str] = {
+    "/": "/",
     "/queues": "/queues",
     "/queues/{queue:path}": "/queues/default",
     "/jobs": "/jobs",

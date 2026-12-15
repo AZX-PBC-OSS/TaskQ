@@ -96,3 +96,26 @@
 .dark .theme-toggle-moon { display: inline; }
 .job-row { transition: background-color 0.3s ease; }
 .progress-bar { transition: width 0.4s ease; }
+
+/* ── the fleet console's failure-trend bars ──────────────────────
+   Nine quantized heights selected by data-level, so each bar's size comes
+   from this compiled rule rather than an inline style attribute, which a
+   strict host style-src 'self' blocks. Level 0 is the zero-failure
+   baseline: a bucket with no failures still reads as a present, flat bar
+   instead of an empty gap. The tallest step matches the chart's h-24 well. */
+.fleet-trend-bar { height: 2px; }
+.fleet-trend-bar[data-level="1"] { height: 0.75rem; }
+.fleet-trend-bar[data-level="2"] { height: 1.5rem; }
+.fleet-trend-bar[data-level="3"] { height: 2.25rem; }
+.fleet-trend-bar[data-level="4"] { height: 3rem; }
+.fleet-trend-bar[data-level="5"] { height: 3.75rem; }
+.fleet-trend-bar[data-level="6"] { height: 4.5rem; }
+.fleet-trend-bar[data-level="7"] { height: 5.25rem; }
+.fleet-trend-bar[data-level="8"] { height: 6rem; }
+
+/* ── the fleet console's queue-truncation notice ───────────────────
+   Visibility keys off a sibling OOB state span so the notice and its Insights
+   link stay untouched in the DOM across poll ticks (preserving keyboard focus)
+   while toggling cleanly when the fleet crosses the 200-queue ceiling. */
+.fleet-truncation-notice { display: none; }
+#fleet-queue-truncation-state[data-truncated="true"] + .fleet-truncation-notice { display: block; }

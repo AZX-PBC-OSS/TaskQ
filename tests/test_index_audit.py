@@ -7,8 +7,9 @@ taskq.backend._sweeps / taskq.worker.cron_loop:
 
 1. Migration pins - the audited indexes exist, are VALID, the
    retired single-column worker key is absent, and a re-run is a clean
-   no-op. The audit set spans the cancel/cascade round (01.00.06_01) and
-   the triage round (01.00.51); the transactional 01.00.06_01 ledger
+   no-op. The audit set spans the cancel/cascade round (01.00.06_01),
+   the triage round (01.00.51) and the archive failure-history index
+   (01.00.56_01); the transactional 01.00.06_01 ledger
    record is pinned too (plain CREATE INDEX by deliberate choice: the
    CONCURRENTLY form deadlocks with the migration advisory lock - see the
    migration header).
@@ -79,6 +80,9 @@ from taskq.constants import (
     RECLAIM_OUTBOX_RETENTION_MULTIPLIER,
     WF_ON_TERMINAL_PENDING_KEY,
 )
+from taskq.insights import (
+    _build_failure_summary_sql,  # pyright: ignore[reportPrivateUsage]  # Why: same as above - pin the production failure statement, not a copy that could drift from it.
+)
 from taskq.worker._leader_shared import (
     _ARCHIVE_CANDIDATE_ACTOR_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: same as above - pin the production statement, not a copy.
     _ARCHIVE_CANDIDATE_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: same.
@@ -105,6 +109,7 @@ _AUDIT_INDEXES = (
     "job_attempts_worker_started_idx",
     "jobs_error_class_seam_idx",
     "jobs_archive_error_class_seam_idx",
+    "jobs_archive_status_finished_at_idx",
 )
 
 #: Indexes a shipped migration deliberately retires. The migration pins assert
@@ -417,6 +422,55 @@ async def test_partition_held_index_has_the_planned_shape(pg_dsn: str) -> None:
                 "a reader repeating the planned predicate would then not be served "
                 f"by this index. Predicate: {predicate}"
             )
+    finally:
+        await _drop_schema(conn, schema)
+        await conn.close()
+
+
+async def test_archive_failure_index_has_the_planned_shape(pg_dsn: str) -> None:
+    """Migration 01.00.56_01 builds the archived failure-history index as planned.
+
+    The failure reads seek the status class and the ``finished_at`` window, so
+    both are keys and the definition needs no partial predicate, no included
+    column, and no literal of the schema's status enum: a predicate naming
+    enum literals cannot be rebuilt when the hypertable disable path retypes
+    the status column across its schema move. This pin fails if the
+    migration's key order or definition drifts from the access shape the
+    failure reads share with the live table's ``jobs_finished_at_idx``.
+    """
+    schema = f"idx_audit_failure_shape_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _drop_schema(conn, schema)
+        await migrate_mod.apply_pending(conn, schema=schema)
+
+        row = await conn.fetchrow(
+            """
+            SELECT ix.indisvalid AS valid,
+                   ix.indnkeyatts::int AS key_columns,
+                   ix.indnatts::int AS total_columns,
+                   ARRAY(
+                       SELECT pg_get_indexdef(ix.indexrelid, position, true)
+                       FROM generate_series(1, ix.indnatts::int) AS position
+                   ) AS columns,
+                   pg_get_expr(ix.indpred, ix.indrelid) AS predicate
+            FROM pg_index ix
+            JOIN pg_class i ON i.oid = ix.indexrelid
+            JOIN pg_namespace n ON n.oid = i.relnamespace
+            WHERE n.nspname = $1 AND i.relname = 'jobs_archive_status_finished_at_idx'
+            """,
+            schema,
+        )
+        assert row is not None, "01.00.56_01 did not build jobs_archive_status_finished_at_idx"
+        assert row["valid"] is True, "the archive failure index is INVALID"
+        assert row["key_columns"] == 2
+        assert row["total_columns"] == 2, "both columns are keys; nothing is included"
+        assert list(row["columns"]) == ["status", "finished_at"]
+        assert row["predicate"] is None, (
+            "the archive failure index must stay unconditional: an enum literal in "
+            "its predicate cannot be rebuilt when the hypertable disable path "
+            f"retypes the status column. Predicate: {row['predicate']}"
+        )
     finally:
         await _drop_schema(conn, schema)
         await conn.close()
@@ -1740,6 +1794,303 @@ async def test_error_class_facet_rides_the_error_class_leading_partial_indexes(
                 f"the {relation} branch did not scan an error_class-leading "
                 f"partial index index-only: {flat!r}"
             )
+    finally:
+        await conn.close()
+
+
+# ── 2c. archive failure-history plan pins ──────────────────────────
+#
+# The fleet's failure summary and failure trend count the archived jobs that
+# ended failed or crashed over a bounded finished_at window, unioned with the
+# live table's own slice of the same window. Both branches are served by the
+# same access shape - equality on the status class, the window as the range -
+# because the archive's own (finished_at) key carries no status and so would
+# heap-fetch every archived succeeded row the window covers. The live table's
+# jobs_finished_at_idx has that shape from 01.00.17_01; 01.00.56_01 gives the
+# archive its own (status, finished_at). The corpus below is success-heavy
+# with failures both inside and past the widest window, so both the access
+# path and the window bound are measurable.
+
+_FAILURE_WINDOW = timedelta(days=7)
+_FAILURE_ARCHIVE_SUCCEEDED = 40_000
+_FAILURE_ARCHIVE_IN_WINDOW = 1_200
+_FAILURE_ARCHIVE_PAST_WINDOW = 1_500
+_FAILURE_LIVE_SUCCEEDED = 20_000
+_FAILURE_LIVE_IN_WINDOW = 400
+_FAILURE_LIVE_PAST_WINDOW = 300
+#: The in-window failure slices: one crashed row per six archived (per four
+#: live) failure rows, so the expected counts follow from the seed arithmetic.
+_FAILURE_ARCHIVE_CRASHED = _FAILURE_ARCHIVE_IN_WINDOW // 6
+_FAILURE_LIVE_CRASHED = _FAILURE_LIVE_IN_WINDOW // 4
+#: What the windowed count must answer: the live and archived in-window failure
+#: rows together, with the past-window failures and every succeeded row out.
+_FAILURE_IN_WINDOW_CRASHED = _FAILURE_ARCHIVE_CRASHED + _FAILURE_LIVE_CRASHED
+_FAILURE_IN_WINDOW_FAILED = (_FAILURE_ARCHIVE_IN_WINDOW - _FAILURE_ARCHIVE_CRASHED) + (
+    _FAILURE_LIVE_IN_WINDOW - _FAILURE_LIVE_CRASHED
+)
+#: In-window ages stay under a week; the past-window slice starts just past
+#: twice that, so neither the current nor the prior window can count it.
+_FAILURE_IN_WINDOW_MINUTES = 10_000
+_FAILURE_PAST_WINDOW_MINUTES = 20_161
+
+
+def _failure_window_sql(schema: str) -> str:
+    """The fleet's current-versus-prior failure summary, rendered by
+    :mod:`taskq.insights` (the production statement, never a restated copy).
+
+    Its population is ``jobs UNION ALL jobs_archive`` filtered to the literal
+    failure class over ``2 x $1``, so both plan pins are measured against the
+    bound the shipped read actually carries.
+    """
+    return _build_failure_summary_sql(schema)
+
+
+_ARCHIVE_COLUMNS = (
+    "id",
+    "actor",
+    "queue",
+    "payload",
+    "max_attempts",
+    "retry_kind",
+    "status",
+    "priority",
+    "scheduled_at",
+    "schedule_to_close",
+    "finished_at",
+    "archived_at",
+    "expire_at",
+    "metadata",
+    "payload_schema_ver",
+)
+
+
+def _assert_failure_window_branch(
+    plan: dict[str, Any], relation: str, index: str, expected_rows: int
+) -> None:
+    """*relation* answers its branch of the failure window through *index*
+    alone: one index-only two-branch seek, the failure class and the window
+    both as Index Conds, and exactly the in-window failure rows visited - no
+    sequential scan, no post-scan filter, and (with the visibility map
+    complete) no heap access that would fetch the window's succeeded rows."""
+    nodes = _plan_nodes(plan)
+    relation_nodes = [node for node in nodes if node.get("Relation Name") == relation]
+    assert relation_nodes, f"{relation} is not in the plan at all: {nodes!r}"
+    assert not [node for node in relation_nodes if node.get("Node Type") == "Seq Scan"], (
+        f"the {relation} failure window fell back to a sequential scan: {relation_nodes!r}"
+    )
+    matching = [node for node in relation_nodes if node.get("Index Name") == index]
+    assert matching, f"{relation} is not read through {index}: {relation_nodes!r}"
+    (scan,) = matching
+    assert scan.get("Node Type") == "Index Only Scan", (
+        f"the {relation} failure window is not index-only over {index}: {scan!r}"
+    )
+    cond = str(scan.get("Index Cond", ""))
+    assert all(key in cond for key in ("status", "finished_at", "statement_timestamp()")), (
+        f"the failure class and the window are not both Index Conds on {index}; a "
+        f"bound that only appears as a Filter walks the whole population: {scan!r}"
+    )
+    assert float(scan["Actual Rows"]) * int(scan.get("Actual Loops", 1)) == expected_rows, (
+        f"the {relation} branch visited rows beyond the window's failures; "
+        f"succeeded rows must never be scanned: {scan!r}"
+    )
+    assert int(scan.get("Heap Fetches", 0)) == 0, (
+        f"the {relation} branch heap-fetched rows: {scan!r}"
+    )
+    assert float(scan.get("Rows Removed by Filter", 0)) == 0, (
+        f"the {relation} branch filter-walked rows outside the window or the "
+        f"failure class instead of seeking them: {scan!r}"
+    )
+
+
+@pytest.fixture(scope="module")
+async def failure_window_schema(pg_dsn: str) -> Any:
+    """Throwaway schema with a success-heavy terminal history on both tables.
+
+    Succeeded rows spread uniformly over thirty days keep the finished_at
+    histogram realistic while the failure populations sit inside the window
+    and (for the older slice) past twice its width, so the pins can separate
+    the access path from the bound.
+    """
+    schema = f"idx_audit_failure_{new_base62()}".lower()
+    assert _IDENT_RE.match(schema)
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _drop_schema(conn, schema)
+        await migrate_mod.apply_pending(conn, schema=schema)
+        # Durable commits so the VACUUM below can complete the visibility map
+        # that the index-only pins are priced against, as in audit_schema.
+        await conn.execute("SET synchronous_commit = on")
+
+        now = datetime.now(UTC)
+
+        def aged(minutes: int) -> datetime:
+            return now - timedelta(minutes=minutes)
+
+        def live_row(status: str, finished: datetime) -> tuple[object, ...]:
+            return (
+                new_uuid(),
+                "hist.actor",
+                "default",
+                '{"v": 1}',
+                status,
+                finished,
+                3,
+                "transient",
+            )
+
+        def archive_row(status: str, finished: datetime) -> tuple[object, ...]:
+            return (
+                new_uuid(),
+                "hist.actor",
+                "default",
+                '{"v": 1}',
+                3,
+                "transient",
+                status,
+                0,
+                finished,
+                finished,
+                finished,
+                finished,
+                finished + timedelta(days=365),
+                "{}",
+                1,
+            )
+
+        live_rows = [
+            live_row("succeeded", aged(i % 43_200)) for i in range(_FAILURE_LIVE_SUCCEEDED)
+        ]
+        live_rows += [
+            live_row(
+                "crashed" if i % 4 == 0 else "failed",
+                aged((i * 7) % _FAILURE_IN_WINDOW_MINUTES),
+            )
+            for i in range(_FAILURE_LIVE_IN_WINDOW)
+        ]
+        live_rows += [
+            live_row("failed", aged(_FAILURE_PAST_WINDOW_MINUTES + i % 5_000))
+            for i in range(_FAILURE_LIVE_PAST_WINDOW)
+        ]
+        await conn.copy_records_to_table(
+            "jobs",
+            schema_name=schema,
+            columns=[
+                "id",
+                "actor",
+                "queue",
+                "payload",
+                "status",
+                "finished_at",
+                "max_attempts",
+                "retry_kind",
+            ],
+            records=live_rows,
+        )
+
+        archive_rows = [
+            archive_row("succeeded", aged(i % 43_200)) for i in range(_FAILURE_ARCHIVE_SUCCEEDED)
+        ]
+        archive_rows += [
+            archive_row(
+                "crashed" if i % 6 == 0 else "failed",
+                aged((i * 7) % _FAILURE_IN_WINDOW_MINUTES),
+            )
+            for i in range(_FAILURE_ARCHIVE_IN_WINDOW)
+        ]
+        archive_rows += [
+            archive_row("failed", aged(_FAILURE_PAST_WINDOW_MINUTES + i % 5_000))
+            for i in range(_FAILURE_ARCHIVE_PAST_WINDOW)
+        ]
+        await conn.copy_records_to_table(
+            "jobs_archive",
+            schema_name=schema,
+            columns=list(_ARCHIVE_COLUMNS),
+            records=archive_rows,
+        )
+
+        await vacuum_until_all_visible(conn, schema, "jobs")
+        await vacuum_until_all_visible(conn, schema, "jobs_archive")
+        yield schema
+    finally:
+        await _drop_schema(conn, schema)
+        await conn.close()
+
+
+async def test_archived_failure_window_rides_the_status_composite_index(
+    failure_window_schema: str, pg_dsn: str
+) -> None:
+    """The archive branch of a windowed failure count rides
+    jobs_archive_status_finished_at_idx and visits exactly the window's
+    failures.
+
+    The two-branch seek is what keeps a success-heavy archive cheap: the
+    failure class is an index condition and the window is the range, so the
+    archive's succeeded rows are neither visited nor fetched from the heap.
+    The exact counts prove the bound itself: failures older than the window are
+    not counted, and the succeeded rows inside it are not either.
+    """
+    schema = failure_window_schema
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        plan = await _explain_json(conn, _failure_window_sql(schema), _FAILURE_WINDOW, analyze=True)
+        _assert_failure_window_branch(
+            plan, "jobs_archive", "jobs_archive_status_finished_at_idx", _FAILURE_ARCHIVE_IN_WINDOW
+        )
+
+        window = await conn.fetchrow(_failure_window_sql(schema), _FAILURE_WINDOW)
+        assert window is not None
+        assert (window["current_failed"], window["current_crashed"]) == (
+            _FAILURE_IN_WINDOW_FAILED,
+            _FAILURE_IN_WINDOW_CRASHED,
+        )
+        assert (window["prior_failed"], window["prior_crashed"]) == (0, 0), (
+            "failures past twice the window must not be counted"
+        )
+    finally:
+        await conn.close()
+
+
+async def test_live_failure_window_rides_the_finished_at_composite_index(
+    failure_window_schema: str, pg_dsn: str
+) -> None:
+    """The live branch of the same window rides jobs_finished_at_idx with the
+    failure class and the window both as Index Conds, visiting only the
+    window's live failures and never adding an index to the hot table."""
+    schema = failure_window_schema
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        plan = await _explain_json(conn, _failure_window_sql(schema), _FAILURE_WINDOW, analyze=True)
+        _assert_failure_window_branch(plan, "jobs", "jobs_finished_at_idx", _FAILURE_LIVE_IN_WINDOW)
+    finally:
+        await conn.close()
+
+
+async def test_failure_window_generic_plan_rides_the_status_composite_indexes(
+    failure_window_schema: str, pg_dsn: str
+) -> None:
+    """A long-lived connection's generic plan keeps both window branches
+    index-only and bounded to their in-window failures.
+
+    The interval remains a bind parameter when the plancache stops inlining
+    it. Neither branch may fall back to the archive's finished_at-only index
+    or a sequential scan, which would visit the success-heavy population.
+    """
+    schema = failure_window_schema
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await conn.execute(
+            f"PREPARE taskq_failure_window (interval) AS {_failure_window_sql(schema)}"
+        )
+        await conn.execute("SET plan_cache_mode = force_generic_plan")
+        for _ in range(_PREPARE_WARMUPS):
+            await conn.execute("EXECUTE taskq_failure_window (interval '7 days')")
+        plan = await _explain_json(
+            conn, "EXECUTE taskq_failure_window (interval '7 days')", analyze=True
+        )
+        _assert_failure_window_branch(
+            plan, "jobs_archive", "jobs_archive_status_finished_at_idx", _FAILURE_ARCHIVE_IN_WINDOW
+        )
+        _assert_failure_window_branch(plan, "jobs", "jobs_finished_at_idx", _FAILURE_LIVE_IN_WINDOW)
     finally:
         await conn.close()
 

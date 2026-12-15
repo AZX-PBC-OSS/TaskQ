@@ -1,0 +1,219 @@
+{# The fleet console's polled data fragment. The #fleet-body wrapper carries
+   the snapshot's read instant, cards and trend chart, and the poll attributes
+   only in real-time mode with live updates on; polling mode keeps the meta
+   refresh as the page's single transport, and the pause toggle suppresses both
+   so a frozen page stays frozen with no JavaScript at all (WCAG 2.2.2
+   pause/resume). The page heading, window picker and pause link stay in
+   fleet.html, outside the swapped subtree, so a poll tick never destroys the
+   focus of an operator who is tabbing to a control (WCAG 2.4.3). The
+   interactive tables follow the wrapper as siblings and refresh through
+   hx-swap-oob, so an open details element, keyboard focus and horizontal
+   reading position all survive each tick. #}
+{% from "_partials/verdict_badges.html" import queue_verdict_badges %}
+<div id="fleet-body" class="space-y-4"
+     {% if realtime_mode | default("polling") == "realtime" and live == "on" %}hx-get="{{ base_path }}/?window={{ window }}&amp;live=on"
+     hx-trigger="every {{ poll_interval_ms }}ms"
+     hx-select="#fleet-body"
+     hx-swap="outerHTML"
+     hx-target="#fleet-body"{% endif %}>
+  <p class="text-xs text-slate-500 dark:text-slate-400">
+    Snapshot read <time datetime="{{ as_of | iso_attr }}" title="{{ as_of | iso_attr }}">{{ as_of | time_ago }}</time>, cached up to {{ cache_ttl_label }}.
+    Every window is the trailing <strong>{{ window }}</strong> against the prior <strong>{{ window }}</strong>, measured on the database clock.
+    {% if live == "off" %}
+    <strong class="text-amber-700 dark:text-amber-300" role="status">Live updates are paused</strong>: this page will not refresh until you resume them.
+    {% endif %}
+  </p>
+
+  {# ── Key indicators ─────────────────────────────────────────────── #}
+  <div class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+    <section class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-4" aria-labelledby="fleet-failures-heading">
+      <h3 id="fleet-failures-heading" class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">Failures ({{ window }})</h3>
+      <p class="mt-1 text-2xl font-semibold">
+        {{ failures.current.failed }}<span class="text-sm font-normal text-slate-500 dark:text-slate-400"> failed</span><span class="text-slate-300 dark:text-slate-600"> &middot; </span>{{ failures.current.crashed }}<span class="text-sm font-normal text-slate-500 dark:text-slate-400"> crashed</span>
+      </p>
+      <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">Prior {{ window }}: {{ failures.prior.failed }} failed, {{ failures.prior.crashed }} crashed</p>
+    </section>
+
+    <section class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-4" aria-labelledby="fleet-latency-heading">
+      <h3 id="fleet-latency-heading" class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">Claim latency</h3>
+      {% if claim_latency.worst_clean_p95 %}
+      <p class="mt-1 text-2xl font-semibold">{{ claim_latency.worst_clean_p95 }}</p>
+      <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+        worst clean p95 on <span class="font-mono">{{ claim_latency.worst_clean_p95_queue }}</span>
+      </p>
+      {% else %}
+      <p class="mt-1 text-2xl font-semibold text-slate-400 dark:text-slate-500">&mdash;</p>
+      <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">No clean samples in this window, so there is no p95 to report.</p>
+      {% endif %}
+      <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{{ claim_latency.clean_count }} clean, {{ claim_latency.deferred_count }} deferred samples</p>
+    </section>
+
+    <section class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-4" aria-labelledby="fleet-dlq-heading">
+      <h3 id="fleet-dlq-heading" class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">Dead letters</h3>
+      <p class="mt-1 text-2xl font-semibold">{{ dead_letters.open_count }}{% if dead_letters.depth_capped %}<span class="text-sm font-normal text-amber-700 dark:text-amber-300">+</span>{% endif %}</p>
+      <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+        {% if dead_letters.depth_capped %}
+        open episodes, a sampled floor: the read stops at its cap, so the queue is at least this deep
+        {% else %}
+        open episodes
+        {% endif %}
+      </p>
+      <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+        {% if dead_letters.oldest_open_at %}
+        Oldest open <time datetime="{{ dead_letters.oldest_open_at | iso_attr }}">{{ dead_letters.oldest_open_age }} ago</time>
+        {% else %}
+        No open episodes.
+        {% endif %}
+      </p>
+    </section>
+
+    <section class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-4" aria-labelledby="fleet-queues-heading">
+      <h3 id="fleet-queues-heading" class="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">Queues</h3>
+      <p class="mt-1 text-2xl font-semibold">{{ queue_count }}</p>
+      <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+        on this page{% if queues_truncated %}, a bounded page: the rest of the fleet is cut at 200 rows{% endif %}
+      </p>
+      <p class="mt-1 text-xs text-slate-500 dark:text-slate-400">{{ faulty_queue_count }} with at least one verdict</p>
+    </section>
+  </div>
+
+  {# ── Failure trend ──────────────────────────────────────────────── #}
+  <section aria-labelledby="fleet-trend-heading">
+    <h3 id="fleet-trend-heading" class="text-sm font-semibold text-slate-800 dark:text-slate-200 mb-2">Failure trend</h3>
+    <p class="text-xs text-slate-500 dark:text-slate-400 mb-2">
+      Terminal failures and crashes per bucket across the current and prior {{ window }} windows. The bars are decorative and air-gapped:
+      their heights are compiled CSS steps keyed off a quantized level, never an inline style, and the table in the
+      expanded details carries the same numbers for assistive technology and for reading exact values.
+    </p>
+    {% if trend %}
+    <figure class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-4">
+      <div class="flex items-end gap-0.5 h-24" aria-hidden="true">
+        {% for bucket in trend %}
+        <div class="flex-1 flex flex-col justify-end h-full">
+          <div class="fleet-trend-bar w-full rounded-t bg-red-500 dark:bg-red-400" data-level="{{ bucket.level }}"
+               title="{{ bucket.bucket_label }}: {{ bucket.failed }} failed, {{ bucket.crashed }} crashed"></div>
+        </div>
+        {% endfor %}
+      </div>
+      <figcaption class="mt-2 text-xs text-slate-500 dark:text-slate-400">
+        Oldest bucket on the left, the newest on the right. Heights are relative to this snapshot's busiest bucket, so compare shape within one chart rather than across refreshes; the table below carries the exact failed and crashed counts.
+      </figcaption>
+    </figure>
+    {% else %}
+    <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-8 text-center">
+      <p class="text-slate-500 dark:text-slate-400 text-sm">No failure buckets in the current or prior {{ window }} window.</p>
+    </div>
+    {% endif %}
+  </section>
+</div>
+
+{# The interactive tables follow the polled wrapper as siblings: the tick
+   replaces #fleet-body and refreshes these in place through hx-swap-oob, so
+   an open details element, keyboard focus and horizontal scroll survive. #}
+{% if trend %}
+<details id="fleet-trend-details" class="mt-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg">
+  <summary id="fleet-trend-data-summary" class="px-4 py-2.5 text-xs font-medium cursor-pointer text-slate-600 dark:text-slate-300">Trend data table</summary>
+  <div id="fleet-trend-scroll" class="overflow-x-auto" role="region" aria-labelledby="fleet-trend-data-summary" tabindex="0">
+    <div id="fleet-trend-content" hx-swap-oob="innerHTML">
+    <table id="fleet-trend-table" class="w-full text-sm">
+      <caption class="sr-only">Failures and crashes per bucket across the current and prior {{ window }} windows</caption>
+      <thead>
+        <tr class="bg-slate-50 dark:bg-slate-800 border-y border-slate-200 dark:border-slate-700">
+          <th class="px-4 py-2.5 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Bucket start</th>
+          <th class="px-4 py-2.5 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Failed</th>
+          <th class="px-4 py-2.5 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Crashed</th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+      {% for bucket in trend %}
+        <tr class="even:bg-slate-50/50 dark:even:bg-slate-800/50">
+          <td class="px-4 py-2.5 font-mono text-xs"><time datetime="{{ bucket.bucket_start | iso_attr }}" title="{{ bucket.bucket_start | time_ago }}">{{ bucket.bucket_label }}</time></td>
+          <td class="px-4 py-2.5 font-mono text-xs">{{ bucket.failed }}</td>
+          <td class="px-4 py-2.5 font-mono text-xs">{{ bucket.crashed }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    </div>
+  </div>
+</details>
+{% endif %}
+
+  {# ── Queues ─────────────────────────────────────────────────────── #}
+  <section aria-labelledby="fleet-queue-table-heading">
+    <h3 id="fleet-queue-table-heading" class="text-sm font-semibold text-slate-800 dark:text-slate-200 mb-2">Queues needing attention</h3>
+    <p class="text-xs text-slate-500 dark:text-slate-400 mb-2">
+      Each queue's stored configuration, due work against the capacity that can serve it, and its triage verdicts.
+      The verdicts are the shared helper's reading, so a queue says the same thing here and on the insights page:
+      a paused queue shows only its pause, an uncapped-actor queue with a live worker is unbounded rather than unservable, and a healthy
+      queue renders no badge at all.
+    </p>
+    <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden">
+      <div id="fleet-queue-scroll" class="overflow-x-auto" role="region" aria-labelledby="fleet-queue-table-heading" tabindex="0">
+        <div id="fleet-queue-content" hx-swap-oob="innerHTML">
+        {% if queues %}
+        <table id="fleet-queue-table" class="w-full text-sm">
+          <thead>
+            <tr class="bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700">
+              <th class="px-4 py-2.5 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Queue</th>
+              <th class="px-4 py-2.5 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Pending (due / total)</th>
+              <th class="px-4 py-2.5 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Scheduled (due / total)</th>
+              <th class="px-4 py-2.5 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Running</th>
+              <th class="px-4 py-2.5 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Live workers</th>
+              <th class="px-4 py-2.5 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Capacity</th>
+              <th class="px-4 py-2.5 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Utilization</th>
+              <th class="px-4 py-2.5 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Slots (held / draining)</th>
+              <th class="px-4 py-2.5 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Clean p95</th>
+              <th class="px-4 py-2.5 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Verdict</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+          {% for q in queues %}
+            <tr class="even:bg-slate-50/50 dark:even:bg-slate-800/50 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors">
+              <td class="px-4 py-2.5">
+                <div class="font-medium">{{ q.queue }}</div>
+                <div class="text-xs text-slate-500 dark:text-slate-400">
+                  {% if q.mode %}{{ q.mode }}{% else %}no stored configuration{% endif %}{% if q.paused_at %} &middot; paused{% endif %}
+                </div>
+              </td>
+              <td class="px-4 py-2.5 font-mono text-xs">{{ q.due_pending }} / {{ q.pending }}</td>
+              <td class="px-4 py-2.5 font-mono text-xs">{{ q.due_scheduled }} / {{ q.scheduled }}</td>
+              <td class="px-4 py-2.5 font-mono text-xs">{{ q.running }}</td>
+              <td class="px-4 py-2.5 font-mono text-xs">{{ q.live_workers }}</td>
+              <td class="px-4 py-2.5 font-mono text-xs">
+                {{ q.effective_capacity }} effective
+                <div class="text-slate-500 dark:text-slate-400">
+                  {% if q.max_concurrent is not none %}cap {{ q.max_concurrent }}{% else %}uncapped{% endif %}{% if q.max_concurrent_per_key is not none %}, {{ q.max_concurrent_per_key }} per key{% endif %}
+                </div>
+              </td>
+              <td class="px-4 py-2.5 font-mono text-xs">
+                {% if q.utilization is not none %}{{ q.utilization }}{% else %}<span class="text-slate-400 dark:text-slate-500">&mdash;</span>{% endif %}
+              </td>
+              <td class="px-4 py-2.5 font-mono text-xs">{{ q.held_slots }} / {{ q.draining_slots }}</td>
+              <td class="px-4 py-2.5 font-mono text-xs">
+                {% if q.clean_p95 %}{{ q.clean_p95 }}{% else %}<span class="text-slate-400 dark:text-slate-500">&mdash;</span>{% endif %}
+              </td>
+              <td class="px-4 py-2.5">
+                {% if q.verdicts %}
+                {{ queue_verdict_badges(q.verdicts, q.utilization, q.paused_at) }}
+                {% else %}
+                <span class="text-xs text-slate-400 dark:text-slate-500">&mdash;</span>
+                {% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+        {% else %}
+        <div class="p-8 text-center">
+          <p class="text-slate-500 dark:text-slate-400 text-sm">No queues have active work or stored configuration.</p>
+        </div>
+        {% endif %}
+        </div>
+      </div>
+    </div>
+    <span id="fleet-queue-truncation-state" hx-swap-oob="outerHTML" data-truncated="{{ 'true' if queues_truncated else 'false' }}"></span>
+    <p id="fleet-queue-truncation" class="fleet-truncation-notice text-xs text-slate-500 dark:text-slate-400 mt-2">
+      This page carries the first 200 queues by triage rank; open <a id="fleet-queue-truncation-insights-link" href="{{ base_path }}/insights?window={{ window }}" class="underline">Insights</a> for the uncapped actionable view, or read <code>{{ base_path }}/api/fleet</code> for the bounded JSON contract.
+    </p>
+  </section>

@@ -1312,6 +1312,93 @@ WHERE n.nspname = '{schema}'
 ORDER BY t.tgname;
 ```
 
+## Archived failure history index (01.00.56)
+
+One pre-phase migration, forward-only, adds the access path behind windowed
+failure summaries and failure trends. No table, column, constraint, or existing
+writer changes; the new failure reads use the index through the planner.
+
+`01.00.56_01` builds `jobs_archive_status_finished_at_idx`:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_archive_status_finished_at_idx
+    ON "{schema}".jobs_archive (status, finished_at);
+```
+
+**Why.** Failure counts read `jobs UNION ALL jobs_archive` over a bounded
+`finished_at` window (a current window against the prior one, so up to twice
+the selected window). The live table is already served by `jobs_finished_at_idx`
+`(status, finished_at) INCLUDE (id)` from `01.00.17_01`: a two-branch B-tree
+seek with the window as an index condition, and no new index is added to it.
+The archive's existing `jobs_archive_finished_at_idx (finished_at)` carries no
+status, so every windowed read walked that index over the window and heap-fetched
+each archived row it covered - succeeded rows included - to discard them. A
+success-heavy archive, which is the normal case, paid for the whole terminal
+history of the window on every refresh.
+
+The new index gives the archive the same access shape the live table has:
+equality on the status class with the window as the range, both columns in the
+key, so vacuumed windowed counts can stay inside the index and never visit the
+archive's succeeded rows. It is deliberately **not** a partial index over the
+failure class. A predicate would embed literals of the schema's `job_status` enum, and
+the hypertable disable path moves this table between schemas and retypes that
+column from the staging schema's enum to this schema's: PostgreSQL rebuilds the
+index by re-evaluating its predicate and finds no equality operator between the
+two enum types, so the restore fails. The enum-to-text conversion is stable
+rather than immutable, so it cannot be used in a predicate either. The accepted
+cost is size: the index carries an entry for every archived row, succeeded rows
+included, so its one-time concurrent build and its per-row write amplification
+scale with the whole archive rather than the failure population. That is the
+price of a predicate-free definition the hypertable disable path can always
+rebuild.
+
+**Lock window.** The file is a single `CREATE INDEX CONCURRENTLY` statement
+(one statement per file, as the bundled-set doctrine requires), so it takes
+only `ShareUpdateExclusive` on `jobs_archive`: reads, writes, and the archive
+sweep proceed while it builds, and `ddl_lock_timeout` bounds the wait for that
+lock. An interrupted build leaves only an `INVALID` index, which the runner
+drops and rebuilds on the next run.
+
+**TimescaleDB.** `jobs_archive` is one of the tables
+a TimescaleDB deployment converts to a hypertable, and a hypertable rejects
+`CONCURRENTLY`, so the file declares `-- taskq:hypertable-fallback=blocking`.
+On an already-converted schema the apply builds the index on the parent and
+every chunk inside one transaction instead of failing the upgrade: that build
+holds a lock that queues writes to the archive for its duration, so schedule
+the `pre` phase for a quiet period if the archive is large. The run logs
+`migration-concurrently-downgraded` (warning) naming the table and index, and
+the ledger row keeps `use_transaction = false`.
+
+**Rolling deploys:** additive and unnamed by any code path - the planner uses
+it transparently once it exists - so no fleet ordering is required beyond
+applying `pre` before rolling (a worker refuses to boot with a pending `pre`
+migration).
+
+Vanilla-PostgreSQL fleets that pre-build indexes out of band can run the
+definition above with `CREATE INDEX CONCURRENTLY` before the migration; the
+`IF NOT EXISTS` then matches by name only, so verify the definition and
+`indisvalid` first rather than trusting the name.
+
+**Verifying:**
+
+```sql
+SELECT c.relname, pg_get_indexdef(i.indexrelid) AS definition, i.indisvalid
+FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = '{schema}'
+  AND c.relname = 'jobs_archive_status_finished_at_idx';
+```
+
+**Revert DDL:**
+
+```sql
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_archive_status_finished_at_idx;
+```
+
+On a converted hypertable use plain `DROP INDEX` instead, since the concurrent
+form is refused there.
+
 ## `BackendSettings.lock_lease` (embedder settings stand-ins)
 
 The `BackendSettings` protocol gained `lock_lease` (the claim lease the

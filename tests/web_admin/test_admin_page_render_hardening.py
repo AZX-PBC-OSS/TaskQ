@@ -44,7 +44,7 @@ from fastapi.testclient import TestClient
 
 from taskq.web.admin import create_router, setup_admin_state
 
-from . import StubBackend, StubRecord
+from . import RedisProbe, StubBackend, StubPool, StubRecord
 from .test_admin_page_render_pins import _ClockConn, _ClockPool
 
 pytestmark = [pytest.mark.fastapi]
@@ -89,8 +89,13 @@ _BATCH_ID = "00000000-0000-0000-0000-000000000001"
 _WORKER_ID = "00000000-0000-0000-0000-000000000002"
 
 
-def _make_client(pool: Any, *, base_path: str = "") -> TestClient:
-    bundle = create_router(pool, base_path=base_path, backend=StubBackend())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+def _make_client(pool: Any, *, base_path: str = "", redis_client: Any = None) -> TestClient:
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool and Redis boundary.
+        pool,
+        base_path=base_path,
+        backend=StubBackend(),
+        redis_client=redis_client,
+    )
     app = FastAPI()
     setup_admin_state(app, bundle)
     app.include_router(bundle.router)
@@ -259,6 +264,86 @@ def test_degraded_mode_refreshes_like_polling(
                 f"{page} owns its transport in every mode; a meta refresh "
                 f"alongside it in degraded mode is the double-fetch"
             )
+
+
+@pytest.mark.parametrize(
+    ("page", "expected_target"),
+    [
+        ("/queues", "/queues"),
+        ("/insights?window=1h&per_actor=true", "/insights?window=1h&per_actor=true"),
+    ],
+    ids=["queues", "insights-with-selections"],
+)
+def test_an_htmx_poll_hands_a_degraded_page_back_to_polling(
+    page: str, expected_target: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A realtime page whose Redis fails must navigate once to install the
+    polling transport; a fragment without ``hx-get`` would otherwise stop
+    every later refresh."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    redis = RedisProbe(reachable=True)
+    client = _make_client(
+        _ClockPool(_ClockConn(fetchrow=_job_row(_JOB_ID))),
+        redis_client=redis,
+    )
+    assert 'hx-trigger="every' in client.get(page).text
+    redis._reachable = False  # pyright: ignore[reportPrivateUsage]  # Why: the test double owns this reachability switch.
+    app = client.app
+    assert isinstance(app, FastAPI)
+    app.state.taskq_redis_health_cache.invalidate()
+
+    tick = client.get(page, headers={"HX-Request": "true"}, follow_redirects=False)
+
+    assert tick.status_code == 200
+    assert tick.headers["hx-redirect"] == expected_target
+    degraded = client.get(expected_target)
+    assert 'http-equiv="refresh"' in degraded.text
+    assert 'hx-trigger="every' not in degraded.text
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        "/queues",
+        "/insights?window=1h&per_actor=true",
+        "/?window=6h&live=on",
+    ],
+    ids=["queues", "insights-with-selections", "fleet-with-selections"],
+)
+def test_degraded_refresh_handoff_encodes_an_internationalized_mount(
+    page: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An internationalized mount's handoff is a URL, not raw header text.
+
+    ASGI response headers are Latin-1. The encoded target must remain a working
+    admin URL that installs the polling transport after Redis degrades.
+    """
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    mount = "/tâskq"
+    redis = RedisProbe(reachable=True)
+    pool = (
+        StubPool() if page.startswith("/?") else _ClockPool(_ClockConn(fetchrow=_job_row(_JOB_ID)))
+    )
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        pool, base_path=mount, redis_client=redis
+    )
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router, prefix=mount)
+    client = TestClient(app, raise_server_exceptions=False)
+    assert 'hx-trigger="every' in client.get(f"{mount}{page}").text
+    redis._reachable = False  # pyright: ignore[reportPrivateUsage]  # Why: the test double owns this reachability switch.
+    app.state.taskq_redis_health_cache.invalidate()
+
+    tick = client.get(f"{mount}{page}", headers={"HX-Request": "true"})
+
+    assert tick.status_code == 200, tick.text[:400]
+    target = f"/t%C3%A2skq{page}"
+    assert tick.headers["hx-redirect"] == target
+    degraded = client.get(target)
+    assert degraded.status_code == 200, degraded.text[:400]
+    assert 'http-equiv="refresh"' in degraded.text
+    assert 'hx-trigger="every' not in degraded.text
 
 
 # ── 2. no served page ships an inline event handler ───────────────────────

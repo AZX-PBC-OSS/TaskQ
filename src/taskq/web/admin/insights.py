@@ -12,9 +12,12 @@ render what comes back — including the confounds the module documents:
 * the wait distribution's ``clean`` and ``deferred`` segments render
   SEPARATED, with the deferred segment's honesty label (its wait
   measures only the final leg);
-* a utilization past the high-water mark (> 1) or a queue with due work
-  nothing can serve renders a verdict BADGE — a visual judgment, not
-  just numbers — and a healthy fleet renders none;
+* a queue's triage verdicts come from :mod:`taskq.web.admin._verdicts`, the
+  same pure helper ``/api/fleet`` reads, so the two views of one queue cannot
+  disagree: a paused queue says so and nothing else, an uncapped-actor queue
+  with a live worker and due work is NOT unservable (it is unbounded), and a genuinely
+  unservable, over-capacity, or promotion-stalled queue renders the relevant
+  badges while a healthy queue renders none;
 * the overprovisioning verdict names the window it was computed over
   (a single-window TRUE is a hypothesis);
 * a drain estimate for a queue whose window carried no traffic says so
@@ -38,7 +41,7 @@ render what comes back — including the confounds the module documents:
   refresh as the no-JS transport.
 """
 
-from datetime import timedelta
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
@@ -57,40 +60,20 @@ from taskq.insights import (
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
 from taskq.web.admin._actor_stats import STATS_LIMIT
-from taskq.web.admin._constants import reject_unknown_query_params
+from taskq.web.admin._constants import (
+    DEFAULT_INSIGHTS_WINDOW,
+    reject_unknown_query_params,
+    resolve_insights_window,
+)
 from taskq.web.admin._factory import (
     get_admin_pool,
+    get_base_path,
     get_realtime_ctx,
     get_schema,
     get_settings,
     get_templates,
 )
-
-#: The window the page opens on when the operator has not picked one —
-#: the recency view, not the whole retained history (the module
-#: deliberately has no all-time entry: on hypertables all-time is the
-#: archive retention).
-_DEFAULT_WINDOW: str = "24h"
-
-
-def resolve_insights_window(raw: str) -> timedelta:
-    """Resolve the window selector to a duration; 400s on unknown values.
-
-    Anything the page accepts must name a window in
-    :data:`~taskq.insights.INSIGHTS_WINDOWS`: a typo that silently fell
-    back to a default would show an operator one recency view while the
-    URL claimed another — the wrong-but-plausible answer, not a clean
-    input error (the same closed-set treatment
-    :func:`taskq.web.admin._actor_stats.resolve_stats_window` gives the
-    actors page's selector).
-    """
-    try:
-        return INSIGHTS_WINDOWS[raw]
-    except KeyError:
-        raise HTTPException(
-            status_code=400,
-            detail=f"unknown insights window: {raw!r}; allowed: {', '.join(INSIGHTS_WINDOWS)}",
-        ) from None
+from taskq.web.admin._verdicts import queue_verdicts
 
 
 def _parse_per_actor(raw: str) -> bool:
@@ -115,10 +98,11 @@ def register(router: APIRouter) -> None:
         request: Request,
         pool: BoundedPool = Depends(get_admin_pool),
         schema: str = Depends(get_schema),
+        base_path: str = Depends(get_base_path),
         tmpl: Environment = Depends(get_templates),
         settings: TaskQSettings = Depends(get_settings),
         realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
-        window: str = Query(default=_DEFAULT_WINDOW),
+        window: str = Query(default=DEFAULT_INSIGHTS_WINDOW),
         per_actor: str = Query(default="false"),
     ) -> HTMLResponse:
         # The page declares exactly two params — the window and the
@@ -127,6 +111,19 @@ def register(router: APIRouter) -> None:
         reject_unknown_query_params(request, ("window", "per_actor"))
         window_delta = resolve_insights_window(window)
         per_actor_on = _parse_per_actor(per_actor)
+        if request.headers.get("HX-Request") == "true" and realtime_ctx[0] == "polling-degraded":
+            # A fragment cannot install the full page's meta refresh. Navigate
+            # once so Redis degradation does not silently stop later refreshes.
+            grouping = "&per_actor=true" if per_actor_on else ""
+            return HTMLResponse(
+                content="",
+                headers={
+                    "HX-Redirect": quote(
+                        f"{base_path}/insights?window={window}{grouping}",
+                        safe=":/%#?=@[]!$&'()*+,;",
+                    )
+                },
+            )
 
         # Every read is the insights module's own parameterized SQL; the
         # route binds no SQL text of its own. One checkout, six reads —
@@ -163,20 +160,16 @@ def register(router: APIRouter) -> None:
             for r in wait_rows
         ]
 
-        # The utilization verdict is the visual judgment the page exists
-        # to render: past the high-water mark (> 1 — more due work than
-        # one full wave of capacity) or with due work nothing can serve
-        # (NULL utilization) is a pathological shape, and a healthy queue
-        # earns no badge at all.
+        # The verdicts are the shared pure helper's (`_verdicts`), fed with the
+        # imbalance read's own columns: due depth, the live subscriber count, the
+        # routed/uncapped actor split, the actor-derived capacity, and the pause
+        # instant. Nothing is defaulted, so the badge can only say what the row
+        # says, and `/api/fleet` reading the same helper cannot tell a different
+        # story about the same queue.
         imbalance = []
         for r in imbalance_rows:
             depth = int(r["depth"])
             utilization = r["utilization"]
-            verdict: tuple[str, str] | None = None
-            if utilization is not None and utilization > 1.0:
-                verdict = ("over-capacity", f"Over capacity ({utilization:.0%})")
-            elif utilization is None and depth > 0:
-                verdict = ("unservable", "Unservable — no live capacity can serve this queue")
             imbalance.append(
                 {
                     "queue": r["queue"],
@@ -186,7 +179,18 @@ def register(router: APIRouter) -> None:
                     "effective_capacity": int(r["effective_capacity"] or 0),
                     "utilization": f"{utilization:.0%}" if utilization is not None else None,
                     "oldest_due": humanize_wait(r["oldest_due_age_s"]),
-                    "verdict": verdict,
+                    "paused_at": r["paused_at"],
+                    "verdicts": queue_verdicts(
+                        paused_at=r["paused_at"],
+                        due_pending_count=depth,
+                        due_scheduled_count=int(r["due_scheduled_count"]),
+                        oldest_due_scheduled_age_s=r["oldest_due_scheduled_age_s"],
+                        live_workers=int(r["live_workers"]),
+                        routed_actor_count=int(r["routed_actor_count"]),
+                        uncapped_actor_count=int(r["uncapped_actor_count"]),
+                        actor_capacity=r["actor_capacity"],
+                        utilization=utilization,
+                    ),
                 }
             )
 

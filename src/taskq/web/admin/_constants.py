@@ -1,7 +1,7 @@
 """Shared constants for the admin package's list pages and SSE streams."""
 
 from collections.abc import Collection, Mapping
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from fastapi import HTTPException, Request
 
@@ -11,6 +11,7 @@ from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
 from taskq.constants import (
     _MAX_TAG_LENGTH,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the enqueue-side tag length contract rather than redefining a drifting copy of it.
 )
+from taskq.insights import INSIGHTS_WINDOWS
 
 # The status closed sets are the state machine's own (statemachine.py is
 # their single home and the prune sweep's archive encoding): deriving them
@@ -71,6 +72,33 @@ STATUS_TEXT_CLASSES: dict[str, str] = {
 # wherever a status renders as a rounded badge (the macro and the JS map
 # derive identically from it).
 BADGE_CHIP_BASE: str = "inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium "
+
+
+#: The insights window the fleet views open on when the operator has not
+#: picked one: the recency view, not the whole retained history (the module
+#: deliberately has no all-time entry, because on hypertables all-time is the
+#: archive retention).
+DEFAULT_INSIGHTS_WINDOW: str = "24h"
+
+
+def resolve_insights_window(raw: str) -> timedelta:
+    """Resolve an insights window selector to a duration; 400s on unknown values.
+
+    Anything the fleet views accept must name a window in
+    :data:`~taskq.insights.INSIGHTS_WINDOWS`: a typo that silently fell back to
+    a default would show an operator one recency view while the URL claimed
+    another, the wrong-but-plausible answer rather than a clean input error
+    (the same closed-set treatment :func:`parse_job_statuses` gives status
+    filters). Shared here rather than per route because ``/insights`` and
+    ``/api/fleet`` read the same window from the same closed set.
+    """
+    try:
+        return INSIGHTS_WINDOWS[raw]
+    except KeyError:
+        raise HTTPException(
+            status_code=400,
+            detail=(f"unknown insights window: {raw!r}; allowed: {', '.join(INSIGHTS_WINDOWS)}"),
+        ) from None
 
 
 def parse_job_statuses(raw: list[str], *, default: list[str] | None = None) -> list[str]:

@@ -80,7 +80,7 @@ from taskq.web.admin._state import (  # pyright: ignore[reportPrivateUsage]  # W
 )
 from taskq.web.progress import create_router as create_progress_router
 
-from . import CheckoutRecordingPool, ClosableStubPool, RedisProbe, StubBackend, _StubPool
+from . import CheckoutRecordingPool, ClosableStubPool, RedisProbe, StubBackend, _StubPool, bounded
 from ._fixtures import (
     ADMIN_MOUNT_TOPOLOGIES,
     ADMIN_MOUNT_TOPOLOGY_IDS,
@@ -654,6 +654,41 @@ async def test_teardown_removes_every_state_binding_and_invalidates_the_caches(
     assert pool.closed is False, "teardown must never close a host-owned pool"
     assert redis_client.aclose_calls == 0, "teardown must never close a host-owned client"
     lease.release()
+
+
+async def test_teardown_invalidates_the_fleet_snapshot_memo(
+    stub_pool: _StubPool,
+) -> None:
+    """The fleet snapshot memo is one of the per-app caches teardown retires.
+
+    A document read in the lifespan that has ended is never served in the next
+    one, and the memo on ``app.state`` is the bundle's own instance.
+    """
+    app = FastAPI()
+    bundle = deferred_bundle()
+    setup_admin_state(app, bundle, pg_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    memo = app.state.taskq_fleet_snapshot_memo
+    assert memo is bundle.fleet_snapshot_memo
+    loads = 0
+
+    async def load(_pool: Any) -> dict[str, Any]:
+        nonlocal loads
+        loads += 1
+        return {"read": loads}
+
+    pool = bounded(stub_pool)
+    await memo.snapshot(pool, schema="taskq", window="24h", worker_liveness_seconds=30, load=load)
+    await memo.snapshot(pool, schema="taskq", window="24h", worker_liveness_seconds=30, load=load)
+    assert loads == 1, "a fresh document is served from the memo"
+
+    teardown_admin_state(app)
+
+    assert not hasattr(app.state, "taskq_fleet_snapshot_memo")
+    document, _age = await memo.snapshot(
+        pool, schema="taskq", window="24h", worker_liveness_seconds=30, load=load
+    )
+    assert loads == 2, "the retired memo serves nothing it cached before teardown"
+    assert document == {"read": 2}
 
 
 def test_teardown_is_idempotent_and_safe_without_a_completed_setup(
@@ -3105,10 +3140,11 @@ def test_bare_prefix_redirect_beats_spa_catchall_and_preserves_query(
     assert head.status_code == 307
     assert head.headers["location"] == "/taskq/"
 
-    # Following the redirect chain reaches /taskq/queues.
+    # The canonicalized URL is the Fleet console page, served below the mount
+    # prefix rather than handed off to the SPA catch-all.
     trailing = client.get("/taskq/", follow_redirects=False)
-    assert trailing.status_code == 302
-    assert trailing.headers["location"] == "queues"
+    assert trailing.status_code == 200
+    assert "Fleet overview" in trailing.text
 
     # Unrelated host routes still reach the SPA catch-all.
     spa = client.get("/dashboard/overview")
@@ -3133,8 +3169,8 @@ def test_bare_prefix_redirect_with_root_mount_does_not_break(
 
     client = TestClient(app)
     resp = client.get("/", follow_redirects=False)
-    assert resp.status_code == 302
-    assert resp.headers["location"] == "queues"
+    assert resp.status_code == 200
+    assert "Fleet overview" in resp.text
 
 
 @pytest.mark.parametrize(
@@ -3286,11 +3322,12 @@ def test_bare_prefix_redirect_exemption_leaves_the_mount_guards_live() -> None:
         headers={_ADMIN_CREDENTIAL_HEADER: _ADMIN_CREDENTIAL_VALUE},
         follow_redirects=False,
     )
-    assert allowed.status_code == 302
-    assert allowed.headers["location"] == "queues"
+    assert allowed.status_code == 200
+    assert "Fleet overview" in allowed.text
     assert mount.auth_calls == ["anonymous", "granted"]
     assert mount.host_calls == ["host"]
-    assert mount.pool.checkouts == 1, "the cold clock-offset probe is exactly one checkout"
+    # The cold clock-offset probe and the page's own snapshot checkout.
+    assert mount.pool.checkouts == 2
 
 
 @dataclass(frozen=True)

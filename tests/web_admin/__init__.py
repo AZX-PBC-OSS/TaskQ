@@ -134,12 +134,24 @@ class StubRecord(dict[str, object]):
 
 
 class StubTransaction:
-    """Minimal asyncpg transaction duck type: enters and exits, rolls nothing back."""
+    """Minimal asyncpg transaction duck type that records how it was opened.
+
+    ``readonly`` and ``isolation`` are the flags the real connection applies,
+    so a route's transaction contract (the fleet snapshot's per-statement
+    read-only reads, for one) is asserted at the seam where production talks to
+    asyncpg rather than by inspecting the route's source.
+    """
+
+    def __init__(self, *, readonly: bool = False, isolation: str | None = None) -> None:
+        self.readonly = readonly
+        self.isolation = isolation
+        self.exits = 0
 
     async def __aenter__(self) -> None:
         return None
 
     async def __aexit__(self, *args: object) -> None:
+        self.exits += 1
         return None
 
 
@@ -168,6 +180,9 @@ class StubConnection:
         # named scripts the fixture uses - never blind defaults.
         self._scripts: dict[str, object] = dict(RENDER_ONLY_SCRIPTS) if scripts is None else scripts
         self.executed_calls: list[tuple[str, tuple[object, ...]]] = []
+        self.fetch_calls: list[tuple[str, tuple[object, ...]]] = []
+        self.fetchrow_calls: list[tuple[str, tuple[object, ...]]] = []
+        self.transactions: list[StubTransaction] = []
 
     def _answer(self, query: str) -> object | None:
         for fragment, answer in self._scripts.items():
@@ -180,12 +195,17 @@ class StubConnection:
             "the happy path belongs to the real-PG admin packs."
         )
 
-    def transaction(self) -> StubTransaction:
+    def transaction(
+        self, *, readonly: bool = False, isolation: str | None = None
+    ) -> StubTransaction:
         # The admin mutation routes wrap their writes in
-        # conn.transaction() (the audit row commits with the mutation);
-        # the real connection's block is where atomicity lives, the stub
-        # only has to be enterable.
-        return StubTransaction()
+        # conn.transaction() (the audit row commits with the mutation) and the
+        # fleet snapshot opens one READ ONLY transaction per statement; the real
+        # connection's block is where atomicity and the flags live, the stub
+        # only has to be enterable and to record what was asked of it.
+        transaction = StubTransaction(readonly=readonly, isolation=isolation)
+        self.transactions.append(transaction)
+        return transaction
 
     def get_server_version(self) -> Any:
         # A real connection answers the capability probe from its startup
@@ -196,6 +216,7 @@ class StubConnection:
         return server_version_metadata()
 
     async def fetch(self, query: str, *args: object) -> list[StubRecord]:
+        self.fetch_calls.append((query, args))
         answer = self._answer(query)
         if answer is None:
             return []
@@ -207,6 +228,7 @@ class StubConnection:
         return [row if isinstance(row, StubRecord) else StubRecord(dict(row)) for row in answer]  # type: ignore[arg-type]
 
     async def fetchrow(self, query: str, *args: object) -> StubRecord | None:
+        self.fetchrow_calls.append((query, args))
         answer = self._answer(query)
         if answer is None:
             return None
@@ -241,16 +263,28 @@ class StubConnection:
 
 
 class StubAcquireContext:
-    """Async context manager yielding a StubConnection."""
+    """Async context manager yielding a StubConnection.
+
+    When *connections* is supplied, every connection it yields joins that list,
+    so a test can inspect what one request did through a pool it cannot reach
+    directly (a connection is minted per checkout).
+    """
 
     async def __aenter__(self) -> StubConnection:
-        return StubConnection(scripts=self._scripts)
+        connection = StubConnection(scripts=self._scripts)
+        self._connections.append(connection)
+        return connection
 
     async def __aexit__(self, *args: object) -> None:
         pass
 
-    def __init__(self, scripts: dict[str, object] | None = None) -> None:
+    def __init__(
+        self,
+        scripts: dict[str, object] | None = None,
+        connections: list[StubConnection] | None = None,
+    ) -> None:
         self._scripts = scripts if scripts is not None else {}
+        self._connections: list[StubConnection] = [] if connections is None else connections
 
 
 # ── The render tier's named page scripts ────────────────────────────────
@@ -319,6 +353,26 @@ RENDER_ONLY_SCRIPTS: dict[str, object] = {
     # overrides this fragment with the record.
     'SELECT * FROM "taskq".jobs WHERE id = $1': None,
     'SELECT * FROM "taskq".jobs_archive WHERE id = $1': None,
+    # the fleet console's six reads: the failure summary and the open
+    # dead-letter row answer one record each (their statements use fetchrow),
+    # while the trend, census, imbalance and wait reads answer an empty page.
+    # Their per-statement plan controls answer the no-op tag. The open
+    # dead-letter script must precede the dead-letters page's shared FROM
+    # fragment below, which also matches its statement.
+    "AS current_failed": StubRecord(
+        as_of=datetime(2026, 12, 15, 7, 30, 24, tzinfo=UTC),
+        current_failed=0,
+        current_crashed=0,
+        prior_failed=0,
+        prior_crashed=0,
+    ),
+    "FROM series s": [],
+    "AS draining_slots": [],
+    "AS routed_actor_count": [],
+    "AS p50_wait_s": [],
+    "AS oldest_age_seconds": StubRecord(depth=0, oldest_open_at=None, oldest_age_seconds=None),
+    "set_config('statement_timeout'": "SELECT 1",
+    "set_config('plan_cache_mode'": "SELECT 1",
     # dead-letters page: the paged open list (the detail page's keyed read
     # carries the same FROM).
     'FROM "taskq".dead_letter_entries': [],
@@ -339,6 +393,7 @@ class StubPool:
         # constructed pool renders the pages (empty) through the same
         # named scripts the fixture uses - never blind defaults.
         self._scripts: dict[str, object] = dict(RENDER_ONLY_SCRIPTS) if scripts is None else scripts
+        self.connections: list[StubConnection] = []
 
     @property
     def scripts(self) -> dict[str, object]:
@@ -346,7 +401,7 @@ class StubPool:
         return self._scripts
 
     def acquire(self, *, timeout: float | None = None) -> StubAcquireContext:
-        return StubAcquireContext(scripts=self._scripts)
+        return StubAcquireContext(scripts=self._scripts, connections=self.connections)
 
 
 _StubPool = StubPool  # backward-compatible alias used by test modules

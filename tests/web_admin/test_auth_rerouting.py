@@ -878,7 +878,7 @@ def test_a_pre_auth_401_mutation_renders_the_sign_in_page(
     authenticated = True
     landed = client.get(next_target, follow_redirects=True)
     assert landed.status_code == 200
-    assert landed.url.path == "/queues"
+    assert landed.url.path == "/"
 
 
 def test_a_prefixed_mount_pre_auth_401_mutation_targets_the_mount_landing_page(
@@ -886,7 +886,8 @@ def test_a_prefixed_mount_pre_auth_401_mutation_targets_the_mount_landing_page(
 ) -> None:
     """A refused mutation on a prefixed mount carries ``<base_path>/`` as its
     return target on both browser HTML pages and htmx ``HX-Redirect`` headers,
-    so signing in lands on ``/admin/queues`` rather than a POST-only ``405``."""
+    so signing in lands on the Fleet console at ``/admin/`` rather than a
+    POST-only ``405``."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     authenticated = False
 
@@ -924,7 +925,7 @@ def test_a_prefixed_mount_pre_auth_401_mutation_targets_the_mount_landing_page(
     authenticated = True
     landed = client.get(next_target, follow_redirects=True)
     assert landed.status_code == 200
-    assert landed.url.path == "/admin/queues"
+    assert landed.url.path == "/admin/"
 
 
 @pytest.mark.parametrize(

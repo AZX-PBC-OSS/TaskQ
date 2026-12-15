@@ -18,10 +18,11 @@ driver's poll, and the run page's boot graph - and configures them from the
 JSON islands the server actually rendered, so producer and consumer are
 exercised together.
 
-Only the DOM is stubbed: a DOM implementation would mean a new dependency, and
-what is under proof is each script's own behaviour. Node is the repository's
-only JS runtime; the module skips on a developer machine without it and fails
-in CI, where the workflow installs it.
+Most scenarios use small DOM doubles. The Fleet poll scenario uses the existing
+jsdom dependency to exercise htmx's real swap and focus behaviour; it does not
+weaken the no-codegen flag used by the CSP-critical scenarios. Node is the
+repository's only JS runtime; the module skips on a developer machine without it
+and fails in CI, where the workflow installs it.
 """
 
 from __future__ import annotations
@@ -44,6 +45,12 @@ from fastapi.testclient import TestClient
 
 from . import ServedPage  # Why: importorskip guard must precede.
 from ._fixtures import STRICT_CSP_ROUTE_URLS
+from .test_fleet_render import (  # pyright: ignore[reportPrivateUsage]  # Why: the populated Fleet fixture owns the scroll regions under test.
+    _census_row,
+    _fleet_pool,
+    _Mounted,
+    _seeded_console_pool,
+)
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -72,7 +79,7 @@ def _directive_payload(page: ServedPage) -> list[dict[str, str]]:
 
 
 @cache
-def _report(scenario: str, payload_json: str) -> dict[str, Any]:
+def _report(scenario: str, payload_json: str, *, disallow_codegen: bool = True) -> dict[str, Any]:
     """One harness run's report, per distinct scenario and payload.
 
     The run costs a subprocess, and every scenario's payload is derived from a
@@ -89,20 +96,19 @@ def _report(scenario: str, payload_json: str) -> dict[str, Any]:
             )
         pytest.skip("the admin scripts are driven under Node")
     payload = {**json.loads(payload_json), "staticDir": str(_STATIC_DIR)}
-    result = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell; the harness path and payload are this module's own.
-        [
-            node,
-            "--disallow-code-generation-from-strings",
-            str(_HARNESS),
-            scenario,
-            json.dumps(payload),
-        ],
+    command = [node]
+    if disallow_codegen:
+        command.append("--disallow-code-generation-from-strings")
+    command.extend([str(_HARNESS), scenario])
+    result = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell; the harness path and stdin payload are this module's own.
+        command,
+        input=json.dumps(payload),
         capture_output=True,
         text=True,
     )
     assert result.returncode == 0, (
-        f"the {scenario} harness exited {result.returncode} under "
-        f"--disallow-code-generation-from-strings\n{result.stderr}"
+        f"the {scenario} harness exited {result.returncode} "
+        f"(disallow_codegen={disallow_codegen})\n{result.stderr}"
     )
     report: dict[str, Any] = json.loads(result.stdout)
     # A stage that threw is reported, never swallowed: name the stage and the
@@ -461,6 +467,84 @@ def test_the_progress_driver_streams_the_url_its_island_names(
         f"{config['basePath']}/jobs/api/job/{job_id}/progress/stream"
     ]
     assert realtime["badgeMode"] == "realtime"
+
+
+# ── htmx: Fleet console fragment swaps ──────────────────────────────────
+
+
+def test_the_fleet_poll_preserves_interactive_table_state() -> None:
+    """The real htmx swap updates both tables while preserving keyboard
+    focus, the trend details' open state, and horizontal reading position."""
+    mounted = _Mounted(_seeded_console_pool())
+    initial = mounted.page()
+    assert initial.status_code == 200
+    trend = mounted.pool.scripts["FROM series s"]
+    census = mounted.pool.scripts["AS draining_slots"]
+    assert isinstance(trend, list) and isinstance(census, list)
+    trend[0]["failed_count"] = 99
+    census[0]["pending_count"] = 77
+    census[0]["due_pending_count"] = 77
+    mounted.bundle.fleet_snapshot_memo.invalidate()
+    refreshed = mounted.client.get("/", headers={"HX-Request": "true"})
+    assert refreshed.status_code == 200
+
+    result = _report(
+        "fleet-poll",
+        json.dumps({"html": initial.text, "refreshed": refreshed.text}),
+        disallow_codegen=False,
+    )["result"]
+
+    assert result["scrollPresent"] is True
+    assert result["scrollTabIndex"] == "0"
+    assert result["focusedBefore"] == "fleet-queue-scroll"
+    assert result["bodyPresent"] is True
+    assert result["focusedAfter"] == "fleet-queue-scroll"
+    assert result["sameFocusNodeAfter"] is True
+    assert result["detailsOpenAfter"] is True
+    assert result["firstFailedAfter"] == "99"
+    assert result["firstPendingAfter"] == "77 / 77"
+    assert result["scrollLeftAfter"] == 40
+
+
+def test_the_fleet_poll_preserves_truncation_link_focus_and_toggles_state() -> None:
+    """Focusing the Insights link inside the truncation notice survives a real
+    htmx poll tick, and the sibling state span toggles when the fleet crosses
+    the 200-queue ceiling."""
+    truncated_census = [_census_row(f"queue_{index:03d}") for index in range(201)]
+    mounted = _Mounted(_fleet_pool(census=truncated_census))
+    initial = mounted.page()
+    assert initial.status_code == 200
+
+    # Still truncated on the first poll tick: focus must stay on the Insights link.
+    mounted.bundle.fleet_snapshot_memo.invalidate()
+    refreshed_truncated = mounted.client.get("/", headers={"HX-Request": "true"})
+    assert refreshed_truncated.status_code == 200
+
+    # Drop below the ceiling on the second poll tick: state toggles to false.
+    mounted.pool.scripts["AS draining_slots"] = [_census_row("queue_000")]
+    mounted.bundle.fleet_snapshot_memo.invalidate()
+    refreshed_untruncated = mounted.client.get("/", headers={"HX-Request": "true"})
+    assert refreshed_untruncated.status_code == 200
+
+    result = _report(
+        "fleet-poll",
+        json.dumps(
+            {
+                "html": initial.text,
+                "refreshed": refreshed_truncated.text,
+                "refreshedSecond": refreshed_untruncated.text,
+                "focusTargetId": "fleet-queue-truncation-insights-link",
+            }
+        ),
+        disallow_codegen=False,
+    )["result"]
+
+    assert result["focusedBefore"] == "fleet-queue-truncation-insights-link"
+    assert result["focusedAfter"] == "fleet-queue-truncation-insights-link"
+    assert result["sameFocusNodeAfter"] is True
+    assert result["truncationStateBefore"] == "true"
+    assert result["truncationStateAfter"] == "true"
+    assert result["truncationStateAfterSecond"] == "false"
 
 
 # ── workflows.js ─────────────────────────────────────────────────────────

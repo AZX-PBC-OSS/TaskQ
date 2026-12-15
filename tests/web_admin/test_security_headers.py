@@ -735,19 +735,17 @@ def test_the_html_error_page_satisfies_a_strict_host_csp(strict_csp_admin_app: F
     assert violations == [], "\n".join(violations)
 
 
-def test_the_mounted_root_redirects_into_an_audited_page(strict_csp_admin_app: FastAPI) -> None:
-    """``/`` is a redirect rather than a page, so the sweep cannot audit it
-    directly; pin that it lands on a page the sweep does audit."""
+def test_the_mounted_root_is_the_audited_fleet_console(strict_csp_admin_app: FastAPI) -> None:
+    """The mount root is the Fleet console page itself, not a redirect, and it
+    carries the admin's framing policy like every other served page."""
     client = TestClient(_AppendHostCsp(strict_csp_admin_app))
-    response = client.get("/", follow_redirects=False)
-    assert response.status_code == 302, response.status_code
+    response = client.get("/")
+    assert response.status_code == 200, response.text[:400]
+    assert "text/html" in response.headers["content-type"]
+    assert "Fleet overview" in response.text
     policies = response.headers.get_list("content-security-policy")
     assert policies.count(_HOST_SCRIPT_SRC) == 1, policies
     assert _FRAME_ANCESTORS in policies, policies
-    # Relative on purpose: the target resolves below whatever prefix the
-    # admin is mounted under, and never escapes it.
-    assert response.headers["location"] == "queues"
-    assert client.get("/", follow_redirects=True).url.path == "/queues"
 
 
 def _serves_html(route: APIRoute) -> bool:

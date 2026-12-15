@@ -176,22 +176,29 @@ def apply_dynamic_cache_control(response: Response) -> None:
     response.headers["Cache-Control"] = "no-cache"
 
 
-# The Postgres-unreachable family: everything asyncpg raises when the database
-# cannot be served (connection lost mid-flight, connect refused, the server not
-# accepting connections, the connection cap), plus the socket-level shapes a
-# dead host surfaces through. SQL-level errors (PostgresError proper) are not
-# here: a bad query is a bug (500), not an outage (503).
+# The Postgres-unavailable family: connection, capacity (TooManyConnectionsError),
+# and timeout/cancellation (QueryCanceledError, TimeoutError) exception classes
+# that map to 503 on admin routes (split below between postgres_unavailable and
+# postgres_timeout) and degrade SSE streams cleanly. Ordinary SQL errors (such as
+# missing tables or syntax errors) are not here and remain 500.
 PG_UNAVAILABLE_FAMILY: tuple[type[BaseException], ...] = (
     asyncpg.exceptions.PostgresConnectionError,
     asyncpg.exceptions.CannotConnectNowError,
     asyncpg.exceptions.TooManyConnectionsError,
+    asyncpg.exceptions.QueryCanceledError,
     asyncpg.exceptions.InterfaceError,
     ConnectionError,
     OSError,
     TimeoutError,
 )
 
+_PG_TIMEOUT_FAMILY: tuple[type[BaseException], ...] = (
+    asyncpg.exceptions.QueryCanceledError,
+    TimeoutError,
+)
+
 _PG_UNAVAILABLE_DETAIL: str = "postgres_unavailable"
+_PG_TIMEOUT_DETAIL: str = "postgres_timeout"
 
 # The 503's Retry-After per surface: the machine envelope's 2 s, and the
 # branded page's 5 s - written once and rendered twice on that page, as its
@@ -741,6 +748,28 @@ def _admin_error_handlers(
             headers={"Retry-After": _HTML_RETRY_AFTER_SECS},
         )
 
+    async def _pg_timeout(request: Request, exc: BaseException) -> Response:
+        logger.warning(
+            "admin-postgres-timeout",
+            error_type=type(exc).__name__,
+            error=str(exc)[:200],
+        )
+        if not _error_wants_html(request, base_path, index_route_name, mount_prefix_cache):
+            return JSONResponse(
+                {"detail": _PG_TIMEOUT_DETAIL},
+                status_code=503,
+                headers={"Retry-After": _HTML_RETRY_AFTER_SECS},
+            )
+        return _render_error(
+            request,
+            503,
+            "The database query timed out",
+            "Postgres did not finish this read before the admin timeout elapsed. "
+            "The database may be reachable but busy; try again or pick a shorter window.",
+            retry=False,
+            headers={"Retry-After": _HTML_RETRY_AFTER_SECS},
+        )
+
     async def _http_exception(request: Request, exc: StarletteHTTPException) -> Response:
         status = exc.status_code
         if _answers_without_a_body(status):
@@ -777,6 +806,8 @@ def _admin_error_handlers(
         return JSONResponse({"detail": jsonable_encoder(exc.errors())}, status_code=422)
 
     handlers: dict[Any, _Renderer] = dict.fromkeys(PG_UNAVAILABLE_FAMILY, _pg_unavailable)
+    for exc_type in _PG_TIMEOUT_FAMILY:
+        handlers[exc_type] = _pg_timeout
     # The admin's own "no live pool" state (a closed TaskQ client, an unbound
     # deferred wiring) is the same outage to the operator and the same 503 to
     # the caller. Registered on its own rather than added to

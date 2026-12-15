@@ -21,8 +21,10 @@ eligibility evidence).
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
+import sys
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
@@ -36,23 +38,38 @@ import pytest
 # production SQL text, so it needs the module object).
 import taskq.insights as insights_mod  # pyright: ignore[reportPrivateUsage]
 from taskq._ids import new_job_id, new_uuid
-from taskq.backend._dispatch import set_queue_max_concurrent_per_key, set_queue_mode
+from taskq.backend._dispatch import (
+    set_queue_max_concurrent,
+    set_queue_max_concurrent_per_key,
+    set_queue_mode,
+    set_queue_paused,
+)
 from taskq.constants import (
     normalize_fairness_key,
     queue_partition_bucket_name,
 )
 from taskq.insights import (
+    INSIGHTS_TREND_BUCKETS,
+    INSIGHTS_WINDOWS,
     QUEUE_PARTITIONS_LIMIT_CEILING,
+    QUEUE_STATUS_COUNTS_LIMIT_CEILING,
     _build_cron_ledger_sql,
     _build_drain_sql,
+    _build_failure_summary_sql,
+    _build_failure_trend_sql,
     _build_queue_imbalance_sql,
+    _build_queue_status_counts_sql,
     _build_wait_sql,
     fetch_actor_backlog,
     fetch_cron_ledger,
     fetch_drain_estimates,
+    fetch_failure_summary,
+    fetch_failure_trend,
+    fetch_open_dead_letter_summary,
     fetch_overprovisioning,
     fetch_queue_imbalance,
     fetch_queue_partitions,
+    fetch_queue_status_counts,
     fetch_wait_distribution,
     fetch_worker_busy_ratio,
 )
@@ -394,6 +411,28 @@ async def _seed_bulk_corpus(conn: asyncpg.Connection, schema: str) -> None:
                 interval '15 minutes'
             ) AS ts"""
     )
+    # A small failure class over the same month, in both tiers: the failure
+    # reads' plans are otherwise priced from statistics that contain no failed
+    # row at all, and a planner that never sees the selective shape cannot
+    # prove the failure indexes are the cheaper path (the density mirrors a
+    # healthy deployment: a couple of failures a day against thousands of
+    # successes).
+    for table, expire in (("jobs", ""), ("jobs_archive", ", expire_at")):
+        expire_values = ", statement_timestamp() + interval '300 days'" if expire else ""
+        await conn.execute(
+            f"""INSERT INTO {schema}.{table} (
+                    id, actor, queue, payload, max_attempts, retry_kind, status,
+                    created_at, scheduled_at, started_at, finished_at, metadata{expire}
+                )
+                SELECT gen_random_uuid(), 'bulk_failure', 'bulk_failure_q', '{{}}'::jsonb, 3,
+                       'transient',
+                       (CASE WHEN g % 2 = 0 THEN 'failed' ELSE 'crashed' END)::{schema}.job_status,
+                       ts, ts, ts + interval '5 seconds', ts + interval '6 seconds',
+                       '{{}}'::jsonb{expire_values}
+                FROM generate_series(1, 60) AS g,
+                     LATERAL (SELECT statement_timestamp() - g * interval '6 hours' AS ts) t"""
+        )
+
     await conn.execute(
         f"""INSERT INTO {schema}.job_attempts (job_id, attempt, started_at, finished_at, outcome, duration_ms)
             SELECT id, 1, started_at, finished_at, 'succeeded', 400
@@ -613,6 +652,11 @@ async def test_queue_imbalance_balanced_fleet(matrix: tuple[asyncpg.Connection, 
         "actor_capacity",
         "effective_capacity",
         "utilization",
+        "routed_actor_count",
+        "uncapped_actor_count",
+        "paused_at",
+        "due_scheduled_count",
+        "oldest_due_scheduled_age_s",
     }
 
 
@@ -1232,6 +1276,664 @@ async def test_queue_partitions_read_is_served_by_the_partition_held_index(
     )
 
 
+# ── Fleet status census ─────────────────────────────────────────────────
+#
+# The bounded per-queue read the fleet view stacks over the uncapped
+# imbalance rows: live status counts off each status's own partial index,
+# the queue's stored configuration, and the queue-cap bucket's occupancy.
+# The queue-cap bucket is the queue's OWN reserved reservation bucket, so a
+# per-partition tenant bucket (which shares the reservation_slots table and
+# starts with a different reserved prefix) can never leak into these counts.
+
+
+async def _seed_queue_config(
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    queue: str,
+    mode: str = "strict_fifo",
+    max_concurrent: int | None = None,
+    max_concurrent_per_key: int | None = None,
+    paused: bool = False,
+) -> None:
+    """One queue's stored configuration, written through the operator seams."""
+    await set_queue_mode(conn, queue, mode, schema=schema)
+    if max_concurrent is not None:
+        await set_queue_max_concurrent(conn, queue, max_concurrent, schema=schema)
+    if max_concurrent_per_key is not None:
+        await set_queue_max_concurrent_per_key(conn, queue, max_concurrent_per_key, schema=schema)
+    if paused:
+        await set_queue_paused(conn, queue, True, schema=schema)
+
+
+async def _mark_queue_cap_slots(
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    queue: str,
+    held: int,
+    draining: int,
+) -> str:
+    """Occupy *held* of *queue*'s cap slots and retire *draining* more.
+
+    The cap's bucket has to exist first (``set_queue_max_concurrent``
+    materialises one free row per slot), so this marks the rows the
+    reservation machinery actually wrote rather than inventing a shape.  The
+    retired rows carry the exact state a shrunken or cleared cap leaves: they
+    still hold work, but the cap no longer grants them.  Returns the bucket
+    name.
+    """
+    bucket = queue_concurrency_reservation_name(queue)
+    now = datetime.now(UTC)
+    await conn.executemany(
+        f'UPDATE "{schema}".reservation_slots '
+        "SET job_id = $2, held_by_worker_id = $3, acquired_at = $4, lease_expires_at = $5 "
+        "WHERE bucket_name = $1 AND slot_index = $6",
+        [
+            (bucket, new_uuid(), new_uuid(), now, now + timedelta(seconds=60), index)
+            for index in range(held + draining)
+        ],
+    )
+    await conn.execute(
+        f'UPDATE "{schema}".reservation_slots SET draining = true '
+        "WHERE bucket_name = $1 AND slot_index >= $2 AND slot_index < $3",
+        bucket,
+        held,
+        held + draining,
+    )
+    return bucket
+
+
+async def test_queue_status_counts_reports_the_live_census_and_stored_config(
+    matrix: tuple[asyncpg.Connection, str],
+) -> None:
+    """Census, configuration and cap occupancy for one queue, each read off the
+    population it describes: pending rows (due subset and oldest due age off
+    scheduled_at), armed rows (the already-due subset the sweep has not
+    promoted), running rows, the stored config, and the queue-cap bucket.
+
+    The partition bucket seeded alongside proves the exact queue-cap prefix
+    equality: a tenant partition of the SAME queue holds live slots that are
+    that partition's budget, never the queue cap's occupancy.
+    """
+    conn, schema = matrix
+    q = "status_census_q"
+    await _seed_queue_config(
+        conn,
+        schema,
+        queue=q,
+        mode="round_robin",
+        max_concurrent=5,
+        max_concurrent_per_key=2,
+        paused=True,
+    )
+    await _mark_queue_cap_slots(conn, schema, queue=q, held=2, draining=1)
+    await _seed_partition_bucket(conn, schema, queue=q, fairness_key="tenant", held=2)
+
+    for age in (30.0, 120.0):
+        await _seed_active_job(
+            conn, schema, queue=q, actor="census_a", status="pending", scheduled_age_s=age
+        )
+    await _seed_active_job(
+        conn, schema, queue=q, actor="census_a", status="pending", scheduled_age_s=-3600.0
+    )
+    await _seed_active_job(
+        conn, schema, queue=q, actor="census_a", status="running", scheduled_age_s=None
+    )
+    for age in (60.0, 300.0):
+        await _seed_active_job(
+            conn, schema, queue=q, actor="census_a", status="scheduled", scheduled_age_s=age
+        )
+    await _seed_active_job(
+        conn, schema, queue=q, actor="census_a", status="scheduled", scheduled_age_s=None
+    )
+
+    rows = await fetch_queue_status_counts(conn, schema=schema)
+    mine = {r["queue"]: r for r in rows}[q]
+
+    assert mine["pending_count"] == 3
+    assert mine["due_pending_count"] == 2
+    assert 110.0 < mine["oldest_due_pending_age_s"] < 600.0
+    assert mine["scheduled_count"] == 3
+    assert mine["due_scheduled_count"] == 2
+    assert 290.0 < mine["oldest_due_scheduled_age_s"] < 600.0
+    assert mine["running_count"] == 1
+    assert mine["mode"] == "round_robin"
+    assert mine["paused_at"] is not None
+    assert 0.0 <= mine["paused_age_s"] < 600.0
+    assert mine["max_concurrent"] == 5
+    assert mine["max_concurrent_per_key"] == 2
+    assert mine["held_slots"] == 3, (
+        "two held slots plus the one the cap retired; the partition bucket's "
+        "two live slots belong to the tenant budget, not the queue cap"
+    )
+    assert mine["draining_slots"] == 1
+    assert set(mine) == {
+        "queue",
+        "pending_count",
+        "due_pending_count",
+        "oldest_due_pending_age_s",
+        "scheduled_count",
+        "due_scheduled_count",
+        "oldest_due_scheduled_age_s",
+        "running_count",
+        "mode",
+        "paused_at",
+        "paused_age_s",
+        "max_concurrent",
+        "max_concurrent_per_key",
+        "held_slots",
+        "draining_slots",
+    }
+
+
+async def test_queue_status_counts_reports_null_oldest_age_for_future_only_pending(
+    matrix: tuple[asyncpg.Connection, str],
+) -> None:
+    """A queue holding only future-dated pending rows (for example after lease
+    reclaim backoff) has no due work yet, so oldest_due_pending_age_s must be
+    NULL rather than a negative age.
+    """
+    conn, schema = matrix
+    q = "future_pending_only_q"
+    await conn.execute(
+        f"""INSERT INTO {schema}.jobs (
+                id, actor, queue, payload, max_attempts, retry_kind, status, scheduled_at
+            ) VALUES (
+                $1, 'future_pending_a', $2, '{{"v": 1}}'::jsonb, 3, 'transient',
+                'pending'::{schema}.job_status, now() + interval '60 seconds'
+            )""",
+        new_job_id(),
+        q,
+    )
+
+    rows = await fetch_queue_status_counts(conn, schema=schema)
+    mine = {r["queue"]: r for r in rows}[q]
+
+    assert mine["pending_count"] == 1
+    assert mine["due_pending_count"] == 0
+    assert mine["oldest_due_pending_age_s"] is None
+
+
+async def test_queue_status_counts_ranks_paused_then_active_before_idle(
+    matrix: tuple[asyncpg.Connection, str],
+) -> None:
+    """The bounded page's ordering: every paused queue precedes every
+    unpaused one, and among unpaused queues every queue carrying work
+    precedes every idle one. A page cap must never drop the states an
+    operator has to act on first (the admin queues page's own rule).
+
+    ``limit=1`` answers TWO rows: the statement reads one row past the page so
+    a caller can tell truncation from an exactly-at-limit population.
+    """
+    conn, schema = matrix
+    paused_q = "ranking_paused_q"
+    active_q = "ranking_active_q"
+    idle_q = "ranking_idle_q"
+    await _seed_queue_config(conn, schema, queue=paused_q, paused=True)
+    await _seed_queue_config(conn, schema, queue=idle_q)
+    await _seed_active_job(
+        conn, schema, queue=active_q, actor="ranking_a", status="pending", scheduled_age_s=5.0
+    )
+
+    rows = await fetch_queue_status_counts(conn, schema=schema)
+    by_queue = {r["queue"]: r for r in rows}
+    assert by_queue[idle_q]["paused_at"] is None
+    assert by_queue[idle_q]["mode"] == "strict_fifo", (
+        "a configured queue with no work still merges its stored config"
+    )
+    assert by_queue[active_q]["pending_count"] == 1
+    assert by_queue[active_q]["mode"] is None, (
+        "a queue with work but no queues row runs on the schema defaults"
+    )
+
+    seen_unpaused = False
+    seen_idle = False
+    for row in rows:
+        if row["paused_at"] is not None:
+            assert not seen_unpaused, f"paused queue ordered after an unpaused one: {row}"
+        else:
+            seen_unpaused = True
+            carrying = row["pending_count"] + row["scheduled_count"] + row["running_count"] > 0
+            if carrying:
+                assert not seen_idle, f"active queue ordered after an idle one: {row}"
+            else:
+                seen_idle = True
+
+    limited = await fetch_queue_status_counts(conn, schema=schema, limit=1)
+    assert len(limited) == 2, "the page must overfetch by exactly one row"
+    assert limited[0]["paused_at"] is not None
+
+
+@pytest.mark.parametrize("limit", [0, -1, QUEUE_STATUS_COUNTS_LIMIT_CEILING + 1])
+async def test_queue_status_counts_rejects_a_limit_outside_its_bound(limit: int) -> None:
+    """The page ceiling is hard, and an over-limit request is refused rather
+    than clamped: a caller that asked for 500 queues must never render 200 as
+    if that were the whole fleet."""
+    with pytest.raises(ValueError, match="queue status limit must be between"):
+        await fetch_queue_status_counts(  # pyright: ignore[reportArgumentType]  # Why: the validation must precede the statement, so a connection that cannot run one is the seam.
+            _NoStatementConn(), schema="taskq", limit=limit
+        )
+
+
+async def test_queue_imbalance_carries_the_trailing_verdict_facts(
+    matrix: tuple[asyncpg.Connection, str],
+) -> None:
+    """The five additive trailing columns: routed and uncapped actor counts,
+    the pause instant, and the already-due armed subset with its age.
+
+    An uncapped actor contributes NO capacity term (the schema's own
+    convention), so a queue served only by uncapped actors reports
+    ``actor_capacity`` NULL and ``utilization`` NULL while work runs through
+    it: undefined capacity, not the starvation shape. Making that visible is
+    the point of the uncapped count, and it does not enlarge the row
+    population: a queue with no work and no CAPPED actor still gets no row
+    (there is no capacity question to answer for it), which is asserted here
+    so a future keys-union change has to be deliberate.
+    """
+    conn, schema = matrix
+    q = "imbalance_facts_q"
+    await _seed_config(conn, schema, actor="facts_capped", queue=q, max_concurrent=2)
+    await _seed_config(conn, schema, actor="facts_uncapped_a", queue=q, max_concurrent=None)
+    await _seed_config(conn, schema, actor="facts_uncapped_b", queue=q, max_concurrent=None)
+    await _seed_worker(conn, schema, queues=[q])
+    await _seed_active_job(
+        conn, schema, queue=q, actor="facts_capped", status="scheduled", scheduled_age_s=60.0
+    )
+    await _seed_active_job(
+        conn, schema, queue=q, actor="facts_capped", status="scheduled", scheduled_age_s=300.0
+    )
+    await _seed_active_job(
+        conn, schema, queue=q, actor="facts_capped", status="scheduled", scheduled_age_s=None
+    )
+    await set_queue_paused(conn, q, True, schema=schema)
+
+    # A queue routed only by uncapped actors, holding due work: it earns a row
+    # through its own queue-shaped arm.
+    uncapped_q = "imbalance_uncapped_q"
+    await _seed_config(
+        conn, schema, actor="facts_uncapped_only", queue=uncapped_q, max_concurrent=None
+    )
+    await _seed_active_job(
+        conn,
+        schema,
+        queue=uncapped_q,
+        actor="facts_uncapped_only",
+        status="pending",
+        scheduled_age_s=10.0,
+    )
+    # ... and one with neither work nor a capped actor, which earns none.
+    idle_uncapped_q = "imbalance_uncapped_idle_q"
+    await _seed_config(
+        conn, schema, actor="facts_idle_uncapped", queue=idle_uncapped_q, max_concurrent=None
+    )
+
+    rows = await fetch_queue_imbalance(conn, schema=schema)
+    by_queue = {r["queue"]: r for r in rows}
+    mine = by_queue[q]
+    assert mine["routed_actor_count"] == 3
+    assert mine["uncapped_actor_count"] == 2
+    assert mine["actor_capacity"] == 2
+    assert mine["paused_at"] is not None
+    assert mine["scheduled_depth"] == 3
+    assert mine["due_scheduled_count"] == 2, (
+        "a future-armed row is on time by design and must not read as due"
+    )
+    assert 290.0 < mine["oldest_due_scheduled_age_s"] < 600.0
+
+    uncapped = by_queue[uncapped_q]
+    assert uncapped["depth"] == 1
+    assert uncapped["routed_actor_count"] == 1
+    assert uncapped["uncapped_actor_count"] == 1
+    assert uncapped["actor_capacity"] is None
+    assert uncapped["effective_capacity"] == 0
+    assert uncapped["utilization"] is None
+    assert idle_uncapped_q not in by_queue
+
+
+# ── Failure windows ─────────────────────────────────────────────────────
+
+
+async def test_failure_summary_splits_current_against_prior_window(
+    matrix: tuple[asyncpg.Connection, str],
+) -> None:
+    """The current window and the prior equal window, split failed/crashed,
+    live rows UNION the archive, on one database clock.
+
+    Read as deltas against the population already present, because these two
+    counters have no queue dimension to scope a test by.
+    """
+    conn, schema = matrix
+    q = "failure_window_q"
+    window = timedelta(hours=1)
+    before = await fetch_failure_summary(conn, schema=schema, window=window)
+
+    await _seed_terminal_job(
+        conn, schema, queue=q, actor="failure_a", wait_s=1.0, finished_age_s=600.0, status="failed"
+    )
+    await _seed_terminal_job(
+        conn, schema, queue=q, actor="failure_a", wait_s=1.0, finished_age_s=900.0, status="crashed"
+    )
+    await _seed_terminal_job(
+        conn, schema, queue=q, actor="failure_a", wait_s=1.0, finished_age_s=5400.0, status="failed"
+    )
+    await _seed_terminal_job(
+        conn,
+        schema,
+        queue=q,
+        actor="failure_a",
+        wait_s=1.0,
+        finished_age_s=5700.0,
+        status="failed",
+        archived=True,
+    )
+    await _seed_terminal_job(
+        conn,
+        schema,
+        queue=q,
+        actor="failure_a",
+        wait_s=1.0,
+        finished_age_s=6000.0,
+        status="crashed",
+        archived=True,
+    )
+    # Outside the 2 x window population, and a success inside it: neither may
+    # move a failure count.
+    await _seed_terminal_job(
+        conn,
+        schema,
+        queue=q,
+        actor="failure_a",
+        wait_s=1.0,
+        finished_age_s=3 * 3600.0,
+        status="failed",
+        archived=True,
+    )
+    await _seed_terminal_job(
+        conn,
+        schema,
+        queue=q,
+        actor="failure_a",
+        wait_s=1.0,
+        finished_age_s=300.0,
+        status="succeeded",
+    )
+
+    after = await fetch_failure_summary(conn, schema=schema, window=window)
+    assert set(after) == {
+        "as_of",
+        "current_failed",
+        "current_crashed",
+        "prior_failed",
+        "prior_crashed",
+    }
+    assert after["current_failed"] - before["current_failed"] == 1
+    assert after["current_crashed"] - before["current_crashed"] == 1
+    assert after["prior_failed"] - before["prior_failed"] == 2, (
+        "the live prior-window failure AND its archived twin both count"
+    )
+    assert after["prior_crashed"] - before["prior_crashed"] == 1
+    assert abs((after["as_of"] - datetime.now(UTC)).total_seconds()) < 60.0, (
+        "as_of is the database clock the windows were measured against"
+    )
+
+
+async def test_failure_trend_is_dense_and_zero_filled(
+    matrix: tuple[asyncpg.Connection, str],
+) -> None:
+    """One row per bucket over 2 x window, ascending and evenly spaced, with
+    empty buckets present at zero rather than missing: a gap would read as
+    absent data instead of a quiet period.
+
+    Fresh failures land in the newest bucket and an ARCHIVED failure from the
+    prior half lands in its own, so the union and the two halves are exercised
+    through the trend the way an operator reads them.  The whole series is
+    compared against its own pre-seeding reading, which is what keeps the
+    counts exact on a schema several tests share.
+    """
+    conn, schema = matrix
+    q = "failure_trend_q"
+    window = INSIGHTS_WINDOWS["1h"]
+    bucket = INSIGHTS_TREND_BUCKETS["1h"]
+    before = await fetch_failure_trend(conn, schema=schema, window=window, bucket=bucket)
+
+    for _ in range(2):
+        await _seed_terminal_job(
+            conn,
+            schema,
+            queue=q,
+            actor="trend_a",
+            wait_s=1.0,
+            finished_age_s=30.0,
+            status="failed",
+        )
+    await _seed_terminal_job(
+        conn,
+        schema,
+        queue=q,
+        actor="trend_a",
+        wait_s=1.0,
+        finished_age_s=95 * 60.0,
+        status="crashed",
+        archived=True,
+    )
+
+    after = await fetch_failure_trend(conn, schema=schema, window=window, bucket=bucket)
+    assert len(after) == 24  # 2 x 1h in 5m buckets
+    assert set(after[0]) == {"bucket_start", "failed_count", "crashed_count"}
+    starts = [row["bucket_start"] for row in after]
+    assert starts == sorted(starts)
+    assert {later - earlier for earlier, later in itertools.pairwise(starts)} == {bucket}
+
+    assert (
+        sum(row["failed_count"] for row in after) - sum(row["failed_count"] for row in before) == 2
+    )
+    assert (
+        sum(row["crashed_count"] for row in after) - sum(row["crashed_count"] for row in before)
+        == 1
+    ), "the archived crash is inside the population"
+
+    newest = after[-1]
+    assert newest["failed_count"] >= 2, "both fresh failures are in the newest bucket"
+    prior_half = [
+        row
+        for row, start in zip(after, starts, strict=True)
+        if 5400.0 <= (starts[-1] + bucket - start).total_seconds() < 6600.0
+    ]
+    assert prior_half, "the trend must cover the prior half of the window"
+    assert sum(row["crashed_count"] for row in prior_half) >= 1, (
+        "the archived crash 95 minutes back lands in the prior half"
+    )
+
+
+async def test_failure_trend_counts_a_failure_at_the_read_instant(
+    plain_env: tuple[asyncpg.Connection, str],
+) -> None:
+    """The newest bucket closes on ``as_of``, so a failure at that exact
+    instant belongs to it rather than to an unreturned bin starting at
+    ``as_of``. A synthetic one-row population makes the database clock edge
+    deterministic while the production binning and series join run unchanged.
+    """
+    conn, _ = plain_env
+    sql = insights_mod._FAILURE_TREND_SQL.format(  # pyright: ignore[reportPrivateUsage]
+        failure_arms=(
+            "SELECT 'failed' AS status, statement_timestamp() AS finished_at "
+            "WHERE $1::interval > interval '0'"
+        )
+    )
+
+    rows = await conn.fetch(sql, timedelta(hours=1), timedelta(minutes=5), 24)
+
+    assert len(rows) == 24
+    assert rows[-1]["failed_count"] == 1
+    assert sum(row["failed_count"] for row in rows) == 1
+
+
+async def test_failure_trend_includes_a_partial_oldest_bucket(
+    matrix: tuple[asyncpg.Connection, str],
+) -> None:
+    """When the window does not divide into whole buckets, the rounded-up
+    oldest bucket still contributes its partial-window failures to the trend.
+    """
+    conn, schema = matrix
+    window = timedelta(minutes=65)
+    bucket = timedelta(hours=1)
+    before = await fetch_failure_trend(conn, schema=schema, window=window, bucket=bucket)
+    await _seed_terminal_job(
+        conn,
+        schema,
+        queue="failure_trend_partial_q",
+        actor="trend_partial_a",
+        wait_s=1.0,
+        finished_age_s=125 * 60.0,
+        status="failed",
+        archived=True,
+    )
+
+    after = await fetch_failure_trend(conn, schema=schema, window=window, bucket=bucket)
+
+    assert len(after) == 3
+    assert after[-1]["bucket_start"] - after[0]["bucket_start"] == 2 * bucket
+    assert (
+        sum(row["failed_count"] for row in after) - sum(row["failed_count"] for row in before) == 1
+    )
+
+
+async def test_failure_windows_reject_invalid_bounds() -> None:
+    """Refusals before any statement: a non-positive window has no honest
+    answer, and a series past the point ceiling is a caller building an
+    unbounded read."""
+    with pytest.raises(ValueError, match="failure window must be positive"):
+        await fetch_failure_summary(  # pyright: ignore[reportArgumentType]  # Why: the refusal must precede the statement, so a connection that cannot run one is the seam.
+            _NoStatementConn(), schema="taskq", window=timedelta(0)
+        )
+    with pytest.raises(ValueError, match="failure trend window must be positive"):
+        await fetch_failure_trend(  # pyright: ignore[reportArgumentType]
+            _NoStatementConn(),
+            schema="taskq",
+            window=timedelta(minutes=-1),
+            bucket=timedelta(minutes=1),
+        )
+    with pytest.raises(ValueError, match="failure trend bucket must be positive"):
+        await fetch_failure_trend(  # pyright: ignore[reportArgumentType]
+            _NoStatementConn(),
+            schema="taskq",
+            window=timedelta(hours=1),
+            bucket=timedelta(0),
+        )
+    with pytest.raises(ValueError, match="over the 200-point ceiling"):
+        await fetch_failure_trend(  # pyright: ignore[reportArgumentType]
+            _NoStatementConn(),
+            schema="taskq",
+            window=timedelta(days=7),
+            bucket=timedelta(minutes=1),
+        )
+
+
+# ── Open dead-letter summary ───────────────────────────────────────────
+
+
+async def _seed_dead_letter_episode(
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    entered_age_s: float,
+    state: str = "open",
+) -> None:
+    await conn.execute(
+        f'INSERT INTO "{schema}".dead_letter_entries '  # Why: fixture-owned schema identifier; every value is $n-bound.
+        "(source_job_id, source_attempt, actor, queue, original_status, dlq_reason, "
+        "state, entered_at) "
+        "VALUES (pg_catalog.uuidv7(), 1, 'fleet_dlq_actor', 'fleet_dlq_q', 'failed', "
+        "'failed', $1, statement_timestamp() - make_interval(secs => $2))",
+        state,
+        entered_age_s,
+    )
+
+
+async def test_open_dead_letter_summary_reports_the_open_queue(
+    matrix: tuple[asyncpg.Connection, str],
+) -> None:
+    """Open episodes counted and aged; closed episodes excluded from both.
+
+    The oldest instant is checked against the table's own minimum and the age
+    against that instant, so the read's two arms are pinned to the same
+    moment rather than to the test's clock.
+    """
+    conn, schema = matrix
+    before = (await fetch_open_dead_letter_summary(conn, schema=schema, sample_cap=10_000))[
+        "open_count"
+    ]
+    for age_s in (600.0, 3600.0, 7200.0):
+        await _seed_dead_letter_episode(conn, schema, entered_age_s=age_s)
+    await _seed_dead_letter_episode(conn, schema, entered_age_s=900.0, state="discarded")
+
+    summary = await fetch_open_dead_letter_summary(conn, schema=schema, sample_cap=10_000)
+    assert set(summary) == {"open_count", "depth_capped", "oldest_open_at", "oldest_open_age_s"}
+    assert summary["open_count"] == before + 3
+    assert summary["depth_capped"] is False
+    expected_oldest = await conn.fetchval(
+        f'SELECT min(entered_at) FROM "{schema}".dead_letter_entries WHERE state = $1',  # Why: fixture-owned schema identifier; the value is $1-bound.
+        "open",
+    )
+    assert summary["oldest_open_at"] == expected_oldest
+    assert summary["oldest_open_age_s"] is not None
+    assert 7000.0 < summary["oldest_open_age_s"] < 8000.0
+
+    at_cap = await fetch_open_dead_letter_summary(
+        conn, schema=schema, sample_cap=summary["open_count"]
+    )
+    assert at_cap["open_count"] == summary["open_count"]
+    assert at_cap["depth_capped"] is False, (
+        "the look-ahead distinguishes an exactly-at-cap population from a truncated one"
+    )
+
+
+async def test_open_dead_letter_summary_caps_the_depth_but_keeps_the_age(
+    matrix: tuple[asyncpg.Connection, str],
+) -> None:
+    """Past the cap the depth reports the sampled FLOOR and says so; the age
+    stays exact because it is its own index read, so an operator never has to
+    choose between a truncated count and a usable age."""
+    conn, schema = matrix
+    baseline = await fetch_open_dead_letter_summary(conn, schema=schema, sample_cap=10_000)
+    sample_cap = baseline["open_count"] + 2
+    for age_s in (4000.0, 4100.0, 4200.0):
+        await _seed_dead_letter_episode(conn, schema, entered_age_s=age_s)
+
+    summary = await fetch_open_dead_letter_summary(conn, schema=schema, sample_cap=sample_cap)
+    assert summary["depth_capped"] is True
+    assert summary["open_count"] == sample_cap
+    assert summary["oldest_open_at"] is not None
+    assert summary["oldest_open_age_s"] is not None
+    assert summary["oldest_open_age_s"] >= 4000.0
+
+
+async def test_open_dead_letter_summary_rejects_a_non_positive_cap() -> None:
+    """A zero or negative sample cap cannot answer whether the queue is empty,
+    so it is refused before any statement, the same bound the backend's
+    ``dead_letter_summary`` validates."""
+    for sample_cap in (0, -1):
+        with pytest.raises(ValueError, match="sample_cap must be >= 1"):
+            await fetch_open_dead_letter_summary(  # pyright: ignore[reportArgumentType]  # Why: the refusal must precede the statement, so a connection that cannot run one is the seam.
+                _NoStatementConn(), schema="taskq", sample_cap=sample_cap
+            )
+
+
+async def test_open_dead_letter_summary_accepts_sys_maxsize_as_the_cap(
+    plain_env: tuple[asyncpg.Connection, str],
+) -> None:
+    """The internal look-ahead cannot overflow when a caller asks for no
+    practical cap, matching the backend summary's established boundary."""
+    conn, schema = plain_env
+    await _seed_dead_letter_episode(conn, schema, entered_age_s=60.0)
+
+    summary = await fetch_open_dead_letter_summary(conn, schema=schema, sample_cap=sys.maxsize)
+
+    assert summary["open_count"] >= 1
+    assert summary["depth_capped"] is False
+
+
 # ── EXPLAIN pins ────────────────────────────────────────────────────────
 
 
@@ -1273,6 +1975,13 @@ async def test_explain_no_seq_scan_on_hot_paths(
             insights_mod._WORKER_BUSY_SQL.format(schema=schema),  # pyright: ignore[reportPrivateUsage]
             (timedelta(hours=24), None),
             {"job_attempts"},
+        ),
+        (_build_queue_status_counts_sql(schema), (201,), windowed),
+        (_build_failure_summary_sql(schema), (timedelta(hours=24),), windowed),
+        (
+            _build_failure_trend_sql(schema),
+            (timedelta(hours=24), timedelta(hours=2), 24),
+            windowed,
         ),
     ]
     for sql, args, protected in statements:
@@ -1419,9 +2128,25 @@ async def test_attack_schema_guard_rejects_injection_and_newline(bad: str) -> No
     with pytest.raises(ValueError, match="invalid schema identifier"):
         await fetch_cron_ledger(None, schema=bad, window=timedelta(hours=1))  # pyright: ignore[reportArgumentType]
     with pytest.raises(ValueError, match="invalid schema identifier"):
+        await fetch_queue_status_counts(None, schema=bad)  # pyright: ignore[reportArgumentType]
+    with pytest.raises(ValueError, match="invalid schema identifier"):
+        await fetch_failure_summary(None, schema=bad, window=timedelta(hours=1))  # pyright: ignore[reportArgumentType]
+    with pytest.raises(ValueError, match="invalid schema identifier"):
+        await fetch_failure_trend(  # pyright: ignore[reportArgumentType]
+            None, schema=bad, window=timedelta(hours=1), bucket=timedelta(minutes=5)
+        )
+    with pytest.raises(ValueError, match="invalid schema identifier"):
+        await fetch_open_dead_letter_summary(None, schema=bad)  # pyright: ignore[reportArgumentType]
+    with pytest.raises(ValueError, match="invalid schema identifier"):
         _build_wait_sql(bad, per_actor=False)
     with pytest.raises(ValueError, match="invalid schema identifier"):
         _build_cron_ledger_sql(bad)
+    with pytest.raises(ValueError, match="invalid schema identifier"):
+        _build_queue_status_counts_sql(bad)
+    with pytest.raises(ValueError, match="invalid schema identifier"):
+        _build_failure_summary_sql(bad)
+    with pytest.raises(ValueError, match="invalid schema identifier"):
+        _build_failure_trend_sql(bad)
 
 
 async def test_attack_union_census_seam_and_duplicate_trust(

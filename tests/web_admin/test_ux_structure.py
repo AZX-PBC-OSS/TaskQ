@@ -107,15 +107,42 @@ def test_nav_has_no_base_pathless_absolute_links(
         assert stray == [], f"{page} links outside the prefix: {stray}"
 
 
-def test_bare_prefix_index_redirects_into_the_queues_page(
+def test_the_mount_root_serves_the_fleet_console(
     monkeypatch: pytest.MonkeyPatch, stub_pool: StubPool
 ) -> None:
-    """The mounted index resolves to the queues page through the redirect."""
+    """The mounted index renders the Fleet console in place, never a redirect,
+    and highlights the Fleet tab while leaving the rest of the nav unlit."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     client = _make_prefixed_app(stub_pool)
-    resp = client.get(f"{_PREFIX}/", follow_redirects=True)
+    resp = client.get(f"{_PREFIX}/", follow_redirects=False)
     assert resp.status_code == 200
-    assert resp.url.path == f"{_PREFIX}/queues"
+    assert resp.url.path == f"{_PREFIX}/"
+    assert "Fleet overview" in resp.text
+    assert _active_nav_hrefs(_nav_block(resp.text)) == [f"{_PREFIX}/"]
+
+
+def test_the_fleet_tab_leads_the_navigation_beside_queues(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: StubPool
+) -> None:
+    """Fleet is the first nav tab and Queues sits next to it, so the console is
+    the front door rather than a page an operator has to know the URL for."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    client = _make_prefixed_app(stub_pool)
+    nav = _nav_block(client.get(f"{_PREFIX}/").text)
+    hrefs = re.findall(r'href="([^"]+)"', nav)
+    assert hrefs[:2] == [f"{_PREFIX}/", f"{_PREFIX}/queues"]
+
+
+def test_the_fleet_console_is_a_titled_landmark(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: StubPool
+) -> None:
+    """The console's structure an operator's assistive technology reads: one
+    main landmark and a level-two page heading."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    client = _make_prefixed_app(stub_pool)
+    html = client.get(f"{_PREFIX}/").text
+    assert html.count("<main") == 1
+    assert re.search(r"<h2\b[^>]*>\s*Fleet overview\s*</h2>", html) is not None
 
 
 # ── History page styling ────────────────────────────────────────────────

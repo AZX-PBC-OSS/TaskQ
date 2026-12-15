@@ -278,6 +278,11 @@ _PINNED_JOBS_ARCHIVE_INDEXES: frozenset[str] = frozenset(
         # seam access path — the same COALESCE-leading key as _05, over the
         # archive's error-classified rows.
         "jobs_archive_error_class_seam_idx",
+        # 01.00.56_01 (pre): the failure-history window's access path,
+        # (status, finished_at), the same access shape the live table's
+        # jobs_finished_at_idx gives its branch of the union, so a windowed
+        # failed/crashed count is an index-only two-branch range seek.
+        "jobs_archive_status_finished_at_idx",
     }
 )
 

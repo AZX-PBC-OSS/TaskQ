@@ -18,6 +18,7 @@ from taskq.backend._dispatch import (
     set_queue_paused,  # pyright: ignore[reportPrivateUsage]  # Why: the operator-grade queue-pause seam (validation + cache invalidation live with the row write); importing the worker's wrapper instead would violate the admin package's import boundary.
 )
 from taskq.backend._protocol import _validate_queue_name  # pyright: ignore[reportPrivateUsage]  # Why: the HTTP boundary applies the canonical queue-name rule before checking out a connection.
+from taskq.backend._sql_fragments import queue_cap_slot_counts_sql
 from taskq.constants import MAX_QUEUE_MAX_CONCURRENT, QUEUE_PARTITION_DIGEST_LOG_CHARS
 from taskq.insights import fetch_queue_partitions
 from taskq.ratelimit.registry import queue_concurrency_reservation_name
@@ -110,8 +111,7 @@ _QUEUE_STATE_SQL = (
 # before the next reconcile deleted it) is not capacity and never counts here.
 _QUEUE_CAP_SLOTS_SQL = (
     "SELECT bucket_name, "
-    "count(*) FILTER (WHERE job_id IS NOT NULL) AS held_count, "
-    "count(*) FILTER (WHERE job_id IS NOT NULL AND draining) AS draining_count "
+    f"{queue_cap_slot_counts_sql(held_as='held_count', draining_as='draining_count')} "
     'FROM "{schema}".reservation_slots '
     "WHERE bucket_name = ANY($1::text[]) "
     "AND (job_id IS NOT NULL OR draining) "
@@ -356,6 +356,7 @@ def register(router: APIRouter) -> None:
         request: Request,
         pool: BoundedPool = Depends(get_admin_pool),
         schema: str = Depends(get_schema),
+        base_path: str = Depends(get_base_path),
         tmpl: Environment = Depends(get_templates),
         realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
         settings: TaskQSettings = Depends(get_settings),
@@ -364,6 +365,13 @@ def register(router: APIRouter) -> None:
         # The page declares no filters: any query param is undeclared, and
         # an undeclared param is refused, never silently dropped.
         reject_unknown_query_params(request, ())
+        if request.headers.get("HX-Request") == "true" and realtime_ctx[0] == "polling-degraded":
+            # A fragment cannot install the full page's meta refresh. Navigate
+            # once so Redis degradation does not silently stop later refreshes.
+            return HTMLResponse(
+                content="",
+                headers={"HX-Redirect": quote(f"{base_path}/queues", safe=":/%#?=@[]!$&'()*+,;")},
+            )
         overview_sql = _QUEUE_OVERVIEW_SQL.format(schema=schema)
         orphan_sql = _ORPHAN_QUEUES_SQL.format(
             schema=schema, live_secs=settings.admin_worker_liveness_seconds

@@ -155,6 +155,11 @@ def _balance_row(
         "actor_capacity": 5,
         "effective_capacity": effective_capacity,
         "utilization": utilization,
+        "routed_actor_count": 1,
+        "uncapped_actor_count": 0,
+        "paused_at": None,
+        "due_scheduled_count": 0,
+        "oldest_due_scheduled_age_s": None,
     }
 
 
@@ -229,22 +234,25 @@ def test_wait_renders_each_segment_labeled(monkeypatch: pytest.MonkeyPatch) -> N
     assert "clean" in plain
     assert "deferred" in plain
     assert "10" in plain and "3" in plain
+    normalized = " ".join(plain.lower().split())
+    assert "operator snooze" in normalized
+    assert "stays clean" in normalized, (
+        "the rendered caveat must say that an operator snooze remains in the clean segment"
+    )
+    assert "deferred time is still excluded" in normalized
 
 
-def test_wait_help_says_reschedules_are_excluded_from_clean() -> None:
-    """The deferred label is only honest if --help says what it excludes:
-    reschedules are not in the clean percentiles, and a deferred row's
-    wait measures only the final leg."""
+def test_wait_help_distinguishes_actor_deferrals_from_operator_snoozes() -> None:
+    """The help ties the deferred segment to its counters and keeps an
+    operator snooze, which increments neither counter, in the clean segment."""
     result = runner.invoke(app, ["insights", "--help"])
 
     assert result.exit_code == 0
     plain = plain_cli_output(result.output).lower()
     assert "deferred" in plain
     assert "clean" in plain
-    assert "reschedule" in plain, (
-        "--help must say that reschedules are excluded from the clean "
-        "percentiles — the deferred label means nothing without it"
-    )
+    assert "operator snooze" in plain
+    assert "snooze_count" in plain
 
 
 def test_wait_actor_flag_switches_to_the_per_actor_grouping(
@@ -295,9 +303,8 @@ def test_wait_empty_window_reports_nothing_to_report(
 def test_balance_over_threshold_row_renders_a_marker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """BEHAVIORAL (): a queue whose utilization exceeds 1 is the
-    starved shape; its row must be MARKED, not silently presented among
-    the healthy ones."""
+    """A queue whose utilization exceeds 1 is over threshold; its row must be
+    marked, not silently presented among the healthy ones."""
     _patch_conn(
         monkeypatch,
         _FakeConn(
@@ -341,6 +348,124 @@ def test_balance_starved_row_renders_the_no_capacity_marker(
     plain = plain_cli_output(result.output)
     assert "!!" in plain
     assert "capacity" in plain
+
+
+def test_balance_uncapped_actor_row_renders_no_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live uncapped actor has undefined utilization, not no service.
+
+    The imbalance read's actor counts distinguish that shape from a queue
+    whose routed actors are all capped at zero; the CLI must read them rather
+    than treating every NULL ratio as starvation.
+    """
+    row = _balance_row("uncapped", depth=3, live_workers=1, effective_capacity=0, utilization=None)
+    row.update(actor_capacity=None, routed_actor_count=1, uncapped_actor_count=1)
+    _patch_conn(monkeypatch, _FakeConn(balance_rows=[row]))
+
+    result = runner.invoke(app, ["insights", "balance"])
+
+    assert result.exit_code == 0
+    assert "!! no capacity" not in plain_cli_output(result.output)
+
+
+def test_balance_paused_row_renders_no_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An intentional pause suppresses every fault marker its backlog or
+    due scheduled rows would otherwise earn, matching the admin fleet views."""
+    unpaused = _balance_row(
+        "active_faults", depth=3, live_workers=0, effective_capacity=0, utilization=None
+    )
+    unpaused["due_scheduled_count"] = 2
+    unpaused["oldest_due_scheduled_age_s"] = 600.0
+    paused = dict(unpaused, queue="paused", paused_at=datetime.now(UTC))
+    _patch_conn(monkeypatch, _FakeConn(balance_rows=[unpaused, paused]))
+
+    result = runner.invoke(app, ["insights", "balance"])
+
+    assert result.exit_code == 0
+    lines = result.output.splitlines()
+    unpaused_line = next(line for line in lines if line.startswith("active_faults"))
+    paused_line = next(line for line in lines if line.startswith("paused"))
+    assert unpaused_line.rstrip().endswith("!! promotion stalled, !! no capacity")
+    assert "!!" not in paused_line
+
+
+def test_balance_promotion_stalled_row_renders_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A queue with healthy capacity but overdue unpromoted scheduled rows
+    must surface the promotion-stalled marker."""
+    row = _balance_row("delayed", depth=1, live_workers=1, effective_capacity=5, utilization=0.2)
+    row["due_scheduled_count"] = 2
+    row["oldest_due_scheduled_age_s"] = 600.0
+    _patch_conn(monkeypatch, _FakeConn(balance_rows=[row]))
+
+    result = runner.invoke(app, ["insights", "balance"])
+
+    assert result.exit_code == 0
+    line = next(line for line in result.output.splitlines() if line.startswith("delayed"))
+    assert line.rstrip().endswith("!! promotion stalled")
+    assert "!! no capacity" not in line
+    assert "!! over threshold" not in line
+
+
+@pytest.mark.parametrize(
+    ("row_overrides", "expected_flag"),
+    [
+        (
+            {"depth": 3, "live_workers": 0, "effective_capacity": 0, "utilization": None},
+            "!! promotion stalled, !! no capacity",
+        ),
+        (
+            {"depth": 25, "live_workers": 2, "effective_capacity": 10, "utilization": 2.5},
+            "!! promotion stalled, !! over threshold",
+        ),
+    ],
+    ids=["promotion-stalled-and-no-capacity", "promotion-stalled-and-over-threshold"],
+)
+def test_balance_compound_promotion_stalled_and_capacity_fault_renders_both_in_order(
+    monkeypatch: pytest.MonkeyPatch,
+    row_overrides: dict[str, Any],
+    expected_flag: str,
+) -> None:
+    """When promotion is stalled alongside a capacity fault, both markers render
+    in deterministic triage order joined by ', '."""
+    row = _balance_row("compound", **row_overrides)
+    row["due_scheduled_count"] = 2
+    row["oldest_due_scheduled_age_s"] = 600.0
+    _patch_conn(monkeypatch, _FakeConn(balance_rows=[row]))
+
+    result = runner.invoke(app, ["insights", "balance"])
+
+    assert result.exit_code == 0
+    line = next(line for line in result.output.splitlines() if line.startswith("compound"))
+    assert line.rstrip().endswith(expected_flag)
+
+
+def test_balance_unmapped_verdict_renders_visibly_while_paused_stays_suppressed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unmapped non-paused verdict slug renders visibly rather than being
+    silently dropped, while intentional pause verdicts remain suppressed."""
+    monkeypatch.setattr(
+        "taskq.cli.queue_verdicts",
+        lambda **kwargs: ["paused"] if kwargs["paused_at"] is not None else ["future-fault"],
+    )
+    paused_row = _balance_row("paused_q", depth=1, live_workers=1, effective_capacity=5)
+    paused_row["paused_at"] = datetime.now(UTC)
+    novel_row = _balance_row("novel_q", depth=1, live_workers=1, effective_capacity=5)
+    _patch_conn(monkeypatch, _FakeConn(balance_rows=[paused_row, novel_row]))
+
+    result = runner.invoke(app, ["insights", "balance"])
+
+    assert result.exit_code == 0
+    lines = result.output.splitlines()
+    paused_line = next(line for line in lines if line.startswith("paused_q"))
+    novel_line = next(line for line in lines if line.startswith("novel_q"))
+    assert "!" not in paused_line
+    assert novel_line.rstrip().endswith("! future-fault")
 
 
 def test_balance_healthy_row_renders_no_marker(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -394,9 +519,8 @@ def test_balance_renders_the_utilization_and_capacity_columns(
 def test_drain_no_traffic_renders_the_honest_string_never_eta_zero(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """BEHAVIORAL (— red on eta=0): a window with no
-    terminalisations has no estimate. The honest caveat is the string the
-    module documents, never a 0 that would read as 'already drained'."""
+    """A window with no terminalisations has no estimate. The honest caveat is
+    the string the module documents, never a 0 that would read as 'already drained'."""
     _patch_conn(
         monkeypatch,
         _FakeConn(drain_rows=[_drain_row("email", has_traffic=False, eta_seconds=None, depth=40)]),
@@ -672,11 +796,9 @@ def test_every_statement_is_read_only(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_no_write_ever_reaches_the_connection(monkeypatch: pytest.MonkeyPatch) -> None:
-    """BEHAVIORAL (): the pin is the CONNECTION, not the statement
-    text. `fetch` is the only data method the command may call — the
-    write-trap `execute`/`executemany` methods on the fake red the first
-    invocation that reaches for one, even a write hiding in a statement
-    the verb scan cannot parse."""
+    """Verify the read-only contract at the connection boundary: ``fetch`` is
+    the only data method the command may call, so the write-trap ``execute`` and
+    ``executemany`` methods fail any invocation that attempts a write."""
     conn = _FakeConn(
         wait_rows=[_wait_row()],
         balance_rows=[_balance_row()],
@@ -721,12 +843,9 @@ def test_no_write_rides_the_all_surface_before_its_tables(
 def test_guards_fire_before_any_connection_is_opened(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """BEHAVIORAL (): the refusals must happen before
-    ``asyncpg.connect`` is even ATTEMPTED — mid-incident, an unauthorized
-    option combination must not open a socket to the fleet at all. The
-    existing pins assert no statement ran; this one asserts no
-    connection was opened, and that the message is the guard's (not a
-    settings-load or connection crash that merely also exits 1)."""
+    """Option refusals happen before ``asyncpg.connect`` is attempted, so an
+    invalid option combination never opens a database socket and reports the
+    guard's own refusal message."""
     connects: list[str] = []
 
     async def recording_connect(dsn: str, *args: object, **kwargs: object) -> Any:
@@ -1020,11 +1139,9 @@ def test_unicode_and_long_names_stay_readable(monkeypatch: pytest.MonkeyPatch) -
 def test_help_contract_covers_every_rendered_column_and_marker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """BEHAVIORAL (): --help is the operator's column dictionary,
-    so it is pinned against what the renderers ACTUALLY render, not
-    against a hand-copied list. Every header each surface renders (and
-    every marker string the renderers emit) must appear in --help —
-    adding a column or marker without documenting it reds this test."""
+    """``--help`` is the operator's column dictionary, verified against what the
+    renderers actually emit: every rendered header and marker must appear in
+    ``--help``."""
     captured: list[list[str]] = []
 
     def spy(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
@@ -1069,6 +1186,7 @@ def test_help_contract_covers_every_rendered_column_and_marker(
     for marker in (
         "!! no capacity",
         "!! over threshold",
+        "!! promotion stalled",
         "!! runaway trending",
         "no traffic in window",
     ):

@@ -85,6 +85,13 @@ from taskq._text import (
     append_shell_option,
     bounded_line,
 )
+from taskq._verdicts import (  # pyright: ignore[reportPrivateUsage]  # Why: the CLI and both admin fleet views deliberately share one driver-free verdict contract.
+    OVER_CAPACITY,
+    PAUSED,
+    PROMOTION_STALLED,
+    UNSERVABLE,
+    queue_verdicts,
+)
 from taskq.actor import ActorRef
 from taskq.actor_config import CAPACITY_FIELDS
 from taskq.actor_config_ops import (
@@ -3909,6 +3916,12 @@ _INSIGHTS_SURFACES: Final = ("wait", "balance", "drain", "cron", "all")
 
 _INSIGHTS_NO_CAPACITY_MARKER: Final[str] = "!! no capacity"
 _INSIGHTS_OVER_THRESHOLD_MARKER: Final[str] = "!! over threshold"
+_INSIGHTS_PROMOTION_STALLED_MARKER: Final[str] = "!! promotion stalled"
+_INSIGHTS_BALANCE_MARKERS: Final[dict[str, str]] = {
+    PROMOTION_STALLED: _INSIGHTS_PROMOTION_STALLED_MARKER,
+    UNSERVABLE: _INSIGHTS_NO_CAPACITY_MARKER,
+    OVER_CAPACITY: _INSIGHTS_OVER_THRESHOLD_MARKER,
+}
 _INSIGHTS_RUNAWAY_MARKER: Final[str] = "!! runaway trending"
 _INSIGHTS_NO_TRAFFIC_ETA: Final[str] = "no traffic in window"
 
@@ -3963,27 +3976,36 @@ def insights(
       `p50`/`p95`/`max` (the wait distribution), `segment`. Wait per
       attempt is `started_at - scheduled_at` (the dispatch claim
       latency). `segment` = `clean` for first-delivery attempts
-      (`snooze_count = 0` and `rate_limit_blocked_count = 0`) — the
+      (`snooze_count = 0` and `rate_limit_blocked_count = 0`), the
       subset a queue-latency SLO is written against; `segment` =
-      `deferred` for rows whose `scheduled_at` a snooze or a rate limit
-      moved forward: RESCHEDULES ARE EXCLUDED from the clean
-      percentiles, and a deferred row's wait measures only the FINAL
-      leg (the deferred time is by construction not in the number).
+      `deferred` for rows carrying a deferral counter (an actor's own
+      `Snooze`, or a rate-limit / reservation denial). Both segments
+      measure only the final leg, so deferred time is excluded from
+      either percentile. Actor and rate-limit RESCHEDULES stay out of
+      the clean percentiles; an operator snooze moves `scheduled_at`
+      the same way but leaves `snooze_count` untouched, so such a row
+      stays `clean` with its deferred time still excluded.
       `--actor` switches to the per-(actor, queue) grouping and keeps
       one actor's rows.
 
-    * `balance` — is the fleet imbalanced, per queue. Columns: `depth`
-      (pending rows due now — the work a worker could claim this
+    * `balance`: is the fleet imbalanced, per queue. Columns: `depth`
+      (pending rows due now, the work a worker could claim this
       instant), `live` (workers subscribed to the queue and heartbeating
       in the last 30s), `effective_capacity` (the routed actors'
       summed `max_concurrent` x live workers: the queue's in-flight
       ceiling under the current fleet), `utilization` (depth ÷
-      effective capacity), `oldest_due` (age of the oldest due job:
-      a large depth with a tiny age is a burst, a small depth with a
-      large age is a strand), `flag`. Rows with utilization > 1 are
-      MARKED `!! over threshold` (more due work than one wave of
-      capacity can absorb); `!! no capacity` marks the starvation shape
-      (no live worker or no actor capacity serves the queue).
+      effective capacity; `-` when undefined), `oldest_due` (age of the
+      oldest due job: a large depth with a tiny age is a burst, a small
+      depth with a large age is a strand), `flag`. Active fault markers
+      render in triage order (comma-separated when more than one fires):
+      `!! promotion stalled` when due `scheduled` rows have waited more
+      than 300s without promotion; `!! no capacity` when due pending
+      work has no live worker, no routed actor, or every routed actor
+      capped at 0; `!! over threshold` when utilization > 1 (more due
+      work than one wave of capacity can absorb). A queue with a live
+      worker routed only by uncapped actors has undefined utilization
+      (`-`), not starvation, so it earns no capacity flag; a paused
+      queue suppresses all flags because pausing is intentional.
 
     * `drain` — seconds-to-drain, per queue: due depth ÷ completions
       per second over the window. This is a THROUGHPUT extrapolation,
@@ -4178,18 +4200,18 @@ async def _insights_wait(
         table.append(cells)
     _insights_table(headers, table)
     typer.echo(
-        "  segment clean = first-delivery attempts (snooze_count = 0 and "
-        "rate_limit_blocked_count = 0); deferred rows' scheduled_at was moved"
+        "  segment clean = zero deferral counters; deferred = an actor Snooze or "
+        "a rate-limit / reservation denial. Both measure only the final leg."
     )
     typer.echo(
-        "  forward by a snooze or rate limit, so their wait covers only the "
-        "final leg; reschedules are excluded from the clean percentiles."
+        "  An operator snooze leaves both counters untouched and stays clean; "
+        "its deferred time is still excluded."
     )
 
 
 async def _insights_balance(conn: Any, *, schema: str, queue: str | None) -> None:
     """The `balance` surface: the module's per-queue fleet imbalance, with
-    the over-threshold and starvation shapes marked."""
+    over-threshold, no-capacity, and promotion-stalled faults marked."""
     rows = await fetch_queue_imbalance(conn, schema=schema)
     if queue is not None:
         rows = [r for r in rows if r["queue"] == queue]
@@ -4200,12 +4222,21 @@ async def _insights_balance(conn: Any, *, schema: str, queue: str | None) -> Non
     table: list[list[str]] = []
     for r in rows:
         utilization = r["utilization"]
-        if utilization is None:
-            util_text = "-"
-            flag = _INSIGHTS_NO_CAPACITY_MARKER
-        else:
-            util_text = f"{utilization:.2f}"
-            flag = _INSIGHTS_OVER_THRESHOLD_MARKER if utilization > 1 else ""
+        verdicts = queue_verdicts(
+            paused_at=r["paused_at"],
+            due_pending_count=int(r["depth"]),
+            due_scheduled_count=int(r["due_scheduled_count"]),
+            oldest_due_scheduled_age_s=r["oldest_due_scheduled_age_s"],
+            live_workers=int(r["live_workers"]),
+            routed_actor_count=int(r["routed_actor_count"]),
+            uncapped_actor_count=int(r["uncapped_actor_count"]),
+            actor_capacity=r["actor_capacity"],
+            utilization=utilization,
+        )
+        util_text = "-" if utilization is None else f"{utilization:.2f}"
+        flag = ", ".join(
+            _INSIGHTS_BALANCE_MARKERS.get(v, f"! {v}") for v in verdicts if v != PAUSED
+        )
         age = (
             "-"
             if r["oldest_due_age_s"] is None

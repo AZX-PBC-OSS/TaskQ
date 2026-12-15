@@ -614,7 +614,8 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
         # root-tree liveness read's partial index CONCURRENTLY; 55_01 adds the
         # per-partition cap column (a metadata-only ADD COLUMN on the tiny
         # queues table) and 55_02 builds the partition-hold access path on
-        # reservation_slots CONCURRENTLY.
+        # reservation_slots CONCURRENTLY; 56_01 builds the archive failure
+        # history's (status, finished_at) access path CONCURRENTLY.
         assert [migration.key for migration in applied] == [
             "01.00.38_01:pre",
             "01.00.41_01:pre",
@@ -665,6 +666,7 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
             "01.00.55_01:pre",
             "01.00.55_02:pre",
             "01.00.55_03:pre",
+            "01.00.56_01:pre",
         ]
         row = await conn.fetchrow(
             f'SELECT payload, metadata, status, required_worker_schema, run_epoch FROM "{schema}".jobs WHERE id = $1',  # noqa: S608

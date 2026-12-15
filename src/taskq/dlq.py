@@ -11,7 +11,13 @@ so :mod:`taskq.testing` can mirror the same contract without pulling
 
 The module lives at the package root rather than under
 ``taskq.backend`` because both the production backend and the in-memory
-mirror own the vocabulary, and neither may depend on the other.
+mirror own the vocabulary, and neither may depend on the other. It also
+owns the driver-free statement that samples the OPEN episode population
+(:data:`_QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE`), because three callers
+execute that one text: the backend's bounded summary read, the
+maintenance leader's depth/age gauges, and
+:func:`taskq.insights.fetch_open_dead_letter_summary`. Keeping it here
+is what lets ``taskq.insights`` stay asyncpg-free.
 
 Cursor encoding is the project's ``iso|uuid`` keyset shape, the same one
 :func:`taskq.backend._cursor.encode_batch_cursor` uses. It is duplicated
@@ -359,8 +365,9 @@ class DeadLetterSummary:
     ``open_count`` is exact when ``truncated`` is false. When the open
     population exceeds the caller's ``sample_cap`` the true depth is only
     known to be greater than the cap, so ``open_count`` reports the sampled
-    floor (``sample_cap``) with ``truncated`` true, exactly as the leader's
-    depth gauge saturates rather than claiming an unbounded count.
+    floor (``sample_cap``) with ``truncated`` true rather than claiming an
+    unbounded count. The leader gauge publishes its raw look-ahead depth
+    instead, saturating at ``DEAD_LETTER_DEPTH_SAMPLE_CAP + 1``.
 
     ``oldest_open_age_seconds`` is the age of the oldest *open* episode, so
     it is exact even when the depth is truncated: ``None`` when no episode
@@ -375,6 +382,62 @@ class DeadLetterSummary:
     truncated: bool
     sample_cap: int
     oldest_open_age_seconds: float | None
+
+
+# The open-episode sample: the cap-bounded depth and the oldest open
+# episode, one statement so both readings describe the same moment ($1 is
+# the caller's sample cap plus one look-ahead row).
+#
+# BOTH arms are served by ``dead_letter_entries_open_entered_idx`` (partial
+# on ``state = 'open'``, keyed ``entered_at DESC, dead_letter_id DESC``)
+# and read a bounded number of index tuples: the depth arm stops at the
+# ``LIMIT`` and the age arm is a ``min()`` the planner answers with one
+# backward index tuple. The explicit ``ORDER BY`` on the depth arm's index
+# keys is load-bearing, not decoration: without it the planner answers the
+# bare ``WHERE state = 'open'`` with a sequential scan once the open
+# population looks cheap to walk, exactly the unbounded read the cap exists
+# to prevent (``tests/test_dlq_leader_observability.py`` pins the plan).
+#
+# The age arm is its own aggregate subquery rather than a same-level
+# ``EXTRACT(... - min(entered_at))``: the MIN/MAX index optimization only
+# applies to a bare aggregate target, so a same-level subtraction would
+# walk the whole open index to compute the minimum. The timestamp itself is
+# the row's identity for both consumers (the backend publishes the derived
+# age, the insights read publishes both), so it is selected once and the
+# age is one server-side expression over it.
+# ``statement_timestamp()`` (stable) is the same two-clock rule the sibling
+# samplers follow, and the subtraction itself is server-side, so the age is
+# measured on the database clock. ``min()`` over an empty population is
+# NULL, which callers publish as no open episode (never a fabricated age).
+_QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE = (
+    "SELECT depth_arm.depth, "
+    "oldest_arm.oldest_open_at, "
+    "EXTRACT(EPOCH FROM (statement_timestamp() - oldest_arm.oldest_open_at))::float8 "
+    "AS oldest_age_seconds "
+    "FROM (SELECT count(*) AS depth FROM ("
+    'SELECT 1 FROM "{schema}".dead_letter_entries '
+    "WHERE state = 'open' "
+    "ORDER BY entered_at DESC, dead_letter_id DESC "
+    "LIMIT $1) AS capped) AS depth_arm, "
+    "(SELECT min(entered_at) AS oldest_open_at "
+    'FROM "{schema}".dead_letter_entries '
+    "WHERE state = 'open') AS oldest_arm"
+)
+
+#: The transaction-local planner settings that keep the sample an ordered
+#: index walk (see the template's comment). A practically unbounded LIMIT
+#: otherwise prices a bitmap scan plus sort above that walk, so both
+#: alternatives are disabled and ``force_custom_plan`` replans against the
+#: tables' CURRENT shape: a generic plan formed while the open population
+#: was small cannot outlive it. The sort pin also keeps time-ordered UUIDv7
+#: ids on the open-entered index rather than the narrower open-source one.
+#: Every GUC resets with the transaction, so this statement is only
+#: meaningful inside one (the callers open it).
+DEAD_LETTER_SAMPLE_PLAN_CONTROLS_SQL: Final[str] = (
+    "SELECT set_config('plan_cache_mode', 'force_custom_plan', true), "
+    "set_config('enable_bitmapscan', 'off', true), "
+    "set_config('enable_sort', 'off', true)"
+)
 
 
 @dataclass(frozen=True, slots=True)

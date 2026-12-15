@@ -34,15 +34,20 @@ from __future__ import annotations
 
 import inspect
 import os
+import subprocess
+import sys
 from collections.abc import AsyncIterator, Iterator
+from pathlib import Path
 from typing import Any
 
 import asyncpg
 import pytest
 
 import taskq.insights as insights_mod  # pyright: ignore[reportPrivateUsage]  # Why: the contract renders the module's own SQL templates, never a restated copy.
+from taskq.constants import DEAD_LETTER_DEPTH_SAMPLE_CAP
 from taskq.insights import (
     QUEUE_PARTITIONS_DEFAULT_LIMIT,
+    QUEUE_STATUS_COUNTS_LIMIT_CEILING,
     _build_cron_ledger_sql,
     _build_wait_sql,
 )
@@ -63,18 +68,24 @@ _PG_IMAGE = os.environ.get("TASKQ_TEST_PG_IMAGE") or "postgres:18-alpine"
 #: ordering is presentation; the set is the contract).
 _FUNCTION_SET = {
     "INSIGHTS_CONTRACT_VERSION",
+    "INSIGHTS_TREND_BUCKETS",
     "INSIGHTS_WINDOWS",
     "QUEUE_PARTITIONS_DEFAULT_LIMIT",
     "QUEUE_PARTITIONS_LIMIT_CEILING",
+    "QUEUE_STATUS_COUNTS_LIMIT_CEILING",
     "QueuePartitionOccupancy",
     "QueuePartitionPage",
     "StrandedActorJobs",
     "fetch_actor_backlog",
     "fetch_cron_ledger",
     "fetch_drain_estimates",
+    "fetch_failure_summary",
+    "fetch_failure_trend",
+    "fetch_open_dead_letter_summary",
     "fetch_overprovisioning",
     "fetch_queue_imbalance",
     "fetch_queue_partitions",
+    "fetch_queue_status_counts",
     "fetch_stranded_jobs",
     "fetch_wait_distribution",
     "fetch_worker_busy_ratio",
@@ -122,6 +133,19 @@ _FUNCTION_CONTRACTS: dict[str, tuple[tuple[str, ...], dict[str, Any]]] = {
             "workflows_enabled": True,
         },
     ),
+    "fetch_queue_status_counts": (
+        ("conn",),
+        {"schema": _NO_DEFAULT, "limit": QUEUE_STATUS_COUNTS_LIMIT_CEILING},
+    ),
+    "fetch_failure_summary": (("conn",), {"schema": _NO_DEFAULT, "window": _NO_DEFAULT}),
+    "fetch_failure_trend": (
+        ("conn",),
+        {"schema": _NO_DEFAULT, "window": _NO_DEFAULT, "bucket": _NO_DEFAULT},
+    ),
+    "fetch_open_dead_letter_summary": (
+        ("conn",),
+        {"schema": _NO_DEFAULT, "sample_cap": DEAD_LETTER_DEPTH_SAMPLE_CAP},
+    ),
 }
 
 #: The return-row shapes: per statement, the column names in order with
@@ -158,6 +182,49 @@ _ROW_CONTRACTS: dict[str, list[tuple[str, str]]] = {
         ("actor_capacity", "int4"),
         ("effective_capacity", "int4"),
         ("utilization", "float8"),
+        # The additive fleet-verdict facts: appended, never reordered.
+        ("routed_actor_count", "int4"),
+        ("uncapped_actor_count", "int4"),
+        ("paused_at", "timestamptz"),
+        ("due_scheduled_count", "int4"),
+        ("oldest_due_scheduled_age_s", "float8"),
+    ],
+    "fetch_queue_status_counts": [
+        ("queue", "text"),
+        ("pending_count", "int4"),
+        ("due_pending_count", "int4"),
+        ("oldest_due_pending_age_s", "float8"),
+        ("scheduled_count", "int4"),
+        ("due_scheduled_count", "int4"),
+        ("oldest_due_scheduled_age_s", "float8"),
+        ("running_count", "int4"),
+        ("mode", "text"),
+        ("paused_at", "timestamptz"),
+        ("paused_age_s", "float8"),
+        ("max_concurrent", "int4"),
+        ("max_concurrent_per_key", "int4"),
+        ("held_slots", "int4"),
+        ("draining_slots", "int4"),
+    ],
+    "fetch_failure_summary": [
+        ("as_of", "timestamptz"),
+        ("current_failed", "int8"),
+        ("current_crashed", "int8"),
+        ("prior_failed", "int8"),
+        ("prior_crashed", "int8"),
+    ],
+    "fetch_failure_trend": [
+        ("bucket_start", "timestamptz"),
+        ("failed_count", "int8"),
+        ("crashed_count", "int8"),
+    ],
+    # The open-episode sample: the fetcher derives open_count/depth_capped
+    # from this capped depth plus its own sample_cap, and publishes the age
+    # it selects here rather than recomputing on an app clock.
+    "fetch_open_dead_letter_summary": [
+        ("depth", "int8"),
+        ("oldest_open_at", "timestamptz"),
+        ("oldest_age_seconds", "float8"),
     ],
     "fetch_actor_backlog": [
         ("actor", "text"),
@@ -264,6 +331,12 @@ def _render_statements(schema: str) -> dict[str, str]:
             schema=schema
         ),  # pyright: ignore[reportPrivateUsage]
         "fetch_queue_partitions": m._build_partition_occupancy_sql(schema),  # pyright: ignore[reportPrivateUsage]
+        "fetch_queue_status_counts": m._build_queue_status_counts_sql(schema),  # pyright: ignore[reportPrivateUsage]
+        "fetch_failure_summary": m._build_failure_summary_sql(schema),  # pyright: ignore[reportPrivateUsage]
+        "fetch_failure_trend": m._build_failure_trend_sql(schema),  # pyright: ignore[reportPrivateUsage]
+        "fetch_open_dead_letter_summary": m._QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE.format(  # pyright: ignore[reportPrivateUsage]
+            schema=schema
+        ),
     }
 
 
@@ -330,6 +403,46 @@ def test_signatures_are_pinned(function_name: str) -> None:
         assert param.default == default, (
             f"{function_name}'s {name} default changed (contract: {default!r})"
         )
+
+
+def test_the_trend_bucket_map_is_pinned() -> None:
+    """The bucket preset per named window: an operator's dashboard pairs a
+    window selector with its bucket size, and a silent change re-bases every
+    trend it has stored. Changing one is a deliberate contract amendment.
+    """
+    from datetime import timedelta
+
+    assert {
+        "1h": timedelta(minutes=5),
+        "6h": timedelta(minutes=30),
+        "24h": timedelta(hours=2),
+        "7d": timedelta(hours=12),
+    } == insights_mod.INSIGHTS_TREND_BUCKETS
+
+
+def test_the_module_imports_without_the_driver_or_the_web_framework() -> None:
+    """The import invariant, proven in a clean interpreter: importing
+    ``taskq.insights`` pulls in neither ``asyncpg`` nor FastAPI, so deploy
+    steps, scripts and notebooks can use this surface outside a PG or web
+    context.  An accidental driver-backed or web-backed import (a helper
+    dragged in for convenience) fails here rather than in a user's job image.
+    """
+    env = dict(os.environ)
+    source = os.fspath(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = os.pathsep.join(part for part in (source, env.get("PYTHONPATH")) if part)
+    code = (
+        "import sys; import taskq.insights; "
+        "leaked = sorted(name for name in ('asyncpg', 'fastapi') if name in sys.modules); "
+        "assert not leaked, leaked"
+    )
+    proc = subprocess.run(  # noqa: S603  # Why: a fixed literal argv running this interpreter's -c snippet; no user input reaches it.
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert proc.returncode == 0, proc.stderr
 
 
 # ── The return-row pins (a real migrated schema) ────────────────────────
