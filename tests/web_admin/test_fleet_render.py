@@ -1,9 +1,10 @@
-"""``GET /api/fleet`` and the lifecycle-owned snapshot memo it reads through.
+"""The Fleet console at ``GET /``, ``GET /api/fleet``, and the snapshot memo.
 
-Unit tier, driven through the real router (auth, bootstrap, JSON response,
-error boundary) over the fail-closed pool stub: the six ``taskq.insights``
-reads are scripted at the driver seam, so the document's shape, the
-per-statement read-only transactions, the queue-page cap, the memo's reuse,
+Unit tier, driven through the real router (auth, bootstrap, JSON and HTML
+responses, error boundary) over the fail-closed pool stub: the six
+``taskq.insights`` reads are scripted at the driver seam, so the page's and the
+document's shape, the pause/resume markup, the trend's accessible equivalent,
+the per-statement read-only transactions, the queue-page cap, the memo's reuse,
 and every refusal are asserted as the caller observes them.
 
 The memo's own lifecycle is exercised directly: TTL, the entry bound, a
@@ -16,6 +17,7 @@ over a seeded fleet, including the >200-queue page cap).
 from __future__ import annotations
 
 import asyncio
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -43,7 +45,14 @@ from taskq.web.admin._verdicts import (
 )
 from tests.web_admin._fixtures import legacy_wired_admin_app, request_for
 
-from . import StubAcquireContext, StubConnection, StubPool, StubRecord, bounded
+from . import (
+    RedisProbe,
+    StubAcquireContext,
+    StubConnection,
+    StubPool,
+    StubRecord,
+    bounded,
+)
 
 _SCHEMA = "fleet"
 _AS_OF = datetime(2026, 12, 15, 7, 30, 24, tzinfo=UTC)
@@ -66,13 +75,14 @@ _PLAN_CONTROLS_FRAGMENT = "set_config('plan_cache_mode'"
 
 def _summary_row(
     *,
+    as_of: datetime = _AS_OF,
     current_failed: int = 0,
     current_crashed: int = 0,
     prior_failed: int = 0,
     prior_crashed: int = 0,
 ) -> StubRecord:
     return StubRecord(
-        as_of=_AS_OF,
+        as_of=as_of,
         current_failed=current_failed,
         current_crashed=current_crashed,
         prior_failed=prior_failed,
@@ -239,11 +249,12 @@ class _Mounted:
 
     def __init__(self, pool: StubPool, **router_kwargs: Any) -> None:
         self.pool = pool
+        self.base_path = str(router_kwargs.get("base_path", ""))
         bundle = create_router(pool, schema=_SCHEMA, **router_kwargs)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
         self.bundle = bundle
         self.app = FastAPI()
         setup_admin_state(self.app, bundle)
-        self.app.include_router(bundle.router)
+        self.app.include_router(bundle.router, prefix=self.base_path)
         # Pre-warm the router-level clock probe (its own 30 s TTL): these tests
         # count checkouts, so an extra probe checkout per fresh app would be
         # noise attributed to the snapshot.
@@ -251,7 +262,10 @@ class _Mounted:
         self.client = TestClient(self.app, raise_server_exceptions=False)
 
     def fleet(self, query: str = "") -> Any:
-        return self.client.get(f"/api/fleet{query}")
+        return self.client.get(f"{self.base_path}/api/fleet{query}")
+
+    def page(self, query: str = "") -> Any:
+        return self.client.get(f"{self.base_path}/{query}")
 
     def document(self, query: str = "") -> dict[str, Any]:
         response = self.fleet(query)
@@ -1295,6 +1309,328 @@ async def test_the_entry_bound_evicts_the_least_recently_used() -> None:
     assert loads == ["1h", "6h", "24h", "1h"], (
         "the least recently used window was evicted, so it reads again"
     )
+
+
+# ── The HTML console ────────────────────────────────────────────────────
+
+
+def _seeded_console_pool() -> StubPool:
+    """The six reads behind one populated fleet, shared by the page tests."""
+    return _fleet_pool(
+        summary=_summary_row(current_failed=3, current_crashed=1, prior_failed=5),
+        trend=[
+            _bucket_row(_AS_OF - timedelta(hours=22), 0, 0),
+            _bucket_row(_AS_OF - timedelta(hours=20), 1, 0),
+            _bucket_row(_AS_OF - timedelta(hours=18), 2, 1),
+        ],
+        census=[
+            _census_row(
+                "email_q",
+                pending_count=4,
+                due_pending_count=3,
+                scheduled_count=2,
+                running_count=1,
+                mode="round_robin",
+                max_concurrent=8,
+                max_concurrent_per_key=2,
+                held_slots=2,
+                draining_slots=1,
+            )
+        ],
+        imbalance=[
+            _imbalance_row(
+                "email_q",
+                depth=3,
+                live_workers=2,
+                actor_capacity=8,
+                effective_capacity=16,
+                utilization=0.1875,
+                routed_actor_count=1,
+            )
+        ],
+        waits=[_wait_row("email_q", "clean", count=10, p50=1.0, p95=4.0, max_wait=9.0)],
+        dead_letters=_dead_letter_row(
+            depth=2,
+            oldest_open_at=_AS_OF - timedelta(minutes=5),
+            oldest_age_seconds=300.0,
+        ),
+    )
+
+
+def test_the_root_serves_the_console_with_the_snapshots_own_numbers() -> None:
+    """The page an operator lands on carries the seeded fleet's own numbers:
+    the failure windows, the worst-queue claim latency, the dead-letter depth,
+    and the per-queue census and capacity facts."""
+    mounted = _Mounted(_seeded_console_pool())
+
+    response = mounted.page()
+
+    assert response.status_code == 200, response.text[:400]
+    assert response.headers["content-type"].startswith("text/html")
+    html = response.text
+    assert '<h2 class="text-xl font-semibold tracking-tight mb-2">Fleet overview</h2>' in html
+    assert '<time datetime="2026-12-15T07:30:24+00:00">' in html
+    assert "cached up to 5s" in html
+    assert "Prior 24h: 5 failed, 0 crashed" in html
+    assert 'worst clean p95 on <span class="font-mono">email_q</span>' in html
+    assert '<p class="mt-1 text-2xl font-semibold">4s</p>' in html
+    assert "10 clean, 0 deferred samples" in html
+    assert "Oldest open" in html and "5m ago" in html
+    assert "3 / 4" in html, "the pending column is due / total"
+    assert "0 / 2" in html, "the scheduled column is due / total"
+    assert "16 effective" in html
+    assert "cap 8, 2 per key" in html
+    assert "19%" in html
+    assert "0 with at least one verdict" in html
+
+
+def test_the_console_announces_and_enforces_its_queue_page_cap() -> None:
+    """The HTML surface, not only the JSON document, must show the bounded
+    page's 200 rows and tell the operator that the rest of the fleet was cut."""
+    census = [_census_row(f"queue_{index:03d}") for index in range(201)]
+    mounted = _Mounted(_fleet_pool(census=census))
+
+    html = mounted.page().text
+
+    assert "queue_199" in html
+    assert "queue_200" not in html
+    assert "This page carries the first 200 queues by triage rank" in html
+    assert "a bounded page: the rest of the fleet is cut at 200 rows" in html
+
+
+def test_a_paused_queue_wears_only_its_pause_badge_on_the_console() -> None:
+    """The page renders the shared verdict vocabulary: one badge per verdict,
+    and a paused queue suppresses its capacity noise."""
+    paused_at = _AS_OF - timedelta(minutes=30)
+    mounted = _Mounted(
+        _fleet_pool(
+            census=[_census_row("paused_q", mode="fifo", paused_at=paused_at, due_pending_count=3)],
+            imbalance=[_imbalance_row("paused_q", depth=3, utilization=4.0, live_workers=2)],
+        )
+    )
+
+    html = mounted.page().text
+
+    assert 'data-verdict="paused"' in html
+    assert 'data-verdict="over-capacity"' not in html
+    assert "1 with at least one verdict" in html
+
+
+def test_database_derived_queue_names_are_escaped_on_the_console() -> None:
+    """A queue name is database-derived text. The page renders it as text, not
+    as markup, which is what makes the zero-``|safe`` CSP contract hold."""
+    hostile = '<img src=x onerror="alert(1)">'
+    mounted = _Mounted(
+        _fleet_pool(
+            census=[_census_row(hostile, mode="fifo")],
+            imbalance=[_imbalance_row(hostile)],
+        )
+    )
+
+    html = mounted.page().text
+
+    assert "<img src=x onerror" not in html
+    assert "&lt;img src=x onerror=" in html
+
+
+def test_the_trend_is_quantized_css_bars_plus_an_accessible_table() -> None:
+    """The failure trend renders with no inline style at all: each bar's height
+    is a compiled rule selected by ``data-level``, and the details-disclosed
+    table carries the same buckets for assistive technology."""
+    mounted = _Mounted(_seeded_console_pool())
+
+    html = mounted.page().text
+
+    assert "style=" not in html, "a strict host style-src 'self' blocks inline styles"
+    # Peaks and zero buckets are distinguishable: 0 failures is the baseline,
+    # the 1-total bucket is one step up, and the 3-total bucket is full height.
+    assert 'data-level="0"' in html
+    assert 'data-level="3"' in html
+    assert 'data-level="8"' in html
+    assert "<details" in html
+    assert "<summary" in html
+    assert '<caption class="sr-only">Failures and crashes per bucket' in html
+    assert "Trend data table" in html
+    table = html.split("<details", 1)[1].split("</details>", 1)[0]
+    counts = re.findall(r"<td[^>]*>(\d+)</td>", table)
+    assert counts == ["0", "0", "1", "0", "2", "1"]
+    for start in (
+        _AS_OF - timedelta(hours=22),
+        _AS_OF - timedelta(hours=20),
+        _AS_OF - timedelta(hours=18),
+    ):
+        assert f'<time datetime="{start.isoformat()}">' in table
+
+
+def test_the_console_scroll_regions_are_keyboard_focusable() -> None:
+    """Wide data tables may scroll horizontally, but a keyboard operator
+    must be able to focus those regions to reach every column."""
+    html = _Mounted(_seeded_console_pool()).page().text
+
+    for region_id, label_id in (
+        ("fleet-trend-scroll", "fleet-trend-data-summary"),
+        ("fleet-queue-scroll", "fleet-queue-table-heading"),
+    ):
+        region = re.search(rf'<div\b[^>]*\bid="{region_id}"[^>]*>', html)
+        assert region is not None
+        tag = region.group(0)
+        assert 'role="region"' in tag
+        assert f'aria-labelledby="{label_id}"' in tag
+        assert 'tabindex="0"' in tag
+        assert f'id="{label_id}"' in html
+
+
+def test_the_trend_description_covers_the_current_and_prior_windows() -> None:
+    """The trend query spans two selected windows, so its visible description
+    and accessible table must not label older buckets as part of only the
+    current window."""
+    mounted = _Mounted(_fleet_pool(trend=[_bucket_row(_AS_OF - timedelta(days=13), 1, 0)]))
+
+    html = mounted.page("?window=7d").text
+
+    assert "current and prior 7d windows" in html
+    assert "across the trailing 7d window" not in html
+
+
+def test_the_console_renders_the_body_partial_for_an_htmx_poll() -> None:
+    """A poll tick swaps the snapshot metadata and data: the heading, window
+    picker and Pause link stay in the page, so a tick never destroys their focus."""
+    mounted = _Mounted(_seeded_console_pool())
+
+    response = mounted.client.get("/", headers={"HX-Request": "true"})
+
+    assert response.status_code == 200, response.text[:400]
+    assert "<!DOCTYPE html>" not in response.text
+    assert 'id="fleet-body"' in response.text
+    assert "Failure trend" in response.text
+    assert 'id="fleet-failures-heading"' in response.text
+    assert "Fleet overview" not in response.text
+    assert "Pause live updates" not in response.text
+
+
+def test_an_htmx_poll_carries_the_new_snapshot_timestamp() -> None:
+    """The body swap must advance the visible read instant with the data;
+    leaving it in static page chrome would show an old timestamp beside new
+    fleet numbers for the rest of the polling session."""
+    mounted = _Mounted(_fleet_pool())
+    initial = mounted.page()
+    assert f'<time datetime="{_AS_OF.isoformat()}">' in initial.text
+    refreshed_at = _AS_OF + timedelta(seconds=5)
+    mounted.pool.scripts[_SUMMARY_FRAGMENT] = _summary_row(as_of=refreshed_at)
+    mounted.bundle.fleet_snapshot_memo.invalidate()
+
+    tick = mounted.client.get("/", headers={"HX-Request": "true"})
+
+    assert tick.status_code == 200, tick.text[:400]
+    assert "Snapshot read at" in tick.text
+    assert f'<time datetime="{refreshed_at.isoformat()}">' in tick.text
+    assert len(mounted.pool.connections) == 2
+
+
+@pytest.mark.parametrize("base_path", ["", "/admin"], ids=["root-mount", "prefixed-mount"])
+def test_a_redis_outage_hands_an_htmx_page_back_to_polling_mode(base_path: str) -> None:
+    """A real-time page whose Redis becomes unavailable must navigate once to
+    its polling-mode URL; swapping in a fragment with no poll attributes would
+    otherwise silently stop every subsequent refresh."""
+    redis = RedisProbe(reachable=True)
+    mounted = _Mounted(_seeded_console_pool(), redis_client=redis, base_path=base_path)
+    assert "hx-get=" in mounted.page("?window=6h").text
+    redis._reachable = False  # pyright: ignore[reportPrivateUsage]  # Why: the test double owns this reachability switch.
+    mounted.app.state.taskq_redis_health_cache.invalidate()
+
+    tick = mounted.client.get(f"{base_path}/?window=6h&live=on", headers={"HX-Request": "true"})
+
+    assert tick.status_code == 200
+    assert tick.headers.get("hx-redirect") == f"{base_path}/?window=6h&live=on"
+    assert len(mounted.pool.connections) == 1, "the mode hand-off needs no new snapshot"
+    degraded = mounted.page("?window=6h&live=on").text
+    assert '<meta http-equiv="refresh"' in degraded
+    assert "hx-get=" not in degraded
+    assert 'data-mode="polling-degraded"' in degraded
+
+
+def test_polling_mode_refreshes_by_meta_until_the_operator_pauses() -> None:
+    """Without Redis the page's transport is the meta refresh; pausing replaces
+    it with a resume link and neither transport renders."""
+    mounted = _Mounted(_seeded_console_pool())
+
+    live = mounted.page("?live=on").text
+    assert '<meta http-equiv="refresh"' in live
+    assert "hx-get=" not in live
+    assert "Pause live updates" in live
+
+    paused = mounted.page("?live=off").text
+    assert '<meta http-equiv="refresh"' not in paused
+    assert "hx-get=" not in paused
+    assert "Resume live updates" in paused
+    assert "Live updates are paused" in paused
+    assert 'role="status"' in paused
+
+
+def test_realtime_mode_polls_until_the_operator_pauses_without_javascript() -> None:
+    """In realtime mode the htmx poll is the only transport and pausing
+    suppresses it server-side, so WCAG 2.2.2 pause/resume needs no script."""
+    mounted = _Mounted(_seeded_console_pool(), redis_client=RedisProbe(reachable=True))
+
+    live = mounted.page("?live=on").text
+    assert 'hx-get="/?window=24h&amp;live=on"' in live
+    assert 'hx-trigger="every 2000ms"' in live
+    assert '<meta http-equiv="refresh"' not in live
+
+    paused = mounted.page("?live=off").text
+    assert "hx-get=" not in paused
+    assert '<meta http-equiv="refresh"' not in paused
+    assert "Resume live updates" in paused
+
+
+def test_the_console_window_reaches_its_reads_and_marks_the_selector() -> None:
+    """``?window=7d`` selects the same closed set the API accepts: the reads
+    are handed that duration and the picker marks it as current."""
+    mounted = _Mounted(_fleet_pool(summary=_summary_row()))
+
+    html = mounted.page("?window=7d").text
+
+    assert 'aria-current="page"' in html
+    assert 'href="/?window=7d&amp;live=on"' in html
+    windows = [
+        args[0]
+        for query, args in mounted.served_connection().fetchrow_calls
+        if "AS current_failed" in query
+    ]
+    assert windows == [timedelta(days=7)]
+
+
+@pytest.mark.parametrize(
+    ("query", "detail"),
+    [
+        ("?window=99h", "unknown insights window"),
+        ("?live=maybe", "invalid live value"),
+        ("?vieW=24h", "unknown filter parameter"),
+    ],
+    ids=["unknown-window", "invalid-live", "undeclared-parameter"],
+)
+def test_the_console_refuses_undeclared_or_invalid_parameters(query: str, detail: str) -> None:
+    """A mistyped selector is a clean 400, never a silent fallback to a page
+    the URL does not describe."""
+    mounted = _Mounted(_fleet_pool())
+
+    response = mounted.page(query)
+
+    assert response.status_code == 400, response.text[:400]
+    assert detail in response.json()["detail"]
+    assert not mounted.pool.connections, "a refused request never reads the fleet"
+
+
+def test_pausing_shares_the_snapshot_the_api_serves() -> None:
+    """``live`` is outside the memo key: pausing changes the rendered transport,
+    never what was read, and the page and the API share one checkout."""
+    mounted = _Mounted(_fleet_pool())
+
+    assert mounted.page("?live=off").status_code == 200
+    assert mounted.page("?live=on").status_code == 200
+    assert mounted.fleet().status_code == 200
+
+    assert len(mounted.pool.connections) == 1
 
 
 # ── The memo through the router lifecycle ───────────────────────────────

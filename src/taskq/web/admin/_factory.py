@@ -1027,7 +1027,7 @@ def _csrf_route_class(settings: TaskQSettings) -> type[_CsrfRoute]:
 
 
 class AdminRouter(APIRouter):
-    """The admin router, carrying the resolved surface switch its route modules register against.
+    """The admin router, carrying the resolved surface switch and index route name.
 
     A route module registers itself from ``register(router)`` and has no other
     handle on the bundle's resolved configuration, so a switch that decides
@@ -1036,11 +1036,19 @@ class AdminRouter(APIRouter):
     the raw settings: an explicit ``enable_workflows`` passed to
     :func:`create_router` overrides ``admin_ui_workflows_enabled``, and every
     consumer must see that resolved answer.
+
+    ``index_route_name`` is the mount-stable name the router's own ``GET /``
+    route registers under. The fleet console module registers that route, so the
+    name has to exist on the router before the route modules run; the error
+    boundary also resolves the router's app-internal mount prefix from it.
     """
 
-    def __init__(self, *, workflows_enabled: bool, **router_kwargs: Any) -> None:
+    def __init__(
+        self, *, workflows_enabled: bool, index_route_name: str, **router_kwargs: Any
+    ) -> None:
         super().__init__(**router_kwargs)
         self.workflows_enabled = workflows_enabled
+        self.index_route_name = index_route_name
 
 
 @dataclass
@@ -2357,6 +2365,15 @@ def create_router(
         ),
     ]
 
+    # Why a mount-stable name rather than the function's own: a host route
+    # named "index" (the conventional name for "/") would otherwise answer
+    # ``url_path_for`` first. Rebuilding a bundle for the same mount and route
+    # surface keeps the name, so its already-mounted router remains the
+    # resolution source. Route names are app-scoped, so equal base paths in
+    # separate apps do not collide. The fleet console registers its ``GET /``
+    # under this name, so it is resolved before the route modules run.
+    index_route_name = _admin_index_route_name(base_path, workflows_enabled)
+
     # Built without dependencies on purpose: FastAPI snapshots the router's
     # dependency list onto each route as it is added, so the two routes
     # registered next keep none. A static asset is what an unauthenticated
@@ -2370,6 +2387,7 @@ def create_router(
     # custom host routes included.
     router = AdminRouter(
         workflows_enabled=workflows_enabled,
+        index_route_name=index_route_name,
         route_class=_csrf_route_class(resolved_settings),
         include_in_schema=include_in_schema,
     )
@@ -2423,18 +2441,6 @@ def create_router(
                 "the router settings so startup fails closed."
             ),
         )
-
-    # Why a mount-stable name rather than the function's own: a host route
-    # named "index" (the conventional name for "/") would otherwise answer
-    # ``url_path_for`` first. Rebuilding a bundle for the same mount and route
-    # surface keeps the name, so its already-mounted router remains the
-    # resolution source. Route names are app-scoped, so equal base paths in
-    # separate apps do not collide.
-    index_route_name = _admin_index_route_name(base_path, workflows_enabled)
-
-    @router.get("/", name=index_route_name)
-    async def index() -> RedirectResponse:  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
-        return RedirectResponse(url="queues", status_code=302)
 
     _discover_and_register(router)
 

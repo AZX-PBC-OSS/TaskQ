@@ -353,6 +353,26 @@ RENDER_ONLY_SCRIPTS: dict[str, object] = {
     # overrides this fragment with the record.
     'SELECT * FROM "taskq".jobs WHERE id = $1': None,
     'SELECT * FROM "taskq".jobs_archive WHERE id = $1': None,
+    # the fleet console's six reads: the failure summary and the open
+    # dead-letter row answer one record each (their statements use fetchrow),
+    # while the trend, census, imbalance and wait reads answer an empty page.
+    # Their per-statement plan controls answer the no-op tag. The open
+    # dead-letter script must precede the dead-letters page's shared FROM
+    # fragment below, which also matches its statement.
+    "AS current_failed": StubRecord(
+        as_of=datetime(2026, 12, 15, 7, 30, 24, tzinfo=UTC),
+        current_failed=0,
+        current_crashed=0,
+        prior_failed=0,
+        prior_crashed=0,
+    ),
+    "FROM series s": [],
+    "AS draining_slots": [],
+    "AS routed_actor_count": [],
+    "AS p50_wait_s": [],
+    "AS oldest_age_seconds": StubRecord(depth=0, oldest_open_at=None, oldest_age_seconds=None),
+    "set_config('statement_timeout'": "SELECT 1",
+    "set_config('plan_cache_mode'": "SELECT 1",
     # dead-letters page: the paged open list (the detail page's keyed read
     # carries the same FROM).
     'FROM "taskq".dead_letter_entries': [],

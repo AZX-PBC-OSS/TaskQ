@@ -1,10 +1,13 @@
-"""``GET /api/fleet``: the whole fleet as one bounded JSON snapshot.
+"""The fleet console: ``GET /`` renders it, ``GET /api/fleet`` serialises it.
 
-The route is the machine-readable half of the fleet console: one document
-carrying the failure windows and trend, the claim-latency verdict, the open
-dead-letter depth, and the bounded per-queue page with its triage verdicts. It
-writes no SQL of its own; every number comes from :mod:`taskq.insights`, so a
-shape change in that layer cannot drift from this one.
+The console is the whole fleet as one bounded snapshot. The HTML page is the
+operator's single screen: failure windows and trend, the claim-latency verdict,
+the open dead-letter depth, and the bounded per-queue page with its triage
+verdicts. The JSON route is the same document for a machine consumer. It writes
+no SQL of its own; every number comes from :mod:`taskq.insights`, so a shape
+change in that layer cannot drift from this one, and both routes read through
+the same memo entry, so a page refresh and an API poll inside one five-second
+window are one read.
 
 Three disciplines hold the read inside the constitution's bounds:
 
@@ -25,8 +28,14 @@ Three disciplines hold the read inside the constitution's bounds:
   can tell "no data" from "measured zero".
 
 The snapshot is memoized per app (see :mod:`taskq.web.admin._fleet_memo`). The
-``/api/`` prefix classifies the route as machine-readable, so every refusal on
-it is a JSON error envelope rather than an HTML page.
+``/api/`` prefix classifies the JSON route as machine-readable, so every refusal
+on it is a JSON error envelope rather than an HTML page.
+
+The page's ``?live=on|off`` toggle is deliberately outside the memo key: pausing
+the page changes only which refresh transport the server renders, never what was
+read. ``off`` suppresses both the htmx poll and the ``<meta http-equiv=refresh>``
+from server-rendered markup alone, which is what makes WCAG 2.2.2 pause/resume
+work with no JavaScript at all.
 """
 
 from __future__ import annotations
@@ -36,12 +45,15 @@ from datetime import timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
-from fastapi import Depends, Query, Request, Response
-from starlette.responses import JSONResponse
+from fastapi import Depends, HTTPException, Query, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse
+from jinja2 import Environment
 
+from taskq._humantime import humanize_wait
 from taskq._json_response import orjson_response_class
 from taskq.insights import (
     INSIGHTS_TREND_BUCKETS,
+    INSIGHTS_WINDOWS,
     QUEUE_STATUS_COUNTS_LIMIT_CEILING,
     fetch_failure_summary,
     fetch_failure_trend,
@@ -60,9 +72,12 @@ from taskq.web.admin._constants import (
 from taskq.web.admin._factory import (
     AdminRouter,
     get_admin_pool,
+    get_base_path,
     get_fleet_snapshot_memo,
+    get_realtime_ctx,
     get_schema,
     get_settings,
+    get_templates,
 )
 from taskq.web.admin._fleet_memo import FLEET_SNAPSHOT_TTL_S, FleetSnapshotMemo
 from taskq.web.admin._verdicts import queue_verdicts
@@ -294,8 +309,8 @@ async def _read_fleet_snapshot(
     }
 
 
-def _render(document: Mapping[str, Any], cache_age_s: float) -> dict[str, Any]:
-    """The response body: the cached document in contract order plus its age.
+def _json_body(document: Mapping[str, Any], cache_age_s: float) -> dict[str, Any]:
+    """The JSON body: the cached document in contract order plus its age.
 
     Spelled out rather than splatted so the documented key set is one readable
     list and every key is always present, however sparse the fleet is.
@@ -313,8 +328,203 @@ def _render(document: Mapping[str, Any], cache_age_s: float) -> dict[str, Any]:
     }
 
 
+async def _snapshot(
+    memo: FleetSnapshotMemo,
+    pool: BoundedPool,
+    *,
+    schema: str,
+    settings: TaskQSettings,
+    window: str,
+    window_delta: timedelta,
+) -> tuple[dict[str, Any], float]:
+    """The memoized document both fleet routes render from.
+
+    One call site for the memo's key and its loader, so the page and the JSON
+    surface cannot disagree about which facts a snapshot is keyed by.
+    """
+    return await memo.snapshot(
+        pool,
+        schema=schema,
+        window=window,
+        worker_liveness_seconds=settings.admin_worker_liveness_seconds,
+        load=partial(
+            _read_fleet_snapshot,
+            schema=schema,
+            window=window,
+            window_delta=window_delta,
+            worker_liveness_seconds=settings.admin_worker_liveness_seconds,
+        ),
+    )
+
+
+def _parse_live(raw: str) -> str:
+    """Parse the pause/resume toggle; 400s on anything outside its closed set.
+
+    A mistyped toggle that silently fell back to ``on`` would keep polling a
+    page the operator asked to freeze, so it is refused like every other
+    undeclared value on the admin surfaces.
+    """
+    if raw in ("on", "off"):
+        return raw
+    raise HTTPException(
+        status_code=400,
+        detail=f"invalid live value: {raw!r}; allowed: on, off",
+    )
+
+
+#: The quantized height steps of one failure-trend bar. The stylesheet defines a
+#: rule per step (``.fleet-trend-bar[data-level="n"]``); quantizing the height
+#: here keeps the bar's size out of an inline ``style`` attribute, which a strict
+#: host ``style-src 'self'`` blocks.
+_TREND_LEVELS: int = 8
+
+
+def _trend_level(total: int, peak: int) -> int:
+    """One bar's height step for *total* failures against the trend's *peak*.
+
+    A bucket with failures is always at least one step tall, so a quiet window
+    inside a busy trend never renders indistinguishable from an empty one.
+    """
+    if total <= 0 or peak <= 0:
+        return 0
+    return max(1, round(_TREND_LEVELS * total / peak))
+
+
+def _queue_view(queue: Mapping[str, Any]) -> dict[str, Any]:
+    """One queue's page row, shaped for the table and its verdict badges."""
+    utilization = queue["utilization"]
+    return {
+        "queue": queue["queue"],
+        "mode": queue["mode"],
+        "paused_at": queue["paused_at"],
+        "max_concurrent": queue["max_concurrent"],
+        "max_concurrent_per_key": queue["max_concurrent_per_key"],
+        "pending": int(queue["pending_count"]),
+        "due_pending": int(queue["due_pending_count"]),
+        "scheduled": int(queue["scheduled_count"]),
+        "due_scheduled": int(queue["due_scheduled_count"]),
+        "running": int(queue["running_count"]),
+        "live_workers": int(queue["live_workers"]),
+        "effective_capacity": int(queue["effective_capacity"]),
+        "utilization": f"{utilization:.0%}" if utilization is not None else None,
+        "held_slots": int(queue["held_slots"]),
+        "draining_slots": int(queue["draining_slots"]),
+        "clean_p95": humanize_wait(queue["clean_latency"]["p95_s"]),
+        "verdicts": queue["verdicts"],
+    }
+
+
+def _console_context(
+    document: Mapping[str, Any],
+    *,
+    live: str,
+    realtime_mode: str,
+    mode_label: str,
+) -> dict[str, Any]:
+    """The page context, derived from the same document the JSON route serves.
+
+    Only presentation is added here (human durations, percent widths, bar
+    levels); every count, age and verdict is the document's own value, so the
+    page and the API cannot tell different stories about one snapshot.
+    """
+    trend = document["failures"]["trend"]
+    peak = max((int(bucket["failed"]) + int(bucket["crashed"]) for bucket in trend), default=0)
+    queues = [_queue_view(queue) for queue in document["queues"]]
+    claim = document["claim_latency"]
+    dead_letters = document["dead_letters"]
+    return {
+        "window": document["window"],
+        "windows": list(INSIGHTS_WINDOWS),
+        "live": live,
+        "as_of": document["as_of"],
+        "cache_ttl_s": document["cache_ttl_s"],
+        "realtime_mode": realtime_mode,
+        "mode_label": mode_label,
+        # Both transports are suppressed when the operator pauses (a no-JS
+        # WCAG 2.2.2 pause) and the htmx poll is the realtime mode's only
+        # transport, so the meta refresh is suppressed there too.
+        "suppress_refresh": realtime_mode == "realtime" or live == "off",
+        "failures": document["failures"],
+        "trend": [
+            {
+                "bucket_start": bucket["bucket_start"],
+                "failed": int(bucket["failed"]),
+                "crashed": int(bucket["crashed"]),
+                "level": _trend_level(int(bucket["failed"]) + int(bucket["crashed"]), peak),
+            }
+            for bucket in trend
+        ],
+        "claim_latency": {
+            "worst_clean_p95_queue": claim["worst_clean_p95_queue"],
+            "worst_clean_p95": humanize_wait(claim["worst_clean_p95_s"]),
+            "clean_count": int(claim["clean_count"]),
+            "deferred_count": int(claim["deferred_count"]),
+        },
+        "dead_letters": {
+            "open_count": int(dead_letters["open_count"]),
+            "depth_capped": bool(dead_letters["depth_capped"]),
+            "oldest_open_at": dead_letters["oldest_open_at"],
+            "oldest_open_age": humanize_wait(dead_letters["oldest_open_age_s"]),
+        },
+        "queues": queues,
+        "queue_count": len(queues),
+        "faulty_queue_count": sum(1 for queue in queues if queue["verdicts"]),
+        "queues_truncated": document["queues_truncated"],
+    }
+
+
 def register(router: AdminRouter) -> None:
-    """Attach ``GET /api/fleet`` to *router*."""
+    """Attach the fleet console page and ``GET /api/fleet`` to *router*."""
+
+    @router.get("/", response_class=HTMLResponse, name=router.index_route_name)
+    async def fleet_console(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+        request: Request,
+        pool: BoundedPool = Depends(get_admin_pool),
+        schema: str = Depends(get_schema),
+        tmpl: Environment = Depends(get_templates),
+        settings: TaskQSettings = Depends(get_settings),
+        realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
+        base_path: str = Depends(get_base_path),
+        memo: FleetSnapshotMemo = Depends(get_fleet_snapshot_memo),
+        window: str = Query(default=DEFAULT_INSIGHTS_WINDOW),
+        live: str = Query(default="on"),
+    ) -> HTMLResponse:
+        # The page declares exactly two params: the window and the pause
+        # toggle. Anything else is refused rather than dropped, the same
+        # undeclared-parameter contract every admin page serves.
+        reject_unknown_query_params(request, ("window", "live"))
+        window_delta = resolve_insights_window(window)
+        live_mode = _parse_live(live)
+        realtime_mode, mode_label = realtime_ctx
+        htmx_request = request.headers.get("HX-Request") == "true"
+        if htmx_request and live_mode == "on" and realtime_mode == "polling-degraded":
+            # The active htmx transport cannot turn into a meta refresh inside
+            # its own fragment. Navigate once so the full polling-mode page can
+            # install that transport instead of swapping in a fragment that
+            # silently stops refreshing when Redis degrades.
+            return HTMLResponse(
+                content="",
+                headers={"HX-Redirect": f"{base_path}/?window={window}&live={live_mode}"},
+            )
+        document, _cache_age_s = await _snapshot(
+            memo,
+            pool,
+            schema=schema,
+            settings=settings,
+            window=window,
+            window_delta=window_delta,
+        )
+        html = tmpl.get_template(
+            "_partials/fleet_body.html" if htmx_request else "fleet.html"
+        ).render(
+            **_console_context(
+                document,
+                live=live_mode,
+                realtime_mode=realtime_mode,
+                mode_label=mode_label,
+            )
+        )
+        return HTMLResponse(content=html)
 
     @router.get("/api/fleet")
     async def fleet_api(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
@@ -330,17 +540,12 @@ def register(router: AdminRouter) -> None:
         # admin route serves.
         reject_unknown_query_params(request, ("window",))
         window_delta = resolve_insights_window(window)
-        document, cache_age_s = await memo.snapshot(
+        document, cache_age_s = await _snapshot(
+            memo,
             pool,
             schema=schema,
+            settings=settings,
             window=window,
-            worker_liveness_seconds=settings.admin_worker_liveness_seconds,
-            load=partial(
-                _read_fleet_snapshot,
-                schema=schema,
-                window=window,
-                window_delta=window_delta,
-                worker_liveness_seconds=settings.admin_worker_liveness_seconds,
-            ),
+            window_delta=window_delta,
         )
-        return _FleetJSONResponse(content=_render(document, cache_age_s))
+        return _FleetJSONResponse(content=_json_body(document, cache_age_s))

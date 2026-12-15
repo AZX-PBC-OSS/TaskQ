@@ -3140,10 +3140,11 @@ def test_bare_prefix_redirect_beats_spa_catchall_and_preserves_query(
     assert head.status_code == 307
     assert head.headers["location"] == "/taskq/"
 
-    # Following the redirect chain reaches /taskq/queues.
+    # The canonicalized URL is the Fleet console page, served below the mount
+    # prefix rather than handed off to the SPA catch-all.
     trailing = client.get("/taskq/", follow_redirects=False)
-    assert trailing.status_code == 302
-    assert trailing.headers["location"] == "queues"
+    assert trailing.status_code == 200
+    assert "Fleet overview" in trailing.text
 
     # Unrelated host routes still reach the SPA catch-all.
     spa = client.get("/dashboard/overview")
@@ -3168,8 +3169,8 @@ def test_bare_prefix_redirect_with_root_mount_does_not_break(
 
     client = TestClient(app)
     resp = client.get("/", follow_redirects=False)
-    assert resp.status_code == 302
-    assert resp.headers["location"] == "queues"
+    assert resp.status_code == 200
+    assert "Fleet overview" in resp.text
 
 
 @pytest.mark.parametrize(
@@ -3321,11 +3322,12 @@ def test_bare_prefix_redirect_exemption_leaves_the_mount_guards_live() -> None:
         headers={_ADMIN_CREDENTIAL_HEADER: _ADMIN_CREDENTIAL_VALUE},
         follow_redirects=False,
     )
-    assert allowed.status_code == 302
-    assert allowed.headers["location"] == "queues"
+    assert allowed.status_code == 200
+    assert "Fleet overview" in allowed.text
     assert mount.auth_calls == ["anonymous", "granted"]
     assert mount.host_calls == ["host"]
-    assert mount.pool.checkouts == 1, "the cold clock-offset probe is exactly one checkout"
+    # The cold clock-offset probe and the page's own snapshot checkout.
+    assert mount.pool.checkouts == 2
 
 
 @dataclass(frozen=True)

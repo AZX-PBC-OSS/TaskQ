@@ -50,6 +50,7 @@ class _ScriptedConnection(StubConnection):
         execute_results: list[str] | None = None,
         raise_on: dict[str, Exception] | None = None,
     ) -> None:
+        super().__init__()
         self._fetch_results = list(fetch_results or [])
         self._fetchrow_results = list(fetchrow_results or [])
         self._execute_results = list(execute_results or [])

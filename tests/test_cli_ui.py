@@ -323,7 +323,7 @@ def test_ui_serve_calls_uvicorn_run_with_correct_args(monkeypatch: pytest.Monkey
     assert isinstance(captured["app"], FastAPI)
 
 
-# ── _ui_serve lifespan body: pool creation, redis, migrate, root redirect ──
+# ── _ui_serve lifespan body: pool creation, redis, migrate, admin mount ──
 
 
 class _FakePool:
@@ -540,7 +540,13 @@ def test_ui_serve_hands_its_loaded_settings_to_the_admin_router(
     app = captured["app"]
     assert isinstance(app, FastAPI)
     with TestClient(app) as client:
-        assert client.get("/admin/", follow_redirects=False).status_code == 302
+        # A dynamic admin route that reads no page data: it still runs the
+        # router's pool dependency and request caches, so the fake pool (which
+        # answers only the capability probe) proves the mount serves rather
+        # than merely serving its static assets.
+        mode = client.get("/admin/sse/mode")
+        assert mode.status_code == 200
+        assert mode.json() == {"realtime": False}
         assert app.state.taskq_settings is settings
 
 
@@ -1888,8 +1894,10 @@ def test_ui_serve_fully_opted_out_in_production(monkeypatch: pytest.MonkeyPatch)
     app = captured["app"]
     assert isinstance(app, FastAPI)
     with TestClient(app) as client:
-        resp = client.get("/admin/", follow_redirects=False)
-        assert resp.status_code == 302
+        # A dynamic admin route that reads no page data proves the mount is
+        # reachable without auth and without a scripted page read.
+        mode = client.get("/admin/sse/mode")
+        assert mode.status_code == 200
         resp = client.get("/jobs/health/live")
         assert resp.status_code == 200
         resp = client.get("/jobs/health/ready")

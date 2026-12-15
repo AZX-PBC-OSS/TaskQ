@@ -65,6 +65,7 @@ from taskq.web.admin._constants import (
 )
 from taskq.web.admin._factory import (
     get_admin_pool,
+    get_base_path,
     get_realtime_ctx,
     get_schema,
     get_settings,
@@ -95,6 +96,7 @@ def register(router: APIRouter) -> None:
         request: Request,
         pool: BoundedPool = Depends(get_admin_pool),
         schema: str = Depends(get_schema),
+        base_path: str = Depends(get_base_path),
         tmpl: Environment = Depends(get_templates),
         settings: TaskQSettings = Depends(get_settings),
         realtime_ctx: tuple[str, str] = Depends(get_realtime_ctx),
@@ -107,6 +109,14 @@ def register(router: APIRouter) -> None:
         reject_unknown_query_params(request, ("window", "per_actor"))
         window_delta = resolve_insights_window(window)
         per_actor_on = _parse_per_actor(per_actor)
+        if request.headers.get("HX-Request") == "true" and realtime_ctx[0] == "polling-degraded":
+            # A fragment cannot install the full page's meta refresh. Navigate
+            # once so Redis degradation does not silently stop later refreshes.
+            grouping = "&per_actor=true" if per_actor_on else ""
+            return HTMLResponse(
+                content="",
+                headers={"HX-Redirect": f"{base_path}/insights?window={window}{grouping}"},
+            )
 
         # Every read is the insights module's own parameterized SQL; the
         # route binds no SQL text of its own. One checkout, six reads —

@@ -674,13 +674,34 @@ bound, archive and truncate the table deliberately on your own schedule.
 
 ## Routes
 
-All `GET` routes are read-only: the pages render HTML and the `/api/*` routes answer JSON. Admin-action `POST` routes (queue pause/resume, cancel, retry, snooze, bulk cancel, schedule management, rate-limit reset, dead-letter redrive/discard) are CSRF-protected write operations. Every page is reachable from the top navigation bar (Queues, Jobs, History, Insights, Workers, Actors, Batches, Workflows, Schedules, Rate Limits, Reservations, Leader, Dead Letters); the job detail page is linked from any job ID in the lists. Hosts adding their own form routes to the embedded admin register them on `bundle.router` and protect them with the public `validate_csrf`. See [Adding your own CSRF-protected form routes](#adding-your-own-csrf-protected-form-routes).
+All `GET` routes are read-only: the pages render HTML and the `/api/*` routes answer JSON. Admin-action `POST` routes (queue pause/resume, cancel, retry, snooze, bulk cancel, schedule management, rate-limit reset, dead-letter redrive/discard) are CSRF-protected write operations. Every page is reachable from the top navigation bar (Fleet, Queues, Jobs, History, Insights, Workers, Actors, Batches, Workflows, Schedules, Rate Limits, Reservations, Leader, Dead Letters); the job detail page is linked from any job ID in the lists. Hosts adding their own form routes to the embedded admin register them on `bundle.router` and protect them with the public `validate_csrf`. See [Adding your own CSRF-protected form routes](#adding-your-own-csrf-protected-form-routes).
 
 Every route checks its database connection out with a bound (including workflow-action routes): a checkout that does not arrive within `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (default 5 s; the pool is exhausted or Postgres is not answering) is answered with `503` and `Retry-After: 2`, and logged as `pool-acquire-timeout` with the pool's occupancy. The query itself is bounded by the pool's `command_timeout` (`taskq ui serve` sets one).
 
 ### `GET /admin/`
 
-Redirects (302) to `/admin/queues`.
+The Fleet overview console: the whole fleet on one screen, and the admin UI's front door. It renders the same bounded snapshot `GET /admin/api/fleet` serialises: both routes read through the same five-second single-flight memo, so a page refresh and an API poll inside one window cost one six-read checkout. The page writes no SQL of its own; every number comes from `taskq.insights`.
+
+**Query parameters:**
+
+| Parameter | Required | Description |
+|---|---|---|
+| `window` | No (default `24h`) | The trailing window the failure, trend and wait reads bound. The same closed set the insights page and the API offer: `1h`, `6h`, `24h`, `7d`. |
+| `live` | No (default `on`) | `on` keeps the page's refresh transport running; `off` pauses it. Values outside `on`/`off` are a `400`. |
+
+Returns `400` for an unknown `window` value, an invalid `live` value, or any query parameter the page does not declare, the same undeclared-filter contract every admin page serves.
+
+**The page:**
+
+- **Four key indicators**: the failure counts for the window beside the prior equal window; the claim-latency card (the worst queue's clean p95, naming that queue, plus the exact clean and deferred sample counts; a p95 is not an average, so no cross-queue average is invented); the open dead-letter depth with its oldest-open age (a `+` and a sampled-floor note when the bounded read stopped at its cap); and the size of the queue page with how many queues carry at least one verdict.
+- **Failure trend**: terminal failures and crashes per bucket across the current and prior windows (`2 × window`). Bar heights are relative to the snapshot's busiest bucket, so they compare shape within one chart rather than across refreshes; a `<details>` element discloses a table of the same buckets (start instant, failed, crashed) so assistive technology and exact reading never depend on the visualization.
+- **Queue table**: per queue, its stored configuration (`mode`, pause state, `max_concurrent`, `max_concurrent_per_key`), due work against the capacity that can serve it, queue-cap slot occupancy, clean p95, and its triage verdicts. The verdicts are the shared helper's reading, so a queue says the same thing here and on the insights page: paused suppresses capacity and fault noise, promotion-stalled is a single-snapshot signal (scheduled work due more than five minutes ago still unpromoted) to confirm on the next snapshot, an uncapped-actor queue is unbounded rather than unservable, and a healthy queue renders no badge. The page is capped at 200 queues and says so when the cap cut the fleet; the API's `queues_truncated` reports the same fact.
+
+The snapshot metadata renders the database-clock instant as a `<time>` element and the static statement that the answer is cached up to 5 seconds. It rides inside the HTMX fragment, so a poll advances the timestamp with the numbers it dates. There is no ticking counter, and `cache_age_s` on the JSON body reports the same staleness numerically.
+
+**Pause and resume without JavaScript.** `?live=off` is served as markup: with live updates off the page carries neither the htmx poll nor the `<meta http-equiv="refresh">`, so it stays frozen until the operator follows the **Resume live updates** link, and with them on it carries exactly one transport for the deployment's mode (the htmx data-fragment poll in real-time mode, the meta refresh in polling mode, never both). If Redis becomes unavailable during htmx polling, the next tick receives an `HX-Redirect` to the same URL, whose full polling-mode page installs the meta refresh instead of silently stopping. A poll tick swaps only the snapshot metadata and data: the heading, window picker and Pause link are page chrome, so a tick never moves their focus. Interactive tables refresh out of band, preserving an open trend table, keyboard focus, and horizontal reading position. That is WCAG 2.2.2 pause/resume satisfied in server-rendered HTML and links alone. `live` is deliberately outside the snapshot memo key: it changes how the page refreshes, never what was read.
+
+**Strict CSP.** The trend bars take their height from quantized steps compiled into `src/taskq/web/static/admin.css` and selected by a `data-level` attribute, so the page ships zero inline `style` attributes, zero `<style>` elements, zero inline executable scripts, and zero external assets: it satisfies a host policy of `style-src 'self'` and `script-src 'self'`. Every database-derived value (queue names included) is escaped by Jinja autoescaping; no template uses `|safe`.
 
 ### `GET /admin/queues`
 
@@ -772,7 +793,7 @@ Returns `400` for an unknown `window` value, an invalid `per_actor` value, or an
 
 **Sections:**
 
-- **Wait distribution** — per queue (or per actor × queue with the toggle): count / p50 / p95 / max of `started_at - scheduled_at`, terminal rows only, live UNION archive. The **clean** and **deferred** segments render as separate rows, and the page says why: a deferred row (snoozed or rate-limit-deferred) measures only the FINAL leg — its deferral moved `scheduled_at` forward, so the deferred time is excluded by construction. The two segments have different SLOs; read them separately.
+- **Wait distribution** — per queue (or per actor × queue with the toggle): count / p50 / p95 / max of `started_at - scheduled_at`, terminal rows only, live UNION archive. The **clean** and **deferred** segments render as separate rows. **deferred** marks an actor's own `Snooze` or a rate-limit/reservation denial; an operator snooze leaves both deferral counters untouched and stays **clean**. Both segments measure only the final due-to-claim leg because a deferral moved `scheduled_at` forward, so the deferred time is excluded by construction. The two segments have different SLOs; read them separately.
 - **Fleet imbalance**: per queue: due depth, armed (future-scheduled) depth, live workers, effective capacity (summed actor `max_concurrent` × live workers), utilization, oldest-due age, and the queue's triage verdicts. The verdicts are the same reading `GET /admin/api/fleet` reports, from one shared helper (`taskq.web.admin._verdicts.queue_verdicts`), so the two views cannot disagree about a queue:
   - **Paused**: the queue has a stored pause instant. Pause is intentional operator state, so it suppresses every capacity and fault badge: depth climbing on a paused queue is expected.
   - **Promotion stalled**: a `scheduled` row whose due time passed more than five minutes ago is still unpromoted (a single-snapshot signal; confirm it on the next one). Future-armed rows are never counted.
@@ -789,7 +810,7 @@ Read `docs/guides/insights.md` for each metric's confounds (wait-per-attempt sem
 
 ### `GET /admin/api/fleet`
 
-The fleet snapshot as one JSON document: the failure windows and trend, the claim-latency card, the open dead-letter depth, and the bounded per-queue page with its triage verdicts. It is the machine-readable sibling of the insights page and reads the same `taskq.insights` statements, so neither surface can drift from the SQL layer or from the other. Bodies are serialized by `taskq._json`, and absent metrics are explicit `null`s (a percentile with no samples, an age with no row), never omitted keys and never synthetic zeros.
+The fleet snapshot as one JSON document: the failure windows and trend, the claim-latency card, the open dead-letter depth, and the bounded per-queue page with its triage verdicts. It is the machine-readable half of the Fleet console and the sibling of the insights page, and it reads the same `taskq.insights` statements, so neither surface can drift from the SQL layer or from the other. Bodies are serialized by `taskq._json`, and absent metrics are explicit `null`s (a percentile with no samples, an age with no row), never omitted keys and never synthetic zeros.
 
 **Query parameters:**
 
@@ -1266,9 +1287,12 @@ polling pages, and neither replaces Postgres:
 
 The polling cadence is `TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS` (default `2.0` s,
 minimum `0.1` s) on every page that polls. A page declares whether it refreshes at all:
-`/jobs`, `/queues` (real-time mode) and the job detail page own a JS transport and suppress the
-meta refresh, while `/history`, queue detail, and the dead-letter pages suppress it with no
-transport at all because their filter or capacity-editor state belongs to the operator.
+`/jobs`, `/queues` and the Fleet console at `/` (real-time mode, htmx partial poll) and the job
+detail page own a JS transport and suppress the meta refresh, while `/history`, queue detail, and
+the dead-letter pages suppress it with no transport at all because their filter or capacity-editor
+state belongs to the operator. The Fleet console also offers a no-JS pause: `?live=off` is served
+with neither transport and a *Resume live updates* link, so the page can be frozen for WCAG 2.2.2
+without a script.
 
 ### The mode badge
 
@@ -2030,7 +2054,8 @@ router was wired with `client=`, otherwise `None`), `taskq_templates`,
 `taskq_actor_fire_policies`, `taskq_session_verifier`, `taskq_workflow_app`,
 `taskq_workflows_enabled` (the resolved workflow surface switch),
 `taskq_pool_backend` (the bounded read adapter, rebuilt on demand),
-`taskq_db_clock_offset`, `taskq_redis_health_cache`, and `taskq_listen_budget`
+`taskq_db_clock_offset`, `taskq_redis_health_cache`, `taskq_fleet_snapshot_memo`,
+and `taskq_listen_budget`
 (the per-app LISTEN semaphore, created by the first stream).
 A host application that
 stores its own `app.state.settings`, `app.state.templates`, `app.state.pg_pool`,
@@ -2048,8 +2073,8 @@ see [Error pages](#error-pages)).
 
 The lifecycle is symmetric. `teardown_admin_state(app)` is the shutdown half of
 `setup_admin_state()`: it deletes every attribute in that inventory that is
-present, invalidates the per-app clock and Redis caches first, and uninstalls the
-error handlers, leaving host-owned state intact and restoring exception
+present, invalidates the per-app clock, Redis, and fleet snapshot caches first,
+and uninstalls the error handlers, leaving host-owned state intact and restoring exception
 dispatch. It is synchronous, and safe to call twice, on an app that never ran
 setup, and after a setup that refused to start.
 
@@ -2066,15 +2091,17 @@ normalized rather than reappearing as retired handles.
 `taskq ui serve` runs the same pair: its lifespan sets the admin state up after
 opening the pool and tears it down after the bounded pool close.
 
-`taskq_db_clock_offset` and `taskq_redis_health_cache` are the active bundle's
-live per-app caches themselves, not copies: the app-to-database clock offset its
-`time_ago` filter renders ages with (cached for 30 s) and the 5 s Redis verdict
-its mode badge renders. They are published for inspection;
-the pages read the active bundle's instances, so each admin app keeps its offset
-and its Redis verdict to itself even when another app is served from the same
-process. Calling `setup_admin_state()` with a rebuilt bundle replaces the host
-app's active pair. A manually wired app (one that never calls
-`setup_admin_state()`) still gets that per-app pair: the admin router's own
+`taskq_db_clock_offset`, `taskq_redis_health_cache`, and
+`taskq_fleet_snapshot_memo` are the active bundle's live per-app caches
+themselves, not copies: the app-to-database clock offset its `time_ago` filter
+renders ages with (cached for 30 s), the 5 s Redis verdict its mode badge
+renders, and the 5 s single-flight fleet document its console and API share.
+They are published for inspection; the pages read the active bundle's
+instances, so each admin app keeps its offset, Redis verdict, and fleet snapshots
+to itself even when another app is served from the same process. Calling
+`setup_admin_state()` with a rebuilt bundle replaces the host app's active set
+and invalidates the retired fleet memo. A manually wired app (one that never
+calls `setup_admin_state()`) still gets that per-app set: the admin router's own
 dependency publishes the bundle's instances on `request.state` for each request,
 so its pages read and refresh the same objects.
 
