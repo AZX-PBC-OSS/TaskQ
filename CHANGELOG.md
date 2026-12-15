@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.3.0...v0.3.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **docker,release:** apply Debian security updates in runtime image and finalize 0.3.0 release metadata ([#1055](https://github.com/AZX-PBC-OSS/TaskQ/issues/1055)) ([ae5ec79](https://github.com/AZX-PBC-OSS/TaskQ/commit/ae5ec79885e77a97ffeb552681478f50320bce96))
+
 ## [0.3.0](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.2.2...v0.3.0) (2026-12-15)
 
 
