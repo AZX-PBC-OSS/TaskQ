@@ -44,6 +44,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from datetime import timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from fastapi import Depends, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -504,7 +505,12 @@ def register(router: AdminRouter) -> None:
             # silently stops refreshing when Redis degrades.
             return HTMLResponse(
                 content="",
-                headers={"HX-Redirect": f"{base_path}/?window={window}&live={live_mode}"},
+                headers={
+                    "HX-Redirect": quote(
+                        f"{base_path}/?window={window}&live={live_mode}",
+                        safe=":/%#?=@[]!$&'()*+,;",
+                    )
+                },
             )
         document, _cache_age_s = await _snapshot(
             memo,

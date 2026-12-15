@@ -368,7 +368,10 @@ def register(router: APIRouter) -> None:
         if request.headers.get("HX-Request") == "true" and realtime_ctx[0] == "polling-degraded":
             # A fragment cannot install the full page's meta refresh. Navigate
             # once so Redis degradation does not silently stop later refreshes.
-            return HTMLResponse(content="", headers={"HX-Redirect": f"{base_path}/queues"})
+            return HTMLResponse(
+                content="",
+                headers={"HX-Redirect": quote(f"{base_path}/queues", safe=":/%#?=@[]!$&'()*+,;")},
+            )
         overview_sql = _QUEUE_OVERVIEW_SQL.format(schema=schema)
         orphan_sql = _ORPHAN_QUEUES_SQL.format(
             schema=schema, live_secs=settings.admin_worker_liveness_seconds

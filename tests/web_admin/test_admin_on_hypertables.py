@@ -74,6 +74,11 @@ schema and proves every surface the audit names:
     page (running jobs, live recent attempts, the honest 404 for a
     stale lease reference), and the cross-page navigation links that
     resolve through the mounted ``base_path``.
+12. The Fleet console: ``/`` and ``/api/fleet`` over one population seeded
+    identically into both engines: failure counts across the live table
+    and the archive in both windows, the dense trend series, the per-queue
+    triage verdicts, the claim-latency percentiles, the open dead-letter
+    summary, and the database instant the snapshot is dated by.
 
 the PARENTLESS-ATTEMPT WINDOW (the conversion's one honest behavioral
 change the admin surface can see): dropping
@@ -107,6 +112,7 @@ import httpx
 import pytest
 
 pytest.importorskip("fastapi", reason="requires taskq[fastapi]")
+pytest.importorskip("jinja2", reason="requires taskq[fastapi]")
 
 import humanize  # Why: importorskip guards the optional fastapi extra (which ships humanize).
 from fastapi import FastAPI  # Why: importorskip guards the optional extra first.
@@ -132,7 +138,7 @@ from taskq.testing._shared_containers import (
 )
 from taskq.testing.fixtures import TEST_REDIS_CONNECT_TIMEOUT_SECS
 from taskq.timescale import TimescaleDBUnavailableError, enable_hypertables
-from taskq.web.admin import create_router, setup_admin_state
+from taskq.web.admin import create_router, setup_admin_state, teardown_admin_state
 from taskq.web.admin.auth import IdentityClaims
 from taskq.web.admin.ops import (  # pyright: ignore[reportPrivateUsage]  # Why: the run-now differential must wait out the real cooldown constant, not a drifting copy.
     _SCHEDULE_RUN_COOLDOWN_SECONDS,  # pyright: ignore[reportPrivateUsage]
@@ -523,6 +529,50 @@ def redis_broker() -> Iterator[Any]:
         yield container
 
 
+def _mount_admin_app(pool: asyncpg.Pool, schema: str, **router_kwargs: Any) -> FastAPI:
+    """The real admin app mounted at ``/admin`` exactly as a host mounts it."""
+    bundle = create_router(pool, schema=schema, base_path="/admin", **router_kwargs)
+    app = FastAPI()
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router, prefix="/admin")
+    return app
+
+
+async def _convert_schema_to_hypertables(conn: asyncpg.Connection, dsn: str, schema: str) -> None:
+    """Convert *schema*'s three job tables and park its retention policies.
+
+    Retentions are long and the policies are pushed ten years out for the same
+    reason every hypertable lane does it: a policy firing mid-run would drop
+    seeded rows out from under an assertion.
+    """
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": dsn,
+            "TASKQ_SCHEMA_NAME": schema,
+            "TASKQ_TIMESCALEDB_HYPERTABLES": "true",
+            "TASKQ_ARCHIVE_RETENTION_PERIOD": f"{int(timedelta(days=30).total_seconds())}s",
+            "TASKQ_EVENT_RETENTION_PERIOD": f"{int(timedelta(days=7).total_seconds())}s",
+        }
+    )
+    report = await enable_hypertables(conn, schema=schema, settings=settings)
+    assert set(report.converted) == {
+        "job_events",
+        "jobs_archive",
+        "job_attempts_archive",
+    }
+    policy_jobs = await conn.fetch(
+        "SELECT job_id FROM timescaledb_information.jobs "
+        "WHERE hypertable_schema = $1 AND proc_name LIKE 'policy%'",
+        schema,
+    )
+    for job in policy_jobs:
+        await conn.execute(
+            "SELECT alter_job($1, next_start => $2::timestamptz)",
+            job["job_id"],
+            datetime.now(UTC) + timedelta(days=3650),
+        )
+
+
 @dataclass
 class _Engine:
     """One schema + its pool + the real admin app mounted on it."""
@@ -562,45 +612,19 @@ async def lab(ts_dsn: str, redis_broker: Any) -> AsyncIterator[_Lab]:
     mp.setenv("TASKQ_ENVIRONMENT", "dev")
     mp.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "true")
     mp.setenv("TASKQ_ADMIN_UI_SECURE_COOKIES", "false")
+    run_tag = new_uuid().hex[:10]
+    van_schema = f"tsadm_van_{run_tag}"
+    ht_schema = f"tsadm_ht_{run_tag}"
+    pools: list[asyncpg.Pool] = []
+    apps: list[FastAPI] = []
+    redis_client: Any | None = None
     try:
-        run_tag = new_uuid().hex[:10]
-        van_schema = f"tsadm_van_{run_tag}"
-        ht_schema = f"tsadm_ht_{run_tag}"
-
         setup_conn = await asyncpg.connect(ts_dsn)
         try:
             for schema in (van_schema, ht_schema):
                 await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
                 await apply_pending(setup_conn, schema=schema)
-            # Convert one engine. Retentions are long enough that the
-            # seeded population is safe even if a policy ran (they are
-            # also deferred 10 years — the hypertables suite's idiom).
-            settings = WorkerSettings.load_from_dict(
-                {
-                    "TASKQ_PG_DSN": ts_dsn,
-                    "TASKQ_SCHEMA_NAME": ht_schema,
-                    "TASKQ_TIMESCALEDB_HYPERTABLES": "true",
-                    "TASKQ_ARCHIVE_RETENTION_PERIOD": f"{int(timedelta(days=30).total_seconds())}s",
-                    "TASKQ_EVENT_RETENTION_PERIOD": f"{int(timedelta(days=7).total_seconds())}s",
-                }
-            )
-            report = await enable_hypertables(setup_conn, schema=ht_schema, settings=settings)
-            assert set(report.converted) == {
-                "job_events",
-                "jobs_archive",
-                "job_attempts_archive",
-            }
-            policy_jobs = await setup_conn.fetch(
-                "SELECT job_id FROM timescaledb_information.jobs "
-                "WHERE hypertable_schema = $1 AND proc_name LIKE 'policy%'",
-                ht_schema,
-            )
-            for j in policy_jobs:
-                await setup_conn.execute(
-                    "SELECT alter_job($1, next_start => $2::timestamptz)",
-                    j["job_id"],
-                    datetime.now(UTC) + timedelta(days=3650),
-                )
+            await _convert_schema_to_hypertables(setup_conn, ts_dsn, ht_schema)
         finally:
             await setup_conn.close()
 
@@ -612,34 +636,21 @@ async def lab(ts_dsn: str, redis_broker: Any) -> AsyncIterator[_Lab]:
             finally:
                 await conn.close()
 
-        def _mount(pool: asyncpg.Pool, schema: str, redis_client: Any = None) -> FastAPI:
-            bundle = create_router(
-                pool, schema=schema, redis_client=redis_client, base_path="/admin"
-            )
-            app = FastAPI()
-            setup_admin_state(app, bundle)
-            app.include_router(bundle.router, prefix="/admin")
-            return app
-
         def _mount_actions(pool: asyncpg.Pool, schema: str) -> FastAPI:
             """The same real router with the real PG backend + a fixed
             authenticated principal — the mutation surface's mount
             (tests/test_admin_audit_trail.py's idiom)."""
-            bundle = create_router(
+            return _mount_admin_app(
                 pool,
-                schema=schema,
-                redis_client=None,
-                base_path="/admin",
+                schema,
                 backend=_make_backend(pool, schema),
                 auth_dependency=_fixed_auth(),
             )
-            app = FastAPI()
-            setup_admin_state(app, bundle)
-            app.include_router(bundle.router, prefix="/admin")
-            return app
 
         van_pool = await asyncpg.create_pool(ts_dsn, min_size=1, max_size=8)
+        pools.append(van_pool)
         ht_pool = await asyncpg.create_pool(ts_dsn, min_size=1, max_size=8)
+        pools.append(ht_pool)
         import redis.asyncio as redis_asyncio
 
         redis_client = redis_asyncio.from_url(
@@ -647,23 +658,43 @@ async def lab(ts_dsn: str, redis_broker: Any) -> AsyncIterator[_Lab]:
             f"{redis_broker.get_exposed_port(6379)}/0",
             socket_connect_timeout=TEST_REDIS_CONNECT_TIMEOUT_SECS,
         )
-        lab = _Lab(
+        vanilla_app = _mount_admin_app(van_pool, van_schema)
+        apps.append(vanilla_app)
+        hypertable_app = _mount_admin_app(ht_pool, ht_schema)
+        apps.append(hypertable_app)
+        ht_redis_app = _mount_admin_app(ht_pool, ht_schema, redis_client=redis_client)
+        apps.append(ht_redis_app)
+        vanilla_actions = _mount_actions(van_pool, van_schema)
+        apps.append(vanilla_actions)
+        ht_actions = _mount_actions(ht_pool, ht_schema)
+        apps.append(ht_actions)
+        yield _Lab(
             dsn=ts_dsn,
             plan=plan,
-            vanilla=_Engine(van_schema, van_pool, _mount(van_pool, van_schema)),
-            ht=_Engine(ht_schema, ht_pool, _mount(ht_pool, ht_schema)),
+            vanilla=_Engine(van_schema, van_pool, vanilla_app),
+            ht=_Engine(ht_schema, ht_pool, hypertable_app),
             redis_url=f"redis://{redis_broker.get_container_host_ip()}:"
             f"{redis_broker.get_exposed_port(6379)}/0",
-            ht_redis_app=_mount(ht_pool, ht_schema, redis_client=redis_client),
-            vanilla_actions=_mount_actions(van_pool, van_schema),
-            ht_actions=_mount_actions(ht_pool, ht_schema),
+            ht_redis_app=ht_redis_app,
+            vanilla_actions=vanilla_actions,
+            ht_actions=ht_actions,
         )
-        yield lab
-        await van_pool.close()
-        await ht_pool.close()
-        await redis_client.aclose()
     finally:
-        mp.undo()
+        try:
+            for admin in apps:
+                teardown_admin_state(admin)
+            for pool in pools:
+                await pool.close()
+            if redis_client is not None:
+                await redis_client.aclose()
+            cleanup_conn = await asyncpg.connect(ts_dsn)
+            try:
+                for schema in (van_schema, ht_schema):
+                    await cleanup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+            finally:
+                await cleanup_conn.close()
+        finally:
+            mp.undo()
 
 
 # ── HTTP helpers (the web_admin idiom: httpx ASGI transport) ─────────────
@@ -1169,7 +1200,7 @@ def _event_log_kinds(html: str) -> list[str]:
 
 
 async def test_archived_detail_events_match_the_live_detail_events(lab: _Lab) -> None:
-    """Issue #337: the detail route's archive arm rendered ``events = []``
+    """The detail route's archive arm once rendered ``events = []``
     without reading the ledger at all, so an archived job whose
     ``job_events`` rows are intact claimed "No events recorded". Pinned
     differentially: the same job's event log renders identically through
@@ -1184,7 +1215,7 @@ async def test_archived_detail_events_match_the_live_detail_events(lab: _Lab) ->
                 f"""INSERT INTO {engine.schema}.jobs (id, actor, queue, payload,
                         max_attempts, retry_kind, status, attempt, created_at,
                         scheduled_at, started_at, finished_at)
-                    VALUES ($1, 'event_probe', 'eventq', '{{}}'::jsonb, 3, 'transient',
+                    VALUES ($1, 'event_history_actor', 'eventq', '{{}}'::jsonb, 3, 'transient',
                         'succeeded', 1, $2, $2, $3, $4)""",
                 jid,
                 _BASE,
@@ -1248,8 +1279,8 @@ async def test_archived_detail_events_match_the_live_detail_events(lab: _Lab) ->
         read-and-render contract -- the page renders whatever the ledger
         holds, identical to the live arm's render -- the forward-compatible
         property the read exists for; the production-reachable empty state
-        is pinned honestly (the removed-at-archive notice) by
-        test_attack337_cascade_truth.py."""
+        is pinned honestly (the removed-at-archive notice) by the cascade
+        regression suite."""
         conn = await asyncpg.connect(lab.dsn)
         try:
             await conn.execute("SET session_replication_role = replica")
@@ -1610,11 +1641,11 @@ async def test_admin_sse_stream_delivers_real_notify_on_converted_schema(
         await conn.close()
 
 
-async def test_admin_sse_mode_probe_agrees_across_engines(lab: _Lab) -> None:
-    """/sse/mode (the poll/realtime badge probe) answers identically with
+async def test_admin_sse_mode_response_agrees_across_engines(lab: _Lab) -> None:
+    """/sse/mode (the poll/realtime badge response) answers identically with
     no Redis configured on either engine."""
     _diff(
-        "sse mode probe",
+        "sse mode response",
         await _json(lab.vanilla.app, "/admin/sse/mode"),
         await _json(lab.ht.app, "/admin/sse/mode"),
     )
@@ -1765,7 +1796,7 @@ async def test_jobs_count_endpoints_are_correct_on_hypertables(lab: _Lab) -> Non
 
 async def test_queue_overview_queries_on_converted_schema(lab: _Lab) -> None:
     """/queues: the overview roll-up, the live-workers liveness query,
-    the stranded-jobs detector, and the orphan probe all answer on the
+    the stranded-jobs detector, and the orphan detector all answer on the
     converted schema, identically to vanilla."""
     van = await _html(lab.vanilla.app, "/admin/queues")
     ht = await _html(lab.ht.app, "/admin/queues")
@@ -1974,7 +2005,7 @@ async def _plant_live_jobs(lab: _Lab, specs: list[dict[str, Any]]) -> list[uuid.
                 f"""INSERT INTO "{engine.schema}".jobs (id, actor, queue, payload,
                     max_attempts, retry_kind, status, attempt, created_at, scheduled_at,
                     started_at, finished_at, error_class, error_message)
-                VALUES ($1, 'mutation_probe', 'bulk', '{{"v":1}}'::jsonb, 3, 'transient',
+                VALUES ($1, 'mutation_target', 'bulk', '{{"v":1}}'::jsonb, 3, 'transient',
                     $2, 1, $3, $3, $4, $5, $6, 'boom')""",
                 [
                     (
@@ -2613,15 +2644,8 @@ async def test_disabled_admin_actions_refuse_identically(
     same on a hypertable-mounted router as on a vanilla one?"""
     monkeypatch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "false")
 
-    def _mount_disabled(pool: asyncpg.Pool, schema: str) -> FastAPI:
-        bundle = create_router(pool, schema=schema, redis_client=None, base_path="/admin")
-        app = FastAPI()
-        setup_admin_state(app, bundle)
-        app.include_router(bundle.router, prefix="/admin")
-        return app
-
-    van_app = _mount_disabled(lab.vanilla.pool, lab.vanilla.schema)
-    ht_app = _mount_disabled(lab.ht.pool, lab.ht.schema)
+    van_app = _mount_admin_app(lab.vanilla.pool, lab.vanilla.schema, redis_client=None)
+    ht_app = _mount_admin_app(lab.ht.pool, lab.ht.schema, redis_client=None)
 
     ids = await _plant_live_jobs(lab, _planted_job_specs()["cancellable"])
     jid = ids[0]
@@ -2636,6 +2660,8 @@ async def test_disabled_admin_actions_refuse_identically(
             await _audit_rows(lab.ht, "job.cancel", str(jid)),
         )
     finally:
+        teardown_admin_state(van_app)
+        teardown_admin_state(ht_app)
         await _cleanup_live_jobs(lab, ids)
 
 
@@ -2664,7 +2690,7 @@ async def test_job_detail_renders_attempts_spanning_the_parentless_window(
             await conn.execute(
                 f"""INSERT INTO "{engine.schema}".job_attempts_archive
                     (job_id, attempt, started_at, finished_at, outcome, error_class, error_message)
-                VALUES ($1, 2, $2, $3, 'failed', 'FarChunkProbe', 'aged chunk probe')""",
+                VALUES ($1, 2, $2, $3, 'failed', 'FarChunkFailure', 'aged chunk failure')""",
                 job.id,
                 _FAR_PAST,
                 _FAR_PAST + timedelta(minutes=4),
@@ -2700,7 +2726,7 @@ async def test_job_detail_renders_attempts_spanning_the_parentless_window(
         # Honest count: the aged attempt renders, exactly once — the
         # page served both attempts (the aged-chunk one and the
         # fresh-chunk one).
-        assert ht_html.count("FarChunkProbe") == 1
+        assert ht_html.count("FarChunkFailure") == 1
 
         # The parentless attempt's own "job page" is a clean 404 on both
         # engines (the parent row does not exist there either),
@@ -3143,7 +3169,7 @@ async def test_history_error_class_filter_facet_and_page_turns(lab: _Lab) -> Non
     planted_rows = [
         _JobRow(
             id=jid,
-            actor="mutation_probe",
+            actor="mutation_target",
             queue="bulk",
             status="failed",
             created_at=spec["created_at"],
@@ -3435,3 +3461,379 @@ async def test_triage_navigation_links_resolve_under_base_path(lab: _Lab) -> Non
             assert stray == [], f"a hop left the mount prefix: {stray}"
     finally:
         await _cleanup_triage_fleet(lab, worker_id, job_id)
+
+
+# ── 12. The Fleet console: vanilla and hypertable parity ─────────────────
+#
+# One population, seeded once into two schemas from explicit instants, read
+# through the assembled console on each engine. Nothing here asks the two engines
+# to agree on a clock: each answers from its own ``statement_timestamp()``, so the
+# comparison lifts the clock-derived readings out of the document and asserts
+# those separately against the instants the seed planted.
+
+_FLEET_WINDOW = "7d"
+_FLEET_TREND_POINTS = 28  # 2 x 7d in the preset's 12h buckets.
+
+_PARITY_HEALTHY = "parity_healthy_q"
+_PARITY_STALLED = "parity_stalled_q"
+_PARITY_PAUSED = "parity_paused_q"
+_PARITY_OVER = "parity_over_q"
+_PARITY_SLOW = "parity_slow_q"
+_PARITY_FAILURES = "parity_failures_q"
+
+# (status, age of finished_at when the seed is written, archived): the current
+# window, then the prior one, across both retention tiers.
+_PARITY_FAILURE_ROWS = (
+    ("failed", 1_800.0, False),
+    ("crashed", 5_400.0, True),
+    ("failed", 700_000.0, True),
+    ("crashed", 800_000.0, False),
+)
+_PARITY_CURRENT = {"failed": 1, "crashed": 1}
+_PARITY_PRIOR = {"failed": 1, "crashed": 1}
+# (bucket offset behind the newest, failed, crashed): each seeded failure sits in
+# its own bucket, thousands of seconds from any edge.
+_PARITY_TREND_BUCKETS = ((1, 1, 1), (17, 1, 0), (19, 0, 1))
+
+# percentile_cont(0.95) over 60/70/80 interpolates to 70 + 0.9 x 10.
+_PARITY_SLOW_P95_S = 79.0
+_PARITY_OLDEST_DEAD_LETTER_AGE_S = 7_200.0
+
+# The worker liveness window these apps are configured with: the seeded worker
+# has to stay live for the whole module run, or a verdict that reads a live
+# subscriber would flip between two tests that read one unchanged fleet.
+_PARITY_WORKER_LIVENESS_SECONDS = "3600"
+
+
+async def _seed_fleet_population(conn: asyncpg.Connection, schema: str, base: datetime) -> None:
+    """Insert the Fleet console's population identically into one schema.
+
+    Every instant derives from *base*, never from ``now()``: a differential over
+    rows that differ by the microseconds between two inserts would compare the
+    clock rather than the two storage engines.
+    """
+    await conn.executemany(
+        f'INSERT INTO "{schema}".actor_config (actor, max_concurrent, max_pending, queue) '
+        "VALUES ($1, $2, NULL, $3)",
+        [
+            ("parity_healthy_a", 4, _PARITY_HEALTHY),
+            ("parity_stalled_a", 4, _PARITY_STALLED),
+            ("parity_paused_a", 4, _PARITY_PAUSED),
+            ("parity_over_a", 1, _PARITY_OVER),
+        ],
+    )
+    await conn.executemany(
+        f'INSERT INTO "{schema}".queues '
+        "(name, mode, paused_at, max_concurrent, max_concurrent_per_key) "
+        "VALUES ($1, $2, $3, $4, $5)",
+        [
+            (_PARITY_PAUSED, "strict_fifo", base - timedelta(seconds=1_800.0), None, None),
+            (_PARITY_SLOW, "strict_fifo", None, None, None),
+            (_PARITY_OVER, "round_robin", None, 1, 2),
+        ],
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".workers '
+        "(id, hostname, pid, queues, started_at, last_seen_at) "
+        "VALUES ($1, 'parity-host', 4242, $2, $3, $4)",
+        new_uuid(),
+        [_PARITY_HEALTHY, _PARITY_STALLED, _PARITY_OVER],
+        base - timedelta(hours=1),
+        base,
+    )
+
+    # Live work: due pending rows, one wave armed an hour out, and the overdue
+    # armed row that is a promotion stall.
+    await conn.executemany(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, created_at, "
+        "scheduled_at) "
+        "VALUES ($1, $2, $3, '{}'::jsonb, 3, 'transient', $4, $5, $5)",
+        [
+            (new_job_id(), actor, queue, status, base - timedelta(seconds=age))
+            for queue, actor, status, age in [
+                (_PARITY_HEALTHY, "parity_healthy_a", "pending", 30.0),
+                (_PARITY_HEALTHY, "parity_healthy_a", "pending", 60.0),
+                (_PARITY_HEALTHY, "parity_healthy_a", "scheduled", -3_600.0),
+                (_PARITY_STALLED, "parity_stalled_a", "scheduled", 400.0),
+                (_PARITY_PAUSED, "parity_paused_a", "pending", 600.0),
+                (_PARITY_PAUSED, "parity_paused_a", "pending", 700.0),
+                (_PARITY_OVER, "parity_over_a", "pending", 30.0),
+                (_PARITY_OVER, "parity_over_a", "pending", 40.0),
+                (_PARITY_OVER, "parity_over_a", "pending", 50.0),
+            ]
+        ],
+    )
+
+    # Terminal rows whose due-to-claim wait is exactly the seeded value: three
+    # clean samples on the slowest queue, two clean and one deferred on the
+    # healthy one.
+    terminal = [
+        (_PARITY_SLOW, "parity_slow_a", 60.0, 3_600.0, 0),
+        (_PARITY_SLOW, "parity_slow_a", 70.0, 3_600.0, 0),
+        (_PARITY_SLOW, "parity_slow_a", 80.0, 3_600.0, 0),
+        (_PARITY_HEALTHY, "parity_healthy_a", 10.0, 1_200.0, 0),
+        (_PARITY_HEALTHY, "parity_healthy_a", 20.0, 1_200.0, 0),
+        (_PARITY_HEALTHY, "parity_healthy_a", 5.0, 1_500.0, 1),
+    ]
+    await conn.executemany(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, created_at, "
+        "scheduled_at, started_at, finished_at, snooze_count) "
+        "VALUES ($1, $2, $3, '{}'::jsonb, 3, 'transient', 'succeeded', $4, $4, $5, $6, $7)",
+        [
+            (
+                new_job_id(),
+                actor,
+                queue,
+                # The claim stamps started_at one second before the row finishes,
+                # so the due stamp sits exactly wait_s before that: the wait the
+                # read measures is the seeded value, not an offset of it.
+                base - timedelta(seconds=age + 1.0 + wait_s),
+                base - timedelta(seconds=age + 1.0),
+                base - timedelta(seconds=age),
+                snooze_count,
+            )
+            for queue, actor, wait_s, age, snooze_count in terminal
+        ],
+    )
+
+    for status, age_s, archived in _PARITY_FAILURE_ROWS:
+        finished = base - timedelta(seconds=age_s)
+        created = finished - timedelta(seconds=61)
+        if archived:
+            await conn.execute(
+                f'INSERT INTO "{schema}".jobs_archive '
+                "(id, actor, queue, payload, max_attempts, retry_kind, status, attempt, "
+                "created_at, scheduled_at, started_at, finished_at, error_class, "
+                "archived_at, expire_at) "
+                "VALUES ($1, 'parity_failures_a', $2, '{}'::jsonb, 3, 'transient', $3, "
+                "1, $4, $4, $5, $6, 'ValueError', $6, $7)",
+                new_job_id(),
+                _PARITY_FAILURES,
+                status,
+                created,
+                finished - timedelta(seconds=1),
+                finished,
+                finished + timedelta(days=365),
+            )
+        else:
+            await conn.execute(
+                f'INSERT INTO "{schema}".jobs '
+                "(id, actor, queue, payload, max_attempts, retry_kind, status, attempt, "
+                "created_at, scheduled_at, started_at, finished_at, error_class) "
+                "VALUES ($1, 'parity_failures_a', $2, '{}'::jsonb, 3, 'transient', $3, "
+                "1, $4, $4, $5, $6, 'ValueError')",
+                new_job_id(),
+                _PARITY_FAILURES,
+                status,
+                created,
+                finished - timedelta(seconds=1),
+                finished,
+            )
+
+    await conn.executemany(
+        f'INSERT INTO "{schema}".dead_letter_entries '
+        "(source_job_id, source_attempt, actor, queue, original_status, dlq_reason, "
+        "state, entered_at) "
+        "VALUES (pg_catalog.uuidv7(), 1, 'parity_dlq_a', 'parity_dlq_q', 'failed', "
+        "'failed', $1, $2)",
+        [
+            ("open", base - timedelta(seconds=600.0)),
+            ("open", base - timedelta(seconds=_PARITY_OLDEST_DEAD_LETTER_AGE_S)),
+            ("discarded", base - timedelta(seconds=900.0)),
+        ],
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _FleetEngines:
+    """Both engines' assembled consoles over one identically seeded fleet."""
+
+    vanilla: FastAPI
+    hypertable: FastAPI
+
+
+@pytest.fixture(scope="module")
+async def fleet_lab(ts_dsn: str) -> AsyncIterator[_FleetEngines]:
+    """A second schema pair carrying only the Fleet console's population.
+
+    Its own pair rather than the admin differential's schemas: the console reads
+    windows and worker liveness, and this pair is seeded from instants this
+    fixture controls, so both engines answer from identical rows instead of
+    sharing a population whose ages move as the module runs. The dev environment
+    is set here for the same reason the admin lab sets it: ``create_router``
+    resolves its settings at module-fixture time.
+    """
+    mp = pytest.MonkeyPatch()
+    mp.setenv("TASKQ_ENVIRONMENT", "dev")
+    mp.setenv("TASKQ_ADMIN_UI_SECURE_COOKIES", "false")
+    run_tag = new_uuid().hex[:10]
+    van_schema = f"tsadm_fleet_van_{run_tag}"
+    ht_schema = f"tsadm_fleet_ht_{run_tag}"
+    pools: list[asyncpg.Pool] = []
+    apps: list[FastAPI] = []
+    try:
+        base = datetime.now(UTC)
+        setup_conn = await asyncpg.connect(ts_dsn)
+        try:
+            for schema in (van_schema, ht_schema):
+                await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+                await apply_pending(setup_conn, schema=schema)
+            await _convert_schema_to_hypertables(setup_conn, ts_dsn, ht_schema)
+            await _seed_fleet_population(setup_conn, van_schema, base)
+            await _seed_fleet_population(setup_conn, ht_schema, base)
+        finally:
+            await setup_conn.close()
+
+        fleet_settings = {"admin_worker_liveness_seconds": _PARITY_WORKER_LIVENESS_SECONDS}
+        van_pool = await asyncpg.create_pool(ts_dsn, min_size=1, max_size=2)
+        pools.append(van_pool)
+        ht_pool = await asyncpg.create_pool(ts_dsn, min_size=1, max_size=2)
+        pools.append(ht_pool)
+        vanilla_app = _mount_admin_app(van_pool, van_schema, settings=fleet_settings)
+        apps.append(vanilla_app)
+        hypertable_app = _mount_admin_app(ht_pool, ht_schema, settings=fleet_settings)
+        apps.append(hypertable_app)
+        yield _FleetEngines(vanilla=vanilla_app, hypertable=hypertable_app)
+    finally:
+        try:
+            for admin in apps:
+                teardown_admin_state(admin)
+            for pool in pools:
+                await pool.close()
+            cleanup_conn = await asyncpg.connect(ts_dsn)
+            try:
+                for schema in (van_schema, ht_schema):
+                    await cleanup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+            finally:
+                await cleanup_conn.close()
+        finally:
+            mp.undo()
+
+
+#: Queue readings computed from the reading statement's own clock.
+_CLOCK_DERIVED_QUEUE_KEYS: frozenset[str] = frozenset(
+    {"oldest_pending_age_s", "oldest_due_scheduled_age_s", "paused_age_s"}
+)
+
+
+def _stable_document(document: dict[str, Any]) -> dict[str, Any]:
+    """The snapshot with only its clock-derived readings lifted out.
+
+    Both engines answer from their own ``statement_timestamp()``, so an age or an
+    ``as_of``-anchored bucket instant differs by the milliseconds between the two
+    requests while everything they describe is identical. Each lifted value keeps
+    its present-or-absent shape here (an unmeasured age is still an unmeasured
+    age) and is asserted against the seed separately.
+    """
+    return {
+        "window": document["window"],
+        "cache_ttl_s": document["cache_ttl_s"],
+        "failures": {
+            "current": document["failures"]["current"],
+            "prior": document["failures"]["prior"],
+            "trend": [
+                (bucket["failed"], bucket["crashed"]) for bucket in document["failures"]["trend"]
+            ],
+        },
+        "claim_latency": document["claim_latency"],
+        "dead_letters": {
+            "open_count": document["dead_letters"]["open_count"],
+            "depth_capped": document["dead_letters"]["depth_capped"],
+            "oldest_open_at": document["dead_letters"]["oldest_open_at"],
+            "oldest_open_age_present": document["dead_letters"]["oldest_open_age_s"] is not None,
+        },
+        "queues_truncated": document["queues_truncated"],
+        "queues": [
+            {
+                key: (value is not None if key in _CLOCK_DERIVED_QUEUE_KEYS else value)
+                for key, value in queue.items()
+            }
+            for queue in document["queues"]
+        ],
+    }
+
+
+async def test_fleet_snapshot_document_is_identical_on_hypertables(
+    fleet_lab: _FleetEngines,
+) -> None:
+    """``/admin/api/fleet`` answers the same document on both storage shapes.
+
+    Counts, trend buckets, the per-queue census and configuration, the triage
+    verdicts, the claim-latency percentiles, the dead-letter summary and the
+    stored instants are compared exactly. The readings each statement derives
+    from its own clock are compared to the instants the seed planted, with the
+    run's drift as the only tolerance.
+    """
+    van = await _json(fleet_lab.vanilla, f"/admin/api/fleet?window={_FLEET_WINDOW}")
+    ht = await _json(fleet_lab.hypertable, f"/admin/api/fleet?window={_FLEET_WINDOW}")
+
+    _diff("fleet document", _stable_document(van), _stable_document(ht))
+
+    assert ht["window"] == _FLEET_WINDOW
+    assert ht["failures"]["current"] == _PARITY_CURRENT
+    assert ht["failures"]["prior"] == _PARITY_PRIOR
+    trend = ht["failures"]["trend"]
+    assert len(trend) == _FLEET_TREND_POINTS
+    assert [
+        (step, bucket["failed"], bucket["crashed"])
+        for step, bucket in enumerate(reversed(trend), start=1)
+        if bucket["failed"] or bucket["crashed"]
+    ] == list(_PARITY_TREND_BUCKETS)
+
+    assert ht["claim_latency"]["worst_clean_p95_queue"] == _PARITY_SLOW
+    assert ht["claim_latency"]["worst_clean_p95_s"] == pytest.approx(_PARITY_SLOW_P95_S, abs=1e-6)
+    assert ht["claim_latency"]["clean_count"] == 5
+    assert ht["claim_latency"]["deferred_count"] == 1
+
+    assert ht["dead_letters"]["open_count"] == 2
+    assert ht["dead_letters"]["depth_capped"] is False
+    assert _PARITY_OLDEST_DEAD_LETTER_AGE_S < ht["dead_letters"]["oldest_open_age_s"] < 8_000.0
+
+    by_queue = {queue["queue"]: queue for queue in ht["queues"]}
+    assert [queue["queue"] for queue in ht["queues"]] == [
+        _PARITY_PAUSED,
+        _PARITY_HEALTHY,
+        _PARITY_OVER,
+        _PARITY_STALLED,
+        _PARITY_SLOW,
+    ]
+    assert by_queue[_PARITY_HEALTHY]["verdicts"] == []
+    assert by_queue[_PARITY_HEALTHY]["due_scheduled_count"] == 0
+    assert by_queue[_PARITY_STALLED]["verdicts"] == ["promotion-stalled"]
+    assert by_queue[_PARITY_STALLED]["oldest_due_scheduled_age_s"] > 300.0
+    assert by_queue[_PARITY_PAUSED]["verdicts"] == ["paused"]
+    assert by_queue[_PARITY_PAUSED]["live_workers"] == 0
+    assert by_queue[_PARITY_OVER]["verdicts"] == ["over-capacity"]
+    assert by_queue[_PARITY_OVER]["max_concurrent_per_key"] == 2
+    assert by_queue[_PARITY_SLOW]["verdicts"] == []
+
+    # The snapshot's own instant: both engines dated it from their own database
+    # clock, so the two agree to well inside a request's latency and neither is
+    # the app process's clock.
+    van_as_of = datetime.fromisoformat(van["as_of"])
+    ht_as_of = datetime.fromisoformat(ht["as_of"])
+    assert ht_as_of.utcoffset() == timedelta(0)
+    assert abs(ht_as_of - van_as_of) < timedelta(seconds=60)
+    assert abs(datetime.now(UTC) - ht_as_of) < timedelta(minutes=5)
+
+
+async def test_fleet_console_page_is_identical_on_hypertables(
+    fleet_lab: _FleetEngines,
+) -> None:
+    """``/admin/`` renders the same console on both storage shapes.
+
+    The page's values come from the same snapshot the JSON route serves, so an
+    identical rendering is the assembled HTML half of the differential: the
+    counts, the trend levels, the queue table and the verdict badges.
+    """
+    van = await _html(fleet_lab.vanilla, "/admin/")
+    ht = await _html(fleet_lab.hypertable, "/admin/")
+
+    _diff("fleet console page", _stable_html(van), _stable_html(ht))
+    for badge in ('data-verdict="paused"', 'data-verdict="promotion-stalled"'):
+        assert badge in ht, f"the console must render the {badge} verdict"
+    assert 'data-verdict="over-capacity"' in ht
+    assert _PARITY_SLOW in ht
+    assert "Failure trend" in ht

@@ -41,6 +41,8 @@ render what comes back — including the confounds the module documents:
   refresh as the no-JS transport.
 """
 
+from urllib.parse import quote
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse
 from jinja2 import Environment
@@ -115,7 +117,12 @@ def register(router: APIRouter) -> None:
             grouping = "&per_actor=true" if per_actor_on else ""
             return HTMLResponse(
                 content="",
-                headers={"HX-Redirect": f"{base_path}/insights?window={window}{grouping}"},
+                headers={
+                    "HX-Redirect": quote(
+                        f"{base_path}/insights?window={window}{grouping}",
+                        safe=":/%#?=@[]!$&'()*+,;",
+                    )
+                },
             )
 
         # Every read is the insights module's own parameterized SQL; the

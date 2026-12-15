@@ -11,7 +11,10 @@ The memo's own lifecycle is exercised directly: TTL, the entry bound, a
 rotated pool, teardown invalidation, single-flight coalescing, and the rule
 that a failure or cancellation is never cached. The real-PostgreSQL half of
 the endpoint lives in ``tests/web_admin/test_insights.py`` (the fleet snapshot
-over a seeded fleet, including the >200-queue page cap).
+over a seeded fleet, including the >200-queue page cap) and
+``tests/web_admin/test_fleet_pg.py`` (the assembled console end to end: the
+seeded document and page, a real statement timeout, pool saturation, auth, and
+the page ceiling against uncapped ``/insights``).
 """
 
 from __future__ import annotations
