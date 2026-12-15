@@ -1477,8 +1477,24 @@ async def test_mid_population_conversion_preserves_every_row_and_index(
         before = await conn.fetchrow(checksum_sql)
         assert before is not None
 
-        report = await enable_hypertables(
-            conn, schema=ts_schema, settings=_ts_settings(timescale_dsn, ts_schema)
+        # Use a 4-day retention window so _chunk_interval stays clamped at 1 day
+        # (matching _TEST_CHUNK_INTERVAL) while keeping the 2000-minute seed
+        # strictly younger than the retention cutoff: with the 1-day test
+        # retention, TimescaleDB's background policy_retention worker can drop
+        # the older pre-midnight chunk mid-test right after add_retention_policy
+        # commits, racing the checksum and pg_indexes reads below.
+        settings = WorkerSettings.load_from_dict(
+            {
+                "TASKQ_PG_DSN": timescale_dsn,
+                "TASKQ_SCHEMA_NAME": ts_schema,
+                "TASKQ_TIMESCALEDB_HYPERTABLES": "true",
+                "TASKQ_ARCHIVE_RETENTION_PERIOD": "345600s",
+                "TASKQ_EVENT_RETENTION_PERIOD": "345600s",
+            }
+        )
+        report = await enable_hypertables(conn, schema=ts_schema, settings=settings)
+        await _schedule_policies(
+            conn, ts_schema, next_start=datetime.now(UTC) + timedelta(days=3650)
         )
         assert set(report.converted) == {
             "job_events",
@@ -1510,7 +1526,9 @@ async def test_mid_population_conversion_preserves_every_row_and_index(
         bare_chunks = [c.split(".")[-1] for c in chunks]
         for chunk in bare_chunks:
             chunk_indexes = await conn.fetch(
-                "SELECT indexdef FROM pg_indexes WHERE tablename = $1", chunk
+                "SELECT indexdef FROM pg_indexes "
+                "WHERE schemaname = '_timescaledb_internal' AND tablename = $1",
+                chunk,
             )
             assert len(chunk_indexes) == len(parent_indexes), (
                 f"{chunk} must carry one index per parent index "
@@ -1519,7 +1537,8 @@ async def test_mid_population_conversion_preserves_every_row_and_index(
         defs = "\n".join(
             r["indexdef"]
             for r in await conn.fetch(
-                "SELECT indexdef FROM pg_indexes WHERE tablename = ANY($1)",
+                "SELECT indexdef FROM pg_indexes "
+                "WHERE schemaname = '_timescaledb_internal' AND tablename = ANY($1)",
                 bare_chunks,
             )
         )
