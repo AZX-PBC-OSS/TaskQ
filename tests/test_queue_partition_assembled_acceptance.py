@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 from collections.abc import AsyncGenerator, Callable, Iterator
 from datetime import timedelta
 from types import SimpleNamespace
@@ -46,7 +47,7 @@ from taskq.worker.leader import MaintenanceLeader
 from taskq.worker.queue_caps import refresh_subscribed_queue_caps
 from taskq.worker.queue_ops import set_queue_max_concurrent_per_key, set_queue_mode
 from tests._dispatch_admission import QueueObservingHandler, dispatch_claimed_row
-from tests._dispatch_explain import plan_tree
+from tests._dispatch_explain import plan_nodes, plan_tree
 from tests._fleet import Fleet, Pod, fleet_actor_config, open_fleet
 from tests._leader_stub_deps import stub_deps
 
@@ -708,26 +709,76 @@ def _seq_scanned_relations(plan: dict[str, Any]) -> set[str]:
     }
 
 
-def _relation_scan_stats(plan: dict[str, Any], relation: str) -> tuple[int, int, int]:
-    """Return ``(examined_rows, rows_removed, buffers)`` across nodes scanning *relation*."""
-    examined = 0
-    removed = 0
+def _relation_scan_stats(plan: dict[str, Any], relation: str) -> tuple[float, float, int]:
+    """Return ``(examined_rows, rows_removed, buffers)`` across nodes scanning *relation*.
+
+    Uses ``plan_nodes`` so PostgreSQL's fractional per-loop ``Actual Rows``
+    averages are multiplied before rounding rather than truncated to integers,
+    while retaining index-recheck removals and shared buffer counts locally.
+    """
+    examined = 0.0
+    removed = 0.0
     buffers = 0
-    for node in plan_tree(plan):
-        if node.get("Relation Name") != relation:
+    for work, raw_node in zip(plan_nodes(plan), plan_tree(plan), strict=True):
+        if work.relation != relation:
             continue
-        loops = int(node.get("Actual Loops", 1) or 1)
-        actual_rows = int(node.get("Actual Rows", 0) or 0) * loops
+        actual_rows = work.rows * work.loops
         node_removed = (
-            int(node.get("Rows Removed by Filter", 0) or 0)
-            + int(node.get("Rows Removed by Index Recheck", 0) or 0)
-        ) * loops
+            work.rows_removed + float(raw_node.get("Rows Removed by Index Recheck", 0) or 0)
+        ) * work.loops
         examined += actual_rows + node_removed
         removed += node_removed
-        buffers += int(node.get("Shared Hit Blocks", 0) or 0) + int(
-            node.get("Shared Read Blocks", 0) or 0
+        buffers += int(raw_node.get("Shared Hit Blocks", 0) or 0) + int(
+            raw_node.get("Shared Read Blocks", 0) or 0
         )
     return examined, removed, buffers
+
+
+def test_relation_scan_stats_preserves_fractional_per_loop_averages() -> None:
+    """Fractional per-loop Actual Rows averages must not truncate before
+    multiplying by Actual Loops."""
+    plan = {
+        "Node Type": "Nested Loop",
+        "Plans": [
+            {
+                "Node Type": "Index Scan",
+                "Relation Name": "reservation_slots",
+                "Actual Rows": 1.36,
+                "Actual Loops": 100,
+                "Rows Removed by Filter": 0.25,
+                "Rows Removed by Index Recheck": 0.15,
+                "Shared Hit Blocks": 120,
+                "Shared Read Blocks": 4,
+            },
+            {
+                "Node Type": "Index Scan",
+                "Relation Name": "queues",
+                "Actual Rows": 5.0,
+                "Actual Loops": 1,
+                "Shared Hit Blocks": 99,
+            },
+        ],
+    }
+
+    examined, removed, buffers = _relation_scan_stats(plan, "reservation_slots")
+
+    assert math.isclose(examined, 176.0)
+    assert math.isclose(removed, 40.0)
+    assert buffers == 124
+
+    exact_rows_plan = {
+        "Node Type": "Index Scan",
+        "Relation Name": "reservation_slots",
+        "Actual Rows": 1.36,
+        "Actual Loops": 100,
+        "Shared Hit Blocks": 10,
+    }
+    rows_only, rows_removed, rows_buffers = _relation_scan_stats(
+        exact_rows_plan, "reservation_slots"
+    )
+    assert math.isclose(rows_only, 136.0)
+    assert rows_removed == 0.0
+    assert rows_buffers == 10
 
 
 async def test_the_batch_walk_is_index_served_and_the_slot_summary_is_index_eligible(

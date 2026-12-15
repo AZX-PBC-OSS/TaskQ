@@ -1657,6 +1657,16 @@ async def _flow_rate_limit_gate(
             # exception names the ref's BASE, not a concrete bucket denied by
             # the store. That is not evidence for the ancestor bucket probe.
             return _FlowSlotGate([], None, exc, None, header=header)
+        except _RATE_LIMIT_DEPENDENCY_EXCEPTIONS as exc:
+            record_ratelimit_denial("postgres")
+            return _FlowSlotGate(
+                [],
+                None,
+                None,
+                exc,
+                parked_kind="flow-rate-limit-dependency-failure",
+                header=header,
+            )
     unknown = keyed_unknown
     if unknown:
         # the row names a bucket this worker's registry does not carry —

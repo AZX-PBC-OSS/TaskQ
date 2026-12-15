@@ -304,8 +304,9 @@ def reset_otel_gauge_caches() -> None:
 
     Covers the gauge-fed caches (queue depth — including the derived
     per-status, utilization, and pause-state/age families — SSE connections and
-    dedicated LISTEN occupancy, stranded jobs, reservation slots, keyed-reclaim
-    pending, rate-limit bucket tokens, sweep success/batch-size stamps, the
+    dedicated LISTEN occupancy, stranded jobs, reservation slots, queue
+    partitions, keyed-reclaim pending, rate-limit bucket tokens, sweep
+    success/batch-size stamps, the
     leader lease TTL, jobs-by-status, actor backlog and oldest-pending age,
     oldest-due age, scheduled count/horizon, chain-barrier and terminal-hook
     backlogs, the retry-ladder pair, running-lease-expired count, sweep cadence,
@@ -334,6 +335,7 @@ def reset_otel_gauge_caches() -> None:
     otel_mod._stranded_jobs_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
     otel_mod._queue_live_workers_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
     otel_mod._reservation_slots_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
+    otel_mod._queue_partition_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
     otel_mod._run_reservations_cache = {}  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above - the leader's live-vs-reclaimable hold split is process state a reclaim-driving test must not leave behind.
     otel_mod._keyed_reclaim_pending = 0  # pyright: ignore[reportPrivateUsage]  # Why: same seam as above.
     otel_mod._ratelimit_bucket_tokens_cache = {}

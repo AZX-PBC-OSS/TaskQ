@@ -400,6 +400,10 @@ async def test_partition_materialization_bounds_pool_checkout_and_releases_strip
     )
     await asyncio.sleep(0)
     assert not task_b.done(), "peer on the same reconcile stripe must wait while task_a holds it"
+    assert pool.calls == 1, (
+        "peer on the same reconcile stripe must block on the stripe lock before "
+        "entering pg_pool.acquire"
+    )
 
     release_first_timeout.set()
     with pytest.raises(TimeoutError) as exc_info:
@@ -519,6 +523,10 @@ async def test_partition_heal_bounds_pool_checkout_and_releases_stripe(
     )
     await asyncio.sleep(0)
     assert not task_b.done(), "peer on the same reconcile stripe must wait while heal holds it"
+    assert pool.calls == 1, (
+        "peer on the same reconcile stripe must block on the stripe lock before "
+        "entering pg_pool.acquire"
+    )
 
     release_heal_timeout.set()
     with pytest.raises(ReservationUnavailable) as denial:

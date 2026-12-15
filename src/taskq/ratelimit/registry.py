@@ -288,6 +288,11 @@ sweep cadence.
 """
 
 
+def _default_acquire_timeout(settings: "WorkerSettings | None") -> float | None:
+    """Return the pool-checkout timeout for reservation admission and materialization."""
+    return settings.dispatcher_command_timeout if settings is not None else None
+
+
 def queue_concurrency_reservation_name(queue: str) -> str:
     """Return the registry name for the fleet-wide concurrency cap of *queue*.
 
@@ -1763,11 +1768,13 @@ class RateLimitRegistry:
         *,
         settings: "WorkerSettings | None",
         pg_pool: "asyncpg.Pool | None" = None,
+        acquire_timeout: float | None = None,
     ) -> list[str]:
         """The reservation twin of :meth:`materialize_keyed_rate_limits`:
         the concrete reservation materializes with its ``ensure_slots``
-        pass (the acquire precondition — a freshly registered
+        pass (the acquire precondition: a freshly registered
         reservation without slot rows denies every acquire forever)."""
+        timeout = _default_acquire_timeout(settings) if acquire_timeout is None else acquire_timeout
         unresolved: list[str] = []
         for name in names:
             if self.has_reservation(name):
@@ -1781,7 +1788,7 @@ class RateLimitRegistry:
                 unresolved.append(name)
                 continue
             await self._materialize_keyed_reservation(
-                res_ref, key, settings=settings, pg_pool=pg_pool
+                res_ref, key, settings=settings, pg_pool=pg_pool, acquire_timeout=timeout
             )
         return unresolved
 
@@ -1869,13 +1876,8 @@ class RateLimitRegistry:
             # No payload: a partition ref carries the normalized fairness key the
             # claimed row already had, which is what lets the workflow gate
             # admit a partition-only capped queue without one.
-            timeout = (
-                acquire_timeout
-                if acquire_timeout is not None
-                else (settings.dispatcher_command_timeout if settings is not None else None)
-            )
             return await self._materialize_partition_reservation(
-                ref, settings=settings, pg_pool=pg_pool, acquire_timeout=timeout
+                ref, settings=settings, pg_pool=pg_pool, acquire_timeout=acquire_timeout
             )
 
         if payload is None:
@@ -1885,7 +1887,7 @@ class RateLimitRegistry:
             )
         key = self._derive_keyed_key(ref, payload, empty_key_msg="an empty key or non-string value")
         return await self._materialize_keyed_reservation(
-            ref, key, settings=settings, pg_pool=pg_pool
+            ref, key, settings=settings, pg_pool=pg_pool, acquire_timeout=acquire_timeout
         )
 
     async def _materialize_keyed_reservation(
@@ -1895,6 +1897,7 @@ class RateLimitRegistry:
         *,
         settings: "WorkerSettings | None",
         pg_pool: "asyncpg.Pool | None",
+        acquire_timeout: float | None = None,
     ) -> str:
         """The concrete reservation's materialization arms — the
         payload-derived path's and the fork-stamped concrete-name path's
@@ -1970,7 +1973,7 @@ class RateLimitRegistry:
             self._keyed_reservation_last_used[concrete_name] = monotonic()
             if pg_pool is not None:
                 try:
-                    await new_reservation.ensure_slots(pg_pool)
+                    await new_reservation.ensure_slots(pg_pool, timeout=acquire_timeout)
                 except Exception:
                     # Unwind the materialization: leaving the entry
                     # registered would poison this key permanently, the
@@ -2127,11 +2130,8 @@ class RateLimitRegistry:
                 # of its in-flight cardinality slot are atomic on the event loop.
                 self._partition_reservation_last_used[name] = monotonic()
             schema = settings.schema_name
-            checkout_timeout = (
-                settings.dispatcher_command_timeout if acquire_timeout is None else acquire_timeout
-            )
             try:
-                async with pg_pool.acquire(timeout=checkout_timeout) as conn:
+                async with pg_pool.acquire(timeout=acquire_timeout) as conn:
                     verdict = await self._reconcile_partition_bucket(
                         conn,
                         name=name,
@@ -2640,7 +2640,7 @@ class RateLimitRegistry:
         # lazily by a cancellation settlement or the rollback below, never
         # here, so successful acquisitions consume none of it.
         budget = _CleanupBudget(budget=_CANCELLATION_CLEANUP_TIMEOUT_SECS)
-        acquire_timeout = settings.dispatcher_command_timeout if settings is not None else None
+        acquire_timeout = _default_acquire_timeout(settings)
         try:
             for res_ref in res_seq:
                 res_name = await self._resolve_reservation_name(

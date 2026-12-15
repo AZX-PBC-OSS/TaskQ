@@ -26,9 +26,10 @@
 --
 -- WHY THE PREDICATE IS REPEATED IN THE QUERY. A partial index serves a query
 -- only when the planner can prove the query's quals imply its predicate, so
--- _not_a_partition_bucket in src/taskq/web/admin/ops.py repeats the reserved
--- prefix and its length for both reservations statements. A change to either
--- side must change both.
+-- _not_a_partition_bucket in src/taskq/web/admin/ops.py and
+-- _NON_PARTITION_BUCKET_PREFIX_EXPR in src/taskq/worker/_leader_shared.py
+-- repeat the reserved prefix and its length. A change to any site must change
+-- all of them.
 --
 -- LOCK SCOPE. CREATE INDEX CONCURRENTLY takes only ShareUpdateExclusive on
 -- "{schema}".reservation_slots, so reads, dispatches, and slot acquisitions

@@ -706,7 +706,8 @@ def _partition_headroom_join(queue_expr: str, fairness_key_expr: str) -> str:
 # declaration mapping, and the queue filter over ``params`` keeps an
 # unpartitioned round free (no queue row carries a cap, the lateral is never
 # entered, and no partition slot row is read). The predicate repeats the
-# ``reservation_slots_partition_held_idx`` partial predicate verbatim (the
+# ``reservation_slots_partition_held_idx`` partial predicate from migration
+# ``01.00.55_02_pre_partition_reservation_held_index.sql`` verbatim (the
 # reserved prefix, the keyed mark, and both non-NULL holder columns): a
 # partial index serves a query only when the planner can prove the query's
 # quals imply its predicate, so a drift here costs the index and turns the
@@ -2327,9 +2328,9 @@ def _render_dispatch_sql(
     so the headroom folds' bucket-name discriminators and the registry's
     name builders can never drift apart, the same
     single-source-of-truth rule the acquire predicate shares with the
-    reservation statements. Both prefixes' charsets (validated at constant
-    definition) contain no single quotes or braces, so the literal
-    substitutions are SQL-safe and ``str.format``-safe.
+    reservation statements. Both prefixes are fixed ASCII constants in
+    :mod:`taskq.constants` containing no single quotes or braces, so the
+    literal substitutions are SQL-safe and ``str.format``-safe.
 
     ``partition_headroom_cte`` and ``repend_routing_queue`` carry the
     round-robin render's per-partition damper: the CTE and the

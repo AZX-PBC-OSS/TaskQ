@@ -12,7 +12,8 @@ given - that path is exercised against real Postgres in
 """
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import Enum, StrEnum
@@ -1096,3 +1097,102 @@ async def test_acquire_for_actor_typed_reservation_ref_with_dict_payload_validat
 
     assert len(acquired) == 1
     assert acquired[0].name == "session-cap:s1"
+
+
+async def test_keyed_reservation_materialization_bounds_pool_checkout_on_acquire() -> None:
+    """First-time KeyedReservationRef materialization passes dispatcher_command_timeout
+    to pg_pool.acquire via ensure_slots and unwinds cleanly on TimeoutError."""
+    from taskq.settings import WorkerSettings
+    from taskq.worker._consumer import (  # pyright: ignore[reportPrivateUsage]  # Why: verifies materialization TimeoutError classifies into the worker's dependency-failure family.
+        _RATE_LIMIT_DEPENDENCY_EXCEPTIONS,
+    )
+
+    reg = RateLimitRegistry()
+    ref = KeyedReservationRef.typed(
+        _TypedPayload,
+        base_name="session-cap",
+        key_fn=lambda p: p.session_id,
+        slots=2,
+        lease=timedelta(seconds=30),
+    )
+    settings = WorkerSettings.load_from_dict(
+        {
+            "pg_dsn": "postgresql://timeout-unused",
+            "schema_name": "taskq",
+            "dispatcher_command_timeout": "2.75",
+        }
+    )
+    observed_timeouts: list[float | None] = []
+
+    class _ExhaustedPool:
+        @asynccontextmanager
+        async def acquire(
+            self,
+            *,
+            timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire signature.
+        ) -> AsyncGenerator[object, None]:
+            observed_timeouts.append(timeout)
+            raise TimeoutError("pool exhausted")
+            yield object()  # pragma: no cover
+
+    with pytest.raises(TimeoutError) as exc_info:
+        await reg.acquire_for_actor(
+            rate_limits=[],
+            reservations=[ref],
+            job_id=new_uuid(),
+            worker_id=new_uuid(),
+            payload=_TypedPayload(session_id="s1"),
+            pg_pool=_ExhaustedPool(),  # type: ignore[arg-type]  # Why: minimal pool double testing checkout timeout propagation.
+            settings=settings,
+        )
+
+    assert isinstance(exc_info.value, _RATE_LIMIT_DEPENDENCY_EXCEPTIONS)
+    assert observed_timeouts == [2.75]
+    assert not reg.has_reservation("session-cap:s1")
+    assert not reg.has_keyed_reservations
+
+
+async def test_materialize_keyed_reservations_bounds_pool_checkout() -> None:
+    """Concrete-name keyed reservation materialization passes dispatcher_command_timeout
+    to pg_pool.acquire via ensure_slots and unwinds cleanly on TimeoutError."""
+    from taskq.settings import WorkerSettings
+
+    reg = RateLimitRegistry()
+    ref = KeyedReservationRef.typed(
+        _TypedPayload,
+        base_name="session-cap",
+        key_fn=lambda p: p.session_id,
+        slots=2,
+        lease=timedelta(seconds=30),
+    )
+    reg.register_keyed_reservation_ref(ref)
+    settings = WorkerSettings.load_from_dict(
+        {
+            "pg_dsn": "postgresql://timeout-unused",
+            "schema_name": "taskq",
+            "dispatcher_command_timeout": "3.5",
+        }
+    )
+    observed_timeouts: list[float | None] = []
+
+    class _ExhaustedPool:
+        @asynccontextmanager
+        async def acquire(
+            self,
+            *,
+            timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire signature.
+        ) -> AsyncGenerator[object, None]:
+            observed_timeouts.append(timeout)
+            raise TimeoutError("pool exhausted")
+            yield object()  # pragma: no cover
+
+    with pytest.raises(TimeoutError):
+        await reg.materialize_keyed_reservations(
+            ["session-cap:s1"],
+            settings=settings,
+            pg_pool=_ExhaustedPool(),  # type: ignore[arg-type]  # Why: minimal pool double testing checkout timeout propagation.
+        )
+
+    assert observed_timeouts == [3.5]
+    assert not reg.has_reservation("session-cap:s1")
+    assert not reg.has_keyed_reservations

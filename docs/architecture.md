@@ -1173,9 +1173,11 @@ to `strict_fifo` within that cohort. See [guides/jobs-clients.md](guides/jobs-cl
 ### Common CTE structure
 
 Both variants are rendered from one shared template (`_DISPATCH_SQL_TEMPLATE`);
-the only per-mode differences are the label-routed keys enumeration, the
-`fairness_rank` the two candidate arms produce, and the `ORDER BY` prefixes in
-`ranked` and `eligible_candidates`. The full pipeline, in statement order:
+the per-mode differences are the label-routed keys enumeration, the
+round-robin-only `partition_headroom` CTE (and its `repend_capacity`
+routing-queue projection), the `fairness_rank` the two candidate arms produce,
+and the `ORDER BY` prefixes in `ranked` and `eligible_candidates`. The full
+pipeline, in statement order:
 
 ```
 params               → $1 queues (pause-filtered: paused queues leave the array
@@ -1201,6 +1203,9 @@ reservation_headroom → per-actor MIN of acquirable slots across that actor's h
                        STATIC reservation buckets
 queue_cap_headroom   → per-(actor, queue) MIN of acquirable slots across held
                        QUEUE-CAP buckets
+partition_headroom   → (round_robin only) per-partition remaining
+                       max_concurrent_per_key budget across polled queues,
+                       read from reservation_slots_partition_held_idx
 per_actor_capacity   → label-routed per-actor residual: max_concurrent − in_flight
                        (or limit_n when uncapped), LEAST-ed with static reservation
                        headroom
@@ -1326,7 +1331,9 @@ described in invariant 5; they are not renders of the claim CTE template.
    `residual` is the actor's remaining dispatch slots this attempt (capacity minus
    in-flight, LEAST-ed with static reservation headroom; the label-routed probe's
    admission LIMIT additionally LEASTs in that pair's queue-cap headroom, while the
-   re-pended residual already includes its assignment queue's headroom);
+   re-pended residual already includes its assignment queue's headroom, and on
+   `round_robin` queues carrying `max_concurrent_per_key` both candidate arms'
+   admission LIMITs additionally LEAST in `partition_headroom`);
    oversampling reads a multiple of that per candidate LATERAL probe
    (per actor/queue, and per fairness cohort where applicable), not a multiple of
    the overall `limit_n`. If every candidate shares an already-running identity,
