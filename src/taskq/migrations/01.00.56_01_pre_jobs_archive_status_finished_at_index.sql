@@ -1,0 +1,53 @@
+-- The failure-history access path of the archived job table.
+-- Forward-only; there is no down migration. To revert, drop the index. The
+-- literal "{schema}" token is substituted at apply time by the migration
+-- runner.
+--
+-- WHY. Failure summaries and failure trends count the archived rows that
+-- ended failed or crashed over a bounded finished_at window (a current window
+-- against the prior one, so up to twice the selected window) and read
+-- `jobs UNION ALL jobs_archive`. The live table already answers its slice
+-- through `jobs_finished_at_idx (status, finished_at) INCLUDE (id)` from
+-- 01.00.17_01: equality on the leading status column, the window as the range,
+-- index-only. The archive's existing `jobs_archive_finished_at_idx
+-- (finished_at)` carries no status, so every windowed read walked that index
+-- over the window and heap-fetched every archived row it covered -
+-- succeeded rows included, the normal case being a success-heavy archive - to
+-- discard them. This index gives the archive the same access path the live
+-- table already has.
+--
+-- WHY (status, finished_at) AND NOT A PARTIAL FAILURE INDEX. A partial
+-- predicate would be the tighter key: it would keep the archive's succeeded
+-- rows out of the index entirely. The failure class is an enum value, and this
+-- table's status column is typed with
+-- the schema's own `job_status` enum, so a predicate would embed literals of
+-- one schema's enum type. The hypertable disable path moves this table between
+-- schemas and retypes the column from the staging schema's enum to this
+-- schema's; PostgreSQL rebuilds the index by re-evaluating its predicate and
+-- finds no equality operator between the two enum types, so the restore fails.
+-- A text cast is not a way out either: the enum-to-text conversion is stable,
+-- not immutable, and PostgreSQL refuses it in an index predicate. The
+-- composite is provable for literal or bound status filters and needs no
+-- literals in its definition.
+--
+-- Both columns are keys, making the windowed counts index-only eligible once
+-- vacuum has updated the visibility map. No column is included; the queue is
+-- deliberately absent, as no reader of this index filters on it.
+--
+-- LOCK SCOPE. CREATE INDEX CONCURRENTLY takes only ShareUpdateExclusive on
+-- "{schema}".jobs_archive: reads, writes, and the archive sweep proceed while
+-- the index builds. The no-transaction directive is required for the
+-- concurrent form; the file is a single statement, so a failure leaves only an
+-- INVALID index, which the runner's name-keyed preflight drops and rebuilds on
+-- the next run. TimescaleDB hypertables and native partitioned tables reject
+-- CONCURRENTLY, and jobs_archive is one of the tables a TimescaleDB deployment
+-- converts, so the blocking fallback opts a converted archive into a
+-- lock-bounded transactional build instead of failing the upgrade.
+--
+-- Revert DDL:
+--   DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_archive_status_finished_at_idx;
+-- taskq:no-transaction
+-- taskq:hypertable-fallback=blocking
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_archive_status_finished_at_idx
+    ON "{schema}".jobs_archive (status, finished_at);

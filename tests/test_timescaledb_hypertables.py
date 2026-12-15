@@ -45,7 +45,7 @@ from taskq.doctor.fetchers import (
     _read_pg_engine,  # pyright: ignore[reportPrivateUsage]  # Why: the live engine snapshot is the surface under test; a re-implementation would pin a copy.
 )
 from taskq.doctor.pg_engine import pg_engine_findings
-from taskq.migrate import apply_pending, discover, render
+from taskq.migrate import apply_pending, discover, list_invalid_indexes, render
 from taskq.settings import WorkerSettings
 from taskq.testing._shared_containers import (
     creator_labels,
@@ -3532,5 +3532,190 @@ async def test_hypertable_concurrent_drop_requires_fallback_and_rolls_back_on_lo
         assert ledger_row["use_transaction"] is False
     finally:
         await locker.close()
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+# ── The archive failure index on a converted hypertable ───────────────────
+
+
+#: The archived failure history's counts, split at a bounded finished_at
+#: window. Run unchanged against both engines: the archive answers it through
+#: 01.00.56_01's (status, finished_at) index, and the hypertable must count
+#: the same rows its plain-table twin does.
+_FAILURE_WINDOW_COUNTS_SQL = """
+SELECT
+    count(*) FILTER (
+        WHERE finished_at >= statement_timestamp() - $1::interval
+          AND finished_at < statement_timestamp()
+    )::int AS in_window,
+    count(*) FILTER (
+        WHERE finished_at < statement_timestamp() - $1::interval
+    )::int AS before_window
+FROM "{schema}".jobs_archive
+WHERE status IN ('failed', 'crashed')
+"""
+
+_FAILURE_WINDOW = timedelta(days=7)
+_FAILURE_ARCHIVE_IN_WINDOW = 24
+_FAILURE_ARCHIVE_BEFORE_WINDOW = 16
+_FAILURE_ARCHIVE_SUCCEEDED = 12
+
+
+async def _seed_failure_archive(conn: asyncpg.Connection, schema: str, *, now: datetime) -> None:
+    """Seed the archived failure history the window counts read: failures
+    inside the window, failures before it, and succeeded rows inside it that
+    the window must exclude."""
+    rows: list[tuple[object, ...]] = []
+    for index in range(_FAILURE_ARCHIVE_IN_WINDOW):
+        finished = now - timedelta(hours=index)
+        rows.append(
+            (
+                new_uuid(),
+                "hist.actor",
+                "default",
+                "crashed" if index % 4 == 0 else "failed",
+                finished,
+            )
+        )
+    for index in range(_FAILURE_ARCHIVE_BEFORE_WINDOW):
+        finished = now - timedelta(days=20, hours=index)
+        rows.append((new_uuid(), "hist.actor", "default", "failed", finished))
+    for index in range(_FAILURE_ARCHIVE_SUCCEEDED):
+        finished = now - timedelta(hours=index)
+        rows.append((new_uuid(), "hist.actor", "default", "succeeded", finished))
+    await conn.executemany(
+        f"""INSERT INTO "{schema}".jobs_archive
+            (id, actor, queue, payload, max_attempts, retry_kind, status,
+             scheduled_at, finished_at, archived_at, expire_at)
+        VALUES ($1, $2, $3, '{{}}'::jsonb, 3, 'transient', $4,
+                $5, $5, $5, now() + interval '365 days')""",
+        rows,
+    )
+
+
+async def test_archive_failure_index_applies_to_a_converted_hypertable_and_answers_like_vanilla(
+    timescale_dsn: str, pg_dsn: str
+) -> None:
+    """An already-converted fleet upgrades, answers the windowed failure
+    counts exactly as vanilla PostgreSQL does, and keeps the index through a
+    later disable.
+
+    The deploy order is the real one: a running TimescaleDB fleet has already
+    converted ``jobs_archive`` when the next release's pending migrations
+    apply, so 01.00.56_01's concurrent build is refused by the hypertable and
+    must take its declared blocking fallback instead of failing the upgrade.
+    The index is then built on the parent and every chunk, and the window
+    counts over the chunked archive must equal the plain table's. The disable
+    round trip is the second half: it moves the migrations' own archive table
+    back in and retypes its status column between two schemas' enums, which no
+    index definition may stand in the way of.
+    """
+    import structlog.testing
+
+    schema = "tsfail_" + new_uuid().hex[:12]
+    vanilla = "tsvan_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    plain = await asyncpg.connect(pg_dsn)
+    try:
+        # The fleet as it stands before this release: every migration through
+        # the previous round applied, then the hypertable conversion.
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await apply_pending(conn, schema=schema, target="01.00.55_03")
+        await enable_hypertables(conn, schema=schema, settings=_ts_settings(timescale_dsn, schema))
+        assert "jobs_archive" in await _hypertable_names(conn, schema)
+        await _schedule_policies(conn, schema, next_start=datetime.now(UTC) + timedelta(days=3650))
+
+        now = datetime.now(UTC)
+        await _seed_failure_archive(conn, schema, now=now)
+        await conn.execute(f'ANALYZE "{schema}".jobs_archive')
+
+        with structlog.testing.capture_logs() as captured:
+            applied = await apply_pending(conn, schema=schema)
+        assert [migration.key for migration in applied] == ["01.00.56_01:pre"]
+        assert any(
+            entry.get("event") == "migration-concurrently-downgraded"
+            and entry.get("reason") == "timescaledb_hypertable"
+            and entry.get("table") == "jobs_archive"
+            and entry.get("index") == "jobs_archive_status_finished_at_idx"
+            for entry in captured
+        ), captured
+        index_state = await conn.fetchrow(
+            """
+            SELECT ix.indisvalid AND ix.indisready AND ix.indislive AS usable
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.oid
+            WHERE n.nspname = $1 AND c.relname = 'jobs_archive_status_finished_at_idx'
+            """,
+            schema,
+        )
+        assert index_state is not None and index_state["usable"] is True, (
+            "the blocking fallback must leave a usable index on the hypertable"
+        )
+        ledger_row = await conn.fetchrow(
+            f'SELECT use_transaction FROM "{schema}".schema_migrations WHERE version = $1',
+            "01.00.56_01:pre",
+        )
+        assert ledger_row is not None and ledger_row["use_transaction"] is False, (
+            "the downgraded build stays recorded as the file's declared "
+            "non-transactional mode, as every hypertable fallback does"
+        )
+
+        # The plain-table twin: the same migrations through HEAD on vanilla
+        # PostgreSQL, seeded with the same history.
+        await plain.execute(f'DROP SCHEMA IF EXISTS "{vanilla}" CASCADE')
+        await apply_pending(plain, schema=vanilla)
+        await _seed_failure_archive(plain, vanilla, now=now)
+        await plain.execute(f'ANALYZE "{vanilla}".jobs_archive')
+
+        hypertable_counts = await conn.fetchrow(
+            _FAILURE_WINDOW_COUNTS_SQL.format(schema=schema), _FAILURE_WINDOW
+        )
+        vanilla_counts = await plain.fetchrow(
+            _FAILURE_WINDOW_COUNTS_SQL.format(schema=vanilla), _FAILURE_WINDOW
+        )
+        assert hypertable_counts is not None and vanilla_counts is not None
+        assert dict(hypertable_counts) == dict(vanilla_counts), (
+            "the chunked archive answered the failure window differently from "
+            f"the plain table: {dict(hypertable_counts)} vs {dict(vanilla_counts)}"
+        )
+        assert hypertable_counts["in_window"] == _FAILURE_ARCHIVE_IN_WINDOW
+        assert hypertable_counts["before_window"] == _FAILURE_ARCHIVE_BEFORE_WINDOW
+        assert await list_invalid_indexes(conn, schema) == []
+
+        # The disable round trip: the staging schema's migrations build the
+        # index on the staging enum's status column, the table moves in, and
+        # the column is retyped to this schema's enum. A definition holding
+        # enum literals of either schema cannot be rebuilt there, so the
+        # restored table must keep the index and answer the same counts.
+        await disable_hypertables(
+            conn, schema=schema, settings=_vanilla_settings(timescale_dsn, schema)
+        )
+        assert await _hypertable_names(conn, schema) == set()
+        restored_state = await conn.fetchrow(
+            """
+            SELECT ix.indisvalid AS valid
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            JOIN pg_catalog.pg_index ix ON ix.indexrelid = c.oid
+            WHERE n.nspname = $1 AND c.relname = 'jobs_archive_status_finished_at_idx'
+            """,
+            schema,
+        )
+        assert restored_state is not None and restored_state["valid"] is True, (
+            "the disable round trip must restore a valid archive failure index"
+        )
+        restored_counts = await conn.fetchrow(
+            _FAILURE_WINDOW_COUNTS_SQL.format(schema=schema), _FAILURE_WINDOW
+        )
+        assert restored_counts is not None
+        assert dict(restored_counts) == dict(vanilla_counts), (
+            "the restored plain archive answered the failure window differently "
+            f"from the vanilla twin: {dict(restored_counts)} vs {dict(vanilla_counts)}"
+        )
+    finally:
+        await plain.execute(f'DROP SCHEMA IF EXISTS "{vanilla}" CASCADE')
+        await plain.close()
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await conn.close()

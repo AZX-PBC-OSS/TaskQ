@@ -571,6 +571,30 @@ def test_partition_held_index_migration_is_one_online_build() -> None:
     assert plan.create.table_name == "reservation_slots"
 
 
+def test_archive_failure_index_migration_is_one_online_build() -> None:
+    """01.00.56_01 builds ``jobs_archive_status_finished_at_idx``
+    CONCURRENTLY, as the file's only statement, with the blocking fallback on.
+
+    The archive is a hot table for the retention sweep and the admin reads, so
+    a transactional build would hold a write-blocking lock for the whole scan.
+    ``jobs_archive`` is also the table TimescaleDB deployments convert to a
+    hypertable, and a hypertable rejects ``CONCURRENTLY``: without the opt-in
+    directive the upgrade would fail closed on every already-converted fleet.
+    """
+    (migration,) = [m for m in migrate.discover() if m.key == "01.00.56_01:pre"]
+    assert migration.use_transaction is False
+    assert migration.hypertable_fallback_blocking is True
+
+    statements = migrate.split_statements(migration.render("taskq"))
+    assert len(statements) == 1, statements
+    plan = validate_no_transaction_index_statements(migration, statements, schema="taskq")
+    assert plan.has_concurrently is True
+    assert plan.create is not None
+    assert plan.create.index_name == "jobs_archive_status_finished_at_idx"
+    assert plan.create.table_schema == "taskq"
+    assert plan.create.table_name == "jobs_archive"
+
+
 def test_discover_marks_directive_in_leading_comment_block(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
