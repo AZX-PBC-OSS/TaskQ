@@ -7,7 +7,8 @@ Covers:
   teardown that releases them
 - Custom CSRF-protected host routes registered on ``bundle.router``
 - Host exception-handler delegation outside the admin mount
-- Backwards-compatible fallback for manual legacy ``app.state`` wiring
+- Backwards-compatible fallback for manual legacy ``app.state`` wiring, the
+  wiring that also has to honour the host's declared bulk-form fields
 - OpenAPI schema hygiene (``include_in_schema=False`` default across admin, progress, and SSO)
 - Opt-in bare-prefix redirect (``redirect_bare_prefix=True``) ahead of an SPA catch-all,
   answered before the mount's dynamic dependencies and refusing unsafe query bytes
@@ -51,7 +52,7 @@ from taskq import TaskQ
 from taskq._fire_policy import ActorFirePolicy
 from taskq._ids import new_job_id, new_uuid
 from taskq.backend.postgres import PostgresMutationView
-from taskq.dlq import DeadLetterEntry
+from taskq.dlq import DeadLetterEntry, RedriveBatchResult
 from taskq.settings import TaskQSettings
 from taskq.web._sse_limit import acquire_pool_listen_slot
 from taskq.web.admin import (
@@ -86,6 +87,7 @@ from ._fixtures import (
     ADMIN_MOUNT_TOPOLOGY_IDS,
     MountedAdminTopology,
     UnreachablePgPool,
+    admin_client,
     assert_branded_minimal_chrome,
     deferred_bundle,
     legacy_wired_admin_app,
@@ -434,6 +436,103 @@ async def test_legacy_manual_wiring_keeps_each_app_redis_verdict(
         "each app caches its own verdict: one probe per app per TTL, and no "
         "app's failing client decides the other's mode"
     )
+
+
+# ── Host form fields on the strict bulk routes ──────────────────────────
+#
+# Three admin POST routes refuse any form field they do not declare. A host
+# embedding the admin under its own session-bound CSRF token submits one more
+# hidden field, so ``create_router(extra_form_fields=...)`` declares it. The
+# declaration lives on the router, not on ``app.state``, so the legacy manual
+# wiring - which publishes no TaskQ-namespaced keys at all - honours it too.
+
+
+def _bulk_redrive_data(**extra: str) -> dict[str, str]:
+    """An explicit all-open bulk redrive submission, plus the caller's fields."""
+    return {"confirm_all_open": "on", "limit": "1", **extra}
+
+
+async def _csrf_token_from(client: httpx.AsyncClient, page_url: str) -> str:
+    """Mint a CSRF token the way a browser does: one GET, then the cookie."""
+    page = await client.get(page_url)
+    assert page.status_code == 200, f"{page_url}: {page.status_code} {page.text[:200]}"
+    token = client.cookies.get("taskq_csrf_token", "")
+    assert token, f"{page_url} never minted a taskq_csrf_token cookie"
+    return token
+
+
+async def test_legacy_manual_wiring_honours_the_configured_host_form_field(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host that wires ``app.state`` by hand - no ``setup_admin_state`` -
+    still gets the tolerant allowlist the router was built with: the names are
+    the router's, never a per-app value the manual wiring would not publish."""
+    monkeypatch.setenv("TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE", "true")
+    backend = StubBackend(redrive_batch_result=RedriveBatchResult(outcomes=()))
+    app, _bundle = legacy_wired_admin_app(
+        _StubPool(),  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        schema="taskq",
+        base_path="/legacy",
+        backend=backend,
+        extra_form_fields=("host_csrf_token",),
+    )
+
+    async with admin_client(app) as client:
+        token = await _csrf_token_from(client, "/legacy/dead-letters")
+        accepted = await client.post(
+            "/legacy/dead-letters/redrive",
+            data={"csrf_token": token, **_bulk_redrive_data(host_csrf_token="host-sentinel")},
+        )
+        typo = await client.post(
+            "/legacy/dead-letters/redrive",
+            data={"csrf_token": token, **_bulk_redrive_data(host_csrf_typo="x")},
+        )
+
+    assert accepted.status_code == 200, accepted.text[:400]
+    assert "host-sentinel" not in accepted.text, (
+        "the tolerated field's value is ignored, never rendered back"
+    )
+    [(filters, kwargs)] = backend.redrive_dead_letters_calls
+    assert kwargs["limit"] == 1
+    assert filters.has_predicates() is False, (
+        "the all-open confirmation targets every open entry; a tolerated field is not a filter"
+    )
+    assert typo.status_code == 400
+    assert "host_csrf_typo" in typo.json()["detail"]
+    assert len(backend.redrive_dead_letters_calls) == 1, "the refused submission wrote nothing"
+
+
+async def test_a_field_appended_after_construction_is_still_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The router serves the names it was built with: a field appended to the
+    host's list afterwards is not tolerated by a live route."""
+    monkeypatch.setenv("TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE", "true")
+    names = ["host_csrf_token"]
+    backend = StubBackend(redrive_batch_result=RedriveBatchResult(outcomes=()))
+    app, _bundle = legacy_wired_admin_app(
+        _StubPool(),  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        schema="taskq",
+        backend=backend,
+        extra_form_fields=names,
+    )
+    names.append("late_host_field")
+
+    async with admin_client(app) as client:
+        token = await _csrf_token_from(client, "/dead-letters")
+        accepted = await client.post(
+            "/dead-letters/redrive",
+            data={"csrf_token": token, **_bulk_redrive_data(host_csrf_token="host-sentinel")},
+        )
+        late = await client.post(
+            "/dead-letters/redrive",
+            data={"csrf_token": token, **_bulk_redrive_data(late_host_field="x")},
+        )
+
+    assert accepted.status_code == 200, accepted.text[:400]
+    assert late.status_code == 400
+    assert "late_host_field" in late.json()["detail"]
+    assert len(backend.redrive_dead_letters_calls) == 1
 
 
 # ── Deferred and TaskQ-client wiring ────────────────────────────────────

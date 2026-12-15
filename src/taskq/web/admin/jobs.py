@@ -1191,6 +1191,10 @@ def register(router: AdminRouter) -> None:
     # registration order, so a later registration would have /jobs/bulk-cancel
     # parsed as a job id and answered 422 instead of the review page.
 
+    # The write's allowlist: what the operation declares plus the host's own
+    # tolerated names, fixed once at registration.
+    bulk_cancel_fields = BULK_CANCEL_FORM_FIELDS | router.extra_form_fields
+
     @router.get("/jobs/bulk-cancel", response_class=HTMLResponse)
     async def job_bulk_cancel_review(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
         request: Request,
@@ -1300,7 +1304,7 @@ def register(router: AdminRouter) -> None:
         the write cannot push it over.
         """
         form = await request.form()
-        reject_unknown_form_fields(form, BULK_CANCEL_FORM_FIELDS)
+        reject_unknown_form_fields(form, bulk_cancel_fields)
         values = {
             name: form_text(form.get(name), name) or ""
             for name in BULK_CANCEL_FILTER_PARAMS

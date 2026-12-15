@@ -647,6 +647,11 @@ def register(router: AdminRouter) -> None:
         )
         return RedirectResponse(url=f"{base_path}/dead-letters/{dead_letter_id}", status_code=303)
 
+    # The bulk writes' allowlists: what each operation declares plus the host's
+    # own tolerated names, fixed once at registration.
+    bulk_redrive_fields = _BULK_REDRIVE_FIELDS | router.extra_form_fields
+    bulk_discard_fields = _BULK_DISCARD_FIELDS | router.extra_form_fields
+
     @router.post("/dead-letters/redrive", response_class=HTMLResponse)
     async def dead_letters_redrive_bulk(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
         request: Request,
@@ -668,7 +673,7 @@ def register(router: AdminRouter) -> None:
             raise HTTPException(
                 status_code=503, detail="Backend not configured for admin operations"
             )
-        filters, all_open, limit = _bulk_target(await request.form(), _BULK_REDRIVE_FIELDS)
+        filters, all_open, limit = _bulk_target(await request.form(), bulk_redrive_fields)
 
         try:
             result = await backend.redrive_dead_letters(
@@ -763,7 +768,7 @@ def register(router: AdminRouter) -> None:
                 status_code=503, detail="Backend not configured for admin operations"
             )
         form = await request.form()
-        filters, all_open, limit = _bulk_target(form, _BULK_DISCARD_FIELDS)
+        filters, all_open, limit = _bulk_target(form, bulk_discard_fields)
         reason = _discard_reason(form)
 
         try:
