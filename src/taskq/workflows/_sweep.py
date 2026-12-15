@@ -68,6 +68,7 @@ from taskq.workflows._types import (
     _consumer_binding,
     _consumer_bindings,
     _jsonb,
+    _outbox_binding_doc,
     _row_metadata,
 )
 
@@ -303,6 +304,11 @@ async def sweep_join_rederive(
                     )
                 )
             fired = tuple(fired_joins)
+            # Each winner pairs 1:1 with its FiredJoin: the already-decoded
+            # consumers ride the fire's record, never a second decode of the
+            # same stamp. The bindings are the canonical serialized consumer
+            # (every declared policy field); the trace is the join's own when
+            # present, else the fire's id so consumers share a trace chain.
             outbox_rows = [
                 (
                     new_uuid(),
@@ -310,19 +316,10 @@ async def sweep_join_rederive(
                     w["flow_id"],
                     c.step_key,
                     c.map_index,
-                    # Trace rides the outbox: use the join's trace_id when
-                    # present, else the fire's id so consumers share a trace chain.
-                    _jsonb(
-                        {
-                            "actor": c.actor,
-                            "queue": c.queue,
-                            "payload": c.payload,
-                            "trace_id": w["trace_id"] or str(w["fire_id"]),
-                        }
-                    ),
+                    _jsonb(_outbox_binding_doc(c, trace_id=w["trace_id"] or str(w["fire_id"]))),
                 )
-                for w in winners
-                for c in _consumer_bindings(w["consumers"])
+                for w, fired_join in zip(winners, fired_joins, strict=True)
+                for c in fired_join.consumers
             ]
             if outbox_rows:
                 await conn.executemany(wsql.outbox_insert, outbox_rows)

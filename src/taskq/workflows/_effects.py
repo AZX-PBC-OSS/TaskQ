@@ -49,9 +49,9 @@ from taskq.workflows._sql_status import (
     ordinary_member_predicate,
     unresolved_live_member_predicate,
 )
-from taskq.workflows._types import (  # pyright: ignore[reportPrivateUsage]
+from taskq.workflows._types import (
     ConsumerBinding,
-    _consumer_binding_doc,  # pyright: ignore[reportPrivateUsage]  # the binding's canonical internal wire writer
+    _consumer_binding_doc,
     _jsonb,
 )
 

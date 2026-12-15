@@ -816,10 +816,10 @@ async def test_the_fork_bindings_carry_the_downstream_resolution(
     demo_app_module: Any,
 ) -> None:
     """The binding's carrier: the fork's join-row metadata ``consumers``
-    array carries the downstream node's own resolution (serialized as
-    the binding's seconds) — the fire copies it into the outbox
-    bindings, the drain stamps the fresh-materialized consumer row. The
-    undeclared downstream keeps the plain shape (no key)."""
+    array carries the downstream node's own resolution (start_to_close
+    seconds, priority, and retry policy): the fire copies it into the
+    outbox bindings, and the drain stamps the fresh-materialized consumer
+    row. The undeclared downstream keeps the plain shape (no key)."""
     schema = module_pg_schema.schema_name
     app_obj = WorkflowApp()
 
@@ -830,7 +830,17 @@ async def test_the_fork_bindings_carry_the_downstream_resolution(
 
         source = step(_list_source, Ingest(doc_id="d1"), key="src")
         mapped = map_source(source, _item_body)
-        return build(step(_downstream, mapped, key="down", start_to_close=timedelta(seconds=33)))
+        return build(
+            step(
+                _downstream,
+                mapped,
+                key="down",
+                start_to_close=timedelta(seconds=33),
+                priority=9,
+                max_attempts=5,
+                retry_kind="non_retryable",
+            )
+        )
 
     compiled = app_obj.get("stc_binding_flow")
     runner = FlowRunner(compiled, module_pg_pool, schema)
@@ -851,6 +861,11 @@ async def test_the_fork_bindings_carry_the_downstream_resolution(
     assert binding.get("start_to_close_s") == 33.0, (
         f"the binding carries the downstream node's own resolution, got {binding}"
     )
+    assert binding.get("priority") == 9, binding
+    retry_doc = binding.get("retry")
+    assert isinstance(retry_doc, dict), binding
+    assert retry_doc.get("max_attempts") == 5, retry_doc
+    assert retry_doc.get("kind") == "non_retryable", retry_doc
 
 
 # ── (5) the deadline-cancel → body-Snooze interop (the vanilla race,

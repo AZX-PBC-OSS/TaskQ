@@ -372,6 +372,20 @@ The integration files need Docker, like the rest of the integration suite.
 - **No `migrate status` schema repair.** `migrate status` is read-only: it lists applied and pending migrations, checksum drifts, and any `INVALID` indexes in the schema, and deliberately does not repair schema state.
 - **End users never author migrations.** This section covers the bundled files only; there is no user-defined migration hook.
 
+## Release Maintenance
+
+Automated release PRs are managed by `release-please` (configured in `release-please-config.json` and `.github/workflows/release-please.yml`). On each release bump it updates:
+
+- `pyproject.toml`
+- `src/taskq/__init__.py`
+- `uv.lock`
+- `.release-please-manifest.json`
+- `CHANGELOG.md`
+
+The `uv.lock` entry under `extra-files` uses the TOML JSONPath selector `$.package[?(@.name.value=='taskq-py')].version`. Release-please's `GenericToml` updater wraps TOML scalar values, so a filter on `@.name` matches nothing and silently leaves `uv.lock` unchanged (causing `uv sync --locked` and `uv lock --check` to fail in CI).
+
+When upgrading `release-please-action` or changing the `uv.lock` selector, run the real release-please updater against `uv.lock`, confirm that only the editable root `taskq-py` version line changes, and run `uv lock --check`.
+
 ## Pull Request Process
 
 ### Before Submitting
