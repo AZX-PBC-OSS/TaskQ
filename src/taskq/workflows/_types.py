@@ -70,11 +70,13 @@ __all__ = [
     "NodeSpec",
     "StoredFiniteRetryKind",
     "_consumer_binding",
+    "_consumer_binding_doc",
     "_consumer_bindings",
     "_failure_info_from_json",
     "_join_metadata",
     "_jsonb",
     "_metadata",
+    "_outbox_binding_doc",
     "_row_metadata",
     "_seconds_or_none",
     "duration_seconds",
@@ -793,6 +795,22 @@ def _consumer_binding_doc(c: ConsumerBinding) -> dict[str, object]:
                 else {}
             ),
         }
+    return doc
+
+
+def _outbox_binding_doc(c: ConsumerBinding, *, trace_id: str) -> dict[str, object]:
+    """One consumer binding -> the outbox row's ``bindings`` document (the
+    fire-side wire form the drain's decode reads back through
+    :func:`_consumer_binding`): the canonical serialized binding plus the
+    fire's trace id (required, because a fired join's consumers always
+    share one non-NULL trace chain: the join's own trace, else the fire's
+    id). Every declared policy field rides the one serializer, so no outbox
+    writer hand-builds a truncated dict (a field added to the binding then
+    rides this doc without a second site to update). The binding's
+    ``step_key``/``map_index`` are transport here: the drain re-stamps both
+    from the outbox row's own columns."""
+    doc = _consumer_binding_doc(c)
+    doc["trace_id"] = trace_id
     return doc
 
 

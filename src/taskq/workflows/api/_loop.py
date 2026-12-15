@@ -54,7 +54,7 @@ from typing import Any, Final, Literal
 from pydantic import BaseModel
 
 from taskq.constants import WF_LOOP_ESCALATION_STEP_KEY
-from taskq.workflows._types import duration_seconds
+from taskq.workflows._types import ConsumerBinding, _consumer_binding_doc, duration_seconds
 from taskq.workflows.api._graph import (
     BodyFn,
     GateDecl,
@@ -199,10 +199,12 @@ def escalation_bindings(
     :data:`ESCALATION_STEP_KEY`, the actor/queue resolve from the
     REGISTERED DEFINITION (D1 — the definition is the placement's
     source), and the payload carries the exhaustion context as the
-    consumer body's data args. ``None`` = the workflow registers no
-    escalation body — the enqueue is SKIPPED (the named state is still
-    the record; a ghost row whose body never resolves is the rejected
-    dead letter, never written)."""
+    consumer body's data args. The bindings are the canonical serialized
+    consumer (:func:`_consumer_binding_doc`), producing the same wire shape
+    as every other outbox writer rather than a hand-built dict. ``None``
+    means the workflow registers no escalation body, so the enqueue is
+    skipped (the named state is still the record; a ghost row whose body
+    never resolves is the rejected dead letter, never written)."""
     if not workflow_name:
         return None
     from taskq.workflows.definitions import get_registry
@@ -219,11 +221,14 @@ def escalation_bindings(
         "error_class": error_class,
         "message": message,
     }
-    return {
-        "actor": definition.actor,
-        "queue": definition.queue,
-        "payload": {"wf_args": [info]},
-    }
+    return _consumer_binding_doc(
+        ConsumerBinding(
+            step_key=ESCALATION_STEP_KEY,
+            actor=definition.actor,
+            queue=definition.queue,
+            payload={"wf_args": [info]},
+        )
+    )
 
 
 def loop(

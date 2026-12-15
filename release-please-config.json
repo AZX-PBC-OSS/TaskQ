@@ -14,6 +14,11 @@
         {
           "type": "generic",
           "path": "src/taskq/__init__.py"
+        },
+        {
+          "type": "toml",
+          "path": "uv.lock",
+          "jsonpath": "$.package[?(@.name.value=='taskq-py')].version"
         }
       ]
     }

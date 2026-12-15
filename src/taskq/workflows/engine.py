@@ -113,6 +113,7 @@ from taskq.workflows._types import (
     _join_metadata,
     _jsonb,
     _metadata,
+    _outbox_binding_doc,
     resolve_map_index_domain,
     validate_map_index_identity,
 )
@@ -659,25 +660,7 @@ async def _fire_and_deliver(
                     flow_id,
                     c.step_key,
                     c.map_index,
-                    _jsonb(
-                        {
-                            "actor": c.actor,
-                            "queue": c.queue,
-                            "payload": c.payload,
-                            "trace_id": trace_id,
-                            # The consumer's declared deadline: the binding's own
-                            # resolution rides the fire's bindings (as
-                            # seconds — the jsonb wire form the drain
-                            # parses back); the undeclared consumer
-                            # omits the key (the pre-fix bindings'
-                            # shape byte-identical).
-                            **(
-                                {"start_to_close_s": c.start_to_close.total_seconds()}
-                                if c.start_to_close is not None
-                                else {}
-                            ),
-                        }
-                    ),
+                    _jsonb(_outbox_binding_doc(c, trace_id=trace_id)),
                 )
                 for c in fired.consumers
             ],
