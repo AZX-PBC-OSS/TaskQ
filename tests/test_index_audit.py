@@ -432,7 +432,9 @@ async def test_archive_failure_index_has_the_planned_shape(pg_dsn: str) -> None:
 
     The failure reads seek the status class and the ``finished_at`` window, so
     both are keys and the definition needs no partial predicate, no included
-    column, and no literal of the schema's status enum. This pin fails if the
+    column, and no literal of the schema's status enum: a predicate naming
+    enum literals cannot be rebuilt when the hypertable disable path retypes
+    the status column across its schema move. This pin fails if the
     migration's key order or definition drifts from the access shape the
     failure reads share with the live table's ``jobs_finished_at_idx``.
     """

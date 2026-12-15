@@ -2583,7 +2583,7 @@ def _queue_utilization(
     """Compute the per-queue utilization ratio the utilization gauge
     exports: due depth ÷ effective capacity, the definition
     :func:`taskq.insights.fetch_queue_imbalance`'s ``utilization`` column
-    reports. A queue whose effective capacity is zero is OMITTED — the
+    reports. A queue whose effective capacity is zero is OMITTED: the
     insights row's NULL. A missing series can mean starvation or uncapped
     actors, so the actor counts must distinguish them; a frozen 0.0 would
     read as "idle".

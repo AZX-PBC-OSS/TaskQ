@@ -2110,7 +2110,7 @@ def update_queue_utilization_cache(data: dict[str, float]) -> None:
     scaling operator reads it straight off the scrape instead of
     recomputing it client-side (the computation needs ``actor_config``,
     a table the scraper does not have). A queue whose effective capacity
-    is zero reports no utilization series — the insights row's NULL.
+    is zero reports no utilization series: the insights row's NULL.
     That can mean starvation or uncapped actors, so the depth,
     live-worker, stranded, and actor-config facts must distinguish them;
     a frozen zero would read as "idle", the opposite of the truth.

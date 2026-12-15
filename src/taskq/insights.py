@@ -107,6 +107,7 @@ from taskq.backend.statemachine import (
     TERMINAL_STATUSES,
 )  # Why: the state machine's own closed terminal set — the same encoding the prune sweep archives under — is the authoritative source for every terminal-side union arm; the admin constants' twin would be a second hand-maintained copy and drags FastAPI in.
 from taskq.constants import (
+    BIGINT_MAX,
     DEAD_LETTER_DEPTH_SAMPLE_CAP,
     QUEUE_CONCURRENCY_PREFIX,
     QUEUE_PARTITION_CONCURRENCY_PREFIX,
@@ -1594,7 +1595,9 @@ async def fetch_open_dead_letter_summary(
     s = _require_ident(schema)
     sql = _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE.format(schema=s)
     # One row past the cap makes "at cap" distinguishable from "over cap".
-    fetch_limit = sample_cap + 1
+    # Clamp that look-ahead to PostgreSQL's int8 LIMIT domain: sys.maxsize is
+    # the backend summary's established spelling for no practical cap.
+    fetch_limit = min(sample_cap + 1, BIGINT_MAX)
     async with conn.transaction(readonly=True):
         await conn.execute(DEAD_LETTER_SAMPLE_PLAN_CONTROLS_SQL)
         row = await conn.fetchrow(sql, fetch_limit)

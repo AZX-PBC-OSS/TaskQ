@@ -68,8 +68,8 @@ def queue_verdicts(
 
     Unservable is the shape where due work exists and nothing can take it:
     no live worker subscribed, no actor routing to the queue at all, or every
-    routed actor capped at zero. An uncapped actor is NOT unservable, it is
-    unbounded: the queue has capacity, it simply has no ceiling, which is why
+    routed actor capped at zero. With a live worker, an uncapped actor is NOT
+    unservable, it is unbounded: the queue has capacity, it simply has no ceiling, which is why
     the pre-helper ``utilization is None`` reading false-alarmed live uncapped
     fleets.
     """

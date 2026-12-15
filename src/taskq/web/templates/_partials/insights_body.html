@@ -127,7 +127,7 @@
     <p class="text-xs text-slate-500 dark:text-slate-400 mb-2">
       Due depth against the capacity that can serve it, per queue. A queue's verdicts use the same
       reading as the fleet snapshot: a paused queue shows only its pause (backlog growth there is
-      expected), an uncapped-actor queue is unbounded rather than unservable, and due work with NO
+      expected), an uncapped-actor queue with a live worker is unbounded rather than unservable, and due work with NO
       live capacity, utilization past the high-water mark, or scheduled work stuck past its promotion
       deadline each render their own badge. A healthy queue renders none.
     </p>

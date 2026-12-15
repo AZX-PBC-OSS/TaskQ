@@ -1345,7 +1345,12 @@ the hypertable disable path moves this table between schemas and retypes that
 column from the staging schema's enum to this schema's: PostgreSQL rebuilds the
 index by re-evaluating its predicate and finds no equality operator between the
 two enum types, so the restore fails. The enum-to-text conversion is stable
-rather than immutable, so it cannot be used in a predicate either.
+rather than immutable, so it cannot be used in a predicate either. The accepted
+cost is size: the index carries an entry for every archived row, succeeded rows
+included, so its one-time concurrent build and its per-row write amplification
+scale with the whole archive rather than the failure population. That is the
+price of a predicate-free definition the hypertable disable path can always
+rebuild.
 
 **Lock window.** The file is a single `CREATE INDEX CONCURRENTLY` statement
 (one statement per file, as the bundled-set doctrine requires), so it takes

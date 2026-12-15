@@ -815,6 +815,9 @@ async def test_the_snapshot_statement_timeout_is_transaction_local(
     async with pool.acquire() as conn:
         before = await conn.fetchval("SHOW statement_timeout")
 
+    # A warm memo would answer without executing any statement, proving nothing
+    # about the connection's post-transaction state. Force this request to read.
+    ceiling_lab.app.state.taskq_fleet_snapshot_memo.invalidate()
     response = await _get(ceiling_lab, "/admin/api/fleet")
     assert response.status_code == 200
 

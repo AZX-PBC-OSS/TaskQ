@@ -140,17 +140,18 @@ def _queue_document(
 
     The two reads own different facts and neither is recomputed here. The status
     census owns the configuration and the status/age counts; the imbalance read
-    owns the actor-derived capacity and the live subscriber count. A queue the
-    census lists but the imbalance read does not is holding no work, routing no
-    capped actor, and has no live subscriber, so its capacity facts are the
-    honest absences (no worker, no routed actor, no cap) rather than a guess.
+    owns the actor-derived capacity and the live subscriber count. That read
+    deliberately omits an idle queue routed only by uncapped actors, while the
+    census includes its stored configuration. Absence therefore proves no live
+    subscriber and no capped actor, but the routed/uncapped actor counts are
+    unknown and must be null rather than fabricated zeroes.
     """
     live_workers = 0 if capacity is None else int(capacity["live_workers"])
     actor_capacity = None if capacity is None else capacity["actor_capacity"]
     effective_capacity = 0 if capacity is None else int(capacity["effective_capacity"])
     utilization = None if capacity is None else capacity["utilization"]
-    routed_actor_count = 0 if capacity is None else int(capacity["routed_actor_count"])
-    uncapped_actor_count = 0 if capacity is None else int(capacity["uncapped_actor_count"])
+    routed_actor_count = None if capacity is None else int(capacity["routed_actor_count"])
+    uncapped_actor_count = None if capacity is None else int(capacity["uncapped_actor_count"])
     due_pending_count = int(census["due_pending_count"])
     due_scheduled_count = int(census["due_scheduled_count"])
     paused_at = census["paused_at"]
@@ -184,8 +185,11 @@ def _queue_document(
             due_scheduled_count=due_scheduled_count,
             oldest_due_scheduled_age_s=census["oldest_due_scheduled_age_s"],
             live_workers=live_workers,
-            routed_actor_count=routed_actor_count,
-            uncapped_actor_count=uncapped_actor_count,
+            # A missing row still proves no live worker, which settles the
+            # unservable verdict if due work exists. The actor counts themselves
+            # stay unknown in the document rather than claiming a zero reading.
+            routed_actor_count=0 if routed_actor_count is None else routed_actor_count,
+            uncapped_actor_count=(0 if uncapped_actor_count is None else uncapped_actor_count),
             actor_capacity=actor_capacity,
             utilization=utilization,
         ),

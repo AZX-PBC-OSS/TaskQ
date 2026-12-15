@@ -15,7 +15,7 @@ render what comes back — including the confounds the module documents:
 * a queue's triage verdicts come from :mod:`taskq.web.admin._verdicts`, the
   same pure helper ``/api/fleet`` reads, so the two views of one queue cannot
   disagree: a paused queue says so and nothing else, an uncapped-actor queue
-  with due work is NOT unservable (it is unbounded), and a genuinely
+  with a live worker and due work is NOT unservable (it is unbounded), and a genuinely
   unservable, over-capacity, or promotion-stalled queue renders the relevant
   badges while a healthy queue renders none;
 * the overprovisioning verdict names the window it was computed over

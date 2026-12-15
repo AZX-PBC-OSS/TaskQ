@@ -763,6 +763,42 @@ async def test_due_work_beyond_one_wave_is_reported_as_over_capacity(lab: _Fleet
     assert over["verdicts"] == ["over-capacity"]
 
 
+async def test_an_idle_uncapped_queue_does_not_fabricate_zero_actor_counts(
+    lab: _FleetLab,
+) -> None:
+    """No imbalance row means unknown actor counts, not zero routed actors.
+
+    The imbalance read deliberately omits an idle queue routed only by uncapped
+    actors, while the status census includes its stored queue configuration.
+    The API must preserve that absent measurement as null rather than claiming
+    that no actors route to the queue.
+    """
+    queue = "fleet_idle_uncapped_q"
+    conn = await asyncpg.connect(lab.dsn)
+    try:
+        await _seed_config(
+            conn, lab.schema, actor="fleet_idle_uncapped_a", queue=queue, max_concurrent=None
+        )
+        await _seed_queue_config(conn, lab.schema, queue=queue)
+        _invalidate_snapshot(lab.app)
+
+        document = await _json(lab.app, f"/admin/api/fleet?window={_WINDOW}")
+        idle = next(row for row in document["queues"] if row["queue"] == queue)
+
+        assert idle["live_workers"] == 0
+        assert idle["actor_capacity"] is None
+        assert idle["routed_actor_count"] is None
+        assert idle["uncapped_actor_count"] is None
+        assert idle["verdicts"] == []
+    finally:
+        try:
+            await conn.execute(f'DELETE FROM "{lab.schema}".actor_config WHERE queue = $1', queue)
+            await conn.execute(f'DELETE FROM "{lab.schema}".queues WHERE name = $1', queue)
+        finally:
+            _invalidate_snapshot(lab.app)
+            await conn.close()
+
+
 # ── The dead-letter depth cap ───────────────────────────────────────────
 
 

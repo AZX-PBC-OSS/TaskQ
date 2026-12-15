@@ -24,6 +24,7 @@ import hashlib
 import itertools
 import json
 import os
+import sys
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta
@@ -1889,6 +1890,20 @@ async def test_open_dead_letter_summary_rejects_a_non_positive_cap() -> None:
             await fetch_open_dead_letter_summary(  # pyright: ignore[reportArgumentType]  # Why: the refusal must precede the statement, so a connection that cannot run one is the seam.
                 _NoStatementConn(), schema="taskq", sample_cap=sample_cap
             )
+
+
+async def test_open_dead_letter_summary_accepts_sys_maxsize_as_the_cap(
+    plain_env: tuple[asyncpg.Connection, str],
+) -> None:
+    """The internal look-ahead cannot overflow when a caller asks for no
+    practical cap, matching the backend summary's established boundary."""
+    conn, schema = plain_env
+    await _seed_dead_letter_episode(conn, schema, entered_age_s=60.0)
+
+    summary = await fetch_open_dead_letter_summary(conn, schema=schema, sample_cap=sys.maxsize)
+
+    assert summary["open_count"] >= 1
+    assert summary["depth_capped"] is False
 
 
 # ── EXPLAIN pins ────────────────────────────────────────────────────────

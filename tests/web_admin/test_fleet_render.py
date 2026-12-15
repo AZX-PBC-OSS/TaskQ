@@ -469,17 +469,18 @@ def test_an_empty_fleet_reports_explicit_nulls_rather_than_omitted_metrics() -> 
     assert body["dead_letters"]["oldest_open_age_s"] is None
 
 
-def test_a_queue_the_census_lists_without_capacity_facts_reads_its_honest_absences() -> None:
-    """The census lists configured queues that hold no work; the imbalance read
-    has no row for them, so the document says no live worker and no routed
-    actor rather than inventing one."""
+def test_a_queue_without_imbalance_facts_marks_actor_counts_as_unknown() -> None:
+    """The census lists configured queues that hold no work. The imbalance read
+    omits an idle queue served only by uncapped actors as well as one with no
+    actors, so absence proves no live worker or capped actor, but cannot prove
+    zero routed actors. The document keeps those counts explicitly unknown."""
     mounted = _Mounted(_fleet_pool(census=[_census_row("configured_q", max_concurrent=4)]))
 
     queue = mounted.document()["queues"][0]
 
     assert queue["live_workers"] == 0
-    assert queue["routed_actor_count"] == 0
-    assert queue["uncapped_actor_count"] == 0
+    assert queue["routed_actor_count"] is None
+    assert queue["uncapped_actor_count"] is None
     assert queue["effective_capacity"] == 0
     assert queue["actor_capacity"] is None
 
@@ -664,6 +665,18 @@ def test_a_due_queue_with_no_live_worker_renders_the_unservable_verdict() -> Non
             },
             [],
             id="uncapped-actor-is-unbounded-not-unservable",
+        ),
+        pytest.param(
+            {
+                "due_pending_count": 1,
+                "live_workers": 0,
+                "routed_actor_count": 1,
+                "uncapped_actor_count": 1,
+                "actor_capacity": None,
+                "utilization": None,
+            },
+            [UNSERVABLE],
+            id="uncapped-actor-without-a-live-worker",
         ),
         pytest.param(
             {"due_pending_count": 0, "live_workers": 0},
@@ -1193,7 +1206,8 @@ async def test_a_failed_read_is_never_cached(failure: str) -> None:
             raise asyncio.CancelledError
         return {"read": loads}
 
-    with pytest.raises((RuntimeError, asyncio.CancelledError)):
+    expected_exception = RuntimeError if failure == "error" else asyncio.CancelledError
+    with pytest.raises(expected_exception):
         await _snapshot(memo, pool, load)
 
     document, _age = await _snapshot(memo, pool, load)
@@ -1249,6 +1263,45 @@ async def test_rotation_is_noticed_even_when_the_requested_window_was_not_cached
 
     assert document == rotated_document, "the valid rotated-pool document was evicted"
     assert loads == 4, "the first rotated lookup must clear all original-pool entries"
+
+
+async def test_a_rotated_pool_starts_its_own_read_while_the_old_one_is_in_flight() -> None:
+    """A viewer arriving through a rotated pool while the old pool's read is
+    still in flight never joins it: the flight belongs to the pool object it
+    was started for, keyed by that pool's id and re-verified by identity, so
+    neither a rotation nor a pool whose id() recycles is handed the other
+    pool's in-flight answer."""
+    memo = _memo(_ManualClock())
+    original, rotated = _two_pools()
+    original_started = asyncio.Event()
+    release_original = asyncio.Event()
+    loads: list[str] = []
+
+    async def load(pool: BoundedPool) -> dict[str, Any]:
+        tag = "original" if pool is original else "rotated"
+        loads.append(tag)
+        if pool is original:
+            original_started.set()
+            await release_original.wait()
+        return {"pool": tag}
+
+    original_waiter = asyncio.create_task(_snapshot(memo, original, load))
+    await asyncio.wait_for(original_started.wait(), timeout=1.0)
+
+    rotated_document, _age = await asyncio.wait_for(_snapshot(memo, rotated, load), timeout=1.0)
+
+    assert rotated_document == {"pool": "rotated"}, (
+        "a viewer through the rotated pool must read its own database, "
+        "never the retired pool's in-flight answer"
+    )
+    assert loads == ["original", "rotated"], "the rotated pool started its own read"
+
+    release_original.set()
+    original_document, _age = await asyncio.wait_for(original_waiter, timeout=1.0)
+
+    assert original_document == {"pool": "original"}, (
+        "the retired pool's own waiter still got its read"
+    )
 
 
 async def test_invalidate_clears_the_cache_and_orphans_an_in_flight_read() -> None:

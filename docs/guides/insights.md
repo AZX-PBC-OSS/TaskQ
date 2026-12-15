@@ -196,7 +196,7 @@ widgets   depth=0   live_workers=2  effective_capacity=0   utilization=None
 - `utilization > 1` — **starved**: more due work than one wave of
   capacity can claim. The `emails` row at exactly 1.0 is the balanced
   edge; above it, add workers or raise `max_concurrent`.
-- `utilization IS NULL` with `depth > 0` — **zero effective capacity**, not
+- `utilization IS NULL` with `depth > 0`: **zero effective capacity**, not
   automatically starvation. The `reports` row (50 due, zero live workers) is
   the "queue has pending jobs but no alive worker" banner's arithmetic; a
   queue served only by uncapped actors has the same NULL ratio while work
@@ -409,7 +409,7 @@ queue detail page is its HTTP one; both are bounded the same way.
 
 ## 8. Fleet status census: `fetch_queue_status_counts`
 
-```python no-exec — not executed: fragment, names bound by an earlier fence
+```python no-exec fragment, names bound by an earlier fence
 rows = await fetch_queue_status_counts(conn, schema="taskq", limit=200)
 queues_truncated = len(rows) > 200
 ```
@@ -455,7 +455,7 @@ numbers (utilization, live workers, the oldest due age) stay on
 
 ## 9. Failure windows: `fetch_failure_summary`, `fetch_failure_trend`
 
-```python no-exec — not executed: fragment, names bound by an earlier fence
+```python no-exec fragment, names bound by an earlier fence
 summary = await fetch_failure_summary(conn, schema="taskq", window=timedelta(hours=24))
 trend = await fetch_failure_trend(
     conn,
@@ -506,7 +506,7 @@ selector:
 
 ## 10. Open dead-letter summary: `fetch_open_dead_letter_summary`
 
-```python no-exec — not executed: fragment, names bound by an earlier fence
+```python no-exec fragment, names bound by an earlier fence
 summary = await fetch_open_dead_letter_summary(conn, schema="taskq")
 ```
 

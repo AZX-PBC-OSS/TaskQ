@@ -725,11 +725,13 @@ families, each naming its data and its remedy:
   worker-liveness window, so a claim already in flight is never reported.
   The remedy names the only two levers that add dispatch capacity: start
   another worker serving the queue, or raise the serving actor's
-  `max_concurrent`. `utilization IS NULL` (due work nothing can serve)
-  has two shapes, reported by different lines: no live worker on the
-  queue is the stranded-jobs family's shape; a live worker behind a
-  stored `max_concurrent = 0` is the deliberately-stopped drain mode,
-  named by the stored-capacity line itself — neither is reported twice.
+  `max_concurrent`. When due work cannot be served, `utilization IS NULL`
+  has two reportable shapes: no live worker on the queue is the
+  stranded-jobs family's shape; a live worker behind a stored
+  `max_concurrent = 0` is the deliberately-stopped drain mode, named by the
+  stored-capacity line itself; neither is reported twice. A live queue
+  routed only by uncapped actors also has a NULL ratio, but that means
+  unbounded capacity, not starvation, and produces no such finding.
 - **OVERPROVISIONED** (queue): live workers on a queue with zero due
   depth and fewer terminalisations across the whole window than workers —
   fewer than one completion per worker (the verdict
@@ -1501,7 +1503,7 @@ idle       1     0                   0            -       10m2s     !! no capaci
 * `effective_capacity` — the routed actors' summed `max_concurrent` x live workers: the queue's in-flight ceiling under the current fleet.
 * `utilization` — depth ÷ effective capacity; `-` renders the NULL case.
 * `oldest_due` — age of the oldest due job: a large depth with a tiny age is a burst, a small depth with a large age is a strand.
-* `flag` — over-threshold rows are MARKED: `!! over threshold` when utilization > 1 (more due work than one wave of capacity can absorb), `!! no capacity` when nothing can serve the queue (no live worker or no actor capacity — the starvation shape).
+* `flag`: the two capacity alarms of the verdict vocabulary the `/insights` page and the fleet console render as badges, so the surfaces cannot disagree about one queue. `!! over threshold` when utilization > 1 (more due work than one wave of capacity can absorb); `!! no capacity` when due work exists and nothing can serve it (no live worker subscribed, no actor routed to the queue, or every routed actor capped at `0`: the starvation shape). Two readings carry NO flag: a paused queue, because pausing is intentional operator state and its climbing depth is expected, and a queue with a live worker routed only by uncapped actors (`utilization` renders `-`), because those actors are unbounded rather than starving. An uncapped actor with no live worker still earns `!! no capacity` when due work exists.
 
 ### `taskq insights drain`
 
